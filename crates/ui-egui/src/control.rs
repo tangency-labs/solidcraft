@@ -4044,6 +4044,15 @@ pub(crate) mod tests {
         assert!(entry.is_string(), "a design to recover");
 
         let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let text = solidcraft_engine_app::session().doc.to_json();
+        let instance = json!({"module": "search", "instance": 0});
+        // A result of the command search is clicked once its query is there.
+        let search = |query: &str, result: &str| {
+            let node = format!("search/results/{result}/run");
+            let query = json!({"node": "search/query", "act": {"set": {"search": query}}, "phase": "commit", "instance": instance});
+            json!({"intents": [query, {"node": node, "act": "activate", "phase": "commit", "instance": instance}]})
+        };
+        let typed = |line: &str| search(line, &crate::modules::command_search::typed_key(line, "file.new"));
         let requests = [
             ("engine.execute", step("file.revert_saved", json!({}))),
             ("engine.execute", step("doc.recover", json!({"dir": recovery, "id": entry}))),
@@ -4053,6 +4062,17 @@ pub(crate) mod tests {
             ("engine.batch", json!({"commands": [step("file.new", json!({}))]})),
             ("engine.script", json!({"commands": [step("file.revert_saved", json!({}))]})),
             ("ui.documents", json!({"action": "close", "ask": false, "force": true})),
+            // An `index` that is no tab's is read as the tab in front.
+            ("ui.documents", json!({"action": "close", "force": true, "index": "0"})),
+            ("ui.documents", json!({"action": "close", "force": true, "index": -1})),
+            // A script has no dry run, and a batch with such a step runs on the design itself.
+            ("engine.script", json!({"discard": true, "commands": [step("file.new", json!({}))]})),
+            ("engine.batch", json!({"discard": true, "commands": [step("file.new", json!({}))]})),
+            ("document.import", json!({"text": text})),
+            ("ui.start", json!({"command": "file.new"})),
+            ("ui.start", json!({"command": "file.revert_saved"})),
+            ("ui.intent", search("file.revert_saved", "file.revert_saved")),
+            ("ui.intent", typed("file.new {}")),
         ];
         for (method, params) in requests {
             let mut h = crate::scenario::Harness::new();
@@ -4072,6 +4092,7 @@ pub(crate) mod tests {
             let refused = h.call_queued(method, params.clone()).0;
             let why = refused["error"].as_str().unwrap_or_default().to_owned();
             assert!(why.starts_with(solidcraft_control::NOT_RUN) && why.contains("unsaved changes"), "{method} {params}: {refused}");
+            assert!(why.contains(&front), "it names the design in front: {why}");
             assert!(kept(&h), "{method} {params}: the work in front is still there");
 
             // A batch that turns to a design first says which one it means. Its answer has the client
@@ -4084,7 +4105,7 @@ pub(crate) mod tests {
                 continue;
             }
             assert!(why.contains("`document`"), "it says what to do: {why}");
-            assert_eq!(why.contains("new_tab: true"), params.to_string().contains("file.new"), "{why}");
+            assert_eq!(why.contains("new_tab: true"), params.to_string().contains("file.new") && !method.starts_with("ui."), "{why}");
 
             // One design named that is not in front: nothing replaces the one that is.
             let mut named = params.clone();
@@ -4098,15 +4119,18 @@ pub(crate) mod tests {
             }
             assert_eq!(other["ok"], false, "{method} {params}: {other}");
             assert!(kept(&h), "{method} {params}: {other}");
-            if method != "engine.execute" && method != "command" {
-                continue;
+            let command = matches!(method, "engine.execute" | "command");
+            if command {
+                assert!(other["error"].as_str().unwrap_or_default().contains("switch to it first with document.activate"), "{other}");
             }
-            assert!(other["error"].as_str().unwrap_or_default().contains("switch to it first with document.activate"), "{other}");
 
             named["document"] = json!(front);
             let done = h.call_queued(method, named).0;
             assert_eq!(done["ok"], true, "{method} {params}: {done}");
             assert_ne!(h.app.session.document_id, front, "{method} {params}");
+            if !command {
+                continue;
+            }
             assert_eq!(done["result"]["document_id"], json!(h.app.session.document_id), "{method} {params}: {done}");
         }
 

@@ -542,10 +542,12 @@ tab, which must be in front (`document.activate`); the reply gives the new `docu
 design is then the client's own.
 
 Until then, and after any other change of tab or of the design shown (`open`, `documents` `new` or
-`switch`, `view.next_tab`, Edit in Place, a `batch` with such a step, a call that failed or is still
-running), its calls act on the tab shown, as before. Only a call that would drop that tab's unsaved
-changes (a new design in its place, a revert, a recovery, a close with `discard`) is not run while
-several designs are open, until it names the design. `screenshot` and `compare_picture` without
+`switch`, `view.next_tab`, Edit in Place, a `batch` with such a step, such a call that failed or is
+still running), its calls act on the tab shown, as before. Only a call that would drop that tab's
+unsaved changes (a new design in its place, a revert, a recovery, a close with `discard`) is not run
+while several designs are open, until it names the design. An app older than this CLI does not
+refuse such a call, and does not give the new design's id after `new_design` without `new_tab`:
+name `document` in every call to it. `screenshot` and `compare_picture` without
 `document` (they show the window) and resources always follow the tab shown. Clients
 of one HTTP server (`--http`) share its session, so none has a tab of its own: their calls act on
 the tab shown.

@@ -2557,10 +2557,20 @@ fn drops_changes(id: &str, params: Option<&Value>) -> Option<&'static str> {
     drops.then_some(id)
 }
 
+/// The command a `ui.intent` runs from the command search that drops the unsaved changes of the
+/// design in front. A typed line that can't be read yet (`unread`) counts with its worst parameters.
+fn intent_drops_changes(app: &SolveApp, p: &Value) -> Option<&'static str> {
+    app.intent_commands(p).iter().find_map(|step| {
+        let worst = json!({"discard": true});
+        let params = if step["unread"] == true { Some(&worst) } else { step.get("params") };
+        drops_changes(step.get("command")?.as_str()?, params)
+    })
+}
+
 /// Why `req`, which names no design, is not run: it would drop the unsaved changes of the design
 /// in front, and with several designs open its sender may mean another one. The person can turn to
 /// another tab at any time, so being in front does not say which design is meant. An Assistant turn
-/// with a tab of its own runs there, not here.
+/// with a tab of its own runs there, not here. With one design open there is no other one to mean.
 fn unnamed_loss(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<String> {
     if app.docs.slots.len() < 2 || !shown_unsaved(app) || (req.chat_turn.is_some() && !app.preferences.agent_shared_session) {
         return None;
@@ -2568,17 +2578,26 @@ fn unnamed_loss(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<
     let p = &req.params;
     let of =
         |step: &Value| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).and_then(|id| drops_changes(id, step.get("params")));
+    // As `document.list` names it.
+    let front = format!("`{}` ({})", tab_name(app, &app.session), app.session.document_id);
     let command = match req.method.as_str() {
-        "engine.execute" | "command" => of(p)?,
+        // Starting a command that has no dialog runs it.
+        "engine.execute" | "command" | "ui.start" => of(p)?,
         "document.close" => drops_changes("document.close", Some(p))?,
-        "ui.documents" if p["action"] == "close" && is_true(Some(p), "force") && p["index"].is_null() => {
+        // Its design takes the place of the one in front.
+        "document.import" => "document.import",
+        "ui.intent" => intent_drops_changes(app, p)?,
+        // [`control`] reads an `index` that is no whole number as the tab in front.
+        "ui.documents" if p["action"] == "close" && is_true(Some(p), "force") && p["index"].as_u64().is_none() => {
             return Some(format!(
-                "{} the design in front has unsaved changes and several designs are open; pass `index` to say which one to close",
+                "{} the design in front, {front}, has unsaved changes and several designs are open; pass `index`, a whole number, to say which \
+                 one to close",
                 solidcraft_control::NOT_RUN
             ));
         }
-        // A dry run puts the design back.
-        "engine.batch" | "engine.script" if !is_true(Some(p), "discard") => {
+        // With `discard` too: a script has no dry run, and a batch with such a step runs on the
+        // design itself, which only its sender puts back.
+        "engine.batch" | "engine.script" => {
             let steps = p.as_array().or_else(|| p.get("commands").and_then(Value::as_array))?;
             // Refused with an answer of its own: the client sends the steps one by one.
             if req.method == "engine.batch" && crate::control::batch_refusal(steps).is_some() {
@@ -2588,10 +2607,15 @@ fn unnamed_loss(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<
         }
         _ => return None,
     };
-    let instead = if command == "file.new" { ", or pass `new_tab: true` to start the new design in a tab of its own" } else { "" };
+    // A tool started, or a line run in the command search, takes no `new_tab` from the request.
+    let instead = if command == "file.new" && !req.method.starts_with("ui.") {
+        ", or pass `new_tab: true` to start the new design in a tab of its own"
+    } else {
+        ""
+    };
     Some(format!(
-        "{} `{command}` would drop the unsaved changes of the design in front, and several designs are open; name the design it is for in \
-         `document` (document.list names the open designs){instead}",
+        "{} `{command}` would drop the unsaved changes of the design in front, {front}, and several designs are open; name the design it is \
+         for in `document` (document.list names the open designs){instead}",
         solidcraft_control::NOT_RUN
     ))
 }
