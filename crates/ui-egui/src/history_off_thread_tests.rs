@@ -3043,6 +3043,40 @@ fn an_agent_request_waiting_its_turn_is_a_row_the_x_cancels() {
     assert!(agent_rows(&mut h).is_empty());
 }
 
+/// An agent's change to the design it names in `document` lands there, also when the person opens a
+/// file while it computes: it waits for the file, which then has its own tab in front. It had lost
+/// the name by then and changed the design just opened.
+#[test]
+fn an_agents_change_stays_in_the_design_it_names_when_a_file_opens_meanwhile() {
+    for batch in [false, true] {
+        let (mut h, tx) = agent_harness();
+        h.app.preferences.file_operations_wait = true;
+        let opened = h.dir.join(format!("opened-{batch}.sc"));
+        let mut other = solidcraft_engine_app::session();
+        other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        other.execute("file.save", &json!({"path": opened})).unwrap();
+        let named = h.app.session.document_id.clone();
+        let features = h.app.session.doc.features.len();
+        let reply = if batch {
+            ask(&tx, "engine.batch", json!({"commands": [second_hole(), boss_step()], "document": named}))
+        } else {
+            let mut request = second_hole();
+            request["document"] = json!(named);
+            ask(&tx, "engine.execute", request)
+        };
+        h.frames(1);
+        assert!(h.app.agent_computing().is_some(), "computed off the window thread");
+        crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+        assert!(h.app.file_load_holds(), "the file is opening");
+        let reply = reply_to(&mut h, &reply);
+        until_settled(&mut h);
+        assert_ne!(h.app.session.document_id, named, "the opened file is in front");
+        assert_eq!(h.app.session.doc.features.len(), 1, "batch {batch}: the opened design is as it was saved: {reply}");
+        let design = crate::documents::open_sessions(&h.app).into_iter().find(|s| s.document_id == named).unwrap();
+        assert_eq!((reply["ok"] == true, design.doc.features.len()), (true, features + 1 + usize::from(batch)), "{reply}");
+    }
+}
+
 /// A batch waiting its turn is one row named for its commands ("Batch: Box, Cylinder"), and a
 /// command named the way an MCP client names it reads as its label, in the panel and in the echo
 /// the status line and the undo toast follow: never an id with `mcp` in it.
