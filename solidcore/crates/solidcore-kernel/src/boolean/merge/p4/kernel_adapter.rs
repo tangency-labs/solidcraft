@@ -1673,7 +1673,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         )?;
         // Only the first difference is asked: from there on the two unions are not the same.
         if !differed {
-            let differed = match self.find_region_of_other_face(k, primary, other, faceuse) {
+            let plain = k
+                .contact_readings()
+                .only_asking(|| self.find_region_of_other_face(k, primary, other, faceuse));
+            let differed = match plain {
                 Ok(plain) => plain != found,
                 Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
                     return Err(e)
