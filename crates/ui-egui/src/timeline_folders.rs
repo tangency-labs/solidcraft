@@ -398,12 +398,11 @@ pub(crate) fn chip_id(id: ObjectId) -> egui::Id {
     egui::Id::unique(("history_folder_chip", id))
 }
 
-/// Whether the folder being `dragged`, dropped on another's chip, goes into that one: when it is
-/// folded or has no features to drop between, and is not in the dragged one. A feature lands
-/// before the chip.
+/// Whether what is dropped on a folder's chip goes into the folder: on a folded one, or one with
+/// no features to drop between. Not when the folder is in the one being `dragged`.
 pub(crate) fn chip_takes(folders: &[TimelineGroup], folder: &Folder, dragged: Option<egui::Id>) -> bool {
     (!folder.open || folder.start == folder.end)
-        && dragged.and_then(|chip| folder_of_chip(folders, chip)).is_some_and(|moving| crate::timeline_left::can_hold(folders, &[moving], folder.id))
+        && dragged.and_then(|chip| folder_of_chip(folders, chip)).is_none_or(|moving| crate::timeline_left::can_hold(folders, &[moving], folder.id))
 }
 
 fn folder_of_chip(folders: &[TimelineGroup], chip: egui::Id) -> Option<ObjectId> {

@@ -1064,8 +1064,7 @@ fn drag_marker(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Response, slots: 
 
 /// Dragging feature and folder rows shows where they land with the History's drop bar; letting go
 /// moves them with the History's own move, before or behind the marker by the side of it they land
-/// on. On a folder's header, folders go into the folder: first when it is open, last when it is
-/// closed.
+/// on. On a folder's header they go into the folder: first when it is open, last when it is closed.
 #[allow(clippy::too_many_arguments)]
 fn drag_rows(
     app: &mut SolveApp,
@@ -1112,7 +1111,6 @@ fn drag_rows(
     let holds = |target: ObjectId| crate::timeline_left::can_hold(folders, &drag.groups, target);
     // On a header, but for the edges that stay the places before and after it.
     let header = slot
-        .filter(|_| !drag.groups.is_empty())
         .and(ui.ctx().pointer_latest_pos())
         .and_then(|p| headers.iter().find(|(rect, ..)| rect.shrink2(vec2(0.0, HEADER_EDGE)).y_range().contains(p.y)).copied());
     if released {
@@ -2877,7 +2875,7 @@ mod tests {
 
     /// #33865: in the History in the browser a folder's header row is dragged as one block: past a
     /// feature, onto another folder's header into that folder (last, when it is closed), and out
-    /// again; never into itself.
+    /// again; never into itself. A feature row dropped on a header goes into the folder too.
     #[test]
     fn browser_history_folders_drag_to_reorder_nest_and_come_out() {
         let mut h = Harness::new();
@@ -2927,6 +2925,13 @@ mod tests {
         drag(&mut h, header("Second"), to);
         assert_eq!(order(&h), ["One", "Two", "Three", "Four"]);
         assert_eq!(parent(&h, second), None);
+
+        // A feature on an open folder's header: first in it.
+        let three = row(&h, "Three");
+        drag(&mut h, three, header("First"));
+        assert_eq!(order(&h), ["One", "Three", "Two", "Four"]);
+        let holds = h.app.session.doc.timeline_groups.iter().find(|g| g.id == first).unwrap().features.len();
+        assert_eq!(holds, 2);
     }
 
     /// #7221: a closed folder carries the worst mark of its features, Find in Timeline opens the

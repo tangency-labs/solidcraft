@@ -5343,8 +5343,8 @@ mod tests {
     }
 
     /// A folder's chip is dragged as one block: past another feature, into another folder dropped
-    /// on its folded chip, and out again dropped past its tray. A place that breaks a feature is
-    /// refused (#33865).
+    /// on its folded chip, and out again dropped past its tray. A feature dropped on a folded chip
+    /// goes into the folder, and a place that breaks a feature is refused (#33865).
     #[test]
     fn folder_chips_drag_to_reorder_nest_and_come_out() {
         use crate::scenario::{handle_at, rect_of};
@@ -5388,6 +5388,13 @@ mod tests {
         h.settle();
         assert_eq!(order(&h), ["A", "B", "C", "F", "D", "E"]);
         assert_eq!(parent(&h, "Two"), None);
+
+        // A feature on the folded chip goes in too.
+        let (c, two) = (handle_at("timeline:C").unwrap(), handle_at("timeline-folder-chip:Two").unwrap());
+        h.step(&json!({"drag": [[c.x, c.y], [two.x, two.y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["A", "B", "F", "C", "D", "E"]);
+        assert!(folder_names(&h, &[("One", &["B"]), ("Two", &["C", "D", "E"])]), "{:?}", folders(&h));
 
         // A folder of what rounds A can't go before A.
         h.app.run("solid.fillet", json!({"edges": [[2.5, 0, 5]], "radius": 1, "name": "Round"})).unwrap();
