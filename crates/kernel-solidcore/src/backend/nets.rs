@@ -239,12 +239,11 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
 /// solidcore makes taken back as a body, its history the identity with those faces modified. The
 /// faces keep their places, so what the body says of itself by face, and the lines it was split
 /// along, stay; a face on a new surface no longer has the source its old one was made from.
-fn own_surfaces(body: &Body, before: &[&Body]) -> Result<(Option<Body>, OwnSurfaces), NetEditRefused> {
+fn own_surfaces(body: &Body, cut: &[usize]) -> Result<(Option<Body>, OwnSurfaces), NetEditRefused> {
     if body.is_mesh() {
         return Ok((None, OwnSurfaces::default()));
     }
-    let records: Vec<_> = before.iter().filter(|b| !b.is_mesh()).map(|b| b.record()).collect();
-    let made = crate::guard("own surfaces", || Ok(crate::watch::under_stop(|| ops_own_surfaces(body.record(), &records)))).map_err(|e| match e {
+    let made = crate::guard("own surfaces", || Ok(crate::watch::under_stop(|| ops_own_surfaces(body.record(), cut)))).map_err(|e| match e {
         crate::KernelError::Stopped(words) => NetEditRefused::Stopped(words),
         e => NetEditRefused::Failed(e.to_string()),
     })?;
@@ -466,8 +465,8 @@ impl ControlNets for Solidcore {
         moves_added(field, moves)
     }
 
-    fn own_surfaces(&self, body: &Body, before: &[&Body]) -> Result<(Option<Body>, OwnSurfaces), NetEditRefused> {
-        own_surfaces(body, before)
+    fn own_surfaces(&self, body: &Body, cut: &[usize]) -> Result<(Option<Body>, OwnSurfaces), NetEditRefused> {
+        own_surfaces(body, cut)
     }
 
     fn soft_points(

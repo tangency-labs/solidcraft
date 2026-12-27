@@ -1451,6 +1451,111 @@ fn both_walls_of_a_joined_sheet_get_their_own_nets() {
     assert_eq!((&kernel["faces"], &kernel["edges"]), (&json!(2), &json!(7)), "{r}");
 }
 
+/// A sheet `Wall` of the two walls of [`both_walls_of_a_joined_sheet_get_their_own_nets`], trimmed
+/// level at z = 15 with no surface of its own for either: both are trims of walls 20 mm high.
+fn joined_walls_trimmed_level(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let a = run(s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 10], [20, -10], [30, 0]]}));
+    let b = run(s, "sketch.spline.control_point", json!({"points": [[30, 0], [40, 20], [50, 20], [60, 0]]}));
+    run(s, "sketch.finish", json!({}));
+    let curves = [a["curves"][0].clone(), b["curves"][0].clone()];
+    run(s, "surface.extrude", json!({"sketch": "S", "curves": curves, "distance": 20, "body_name": "Wall"}));
+    trim_wall(s, [0.0, 0.0, 15.0], [0.0, 0.0, 1.0], false);
+}
+
+/// Each face of the wall `body`, in the body's own frame: whether it is a trim of its surface, and
+/// how long that surface's rulings are, shortest first.
+fn rulings(s: &Session, body: &str) -> Vec<(bool, f64)> {
+    let body = s.model.state().bodies.iter().find(|b| b.name == body).unwrap().body.clone();
+    let mut all: Vec<(bool, f64)> = (0..body.face_count())
+        .map(|face| {
+            let net = crate::kernel::nets::face_net(&body, face, usize::MAX).unwrap();
+            let next = match net.count {
+                [_, 2] => 1,
+                [2, along] => along,
+                count => panic!("no wall's net: {count:?}"),
+            };
+            let long = net.points[0].iter().zip(net.points[next]).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
+            (net.trimmed, long)
+        })
+        .collect();
+    all.sort_by(|a, b| a.1.total_cmp(&b.1));
+    all
+}
+
+/// Whether the walls read as [`rulings`] says are `want`.
+fn walls_are(is: &[(bool, f64)], want: &[(bool, f64)]) {
+    let same = is.len() == want.len() && is.iter().zip(want).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-9);
+    assert!(same, "{is:?}, not {want:?}");
+}
+
+/// #36722: only what the trim cuts gets a surface of its own. A sheet of two walls, both already
+/// trims of walls 20 mm high, is cut at x = 45 (u = 1/2 of the second wall) by a box, and by a face
+/// of it. The sheet and the box stand in a component turned 30 degrees and moved by a third of a
+/// millimetre and the like, and the trim is made at the root: the sheet is taken to where it is
+/// shown, cut and taken back, so no number of the first wall is what it was. It keeps the whole
+/// wall, 20 mm high, to be untrimmed later; the second ends at the cut and is 15 mm high.
+#[test]
+fn a_wall_the_trim_does_not_cut_keeps_its_whole_surface_in_a_moved_component() {
+    for by_face in [false, true] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+        joined_walls_trimmed_level(&mut s);
+        run(&mut s, "solid.box", json!({"corner": [45, -50, -50], "length": 100, "width": 100, "height": 100, "body_name": "Knife"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let motion = json!({"occurrence": "Part:1", "translate": [1.0 / 3.0, 0.1, 0.7], "axis": [0, 0, 1], "angle": "30 deg"});
+        run(&mut s, "occurrence.move", motion);
+        walls_are(&rulings(&s, "Wall"), &[(true, 20.0), (true, 20.0)]);
+        let frame = s.shown_component_transform(part);
+        let shown = |x: f64, y: f64, z: f64| {
+            let p = solidcraft_doc::apply_point(&frame, Vec3::new(x, y, z));
+            json!([p.x, p.y, p.z])
+        };
+        let tool = if by_face { json!({"body": "Knife", "point": shown(45.0, 0.0, 5.0)}) } else { json!({"body": "Knife"}) };
+        let r = run(&mut s, "surface.trim", json!({"body": "Wall", "tool": tool, "keep": shown(0.0, 0.0, 5.0), "shrink_surface": true}));
+        assert_eq!(r["warning"], Value::Null, "{r}");
+        walls_are(&rulings(&s, "Wall"), &[(false, 15.0), (true, 20.0)]);
+    }
+}
+
+/// #36722: a wall extended beside one that is not: the second wall of the sheet up to the plane
+/// x = 65 past its end at x = 60. It gets a surface of its own, 15 mm high; the first keeps the
+/// whole wall.
+#[test]
+fn a_wall_beside_the_extended_one_keeps_its_whole_surface() {
+    let mut s = Session::default();
+    joined_walls_trimmed_level(&mut s);
+    let up_to = json!({"origin": [65, 0, 0], "normal": [1, 0, 0]});
+    let r = run(&mut s, "surface.extend", json!({"body": "Wall", "edges": [[60, 0, 7]], "up_to": up_to, "shrink_surface": true}));
+    assert_eq!(r["warning"], Value::Null, "{r}");
+    walls_are(&rulings(&s, "Wall"), &[(false, 15.0), (true, 20.0)]);
+}
+
+/// #36722: a face is what its own body's history says, not what another body's face looks like. Two
+/// bodies on the same wall, each in its own frame: `Wall`, whole, and `Low`, a trim of it at z = 15
+/// shown 5 mm higher. One plane at z = 15 splits both. The lower piece of `Wall` then has every
+/// number `Low` had before, and was cut all the same: all four pieces get surfaces of their own,
+/// 15 and 5 mm high, and 10 and 5.
+#[test]
+fn two_bodies_on_one_wall_split_together_are_told_apart() {
+    let mut s = Session::default();
+    wall(&mut s, "Wall", 0);
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    wall(&mut s, "Low", 0);
+    run(&mut s, "surface.trim", json!({"body": "Low", "plane": {"origin": [0, 0, 15], "normal": [0, 0, 1]}, "keep": [0, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 50, 5]}));
+    let cut = json!({"origin": [0, 0, 15], "normal": [0, 0, 1]});
+    let r = run(
+        &mut s,
+        "solid.split_face",
+        json!({"faces": [[0, 0, 1], [0, 50, 6]], "face_bodies": ["Wall", "Low"], "plane": cut, "shrink_surface": true}),
+    );
+    assert_eq!(r["warning"], Value::Null, "{r}");
+    walls_are(&rulings(&s, "Wall"), &[(false, 5.0), (false, 15.0)]);
+    walls_are(&rulings(&s, "Low"), &[(false, 5.0), (false, 10.0)]);
+}
+
 /// #36722: a closed wall trimmed level stays closed on its own net, its 13 points round and the
 /// seam's two ends the same.
 #[test]

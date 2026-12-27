@@ -39146,7 +39146,7 @@ fn eval_feature(
         eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
     };
     if let Some(before) = before_shrinking.filter(|_| result.is_ok()) {
-        result = own_surface::eval(&before, st, warning);
+        result = own_surface::eval(&f.kind, &before, st, warning);
     }
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (a round of several edges rolls past whatever is asked), the blends

@@ -262,10 +262,11 @@ impl GapFace {
     }
 }
 
-/// The scale of [`state_pcurve_gaps`]'s proofs, as a fraction of the tolerance an edge holds: the
-/// proof does not tighten a bound to less than this above the gap
-/// ([`GapFace::same_parameter_gap`]'s `floor`), so a raised tolerance is a little above the gap.
-const STATED_GAP_FLOOR: f64 = 1e-2;
+/// The scale of the proofs that hold a pcurve to its edge ([`state_pcurve_gaps`]'s, and a net
+/// edit's), as a fraction of the tolerance the edge holds: the proof does not tighten a bound to
+/// less than this above the gap ([`GapFace::same_parameter_gap`]'s `floor`), so a raised tolerance
+/// is a little above the gap.
+pub(crate) const STATED_GAP_FLOOR: f64 = 1e-2;
 
 /// `b` with each edge whose pcurve, lifted onto its face's surface, lies off the edge's curve past
 /// its tolerance given a proved bound of that gap as its tolerance, and each of the edge's two

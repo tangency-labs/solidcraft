@@ -18,18 +18,23 @@ pub(super) fn asked(kind: &FeatureKind) -> bool {
     )
 }
 
-/// The step on `st`, which the feature made from the bodies `before`. A body the kernel can't do it
-/// on stays as the feature made it, its faces trims as without the step, and the warning says why;
-/// only stopped work fails the feature.
-pub(super) fn eval(before: &[ModelBody], st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    // A body the feature made or changed, and what it can have been made from: the bodies of the
-    // model before that are not there as they were.
-    let still = |b: &ModelBody, among: &[ModelBody]| among.iter().any(|a| a.name == b.name && a.body.same_shape(&b.body));
-    let from: Vec<&Body> = before.iter().filter(|b| !still(b, &st.bodies)).map(|b| &b.body).collect();
+/// The step on `st`, which the feature `kind` made from the bodies `before`. A body the kernel can't
+/// do it on stays as the feature made it, its faces trims as without the step, and the warning says
+/// why. Stopped work is the feature's own, passed on as stopped: a cancel ends the feature, and a
+/// spent work budget is met as anywhere else in it.
+pub(super) fn eval(kind: &FeatureKind, before: &[ModelBody], st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+    let as_it_was = |b: &ModelBody| before.iter().any(|a| a.name == b.name && a.body.same_shape(&b.body));
     let (mut made, mut left) = (0, 0);
     let mut own: Vec<(usize, ModelBody)> = Vec::new();
-    for (i, mb) in st.bodies.iter().enumerate().filter(|(_, b)| !still(b, before)) {
-        let (body, done) = match kernel::nets::own_surfaces(&mb.body, &from) {
+    for (i, mb) in st.bodies.iter().enumerate().filter(|(_, b)| !as_it_was(b)) {
+        let Some(cut) = cut_faces(kind, mb, before) else {
+            append_warning(warning, format!("no surface of `{}` is shrunk to its face: it is not known which of its faces were cut", mb.name));
+            continue;
+        };
+        if cut.is_empty() {
+            continue;
+        }
+        let (body, done) = match kernel::nets::own_surfaces(&mb.body, &cut) {
             Ok(answer) => answer,
             Err(why) => {
                 append_warning(warning, not_done(&mb.name, why)?);
@@ -53,6 +58,24 @@ pub(super) fn eval(before: &[ModelBody], st: &mut ModelState, warning: &mut Opti
     Ok(())
 }
 
+/// The faces of `mb`, a body the feature `kind` changed or made from the bodies `before`, that it
+/// made or cut: all but those it left as it found them ([`crate::lineage::Lineage::untouched_faces`]).
+/// `None` where what became of its faces is not known.
+fn cut_faces(kind: &FeatureKind, mb: &ModelBody, before: &[ModelBody]) -> Option<Vec<usize>> {
+    use crate::lineage::{Lineage, Made};
+    let untouched = match &mb.made {
+        Made::Traced(lineage) => lineage.untouched_faces(),
+        // An extended body keeps no lineage, as its faces are named from their geometry; what it is
+        // came from one kernel call on the body it was, which says what became of each face.
+        Made::Unknown if matches!(kind, FeatureKind::SurfaceExtend { body, .. } if mb.name == body.0) => {
+            let was = before.iter().find(|b| b.name == mb.name)?.traced();
+            Lineage::step(&mb.body, &[was.lineage.as_ref()?])?.untouched_faces()
+        }
+        Made::Unknown | Made::Before => return None,
+    };
+    (untouched.len() == mb.body.face_count()).then(|| untouched.iter().enumerate().filter(|(_, u)| !**u).map(|(face, _)| face).collect())
+}
+
 /// `mb` with `body` in place of its own: the same faces and edges in the same places, so what the
 /// feature made each of, and which piece of a split it is, stand as they are.
 fn on_own_surfaces(mb: &ModelBody, body: Body) -> ModelBody {
@@ -67,7 +90,7 @@ fn on_own_surfaces(mb: &ModelBody, body: Body) -> ModelBody {
 /// What to say of `left` faces that keep the whole surface, beside `made` that do not.
 fn kept_whole(made: usize, left: usize) -> Option<String> {
     let faces = |n: usize| if n == 1 { "1 face".to_string() } else { format!("{n} faces") };
-    let why = "not every edge follows a parameter line of the surface";
+    let why = "a face keeps the whole surface unless one loop bounds it, each edge along a parameter line of the surface within its tolerance";
     match (made, left) {
         (_, 0) => None,
         (0, n) => Some(format!("the surface is not shrunk to {}: {why}", faces(n))),
@@ -97,6 +120,8 @@ mod tests {
         assert_eq!(kept_whole(0, 0), None);
         assert!(kept_whole(0, 1).is_some_and(|s| s.starts_with("the surface is not shrunk to 1 face:")));
         assert!(kept_whole(1, 2).is_some_and(|s| s.starts_with("the surface is shrunk to 1 face and not to 2 faces:")));
+        // true of a face with a hole too, whose every edge may follow a parameter line
+        assert!(kept_whole(0, 1).is_some_and(|s| s.contains("one loop bounds it")));
     }
 
     /// A refusal leaves the body as the feature made it and is said; stopped work fails the feature.
