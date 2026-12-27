@@ -341,13 +341,16 @@ fn editing_a_patch_after_a_parameter_change_keeps_an_edges_own_continuity() {
     for all in ["g0", "g1"] {
         let mut h = Harness::new();
         h.app.run("parameters.add", json!({"name": "C", "expression": "3 mm"})).unwrap();
-        h.app.run("sketch.create", json!({"plane": "XY", "name": "R"})).unwrap();
-        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        // A flat sheet at height C with a hole, which the patch fills.
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": "C", "name": "Level"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "Level", "name": "R"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [30, 20]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
-        h.app.run("surface.extrude", json!({"sketch": "R", "distance": "C", "body_name": "Walls"})).unwrap();
-        let edges = json!([[10, 0, 3], [20, 5, 3], [10, 10, 3], [0, 5, 3]]);
-        let own = json!({"all": all, "edges": [{"edge": [20, 2, 3], "g": "g0"}]});
-        let params = json!({"edges": edges, "body": "Walls", "continuity": own, "body_name": "Fill", "name": "Fill"});
+        h.app.run("surface.patch", json!({"sketch": "R", "profiles": [{"point": [2, 2]}], "body_name": "Sheet"})).unwrap();
+        let edges = json!([[20, 10, 3], [30, 15, 3], [20, 20, 3], [10, 15, 3]]);
+        let own = json!({"all": all, "edges": [{"edge": [30, 12, 3], "g": "g0"}]});
+        let params = json!({"edges": edges, "body": "Sheet", "continuity": own, "body_name": "Fill", "name": "Fill"});
         let id = h.app.run("surface.patch", params).unwrap()["feature"].as_u64().unwrap();
         let made = saved(&h, id);
         h.app.run("parameters.change", json!({"name": "C", "expression": "8 mm"})).unwrap();
