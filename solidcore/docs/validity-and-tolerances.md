@@ -231,9 +231,7 @@ the construction, not a quantity to cover (§8).
 
 A body a stitch produced is checked under `ValidityScope::Stitched` (`check_brep_scoped`, used by the
 stitch's result check only). The rule for every body is unchanged: vertex/edge and vertex/face gaps within
-half the vertex tolerance (and the rounding of measuring it again: 32 roundings of 1 + the vertex's largest
-coordinate, since an update leaves a vertex at exactly twice the gap it measured), the edge/face gap within
-the edge tolerance. A stitch closes a gap by giving the
+half the vertex tolerance, the edge/face gap within the edge tolerance. A stitch closes a gap by giving the
 glued entity the tolerance that covers it, so a gap may exceed those and still lie inside the two zones it
 spans. The scoped check takes such a gap, up to τ_v + τ_e (vertex/edge), τ_v + τ_f (vertex/face) or
 τ_e + τ_f (edge/face), only where the tolerance ball that covers it provably reaches no topology it does
@@ -242,6 +240,10 @@ boxes over pairs of curve and surface pieces against every face and edge not inc
 end vertices (`edge_tube_reaches`, `assert_valid`'s sibling `pointers.rs`). Boxes only, never samples;
 a box that cannot be had, a piece that cannot be split or a proof that runs out of boxes leaves the gap
 reported. The explicit `validate_and_update_tolerances` repair API is unaffected.
+A vertex gap past the half by its rounding only is taken as well, whatever the ball reaches: a stitch runs
+no tolerance update, so a vertex it takes over keeps the tolerance it came with, and a body made before
+#36333 has vertices at exactly twice their gap, with no room for reading it again. The amount is the room an
+update leaves today (§7.3).
 
 The gaps themselves are measured, not enclosed. `calc_max_edge_face_gap`
 (`topology/edgeuse/p1.rs`) takes the largest of 20 samples of the distance from C to the face's
@@ -361,8 +363,16 @@ tenth of the body's tolerance and doubles it while lamina edges remain, up to 1/
 diagonal; the result is a solid when no lamina edge is left and there is more than one region.
 
 `validate_and_update_tolerances` (`assert_valid.rs`) is the other gap repair: it grows a vertex
-whose gap is over its tolerance to twice the gap, and an edge whose edge/face gap is over its
+whose gap is over half its tolerance to twice the gap, and an edge whose edge/face gap is over its
 tolerance to twice the gap when the gap is under 1/800 of the box diagonal; tolerances only grow.
+The check holds a vertex's gap to exactly half its tolerance, and reads the gap again, often off
+another copy of the body (its record read back, a move of it), where the same distance comes out
+some rounding larger. So the vertex's half tolerance covers the gap and that rounding, `γ_32` of
+the body's largest coordinate (`rounding_of_copies`, `geom/tol.rs`, rounded up to a power of two),
+and a vertex whose tolerance leaves less room is grown too: a boolean's imprint covers a
+contact's gap with its rounding where the operands lie then, moved to the origin, so a vertex
+7e-6 off a cone at (1000, 250) was refused by its last digit once the result was moved back and
+read back (#36333). A body no update runs on, a stitch's, gets the same amount in its check (§5.2).
 The offset executive calls it (`offset/offset_executive/p2.rs`); with `validate_only` it is the
 tolerance pass of `AssertValid`.
 

@@ -288,14 +288,6 @@ pub(super) fn edge_tolerances(
     .map(|(ok, _)| ok)
 }
 
-/// (not upstream) How far two measurements of one gap at `p` may differ by rounding: each is the
-/// distance of `p` from a point evaluated on a curve or a surface there, whose coordinates carry a
-/// few roundings of their size. The allowance is the one [`try_certify_vertex_face_gap`]'s nets
-/// give an evaluated point, 32 roundings of one more than the largest coordinate.
-fn measured_rounding(p: Point3) -> f64 {
-    32.0 * f64::EPSILON * (1.0 + p.x.abs().max(p.y.abs()).max(p.z.abs()))
-}
-
 /// The outputs of `SmBrep::ValidateAndUpdateTolerances` (see
 /// [`validate_and_update_tolerances`](super::validate_and_update_tolerances)).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -756,6 +748,37 @@ pub(super) fn try_bound_sampled_edge_face_gap_on_net(
     Ok(Some(upper))
 }
 
+/// The least power of two above `x`, a finite positive number (0 and the infinities stay).
+fn power_of_two_above(x: f64) -> f64 {
+    // (the exponent's bits alone: the greatest power of two at most `x`)
+    2.0 * f64::from_bits(x.to_bits() & 0x7FF0_0000_0000_0000)
+}
+
+/// (not upstream, #36333) The diagonal of `b`'s box, and how far a vertex's gap read again may
+/// stand past the gap as it was read before. The check reads a gap again, off another copy of the
+/// body: a record of it read back, a move of it, a trim the vertex's foot is solved from remade.
+/// The distance is the same but for rounding, `rounding_of_copies` of the body's largest
+/// coordinate; a tolerance that covered the gap as it was read here was refused by the last digit,
+/// 1000 from the origin: 6.9937530472e-6 for a gap of 6.9937530301e-6 here, 6.9937530547e-6 read
+/// back. Rounded up to a power of two, so that a part that grows a little keeps its pairs'
+/// digests, which name the room as the pairs' tests read it.
+///
+/// The update that sets a vertex's tolerance keeps it free under the half, and the check of every
+/// body holds the gap to the half as it is. A stitch runs no update, and neither does the reading
+/// of a record: a vertex it takes over keeps the tolerance it came with, exactly twice its gap
+/// where an update set it before there was room. So the stitch's check allows it past the half.
+fn size_and_rounding(k: &Kernel, b: &Brep) -> Result<(f64, f64)> {
+    let bbox = crate::query::brep::calculate_bounding_box(
+        k,
+        b,
+        crate::query::brep::BoundingBoxOptions::default(),
+    )?;
+    Ok((
+        bbox.size().length(),
+        tol::rounding_of_copies(power_of_two_above(bbox.max_dimension())),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_and_update_body(
     k: &mut Kernel,
@@ -780,41 +803,29 @@ fn validate_and_update_body(
     }
 
     // get bounding box and its size (used only when fixing)
-    let size = if validate_only {
-        0.0
+    // Not upstream (#36333): with it, the rounding a raised vertex's tolerance has room for.
+    let (size, room) = if validate_only {
+        (0.0, 0.0)
     } else {
-        crate::query::brep::calculate_bounding_box(
-            k,
-            &*b,
-            crate::query::brep::BoundingBoxOptions::default(),
-        )?
-        .size()
-        .length()
+        size_and_rounding(k, b)?
     };
+    let memo = memo.map(|salt| crate::geom::check_memo::update_salt_with_room(salt, room));
 
     // Not upstream (WR-679): a gap is bad past half the vertex tolerance, as the report
     // below checks them; upstream takes the whole tolerance, so it reports gaps between
     // the two as bad and never fixes them.
-    // A check allows a gap the rounding of its measurement as well ([`measured_rounding`]): an
-    // update leaves a vertex at twice the gap it measured, exactly, and the same gap measured
-    // again, on a copy or from another start, may come out a rounding wider. The update itself
-    // takes the half as it is, so the tolerances it sets are what they were.
-    let bad_vertex_gap = |gap: Option<f64>, half: f64| gap.is_some_and(|g| g > half);
-    let half_of = |b: &Brep, v: VertexId| -> Result<f64> {
-        let v = b.vertex(v)?;
-        let again = if validate_only {
-            measured_rounding(v.point)
-        } else {
-            0.0
-        };
-        Ok(v.tolerance / 2.0 + again)
-    };
+    // Fixing, it is bad too where it has no room for its rounding under that half: the
+    // imprint sizes a contact's vertex (`certified_vertex_gaps`) with room for the rounding
+    // where the operands lie then, moved to the origin, not where the result ends.
+    let bad_vertex_gap = |gap: Option<f64>, tol: f64| gap.is_some_and(|g| g + room > tol / 2.0);
 
     // the marked edge uses (an unlocked mark): flat arena mask + overflow set
     let mut marked = MarkedEdgeuses::new(b);
     // the stitch scope's proofs, once per vertex and per edge
     let mut ball_reaches: BTreeMap<VertexId, bool> = BTreeMap::new();
     let mut tube_reaches: BTreeMap<EdgeId, bool> = BTreeMap::new();
+    // and its rounding, read at the first gap those leave past the half
+    let mut stitch_rounding: Option<f64> = None;
     let need = rep.need(0);
 
     // for every face
@@ -985,12 +996,13 @@ fn validate_and_update_body(
                 (start_v, start_edge, start_face),
                 (end_v, end_edge, end_face),
             ] {
-                let half = half_of(b, v)?;
-                if bad_vertex_gap(edge_gap, half) || bad_vertex_gap(face_gap, half) {
+                let tol = b.vertex(v)?.tolerance;
+                if bad_vertex_gap(edge_gap, tol) || bad_vertex_gap(face_gap, tol) {
                     out.violated_or_updated = true;
                     grew_or_violated = true;
                     if !validate_only {
-                        let gap = 2.0 * edge_gap.unwrap_or(0.0).max(face_gap.unwrap_or(0.0));
+                        let gap =
+                            2.0 * (edge_gap.unwrap_or(0.0).max(face_gap.unwrap_or(0.0)) + room);
                         // A tolerance grows to absorb a rounding or intersection gap, not a
                         // misplaced vertex: growth may pass the large/small size ratio of the
                         // body (Test #82) only up to `GROWTH_PAST_RATIO` times it, and the
@@ -1011,15 +1023,14 @@ fn validate_and_update_body(
             let face_tol = crate::topology::face::p2::tolerance(b, f)?;
             let start_tol = b.vertex(start_v)?.tolerance;
             let end_tol = b.vertex(end_v)?.tolerance;
-            let (start_half, end_half) = (half_of(b, start_v)?, half_of(b, end_v)?);
             let gaps = [
-                (0, start_edge, start_tol, start_half),
-                (1, start_face, start_tol, start_half),
-                (2, end_edge, end_tol, end_half),
-                (3, end_face, end_tol, end_half),
+                (0, start_edge, start_tol),
+                (1, start_face, start_tol),
+                (2, end_edge, end_tol),
+                (3, end_face, end_tol),
             ];
-            for (index, gap, tol, half) in gaps {
-                let mut ok = !need || !bad_vertex_gap(gap, half);
+            for (index, gap, tol) in gaps {
+                let mut ok = !need || gap.is_none_or(|g| g <= tol / 2.0);
                 if !ok && rep.stitched {
                     // the zone it spans: the incident edge's (tests 0, 2) or face's (1, 3)
                     let (v, incident) = match index {
@@ -1041,6 +1052,15 @@ fn validate_and_update_body(
                         }
                         _ => false,
                     };
+                    // a gap past the half by its rounding only ([`size_and_rounding`])
+                    if let (false, Some(g)) = (ok, gap) {
+                        let rounding = match stitch_rounding {
+                            Some(known) => known,
+                            None => size_and_rounding(k, b)?.1,
+                        };
+                        stitch_rounding = Some(rounding);
+                        ok = g <= tol / 2.0 + rounding;
+                    }
                 }
                 rep.add(b, ok, tolerance_test(index, eu, tol / 2.0), || {
                     gap.unwrap_or(UNDEF_DOUBLE)

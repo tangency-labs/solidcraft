@@ -1409,6 +1409,52 @@ mod tests {
         );
     }
 
+    /// #36333: a vertex 7e-6 off its faces and edges, `(x, y)` from the origin, gets a tolerance
+    /// whose half covers that gap and the rounding of reading it off another copy of the body, not
+    /// just the gap as the update read it; the update then finds nothing more to grow, and a tolerance
+    /// that covers the gap without that room (as an imprint sets it near the origin) is given it.
+    #[test]
+    fn a_raised_vertex_tolerance_has_room_for_the_gaps_rounding() {
+        for (x, y) in [(0.0, 0.0), (1000.0, 250.0), (-5000.0, 3000.0)] {
+            let mut k = Kernel::default();
+            let corner = crate::math::Point3::new(x, y, 0.0);
+            let mut b =
+                crate::primitive::api_primitives::create_box(&mut k, corner, 20.0, 20.0, 10.0)
+                    .unwrap();
+            let v = b
+                .vertices()
+                .ids()
+                .find(|&v| b.vertex(v).unwrap().point.distance(corner) == 0.0)
+                .unwrap();
+            b.vertex_mut(v).unwrap().point = corner + Vec3::new(-7e-6, 0.0, 0.0);
+            // the gap as it is at these coordinates
+            let gap = corner.x - b.vertex(v).unwrap().point.x;
+            // (the largest coordinate; a reading takes half the 32 roundings counted, the other
+            // copy of the body the rest)
+            let largest = f64::max(20.0, f64::max((x + 20.0).abs(), x.abs()));
+            let read_again = gap + crate::nurbs::math::gamma(16) * largest;
+            for tolerance in [1e-5, 2.0 * gap] {
+                b.vertex_mut(v).unwrap().tolerance = tolerance;
+                assert!(
+                    validate_and_update_tolerances(&mut k, &mut b, false, None, 2)
+                        .unwrap()
+                        .violated_or_updated
+                );
+                let raised = b.vertex(v).unwrap().tolerance;
+                assert!(raised / 2.0 >= read_again, "{x}: {raised} for {gap}");
+                // (no more than twice that room, the coordinate rounded up to a power of two)
+                let most = gap + 2.0 * crate::nurbs::math::gamma(33) * largest;
+                assert!(raised / 2.0 <= most, "{x}: {raised} for {gap}");
+                assert!(
+                    !validate_and_update_tolerances(&mut k, &mut b, false, None, 2)
+                        .unwrap()
+                        .violated_or_updated
+                );
+                assert_eq!(raised.to_bits(), b.vertex(v).unwrap().tolerance.to_bits());
+            }
+        }
+    }
+
     /// A `SmBrep::AssertValid` check (`assert_valid`) whose list holds the failed report
     /// of `SmBrep` test `index` (list 0) with owner type `owner`.
     fn check(assert_valid: bool, index: u64, owner: Option<&'static str>) -> BrepCheck {
@@ -1553,14 +1599,21 @@ mod tests {
         out
     }
 
-    /// A vertex a hundred thousandth past its three edges' ends, held by twice that gap as an
-    /// update leaves it. The gap is x − 1 at x = 1 + 1e-5, whose rounding is at most 2⁻⁵³, and
-    /// a tolerance 1e-15 short of twice the gap is what the same gap measured a few roundings
-    /// wider looks like (32 roundings of 1 + 1 are 1.4e-14): no fault. One 2e-11 short is a gap
-    /// past the half by 1e-11, and is reported at the vertex's three edges.
+    /// A stitch runs no update that would give a vertex room for the rounding of its gap (#36333),
+    /// so its check allows that rounding. A vertex 0.6 past the corner of a unit box has a gap of 0.6 to its three
+    /// edges' ends; half its tolerance, 1.2, is that gap. Its ball reaches the faces opposite
+    /// (1.17 away), so the zones the gap spans do not excuse it. A tolerance 1e-14 short is what
+    /// the same gap looks like read a few roundings wider (32 of a coordinate of 2 are 7.1e-15):
+    /// no fault of a stitched body, and a fault of any other, as ever. One 2e-11 short leaves the
+    /// gap past the half by 1e-11: a fault of both.
     #[test]
-    fn a_gap_past_half_the_tolerance_by_its_rounding_is_no_fault() {
-        for (short, faulty) in [(0.0, false), (1e-15, false), (2e-11, true)] {
+    fn a_stitched_gap_past_half_the_tolerance_by_its_rounding_is_no_fault() {
+        for (short, stitched, faulty) in [
+            (1e-14, true, false),
+            (1e-14, false, true),
+            (2e-11, true, true),
+            (2e-11, false, true),
+        ] {
             let mut k = Kernel::default();
             let mut b = crate::primitive::api_primitives::create_box(
                 &mut k,
@@ -1580,13 +1633,17 @@ mod tests {
                 })
                 .unwrap();
             let vertex = b.vertex_mut(v).unwrap();
-            vertex.point.x += 1e-5;
+            vertex.point.x += 0.6;
             vertex.tolerance = 2.0 * (vertex.point.x - 1.0) - short;
             let mut reports = AssertArray::new();
-            let gaps = validate_and_update_tolerances(&mut k, &mut b, true, Some(&mut reports), 0)
-                .unwrap();
-            assert_eq!(gaps.violated_or_updated, faulty, "{short}: {gaps:?}");
-            assert_eq!(!reports.is_empty(), faulty, "{short}");
+            let mut rep = Rep {
+                array: Some(&mut reports),
+                level: 0,
+                stitched,
+            };
+            let (ok, _) = brep::validate_and_update(&mut k, &mut b, &mut rep, true).unwrap();
+            assert!(ok);
+            assert_eq!(!reports.is_empty(), faulty, "{short} {stitched}");
         }
     }
 
