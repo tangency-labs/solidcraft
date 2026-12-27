@@ -5329,18 +5329,7 @@ impl Session {
     /// took 40 ms a frame in a 5,484-feature assembly. The model is compared by allocation: the
     /// weak reference keeps the allocation, so a later model can't be mistaken for it.
     pub(crate) fn pin_body_names(&mut self) {
-        if self.model.is_stale() {
-            return;
-        }
-        let state = self.model.state();
-        let unchanged = self.names_pinned.as_ref().is_some_and(|(doc, model)| {
-            std::sync::Weak::as_ptr(model) == Arc::as_ptr(&state)
-                && (Arc::ptr_eq(doc, &self.doc)
-                    || (doc.features == self.doc.features
-                        && doc.reserved_body_names == self.doc.reserved_body_names
-                        && doc.configs == self.doc.configs))
-        });
-        if unchanged {
+        if self.model.is_stale() || self.body_names_are_pinned() {
             return;
         }
         #[cfg(test)]
@@ -5350,6 +5339,18 @@ impl Session {
         self.pin_body_names_pass();
         self.note_copied_bodies();
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+    }
+
+    /// Whether the names of the bodies shown now are stored already ([`Self::pin_body_names`]).
+    pub(crate) fn body_names_are_pinned(&self) -> bool {
+        let state = self.model.state();
+        self.names_pinned.as_ref().is_some_and(|(doc, model)| {
+            std::sync::Weak::as_ptr(model) == Arc::as_ptr(&state)
+                && (Arc::ptr_eq(doc, &self.doc)
+                    || (doc.features == self.doc.features
+                        && doc.reserved_body_names == self.doc.reserved_body_names
+                        && doc.configs == self.doc.configs))
+        })
     }
 
     /// Note in the design which bodies each Move with Copy of picked features copied, as its evaluation
@@ -6588,6 +6589,7 @@ impl Session {
         if spec.id != "timeline.edit" {
             if self.deferred_dirty {
                 self.flush_deferred_edits();
+                cmd::number_past_taken_names(self);
                 self.settle_pattern_names();
             }
             self.deferred_edits.clear();
@@ -6681,7 +6683,11 @@ impl Session {
                 // Evaluated for the command to read: its checks end before it reads.
                 let background = std::mem::replace(&mut self.background_checks, false);
                 let finished = self.sketch_finish_pending && !self.model.is_stale();
+                let sketch_ended = self.sketch_finish_pending;
                 self.refresh();
+                if sketch_ended {
+                    cmd::number_past_taken_names(self);
+                }
                 if finished {
                     self.settle_pattern_names();
                 }

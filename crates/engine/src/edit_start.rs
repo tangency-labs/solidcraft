@@ -449,6 +449,8 @@ impl Session {
         self.sketch_finish_pending = false;
         self.evaluations = self.evaluations.saturating_add(usize::from(prepared.evaluated));
         self.revision = self.revision.saturating_add(1);
+        // Before the window shows the bodies of a profile the sketch gained.
+        crate::cmd::number_past_taken_names(self);
         true
     }
 }

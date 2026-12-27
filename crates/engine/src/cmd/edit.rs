@@ -3580,12 +3580,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(sources) = copy_sources {
         let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
     }
+    let (recomputed, restored) = (s.model.last_recomputed, s.model.last_restored);
+    // Before the reply names the features that fail: a later body keeps its name.
+    super::number_past_taken_names(s);
     reply(
         cmd,
         TimelineEditResult {
             feature: id,
-            recomputed: s.model.last_recomputed,
-            restored: s.model.last_restored,
+            recomputed,
+            restored,
             failing: super::newly_failing_features(s, &worked),
             note: note.or_else(|| moved_onto_its_rails(s, id, on_its_rails)),
             param_warnings: Vec::new(),

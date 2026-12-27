@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::construct::GeoRef;
-use solidcraft_doc::{AxisRef, Feature, FeatureKind, Mat, PART_SCOPE, PlaneRef};
+use solidcraft_doc::{AxisRef, Feature, FeatureKind, Mat, Operation, PART_SCOPE, PlaneRef};
 
 use super::CommandSpec;
 use crate::params::{bad, move3, name_or_id_values};
@@ -272,21 +272,26 @@ pub(in crate::cmd) fn gone_body_names(s: &Session) -> std::collections::BTreeSet
     earlier.flat_map(stored_body_names).filter(|n| recorded.contains(n.as_str()) && !live.contains(n.as_str())).cloned().collect()
 }
 
-/// Number the bodies a feature makes past its stored names (an Extrude of several profiles with one
-/// name, one that got a profile more) past names that are another feature's: of a later body, and of
-/// one that is gone and keeps its settings (#42559). The evaluation looks only at the bodies there
-/// are: the new body took over their material and mass setting, and a later body lost its name.
-/// Runs after an evaluation, before the names are stored ([`Session::pin_body_names`]).
+/// Number the new bodies an Extrude, Revolve or Sweep makes past its stored names (several profiles
+/// with one name, a profile added later) past names that are another feature's: of a later body, and
+/// of one that is gone and keeps its settings (#42559). The evaluation looks only at the bodies
+/// there are: the new body took over their material and mass setting, and a later body lost its name.
+/// A suppressed feature's names are free, as in [`gone_body_names`]. Runs after an evaluation,
+/// before a reply or the window shows the bodies and before their names are stored
+/// ([`Session::pin_body_names`]).
 pub(crate) fn number_past_taken_names(s: &mut Session) {
-    if s.model.is_stale() || s.model.is_shown_only() {
+    if s.model.is_stale() || s.model.is_shown_only() || s.body_names_are_pinned() {
         return;
     }
     let mut renamed: Vec<(u64, Vec<String>)> = Vec::new();
     for (i, f) in s.doc.features.iter().enumerate() {
-        // An Import's names come from its file, and copies of a body take its settings.
-        let counted = !matches!(
+        // Only these number their bodies after their first name: a copy or a piece of a body is
+        // named after that body.
+        let counted = matches!(
             f.kind,
-            FeatureKind::Import { .. } | FeatureKind::FrameMember { .. } | FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. }
+            FeatureKind::Extrude { operation: Operation::NewBody | Operation::Join, .. }
+                | FeatureKind::Revolve { operation: Operation::NewBody | Operation::Join, .. }
+                | FeatureKind::Sweep { operation: Operation::NewBody | Operation::Join, .. }
         );
         let Some(base) = f.body_names.first().map(|n| n.trim()).filter(|n| counted && !n.is_empty()) else { continue };
         let r = s.model.results.get(i).filter(|r| r.id == f.id).or_else(|| s.model.result(f.id));
