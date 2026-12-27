@@ -17398,21 +17398,40 @@ fn a_flange_alone_at_an_inside_corner_keeps_off_the_plate_beside_it() {
 }
 
 /// At a sharp corner the bend itself leans out over the flange's tip, so nothing of the flange is
-/// missing and nothing is said to be cut away. At 60 degrees, bent down by 120, the bend's lines lie
-/// `s` = 3·tan 60 from the edge and its end runs from x = 50 - s·tan 30 = 47 to 50 + s·tan 30 = 53.
-/// The flat is the plate less the strip that the bend and its relief take, the whole bend
-/// between those ends, and the whole flange above it.
+/// missing and nothing is said to be cut away. At 60 degrees, bent down by `angle`, the bend's lines
+/// lie `s` = 3·tan(angle / 2) from the edge at y = 50, and its end runs from x = 50 - s·tan 30 on
+/// the plate's to 50 + s·tan 30 on the flange's (47 to 53 by 120). The flat is the plate, less the
+/// strip that the bend, the flange and the relief 1.5 wide beside them take, with the whole bend
+/// between those ends and the whole flange above it. By 90 the bend is longer than `s`, so the strip
+/// runs on past y = 50, into the plate's side that rises from (50, 50) at 60 degrees.
 #[test]
 fn a_bend_that_leans_over_a_sharp_corner_leaves_nothing_of_the_flange_out() {
-    let mut s = flange_at_an_inside_corner(60.0, true, false, 120.0);
-    let (setback, bend, lean) = (3.0 * 60f64.to_radians().det_tan(), PI * 2.0 / 3.0 * 2.25, 30f64.to_radians().det_tan());
-    let (near, far, high, rest) = (50.0 - setback * lean, 50.0 + setback * lean, 20.0 - setback, setback - bend);
+    let lean = 30f64.to_radians().det_tan();
     let plate = 120.0 * 50.0 + 60.0 * 60f64.to_radians().det_sin() * 65.0;
-    // Beside the bend and on to the edge, the relief 1.5 wide with it, and the relief's 0.75 before it.
-    let taken = bend * (121.5 - 0.5 * (near + far)) + rest * (121.5 - far - 0.5 * rest * lean) + 1.5 * 0.75;
-    let want = plate - taken + bend * (120.0 - 0.5 * (near + far)) + high * (120.0 - far - 0.5 * high * lean);
-    let area = flat_area(&flat(&mut s));
-    assert!(rel(area, want) < 1e-8 && rel(exact_volume(&s), want * 1.5) < 1e-8, "{area} of {want} mm², {} mm³", exact_volume(&s));
+    for angle in [90.0, 120.0] {
+        let mut s = flange_at_an_inside_corner(60.0, true, false, angle);
+        let (setback, bend) = (3.0 * (0.5 * angle).to_radians().det_tan(), angle.to_radians() * 2.25);
+        let (near, far, high) = (50.0 - setback * lean, 50.0 + setback * lean, 20.0 - setback);
+        let (from, to) = (50.0 - setback, 50.0 - setback + bend);
+        let top = to + high;
+        // The end of the bend and of the flange above it, and how much of the plate the strip takes there.
+        let end = |y: f64| if y < to { near + (far - near) * (y - from) / bend } else { far + (y.min(top) - to) * lean };
+        let below = |y: f64| 120.0 - end(y) + 1.5;
+        let above = |y: f64| (50.0 + (y - 50.0) * lean - end(y) + 1.5).max(0.0);
+        // Both change evenly between the heights where a side turns, so the mean of two is exact.
+        let turn = (to.min(50.0), to.max(50.0));
+        let taken = 0.5 * (turn.0 - from) * (below(from) + below(turn.0))
+            + 0.5 * (50.0 - turn.0) * (below(turn.0) + below(50.0))
+            + 0.5 * (turn.1 - 50.0) * (above(50.0) + above(turn.1))
+            + 0.5 * high.min(top - turn.1) * (above(turn.1) + above(top))
+            + 0.5 * 1.5 * (above(top) + above(top + 1.5))
+            // The relief before the bend.
+            + 1.5 * 0.75;
+        let want = plate - taken + bend * (120.0 - 0.5 * (near + far)) + high * (120.0 - far - 0.5 * high * lean);
+        let area = flat_area(&flat(&mut s));
+        let volume = exact_volume(&s);
+        assert!(rel(area, want) < 1e-8 && rel(volume, want * 1.5) < 1e-8, "{angle}: {area} of {want} mm², {volume} mm³");
+    }
 }
 
 /// The relief beside a slanted flange is as wide along the bend as the rule's all the way up it. At a
