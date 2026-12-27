@@ -627,6 +627,7 @@ pub(crate) fn offset_faces_warned(b: &Body, chosen: &[usize], distance: f64) -> 
 /// face past that corner without a word, where the corner goes along (decision 197, until scx PF10346).
 fn corner_left_behind(b: &Body, chosen: &[usize], moved: &Body) -> Result<()> {
     use crate::surface_kind::{FaceSurface, face_edge_indices, face_surface};
+    use solidcraft_geom::Vec3Geom as _;
     let topology = b.topology();
     // The faces across `face`'s edges, and whether each edge is a smooth join.
     let beside = |face: usize| -> Result<Vec<(usize, bool)>> {
