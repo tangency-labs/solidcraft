@@ -97,9 +97,10 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     {
         return Err(gone(name));
     }
-    // Nor onto a body that used up the face's own: a Combine built with this part where the joint
-    // holds it would place the part in turn (#41925).
-    if !was_in_component(doc, st, component, body, name) {
+    // Nor onto a body that used up the face's own, where a joint can move this part: a Combine built
+    // with the part where the joint holds it would place the part in turn (#41925). A part that is held
+    // in place stands where the Combine took it from, whatever the result is.
+    if !held_in_place(doc, component) && !was_in_component(doc, st, component, body, name) {
         return Err(gone(name));
     }
     let Some(offset) = doc.model_body_offset(body).copied() else {
@@ -108,6 +109,28 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     let inv = mat_inverse(&offset).ok_or_else(|| gone(name))?;
     let (face, at) = crate::naming::face_on_body(body, name, apply_point(&inv, pick)).ok_or_else(|| gone(name))?;
     Ok(NamedFace { body, face, point: apply_point(&offset, at), offset, pieces: Vec::new(), whole_of_piece: false })
+}
+
+/// Whether no joint can move `component`: it is the root, or every placement of it is grounded, in a
+/// component that is held in place itself.
+pub(super) fn held_in_place(doc: &Document, component: u64) -> bool {
+    let (mut todo, mut seen) = (vec![component], std::collections::BTreeSet::from([0]));
+    while let Some(component) = todo.pop() {
+        if !seen.insert(component) {
+            continue;
+        }
+        let placed = todo.len();
+        for o in doc.occurrences.iter().filter(|o| o.component == component) {
+            if !o.grounded {
+                return false;
+            }
+            todo.push(o.parent);
+        }
+        if todo.len() == placed {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `body`, in another component now, is a body of `component` with its face `name`, and not

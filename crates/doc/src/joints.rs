@@ -1262,14 +1262,14 @@ impl Drop for FailureScope {
 }
 
 /// What a failed origin lookup reads of `doc` besides the model and the origin's own key: the
-/// component of each occurrence and feature, the bodies moved to other components and their
-/// offsets, and the linked components (`face::named_face` looks on the whole model for a name its
-/// component lacks).
+/// component of each occurrence and feature, which occurrences are grounded, the bodies moved to other
+/// components and their offsets, and the linked components (`face::named_face` looks on the whole model
+/// for a name its component lacks).
 fn lookup_digest(doc: &Document) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for o in &doc.occurrences {
-        (o.id, o.component).hash(&mut h);
+        (o.id, o.component, o.parent, o.grounded).hash(&mut h);
     }
     for f in &doc.features {
         (f.id, f.component).hash(&mut h);
@@ -2187,7 +2187,12 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     // as long as all of them are the same (#41805).
     if o.snap.uses_body_only_cache() {
         let kept = origin_key(doc, o, bodies_for);
-        let everywhere = || origin_key(doc, o, &|_| &st.bodies);
+        // Whether a joint can move the part decides whether a face on them counts (`face::held_in_place`).
+        let everywhere = || {
+            let (mut key, bodies) = origin_key(doc, o, &|_| &st.bodies)?;
+            key.2.push(u64::from(face::held_in_place(doc, key.1)));
+            Some((key, bodies))
+        };
         match kept.as_ref().and_then(|(key, bodies)| st.origin_frames.get(key, bodies)) {
             Some(Some(found)) => return Ok(found),
             Some(None) => {
