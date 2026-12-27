@@ -1138,9 +1138,10 @@ fn a_shell_grown_outward_keeps_the_wall_across_a_gap() {
 /// tangents) and a slot with two, at three sizes, open at the rounded end, and at the rounded end
 /// and the flat top at once.
 ///
-/// By hand, in the plan, with the wall `o` outside the surface and `i` inside it (`c = r - i` is the
-/// hollow's half width): the hollow's straight sides run on to the outer arc of radius `r + o`, so the
-/// opening takes the half disc of radius `r + o` within `|y| < c`, less the hollow's own half disc.
+/// By hand, in the plan, with the wall `o` outside the surface: the hollow's straight sides run on to
+/// the outer arc of radius `r + o`, so the opening takes the half disc of that radius within `|y| < r`,
+/// less the hollow's own half disc. To both sides the hollow is smaller than the rounded end, so a wall
+/// would close it: refused, with the reason, and the design stays as it was.
 #[test]
 fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
     use std::f64::consts::PI;
@@ -1158,7 +1159,15 @@ fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
                 if top {
                     faces.push(json!([l / 2.0, 0, h]));
                 }
-                run(&mut s, "solid.shell", json!({"faces": faces, "thickness": t, "direction": direction}));
+                let shell = json!({"faces": faces, "thickness": t, "direction": direction});
+                if i > 0.0 {
+                    let before = s.doc.to_json();
+                    let error = s.execute("solid.shell", &shell).unwrap_err().to_string();
+                    assert!(error.contains("a wall would close the opening"), "{size} mm {direction}: {error}");
+                    assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
+                    continue;
+                }
+                run(&mut s, "solid.shell", shell);
                 sound(&s);
                 // the plan of the body with its walls `d` outside it (inside where negative)
                 let plan = |d: f64| {
