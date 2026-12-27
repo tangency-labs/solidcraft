@@ -6349,7 +6349,7 @@ impl Session {
                 continue;
             }
             if !report.keeps_orientation() {
-                return Err(sketch_conflict_error(&f.name, before, &sk, &report));
+                return Err(sketch_conflict_error(&self.doc, &f.name, before, solved_geometry.get(&f.id), &sk, &report));
             }
             if let Some(before_sketch) = solved_geometry.get(&f.id)
                 && let Some(why) = cmd::collapse_reason(before_sketch, &sk)
@@ -6529,7 +6529,7 @@ impl Session {
                 // The solve names the constraints it gave up on, which may take in ones the
                 // conflict does not need: the dimensions the value changed, with the constraints
                 // they conflict with (as a refused edit names them), when that set can be found.
-                return Err(sketch_conflict_error(&r.name, before, &k.sketch, &k.report));
+                return Err(sketch_conflict_error(&self.doc, &r.name, before, solved_geometry.get(&r.id), &k.sketch, &k.report));
             }
             if let Some(w) = k.report.wires.as_ref().filter(|w| !w.ok && wires_held.contains(&r.id)) {
                 let why = w.failure(|f| format!("its 3D constraints would conflict ({f})"));
@@ -7213,9 +7213,13 @@ impl Session {
                         if !display_only
                             && self.replacements == replacements
                             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
-                            && before_state.is_some_and(|prev| !Arc::ptr_eq(&prev, &self.model.state()))
+                            && let Some(prev) = before_state.filter(|prev| !Arc::ptr_eq(prev, &self.model.state()))
                         {
                             self.inherit_new_copy_appearances(&previous_copies);
+                            let unmarked = self.doc.clone();
+                            if cmd::carry_looks_to_late_pieces(self, &prev, &previous_doc) {
+                                self.refresh_render(&unmarked);
+                            }
                         }
                         if !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
                             cmd::piece_names::warn(&mut v, cmd::piece_names::brought_back(self, &previous_doc));
@@ -9726,11 +9730,19 @@ fn own_values(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<Stri
 
 /// Format the refusal error for a sketch whose own parameter values make its constraints conflict.
 fn sketch_conflict_error(
+    doc: &solidcraft_doc::Document,
     name: &str,
     before: &std::collections::BTreeMap<String, f64>,
+    solved_before: Option<&solidcraft_sketch::Sketch>,
     sketch: &solidcraft_sketch::Sketch,
     report: &solidcraft_sketch::SolveReport,
 ) -> EngineError {
+    if !report.folded.is_empty()
+        && let Some(was) = solved_before.filter(|was| placed_points(was) == placed_points(sketch))
+        && let Some(why) = cmd::round_too_large(doc, was, sketch)
+    {
+        return EngineError::Other(format!("sketch `{name}`: {why}; the values were not changed"));
+    }
     let mut report = report.clone();
     let now = own_values(sketch);
     let changed: Vec<String> =
