@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::format::{FORMAT, format_string};
-use crate::{BodyName, Document, Feature, FeatureKind};
+use crate::{Document, Feature, FeatureKind};
 
 /// A Thicken of `Sheet` (made by a feature of its own, beside `Other`), 5 thick at (0, 0) and 10
 /// at (20, 0).
@@ -61,9 +61,10 @@ fn a_varying_thickness_is_saved_with_what_it_goes_with() {
 }
 
 /// What an older build changes of the thickness, the sheets or the sheet's part (whose frame the
-/// places are in) makes the varying thickness it wrote back a gone feature's: it is dropped, with a warning that names it, and the
-/// slab is as thick everywhere as that build showed. The design then saves as one that never
-/// varied, also in the file of a format newer than this build's, whose unread fields go back.
+/// places are in) makes the varying thickness it wrote back a gone feature's: it is dropped, with a
+/// warning that names it, and the slab is as thick everywhere as that build showed. The design then
+/// saves as one that never varied, also in the file of a format newer than this build's, whose
+/// unread fields go back.
 #[test]
 fn a_varying_thickness_an_older_build_edited_around_is_dropped_with_a_warning() {
     let edits: [(&str, fn(&mut Value)); 4] = [
@@ -121,53 +122,51 @@ fn a_varying_thickness_an_older_build_left_alone_is_kept() {
     }
 }
 
-/// Two sheets with a place on each: the file says which, by the features that made them, in the
-/// part they are in. An older build that puts the places' sheets the other way round changes what
-/// the places are on, and they are dropped with their sizes.
+/// A Thicken of the sheets a feature makes names the sheet its places are on, and the file says which
+/// that is by its maker, with the part it is in. An older build that moves that sheet to another part
+/// changes the frame the places are in, and they are dropped with their sizes and the name.
 #[test]
-fn a_varying_thickness_on_two_sheets_is_saved_with_the_sheet_of_each_place() {
+fn a_varying_thickness_on_a_features_sheet_is_saved_with_that_sheet() {
     let mut d = varying();
     d.features[1].component = 1;
-    let (sheet, other) = (d.features[0].id, d.features[1].id);
-    if let FeatureKind::Thicken { bodies, places_on, .. } = &mut d.features[2].kind {
-        *bodies = ["Sheet", "Other"].map(BodyName::from).to_vec();
-        places_on.clone_from(bodies);
+    let other = d.features[1].id;
+    if let FeatureKind::Thicken { bodies, body_features, places_on, .. } = &mut d.features[2].kind {
+        bodies.clear();
+        *body_features = vec![crate::FeatureId(other)];
+        *places_on = Some("Other".into());
     }
     let mut file = saved(&d);
     file["components"] = json!([{"id": 1, "name": "Part"}]);
-    let ids = json!([[sheet, 0], [other, 0, 1]]);
-    assert_eq!(file["features"][2]["distances_saved_with"]["settings"], json!({"bodies": ids, "places_on": ids}));
-    assert_eq!(file["features"][2]["places_on"], json!(["Sheet", "Other"]));
+    let settings = json!({"body_features": [other], "places_on": [other, 0, 1]});
+    assert_eq!(file["features"][2]["distances_saved_with"]["settings"], settings);
+    assert_eq!(file["features"][2]["places_on"], json!("Other"));
     let opened = Document::from_json(&file.to_string()).unwrap();
     assert_eq!((&opened.features[2].kind, opened.load_warnings.len()), (&d.features[2].kind, 0));
-    file["features"][2]["places_on"] = json!(["Other", "Sheet"]);
+    file["features"][1]["component"] = json!(0);
     let opened = Document::from_json(&file.to_string()).unwrap();
     assert!(!varies(&opened) && opened.load_warnings.len() == 1, "{:?}", opened.load_warnings);
     assert!(saved(&opened)["features"][2].get("places_on").is_none());
 }
 
-/// Each place moves with its own sheet alone, one with no sheet named with the first of `bodies`,
-/// whatever the feature moves by; a Thicken with one thickness keeps nothing on a sheet.
+/// Both places move with one sheet, the first of `bodies` or the one named for them, whatever the
+/// feature or another sheet moves by; a Thicken with one thickness keeps nothing on a sheet.
 #[test]
-fn each_place_moves_with_the_sheet_it_is_on() {
+fn the_places_move_with_the_sheet_they_are_on() {
     let shift = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
     let moved = |sheet: &str| match sheet {
         "Sheet" => Some(shift(7.0)),
         "Other" => Some(shift(100.0)),
         _ => None,
     };
-    for (on, want, sheets) in [
-        (&["Sheet"; 0][..], [7.0, 27.0], &["Sheet"][..]),
-        (&["Sheet", "Other"], [7.0, 120.0], &["Other", "Sheet"]),
-        (&["Still", "Other"], [0.0, 120.0], &["Other", "Still"]),
-    ] {
+    for (on, sheet, want) in [(None, "Sheet", [7.0, 27.0]), (Some("Other"), "Other", [100.0, 120.0]), (Some("Still"), "Still", [0.0, 20.0])] {
         let mut d = varying();
         let kind = &mut d.features[2].kind;
-        if let FeatureKind::Thicken { places_on, .. } = kind {
-            *places_on = on.iter().copied().map(BodyName::from).collect();
+        if let FeatureKind::Thicken { bodies, places_on, .. } = kind {
+            bodies.push("Other".into());
+            *places_on = on.map(Into::into);
         }
         assert!(kind.keeps_picks_on_bodies());
-        assert_eq!(kind.bodies_picked_on(), sheets);
+        assert_eq!(kind.bodies_picked_on(), [sheet]);
         kind.transform_geometry_with_bodies(&shift(1000.0), &moved);
         let FeatureKind::Thicken { varying: Some(places), .. } = kind else { panic!("varies") };
         assert_eq!(places.points().iter().map(|p| p.x).collect::<Vec<_>>(), want, "{on:?}");

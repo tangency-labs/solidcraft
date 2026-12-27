@@ -269,7 +269,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             body_features,
             thickness,
             varying,
-            places_on,
+            places_on: _,
             distances_saved_with: _,
             symmetric,
             form_half_walls,
@@ -293,17 +293,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
             }
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
-            // Each place is kept on its sheet: from there it goes where the sheet is shown from the
-            // feature's component, which is where the slab is made below.
-            let shown = |place: usize, at: Vec3| -> Result<Vec3> {
-                let sheet = crate::sheet_of_place(places_on, bodies, place).or_else(|| resolved_bodies.first());
-                let placed = sheet.map(|sheet| source_shown(doc, st, f, sheet)).transpose()?;
-                Ok(where_shown(placed.as_ref(), at))
-            };
-            let varying = match varying {
-                Some((from, to, next)) => Some((shown(0, from)?, shown(1, to)?, next)),
+            // The places are kept on one sheet: from there they go where it is shown from the
+            // feature's component, which is where the slab is made below. Other sheets may be left
+            // when a feature that makes some is suppressed, but the places are nowhere without theirs.
+            let placed = match crate::sheet_of_places(&f.kind) {
+                Some(sheet) => Some(source_shown(doc, st, f, sheet).map_err(|why| match why {
+                    DocError::Unknown(_) if !body_features.is_empty() => DocError::Invalid(format!(
+                        "Thicken: its varying thickness is placed on the sheet `{sheet}`, which is not there (suppressed or deleted): \
+                         bring it back, or give the thickness again"
+                    )),
+                    why => why,
+                })?),
                 None => None,
             };
+            let varying = varying.map(|(from, to, next)| (where_shown(placed.as_ref(), from), where_shown(placed.as_ref(), to), next));
             let resolved_targets = if *operation == Operation::NewBody {
                 crate::plain(targets)
             } else {

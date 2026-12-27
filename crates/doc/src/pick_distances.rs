@@ -21,8 +21,9 @@
 //! doesn't say which design that is, so there it is dropped with a warning ([`settle_recorded`]).
 //!
 //! The places of a size that varies are picks as well, and are kept as the picks of the surface
-//! tools are ([`FeatureKind::keeps_picks_on_bodies`]): each on a sheet, in the sheet's own frame, so
-//! that it stays on it when the sheet's part moves. [`sheet_of_place`] says on which.
+//! tools are ([`FeatureKind::keeps_picks_on_bodies`]): in the own frame of a sheet, so that they stay
+//! on it when its part moves. All are in the frame of one sheet, also where the feature has more:
+//! the distance between two places then means something. [`sheet_of_places`] says which.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,7 +33,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
 use crate::expr::is_bare_number;
-use crate::{BodyName, Expr, Feature, FeatureKind, Mat, Position, SizePlaces, apply_point};
+use crate::{BodyName, Expr, Feature, FeatureKind, Mat, Position};
 
 /// The one distance, the picks and the settings that a feature's other distances were saved with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -52,7 +53,7 @@ impl crate::walk::Walk for SavedWith {}
 
 /// The field a [`SavedWith`] is saved in.
 const NOTE: &str = "distances_saved_with";
-/// The field the sheets of a varying size's places are saved in ([`sheet_of_place`]).
+/// The field that names the sheet of a varying size's places ([`sheet_of_places`]).
 const PLACES_ON: &str = "places_on";
 /// The distances this build reads beside a feature's one: the kind of feature, by the name a file
 /// has it under, and the field they are saved in.
@@ -77,14 +78,13 @@ struct Own<'a> {
 fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
     match &feature.kind {
         FeatureKind::Thicken { bodies, body_features, thickness, varying: Some(_), places_on, distances_saved_with, .. } => {
-            // The places are on these sheets, each in its sheet's own frame: an older build leaves
-            // them as they are when it gives the feature other sheets, or moves a sheet to another
-            // part, whose frame it is in from then on.
-            let ids = |sheets: &[BodyName]| (!sheets.is_empty()).then(|| sheets.iter().map(|sheet| sheet_id(&sheet.0, earlier)).collect());
+            // The places are in the frame of one of these sheets: an older build leaves them as they
+            // are when it gives the feature other sheets, or moves a sheet to another part, whose
+            // frame it is in from then on.
             let settings = [
-                ("bodies", ids(bodies)),
+                ("bodies", (!bodies.is_empty()).then(|| bodies.iter().map(|sheet| sheet_id(&sheet.0, earlier)).collect())),
                 ("body_features", (!body_features.is_empty()).then(|| json!(body_features))),
-                ("places_on", ids(places_on)),
+                ("places_on", places_on.as_ref().map(|sheet| sheet_id(&sheet.0, earlier))),
             ];
             Some(Own {
                 distance: thickness,
@@ -106,51 +106,21 @@ fn sheet_id(name: &str, earlier: &[Feature]) -> Value {
     maker.map_or_else(|| json!(name), |(id, place, part)| if part == 0 { json!([id, place]) } else { json!([id, place, part]) })
 }
 
-/// The sheet place number `place` of a size that varies is kept on, in whose own frame its point is:
-/// the one `places_on` names for it, or with none named the first of the feature's `bodies`. `None`
-/// for a feature that names no body (its sheets are all another feature's).
-pub fn sheet_of_place<'a>(places_on: &'a [BodyName], bodies: &'a [BodyName], place: usize) -> Option<&'a BodyName> {
-    places_on.get(place).or_else(|| bodies.first())
+/// The sheet whose own frame the places of a size that varies are in, where `kind` keeps them on one
+/// of its sheets: the one it names for them (`places_on`), else the first of its `bodies`.
+pub fn sheet_of_places(kind: &FeatureKind) -> Option<&BodyName> {
+    let FeatureKind::Thicken { bodies, varying: Some(_), places_on, .. } = kind else { return None };
+    places_on.as_ref().or_else(|| bodies.first())
 }
 
-/// What a feature on `bodies` saves as `places_on` for places kept on `sheets`, one for each: none
-/// where they are all on the first of `bodies`.
-pub fn named_sheets(sheets: Vec<BodyName>, bodies: &[BodyName]) -> Vec<BodyName> {
-    if sheets.iter().all(|sheet| Some(sheet) == bodies.first()) { Vec::new() } else { sheets }
-}
-
-/// Give each place of `places` the point `to` has for it, from its number and the point it is at.
-pub fn move_each_place(places: &mut SizePlaces, mut to: impl FnMut(usize, Vec3) -> Vec3) {
-    let points = std::iter::once(&mut places.at).chain(places.then.iter_mut().map(|next| &mut next.at));
-    for (place, at) in points.enumerate() {
-        at.0 = to(place, at.0);
-    }
-}
-
-/// The places of a size that varies, where `kind` keeps each on a sheet, and those sheets.
-fn kept_places(kind: &mut FeatureKind) -> Option<(&mut SizePlaces, Vec<Option<BodyName>>)> {
-    let FeatureKind::Thicken { bodies, varying: Some(varying), places_on, .. } = kind else { return None };
-    let sheets = (0..=varying.then.len()).map(|place| sheet_of_place(places_on, bodies, place).cloned()).collect();
-    Some((varying, sheets))
-}
-
-/// The sheets [`kept_places`] keeps the places of `kind` on, each once.
-pub(crate) fn sheets_of_places(kind: &FeatureKind) -> Vec<&str> {
-    let FeatureKind::Thicken { bodies, varying: Some(varying), places_on, .. } = kind else { return Vec::new() };
-    let mut sheets: Vec<&str> = (0..=varying.then.len()).filter_map(|place| sheet_of_place(places_on, bodies, place)).map(|sheet| &**sheet).collect();
-    sheets.sort_unstable();
-    sheets.dedup();
-    sheets
-}
-
-/// Move each place of a size that varies with the sheet it is kept on, by `moved(sheet)`; one on a
-/// sheet that doesn't move stays. `false`, and nothing moved, for a feature that keeps none so.
+/// Move the places of a size that varies with the sheet they are kept on, by `moved(sheet)`; they
+/// stay where it doesn't move. `false`, and nothing moved, for a feature that keeps none so.
 pub(crate) fn move_places(kind: &mut FeatureKind, moved: &dyn Fn(&str) -> Option<Mat>) -> bool {
-    let Some((places, sheets)) = kept_places(kind) else { return false };
-    move_each_place(places, |place, at| {
-        let by = sheets.get(place).and_then(Option::as_ref).and_then(|sheet| moved(sheet));
-        by.map_or(at, |by| apply_point(&by, at))
-    });
+    let by = sheet_of_places(kind).and_then(|sheet| moved(sheet));
+    let FeatureKind::Thicken { varying: Some(places), .. } = kind else { return false };
+    if let Some(by) = by {
+        places.move_by(&by);
+    }
     true
 }
 
@@ -177,7 +147,7 @@ fn take(kind: &mut FeatureKind, all: bool) {
         *distances_saved_with = None;
         if all {
             *varying = None;
-            places_on.clear();
+            *places_on = None;
         }
     }
 }
