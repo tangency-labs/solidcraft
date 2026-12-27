@@ -7,7 +7,7 @@
 use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{
-    Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
+    Boundary, ClosedLoftSection, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
 };
 use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -875,6 +875,14 @@ pub fn path_polyline(_path: &[PathSeg]) -> Result<Vec<Vec3>> {
     refused("path polyline")
 }
 
+/// [`path_polyline`] with exact interior crossings on `planes`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_polyline_at_planes(_path: &[PathSeg], _planes: &[(Vec3, Vec3)]) -> Result<Vec<Vec3>> {
+    refused("path polyline")
+}
+
 /// The least and the most of `to`'s level above `sketch` less `from`'s over the profiles' outer
 /// loops (`solidcore_ops::prism::plane_gap`).
 ///
@@ -1717,6 +1725,14 @@ pub fn space_loft_section_closed(_section: &SpaceLoftSection) -> bool {
     unanswered("space_loft_section_closed", false)
 }
 
+/// Whether a section's ends meet as its curves meet each other.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn space_loft_section_meets(_section: &SpaceLoftSection) -> bool {
+    unanswered("space_loft_section_meets", false)
+}
+
 /// Whether a planar sketch chain spans a plane of its own (solidcore's
 /// `loft_section_spans_plane`): a section `loft_sheet_square_ends` can be square to.
 ///
@@ -2128,6 +2144,14 @@ pub fn loft_shown(_sections: &[(Plane, Vec<Seg2>)], _joins: &[Vec<bool>], _rails
     refused("loft shown")
 }
 
+/// Whether each of `rails` meets each of `sections` (`crate::loft_rails_meet`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_rails_meet(_sections: &[(Plane, Vec<Seg2>)], _rails: &[Vec<Vec3>]) -> Result<()> {
+    refused("loft rails meet")
+}
+
 /// `crate::fillet` of `radius`, each edge whose round is too large for its faces tapered to
 /// fit instead, with the taper each edge took (`None`: the constant round).
 ///
@@ -2191,6 +2215,14 @@ pub fn crown_loop_sheet(_sheet: &Body, _crown: f64, _orders: &[Continuity]) -> R
 /// Always, in the stub build.
 pub fn loft_blend(_sections: &[Vec<Frame>], _orders: [Continuity; 2], _crown: [f64; 2], _samples: usize) -> Result<Body> {
     refused("loft blend")
+}
+
+/// A sheet of one face through closed sections, in order, and whether one of them has a corner.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn closed_loft(_sections: &[ClosedLoftSection<'_, Body>], _orders: [Continuity; 2], _crown: [f64; 2], _samples: usize) -> Result<(Body, bool)> {
+    refused("closed loft")
 }
 
 /// `sweep_with` with each run of lines that carry on one another in a straight line one wall,
@@ -2315,6 +2347,14 @@ pub fn point_path_points(_path: &PointPath) -> Vec<Vec3> {
     unanswered("point_path_points", Vec::new())
 }
 
+/// [`point_path_points`] with exact interior crossings on `planes`.
+///
+/// Unanswered in the stub build ([`super::unanswered`]).
+#[must_use]
+pub fn point_path_points_at_planes(_path: &PointPath, _planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+    unanswered("point_path_points_at_planes", Vec::new())
+}
+
 /// The path as segments, each spline span exactly.
 ///
 /// # Errors
@@ -2431,6 +2471,14 @@ pub mod loft_blend {
     /// Always, in the stub build.
     pub fn section_positions(_body: &Body, _edges: &[Vec3], _leave: Vec3, _stations: usize) -> Result<Vec<Frame>> {
         refused("loft blend section positions")
+    }
+
+    /// Whether the edges of `body` picked at `edges` make a chain that closes on itself.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn section_closes(_body: &Body, _edges: &[Vec3]) -> Result<bool> {
+        refused("loft blend section closes")
     }
 }
 
