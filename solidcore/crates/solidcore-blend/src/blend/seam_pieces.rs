@@ -1136,10 +1136,10 @@ fn seam_in_band_taken(
     if !inside {
         return Ok(false);
     }
-    Ok(match BAND_SEAMS.with(std::cell::Cell::get) {
+    Ok(match second_tries().band {
         BandSeams::Taken => true,
         BandSeams::Watching(_) => {
-            BAND_SEAMS.with(|c| c.set(BandSeams::Watching(true)));
+            set_band(BandSeams::Watching(true));
             false
         }
         BandSeams::Off => false,
@@ -2023,16 +2023,12 @@ enum BallPoles {
     Off,
 }
 
-std::thread_local! {
-    static BALL_POLES: std::cell::Cell<BallPoles> = const { std::cell::Cell::new(BallPoles::Left) };
-}
-
 /// Whether the balls beside a chain are placed with their poles off it; under [`watching_poles`]
 /// it is noted that there is one.
 fn poles_taken() -> bool {
-    let state = BALL_POLES.with(std::cell::Cell::get);
+    let state = second_tries().poles;
     if matches!(state, BallPoles::Watching(_)) {
-        BALL_POLES.with(|c| c.set(BallPoles::Watching(true)));
+        set_poles(BallPoles::Watching(true));
     }
     state == BallPoles::Off
 }
@@ -2040,21 +2036,21 @@ fn poles_taken() -> bool {
 /// Whether [`watching_poles`] or [`with_poles_off`] is running on this thread.
 #[must_use]
 pub fn poles_asked() -> bool {
-    BALL_POLES.with(std::cell::Cell::get) != BallPoles::Left
+    second_tries().poles != BallPoles::Left
 }
 
-/// `f` with [`BALL_POLES`] at `state`, and the state it leaves.
+/// `f` with [`SecondTries::poles`] at `state`, and the state it leaves.
 fn poles_at<T>(state: BallPoles, f: impl FnOnce() -> T) -> (T, BallPoles) {
     struct Restore(BallPoles);
     impl Drop for Restore {
         fn drop(&mut self) {
             let before = self.0;
-            BALL_POLES.with(|c| c.set(before));
+            set_poles(before);
         }
     }
-    let _restore = Restore(BALL_POLES.with(|c| c.replace(state)));
+    let _restore = Restore(set_poles(state));
     let made = f();
-    (made, BALL_POLES.with(std::cell::Cell::get))
+    (made, second_tries().poles)
 }
 
 /// `f`, and whether a chain it blends on this thread runs beside a ball that [`with_poles_off`]
@@ -2082,14 +2078,43 @@ enum BandSeams {
     Taken,
 }
 
+/// The second tries of a refused blend running on this thread: with the seams inside its band
+/// taken off the chain ([`with_band_seams`]), and with the balls' poles off it
+/// ([`with_poles_off`]).
+#[derive(Clone, Copy, Debug)]
+struct SecondTries {
+    band: BandSeams,
+    poles: BallPoles,
+}
+
 std::thread_local! {
-    static BAND_SEAMS: std::cell::Cell<BandSeams> = const { std::cell::Cell::new(BandSeams::Off) };
+    static SECOND_TRIES: std::cell::Cell<SecondTries> = const {
+        std::cell::Cell::new(SecondTries { band: BandSeams::Off, poles: BallPoles::Left })
+    };
+}
+
+fn second_tries() -> SecondTries {
+    SECOND_TRIES.with(std::cell::Cell::get)
+}
+
+/// Sets [`SecondTries::band`], and answers what it was.
+fn set_band(band: BandSeams) -> BandSeams {
+    let before = second_tries();
+    SECOND_TRIES.with(|c| c.set(SecondTries { band, ..before }));
+    before.band
+}
+
+/// Sets [`SecondTries::poles`], and answers what it was.
+fn set_poles(poles: BallPoles) -> BallPoles {
+    let before = second_tries();
+    SECOND_TRIES.with(|c| c.set(SecondTries { poles, ..before }));
+    before.poles
 }
 
 /// Whether [`with_band_seams`] is running on this thread.
 #[must_use]
 pub fn band_seams_asked() -> bool {
-    BAND_SEAMS.with(std::cell::Cell::get) != BandSeams::Off
+    second_tries().band != BandSeams::Off
 }
 
 /// `f`, with the seams that lie inside the band of the chains it blends on this thread
@@ -2105,7 +2130,7 @@ pub fn with_band_seams<T>(take: bool, f: impl FnOnce() -> T) -> (T, bool) {
     impl Drop for Restore {
         fn drop(&mut self) {
             let before = self.0;
-            BAND_SEAMS.with(|c| c.set(before));
+            set_band(before);
         }
     }
     let state = if take {
@@ -2113,9 +2138,9 @@ pub fn with_band_seams<T>(take: bool, f: impl FnOnce() -> T) -> (T, bool) {
     } else {
         BandSeams::Watching(false)
     };
-    let _restore = Restore(BAND_SEAMS.with(|c| c.replace(state)));
+    let _restore = Restore(set_band(state));
     let made = f();
-    let left = BAND_SEAMS.with(std::cell::Cell::get) == BandSeams::Watching(true);
+    let left = second_tries().band == BandSeams::Watching(true);
     (made, left)
 }
 
