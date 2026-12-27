@@ -495,11 +495,9 @@ impl SpaceBezier {
         Some((self.point(x)?, normalized(self.derivative(x)?)?))
     }
 
-    /// Points along the span, without its start, every chord within `tol` of it (by the bound
-    /// on the homogeneous second differences, as for a polynomial span of weight one; a rational
-    /// span's homogeneous bound over its smallest weight). That leaves out how the weights bend a
-    /// span, so one of uneven weights can lie farther off: [`Self::polyline_within`] holds for it.
-    pub fn polyline(&self, tol: f64) -> Vec<Vec3> {
+    /// Number of uniform chord steps along the span that keep every chord within `tol` of it, by
+    /// the bound of [`Self::polyline`].
+    pub fn polyline_steps(&self, tol: f64) -> usize {
         let c = self.ctrl();
         let n = self.degree() as f64;
         let wmin = c
@@ -520,7 +518,15 @@ impl SpaceBezier {
             * n
             * (n - 1.0).max(1.0)
             / wmin;
-        let k = ((bend / (8.0 * tol.max(1e-9))).sqrt().ceil() as usize).clamp(1, 512);
+        ((bend / (8.0 * tol.max(1e-9))).sqrt().ceil() as usize).clamp(1, 512)
+    }
+
+    /// Points along the span, without its start, every chord within `tol` of it (by the bound
+    /// on the homogeneous second differences, as for a polynomial span of weight one; a rational
+    /// span's homogeneous bound over its smallest weight). That leaves out how the weights bend a
+    /// span, so one of uneven weights can lie farther off: [`Self::polyline_within`] holds for it.
+    pub fn polyline(&self, tol: f64) -> Vec<Vec3> {
+        let k = self.polyline_steps(tol);
         (1..=k)
             .filter_map(|i| self.point(i as f64 / k as f64))
             .collect()

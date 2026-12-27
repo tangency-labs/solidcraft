@@ -819,7 +819,7 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64, which: usize, given: &dyn 
             .map_or(f64::INFINITY, |(_, _, distance)| distance)
     };
     let (first, second) = if endpoint_distance(&reversed) < endpoint_distance(&line) { (reversed, line) } else { (line, reversed) };
-    let validate = |line: &Drawn| -> Result<Vec<Anchor>> {
+    let validate = |line: &Drawn| -> std::result::Result<Vec<Anchor>, (usize, KernelError)> {
         let points = line.pts.as_slice();
         let mut cursor = (0usize, 0.0f64);
         let mut anchors = Vec::with_capacity(sections.len());
@@ -828,37 +828,43 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64, which: usize, given: &dyn 
                 Some(plane) => {
                     let (hit, at) = if i + 1 == sections.len() && !closed {
                         let back: Vec<Vec3> = points.iter().rev().copied().collect();
-                        let (hit, (k, u)) =
-                            crate::sweep_path::rail_crossing(&back, plane.origin, plane.normal(), (0, 0.0), tol).ok_or_else(|| not_reached(i))?;
+                        let (hit, (k, u)) = crate::sweep_path::rail_crossing(&back, plane.origin, plane.normal(), (0, 0.0), tol)
+                            .ok_or_else(|| (anchors.len(), not_reached(i)))?;
                         let at = (points.len().saturating_sub(2).saturating_sub(k), 1.0 - u);
                         if at < cursor {
-                            return Err(not_reached(i));
+                            return Err((anchors.len(), not_reached(i)));
                         }
                         (hit, at)
                     } else {
-                        crate::sweep_path::rail_crossing(points, plane.origin, plane.normal(), cursor, tol).ok_or_else(|| not_reached(i))?
+                        crate::sweep_path::rail_crossing(points, plane.origin, plane.normal(), cursor, tol)
+                            .ok_or_else(|| (anchors.len(), not_reached(i)))?
                     };
                     cursor = at;
-                    let (g, on, d) = nearest_on(&section.curves, hit).ok_or_else(|| KernelError::Failed("loft rails: section".into()))?;
+                    let (g, on, d) =
+                        nearest_on(&section.curves, hit).ok_or_else(|| (anchors.len(), KernelError::Failed("loft rails: section".into())))?;
                     let reach = line.reach(at.0, plane.normal());
                     if d > tol.max(reach) {
-                        return Err(KernelError::Invalid(format!(
-                            "guide rail {which} crosses section {}'s plane {d:.3} mm from its curves: a guide rail runs along the outside of the loft, through a point of every section's outline (a single curve through the middle of every section is a centerline instead)",
-                            given(i)
-                        )));
+                        return Err((
+                            anchors.len(),
+                            KernelError::Invalid(format!(
+                                "guide rail {which} crosses section {}'s plane {d:.3} mm from its curves: a guide rail runs along the outside of the loft, through a point of every section's outline (a single curve through the middle of every section is a centerline instead)",
+                                given(i)
+                            )),
+                        ));
                     }
                     anchors.push(Anchor { g, on, nudge: on - hit, at, reach });
                 }
                 None => {
                     let (hit, at, g, on) = if i + 1 == sections.len() && !closed {
-                        let (hit, (k, u), g, on) = rail_curve_hit(&line.reversed(), &section.curves, (0, 0.0), tol).ok_or_else(|| not_reached(i))?;
+                        let (hit, (k, u), g, on) =
+                            rail_curve_hit(&line.reversed(), &section.curves, (0, 0.0), tol).ok_or_else(|| (anchors.len(), not_reached(i)))?;
                         let at = (points.len().saturating_sub(2).saturating_sub(k), 1.0 - u);
                         if at < cursor {
-                            return Err(not_reached(i));
+                            return Err((anchors.len(), not_reached(i)));
                         }
                         (hit, at, g, on)
                     } else {
-                        rail_curve_hit(line, &section.curves, cursor, tol).ok_or_else(|| not_reached(i))?
+                        rail_curve_hit(line, &section.curves, cursor, tol).ok_or_else(|| (anchors.len(), not_reached(i)))?
                     };
                     cursor = at;
                     anchors.push(Anchor { g, on, nudge: on - hit, at, reach: 0.0 });
@@ -869,9 +875,15 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64, which: usize, given: &dyn 
     };
     match validate(&first) {
         Ok(anchors) => Ok(Rail { pts: first.pts, anchors }),
-        Err(first_error) => match validate(&second) {
+        Err((first_passed, first_error)) => match validate(&second) {
             Ok(anchors) => Ok(Rail { pts: second.pts, anchors }),
-            Err(_) => Err(first_error),
+            Err((second_passed, second_error)) => {
+                if second_passed > first_passed {
+                    Err(second_error)
+                } else {
+                    Err(first_error)
+                }
+            }
         },
     }
 }
@@ -977,6 +989,16 @@ fn passes(from: &crate::LoftPoint, to: &crate::LoftPoint, other: &crate::LoftPoi
         _ => return false,
     };
     (from <= at && at < to) || (to < at && at <= from)
+}
+
+/// Whether each of `rails` meets each of the closed or open planar `sections` (in loft order), as a
+/// loft along them needs ([`rail_points`]).
+///
+/// # Errors
+/// The loft's refusal of a rail that misses a section.
+pub fn loft_rails_meet(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>]) -> Result<()> {
+    let given: Vec<(Plane, &[Seg2])> = sections.iter().map(|(plane, segs)| (*plane, segs.as_slice())).collect();
+    rail_points(&given, rails, &[]).map(|_| ())
 }
 
 /// Where a rail polyline first passes within `tol` of a 3D section's curves at or after `from`:
