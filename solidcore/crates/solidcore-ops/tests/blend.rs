@@ -6167,6 +6167,7 @@ fn a_variable_round_of_a_hole_s_rim_whose_law_turns_where_it_closes_builds() {
         )
     };
     let tapered = || disc(40.0, make_cone([0.0, 0.0, -5.0], 25.0, 10.0, 50.0).unwrap());
+    #[allow(clippy::type_complexity)] // a table of cases
     let holes: [(&dyn Fn() -> Body, f64, f64, f64, f64, [f64; 2]); 2] = [
         (&straight, 20.97, 42.35, 20.97, PI / 2.0, [0.899, 1.592]),
         (
