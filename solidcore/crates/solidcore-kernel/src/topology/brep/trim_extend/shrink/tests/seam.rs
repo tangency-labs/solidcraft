@@ -344,18 +344,26 @@ fn a_whole_cylinder_s_hole_is_kept_or_refuses_the_rim() {
 /// The whole cylinder of radius 10, 15 high, with a notch in its top down to z = 14 at the seam, 10
 /// degrees to either side. The rest of the rim pulled back 5 passes both sides of the notch and
 /// meets the seam from both, carried on to it: a whole rim at z = 10, 200 pi. The same at 1/100 and
-/// 100 times its size.
+/// 100 times its size, and 400 higher, 8200 pi: the edge is carried on as far as the notch is long,
+/// past it to the seam, 10 degrees on, not as far as the outline, 13 turns.
 #[test]
 fn a_rim_notched_at_the_seam_is_carried_on_to_it() {
-    for s in [1.0, 0.01, 100.0] {
-        notched_rim(s);
+    for (s, up) in [
+        (1.0, 0.0),
+        (0.01, 0.0),
+        (100.0, 0.0),
+        (1.0, 400.0),
+        (100.0, 400.0),
+    ] {
+        notched_rim(s, up);
     }
 }
 
-/// [`a_rim_notched_at_the_seam_is_carried_on_to_it`] `s` times its size.
-fn notched_rim(s: f64) {
+/// [`a_rim_notched_at_the_seam_is_carried_on_to_it`] `up` higher and `s` times its size.
+fn notched_rim(s: f64, up: f64) {
+    let (bottom, notch, top) = (0.0, (14.0 + up) * s, (15.0 + up) * s);
     let mut k = Kernel::default();
-    let surface = round_surface(&k, 10.0 * s, 10.0 * s, 20.0 * s);
+    let surface = round_surface(&k, 10.0 * s, 10.0 * s, (20.0 + up) * s);
     // z falling from 15 to 14 over the turn `from` to `to` (degrees): the unrolled straight line,
     // as the quadratic arc's net with its heights even along it
     let slope = |from: f64, to: f64, za: f64, zb: f64| {
@@ -366,7 +374,7 @@ fn notched_rim(s: f64) {
             CPoint {
                 x: r * det::cos(t) * wt * s,
                 y: r * det::sin(t) * wt * s,
-                z: z * wt * s,
+                z: z * wt,
                 w: wt,
             }
         };
@@ -378,32 +386,34 @@ fn notched_rim(s: f64) {
         let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         Curve::from(BSplineCurve::from_data(3, 2, 5, 2, &net, &knots).unwrap())
     };
-    let rim =
-        Curve::from(create_arc(Point3::new(0.0, 0.0, 15.0 * s), 10.0 * s, 10.0, 350.0).unwrap());
+    let rim = Curve::from(create_arc(Point3::new(0.0, 0.0, top), 10.0 * s, 10.0, 350.0).unwrap());
     let (b, f) = face_on(
         &mut k,
         surface,
         vec![
-            (circle(0.0, 10.0 * s), OrientType::Same),
+            (circle(bottom, 10.0 * s), OrientType::Same),
             (
-                line([10.0 * s, 0.0, 0.0], [10.0 * s, 0.0, 14.0 * s]),
+                line([10.0 * s, 0.0, 0.0], [10.0 * s, 0.0, notch]),
                 OrientType::Same,
             ),
-            (slope(350.0, 360.0, 15.0, 14.0), OrientType::Opposite),
+            (slope(350.0, 360.0, top, notch), OrientType::Opposite),
             (rim, OrientType::Opposite),
-            (slope(0.0, 10.0, 14.0, 15.0), OrientType::Opposite),
+            (slope(0.0, 10.0, notch, top), OrientType::Opposite),
             (
-                line([10.0 * s, 0.0, 14.0 * s], [10.0 * s, 0.0, 0.0]),
+                line([10.0 * s, 0.0, notch], [10.0 * s, 0.0, 0.0]),
                 OrientType::Same,
             ),
         ],
     );
-    let e = edge_at(&k, &b, [0.0, 10.0 * s, 15.0 * s]);
+    let e = edge_at(&k, &b, [0.0, 10.0 * s, top]);
     let mut out = shrink_trim(&mut k, &b, f, &[e], 5.0 * s).unwrap();
     let a = area(&k, &mut out.brep, out.face);
-    let want = 200.0 * PI * s * s;
-    assert!((a - want).abs() < 1e-5 * want, "{s}: {a} against {want}");
-    edge_at(&k, &out.brep, [0.0, 10.0 * s, 10.0 * s]);
+    let want = 20.0 * PI * (10.0 + up) * s * s;
+    assert!(
+        (a - want).abs() < 1e-5 * want,
+        "{s} {up}: {a} against {want}"
+    );
+    edge_at(&k, &out.brep, [0.0, 10.0 * s, top - 5.0 * s]);
 }
 
 /// A whole cylinder whose top has steps: z = 12 from 180 degrees on round to the seam, 6 from 90

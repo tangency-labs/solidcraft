@@ -434,17 +434,18 @@ fn shared_end(nb: &Use, before: bool) -> f64 {
 /// cut by the moved edge `moved` (module docs): at the moved edge's end `end` (its parameter
 /// `end_t`) where that lies on the neighbour; else at the moved edge's crossing nearest the
 /// shared vertex along the neighbour; else where `carry` (the moved edge carried on past that
-/// end by a length of `reaches`, made only then) crosses it, nearest the shared vertex: by the
-/// first, and by the next while none meets it and the surface goes on. `None` where none meets it
-/// past the tolerance from its far end: the moved edge passes it. A meeting at `passed`, a corner on
-/// the moved edge the neighbour leaves on the side already passed, is none.
+/// end, made only then) crosses it, nearest the shared vertex: by the first length of `reaches`,
+/// and by the next while none meets it and the surface goes on; `carried` keeps the piece, with the
+/// length asked, from one neighbour to the next. `None` where none meets it past the tolerance from
+/// its far end: the moved edge passes it. A meeting at `passed`, a corner on the moved edge the
+/// neighbour leaves on the side already passed, is none.
 fn cut(
     k: &Kernel,
     nb: &Use,
     before: bool,
     moved: &Curve,
     (end, end_t): (Point3, f64),
-    carried: &mut Option<Curve>,
+    carried: &mut Option<(Curve, f64)>,
     carry: impl Fn(f64) -> Result<Curve>,
     reaches: &[f64],
     passed: Option<Point3>,
@@ -495,18 +496,18 @@ fn cut(
             added: None,
         }));
     }
-    if carried.is_none() {
-        for &reach in reaches {
-            let on = carry(reach)?;
-            let last =
-                stopped(&on, reach, tol) || nearest(&meetings(k, &nb.curve, &on, tol)?).is_some();
-            *carried = Some(on);
-            if last {
+    for &reach in reaches {
+        if let Some((on, had)) = carried.as_ref() {
+            if stopped(on, *had, tol) || nearest(&meetings(k, &nb.curve, on, tol)?).is_some() {
                 break;
             }
+            if *had >= reach {
+                continue;
+            }
         }
+        *carried = Some((carry(reach)?, reach));
     }
-    let Some(on) = carried.as_ref() else {
+    let Some((on, _)) = carried.as_ref() else {
         return Ok(None);
     };
     let found = meetings(k, &nb.curve, on, tol)?;
@@ -621,6 +622,16 @@ impl Ground {
         }
     }
 
+    /// The lengths a moved edge is carried on by until it meets an edge that ends `walked` along the
+    /// loop from its corner ([`cut`]).
+    fn reaches_round(&self, walked: f64) -> Vec<f64> {
+        if self.plane {
+            vec![self.size]
+        } else {
+            reaches(GROWTH * self.distance, GROWTH * self.distance + walked)
+        }
+    }
+
     /// The curve leaving `from` along `along` straight on across the surface, `reach` long: a line
     /// on a plane, else the surface's geodesic, up to the side of the continued surface's box where
     /// it meets one before that.
@@ -678,10 +689,10 @@ fn up_to(k: &Kernel, c: &Curve, to: f64) -> Result<Curve> {
     Ok(piece)
 }
 
-/// The lengths a moved edge is carried on by on a curved surface until it meets a neighbour, the
-/// next while it does not: what the surface is continued by, then four times as far each time, up
-/// to `most`. A corner is met near by unless the neighbour runs nearly along the edge, and a
-/// geodesic as long as the outline of a tall face goes round it many times.
+/// The lengths a curve is carried on by on a curved surface until it meets another, the next while
+/// it does not: `least`, then four times as far each time, up to `most`. A corner is met near by
+/// unless the two run nearly along one another, and a geodesic as long as the outline of a tall
+/// face goes round it many times.
 fn reaches(least: f64, most: f64) -> Vec<f64> {
     let mut out = Vec::new();
     let mut reach = least;
@@ -1226,8 +1237,11 @@ fn run_end(k: &Kernel, g: &Ground, round: &[Use], m: &Moved, at: usize) -> Resul
     // the way the run moves at its own corner, in the surface: far round a curved face the chord
     // to the moved edge's end points elsewhere
     let first = g.inward(k, v, m.picked.direction(k, !before)?)?;
-    let mut carried: Option<Curve> = None;
+    let mut carried: Option<(Curve, f64)> = None;
     let mut walked: Option<&Use> = None;
+    // how long the edges walked are, this one with them: no point of it lies farther along the
+    // surface from the moved edge's end than that and the distance the end moved
+    let mut length = 0.0;
     for passed in 0..round.len() {
         let i = if before {
             round.len().saturating_sub(passed.saturating_add(1))
@@ -1235,6 +1249,7 @@ fn run_end(k: &Kernel, g: &Ground, round: &[Use], m: &Moved, at: usize) -> Resul
             passed
         };
         let Some(u) = round.get(i) else { continue };
+        length += u.curve.length(k, &u.interval, g.tol)?;
         // the corner the walk reaches it at, and the way it leaves it
         let (w, leaving) = if before {
             (u.end(k)?, -u.direction(k, true)?)
@@ -1245,18 +1260,27 @@ fn run_end(k: &Kernel, g: &Ground, round: &[Use], m: &Moved, at: usize) -> Resul
         let mut step = Some(first);
         let mut touched = None;
         if let Some(last) = walked.replace(u) {
-            let foot = nearest_on(k, m, at, carried.as_ref(), w, g.tol)?;
+            let foot = nearest_on(k, m, at, carried.as_ref().map(|(c, _)| c), w, g.tol)?;
             step = foot
                 .as_ref()
                 .filter(|foot| foot.to.length() > g.tol)
                 .and_then(|foot| foot.to.unitize().ok());
             if let Some(foot) = foot.filter(|_| step.is_none()) {
-                match leaves_from(k, g, (last, u), (m, at, carried.as_ref()), (w, &foot))? {
+                match leaves_from(
+                    k,
+                    g,
+                    (last, u),
+                    (m, at, carried.as_ref().map(|(c, _)| c)),
+                    (w, &foot),
+                )? {
                     Leaves::Along => continue,
                     Leaves::Passed => touched = Some(w),
                     Leaves::Kept => {
                         let own = (w - end).length() <= g.tol;
-                        let piece = carried.as_ref().filter(|_| foot.carried && !own);
+                        let piece = carried
+                            .as_ref()
+                            .map(|(c, _)| c)
+                            .filter(|_| foot.carried && !own);
                         return Ok(Some(RunEnd {
                             neighbour: i,
                             end: NeighbourEnd::Cut(shared_end(u, before)),
@@ -1303,7 +1327,7 @@ fn run_end(k: &Kernel, g: &Ground, round: &[Use], m: &Moved, at: usize) -> Resul
             (end, end_t),
             &mut carried,
             |reach| g.carry(k, end, away, reach),
-            &g.reaches(0.0),
+            &g.reaches_round(length),
             touched,
             g.tol,
         )?;
@@ -1330,7 +1354,7 @@ fn run_end(k: &Kernel, g: &Ground, round: &[Use], m: &Moved, at: usize) -> Resul
             }));
         }
         let far = if before { u.start(k)? } else { u.end(k)? };
-        let way = nearest_on(k, m, at, carried.as_ref(), far, g.tol)?
+        let way = nearest_on(k, m, at, carried.as_ref().map(|(c, _)| c), far, g.tol)?
             .filter(|foot| foot.to.length() > g.tol)
             .and_then(|foot| foot.to.unitize().ok());
         if let Some(way) = way {
