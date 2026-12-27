@@ -971,7 +971,7 @@ fn a_shelled_bar_keeps_the_wall_round_a_hole_at_its_rim_beside_a_lower_hole() {
     run(&mut s, "solid.shell", json!({"thickness": 2, "direction": "inside", "faces": [[0, 2, 30]]}));
     sound(&s);
     let got = volume(&s);
-    assert!((got - 10_885.4195).abs() < 0.05, "shell volume {got}");
+    assert!((got - 10_885.419_5).abs() < 0.05, "shell volume {got}");
 }
 
 /// #37596: two blocks cut by turned slots, from its review. Both shells are right, and both were
