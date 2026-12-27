@@ -984,7 +984,7 @@ fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
 
 /// Finds the closest points on exact geometry. The kernel measures body faces, edges and
 /// vertices against one another, bounded sketch lines and axes against trimmed body faces, edges and
-/// whole bodies, points against whole bodies, and two whole bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
+/// whole bodies, and whole bodies against points, faces, edges and each other. Returns `None` for unsupported pairs and mesh bodies, whose
 /// triangles are their geometry.
 fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
     use solidcraft_kernel::{BodyDistance, Members, edges_closest, faces_closest, point_closest, segment_closest};
@@ -997,8 +997,12 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
     if forced_failure {
         return Err("the kernel's solve was made to fail for a test".into());
     }
-    // An axis against a body is measured as a segment of it that runs past the body's exact box.
+    // An axis against a body is measured as a segment of it that runs past the body's exact box, and
+    // a whole body against a face or an edge as all its faces.
     let cut = |x: &Item, other: &Item| -> std::result::Result<Option<Exact>, String> {
+        if let (Some(Exact::Body { body: name }), Some(Exact::Faces { .. } | Exact::Edges { .. })) = (&x.exact, &other.exact) {
+            return Ok(Some(Exact::Faces { body: name.clone(), faces: (0..body(name)?.face_count()).collect() }));
+        }
         let (Some(Exact::Axis { origin, dir }), Some(Exact::Faces { body: name, .. } | Exact::Edges { body: name, .. } | Exact::Body { body: name })) =
             (&x.exact, &other.exact)
         else {

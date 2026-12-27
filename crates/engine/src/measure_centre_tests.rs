@@ -643,6 +643,28 @@ fn two_bodies_measure_the_distance_between_the_bodies() {
     assert!(r.get("closest_exact").is_none(), "{r}");
 }
 
+/// A whole body measures to a face or an edge of another body by its exact faces, not by the display
+/// mesh, from either end. The two balls are those of the test above, 1 mm apart. The post's top rim
+/// (radius 10, 40 up) stands 60 beside the first ball's centre: its nearest point is (50, 0, 40),
+/// so the gap is sqrt(50^2 + 40^2) - 20.
+#[test]
+fn a_whole_body_measures_to_the_exact_face_or_edge_of_another() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.sphere", json!({"radius": 20, "center": [24, 23, 24], "operation": "new", "body_name": "B"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [60, 0, 0], "operation": "new", "body_name": "Post"}));
+    let ball = json!({"type": "body", "name": "A"});
+    let face = json!({"type": "face", "body": "B", "point": [24, 23, 44]});
+    let rim = json!({"type": "edge", "body": "Post", "point": [60, 10, 40]});
+    for (other, want) in [(face, 1.0), (rim, 4100f64.sqrt() - 20.0)] {
+        for items in [vec![ball.clone(), other.clone()], vec![other.clone(), ball.clone()]] {
+            let r = measure(&mut s, items);
+            assert!(close(&r["distance_mm"], want, 1e-9), "{r}");
+            assert!(r.get("closest_exact").is_none(), "{r}");
+        }
+    }
+}
+
 /// A point and a whole body measure to the body's exact faces, not to its display mesh (#34560).
 /// The point (20, 10, 20) is 30 from the centre of a ball of radius 10, so 20 from the ball at a
 /// third of the way out; the mesh puts it at 20.0139. It is (30, 40) across from the axis of a post
