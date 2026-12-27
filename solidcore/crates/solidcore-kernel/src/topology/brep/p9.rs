@@ -440,6 +440,206 @@ fn has_offset_screw_wall(b: &Brep) -> bool {
     })
 }
 
+/// Whether a trimmed piece of the curved `surface` is nowhere farther along the unit vector `out`
+/// than on its own edges. `false` where that is not known.
+///
+/// A smooth face is farthest along `out` on an edge, or where `out` is its normal. The normal of a
+/// cylinder or cone leans off its axis everywhere, so along the axis there is no such point. A
+/// net's curve of one parameter crosses a plane no more often than its control polygon does (its
+/// weights are positive), so where every such polygon only rises along `out`, so does every such
+/// curve, and following it from any point of the piece ends on an edge no lower. The weights
+/// depend on that parameter alone, so the polygon at any value of the other is a mean of the
+/// net's, and rises as they do. So a thread's flank shows it by its turns, with or without its
+/// definition, which rises by its pitch as the net does.
+#[must_use]
+pub fn is_farthest_on_its_edges(surface: &Surface, out: Vec3) -> bool {
+    use crate::surface::surface::SurfaceKind;
+    let net = match surface.kind() {
+        SurfaceKind::Cone(cone) => {
+            let cone = cone.canonical();
+            let leans = cone.semi_angle_deg.abs() < 89.0;
+            return leans && cone.origin.z_axis().cross(out).length() <= 1e-9;
+        }
+        SurfaceKind::BSpline(net) => net,
+        _ => return false,
+    };
+    // (a definition other than a plain screw about `out` may not rise where its net does)
+    let known = surface.kept_sweep().is_none_or(|sweep| {
+        sweep.screw().is_some_and(|motion| {
+            let axis = motion.axis();
+            motion.law().is_none()
+                && motion.pitch() != 0.0
+                && axis.cross(out).length() <= 1e-9 * axis.length()
+        })
+    });
+    let Ok((rows, columns, points)) = net.control_points() else {
+        return false;
+    };
+    if !known || rows == 0 || columns == 0 {
+        return false;
+    }
+    // each point's height along `out` and its weight
+    let rational = net.is_rational();
+    let mut heights = Vec::new();
+    for p in &points {
+        let w = if rational { p.w } else { 1.0 };
+        let height = Vec3::new(p.x, p.y, p.z).dot(out) / w;
+        if !(w > 0.0 && w.is_finite() && height.is_finite()) {
+            return false;
+        }
+        heights.push((height, w));
+    }
+    [true, false]
+        .into_iter()
+        .any(|along_u| polygons_only_rise(&heights, [rows, columns], along_u))
+}
+
+/// Whether the control polygons along `u` (else along `v`) of a net, given as each point's height
+/// and weight row by row of `u`, all only rise or all only fall, with weights that are the same
+/// from polygon to polygon.
+fn polygons_only_rise(net: &[(f64, f64)], [rows, columns]: [usize; 2], along_u: bool) -> bool {
+    let at = |step: usize, line: usize| {
+        let i = if along_u {
+            step * columns + line
+        } else {
+            line * columns + step
+        };
+        net.get(i).copied()
+    };
+    let (steps, lines) = if along_u {
+        (rows, columns)
+    } else {
+        (columns, rows)
+    };
+    let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+    for step in 0..steps {
+        let Some((_, shared)) = at(step, 0) else {
+            return false;
+        };
+        for line in 0..lines {
+            let Some((height, w)) = at(step, line) else {
+                return false;
+            };
+            if (w - shared).abs() > 1e-12 * shared {
+                return false;
+            }
+            if step + 1 < steps {
+                let Some((next, _)) = at(step + 1, line) else {
+                    return false;
+                };
+                least = least.min(next - height);
+                most = most.max(next - height);
+            }
+        }
+    }
+    let some = crate::math::EFF_ZERO;
+    least.is_finite() && most.is_finite() && (least > some || most < -some)
+}
+
+/// The infinite region, read from the flat faces that face away from all of `b`: nothing of the
+/// body lies in front of such an end. No ray is fired and `b` is not changed. `None` where no flat
+/// face is shown to be an end, or where two ends name different regions: a piece's face can lie on
+/// the end of the block around it, and what is in front of it is then not the outside.
+///
+/// The body lies behind the face's plane, within three times the largest tolerance of its parts,
+/// where all its edges' certified boxes do and no curved face reaches farther than its edges
+/// ([`is_farthest_on_its_edges`]).
+///
+/// # Errors
+///
+/// Those of the edges' boxes; [`SolidError::NotFound`] for a dangling id.
+pub(crate) fn infinite_region_by_flat_end(k: &Kernel, b: &Brep) -> Result<Option<RegionId>> {
+    use crate::surface::surface::SurfaceKind;
+    let mut tolerance = b.tolerance();
+    let (mut flats, mut curved) = (Vec::new(), Vec::new());
+    for &face in b.face_list() {
+        let record = b.face(face)?;
+        tolerance = tolerance.max(record.tolerance);
+        let Some(surface) = record.surface.as_ref() else {
+            return Ok(None);
+        };
+        if let SurfaceKind::Plane(plane) = surface.kind() {
+            let at = plane.position();
+            let turned = (plane.uv_scale().x * plane.uv_scale().y).signum();
+            let normal = at.x_axis().cross(at.y_axis()) * turned;
+            flats.push((face, at.origin(), normal, OrientType::Same));
+            flats.push((face, at.origin(), -normal, OrientType::Opposite));
+        } else {
+            curved.push(surface);
+        }
+    }
+    // the vertices first: they leave only the few flat faces at the body's outside
+    let mut points = Vec::new();
+    for v in crate::topology::brep::p1::vertices(b, None)? {
+        let record = b.vertex(v)?;
+        tolerance = tolerance.max(record.tolerance);
+        points.push(record.point);
+    }
+    flats.retain(|&(_, origin, out, _)| {
+        points
+            .iter()
+            .all(|&point| (point - origin).dot(out) <= 3.0 * tolerance)
+    });
+    flats.retain(|&(_, _, out, _)| {
+        curved
+            .iter()
+            .all(|surface| is_farthest_on_its_edges(surface, out))
+    });
+    if flats.is_empty() {
+        return Ok(None);
+    }
+    let mut boxes = Vec::new();
+    for &e in b.edge_list() {
+        let record = b.edge(e)?;
+        tolerance = tolerance.max(record.tolerance);
+        let bounds = match record.curve.as_ref() {
+            Some(curve) => curve.certified_bounding_box(k, &record.interval)?,
+            None => None,
+        };
+        let Some(bounds) = bounds else {
+            return Ok(None);
+        };
+        boxes.push(bounds);
+    }
+    if boxes.is_empty() {
+        return Ok(None);
+    }
+    let mut outside = None;
+    for (face, origin, out, side) in flats {
+        // the boxes' corner farthest out
+        let most = boxes.iter().fold(f64::NEG_INFINITY, |most, bounds| {
+            let (lo, hi) = (bounds.min() - origin, bounds.max() - origin);
+            most.max(
+                (lo.x * out.x).max(hi.x * out.x)
+                    + (lo.y * out.y).max(hi.y * out.y)
+                    + (lo.z * out.z).max(hi.z * out.z),
+            )
+        });
+        let behind = most <= 3.0 * tolerance;
+        if !behind {
+            continue;
+        }
+        let Some(up) = b.face(face)?.faceuse else {
+            continue;
+        };
+        for of in [Some(up), b.faceuse(up)?.mate].into_iter().flatten() {
+            let of = b.faceuse(of)?;
+            if of.orientation != side {
+                continue;
+            }
+            let region = match of.shell {
+                Some(shell) => b.shell(shell)?.region,
+                None => None,
+            };
+            if region.is_none() || outside.is_some_and(|known| Some(known) != region) {
+                return Ok(None);
+            }
+            outside = region;
+        }
+    }
+    Ok(outside)
+}
+
 /// With two closed face shells of one solid, try a short ray from outside the body box
 /// towards the interior of a nearby plane. The first face hit still determines the exterior.
 /// A missed or ambiguous ray leaves the original search in charge.
@@ -4117,6 +4317,25 @@ mod tests {
             exterior_from_planar_face(&k, &mut b, &query, &bounds, &regions).unwrap(),
             outside
         );
+    }
+
+    /// A box's and a cylinder's flat end name the region the rays do; a sphere has none.
+    #[test]
+    fn a_flat_end_names_the_region_outside() {
+        use crate::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
+        let mut k = Kernel::default();
+        for b in [
+            create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap(),
+            create_cylinder(&mut k, Point3::ZERO, 10.0, 200.0).unwrap(),
+        ] {
+            assert!(b.infinite_region().is_some());
+            assert_eq!(
+                infinite_region_by_flat_end(&k, &b).unwrap(),
+                b.infinite_region()
+            );
+        }
+        let ball = create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+        assert_eq!(infinite_region_by_flat_end(&k, &ball).unwrap(), None);
     }
 
     #[test]

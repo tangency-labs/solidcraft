@@ -389,6 +389,36 @@ impl Meeting<'_> {
         let trim = hermite_points_sided(&s, &trim, &out_of(&trim_rate), &into(&trim_rate));
         Ok(Some([made(3, &curve)?, made(2, &trim)?]))
     }
+
+    /// Whether some point inside a span of `curve` lies farther than `tolerance` from its `trim`
+    /// on the net: no bound of the whole then fits it. Its spans are those of [`Self::spans`].
+    fn strays(
+        &self,
+        k: &Kernel,
+        stations: &[(f64, f64)],
+        cuts: u32,
+        (curve, trim): (&Curve, &Curve),
+        tolerance: f64,
+    ) -> bool {
+        let allowed = tolerance * (1.0 + 1e-6);
+        stations.windows(2).any(|pair| {
+            let &[(a, _), (b, _)] = pair else {
+                return false;
+            };
+            (0..cuts).any(|i| {
+                [0.25, 0.5, 0.75].into_iter().any(|part| {
+                    let t = a + (b - a) * ((f64::from(i) + part) / f64::from(cuts));
+                    let (Ok(at), Ok(uv)) = (curve.evaluate_point(k, t), trim.evaluate_point(k, t))
+                    else {
+                        return false;
+                    };
+                    self.net
+                        .evaluate_point(Point2::new(uv.x, uv.y))
+                        .is_ok_and(|on| on.distance(at) > allowed)
+                })
+            })
+        })
+    }
 }
 
 impl Surface {
@@ -598,8 +628,14 @@ impl Surface {
                 return Ok(None);
             };
             let whole = curve.natural_interval();
-            let lift = certified_lift(k, &chart, &trim, &curve, whole, tolerance);
-            if let Some(gap) = ignored(lift)? {
+            // (no proof is tried of a curve that a few points show to miss)
+            let lift = if meeting.strays(k, &stations, cuts, (&curve, &trim), tolerance) {
+                None
+            } else {
+                let lift = certified_lift(k, &chart, &trim, &curve, whole, tolerance);
+                ignored(lift)?
+            };
+            if let Some(gap) = lift {
                 let ends = [onto, end_extension];
                 let made = end_pieces(k, &chart, ends, end_domain, (&curve, &trim, gap), tolerance);
                 if let Some(mut section) = ignored(made)? {

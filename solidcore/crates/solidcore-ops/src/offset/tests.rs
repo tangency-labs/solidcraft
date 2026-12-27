@@ -27337,6 +27337,81 @@ mod thread_in_place {
         }
     }
 
+    /// An M10x1.5 rod with square ends, whose stored end planes are no larger than the rod: one
+    /// flank moves in place, and takes off its own area times the move, to a hundredth.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn a_rod_threads_flank_moves_in_place_between_plain_ends() {
+        use crate::sweep::{screw_sweep_with, Curve, ScrewSweepOptions, ScrewWalls};
+        all_fixes();
+        let (pitch, crest, height) = (THREAD_PITCH, THREAD_ROOT, 9.5);
+        let root = thread_crest();
+        let outer = crest + 0.05 * pitch;
+        let half = |r: f64| pitch / 8.0 + (r - root) / 3.0_f64.sqrt();
+        let corners = [
+            (root, -half(root)),
+            (outer, -half(outer)),
+            (outer, half(outer)),
+            (root, half(root)),
+        ]
+        .map(|(r, z)| [0.0, r, z - pitch]);
+        let section: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance: pitch * 1e-4,
+            walls: ScrewWalls::Joined,
+        };
+        let turns = height / pitch + 2.0;
+        let along = [0.0, 0.0, 1.0];
+        let groove =
+            screw_sweep_with(&section, [0.0, 0.0, -pitch], along, pitch, turns, &options).unwrap();
+        let rod = make_cylinder([0.0; 3], crest, height).unwrap();
+        let b = crate::boolean::boolean(rod, groove, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let b = crate::stitch::merge_faces(b, &o, &[]).unwrap();
+        store_straight_seams(&b);
+
+        let flanks: Vec<usize> = {
+            let (o, brep) = (order(&b), b.lock());
+            let swept = |i: &usize| {
+                let face = brep.face(o.faces[*i]).unwrap();
+                face.surface
+                    .as_ref()
+                    .is_some_and(|s| s.kept_sweep().is_some())
+            };
+            (0..o.faces.len()).filter(swept).collect()
+        };
+        assert_eq!(flanks.len(), 2);
+        // the helicoid `z = c theta + r tan 30` over the turns that rise by the height
+        let c = pitch / (2.0 * PI);
+        let steps = 1000;
+        let width = (crest - root) / f64::from(steps);
+        let across: f64 = (0..steps)
+            .map(|i| root + (f64::from(i) + 0.5) * width)
+            .map(|r| (r * r * 4.0 / 3.0 + c * c).sqrt() * width)
+            .sum();
+        let (d, area) = (0.01, across * height / c);
+        for flank in flanks {
+            let m = moved(&b, &[flank], -d);
+            assert!(m.kept, "flank {flank}: not moved in place");
+            assert_eq!(m.intersections, 0);
+            m.body.check_solid().unwrap();
+            let off = volume(&b) - volume(&m.body);
+            assert!(
+                rel(off / (d * area), 1.0) <= 0.01,
+                "{off}, not {}",
+                d * area
+            );
+        }
+    }
+
     /// A flat end that moves with the thread moves the block's sides too: that is left to the
     /// general operation, which gives the closed form's volume of the block that much lower.
     #[test]

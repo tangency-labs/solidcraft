@@ -21,10 +21,11 @@
 //!
 //! Deviations: new construction; all walks are bounded by the thread's edges.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
-use super::offset_executive::p2::as_written;
+use super::offset_executive::p2::{as_written, face_trims, put_trims_back};
 use super::offset_executive::reach::extended_by_margin;
 use super::screw_reach::{thread_extension_reach, ThreadReach};
 use crate::curve::curve::Curve;
@@ -34,6 +35,7 @@ use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{det, Point2, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -43,8 +45,9 @@ use crate::surface::surface::p2::SurfaceIntersection;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::sweep::screw::{continue_screw_support_with_lift, retained_screw_lift};
 use crate::topology::brep::local_operation::{refuse_unsound_facing, InputStanding, Meridian};
+use crate::topology::brep::p9::is_farthest_on_its_edges;
 use crate::topology::brep::{p1 as brep1, p2 as brep2, p3 as brep3};
-use crate::topology::edgeuse::p1::{set_uv_trim_curve, UvTrimCurveArg};
+use crate::topology::edgeuse::p1::{self as edgeuse, set_uv_trim_curve, UvTrimCurveArg};
 use crate::topology::face::p3::create_uv_trim_curves_notified;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -318,6 +321,12 @@ struct Thread<'a> {
     rounds: BTreeMap<FaceId, Round>,
     /// The flat ends and the planes the chamfers end in, which stay.
     flats: BTreeMap<FaceId, Surface>,
+    /// The flat ends stored short of the thread's disk, continued over it.
+    grown: BTreeSet<FaceId>,
+    /// The flanks left as they are ([`standing_flanks`]).
+    stand: &'a BTreeSet<FaceId>,
+    /// The vertices on those, which stay.
+    fixed: BTreeSet<VertexId>,
     /// The meridian of every face that is no flank.
     lines: BTreeMap<FaceId, Meridian>,
     /// Every edge of the flanks, lands and chamfers, with its faces.
@@ -345,6 +354,7 @@ impl<'a> Thread<'a> {
         b: &'a Brep,
         surfaces: &BTreeMap<FaceId, Surface>,
         moved: &BTreeSet<FaceId>,
+        stand: &'a BTreeSet<FaceId>,
         reach: &ThreadReach,
     ) -> Result<Option<Self>> {
         let tolerance = b.tolerance();
@@ -352,6 +362,7 @@ impl<'a> Thread<'a> {
         let mut frame = None;
         let walls: Vec<_> = surfaces
             .iter()
+            .filter(|(face, _)| !stand.contains(*face))
             .filter_map(|(&face, surface)| {
                 let sweep = surface.kept_sweep()?;
                 sweep.normal_offset_source()?;
@@ -396,13 +407,14 @@ impl<'a> Thread<'a> {
                 }
             }
         }
-        near.retain(|face| !flanks.contains_key(face));
+        near.retain(|face| !flanks.contains_key(face) && !stand.contains(face));
         let coaxial = tolerance * 1e-3;
         let square = coaxial / (1.0 + 2.0 * farthest);
         let line =
             |surface: &Surface| Meridian::of(surface, frame.origin, frame.axis, coaxial, square);
         let mut rounds = BTreeMap::new();
         let mut flats = BTreeMap::new();
+        let mut grown = BTreeSet::new();
         let mut lines = BTreeMap::new();
         for &face in &near {
             let Some(surface) = surfaces.get(&face) else {
@@ -412,13 +424,33 @@ impl<'a> Thread<'a> {
                 return Ok(None);
             };
             lines.insert(face, meridian);
-            if matches!(surface.kind(), SurfaceKind::Plane(_)) {
-                // (a flat end that moves takes the body's sides with it, and one stored short
-                // of the thread's disk would have to be continued)
-                if moved.contains(&face) || reach.caps.iter().any(|&(cap, _)| cap == face) {
+            if let SurfaceKind::Plane(plane) = surface.kind() {
+                // (a flat end that moves takes the body's sides with it)
+                if moved.contains(&face) {
                     return Ok(None);
                 }
-                flats.insert(face, surface.clone());
+                // One stored short of the thread's disk, as a plain rod's end is, is continued.
+                let mut flat = surface.clone();
+                if reach.caps.iter().any(|&(cap, _)| cap == face) {
+                    // (the same plane over a larger domain, so its parameters stay)
+                    let (margin, scale) = (reach.margin(face), plane.uv_scale());
+                    let (over, du, dv) = (
+                        plane.step_uv_domain(),
+                        margin / scale.x.abs(),
+                        margin / scale.y.abs(),
+                    );
+                    let mut larger = plane.copy();
+                    larger.update_analytical_domain(&Extent2d::from_bounds(
+                        over.u_min() - du,
+                        over.v_min() - dv,
+                        over.u_max() + du,
+                        over.v_max() + dv,
+                    ));
+                    larger.base_with_nurb()?;
+                    flat = Surface::from(larger);
+                    grown.insert(face);
+                }
+                flats.insert(face, flat);
             } else {
                 let Some(round) = Round::new(k, &frame, surface, reach.margin(face))? else {
                     return Ok(None);
@@ -426,10 +458,9 @@ impl<'a> Thread<'a> {
                 rounds.insert(face, round);
             }
         }
-        if moved
-            .iter()
-            .any(|face| !flanks.contains_key(face) && !rounds.contains_key(face))
-        {
+        if moved.iter().any(|face| {
+            !flanks.contains_key(face) && !rounds.contains_key(face) && !stand.contains(face)
+        }) {
             return Ok(None);
         }
 
@@ -442,6 +473,10 @@ impl<'a> Thread<'a> {
                 let faces = edge::faces(b, e, None)?;
                 if !edge::is_manifold(b, e)? || faces.is_empty() || faces.len() > 2 {
                     return Ok(None);
+                }
+                // (an edge of a flank that stays, stays: so does what is on its other side)
+                if faces.iter().any(|beside| stand.contains(beside)) {
+                    continue;
                 }
                 for &beside in &faces {
                     if flanks.contains_key(&beside) || lines.contains_key(&beside) {
@@ -468,6 +503,9 @@ impl<'a> Thread<'a> {
             flanks,
             rounds,
             flats,
+            grown,
+            stand,
+            fixed: BTreeSet::new(),
             lines,
             edges,
             points: BTreeMap::new(),
@@ -514,7 +552,13 @@ impl<'a> Thread<'a> {
             let Some(&at) = self.points.get(&v) else {
                 return Ok(false);
             };
-            let meets = curve.evaluate_point(k, t)?.distance(at) <= 0.01 * self.tolerance;
+            // (a vertex that stays is as near its edges as the body had it)
+            let within = if self.fixed.contains(&v) {
+                0.5 * self.tolerance
+            } else {
+                0.01 * self.tolerance
+            };
+            let meets = curve.evaluate_point(k, t)?.distance(at) <= within;
             if !meets {
                 return Ok(false);
             }
@@ -712,11 +756,21 @@ impl<'a> Thread<'a> {
             left.extend(ends);
         }
         for v in left {
-            if vertex::edges(self.b, v, None)?
-                .iter()
-                .any(|e| !self.edges.contains_key(e))
-            {
-                return Ok(false);
+            let mut beyond = vertex::edges(self.b, v, None)?;
+            beyond.retain(|e| !self.edges.contains_key(e));
+            if !beyond.is_empty() {
+                // (on a flank that stays, or on what is no part of the thread)
+                let mut stays = !self.points.contains_key(&v);
+                for e in beyond {
+                    let faces = edge::faces(self.b, e, None)?;
+                    stays &= faces.iter().any(|face| self.stand.contains(face));
+                }
+                if !stays {
+                    return Ok(false);
+                }
+                self.points.insert(v, vertex::point(self.b, v)?);
+                self.fixed.insert(v);
+                continue;
             }
             if self.points.contains_key(&v) {
                 continue;
@@ -1043,6 +1097,9 @@ impl<'a> Thread<'a> {
 
     fn plan(self) -> Plan {
         let faces = self.edges.into_values().flatten().collect();
+        let (flats, grown, fixed) = (self.flats, self.grown, self.fixed);
+        let mut points = self.points;
+        points.retain(|v, _| !fixed.contains(v));
         let surfaces = self
             .flanks
             .into_iter()
@@ -1052,11 +1109,12 @@ impl<'a> Thread<'a> {
                     .into_iter()
                     .map(|(face, round)| (face, round.surface)),
             )
+            .chain(flats.into_iter().filter(|(face, _)| grown.contains(face)))
             .collect();
         Plan {
             surfaces,
             faces,
-            points: self.points,
+            points,
             placed: self.placed,
             tolerance: self.tolerance,
         }
@@ -1073,12 +1131,36 @@ struct Plan {
     tolerance: f64,
 }
 
-/// The plan for the thread whose faces `replacements` moves; `None` where it is not handled.
+/// The flanks of `replacements` that neither move nor touch a face of `moved`: they and their edges
+/// stay as they are.
+fn standing_flanks(
+    b: &Brep,
+    replacements: &[(FaceId, Surface)],
+    moved: &[FaceId],
+) -> Result<BTreeSet<FaceId>> {
+    let mut stand = BTreeSet::new();
+    for (face, surface) in replacements {
+        let mut stays = surface.kept_sweep().is_some() && !moved.contains(face);
+        if stays {
+            for e in face_edges(b, *face)? {
+                stays &= !edge::faces(b, e, None)?.iter().any(|f| moved.contains(f));
+            }
+        }
+        if stays {
+            stand.insert(*face);
+        }
+    }
+    Ok(stand)
+}
+
+/// The plan for the thread whose faces `replacements` moves, but for the flanks `stand`; `None`
+/// where it is not handled.
 fn plan(
     k: &Kernel,
     b: &Brep,
     replacements: &[(FaceId, Surface)],
     moved: &[FaceId],
+    stand: &BTreeSet<FaceId>,
 ) -> Result<Option<Plan>> {
     let given: BTreeMap<FaceId, &Surface> = replacements.iter().map(|(f, s)| (*f, s)).collect();
     let faces = brep1::faces(b, None)?;
@@ -1099,7 +1181,7 @@ fn plan(
     };
     let surfaces = faces.into_iter().zip(surfaces).collect();
     let moving = given.into_keys().collect();
-    let Some(mut thread) = Thread::new(k, b, &surfaces, &moving, &reach)? else {
+    let Some(mut thread) = Thread::new(k, b, &surfaces, &moving, stand, &reach)? else {
         return Ok(None);
     };
     Ok(thread.place_all(k)?.then(|| thread.plan()))
@@ -1116,6 +1198,17 @@ fn apply(k: &mut Kernel, b: &mut Brep, plan: Plan) -> Result<bool> {
     } = plan;
     let edges: Vec<EdgeId> = placed.keys().copied().collect();
     let vertices: Vec<VertexId> = points.keys().copied().collect();
+    // Replacing a surface drops all its face's trims. One continued with its parameters kept still
+    // carries those of the edges that stay.
+    let mut held = Vec::new();
+    for (face, _) in &surfaces {
+        for (eu, trim) in face_trims(b, *face, |_| true)? {
+            let stays = edgeuse::edge(b, eu)?.is_some_and(|e| !placed.contains_key(&e));
+            if stays {
+                held.push((eu, trim));
+            }
+        }
+    }
     brep3::edit_brep(k, b, |k, b, scope| {
         let key_of = scope.env.key_of;
         for (face, surface) in surfaces {
@@ -1131,6 +1224,7 @@ fn apply(k: &mut Kernel, b: &mut Brep, plan: Plan) -> Result<bool> {
                 false,
             )?;
         }
+        put_trims_back(b, &held)?;
         for (v, at) in points {
             vertex::set_point(
                 b,
@@ -1148,7 +1242,10 @@ fn apply(k: &mut Kernel, b: &mut Brep, plan: Plan) -> Result<bool> {
         for (e, Placed { curve, trims }) in placed {
             // (this drops the edge's old trims on both its faces)
             edge::replace_3d_curve(b, e, Some(curve), scope.env)?;
-            edge::set_tolerance(b, e, tolerance, false, false)?;
+            // A trim still to be made is fitted to its edge's tolerance, and the edge raised to
+            // twice its distance: a quarter for the fit keeps the edge within the whole.
+            let fit = if trims.is_empty() { 0.25 } else { 1.0 };
+            edge::set_tolerance(b, e, fit * tolerance, false, false)?;
             trimmed.push((e, trims));
         }
         for (e, trims) in trimmed {
@@ -1160,6 +1257,9 @@ fn apply(k: &mut Kernel, b: &mut Brep, plan: Plan) -> Result<bool> {
         }
         for face in faces {
             create_uv_trim_curves_notified(k, b, face, true, None, Some(&mut *scope.env))?;
+        }
+        for &e in &edges {
+            edge::set_tolerance(b, e, tolerance, true, false)?;
         }
         Ok(())
     })?;
@@ -1179,7 +1279,9 @@ fn apply(k: &mut Kernel, b: &mut Brep, plan: Plan) -> Result<bool> {
 /// Whether a flat face shows that `b` faces out: the whole body lies behind it, and its outer side
 /// faces away. An edit in place turns no face over, so the body's volume is positive then, with no
 /// integral over the thread. Within three times the largest tolerance of the body's parts: a curved
-/// face's proved box is grown by twice its own, also where the face only touches the flat one.
+/// face's proved box is grown by twice its own, also where the face only touches the flat one. A
+/// thread's own faces need no box ([`is_farthest_on_its_edges`]): that of a flank, over whole
+/// turns and the whole profile, always reaches past the rod's ends.
 fn faces_out(k: &Kernel, b: &Brep) -> Result<bool> {
     let mut tolerance = b.tolerance();
     let mut boxes = Vec::new();
@@ -1198,6 +1300,7 @@ fn faces_out(k: &Kernel, b: &Brep) -> Result<bool> {
     }
     let faces = brep1::faces(b, None)?;
     let mut flats = Vec::new();
+    let mut curved = Vec::new();
     let mut scratch = None;
     for &face in &faces {
         tolerance = tolerance.max(b.face(face)?.tolerance);
@@ -1220,29 +1323,51 @@ fn faces_out(k: &Kernel, b: &Brep) -> Result<bool> {
             flats.push((at.origin(), normal * side));
             continue;
         }
-        let bounds = crate::query::face::p1::proved_bounding_box(k, b, face, &mut scratch)?;
-        let Some(bounds) = bounds else {
-            return Ok(false);
-        };
-        boxes.push(bounds);
+        curved.push((face, surface));
     }
-    Ok(flats.iter().any(|&(origin, out)| {
+    let behind = |bounds: &Extent3d, origin: Vec3, out: Vec3| {
         let from = origin.to_array();
         let out = out.to_array();
-        boxes.iter().all(|bounds| {
-            // the box's corner farthest out
-            let most: f64 = (0..3)
-                .map(|i| {
-                    let (lo, hi) = (bounds.min_at(i), bounds.max_at(i));
-                    let (Some(&o), Some(&n)) = (from.get(i), out.get(i)) else {
-                        return f64::NAN;
-                    };
-                    ((lo - o) * n).max((hi - o) * n)
-                })
-                .sum();
-            most <= 3.0 * tolerance
-        })
-    }))
+        // the box's corner farthest out
+        let most: f64 = (0..3)
+            .map(|i| {
+                let (lo, hi) = (bounds.min_at(i), bounds.max_at(i));
+                let (Some(&o), Some(&n)) = (from.get(i), out.get(i)) else {
+                    return f64::NAN;
+                };
+                ((lo - o) * n).max((hi - o) * n)
+            })
+            .sum();
+        most <= 3.0 * tolerance
+    };
+    let mut proved = BTreeMap::new();
+    for (origin, out) in flats {
+        if !boxes.iter().all(|bounds| behind(bounds, origin, out)) {
+            continue;
+        }
+        let mut all = true;
+        for &(face, surface) in &curved {
+            if is_farthest_on_its_edges(surface, out) {
+                continue;
+            }
+            let bounds = match proved.entry(face) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(unknown) => unknown.insert(
+                    crate::query::face::p1::proved_bounding_box(k, b, face, &mut scratch)?,
+                ),
+            };
+            all = bounds
+                .as_ref()
+                .is_some_and(|bounds| behind(bounds, origin, out));
+            if !all {
+                break;
+            }
+        }
+        if all {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Moves the thread of `b` onto `replacements` ([`super::screw_reach::prepare_offset`]'s, for the
@@ -1257,7 +1382,23 @@ pub(super) fn offset(
     replacements: &[(FaceId, Surface)],
     moved: &[FaceId],
 ) -> Result<bool> {
-    let Some(plan) = ignored(plan(k, b, replacements, moved))?.flatten() else {
+    // First with what need not change left as it is, then, where that does not fit, all of it.
+    let stand = ignored(standing_flanks(b, replacements, moved))?.unwrap_or_default();
+    if !stand.is_empty() && offset_but(k, b, replacements, moved, &stand)? {
+        return Ok(true);
+    }
+    offset_but(k, b, replacements, moved, &BTreeSet::new())
+}
+
+/// [`offset`] with the flanks `stand` left as they are.
+fn offset_but(
+    k: &mut Kernel,
+    b: &mut Brep,
+    replacements: &[(FaceId, Surface)],
+    moved: &[FaceId],
+    stand: &BTreeSet<FaceId>,
+) -> Result<bool> {
+    let Some(plan) = ignored(plan(k, b, replacements, moved, stand))?.flatten() else {
         return Ok(false);
     };
     let done = b.with_rollback(

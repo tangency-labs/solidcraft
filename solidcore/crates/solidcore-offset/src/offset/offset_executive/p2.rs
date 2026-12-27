@@ -121,7 +121,7 @@ use crate::topology::proto_topology::p1::CopyBrepMap;
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id; those of the face's edge uses.
-fn face_trims(
+pub(in crate::offset) fn face_trims(
     b: &Brep,
     f: FaceId,
     keep: impl Fn(EdgeuseId) -> bool,
@@ -149,7 +149,10 @@ fn face_trims(
 /// # Errors
 ///
 /// Those of [`crate::topology::edgeuse::p1::set_uv_trim_curve`].
-fn put_trims_back(b: &mut Brep, trims: &[(EdgeuseId, crate::curve::curve::Curve)]) -> Result<()> {
+pub(in crate::offset) fn put_trims_back(
+    b: &mut Brep,
+    trims: &[(EdgeuseId, crate::curve::curve::Curve)],
+) -> Result<()> {
     for (eu, curve) in trims {
         crate::topology::edgeuse::p1::set_uv_trim_curve(
             b,
