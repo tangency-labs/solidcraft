@@ -11,6 +11,7 @@ use super::{
     round_face_axes, val,
 };
 use crate::expr::{Kind, Value};
+use crate::lineage::Traced;
 
 /// The most pairs of instances the warning names; it counts the others.
 const NAMED_PAIRS: usize = 6;
@@ -243,11 +244,14 @@ fn is_groove(instances: &[Instance], spacing: f64) -> bool {
 
 /// Whether an instance's tools share material with themselves moved by `step`.
 fn overlaps_itself(a: &Instance, step: Vec3) -> bool {
-    a.tools.iter().any(|(tool, _)| {
-        let Ok(moved) = super::kernel::transform_matrix(tool, super::translation(step)) else { return false };
-        let Some(moved_box) = more::exact_box(&moved) else { return false };
-        a.tools.iter().any(|(other, other_box)| super::shares_material(other, Some(other_box), &moved, Some(&moved_box), &[]))
-    })
+    let tools: Vec<_> = a.tools.iter().map(|(tool, bounds)| (tool, Some(bounds))).collect();
+    let moved: Vec<Traced> = a
+        .tools
+        .iter()
+        .filter_map(|(tool, _)| super::kernel::transform_matrix(tool, super::translation(step)).ok())
+        .map(|body| Traced { body, lineage: None, recipe: None })
+        .collect();
+    super::share_material(&tools, &[(&moved, &[])]).contains(&true)
 }
 
 /// The pairs of instances of a pattern found to overlap, by their numbers.
