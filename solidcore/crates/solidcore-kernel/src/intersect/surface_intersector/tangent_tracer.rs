@@ -993,10 +993,13 @@ impl<'a> TangentTracer<'a> {
 
     /// Not the fork's (solidcraft#41868): whether the step from `cur` to `nxt`, on two sides of
     /// which `n1 x n2` runs opposite ways, goes over a point where two branches meet: a contact
-    /// ([`Self::solve_node`]) between the two, on one branch with both. The sine between the normals
-    /// falls evenly to 0 there and rises again, so the contact is looked for from where it is 0 on the
-    /// line between them; from `cur` it is seldom found. Between two branches that pass each other
-    /// the surfaces come nowhere that near.
+    /// ([`Self::solve_node`]) on the step. The sine between the normals falls evenly to 0 there and
+    /// rises again, so the contact is looked for from where it is 0 on the line between the two; from
+    /// `cur` it is seldom found. Two branches that pass each other a hair apart have a point with
+    /// parallel normals between them too, and there the surfaces do not meet ([`Self::meets`]).
+    ///
+    /// The contact is not one of the march's nodes: with those of a loft's walls moved in added to
+    /// them, the curves traced from each got its Shell refused, as the small steps did.
     ///
     /// # Errors
     ///
@@ -1602,11 +1605,12 @@ const BRANCH_SINE: f64 = 1e-6;
 /// Along one branch the surfaces cross at an angle, so it never vanishes and keeps its side of the
 /// way travelled, but for a point where another branch meets it: there it is 0 and changes sides
 /// ([`TangentTracer::branches_meet_between`]). The branch next to it bounds the same strip of the
-/// surfaces from its other side, and there it runs against the way travelled. Two cylinders of nearly equal radius that touch on
-/// one side pass each other on the other side in two branches a neck apart: a step longer than the
-/// neck went from one branch to the other, straight across it. The direction the march otherwise
-/// goes on in, its last chord's turned on by as much again, swings from side to side where a
-/// branch turns that tightly, and held the step at its least for thousands of points.
+/// surfaces from its other side, and there it runs against the way travelled. Two cylinders of
+/// nearly equal radius that touch on one side pass each other on the other side in two branches a
+/// neck apart: a step longer than the neck went from one branch to the other, straight across it.
+/// The direction the march otherwise goes on in, its last chord's turned on by as much again,
+/// swings from side to side where a branch turns that tightly, and held the step at its least for
+/// thousands of points.
 fn crossing_way(p: &TcPt) -> Option<Vec3> {
     let c = p.n.cross(p.n2);
     (len(c) > BRANCH_SINE).then(|| unit(c))
@@ -2161,21 +2165,24 @@ mod tests {
     /// point as over any other: it took it for a step onto the branch beside it, came to it in ever
     /// smaller steps and left it in as small ones, 47 points for 22. solidcraft#38652: with `z = x y +
     /// 2e-5` the two branches pass each other 0.013 apart, and a step across is one: the march turns
-    /// with its own, towards positive `y`.
+    /// with its own, towards positive `y`. With 5e-8, a twentieth of the tolerance, too: the solve
+    /// takes the point between them for a contact, and the surfaces do not meet there.
     #[test]
     fn a_march_goes_over_a_meeting_of_branches_and_not_across_a_neck() {
         let over = marched_along_a_saddle(0.0);
         let last = over.last().unwrap().p;
         assert!((last.x - 1.0).abs() < 1e-6, "{last:?}");
         assert!(over.iter().all(|p| p.p.y.abs() < 1e-9), "{last:?}");
-        // h from h0 = 0.004, 1.5 times as long each step up to 0.1: the first 9 cover 0.27, then
+        // h from h0 = 0.004, 1.5 times as long each step up to 0.1: the first 9 cover 0.3, then
         // 13 more the rest of the 1.5
         assert!(over.len() <= 25, "{} points", over.len());
 
-        let beside = marched_along_a_saddle(2e-5);
-        let last = beside.last().unwrap().p;
-        assert!((last.y - 1.0).abs() < 1e-6, "{last:?}");
-        assert!(beside.iter().all(|p| p.p.x < 0.0), "{last:?}");
+        for lift in [2e-5, 5e-8] {
+            let beside = marched_along_a_saddle(lift);
+            let last = beside.last().unwrap().p;
+            assert!((last.y - 1.0).abs() < 1e-6, "{lift}: {last:?}");
+            assert!(beside.iter().all(|p| p.p.x < 0.0), "{lift}: {last:?}");
+        }
     }
 
     /// The plane `z = 0` over `[cx - 1, cx + 1] x [cy - 1, cy + 1]`, as a plane.
