@@ -195,6 +195,35 @@ fn sketch_is_empty(sketch: &Sketch) -> bool {
     *sketch == Sketch::new()
 }
 
+/// One PMI item of a design, by ids nothing else gets later: what a named view keeps of the PMI it
+/// shows ([`crate::NamedView::pmi`]). It says the item as `annotation.list` does. Only a reference: any
+/// number of views can keep the same item, and the item knows of none of them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PmiRef {
+    Datum {
+        id: u64,
+    },
+    Frame {
+        id: u64,
+    },
+    /// A dimension of an annotation plane's sketch: its constraint there.
+    Dimension {
+        plane: u64,
+        id: String,
+    },
+}
+
+impl AnnotationPlane {
+    /// Its PMI: the datums, the frames, then the dimensions. A note on it is not PMI.
+    pub fn pmi(&self) -> impl Iterator<Item = PmiRef> + '_ {
+        let datums = self.datums.iter().map(|d| PmiRef::Datum { id: d.id });
+        let frames = self.frames.iter().map(|f| PmiRef::Frame { id: f.id });
+        let dimensions = self.sketch.constraints.iter().filter(|c| c.kind.is_dimension());
+        datums.chain(frames).chain(dimensions.map(|c| PmiRef::Dimension { plane: self.id, id: c.id.clone() }))
+    }
+}
+
 impl Annotations {
     pub fn is_empty(&self) -> bool {
         self.standards.is_empty() && self.planes.is_empty()
@@ -203,7 +232,7 @@ impl Annotations {
     /// Whether there is a datum, a frame or a dimension on the model: what a STEP file's semantic
     /// PMI can hold. An empty annotation plane and a note are not.
     pub fn has_pmi(&self) -> bool {
-        self.planes.iter().any(|p| !p.datums.is_empty() || !p.frames.is_empty() || p.sketch.constraints.iter().any(|c| c.kind.is_dimension()))
+        self.planes.iter().any(|p| p.pmi().next().is_some())
     }
 
     /// The standard component `component`'s annotations read in: the one chosen, else ASME for a

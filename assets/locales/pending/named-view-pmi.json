@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "ui.view_include_pmi": "تضمين PMI",
+    "ui.view_include_pmi_tip": "تؤدي استعادة هذا العرض إلى إظهار الأبعاد والإطارات والمعالم المرجعية المحفوظة معه وإخفاء ما عداها",
+    "ui.view_pmi_missing": "عناصر PMI المحفوظة مع هذا العرض والتي لم تعد موجودة في التصميم: {count}"
+  },
+  "de": {
+    "ui.view_include_pmi": "PMI einschließen",
+    "ui.view_include_pmi_tip": "Beim Wiederherstellen zeigt diese Ansicht die Bemaßungen, Toleranzrahmen und Bezüge, mit denen sie gespeichert wurde, und blendet die übrigen aus",
+    "ui.view_pmi_missing": "Mit dieser Ansicht gespeicherte PMI, die es in der Konstruktion nicht mehr gibt: {count}"
+  },
+  "en": {
+    "ui.view_include_pmi": "Include PMI",
+    "ui.view_include_pmi_tip": "Restoring this view shows the dimensions, frames and datums it was saved with, and hides the others",
+    "ui.view_pmi_missing": "PMI this view was saved with is no longer in the design: {count}"
+  },
+  "he": {
+    "ui.view_include_pmi": "הכללת PMI",
+    "ui.view_include_pmi_tip": "שחזור התצוגה מציג את המידות, המסגרות והייחוסים שנשמרו איתה ומסתיר את האחרים",
+    "ui.view_pmi_missing": "PMI שנשמר עם התצוגה ואינו עוד בתכנון: {count}"
+  },
+  "ja": {
+    "ui.view_include_pmi": "PMI を含める",
+    "ui.view_include_pmi_tip": "このビューを復元すると、保存時の寸法、記入枠、データムを表示し、それ以外を非表示にします",
+    "ui.view_pmi_missing": "このビューに保存された PMI のうち、デザインに存在しないもの: {count}"
+  },
+  "ko": {
+    "ui.view_include_pmi": "PMI 포함",
+    "ui.view_include_pmi_tip": "이 뷰를 복원하면 함께 저장된 치수, 공차 프레임, 데이텀을 표시하고 나머지는 숨깁니다",
+    "ui.view_pmi_missing": "이 뷰와 함께 저장되었지만 디자인에 더 이상 없는 PMI: {count}"
+  },
+  "vi": {
+    "ui.view_include_pmi": "Bao gồm PMI",
+    "ui.view_include_pmi_tip": "Khôi phục góc nhìn này sẽ hiện các kích thước, khung và chuẩn đã lưu cùng nó, và ẩn các mục khác",
+    "ui.view_pmi_missing": "PMI đã lưu cùng góc nhìn này nhưng không còn trong thiết kế: {count}"
+  },
+  "zh": {
+    "ui.view_include_pmi": "包含 PMI",
+    "ui.view_include_pmi_tip": "恢复此视图时，显示随其保存的尺寸、框格和基准，并隐藏其他项",
+    "ui.view_pmi_missing": "随此视图保存但设计中已不存在的 PMI：{count}"
+  }
+}

@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 
 use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
-use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
+use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PlaneSource, PmiRef};
 use solidcraft_engine::doc::drawing::dimension::Status;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{Document, ModelState};
@@ -241,7 +241,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let editing = crate::model_gdt::editing(app);
     let scale = view_pixels_per_mm(app, proj);
     let grow = scale / BASE_PIXELS_PER_MM;
-    for p in placed(app).iter().filter(|p| shown_kind(app, p) && Some(p.id) != editing) {
+    for p in placed(app).iter().filter(|p| eyes_show(app, p) && Some(p.id) != editing) {
         let fade = edge_on_fade(proj, &p.plane);
         if fade <= 0.0 {
             continue;
@@ -348,7 +348,7 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(u64, Kind)> 
     placed(app)
         .iter()
         .rev()
-        .filter(|p| shown_kind(app, p) && edge_on_fade(proj, &p.plane) > 0.0)
+        .filter(|p| eyes_show(app, p) && edge_on_fade(proj, &p.plane) > 0.0)
         .find(|p| screen_rect(app, p, proj).is_some_and(|r| r.expand(margin).contains(at)))
         .map(|p| (p.id, p.kind))
 }
@@ -443,19 +443,27 @@ pub(crate) fn kind_key(component: u64, kind: &str) -> String {
     format!("c{component}/annotations/{kind}")
 }
 
-/// Whether `p` is drawn: neither its component's Annotations folder nor its kind is hidden.
-fn shown_kind(app: &SolveApp, p: &Placed) -> bool {
-    let kind = match p.kind {
-        Kind::Frame => FRAMES,
-        Kind::Datum => DATUMS,
+/// Whether the Browser's eyes show `p`: its component's Annotations folder's, its kind's and its own.
+fn eyes_show(app: &SolveApp, p: &Placed) -> bool {
+    let item = match p.kind {
+        Kind::Frame => PmiRef::Frame { id: p.id },
+        Kind::Datum => PmiRef::Datum { id: p.id },
     };
-    !app.session.folder_hidden(&folder_key(p.component)) && !app.session.folder_hidden(&kind_key(p.component, kind))
+    app.session.pmi_item_shown(p.component, &item)
 }
 
 /// The Annotations folder's menu: show or hide each kind of annotation (dimensions, frames, datums),
-/// one `browser.visibility` step each; then Show/Hide for the whole folder.
+/// one `browser.visibility` step each; then Show/Hide for the whole folder. While single items of a
+/// kind are hidden (by their own eye, or by restoring a view that keeps PMI), the entry shows the kind
+/// with all of them.
 pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
+    let planes = app.session.doc.annotations.planes.iter().filter(|p| p.component == component);
+    let single: Vec<String> = planes
+        .flat_map(|p| p.pmi())
+        .map(|item| solidcraft_engine::view_pmi::item_key(component, &item))
+        .filter(|key| app.session.folder_hidden(key))
+        .collect();
     let mut items: Vec<Item> = [
         (DIMENSIONS, tr!("ui.annotations_show_dimensions"), tr!("ui.annotations_hide_dimensions")),
         (FRAMES, tr!("ui.annotations_show_frames"), tr!("ui.annotations_hide_frames")),
@@ -466,9 +474,13 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
     .into_iter()
     .map(|(kind, show, hide)| {
         let key = kind_key(component, kind);
-        let hidden = app.session.folder_hidden(&key);
-        Item::action("browser.visibility", if hidden { show } else { hide }, "eye")
-            .with(serde_json::json!({"tree_folders": [key], "visible": hidden}))
+        let single = single.iter().any(|k| k.strip_prefix(&key).is_some_and(|item| item.starts_with('/')));
+        let hidden = single || app.session.folder_hidden(&key);
+        let mut params = serde_json::json!({"tree_folders": [key], "visible": hidden});
+        if single {
+            params["contents"] = true.into();
+        }
+        Item::action("browser.visibility", if hidden { show } else { hide }, "eye").with(params)
     })
     .collect();
     items.push(Item::sep());
@@ -478,8 +490,8 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
 
 /// The Annotations folder of component `component` in the Browser, beside its Joints (RFC 0025,
 /// §5.2): shown only when the component has an annotation plane. Each plane is a row with its eye;
-/// under it, its datum features and feature control frames, each marked when what it references is
-/// lost. The folder's eye hides them all.
+/// under it, its datum features and feature control frames, each with its eye and marked when what it
+/// references is lost. The folder's eye hides them all.
 /// A right-click on the folder's row asks for its menu (the type filter), and one on a plane,
 /// frame, datum or note row for that one's menu (#29110): where, and for what.
 pub(crate) fn browser_rows(
@@ -566,11 +578,12 @@ pub(crate) fn browser_rows(
         let children = plane
             .datums
             .iter()
-            .map(|d| (d.id, "drawing_datum", format!("[{}]", d.letters), DATUMS))
-            .chain(plane.frames.iter().map(|f| (f.id, "drawing_gdt", frame_label(f, standard), FRAMES)));
-        for (id, icon, label, kind) in children {
-            // A kind the type filter hides reads faded, as a hidden plane's do.
-            let kind_hidden = app.session.folder_hidden(&kind_key(component, kind));
+            .map(|d| (d.id, "drawing_datum", format!("[{}]", d.letters), PmiRef::Datum { id: d.id }))
+            .chain(plane.frames.iter().map(|f| (f.id, "drawing_gdt", frame_label(f, standard), PmiRef::Frame { id: f.id })));
+        for (id, icon, label, item) in children {
+            // Its own eye; one hidden from above, by its kind too, reads faded, as a hidden plane's do.
+            let eye_key = solidcraft_engine::view_pmi::item_key(component, &item);
+            let shown = app.session.pmi_item_shown(component, &item);
             let child_key = format!("annotation:{id}");
             let warn = lost(id);
             let r = node_row(
@@ -578,10 +591,11 @@ pub(crate) fn browser_rows(
                 Spec { key: &child_key, ..Default::default() },
                 Row {
                     depth: depth + 2,
+                    eye: Some(!app.session.folder_hidden(&eye_key)),
                     icon,
                     label: &label,
                     name: true,
-                    dim: plane.hidden || !folder_shown || kind_hidden,
+                    dim: plane.hidden || !shown,
                     status: warn.then_some(crate::ui_kit::Status::Warning),
                     ..Default::default()
                 },
@@ -589,8 +603,10 @@ pub(crate) fn browser_rows(
             if let Some(at) = r.secondary {
                 menu = Some((at, crate::context_menu::Target::Annotation { id }));
             }
-            // A double-click opens it in its tool, in Annotate mode.
-            if r.double {
+            if r.eye {
+                crate::browser::toggle_folder(app, &eye_key);
+            } else if r.double {
+                // A double-click opens it in its tool, in Annotate mode.
                 crate::model_gdt::edit(app, id);
             }
         }

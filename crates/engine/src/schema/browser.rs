@@ -8,12 +8,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use solidcraft_doc::BrowserEntry;
+use solidcraft_doc::annotations::PmiRef;
 use solidcraft_doc::ids::ObjectId;
 
 use super::canvas::CanvasPlane;
 use super::check::{located, whole};
 use super::types::{CameraParam, FeatureCommon, LengthExpr, feature_common, present};
 use crate::browser_find::{Kind, MAX_PATTERN_CHARS, Pattern, Search};
+use crate::view_pmi::KeptPmi;
 
 /// Repair a part the modelling kernel refuses, or an open part that should be a solid: faces
 /// SMLib refuses on their own are rebuilt on their own surfaces (geometry unchanged), free edges
@@ -1086,7 +1088,7 @@ impl JsonSchema for TreeFolderKeys {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Browser folder or group keys: `c0` (the design) or `o:` and the placement's occurrence ids joined by `/`, then `/bodies`, `/sketches`, `/construction`, `/joints`, `/routes`, `/canvases`, `/point_clouds` or `/g` and a group id.",
+            "description": "Browser folder or group keys: `c0` (the design) or `o:` and the placement's occurrence ids joined by `/`, then `/bodies`, `/sketches`, `/construction`, `/joints`, `/routes`, `/canvases`, `/point_clouds` or `/g` and a group id. Or `c`, a component's id and `/annotations`; one kind in it, `/annotations/datums`, `/frames`, `/dimensions`, `/notes` or `/welds`; or one item of a kind, `/annotations/datums/<id>`, `/frames/<id>`, `/welds/<id>` or `/dimensions/<annotation plane id>/<dimension id>`.",
             "type": "array",
             "items": {"type": "string", "maxLength": 2048},
             "minItems": 1,
@@ -1212,8 +1214,9 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TreeFolderKeys")]
     pub tree_folders: Option<TreeFolderKeys>,
-    /// With `tree_folders` of groups, Bodies folders, Sketches folders or the Canvases folder only:
-    /// also the groups inside them and every item in them, in one step. Default: false.
+    /// With `tree_folders` of groups, Bodies folders, Sketches folders, the Canvases folder or one
+    /// kind of PMI only: also the groups inside them and every item in them, in one step.
+    /// Default: false.
     #[serde(default)]
     pub contents: Option<bool>,
     /// Exact placements and their descendants, each by its occurrence ids.
@@ -1808,8 +1811,59 @@ impl JsonSchema for ViewCamera {
     }
 }
 
-/// Keep the camera as a named view of the design. One undo step. A view of the same name is
-/// replaced.
+/// One PMI item, as `annotation.list` names it. Only its schema is described here: the commands
+/// read and give [`PmiRef`] values.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[schemars(deny_unknown_fields)]
+pub enum PmiItem {
+    /// A datum feature.
+    Datum {
+        /// The datum's id.
+        id: u64,
+    },
+    /// A feature control frame.
+    Frame {
+        /// The frame's id.
+        id: u64,
+    },
+    /// A dimension on an annotation plane.
+    Dimension {
+        /// The annotation plane's id.
+        plane: u64,
+        /// The dimension's id on that plane.
+        id: String,
+    },
+}
+
+/// The PMI `view.save` keeps with the camera, as the handler reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewPmi(pub KeptPmi);
+
+impl<'de> Deserialize<'de> for ViewPmi {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::view_pmi::kept_pmi_form(&Value::deserialize(d)?).map(ViewPmi).map_err(|why| D::Error::custom(whole(why)))
+    }
+}
+
+impl JsonSchema for ViewPmi {
+    fn schema_name() -> Cow<'static, str> {
+        "ViewPmi".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "\"shown\": the datums, feature control frames and dimensions that show now. A list: these items. null: the camera only.",
+            "anyOf": [
+                {"const": "shown"},
+                {"type": "array", "items": generator.subschema_for::<PmiItem>(), "maxItems": crate::view_pmi::MAX_ITEMS},
+                {"type": "null"}
+            ]
+        })
+    }
+}
+
+/// Keep the camera as a named view of the design, and which PMI it shows when `pmi` asks for it. One
+/// undo step. A view of the same name is replaced.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = camera_required)]
 pub struct ViewSaveParams {
@@ -1825,6 +1879,12 @@ pub struct ViewSaveParams {
     /// handler would read it as left out.
     #[serde(default)]
     pub name: Option<SavedViewName>,
+    /// The PMI the view shows: `view.apply` shows these items and hides the design's other PMI. The
+    /// view only refers to them, so several views can keep the same item. Default: a new view
+    /// keeps the camera only, a replaced one the PMI it kept.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ViewPmi")]
+    pub pmi: Option<ViewPmi>,
 }
 
 /// What `view.save` returns.
@@ -1832,6 +1892,10 @@ pub struct ViewSaveParams {
 pub struct ViewSaved {
     /// The name the view was kept under.
     pub view: String,
+    /// The PMI the view keeps; left out when it keeps the camera only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<PmiItem>>")]
+    pub pmi: Option<Vec<PmiRef>>,
     /// A warning when `view.apply` turns to a standard view or the Home view first for the name,
     /// so this saved view cannot be restored by its name (#30302); left out when the name is the
     /// view's own.
@@ -1978,6 +2042,10 @@ pub struct ViewEntry {
     /// saved, or the frame its camera named. Left out: the up axis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<ViewEntryFrame>,
+    /// The PMI the view shows, deleted items included. Left out: the view keeps the camera only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<PmiItem>>")]
+    pub pmi: Option<Vec<PmiRef>>,
 }
 
 /// The design frame a named view's angles are in: two world axes at right angles.
@@ -2049,6 +2117,8 @@ pub fn apply_camera_schema() -> Value {
 
 /// Move the viewport (and the MCP screenshot) to a standard view, a named view or a camera. View
 /// state only: not saved with the design and not an undo step. Give `view` or `camera`, not both.
+/// With `pmi`, a named view that keeps PMI also shows those items and hides the design's other PMI:
+/// that is saved with the design, and one undo step when it changes anything.
 /// (A `view` that is not text is read as absent when a `camera` is given, as the handler does.)
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -2057,10 +2127,44 @@ pub struct ViewApplyKeys {
     /// from there), or a named view's name. Not with `camera`.
     #[serde(default)]
     pub view: Option<String>,
+    /// Take the design's named view called `view`, also when a standard view has that name.
+    /// Default: false.
+    #[serde(default)]
+    pub saved: Option<bool>,
+    /// Also show the PMI the named view called `view` keeps, and hide the design's other PMI.
+    /// Default: false, the camera only.
+    #[serde(default)]
+    pub pmi: Option<bool>,
     /// A camera to turn to. Not with `view`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ApplyCamera")]
     pub camera: Option<ApplyCamera>,
+}
+
+/// What `view.apply` returns: the camera after the turn, which the session keeps as its view.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewApplied {
+    /// The camera now.
+    #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
+    pub camera: solidcraft_viewport::Camera,
+    /// The PMI the named view showed; left out when it keeps none, or `pmi` did not ask for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi: Option<ViewPmiShown>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// The PMI a named view showed when it was restored.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewPmiShown {
+    /// How many of its items show now.
+    pub shown: usize,
+    /// Items it keeps that the design no longer has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<PmiItem>")]
+    pub missing: Vec<PmiRef>,
 }
 
 /// `view.apply`'s parameters: [`ViewApplyKeys`] with the two forms told apart.

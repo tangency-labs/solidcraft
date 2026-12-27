@@ -3917,6 +3917,16 @@ fn screenshot_renders_a_saved_named_view() {
     let direct = tool(&mut s, "screenshot", json!({"camera": camera, "width": 96, "height": 64}));
     assert_eq!(direct["data"].as_str().unwrap_or_default(), photo);
     assert_eq!(shot(&mut s, "iso"), iso);
+
+    // A view that keeps PMI gives its camera to a picture: which PMI the design shows stays (#36554).
+    let mut run = |command: &str, params: Value| tool(&mut s, "execute", json!({"command": command, "params": params}));
+    run("annotation.plane.add", json!({"on": {"view": "front"}, "name": "Front"}));
+    let plane = run("annotation.plane.list", json!({}))["planes"][0]["plane"].clone();
+    run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 10, 0]}, "at": [0, -10]}));
+    run("view.save", json!({"name": "Photo", "camera": {"target": [20, 10, 5], "yaw": 0.5, "pitch": -0.6, "distance": 150}, "pmi": []}));
+    assert_eq!(shot(&mut s, "Photo"), photo);
+    let planes = tool(&mut s, "execute", json!({"command": "annotation.plane.list", "params": {}}));
+    assert_eq!(planes["planes"][0]["hidden"], false, "{planes}");
 }
 
 /// The `camera` of `screenshot` names `view.apply`'s camera keys, both forms of it: agents give a
