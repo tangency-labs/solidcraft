@@ -1258,6 +1258,8 @@ fn end_on_seams(
         let mut corners: Vec<(Point3, bool)> = Vec::new();
         for a in arrivals {
             corners.push((a.point, on_seam(k, on, dom, along, a, exact, tol)?));
+            // the corner it came from stays where it was, however short the way
+            corners.push((a.was, false));
         }
         if !corners.iter().any(|(_, met)| *met) {
             continue;
@@ -1269,6 +1271,8 @@ fn end_on_seams(
         };
         let made =
             on.create_iso_parametric_curve(k, along, side.min(), 0.1 * exact, Some(dom), false);
+        // (a seam that can't be made is replaced by nothing: the edges stay as they are, and the
+        // face must still pass the validity check)
         let Some(seam) = native_failure(made)?.map(|s| s.curve) else {
             continue;
         };
@@ -1285,8 +1289,8 @@ fn end_on_seams(
             ))?;
             Ok(d.filter(|d| d.success).map(|d| (d.parameter, d.distance)))
         };
-        // an end of a new curve is at the corner nearest it (a corner found on two curves is one
-        // point only within the tolerance)
+        // an end of a new curve is at the corner nearest it, the old trim's among them (a corner
+        // found on two curves is one point only within the tolerance)
         let at_seam = |p: Point3| -> bool {
             corners
                 .iter()
@@ -2572,6 +2576,55 @@ mod tests {
             let past =
                 extend_trim_on_surface(&mut k, &b, f, e, to_seam + 0.01, Continuity::Natural);
             assert!(past.is_err(), "{a0} to {a1}");
+        }
+    }
+
+    /// The way to the seam between one and two tolerances long: in bodies of the tolerance 0.1 the
+    /// side of a round and of an elliptical tube 0.105, 0.15 and 0.19 from the seam (about, on the
+    /// ellipse) moved to it, on either hand of it. The old corner stays where it was and the face
+    /// ends at the seam: `200 pi 200 / 180` and 20 times the ellipse's length. And the top of a round
+    /// tube with a side on the seam moved up as little: its old corner is on the seam and moves along
+    /// it, `100 pi / 9` times the height.
+    #[test]
+    fn a_way_to_the_seam_of_a_tolerance_or_two_leaves_the_old_corner() {
+        let mut k = Kernel::default();
+        for d in [0.105, 0.15, 0.19] {
+            let (on_circle, on_oval) = ((d / 10.0_f64).to_degrees(), (d / 8.0_f64).to_degrees());
+            for high in [false, true] {
+                for oval in [false, true] {
+                    let a = if oval { on_oval } else { on_circle };
+                    let (a0, a1, side) = if high {
+                        (160.0, 360.0 - a, 360.0 - a)
+                    } else {
+                        (a, 200.0, a)
+                    };
+                    let (b, f, pick, way, want) = if oval {
+                        let (b, f) = part_elliptical_tube(&mut k, a0, a1, 0.1);
+                        let want = 20.0 * ellipse_length(0.0, 200.0);
+                        (b, f, on_ellipse(side, 10.0), ellipse_length(0.0, a), want)
+                    } else {
+                        let (b, f) = part_tube_within(&mut k, 1.0, a0, a1, 0.1);
+                        let want = 200.0 * 200.0_f64.to_radians();
+                        (b, f, round(10.0, side, 10.0), d, want)
+                    };
+                    let e = edge_at(&k, &b, pick);
+                    let mut out =
+                        extend_trim_on_surface(&mut k, &b, f, e, way, Continuity::Natural)
+                            .unwrap_or_else(|e| panic!("{a0} to {a1}, oval {oval}: {e:?}"));
+                    assert_eq!(out.brep.edge_list().len(), 6, "{a0} to {a1}, oval {oval}");
+                    let got = area(&k, &mut out);
+                    assert!(
+                        (got - want).abs() < 1e-4,
+                        "{a0} to {a1}, oval {oval}: {got} vs {want}"
+                    );
+                }
+            }
+            let (b, f) = part_tube_within(&mut k, 1.0, 0.0, 200.0, 0.1);
+            let top = edge_at(&k, &b, round(10.0, 100.0, 20.0));
+            let mut out =
+                extend_trim_on_surface(&mut k, &b, f, top, d, Continuity::Natural).unwrap();
+            let (got, want) = (area(&k, &mut out), 2000.0 * PI / 180.0 * (20.0 + d));
+            assert!((got - want).abs() < 1e-4, "{d} up: {got} vs {want}");
         }
     }
 
