@@ -182,6 +182,7 @@ fn a_chamfer_beside_a_bite_out_of_a_bar_is_built_at_the_size_asked() {
 /// under the pin; it builds, and what the shaft had under the pin stays. Per slice of the pin at `x`
 /// that is down to the chamfer's flat, from (x0 - 6.516, 0) to its end on the shaft, and past that end
 /// down to the shaft's own wall. The second distance is an arc round the shaft (decision 99).
+/// Beside the hole scx refuses as main does, but in its own words, without the largest size that fits.
 #[test]
 fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
     let pin = json!({"base": [3.22, 0, 4], "axis": [0, 1, 0], "radius": 0.725, "height": 8.244, "operation": "join"});
@@ -216,7 +217,7 @@ fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
                 assert!((got - want).abs() < 1e-5, "{got} against {want}");
             } else if blocked {
                 let refused = made.unwrap_err().to_string();
-                assert!(refused.contains("the largest that fits is"), "{refused}");
+                assert!(refused.contains("the overflow is not built"), "{refused}");
                 assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
             } else {
                 made.unwrap();
