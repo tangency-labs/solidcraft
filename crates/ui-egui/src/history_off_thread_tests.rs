@@ -3044,6 +3044,149 @@ fn an_agent_request_waiting_its_turn_is_a_row_the_x_cancels() {
     assert!(agent_rows(&mut h).is_empty());
 }
 
+/// An agent's change to the design it names in `document`, or to the one in front when it names none,
+/// lands there, also when the person opens a file while it computes: it waits for the file, which
+/// then has its own tab in front. It changed the design just opened (#42338). With its design closed
+/// meanwhile it is refused, and no other design changes.
+#[test]
+fn an_agents_change_stays_in_its_design_when_a_file_opens_meanwhile() {
+    for case in 0..8 {
+        let (batch, closed, names_it) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+        let (mut h, tx) = agent_harness();
+        h.app.preferences.file_operations_wait = true;
+        let opened = h.dir.join("opened.sc");
+        let mut other = solidcraft_engine_app::session();
+        other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        other.execute("file.save", &json!({"path": opened})).unwrap();
+        let named = h.app.session.document_id.clone();
+        let features = h.app.session.doc.features.len();
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let beside = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        until_settled(&mut h);
+        assert_eq!(h.app.session.document_id, named);
+        let mut request = if batch { json!({"commands": [second_hole(), boss_step()]}) } else { second_hole() };
+        if names_it {
+            request["document"] = json!(named);
+        }
+        let reply = ask(&tx, if batch { "engine.batch" } else { "engine.execute" }, request);
+        h.frames(1);
+        assert!(h.app.agent_computing().is_some(), "computed off the window thread");
+        crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+        assert!(h.app.file_load_holds(), "the file is opening");
+        h.app.wait_control_job_for_test();
+        let ctx = h.ctx.clone();
+        h.app.poll_control_jobs(&ctx);
+        assert_eq!(h.app.control_held.len(), 1, "computed, it waits for the file");
+        if closed {
+            crate::documents::close(&mut h.app, 0, true);
+            assert_eq!(h.app.session.document_id, beside, "its design is closed");
+        }
+        let reply = reply_to(&mut h, &reply);
+        for _ in 0..500 {
+            if !h.app.file_load.busy() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        until_settled(&mut h);
+        let designs: Vec<_> = crate::documents::open_sessions(&h.app).into_iter().map(|s| (s.document_id.clone(), s.doc.features.len())).collect();
+        // Closing the design the file was opened from can end that open.
+        assert!(if closed { !designs.is_empty() } else { designs.len() == 3 }, "{designs:?}: {reply}");
+        for (id, now) in &designs {
+            let want = if *id == named { features + 1 + usize::from(batch) } else { 1 };
+            assert_eq!(*now, want, "batch {batch}, names it {names_it}, {id} (its design {named}, beside {beside}): {reply}");
+        }
+        assert_eq!(reply["ok"] == true, !closed, "{reply}");
+        if closed {
+            assert!(reply["error"].as_str().unwrap().contains(&named), "it names the design: {reply}");
+        }
+    }
+}
+
+/// An agent's change waits for a file, and the design it names is closed before it runs: it is
+/// refused, also when another open design has the title it gave by then, or its id for a title
+/// (#42338).
+#[test]
+fn an_agents_change_that_waits_never_goes_by_a_title_to_another_design() {
+    for by_title in [true, false] {
+        let (mut h, tx) = agent_harness();
+        h.app.preferences.file_operations_wait = true;
+        h.app.preferences.names_from_file = false;
+        let opened = h.dir.join("opened.sc");
+        let mut other = solidcraft_engine_app::session();
+        other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        other.execute("file.save", &json!({"path": opened})).unwrap();
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let beside = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        std::sync::Arc::make_mut(&mut h.app.session.doc).name = "Bracket".into();
+        until_settled(&mut h);
+        let named = if by_title { "Bracket".to_owned() } else { h.app.session.document_id.clone() };
+        crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+        assert!(h.app.file_load_holds(), "the file is opening");
+        let mut request = second_hole();
+        request["document"] = json!(named);
+        let (req, reply) = crate::ControlRequest::new("engine.execute", request);
+        tx.send(req).unwrap();
+        let ctx = h.ctx.clone();
+        h.app.drain_control(&ctx);
+        assert_eq!(h.app.control_held.len(), 1, "it waits for the file");
+        let slot = h.app.docs.background_mut().next().unwrap();
+        std::sync::Arc::make_mut(&mut slot.session.doc).name = named.clone();
+        crate::documents::close(&mut h.app, 0, true);
+        assert_eq!(h.app.session.document_id, beside, "its design is closed");
+        let reply = reply_to(&mut h, &reply);
+        until_settled(&mut h);
+        assert_eq!(reply["ok"], false, "by title {by_title}: {reply}");
+        assert!(reply["error"].as_str().unwrap().contains("nothing was applied"), "{reply}");
+        for s in crate::documents::open_sessions(&h.app) {
+            assert_eq!(s.doc.features.len(), 1, "by title {by_title}, {}: {reply}", s.document_id);
+        }
+    }
+}
+
+/// An agent's change that names no design is refused when the person turns to another design and opens
+/// a file while it computes: neither of those two changes, nor the one it was computed for (#42338).
+#[test]
+fn an_agents_unnamed_change_is_refused_after_a_turn_and_an_opened_file() {
+    let (mut h, tx) = agent_harness();
+    h.app.preferences.file_operations_wait = true;
+    let opened = h.dir.join("opened.sc");
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+    other.execute("file.save", &json!({"path": opened})).unwrap();
+    h.app.run("file.new", json!({"new_tab": true})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    crate::documents::switch(&mut h.app, 0);
+    until_settled(&mut h);
+    let designs = |h: &Harness| -> Vec<(String, usize)> {
+        crate::documents::open_sessions(&h.app).into_iter().map(|s| (s.document_id.clone(), s.doc.features.len())).collect()
+    };
+    let before = designs(&h);
+    let reply = ask(&tx, "engine.execute", second_hole());
+    h.frames(1);
+    assert!(h.app.agent_computing().is_some(), "computed off the window thread");
+    crate::documents::switch(&mut h.app, 1);
+    crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+    assert!(h.app.file_load_holds(), "the file is opening");
+    h.app.wait_control_job_for_test();
+    let ctx = h.ctx.clone();
+    h.app.poll_control_jobs(&ctx);
+    let reply = reply_to(&mut h, &reply);
+    until_settled(&mut h);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("nothing was applied"), "{reply}");
+    let after = designs(&h);
+    for design in &before {
+        assert!(after.contains(design), "{design:?} is as it was: {after:?} {reply}");
+    }
+    assert!(after.iter().all(|(id, n)| before.iter().any(|(b, _)| b == id) || *n == 1), "nor did the file's design change: {after:?}");
+}
+
 /// A batch waiting its turn is one row named for its commands ("Batch: Box, Cylinder"), and a
 /// command named the way an MCP client names it reads as its label, in the panel and in the echo
 /// the status line and the undo toast follow: never an id with `mcp` in it.

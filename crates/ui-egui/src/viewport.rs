@@ -14764,6 +14764,28 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     && crate::dialogs::split_trim::pick_piece(app, &name)
                 {
                     // The trim preview takes this click before the uncut body beneath it.
+                } else if app.dialog.as_ref().is_some_and(|d| {
+                    d.active == 0
+                        && matches!(
+                            d.kind,
+                            crate::dialogs::Kind::SketchModify(
+                                crate::sketch_modify_ui::Mod::Scale { .. }
+                                    | crate::sketch_modify_ui::Mod::Mirror
+                                    | crate::sketch_modify_ui::Mod::Move { .. }
+                                    | crate::sketch_modify_ui::Mod::Transform { .. }
+                                    | crate::sketch_modify_ui::Mod::PatternRect { .. }
+                                    | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                            )
+                        )
+                }) && let Some(group) = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0))
+                    && let Some(member) = crate::sketch_group_tree::a_member(app, &group)
+                {
+                    if app.applying.is_none()
+                        && let Some(mut d) = app.dialog.take()
+                    {
+                        d.pick(&app.session, member);
+                        app.dialog = Some(d);
+                    }
                 } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
@@ -16508,8 +16530,23 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                 }
             }
         }
-        // A closed group is taken whole or not at all, as a click takes it.
-        if app.dialog.is_none() {
+        // A closed group is taken whole or not at all, as a click takes it (also for SketchModify
+        // Entities inputs such as Pattern, Move, Transform, Scale and Mirror).
+        let group_box = app.dialog.as_ref().is_none_or(|d| {
+            d.active == 0
+                && matches!(
+                    d.kind,
+                    crate::dialogs::Kind::SketchModify(
+                        crate::sketch_modify_ui::Mod::Scale { .. }
+                            | crate::sketch_modify_ui::Mod::Mirror
+                            | crate::sketch_modify_ui::Mod::Move { .. }
+                            | crate::sketch_modify_ui::Mod::Transform { .. }
+                            | crate::sketch_modify_ui::Mod::PatternRect { .. }
+                            | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                    )
+                )
+        });
+        if group_box {
             out = crate::sketch_group_tree::box_groups(&app.session, out, bx.crossing && !bx.is_lasso());
         }
         if app.dialog.is_none() && crate::tools::takes_box(app) {
@@ -18409,6 +18446,9 @@ pub fn show_hidden_under_cursor(app: &mut SolveApp) {
 }
 
 pub fn look_at_selection(app: &mut SolveApp) {
+    if crate::section_look_at::look_at_picked(app) {
+        return;
+    }
     if solidcraft_engine::find_command("view.normal_to").is_some_and(|command| command.info(&app.session).disabled_reason.is_none()) {
         app.start("view.normal_to");
     } else {
