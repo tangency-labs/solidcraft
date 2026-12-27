@@ -710,3 +710,161 @@ fn a_circle_held_from_a_linked_circle_keeps_its_side_when_the_linked_circle_grow
         }
     }
 }
+
+/// A short upright line held 100 from a box's projected left edge, its row's middle on the box's
+/// middle axis (#42192's sketch): the right edge moved far in one step brought it back on the left
+/// edge's other side, end for end, which left the edge's point on the same side along the line.
+/// That image solves every constraint and counts as a flip, which asks for the walk but is no turn
+/// to report. The line is held upright itself, or (`by_ends`) by its two ends.
+fn upright_line_beside_a_linked_edge(by_ends: bool) {
+    for (length, from, half, y, size, far) in
+        [(700.0, 100.0, 70.0, 40.0, 2.0, 1300.0), (520.0, 75.0, 55.0, 30.0, 1.5, 980.0), (860.0, 120.0, 80.0, 45.0, 2.0, 1600.0)]
+    {
+        let v = Vec2::new;
+        let right_edge = |x: f64| vec![LinkGeom::Line(v(x, -half), v(x, half))];
+        let back_edge = |x: f64| vec![LinkGeom::Line(v(x, half), v(0.0, half))];
+        let mut sk = Sketch::new();
+        let mut line = |a: Vec2, b: Vec2| sk.add_line(a, b, None, None, None).unwrap();
+        let mid = line(v(0.0, 0.0), v(length, 0.0));
+        let axis = line(v(length / 2.0, 0.0), v(length / 2.0, half));
+        let left = line(v(from, y - size / 2.0), v(from, y + size / 2.0));
+        let right = line(v(length - from, y - size / 2.0), v(length - from, y + size / 2.0));
+        let down = line(v(from, y), v(from, -y));
+        let row = line(v(from, y), v(length - from, y));
+        let mut edge = |name: &str, geom: &[LinkGeom]| {
+            let id = sk.add_link(LinkKind::Project, LinkSource::SketchCurve { sketch: 1, curve: name.into() }, geom).unwrap();
+            let curve = sk.link_curves(&id)[0];
+            (id, curve)
+        };
+        let (_, l1) = edge("left", &[LinkGeom::Line(v(0.0, half), v(0.0, -half))]);
+        let (right_link, l2) = edge("right", &right_edge(length));
+        let (back_link, l3) = edge("back", &back_edge(length));
+        let p = sk.add_point(v(from, y), None).unwrap();
+        let m = sk.add_point(v(length / 2.0, y), None).unwrap();
+        let ends = |sk: &Sketch, l: usize| sk.curves[l].kind.ends().unwrap();
+        let (mid_start, mid_end) = ends(&sk, mid);
+        let (axis_start, axis_end) = ends(&sk, axis);
+        let (edge_point, _) = ends(&sk, l1);
+        let (down_start, down_end) = ends(&sk, down);
+        let (row_start, row_end) = ends(&sk, row);
+        let (right_low, right_high) = ends(&sk, right);
+        let (low, high) = ends(&sk, left);
+        let upright = if by_ends { ConstraintKind::VerticalPoints { p: low, q: high } } else { ConstraintKind::Vertical { l: left } };
+        for kind in [
+            ConstraintKind::Coincident { p: 0, q: mid_start },
+            ConstraintKind::Midpoint { p, l: left },
+            upright,
+            ConstraintKind::Midpoint { p: mid_end, l: l2 },
+            ConstraintKind::Midpoint { p: axis_start, l: mid },
+            ConstraintKind::Midpoint { p: axis_end, l: l3 },
+            ConstraintKind::Coincident { p, q: down_start },
+            ConstraintKind::Coincident { p: down_start, q: row_start },
+            ConstraintKind::Midpoint { p: row_end, l: right },
+            ConstraintKind::Midpoint { p: m, l: row },
+            ConstraintKind::PointOnCurve { p: m, c: axis },
+            ConstraintKind::Length { l: left, value: size },
+            ConstraintKind::PointLineDistance { p: edge_point, l: left, value: from },
+            ConstraintKind::PointLineDistance { p, l: mid, value: y },
+        ] {
+            sk.add_constraint(kind, None).unwrap();
+        }
+        assert!(solve(&mut sk).ok());
+        let mut image = sk.clone();
+        for (point, x, y) in [
+            (p, -from, y),
+            (low, -from, y + size / 2.0),
+            (high, -from, y - size / 2.0),
+            (down_start, -from, y),
+            (down_end, -from, -y),
+            (row_start, -from, y),
+            (row_end, length + from, y),
+            (right_low, length + from, y - size / 2.0),
+            (right_high, length + from, y + size / 2.0),
+        ] {
+            image.points[point].pos = v(x, y);
+        }
+        assert!(solve(&mut image).ok() && image.points[low].pos.dist(v(-from, y + size / 2.0)) < 1e-6, "{length}");
+        assert!(!flips_from_stored(&image, &sk).is_empty(), "{length}");
+        assert_eq!(side_flips_from_stored(&image, &sk), Vec::<String>::new(), "{length}");
+        for to in [far, length, far, length] {
+            sk = follow(&sk, |sk| {
+                assert!(!sk.update_link(&right_link, &right_edge(to)).unwrap());
+                assert!(!sk.update_link(&back_link, &back_edge(to)).unwrap());
+            });
+            let (a, b) = ends(&sk, left);
+            let (a, b) = (sk.points[a].pos, sk.points[b].pos);
+            assert!(a.dist(v(from, y - size / 2.0)) < 1e-6 && b.dist(v(from, y + size / 2.0)) < 1e-6, "{length} at {to}: {a:?} {b:?}");
+        }
+    }
+}
+
+#[test]
+fn an_upright_line_held_from_a_linked_edge_keeps_its_side_when_another_edge_moves_far() {
+    upright_line_beside_a_linked_edge(false);
+}
+
+#[test]
+fn a_line_held_upright_by_its_ends_keeps_its_side_when_another_edge_moves_far() {
+    upright_line_beside_a_linked_edge(true);
+}
+
+/// Added to `sk`: a level line from one linked point at (200, 0) to straight below another, at
+/// (240, 20), and a circle centred on that other one that touches the line. The second link, the
+/// line's far end and the circle.
+fn circle_on_a_level_line(sk: &mut Sketch) -> (String, usize, usize) {
+    let v = Vec2::new;
+    let mut link = |name: &str, at: Vec2| {
+        sk.add_link(LinkKind::Project, LinkSource::SketchPoint { sketch: 1, point: name.into() }, &[LinkGeom::Point(at)]).unwrap()
+    };
+    let (start, end) = (link("start", v(200.0, 0.0)), link("end", v(240.0, 20.0)));
+    let (a0, b0) = (sk.link_points(&start)[0], sk.link_points(&end)[0]);
+    let l = sk.add_line(v(200.0, 0.0), v(240.0, 0.0), None, None, None).unwrap();
+    let (a, b) = sk.curves[l].kind.ends().unwrap();
+    let round = sk.add_circle(v(240.0, 20.0), 20.0, None, None).unwrap();
+    let CurveKind::Circle { c: centre, .. } = sk.curves[round].kind else { panic!("a circle") };
+    for kind in [
+        ConstraintKind::Coincident { p: a, q: a0 },
+        ConstraintKind::Horizontal { l },
+        ConstraintKind::VerticalPoints { p: b0, q: b },
+        ConstraintKind::Coincident { p: centre, q: b0 },
+        ConstraintKind::Tangent { a: l, b: round },
+    ] {
+        sk.add_constraint(kind, None).unwrap();
+    }
+    assert!(solve(sk).ok());
+    (end, b, round)
+}
+
+/// Where the second point goes past the first and below it, the line of [`circle_on_a_level_line`] has
+/// to come back end for end with the circle on its other side: the only solution, with nothing to
+/// report. Also where another part of the sketch ([`bore`]) needs the walk to keep its own senses: a
+/// walk that keeps the circle above the line does not get there, and the second one, without that, does.
+#[test]
+fn a_circle_the_links_take_across_a_level_line_is_not_reported() {
+    let crossed = [LinkGeom::Point(Vec2::new(170.0, -20.0))];
+    let placed = |sk: &Sketch, b: usize, round: usize| {
+        let CurveKind::Circle { r, .. } = sk.curves[round].kind else { panic!("a circle") };
+        assert!(sk.points[b].pos.dist(Vec2::new(170.0, 0.0)) < 1e-6 && (r - 20.0).abs() < 1e-6, "{:?} {r}", sk.points[b].pos);
+    };
+    let clean = |report: &SolveReport| assert!(report.keeps_orientation() && report.failing.is_empty(), "{:?} {:?}", report.failing, report.folded);
+
+    let mut stored = Sketch::new();
+    let (end, b, round) = circle_on_a_level_line(&mut stored);
+    let (sk, report, _) = evaluate(&stored, |sk| assert!(!sk.update_link(&end, &crossed).unwrap()));
+    clean(&report);
+    placed(&sk, b, round);
+
+    let bore = bore();
+    let mut stored = bore.sk.clone();
+    let (end, b, round) = circle_on_a_level_line(&mut stored);
+    for (x, y) in [(0.0, 1000.0), (30.0, 40.0), (0.0, 15.0)] {
+        let (sk, report, walked) = evaluate(&stored, |sk| {
+            bore.moved(sk, x, y);
+            assert!(!sk.update_link(&end, &crossed).unwrap());
+        });
+        assert_eq!(walked, Some(true), "({x}, {y}): {:?} {:?}", report.failing, report.folded);
+        clean(&report);
+        placed(&sk, b, round);
+        assert_eq!(bore.turn(&sk), (1.0, -1.0), "({x}, {y})");
+    }
+}
