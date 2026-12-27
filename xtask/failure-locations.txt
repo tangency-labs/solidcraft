@@ -26,6 +26,7 @@ crates/engine/src/cmd/open_saved_model.rs:words why a saved body is not reused (
 crates/engine/src/cmd/sheet.rs:settle_side a command's parameter error (EngineError::BadParams), not a feature failure
 crates/io/src/lib.rs:mesh_topology_note an export's note on the mesh written (reply text), not a feature failure
 crates/kernel/src/iges_in.rs:closed an IGES import warning (ImportReport text), no place in the report yet: follow-up
+crates/kernel/src/scx/ops/blend/imp.rs:refusal_on the words for a blend's end; the same statement places the error at that end with `.at`
 crates/kernel/src/scx/ops/blend/refusal.rs:sorted BreaksThrough's words; its `at` is placed from the variant's field (scx::ops::blend::site)
 crates/doc/src/eval.rs:with_moved_picks_hint a blend refusal's hint naming each moved pick and the edge it went to, to pick again by (main #34526), not the failure's place
 crates/doc/src/eval.rs:left_sharp_note a blend's note with a point on each edge it left sharp, to pick by (main #34526), not a failure
