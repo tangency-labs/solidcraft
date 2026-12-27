@@ -321,7 +321,8 @@ These lines all follow from the rules. They are tests. If you change one of thes
    relief or cut removes slivers.
 8. **Kinds of surface.** Each side of a panel is saved as the kind of surface that was drawn. The sides of a cylinder are
    cylinders, also if the panel goes around more than once, such as a spiral. Then a person can pick the axis and read
-   the radius.
+   the radius. The sides of a hole are fibers, never the surface of the tool. Where those fibers make a cylinder, as at
+   a round hole cut square through a flat panel, they are saved as a cylinder, and its edges as circles.
 
 ## 8. What follows from the rules
 
@@ -361,6 +362,8 @@ These lines add nothing. They show the answer where a rule can be read in two wa
 - If its rips leave a panel no width, it is gone. Tell the user. The other panels keep their rims.
 - Panels that do not share an edge can be nearer than the gap. This applies to a rim near a rim, a rim near a face or a
   round, and a face near a face. If they touch, refuse the part (Rule 6). Their bends can still run into each other.
+- The rims follow the edges of the surface. A rim is divided at a corner, where one line or curve changes to another,
+  and where a person put a vertex on the edge. The engine divides it nowhere else.
 
 ![Where the gap applies](1-walls-that-meet.png)
 
