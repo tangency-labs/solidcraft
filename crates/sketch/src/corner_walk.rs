@@ -13,7 +13,6 @@
 use std::collections::BTreeMap;
 
 use cad_values::{Vec2, Vec3};
-use solidcraft_geom::prelude::*;
 
 use super::{Analysis, Budget, DrivingValues, Hold, SolveReport, Turned, Walked, flips, solve_from, solved_for, steppable, value_at, walked};
 use crate::model::{ConstraintKind, CurveKind, Sketch};
