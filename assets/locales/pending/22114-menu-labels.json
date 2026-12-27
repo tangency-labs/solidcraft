@@ -111,10 +111,10 @@
     "menu.hide_projection": "Projektion ausblenden",
     "menu.break_link_whole": "Verknüpfung trennen (ganze Projektion)",
     "menu.arc_length_dimension": "Bogenlängenmaß",
-    "menu.shared_child": "Geteiltes untergeordnetes Element: Änderungen gelten für alle Kopien des übergeordneten Elements",
+    "menu.shared_child": "Gemeinsam genutzte Unterkomponente: Änderungen gelten für alle Kopien der übergeordneten Komponente",
     "menu.unsuppress_feature": "Unterdrückung des Merkmals aufheben",
     "menu.unpin_from_shortcuts": "Von Verknüpfungen lösen",
-    "timeline.ungroup_tip": "Die enthaltenen Merkmale und Ordner im Verlauf behalten",
+    "timeline.ungroup_tip": "Die enthaltenen Merkmale und Ordner bleiben im Verlauf erhalten",
     "prefs.modifier_keys": "Zusatztasten",
     "ui.picked_items_hide": "Liste der ausgewählten Elemente ausblenden",
     "ui.picked_items_show": "Liste der ausgewählten Elemente einblenden"
