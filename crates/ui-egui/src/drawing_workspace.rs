@@ -65,6 +65,11 @@ pub struct State {
     /// drawing workspace closes, unlike `export`.
     export_last: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
+    /// The centre annotation the Dimension tool picked, a pitch circle alone or one end of a
+    /// distance (#32487); none while it picks lines only.
+    dimension_centre: Option<dimension::CentreDraft>,
+    /// The centre annotation shaded under the pointer while the Dimension tool could pick one.
+    centre_hover: Option<dimension::CentreHover>,
     edge_hover: Option<edge_pick::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
     /// Only applies while the Dimension tool is in hand.
@@ -75,6 +80,9 @@ pub struct State {
     image: Option<insert_image::Draft>,
     /// The Center Line tool's overshoot and the holes it has picked (#19942).
     centre_line: Option<centre_line::Draft>,
+    /// The centre marks the Center Mark tool turns to lie along the next straight edge clicked
+    /// (Align to Edge, #32487); none while it adds marks.
+    centre_align: Option<Vec<u64>>,
     parts_list: Option<parts_list::Draft>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
@@ -153,10 +161,13 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.section = None;
         app.drawing_workspace.breaks = None;
         app.drawing_workspace.dimension = None;
+        app.drawing_workspace.dimension_centre = None;
+        app.drawing_workspace.centre_hover = None;
         app.drawing_workspace.prefer_hidden_dimension = false;
         app.drawing_workspace.edge_hover = None;
         app.drawing_workspace.dimension_edit = None;
         app.drawing_workspace.centre_line = None;
+        app.drawing_workspace.centre_align = None;
         app.drawing_workspace.balloon = None;
         app.drawing_workspace.balloon_edit = None;
         app.drawing_workspace.image = None;
@@ -263,6 +274,11 @@ pub(crate) fn left_for_new(app: &SolveApp) -> Option<&solidcraft_engine::doc::dr
 /// reverse. Drawing's own is kept only while its objects are still there.
 pub(crate) fn swap_selection(app: &mut SolveApp) {
     select_receiver(app, active(app));
+}
+
+/// Whether the selection is the sheet's, not the model's.
+pub(crate) fn selection_is_drawings(app: &SolveApp) -> bool {
+    app.drawing_workspace.selection_is_drawings
 }
 
 pub(crate) fn select_receiver(app: &mut SolveApp, drawings: bool) {
@@ -576,10 +592,13 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.breaks = None;
     app.drawing_workspace.export = None;
     app.drawing_workspace.dimension = None;
+    app.drawing_workspace.dimension_centre = None;
+    app.drawing_workspace.centre_hover = None;
     app.drawing_workspace.prefer_hidden_dimension = false;
     app.drawing_workspace.edge_hover = None;
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.centre_line = None;
+    app.drawing_workspace.centre_align = None;
     app.drawing_workspace.balloon = None;
     app.drawing_workspace.balloon_edit = None;
     app.drawing_workspace.image = None;
@@ -813,6 +832,18 @@ pub(crate) fn start_projected(app: &mut SolveApp, parent: u64) -> bool {
     close_panel(app);
     app.drawing_workspace.placement = Some(tool);
     app.drawing_workspace.options = Some(Tool::Projected);
+    true
+}
+
+/// Align to Edge on centre marks `marks` (#32487): the Center Mark tool opens to turn them to lie
+/// along the next straight edge clicked ([`centre_mark::on_sheet`]). Whether it opened.
+pub(crate) fn start_aligning_marks(app: &mut SolveApp, marks: Vec<u64>) -> bool {
+    if marks.is_empty() || !prepare_editor(app, "drawing.center_mark.align") {
+        return false;
+    }
+    close_panel(app);
+    app.drawing_workspace.options = Some(Tool::CentreMark);
+    app.drawing_workspace.centre_align = Some(marks);
     true
 }
 
@@ -2648,6 +2679,84 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), steps, "and adds no undo step");
     }
 
+    /// Edit View turns a view's automatic centre marks on (#32487): the tick shows the kinds and
+    /// limits, a kind unticked makes the kinds the view's own, and OK with Tangent edges ticked too
+    /// saves both as one undo step. Follow parent view or drawing drops the view's own kinds again.
+    #[test]
+    fn a_views_panel_turns_automatic_centre_marks_on_with_their_kinds() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3, "body_name": "Plate"})).unwrap();
+        let hole = json!({"radius": 3, "height": 5, "base": [20, 10, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]});
+        h.app.run("solid.cylinder", hole).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top"})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        let marks = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().view(view).unwrap().centre_marks.clone();
+        let steps = h.app.session.undo.len();
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "Automatic center marks"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Center lines seen from the side"})).unwrap();
+        h.step(&json!({"widget": "Tangent edges"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(marks(&h).map(|rule| rule.kinds.map(|kinds| kinds.axes)), Some(Some(false)), "on, with kinds of its own");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step with Tangent edges");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        assert_eq!(marks(&h), None, "undone in one step");
+        h.app.run("edit.redo", json!({})).unwrap();
+        h.frames(2);
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "Follow parent view or drawing"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(marks(&h).map(|rule| rule.kinds), Some(None), "it follows the drawing's again, marks still on");
+    }
+
+    /// Edit View's Hole patterns row gives the view kinds of its own with hole grids' lines on, the
+    /// other kinds as they were, in one undo step (#32487).
+    #[test]
+    fn a_views_panel_turns_hole_pattern_lines_on() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3, "body_name": "Plate"})).unwrap();
+        for x in [10, 20, 30] {
+            let hole = json!({"radius": 2, "height": 5, "base": [x, 10, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]});
+            h.app.run("solid.cylinder", hole).unwrap();
+        }
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top"})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.app.run("drawing.auto_center_mark.set", json!({"view": made["view"].clone(), "enabled": true})).unwrap();
+        h.frames(4);
+        let kinds =
+            |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().view(view).unwrap().centre_marks.as_ref().and_then(|rule| rule.kinds);
+        assert_eq!(kinds(&h), None, "it follows the drawing's, with no hole grid lines");
+        let steps = h.app.session.undo.len();
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "Hole patterns (rows and grids)"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        let own = kinds(&h).unwrap();
+        assert!(own.patterns && own.holes && own.bolt_circles && own.axes, "{own:?}");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    }
+
     /// A view of an assembly with an exploded view offers it in the view's panel: picking it and OK
     /// saves the view drawing that exploded view, and picking Assembled puts it back. A projected
     /// view also offers Same as parent, which it shows until it picks its own. A design with no
@@ -2705,6 +2814,45 @@ mod tests {
             assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
         }
         assert_eq!(drawn(&h, right), (Exploded::Assembled, None), "the projected view follows its parent");
+    }
+    /// One Apply in Edit View turns the view's automatic centre marks off and picks an exploded view,
+    /// which takes none: both land, in one undo step (#32487).
+    #[test]
+    fn edit_view_turns_automatic_marks_off_before_it_picks_an_exploded_view() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing_view::Exploded;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("component.create", json!({"name": "Base", "grounded": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": "Arm", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 10]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("explode.create", json!({"name": "Apart", "moves": [{"occurrence": "Arm:1", "translate": [0, 0, 30]}]})).unwrap();
+        let apart = h.app.session.doc.assembly.exploded.iter().find(|v| v.name == "Apart").unwrap().id;
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.app.run("drawing.auto_center_mark.set", json!({"view": made["view"], "enabled": true})).unwrap();
+        h.frames(4);
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "Automatic center marks"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "drawing:edit:exploded"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Apart"})).unwrap();
+        h.frames(2);
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        let exploded = h.app.session.drawing("drawing.inspect").unwrap().view(view).unwrap().settings.exploded;
+        let marks = h.app.run("drawing.auto_center_mark.inspect", json!({"view": made["view"]})).unwrap();
+        assert_eq!((exploded, marks["enabled"].clone()), (Some(Exploded::View(apart)), json!(false)), "both changes land");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "in one undo step");
     }
 
     /// A view of a folded sheet metal part lists its press-in hardware holes in its panel, as a flat pattern
@@ -4156,6 +4304,45 @@ mod tests {
         assert_eq!(edges(&h), Some(TangentEdges::Hide));
     }
 
+    /// The notes "From the parent view" and "Overridden" are plain text: their panels write no
+    /// character that only a face loaded on demand has (#40335).
+    #[test]
+    fn the_panels_notes_need_no_face_that_is_loaded_on_demand() {
+        use serde_json::json;
+        use solidcraft_engine::doc::ids;
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1280, "height": 1600}));
+        drawing_with_a_view(&mut h).unwrap();
+        let view = ids::encode(h.app.session.drawing("test").unwrap().views[0].id);
+        // Only a list the parent has of its own is said to be the parent's, not the drawing's default.
+        h.app.run("drawing.view.edit", json!({"view": view, "set": {"shows": "design", "hide_bodies": []}})).unwrap();
+        let made = h.app.run("drawing.view.projected", json!({"parent": view, "side": "above"})).unwrap();
+        let kind = json!({"length": {"edge": [20, 0, 3]}});
+        h.app.run("drawing.dimension.add", json!({"view": view, "kind": kind, "override_text": "SEE NOTE"})).unwrap();
+        let dimension = h.app.session.drawing("test").unwrap().dimensions[0].id;
+        h.settle();
+        edit_object(&mut h.app, "view", ids::decode(made["view"].as_str().unwrap()).unwrap());
+        h.frames(4);
+
+        let screen = egui::RawInput { screen_rect: Some(h.ctx.content_rect()), focused: true, ..Default::default() };
+        let written = |output: egui::FullOutput| -> Vec<String> {
+            let texts = crate::test_support::text_shapes(&output).map(|text| text.galley.text().to_owned()).collect();
+            let mut output = output;
+            output.textures_delta.clear();
+            texts
+        };
+        let edit_view = written(h.ctx.run_ui(screen.clone(), |ui| {
+            h.app.logic(ui.ctx());
+            h.app.ui(ui);
+        }));
+        let dimensions = written(h.ctx.run_ui(screen, |ui| panels::tool_body(&h.app, ui, Tool::Dimension(Some(dimension)))));
+        for (panel, note) in [(edit_view, "From the parent view"), (dimensions, "SEE NOTE · Overridden")] {
+            assert!(panel.iter().any(|text| text == note), "the panel says {note}: {panel:?}");
+            let missing = crate::fonts::missing_from_bundled_faces(&panel.concat());
+            assert!(missing.is_empty(), "beside {note}: {missing:?} in {panel:?}");
+        }
+    }
+
     /// A drawing in `units` with one length dimension of `tolerance`, its options panel open: its id.
     fn toleranced_dimension_open(h: &mut Harness, units: &str, tolerance: serde_json::Value) -> u64 {
         use serde_json::json;
@@ -5109,6 +5296,38 @@ mod tests {
         assert!(first.app.session.open_drawing.is_none());
         assert!(first.app.session.doc.drawings.is_empty(), "no Drawing or Sheet is created before confirmation");
         assert!(first.app.drawing_workspace.add_sheet.is_none());
+    }
+
+    /// The drawing panels' number fields take a decimal comma, as every other number field does
+    /// (#1347): a tolerance of `0,1` greyed out OK, though a sketch dimension reads it.
+    #[test]
+    fn the_panels_number_fields_take_a_decimal_comma() {
+        type Read = fn(&str) -> Option<f64>;
+        let fields: [(&str, Read); 5] = [
+            ("tolerance", |text| panels::tolerance_number(text, "mm")),
+            ("offset", panels::offset_mm),
+            ("margin", margins::millimetres),
+            ("parts list size", |text| parts_list::millimetres(text).ok()),
+            ("angle", placement::parse_angle_deg),
+        ];
+        for (name, read) in fields {
+            assert_eq!(read("12.5"), Some(12.5), "{name}");
+            assert_eq!(read("12,5"), Some(12.5), "{name}");
+            for bad in ["1.234,5", "1,2,3", ",", "abc", "", "NaN", "inf"] {
+                assert_eq!(read(bad), None, "{name}: {bad}");
+            }
+        }
+        for text in ["-0,05 mm", "\u{2212}0,05", "-0.05mm"] {
+            assert_eq!(panels::tolerance_number(text, "mm"), Some(-0.05), "{text}");
+        }
+        assert_eq!(panels::offset_mm("7,5 mm"), Some(7.5));
+        assert_eq!(placement::parse_angle_deg("22,5°"), Some(22.5));
+        // A custom sheet's sides.
+        use solidcraft_engine::geom::drawing_sheet::{Orientation, Sheet, SheetSize};
+        let mut choice =
+            panels::PaperChoice::new(Sheet { size: SheetSize::Custom { sides_mm: [200.0, 400.0] }, orientation: Orientation::Landscape });
+        (choice.short, choice.long) = ("210,5".into(), "297,25".into());
+        assert_eq!(choice.selected().unwrap().size, SheetSize::Custom { sides_mm: [210.5, 297.25] });
     }
 
     #[test]

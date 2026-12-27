@@ -1129,7 +1129,7 @@ fn shell_connectivity<M: FaceTraversalMarks + ?Sized>(
 }
 
 /// Outcome of bidirectional connectivity check between two vertices in a shell after
-/// removing a wire edge between them (not upstream; indexed-mark deletion path only).
+/// removing a wire edge between them (not upstream).
 pub(crate) enum WireSplitCheck {
     /// `v1` and `v2` remain connected in `shell`.
     Connected,
@@ -2014,6 +2014,14 @@ fn certified_planar_is_inner_shell(
 /// names, which leave the doubled faces out. A shell a Boolean's merge had closed wrongly, 220
 /// of its 224 faces with both sides in it, took a minute to come out undecided.
 ///
+/// (Not upstream, SolidCraft#39525) A ray that starts close to another face ([`NEAR_START`]), or
+/// that misses the face it starts on, answers only where no other ray does. It starts on a
+/// sliver: two faces a few hundredths of a micron apart, which may even stand on the wrong side
+/// of each other, so that the ray leaves the shell where it should enter it. From any other
+/// face of a closed shell the answer is the same, so the order of asking changes nothing there.
+/// A hollow whose last face was such a sliver came out inside out, and a shell added the hollow
+/// to the part's volume.
+///
 /// The rays and face samples run on `b` itself, so the UV trim curves their face
 /// classifications create stay on the B-rep, as upstream's `const` queries leave them.
 /// The samples' dithers come from one generator the call makes from the kernel's seed
@@ -2045,10 +2053,16 @@ fn is_inner_shell_rays(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> 
     // dithers take the next draws, in the order of `faceuses`
     let mut rng = k.seeded_rng();
     let (single, doubled) = ray_targets(b, faceuses)?;
+    // the first answer of a ray that starts on a sliver
+    let mut doubtful = None;
     for &source in faceuses {
         let source = b.faceuse(source)?;
         let (f, orientation) = (link(source.face, NO_FACE)?, source.orientation);
-        let mut points = face::points_in_face_drawing(k, b, f, samples, &mut rng)?.pv;
+        let drawn = face::points_in_face_drawing(k, b, f, samples, &mut rng);
+        let Some(drawn) = or_held(drawn, doubtful)? else {
+            continue;
+        };
+        let mut points = drawn.pv;
         if orientation == OrientType::Opposite {
             for pair in points.chunks_exact_mut(2) {
                 if let Some(normal) = pair.get_mut(1) {
@@ -2060,19 +2074,39 @@ fn is_inner_shell_rays(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> 
             let (Some(&origin), Some(&direction)) = (pair.first(), pair.get(1)) else {
                 continue;
             };
-            let mut count = ray_count(&ray_hits(k, b, &single, &mut caches, origin, direction)?);
+            let hits = ray_hits(k, b, &single, f, &mut caches, origin, direction);
+            let Some((hits, on_sliver)) = or_held(hits, doubtful)? else {
+                continue;
+            };
+            let mut count = ray_count(&hits);
             if count.decides().is_some() && !doubled.is_empty() {
-                let twice = ray_hits(k, b, &doubled, &mut caches, origin, direction)?;
+                let twice = ray_hits(k, b, &doubled, f, &mut caches, origin, direction);
+                let Some((twice, _)) = or_held(twice, doubtful)? else {
+                    continue;
+                };
                 if ray_count(&twice) == RayCount::Abandoned {
                     count = RayCount::Abandoned;
                 }
             }
             if let Some(inner) = rays.ray(count) {
-                return Ok(inner);
+                if !on_sliver {
+                    return Ok(inner);
+                }
+                doubtful = doubtful.or(Some(inner));
             }
         }
     }
-    rays.after_samples()
+    doubtful.map_or_else(|| rays.after_samples(), Ok)
+}
+
+/// `asked`, or `None` where it failed (not for a cancel) with an answer of a sliver's ray `held`:
+/// that answer stands, as it did when the ray that gave it was the last one asked.
+fn or_held<T>(asked: Result<T>, held: Option<bool>) -> Result<Option<T>> {
+    match asked {
+        Ok(got) => Ok(Some(got)),
+        Err(e) if held.is_some() && !e.is_cancelled() => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// A target face's tolerance and the hits on it of a ray of [`is_inner_shell`]: each its line
@@ -2099,28 +2133,44 @@ fn ray_targets(b: &Brep, faceuses: &[FaceuseId]) -> Result<(Vec<FaceId>, Vec<Fac
         .partition(|f| odd.get(f).copied().unwrap_or(false)))
 }
 
+/// How close to a ray's start, in tolerances of the face hit, another face makes the start one
+/// on a sliver ([`is_inner_shell`]). Wide on purpose: such a ray is only asked last.
+pub(crate) const NEAR_START: f64 = 100.0;
+
 /// Each face's tolerance and the hits on it of the line through `origin` along `direction`
-/// ([`line_parameters`]); a face whose intersection fails is skipped, as upstream.
+/// ([`line_parameters`]); a face whose intersection fails is skipped, as upstream. Also whether
+/// `origin`, a point of `source`, stands on a sliver: another face is hit within [`NEAR_START`]
+/// of its tolerances, on either side, or `source` itself is not hit there.
 fn ray_hits(
     k: &Kernel,
     b: &mut Brep,
     targets: &[FaceId],
+    source: FaceId,
     caches: &mut BTreeMap<FaceId, HeldSolveCache<RaySurface>>,
     origin: Vec3,
     direction: Vec3,
-) -> Result<Vec<FaceHits>> {
+) -> Result<(Vec<FaceHits>, bool)> {
     let mut faces = Vec::new();
+    let (mut on_source, mut near_another) = (!targets.contains(&source), false);
     for &f in targets {
         let tol = b.face(f)?.tolerance;
         let held = caches.entry(f).or_default();
         k.work_counters.add_inner_shell_ray_solve();
         match line_parameters(k, b, f, held, origin, direction) {
-            Ok(parameters) => faces.push((tol, parameters)),
+            Ok(parameters) => {
+                let near = parameters.iter().any(|&(t, _)| t.abs() <= NEAR_START * tol);
+                if f == source {
+                    on_source |= near;
+                } else {
+                    near_another |= near;
+                }
+                faces.push((tol, parameters));
+            }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => (),
         }
     }
-    Ok(faces)
+    Ok((faces, near_another || !on_source))
 }
 
 /// What one ray of [`is_inner_shell`] counts.

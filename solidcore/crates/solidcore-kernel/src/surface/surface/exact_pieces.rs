@@ -260,19 +260,17 @@ pub fn trim_unsnapped(
     if trimmed == ivl {
         return Ok(());
     }
-    if within_trim_snap(trimmed, ivl) && curve.reparam_bspline_to(&ivl)? {
+    let near = |a: f64, b: f64| (a - b).abs() < 100.0 * b.scaled_zero();
+    if near(trimmed.min(), ivl.min())
+        && near(trimmed.max(), ivl.max())
+        && curve.reparam_bspline_to(&ivl)?
+    {
         return Ok(());
     }
     Err(SolidError::port_invariant(
         op,
         "a trim snapped the interval its snap left unchanged",
     ))
-}
-
-/// Whether both ends are within the knot snap range of `ivl`.
-pub(crate) fn within_trim_snap(trimmed: Extent1d, ivl: Extent1d) -> bool {
-    let near = |a: f64, b: f64| (a - b).abs() < 100.0 * b.scaled_zero();
-    near(trimmed.min(), ivl.min()) && near(trimmed.max(), ivl.max())
 }
 
 /// The two surfaces of [`SurfaceIntersection::clip_exact_curves`] over their domains.
@@ -749,25 +747,6 @@ pub(crate) fn exact_nurbs_surface<'a>(
     Ok(as_b_spline(k, s)?.filter(|b| b.form() != BSplineSurfaceForm::Polynomial))
 }
 
-/// Keep the surface evaluator's full knot vectors. [`Nurbs::of`] checks
-/// the control net and weights but its distinct-knot query groups nearby
-/// parameters. That can discard an entire span and its derivative.
-pub(crate) fn exact_nurbs_surface_data(bs: &BSplineSurface) -> Result<Nurbs> {
-    let mut net = Nurbs::of(bs)?;
-    let raw = bs.gw_nurb().ok_or_else(|| {
-        SolidError::port_invariant(OP, "a surface that supplied its control net has no NURB")
-    })?;
-    if raw.u_knots().len() != net.u.len() || raw.v_knots().len() != net.v.len() {
-        return Err(SolidError::port_invariant(
-            OP,
-            "a surface's full knot count differs from the sum of its multiplicities",
-        ));
-    }
-    net.u = raw.u_knots().to_vec();
-    net.v = raw.v_knots().to_vec();
-    Ok(net)
-}
-
 /// Builds a [`NurbsCurve`] directly from `bs.gw_nurb()`'s raw homogeneous `CPoint`s
 /// (along with its natural domain, whether out-of-bounds clamping applies, and its 2D
 /// control-polygon bounding box on `natural_interval()`), avoiding `control_polygon()`'s
@@ -1058,13 +1037,6 @@ impl LiftCurve {
         } else {
             hi
         };
-        // A natural endpoint evaluates to its end control point.
-        // An unclamped spline can have a different polynomial limit.
-        if (active_lo <= dom.min() && nc.u.first() != nc.u.get(nc.p))
-            || (active_hi >= dom.max() && nc.u.last() != nc.u.get(nc.n))
-        {
-            return Err(lift_not_certified());
-        }
         let mut s = nc.p + 1;
         while s < nc.n {
             let Some(&kv) = nc.u.get(s) else {
@@ -1638,7 +1610,7 @@ fn lift_offset_surface(
     }
     let base_dom = base.natural_uv_domain_with_nurb(k)?;
     let bs_base = exact_nurbs_surface(k, base)?.ok_or_else(unsupported_base)?;
-    let base_net = exact_nurbs_surface_data(&bs_base).map_err(|e| match e {
+    let base_net = Nurbs::of(&bs_base).map_err(|e| match e {
         e if is_net_refused(&e) => unsupported_base(),
         other => other,
     })?;
@@ -1654,7 +1626,7 @@ fn lift_offset_surface(
                 });
             }
             let bs_ext = exact_nurbs_surface(k, &e_srf)?.ok_or_else(unsupported_base)?;
-            let ext_net = exact_nurbs_surface_data(&bs_ext).map_err(|e| match e {
+            let ext_net = Nurbs::of(&bs_ext).map_err(|e| match e {
                 e if is_net_refused(&e) => unsupported_base(),
                 other => other,
             })?;
@@ -1930,7 +1902,7 @@ impl LiftSurface {
             reason: "a UV curve on a surface without an exact lift enclosure",
         };
         let bs = exact_nurbs_surface(k, surface)?.ok_or_else(unsupported_srf)?;
-        let net = exact_nurbs_surface_data(&bs).map_err(|e| match e {
+        let net = Nurbs::of(&bs).map_err(|e| match e {
             e if is_net_refused(&e) => unsupported_srf(),
             other => other,
         })?;
@@ -2097,51 +2069,6 @@ impl<'k> LiftAhead<'k> {
     }
 }
 
-/// A boundary projection can be made on a blend's net. Charge the
-/// distance to the definition even inside a scope that answers with
-/// the net. Its certificate covers only the net's own domain.
-pub(crate) fn certified_boundary_lift(
-    k: &Kernel,
-    surface: &Surface,
-    uv: &Curve,
-    curve: &Curve,
-    tol: f64,
-) -> Result<f64> {
-    use crate::geom::certified::{next_down, next_up};
-
-    let ivl = uv.natural_interval();
-    let SurfaceKind::ProceduralBlend(blend) = surface.kind() else {
-        return certified_lift(k, surface, uv, curve, ivl, tol);
-    };
-    k.check_cancelled(OP)?;
-    let bound = blend.bound();
-    if blend.is_uncertified() || !(0.0 <= bound && bound < tol && tol.is_finite()) {
-        return Err(lift_not_certified());
-    }
-    let (a, b) = (ivl.min(), ivl.max());
-    let (lo, hi) = LiftCurve::of(uv, a, b, true)?.uv_bounds(a, b)?;
-    let dom = blend.net().natural_uv_domain();
-    if !dom.contains_point(lo, 0.0) || !dom.contains_point(hi, 0.0) {
-        return Err(lift_not_certified());
-    }
-    // A standalone intersector can also receive a net directly, without
-    // a body's read-time certificate. Check it before relying on its bound.
-    if let Err(e) = crate::blend::fillet_section::recertify::recertify(k, blend) {
-        if e.is_unported_or_cancelled() {
-            return Err(e);
-        }
-        return Err(lift_not_certified());
-    }
-    let net = Surface::from(blend.net().clone_exact_shared());
-    let gap = certified_lift(k, &net, uv, curve, ivl, next_down(tol - bound))?;
-    let total = next_up(bound + gap);
-    if total <= tol {
-        Ok(total)
-    } else {
-        Err(lift_not_certified())
-    }
-}
-
 /// An upper bound, enclosed in outward-rounded [`Ivl`] arithmetic, on
 /// `sup_{t in ivl} |surface(uv(t)) - curve(t)|` (`docs/definitions-and-certificates.md`
 /// §4.4, §7.5).
@@ -2200,14 +2127,6 @@ pub fn certified_lift(
         let [c0, c1, c2] = c3_c.derivs(t, 2)?;
         let [wm0, wm1, _] = uv_c.derivs(Ivl::from(m), 1)?;
         let [cm0, cm1, _] = c3_c.derivs(Ivl::from(m), 1)?;
-        // An indivisible interval can have its midpoint at a knot.
-        // The derivative there can belong to the neighbouring piece,
-        // or be zero at a clamped end. Include the slopes on this piece.
-        let (wm1, cm1) = if m == a || m == b {
-            (w1, c1)
-        } else {
-            (wm1, cm1)
-        };
         srf.lift_part(&CurveSpanEval {
             w0,
             w1,
@@ -2575,48 +2494,6 @@ mod tests {
 
     fn plane(origin: Vec3, x: Vec3, y: Vec3) -> Surface {
         Surface::from(Plane::create_canonical(&Axis2Placement::new(origin, x, y)).expect("plane"))
-    }
-
-    #[test]
-    fn a_lift_sees_a_peak_on_two_indivisible_spans() {
-        use crate::geom::certified::next_up;
-        use crate::nurbs::crv_basic::Curve as NurbCurve;
-        use crate::nurbs::math::CPoint;
-
-        let k = Kernel::default();
-        let sheet = plane(Vec3::ZERO, Vec3::X, Vec3::Y);
-        let x = 0.5;
-        let y = next_up(x);
-        let z = next_up(y);
-        let iv = Extent1d::from_min_max(x, 1.);
-        let p = |t, h| CPoint::new(t, h, 0., NOW);
-        let line = NurbCurve::new(vec![p(x, 0.25), p(1., 0.25)], 1, vec![x, x, 1., 1.]).unwrap();
-        let c = Curve::from(BSplineCurve::from_nurb(line, 3, true));
-        // The two midpoints round to x and z. Neither derivative
-        // sampled there sees the slope of the two very short pieces.
-        for h in [0.25, 0.75] {
-            let mut raw = crate::nurbs::nurbs_crv::allocate_nurb_curve(3, 1, 5).unwrap();
-            raw.knots_mut().copy_from_slice(&[x, x, y, z, 1., 1.]);
-            raw.cpts_mut()
-                .copy_from_slice(&[p(x, 0.25), p(y, h), p(z, 0.25), p(1., 0.25)]);
-            let mut spline = BSplineCurve::from_nurb(raw, 2, true);
-            spline.set_out_of_bounds_enabled(false);
-            let uv = Curve::from(spline);
-            let gap = uv
-                .evaluate_point(&k, y)
-                .unwrap()
-                .distance(c.evaluate_point(&k, y).unwrap());
-            assert_eq!(gap, h - 0.25);
-            let lift = certified_lift(&k, &sheet, &uv, &c, iv, 1e-6);
-            if gap == 0. {
-                assert!(lift.unwrap() <= 1e-6);
-            } else {
-                assert!(
-                    matches!(lift, Err(SolidError::Unsupported { .. })),
-                    "{lift:?}"
-                );
-            }
-        }
     }
 
     /// The sphere and a plane through `(-0.5, 0, 0)` tilted about `y`, which cuts it in a

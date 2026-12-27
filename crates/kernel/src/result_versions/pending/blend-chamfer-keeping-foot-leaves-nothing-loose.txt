@@ -1,1 +1,0 @@
-blend: a chamfer asked to keep a step's foot leaves the material under whatever stands on what it takes off, and is not built that way where a piece would still come loose (#36506)

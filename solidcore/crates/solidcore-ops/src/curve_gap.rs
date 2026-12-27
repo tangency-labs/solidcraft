@@ -3,7 +3,8 @@
 //! ([`Body::curve_face_gap_bound`]) so applications name no kernel type for it, and the gap of a
 //! record pcurve from its edge's curve at equal parameters on a record face's surface
 //! ([`GapFace::same_parameter_gap`]), for an importer that sets an edge's tolerance before the
-//! body exists. Only the conversion and the call: the bound is the kernel's (for a line, the
+//! body exists, as [`state_pcurve_gaps`] does for a record whose pcurves lie off their edges.
+//! Only the conversion and the call: the bound is the kernel's (for a line, the
 //! kernel's bound on its end segment plus the kernel's bound on the segment's distance from it).
 
 use solidcore::blend::fillet_section::interval::Ivl;
@@ -17,8 +18,8 @@ use solidcore::surface::face_surface::{face_surface, FaceSurface};
 use solidcore::surface::from_parameters::from_parameters as surface_from_parameters;
 use solidcore::SolidError;
 use solidcore_record::brep::{
-    check_curve, check_curve2, check_interval, check_surface, Budget, Curve as Record, Curve2,
-    Surface,
+    check_curve, check_curve2, check_interval, check_surface, Brep, Budget, Curve as Record,
+    Curve2, Loop, Surface,
 };
 
 use crate::body::Body;
@@ -261,6 +262,143 @@ impl GapFace {
     }
 }
 
+/// The scale of [`state_pcurve_gaps`]'s proofs, as a fraction of the tolerance an edge holds: the
+/// proof does not tighten a bound to less than this above the gap
+/// ([`GapFace::same_parameter_gap`]'s `floor`), so a raised tolerance is a little above the gap.
+const STATED_GAP_FLOOR: f64 = 1e-2;
+
+/// `b` with each edge whose pcurve, lifted onto its face's surface, lies off the edge's curve past
+/// its tolerance given a proved bound of that gap as its tolerance, and each of the edge's two
+/// vertices raised to at least that tolerance: a record that states the gaps it has, such as a
+/// body an earlier version built and saved with them. The record check
+/// ([`crate::record_check::agreement`]) finds such an edge: it looks at the start, the middle and
+/// the end of each use. The bound is over the whole of the edge and over every use of it
+/// ([`GapFace::same_parameter_gap`], refined to a hundredth of the edge's tolerance), because the
+/// gap can be larger between the places the check looks at. A tolerance is only raised, never
+/// lowered (docs/validity-and-tolerances.md §8: a tolerance grows to a bound, never to a sample;
+/// §5.1: a vertex holds at least its edges' tolerance).
+///
+/// `Ok(Some(n))` where the record now agrees with its tolerances: `b` holds them, with `n` edges
+/// raised (0 where it agreed already). `Ok(None)`, with `b` as it was, where it cannot be made to:
+/// it disagrees in another way (a curve off its vertex, a pcurve on another period, a loop that
+/// runs the wrong way, a point that does not evaluate); an edge's gap has no proved bound (a face
+/// whose trims the kernel builds itself, a gap the kernel does not enclose) or one past `most` mm;
+/// a vertex would reach its limit, `LARGE_SMALL_SIZE_RATIO` times the least tolerance the record
+/// states (the body's, as the kernel takes it), at which the kernel's check takes a vertex only
+/// where it proves its ball clear (`SmBrep` Test #82); or a raised edge is found off again.
+///
+/// # Errors
+/// [`Error::Argument`] for a `most` that is not finite and positive, and for a record the gap's
+/// proof does not take ([`GapFace::new`], [`GapFace::same_parameter_gap`]); the kernel's error
+/// otherwise (a cancel).
+pub fn state_pcurve_gaps(b: &mut Brep, most: f64) -> Result<Option<usize>> {
+    use crate::record_check::{agreement, Mismatch, Problem, Record as At};
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
+    if !(most.is_finite() && most > 0.0) {
+        return Err(Error::Argument);
+    }
+    let least = b
+        .edges
+        .iter()
+        .map(|e| e.tolerance)
+        .chain(b.vertices.iter().map(|v| v.tolerance))
+        .fold(b.tolerance, f64::min);
+    // (rounded down: rounding never lets a vertex past it)
+    let limit = (Ivl::from(solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO) * Ivl::from(least)).lo;
+    let mut stated = b.clone();
+    let mut raised = std::collections::BTreeSet::new();
+    loop {
+        let (face, r#loop, position) = match agreement(&stated) {
+            Ok(()) => break,
+            Err(Mismatch {
+                record:
+                    At::Use {
+                        face,
+                        r#loop,
+                        position,
+                    },
+                problem: Problem::Off { .. },
+            }) => (face, r#loop, position),
+            Err(_) => return Ok(None),
+        };
+        let edge = match stated
+            .faces
+            .get(face as usize)
+            .and_then(|f| f.loops.get(r#loop as usize))
+        {
+            Some(Loop::Edges { edges }) => edges.get(position as usize).map(|u| u.edge as usize),
+            _ => None,
+        };
+        // (an edge already raised holds every gap its bound encloses: one found off again has no
+        // tolerance this can give it)
+        let Some(edge) = edge.filter(|e| !raised.contains(e)) else {
+            return Ok(None);
+        };
+        let Some(gap) = edge_pcurve_gap(&stated, edge, most)? else {
+            return Ok(None);
+        };
+        let Some(e) = stated.edges.get_mut(edge) else {
+            return Ok(None);
+        };
+        e.tolerance = e.tolerance.max(gap);
+        let (tolerance, ends) = (e.tolerance, e.vertices);
+        for v in ends {
+            let Some(x) = stated.vertices.get_mut(v as usize) else {
+                return Ok(None);
+            };
+            if x.tolerance < tolerance {
+                if tolerance >= limit {
+                    return Ok(None);
+                }
+                x.tolerance = tolerance;
+            }
+        }
+        raised.insert(edge);
+    }
+    *b = stated;
+    Ok(Some(raised.len()))
+}
+
+/// A proved bound on the gap between edge `edge`'s curve and each of its uses' pcurves lifted
+/// onto their faces' surfaces, at equal parameters over the whole edge: the largest of its uses'
+/// ([`GapFace::same_parameter_gap`], refined to a hundredth of the edge's tolerance; a use whose
+/// gap is within that tolerance may answer any value up to it). `None` where a use's gap is not
+/// proved or is past `most` mm.
+fn edge_pcurve_gap(b: &Brep, edge: usize, most: f64) -> Result<Option<f64>> {
+    let Some(e) = b.edges.get(edge) else {
+        return Ok(None);
+    };
+    let mut largest = 0.0f64;
+    for u in &e.uses {
+        let Some(f) = b.faces.get(u.face as usize) else {
+            return Ok(None);
+        };
+        let pcurve = match f.loops.get(u.r#loop as usize) {
+            Some(Loop::Edges { edges }) => edges.get(u.position as usize).map(|x| &x.pcurve),
+            _ => None,
+        };
+        let Some(pcurve) = pcurve else {
+            return Ok(None);
+        };
+        let Some(face) = GapFace::new(f.parameters(), f.domain)? else {
+            return Ok(None);
+        };
+        let floor = (Ivl::from(STATED_GAP_FLOOR) * Ivl::from(e.tolerance)).lo;
+        let bound = face.same_parameter_gap(
+            e.parameters(),
+            e.interval,
+            pcurve,
+            floor,
+            [e.tolerance, most],
+        )?;
+        match bound {
+            Some(gap) if gap <= most => largest = largest.max(gap),
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(largest))
+}
+
 impl Body {
     /// A proved upper bound on the distance from `curve` over `interval` to the surface of record
     /// face `face` ([`solidcore::query::curve_surface_gap::curve_closed_face_gap_bound`]: a piece
@@ -293,6 +431,38 @@ impl Body {
         }
         read_body("curve_face_gap_bound", self, |k, b| {
             solidcore::query::curve_surface_gap::curve_closed_face_gap_bound(
+                k, b, f, &curve.0, interval, floor,
+            )
+        })
+    }
+
+    /// A proved upper bound on the distance from `curve` over `interval` to the side of record
+    /// face `face`'s domain that the curve runs along
+    /// ([`solidcore::query::curve_surface_gap::curve_face_side_gap_bound`]); `None` when the
+    /// kernel does not enclose it. `floor` is as
+    /// [`curve_face_gap_bound`](Self::curve_face_gap_bound)'s. The body is only read.
+    ///
+    /// # Errors
+    /// As [`curve_face_gap_bound`](Self::curve_face_gap_bound).
+    pub fn curve_face_side_gap_bound(
+        &self,
+        order: &Order,
+        face: usize,
+        curve: &GapCurve,
+        interval: [f64; 2],
+        floor: f64,
+    ) -> Result<Option<f64>> {
+        let f = order::face(order, face)?;
+        if !(interval[0].is_finite()
+            && interval[1].is_finite()
+            && interval[0] < interval[1]
+            && floor.is_finite()
+            && floor >= 0.0)
+        {
+            return Err(Error::Argument);
+        }
+        read_body("curve_face_side_gap_bound", self, |k, b| {
+            solidcore::query::curve_surface_gap::curve_face_side_gap_bound(
                 k, b, f, &curve.0, interval, floor,
             )
         })

@@ -30,6 +30,8 @@
 
 use cad_geom::det::DetMath;
 
+pub(crate) mod auto_marks;
+
 mod centre_ends;
 mod detail_region;
 pub(crate) mod text_snap;
@@ -130,7 +132,7 @@ const MAX_POINTS: usize = 1 << 22;
 /// How far from a mark's true path its flattened lines may stray, in physical pixels.
 const TOLERANCE_PX: f64 = 0.2;
 /// How close the pointer must come to an object's box to be over it, in points.
-const HOVER_BAND: f64 = 6.0;
+pub(crate) const HOVER_BAND: f64 = 6.0;
 /// The paper's corner radius on screen, in points: very slight (D29).
 const PAPER_CORNER: u8 = 4;
 
@@ -315,6 +317,8 @@ pub struct Page {
     /// The sheet's pictures' pixels on the GPU: they change apart from the marks, as each is drawn.
     pictures: PictureTextures,
     view_tools: view_tools::State,
+    /// The automatic centre marks and lines the last frame drew, and the one picked (#34859).
+    auto_marks: auto_marks::State,
     /// The object under the pointer on the last frame, as the selection names it: what a
     /// right-click's menu is about.
     hover: Option<solidcraft_engine::Sel>,
@@ -346,6 +350,7 @@ impl Default for Page {
             marks: None,
             pictures: PictureTextures::default(),
             view_tools: Default::default(),
+            auto_marks: Default::default(),
             hover: None,
             parts_list: None,
             drawn_at: None,
@@ -535,7 +540,23 @@ pub fn fit(app: &mut SolveApp) {
 
 /// Clear the selected view or cancel its drag.
 pub(crate) fn clear_view_selection(app: &mut SolveApp) -> bool {
-    view_tools::clear(app)
+    view_tools::clear(app) || auto_marks::clear(app)
+}
+
+/// The automatic centre mark or line under screen point `at` on the sheet the last frame drew,
+/// inside its view: `None` where something placed on the view is under the pointer (#34859).
+pub(crate) fn auto_mark_under(app: &SolveApp, at: Pos2) -> Option<drawing_scene::AutoMarkState> {
+    let (_, on_screen) = app.drawing_workspace.page.drawn_at?;
+    let over_placed = match &app.drawing_workspace.page.hover {
+        Some(solidcraft_engine::Sel::Drawing { object, .. }) => {
+            app.session.drawing(drawing_scene::CMD).ok().is_none_or(|drawing| drawing.view(*object).is_none())
+        }
+        _ => false,
+    };
+    if over_placed {
+        return None;
+    }
+    auto_marks::at(app, on_screen.paper(at), on_screen)
 }
 
 /// The sheet's selected drawing view, shared by every camera that shows that sheet.
@@ -768,6 +789,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             return true;
         }
     };
+    auto_marks::keep(app, view.auto_marks.clone());
     // A view worked out beside the window, or text waiting for its font: look again soon.
     if working || view.waiting_for_fonts {
         ui.ctx().request_repaint_after(Duration::from_millis(16));
@@ -997,6 +1019,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let selected_balloon = view_tools::sole_selected_balloon(app, &drawing);
     let hovered_balloon_tip = hover_screen.filter(|_| !placing).and_then(|p| view_tools::balloon_tip_at(&view.balloons, selected_balloon, p, at));
     let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale)).or(annotation);
+    // An automatic centre mark or line lights under the pointer inside its view, not over what sits on it.
+    let hovered_mark = hover
+        .filter(|_| owns_tools && !placing && hovered_balloon_tip.is_none() && hit.is_none_or(|hit| hit.kind == ObjectKind::View))
+        .and_then(|p| auto_marks::at(app, p, at));
     let hovered_object = hovered_balloon_tip.map(|(id, _)| id).or_else(|| hit.map(|hit| hit.object));
     app.drawing_workspace.page.hover =
         hovered_object.filter(|object| drawing.has_object(*object)).map(|object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object });
@@ -1074,6 +1100,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
     }
+    auto_marks::paint_lit(app, &painter, at, hovered_mark.as_ref());
     for (r, text, colour, view) in state_words {
         say(&painter, r, text, colour, view);
     }
@@ -1191,6 +1218,7 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::DrawingBorder => "drawing_border",
         ObjectKind::FeatureFrame => "feature_frame",
         ObjectKind::DatumFeature => "datum_feature",
+        ObjectKind::WeldAnnotation => "weld_annotation",
         ObjectKind::Provenance => "provenance",
     }
 }
@@ -1438,6 +1466,8 @@ pub(crate) struct Marks {
     /// [`Marks::lit_before`] keeps highlights: a drag's dimensions left out of the sheet keep the ink
     /// with them aside, and it is shown again, not made again, once the drag ends with nothing moved.
     ink_before: std::sync::Mutex<Vec<KeptInk>>,
+    /// The GPU's last picture of the whole sheet, for a zoom ([`WholePicture`]).
+    whole: std::sync::Mutex<Option<WholePicture>>,
     /// What a sheet drag moves, kept the same way ([`Marks::paint_dragged`]): the frames after the
     /// first move the same meshes as far as the drag has gone (#30731).
     dragged: std::sync::Mutex<Option<KeptInk>>,
@@ -1517,6 +1547,14 @@ impl InkKey {
                 == (&other.only, &other.except, &other.scale, &other.colours, &other.ppp, &other.options, &other.tessellated, &other.pen)
     }
 
+    /// Whether `other` is this ink at another scale: the same marks in the same colours and line widths,
+    /// wherever the sheet lies ([`InkKey::phase`]).
+    fn zoomed_from(&self, other: &InkKey) -> bool {
+        let InkKey { only, except, scale: _, colours, ppp, options, tessellated, phase: _, pen } = self;
+        (only, except, colours, ppp, options, tessellated, pen)
+            == (&other.only, &other.except, &other.colours, &other.ppp, &other.options, &other.tessellated, &other.pen)
+    }
+
     /// Whether `other` is ink of the same size and colours, whichever marks it holds. Every field
     /// is named, so a new one has to be placed here or with [`InkKey::only`].
     fn looks_like(&self, other: &InkKey) -> bool {
@@ -1584,6 +1622,33 @@ struct KeptInk {
     /// Whether the GPU took no picture of it on the last frame, so its meshes were painted: a pan
     /// then makes them again at each place within a pixel, as it never waits for a rest.
     refused: bool,
+    /// The scale (its bits) the sheet was last shown at, and when that last changed, by the window's clock.
+    zoomed: (u64, f64),
+    /// The size of the canvas it was last shown on at its own scale: a sheet fitted to a canvas changes scale
+    /// with the canvas's size, and that isn't a zoom.
+    canvas: egui::Vec2,
+}
+
+/// How long the scale stays as it is before a sheet shown as a stretched picture is drawn sharp again, in
+/// seconds (#37713).
+const ZOOM_REST: f64 = 0.08;
+
+/// The scales a picture is stretched to, as parts of its own: past them it would show as blocks, or lose thin
+/// lines, and the sheet's ink is drawn again.
+const STRETCH: std::ops::RangeInclusive<f64> = 0.4..=4.0;
+/// [`STRETCH`] for the picture of the whole sheet, coarser round a sharp one than nothing there at all.
+const STRETCH_WHOLE: std::ops::RangeInclusive<f64> = 0.4..=16.0;
+
+/// The most pixels of a picture of the whole sheet kept beside a sharper one of a part of it: 16 MiB.
+const WHOLE_PIXELS: usize = 1 << 22;
+
+/// The GPU's picture of all of the sheet's ink, kept when the sheet zooms in past it: a zoom out shows it
+/// where the sharper picture of a part doesn't reach (#37713). It was drawn to be shown, so it costs nothing
+/// to make; without one, as after an edit made zoomed in, the sheet's ink is drawn again there.
+struct WholePicture {
+    key: InkKey,
+    made_at: OnScreen,
+    picture: InkPicture,
 }
 
 /// How long a sheet drawn as the GPU's picture rests before its picture is drawn again at the
@@ -1808,6 +1873,19 @@ impl Marks {
     }
 
     fn build(scene: &Scene, generation: u64, tolerance: f64, detail: bool, previous: Option<Self>) -> Self {
+        // The same drawing with its curves cut finer or coarser, as a zoom asks: its last pictures still show
+        // it, stretched, until it rests. The ink they come with is never this one's, as the scale it was made
+        // at asks for the other fineness.
+        let pictures = match &previous {
+            Some(marks) if marks.generation == generation && marks.tolerance != tolerance && marks.detail == detail && marks.error.is_none() => {
+                let take = |ink: Option<KeptInk>| ink.filter(|ink| ink.picture.is_some());
+                (marks.ink.lock().ok().and_then(|mut ink| take(ink.take())), marks.whole.lock().ok().and_then(|mut whole| whole.take()))
+            }
+            Some(marks) if marks.generation == generation && marks.detail == detail => {
+                (None, marks.whole.lock().ok().and_then(|mut whole| whole.take()))
+            }
+            _ => (None, None),
+        };
         let previous = previous.filter(|marks| marks.tolerance == tolerance && marks.detail == detail && marks.error.is_none());
         // Which groups draw what they drew before, and the sheet's ink kept for them then.
         let same = previous.as_ref().map(|marks| unchanged(marks, scene)).unwrap_or_default();
@@ -1822,7 +1900,8 @@ impl Marks {
             groups: Vec::new(),
             source: None,
             error: None,
-            ink: Default::default(),
+            ink: std::sync::Mutex::new(pictures.0),
+            whole: std::sync::Mutex::new(pictures.1),
             ink_before: Default::default(),
             dragged: Default::default(),
             dragged_more: Default::default(),
@@ -1899,6 +1978,10 @@ impl Marks {
         // Ink that has only moved within a pixel is left to `paint_kept`: a GPU picture of it stays
         // while the sheet pans.
         let key = InkKey::new(painter, at, colours, ppp, None, except, KeptAs::Meshes);
+        if gpu.is_some_and(|gpu| self.paint_stretched(&mut kept, painter, at, &key, ppp, gpu)) {
+            return;
+        }
+        self.keep_whole(&mut kept, &key, ppp);
         let only_moved = kept.as_ref().is_some_and(|ink| ink.key.moved_from(&key));
         if !only_moved && let Ok(mut before) = self.ink_before.lock() {
             reuse_kept(&mut kept, &mut before, &key);
@@ -1907,6 +1990,100 @@ impl Marks {
             }
         }
         self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, except, false, KeptAs::Meshes, gpu);
+    }
+
+    /// While the sheet zooms, paints the GPU's last picture of its ink stretched to the scale `at` has now,
+    /// so a step of the wheel sends a few corners rather than making every line again (#37713). The first
+    /// frame [`ZOOM_REST`] after the last change of scale draws the ink sharp, as [`Marks::paint_kept`] does.
+    /// Where the picture doesn't reach, the picture of the whole sheet shows ([`WholePicture`]). False,
+    /// painting nothing, when the sheet isn't zooming, a canvas of another size is what changed its scale, or its
+    /// pictures don't hold all the ink on screen.
+    fn paint_stretched(
+        &self,
+        kept: &mut Option<KeptInk>,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        key: &InkKey,
+        ppp: f32,
+        gpu: &crate::gpu::mesh_picture::MeshPictures,
+    ) -> bool {
+        let Some(ink) = kept.as_mut() else { return false };
+        let now = painter.ctx().input(|i| i.time);
+        if ink.zoomed.0 != key.scale {
+            ink.zoomed = (key.scale, now);
+        }
+        let canvas = painter.clip_rect().size();
+        if ink.key.scale == key.scale {
+            ink.canvas = canvas;
+            return false;
+        }
+        if ink.canvas != canvas || !ink.key.zoomed_from(key) || now - ink.zoomed.1 >= ZOOM_REST {
+            return false;
+        }
+        let Some(bounds) = ink.runs.iter().map(|run| run.area).reduce(|a, b| a.union(b)) else { return false };
+        let moved = |from: &OnScreen, area: Rect| Rect::from_two_pos(at.screen(from.paper(area.min)), at.screen(from.paper(area.max)));
+        let need = moved(&ink.made_at, bounds).intersect(painter.clip_rect());
+        // Where a picture made at `from` lies now, while it is this maker's, drawn, and not stretched too far.
+        let shown = |picture: &InkPicture, from: &OnScreen, stretch: &std::ops::RangeInclusive<f64>| {
+            let usable = picture.texture.shown_by(Some(gpu)) && stretch.contains(&(at.scale / from.scale));
+            usable.then(|| moved(from, picture_area(picture.origin, picture.size, ppp)))
+        };
+        let near = ink.picture.as_ref().and_then(|picture| Some((picture.texture.id(), shown(picture, &ink.made_at, &STRETCH)?)));
+        // A hair of a pixel's rounding between the two placings of one edge is no gap.
+        let covers = |area: Rect| area.expand(0.5 / ppp).contains_rect(need);
+        let whole = self.whole.lock().ok();
+        let whole = whole.as_deref().and_then(Option::as_ref).filter(|whole| whole.key.zoomed_from(key) && key.except.is_empty());
+        let far = whole.and_then(|whole| Some((whole.picture.texture.id(), shown(&whole.picture, &whole.made_at, &STRETCH_WHOLE)?)));
+        let (sharp, soft) = match (near, far) {
+            (Some(near), _) if covers(near.1) => (Some(near), None),
+            (near, Some(far)) if covers(far.1) => (near, Some(far)),
+            _ => return false,
+        };
+        let paint = |(texture, area): (egui::TextureId, Rect), part: Rect| {
+            let part = part.intersect(area);
+            if part.is_positive() {
+                let picture = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                let mut mesh = egui::Mesh::with_texture(texture);
+                mesh.add_rect_with_uv(part, egui::emath::RectTransform::from_to(area, picture).transform_rect(part), WHITE);
+                painter.add(egui::Shape::mesh(mesh));
+            }
+        };
+        if let Some(sharp) = sharp {
+            paint(sharp, sharp.1);
+        }
+        if let Some(soft) = soft {
+            // Round the sharper picture, never under it: a line blended twice would show darker.
+            let hole = sharp.map_or(Rect::NOTHING, |(_, area)| area.intersect(soft.1));
+            if hole.is_positive() {
+                let Rect { min, max } = soft.1;
+                paint(soft, Rect::from_min_max(min, Pos2::new(max.x, hole.min.y)));
+                paint(soft, Rect::from_min_max(Pos2::new(min.x, hole.max.y), max));
+                paint(soft, Rect::from_min_max(Pos2::new(min.x, hole.min.y), Pos2::new(hole.min.x, hole.max.y)));
+                paint(soft, Rect::from_min_max(Pos2::new(hole.max.x, hole.min.y), Pos2::new(max.x, hole.max.y)));
+            } else {
+                paint(soft, soft.1);
+            }
+        }
+        painter.ctx().request_repaint_after(Duration::from_secs_f64(ZOOM_REST));
+        true
+    }
+
+    /// Before `kept` is drawn at another scale (`key`), keeps its GPU picture as the sheet's whole one when it
+    /// holds all of the sheet's ink ([`WholePicture`]).
+    fn keep_whole(&self, kept: &mut Option<KeptInk>, key: &InkKey, ppp: f32) {
+        let Some(ink) = kept.as_mut().filter(|ink| ink.key.scale != key.scale && ink.key.except.is_empty()) else { return };
+        let bounds = ink.runs.iter().map(|run| run.area).reduce(|a, b| a.union(b));
+        let whole = |picture: &InkPicture| {
+            matches!(&picture.texture, PictureTexture::Gpu(gpu) if gpu.landed())
+                && picture.size[0].saturating_mul(picture.size[1]) <= WHOLE_PIXELS
+                && bounds.is_some_and(|bounds| picture_area(picture.origin, picture.size, ppp).contains_rect(bounds))
+        };
+        if ink.picture.as_ref().is_some_and(whole)
+            && let Some(picture) = ink.picture.take()
+            && let Ok(mut slot) = self.whole.lock()
+        {
+            *slot = Some(WholePicture { key: ink.key.clone(), made_at: ink.made_at, picture });
+        }
     }
 
     /// `ink` made over for `key` and these marks. `same` says whether group `g` draws the marks it
@@ -1942,7 +2119,17 @@ impl Marks {
             })
             .collect();
         let runs = self.ink_runs(kept, &ink.made_at, ppp, only, &key.except, false);
-        Some(KeptInk { key: key.clone(), made_at: ink.made_at, runs, meshes: ink.meshes.clone(), picture: None, moved: ink.moved, refused: false })
+        Some(KeptInk {
+            key: key.clone(),
+            made_at: ink.made_at,
+            runs,
+            meshes: ink.meshes.clone(),
+            picture: None,
+            moved: ink.moved,
+            refused: false,
+            zoomed: ink.zoomed,
+            canvas: ink.canvas,
+        })
     }
 
     /// Whether any group `only` picks (any group without it) holds a picture. Pictures are painted
@@ -1989,7 +2176,9 @@ impl Marks {
             painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(PHASE_REST));
         } else if kept.as_ref().is_none_or(|ink| ink.key != key) {
             let runs = self.ink_runs(Vec::new(), at, ppp, only, except, skip_callouts);
-            *kept = Some(KeptInk { runs, key, made_at: *at, meshes: Vec::new(), picture: None, moved: (origin, now), refused: false });
+            let (zoomed, canvas) = ((key.scale, now), painter.clip_rect().size());
+            *kept =
+                Some(KeptInk { runs, key, made_at: *at, meshes: Vec::new(), picture: None, moved: (origin, now), refused: false, zoomed, canvas });
         }
         let Some(ink) = kept.as_mut() else { return };
         compact(ink);
