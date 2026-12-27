@@ -2880,6 +2880,7 @@ impl OffsetExecutive {
                 Held::None => {}
             }
         }
+        let at_edges = crate::topology::vertex::edges(original, v0, None)?;
         // Second pass: non-planar offset faces at `original_vertex` that hold both ends.
         for g in bp1::faces(b, None)? {
             if g == f {
@@ -2890,6 +2891,10 @@ impl OffsetExecutive {
                 if eu::faceuse_face(original, fu)?.is_some_and(|o| at_vertex.contains(&o)) {
                     of_vertex = true;
                 }
+            }
+            // (solidcraft#39735) the round of an inside edge there whose faces' insets part
+            for e in self.edge_to_faces.firsts(g) {
+                of_vertex |= self.parted_edges.contains(&e) && at_edges.contains(&e);
             }
             if !of_vertex {
                 continue;
@@ -3016,7 +3021,6 @@ impl OffsetExecutive {
         // round tangent to the open face, between two curved walls: each wall's offset
         // ends on the wall's section by the step wall's plane, an arc no straight segment
         // spans). Last, so that a face use's plane or surface found above is still taken.
-        let at_edges = crate::topology::vertex::edges(original, v0, None)?;
         for g in bp1::faces(b, None)? {
             if g == f {
                 continue;
