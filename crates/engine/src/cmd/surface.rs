@@ -10884,6 +10884,7 @@ mod tests {
     /// refused, naming the longest that builds.
     #[test]
     fn extend_by_a_negative_distance_pulls_a_tube_s_rim_back() {
+        use cad_values::Vec3;
         let pi = std::f64::consts::PI;
         // the plane's axes, and the way it is extruded, x cross y
         let (o, x, y, z) =

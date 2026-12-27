@@ -367,23 +367,21 @@ mod tests {
     }
 
     /// A pick at a corner is equally near two edges: the trace names the one that moved, the first in
-    /// the face's loop order, not the first in the body's list. Here that list runs against the loop.
-    /// The square's edge moves off both its corners, so neither end recorded for it is left.
+    /// the face's loop order, not the first in the body's list. A square with a corner cut off lists
+    /// the cut's own edge last, though it lies between two others. The edge moves off both its
+    /// corners, so neither end recorded for it is left.
     #[test]
     fn a_pull_back_picked_at_a_corner_names_the_edge_moved() {
         let square = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
         let lines: Vec<Curve> = (0..4).map(|i| Curve::Line { start: square[i], end: square[(i + 1) % 4] }).collect();
-        let mut record = Brep::planar_faces(&lines).unwrap().to_native().unwrap();
-        record.edges.reverse();
-        for l in &mut record.faces[0].loops {
-            if let b::Loop::Edges { edges } = l {
-                for e in edges {
-                    e.edge = 3 - e.edge;
-                }
-            }
-        }
-        let sheet = Brep::from_record(&record, true).unwrap();
-        for corner in square {
+        let cut = Curve::Line { start: [12.0, 4.0, 0.0], end: [4.0, 12.0, 0.0] };
+        let sheet = Brep::planar_faces(&lines).unwrap().trim_by_dropped_curves(&[vec![cut]], &[[3.0, 3.0, 0.0]], 1e-3).unwrap();
+        let along = sheet.core().face_loops(&sheet.core().own_order(), 0).unwrap().concat();
+        assert_eq!(along.len(), 5);
+        assert!(!along.is_sorted(), "the list runs along the loop: {along:?}");
+        let corners: Vec<[f64; 3]> = sheet.to_native().unwrap().vertices.iter().map(|v| v.point).collect();
+        assert_eq!(corners.len(), 5);
+        for corner in corners {
             let run = Run::new();
             let out = run.within(|| sheet.shrink_sheet(&[corner], 1e-3, 1.0)).unwrap();
             let left = out.to_native().unwrap().vertices;
