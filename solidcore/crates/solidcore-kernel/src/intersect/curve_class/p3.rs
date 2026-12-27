@@ -140,6 +140,7 @@ use crate::intersect::point_class::{
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::math::gamma;
+use crate::nurbs::nurbs_crv::BezierArc;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
@@ -3333,6 +3334,11 @@ impl<'c> Pieces<'c> {
             hulls: curve.pieces(),
         }
     }
+
+    /// The piece over `interval` as one Bézier arc ([`CurvePieces::arc`]).
+    fn arc(&self, interval: &Extent1d) -> Option<BezierArc> {
+        self.hulls?.arc(interval)
+    }
 }
 
 /// Pieces of a curve on a surface's chord gap ([`crv_on_surf_tube`]) bisects before it
@@ -3520,6 +3526,57 @@ fn pieces_apart_bound(
     Ok(Some((c.rho + ends + e.rho) * (1.0 + gamma(3))))
 }
 
+/// Not upstream: a bound of the distance between a piece `c` of one curve and a piece `e` of
+/// another, each point of either to the point of the other at the same fraction of its interval
+/// (from the other end of `e` where `reversed`), both pieces Bézier arcs of one degree. Where the
+/// two are the same curve, or nearly, it is their control points' distance, however far the arcs
+/// bend from their chords, which is all [`pieces_apart_bound`] can tell.
+///
+/// With the control points `P_i`, `Q_i`, the weights `w_i`, `v_i` (positive) and the Bernstein
+/// functions `B_i`, the two points are `Σ λ_i P_i` and `Σ μ_i Q_i`, `λ_i = w_i B_i / Σ w_j B_j` and
+/// `μ_i = v_i B_i / Σ v_j B_j`, each summing to 1. Their difference is
+/// `Σ λ_i (P_i - Q_i) + Σ (λ_i - μ_i) (Q_i - Q_0)`. The first sum is at most the largest
+/// `|P_i - Q_i|`. With `r_i = w_i / v_i` between `r` and `R`, `λ_i / μ_i = r_i / Σ μ_j r_j` is
+/// between `r / R` and `R / r`, so `|λ_i - μ_i| ≤ μ_i (R / r - 1)` and the second sum is at most
+/// `R / r - 1` times the largest `|Q_i - Q_0|`. Each computed point is within twice its
+/// coordinates' error of the exact one, each weight within its own; the few rounded operations are
+/// covered by `gamma(8)`. `None` for arcs of two degrees, a weight that may not be positive or a
+/// value that is not finite.
+fn arcs_apart_bound(c: &BezierArc, e: &BezierArc, reversed: bool) -> Option<f64> {
+    if c.points.len() != e.points.len() {
+        return None;
+    }
+    let mut theirs = e.points.clone();
+    if reversed {
+        theirs.reverse();
+    }
+    let &(q0, _) = theirs.first()?;
+    let (mut gap, mut spread) = (0.0_f64, 0.0_f64);
+    let (mut least, mut most) = (f64::INFINITY, 0.0_f64);
+    for (&(p, w), &(q, v)) in c.points.iter().zip(&theirs) {
+        let (apart, from_first) = (
+            segment_distance_bound(p, q, q),
+            segment_distance_bound(q, q0, q0),
+        );
+        // written so that a NaN refuses
+        if !(w > c.weight_slack
+            && v > e.weight_slack
+            && apart.is_finite()
+            && from_first.is_finite())
+        {
+            return None;
+        }
+        gap = gap.max(apart);
+        spread = spread.max(from_first);
+        least = least.min((w - c.weight_slack) / (v + e.weight_slack));
+        most = most.max((w + c.weight_slack) / (v - e.weight_slack));
+    }
+    let skew = most / least * (1.0 + gamma(8)) - 1.0;
+    let bound =
+        (gap + 2.0 * (c.slack + e.slack) + skew * (spread + 4.0 * e.slack)) * (1.0 + gamma(8));
+    bound.is_finite().then_some(bound)
+}
+
 /// Pieces [`curve_runs_along`] bounds before it refuses.
 const RUN_ALONG_PIECES: usize = 1024;
 
@@ -3556,8 +3613,41 @@ pub(crate) fn curve_runs_along(
     other_interval: &Extent1d,
     tol: f64,
 ) -> Result<bool> {
-    let reversed = runs_reversed(k, curve, interval, other, other_interval)?;
-    curve_runs_along_way(k, curve, interval, other, other_interval, reversed, tol)
+    runs_along(
+        k,
+        (curve, interval),
+        (other, other_interval),
+        Proof::Tubes,
+        tol,
+    )
+}
+
+/// What proves a pair of pieces near each other in [`curve_runs_along_way`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// Their enclosures about their chords ([`pieces_apart_bound`]), or their circles
+    /// ([`CoplanarCircles`]).
+    Tubes,
+    /// Those, or their control points ([`arcs_apart_bound`]). A long bent curve and a copy of it,
+    /// which take the tubes more than [`RUN_ALONG_PIECES`] pieces, take a few for each knot span.
+    /// Only [`curve_within_edges`] asks for it, so that every other answer is as it was.
+    ControlPoints,
+}
+
+/// [`curve_runs_along`] with the proof given.
+///
+/// # Errors
+///
+/// Those of [`curve_runs_along`].
+fn runs_along(
+    k: &Kernel,
+    curve: (&Curve, &Extent1d),
+    other: (&Curve, &Extent1d),
+    proof: Proof,
+    tol: f64,
+) -> Result<bool> {
+    let reversed = runs_reversed(k, curve, other)?;
+    curve_runs_along_way(k, curve, other, reversed, proof, tol)
 }
 
 /// Whether the start of `curve` over `interval` is nearer the end of `other` over
@@ -3569,10 +3659,8 @@ pub(crate) fn curve_runs_along(
 /// Those of the evaluations.
 fn runs_reversed(
     k: &Kernel,
-    curve: &Curve,
-    interval: &Extent1d,
-    other: &Curve,
-    other_interval: &Extent1d,
+    (curve, interval): (&Curve, &Extent1d),
+    (other, other_interval): (&Curve, &Extent1d),
 ) -> Result<bool> {
     let start = curve.evaluate_point(k, interval.min())?;
     let to_end = start.distance(other.evaluate_point(k, other_interval.max())?);
@@ -3580,19 +3668,18 @@ fn runs_reversed(
     Ok(to_end < to_start)
 }
 
-/// [`curve_runs_along`] with the way the two run given: the start of `curve` paired with the
-/// end of `other` where `reversed`, else with its start.
+/// [`curve_runs_along`] with the way the two run and the proof given: the start of `curve`
+/// paired with the end of `other` where `reversed`, else with its start.
 ///
 /// # Errors
 ///
 /// Those of [`curve_runs_along`].
 fn curve_runs_along_way(
     k: &Kernel,
-    curve: &Curve,
-    interval: &Extent1d,
-    other: &Curve,
-    other_interval: &Extent1d,
+    (curve, interval): (&Curve, &Extent1d),
+    (other, other_interval): (&Curve, &Extent1d),
     reversed: bool,
+    proof: Proof,
     tol: f64,
 ) -> Result<bool> {
     let (t0, t1) = (interval.min(), interval.max());
@@ -3611,6 +3698,12 @@ fn curve_runs_along_way(
                 .get_or_insert_with(|| CoplanarCircles::prepare(curve, other, tol))
                 .as_mut()
                 .is_some_and(|pair| pair.arcs_within(curve, &piece, other, [s0, s1], tol))
+            || (proof == Proof::ControlPoints
+                && mine
+                    .arc(&piece)
+                    .zip(theirs.arc(&Extent1d::from_min_max(s0.min(s1), s0.max(s1))))
+                    .and_then(|(c, e)| arcs_apart_bound(&c, &e, reversed))
+                    .is_some_and(|d| d < tol))
         {
             continue;
         }
@@ -4800,7 +4893,7 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
         }
         Ok(Some((edge_interval(geometry, edge)?, closed)))
     };
-    let runs = curve_matches_edge(k, (curve, interval), edge_crv, target, tol)?;
+    let runs = curve_matches_edge(k, (curve, interval), edge_crv, target, Proof::Tubes, tol)?;
     if runs {
         k.work_counters.add_curved_edge_run();
     }
@@ -4811,9 +4904,7 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
 /// its ends choose the stretch, and [`curve_runs_along`] proves the whole pair on enclosures.
 /// If the ends of a short piece drop onto the same point of an open edge, that point is
 /// used in the proof.
-/// `closed` says the edge has one vertex at both ends, so a stretch may pass through its seam,
-/// end there or go all the way round from there, whichever way the two curves run
-/// ([`runs_from_closed_edge_vertex`]).
+/// `closed` says the edge has one vertex at both ends, so a stretch may pass through its seam.
 ///
 /// # Errors
 ///
@@ -4825,7 +4916,27 @@ pub fn curve_within_edge(
     closed: bool,
     tol: f64,
 ) -> Result<bool> {
-    if curve_matches_edge(k, curve, edge_crv, |_| Ok(Some((*edge_ivl, closed))), tol)? {
+    let target = |_| Ok(Some((*edge_ivl, closed)));
+    curve_matches_edge(k, curve, edge_crv, target, Proof::Tubes, tol)
+}
+
+/// [`curve_within_edge`] for [`curve_within_edges`]: by the curves' control points too
+/// ([`Proof::ControlPoints`]), and on a closed edge also for a stretch that ends at its vertex or
+/// goes all the way round from there, whichever way the two curves run
+/// ([`runs_from_closed_edge_vertex`]).
+///
+/// # Errors
+///
+/// Those of [`curve_within_edge`].
+fn curve_within_edge_either_way(
+    k: &Kernel,
+    curve: (&Curve, &Extent1d),
+    (edge_crv, edge_ivl): (&Curve, &Extent1d),
+    closed: bool,
+    tol: f64,
+) -> Result<bool> {
+    let target = |_| Ok(Some((*edge_ivl, closed)));
+    if curve_matches_edge(k, curve, edge_crv, target, Proof::ControlPoints, tol)? {
         return Ok(true);
     }
     Ok(closed && runs_from_closed_edge_vertex(k, curve, (edge_crv, edge_ivl), tol)?)
@@ -4839,7 +4950,7 @@ pub fn curve_within_edge(
 ///   ([`curve_matches_edge`] tried the other);
 /// - a curve with one end there lies on the edge's piece on either side of the other end's drop.
 ///
-/// Each is proved as a whole ([`curve_runs_along`]). `false` for a curve with neither end there.
+/// Each is proved as a whole ([`runs_along`]). `false` for a curve with neither end there.
 ///
 /// # Errors
 ///
@@ -4855,8 +4966,9 @@ fn runs_from_closed_edge_vertex(
     let end = curve.evaluate_point(k, interval.max())?;
     let far = match (start.distance(vertex) <= tol, end.distance(vertex) <= tol) {
         (true, true) => {
-            let reversed = !runs_reversed(k, curve, interval, edge_crv, edge_ivl)?;
-            return curve_runs_along_way(k, curve, interval, edge_crv, edge_ivl, reversed, tol);
+            let (whole, edge) = ((curve, interval), (edge_crv, edge_ivl));
+            let reversed = !runs_reversed(k, whole, edge)?;
+            return curve_runs_along_way(k, whole, edge, reversed, Proof::ControlPoints, tol);
         }
         (true, false) => end,
         (false, true) => start,
@@ -4868,7 +4980,8 @@ fn runs_from_closed_edge_vertex(
         return Ok(false);
     }
     for side in [Extent1d::from_min_max(e0, s), Extent1d::from_min_max(s, e1)] {
-        if curve_runs_along(k, curve, interval, edge_crv, &side, tol)? {
+        let edge = (edge_crv, &side);
+        if runs_along(k, (curve, interval), edge, Proof::ControlPoints, tol)? {
             return Ok(true);
         }
     }
@@ -4876,11 +4989,11 @@ fn runs_from_closed_edge_vertex(
 }
 
 /// Prove that a trimmed curve stays within `tol` of trimmed edges taken together: the whole of it
-/// on one of them ([`curve_within_edge`]), or cut where the edges' ends lie on it (within `tol`)
-/// and each stretch between two cuts on one of them. So a curve that runs on past the last of the
-/// edges, or over a gap between two, is not on them, and a closed curve may start anywhere on
-/// them. The drops only choose the cuts: every stretch is proved as a whole. Each edge comes with
-/// whether it is closed (one vertex at both ends).
+/// on one of them ([`curve_within_edge_either_way`]), or cut where the edges' ends lie on it
+/// (within `tol`) and each stretch between two cuts on one of them. So a curve that runs on past
+/// the last of the edges, or over a gap between two, is not on them, and a closed curve may start
+/// anywhere on them. The drops only choose the cuts: every stretch is proved as a whole. Each edge
+/// comes with whether it is closed (one vertex at both ends).
 ///
 /// # Errors
 ///
@@ -4894,7 +5007,8 @@ pub fn curve_within_edges(
     let on_one = |stretch: &Extent1d| -> Result<bool> {
         for &(edge_crv, edge_ivl, closed) in edges {
             k.check_cancelled("curve_within_edges")?;
-            if curve_within_edge(k, (curve, stretch), (edge_crv, edge_ivl), closed, tol)? {
+            let edge = (edge_crv, edge_ivl);
+            if curve_within_edge_either_way(k, (curve, stretch), edge, closed, tol)? {
                 return Ok(true);
             }
         }
@@ -4944,6 +5058,7 @@ fn curve_matches_edge(
     (curve, interval): (&Curve, &Extent1d),
     edge_crv: &Curve,
     target: impl FnOnce(bool) -> Result<Option<(Extent1d, bool)>>,
+    proof: Proof,
     tol: f64,
 ) -> Result<bool> {
     let ends = [
@@ -4961,7 +5076,7 @@ fn curve_matches_edge(
     };
     if short && closed {
         // Close ends on a closed edge can bound a loop.
-        return curve_runs_along(k, curve, interval, edge_crv, &edge_ivl, tol);
+        return runs_along(k, (curve, interval), (edge_crv, &edge_ivl), proof, tol);
     }
     let mut params = [0.0; 2];
     for (p, s) in ends.into_iter().zip(params.iter_mut()) {
@@ -4980,16 +5095,17 @@ fn curve_matches_edge(
     if !(s0 < s1 || s1 < s0) {
         return Ok(false);
     }
-    let mut runs = curve_runs_along(
-        k,
-        curve,
-        interval,
-        edge_crv,
-        &Extent1d::from_min_max(s0.min(s1), s0.max(s1)),
-        tol,
-    )?;
+    let between = Extent1d::from_min_max(s0.min(s1), s0.max(s1));
+    let mut runs = runs_along(k, (curve, interval), (edge_crv, &between), proof, tol)?;
     if !runs && closed {
-        runs = runs_through_seam(k, (edge_crv, &edge_ivl), curve, interval, params, tol)?;
+        runs = runs_through_seam(
+            k,
+            (edge_crv, &edge_ivl),
+            (curve, interval),
+            params,
+            proof,
+            tol,
+        )?;
     }
     Ok(runs)
 }
@@ -5099,9 +5215,9 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
 fn runs_through_seam(
     k: &Kernel,
     (edge_crv, edge_ivl): (&Curve, &Extent1d),
-    curve: &Curve,
-    interval: &Extent1d,
+    (curve, interval): (&Curve, &Extent1d),
     [s0, s1]: [f64; 2],
+    proof: Proof,
     tol: f64,
 ) -> Result<bool> {
     let (e0, e1) = (edge_ivl.min(), edge_ivl.max());
@@ -5125,12 +5241,11 @@ fn runs_through_seam(
     {
         let [u0, u1] = flipped;
         if (u0 < u1 || u1 < u0)
-            && curve_runs_along(
+            && runs_along(
                 k,
-                curve,
-                interval,
-                edge_crv,
-                &Extent1d::from_min_max(u0.min(u1), u0.max(u1)),
+                (curve, interval),
+                (edge_crv, &Extent1d::from_min_max(u0.min(u1), u0.max(u1))),
+                proof,
                 tol,
             )?
         {
@@ -5160,12 +5275,11 @@ fn runs_through_seam(
     };
     for ((c0, c1), (u0, u1)) in [((t0, tm), first), ((tm, t1), second)] {
         if u0.partial_cmp(&u1) != Some(core::cmp::Ordering::Less)
-            || !curve_runs_along(
+            || !runs_along(
                 k,
-                curve,
-                &Extent1d::from_min_max(c0, c1),
-                edge_crv,
-                &Extent1d::from_min_max(u0, u1),
+                (curve, &Extent1d::from_min_max(c0, c1)),
+                (edge_crv, &Extent1d::from_min_max(u0, u1)),
+                proof,
                 tol,
             )?
         {
@@ -6826,13 +6940,114 @@ mod tests {
                     "from {from}, down {down}, on half the edge"
                 );
             }
-            // from the edge's vertex, one edge alone decides it
-            let curve = rim(&k, 10.0, 0.0, 0.0, down);
-            assert!(
-                curve_within_edge(&k, (&curve, &all), (&edge, &all), true, tol).expect("proof"),
-                "down {down}"
-            );
         }
+    }
+
+    /// `curve`'s NURB as a B-spline of its own, its knots `scale` times as far apart and its
+    /// points moved by `by`; with its interval.
+    fn respelled(curve: &Curve, scale: f64, by: Vec3) -> (Curve, Extent1d) {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let nurb = curve
+            .b_spline_base()
+            .expect("a B-spline")
+            .nurb_ref()
+            .expect("a NURB");
+        let points = nurb.cpts().iter().map(|&p| {
+            let w = if p.w == NOW { 1.0 } else { p.w };
+            CPoint::new(p.x + w * by.x, p.y + w * by.y, p.z + w * by.z, p.w)
+        });
+        let knots = nurb.knots().iter().map(|u| u * scale).collect();
+        let nurb = NurbCurve::new(points.collect(), nurb.degree(), knots).expect("a NURB");
+        let out = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+        let interval = out.natural_interval();
+        (out, interval)
+    }
+
+    /// Curves that bend far, on a copy of them with another parameter: a circle of radius 50 round
+    /// (0, 0, 0) as a B-spline whose parameter is its length, and a cubic whose twelve control
+    /// points zigzag 4 to either side, its parameter 7 times as fast. An arc of radius r within
+    /// `tol` of its chord is no longer than √(8 r tol), here 0.063, so the circle is some 5000 such
+    /// pieces and its chords can't prove it; its control points do, whichever way the two run, and
+    /// for a part of it. Moved by 2 tol they are not on their copies, and by tol / 2 they are.
+    #[test]
+    fn a_curve_that_bends_far_is_on_a_copy_of_it() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let on = |curve: (&Curve, &Extent1d), edge: (&Curve, &Extent1d), closed: bool| {
+            curve_within_edges(&k, curve, &[(edge.0, edge.1, closed)], tol).expect("proof")
+        };
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        let edge = rim(&k, 50.0, 0.0, 0.0, false);
+        for down in [false, true] {
+            let same = rim(&k, 50.0, 0.0, 0.0, down);
+            for (up, want) in [(0.0, true), (0.5 * tol, true), (2.0 * tol, false)] {
+                let by = Vec3::new(0.0, 0.0, up);
+                let (copy, all) = respelled(&same, 100.0 * core::f64::consts::PI, by);
+                assert_eq!(
+                    on((&copy, &all), (&edge, &unit), true),
+                    want,
+                    "down {down}, {up}"
+                );
+                let part = Extent1d::from_min_max(0.3 * all.max(), 0.6 * all.max());
+                assert_eq!(
+                    on((&copy, &part), (&edge, &unit), true),
+                    want,
+                    "down {down}, {up}"
+                );
+            }
+        }
+        let points = (0..12_u32).map(|i| {
+            let side = if i % 2 == 0 { 4.0 } else { -4.0 };
+            CPoint::new(4.0 * f64::from(i), side, 0.0, NOW)
+        });
+        let mut knots = vec![0.0; 3];
+        knots.extend((0..=9_u32).map(f64::from));
+        knots.extend([9.0; 3]);
+        let nurb = NurbCurve::new(points.collect(), 3, knots).expect("a NURB");
+        let wave = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+        let along = wave.natural_interval();
+        for (up, want) in [(0.0, true), (0.5 * tol, true), (2.0 * tol, false)] {
+            let (copy, all) = respelled(&wave, 7.0, Vec3::new(0.0, 0.0, up));
+            assert_eq!(on((&copy, &all), (&wave, &along), false), want, "{up}");
+        }
+    }
+
+    /// The bound of two arcs by their control points holds where their weights differ: the
+    /// quadratics over (-1, 0), (0, 1), (1, 0) with the middle weight 1 and 1.1 are `2 w / (2 + 2 w)`
+    /// high in their middle, 0.5 and 1.1 / 2.1, so at least 0.0238 apart; the bound is 0.1 times
+    /// their points' largest distance from the first, 2. The same arc is 0 from itself reversed, if
+    /// one is read from its other end, and 2 if not; arcs of two degrees are not compared.
+    #[test]
+    fn two_arcs_are_no_farther_apart_than_their_control_points_say() {
+        let arc = |w: f64| BezierArc {
+            points: vec![
+                (Point3::new(-1.0, 0.0, 0.0), 1.0),
+                (Point3::new(0.0, 1.0, 0.0), w),
+                (Point3::new(1.0, 0.0, 0.0), 1.0),
+            ],
+            slack: 0.0,
+            weight_slack: 0.0,
+        };
+        let bound = arcs_apart_bound(&arc(1.0), &arc(1.1), false).expect("a bound");
+        assert!((bound - 0.2).abs() < 1e-12, "{bound}");
+        assert!(bound > 1.1 / 2.1 - 0.5);
+        let mut back = arc(1.1);
+        back.points.reverse();
+        let same = arcs_apart_bound(&arc(1.1), &back, true).expect("a bound");
+        assert!(same < 1e-12, "{same}");
+        let apart = arcs_apart_bound(&arc(1.1), &back, false).expect("a bound");
+        assert!((apart - 2.0).abs() < 1e-12, "{apart}");
+        let mut line = arc(1.0);
+        line.points.pop();
+        assert!(arcs_apart_bound(&arc(1.0), &line, false).is_none());
+        let mut unsure = arc(1.0);
+        unsure.weight_slack = 1.0;
+        assert!(arcs_apart_bound(&unsure, &arc(1.0), false).is_none());
     }
 
     /// A line from 0 to 20 lies on edges that cover it together, in any order and running either

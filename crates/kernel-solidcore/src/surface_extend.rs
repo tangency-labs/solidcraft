@@ -5056,6 +5056,40 @@ mod tests {
         }
     }
 
+    /// Walls that share a long bent edge are sewn along it again. The edge is a wave: ten cubic
+    /// spans 4 long, each from a crest (tangent along x) to the next, 2 to one side and to the
+    /// other, so smooth from span to span, one curve and one face to a wall. On it one wall 0…20,
+    /// cut at z = 12, and one −10…0, cut at z = −6. Back on their bounds, both or either alone, they
+    /// are the walls as they were made: a seam, a free edge above and below, and two sides each, 7
+    /// edges in one shell. By its chords alone the kernel proves too little of such an edge at a
+    /// time to say that the seam is sewn all along.
+    #[test]
+    fn walls_on_a_long_wave_go_back_sewn_along_it() {
+        let v = Vec2::new;
+        let chain: Vec<Seg2> = (0..10)
+            .map(|i| {
+                let (x, y) = (4.0 * f64::from(i), if i % 2 == 0 { 2.0 } else { -2.0 });
+                Seg2::Cubic { p0: v(x, y), p1: v(x + 4.0 / 3.0, y), p2: v(x + 8.0 / 3.0, -y), p3: v(x + 4.0, -y) }
+            })
+            .collect();
+        let wall = |from: f64, to: f64| crate::extrude_sheet_whole_curves(&Plane::XY, std::slice::from_ref(&chain), from, to, &|_, _| true).unwrap();
+        let (above, below) = (wall(0.0, 20.0), wall(-10.0, 0.0));
+        assert_eq!((counts(&above), counts(&below)), ((1, 1, 4), (1, 1, 4)));
+        // The first span is at y = 0 in its middle.
+        let high = crate::trim(&above, &across(Vec3::Z, 12.0), Vec3::new(2.0, 0.0, 5.0)).unwrap();
+        let low = crate::trim(&below, &across(Vec3::Z, -6.0), Vec3::new(2.0, 0.0, -2.0)).unwrap();
+        let sewn = sewn_up(&high, &low);
+        assert_eq!(counts(&sewn), (2, 1, 7));
+        let (top, foot) = (Vec3::new(2.0, 0.0, 12.0), Vec3::new(2.0, 0.0, -6.0));
+        for (at, want) in
+            [(vec![top, foot], area(&above) + area(&below)), (vec![top], area(&above) + area(&low)), (vec![foot], area(&high) + area(&below))]
+        {
+            let (out, said) = back(&sewn, &at);
+            assert!(rel(area(&out), want) < 1e-7, "{at:?}: {} vs {want}", area(&out));
+            assert_eq!((counts(&out), said), ((2, 1, 7), vec![]), "{at:?}");
+        }
+    }
+
     /// A wall held by corners alone is not let go. Three walls 40 by 20 from the z axis, stitched:
     /// two share the edge on it and the third is held by that edge's two ends only (one shell, 11
     /// edges, 8 vertices, whichever two they are). A fourth, 30 by 20, stands on the far side of

@@ -2437,6 +2437,22 @@ pub(crate) struct CrvPieces<'c> {
     /// points for the two splits (`p` convex-combination steps each), which also covers the
     /// division by the weight.
     slack: f64,
+    /// The error bound of every piece's weights ([`piece_slacks`]).
+    weight_slack: f64,
+}
+
+/// A piece of a curve without a knot inside, as one rational Bézier arc
+/// ([`CrvPieces::arc`]).
+///
+/// Not upstream.
+#[derive(Debug, Clone)]
+pub(crate) struct BezierArc {
+    /// Its Euclidean control points and their weights, all positive.
+    pub(crate) points: Vec<(Vec3, f64)>,
+    /// The error bound of each coordinate.
+    pub(crate) slack: f64,
+    /// The error bound of each weight.
+    pub(crate) weight_slack: f64,
 }
 
 impl<'c> CrvPieces<'c> {
@@ -2450,12 +2466,13 @@ impl<'c> CrvPieces<'c> {
         if !(last - first).is_finite() || !is_clamped(knots, p) {
             return None;
         }
-        let slack = piece_slack(cur.cpts().iter().copied(), p.checked_mul(2)?)?;
+        let (slack, weight_slack) = piece_slacks(cur.cpts().iter().copied(), p.checked_mul(2)?)?;
         Some(Self {
             cur,
             first,
             last,
             slack,
+            weight_slack,
         })
     }
 
@@ -2469,6 +2486,30 @@ impl<'c> CrvPieces<'c> {
     /// knots and points within the degree of its parameter and copies the others, so the
     /// piece is the whole curve's to the last bit.
     pub(crate) fn hull_points(&self, ivl: &Extent1d) -> Option<Vec<(Vec3, f64)>> {
+        self.piece(ivl)?
+            .cpts()
+            .iter()
+            .map(|&c| Some((hull_point(c)?, self.slack)))
+            .collect()
+    }
+
+    /// The piece over `ivl` alone as one Bézier arc, its points those of [`Self::hull_points`].
+    /// `None` where that has none, and where a knot lies inside `ivl`.
+    pub(crate) fn arc(&self, ivl: &Extent1d) -> Option<BezierArc> {
+        let piece = self.piece(ivl)?;
+        if piece.cpts().len() != piece.degree().checked_add(1)? {
+            return None;
+        }
+        let points = piece.cpts().iter().copied().map(speed_point);
+        Some(BezierArc {
+            points: points.collect::<Option<_>>()?,
+            slack: self.slack,
+            weight_slack: self.weight_slack,
+        })
+    }
+
+    /// The curve split at `ivl`'s ends ([`Self::hull_points`]), clamped at both.
+    fn piece(&self, ivl: &Extent1d) -> Option<Curve> {
         let (lo, hi) = (ivl.min(), ivl.max());
         let inside =
             lo.is_finite() && hi.is_finite() && self.first <= lo && lo <= hi && hi <= self.last;
@@ -2482,14 +2523,7 @@ impl<'c> CrvPieces<'c> {
         if hi < self.last {
             piece = crv_split(&piece, hi).ok()?.0;
         }
-        if !is_clamped(piece.knots(), piece.degree()) {
-            return None;
-        }
-        piece
-            .cpts()
-            .iter()
-            .map(|&c| Some((hull_point(c)?, self.slack)))
-            .collect()
+        is_clamped(piece.knots(), piece.degree()).then_some(piece)
     }
 
     /// The curve's control points `a..=b` with their knots `a..=b + p + 1`, which hold all
@@ -2541,6 +2575,11 @@ impl<'c> CrvPieces<'c> {
 /// positive, the operation count is too large, or any bound is not finite.
 #[must_use]
 pub(crate) fn piece_slack(cpts: impl IntoIterator<Item = CPoint>, levels: usize) -> Option<f64> {
+    Some(piece_slacks(cpts, levels)?.0)
+}
+
+/// [`piece_slack`] and `dw`, the error bound of the weights in it.
+fn piece_slacks(cpts: impl IntoIterator<Item = CPoint>, levels: usize) -> Option<(f64, f64)> {
     let (mut scale, mut homogeneous, mut wmin, mut wmax) =
         (0.0_f64, 0.0_f64, f64::INFINITY, 0.0_f64);
     for c in cpts {
@@ -2570,10 +2609,11 @@ pub(crate) fn piece_slack(cpts: impl IntoIterator<Item = CPoint>, levels: usize)
     let error = next_up(next_up(dx + next_up(scale * dw)) / denominator);
     let division = next_up(next_up(next_up(gamma(1)) * next_up(scale + error)) + eta);
     let slack = next_up(error + division);
-    slack.is_finite().then_some(slack)
+    slack.is_finite().then_some((slack, dw))
 }
 
-/// The Euclidean point of a control point for the evaluation bounds below (a missing `z`
+/// The Euclidean point of a control point for the evaluation bounds below and for
+/// [`CrvPieces::arc`] (a missing `z`
 /// is `0`, as [`crv_eval`] maps it) and its weight (`1` when non-rational); `None` for a
 /// coordinate not finite or a weight not finite and positive.
 fn speed_point(cw: CPoint) -> Option<(Vec3, f64)> {
