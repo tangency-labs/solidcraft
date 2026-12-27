@@ -57,7 +57,7 @@ pub struct SavedWith {
     /// with any distances (which side of the sheet, an Angle extension's angle) is not here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Value>,
-    /// The one sheet the picks are on, as [`sheet_id`] tells it: the same points may be on another one
+    /// The one sheet the picks are on, as [`picked_sheet`] tells it: the same points may be on another one
     /// that the feature was given instead. `None` where nothing says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet: Option<Value>,
@@ -116,7 +116,7 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
                 distance,
                 picks: crate::plain(edges),
                 settings: settings.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(),
-                sheet: Some(sheet_id(&body.0, earlier)),
+                sheet: Some(picked_sheet(&body.0, earlier)),
                 by_distance: up_to.is_none(),
                 sizes: varying.iter().fold(edge_distances.len(), |count, v| count.saturating_add(v.places.then.len())),
                 saved_with: distances_saved_with.as_ref(),
@@ -152,6 +152,16 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
 fn sheet_id(name: &str, earlier: &[Feature]) -> Value {
     let maker = earlier.iter().rev().find_map(|f| Some((f.id, f.body_names.iter().position(|made| made == name)?, f.component)));
     maker.map_or_else(|| json!(name), |(id, place, part)| if part == 0 { json!([id, place]) } else { json!([id, place, part]) })
+}
+
+/// The sheet that picks are on, as [`sheet_id`] tells it, in whichever component: they are points on it,
+/// and the same ones where it only went to another part.
+fn picked_sheet(name: &str, earlier: &[Feature]) -> Value {
+    let mut id = sheet_id(name, earlier);
+    if let Some(id) = id.as_array_mut() {
+        id.truncate(2);
+    }
+    id
 }
 
 /// The sheet whose own frame the places of a size that varies are in, where `kind` keeps them on one

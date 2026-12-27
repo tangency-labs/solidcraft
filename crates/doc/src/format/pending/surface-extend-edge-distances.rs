@@ -12,8 +12,9 @@
 //! positive.
 //! With either, the feature also saves `distances_saved_with`: the `distance` and the `edges` they
 //! go with, in `settings` its `mode` and `neighbours` where they aren't the default ones, and as
-//! `sheet` its `body`: the id of the feature that made it and its place among that feature's bodies, then
-//! that feature's component where it isn't the root, or its name where no feature made it. An older build writes all three back as they came, whatever it did to the feature; where its
+//! `sheet` its `body`: the id of the feature that made it and its place among that feature's bodies, or
+//! its name where no feature made it. An older build writes all three back as they came, whatever it did to
+//! the feature; where its
 //! distance, edges, sheet or those settings are not the same any more, or it goes up to a target, this
 //! build drops them with a warning, and every edge moves by `distance`, as that build showed.
 //! `inputs` beside them has the design's `units` and the parameter `names` of `edge_distances` and of
