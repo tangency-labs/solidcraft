@@ -117,6 +117,30 @@ fn missing(why: &'static str) -> SolidError {
 }
 
 impl OffsetExecutive {
+    /// Whether the trim reached neither end of this edge.
+    pub(super) fn unreached(&self, original: &Brep, e: EdgeId) -> Result<bool> {
+        Ok(edge::edgeuses(original, e, None, None)?
+            .iter()
+            .any(|u| self.unreached_edgeuses.contains(u)))
+    }
+
+    /// The original edge use on the neighbouring face and its offset.
+    pub(super) fn offset_side(
+        &self,
+        original: &Brep,
+        e: EdgeId,
+        neighbour: FaceId,
+    ) -> Result<Option<(EdgeuseId, EdgeuseId)>> {
+        for u in edge::edgeuses(original, e, None, None)? {
+            if eu::face(original, u)? == Some(neighbour) {
+                if let Some(off) = self.offset_edgeuse(u) {
+                    return Ok(Some((u, off)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Not upstream: takes out of the offset every face of two edges whose offset is empty
     /// (see the module notes) and mates its neighbours' offsets across it. Run once every
     /// edge is mated, before the loop gaps are closed.
@@ -156,28 +180,13 @@ impl OffsetExecutive {
             {
                 continue;
             }
-            let reached = |e: EdgeId| -> Result<bool> {
-                Ok(edge::edgeuses(original, e, None, None)?
-                    .iter()
-                    .all(|u| !self.unreached_edgeuses.contains(u)))
-            };
-            if reached(e1)? || reached(e2)? {
+            if !self.unreached(original, e1)? || !self.unreached(original, e2)? {
                 continue;
             }
-            // the neighbours' edge uses whose offsets were mated, with those offsets
-            let offset_on = |e: EdgeId, n: FaceId| -> Result<Option<(EdgeuseId, EdgeuseId)>> {
-                for u in edge::edgeuses(original, e, None, None)? {
-                    if eu::face(original, u)? != Some(n) {
-                        continue;
-                    }
-                    if let Some(off) = self.offset_edgeuse(u) {
-                        return Ok(Some((u, off)));
-                    }
-                }
-                Ok(None)
-            };
-            let (Some((u1, off1)), Some((u2, off2))) = (offset_on(e1, n1)?, offset_on(e2, n2)?)
-            else {
+            let (Some((u1, off1)), Some((u2, off2))) = (
+                self.offset_side(original, e1, n1)?,
+                self.offset_side(original, e2, n2)?,
+            ) else {
                 continue;
             };
             self.eliminated_lenses.insert(p);

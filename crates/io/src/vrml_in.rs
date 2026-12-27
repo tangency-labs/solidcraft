@@ -267,6 +267,25 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Pass over one value: a group in brackets or braces with all it holds, else one token. Commas in
+    /// front of it are white space.
+    fn skip_value(&mut self) {
+        while matches!(self.peek(), Some(Token::Comma)) {
+            self.next += 1;
+        }
+        let mut depth = 0usize;
+        while let Some(t) = self.take() {
+            match t {
+                Token::Open | Token::Bracket => depth += 1,
+                Token::Close | Token::EndBracket => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+
     /// A node, `DEF`/`USE`, or `None` for a stray token that is skipped.
     fn node(&mut self, depth: usize) -> Result<Option<Rc<Node>>> {
         if depth > MAX_DEPTH {
@@ -304,25 +323,17 @@ impl<'a> Parser<'a> {
             return Ok(Some(node));
         }
         if first.eq_ignore_ascii_case("PROTO") || first.eq_ignore_ascii_case("EXTERNPROTO") {
-            // Skip the body: brackets and braces are balanced, so consume to the end of the node.
-            let mut braces = 0usize;
-            while let Some(t) = self.take() {
-                match t {
-                    Token::Open => braces += 1,
-                    Token::Close => {
-                        braces = braces.saturating_sub(1);
-                        if braces == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
+            // `PROTO name [interface] { body }`, or `EXTERNPROTO name [interface]` and then where the
+            // body is: one string or a list of them (VRML97, 4.8 and 4.9). Neither draws anything.
+            for _ in 0..3 {
+                self.skip_value();
             }
             return Ok(None);
         }
         if first.eq_ignore_ascii_case("ROUTE") {
-            while self.peek().is_some_and(|t| !matches!(t, Token::Open)) {
-                self.next += 1;
+            // `ROUTE node.event TO node.event` (VRML97, 4.10.2): it has no body.
+            for _ in 0..3 {
+                self.skip_value();
             }
             return Ok(None);
         }

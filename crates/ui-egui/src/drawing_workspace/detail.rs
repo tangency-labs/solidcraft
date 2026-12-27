@@ -22,7 +22,7 @@ use solidcraft_theme::Tokens;
 use super::panels::Tool;
 use crate::SolveApp;
 use crate::drawing_sheet_page::OnScreen;
-use crate::ui_kit::Action;
+use crate::ui_kit::{Action, parse_number};
 
 /// What the tool has so far, kept while it is in hand.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -239,8 +239,8 @@ impl RegionRows {
     /// The region as typed; none while a number doesn't read or the region isn't one
     /// ([`DetailBoundary::geometry`], the rule `drawing.view.edit` keeps).
     fn boundary(&self) -> Option<DetailBoundary> {
-        let number = |text: &str| text.trim().parse::<f64>().ok().filter(|v| v.is_finite());
-        let [x, y, a, b] = [number(&self.centre[0])?, number(&self.centre[1])?, number(&self.size[0])?, number(&self.size[1])?];
+        let [x, y] = [parse_number(&self.centre[0])?, parse_number(&self.centre[1])?];
+        let [a, b] = [parse_number(&self.size[0])?, parse_number(&self.size[1])?];
         let typed = if self.circle {
             DetailBoundary::Circle { centre: [x, y], radius: a }
         } else {
@@ -292,10 +292,40 @@ impl DetailEdit {
     }
 }
 
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    let region = |circle| RegionRows { circle, centre: [typed.into(), typed.into()], size: [typed.into(), typed.into()] }.boundary();
+    let mut read = match region(true) {
+        Some(DetailBoundary::Circle { centre: [x, y], radius }) => vec![("centre X", Some(x)), ("centre Y", Some(y)), ("radius", Some(radius))],
+        _ => vec![("circle", None)],
+    };
+    read.push(match region(false) {
+        Some(DetailBoundary::Rectangle { min, max }) => ("height", Some(max[1] - min[1])),
+        _ => ("height", None),
+    });
+    read
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::scenario::Harness;
+
+    /// The region's rows take a decimal comma, as the other number fields do (#1347).
+    #[test]
+    fn a_region_typed_with_decimal_commas_is_the_one_typed_with_points() {
+        let rows = |circle: bool, texts: [&str; 4]| {
+            let [x, y, a, b] = texts.map(str::to_owned);
+            RegionRows { circle, centre: [x, y], size: [a, b] }.boundary()
+        };
+        for circle in [true, false] {
+            let points = rows(circle, ["1.5", "-2.25", "10.5", "4.5"]);
+            assert!(points.is_some());
+            assert_eq!(rows(circle, ["1,5", "-2,25", "10,5", "4,5"]), points);
+            assert_eq!(rows(circle, ["1.234,5", "0", "10", "10"]), None, "a comma beside a point is not guessed at");
+        }
+    }
 
     /// Detail View on the ribbon opens its panel; a click inside the front view, a click 10 mm away
     /// and a click beside the sheet's views make a detail of the front view, a circle of 10 mm on

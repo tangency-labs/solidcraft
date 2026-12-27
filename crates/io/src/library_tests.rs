@@ -1498,6 +1498,20 @@ fn a_card_file_in_a_library_folder_is_an_entry_like_any_other() {
     assert_eq!(read.entries().iter().find(|l| l.label() == "2024.json").unwrap().entry().unwrap(), entry);
 }
 
+/// A card file saved with a byte order mark is the entry it is without one, revision included.
+#[test]
+fn a_card_file_with_a_byte_order_mark_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path(), ID);
+    let file = dir.path().join("materials/Card.json");
+    let read = || library_at(dir.path()).entries().iter().find(|l| l.label() == "Card.json").unwrap().entry().cloned().map_err(Reason::clone);
+    put_json(&file, &card_file("card", None));
+    let plain = read().unwrap();
+    let marked = [b"\xEF\xBB\xBF".as_slice(), &std::fs::read(&file).unwrap()].concat();
+    put(&file, marked);
+    assert_eq!(read(), Ok(plain));
+}
+
 /// A card names an appearance of its own library first, then a built-in one.
 #[test]
 fn a_card_file_looks_like_its_librarys_own_appearance_before_a_built_in_one() {
