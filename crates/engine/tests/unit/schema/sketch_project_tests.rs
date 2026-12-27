@@ -548,3 +548,20 @@ fn occurrence_policy_is_an_optional_boolean_on_all_three_commands() {
         }
     }
 }
+
+/// A list longer than one call reads is projected as far as it is read, and the reply says how
+/// many references were ignored.
+#[test]
+fn a_reference_list_past_the_limit_says_how_many_were_ignored() {
+    let mut refs = vec![json!({"edge": [10, 0, 10]}); 1000];
+    let project = |refs: &[Value]| scene(ParamCheck::Warn).execute("sketch.project", &json!({"refs": refs})).unwrap_or_else(|e| panic!("{e}"));
+    let r = project(&refs);
+    assert!(r.get("warning").is_none(), "{}", r["warning"]);
+    refs.push(json!({"edge": [10, 20, 10]}));
+    let r = project(&refs);
+    assert_eq!(r["links"].as_array().map(Vec::len), Some(1), "the 1001st reference is not read: {}", r["links"]);
+    assert_eq!(r["warning"], "only the first 1000 of 1001 references were read (ignored: 1)");
+    let output = output_schema_for::<ProjectResult>();
+    let output = output.as_value();
+    assert!(conforms(output, output, &r), "{r} doesn't match {output}");
+}

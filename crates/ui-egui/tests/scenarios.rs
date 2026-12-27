@@ -73,13 +73,21 @@ fn horizontal_history_scrollbar_is_grabbable_in_the_lane_below_chips() {
     let [_, toggle_y] = h.at(&json!({"handle":"timeline:components"})).unwrap();
     assert!((toggle_y - f64::from(strip.center().y)).abs() < 0.5, "toggle y {toggle_y} != strip center {}", strip.center().y);
     let [before_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
-    // Two points of inset plus three inside the four-point target, beyond the old two-point target.
-    let bar_y = strip.bottom() - 5.0;
+    // The host's two-point inset, then the chips' 6..34: one point under them is well above the
+    // two-point idle bar.
+    let t = solidcraft_theme::Tokens::get();
+    let bar_y = strip.top() + t.space_2 + 6.0 + 28.0 + 1.0;
     h.step(&json!({"drag":[[before_x, bar_y], [before_x + 120.0, bar_y]]})).unwrap();
     h.frames(2);
     let [after_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
     assert!(after_x < before_x - 20.0, "dragging the scrollbar lane scrolled the strip ({before_x} -> {after_x})");
     assert!(h.app.session.selection.is_empty(), "dragging the scrollbar must not select a feature");
+    // The bar also reaches past the host's content clip, to one point short of the card's edge.
+    let low_y = strip.bottom() - t.space_2 * 0.75;
+    h.step(&json!({"drag":[[before_x + 120.0, low_y], [before_x, low_y]]})).unwrap();
+    h.frames(2);
+    let [back_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
+    assert!(back_x > after_x + 20.0, "dragging at the bar's lower edge scrolled the strip back ({after_x} -> {back_x})");
 }
 
 #[test]
@@ -290,6 +298,26 @@ fn sketch_toolbar_imports_use_file_picker() {
         {"expect":{"errors":0,"sketch_curves":{"own":4}}}
     ]))
     .unwrap();
+}
+
+/// A drawing's built-in words with the catalogs as the app embeds them (#19884). This binary links
+/// the crate without `cfg(test)`, as the app does: every catalog but English and the right-to-left
+/// ones is a table with no JSON. Each word the pending catalog file gives a language prints as that
+/// text in a drawing in that language: from the table (French, German, Japanese), or from the JSON
+/// the right-to-left catalogs keep (Arabic, Hebrew).
+#[test]
+fn a_drawings_words_print_in_its_language_from_the_catalogs_the_app_embeds() {
+    use solidcraft_engine::geom::cell::PaperText;
+    use solidcraft_engine::paper_words;
+    solidcraft_ui_egui::i18n::install();
+    let pending: serde_json::Value = serde_json::from_str(include_str!("../../../assets/locales/pending/drawing-paper-text.json")).unwrap();
+    for language in ["fr", "de", "ja", "ar", "he"] {
+        let words = pending[language].as_object().unwrap();
+        assert!(!words.is_empty(), "{language} has no words, so this test proves nothing");
+        for (id, text) in words {
+            assert_eq!(paper_words::resolve(language, &PaperText::built_in(id)), text.as_str().unwrap(), "{language}: {id}");
+        }
+    }
 }
 
 #[test]

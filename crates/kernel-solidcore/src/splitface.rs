@@ -998,6 +998,11 @@ impl ToolSide {
     pub(crate) fn at(&self, p: Vec3) -> f64 {
         self.0.iter().filter_map(|m| m.near(p)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::NAN, |(_, side)| side)
     }
+
+    /// Whether `p` lies on one of the tool's patches, within `tol` (not where it can't be told).
+    fn holds(&self, p: Vec3, tol: f64) -> bool {
+        self.0.iter().filter_map(|m| m.near(p)).any(|(d, _)| d <= tol)
+    }
 }
 
 /// Whether a sketch curve's chain of segments closes on itself (its end on its start).
@@ -1035,6 +1040,9 @@ impl Span {
 /// inside its trims (SMLib's `CalculateAnInternalPoint`). Each piece of a split face lies wholly
 /// on one side of every field, so one point says which; a face that lies on a field says nothing,
 /// and nor does any piece about a closed 3D curve that turns no one way about its sweep.
+///
+/// With them the edges between those faces and the others that lie along the tool
+/// ([`edges_along`]).
 pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Result<PieceSides> {
     let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces, solid: false })?
         .iter()
@@ -1107,7 +1115,29 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
                 .collect()
         })
         .collect();
-    Ok(PieceSides { fields: kinds.into_iter().map(|(k, _)| k).collect(), sides })
+    let along = edges_along(split, faces, &fields, tol);
+    Ok(PieceSides { fields: kinds.into_iter().map(|(k, _)| k).collect(), sides, along })
+}
+
+/// The edges of `split` between one of `faces` and a face that is none of them that lie along one
+/// of the tool's `fields`, within `tol` at their ends and three points inside: a tool that runs
+/// along an edge the body already had cuts nothing there, so no new edge says that it did.
+fn edges_along(split: &Body, faces: &[usize], fields: &[ToolSide], tol: f64) -> Vec<usize> {
+    let asked: std::collections::BTreeSet<usize> = faces.iter().copied().collect();
+    let topology = split.topology();
+    (0..topology.edge_count())
+        .filter(|&e| {
+            let between = topology.edge_faces(e);
+            let &[a, b] = between.as_slice() else { return false };
+            if asked.contains(&a) == asked.contains(&b) {
+                return false;
+            }
+            let Some(c) = split.edge_curve(e) else { return false };
+            let [t0, t1] = c.interval();
+            let on = |field: &ToolSide| (0..=4).all(|k| c.point(t0 + (t1 - t0) * f64::from(k) / 4.0).is_some_and(|p| field.holds(p, tol)));
+            fields.iter().any(on)
+        })
+        .collect()
 }
 
 /// A point inside each face of `body` (in its face order), on its surface and inside its trims
@@ -1137,20 +1167,29 @@ pub(crate) fn field_count(tool: &SplitTool) -> Result<usize> {
 
 /// The regions of a body cut by a tool: for each face (in face order), the region it lies in,
 /// and how many there are. Faces are in one region when they meet at an edge the tool does not
-/// run along; an edge along the tool (a split line) parts them.
+/// run along; an edge along the tool (a split line) parts them. An edge the cut made is along the
+/// tool when it lies within a five hundredth of the body's size of it. An edge the body had
+/// before the cut parts its faces only where it lies on the tool ([`touch_of`]): a short join
+/// beside the cut, or ending on it, is near the tool on a large body without being cut.
 pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usize)> {
     let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces: &[], solid: false })?
         .iter()
         .map(|g| g.iter().map(Measured::new).collect::<Result<Vec<_>>>().map(ToolSide))
         .collect::<Result<_>>()?;
-    let tol = (split.size() * 2e-3).max(1e-4);
-    let along = |e: &brep::Edge| -> bool {
+    let near = (split.size() * 2e-3).max(1e-4);
+    let touch = crate::surface_trim::touch_of(split);
+    let along = |e: &brep::Edge, tol: f64| -> bool {
         let Ok(c) = ExactCurve::read(e.parameters()) else { return false };
         let [t0, t1] = e.interval;
         let at: Vec<Vec3> = [0.25, 0.5, 0.75].iter().filter_map(|s| c.point(t0 + (t1 - t0) * s)).collect();
         at.len() == 3 && fields.iter().any(|g| at.iter().all(|p| g.at(*p).abs() <= tol))
     };
-    regions_where(split, |_, e| Ok(along(e)))
+    let history = split.history();
+    regions_where(split, |k, e| {
+        // Without a history no edge can be told from the cut's.
+        let had = history.and_then(|h| h.edges.get(k)).is_some_and(|p| p.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })));
+        Ok(along(e, if had { touch } else { near }))
+    })
 }
 
 /// The regions of a body: for each face (in face order), the region it lies in, and how many
