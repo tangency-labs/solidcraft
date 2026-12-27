@@ -1,6 +1,7 @@
 //! The standard parts library's families: what `parts.library` lists of a family, and the part
 //! `parts.insert` and `parts.resize` build from its table.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_geom::MeshGeom;
 
@@ -126,4 +127,268 @@ fn unhardened_parallel_pin_canonicalizes_size_aliases_on_insert_and_resize() {
         assert_eq!(renamed["name"], "Dowel Pin 2x10", "resize from {raw_size} to 2 must preserve length 10");
         assert_eq!(part_number(&s, &inserted["component"]).as_deref(), Some("ISO 2338 2x10"));
     }
+}
+
+const IN: f64 = 25.4;
+
+/// The sizes (and their rows) `parts.library` lists of a family.
+fn rows(family: &str) -> Vec<(String, Value)> {
+    let l = run(&mut crate::session(), "parts.library", json!({"family": family}));
+    l["sizes"].as_array().into_iter().flatten().map(|r| (r["size"].as_str().unwrap_or_default().to_string(), r.clone())).collect()
+}
+
+/// The ASME B18.3 screws, the small nuts and the lock washers (#10316, #27158) stand with the inch
+/// parts, from the number sizes up, coarse and fine, and hold their standards' figures.
+#[test]
+fn inch_socket_parts_are_listed_by_their_standards() {
+    let all = run(&mut crate::session(), "parts.library", json!({}));
+    let inch: Vec<&str> =
+        all["families"].as_array().into_iter().flatten().filter(|f| f["system"] == "inch").filter_map(|f| f["family"].as_str()).collect();
+    assert_eq!(
+        inch,
+        [
+            "hex_cap_screw_inch",
+            "socket_head_cap_screw_inch",
+            "button_head_cap_screw_inch",
+            "countersunk_socket_screw_inch",
+            "set_screw_cup_inch",
+            "hex_nut_inch",
+            "machine_screw_nut_inch",
+            "washer_sae",
+            "washer_uss",
+            "lock_washer_inch"
+        ]
+    );
+    for (family, standard, sizes, opens, lengths) in [
+        ("socket_head_cap_screw_inch", "ASME B18.3", ("#0-80 UNF", "1-12 UNF", 35), "1/4-20 UNC", Some((0.125, 10.0, 29))),
+        ("button_head_cap_screw_inch", "ASME B18.3", ("#0-80 UNF", "5/8-18 UNF", 27), "1/4-20 UNC", Some((0.125, 10.0, 29))),
+        ("countersunk_socket_screw_inch", "ASME B18.3", ("#0-80 UNF", "1-12 UNF", 35), "1/4-20 UNC", Some((0.125, 10.0, 29))),
+        ("set_screw_cup_inch", "ASME B18.3", ("#0-80 UNF", "1-12 UNF", 35), "1/4-20 UNC", Some((0.125, 6.0, 21))),
+        ("machine_screw_nut_inch", "ASME B18.2.2", ("#0-80 UNF", "#10-32 UNF", 17), "#10-24 UNC", None),
+        ("lock_washer_inch", "ASME B18.21.1", ("#2", "1", 16), "1/4", None),
+    ] {
+        let l = run(&mut crate::session(), "parts.library", json!({"family": family}));
+        assert_eq!((l["standard"].as_str(), l["system"].as_str()), (Some(standard), Some("inch")), "{family}");
+        // The metric classes and grades are not offered for them.
+        assert!(l.get("materials").is_none() && l.get("threads").is_none(), "{family}: {l}");
+        let listed = rows(family);
+        let ends = (listed.first().map(|r| r.0.as_str()), listed.last().map(|r| r.0.as_str()), listed.len());
+        assert_eq!(ends, (Some(sizes.0), Some(sizes.1), sizes.2), "{family}");
+        let marked: Vec<&str> = listed.iter().filter(|r| r.1["default_size"] == true).map(|r| r.0.as_str()).collect();
+        assert_eq!(marked, [opens], "{family}");
+        let ladder: Vec<f64> = l["lengths"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+        assert!(ladder.windows(2).all(|w| w[0] < w[1]), "{family}: {ladder:?}");
+        let inches = |mm: &f64| (mm / IN * 1e4).round() / 1e4;
+        assert_eq!(ladder.first().zip(ladder.last()).map(|(a, b)| (inches(a), inches(b), ladder.len())), lengths, "{family}");
+    }
+    let figures = |family: &str, size: &str, keys: &[&str]| -> Vec<f64> {
+        let row = rows(family).into_iter().find(|r| r.0 == size).map(|r| r.1).unwrap_or_default();
+        keys.iter().map(|k| row[*k].as_f64().unwrap_or_default() / IN).collect()
+    };
+    let head = &["d", "head_diameter", "head_height", "socket", "socket_depth"][..];
+    let point = &["d", "socket", "socket_depth", "point_flat_diameter"][..];
+    let nut = &["d", "across_flats", "height"][..];
+    let coil = &["inner", "outer", "width", "thickness", "free_height"][..];
+    for (family, size, keys, inches) in [
+        ("socket_head_cap_screw_inch", "#0-80 UNF", head, &[0.06, 0.096, 0.06, 0.05, 0.025][..]),
+        ("socket_head_cap_screw_inch", "#10-32 UNF", head, &[0.19, 0.312, 0.19, 5.0 / 32.0, 0.09]),
+        ("socket_head_cap_screw_inch", "1/4-20 UNC", head, &[0.25, 0.375, 0.25, 0.1875, 0.12]),
+        ("socket_head_cap_screw_inch", "1-8 UNC", head, &[1.0, 1.5, 1.0, 0.75, 0.495]),
+        ("button_head_cap_screw_inch", "#0-80 UNF", head, &[0.06, 0.114, 0.032, 0.035, 0.02]),
+        ("button_head_cap_screw_inch", "1/4-28 UNF", head, &[0.25, 0.437, 0.132, 5.0 / 32.0, 0.087]),
+        ("button_head_cap_screw_inch", "5/8-11 UNC", head, &[0.625, 1.0, 0.331, 0.375, 0.21]),
+        ("set_screw_cup_inch", "#0-80 UNF", point, &[0.06, 0.028, 0.05, 0.033]),
+        ("set_screw_cup_inch", "#10-24 UNC", point, &[0.19, 3.0 / 32.0, 0.1, 0.102]),
+        ("set_screw_cup_inch", "1/2-13 UNC", point, &[0.5, 0.25, 0.25, 0.291]),
+        ("machine_screw_nut_inch", "#4-40 UNC", nut, &[0.112, 0.25, 0.098]),
+        ("machine_screw_nut_inch", "#8-32 UNC", nut, &[0.164, 11.0 / 32.0, 0.13]),
+        ("lock_washer_inch", "#10", coil, &[0.193, 0.334, 0.062, 0.047, 0.094]),
+        ("lock_washer_inch", "1/2", coil, &[0.502, 0.869, 0.171, 0.125, 0.25]),
+    ] {
+        let listed = figures(family, size, keys);
+        assert!(listed.iter().zip(inches).all(|(a, b)| (a - b).abs() < 1e-4), "{family} {size}: {listed:?}, not {inches:?}");
+    }
+    // A flat head's height follows from its 82° cone: the standard's own reference height H, which it
+    // rounds, for every size.
+    let reference = [
+        ("#0", 0.044),
+        ("#1", 0.054),
+        ("#2", 0.064),
+        ("#3", 0.073),
+        ("#4", 0.083),
+        ("#5", 0.090),
+        ("#6", 0.097),
+        ("#8", 0.112),
+        ("#10", 0.127),
+        ("1/4", 0.161),
+        ("5/16", 0.198),
+        ("3/8", 0.234),
+        ("7/16", 0.234),
+        ("1/2", 0.251),
+        ("5/8", 0.324),
+        ("3/4", 0.396),
+        ("7/8", 0.468),
+        ("1", 0.540),
+    ];
+    let flat = rows("countersunk_socket_screw_inch");
+    for (nominal, h) in reference {
+        let of: Vec<f64> =
+            flat.iter().filter(|r| r.0.rsplit_once('-').is_some_and(|(n, _)| n == nominal)).filter_map(|r| r.1["head_height"].as_f64()).collect();
+        assert!(!of.is_empty() && of.iter().all(|k| (k / IN - h).abs() < 0.0015), "{nominal}: {of:?} against {h}");
+    }
+}
+
+/// Every size of the six families is built at the size its row lists, one sound body named and
+/// numbered by its standard.
+#[test]
+fn inch_socket_parts_are_built_in_every_size() {
+    for (family, label, number) in [
+        ("socket_head_cap_screw_inch", "SHCS", "ASME B18.3"),
+        ("button_head_cap_screw_inch", "BHCS", "ASME B18.3"),
+        ("countersunk_socket_screw_inch", "CSK", "ASME B18.3"),
+        ("set_screw_cup_inch", "Set Screw", "ASME B18.3"),
+        ("machine_screw_nut_inch", "Machine Screw Nut", "ASME B18.2.2"),
+        ("lock_washer_inch", "Lock Washer", "ASME B18.21.1"),
+    ] {
+        for (size, row) in rows(family) {
+            let mm = |key: &str| row[key].as_f64().unwrap_or_else(|| panic!("{family} {size}: no {key}"));
+            let mut s = crate::session();
+            let out = run(&mut s, "parts.insert", json!({"family": family, "size": size}));
+            let name = out["name"].as_str().unwrap_or_default().to_string();
+            assert!(name.starts_with(&format!("{label} {size}")), "{name}");
+            let wanted = name.replacen(label, number, 1);
+            assert_eq!(part_number(&s, &out["component"]), Some(wanted), "{name}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()) && s.model.state().bodies.len() == 1, "{name}");
+            assert!(s.model.state().sketches.iter().all(|k| k.report.fully_constrained()), "{name}");
+            // Across, bottom and top: the head over a shank of the length the row opens on.
+            let (across, low, high) = match family {
+                "socket_head_cap_screw_inch" | "button_head_cap_screw_inch" => (mm("head_diameter"), -mm("default_length"), mm("head_height")),
+                "countersunk_socket_screw_inch" => (mm("head_diameter"), -mm("default_length"), 0.0),
+                "set_screw_cup_inch" => (mm("d"), -mm("default_length"), 0.0),
+                "machine_screw_nut_inch" => (mm("across_flats") * 2.0 / 3.0_f64.sqrt(), 0.0, mm("height")),
+                _ => ((mm("inner") + mm("outer")) / 2.0 + mm("width"), 0.0, mm("free_height")),
+            };
+            let (lo, hi) = bounds(&s, &name);
+            let w = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+            // The mesh of a coil's round side is a little inside it.
+            let round = if family == "lock_washer_inch" { 0.01 * across } else { 1e-6 };
+            assert!((w - across).abs() <= round, "{name}: {w} across, not {across}");
+            assert!((lo[2] - low).abs() < 1e-6 && (hi[2] - high).abs() < 1e-6, "{name}: {lo:?} {hi:?}, not {low} to {high}");
+        }
+    }
+}
+
+/// A set screw's cup is hollowed out of its point, its socket is shallower in a screw shorter than
+/// the standard's, and a length its socket and cup would meet in is refused.
+#[test]
+fn an_inch_set_screw_has_a_cup_point_and_keeps_a_floor() {
+    let volume = |size: &str, inches: f64| {
+        let mut s = crate::session();
+        run(&mut s, "parts.insert", json!({"family": "set_screw_cup_inch", "size": size, "length": inches * IN}));
+        s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>()
+    };
+    // Between two lengths at which the socket is as tabled, only the plain shank grows.
+    let (r, grown) = (0.125 * IN, volume("1/4-20 UNC", 0.5) - volume("1/4-20 UNC", 0.375));
+    assert!((grown - std::f64::consts::PI * r * r * 0.125 * IN).abs() < 1e-6, "{grown}");
+    // The whole screw: the shank less the hex socket, the chamfer at the socket, the ring the 45°
+    // point leaves off and the 118° cup.
+    let cone = |a: f64, b: f64, h: f64| std::f64::consts::PI * h / 3.0 * (a * a + a * b + b * b);
+    let (len, c, af, t, f) = (0.5 * IN, 0.78, 0.125 * IN, 0.125 * IN, 0.066 * IN);
+    let shank = std::f64::consts::PI * r * r * (len - c - (r - f)) + cone(r, r - c, c) + cone(r, f, r - f);
+    let cut = af * af * 3.0_f64.sqrt() / 2.0 * t + cone(f, 0.0, f / 59.0_f64.to_radians().det_tan());
+    assert!((volume("1/4-20 UNC", 0.5) - (shank - cut)).abs() < 1e-4, "{} {}", volume("1/4-20 UNC", 0.5), shank - cut);
+    for (size, inches) in [("#10-32 UNF", 0.125), ("3/8-16 UNC", 0.25), ("1/2-13 UNC", 0.25)] {
+        assert!(volume(size, inches) > 0.0, "{size} x {inches}");
+    }
+    let mut s = crate::session();
+    let e = s.execute("parts.insert", &json!({"family": "set_screw_cup_inch", "size": "3/4-10 UNC", "length": 0.25 * IN})).unwrap_err().to_string();
+    assert!(e.contains("3/4-10 UNC") && e.contains("longer"), "{e}");
+    assert!(s.doc.components.is_empty(), "nothing is made for a refused length");
+}
+
+/// The sizes, lengths, classes and grades the new inch families do not come in are refused, and a
+/// part is resized within its own family.
+#[test]
+fn inch_socket_parts_refuse_what_they_do_not_come_in() {
+    for p in [
+        json!({"family": "socket_head_cap_screw_inch", "size": "9/16-12 UNC"}),
+        json!({"family": "socket_head_cap_screw_inch", "size": "1/4"}),
+        json!({"family": "socket_head_cap_screw_inch", "size": "M6"}),
+        json!({"family": "socket_head_cap_screw_inch", "size": "1/4-32 UNEF"}),
+        json!({"family": "button_head_cap_screw_inch", "size": "7/16-14 UNC"}),
+        json!({"family": "button_head_cap_screw_inch", "size": "3/4-10 UNC"}),
+        json!({"family": "countersunk_socket_screw_inch", "size": "1/2-13 UNC", "length": 0.25 * IN}),
+        json!({"family": "machine_screw_nut_inch", "size": "1/4-20 UNC"}),
+        json!({"family": "lock_washer_inch", "size": "#10-24 UNC"}),
+        json!({"family": "lock_washer_inch", "size": "9/16"}),
+        json!({"family": "socket_head_cap_screw_inch", "size": "1/4-20 UNC", "grade": "8.8"}),
+        json!({"family": "machine_screw_nut_inch", "size": "#10-24 UNC", "grade": "A2"}),
+        json!({"family": "button_head_cap_screw_inch", "size": "1/4-20 UNC", "property_class": "10.9"}),
+        json!({"family": "set_screw_cup_inch", "size": "1/4-20 UNC", "thread": "modeled"}),
+    ] {
+        assert!(crate::session().execute("parts.insert", &p).is_err(), "{p}");
+    }
+    // `10-32 unf` and `#10-32 UNF` are one part, and a resize names it anew.
+    let mut s = crate::session();
+    let part = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw_inch", "size": " #10-32 unf ", "length": 0.5 * IN}));
+    assert_eq!(part["name"], "SHCS #10-32 UNF x 1/2");
+    let r = run(&mut s, "parts.resize", json!({"component": "SHCS #10-32 UNF x 1/2", "size": "1/4-20 UNC", "length": 1.25 * IN}));
+    assert_eq!(r["name"], "SHCS 1/4-20 UNC x 1-1/4");
+    assert_eq!(part_number(&s, &r["component"]).as_deref(), Some("ASME B18.3 1/4-20 UNC x 1-1/4"));
+}
+
+/// An 82° head lies in its countersink cone on cone: with the hole wider than the shank it sinks by
+/// what the two heads' widths differ along that cone, which is further than at 90°.
+#[test]
+fn an_82_degree_head_seats_on_the_cone_of_its_countersink() {
+    let slope = 41.0_f64.to_radians().det_tan();
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 12, "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [50, 20, 12], "diameter": 0.281 * IN, "type": "countersink", "cs_diameter": 0.6 * IN, "cs_angle": 82}),
+    );
+    let at = [50.0 + 0.3 * IN, 20.0, 12.0];
+    let r = run(
+        &mut s,
+        "parts.insert",
+        json!({"family": "countersunk_socket_screw_inch", "size": "1/4-20 UNC", "length": IN, "at": at, "name": "Screw"}),
+    );
+    assert!(r["joint"].as_u64().is_some(), "{r}");
+    let (lo, hi) = bounds(&s, "Screw");
+    let top = 12.0 - (0.6 - 0.531) / 2.0 * IN / slope;
+    assert!((hi[2] - top).abs() < 1e-3 && (lo[2] - (top - IN)).abs() < 1e-3, "{lo:?} {hi:?}, top at {top}");
+    assert!(((lo[0] + hi[0]) / 2.0 - 50.0).abs() < 0.05 && ((lo[1] + hi[1]) / 2.0 - 20.0).abs() < 0.05, "{lo:?} {hi:?}");
+}
+
+/// A tapped hole's own thread picks the screw's size, fine as well as coarse, and `auto_length` sizes
+/// a small inch screw for the machine screw nut, there being no hex nut under 1/4.
+#[test]
+fn inch_screws_take_the_size_of_their_hole_and_the_nut_of_their_size() {
+    for thread in ["#10-24 UNC", "#10-32 UNF", "1/4-28 UNF"] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Block"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "thread": thread}));
+        let st = s.model.state();
+        let body = &st.body("Block").unwrap().body;
+        let wall = (0..body.face_count()).find(|&f| solidcraft_kernel::cylinder_between_rims(body, f).is_some_and(|c| c.internal)).unwrap();
+        let on = 20.0 + solidcraft_kernel::cylinder_between_rims(body, wall).unwrap().radius;
+        let pick = json!({"type": "face", "body": "Block", "index": wall, "point": [on, 20, 5]});
+        for family in ["socket_head_cap_screw_inch", "set_screw_cup_inch"] {
+            let r = run(&mut s, "parts.hole_size", json!({"family": family, "picks": [pick]}));
+            assert_eq!((r["size"].as_str(), r["thread"].as_str()), (Some(thread), Some(thread)), "{family}: {r}");
+        }
+    }
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 6.35, "body_name": "Block"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 6.35], "diameter": 0.201 * IN}));
+    let r = run(
+        &mut s,
+        "parts.insert",
+        json!({"family": "socket_head_cap_screw_inch", "size": "#10-24 UNC", "at": [20.0 + 0.1005 * IN, 20, 6.35], "auto_length": true, "through_bolt": true}),
+    );
+    // 1/4 of plate, a 0.130 nut and two turns of 24 to the inch: 0.463, so a 1/2 screw.
+    assert_eq!(r["name"], "SHCS #10-24 UNC x 1/2", "{r}");
+    assert!(r.get("warnings").is_none(), "{r}");
 }

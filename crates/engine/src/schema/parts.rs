@@ -32,12 +32,14 @@ pub struct PartsInsertParams {
     /// washer, set_screw, dowel_pin, parallel_pin_unhardened (ISO 2338; also taken as iso_2338),
     /// bearing, hex_bolt_gost, socket_head_cap_screw_gost, set_screw_gost, hex_nut_gost,
     /// hex_nut_thin_gost, washer_gost, washer_large_gost, dowel_pin_gost, hex_cap_screw_inch,
-    /// hex_nut_inch, washer_sae, washer_uss or washer_narrow (ISO 7092 / DIN 433; also taken as
-    /// iso_7092, din_433 or narrow_washer), wood_screw or tee_nut.
+    /// socket_head_cap_screw_inch, button_head_cap_screw_inch, countersunk_socket_screw_inch (82°),
+    /// set_screw_cup_inch, hex_nut_inch, machine_screw_nut_inch, washer_sae, washer_uss,
+    /// lock_washer_inch or washer_narrow (ISO 7092 / DIN 433; also taken as iso_7092, din_433 or
+    /// narrow_washer), wood_screw or tee_nut.
     #[serde(deserialize_with = "family")]
     pub family: String,
-    /// The size, as `parts.library` lists it: `M6`, `608` or `683ZZ` for a bearing, `1/2-13 UNC` for an
-    /// inch screw or nut, `1/2` for an inch washer, `4` for a wood screw. Left out with `at` or
+    /// The size, as `parts.library` lists it: `M6`, `608` or `683ZZ` for a bearing, `1/2-13 UNC` or
+    /// `#10-32 UNF` for an inch screw or nut, `1/2` or `#10` for an inch washer, `4` for a wood screw. Left out with `at` or
     /// `picks`: the size the first picked hole was made for.
     #[serde(default, deserialize_with = "size")]
     #[schemars(schema_with = "size_schema")]
@@ -181,7 +183,7 @@ fn hardness_class_schema(_: &mut SchemaGenerator) -> Schema {
 
 fn grade_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "The material the part is made in: one of the family's own, as `parts.library` lists them under `materials` (8.8, 10.9, 12.9, A2, A4, Aluminium for a screw, bolt, nut or washer; Steel, A1, A4 for a pin; none for a bearing). Saved as a part property and added to the generated name.",
+        "description": "The material the part is made in: one of the family's own, as `parts.library` lists them under `materials` (8.8, 10.9, 12.9, A2, A4, Aluminium for a screw, bolt, nut or washer; Steel, A1, A4 for a pin; none for a bearing or an ASME B18.3 inch screw). Saved as a part property and added to the generated name.",
         "type": ["string", "null"]
     })
 }
@@ -446,7 +448,7 @@ pub struct PartFamily {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threads: Option<Vec<String>>,
     /// The materials its parts are made in, the first its default, as `grade` takes them; left out
-    /// for a family with none, such as a bearing, which is bought as a unit.
+    /// for a family with none, such as a bearing, which is bought as a unit, or an inch socket screw.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub materials: Option<Vec<String>>,
 }
