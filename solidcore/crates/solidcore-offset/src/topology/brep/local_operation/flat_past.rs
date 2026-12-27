@@ -1909,6 +1909,11 @@ impl Hidden {
                 sides.push(e);
             }
         }
+        let stops = if sides.is_empty() || corners.is_empty() {
+            Vec::new()
+        } else {
+            surfaces_round(b, m, deck, self.face)?
+        };
         for e in sides {
             let (Some(v), Some(w)) = edge::start_end_vertices(b, e)? else {
                 continue;
@@ -1919,12 +1924,6 @@ impl Hidden {
             };
             if line.is_none() {
                 continue;
-            }
-            let mut stops = Vec::new();
-            for across in edge::faces(b, e, None)? {
-                if across != self.face {
-                    stops.extend(surfaces_round(k, b, across, self.face, deck)?);
-                }
             }
             for (v, way) in [(v, way * -1.0), (w, way)] {
                 if corners.contains(&Some(v)) {
@@ -1950,8 +1949,8 @@ struct WallEnd {
     way: Vec3,
     /// The way from it into the wall.
     inward: Vec3,
-    /// What the face across that edge ends at elsewhere (a step at its end wall): the line goes on
-    /// no further.
+    /// The surfaces of what else ends at the deck (the end wall of a step): the line goes on no
+    /// further than to one of them.
     stops: Vec<Bound>,
 }
 
@@ -1963,11 +1962,9 @@ impl WallEnd {
             return false;
         }
         let at = from + (to - from) * (was / (was - is));
-        let side = |stop: &Bound, p: Point3| stop.side_of(&Extent3d::from_points(p, p), tol);
         let stopped = |stop: &Bound| {
-            side(stop, self.end)
-                .zip(side(stop, at))
-                .is_some_and(|(here, there)| here != there)
+            let [low, high] = stop.reach_of(self.end, at);
+            (low < -tol && high >= -tol) || (low <= tol && high > tol)
         };
         (at - self.end).dot(self.way) >= -tol
             && (deck.may_go_past(at, tol) || deck.is_round(at, tol))
@@ -1975,19 +1972,16 @@ impl WallEnd {
     }
 }
 
-/// The surfaces that the face `f` ends at, but for the `wall` and those of the `deck`.
-fn surfaces_round(
-    k: &Kernel,
-    b: &Brep,
-    f: FaceId,
-    wall: FaceId,
-    deck: &Deck,
-) -> Result<Vec<Bound>> {
+/// The surfaces of the faces that end at the `deck`, but for the `wall` and the moved ones.
+fn surfaces_round(b: &Brep, m: &Moved<'_>, deck: &Deck, wall: FaceId) -> Result<Vec<Bound>> {
     let mut found = Vec::new();
-    for e in face4::edges(b, f, None, false, None)? {
-        for g in edge::faces(b, e, None)? {
-            if ![f, wall].contains(&g) && !deck.faces.contains(&g) {
-                found.extend(filled(k, b, g)?.map(|(bound, _)| bound));
+    for &f in &deck.faces {
+        for e in face4::edges(b, f, None, false, None)? {
+            for g in edge::faces(b, e, None)? {
+                if g != wall && !deck.faces.contains(&g) && !m.picked.contains(&g) {
+                    let on = face_ops::surface(b, g)?.and_then(AnalyticSupport::of);
+                    found.extend(on.as_ref().and_then(Bound::of));
+                }
             }
         }
     }

@@ -26832,8 +26832,9 @@ fn a_flat_moved_out_past_a_hole_all_but_along_a_pocket_s_wall_comes_to_an_end() 
 /// side that leans back, the walls round the corner end at that side in the open. A hole and a
 /// slot under it, over a pocket's leaning end, are one hole. Each was refused, though the general
 /// move builds it. A chamfer along the hole is cut off the wall's own edge and does not tell where
-/// the wall ends, and a step that ends inside the hole ends the wall no further than itself: those
-/// moves are refused, or right.
+/// the wall ends, and a step that ends inside the hole ends the wall no further than itself, also
+/// where its end wall is seen over the hole alone or its floor is drilled in two: those moves are
+/// refused, or right.
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -26920,20 +26921,27 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         cut(b, x_cylinder(-5.0, 17.5, 9.208125, 1.0, 9.0))
     };
     // the channel's wall goes on past the step's end wall, all under a keyed hole
-    let short_step = |plate: Body| {
+    let step_that_ends = |plate: Body, left: f64, x: f64| {
         let b = cut(
             plate,
             make_box([10.0, -1.0, 3.0], [3.0, 13.0, 60.0]).unwrap(),
         );
-        let b = cut(b, make_box([8.5, 6.0, 9.0], [3.0, 13.0, 60.0]).unwrap());
+        let size = [11.5 - left, 13.0, 60.0];
+        let b = cut(b, make_box([left, 6.0, 9.0], size).unwrap());
         let half = 2.5 * 0.5_f64.sqrt();
-        let low = [10.5 - half, -5.0, 8.0 - half];
+        let low = [x - half, -5.0, 8.0 - half];
         let size = [2.0 * half, 16.0, 2.0 * half];
-        let b = cut(b, turned(low, size, [10.5, 8.0], 45.0));
+        let b = cut(b, turned(low, size, [x, 8.0], 45.0));
         cut(b, x_cylinder(-5.0, 17.5, 9.3375, 1.0, 9.0))
     };
+    let short_step = |plate: Body| step_that_ends(plate, 8.5, 10.5);
+    let narrow_step = |plate: Body| step_that_ends(plate, 9.2, 10.3);
+    let drilled_step = |plate: Body| {
+        let bore = make_cylinder([8.4, 8.5, 5.0], 0.9, 60.0);
+        cut(step_that_ends(plate, 8.0, 10.3), bore.unwrap())
+    };
     type Cuts<'a> = &'a dyn Fn(Body) -> Body;
-    let cases: [(&str, Cuts<'_>, f64, f64); 7] = [
+    let cases: [(&str, Cuts<'_>, f64, f64); 9] = [
         ("a step", &step, 30.0, 2.3646),
         ("a keyed groove", &groove, 30.0, 1.1885),
         ("a pocket", &pocket, 30.0, 0.9502),
@@ -26941,6 +26949,8 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         ("a slot", &slot, 30.0, 1.2111),
         ("a chamfer", &chamfer, 30.0, 0.4625),
         ("a step that ends", &short_step, 30.0, 0.75),
+        ("a narrow step that ends", &narrow_step, 30.0, 0.35),
+        ("a drilled step that ends", &drilled_step, 30.0, 0.35),
     ];
     let mut wrong = Vec::new();
     for (name, cuts, length, d) in cases {
@@ -26960,7 +26970,7 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
                 .collect()
         };
         let moved = offset_faces_with(&b, &o, &top, d, Contract::Proved);
-        if moved.is_err() && ["a chamfer", "a step that ends"].contains(&name) {
+        if moved.is_err() && (name == "a chamfer" || name.ends_with("that ends")) {
             continue;
         }
         if moved.is_err()
