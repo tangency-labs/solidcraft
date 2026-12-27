@@ -101,6 +101,7 @@ pub(crate) mod features {
     mod chamfered_notch_round_tests;
     mod finger_joint_tests;
     mod lineage_face_tests;
+    mod loft_ball_cut_tests;
     mod loft_centerline_tests;
     mod loft_halves_tests;
     mod loft_rails_tests;

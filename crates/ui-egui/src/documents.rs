@@ -2961,6 +2961,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     give_up_renames_of_other_designs(app);
     if fresh {
         reset_chat(app);
+        close_design_windows(app);
         // Another design in the tab: what waits for the blank one's tab no longer does.
         app.docs.active_tab = next_tab();
         if app.agent_chat.following_document {
@@ -3653,6 +3654,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         *app.forms_prototype = Default::default();
         forget_sketch_views(app);
         give_up_renames_of_other_designs(app);
+        close_design_windows(app);
         if following {
             reset_chat(app);
         }
@@ -3761,6 +3763,13 @@ pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
     app.sketch_last_views = Default::default();
     app.pre_sketch_cam = None;
     app.pre_sketch_component = None;
+}
+
+/// Parameters and Design Properties hold the text of the design they were opened on, and what is
+/// typed in them goes by name into the design shown. So they go with a design replaced in its tab.
+pub(crate) fn close_design_windows(app: &mut SolveApp) {
+    app.params = None;
+    app.design_properties = None;
 }
 
 /// A replacement starts a fresh conversation, unless the current chat itself requested it
@@ -9895,8 +9904,8 @@ mod tests {
         assert!(h.app.session.doc.features.len() < first);
     }
 
-    /// #6990, case 2: what is picked in the browser (parts, canvases, joints, motion links,
-    /// timeline folders, and the timeline's Shift-click start) is named by numbers every design
+    /// #6990, case 2: what is picked in the browser (parts, canvases, joints, motion links, a
+    /// section, timeline folders, and the timeline's Shift-click start) is named by numbers every design
     /// reuses. Each design keeps its own: the design switched to never sees the other one's, so
     /// Delete there acts on nothing of it, and switching back brings them back. A design shown
     /// only to draw its view window (`select_tab`) leaves them as they were. Only the parts were
@@ -9917,17 +9926,24 @@ mod tests {
         a.tree.picked_canvases = vec![ObjectId::numbered(3)];
         a.tree.picked_joints = vec![4];
         a.tree.picked_links = vec![0];
+        a.tree.picked_section = Some((a.session.uid, crate::section_look_at::Section::Plane(1)));
         a.tree.picked_timeline_groups = vec![ObjectId::numbered(5)];
         a.tree.timeline_anchor = Some("f6".into());
         let picks = |a: &SolveApp| {
             let t = &a.tree;
             format!(
-                "{:?} {:?} {:?} {:?} {:?} {:?}",
-                t.picked_components, t.picked_canvases, t.picked_joints, t.picked_links, t.picked_timeline_groups, t.timeline_anchor
+                "{:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                t.picked_components,
+                t.picked_canvases,
+                t.picked_joints,
+                t.picked_links,
+                t.picked_section,
+                t.picked_timeline_groups,
+                t.timeline_anchor
             )
         };
         let picked = picks(&a);
-        let none = "[] [] [] [] [] None";
+        let none = "[] [] [] [] None [] None";
         // Shown only to draw its view window, the other design brings none of its own and
         // leaves this one's.
         assert!(select_tab(&mut a, second));

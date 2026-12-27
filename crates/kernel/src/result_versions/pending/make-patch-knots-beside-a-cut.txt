@@ -1,1 +1,0 @@
-make: a surface patch cuts an edge that has a knot within rounding of the cut at that knot, and keeps every knot of an edge that has two nearly together, so such a patch's edges can end a rounding error from where they did
