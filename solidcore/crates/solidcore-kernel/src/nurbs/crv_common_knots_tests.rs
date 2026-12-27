@@ -787,3 +787,72 @@ fn the_reduction_of_rational_rows_stops_at_any_poll() {
         assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{n}: {r:?}");
     }
 }
+
+/// Two rows whose reduction keeps to the tolerance but is not proved to on the first try: C2
+/// cubics along x with the heights 2 sin(2πt) at their knots' averages t, on 60 and on 45 even
+/// spans, 63 and 48 points. Their knots meet at the fifteenths, so the union has 59 + 44 - 14 = 89
+/// inner knots and 93 points a row. A removal that spends the 5e-6 allowed leaves rows whose
+/// Bezier points are farther than that from the given ones' (6.2e-6 in a model of these steps), so
+/// it proves nothing, and the rows were given up with all 93. Made again on less, it is proved.
+#[test]
+fn a_removal_the_certificate_does_not_prove_is_made_again_on_less() {
+    let wave = |spans: u32, z: f64| {
+        let mut u = vec![0.0; 4];
+        u.extend((1..spans).map(|i| f64::from(i) / f64::from(spans)));
+        u.extend([1.0; 4]);
+        let points: Vec<[f64; 3]> = u[1..u.len() - 1]
+            .windows(3)
+            .map(|k| {
+                let t = (k[0] + k[1] + k[2]) / 3.0;
+                let turn = std::f64::consts::TAU * t;
+                [100.0 * t, 2.0 * crate::math::det::sin(turn), z]
+            })
+            .collect();
+        curve(&points, 3, &u)
+    };
+    let rows = [wave(60, 0.0), wave(45, 10.0)];
+    let mut union = rows.to_vec();
+    make_compatible_exact(&mut union).unwrap();
+    assert_eq!(union[0].cpts().len(), 93);
+
+    let made = common_knots_within(&rows, 5e-6, None).unwrap().unwrap();
+    assert!(made.bound <= 5e-6, "{}", made.bound);
+    for (c, given) in made.curves.iter().zip(&rows) {
+        assert!(c.cpts().len() < 93, "{} points", c.cpts().len());
+        assert_eq!(c.knots(), made.curves[0].knots());
+        assert!(certified_distance(given, c).unwrap() <= 5e-6);
+    }
+}
+
+/// What the next removal may spend: nine tenths of the share the bound was past the tolerance by.
+/// Bounds of twice the tolerance bring 1 down to 0.45, 0.2025 and 0.091125, and after four of them
+/// there is no result; the first bound within the tolerance is taken, on it included; and rows
+/// that are no result are not tried again.
+#[test]
+fn a_removal_is_made_again_four_times_at_the_most() {
+    let of = |bound: f64| {
+        Ok(Reduction::Made(CommonKnots {
+            curves: Vec::new(),
+            bound,
+        }))
+    };
+    let mut spent = Vec::new();
+    let r = within_the_certificate(1.0, 0.5, |spend| {
+        spent.push(spend);
+        of(1.0)
+    });
+    assert_eq!(r.unwrap(), None);
+    assert_eq!(spent.len(), 4);
+    for (got, want) in spent.iter().zip([1.0, 0.45, 0.2025, 0.091_125]) {
+        assert!((got - want).abs() < 1e-15, "{spent:?}");
+    }
+    let mut bounds = [1.0, 0.5].into_iter();
+    let r = within_the_certificate(1.0, 0.5, |_| of(bounds.next().unwrap()));
+    assert_eq!(r.unwrap().map(|made| made.bound), Some(0.5));
+    let mut tries = 0;
+    let r = within_the_certificate(1.0, 0.5, |_| {
+        tries += 1;
+        Ok(Reduction::Nothing)
+    });
+    assert_eq!((r.unwrap(), tries), (None, 1));
+}

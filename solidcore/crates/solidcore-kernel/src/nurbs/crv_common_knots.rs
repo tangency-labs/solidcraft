@@ -28,6 +28,15 @@
 //! ([`crate::nurbs::crv_deviation::certified_distance`]): the result is taken only when every
 //! bound is within the tolerance.
 //!
+//! **The certificate.** The removal's running bound is of the distance between the curves, the
+//! certificate of that between the control points of their Bezier pieces, which hold the curves in
+//! their hull and can be farther apart than the curves are (up to five times for a cubic: the
+//! Bezier points of the Chebyshev polynomial of degree 3 are 1, -5, 5 and -1). So a removal that
+//! spends nearly all of the tolerance can keep to it and still not be proved. The
+//! removal is then made again with less to spend ([`within_the_certificate`]) instead of the exact
+//! union kept with every knot it has. Rational rows (below) are made again in the same
+//! way.
+//!
 //! A knot still as full as the degree is only `C0` by its knots: moving a point beside it, by
 //! however little, turns the tangent there, and a face built on the curves would be cut at it
 //! (a loft main made as one face came out as 43). So a curve that keeps such a knot, a crease or
@@ -174,8 +183,9 @@ pub fn points_and_weights(curve: &Curve, scale: f64) -> Vec<[f64; 4]> {
 /// positive; with polynomial curves only, a crease or a jump of speed inside one (a knot as full
 /// as its degree that cannot be thinned, the curves on their own knots too); a union with no knot
 /// that can go, two knots left closer than a surface keeps apart (or than [`KNOT_SHIFT`], the
-/// curves on their own knots), a certified bound past `tol`, or a curve whose first two or last
-/// two points the removal moved. The caller then keeps the exact union.
+/// curves on their own knots), a certified bound that stays past `tol` (module docs, "The
+/// certificate"), or a curve whose first two or last two points the removal moved. The caller then
+/// keeps the exact union.
 ///
 /// # Errors
 ///
@@ -265,35 +275,72 @@ pub fn common_knots_within(
         vec![start, first, last]
     };
     let net = across_rows(&union, q, v)?;
-    let reduced =
-        remove_knots_constrained_polled(&net, None, Some(&keep), left, Direction::V, cancel)?;
-    if reduced.m() >= full || knots_fixup_would_move(reduced.v_knots(), least).is_some() {
-        return Ok(None);
-    }
-    let mut made = Vec::new();
-    let mut bound = 0.0_f64;
-    for ((row, before), c) in reduced.rows().zip(&union).zip(&own) {
-        poll(cancel)?;
-        let after = Curve::new(row.to_vec(), reduced.q(), reduced.v_knots().to_vec())?;
-        if !ends_kept(before.cpts(), after.cpts()) {
-            return Ok(None);
+    within_the_certificate(left, tol, |left| {
+        let reduced =
+            remove_knots_constrained_polled(&net, None, Some(&keep), left, Direction::V, cancel)?;
+        if reduced.m() >= full || knots_fixup_would_move(reduced.v_knots(), least).is_some() {
+            return Ok(Reduction::Nothing);
         }
-        let d = certified_distance(c, &after)? + spent;
-        // (a NaN bound proves nothing)
-        if d.is_nan() || d > tol {
-            return Ok(None);
+        let mut made = Vec::new();
+        let mut bound = 0.0_f64;
+        for ((row, before), c) in reduced.rows().zip(&union).zip(&own) {
+            poll(cancel)?;
+            let after = Curve::new(row.to_vec(), reduced.q(), reduced.v_knots().to_vec())?;
+            if !ends_kept(before.cpts(), after.cpts()) {
+                return Ok(Reduction::Nothing);
+            }
+            let d = certified_distance(c, &after)? + spent;
+            // (a NaN bound proves nothing)
+            if d.is_nan() {
+                return Ok(Reduction::Nothing);
+            }
+            bound = bound.max(d);
+            made.push(after);
         }
-        bound = bound.max(d);
-        made.push(after);
-    }
-    if made.len() != curves.len() {
-        return Ok(None);
-    }
-    Ok(Some(CommonKnots {
-        curves: made,
-        bound,
-    }))
+        if made.len() != curves.len() {
+            return Ok(Reduction::Nothing);
+        }
+        Ok(Reduction::Made(CommonKnots {
+            curves: made,
+            bound,
+        }))
+    })
 }
+
+/// What one removal along the union came to ([`within_the_certificate`]).
+enum Reduction {
+    /// Rows with their certified bound, within the tolerance or past it.
+    Made(CommonKnots),
+    /// Rows that are no result, whatever their bound.
+    Nothing,
+}
+
+/// The rows `reduce` makes on the error it is given to spend, `spend` at first, certified within
+/// `tol`: where their bound is past it, made again on less, by the share the bound was past it and
+/// [`SPEND_LESS`], [`REDUCTIONS`] times in all (module docs, "The certificate"). `None` where
+/// `reduce` has none or no bound came within `tol`.
+fn within_the_certificate(
+    mut spend: f64,
+    tol: f64,
+    mut reduce: impl FnMut(f64) -> Result<Reduction>,
+) -> Result<Option<CommonKnots>> {
+    for _ in 0..REDUCTIONS {
+        match reduce(spend)? {
+            Reduction::Nothing => return Ok(None),
+            Reduction::Made(made) if made.bound <= tol => return Ok(Some(made)),
+            Reduction::Made(made) => spend *= SPEND_LESS * (tol / made.bound),
+        }
+    }
+    Ok(None)
+}
+
+/// How often the removal is made at the most where its certificate stays past the tolerance
+/// ([`within_the_certificate`]).
+const REDUCTIONS: usize = 4;
+
+/// The share of what would bring a certificate past the tolerance onto it, the knots removed
+/// staying the same, that the next removal may spend ([`within_the_certificate`]).
+const SPEND_LESS: f64 = 0.9;
 
 /// Whether a control point of `c` has a weight.
 fn weighted(c: &Curve) -> bool {
@@ -370,58 +417,60 @@ fn rational_rows(
     let net = across_rows(&union, q, v)?;
     // (the certificate below adds its own rounding to what the removal spends)
     let left = (1.0 - SMOOTH_SHARE) * tol / frame.size;
-    let reduced =
-        remove_knots_constrained_polled(&net, None, Some(&keep), left, Direction::V, cancel)?;
-    let knots = reduced.v_knots();
-    if reduced.m().saturating_add(1) >= points
-        || knots_fixup_would_move(knots, EFF_ZERO_PARAM).is_some()
-    {
-        return Ok(None);
-    }
-    let Some(held) = held_points(knots, full.knots(), q) else {
-        return Ok(None);
-    };
-    let mut made = Vec::new();
-    for ((row, before), &weighted) in reduced.rows().zip(&exact).zip(&rational) {
-        poll(cancel)?;
-        let mut points = frame.leave(row);
-        for &(to, from) in &held {
-            let (Some(slot), Some(&p)) = (points.get_mut(to), before.cpts().get(from)) else {
-                return Ok(None);
-            };
-            *slot = p;
+    within_the_certificate(left, tol, |left| {
+        let reduced =
+            remove_knots_constrained_polled(&net, None, Some(&keep), left, Direction::V, cancel)?;
+        let knots = reduced.v_knots();
+        if reduced.m().saturating_add(1) >= points
+            || knots_fixup_would_move(knots, EFF_ZERO_PARAM).is_some()
+        {
+            return Ok(Reduction::Nothing);
         }
-        if !weighted {
-            // (the weights of a polynomial row are 1 within rounding)
-            for p in &mut points {
-                *p = CPoint::new(p.x / p.w, p.y / p.w, p.z / p.w, 1.0);
+        let Some(held) = held_points(knots, full.knots(), q) else {
+            return Ok(Reduction::Nothing);
+        };
+        let mut made = Vec::new();
+        for ((row, before), &weighted) in reduced.rows().zip(&exact).zip(&rational) {
+            poll(cancel)?;
+            let mut points = frame.leave(row);
+            for &(to, from) in &held {
+                let (Some(slot), Some(&p)) = (points.get_mut(to), before.cpts().get(from)) else {
+                    return Ok(Reduction::Nothing);
+                };
+                *slot = p;
+            }
+            if !weighted {
+                // (the weights of a polynomial row are 1 within rounding)
+                for p in &mut points {
+                    *p = CPoint::new(p.x / p.w, p.y / p.w, p.z / p.w, 1.0);
+                }
+            }
+            let after = Curve::new(points, q, knots.to_vec())?;
+            if !weights_positive(&after) {
+                return Ok(Reduction::Nothing);
+            }
+            made.push(after);
+        }
+        if made.len() != curves.len() {
+            return Ok(Reduction::Nothing);
+        }
+        let bound = certified_rational_rows_distance(&exact, &made, frame.middle, cancel)?;
+        // (a NaN bound proves nothing)
+        if bound.is_nan() {
+            return Ok(Reduction::Nothing);
+        }
+        for ((c, &weighted), &scale) in made.iter_mut().zip(&rational).zip(&scales) {
+            if weighted {
+                c.constant_multiply_4d(scale);
+            } else {
+                c.make_non_rat();
             }
         }
-        let after = Curve::new(points, q, knots.to_vec())?;
-        if !weights_positive(&after) {
-            return Ok(None);
-        }
-        made.push(after);
-    }
-    if made.len() != curves.len() {
-        return Ok(None);
-    }
-    let bound = certified_rational_rows_distance(&exact, &made, frame.middle, cancel)?;
-    // (a NaN bound proves nothing)
-    if bound.is_nan() || bound > tol {
-        return Ok(None);
-    }
-    for ((c, &weighted), &scale) in made.iter_mut().zip(&rational).zip(&scales) {
-        if weighted {
-            c.constant_multiply_4d(scale);
-        } else {
-            c.make_non_rat();
-        }
-    }
-    Ok(Some(CommonKnots {
-        curves: made,
-        bound,
-    }))
+        Ok(Reduction::Made(CommonKnots {
+            curves: made,
+            bound,
+        }))
+    })
 }
 
 /// The power of two at or below the largest weight of `c`: a row's homogeneous points divided by
