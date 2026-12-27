@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/ball-hole-beside-pole-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a ball with a hole whose edge runs just past its pole, exported to STEP, inserted and saved with SolidCraft 0.71.0 |
+| `crates/engine/src/tests/fixtures/ball-axis-off-its-seam-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: `tests/step-regressions/ball_two_holes_one_touching_the_seam.step` with its sphere's axis written another way, inserted and saved with SolidCraft 0.72.0 |
