@@ -99,9 +99,14 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     }
     // Nor onto a body that used up the face's own, where a joint can move this part: a Combine built
     // with the part where the joint holds it would place the part in turn (#41925). A part that is held
-    // in place stands where the Combine took it from, whatever the result is.
-    if !held_in_place(doc, component) && !was_in_component(doc, st, component, body, name) {
-        return Err(gone(name));
+    // in place stands where the Combine took it from, whatever the result is; so does the part a solve
+    // with nothing grounded keeps still, where the result's place is its own.
+    if !was_in_component(doc, st, component, body, name) && !held_in_place(doc, component) {
+        let place = |component| doc.component_transform(component);
+        if !kept_in_place(doc, st, component) || super::placement_moved(&place(component), &place(doc.model_body_component(body))) {
+            return Err(gone(name));
+        }
+        super::FOUND_FOR_THIS_SOLVE.set(true);
     }
     let Some(offset) = doc.model_body_offset(body).copied() else {
         return Ok(NamedFace { body, face: hit.face, point: hit.point, offset: IDENTITY, pieces: Vec::new(), whole_of_piece: false });
@@ -109,6 +114,14 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     let inv = mat_inverse(&offset).ok_or_else(|| gone(name))?;
     let (face, at) = crate::naming::face_on_body(body, name, apply_point(&inv, pick)).ok_or_else(|| gone(name))?;
     Ok(NamedFace { body, face, point: apply_point(&offset, at), offset, pieces: Vec::new(), whole_of_piece: false })
+}
+
+/// Whether a solve keeps every placement of `component` where it is, though not all are grounded: the other
+/// parts of its group move to it ([`super::kept_still`]).
+pub(super) fn kept_in_place(doc: &Document, st: &ModelState, component: u64) -> bool {
+    let kept = super::kept_still(doc, st);
+    let mut placed = doc.occurrences.iter().filter(|o| o.component == component).peekable();
+    !kept.is_empty() && placed.peek().is_some() && placed.all(|o| o.grounded || kept.contains(&o.id))
 }
 
 /// Whether no joint can move `component`: it is the root, or every placement of it is grounded, in a
