@@ -1636,7 +1636,7 @@ fn set_law_arc_length(
 /// How far past each end of its edge, as a share of the edge's interval, the law of
 /// [`set_law_arc_length`] follows the curve's continuation: as far as the trace's run-on
 /// reaches (the solver's extension factor, at most a half).
-const LAW_RUN_ON: f64 = 0.5;
+pub(crate) const LAW_RUN_ON: f64 = 0.5;
 
 /// The number of spans [`VariableRadiusFs::cap_run_on`] measures the edge's turn over.
 const TURN_SPANS: usize = 64;
@@ -2695,23 +2695,32 @@ impl VariableRadiusFs {
             None => offset_evaluate_point(k, self.surface_mut(rail_index)?, uv)?,
         };
 
-        // A major arc's extension can wrap back towards the opposite
-        // end. Use the continued curve only on the side of the nearer
-        // end if that end was extended. Otherwise drop on the trim and
-        // let law_station carry the foot along that end's tangent.
+        // A major arc can run back towards its opposite end. Normally
+        // drop on the trim and let law_station continue on the tangent.
+        // When both end spans are cut short of their speed maxima,
+        // the continuations accelerate into the gap at both ends. The
+        // tangent then overstates the parameter step. Use the actual
+        // continuation only if it belongs to the nearer end.
         let curve = match (&self.curve_based.original, &self.curve_based.extended) {
             (Some(c), Some(ext))
                 if matches!(c.kind(), CurveKind::Ellipse(arc)
                     if arc.end_angle_deg() - arc.start_angle_deg() > 180.0) =>
             {
                 let trim = c.natural_interval();
-                let first = c.evaluate_point(k, trim.min())?;
-                let last = c.evaluate_point(k, trim.max())?;
+                let start = c.evaluate(k, trim.min(), 2, true, false)?;
+                let end = c.evaluate(k, trim.max(), 2, false, false)?;
                 let extended = ext.natural_interval();
-                let near_extension = if pnt.distance(last) < pnt.distance(first) {
-                    extended.max() > trim.max()
-                } else {
-                    extended.min() < trim.min()
+                let near_extension = match (start.as_slice(), end.as_slice()) {
+                    ([first, v0, a0, ..], [last, v1, a1, ..])
+                        if v0.dot(*a0) < 0.0 && v1.dot(*a1) > 0.0 =>
+                    {
+                        if pnt.distance(*last) < pnt.distance(*first) {
+                            extended.max() > trim.max()
+                        } else {
+                            extended.min() < trim.min()
+                        }
+                    }
+                    _ => false,
                 };
                 if near_extension {
                     Curve::from(ext.clone())

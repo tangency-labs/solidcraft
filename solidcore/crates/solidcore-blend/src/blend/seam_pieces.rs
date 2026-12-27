@@ -399,7 +399,8 @@ pub fn join_law_edges(
                 let Some(curve) = &edge.curve else {
                     return Ok(rim);
                 };
-                if let Some(arc) = law.tangent_arc_for_length(k, curve, &edge.interval)? {
+                let run_on = crate::blend::fillet_standard_solver::p2::LAW_RUN_ON;
+                if let Some(arc) = law.tangent_arc_for_length(k, curve, &edge.interval, run_on)? {
                     replace_rim(k, b, e, arc)?;
                 }
             }

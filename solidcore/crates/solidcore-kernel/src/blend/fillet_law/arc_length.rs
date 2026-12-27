@@ -509,6 +509,7 @@ impl FilletLaw {
         k: &Kernel,
         curve: &Curve,
         interval: &Extent1d,
+        run_on: f64,
     ) -> Result<Option<Curve>> {
         let CurveKind::Ellipse(arc) = curve.kind() else {
             return Ok(None);
@@ -521,6 +522,20 @@ impl FilletLaw {
             || !self.corner_parameters(interval, false)?.is_empty()
         {
             return Ok(None);
+        }
+        // A short trim can leave a full span between two small end
+        // pieces. Keep the existing parameter if even the continued
+        // end spans fit within the width of that supporting span.
+        let (knots, _) = arc.base().knots(Some(interval))?;
+        if let [lo, first, .., last, hi] = knots.as_slice() {
+            let reach = interval.length() * run_on;
+            let end_span = (first - lo).max(hi - last);
+            if knots
+                .windows(2)
+                .any(|pair| matches!(pair, [a, b] if b - a >= end_span + reach))
+            {
+                return Ok(None);
+            }
         }
         let mut regular = arc.clone();
         regular.make_open_arc_nurb(k, arc.step_interval(), k.tolerances.ang_tol_deg)?;
