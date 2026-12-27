@@ -5136,6 +5136,7 @@ mod tests {
     /// Neighbours worked out ahead are given only for the B-rep as it was when they were worked
     /// out: after any write to it, none is given (and all are dropped), so the squeeze works its
     /// own out.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn neighbours_worked_out_ahead_are_dropped_after_a_write() {
         use super::*;
@@ -5151,7 +5152,14 @@ mod tests {
             NeighboursAhead::key(e, v, w, p)
         };
         let mut ahead = NeighboursAhead::default();
-        ahead.work_out(&k, &b, &asks);
+        // (asked from a thread of another Rayon pool, so that they are worked out on threads
+        // started for the call: the kept pool gives nothing while another test's call holds it.
+        // On a kernel of its own, as `k` cannot be lent to that thread)
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| ahead.work_out(&Kernel::default(), &b, &asks));
         assert_eq!(ahead.made.len(), asks.len());
         assert!(ahead.take(&b, &key(0)).is_some(), "as worked out");
         assert!(ahead.take(&b, &key(0)).is_none(), "taken once");
