@@ -3048,6 +3048,33 @@ fn spun_profile_of_an_offset_sphere_is_its_outer_half_circle() {
     assert!((a.y.min(b.y) + 10.).abs() < tol && (a.y.max(b.y) - 10.).abs() < tol, "heights: {a:?}, {b:?}");
 }
 
+#[test]
+fn spun_profile_keeps_a_collar_between_the_regular_stations() {
+    use cad_values::Vec2;
+    use solidcraft_sketch::Shape;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 240, "body_name": "Shaft"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 12, "height": 0.6, "base": [0, 0, 101.2], "operation": "join", "targets": ["Shaft"]}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Shaft", "axis": "Z"}));
+
+    // The collar occupies z = 101.2..101.8, between the 1 mm stations on a 240 mm shaft.
+    // At each shoulder the radius changes between 5 mm and 12 mm at one height.
+    let st = s.model.state();
+    let sketch = st.sketch(s.active_sketch.unwrap()).unwrap();
+    let sk = &sketch.sketch;
+    let [link] = sk.links.as_slice() else { panic!("one profile link") };
+    let curves = sk.link_curves(&link.id);
+    assert_eq!(curves.len(), 5, "two shaft lengths, two shoulders and the collar");
+    let radial = |p: Vec2| Vec2::new(p.x.abs(), sketch.plane.to_world(p).z);
+    let ends = [Vec2::new(5., 0.), Vec2::new(5., 101.2), Vec2::new(12., 101.2), Vec2::new(12., 101.8), Vec2::new(5., 101.8), Vec2::new(5., 240.)];
+    for (curve, pair) in curves.into_iter().zip(ends.windows(2)) {
+        let Some(Shape::Line { a, b }) = sk.shape(curve) else { panic!("straight profile piece") };
+        assert!(radial(a).dist(pair[0]) < 1e-6 && radial(b).dist(pair[1]) < 1e-6, "{a:?}, {b:?}");
+    }
+}
+
 /// #9009: picked faces intersect as the viewport picks them, the whole surface patch, not just the
 /// B-rep piece under the pick; a fit-point spline's wall is one face per span joined by hidden seams.
 #[test]
