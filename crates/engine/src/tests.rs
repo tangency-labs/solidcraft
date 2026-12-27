@@ -2775,6 +2775,7 @@ mod cube_hair_notch_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
+mod cut_a_hair_off_two_ways;
 mod cut_round_press_pull_saved;
 mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
@@ -2850,6 +2851,7 @@ mod nut_chamfer_saved;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
+mod offset_crease_at_a_corner_saved;
 mod offset_face_keeps_bends_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
@@ -2860,6 +2862,7 @@ mod offset_over_features;
 mod offset_part_turn_twice;
 mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
+mod old_sections_saved;
 mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
@@ -2896,6 +2899,7 @@ mod rounds_in_turns_left_sharp_saved;
 mod seam_end_closed_saved;
 mod seam_point_follows_height_saved;
 mod shell_a_duct_whose_quick_try_gaps;
+mod shell_bar_across_edge_saved;
 mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
 mod shell_both_hollow_touching_saved;
@@ -2909,6 +2913,7 @@ mod shell_one_face_round;
 mod shell_post_with_a_side_boss;
 mod shell_ring_open_end_saved;
 mod shell_round_past_corner_saved;
+mod shell_strip_beside_hole_saved;
 mod shell_thin_rounds_saved;
 mod shelled_ball_saved;
 mod shelled_rim_sweep_saved;
@@ -2950,6 +2955,8 @@ mod varying_round_curved_side_saved;
 mod weaving_blend_saved;
 mod window_round_saved;
 mod xz_plane;
+
+mod lid_block_cavity_saved;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
 /// (c2, r2) cross: the triangle of its contacts and the corner, less the three circular segments.
