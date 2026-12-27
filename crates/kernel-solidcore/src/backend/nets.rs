@@ -303,8 +303,7 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
     let result = if by_knots {
         in_place(body, record, history).map_err(failed)?
     } else {
-        let result = taken_back(body, &record, l.keep_directions, "net edit: SMLib")?;
-        result.with_history(history, &[body]).map_err(failed)?
+        taken_back(body, &record, l.keep_directions, "net edit: SMLib")?.with_history(history, &[body]).map_err(failed)?
     };
     Ok((result, edited(report)))
 }

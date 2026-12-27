@@ -919,10 +919,67 @@ fn a_knot_edit_of_a_loft_keeps_its_u_and_v() {
     is_lower_section(&skin_net(&mut s), &HALVED);
 }
 
+/// The Rebuilds of the design as releases before `keeps_directions` saved them: they hand a loft's
+/// face back with its u and v swapped and its sense turned (#36719).
+fn rebuilds_saved_before(s: &mut Session) {
+    let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let mut found = 0;
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::SurfaceRebuild { keeps_directions, .. } = &mut f.kind {
+            *keeps_directions = false;
+            found += 1;
+        }
+    }
+    assert!(found > 0, "no Rebuild");
+    *s = Session::new(doc);
+}
+
+/// A Rebuild to the same net and a knot edit after it both leave a loft's u, v and sense as they
+/// were: the knot goes in along the loft's own direction at the loft's own value and gives the
+/// lower cubic its halved points, and an Edit Face after them names its point (the third along the
+/// cubics, (15, 0, 0)) on that same net. With the Rebuild as older releases saved it, the face it
+/// hands on is swapped and turned, and a knot named on it keeps those.
+#[test]
+fn a_knot_edit_after_a_rebuild_keeps_the_loft_s_u_and_v() {
+    let mut s = Session::default();
+    skin(&mut s);
+    let loft = skin_net(&mut s);
+    let (along, middle) = along_the_cubics(&loft);
+    let rebuild =
+        json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": loft["degree"], "spans": {"u": 1, "v": 1}, "tolerance": 0.001, "name": "First"});
+    run(&mut s, "surface.rebuild", rebuild);
+    run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": along, "value": middle}));
+    let halved = skin_net(&mut s);
+    assert_eq!((&halved["degree"], &halved["same_sense"]), (&loft["degree"], &loft["same_sense"]), "{halved}");
+    is_lower_section(&halved, &HALVED);
+    let low = if near(halved["control_points"][0][0][2].as_f64().unwrap(), 0.0) { 0 } else { 1 };
+    let at = if along == "v" { [low, 2] } else { [2, low] };
+    run(&mut s, "surface.edit_face", json!({"face": [0, 0, 0], "body": "Skin", "moves": [{"at": at, "by": [0, 1, 0]}]}));
+    let edited = skin_net(&mut s);
+    assert_eq!((&edited["degree"], &edited["same_sense"]), (&loft["degree"], &loft["same_sense"]), "{edited}");
+    let mut moved = HALVED;
+    moved[2][1] += 1.0;
+    is_lower_section(&edited, &moved);
+
+    let mut s = Session::default();
+    skin(&mut s);
+    let rebuild = json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": loft["degree"], "spans": {"u": 1, "v": 1}, "tolerance": 0.001});
+    run(&mut s, "surface.rebuild", rebuild);
+    rebuilds_saved_before(&mut s);
+    let handed_on = skin_net(&mut s);
+    assert_ne!((&handed_on["degree"], &handed_on["same_sense"]), (&loft["degree"], &loft["same_sense"]), "{handed_on}");
+    let (across, middle) = along_the_cubics(&handed_on);
+    assert_ne!(across, along);
+    run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": across, "value": middle}));
+    let halved = skin_net(&mut s);
+    assert_eq!((&halved["degree"], &halved["same_sense"]), (&handed_on["degree"], &handed_on["same_sense"]), "{halved}");
+    is_lower_section(&halved, &HALVED);
+}
+
 /// A saved knot stays along the cubics whatever an edit before it does to the face's u and v: a
-/// Rebuild to the same net, which gives a loft's face back swapped (#36719), suppressed after the
-/// knot was named on it, or put before a knot named on the loft; and a Reverse Normal, which turns
-/// the sense and keeps u and v, suppressed. Each time the lower cubic has its halved points and
+/// Rebuild to the same net, which keeps them, or gives a loft's face back swapped as older
+/// releases saved it (#36719), suppressed after the knot was named on it, or put before a knot
+/// named on the loft; and a Reverse Normal, which turns the sense and keeps u and v, suppressed. Each time the lower cubic has its halved points and
 /// two sections across, not five points across and four along; and a named removal after it
 /// takes the same knot out again.
 #[test]
@@ -935,6 +992,10 @@ fn a_saved_knot_stays_along_its_direction_when_an_edit_before_it_changes() {
             "surface.rebuild",
             json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": net["degree"], "spans": spans, "tolerance": 0.001, "name": "First"}),
         );
+    };
+    let same_net_saved_before = |s: &mut Session| {
+        same_net(s);
+        rebuilds_saved_before(s);
     };
     let reverse = |s: &mut Session| {
         run(s, "surface.reverse_normal", json!({"body": "Skin", "name": "First"}));
@@ -950,7 +1011,7 @@ fn a_saved_knot_stays_along_its_direction_when_an_edit_before_it_changes() {
             assert!(r.error.is_none(), "{what}: {:?}", r.error);
         }
     };
-    for (what, first) in [("rebuild", &same_net as &dyn Fn(&mut Session)), ("reverse", &reverse)] {
+    for (what, first) in [("rebuild", &same_net as &dyn Fn(&mut Session)), ("rebuild saved before", &same_net_saved_before), ("reverse", &reverse)] {
         // the edit before, suppressed and back
         let mut s = Session::default();
         skin(&mut s);
@@ -1050,16 +1111,8 @@ fn suppress(s: &mut Session, feature: &str, suppressed: bool) {
 /// a Trim or an Extend still makes it. `Skin`'s sense says that they swap here.
 #[track_caller]
 fn rebuilds_swap(s: &Session) -> Session {
-    let mut design: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-    let mut taken = 0;
-    for f in design["features"].as_array_mut().unwrap() {
-        if f["type"] == "surface_rebuild" {
-            assert_eq!(f.as_object_mut().unwrap().remove("keeps_directions"), Some(json!(true)));
-            taken += 1;
-        }
-    }
-    assert!(taken > 0, "no Rebuild in {design}");
-    let older = Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
+    let mut older = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    rebuilds_saved_before(&mut older);
     let sense = |s: &Session| crate::kernel::nets::face_net(&s.model.state().body("Skin").unwrap().body, 0, usize::MAX).unwrap().same_sense;
     assert_ne!(sense(&older), sense(s), "the Rebuilds swap nothing here");
     older
