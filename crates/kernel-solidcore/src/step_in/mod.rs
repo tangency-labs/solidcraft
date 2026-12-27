@@ -2362,16 +2362,18 @@ fn step_import_selection_with_workers(
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    LiveReading::with_selection_mode_options(
-        text,
-        workers.max(1),
-        cfg!(target_arch = "wasm32"),
-        body_index,
-        Some(key),
-        stored,
-        closed_surface_models,
-    )?
-    .finish_shared()
+    crate::validation::reading(|| {
+        LiveReading::with_selection_mode_options(
+            text,
+            workers.max(1),
+            cfg!(target_arch = "wasm32"),
+            body_index,
+            Some(key),
+            stored,
+            closed_surface_models,
+        )?
+        .finish_shared()
+    })
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
