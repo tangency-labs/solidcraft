@@ -2145,7 +2145,7 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
 /// The order in which the curve of another sketch that `source` is runs through its points in `st`
 /// ([`SourceOrder`]). Where that is a projection itself, the order of the curve at the end of the chain:
 /// a projection keeps the ids of its own points whichever way it is read. `None` for any other
-/// source, and where a projection on the way is frozen or lost, which is as its source was before.
+/// source, for a curve that hangs on a projection by its points ([`Sketch::point_order`]), and where a projection on the way is frozen or lost, which is as its source was before.
 pub fn source_order(st: &ModelState, source: &LinkSource) -> Option<SourceOrder> {
     let LinkSource::SketchCurve { sketch, curve } = source else { return None };
     let (mut from, mut curve, mut replaced) = (*sketch, curve.as_str(), Vec::new());

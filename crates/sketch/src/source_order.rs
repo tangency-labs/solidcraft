@@ -6,7 +6,7 @@
 //! length was taken in, and that tells whether the spline was reversed since, whatever else was done
 //! to it meanwhile. The projection itself can't tell: its points have ids of their own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
@@ -66,8 +66,8 @@ impl SourceOrder {
         self.points.len() > 1 && self.points.first() == self.points.last()
     }
 
-    /// Whether the curve runs the other way in the order `now`. Where an open one has both ends still,
-    /// they tell, and otherwise most of the points that both orders have. `None` where they don't tell,
+    /// Whether the curve runs the other way in the order `now`. Where one that was open and is has both
+    /// ends still, they tell, and otherwise most of the points that both orders have. `None` where they don't tell,
     /// or the ids are those of other points.
     pub fn turned_to(&self, now: &SourceOrder) -> Option<bool> {
         if self.replaced != now.replaced {
@@ -80,8 +80,8 @@ impl SourceOrder {
         let places: BTreeMap<&str, usize> = is.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
         let place = |id: &String| places.get(id.as_str()).copied();
         let mut order: Vec<usize> = was.iter().filter_map(place).collect();
-        if now.closed {
-            // From the same point round.
+        if self.closed || now.closed {
+            // From the same point round. The ends of one that was closed are neighbours, and tell nothing.
             let (first, rest) = order.split_first()?;
             order = rest.iter().map(|i| (i + is.len() - first) % is.len()).collect();
         } else if let (Some(a), Some(b)) = (was.first().and_then(place), was.last().and_then(place)) {
@@ -95,11 +95,19 @@ impl SourceOrder {
 
 impl Sketch {
     /// The order of the points of curve or 3D curve `curve`, which is drawn in this sketch. `None` for
-    /// a projected one, and for a curve that is no spline and no conic. `replaced` is left empty.
+    /// a projected one, for one that turns round with a projection though its ids stay
+    /// ([`Sketch::goes_with_links`]), and for a curve that is no spline and no conic. `replaced` is left
+    /// empty.
     pub fn point_order(&self, curve: &str) -> Option<SourceOrder> {
         let Some(ci) = self.curve_index(curve) else {
-            return self.wires.get(self.wire_index(curve)?)?.link.is_none().then(SourceOrder::default);
+            let wire = self.wires.get(self.wire_index(curve)?).filter(|w| w.link.is_none())?;
+            // Tied to others, or made between two of them, it goes where they go.
+            let tied = wire.blend.is_some() || self.wire_constraints.iter().any(|c| c.kind.wires().contains(&curve));
+            return (self.links.is_empty() || !tied).then(SourceOrder::default);
         };
+        if self.goes_with_links(ci) {
+            return None;
+        }
         let curve = self.curves.get(ci).filter(|c| c.link.is_none())?;
         let (points, closed) = match &curve.kind {
             CurveKind::Spline { pts, periodic, .. } => (pts.clone(), *periodic || pts.first() == pts.last()),
@@ -108,6 +116,35 @@ impl Sketch {
         };
         let points = points.into_iter().map(|p| self.points.get(p).map(|p| p.id.clone())).collect::<Option<_>>()?;
         Some(SourceOrder { points, closed, replaced: Vec::new() })
+    }
+
+    /// Whether two or more points of curve `ci` go where projected points go: a mirrored or patterned
+    /// copy of a projection, a spline drawn through its points, or one held to them in any other way.
+    /// When the source is reversed the projected points change places, and the curve turns round with
+    /// the ids of its own points in the order they were. With one such point only an end moves.
+    ///
+    /// What the solve moves with the projected points is what its equations join to them
+    /// ([`Sketch::coupled`]), of whatever constraint or group. Only an offset is computed beside it.
+    fn goes_with_links(&self, ci: usize) -> bool {
+        let Some(curve) = self.curves.get(ci) else { return false };
+        // A piece runs the way it was cut, whichever way its source is read.
+        if self.links.is_empty() || self.cut_spline_source(ci).is_some() {
+            return false;
+        }
+        if self.offsets.iter().any(|o| o.owns_output(&curve.id))
+            || self.freeform_offsets.iter().any(|o| o.output == curve.id)
+            || self.freeform_chain_offsets.iter().any(|o| o.outputs.contains(&curve.id))
+        {
+            return true;
+        }
+        let projected: Vec<usize> = self.points.iter().enumerate().filter(|(_, p)| p.link.is_some()).map(|(i, _)| i).collect();
+        let (with_them, _) = self.coupled(&projected, &[]);
+        let own: BTreeSet<usize> = match &curve.kind {
+            CurveKind::Spline { pts, .. } => pts.iter().copied().collect(),
+            CurveKind::Conic { a, b, .. } => [*a, *b].into(),
+            _ => return false,
+        };
+        own.into_iter().filter(|p| with_them.get(*p).copied().unwrap_or(false)).count() > 1
     }
 
     /// Say in which order the source of link `id` runs through its points, before an update of the

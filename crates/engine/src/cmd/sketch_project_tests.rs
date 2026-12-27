@@ -11620,6 +11620,87 @@ fn a_piece_of_a_projection_of_a_projection_stays_when_that_gets_another_source()
     }
 }
 
+/// `Copy` has a projection of the wave in `Original` and a second spline that hangs on it: its mirror
+/// image about x = 60, a copy 80 mm along, a spline drawn through its points, or one through points
+/// that are coincident with them. That one is projected into `Target` and cut there at 0.4 of its
+/// length, 19.16 mm from its start. When the wave is reversed the second spline turns round, with its
+/// ids in the order they were. The piece stays: it doesn't go to the other end.
+#[test]
+fn a_piece_of_a_copy_of_a_projection_stays_when_the_original_is_reversed() {
+    let wave = [[-30, 0], [-20, 16], [0, 4], [30, 0]];
+    let coincident = |s: &mut Session| {
+        for (i, [x, y]) in wave.into_iter().enumerate() {
+            run(s, "sketch.point", json!({"point": [x - 1, y + 1]}));
+            run(s, "sketch.constraint.coincident", json!({"a": format!("p{}", i + 5), "b": format!("p{}", i + 1)}));
+        }
+        run(s, "sketch.spline.fit_point", json!({"points": ["p5", "p6", "p7", "p8"]}));
+    };
+    for (what, start, cut, far) in [
+        ("mirrored", 150.0, 130.839, 90),
+        ("patterned", 50.0, 69.161, 110),
+        ("drawn through its points", -30.0, -10.839, 30),
+        ("coincident with it", -30.0, -10.839, 30),
+    ] {
+        let mut s = Session::default();
+        drawn_on_xy(&mut s, "Original", json!(wave), false);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Copy"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Original", "curve": "s1"}]}));
+        match what {
+            "mirrored" => {
+                run(&mut s, "sketch.line", json!({"points": [[60, -40], [60, 40]], "infer": false}));
+                run(&mut s, "sketch.mirror", json!({"entities": ["s1"], "line": "l1"}));
+            }
+            "patterned" => drop(run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["s1"], "count": 2, "spacing": 80}))),
+            "coincident with it" => coincident(&mut s),
+            _ => drop(run(&mut s, "sketch.spline.fit_point", json!({"points": ["p1", "p2", "p3", "p4"]}))),
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Copy", "curve": "s2"}]}));
+        rail(&mut s, "cut", cut);
+        let r = run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [far, 0]}));
+        let piece = ids(&r["result"]["pieces"])[0].clone();
+        run(&mut s, "sketch.delete", json!({"entities": ["cut"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let is_there = |s: &Session, step: &str| {
+            assert_eq!(said(s), Vec::<String>::new(), "{what}, {step}");
+            let along = along_piece(&shown(s, "Target"), &piece);
+            let mut ends = [along[0], along[along.len() - 1]];
+            if ends[0].y > ends[1].y {
+                ends.reverse();
+            }
+            for (now, at) in ends.into_iter().zip([[start, 0.0], [cut, 12.17]]) {
+                assert!(now.dist(cad_values::Vec2::new(at[0], at[1])) < 0.01, "{what}, {step}: {now:?}, not {at:?}");
+            }
+        };
+        is_there(&s, "cut");
+        edit_spline(&mut s, "Original", "sketch.spline.reverse", json!({}));
+        is_there(&s, "reversed");
+        let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        is_there(&opened, "reversed, opened");
+        edit_spline(&mut opened, "Original", "sketch.spline.reverse", json!({}));
+        is_there(&opened, "reversed twice");
+        run(&mut s, "edit.undo", json!({}));
+        is_there(&s, "the reversal undone");
+    }
+}
+
+/// A projection that the hill has nothing to do with is in its sketch too: the hill's ids still tell,
+/// with the plane flipped and the point at y = 8, where the shapes don't.
+#[test]
+fn a_piece_goes_with_a_flipped_source_beside_an_unrelated_projection() {
+    let (mut s, piece) = hill_cut_at_five(false, false);
+    run(&mut s, "sketch.edit", json!({"sketch": "Station"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Other", "curve": "s1"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.redefine", json!({"sketch": "Station", "plane": "XY", "flip": "y"}));
+    put_inner_point(&mut s, "Station", [-20.0, 8.0]);
+    assert_eq!(said(&s), Vec::<String>::new());
+    let [start, cut] = ends_of_hill(&s, &piece);
+    assert!(start.dist(cad_values::Vec2::new(30.0, 0.0)) < 1e-6, "{start:?}");
+    assert!((cut.x + 6.221).abs() < 0.01, "{cut:?}");
+}
+
 /// Repair Link names the pieces that the new source has no place for: one cut from a projected
 /// spline can't follow a line. It names none where the new source is a spline of as many points.
 #[test]

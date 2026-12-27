@@ -4316,13 +4316,80 @@ fn the_points_of_a_source_say_whether_it_was_reversed() {
             assert_eq!(was.turned_to(&other), None, "{was:?} {other:?}");
         }
     }
+    // The ends of a closed one are neighbours: opened, those it has then say nothing by themselves.
+    for (was, now, want) in [
+        ("p1 p2 p3 p1", "p1 p2 p3", Some(false)),
+        ("p1 p2 p3 p1", "p1 p3 p2", Some(true)),
+        ("p1 p2 p3 p1", "p2 p3 p1", Some(false)),
+        ("p1 p2 p3 p4", "p3 p2 p1 p4", Some(true)),
+        ("p1 p2 p3 p4", "p3 p4 p1 p2", Some(false)),
+        ("p1 p2 p3 p4", "p1 p4", None),
+    ] {
+        let (was, now) = (order(was, true, &[0]), order(now, false, &[0]));
+        assert_eq!(was.turned_to(&now), want, "{was:?} {now:?}");
+        assert_eq!(now.turned_to(&was), want, "{now:?} {was:?}");
+    }
+}
+
+/// A spline of its own in a sketch with a projected one. Held to the projected points by two or more
+/// of its points, by whatever constraint, it turns round with them when the source is reversed, though
+/// its ids stay: they don't count then. They do beside a projection that it has nothing to do with,
+/// and where one end only is held.
+#[test]
+fn the_ids_of_a_spline_count_unless_it_hangs_on_projected_points() {
+    let far = [[100.0, 0.0], [110.0, 16.0], [130.0, 4.0]];
+    let sketch = || {
+        let (mut sk, _, source) = projected(fit(&ARCH));
+        let CurveKind::Spline { pts: linked, .. } = sk.curves[source].kind.clone() else { panic!() };
+        let own: Vec<usize> = far.iter().map(|p| sk.add_point(Vec2::new(p[0], p[1]), None).unwrap()).collect();
+        let kind = CurveKind::Spline { pts: own.clone(), control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        let spline = sk.add_curve(kind, None).unwrap();
+        (sk, linked, own, spline)
+    };
+    let counts = |sk: &Sketch, spline: usize| sk.point_order(&sk.curves[spline].id).is_some();
+    let (sk, _, own, spline) = sketch();
+    let ids: Vec<String> = own.iter().map(|p| sk.points[*p].id.clone()).collect();
+    assert_eq!(sk.point_order(&sk.curves[spline].id).unwrap().points, ids);
+
+    type Tie = fn(&mut Sketch, usize, usize);
+    let ties: [(&str, Tie); 5] = [
+        ("coincident", |sk, p, q| drop(sk.add_constraint(ConstraintKind::Coincident { p, q }, None).unwrap())),
+        ("mirrored", |sk, p, q| {
+            let axis = sk.add_line(Vec2::new(60.0, -40.0), Vec2::new(60.0, 40.0), None, None, None).unwrap();
+            sk.add_constraint(ConstraintKind::Symmetric { p, q, l: axis }, None).unwrap();
+        }),
+        ("at the middle", |sk, p, q| {
+            let end = sk.add_point(Vec2::new(200.0, 0.0), None).unwrap();
+            let line = sk.add_line_pts(q, end, None).unwrap();
+            sk.add_constraint(ConstraintKind::Midpoint { p, l: line }, None).unwrap();
+        }),
+        ("through a third point", |sk, p, q| {
+            let between = sk.add_point(Vec2::new(50.0, 50.0), None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: between, q }, None).unwrap();
+            sk.add_constraint(ConstraintKind::HorizontalPoints { p, q: between }, None).unwrap();
+        }),
+        ("at a distance", |sk, p, q| drop(sk.add_constraint(ConstraintKind::DistanceX { p: q, q: p, value: 120.0 }, None).unwrap())),
+    ];
+    for (what, tie) in ties {
+        let (mut sk, linked, own, spline) = sketch();
+        tie(&mut sk, own[0], linked[0]);
+        assert!(counts(&sk, spline), "one end {what}");
+        tie(&mut sk, own[2], linked[2]);
+        assert!(!counts(&sk, spline), "both ends {what}");
+    }
+
+    // Drawn through the projected points themselves.
+    let (mut sk, linked, _, _) = sketch();
+    let kind = CurveKind::Spline { pts: linked, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    let through = sk.add_curve(kind, None).unwrap();
+    assert!(!counts(&sk, through));
 }
 
 /// Twelve points round a circle of radius 20, by fit points and by control points, with a piece over
 /// the quarter from the fourth to the seventh. By fit points the spline starts at the first and by
 /// control points at the second. Without that point it starts a twelfth of the way on, and reversed as
-/// well it runs from another place the other way. The piece stays on its quarter, but for what the point less does to the shape: about 2.5 mm by control points,
-/// where a twelfth is 10.
+/// well it runs from another place the other way. The piece stays on its quarter, but for what the point
+/// less does to the shape: about 2.5 mm by control points, where a twelfth is 10.
 #[test]
 fn a_piece_of_a_closed_source_stays_when_the_point_it_starts_at_goes() {
     let far = 300.0_f64.sqrt();
