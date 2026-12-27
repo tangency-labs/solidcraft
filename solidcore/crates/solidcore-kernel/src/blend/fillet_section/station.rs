@@ -1186,8 +1186,10 @@ fn offset_at<T: GnScalar>(w: &[V3<T>], deg: usize, a: usize, b: usize) -> V3<T> 
 ///
 /// Two setbacks `[d0, d1]` that differ (along faces 0 and 1, T-7073) give each face its own
 /// offset: `(d1 + q d0) / sqrt(1 - q^2)` on face 0 and `(d0 + q d1) / sqrt(1 - q^2)` on face 1
-/// (the chamfer's offsets at the wedge whose cosine is `-q`), each positive. Equal ones keep
-/// the one radius above, both faces' offset.
+/// (the chamfer's offsets at the wedge whose cosine is `-q`). The smaller setback's is positive;
+/// the larger one's is signed: 0 or negative in a wedge whose cosine is the smaller over the
+/// larger or more, where the feet's normals meet on that face or behind it. Equal ones keep the
+/// one radius above, both faces' offset.
 fn equal_setback_radius<T: GnScalar>(
     normals: &[VSer<T>; 2],
     side: [f64; 2],
@@ -1220,17 +1222,11 @@ fn equal_setback_radius<T: GnScalar>(
         let radius = one_plus.mul(&inv_sqrt, tr).scale(T::of(d0), tr);
         return Ok([radius.clone(), radius]);
     }
-    let along = |own: f64, other: f64| -> Result<Ser<T>> {
+    let along = |own: f64, other: f64| -> Ser<T> {
         let num = Ser::constant(T::of(other)).add(&q.scale(T::of(own), tr), tr);
-        if !num.at(0, 0).is_positive() {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
-            ));
-        }
-        Ok(num.mul(&inv_sqrt, tr))
+        num.mul(&inv_sqrt, tr)
     };
-    Ok([along(d0, d1)?, along(d1, d0)?])
+    Ok([along(d0, d1), along(d1, d0)])
 }
 
 /// The two offsets of a chamfer whose distance and angle hold at the current normals
@@ -2365,17 +2361,11 @@ pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
                 let offset = zero + radius * one;
                 [offset, offset]
             } else {
-                let along = |own: f64, other: f64| -> Result<T> {
+                let along = |own: f64, other: f64| -> T {
                     let num = T::of(other) + q * T::of(own);
-                    if !num.is_positive() {
-                        return Err(SolidError::blend(
-                            OP,
-                            BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
-                        ));
-                    }
-                    Ok(zero + (zero + num * inv_sq) * one)
+                    zero + (zero + num * inv_sq) * one
                 };
-                [along(d0, d1)?, along(d1, d0)?]
+                [along(d0, d1), along(d1, d0)]
             };
             Some(offsets)
         }
@@ -2511,17 +2501,11 @@ fn equal_setback_radius_dual<T: GnScalar>(
         let radius = one_plus.mul(inv_sqrt).scale(T::of(d0));
         return Ok([radius, radius]);
     }
-    let along = |own: f64, other: f64| -> Result<Dual<T>> {
+    let along = |own: f64, other: f64| -> Dual<T> {
         let num = Dual::new(T::of(other), T::of(0.0)).add(q.scale(T::of(own)));
-        if !num.c0.is_positive() {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
-            ));
-        }
-        Ok(num.mul(inv_sqrt))
+        num.mul(inv_sqrt)
     };
-    Ok([along(d0, d1)?, along(d1, d0)?])
+    Ok([along(d0, d1), along(d1, d0)])
 }
 
 /// [`held_angle_radius`] in [`Dual<T>`] (`Trunc(0, 1)`), bit for bit.
@@ -3733,6 +3717,53 @@ mod tests {
                 wide(Ivl::new(c - 0.01, c + 0.01), Ivl::new(s - 0.01, s + 0.01)),
             ];
             let r = held_angle_radius(&normals, [1.0, 1.0], held, Trunc::new(0, 0).unwrap());
+            for (r, want) in r.unwrap().iter().zip(want) {
+                assert!(r.at(0, 0).lo <= want && want <= r.at(0, 0).hi);
+            }
+        }
+    }
+
+    /// The offsets of two held setbacks as a series are the chamfer's own at the wedge
+    /// ([`ChamferDefinition::station_offsets`]), with their derivative, and enclosed over a range,
+    /// also where the wedge is so sharp that the larger setback's offset is negative (refused
+    /// before: 0.96 is more than 0.3 / 0.4).
+    ///
+    /// [`ChamferDefinition::station_offsets`]: crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets
+    #[test]
+    fn two_held_setbacks_keep_their_signed_offsets_at_a_sharp_wedge() {
+        use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+        let tr = Trunc::new(1, 0).unwrap();
+        let normal = |x, y| VSer::constant(V3 { x, y, z: 0.0 });
+        for (d, [c, s]) in [
+            ([0.3, 0.4], [0.28, 0.96]),
+            ([0.3, 0.4], [-0.96, 0.28]),
+            ([0.4, 0.3], [-0.96, 0.28]),
+        ] {
+            let mut turned = normal(c, s);
+            let [cosine, sine, _] = &mut turned.a;
+            cosine.set(1, 0, s);
+            sine.set(1, 0, -c);
+            let r = equal_setback_radius(&[normal(1.0, 0.0), turned], [1.0, 1.0], d, tr).unwrap();
+            let (want, slope) = ChamferDefinition::station_offsets(d, c).unwrap();
+            let larger = usize::from(d[1] > d[0]);
+            assert_eq!(want[larger] > 0.0, c > 0.0);
+            assert!(want[1 - larger] > 0.0);
+            for i in 0..2 {
+                assert!((r[i].at(0, 0) - want[i]).abs() < 1e-14);
+                assert!((r[i].at(1, 0) - s * slope[i]).abs() < 1e-12);
+            }
+            let wide = |x, y| {
+                VSer::constant(V3 {
+                    x,
+                    y,
+                    z: Ivl::from(0.0),
+                })
+            };
+            let normals = [
+                wide(Ivl::from(1.0), Ivl::from(0.0)),
+                wide(Ivl::new(c - 0.01, c + 0.01), Ivl::new(s - 0.01, s + 0.01)),
+            ];
+            let r = equal_setback_radius(&normals, [1.0, 1.0], d, Trunc::new(0, 0).unwrap());
             for (r, want) in r.unwrap().iter().zip(want) {
                 assert!(r.at(0, 0).lo <= want && want <= r.at(0, 0).hi);
             }
@@ -4983,6 +5014,7 @@ mod tests {
         let iv = |v: f64| Ivl::new(v - 1e-4, v + 1e-4);
         let setback = Some(StationRule::EqualSetback([0.4; 2]));
         let two = Some(StationRule::EqualSetback([0.4, 0.25]));
+        let two_apart = Some(StationRule::EqualSetback([0.02, 0.4]));
         let angle = Some(StationRule::HeldAngle(HeldAngle {
             distance: 0.4,
             angle: 0.05,
@@ -4996,6 +5028,7 @@ mod tests {
             ([8.0, 12.0], true, None),
             ([0.5, 0.75], false, setback),
             ([0.5, 0.75], false, two),
+            ([0.5, 0.75], false, two_apart),
             ([0.5, 0.75], false, angle),
             ([0.5, 0.75], false, shared),
             ([8.0, 12.0], false, shared),

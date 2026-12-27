@@ -36,6 +36,37 @@ fn a_two_distance_rim_chamfer_saved_by_0_67_0_says_it_came_out_differently() {
     assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
 
+/// #39541: `chamfer-slanted-rim-sharp-wedge-0.72.0.sc`, saved by SolidCraft 0.72.0, is the plate of
+/// [`inclined_hole_chamfered`] with its rim chamfered 1 on the top and 0.3 on the hole's wall. The
+/// faces meet at 60 degrees at the rim's sharpest, where the cosine, 0.5, is more than 0.3 / 1, so
+/// one of the chamfer's offsets is negative there. 0.72.0 kept one pair of offsets for the whole
+/// rim, took 13.656 mm3 off instead of 5.057, and saved 15079.444257113064 mm3.
+///
+/// The plate less its hole is 16000 - 250 pi / cos 30. The chamfer takes the solid between the rim
+/// and the lines its two feet run along. At the turn `a` about the hole's axis the wall's and the
+/// top's normals into the plate, `n1` and `n0`, have the dot `p`, the offsets there are
+/// `r0 = (0.3 + p) / sqrt(1 - p^2)` and `r1 = (1 + 0.3 p) / sqrt(1 - p^2)`, and the feet `W` on the
+/// wall and `T` on the top have `W + r1 n1 = T + r0 n0`. Integrated over `a`, that solid is
+/// 5.057426239 mm3 (the kernel's test `a_chamfer_by_two_distances_on_a_steep_rim_takes_off_its_own_volume`
+/// works out the same integral). The design opens as saved, the note says that the plate came out
+/// differently, and Undo shows the right chamfer.
+#[test]
+fn a_chamfer_on_a_sharp_slanted_rim_saved_by_0_72_0_says_it_came_out_differently() {
+    let rebuilt = 16000.0 - 250.0 * std::f64::consts::PI / (3f64.sqrt() / 2.0) - 5.057426239;
+    let saved = 15079.444257113064;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-slanted-rim-sharp-wedge-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.72.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!((volume(&mut opened) - rebuilt).abs() < 1e-4, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
+}
+
 /// #37260: `chamfer-rim-on-cylinder-and-cone-0.69.0.sc`, saved by SolidCraft 0.69.0, is a
 /// cylinder of radius 5 and height 6 under a cone falling from 5 to 2.5 over 4 (625 pi / 3),
 /// the rim between them, two arcs, chamfered 0.25 up the cone and 0.00125 down the cylinder.

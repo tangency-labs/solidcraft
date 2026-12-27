@@ -2265,7 +2265,7 @@ fn keep_circle_chord(
     inputs: ClassInputs,
     fillet_geom: Option<FilletGeomId>,
 ) -> Result<()> {
-    use crate::surface::procedural_blend::chamfer::{ChamferDefinition, StationSize};
+    use crate::surface::procedural_blend::chamfer::ChamferDefinition;
     let refused = |why| SolidError::invalid_input(OP_CIRCLE_CHORD, why);
     let (spine, feet) =
         circle_chord_feet(blend).ok_or_else(|| refused("the class gives the chamfer no feet"))?;
@@ -2288,11 +2288,14 @@ fn keep_circle_chord(
     let s = ops.solver();
     let chamfer = match s.chamfer {
         Some(c) if c.station_size().is_some() => {
+            let signed = c.station_size().is_some_and(|size| !size.one_offset());
             // A station-wise chamfer (equal setbacks or two) solves its offsets at the feet's
             // own tangent-plane wedge, which on curved supports differs from the edge's
             // reference wedge stored on `c`. Re-evaluate `c.size` at the circle's constant
             // feet wedge and verify the solved offsets match it within tolerance.
-            let wedge = if matches!(c.station_size(), Some(StationSize::Angle(_))) {
+            // (with two offsets the spine may lie on or behind a face: the wedge is read from the
+            // feet's own sides)
+            let wedge = if signed {
                 circle_chord_wedge(blend)
                     .ok_or_else(|| refused("the class gives the chamfer's feet no wedge"))?
             } else {
@@ -2300,7 +2303,7 @@ fn keep_circle_chord(
             };
             let local = c.at_wedge(wedge)?;
             if !local.holds(offsets) {
-                // (lengths: the offset an angle's own face has is 0 or negative at a low angle)
+                // (lengths: one of two offsets that differ may be 0 or negative)
                 let own = local.offsets()?.map(f64::abs);
                 if own.iter().zip(offsets).any(|(a, b)| {
                     !matches!(

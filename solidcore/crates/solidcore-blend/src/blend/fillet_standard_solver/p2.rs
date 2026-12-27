@@ -3099,7 +3099,7 @@ impl FilletSolverOps for ConstantDistanceFs {
         let Some(column) = num_parameters.checked_sub(1) else {
             return Ok(None);
         };
-        // a held distance and angle's first offset is a weighted radius: `station_rates` has its
+        // the first of two held offsets that differ is a weighted radius: `station_rates` has its
         // whole motion, this column's too
         if self.solver.station_rates.is_some() {
             return Ok(None);
@@ -4361,6 +4361,8 @@ impl super::p1::LinearCrossSectionFsg {
         // a distance and an angle held at every station have no record: that chamfer's face is
         // its net wherever it lies
         let on_angle = matches!(held, Some(StationSize::Angle(_)));
+        // the centre of two held offsets that differ may lie on or behind a face
+        let signed = held.is_some_and(|size| !size.one_offset());
         let mut on_net = on_angle;
         let held = held.is_some();
         let rolled = [rolled_on(o1), rolled_on(o2)].map(|face| match face.kind() {
@@ -4408,9 +4410,9 @@ impl super::p1::LinearCrossSectionFsg {
             let normal = face
                 .evaluate_normal(k, Point2::new(p.x, p.y), Side::Left, Side::Left)?
                 .unitize()?;
-            // a held angle's centre may lie on or behind the distance's face (`HeldAngle`); the
-            // other foot is always on the face's inward side
-            let to = if on_angle { across } else { m };
+            // the other foot is always on the face's inward side, the centre of two offsets not
+            // (`StationSize::scale`)
+            let to = if signed { across } else { m };
             let off = to - rail.evaluate_point(s0)?;
             *n = if off.dot(normal) >= 0.0 {
                 normal
