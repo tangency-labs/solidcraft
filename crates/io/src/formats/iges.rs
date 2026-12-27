@@ -139,8 +139,10 @@ fn renamed_notes(names: &[&str], renamed: &HashMap<&str, String>) -> Vec<String>
 fn opaque_note(bodies: &[&solidcraft_doc::ModelBody]) -> Option<String> {
     let see_through = |b: &&&solidcraft_doc::ModelBody| {
         b.body.paint().is_some_and(|p| {
-            // A body's own opacity shows only where a face has no paint of its own.
-            p.faces.iter().any(|f| f.opacity < 1.0) || (p.opacity < 1.0 && p.faces.len() < b.body.face_count())
+            // A body's own opacity shows only where a face has no paint of its own. A face may be
+            // named more than once, so each is counted once.
+            let painted: HashSet<_> = p.faces.iter().map(|f| f.face).collect();
+            p.faces.iter().any(|f| f.opacity < 1.0) || (p.opacity < 1.0 && painted.len() < b.body.face_count())
         })
     };
     let names: Vec<String> = bodies.iter().filter(see_through).map(|b| format!("`{}`", b.name.replace(": skipped: ", ": skipped:\u{a0}"))).collect();
@@ -148,7 +150,7 @@ fn opaque_note(bodies: &[&solidcraft_doc::ModelBody]) -> Option<String> {
     if first.is_empty() {
         return None;
     }
-    let what = if names.len() == 1 { "1 body that is".to_string() } else { format!("{} bodies that are", names.len()) };
+    let (what, are) = if names.len() == 1 { ("1 body that is".to_string(), "is") } else { (format!("{} bodies that are", names.len()), "are") };
     let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
-    Some(format!("IGES holds no transparency, so {what} see-through here, wholly or on some faces, is written opaque: {}{more}", first.join(", ")))
+    Some(format!("IGES holds no transparency, so {what} see-through here, wholly or on some faces, {are} written opaque: {}{more}", first.join(", ")))
 }

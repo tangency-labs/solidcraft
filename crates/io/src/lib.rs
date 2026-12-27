@@ -4868,8 +4868,24 @@ mod tests {
 
         assert_eq!(notes(&[("Plate", 1.0, None), ("Lid", 1.0, Some(1.0))]), Vec::<String>::new());
 
+        // A see-through box whose paint covers faces opaquely: a face named six times is one face.
+        let covered = |faces: [usize; 6]| {
+            let mut st = (*m.state()).clone();
+            let faces = faces.map(|face| solidcraft_kernel::FacePaint { face, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None });
+            let paint = solidcraft_kernel::Paint { opacity: 0.4, faces: faces.into(), name: None, layer: None };
+            st.bodies.truncate(1);
+            st.bodies[0].body = st.bodies[0].body.clone().with_paint(Some(paint));
+            export_with_parts_noted(&st, &[], &[], Format::IGES, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap().1
+        };
+        let said = covered([0; 6]);
+        assert!(matches!(said.as_slice(), [note] if note.contains("1 body that is") && note.contains("is written opaque")), "{said:?}");
+        assert_eq!(covered([0, 1, 2, 3, 4, 5]), Vec::<String>::new());
+
         let said = notes(&[("Glass", 0.4, None), ("Plate", 1.0, None), ("Pane", 1.0, Some(0.7))]);
-        assert!(matches!(said.as_slice(), [note] if note.contains("2 bodies") && note.ends_with("`Glass`, `Pane`")), "{said:?}");
+        assert!(
+            matches!(said.as_slice(), [note] if note.contains("2 bodies") && note.contains("are written opaque") && note.ends_with("`Glass`, `Pane`")),
+            "{said:?}"
+        );
 
         let said = notes(&[("A", 0.5, None), ("B", 0.5, None), ("C", 0.5, None), ("D: skipped: x", 0.5, None), ("E", 0.5, None)]);
         assert!(matches!(said.as_slice(), [note] if note.contains("5 bodies") && note.ends_with("`C` and 2 more")), "{said:?}");
