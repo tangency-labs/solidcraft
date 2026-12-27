@@ -213,6 +213,7 @@ fn fit(
     picked: &[(end_cap::Member, Vec3)],
     variant: Option<&end_plate::Variant>,
     plane: PlaneRef,
+    turn: f64,
 ) -> std::result::Result<(End, end_plate::EndFrame, Vec3), String> {
     // A face an Endplate Connector made: its plate, or a member end it cut back.
     if let Some(anchor) = super::sketch::face::anchor(&plane)
@@ -222,7 +223,7 @@ fn fit(
     }
     let st = s.model.state();
     let member = end_cap::member(&s.doc, &st, &plane).map_err(|e| e.to_string())?;
-    let end = End { plane, member, number: 0, turn: 0.0 };
+    let end = End { plane, member, number: 0, turn };
     let fr = end_plate::end_frame(&s.doc, vals, s.active_component, &st, &end).map_err(|e| e.to_string())?;
     // In world coordinates, as `taken` has them: the pick is in the active component's frame.
     let axis = world_dir(s, &end.plane, s.active_component, fr.plane.normal());
@@ -268,7 +269,7 @@ pub fn end_plate_refusals(s: &Session, feature: Option<u64>, picked: &[Value], p
     let mut sides = Vec::new();
     for p in picked.iter().take(end_plate::MAX_ENDS) {
         let Ok(plane) = super::sketch::face::capture(s, p, cmd) else { continue };
-        if let Ok((end, fr, normal)) = fit(s, &vals, &taken, &sides, variant.as_ref(), plane) {
+        if let Ok((end, fr, normal)) = fit(s, &vals, &taken, &sides, variant.as_ref(), plane, 0.0) {
             variant.get_or_insert(fr.variant);
             sides.push((end.member, normal));
         }
@@ -282,7 +283,7 @@ pub fn end_plate_refusals(s: &Session, feature: Option<u64>, picked: &[Value], p
                 continue;
             }
         };
-        match fit(s, &vals, &taken, &sides, variant.as_ref(), plane) {
+        match fit(s, &vals, &taken, &sides, variant.as_ref(), plane, 0.0) {
             Ok((end, fr, normal)) => {
                 variant.get_or_insert(fr.variant);
                 sides.push((end.member, normal));
@@ -363,7 +364,9 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let plane = super::sketch::face::capture(s, &value, cmd)?;
         let sides: Vec<_> = fitted.iter().map(|(_, e, _, n)| (e.member.clone(), *n)).collect();
-        let (mut end, fr, normal) = match fit(s, &vals, &taken, &sides, variant.as_ref(), plane) {
+        // Within one turn, so a whole turn is none.
+        let turn = pick.turn.map_or(0.0, |t| t.rem_euclid(360.0)).min(360.0) % 360.0;
+        let (end, fr, normal) = match fit(s, &vals, &taken, &sides, variant.as_ref(), plane, turn) {
             Ok(fit) => fit,
             Err(reason) => {
                 left_out.push(LeftOut { index, reason });
@@ -384,8 +387,6 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 source.body_names.clear();
             }
         }
-        // Within one turn, so a whole turn is none.
-        end.turn = pick.turn.map_or(0.0, |t| t.rem_euclid(360.0)).min(360.0) % 360.0;
         variant.get_or_insert(fr.variant.clone());
         frames.push(fr);
         super::sketch::face::capture_positions(s, &end.plane)?;

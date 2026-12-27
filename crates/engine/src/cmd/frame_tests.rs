@@ -15046,6 +15046,29 @@ fn end_plate_turns_each_ends_plate_by_its_own_angle() {
     assert!(split.2.iter().chain(&split.3).zip(b.2.iter().chain(&b.3)).all(|(p, q)| near(*p, *q)), "{split:?} {b:?}");
 }
 
+/// A plate left to its default size is fitted round the member as its end is turned: 20 mm all
+/// round a 40 x 100 tube, whichever way the plate points.
+#[test]
+fn a_turned_ends_default_plate_covers_its_member() {
+    let post = |turn: f64| {
+        let mut s = capped_post(json!({"kind": "rect_tube", "width": 40, "height": 100, "wall": 3}));
+        let tube = measured(&mut s, "Post");
+        let mut top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+        top["turn"] = json!(turn);
+        run(&mut s, "frame.end_plate", json!({"faces": [top]}));
+        (tube, measured(&mut s, "EP-1.1"))
+    };
+    for turn in [0.0, 90.0, 180.0, 270.0] {
+        let (tube, plate) = post(turn);
+        for i in 0..2 {
+            assert!(
+                (plate.2[i] - (tube.2[i] - 20.0)).abs() < 1e-6 && (plate.3[i] - (tube.3[i] + 20.0)).abs() < 1e-6,
+                "turned {turn}: {tube:?} {plate:?}"
+            );
+        }
+    }
+}
+
 /// A turned plate whose hole lands on the member's steel, or that no longer covers the member,
 /// is named in the checks; it is built all the same.
 #[test]
