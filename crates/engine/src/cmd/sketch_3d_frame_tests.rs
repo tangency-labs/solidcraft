@@ -1138,6 +1138,35 @@ fn a_3d_line_placed_by_expressions_follows_the_parameters() {
 }
 
 #[test]
+fn symmetry_holds_3d_lines_across_an_origin_plane_and_a_model_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let draw = |s: &mut Session, points: Value| run(s, "sketch.line3d", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    let a = draw(&mut s, json!([[10, 0, 5], [30, 0, 25]]));
+    let b = draw(&mut s, json!([[-12, 1, 5], [-29, 0, 24]]));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": a}));
+    let made = run(&mut s, "sketch.constraint.symmetry", json!({"a": a, "b": b, "line": "yz"}));
+    assert_eq!(made["constraints"].as_array().unwrap().len(), 2, "{made}");
+    near(fit(&s, &b, 0), Vec3::new(-10.0, 0.0, 5.0));
+    near(fit(&s, &b, 1), Vec3::new(-30.0, 0.0, 25.0));
+    // Across the box's side at x = 100.
+    let q = run(&mut s, "sketch.point3d", json!({"point": [165, 3, 24]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": format!("{a}.end"), "b": q, "line": {"face": [100, 10, 10]}}));
+    near(fit(&s, &q, 0), Vec3::new(170.0, 0.0, 25.0));
+    let e = s.execute("sketch.constraint.symmetry", &json!({"a": a, "b": b, "line": "x"})).unwrap_err().to_string();
+    assert!(e.contains("across a plane"), "{e}");
+    // What only the planar command does is refused, not read as something else.
+    for (key, value) in [("point", json!("origin")), ("point", Value::Null), ("mode", json!("lines"))] {
+        let mut p = json!({"a": a, "b": b, "line": "yz"});
+        p[key] = value;
+        let e = s.execute("sketch.constraint.symmetry", &p).unwrap_err().to_string();
+        assert!(e.contains("leave out"), "{key}: {e}");
+    }
+}
+
+#[test]
 fn a_3d_arc_is_dimensioned_by_its_diameter_and_its_length() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
@@ -3463,6 +3492,34 @@ fn perpendicular_3d_line_to_origin_plane_construction_plane_and_planar_face() {
     run(&mut reopened, "parameters.change", json!({"name": "h", "expression": "22 mm"}));
     let d = solved_fit(&reopened, sketch, &l_face, 1) - solved_fit(&reopened, sketch, &l_face, 0);
     assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 1.0, "{d:?}");
+}
+
+#[test]
+fn equal_3d_follows_a_2d_circle_and_a_model_edge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 35}));
+    sketch_3d_on_xy(&mut s);
+    let c2 = run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 8}))["curves"][0].as_str().unwrap().to_string();
+    let arc = run(&mut s, "sketch.arc3d", json!({"start": [0, 0, 0], "through": [10, 10, 3], "end": [20, 0, 6]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.equal", json!({"a": arc, "b": c2}));
+    let measured = |s: &mut Session, id: &str| run(s, "sketch.dimension", json!({"entities": [id], "driven": true}))["measured"].as_f64().unwrap();
+    assert!((measured(&mut s, &arc) - 8.0).abs() < 1e-6);
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[0, 30, 0], [5, 40, 9]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.equal", json!({"a": line, "b": {"edge": [100, 0, 17]}}));
+    assert!((measured(&mut s, &line) - 35.0).abs() < 1e-6);
+    // Deleting the 2D circle takes the Equal held to it along, and nothing else.
+    let sketch = s.active_sketch.unwrap();
+    let equals = |s: &Session| {
+        let all = &s.doc.sketch(sketch).unwrap().wire_constraints;
+        all.iter().filter(|c| matches!(c.kind, solidcraft_sketch::WireConstraintKind::Equal { .. })).count()
+    };
+    assert_eq!(equals(&s), 2);
+    run(&mut s, "sketch.delete", json!({"entities": [c2]}));
+    assert_eq!(equals(&s), 1);
+    s.doc.sketch(sketch).unwrap().validate_wire_constraints().unwrap();
 }
 
 #[test]

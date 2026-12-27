@@ -476,6 +476,15 @@ mod tests {
         assert_eq!(edges, 7);
         let b = s.world_state().unwrap().body("A").unwrap().body.outline_bounds();
         assert!((b.min.x - 100.0).abs() < 1e-3 && (b.max.x - 115.0).abs() < 1e-3 && (b.max.z - 10.0).abs() < 1e-3, "{b:?}");
+        // The part moved again after the match, by 50 mm along Y: the picks stay on the sheet, so a
+        // cold rebuild matches the same face to the same edge, shown over y 50..60.
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [0, 50, 0]}));
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let (area, edges) = area_and_edges(&mut cold);
+        assert!((area - 250.0).abs() < 1e-6, "area {area} after the part moved again");
+        assert_eq!(edges, 7);
+        let b = cold.world_state().unwrap().body("A").unwrap().body.outline_bounds();
+        assert!((b.min.y - 50.0).abs() < 1e-3 && (b.max.y - 60.0).abs() < 1e-3 && (b.max.x - 115.0).abs() < 1e-3, "{b:?}");
     }
 
     #[cfg(feature = "solidcore")]
