@@ -113,8 +113,10 @@ pub(crate) fn told_by<'a>(doc: &Document, sketch: &'a Sketch) -> Vec<(&'a str, O
 }
 
 /// The points that evaluating `doc` gives the curve which `source` follows while nothing changes, and
-/// the curve's own shape. `None` where the stored sketches don't tell: for an offset, for a copy that is
-/// itself out of step with its source, unless it is frozen, and for a 3D curve.
+/// the curve's own shape. `None` where the stored sketches don't tell: for an offset, for a 3D curve, and
+/// for a live copy that doesn't say what it was made from. One that says so counts as it is stored, also
+/// when its own source was reversed since: whoever compares a record with this has the reversal in the
+/// fingerprint of the sketch with that source.
 fn stored_source(doc: &Document, source: &LinkSource) -> Option<(SourcePoints, Shape)> {
     let (from, curve) = followed_curve(source)?;
     let sketch = doc.sketch(from).ok()?;
@@ -161,6 +163,37 @@ pub(crate) fn note_sources(doc: &mut Document) {
             sketch.set_made_from(&link, Some(points));
         }
     }
+}
+
+/// Whether `part` of a design names one of `sketches`, by its number under `sketch` or a key that ends so
+/// (`path_sketch`), at any depth. A part that can't be read counts as naming them.
+pub(crate) fn takes_one_of(part: &impl serde::Serialize, sketches: &BTreeSet<u64>) -> bool {
+    fn takes(v: &Value, sketches: &BTreeSet<u64>) -> bool {
+        match v {
+            Value::Object(fields) => fields.iter().any(|(key, v)| {
+                let named = (key == "sketch" || key.ends_with("_sketch")) && v.as_u64().is_some_and(|id| sketches.contains(&id));
+                named || takes(v, sketches)
+            }),
+            Value::Array(list) => list.iter().any(|v| takes(v, sketches)),
+            _ => false,
+        }
+    }
+    serde_json::to_value(part).map_or(true, |v| takes(&v, sketches))
+}
+
+/// [`takes_one_of`] for all of `doc` but its features: a joint, a cam, a picture on points of a sketch.
+/// What only lists a sketch or its curves (a named selection) isn't asked, and neither are the sketches
+/// of annotation planes, whose links the caller reads.
+pub(crate) fn named_beside_features(doc: &Document, sketches: &BTreeSet<u64>) -> bool {
+    let mut rest = doc.clone();
+    rest.features.clear();
+    rest.named_selections.clear();
+    rest.point_clouds.clear();
+    rest.render = Default::default();
+    for plane in &mut rest.annotations.planes {
+        plane.sketch = Sketch::new();
+    }
+    takes_one_of(&rest, sketches)
 }
 
 fn link_out_of_step(doc: &Document, sketch: &Sketch, l: &Link) -> bool {
