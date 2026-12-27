@@ -113,7 +113,7 @@ impl SurfaceSheet {
         let Some(frame) = frames.get(panel).and_then(|f| *f) else {
             return err("the tab's panel has no chart");
         };
-        let root_panel = crate::sheet_face_names::root(&self.sheet, &self.recipes, panel);
+        let root_panel = crate::sheet::root(&self.sheet, &self.recipes, panel);
         let panel_key = self.sheet.panels.get(root_panel).ok_or_else(|| DocError::Invalid("tab".into()))?.name.clone();
         let back = frame.inverse();
         let map = |p: Vec2| {
