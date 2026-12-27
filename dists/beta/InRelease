@@ -5,35 +5,35 @@ Acquire-By-Hash: yes
 Architectures: amd64 arm64
 Codename: beta
 Components: main
-Date: Sat, 26 Dec 2026 22:32:03 +0000
+Date: Sun, 27 Dec 2026 15:21:34 +0000
 Description: SolidCraft, open-source parametric 3D CAD (beta)
 Label: SolidCraft
 Origin: SolidCraft
 Suite: beta
 MD5Sum:
- a286b661c33859c5e501d66c88c6c268            19471 main/binary-amd64/Packages
- 19a9e67da05375fdafe6163a3fa77d88             4149 main/binary-amd64/Packages.gz
- 277828b5bdb57c419d5bba6e1a144486            19489 main/binary-arm64/Packages
- 7b01de7af2bd3bcf8426d7b553cdf3da             4146 main/binary-arm64/Packages.gz
+ 68ab30116099db222f50eacef06120c4            20551 main/binary-amd64/Packages
+ 12b0875f191bdc62bb571fd4b093ecb9             4351 main/binary-amd64/Packages.gz
+ 7f54224870eb1433a4e26e5f706a4e51            20570 main/binary-arm64/Packages
+ 26f185ad798965c47df1256ad5b87655             4342 main/binary-arm64/Packages.gz
 SHA1:
- 0ae6c703cf7cc30c250a780f509b3f4d81c99b6a            19471 main/binary-amd64/Packages
- 39f9989bdd8443605780e73a7463baca353fa5ce             4149 main/binary-amd64/Packages.gz
- c2aaed0bf99ebfb45e9559a5368df64f567dfe0a            19489 main/binary-arm64/Packages
- a2fa354d0db237da471bc0dac30bfece008d2b77             4146 main/binary-arm64/Packages.gz
+ a7119297f0fb57e783747d0d1622cf5510b2f9ae            20551 main/binary-amd64/Packages
+ a293f4be68e6642a97caf932fcae38052b923eb7             4351 main/binary-amd64/Packages.gz
+ a568d16ecb7a85510caf121c7d640160e07674aa            20570 main/binary-arm64/Packages
+ 008756871a74909c5e6f9502701e7add884e92c2             4342 main/binary-arm64/Packages.gz
 SHA256:
- b588f6951f49adb79ab65d30fce49231d10d0ae43e3e2852e0a2b0602bd2f19c            19471 main/binary-amd64/Packages
- 2416b64b6c32e60bf8144581f4fefc0fe751a0b9f8e6c804c92ea407f6b717b3             4149 main/binary-amd64/Packages.gz
- b1495cf5d4fc992f430f8be78bd04c9837958d41d543987da7888759b94eb132            19489 main/binary-arm64/Packages
- 5c095a67e5c58222ccd3c16c476423d4465cdddeda5c575ef996a96cf769316f             4146 main/binary-arm64/Packages.gz
+ 6870225c3df48d017678c6ecda5cbde5e66019dfa24a184233d45da6756215ad            20551 main/binary-amd64/Packages
+ ebb88d80daf9ce8010f04859f037bb42bb9d81f7838c8e6f94886917d16afa45             4351 main/binary-amd64/Packages.gz
+ 2af3f6d708dde259d3a21922a0f726c8cf479701bd74f798d78fbe4965e514b8            20570 main/binary-arm64/Packages
+ e28cbe90f26202744c468d542285cf54268b26540afd91d85449799215d34c95             4342 main/binary-arm64/Packages.gz
 SHA512:
- 44c8a5ce19311d04d78bcefe6c9e3c07d8bc4cb48b79561f80824f9948a082f29127a92f54def4efa467e9e05eea591cf87f1b5ea69849f81a20488f7fda34d4            19471 main/binary-amd64/Packages
- 38d7eeea972cb977d2f45b12c496c53cfcc4347e749c2efc7c6985a38a0aaf31149c370e530e87329c0757dcba1589e7108dc0640c7b6e040438d4536f076eb5             4149 main/binary-amd64/Packages.gz
- 851e1c74aa34c50787d447477d1b0d58a7a6ac9a2b664262adf4f5ace00b695a6b7d70491f9615deccd9190891319d4f4ca16b50f4d608438534a8a2c869d223            19489 main/binary-arm64/Packages
- 04f97c6edc6a0460f27fcd64d87b79c8d08b755f534b6a9448453fbe211b6f3a63d2c95f9572f4b06414f70ed168b3e358557c22e81a542bffb18ac8c67475bf             4146 main/binary-arm64/Packages.gz
+ 58ebe76a49cbbdc57fadc2f74f353096278ec4492c272804503d67067299ab97e54ea513a769e051618fc732d54c7426156c4f373040d00fda736b2290461452            20551 main/binary-amd64/Packages
+ 69e2944558dd788db1361c33c0b6158b4ac6bc4bb4cd2b0a656b1caffcdc5ed4fa85e1affeea50f683ffbe948a79b2a57dda48c157c07351ff471f6033841d78             4351 main/binary-amd64/Packages.gz
+ 314a593bdf23ff0f03a58ade981c5897127afeb646396672af5822cbf922eee1c3b755facf210f799e4b242a121562714278538b53f39085ee922eac6a1e9aad            20570 main/binary-arm64/Packages
+ 9d86404c65340205a4d69a2620f3250ac77541d1345125d173ac655ce20fed7669a967ed6b79d2d4efbe8abcb78af7373665056feeb991496f6e952c71d43be1             4342 main/binary-arm64/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQQ1HfbnT8B3IEIHbjz9Jj+V/LjAGgUCazBAZAAKCRD9Jj+V/LjA
-GpzLAP92LZBvs1k/HVKfS8MhX5P0pC4Mpl12CmV/z59kq2cxgAEA/t/acoUyvy69
-yAuz2gT00HWE1VZD5Dv/LpRJ5VsYbgE=
-=aN17
+iHUEARYKAB0WIQQ1HfbnT8B3IEIHbjz9Jj+V/LjAGgUCazEs/gAKCRD9Jj+V/LjA
+GuB4APsHQ00Gev4o5RBuZ7IVwcH594fskl+Ndd41lOsdYV4ZNAEA6Su9CAfLXIqe
+KiAhP63PhAcZ0dI7bvmF+In3aCCsygg=
+=wDXg
 -----END PGP SIGNATURE-----
