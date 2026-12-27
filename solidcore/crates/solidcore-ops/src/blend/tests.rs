@@ -709,10 +709,15 @@ fn edges_at(body: &Body, high: f64, over: f64) -> Vec<usize> {
 }
 
 /// tangency-labs/solidcraft#41317: a post on a disc that touches its edge, the disc's edge and the
-/// post's foot rounded together. The foot's round fails after the rims are made. The two turns are
-/// built twice, the second time split where the contact crosses the post's seam, and not twice more
-/// without stops on knot lines, which took a hundred times as long. A blend after it that builds does
-/// so at once.
+/// post's foot rounded together. With the post a micron past the edge, as drawn in the app, the
+/// foot's round fails after the rims are made. The two turns are built twice, the second time split
+/// where the contact crosses the post's seam, and not twice more without stops on knot lines, which
+/// took a hundred times as long. A blend after it that builds does so at once: a bar's, and the
+/// disc's with the post on its edge exactly.
+///
+/// The disc's volume by hand, from the ball's path round the post: 6851.9917 the
+/// disc with its edge rounded (Pappus), 537.2293 the post over it, 11.5027 the foot's round, which
+/// dies out where the post touches the edge.
 #[test]
 fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
     crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
@@ -727,10 +732,13 @@ fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
         run();
         RIMS_TURNS.with(std::cell::Cell::get) - before
     };
-    let disc = on(
-        crate::make_cylinder([0.0; 3], 13.427, 12.168).unwrap(),
-        crate::make_cylinder([0.0, 13.427 - 5.094, 11.168], 5.094, 7.566).unwrap(),
-    );
+    let disc_with_post_at = |y: f64| {
+        on(
+            crate::make_cylinder([0.0; 3], 13.427, 12.168).unwrap(),
+            crate::make_cylinder([0.0, y, 11.168], 5.094, 7.566).unwrap(),
+        )
+    };
+    let disc = disc_with_post_at(8.333_001);
     let picks = edges_at(&disc, 12.168, -20.0);
     let round = |b: &Body, picks: &[usize], r: f64| {
         blend(b, Blend::Round, picks, &[r], &[], Corners::Filled).map(|_| ())
@@ -749,6 +757,11 @@ fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
     );
     let picks = edges_at(&bar, 10.0, -1e-6);
     assert_eq!(turns(&|| round(&bar, &picks, 1.0).unwrap()), 1);
+    let disc = disc_with_post_at(8.333);
+    let picks = edges_at(&disc, 12.168, -20.0);
+    assert_eq!(turns(&|| round(&disc, &picks, 1.5).unwrap()), 1);
+    let volume = disc.volume(1e-9).unwrap();
+    assert!((volume - 7400.7237).abs() < 5e-3, "{volume}");
 }
 
 /// Another call's edit of the body right after the picks' places were read, before the rims are
