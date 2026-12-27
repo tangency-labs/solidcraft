@@ -1,11 +1,14 @@
-//! What holds a point of a sketch by its id from outside that sketch: asked by a command that
-//! takes points away and must not leave a later feature without the one it was given.
+//! What holds a point of a sketch by its id from outside that sketch, and what uses a measurement
+//! of one: asked by a command that takes points away and must not leave a later feature without
+//! the point, or an expression without the measurement, it was given.
+
+use std::collections::BTreeSet;
 
 use solidcraft_sketch::LinkSource;
 
 use crate::joints::{AxisRef, AxisTarget, JointOrigin, Size, Snap};
 use crate::walk::PickOn;
-use crate::{AlignFrame, Document, FeatureKind};
+use crate::{AlignFrame, Document, FeatureKind, ParamUser};
 
 type Hit<'a> = &'a dyn Fn(PickOn<'_>) -> bool;
 
@@ -35,6 +38,46 @@ impl Document {
             })
         };
         users.extend(self.canvases.iter().filter(|c| follows(c) || c.plane.stands_on(&hit, 0)).map(|c| c.name.clone()));
+        users
+    }
+
+    /// What would be left without the parameter `name` when it goes together with the dimensions
+    /// of sketch `sketch` whose id is `gone`, as [`ParamUser::describe`] words it. A feature input
+    /// and a dimension keep their expression in a parameter of their own (`d4`), which says
+    /// nothing to who reads it: the input is given as its feature's, and such a parameter of a
+    /// dimension as what uses it in turn, so a dimension that is `gone` is none.
+    pub fn users_left_without(&self, name: &str, sketch: u64, gone: &dyn Fn(&str) -> bool) -> Vec<String> {
+        let input_of = |name: &str| {
+            self.features.iter().find_map(|f| {
+                let k = f.param_names.iter().position(|n| n == name)?;
+                let (label, ..) = f.kind.inputs().into_iter().nth(k)?;
+                Some(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: label.to_string() })
+            })
+        };
+        let mut users = Vec::new();
+        let (mut seen, mut pending) = (BTreeSet::from([name.to_string()]), vec![name.to_string()]);
+        while let Some(used) = pending.pop() {
+            for user in self.param_users(&used) {
+                let user = match user {
+                    ParamUser::Dimension { feature, ref constraint, .. } if feature == sketch && gone(constraint) => continue,
+                    ParamUser::Parameter { name } => match input_of(&name) {
+                        Some(input) => input,
+                        None if self.param(&name).is_some_and(|p| p.model) => {
+                            if seen.insert(name.clone()) {
+                                pending.push(name);
+                            }
+                            continue;
+                        }
+                        None => ParamUser::Parameter { name },
+                    },
+                    user => user,
+                };
+                let user = user.describe();
+                if !users.contains(&user) {
+                    users.push(user);
+                }
+            }
+        }
         users
     }
 }

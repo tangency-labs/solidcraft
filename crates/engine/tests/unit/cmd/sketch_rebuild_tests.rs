@@ -670,37 +670,92 @@ fn a_spline_point_used_outside_the_sketch_stops_the_rebuild_unless_it_stays() {
     }
 }
 
+/// `Side` open for editing, the distance of the spline's point `at` from the origin measured as
+/// `reach`.
+fn side_spline_measured(at: usize) -> (Session, String, Vec<String>) {
+    let (mut s, side, id, points) = side_spline();
+    run(&mut s, "sketch.edit", json!({"sketch": side}));
+    run(&mut s, "sketch.dimension", json!({"entities": [points[at], "origin"], "driven": true, "name": "reach"}));
+    (s, id, points)
+}
+
+/// A dimension between two points of the open sketch, of the value `value`: the name of the
+/// parameter that holds it.
+fn sized(s: &mut Session, a: &str, b: &str, value: &str) -> String {
+    run(s, "sketch.dimension", json!({"entities": [a, b], "value": value}))["param"].as_str().unwrap().to_string()
+}
+
+/// The box `Bar` of the length `length`, made with the sketch `Side` closed and open again after.
+fn bar(s: &mut Session, length: &str) {
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.box", json!({"corner": [0, -50, 0], "length": length, "width": 5, "height": 5, "name": "Bar"}));
+    run(s, "sketch.edit", json!({"sketch": "Side"}));
+}
+
 /// A named measurement of a point the rebuild takes away goes with it, so an expression that uses
-/// it stops the rebuild and is named: a box's length, or a dimension of the same sketch. One that
-/// nothing uses does not stop it, nor one of the spline's end, which stays; nor does a dimension
-/// that uses it and goes too.
+/// it stops the rebuild and is named by what holds it, not by the parameter (`d4`) made for its
+/// value: a box's length, a dimension of the same sketch that stays, a parameter of the design, and
+/// a box's length that uses it through a dimension that goes too.
 #[test]
 fn a_measurement_the_rebuild_takes_away_stops_it_while_it_is_used() {
-    for (at, user, stops) in [(20, "", false), (20, "Bar", true), (20, "mark", true), (20, "inner", false), (30, "Bar", false)] {
-        let (mut s, side, id, points) = side_spline();
-        run(&mut s, "sketch.edit", json!({"sketch": side}));
-        run(&mut s, "sketch.dimension", json!({"entities": [points[at], "origin"], "driven": true, "name": "reach"}));
+    for user in ["Bar (", "Side dimension ", "parameter half", "through"] {
+        let (mut s, id, points) = side_spline_measured(20);
         match user {
-            "mark" => drop(run(&mut s, "sketch.dimension", json!({"entities": ["mark", "origin"], "value": "reach * 2"}))),
-            "inner" => drop(run(&mut s, "sketch.dimension", json!({"entities": [points[10], "mark"], "value": "reach"}))),
-            _ => {}
+            "Bar (" => bar(&mut s, "reach"),
+            "Side dimension " => drop(sized(&mut s, "mark", "origin", "reach * 2")),
+            "parameter half" => drop(run(&mut s, "parameters.add", json!({"name": "half", "expression": "reach / 2"}))),
+            _ => {
+                let inner = sized(&mut s, &points[10], "mark", "reach * 0.65");
+                bar(&mut s, &inner);
+            }
         }
-        run(&mut s, "sketch.finish", json!({}));
-        if user == "Bar" {
-            run(&mut s, "solid.box", json!({"corner": [0, -50, 0], "length": "reach", "width": 5, "height": 5, "name": "Bar"}));
+        let before = s.doc.to_json();
+        let why = refusal(&mut s, json!({"curve": id, "points": 12}));
+        let named = if user == "through" { "Bar (" } else { user };
+        assert!(why.contains(&format!("takes away the measurement `reach`, used by {named}")), "{user}: {why}");
+        assert_eq!(s.doc.to_json(), before, "{user}: a refusal leaves the design");
+    }
+}
+
+/// A measurement nothing uses does not stop the rebuild, nor does a dimension that uses it and
+/// goes with it, nor a use of one at the spline's end, which stays. The parameters made for the
+/// dimensions that went go with them, so none is left without the measurement it reads.
+#[test]
+fn a_measurement_nothing_left_uses_does_not_stop_the_rebuild() {
+    for (at, value) in [(20, None), (20, Some("50")), (20, Some("reach * 0.65")), (30, None)] {
+        let (mut s, id, points) = side_spline_measured(at);
+        let inner = value.map(|value| sized(&mut s, &points[10], "mark", value));
+        if at == 30 {
+            bar(&mut s, "reach");
         }
-        run(&mut s, "sketch.edit", json!({"sketch": side}));
-        let ask = json!({"curve": id, "points": 12});
-        if stops {
-            let before = s.doc.to_json();
-            let why = refusal(&mut s, ask);
-            assert!(why.contains("takes away the measurement `reach`, used by "), "{user}: {why}");
-            assert!(why.contains(if user == "Bar" { "Bar" } else { "Side" }), "{user}: {why}");
-            assert_eq!(s.doc.to_json(), before, "{user}: a refusal leaves the design");
-        } else {
-            let r = run(&mut s, CMD, ask);
-            assert_eq!(r["removed_constraints"].as_array().unwrap().is_empty(), at == 30, "{at} {user}: {r}");
-        }
+        let r = run(&mut s, CMD, json!({"curve": id, "points": 12}));
+        let gone = usize::from(at == 20) + usize::from(inner.is_some());
+        assert_eq!(r["removed_constraints"].as_array().unwrap().len(), gone, "{at} {value:?}: {r}");
+        assert_eq!(s.doc.is_driven_param("reach"), at == 30, "{at} {value:?}");
+        assert!(inner.is_none_or(|p| s.doc.param(&p).is_none()), "{at} {value:?}: its parameter stays");
+        let errors = s.doc.param_values().1;
+        assert!(errors.is_empty(), "{at} {value:?}: {errors:?}");
+    }
+}
+
+/// A 3D constraint held to a point the rebuild takes away goes with it and is reported, as when
+/// the point is deleted; one held to another point of the sketch stays.
+#[test]
+fn a_3d_constraint_on_a_removed_point_goes_with_it() {
+    let (mut s, side, id, points) = side_spline();
+    run(&mut s, "sketch.edit", json!({"sketch": side}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[80, 5, -18], [110, 30, -5]]}))["curves"][0].as_str().unwrap().to_string();
+    let mut hold =
+        |end: &str, b: &str| run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.{end}"), "b": b}))["constraint"].clone();
+    let (inner, other) = (hold("start", &points[20]), hold("end", "mark"));
+    let r = run(&mut s, CMD, json!({"curve": id, "tolerance": 0.05}));
+    assert_eq!(r["removed_constraints"], json!([inner]), "{r}");
+    let left: Vec<String> = s.doc.sketch(side).unwrap().wire_constraints.iter().map(|c| c.id.clone()).collect();
+    assert_eq!(json!(left), json!([other]));
+    run(&mut s, "sketch.finish", json!({}));
+    for r in &s.model.results {
+        assert!(r.error.is_none() && r.warning.is_none(), "{}: {:?} {:?}", r.name, r.error, r.warning);
     }
 }
 

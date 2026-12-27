@@ -13,7 +13,7 @@
 
 use cad_values::Vec2;
 use serde_json::Value;
-use solidcraft_doc::{Document, ParamUser};
+use solidcraft_doc::Document;
 use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::curves::{RebuiltSpline, SplineSource, rebuild_spline};
 use solidcraft_sketch::{MAX_SPLINE_POINTS, RebuildSource, Replaced, Sketch};
@@ -172,6 +172,9 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
         ))
     };
     let ((reply, removed, _), info) = edit_checked(s, p, cmd, true, change, as_placed)?;
+    // The parameters of the dimensions that went: one that held an expression over a measurement
+    // that went too would stay behind as an error.
+    s.doc_mut().prune_model_params();
     let reply = RebuildResult { removed_points: removed.points, removed_constraints: removed.constraints, sketch: info, ..reply };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -181,7 +184,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
 /// that holds such a point by its id would fail or fall back to its saved place, and an expression
 /// that names such a measurement would fail.
 fn still_used(doc: &Document, sketch: u64, after: &Sketch, removed: &Replaced) -> std::result::Result<(), String> {
-    let was = doc.sketch(sketch).map_err(|e| e.to_string())?;
+    let was = super::sketch_store::read(doc, sketch).map_err(|e| e.to_string())?;
     // by its own id, or through a curve that goes with the spline (`l1.end` of a tangent handle)
     let gone = |r: &str| was.point_by_ref(r).is_some_and(|q| removed.points.contains(&q.id) || after.resolve_point(r).is_none());
     let users = doc.sketch_point_users(sketch, &gone);
@@ -190,8 +193,7 @@ fn still_used(doc: &Document, sketch: u64, after: &Sketch, removed: &Replaced) -
     }
     for (_, name, ..) in was.driven_dimensions().into_iter().filter(|(id, ..)| removed.constraints.iter().any(|c| c == id)) {
         // a dimension of this sketch that goes with the point needs it no more
-        let goes = |u: &ParamUser| matches!(u, ParamUser::Dimension { feature, constraint, .. } if *feature == sketch && removed.constraints.contains(constraint));
-        let users: Vec<String> = doc.param_users(name).iter().filter(|u| !goes(u)).map(ParamUser::describe).collect();
+        let users = doc.users_left_without(name, sketch, &|id| removed.constraints.iter().any(|c| c == id));
         if !users.is_empty() {
             return Err(format!("the rebuild takes away the measurement `{name}`, used by {}; change that first", users.join(", ")));
         }
