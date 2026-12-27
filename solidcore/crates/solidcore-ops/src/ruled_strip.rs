@@ -35,6 +35,21 @@ pub fn strip_folds(mut at: impl FnMut(f64) -> Option<([f64; 3], [f64; 3])>) -> O
     kernel::strip_folds(|f| at(f).map(|(a, b)| (vec(a), vec(b))))
 }
 
+/// Whether the edge of a flat strip with all its rulings along `direction` turns back by more than
+/// `tol`, so that the strip lies on itself from there on ([`kernel::turns_back`]): `spans` the
+/// edge's parameter spans, `at(t)` its point and tangent there. `None` where
+/// `at` cannot evaluate one. Sampled only: what is missed is in [`kernel::turns_back`].
+pub fn turns_back(
+    spans: &[(f64, f64)],
+    mut at: impl FnMut(f64) -> Option<([f64; 3], [f64; 3])>,
+    direction: [f64; 3],
+    tol: f64,
+) -> Option<bool> {
+    let at = |t| at(t).map(|(p, d)| (vec(p), vec(d)));
+    let turn = kernel::turns_back(spans, at, vec(direction), tol)?;
+    Some(turn != kernel::Turn::Never)
+}
+
 /// Whether a far edge strays more than `tol` from its rulings' ends, `at(f)` giving the far
 /// edge's point and the ruling's end at the parameter `f` from 0 to 1 ([`kernel::strays`]).
 /// `None` where `at` cannot evaluate one. Measured at sample parameters only, not bounded

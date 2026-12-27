@@ -6,6 +6,8 @@
 //! - The angle: the law extension's angle to the surface, `±`[`ANGLE_LIMIT`] (a right angle:
 //!   perpendicular to the surface) at most, as the angle from the surface's normal a ruled
 //!   surface takes ([`ruling_angle`]).
+//! - Turning back: a flat strip whose rulings all run one way folds, however narrow it is, where
+//!   its edge turns round against that way's side ([`turns_back`]).
 //! - Folding: where the far edge runs against the edge (or stands still), the rulings between
 //!   have crossed and the strip overlaps itself ([`folds`], [`strip_folds`] at
 //!   [`FOLD_SAMPLES`] parameters).
@@ -17,6 +19,7 @@
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
+use crate::eval::vec::VecExt;
 use crate::geom::vector3d::Vec3;
 
 /// The largest law-extension angle (radians, either way): a right angle, where the strip stands
@@ -120,6 +123,105 @@ pub fn strays(tol: f64, mut at: impl FnMut(f64) -> Option<(Vec3, Vec3)>) -> Opti
     Some(false)
 }
 
+/// Parameters in each span of an edge, about, where [`turns_back`] reads which way it runs.
+const TURN_SAMPLES: usize = 32;
+/// Halvings that find where an edge turns round, between two of them.
+const TURN_ROUNDS: usize = 60;
+
+/// Whether the edge of a flat strip turns back ([`turns_back`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Turn {
+    /// It runs one way all along, or the strip isn't flat.
+    Never,
+    /// It turns back at this point of it.
+    At(Vec3),
+}
+
+/// Where the edge of a flat strip turns back, so that the strip, its rulings all along
+/// `direction`, lies on itself from there on: the point of the edge there. The rulings sweep the
+/// strip's plane sideways as the edge runs, one way until the edge runs along them; past that
+/// they come back over the part already swept, whatever the strip's width. [`Turn::Never`] where
+/// the edge never comes back by more than `tol`, or the edge and `direction` lie in no one plane
+/// (within `tol`: such a strip bends with its edge, as a wall does). `spans` are the edge's
+/// parameter spans in order, `at(t)` its point and tangent (by its parameter) there. `None` where
+/// `at` cannot evaluate one, for no spans or for a direction of no length.
+///
+/// Sampled, not a certificate: an edge that turns round and back again between two neighbouring
+/// parameters of [`TURN_SAMPLES`] is missed.
+pub fn turns_back(
+    spans: &[(f64, f64)],
+    mut at: impl FnMut(f64) -> Option<(Vec3, Vec3)>,
+    direction: Vec3,
+    tol: f64,
+) -> Option<Turn> {
+    let along = direction.normalized()?;
+    let (first, last) = (spans.first()?.0, spans.last()?.1);
+    let mut read = Vec::new();
+    for &(from, to) in spans {
+        for i in 0..TURN_SAMPLES {
+            let t = from + (to - from) * i as f64 / TURN_SAMPLES as f64;
+            let (p, tangent) = at(t)?;
+            read.push((t, p, tangent));
+        }
+    }
+    let (start, _) = at(first)?;
+    let (end, tangent) = at(last)?;
+    read.push((last, end, tangent));
+    // How far beside the first ruling's line each point lies, and which way.
+    let beside = |p: Vec3| (p - start) - along * (p - start).dot(along);
+    let farthest = read
+        .iter()
+        .map(|(_, p, _)| beside(*p))
+        .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))?;
+    let Some(side) = farthest.normalized().filter(|_| farthest.length() > tol) else {
+        return Some(Turn::Never);
+    };
+    if read.iter().any(|(_, p, _)| {
+        let off = beside(*p);
+        (off - side * off.dot(side)).length() > tol
+    }) {
+        return Some(Turn::Never);
+    }
+    // The points where the edge may turn round, and its end.
+    let mut turns = Vec::new();
+    for ((t0, _, before), (t1, _, after)) in read.iter().zip(read.iter().skip(1)) {
+        let forward = before.dot(side) > 0.0;
+        if forward == (after.dot(side) > 0.0) {
+            continue;
+        }
+        let (mut lo, mut hi) = (*t0, *t1);
+        for _ in 0..TURN_ROUNDS {
+            let mid = 0.5 * (lo + hi);
+            if mid <= lo || mid >= hi {
+                break;
+            }
+            if (at(mid)?.1.dot(side) > 0.0) == forward {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        turns.push(at(lo)?.0);
+    }
+    turns.push(end);
+    // The way the edge first runs by more than `tol`, and the farthest it comes that way.
+    let mut way = 0.0;
+    let mut reach = start;
+    for p in turns {
+        let step = (p - reach).dot(side);
+        if way == 0.0 {
+            if step.abs() > tol {
+                (way, reach) = (step.signum(), p);
+            }
+        } else if step * way >= 0.0 {
+            reach = p;
+        } else if step.abs() > tol {
+            return Some(Turn::At(reach));
+        }
+    }
+    Some(Turn::Never)
+}
+
 /// The next, longer length tried for an extension up to a target that it missed, short of any
 /// that was too long: twice `length` (a caller holds it under its longest).
 #[must_use]
@@ -177,6 +279,72 @@ mod tests {
     fn the_far_tolerance_grows_with_size_and_length() {
         assert_eq!(far_tolerance(10.0, 5.0), FAR_TOLERANCE * 15.0);
         assert!((far_tolerance(10.0, 5.0) - 1.5e-4).abs() < 1e-18);
+    }
+
+    /// An arc of radius 10 from 0 to `end` degrees in the plane z = 3, by its angle in two spans.
+    fn arc(end: f64, direction: Vec3) -> Option<Turn> {
+        let end = end.to_radians();
+        let at = |t: f64| {
+            let p = Vec3::new(10.0 * det::cos(t), 10.0 * det::sin(t), 3.0);
+            Some((p, Vec3::new(-p.y, p.x, 0.0)))
+        };
+        turns_back(&[(0.0, end / 3.0), (end / 3.0, end)], at, direction, 1e-5)
+    }
+
+    /// #41874: past 90 degrees an arc comes back in y, so a strip along x lies on itself there. By
+    /// 0.1 degree past it, the edge comes back 10 (1 - cos 0.1°) = 1.5e-5.
+    #[test]
+    fn an_arc_past_a_quarter_turns_back_along_x() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        for end in [1.0, 60.0, 85.0, 90.0, 90.001] {
+            assert_eq!(arc(end, x), Some(Turn::Never), "{end}");
+        }
+        let top = Vec3::new(0.0, 10.0, 3.0);
+        for end in [90.1, 95.0, 120.0, 180.0, 270.0, 360.0] {
+            for direction in [x, x * -7.0] {
+                let turn = arc(end, direction);
+                let near = |p: Vec3| (p - top).length() < 1e-5;
+                assert!(
+                    matches!(turn, Some(Turn::At(p)) if near(p)),
+                    "{end}: {turn:?}"
+                );
+            }
+        }
+        // Along y an arc from 0 turns back past a half turn; out of its plane it never does.
+        assert_eq!(arc(179.0, Vec3::new(0.0, 1.0, 0.0)), Some(Turn::Never));
+        assert!(matches!(
+            arc(181.0, Vec3::new(0.0, 1.0, 0.0)),
+            Some(Turn::At(_))
+        ));
+        for direction in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.5)] {
+            assert_eq!(arc(270.0, direction), Some(Turn::Never));
+        }
+        assert_eq!(arc(120.0, Vec3::new(0.0, 0.0, 0.0)), None);
+        assert_eq!(turns_back(&[(0.0, 1.0)], |_| None, x, 1e-5), None);
+        assert_eq!(turns_back(&[], |_| Some((x, x)), x, 1e-5), None);
+    }
+
+    /// A line has one way to run, and one along its rulings sweeps nothing; a wave that keeps
+    /// rising does not turn back, one that dips does, at its crest.
+    #[test]
+    fn a_wave_turns_back_only_where_it_dips() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let line = |d: Vec3| turns_back(&[(0.0, 5.0)], |t| Some((d * t, d)), x, 1e-9);
+        assert_eq!(line(Vec3::new(1.0, 2.0, 0.0)), Some(Turn::Never));
+        assert_eq!(line(x), Some(Turn::Never));
+        // y = t + a sin t, x = 0: it dips where a > 1, first past t = acos(-1 / a).
+        let wave = |a: f64| {
+            let at = |t: f64| {
+                let p = Vec3::new(0.0, t + a * det::sin(t), 0.0);
+                Some((p, Vec3::new(0.0, 1.0 + a * det::cos(t), 0.0)))
+            };
+            turns_back(&[(0.0, 10.0)], at, x, 1e-6)
+        };
+        assert_eq!(wave(0.9), Some(Turn::Never));
+        let Some(Turn::At(crest)) = wave(2.0) else {
+            panic!("{:?}", wave(2.0));
+        };
+        assert!((crest.y - (2.0 * FRAC_PI_3 + 2.0 * det::sin(2.0 * FRAC_PI_3))).abs() < 1e-9);
     }
 
     #[test]
