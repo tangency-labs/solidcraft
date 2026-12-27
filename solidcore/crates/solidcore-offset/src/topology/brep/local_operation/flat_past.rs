@@ -2021,11 +2021,14 @@ fn is_closed_over(
     let (mut seen, mut next) = (vec![floor], vec![(floor, true)]);
     while let Some((f, level)) = next.pop() {
         for e in face4::edges(b, f, None, false, None)? {
-            // (a wall is left at its top)
-            if !level && edge_inward(k, b, e, f)?.dot(m.n) >= -1e-9 {
+            let round_e = edge::faces(b, e, None)?;
+            // (a seam leads nowhere, and a wall is left at its top)
+            if round_e.iter().all(|g| *g == f)
+                || !level && edge_inward(k, b, e, f)?.dot(m.n) >= -1e-9
+            {
                 continue;
             }
-            for g in edge::faces(b, e, None)? {
+            for g in round_e {
                 if g == f || known(&g) {
                     continue;
                 }
