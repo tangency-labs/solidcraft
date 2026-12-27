@@ -8,7 +8,7 @@ use solidcore_record::brep::{Brep, Loop, Region, Shell};
 use solidcraft_geom::Aabb3;
 use std::sync::{Arc, OnceLock};
 
-use crate::body::RecordCell;
+use crate::body::{FaceSources, RecordCell};
 use crate::history::{EdgeOrigin, FaceOrigin, History, history_failed};
 use crate::{Body, BoolOp, Result};
 
@@ -72,23 +72,37 @@ pub(crate) struct LazyStep {
     run: Arc<Run>,
     /// How many of the steps.
     count: usize,
-    made: OnceLock<(Arc<Brep>, Option<Arc<History>>)>,
+    made: OnceLock<MadeStep>,
+}
+
+#[derive(Debug)]
+struct MadeStep {
+    record: Arc<Brep>,
+    history: Option<Arc<History>>,
+    /// What its faces stand for. Not what the last body's say: a step may take a face's meaning
+    /// away, where its tool has a face on the same plane.
+    sources: Option<FaceSources>,
 }
 
 impl LazyStep {
     /// The record, where it was made already.
     pub(crate) fn made(&self) -> Option<&Arc<Brep>> {
-        self.made.get().map(|(record, _)| record)
+        self.made.get().map(|made| &made.record)
     }
 
     pub(crate) fn record(&self) -> &Arc<Brep> {
-        &self.get().0
+        &self.get().record
     }
 
-    fn get(&self) -> &(Arc<Brep>, Option<Arc<History>>) {
+    /// The body's face sources.
+    pub(crate) fn sources(&self) -> Option<&FaceSources> {
+        self.get().sources.as_ref()
+    }
+
+    fn get(&self) -> &MadeStep {
         self.made.get_or_init(|| {
             let body = apart_from_the_caller(|| self.run.work(|| self.run.after(self.count)));
-            (body.record.arc().clone(), body.history)
+            MadeStep { record: body.record.arc().clone(), history: body.history, sources: body.face_sources }
         })
     }
 }
@@ -158,7 +172,7 @@ impl StepsAhead {
     pub fn history(&self, count: usize) -> Option<Arc<History>> {
         let body = self.bodies.get(count.checked_sub(1)?)?;
         match &body.record {
-            RecordCell::Step(step) => step.get().1.clone(),
+            RecordCell::Step(step) => step.get().history.clone(),
             _ => body.history.clone(),
         }
     }
@@ -215,7 +229,6 @@ pub fn steps_ahead(base: &Body, steps: Vec<(Body, BoolOp)>) -> Result<Option<Ste
         let mut body = Body::bare(crate::body::empty_record(), None);
         body.record = RecordCell::Step(Arc::new(LazyStep { run: run.clone(), count, made: OnceLock::new() }));
         body.size = crate::body::span_across(&bounds);
-        body.face_sources = last.face_sources().map(|s| Arc::new(s.iter().zip(&of).filter(|(_, o)| **o <= count).map(|(s, _)| s.clone()).collect()));
         bodies.push(body);
     }
     bodies.push(last);
@@ -612,6 +625,7 @@ mod tests {
             fn cancelled(&self) -> bool {
                 true
             }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
         }
         crate::watch::watching(Arc::new(Stopped), || assert!(again.bodies()[1].record() == left[1].record()));
         // the same step read twice is one body; another step is another

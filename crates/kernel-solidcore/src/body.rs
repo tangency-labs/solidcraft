@@ -812,7 +812,7 @@ pub fn placed_mesh(m: &Mesh, t: &[[f64; 4]; 4]) -> Option<Mesh> {
 
 /// Where each face of a body came from, for its name: kernel-api's values, the application's words.
 pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
-type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
+pub(crate) type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
 
 /// How a body looks beyond its colour, and its faces and edges as the application sees them:
 /// kernel-api's values, moved unchanged so a build with no kernel names them too.
@@ -2456,7 +2456,15 @@ impl Body {
     }
 
     pub fn face_sources(&self) -> Option<&[Option<FaceSource>]> {
-        self.face_sources.as_deref().map(Vec::as_slice)
+        self.shared_face_sources().map(|sources| sources.as_slice())
+    }
+
+    /// [`Self::face_sources`], shared. A step made together with others has them with its record.
+    pub(crate) fn shared_face_sources(&self) -> Option<&FaceSources> {
+        match &self.record {
+            RecordCell::Step(step) => self.face_sources.as_ref().or_else(|| step.sources()),
+            _ => self.face_sources.as_ref(),
+        }
     }
 
     /// A current wall reconstructed from an exact contiguous section run.
@@ -3257,7 +3265,7 @@ impl Body {
         if producer == 0 {
             return Err(KernelError::Invalid("invalid cylinder producer".into()));
         }
-        let Some(sources) = &self.face_sources else {
+        let Some(sources) = self.shared_face_sources() else {
             return Err(KernelError::Failed("cylinder construction source".into()));
         };
         let mut sources = sources.as_ref().clone();
@@ -3282,7 +3290,7 @@ impl Body {
         if producer == 0 {
             return Err(KernelError::Invalid("invalid box producer".into()));
         }
-        if let Some(sources) = &self.face_sources {
+        if let Some(sources) = self.shared_face_sources() {
             let mut sources = sources.as_ref().clone();
             for source in sources.iter_mut().flatten() {
                 if let FaceSource::Box { producer: id, .. } = source {
@@ -3299,7 +3307,7 @@ impl Body {
         if producer == 0 || sketch == 0 {
             return Err(KernelError::Invalid("invalid cap producer".into()));
         }
-        if let Some(sources) = &self.face_sources {
+        if let Some(sources) = self.shared_face_sources() {
             if sources.len() != signatures.len() {
                 return Err(KernelError::Invalid("cap certificate count mismatch".into()));
             }
@@ -3358,7 +3366,7 @@ impl Body {
     }
 
     pub(crate) fn transformed_sources(&self, m: [[f64; 4]; 4]) -> Result<Option<FaceSources>> {
-        let Some(sources) = &self.face_sources else { return Ok(None) };
+        let Some(sources) = self.shared_face_sources() else { return Ok(None) };
         // Sources with no plane (an imported part's) do not move: every placement shares them.
         if !sources.iter().flatten().any(FaceSource::has_plane) {
             return Ok(Some(sources.clone()));
@@ -3391,7 +3399,7 @@ impl Body {
         if producer == 0 || sketch == 0 || curves.iter().flatten().any(|curve| curve.is_empty() || curve.len() > 128) {
             return Err(KernelError::Invalid("invalid constructed side certificate".into()));
         }
-        if let Some(sources) = &self.face_sources {
+        if let Some(sources) = self.shared_face_sources() {
             if sources.len() != curves.len() {
                 return Err(KernelError::Invalid("side certificate count mismatch".into()));
             }
@@ -3415,7 +3423,7 @@ impl Body {
         if producer == 0 || digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
             return Err(KernelError::Invalid("invalid immutable import certificate".into()));
         }
-        if let Some(sources) = &self.face_sources {
+        if let Some(sources) = self.shared_face_sources() {
             let mut sources = sources.as_ref().clone();
             for source in sources.iter_mut().flatten() {
                 if let FaceSource::Imported { payload_sha256, producer: origin, .. } = source {
@@ -6745,7 +6753,7 @@ impl Body {
     pub fn parts(&self, groups: &[Vec<usize>]) -> Result<Vec<Body>> {
         let counts = [(self.face_count(), self.edge_count())];
         // Sources are by face position: a table of another length belongs to another body.
-        if self.face_sources.as_ref().is_some_and(|all| all.len() != self.face_count()) {
+        if self.shared_face_sources().is_some_and(|all| all.len() != self.face_count()) {
             return Err(KernelError::Invalid("lumps: face source table does not match the body".into()));
         }
         // The kernel holding the body cuts it, before its record is made.
@@ -6803,7 +6811,7 @@ impl Body {
             None => part,
         };
         let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self).map(still_unchecked)).collect::<Result<Vec<_>>>()?;
-        let Some(all) = self.face_sources.as_ref() else {
+        let Some(all) = self.shared_face_sources() else {
             return Ok(Some(parts.into_iter().map(|p| p.inherit_regularization_protection(self)).collect()));
         };
         let with_sources = |part: Body| {

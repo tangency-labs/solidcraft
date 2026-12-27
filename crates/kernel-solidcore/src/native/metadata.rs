@@ -258,8 +258,7 @@ pub(super) fn encode(body: &Body) -> Result<w::Metadata> {
             .transpose()?,
         boundaries: body.splits.as_ref().map(|s| s.iter().map(|line| line.iter().copied().map(point).collect()).collect()),
         face_sources: body
-            .face_sources
-            .as_ref()
+            .shared_face_sources()
             .map(|s| s.iter().map(|s| s.as_ref().map(|s| source(s, 0)).transpose()).collect::<Result<_>>())
             .transpose()?,
         history: body.history.as_ref().map(|h| history(h)).transpose()?,

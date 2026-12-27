@@ -22,7 +22,7 @@ fn refused(e: file::Error) -> KernelError {
 pub fn encode_native_body(body: &Body) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("kernel", "encode_native_body");
     guard("encode native B-rep", || {
-        for source in body.face_sources.iter().flat_map(|s| s.iter()).flatten() {
+        for source in body.shared_face_sources().into_iter().flat_map(|s| s.iter()).flatten() {
             let mut at = source;
             let mut depth = 0usize;
             while let crate::FaceSource::ShellPlanar { source, .. } = at {

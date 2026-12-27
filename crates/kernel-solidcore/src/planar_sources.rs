@@ -503,7 +503,7 @@ impl Body {
         if producer == 0 {
             return Err(KernelError::Invalid("invalid shell source producer".into()));
         }
-        if let Some(sources) = &self.face_sources {
+        if let Some(sources) = self.shared_face_sources() {
             let mut sources = sources.as_ref().clone();
             for source in sources.iter_mut().flatten() {
                 if let FaceSource::ShellPlanar { producer: id, .. } = source {
