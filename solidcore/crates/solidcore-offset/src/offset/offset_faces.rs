@@ -59,6 +59,11 @@
 //!   blend's two faces meet once it is off, also one where they met before, which was sharp
 //!   (the other stretch of a rim two notches cut). That edge stays sharp (`sharp_edges_of`), and
 //!   a blend that ends part way along such an edge is refused: put back, it would not end there.
+//! - **A round that rolls onto the next round** (not in the fork, tangency-labs/solidcraft#39065):
+//!   with no flat left between the two, the sharp edge the first one hides lies past the end of the
+//!   second one's cylinder as its face was made. Where neither the exact removal nor the defeature
+//!   takes such a round off, the cylinder is carried on round its axis to that edge and the exact
+//!   removal made again ([`FilletRemoval::set_continue_cylinders`]).
 //! - **Features standing on a blend** (not in the fork, #22810): a boss or pad standing on a
 //!   moved plane across the contact line of a round on it, its underside on that plane
 //!   overhanging the round, comes off first (the defeature, its footprint capped with the
@@ -6100,6 +6105,36 @@ impl OffsetFacesExecutive {
             };
             // (not upstream: the port's cached topology fields)
             b.refresh_cached_topology();
+            // Not in the fork (tangency-labs/solidcraft#39065): last, a blend alone whose sharp
+            // edge lies past the end of the next round's surface (it rolls onto that round, no
+            // flat left between): that cylinder carried on to the edge first, then the exact
+            // removal again.
+            if let (false, &[alone], &[blend]) = (applied, &group[..], &faces[..]) {
+                let mut removal =
+                    FilletRemoval::new(blend, crate::topology::face::p2::tolerance(b, blend)?);
+                removal.set_exact_only(true);
+                removal.set_continue_cylinders(true);
+                let r = removal.remove_face(k, b);
+                b.refresh_cached_topology();
+                match r {
+                    Ok(()) => {
+                        let sharp = removal.sharp_edge().ok_or_else(|| {
+                            defect(REMOVAL_WITHOUT_SHARP_EDGE, SM_ERR_NULL_POINTER)
+                        })?;
+                        if let Some(rb) = blends.get_mut(alone) {
+                            rb.blend = None; // deleted
+                            rb.rails = [None, None];
+                            rb.rail_pieces.clear();
+                            rb.taken_off = true;
+                        }
+                        let base = code_term(alone) * MARK_STRIDE;
+                        FollowedBlendMark::add(b, Some(EntityRef::Edge(sharp)), base + MARK_SHARP)?;
+                        continue;
+                    }
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => {}
+                }
+            }
             if !applied {
                 return Err(self.refuse_after(
                     OffsetFacesRefusal::Unsupported,

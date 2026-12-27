@@ -119,3 +119,63 @@ fn half_a_cone_stays_a_cone_when_an_end_moves() {
         }
     }
 }
+
+/// The area of a step's section, 40 long, its lower part `w` high and its upper 20: a round of
+/// radius 6 on the outer edge (its cylinder touches the line x = 15), and on the inner edge a
+/// round of radius 5 that rolls onto it, no flat left between. Both sections as sectors and
+/// trapezia.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn rolled_step_area(w: f64) -> f64 {
+    let (outer, inner) = ((21.0, 14.0), 5.0 + w);
+    // the inner arc's centre is 5 above the wall and 6 + 5 from the outer one's
+    let down = inner - outer.1;
+    let across = (121.0 - down * down).sqrt();
+    let x = outer.0 - across;
+    let at = (outer.0 - across * 6.0 / 11.0, outer.1 + down * 6.0 / 11.0);
+    // both arcs turn from the upright to that normal
+    let turn = (across / 11.0).asin();
+    // under each arc: the trapezium between its centre and where they meet, less the inner
+    // arc's sector or with the outer one's
+    let under_inner = (at.0 - x) * (inner + at.1) / 2.0 - 12.5 * turn;
+    let under_outer = (outer.0 - at.0) * (outer.1 + at.1) / 2.0 + 18.0 * turn;
+    x * w + under_inner + under_outer + 19.0 * 20.0
+}
+
+/// The 8 thick step of [`rolled_step_area`], its lower part 10 high.
+fn rolled_step() -> Body {
+    let low = make_box([0.0; 3], [40.0, 10.0, 8.0]).unwrap();
+    let high = make_box([15.0, 0.0, 0.0], [25.0, 20.0, 8.0]).unwrap();
+    let b = boolean(low, high, BooleanOp::Union).unwrap().unwrap();
+    for (at, radius) in [([15.0, 20.0, 4.0], 6.0), ([15.0, 10.0, 4.0], 5.0)] {
+        let edge = common::edge_at(&b, at);
+        blend(&b, Blend::Round, &[edge], &[radius], &[], Corners::Filled).unwrap();
+    }
+    b
+}
+
+/// The step's lower wall moved, alone and with a square boss flush with it: its round, which
+/// runs smoothly into the next one, follows it. The sharp corner it hides lies past the arc the
+/// next round's face was made with, and the move was refused (solidcraft#39065).
+#[test]
+fn a_wall_moves_whose_round_runs_smoothly_into_the_next_one() {
+    let area = rolled_step_area(10.0);
+    let alone = rolled_step();
+    let close = |got: f64, want: f64, d: f64| {
+        assert!((got - want).abs() < 1e-7 * want, "{d}: {got} for {want}");
+    };
+    close(alone.volume(1e-10).unwrap(), 8.0 * area, 0.0);
+    // the boss, 4 x 5 and 3 above the step's end face, its front in the wall's plane
+    let boss = make_box([3.0, 5.0, 4.0], [4.0, 5.0, 7.0]).unwrap();
+    let with_boss = boolean(rolled_step(), boss, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    for d in [-0.9, -0.1, 0.1, 0.8, 2.0] {
+        let want = 8.0 * rolled_step_area(10.0 + d);
+        let b = moved(&alone, [2.0, 10.0, 2.0], d);
+        close(b.volume(1e-10).unwrap(), want, d);
+        assert_eq!(rounds(&b).1 + rounds(&b).0.len(), 2, "{d}: its two rounds");
+        assert_eq!(rounds(&b).2, 9, "{d}");
+        let b = moved(&with_boss, [2.0, 10.0, 2.0], d);
+        close(b.volume(1e-10).unwrap(), want + 4.0 * 3.0 * (5.0 + d), d);
+    }
+}
