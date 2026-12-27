@@ -13,14 +13,15 @@
 //!
 //! The support surface's parameter line leaves each station at unit speed in the leave
 //! direction. Its derivatives give the curvature vector and the arc-length derivative of
-//! curvature. Open spline spans supply these derivatives directly, including at corners.
+//! curvature. Open spline spans supply these derivatives directly, including at corners. Where a
+//! face's boundary runs along a knot of its spline, the span on the face's side of it does.
 //! Other supports and interior knots use the five-point stencils on the support.
 
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::{ExactSurface, line_derivatives};
 use solidcore_record::Vec3;
-use solidcore_record::brep::Brep;
+use solidcore_record::brep::{Brep, Loop};
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
 
@@ -422,8 +423,8 @@ impl ChainLine {
         Ok(sum * (1.0 / weight.max(1e-300)))
     }
 
-    /// The line the chain runs along at `station`: its edge curve's first derivative there, either
-    /// way round and of any length.
+    /// The way the edge `station` is on runs there, of any length: its curve's first derivative,
+    /// from the edge's start to its end whichever way the chain runs along it.
     fn tangent(&self, station: &Station) -> Result<Vec3> {
         self.curves
             .get(station.edge)
@@ -431,6 +432,36 @@ impl ChainLine {
             .map(|(_, d1)| d1)
             .ok_or_else(|| KernelError::Failed("bridge: the chain has no direction at a station".into()))
     }
+
+    /// `station` as a point of chain edge `edge`: itself on its own edge, on another edge the end
+    /// of that edge it is at ([`ChainLine::edges_at`]).
+    fn on_edge(&self, station: &Station, edge: usize) -> Option<Station> {
+        if edge == station.edge {
+            return Some(*station);
+        }
+        let (curve, ends) = self.curves.get(edge)?;
+        let off = |t: f64| curve.point(t).map_or(f64::INFINITY, |q| q.dist(station.p));
+        let t = ends.iter().copied().min_by(|a, b| off(*a).total_cmp(&off(*b)))?;
+        Some(Station { p: station.p, edge, t })
+    }
+}
+
+/// Whether the boundary of face `face` runs along its edge `edge` (`Some(true)`) or against it.
+/// `None` unless the face uses the edge just once: a seam has the face on both sides.
+pub(crate) fn boundary_runs_along(r: &Brep, face: usize, edge: usize) -> Option<bool> {
+    let mut uses = r
+        .faces
+        .get(face)?
+        .loops
+        .iter()
+        .filter_map(|l| match l {
+            Loop::Edges { edges } => Some(edges),
+            Loop::Vertex { .. } => None,
+        })
+        .flatten()
+        .filter(|u| u.edge as usize == edge);
+    let first = uses.next()?;
+    uses.next().is_none().then_some(first.forward)
 }
 
 /// How a side of a bridge leaves its chain at each station.
@@ -445,6 +476,8 @@ enum Leave {
 
 /// The support surface's frames along `chain` (a chain of edges of `body`'s face `face`), for a
 /// bridge that leaves in direction `leave` (projected into the tangent plane at each station).
+/// Along an edge only this face uses, a knot is read on the side the face keeps. Along an edge it
+/// shares, both faces read a knot alike, so two pieces of one surface agree there.
 pub fn frames(body: &Body, face: usize, chain: &Chain, leave: Vec3, count: usize) -> Result<Vec<Frame>> {
     if !(2..=4097).contains(&count) {
         return Err(KernelError::Invalid("a bridge needs 2 to 4097 stations".into()));
@@ -452,15 +485,19 @@ pub fn frames(body: &Body, face: usize, chain: &Chain, leave: Vec3, count: usize
     let line = ChainLine::of(body, chain)?;
     let stations = line.stations(count, 0.0, false)?;
     let r = body.record();
-    frames_on(r, &vec![face; chain.len()], &stations, &line, Leave::Along(leave))
+    let free = |e: usize| r.edges.get(e).is_some_and(|x| x.uses.len() == 1);
+    let runs: Vec<Option<bool>> = chain.iter().map(|&(e, _)| boundary_runs_along(r, face, e).filter(|_| free(e))).collect();
+    frames_on(r, &vec![face; chain.len()], &runs, &stations, &line, Leave::Along(leave))
 }
 
-/// The frames at `stations` (on `line`), each read on the support face of its own edge (`faces`, faces of `r`, one per chain edge): a
-/// chain may run along the boundaries of several faces, a tube's rim along the halves of its wall.
+/// The frames at `stations` (on `line`), each read on the support face of its own edge (`faces`,
+/// faces of `r`, one per chain edge), at a knot on the side that edge's `runs` tells
+/// ([`boundary_runs_along`]): a chain may run along the boundaries of several faces, a tube's rim
+/// along the halves of its wall.
 /// A station on the vertex where two of those faces meet sits at a corner of one face's
 /// parameters, where the shape may not be readable along the leave direction; it is then read on
 /// the other face, which holds the same point.
-fn frames_on(r: &Brep, faces: &[usize], stations: &[Station], line: &ChainLine, leave: Leave) -> Result<Vec<Frame>> {
+fn frames_on(r: &Brep, faces: &[usize], runs: &[Option<bool>], stations: &[Station], line: &ChainLine, leave: Leave) -> Result<Vec<Frame>> {
     let (Leave::Along(direction) | Leave::Across(direction)) = leave;
     let direction =
         direction.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
@@ -505,7 +542,11 @@ fn frames_on(r: &Brep, faces: &[usize], stations: &[Station], line: &ChainLine, 
                 }
             };
             let Some((_, support, walk)) = supports.get_mut(k) else { continue };
-            match support.station(*p, &along, walk, true) {
+            let run = runs.get(e).copied().flatten().and_then(|forward| {
+                let tangent = line.tangent(&line.on_edge(station, e)?).ok()?;
+                Some(if forward { tangent } else { -tangent })
+            });
+            match support.station(*p, &along, run, walk, true) {
                 Ok((frame, _)) => {
                     out.push(frame);
                     continue 'stations;
@@ -547,7 +588,7 @@ pub fn frames_across(body: &Body, face: usize, stations: &[(Vec3, Vec3)], length
         let away = |n: Vec3| -> Result<Vec3> {
             tangent.cross(n * outward).normalized().ok_or_else(|| KernelError::Invalid("the boundary runs along the face's normal".to_string()))
         };
-        let (frame, normal) = support.station(*p, &away, &mut walk, shape)?;
+        let (frame, normal) = support.station(*p, &away, Some(*tangent * outward), &mut walk, shape)?;
         out.push((frame, normal * outward));
     }
     Ok(out)
@@ -603,8 +644,11 @@ impl Support {
     }
 
     /// The frame at `p`, leaving in `leave(n)` (`n` the surface's natural unit normal there), and
-    /// that normal. Without `read_shape`, the frame's shape is left at zero.
-    fn station(&self, p: Vec3, leave: &dyn Fn(Vec3) -> Result<Vec3>, walk: &mut Walk, read_shape: bool) -> Result<(Frame, Vec3)> {
+    /// that normal. `run` is the way the face's boundary runs through `p`, the face on its left
+    /// seen from `n`: where it runs along a knot, the surface is read on the face's side only.
+    /// `None` where the face is not on one side of `p`. Without `read_shape`, the frame's shape is
+    /// left at zero.
+    fn station(&self, p: Vec3, leave: &dyn Fn(Vec3) -> Result<Vec3>, run: Option<Vec3>, walk: &mut Walk, read_shape: bool) -> Result<(Frame, Vec3)> {
         let (surf, [range_u, range_v], tol) = (&self.surf, self.range, self.tol);
         // The station before this one is the hint where it lands close; a chain that wraps the
         // surface (or a periodic one) falls back to a free search.
@@ -614,8 +658,17 @@ impl Support {
         walk.hint = Some([u, v]);
         let fail = || KernelError::Failed("bridge: the support surface has no point there".into());
         let (_, su, sv) = surf.derivs(u, v).ok_or_else(fail)?;
-        let n = su.cross(sv).normalized().ok_or_else(|| KernelError::Failed("bridge: the support surface has no normal".into()))?;
+        let normal =
+            |su: Vec3, sv: Vec3| su.cross(sv).normalized().ok_or_else(|| KernelError::Failed("bridge: the support surface has no normal".into()));
+        let n = normal(su, sv)?;
         let w = leave(n)?;
+        // At a knot along the boundary, the span the face kept, where it has a frame of its own.
+        let kept = run.and_then(|run| surf.partials_kept([u, v], run, w)).and_then(|d| {
+            let (su, sv) = (d[1][0], d[0][1]);
+            let n = normal(su, sv).ok()?;
+            Some((d, (su, sv, n, leave(n).ok()?)))
+        });
+        let (su, sv, n, w) = kept.as_ref().map_or((su, sv, n, w), |(_, own)| *own);
         if !read_shape {
             return Ok((Frame { p, leave: w, bend: Vec3::ZERO, bend_change: Vec3::ZERO }, n));
         }
@@ -630,7 +683,12 @@ impl Support {
         let dv = (a * w.dot(sv) - b * w.dot(su)) / det;
         // At a spline corner the parameter line can run outside the box in both directions.
         // Derivatives of the boundary span still give the shape at exactly the projected UV.
-        if let Some([d1, d2, d3]) = surf.spline_line_derivatives([u, v], [du, dv]) {
+        // At a knot along the boundary they are those of the span the face kept.
+        let line = match &kept {
+            Some((d, _)) => line_derivatives(d, [du, dv]),
+            None => surf.spline_line_derivatives([u, v], [du, dv]),
+        };
+        if let Some([d1, d2, d3]) = line {
             let (_, bend, bend_change) = shape(d1, d2, d3)?;
             return Ok((Frame { p, leave: w, bend, bend_change }, n));
         }
@@ -1117,8 +1175,11 @@ pub fn blend_between(
     let stations_a = line_a.stations(samples, start_a, backwards_a)?;
     let stations_b = pair_with(&stations_a, &line_b, seam.map(|[_, q]| q))?;
     let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
-    let frames_a = frames_on(record_a, &faces_a, &stations_a, &line_a, leave(leave_a))?;
-    let frames_b = frames_on(record_b, &faces_b, &stations_b, &line_b, leave(leave_b))?;
+    let runs = |r: &Brep, faces: &[usize], chain: &Chain| -> Vec<Option<bool>> {
+        chain.iter().zip(faces).map(|(&(e, _), &face)| boundary_runs_along(r, face, e)).collect()
+    };
+    let frames_a = frames_on(record_a, &faces_a, &runs(record_a, &faces_a, &chain_a), &stations_a, &line_a, leave(leave_a))?;
+    let frames_b = frames_on(record_b, &faces_b, &runs(record_b, &faces_b, &chain_b), &stations_b, &line_b, leave(leave_b))?;
     let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
     let gap = boundary_gap(&made, &line_a, false)?.max(boundary_gap(&made, &line_b, true)?);
     // The blend's face is new to the operation over `[a, b]`.
