@@ -895,6 +895,14 @@ fn long_name(name: String) -> String {
     }
 }
 
+/// The entity names of ISO's short-names file ([`SHORT_NAMES`]) in their long form, as
+/// [`Record::name`] holds them, for a caller to look the names of a file up in. A name that is not
+/// there comes from an edition or a protocol the file does not cover, or is the writer's own.
+#[must_use]
+pub fn listed_names() -> std::collections::HashSet<&'static str> {
+    SHORT_NAMES.iter().map(|(_, long)| *long).collect()
+}
+
 /// Decode the Part 21 string escapes (`\X\hh`, `\X2\…\X0\`, `\X4\…\X0\`, `\S\c`, `\\`).
 fn decode_string(raw: &[u8]) -> String {
     decode_string_with(raw, |rest| rest.windows(4).position(|w| w == b"\\X0\\"))
@@ -1792,6 +1800,9 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
         for (short, long) in SHORT_NAMES {
             assert_eq!(long_name(short.to_string()), long);
         }
+        let listed = listed_names();
+        assert_eq!(listed, longs.into_iter().collect());
+        assert!(!listed.contains("SOME_SHRT"));
     }
 
     /// #36579's names: the representation, the units of a complex instance and a cylinder's

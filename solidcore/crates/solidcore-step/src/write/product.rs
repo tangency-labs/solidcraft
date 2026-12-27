@@ -11,6 +11,11 @@
 //! `PRESENTATION_LAYER_ASSIGNMENT` of its solids and surface model. Identical geometric entities (points, directions,
 //! placements, curves, surfaces) are written once and referenced; ids are dense from `#1`.
 //!
+//! The hidden bodies are listed by one `INVISIBILITY`, each through the `STYLED_ITEM` of its solids
+//! and surface model, as the CAx-IF's recommended practices for model styling and organization give
+//! it: the one with the body's colour, or one with a `NULL_STYLE` where it has none. A file without
+//! a hidden body has none of this.
+//!
 //! A body's physical material ([`Material`]) is written as the CAx-IF's recommended practices
 //! for material identification and density give it ("material as property", their section 4):
 //! a `PROPERTY_DEFINITION` named `material property` for its name, whose representation holds a
@@ -68,6 +73,8 @@ pub struct ExportBody<'a> {
     pub layer: String,
     /// The body's physical material, if the file is to state one (see the module's note).
     pub material: Option<Material>,
+    /// The body is in the file but not shown (`INVISIBILITY`).
+    pub hidden: bool,
 }
 
 /// A physical material as a STEP file states it: its name and its density.
@@ -395,6 +402,8 @@ fn products_naming(
     let mut shape_rep = vec![0u64; products.len()];
     let mut product_ids = Vec::new();
     let mut styled = Vec::new();
+    // The styled items of the hidden bodies' solids and surface models.
+    let mut invisible = Vec::new();
     // Layers by name, in the order they are first met, with the items assigned to each.
     let mut layers: Vec<(&str, Vec<u64>)> = Vec::new();
     // The density unit, written with the first material.
@@ -449,9 +458,15 @@ fn products_naming(
                 return Err(ExportError::NotFinite { name: b.name.clone() });
             }
             let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).chain(written.closed_sheets).collect();
-            if let Some(c) = &b.color {
-                for item in &items {
-                    styled.push(style(&mut w, *item, c));
+            for item in &items {
+                let own = match &b.color {
+                    Some(c) => style(&mut w, *item, c),
+                    None if b.hidden => null_style(&mut w, *item),
+                    None => continue,
+                };
+                styled.push(own);
+                if b.hidden {
+                    invisible.push(own);
                 }
             }
             let layer = b.layer.trim();
@@ -556,6 +571,9 @@ fn products_naming(
     }
     if !styled.is_empty() {
         w.add_distinct("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION", &[s(""), refs(&styled), r(ctx)]);
+    }
+    if !invisible.is_empty() {
+        w.add_distinct("INVISIBILITY", &[refs(&invisible)]);
     }
     for (name, assigned) in &layers {
         w.add_distinct("PRESENTATION_LAYER_ASSIGNMENT", &[s(name), s(""), refs(assigned)]);
@@ -720,6 +738,14 @@ fn style(w: &mut Writer, item: u64, colour: &Colour) -> u64 {
     w.add_distinct("STYLED_ITEM", &[s("color"), refs(&[psa]), r(item)])
 }
 
+/// A styled item that gives `item` no look of its own (`NULL_STYLE`: the reading program's), for an
+/// `INVISIBILITY` to name: the record takes a styled item, not the item itself.
+fn null_style(w: &mut Writer, item: u64) -> u64 {
+    let null = Param::Typed("NULL_STYLE".into(), vec![Param::Enum("NULL".into())]);
+    let psa = w.add("PRESENTATION_STYLE_ASSIGNMENT", &[Param::List(vec![null])]);
+    w.add_distinct("STYLED_ITEM", &[s(""), refs(&[psa]), r(item)])
+}
+
 /// STEP text for the bodies of one part, named after the file (`Part` when it has no name).
 ///
 /// # Errors
@@ -799,6 +825,7 @@ pub fn solidcore_bodies(named: &[(&str, &solidcore_ops::Body)], header: &Header)
             faces: Vec::new(),
             layer: String::new(),
             material: None,
+            hidden: false,
         })
         .collect();
     bodies(list, header)
@@ -883,7 +910,15 @@ mod tests {
             part_number: String::new(),
             revision: String::new(),
             name: "Part".into(),
-            bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new(), layer: String::new(), material: None }],
+            bodies: vec![ExportBody {
+                name: "B".into(),
+                record: &record,
+                color: None,
+                faces: Vec::new(),
+                layer: String::new(),
+                material: None,
+                hidden: false,
+            }],
             children: vec![],
         };
         let root = ExportProduct {
@@ -943,7 +978,15 @@ mod tests {
             part_number: String::new(),
             revision: String::new(),
             name: "Stray".into(),
-            bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new(), layer: String::new(), material: None }],
+            bodies: vec![ExportBody {
+                name: "B".into(),
+                record: &record,
+                color: None,
+                faces: Vec::new(),
+                layer: String::new(),
+                material: None,
+                hidden: false,
+            }],
             children: vec![],
         };
         let list = [root, stray];
@@ -983,7 +1026,7 @@ mod tests {
         solidcore_ops::make_box([0.0; 3], [1.0, 2.0, 3.0]).unwrap().to_record().unwrap().0
     }
     fn body<'a>(name: &str, record: &'a Brep) -> ExportBody<'a> {
-        ExportBody { name: name.into(), record, color: None, faces: Vec::new(), layer: String::new(), material: None }
+        ExportBody { name: name.into(), record, color: None, faces: Vec::new(), layer: String::new(), material: None, hidden: false }
     }
 
     /// Each layer is one `PRESENTATION_LAYER_ASSIGNMENT` naming the solids of every body on it, in
@@ -1029,6 +1072,56 @@ mod tests {
             .collect();
         layers.sort();
         assert_eq!(layers, vec![("Frame/Rails".to_string(), vec![solid("B")]), ("Panels".to_string(), vec![solid("A"), solid("E")])]);
+    }
+
+    /// #40822: one `INVISIBILITY` names the styled items of the hidden bodies, in any product: the
+    /// body's colour, or a null style where it has none. The other entities are those of the file
+    /// that shows every body, which has neither of the two records.
+    #[test]
+    fn hidden_bodies_are_listed_by_one_invisibility() {
+        let record = box_record();
+        let red = Colour { rgb: [1.0, 0.0, 0.0], opacity: 1.0, name: String::new() };
+        let write = |hide: bool| {
+            let made = |name: &str, color: Option<&Colour>, hidden: bool| ExportBody {
+                color: color.cloned(),
+                hidden: hidden && hide,
+                ..body(name, &record)
+            };
+            let product = |name: &str, bodies, children| ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: name.into(),
+                bodies,
+                children,
+            };
+            let root = vec![made("Shown", Some(&red), false), made("Plain", None, true)];
+            let list = [product("Root", root, vec![(1, IDENTITY, String::new())]), product("Child", vec![made("Red", Some(&red), true)], vec![])];
+            products(&list, 0, &Header::default()).unwrap()
+        };
+        let text = write(true);
+        let ex = p21::parse(&text).unwrap();
+        let all = |name: &str| ex.entities.iter().filter(|(_, e)| e.name() == name).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let list = |p: &Param| p.as_list().unwrap().iter().filter_map(Param::as_ref_id).collect::<Vec<u64>>();
+        let [(_, invisible)] = all("INVISIBILITY")[..] else { panic!("{text}") };
+        let named: Vec<(&str, String)> = list(&invisible.params()[0])
+            .iter()
+            .map(|id| {
+                let p = ex.get(*id).filter(|e| e.name() == "STYLED_ITEM").unwrap().params();
+                let solid = ex.get(p[2].as_ref_id().unwrap()).unwrap();
+                let style = ex.get(list(&p[1])[0]).unwrap();
+                (solid.params()[0].as_str().unwrap(), format!("{:?}", style.params()[0].as_list().unwrap()[0]))
+            })
+            .collect();
+        assert_eq!(named.iter().map(|(solid, _)| *solid).collect::<Vec<_>>(), ["Plain", "Red"], "{text}");
+        assert!(named[0].1.contains("NULL_STYLE") && !named[1].1.contains("NULL_STYLE"), "{named:?}");
+        // Every styled item is an item of the presentation representation, the null style too.
+        let [(_, shown)] = all("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION")[..] else { panic!("{text}") };
+        assert_eq!(list(&shown.params()[1]), all("STYLED_ITEM").iter().map(|(id, _)| *id).collect::<Vec<_>>());
+
+        let plain = write(false);
+        assert!(!plain.contains("INVISIBILITY") && !plain.contains("NULL_STYLE"), "{plain}");
+        let count = |text: &str| text.lines().filter(|l| l.starts_with('#')).count();
+        assert_eq!(count(&text), count(&plain) + 3, "the null style, its styled item and the INVISIBILITY");
     }
 
     #[test]
@@ -1375,7 +1468,7 @@ mod tests {
         let ok = Colour { rgb: [0.0, 0.5, 1.0], opacity: 0.25, name: String::new() };
         let with = |color: Option<Colour>, face: Vec<(usize, Colour)>| {
             bodies(
-                vec![ExportBody { name: "B".into(), record: &record, color, faces: face, layer: String::new(), material: None }],
+                vec![ExportBody { name: "B".into(), record: &record, color, faces: face, layer: String::new(), material: None, hidden: false }],
                 &Header::default(),
             )
         };
@@ -1402,7 +1495,15 @@ mod tests {
         let glass = Colour { rgb: [0.1, 0.2, 0.6], opacity: 0.5, name: String::new() };
         let with_colour = |colour: Colour| {
             bodies(
-                vec![ExportBody { name: "B".into(), record: &record, color: Some(colour), faces: Vec::new(), layer: String::new(), material: None }],
+                vec![ExportBody {
+                    name: "B".into(),
+                    record: &record,
+                    color: Some(colour),
+                    faces: Vec::new(),
+                    layer: String::new(),
+                    material: None,
+                    hidden: false,
+                }],
                 &Header::default(),
             )
             .unwrap()

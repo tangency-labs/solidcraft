@@ -137,6 +137,13 @@ A STEP export by SolidCraft's own writer warns about each body with edges shorte
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
 printing, export the body as 3MF.
 
+SolidCraft's own writer writes hidden bodies to STEP too, marked hidden: a program that reads the
+mark, SolidCraft included, opens them hidden. The status line says how many there are, and so does
+`hidden_in_file` in the reply of `file.export_step`. To leave them out, turn on File › Export › Visible
+bodies only, or pass `"visible_only": true`. In a file with components, a body is hidden when it is
+hidden in every placement of its component; hidden in some of them only, it is written shown and
+named in a warning.
+
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
 depth across repeated imports and exports, call `file.export_step` with

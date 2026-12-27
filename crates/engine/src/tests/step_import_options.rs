@@ -108,6 +108,179 @@ fn a_step_body_the_file_marks_invisible_comes_in_hidden() {
     assert!(s.body_visible("Hidden"), "Show brings it back");
 }
 
+/// #40822: a STEP export writes a hidden body as hidden and says how many, and the file read back
+/// has one body shown and one hidden, of the same volumes. The flat file, a product for each body
+/// and a choice of bodies do so alike; `visible_only` still leaves the body out. With nothing
+/// hidden the reply has no count, and the file is the one from before the body was hidden.
+#[test]
+fn a_hidden_body_is_exported_hidden_and_comes_back_hidden() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-export-hidden-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("two.step").to_string_lossy().to_string();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Shown"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [30, 0, 0], "operation": "new", "body_name": "Hidden"}));
+    let export = |s: &mut Session, command: &str, more: Value| {
+        let mut params = more;
+        params["path"] = json!(path);
+        let reply = run(s, command, params);
+        (reply, std::fs::read_to_string(&path).unwrap())
+    };
+    let (reply, before) = export(&mut s, "file.export_step", json!({}));
+    assert!(reply.get("hidden_in_file").is_none() && !before.contains("INVISIBILITY"), "{reply}");
+
+    run(&mut s, "browser.visibility", json!({"items": ["Hidden"], "visible": false}));
+    let ways = [
+        ("file.export", json!({})),
+        ("file.export_step", json!({})),
+        ("file.export_step", json!({"structure": "products"})),
+        ("file.export_step", json!({"persistent_face_names": true})),
+        ("file.export_step", json!({"bodies": ["Shown", "Hidden"]})),
+    ];
+    for (command, more) in ways {
+        let (reply, _) = export(&mut s, command, more.clone());
+        assert_eq!(reply["hidden_in_file"], json!(1), "{command} {more}: {reply}");
+        let mut read = Session::default();
+        run(&mut read, "file.insert_step", json!({"path": path}));
+        assert_eq!(read.model.state().bodies.len(), 2, "{command} {more}");
+        assert!(read.body_visible("Shown") && !read.body_visible("Hidden"), "{command} {more}");
+        let volume = total_volume(&mut read);
+        assert!((volume - 3000.0).abs() < 1e-6, "{command} {more}: {volume}");
+    }
+    for more in [json!({"visible_only": true}), json!({"bodies": ["Shown"]})] {
+        let (reply, text) = export(&mut s, "file.export_step", more.clone());
+        assert!(reply.get("hidden_in_file").is_none() && !text.contains("INVISIBILITY"), "{more}: {reply}");
+        assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 1, "{more}");
+    }
+
+    run(&mut s, "browser.visibility", json!({"items": ["Hidden"], "visible": true}));
+    let (reply, after) = export(&mut s, "file.export_step", json!({}));
+    assert!(reply.get("hidden_in_file").is_none(), "{reply}");
+    assert_eq!(after, before, "shown again: the same file, byte for byte");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #40822: a STEP assembly has a component's body once for all the component's placements. Hidden
+/// in both placements, it goes out hidden and counts once; hidden in one, it goes out shown with a
+/// warning that says so.
+#[test]
+fn a_component_body_is_exported_hidden_when_every_placement_hides_it() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-export-hidden-asm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pins.step").to_string_lossy().to_string();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [5, 5, 5], "body_name": "Pin body", "operation": "new"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Pin", "translate": [20, 0, 0]}));
+    let pin = s.doc.components.iter().find(|c| c.name == "Pin").map(|c| c.id).unwrap();
+    let places: Vec<Vec<u64>> = s.doc.placements().into_iter().filter(|(component, ..)| *component == pin).map(|(_, path, _)| path).collect();
+    let [first, second] = places.as_slice() else { panic!("{places:?}") };
+    // How many bodies the reply says are hidden, its warnings on placements, and each body read
+    // back with whether it is hidden.
+    let export = |s: &mut Session| {
+        let reply = run(s, "file.export_step", json!({"path": path}));
+        let read = solidcraft_kernel::step_import(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let listed = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        let warnings: Vec<String> = listed.filter(|w| w.contains("placements of its component")).map(str::to_string).collect();
+        let hidden: Vec<bool> = read.bodies.iter().map(|b| b.hidden).collect();
+        (reply.get("hidden_in_file").cloned(), warnings, hidden)
+    };
+    assert_eq!(export(&mut s), (None, vec![], vec![false; 3]));
+
+    run(&mut s, "browser.visibility", json!({"paths": [first], "visible": false}));
+    let (count, warnings, hidden) = export(&mut s);
+    assert_eq!((count, hidden), (None, vec![false; 3]), "hidden in one placement: shown in the file");
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("hidden in 1 of the 2 placements")), "{warnings:?}");
+
+    run(&mut s, "browser.visibility", json!({"paths": [second], "visible": false}));
+    let (count, warnings, mut hidden) = export(&mut s);
+    hidden.sort_unstable();
+    assert_eq!((count, hidden), (Some(json!(1)), vec![false, true, true]));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // Read into a design, the pin is hidden at both places, so that design exports the same again.
+    for command in ["file.insert_step", "doc.open"] {
+        let mut read = Session::default();
+        run(&mut read, command, json!({"path": path}));
+        let world = read.world_state().unwrap();
+        let shown: Vec<&str> = world.bodies.iter().map(|b| b.name.as_str()).filter(|name| read.body_visible(name)).collect();
+        assert_eq!((world.bodies.len(), shown), (3, vec!["Plate"]), "{command}");
+        let again = run(&mut read, "file.export_step", json!({"path": dir.join("again.step").to_string_lossy()}));
+        assert_eq!(again["hidden_in_file"], json!(1), "{command}: {again}");
+    }
+
+    // A body outside the components is hidden in the file by its own eye.
+    run(&mut s, "browser.visibility", json!({"items": ["Plate"], "visible": false}));
+    let (count, _, hidden) = export(&mut s);
+    assert_eq!((count, hidden), (Some(json!(2)), vec![true; 3]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #40822 review: a hidden body goes out hidden also where its component shows it mirrored, which
+/// moves the body at once instead of when it is read: the file has it hidden, as the reply counts it.
+#[test]
+fn a_hidden_body_its_component_shows_mirrored_is_exported_hidden() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-export-hidden-offset-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mirrored.step").to_string_lossy().to_string();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bracket"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Left"}));
+    let mut mirror = solidcraft_doc::IDENTITY;
+    mirror[0][0] = -1.0;
+    s.doc_mut().body_offsets.insert("Left".into(), mirror);
+    s.model.evaluate(&s.doc);
+    for visible in [true, false] {
+        run(&mut s, "browser.visibility", json!({"items": ["Left"], "visible": visible}));
+        let reply = run(&mut s, "file.export_step", json!({"path": path}));
+        let read = solidcraft_kernel::step_import(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let hidden: Vec<bool> = read.bodies.iter().map(|b| b.hidden).collect();
+        assert_eq!((reply.get("hidden_in_file"), hidden), ((!visible).then_some(&json!(1)), vec![!visible]), "{reply}");
+        let bounds = read.bodies[0].body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.1)).unwrap().bounds();
+        assert!((bounds.min.x + 10.0).abs() < 1e-9 && bounds.max.x.abs() < 1e-9, "mirrored: {bounds:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #40822 review: two parts of one name share a body without a colour of its own, the first part red
+/// and the second blue. Each is a component of its own, in its colour, not two places of the first.
+#[test]
+fn parts_of_one_name_that_share_a_body_keep_their_own_colours() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let text = solidcraft_kernel::step_export(&[&body], "Part").unwrap();
+    let id = |record: &str| text.lines().find_map(|l| l.split_once(record).map(|(id, _)| id.to_string())).unwrap();
+    let (first, solid) = (id("=SHAPE_REPRESENTATION("), id("=ADVANCED_BREP_SHAPE_REPRESENTATION("));
+    let shape = text.lines().find(|l| l.starts_with(&format!("{first}="))).unwrap();
+    let product = text.lines().find_map(|l| l.split_once("=PRODUCT(")).map(|(_, name)| name).unwrap();
+    let context = id("=PRODUCT_DEFINITION_CONTEXT(");
+    let style = |id: u64, item: &str, rgb: &str| {
+        let [a, b, c, d, e, f, g] = [1, 2, 3, 4, 5, 6, 7].map(|i| id + i);
+        format!(
+            "#{id}=STYLED_ITEM('',(#{a}),{item});\n#{a}=PRESENTATION_STYLE_ASSIGNMENT((#{b}));\n#{b}=SURFACE_STYLE_USAGE(.BOTH.,#{c});\n\
+             #{c}=SURFACE_SIDE_STYLE('',(#{d}));\n#{d}=SURFACE_STYLE_FILL_AREA(#{e});\n#{e}=FILL_AREA_STYLE('',(#{f}));\n\
+             #{f}=FILL_AREA_STYLE_COLOUR('',#{g});\n#{g}=COLOUR_RGB('',{rgb});\n"
+        )
+    };
+    let second = format!(
+        "#9000=PRODUCT({product}\n#9001=PRODUCT_DEFINITION_FORMATION('','',#9000);\n#9002=PRODUCT_DEFINITION('design','',#9001,{context});\n\
+         #9003=PRODUCT_DEFINITION_SHAPE('','',#9002);\n{}\n#9005=SHAPE_DEFINITION_REPRESENTATION(#9003,#9004);\n\
+         #9006=SHAPE_REPRESENTATION_RELATIONSHIP('','',#9004,{solid});\n",
+        shape.replacen(&first, "#9004", 1)
+    );
+    let end = text.rfind("ENDSEC;").unwrap();
+    let file = format!("{}{second}{}{}{}", &text[..end], style(9100, &first, "1.,0.,0."), style(9200, "#9004", "0.,0.,1."), &text[end..]);
+    let path = std::env::temp_dir().join(format!("solidcraft-step-shared-body-{}.step", std::process::id()));
+    std::fs::write(&path, file).unwrap();
+    for command in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        run(&mut s, command, json!({"path": path.to_string_lossy()}));
+        let world = s.world_state().unwrap();
+        let colours: Vec<_> = world.bodies.iter().map(|b| b.body.color()).collect();
+        assert_eq!(colours, [Some([1.0, 0.0, 0.0]), Some([0.0, 0.0, 1.0])], "{command}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn imported_rigid_groups_do_not_reuse_released_ids() {
     let path = frame_file("joint-ids");

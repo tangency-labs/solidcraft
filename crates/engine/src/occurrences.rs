@@ -1690,7 +1690,7 @@ impl Session {
     /// Nothing can hide a body: no body, placement or folder is hidden and no sketch is open
     /// (an open sketch's model leaves out bodies that later features remove).
     #[inline]
-    fn shows_every_body(&self) -> bool {
+    pub(crate) fn shows_every_body(&self) -> bool {
         let v = &self.visibility;
         v.hidden_bodies.is_empty() && v.hidden_occurrences.is_empty() && v.hidden_folders.is_empty() && self.active_sketch.is_none()
     }

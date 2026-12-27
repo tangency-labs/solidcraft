@@ -365,6 +365,8 @@ pub struct Body {
     pub(crate) paint: Option<std::sync::Arc<Paint>>,
     /// The physical material a STEP export states for the body ([`Body::with_material`]).
     pub(crate) material: Option<std::sync::Arc<PhysicalMaterial>>,
+    /// A STEP export writes the body as hidden ([`Body::with_hidden`]).
+    pub(crate) hidden: bool,
     /// Lines the user split faces along (Split Face), as polylines: export keeps the faces on
     /// either side apart where it would otherwise join pieces of one surface.
     pub(crate) splits: Option<std::sync::Arc<Vec<Vec<Vec3>>>>,
@@ -1192,6 +1194,7 @@ impl Body {
             import_note: None,
             paint: None,
             material: None,
+            hidden: false,
             splits: None,
             face_sources: None,
             regularization_protected: false,
@@ -3480,6 +3483,18 @@ impl Body {
         self
     }
 
+    /// Whether a STEP export writes the body as hidden (`INVISIBILITY`).
+    pub fn hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// The same body, `hidden` in the STEP file it is exported to or shown there. The export
+    /// command sets it on the copies it writes; what the view hides is the session's, not this.
+    pub fn with_hidden(mut self, hidden: bool) -> Body {
+        self.hidden = hidden;
+        self
+    }
+
     /// The same body with a display colour.
     pub fn with_color(mut self, c: Option<[f32; 3]>) -> Body {
         self.color = solidcraft_kernel_api::look::clean_color(c);
@@ -3594,6 +3609,7 @@ impl Body {
             import_note: self.import_note.clone(),
             paint: self.paint.clone(),
             material: self.material.clone(),
+            hidden: self.hidden,
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,
@@ -3645,6 +3661,7 @@ impl Body {
             import_note: self.import_note.clone(),
             paint: self.paint.clone(),
             material: self.material.clone(),
+            hidden: self.hidden,
             splits: None,
             face_sources: None,
             regularization_protected: self.regularization_protected,

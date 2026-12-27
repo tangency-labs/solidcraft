@@ -38,8 +38,8 @@ fn product_header(h: &StepHeader) -> product::Header {
 }
 
 /// The body as solidcore-step writes it: its record, its colour with the paint's opacity and
-/// name, its faces' own colours, and its material ([`Body::material`]). A colour's name is
-/// cleaned as an imported one is ([`colour_name`]).
+/// name, its faces' own colours, its material ([`Body::material`]) and whether the file hides it
+/// ([`Body::hidden`]). A colour's name is cleaned as an imported one is ([`colour_name`]).
 fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
     let paint = b.body.paint();
     let colour = |rgb: [f32; 3], opacity: f32, name: Option<&str>| Colour { rgb, opacity, name: name.and_then(colour_name).unwrap_or_default() };
@@ -50,6 +50,7 @@ fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
         faces: paint.map(|p| p.faces.iter().map(|f| (f.face, colour(f.color, f.opacity, f.name.as_deref()))).collect()).unwrap_or_default(),
         layer: paint.and_then(|p| p.layer.clone()).unwrap_or_default(),
         material: b.body.material().map(|m| Material { name: m.name.clone(), density: m.density }),
+        hidden: b.body.hidden(),
     }
 }
 
@@ -185,6 +186,40 @@ mod tests {
         let read = crate::step_import(&text).unwrap();
         let layers: Vec<(&str, Option<&str>)> = read.bodies.iter().map(|b| (b.name.as_str(), b.layer.as_deref())).collect();
         assert_eq!(layers, [("On", Some("Frame/Rails")), ("Off", None)], "{text}");
+    }
+
+    /// #40822: a hidden body goes out hidden and reads back hidden, with its colour and its volume,
+    /// whether it has a colour or none and whether it is a solid or a surface; the file that shows
+    /// both bodies has no `INVISIBILITY`.
+    #[test]
+    fn a_hidden_body_is_written_and_read_back_hidden() {
+        let shown = crate::box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        let solid = crate::box_solid(Vec3::new(5.0, 0.0, 0.0), Vec3::new(9.0, 5.0, 6.0)).unwrap();
+        let red = Some([1.0, 0.0, 0.0]);
+        for (other, volume) in [(solid.as_closed_surface().unwrap(), None), (solid, Some(120.0))] {
+            for color in [None, red] {
+                let read = |hidden: bool| {
+                    let other = other.clone().with_hidden(hidden);
+                    let bodies =
+                        [ExportBody { name: "Shown".into(), body: &shown, color: red }, ExportBody { name: "Other".into(), body: &other, color }];
+                    let text = step_export_bodies(&bodies, &StepHeader::default()).unwrap();
+                    assert_eq!(text.contains("INVISIBILITY"), hidden, "{text}");
+                    let read = crate::step_import(&text).unwrap();
+                    let of =
+                        |name: &str| read.bodies.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("{name}: {:?}", read.warnings)).clone();
+                    (of("Shown"), of("Other"))
+                };
+                for hidden in [true, false] {
+                    let (first, second) = read(hidden);
+                    assert_eq!((first.hidden, first.color), (false, red));
+                    assert_eq!((second.hidden, second.color), (hidden, color));
+                    if let Some(volume) = volume {
+                        let read = crate::measure(&second.body).unwrap().volume;
+                        assert!((read - volume).abs() < 1e-9 * volume, "{read}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

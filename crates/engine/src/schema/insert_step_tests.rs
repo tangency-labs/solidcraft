@@ -550,3 +550,113 @@ fn surface_bodies_are_listed_only_when_a_body_fell_back_to_surfaces() {
     let solids = run(json!({"path": frame, "split_to_files": true, "split_folder": parts.to_string_lossy(), "overwrite": true}));
     assert!(solids.get("surface_bodies").is_none(), "{solids}");
 }
+
+/// #39233: `not_used` says by kind what else a STEP file holds that the import did not use, the
+/// same from `file.insert_step`, split to files too, and `doc.open`, also when the import is
+/// reused; it is left out for a file of parts alone, and is no warning.
+#[test]
+fn not_used_names_the_kinds_the_import_left_and_is_absent_for_a_plain_part() {
+    let dir = folder("not-used");
+    let block = block_file(&dir);
+    let mechanism = dir.join("mechanism.step");
+    let text = std::fs::read_to_string(&block).unwrap();
+    let (head, tail) = text.rsplit_once("ENDSEC;").unwrap();
+    // A hinge, two holes placed and records nobody knows, beside the block.
+    let more = "#9001=KINEMATIC_LINK('base',#1);\n#9002=KINEMATIC_LINK('lid',#1);\n#9003=KINEMATIC_JOINT('hinge',#9001,#9002);\n\
+                #9010=BASIC_ROUND_HOLE('6','',$,$,$,$);\n#9011=BASIC_ROUND_HOLE_OCCURRENCE('6','',#1,.T.,#9010);\n\
+                #9012=BASIC_ROUND_HOLE_OCCURRENCE('6','',#1,.T.,#9010);\n\
+                #9020=VENDOR_A();\n#9021=VENDOR_B();\n#9022=VENDOR_C();\n#9023=VENDOR_D();\n#9024=VENDOR_D();\n";
+    std::fs::write(&mechanism, format!("{head}{more}ENDSEC;{tail}")).unwrap();
+    let mechanism = mechanism.to_string_lossy().to_string();
+    let expected = json!([
+        {"kind": "joint", "name": "joints", "count": 1, "records": ["KINEMATIC_JOINT"]},
+        {"kind": "hole_feature", "name": "hole features", "count": 2, "records": ["BASIC_ROUND_HOLE_OCCURRENCE"]},
+        {"kind": "other", "name": "other records", "count": 5, "records": ["VENDOR_D", "VENDOR_A", "VENDOR_B"], "more_records": 1},
+    ]);
+
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let plain = s.execute("file.insert_step", &json!({"path": block})).unwrap();
+    matches(&plain);
+    assert!(plain.get("not_used").is_none(), "{plain}");
+    let read = s.execute("file.insert_step", &json!({"path": mechanism})).unwrap();
+    matches(&read);
+    assert_eq!(read["not_used"], expected, "{read}");
+    assert_eq!(read["warnings"], plain["warnings"], "it is no warning");
+    let one = s.execute("file.insert_step", &json!({"path": mechanism, "body_index": 0})).unwrap();
+    assert!(one.get("not_used").is_none(), "one body was asked for: {one}");
+    let parts = dir.join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    let split = json!({"path": mechanism, "split_to_files": true, "split_folder": parts.to_string_lossy()});
+    let split = s.execute("file.insert_step", &split).unwrap();
+    matches(&split);
+    assert_eq!(split["not_used"], expected, "{split}");
+    for _ in 0..2 {
+        let opened = Session::default().execute("doc.open", &json!({"path": mechanism})).unwrap();
+        assert_eq!(opened["not_used"], expected, "{opened}");
+    }
+}
+
+/// #40822: two equal plates of which the file colours one red and hides the other come in alike,
+/// and the reply says that a colour and a visibility of single placements were not used.
+#[test]
+fn not_used_names_the_colour_and_visibility_of_single_placements() {
+    let dir = folder("placement-looks");
+    let mut s = Session::default();
+    let mut run = |command: &str, p: Value| s.execute(command, &p).unwrap_or_else(|e| panic!("{command}: {e}"));
+    run("component.create", json!({"name": "Plate"}));
+    run("solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate body"}));
+    run("occurrence.copy", json!({"component": "Plate", "translate": [50, 0, 0]}));
+    let path = dir.join("plates.step").to_string_lossy().to_string();
+    run("file.export_step", json!({"path": path}));
+    let plain = std::fs::read_to_string(&path).unwrap();
+    let ids = |record: &str| -> Vec<&str> { plain.lines().filter(|line| line.contains(record)).filter_map(|line| line.split('=').next()).collect() };
+    let ([body], [first, second]) = (&ids("=MANIFOLD_SOLID_BREP(")[..], &ids("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(")[..]) else {
+        panic!("one body, placed twice: {plain}")
+    };
+    let looks = format!(
+        "#900001=COLOUR_RGB('',1.,0.,0.);\n#900002=FILL_AREA_STYLE_COLOUR('',#900001);\n#900003=FILL_AREA_STYLE('',(#900002));\n\
+         #900004=SURFACE_STYLE_FILL_AREA(#900003);\n#900005=SURFACE_SIDE_STYLE('',(#900004));\n#900006=SURFACE_STYLE_USAGE(.BOTH.,#900005);\n\
+         #900007=PRESENTATION_STYLE_ASSIGNMENT((#900006));\n#900008=PRESENTATION_STYLE_ASSIGNMENT((NULL_STYLE(.NULL.)));\n\
+         #900010=STYLED_ITEM('',(#900008),{body});\n\
+         #900011=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#900007),{body},#900010,({first}));\n\
+         #900012=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#900008),{body},#900010,({second}));\n#900013=INVISIBILITY((#900012));\n"
+    );
+    let (head, tail) = plain.rsplit_once("ENDSEC;").unwrap();
+    let styled = dir.join("styled.step").to_string_lossy().to_string();
+    std::fs::write(&styled, format!("{head}{looks}ENDSEC;{tail}")).unwrap();
+    let expected = json!([
+        {"kind": "placement_color", "name": "colours of single placements", "count": 1, "records": ["CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM"]},
+        {"kind": "placement_visibility", "name": "visibility of single placements", "count": 1, "records": ["INVISIBILITY"]},
+    ]);
+    for command in ["file.insert_step", "doc.open"] {
+        // The bodies come in as from the file without the looks: both shown, neither coloured.
+        let read = |path: &str| {
+            let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+            let reply = s.execute(command, &json!({"path": path})).unwrap_or_else(|e| panic!("{command}: {e}"));
+            let world = s.world_state().unwrap();
+            let bodies: Vec<_> = world.bodies.iter().map(|b| (b.body.color(), s.body_visible(&b.name))).collect();
+            (reply, bodies)
+        };
+        let ((plain, before), (reply, after)) = (read(&path), read(&styled));
+        assert!(plain.get("not_used").is_none(), "{command}: {plain}");
+        assert_eq!((&reply["not_used"], &reply["warnings"]), (&expected, &plain["warnings"]), "{command}: {reply}");
+        assert_eq!((after.len(), after), (2, before), "{command}");
+    }
+}
+
+/// The files a split writes hold no PMI, so `split_to_files` lists it as not used also when
+/// `pmi: true` asked for it: it isn't lost without a word (#40678).
+#[test]
+fn a_split_lists_the_pmi_it_was_asked_for() {
+    let dir = folder("split-pmi");
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+    let mut s = Session::default();
+    for pmi in [false, true] {
+        let split = json!({"path": sample, "pmi": pmi, "split_to_files": true, "split_folder": dir.to_string_lossy(), "overwrite": true});
+        let reply = s.execute("file.insert_step", &split).unwrap();
+        matches(&reply);
+        let listed: Vec<_> = reply["not_used"].as_array().unwrap().iter().map(|n| (&n["kind"], &n["count"])).collect();
+        assert_eq!((listed, reply.get("pmi")), (vec![(&json!("pmi"), &json!(6))], None), "{reply}");
+        assert!(!s.doc.annotations.has_pmi());
+    }
+}

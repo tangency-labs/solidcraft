@@ -393,28 +393,62 @@ fn is_datum_target(e: &Entity) -> bool {
     e.has("DATUM_TARGET") || e.has("PLACED_DATUM_TARGET_FEATURE")
 }
 
-/// Whether `e` is a dimension of any kind, read or not. The kinds of a size and of a location are
-/// named after them (`DIMENSIONAL_LOCATION_WITH_PATH`).
+/// Whether `e` is a dimension of any kind, read or not.
 fn is_dimension(e: &Entity) -> bool {
-    e.records.iter().any(|r| {
-        r.name.starts_with("DIMENSIONAL_SIZE")
-            || r.name.starts_with("DIMENSIONAL_LOCATION")
-            || matches!(r.name.as_str(), "ANGULAR_SIZE" | "ANGULAR_LOCATION" | "DIRECTED_DIMENSIONAL_LOCATION")
+    dimension_name(e).is_some()
+}
+
+/// The record that makes `e` a dimension. The kinds of a size and of a location are named after
+/// them (`DIMENSIONAL_LOCATION_WITH_PATH`).
+fn dimension_name(e: &Entity) -> Option<&str> {
+    e.records.iter().map(|r| r.name.as_str()).find(|name| {
+        name.starts_with("DIMENSIONAL_SIZE")
+            || name.starts_with("DIMENSIONAL_LOCATION")
+            || matches!(*name, "ANGULAR_SIZE" | "ANGULAR_LOCATION" | "DIRECTED_DIMENSIONAL_LOCATION")
     })
 }
 
 /// Whether `e` is a geometric tolerance, of a characteristic this reader knows or not.
 fn is_tolerance(e: &Entity) -> bool {
-    e.records.iter().any(|r| {
-        tolerance_kind(&r.name).is_some()
-            || r.name.starts_with("GEOMETRIC_TOLERANCE_WITH_")
-            || matches!(r.name.as_str(), "GEOMETRIC_TOLERANCE" | "MODIFIED_GEOMETRIC_TOLERANCE" | "UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE")
+    tolerance_name(e).is_some()
+}
+
+/// The record that makes `e` a tolerance: the one of its characteristic, when it has one.
+fn tolerance_name(e: &Entity) -> Option<&str> {
+    let names = || e.records.iter().map(|r| r.name.as_str());
+    names().find(|name| tolerance_kind(name).is_some()).or_else(|| {
+        names().find(|name| {
+            name.starts_with("GEOMETRIC_TOLERANCE_WITH_")
+                || matches!(*name, "GEOMETRIC_TOLERANCE" | "MODIFIED_GEOMETRIC_TOLERANCE" | "UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE")
+        })
     })
 }
 
 /// One line counting the text notes, and one counting the callouts that are only drawn: linked to
 /// no datum, tolerance or dimension, which have lines of their own.
 fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
+    counted_notes_and_drawings(ex).0
+}
+
+/// How many text notes and only drawn callouts [`notes_and_drawings`] counts.
+pub(super) fn notes_and_drawn(ex: &Exchange) -> usize {
+    counted_notes_and_drawings(ex).1
+}
+
+/// Whether `e` is a datum feature, datum target, tolerance or dimension, read or not.
+pub(super) fn is_item(e: &Entity) -> bool {
+    items(e).next().is_some()
+}
+
+/// The datum feature, datum target, tolerance and dimension that `e` is, each by its record. One
+/// instance can be several, such as a datum feature that is also a size.
+pub(super) fn items(e: &Entity) -> impl Iterator<Item = &str> {
+    let datum = ["DATUM_FEATURE"].into_iter().filter(|name| e.has(name));
+    let target = ["PLACED_DATUM_TARGET_FEATURE", "DATUM_TARGET"].into_iter().find(|name| e.has(name));
+    datum.chain(target).chain(tolerance_name(e)).chain(dimension_name(e))
+}
+
+fn counted_notes_and_drawings(ex: &Exchange) -> (Vec<String>, usize) {
     let mut notes: BTreeSet<u64> = BTreeSet::new();
     // The callouts and drawn annotations linked to a datum, tolerance or dimension, and to texts.
     let mut semantic: BTreeSet<u64> = BTreeSet::new();
@@ -479,7 +513,7 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
     if drawn > 0 {
         out.push(format!("{}: only drawn, with no datum, tolerance or dimension to read", count(drawn, "callout")));
     }
-    out
+    (out, notes.len() + drawn)
 }
 
 /// What the file's other records say of a tolerance.
