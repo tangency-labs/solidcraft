@@ -186,7 +186,7 @@ impl NetMadeOn {
             knots: NetKnots { u, v },
             runs,
             own,
-            turned_over: turned_over(doc, st, mb, face),
+            turned_over: turned_over(doc, st, mb),
         }
     }
 }
@@ -202,58 +202,35 @@ fn directions_at(mb: &ModelBody, face: usize, at: Vec3) -> Option<NetDirections>
     Some(NetDirections { u: along(u), v: along(v) })
 }
 
-/// Whether the Reverse Normals that ran before `st` turned face `face` of `mb` over: an odd number
-/// of them. Read back along the timeline from what each feature did to the body, and through a copy
-/// to the body it copies. `None` where a feature made the body with another one (a Stitch, a
-/// Combine), whose faces may have been turned over before it, or where a Reverse Normal of picked
-/// faces doesn't say whether this is one. Only features of the body's own history are read: the
-/// answer is the same from a saved model.
-fn turned_over(doc: &Document, st: &ModelState, mb: &ModelBody, face: usize) -> Option<bool> {
-    let mut body = mb.name.clone();
+/// Whether the Reverse Normals that ran before `st` turned the faces of `mb` over: an odd number of
+/// them. `None` where that isn't known: one ran on picked faces only, or one ran at all and a feature
+/// made the body from another one (a Stitch, a Combine, a copy), which may have been turned over
+/// before that. Read from what each feature did to the body, which a saved model keeps.
+fn turned_over(doc: &Document, st: &ModelState, mb: &ModelBody) -> Option<bool> {
+    let ran = |f: &&Feature| st.feature_bodies.contains_key(&f.id);
+    if !doc.features.iter().filter(ran).any(|f| matches!(f.kind, FeatureKind::ReverseNormal { .. })) {
+        return Some(false);
+    }
+    let on_it = |f: &&Feature| f.id == mb.feature || st.feature_bodies.get(&f.id).is_some_and(|touched| touched.contains(&mb.name));
     let mut turned = false;
-    for f in doc.features.iter().rev() {
-        if !st.feature_bodies.get(&f.id).is_some_and(|touched| touched.contains(&body)) {
-            continue;
-        }
+    for f in doc.features.iter().filter(on_it) {
         match &f.kind {
-            FeatureKind::ReverseNormal { faces, .. } => {
-                if faces.is_empty() || picks_face(&f.face_names, faces.len(), mb, face)? {
-                    turned = !turned;
-                }
-            }
+            FeatureKind::ReverseNormal { faces, .. } if faces.is_empty() => turned = !turned,
+            FeatureKind::ReverseNormal { .. } => return None,
             // moved or scaled where it is, whatever names it
             FeatureKind::Move { copy: false, .. } | FeatureKind::Align { .. } | FeatureKind::Scale { .. } => {}
             kind => {
-                let mut others = kind.input_bodies();
-                others.retain(|b| *b != body);
-                others.dedup();
                 let sketches = kind.input_sketches();
-                let of_features = kind.has_feature_body_inputs() || kind.referenced_features().iter().any(|id| !sketches.contains(id));
-                let copies = matches!(kind, FeatureKind::Move { copy: true, .. } | FeatureKind::Mirror { combine: false, .. });
-                match others.as_slice() {
-                    _ if of_features => return None,
-                    [] => {}
-                    [source] if copies => body = source.clone(),
-                    _ => return None,
+                let of_others = kind.input_bodies().iter().any(|b| *b != mb.name)
+                    || kind.has_feature_body_inputs()
+                    || kind.referenced_features().iter().any(|id| !sketches.contains(id));
+                if of_others {
+                    return None;
                 }
             }
         }
     }
     Some(turned)
-}
-
-/// Whether a feature whose `picks` faces are named `names` picked face `face` of `mb`, or the face
-/// it is a copy of; `None` where the names don't say (one is missing, or is a piece of the same face).
-fn picks_face(names: &[String], picks: usize, mb: &ModelBody, face: usize) -> Option<bool> {
-    let all = crate::naming::face_names(mb);
-    let name = all.get(face).filter(|n| !n.is_empty())?;
-    let (source, _) = crate::history_names::instance_suffix(name);
-    if names.iter().any(|n| n == name || n == source) {
-        return Some(true);
-    }
-    let stem = crate::naming::strip_piece(source);
-    let told = names.len() == picks && names.iter().all(|n| !n.is_empty() && crate::naming::strip_piece(n) != stem);
-    told.then_some(false)
 }
 
 /// How a face's u and v lie now against the net an edit was made on.
@@ -265,44 +242,48 @@ pub(crate) enum NetRuns {
     Transposed,
 }
 
-/// How `now` runs against `made_on`, or `None` where that can't be told.
+/// How `now` runs against `made_on`, or `None` where that can't be told: a knot goes in along a
+/// direction only where something says that it is the one it was made on.
 ///
 /// An edit upstream can hand a face on with its u and v swapped (solidcraft#36719: a loft's face
-/// after another edit of its net, an Extend or a Trim), so what was read as u then is v now. Two
-/// things say so, neither from the net, which a Rebuild can make read as the swapped one.
+/// after a Trim, an Extend, or a Rebuild saved before it kept them), so what was read as u then is v
+/// now. Three things are read.
 ///
-/// The directions at the pick, read as the body was before its Moves ([`NetMadeOn::own`]): there a
-/// body that was only moved has the ones it had, to rounding, however it lies. A swap runs along the
-/// same two lines, the one's and the other's ([`same_directions`]), and turns the normal u x v over
-/// ([`same_way_round`]).
+/// The directions at the pick, as the body was before its Moves ([`NetMadeOn::own`]). A swap runs
+/// along the same two lines, the one's and the other's ([`same_directions`]), and turns the normal
+/// u x v over ([`same_way_round`]). A body turned by anything but a Move can read so too, or hide it.
 ///
-/// The sides: a face's side is its normal u x v, or the other one where its sense is reversed. A
-/// swap turns u x v over and keeps the side, so it turns the sense; a Reverse Normal turns the side,
-/// so it turns the sense too. So u and v were swapped just where one of the sense and the side
-/// ([`NetMadeOn::turned_over`]) changed without the other. This holds wherever the body lies and whatever its shape.
+/// The side of the face: its normal u x v, or the other one where its sense is reversed. A swap
+/// keeps the side and so turns the sense; a Reverse Normal turns both. The sense having changed other
+/// than by the Reverse Normals ([`NetMadeOn::turned_over`]) speaks for a swap, and doesn't prove one:
+/// a loft through the same sections in the reverse order has its v and its sense turned, and no swap.
 ///
-/// Directions that read as they were are believed: a swap would have moved them. Those of a swap are
-/// believed unless the sides say there was none, as when the sheet was drawn again turned over about
-/// the line midway between u and v. Where they read as neither (the sheet was drawn again turned),
-/// the sides decide, a swap only with the net of one.
+/// The net, which rules a swap out where it is as it was and would not be with u and v swapped.
 ///
-/// A design saved before these two were kept is read as it was then ([`net_runs_unmoved`]).
+/// So: directions as they were, and nothing that turned the sense: as it was. A swap's directions, and
+/// something that did: swapped. Directions that read as neither leave it as it was only where the net
+/// or the side rules a swap out. The side doesn't where u turns to v the same way round: two swaps of
+/// the sense at once (a loft turned the other way round, under a Rebuild that then swaps no more) read
+/// so, as a body turned a quarter does, and the sense, the side and a square net are all as they were.
 pub(crate) fn net_runs(made_on: &NetMadeOn, now: &NetMadeOn) -> Option<NetRuns> {
-    if made_on.own.is_none() && made_on.turned_over.is_none() {
-        return net_runs_unmoved(made_on, now);
-    }
+    let net_kept =
+        now.degree == made_on.degree && now.count == made_on.count && near(&made_on.knots.u, &now.knots.u) && near(&made_on.knots.v, &now.knots.v);
+    let net_swapped = net_swapped(made_on, now);
+    let sense_kept = now.same_sense == made_on.same_sense;
+    // Whether the sense changed other than by the Reverse Normals, where they are known.
+    let unexplained = made_on.turned_over.zip(now.turned_over).map(|(then, now)| sense_kept != (then == now));
     let own = |on: &NetMadeOn| on.own.map(|own| NetDirections { u: own.u, v: own.v });
-    let directions = own(made_on).zip(own(now)).and_then(|(then, now)| directions_say(then, now));
-    let changed = |then: Option<bool>, now: Option<bool>| then.zip(now).map(|(then, now)| then != now);
-    let sides = changed(made_on.same_sense, now.same_sense)
-        .zip(changed(made_on.turned_over, now.turned_over))
-        .map(|(sense, side)| if sense == side { NetRuns::AsMade } else { NetRuns::Transposed });
-    match (directions, sides) {
-        (Some(NetRuns::AsMade), _) | (None, Some(NetRuns::AsMade)) => Some(NetRuns::AsMade),
-        (Some(NetRuns::Transposed), Some(NetRuns::AsMade)) | (None, None) => None,
-        (Some(NetRuns::Transposed), _) => Some(NetRuns::Transposed),
-        (None, Some(NetRuns::Transposed)) => net_swapped(made_on, now).then_some(NetRuns::Transposed),
-    }
+    let directions = own(made_on).zip(own(now)).or_else(|| made_on.runs.zip(now.runs));
+    let same_way = directions.is_none_or(|(then, now)| same_way_round(then, now));
+    let as_made = match directions.and_then(|(then, now)| directions_say(then, now)) {
+        Some(NetRuns::Transposed) => {
+            return unexplained.unwrap_or(net_swapped && !sense_kept).then_some(NetRuns::Transposed);
+        }
+        Some(NetRuns::AsMade) => unexplained.map_or(net_kept || sense_kept, |changed| !changed),
+        None if same_way => net_kept && !net_swapped && unexplained.map_or(sense_kept, |changed| !changed),
+        None => net_kept && unexplained == Some(false),
+    };
+    as_made.then_some(NetRuns::AsMade)
 }
 
 /// What the directions `now` say against those of `then`: as they were, a swap's, or neither.
@@ -325,25 +306,6 @@ fn near(a: &[f64], b: &[f64]) -> bool {
 fn net_swapped(then: &NetMadeOn, now: &NetMadeOn) -> bool {
     let swapped = |c: NetCounts| NetCounts { u: c.v, v: c.u };
     now.degree == swapped(then.degree) && now.count == swapped(then.count) && near(&then.knots.u, &now.knots.v) && near(&then.knots.v, &now.knots.u)
-}
-
-/// [`net_runs`] for a design that kept neither the Reverse Normals nor the directions from before the
-/// body's Moves: from the net, the sense and the directions where the body lies. Swapped is all
-/// three, the other way round. As it was is at most one of them changed, and u turning to v the
-/// same way round where the directions were read: the other way round, the face was swapped and
-/// reversed, or its body turned over, and nothing kept tells which.
-fn net_runs_unmoved(made_on: &NetMadeOn, now: &NetMadeOn) -> Option<NetRuns> {
-    let net_kept =
-        now.degree == made_on.degree && now.count == made_on.count && near(&made_on.knots.u, &now.knots.u) && near(&made_on.knots.v, &now.knots.v);
-    let sense_kept = now.same_sense == made_on.same_sense;
-    let read = made_on.runs.zip(now.runs);
-    let directions = read.and_then(|(then, now)| directions_say(then, now));
-    if directions == Some(NetRuns::Transposed) {
-        return (net_swapped(made_on, now) && !sense_kept).then_some(NetRuns::Transposed);
-    }
-    let turned = read.is_some_and(|(then, now)| !same_way_round(then, now));
-    let changed = [net_kept, sense_kept, directions.is_some()].iter().filter(|kept| !**kept).count();
-    (changed <= 1 && !turned).then_some(NetRuns::AsMade)
 }
 
 /// Whether u and v run along `now` as they did along `then`, whichever way along: each less than
@@ -397,8 +359,8 @@ fn on_the_net_now(
         None => {
             let says = |n: &NetMadeOn| format!("{} x {} points of degree {} x {}", n.count.u, n.count.v, n.degree.u, n.degree.v);
             Err(DocError::Invalid(format!(
-                "{what}: can't tell the face's u from its v: its net was {} when the edit was made and is {} now, and the face was turned \
-                 over since or its net changed; make the edit again on the face as it is (net_turned)",
+                "{what}: can't tell the face's u from its v: its net was {} when the edit was made and is {} now, and the face or \
+                 its body was turned or made again since; make the edit again on the face as it is (net_turned)",
                 says(made_on),
                 says(&now)
             )))
@@ -578,7 +540,8 @@ mod tests {
     /// The nets of one face, as an edit upstream can hand it on, read as a design saved before the
     /// directions from before the body's Moves and the Reverse Normals were kept: swapped is said only where the
     /// net, the sense and the directions all are, and as it was only where at most one of them
-    /// changed, and not the directions to a swap's or turned over. First by name, then every net, sense and
+    /// changed, and not the directions to a swap's or turned over; where they read as neither, or were
+    /// not read, only on a net that isn't the same both ways. First by name, then every net, sense and
     /// directions together. The directions cross at a right angle (x and y) but where they are said to.
     #[test]
     fn a_net_s_u_and_v_are_told_apart_or_not_at_all() {
@@ -628,7 +591,9 @@ mod tests {
             ("a square net swapped", &square, net(three, three, false, along(y, x)), swapped),
             ("a square net swapped and reversed", &square, net(three, three, true, along(y, x)), None),
             ("a square net reversed", &square, net(three, three, false, along(x, y)), as_made),
-            ("its body turned a quarter", &square, net(three, three, true, along(y, [-1.0, 0.0])), as_made),
+            // a square net leaves room for a loft turned the other way round under a Rebuild that swaps
+            ("its body turned a quarter", &square, net(three, three, true, along(y, [-1.0, 0.0])), None),
+            ("the loft's body turned a quarter", &loft, net(one, three, false, along(y, [-1.0, 0.0])), as_made),
             ("its body turned a quarter and extended", &square, net(half, three, true, along(y, [-1.0, 0.0])), None),
             ("a refined loft", &loft, net(one, half, false, along(x, y)), as_made),
             ("a refined loft reversed", &loft, net(one, half, true, along(x, y)), None),
@@ -647,10 +612,10 @@ mod tests {
         for (directions, runs, want) in [
             ("as they were", along(x, y), "mm m- mm m-"),
             ("as they were, turned over", along(x, [0.0, -1.0]), "-- -- -- --"),
-            ("a quarter round", along(y, [-1.0, 0.0]), "m- -- m- --"),
+            ("a quarter round", along(y, [-1.0, 0.0]), "m- -- -- --"),
             ("a swap's", along(y, x), "-- -s -s --"),
-            ("neither", along(at(60.0), at(100.0)), "m- -- m- --"),
-            ("not read", None, "m- -- m- --"),
+            ("neither", along(at(60.0), at(100.0)), "m- -- -- --"),
+            ("not read", None, "m- -- -- --"),
         ] {
             let told = nets.map(|(_, then, u, v)| {
                 [true, false].map(|kept| match net_runs(then, &net(u, v, then.same_sense == Some(kept), runs)) {
@@ -664,11 +629,11 @@ mod tests {
         }
     }
 
-    /// solidcraft#42447: with the directions from before the body's Moves and the Reverse Normals kept,
-    /// the net decides only where the directions read as neither. One letter for each pair of the
-    /// sense and the side (whether the Reverse Normals turned it over): both kept, the sense alone
-    /// changed, the side alone, both; then the side not told. m as made, s swapped, - not told. By the
-    /// sides u and v were swapped where just one of the two changed.
+    /// solidcraft#42447: with the directions from before the body's Moves and the Reverse Normals kept.
+    /// One letter for each pair of the sense and the side (whether the Reverse Normals turned it over):
+    /// both kept, the sense alone changed, the side alone, both; then the side not told, with the sense
+    /// kept and changed. m as made, s swapped, - not told. A swap changes just one of the two, so
+    /// directions as they were are not believed there, nor a swap's anywhere else.
     #[test]
     fn a_net_s_u_and_v_are_told_from_its_own_directions_and_its_side() {
         use super::{NetRuns, net_runs};
@@ -690,14 +655,14 @@ mod tests {
         let then = net([3, 3], true, Some([a, b]), Some(false));
         let uneven = net([3, 1], true, Some([a, b]), Some(false));
         for (what, then, degrees, own, want) in [
-            ("as they were", &then, [3, 3], Some([a, b]), "mmmmmm"),
-            ("a swap's", &then, [3, 3], Some([b, a]), "-ss-ss"),
-            ("turned over about u", &then, [3, 3], Some([a, [5.0, -1.0]]), "mssm--"),
-            ("a quarter round", &then, [3, 3], Some([[0.0, 5.0], [-1.0, 5.0]]), "mssm--"),
-            ("not read", &then, [3, 3], None, "mssm--"),
-            ("not read, on a net that isn't the swapped one", &uneven, [3, 1], None, "m--m--"),
-            ("not read, on the swapped net", &uneven, [1, 3], None, "mssm--"),
-            ("a swap's, on a net changed as well", &uneven, [2, 3], Some([b, a]), "-ss-ss"),
+            ("as they were", &then, [3, 3], Some([a, b]), "m--mmm"),
+            ("as they were, on a net that changed", &uneven, [2, 3], Some([a, b]), "m--mm-"),
+            ("a swap's", &then, [3, 3], Some([b, a]), "-ss--s"),
+            ("a swap's, on a net changed as well", &uneven, [2, 3], Some([b, a]), "-ss---"),
+            ("turned over about u", &then, [3, 3], Some([a, [5.0, -1.0]]), "m--m--"),
+            ("a quarter round", &then, [3, 3], Some([[0.0, 5.0], [-1.0, 5.0]]), "------"),
+            ("a quarter round, on a net that isn't the same both ways", &uneven, [3, 1], Some([[0.0, 5.0], [-1.0, 5.0]]), "m--mm-"),
+            ("a quarter round, on the swapped net", &uneven, [1, 3], Some([[0.0, 5.0], [-1.0, 5.0]]), "------"),
         ] {
             let told: String = [(true, Some(false)), (false, Some(false)), (true, Some(true)), (false, Some(true)), (true, None), (false, None)]
                 .map(|(sense, side)| match net_runs(then, &net(degrees, sense, own, side)) {

@@ -5547,7 +5547,8 @@ pub struct NetMadeOn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own: Option<OwnDirections>,
     /// Whether the Reverse Normals before the edit had turned the face over: an odd number of them.
-    /// `None` where that can't be told (a face of several bodies' making), and as `own`.
+    /// `None` where that isn't known (a body made from another one, in a design with a Reverse Normal),
+    /// and in a design saved before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turned_over: Option<bool>,
 }

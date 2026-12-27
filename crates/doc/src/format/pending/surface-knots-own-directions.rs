@@ -5,7 +5,8 @@
 //! face over before the edit). Each is left out where it was not read.
 //!
 //! A design without them opens unchanged, with no step: its knots are told from the net, the sense
-//! and `runs`, as they were, and an edit is refused by name (`net_turned`) where u turns to v the
-//! other way round than it did, since nothing in such a design says whether the face was swapped or
-//! its body turned over. A build that knows `surface-knots.rs` but not this file opens a design with
-//! them with a newer-format warning, reads `made_on` as it did, and ignores the two.
+//! and `runs`. An edit in it is refused by name (`net_turned`) where these leave room for u and v
+//! having been swapped: where u turns to v the other way round than it did, and where a net that is
+//! the same both ways has its directions turned by half the angle between them or more. A build that
+//! knows `surface-knots.rs` but not this file opens a design with them with a newer-format warning,
+//! reads `made_on` as it did, and ignores the two.
