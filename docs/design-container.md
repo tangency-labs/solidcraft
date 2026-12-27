@@ -259,7 +259,7 @@ which keeps the cache:
 solidcraft-cli exec --in part.scprt --save part.scprt document.metadata.set '{"values": {"description": "Bracket"}}'
 ```
 
-The evaluation source (`SOLIDCRAFT_EVALUATION_SOURCE`, `crates/io/build.rs`) is a
+The evaluation source (`SOLIDCRAFT_EVALUATION_SOURCE`, `apps/solidcraft-cli/evaluation_source.rs`) is a
 digest of the committed source a model is computed from: the `doc` crate and every
 workspace crate it is built from (a test checks the list against their manifests),
 the vendored kernel in `solidcore/` and the patched dependencies in `vendor/` (not the
