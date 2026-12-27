@@ -822,30 +822,6 @@ fn a_turn_refused_keeping_an_edge_rolls_past_it_by_itself() {
     assert_eq!((made, runs.get()), (Err(first), 1));
 }
 
-/// tangency-labs/solidcraft#41317: the refusal of a foot says why, as the lone round keeping its
-/// edges finds it: a post stands a millionth of a millimetre past a plate's side, so the plate's top
-/// narrows to a point there.
-#[test]
-fn a_foot_refused_after_its_rims_says_where_the_face_narrows() {
-    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
-        .unwrap();
-    let plate = crate::boolean::boolean(
-        crate::make_box([-30.0, -9.614, 0.0], [60.0, 19.228, 1.75]).unwrap(),
-        crate::make_cylinder([-3.456, 5.010_001, 0.0], 4.604, 13.75).unwrap(),
-        crate::BooleanOp::Union,
-    )
-    .unwrap()
-    .unwrap();
-    let picks = edges_at(&plate, 1.75, -1e-6);
-    let kept = edges_kept();
-    let refused = blend(&plate, Blend::Round, &picks, &[2.53], &[], Corners::Filled).map(|_| ());
-    assert!(
-        matches!(refused, Err(Error::FaceClosesToPoint { .. })),
-        "{refused:?}"
-    );
-    assert_eq!(edges_kept(), kept);
-}
-
 /// Another call's edit of the body right after the picks' places were read, before the rims are
 /// rounded on a copy: the places would name edges of the body as it was, so the blend is
 /// refused for it. A bar's top rim and the foot of a post on it that touches that side.

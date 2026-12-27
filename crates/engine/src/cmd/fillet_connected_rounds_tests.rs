@@ -536,6 +536,21 @@ fn wall() -> Session {
     s
 }
 
+/// #41317: a round of a rim and of the foot of a post that touches it, refused at the foot, says why.
+/// The post's side stands a millionth of a millimetre past the plate's, so a face narrows to a point
+/// where they touch. The first try of the foot, which keeps the edges past its face, finds that; the
+/// second, which rolls past them, fails for a reason that says nothing, and must not replace it.
+#[test]
+fn a_foot_refused_after_its_rims_says_where_the_face_narrows() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[-30,-9.614,0], "length":60, "width":19.228, "height":1.75, "body_name":"Plate"}));
+    let post = json!({"base":[-3.456,5.010001,0], "radius":4.604, "height":13.75, "operation":"join", "targets":["Plate"]});
+    run(&mut s, "solid.cylinder", post);
+    let edges = json!([[-29, 9.614, 1.75], [-3.456, 0.406001, 1.75]]);
+    let e = s.execute("solid.fillet", &json!({"edges":edges, "radius":2.53})).unwrap_err().to_string();
+    assert!(e.contains("a face beside its edge narrows to a point at (-3.459, 9.614, 0.000)"), "{e}");
+}
+
 /// #17926: a fillet the kernel refuses fails with the kernel call's stable code beside its
 /// error, a kernel kind (not one the operations library decided). The same failure, from a new
 /// fillet or from an existing one whose parameter changed, has the same code, in the command's
