@@ -1508,6 +1508,40 @@ fn editing_a_move_about_a_world_axis_keeps_the_angle_expression() {
     assert_eq!((rx.as_str(), ry.as_str(), rz.as_str()), ("0 deg", "0 deg", "45 deg"));
 }
 
+/// #41684: an origin axis needs no picked edge to reopen in Rotate.
+#[test]
+fn editing_a_turn_about_an_origin_axis_reopens_in_rotate() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.change", json!({"name": "tent", "expression": "30 deg"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let origin = ["0 mm", "0 mm", "0 mm"];
+    for axis in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+        let turn = json!({"bodies": ["Body1"], "axis": axis, "origin": origin, "angle": "-tent"});
+        let id = h.app.run("solid.move", turn).unwrap()["feature"].as_u64().unwrap();
+        let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        let Kind::Move { mode, angle, .. } = &d.kind else { panic!("not a move") };
+        assert_eq!((*mode, angle.as_str()), (ROTATE, "-tent"), "axis {axis:?}");
+        let p = edited(&h, &d);
+        assert_eq!((&p["axis"], &p["origin"], &p["angle"]), (&json!(axis), &json!(origin), &json!("-tent")));
+    }
+}
+
+/// A parameter can move a world-axis turn away from the origin after the edit.
+#[test]
+fn editing_a_world_axis_turn_keeps_a_zero_parameter_in_free_move() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.change", json!({"name": "gap", "expression": "0 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    for field in ["translate", "origin"] {
+        let mut turn = json!({"bodies": ["Body1"], "axis": [1, 0, 0], "origin": ["0 mm", "0 mm", "0 mm"], "angle": "30 deg"});
+        turn[field] = json!(["gap", "0 mm", "0 mm"]);
+        let id = h.app.run("solid.move", turn).unwrap()["feature"].as_u64().unwrap();
+        let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        assert!(matches!(d.kind, Kind::Move { mode: FREE, .. }), "{field}");
+        assert_eq!(edited(&h, &d)[field], json!(["gap", "0 mm", "0 mm"]));
+    }
+}
+
 /// #17560: a turn about an edge's axis (not X, Y or Z) by a parameter reopens in Rotate with the
 /// angle as typed and the stored axis and pivot, so saving it unchanged keeps the parameter and
 /// the axis exactly; switching to another type then keeps the turn once.

@@ -2557,9 +2557,8 @@ pub(crate) fn euler_from_axis_angle(axis: Vec3, angle: f64) -> (f64, f64, f64) {
     }
 }
 
-/// The dialog for editing a move: Free Move with its translation and, about a world axis
-/// through its saved pivot, its angle (another axis is shown as the Free Move angles that make
-/// the same turn, or kept as it is when the angle does not evaluate to a number).
+/// Reopen a translation in Translate and a turn about an origin axis in Rotate.
+/// Free Move keeps combined moves and world-axis turns through a user-set pivot.
 pub fn for_feature(
     doc: &solidcraft_engine::doc::Document,
     d: &mut Dialog,
@@ -2603,10 +2602,13 @@ pub fn for_feature(
     if follows.is_some() {
         origin = None;
     }
-    // No translation, and none that a parameter could bring back: Rotate does not keep one.
-    let still = translate
-        .iter()
-        .all(|e| solidcraft_engine::doc::expr::references(e).is_empty() && doc.eval(e, ValueKind::Length).is_ok_and(|v| v.abs() < 1e-12));
+    // Rotate drops translation and leaves the origin's pivot fields blank. A parameter
+    // could move either one away from zero later.
+    let fixed_zero = |e: &solidcraft_engine::doc::Expr| {
+        solidcraft_engine::doc::expr::references(e).is_empty() && doc.eval(e, ValueKind::Length).is_ok_and(|v| v.abs() < 1e-12)
+    };
+    let still = translate.iter().all(fixed_zero);
+    let at_origin = origin.as_ref().is_none_or(|p| p.iter().all(fixed_zero));
     // The edge or face a turn was picked about (#17974), kept as saved. In a placed component the
     // dialog shows the pivot and axis in world space while the reference stays as saved: the
     // command finds it in the component's own frame, as it saved it.
@@ -2622,7 +2624,7 @@ pub fn for_feature(
     // type, and Free Move would show the same values beside angles it doesn't have.
     let mode = if follows.is_some() {
         FREE
-    } else if angle.is_some() && (world.is_none() || about.is_some()) && still {
+    } else if angle.is_some() && still && (world.is_none() || about.is_some() || at_origin) {
         ROTATE
     } else if angle.is_none() && origin.is_none() {
         TRANSLATE
@@ -2634,10 +2636,8 @@ pub fn for_feature(
     if let (Some(a), Kind::Move { angle: ka, .. }) = (angle, &mut k)
         && mode == ROTATE
     {
-        // One turn about an axis that is not X, Y or Z, or about a picked edge or face: Rotate shows
-        // its angle as typed, and keeps the stored axis, pivot and edge until another axis is
-        // picked (#17560). Free Move could show it only as three angles that make the same turn,
-        // losing an expression such as `-tent`, and would drop the edge the turn follows.
+        // Rotate keeps the angle as typed and the stored axis, pivot and reference until
+        // another axis is picked (#17560). This includes the three origin axes (#41684).
         *ka = a.to_string();
         d.extra.insert("axis".into(), json!([axis.x, axis.y, axis.z]));
         d.extra.insert("origin".into(), json!(origin.unwrap_or_else(|| solidcraft_engine::doc::point_expr(Vec3::ZERO))));
