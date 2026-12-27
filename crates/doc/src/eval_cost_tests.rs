@@ -8548,7 +8548,8 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
 
 /// #42380: with "Certify geometry" off, a round at the foot of a boss as wide as the flat it stands
 /// on, whose two sides take too long to join, is refused once. A certified run counts the same work
-/// and stops at the same place, so it only doubled the refusal's time.
+/// and stops at the same place, and so does the round that rolls past the edges where keeping them
+/// fails: each only doubled the refusal's time.
 #[test]
 fn a_foot_whose_sides_take_too_long_to_join_is_refused_once_with_certify_geometry_off() {
     kernel::rigor::following_designs(|| {
@@ -8595,14 +8596,14 @@ fn a_foot_whose_sides_take_too_long_to_join_is_refused_once_with_certify_geometr
             turn: Default::default(),
             tangent_chain: true,
             edge_radii: Vec::new(),
-            overflow: crate::FilletOverflow::RollPast,
+            overflow: crate::FilletOverflow::KeepEdges,
             saved_radii: Vec::new(),
         };
         let foot = doc.add_feature(foot, None).unwrap();
         let work = counted(|| model.evaluate(&doc));
         let error = model.result(foot).and_then(|r| r.error.clone()).unwrap_or_default();
         assert!(error.contains("the flat face beside the edge ends at (50, 400, 200) mm, where the edge touches its rim"), "{error}");
-        assert_eq!(work.blends, 1, "no certified run of a join stopped at its limit: {work:?}");
+        assert_eq!(work.blends, 1, "a join stopped at its limit is not tried again: {work:?}");
     });
 }
 

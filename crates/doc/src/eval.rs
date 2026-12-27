@@ -39888,6 +39888,10 @@ fn eval_feature(
     let kept =
         forced || matches!(f.kind, FeatureKind::Chamfer { .. }) || overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges);
     // (a cancelled evaluation stops the retry at the kernel's next check, as it stopped the first)
+    // Nor is a foot whose sides' rounds took too long to join asked again: rolling past the edges
+    // joins the same two rounds, for as long (#42380).
+    let too_long = |e: &DocError| feature_failure_code(e).as_ref().is_some_and(kernel::failure::stopped_at_its_limit);
+    let before_keeping = before_keeping.filter(|_| !result.as_ref().is_err_and(too_long));
     if let (Err(_), Some((st0, warning0))) = (&result, before_keeping) {
         let mut again = |f: &Feature, overflow: kernel::FilletOverflow| {
             let _scope = kernel::fillet_overflow_scope(overflow);
