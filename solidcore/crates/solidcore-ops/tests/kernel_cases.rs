@@ -726,7 +726,7 @@ fn call_with_copy(
             let distance = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
             match extend_flat_sheet(&s.body, order, &edges, distance) {
                 Ok(Some(b)) => made(Ok(b)),
-                Ok(None) => Err(bad("a sheet of one flat face, two edges or more")),
+                Ok(None) => return Err(bad("a sheet of one flat face, two edges or more")),
                 Err(e) => made(Err(e)),
             }
         }
