@@ -3214,6 +3214,14 @@ fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<
     if let Some(stem) = default_name_for(&file.doc.name, path) {
         file.doc.name = stem;
     }
+    // A kept rebuild lets both doc.open and the stepped open skip comparing it with the
+    // file's saved model. Key that decision by the comparison code too (#39355), without
+    // reading the stale bodies on a hit. With no saved model, keep the shared key with --in.
+    if (unread.is_some() || file.stale.is_some())
+        && let Some(content) = &mut file.content
+    {
+        *content = format!("compared:{}:{content}", env!("SOLIDCRAFT_OPEN_COMPARISON"));
+    }
     Ok((file, unread))
 }
 
@@ -14899,6 +14907,49 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(s.is_dirty(), "concurrent edit made while saving must stay dirty (#6003)");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39355: the old comparison accepted this rebuild of the 0.70.0 surface as the saved
+    /// one. Its modelling source still matches, but opening must compare the two again.
+    #[test]
+    fn a_reopen_checks_the_saved_model_again_when_the_comparison_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "boundary-crown-narrow-loop-0.70.0.sc";
+        let path = super::super::design_link::absolute(&dir.path().join(name));
+        let path = path.to_str().unwrap();
+        std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name), path).unwrap();
+        let file = solidcraft_io::read_design_file_once(path, None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
+        let rebuilt = Session::opened(file.doc, None);
+        // Seed pre-versioned and earlier-comparison entries with this build's model.
+        let cache = import_cache().unwrap().within(OPENED_DESIGNS);
+        let content = file.content.as_deref().unwrap();
+        let earlier = format!("compared:{}:{content}", "0".repeat(64));
+        let saved = rebuilt.model.saved(&rebuilt.doc).unwrap();
+        for content in [content, &earlier] {
+            let key = solidcraft_io::ImportCache::design_key(content, path);
+            cache.write(&key, &rebuilt.doc, &saved, &json!({})).unwrap();
+            let (_, current) = cache.read_design(&key).unwrap();
+            assert!(current, "the kept model is current by modelling source");
+        }
+        let current = super::read_design(&mut Session::default(), path, false, false).unwrap().0.content.unwrap();
+        assert_eq!(current, format!("compared:{}:{content}", env!("SOLIDCRAFT_OPEN_COMPARISON")));
+        let key = solidcraft_io::ImportCache::design_key(&current, path);
+        assert!(cache.read_design(&key).is_none(), "the earlier comparison must not satisfy this one");
+
+        let params = json!({"path": path});
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &params).unwrap();
+        assert!(reply["warnings"].to_string().contains("B came out differently"), "{reply}");
+        let area = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["area_mm2"].as_f64().unwrap();
+        assert!((area(&mut opened) - 303.204).abs() < 1e-3, "the area measured by 0.70.0");
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!((area(&mut opened) - 303.204).abs() > 10.0, "Undo shows the rebuild");
+
+        let steps = open_steps::OpenSteps::start(&params, solidcraft_kernel::Validation::default()).unwrap().unwrap();
+        let mut window = Session::default();
+        steps.finish(&mut window).unwrap();
+        assert!(window.rechecking() && (area(&mut window) - 303.204).abs() < 1e-3, "the window shows the saved surface at once");
+        assert!(window.settle_recheck(true).join(" ").contains("B came out differently"));
     }
 
     /// A design another build saved, opened again once this build kept its model (#29815): the
