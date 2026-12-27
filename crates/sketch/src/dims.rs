@@ -665,12 +665,14 @@ pub fn dim_layout(f: &DimFrame, text: Option<Vec2>, px: f64, half: Vec2) -> DimL
 /// point of the geometry in `reach` ([`dim_reach`]) instead of the measured points, and an
 /// angle dimension's rays reaching the lines they measure.
 pub fn dim_layout_reaching(f: &DimFrame, text: Option<Vec2>, px: f64, half: Vec2, reach: [Option<(Vec2, Vec2)>; 2]) -> DimLayout {
-    dim_layout_sized(f, text.map_or(DimText::Default, DimText::At), &DimSizes::screen(px), half, reach)
+    dim_layout_sized(f, text.map_or(DimText::Default, DimText::At), &DimSizes::screen(px), half, reach, None)
 }
 
 /// [`dim_layout_reaching`] with its sizes given: on paper, a drawing's in millimetres. `half` is the
-/// text box's half size in the text's own direction ([`DimLayout::text_dir`]).
-pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec2, reach: [Option<(Vec2, Vec2)>; 2]) -> DimLayout {
+/// text box's half size in the text's own direction ([`DimLayout::text_dir`]). When `ext` is
+/// `Some(u)` on a linear frame, extension lines run obliquely along `u` (e.g. an isometric axis)
+/// rather than perpendicular to `dir`.
+pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec2, reach: [Option<(Vec2, Vec2)>; 2], ext: Option<Vec2>) -> DimLayout {
     // The text's place from the frame's origin, given its default place.
     let place = |default: Vec2| match (text, *f) {
         (DimText::At(t), _) => t,
@@ -691,16 +693,14 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
         DimFrame::HalfAxis { center, dir, len } => {
             let t = place(default_text_offset(f, px, half));
             let (linear, t) = half_axis_side(center, dir, len, t);
-            return dim_layout_sized(&linear, DimText::At(t), &sizes, half, reach);
+            return dim_layout_sized(&linear, DimText::At(t), &sizes, half, reach, ext);
         }
         DimFrame::Linear { p0, p1, dir } => {
-            let n = dir.perp();
-            let m = (p0 + p1) * 0.5;
             let t = place(default_text_offset(&DimFrame::Linear { p0, p1, dir }, px, half));
             let h = t.y;
-            // The dimension line sits `h` across from the middle of the measured points.
-            let q0 = p0 + n * (h - (p0 - m).dot(n));
-            let q1 = p1 + n * (h - (p1 - m).dot(n));
+            // The dimension line sits `h` across from the middle of the measured points, with
+            // optional oblique extension lines (e.g. along an isometric axis).
+            let (q0, q1, mid) = cad_geom::annotation::oblique_line_ends(p0, p1, dir, ext, h);
             for ((p, q), r) in [(p0, q0), (p1, q1)].into_iter().zip(reach) {
                 let p = r.map_or(p, |r| nearest_on(r, q));
                 if let Some(u) = (q - p).normalized() {
@@ -719,7 +719,7 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
                 DimText::Across(_) if !fits(span, 0.0, along, arrow) && beyond.is_finite() => beyond,
                 _ => t.x,
             };
-            out.text = m + n * h + dir * s;
+            out.text = mid + dir * s;
             if sizes.above {
                 // Along the line, read from the bottom of the sheet or, for a vertical line, from
                 // the right, `gap` clear of the line on its upper side.
@@ -733,7 +733,7 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
                 // Arrows inside, pointing out, the line broken around level text.
                 out.arrows.push((lo, -dir));
                 out.arrows.push((hi, dir));
-                let tc = m + n * h + dir * s;
+                let tc = mid + dir * s;
                 if sizes.above {
                     out.lines.push(vec![lo, hi]);
                 } else {
@@ -747,8 +747,8 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
                 let tail = arrow * TAIL;
                 out.lines.push(vec![lo - dir * tail, hi + dir * tail]);
                 // A text outside the extension lines gets a leader along the line.
-                let tc = m + n * h + dir * s;
-                let reach = (tc - m - n * h).dot(dir);
+                let tc = mid + dir * s;
+                let reach = (tc - mid).dot(dir);
                 if reach.abs() > span * 0.5 + tail {
                     let end = if reach > 0.0 { hi + dir * tail } else { lo - dir * tail };
                     // Level text ends the leader where it meets the text box; text above it has
@@ -1165,7 +1165,7 @@ mod tests {
         for (f, t) in defaults {
             let lay = dim_layout(&f, None, px, half);
             assert!(same_layout(&lay, &dim_layout(&f, Some(t), px, half), 1e-12), "{f:?}: {lay:?}");
-            assert_eq!(lay, dim_layout_sized(&f, DimText::Default, &s, half, [None, None]));
+            assert_eq!(lay, dim_layout_sized(&f, DimText::Default, &s, half, [None, None], None));
             assert_eq!(lay.text_dir, Vec2::X);
         }
         assert_eq!(default_text(&linear, Vec2::ZERO, px, half), Some(Vec2::new(0.0, 22.0 * px)));
@@ -1179,10 +1179,10 @@ mod tests {
         // A 100 mm edge at 1:2 is 50 mm on paper; its dimension line sits 10 mm from it by default.
         let edge = |scale: f64| DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(100.0 * scale, 0.0), dir: Vec2::X };
         let half = Vec2::new(4.0, 1.75);
-        let lay = dim_layout_sized(&edge(0.5), DimText::Default, &PAPER, half, [None, None]);
+        let lay = dim_layout_sized(&edge(0.5), DimText::Default, &PAPER, half, [None, None], None);
         assert!(close(lay.arrows[0].0, Vec2::new(0.0, 10.0)) && close(lay.arrows[1].0, Vec2::new(50.0, 10.0)), "{lay:?}");
         for scale in [1.0, 0.5, 0.2] {
-            let lay = dim_layout_sized(&edge(scale), DimText::Default, &PAPER, half, [None, None]);
+            let lay = dim_layout_sized(&edge(scale), DimText::Default, &PAPER, half, [None, None], None);
             let end = 100.0 * scale;
             // Extension lines `gap` clear of the edge and `overshoot` past the dimension line.
             assert!(close(lay.lines[0][0], Vec2::new(0.0, 1.0)) && close(lay.lines[0][1], Vec2::new(0.0, 12.0)), "1:{}: {lay:?}", 1.0 / scale);
@@ -1196,7 +1196,7 @@ mod tests {
             );
         }
         // A 5 mm span is too tight: the arrows go outside, pointing in, with tails of 1.8 arrows.
-        let lay = dim_layout_sized(&edge(0.05), DimText::Default, &PAPER, half, [None, None]);
+        let lay = dim_layout_sized(&edge(0.05), DimText::Default, &PAPER, half, [None, None], None);
         assert!(close(lay.arrows[0].1, Vec2::X) && close(lay.arrows[1].1, -Vec2::X), "{lay:?}");
         assert!(close(lay.lines[2][0], Vec2::new(-5.4, 10.0)) && close(lay.lines[2][1], Vec2::new(10.4, 10.0)), "{lay:?}");
     }
@@ -1206,7 +1206,7 @@ mod tests {
         let above = DimSizes { above: true, ..PAPER };
         let half = Vec2::new(8.0, 1.75);
         let f = DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(100.0, 0.0), dir: Vec2::X };
-        let lay = dim_layout_sized(&f, DimText::At(Vec2::new(0.0, 10.0)), &above, half, [None, None]);
+        let lay = dim_layout_sized(&f, DimText::At(Vec2::new(0.0, 10.0)), &above, half, [None, None], None);
         // Two extension lines and one stroke from arrow to arrow.
         assert_eq!(lay.lines.len(), 3, "{lay:?}");
         assert!(close(lay.lines[2][0], Vec2::new(0.0, 10.0)) && close(lay.lines[2][1], Vec2::new(100.0, 10.0)), "{lay:?}");
@@ -1214,12 +1214,12 @@ mod tests {
         assert!(close(lay.text, Vec2::new(50.0, 12.75)) && close(lay.text_dir, Vec2::X), "{lay:?}");
         // A vertical line's text is on its left, read from the right.
         let v = DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(0.0, 100.0), dir: Vec2::new(0.0, 1.0) };
-        let lay = dim_layout_sized(&v, DimText::At(Vec2::new(0.0, 10.0)), &above, half, [None, None]);
+        let lay = dim_layout_sized(&v, DimText::At(Vec2::new(0.0, 10.0)), &above, half, [None, None], None);
         assert!(close(lay.text, Vec2::new(-12.75, 50.0)) && close(lay.text_dir, Vec2::new(0.0, 1.0)), "{lay:?}");
         // Along a vertical line it is the text's length that has to fit: 16 mm of it doesn't fit
         // between the arrows of a 20 mm span, so they go outside, pointing in.
         let short = DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(0.0, 20.0), dir: Vec2::new(0.0, 1.0) };
-        let lay = dim_layout_sized(&short, DimText::At(Vec2::new(0.0, 10.0)), &above, half, [None, None]);
+        let lay = dim_layout_sized(&short, DimText::At(Vec2::new(0.0, 10.0)), &above, half, [None, None], None);
         assert!(close(lay.arrows[0].1, Vec2::new(0.0, 1.0)), "{lay:?}");
         // At any angle and either way round, the text runs along the line pointing right (up when
         // vertical), on its upper side.
@@ -1227,7 +1227,7 @@ mod tests {
             let d = Vec2::from_angle(deg.to_radians());
             let (a, b) = (Vec2::new(3.0, 4.0), Vec2::new(3.0, 4.0) + d * 50.0);
             for (p0, p1, dir) in [(a, b, d), (b, a, d), (a, b, -d), (b, a, -d)] {
-                let lay = dim_layout_sized(&DimFrame::Linear { p0, p1, dir }, DimText::At(Vec2::new(0.0, 10.0)), &above, half, [None, None]);
+                let lay = dim_layout_sized(&DimFrame::Linear { p0, p1, dir }, DimText::At(Vec2::new(0.0, 10.0)), &above, half, [None, None], None);
                 let t = lay.text_dir;
                 assert!(t.x > 1e-9 || close(t, Vec2::new(0.0, 1.0)), "{deg}°: {t:?}");
                 assert!((t.dot(d).abs() - 1.0).abs() < 1e-9, "{deg}°: {t:?} along the line");
@@ -1237,7 +1237,7 @@ mod tests {
         }
         // Too tight, with the text pulled out to the right: the leader runs on under the whole text.
         let tight = DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(5.0, 0.0), dir: Vec2::X };
-        let lay = dim_layout_sized(&tight, DimText::At(Vec2::new(20.0, 10.0)), &above, half, [None, None]);
+        let lay = dim_layout_sized(&tight, DimText::At(Vec2::new(20.0, 10.0)), &above, half, [None, None], None);
         assert!(close(lay.arrows[0].1, Vec2::X) && close(lay.text, Vec2::new(22.5, 12.75)), "{lay:?}");
         let leader = lay.lines.last();
         assert!(leader.is_some_and(|l| close(l[0], Vec2::new(10.4, 10.0)) && close(l[1], Vec2::new(31.5, 10.0))), "{lay:?}");
@@ -1252,14 +1252,14 @@ mod tests {
         // "10.00" in 3.5 mm text over a 10 mm span: 5 to the middle, a 5.4 tail, a 1 gap and half the text.
         let half = Vec2::new(6.5, 1.75);
         let f = DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(10.0, 0.0), dir: Vec2::X };
-        let lay = dim_layout_sized(&f, DimText::Across(10.0), &above, half, [None, None]);
+        let lay = dim_layout_sized(&f, DimText::Across(10.0), &above, half, [None, None], None);
         // 17.9 along from the middle, 1.75 above the line and a gap.
         assert!(close(lay.arrows[0].1, Vec2::X) && close(lay.text, Vec2::new(22.9, 12.75)), "{lay:?}");
         let leader = lay.lines.last();
         assert!(leader.is_some_and(|l| close(l[0], Vec2::new(15.4, 10.0)) && close(l[1], Vec2::new(30.4, 10.0))), "{lay:?}");
         // Upright, it goes beyond the top arrow; reversed points change nothing.
         let up = DimFrame::Linear { p0: Vec2::new(0.0, 10.0), p1: Vec2::ZERO, dir: Vec2::new(0.0, 1.0) };
-        let lay = dim_layout_sized(&up, DimText::Across(10.0), &above, half, [None, None]);
+        let lay = dim_layout_sized(&up, DimText::Across(10.0), &above, half, [None, None], None);
         assert!(close(lay.text, Vec2::new(-12.75, 22.9)), "{lay:?}");
         // At the length the arrows flip: inside it fits and stays in the middle, just short of it it moves.
         for sizes in [above, PAPER] {
@@ -1267,8 +1267,8 @@ mod tests {
                 let flip = 2.0 * sizes.arrow + 2.0 * half_along(&sizes, d, half);
                 for (span, moves) in [(flip + 0.01, false), (flip - 0.01, true)] {
                     let f = DimFrame::Linear { p0: Vec2::ZERO, p1: d * span, dir: d };
-                    let middle = dim_layout_sized(&f, DimText::At(Vec2::new(0.0, 10.0)), &sizes, half, [None, None]);
-                    let free = dim_layout_sized(&f, DimText::Across(10.0), &sizes, half, [None, None]);
+                    let middle = dim_layout_sized(&f, DimText::At(Vec2::new(0.0, 10.0)), &sizes, half, [None, None], None);
+                    let free = dim_layout_sized(&f, DimText::Across(10.0), &sizes, half, [None, None], None);
                     let inside = middle.arrows[0].1.dot(d) < 0.0;
                     assert_eq!((free != middle, inside), (moves, !moves), "{span} along {d:?}, above {}", sizes.above);
                 }
@@ -1282,19 +1282,19 @@ mod tests {
         ];
         for o in &others {
             assert_eq!(
-                dim_layout_sized(o, DimText::Across(10.0), &above, half, [None, None]),
-                dim_layout_sized(o, DimText::Default, &above, half, [None, None])
+                dim_layout_sized(o, DimText::Across(10.0), &above, half, [None, None], None),
+                dim_layout_sized(o, DimText::Default, &above, half, [None, None], None)
             );
         }
         for bad in [Vec2::new(f64::INFINITY, 1.0), Vec2::new(f64::NAN, 1.0)] {
-            let middle = dim_layout_sized(&f, DimText::At(Vec2::new(0.0, 10.0)), &above, bad, [None, None]);
-            assert_eq!(dim_layout_sized(&f, DimText::Across(10.0), &above, bad, [None, None]), middle, "{bad:?}");
+            let middle = dim_layout_sized(&f, DimText::At(Vec2::new(0.0, 10.0)), &above, bad, [None, None], None);
+            assert_eq!(dim_layout_sized(&f, DimText::Across(10.0), &above, bad, [None, None], None), middle, "{bad:?}");
         }
         // A place across the line so far out that one point's extension line overflows: the span is NaN, so the
         // text doesn't fit, and its place beyond an arrow isn't finite. The text keeps a finite place.
         let far = DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(0.0, f64::MAX), dir: Vec2::X };
         for sizes in [above, PAPER] {
-            let lay = dim_layout_sized(&far, DimText::Across(-1e308), &sizes, half, [None, None]);
+            let lay = dim_layout_sized(&far, DimText::Across(-1e308), &sizes, half, [None, None], None);
             assert!(lay.text.x.is_finite() && lay.text.y.is_finite(), "{lay:?}");
         }
     }
@@ -1323,7 +1323,7 @@ mod tests {
         // The tip at 10°, then along the tangent there: a tail of 2 arrows, a gap and the box's half reach.
         let want = vertex + end * 10.0 + out * (6.0 + 1.0 + 7.0 * out.x.abs() + 1.75 * out.y.abs());
         for sizes in [PAPER, DimSizes { above: true, ..PAPER }] {
-            let lay = dim_layout_sized(&narrow, DimText::Across(10.0), &sizes, half, [None, None]);
+            let lay = dim_layout_sized(&narrow, DimText::Across(10.0), &sizes, half, [None, None], None);
             assert!(close(lay.text, want) && lay.text_dir == Vec2::X, "{lay:?}");
             assert!(lay.arrows[0].1.dot(Vec2::new(0.0, 1.0)) > 0.0 && lay.arrows[1].1.dot(out) < 0.0, "outside, pointing in: {lay:?}");
             assert!(!crosses_text(&lay, half, vertex, [Vec2::X, end]), "{lay:?}");
@@ -1338,7 +1338,7 @@ mod tests {
             let tangent = middle.perp();
             let need = 2.0 * PAPER.arrow + 2.0 * (half.x * tangent.x.abs() + half.y * tangent.y.abs() + PAPER.gap);
             for (r, moves) in [((need + 0.01) / sweep, false), ((need - 0.01) / sweep, true)] {
-                let lay = dim_layout_sized(&f, DimText::Across(r), &PAPER, half, [None, None]);
+                let lay = dim_layout_sized(&f, DimText::Across(r), &PAPER, half, [None, None], None);
                 assert_eq!(!close(lay.text, vertex + middle * r), moves, "{} deg at {r}: {lay:?}", sweep / deg);
                 let rays = [Vec2::X, Vec2::from_angle(sweep)];
                 assert!(!moves || !crosses_text(&lay, half, vertex, rays), "{} deg at {r}: {lay:?}", sweep / deg);
@@ -1348,26 +1348,26 @@ mod tests {
             }
         }
         // A negative place out lays out as its size does: the arc doesn't reach round to the middle's far side.
-        let laid = |h: f64| format!("{:?}", dim_layout_sized(&narrow, DimText::Across(h), &PAPER, half, [None, None]));
+        let laid = |h: f64| format!("{:?}", dim_layout_sized(&narrow, DimText::Across(h), &PAPER, half, [None, None], None));
         assert_eq!(laid(-10.0), laid(10.0));
         // A placed text keeps its place, however narrow the angle.
         let at = Vec2::from_angle(5.0 * deg) * 10.0;
-        assert!(close(dim_layout_sized(&narrow, DimText::At(at), &PAPER, half, [None, None]).text, vertex + at));
+        assert!(close(dim_layout_sized(&narrow, DimText::At(at), &PAPER, half, [None, None], None).text, vertex + at));
         // An angle of no sweep goes beyond its arrow too.
         let zero = DimFrame::Angular { vertex: Vec2::ZERO, d0: Vec2::X, sweep: 0.0 };
-        let lay = dim_layout_sized(&zero, DimText::Across(10.0), &PAPER, half, [None, None]);
+        let lay = dim_layout_sized(&zero, DimText::Across(10.0), &PAPER, half, [None, None], None);
         assert!(close(lay.text, Vec2::new(10.0, 6.0 + 1.0 + 1.75)), "{lay:?}");
         // A box of no finite size, or a place as far out as a number goes: a finite layout. An infinite place
         // lays out as a placed text there would; one that isn't a number takes the arrow's length, as a
         // placed one does, and goes beyond.
         for (h, half) in [(10.0, Vec2::new(f64::INFINITY, f64::NAN)), (1e308, half), (f64::NAN, half)] {
-            let lay = dim_layout_sized(&narrow, DimText::Across(h), &PAPER, half, [None, None]);
+            let lay = dim_layout_sized(&narrow, DimText::Across(h), &PAPER, half, [None, None], None);
             let mut points = lay.lines.iter().flatten().chain(lay.arrows.iter().map(|(p, _)| p));
             assert!(lay.text.is_finite() && points.all(|p| p.is_finite()), "{h} {half:?}: {lay:?}");
         }
         for h in [f64::INFINITY, f64::NEG_INFINITY] {
-            let lay = dim_layout_sized(&narrow, DimText::Across(h), &PAPER, half, [None, None]);
-            let placed = dim_layout_sized(&narrow, DimText::At(Vec2::from_angle(5.0 * deg) * h), &PAPER, half, [None, None]);
+            let lay = dim_layout_sized(&narrow, DimText::Across(h), &PAPER, half, [None, None], None);
+            let placed = dim_layout_sized(&narrow, DimText::At(Vec2::from_angle(5.0 * deg) * h), &PAPER, half, [None, None], None);
             assert_eq!(format!("{lay:?}"), format!("{placed:?}"), "{h}");
         }
     }
@@ -1389,10 +1389,10 @@ mod tests {
             ];
             for f in each_kind() {
                 for (sizes, fallback) in &cases {
-                    let lay = dim_layout_sized(&f, DimText::Default, sizes, half, [None, None]);
+                    let lay = dim_layout_sized(&f, DimText::Default, sizes, half, [None, None], None);
                     assert!(finite(&lay), "{bad} in {sizes:?}, {f:?}: {lay:?}");
                     assert!(lay.extensions <= lay.lines.len(), "{bad} in {sizes:?}, {f:?}: {lay:?}");
-                    assert_eq!(lay, dim_layout_sized(&f, DimText::Default, fallback, half, [None, None]), "{bad} in {sizes:?}, {f:?}");
+                    assert_eq!(lay, dim_layout_sized(&f, DimText::Default, fallback, half, [None, None], None), "{bad} in {sizes:?}, {f:?}");
                 }
                 // A screen pixel that big makes every size too big: all fall back together.
                 assert_eq!(dim_layout(&f, None, bad, half), dim_layout(&f, None, 1.0, half), "px {bad}, {f:?}");

@@ -15,7 +15,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
-use cad_values::{Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, DimensionRole, LabelKind, ModelPoint, Resolved, ResolvedTolerance, TextPlace};
 use solidcraft_doc::drawing::flat_ref::FlatRef;
@@ -202,6 +202,8 @@ struct Piece {
     /// Whether the layout gives the arrow at its second end first: a line runs right or up whichever
     /// of its points comes first, and an angle's arc anticlockwise whichever of its lines does.
     swapped: bool,
+    /// Optional oblique extension-line direction (e.g. a projected isometric axis on axonometric views).
+    ext: Option<Vec2>,
     text: Text,
 }
 
@@ -476,11 +478,12 @@ pub(crate) fn laid_out(
         } else {
             Vec::new()
         };
-        for piece in pieces(dimension, resolved, &on, &reach, &centre_strokes, edges, &set, text, text_height_mm)? {
+        let basis = frame.basis();
+        for piece in pieces(dimension, resolved, &on, &reach, &centre_strokes, edges, &basis, turn, &set, text, text_height_mm)? {
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
             let swapped = piece.swapped;
             let half = piece.text.half;
-            let mut layout = dim_layout_sized(&piece.frame, piece.at, &sizes, half, piece.reach);
+            let mut layout = dim_layout_sized(&piece.frame, piece.at, &sizes, half, piece.reach, piece.ext);
             drawn.text(piece.text, layout.text, layout.text_dir);
             if matches!(dimension.kind, DimensionKind::Torus { .. }) && layout.extensions != 0 {
                 round_stroke = point_at_round(piece.frame, &mut layout, half, line_mm, &drawn);
@@ -770,6 +773,21 @@ fn extend_reach(anchor: Vec2, coords: LineCoords, segments: &[(Vec2, Vec2)], exi
 /// or a corner's edge (`reach`) and, from a hole's centre, past its centre mark or line
 /// (`centre_strokes`); else along a visible edge of its view in line with them (`edges`), as a length,
 /// chain or baseline dimension's do.
+/// Oblique axonometric extension axis in view-local coordinates when `direction` is `Aligned`
+/// (so the dimension line length matches the measured segment) and `turn` maps between
+/// view-local axes and `basis`'s rotated paper frame.
+///
+/// Why: `frame.basis()` already includes the view's paper rotation while `anchor_points` removes
+/// it, so the selector must run in `basis`'s frame and transform the chosen axis back. Restricting
+/// oblique extension lines to aligned measurements ensures non-aligned dimensions (horizontal,
+/// vertical, along) never collapse or distort their dimension line length.
+fn oblique_ext(basis: &Plane, turn: Turn, direction: LinearDirection, dir: Vec2) -> Option<Vec2> {
+    if direction != LinearDirection::Aligned {
+        return None;
+    }
+    cad_geom::annotation::axonometric_extension_axis(basis, turn.on(dir)).map(|ext| turn.back(ext))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pieces(
     dimension: &Dimension,
@@ -778,6 +796,8 @@ fn pieces(
     reach: &[Vec<(Vec2, Vec2)>; 2],
     centre_strokes: &[(Vec2, Vec2)],
     edges: Edges<'_>,
+    basis: &Plane,
+    turn: Turn,
     set: &impl Fn(Option<&str>) -> Text,
     text: &dyn Fn() -> Text,
     cap_mm: f64,
@@ -786,27 +806,36 @@ fn pieces(
     match (&dimension.kind, on) {
         (DimensionKind::Linear { a: a_ref, b: b_ref, direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
+            let ext = oblique_ext(basis, turn, *direction, coords.unit);
             // A rim seen edge-on or a corner's edge (#31612), past a hole's centre mark, else a
-            // visible edge in line (#32542).
+            // visible edge in line (#32542). On axonometric views with oblique extension lines,
+            // reach along visible edges in line with the oblique extension axis.
             let is_centre = |p: &ModelPoint| matches!(p, ModelPoint::Body(bp) if bp.centre);
             let for_end = |anchor: Vec2, point: &ModelPoint, segs: &[(Vec2, Vec2)]| {
+                if let Some(ext_axis) = ext {
+                    return edges.reach(anchor, ext_axis);
+                }
                 let r = extend_reach(anchor, coords, segs, None);
                 let r = if is_centre(point) { extend_reach(anchor, coords, centre_strokes, r) } else { r };
                 r.or_else(|| square_reach(&coords, edges.reach(anchor, coords.normal)))
             };
             let reach = [for_end(a, a_ref, &reach[0]), for_end(b, b_ref, &reach[1])];
-            Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
+            Some(vec![Piece { reach, ..linear(a, b, coords, ext, offset, place, text()) }])
         }
         // A flat's bend line is reached past the flat's outline ([`flat_reach`]).
         (DimensionKind::FlatDistance { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
             let reach = [reach[0].first().copied(), reach[1].first().copied()];
-            Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
+            Some(vec![Piece { reach, ..linear(a, b, coords, None, offset, place, text()) }])
         }
         (DimensionKind::Length { direction, .. } | DimensionKind::FlatLength { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
-            let reach = [a, b].map(|p| square_reach(&coords, edges.reach(p, coords.normal)));
-            Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
+            let ext = oblique_ext(basis, turn, *direction, coords.unit);
+            let reach = [a, b].map(|p| match ext {
+                Some(ext_axis) => edges.reach(p, ext_axis),
+                None => square_reach(&coords, edges.reach(p, coords.normal)),
+            });
+            Some(vec![Piece { reach, ..linear(a, b, coords, ext, offset, place, text()) }])
         }
         (DimensionKind::Angle { other_side, .. }, &[a0, a1, b0, b1]) => Some(vec![angular([a0, a1], [b0, b1], *other_side, offset, place, text())?]),
         // As an angle's, between its silhouettes running out from the apex, whatever its size: the
@@ -817,8 +846,10 @@ fn pieces(
         (DimensionKind::Radial { diameter, .. } | DimensionKind::FlatRadial { diameter, .. }, &[centre, start, mid, end]) => {
             Some(vec![radial(centre, [start, mid, end], *diameter, offset, place, text())?])
         }
-        (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, offset, resolved, edges, set),
-        (DimensionKind::Baseline { direction, .. }, points) => baseline(points, *direction, offset, resolved, edges, set, stack_mm_for(cap_mm)),
+        (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, basis, turn, offset, resolved, edges, set),
+        (DimensionKind::Baseline { direction, .. }, points) => {
+            baseline(points, *direction, basis, turn, offset, resolved, edges, set, stack_mm_for(cap_mm))
+        }
         // As a circle's or an arc's, on the arc of its contour it reads on.
         (DimensionKind::Sphere { .. }, &[centre, start, mid, end]) => {
             let diameter = resolved.label == Some(LabelKind::SphericalDiameter);
@@ -826,9 +857,11 @@ fn pieces(
         }
         // The tube's circle on the view, as an arc's radius.
         (DimensionKind::Torus { .. }, &[centre, start, mid, end]) => Some(vec![radial(centre, [start, mid, end], false, offset, place, text())?]),
-        (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1]) => across([a0, a1], [b0, b1], LinearDirection::Aligned, offset, place, text()),
+        (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1]) => {
+            across([a0, a1], [b0, b1], LinearDirection::Aligned, basis, turn, offset, place, text())
+        }
         (DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. }, &[a0, a1, b0, b1]) => {
-            across([a0, a1], [b0, b1], *direction, offset, place, text())
+            across([a0, a1], [b0, b1], *direction, basis, turn, offset, place, text())
         }
         _ => None,
     }
@@ -933,6 +966,7 @@ pub(crate) fn dragged_with(
         Drag::Line(p) => Drag::Line(turn.back(p)),
     };
     let (offset, place) = (dimension.offset_mm, dimension.text);
+    let basis = frame.basis();
     match (&dimension.kind, on.as_slice(), drag) {
         (
             DimensionKind::Linear { direction, .. }
@@ -943,13 +977,14 @@ pub(crate) fn dragged_with(
             _,
         ) => {
             let coords = LineCoords::forward(*direction, b - a).ok_or(NotDragged::NoPlace)?;
-            linear_dragged(a, b, coords, place, &sizes, drag, half)
+            let ext = oblique_ext(&basis, turn, *direction, coords.unit);
+            linear_dragged(a, b, coords, ext, place, &sizes, drag, half)
         }
         (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1], _) => {
-            across_dragged([a0, a1], [b0, b1], LinearDirection::Aligned, place, &sizes, drag, half)
+            across_dragged([a0, a1], [b0, b1], LinearDirection::Aligned, &basis, turn, place, &sizes, drag, half)
         }
         (DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. }, &[a0, a1, b0, b1], _) => {
-            across_dragged([a0, a1], [b0, b1], *direction, place, &sizes, drag, half)
+            across_dragged([a0, a1], [b0, b1], *direction, &basis, turn, place, &sizes, drag, half)
         }
         (DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. }, _, Drag::Text(_)) => {
             Err(NotDragged::MemberTexts)
@@ -1000,10 +1035,12 @@ pub(crate) fn dragged_with(
 
 /// A line from `a` to `b` along `coords` ([`linear`]) dragged: through a line point, or with its text's
 /// centre on a text point, as far across as it is less the lift above the line the layout gives a text.
+#[allow(clippy::too_many_arguments)]
 fn linear_dragged(
     a: Vec2,
     b: Vec2,
     coords: LineCoords,
+    ext: Option<Vec2>,
     place: TextPlace,
     sizes: &DimSizes,
     drag: Drag,
@@ -1014,7 +1051,7 @@ fn linear_dragged(
         Drag::Line(p) => (encode_text(&frame, p).y, place),
         Drag::Text(p) => {
             // The layout's own lift ([`dim_layout_sized`]), read from a text placed on the line's middle.
-            let lift = dim_layout_sized(&frame, DimText::At(Vec2::ZERO), sizes, half()?, [None, None]).text - (a + b) * 0.5;
+            let lift = dim_layout_sized(&frame, DimText::At(Vec2::ZERO), sizes, half()?, [None, None], ext).text - (a + b) * 0.5;
             (encode_text(&frame, p - lift).y, TextPlace::At([p.x, p.y]))
         }
     })
@@ -1022,10 +1059,13 @@ fn linear_dragged(
 
 /// A line across two silhouettes or faces ([`across`]) dragged: on the side whose ends give an offset of
 /// that side's sign, as the layout picks the ends by the sign. Between them no offset draws it.
+#[allow(clippy::too_many_arguments)]
 fn across_dragged(
     a: [Vec2; 2],
     b: [Vec2; 2],
     direction: LinearDirection,
+    basis: &Plane,
+    turn: Turn,
     place: TextPlace,
     sizes: &DimSizes,
     drag: Drag,
@@ -1033,7 +1073,9 @@ fn across_dragged(
 ) -> Result<(f64, TextPlace), NotDragged> {
     let between = |side| {
         let (p, q, coords) = across_ends(a, b, direction, side).ok_or(NotDragged::NoPlace)?;
-        linear_dragged(p, q, coords, place, sizes, drag, half)
+        let aligned = coords.across(q - p).abs() <= 1e-5 * q.dist(p);
+        let ext = aligned.then(|| oblique_ext(basis, turn, direction, coords.unit)).flatten();
+        linear_dragged(p, q, coords, ext, place, sizes, drag, half)
     };
     on_its_side(between, NotDragged::BetweenEnds)
 }
@@ -1079,7 +1121,8 @@ fn turn_piece(turn: Turn, rotation: f64, piece: Piece) -> Piece {
         (_, at) => at,
     };
     let reach = piece.reach.map(|seg| seg.map(|(a, b)| (turn.on(a), turn.on(b))));
-    Piece { frame, at, reach, ..piece }
+    let ext = piece.ext.map(|e| turn.on(e));
+    Piece { frame, at, reach, ext, ..piece }
 }
 
 /// A view's turn on paper about its centre, as its picture is turned
@@ -1135,11 +1178,15 @@ impl Turn {
     }
 }
 
-/// A line from `a` to `b` along `coords`, `across` from their middle. Its text is at its `place`, or
-/// in the middle when it fits there, or else beyond an arrow ([`DimText::Across`]).
-fn linear(a: Vec2, b: Vec2, coords: LineCoords, across: f64, place: &TextPlace, text: Text) -> Piece {
-    let at = at_of(place).map_or(DimText::Across(across), |at| DimText::At(Vec2::new(coords.along(at - (a + b) * 0.5), across)));
-    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, reach: [None, None], swapped: coords.along(b - a) < 0.0, text }
+/// A line from `a` to `b` along `coords`, `across` from their middle, with optional oblique
+/// extension direction `ext`. Its text is at its `place`, or in the middle when it fits there, or
+/// else beyond an arrow ([`DimText::Across`]).
+fn linear(a: Vec2, b: Vec2, coords: LineCoords, ext: Option<Vec2>, across: f64, place: &TextPlace, text: Text) -> Piece {
+    let at = at_of(place).map_or(DimText::Across(across), |at| {
+        let along = cad_geom::annotation::oblique_along_offset(a, b, coords.unit, ext, at, across);
+        DimText::At(Vec2::new(along, across))
+    });
+    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, reach: [None, None], swapped: coords.along(b - a) < 0.0, ext, text }
 }
 
 /// `reach` when it runs square to the line `coords` measures along, so the extension line from a
@@ -1154,17 +1201,20 @@ fn square_reach(coords: &LineCoords, reach: Option<(Vec2, Vec2)>) -> Option<(Vec
 
 /// A line from `a` to `b` along `coords`, `across` from their middle, with its text in the middle
 /// whether it fits there or not: a set's member, whose texts beside each other need a rule of their own.
-fn centred(a: Vec2, b: Vec2, coords: LineCoords, across: f64, text: Text) -> Piece {
+fn centred(a: Vec2, b: Vec2, coords: LineCoords, ext: Option<Vec2>, across: f64, text: Text) -> Piece {
     let at = DimText::At(Vec2::new(0.0, across));
-    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, reach: [None, None], swapped: coords.along(b - a) < 0.0, text }
+    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, reach: [None, None], swapped: coords.along(b - a) < 0.0, ext, text }
 }
 
 /// A chain's members, each a line from one point to the next, all on one line `offset` from the
 /// middle of the chain's two ends, each member's text set by `set`. Each point's extension line
 /// starts past a visible edge in line with it (`edges`), as a linear dimension's does.
+#[allow(clippy::too_many_arguments)]
 fn chain(
     points: &[Vec2],
     direction: LinearDirection,
+    basis: &Plane,
+    turn: Turn,
     offset: f64,
     resolved: &Resolved,
     edges: Edges<'_>,
@@ -1172,13 +1222,21 @@ fn chain(
 ) -> Option<Vec<Piece>> {
     let (first, last) = (*points.first()?, *points.last()?);
     let coords = LineCoords::forward(direction, last - first)?;
+    let collinear = points.iter().all(|p| coords.across(*p - first).abs() <= EPS);
+    let ext = collinear.then(|| oblique_ext(basis, turn, direction, coords.unit)).flatten();
     let line = coords.across((first + last) * 0.5) + offset;
     // Each point's once: neighbouring members share the point between them.
-    let reach: Vec<Option<(Vec2, Vec2)>> = points.iter().map(|p| square_reach(&coords, edges.reach(*p, coords.normal))).collect();
+    let reach: Vec<Option<(Vec2, Vec2)>> = points
+        .iter()
+        .map(|p| match ext {
+            Some(ext_axis) => edges.reach(*p, ext_axis),
+            None => square_reach(&coords, edges.reach(*p, coords.normal)),
+        })
+        .collect();
     let member = |(i, (a, b)): (usize, (&Vec2, &Vec2))| {
         let text = resolved.members.get(i).map(|m| m.text.as_str());
         let ends = [reach.get(i).copied().flatten(), reach.get(i + 1).copied().flatten()];
-        Piece { reach: ends, ..centred(*a, *b, coords, line - coords.across((*a + *b) * 0.5), set(text)) }
+        Piece { reach: ends, ..centred(*a, *b, coords, ext, line - coords.across((*a + *b) * 0.5), set(text)) }
     };
     Some(points.iter().zip(points.iter().skip(1)).enumerate().map(member).collect())
 }
@@ -1187,9 +1245,12 @@ fn chain(
 /// `stack_mm` apart, nearest target first, from `offset` past the outermost point on its side, so
 /// every line clears what it measures. Targets that read the same keep their order. Each point's
 /// extension line starts past a visible edge in line with it (`edges`), as a linear dimension's does.
+#[allow(clippy::too_many_arguments)]
 fn baseline(
     points: &[Vec2],
     direction: LinearDirection,
+    basis: &Plane,
+    turn: Turn,
     offset: f64,
     resolved: &Resolved,
     edges: Edges<'_>,
@@ -1198,19 +1259,24 @@ fn baseline(
 ) -> Option<Vec<Piece>> {
     let (origin, targets) = points.split_first()?;
     let coords = set_coords(points, direction)?;
+    let collinear = targets.iter().all(|p| coords.across(*p - *origin).abs() <= EPS);
+    let ext = collinear.then(|| oblique_ext(basis, turn, direction, coords.unit)).flatten();
     let side = side_of(offset);
     let outer = coords.reach(points, side);
     let value = |i: usize| resolved.members.get(i).map_or(0.0, |m| m.measured.value);
     let mut nearest_first: Vec<usize> = (0..targets.len()).collect();
     nearest_first.sort_by(|a, b| value(*a).total_cmp(&value(*b)));
-    let reach = |p: Vec2| square_reach(&coords, edges.reach(p, coords.normal));
+    let reach = |p: Vec2| match ext {
+        Some(ext_axis) => edges.reach(p, ext_axis),
+        None => square_reach(&coords, edges.reach(p, coords.normal)),
+    };
     // The origin's once: every member starts from it.
     let from_origin = reach(*origin);
     let member = |(k, i): (usize, usize)| {
         let target = *targets.get(i)?;
         let line = outer + offset + side * stack_mm * k as f64;
         let text = resolved.members.get(i).map(|m| m.text.as_str());
-        let piece = centred(*origin, target, coords, line - coords.across((*origin + target) * 0.5), set(text));
+        let piece = centred(*origin, target, coords, ext, line - coords.across((*origin + target) * 0.5), set(text));
         Some(Piece { reach: [from_origin, reach(target)], ..piece })
     };
     nearest_first.into_iter().enumerate().map(member).collect()
@@ -1427,9 +1493,21 @@ pub(crate) fn face_end_clearance(
 
 /// A line between two silhouettes or faces, each from one end to the other, at the ends on the side `offset`
 /// is on, so a positive one clears what it measures. `Aligned` runs straight across them.
-fn across(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, offset: f64, place: &TextPlace, text: Text) -> Option<Vec<Piece>> {
+#[allow(clippy::too_many_arguments)]
+fn across(
+    a: [Vec2; 2],
+    b: [Vec2; 2],
+    direction: LinearDirection,
+    basis: &Plane,
+    turn: Turn,
+    offset: f64,
+    place: &TextPlace,
+    text: Text,
+) -> Option<Vec<Piece>> {
     let (p, q, coords) = across_ends(a, b, direction, side_of(offset))?;
-    Some(vec![linear(p, q, coords, offset, place, text)])
+    let aligned = coords.across(q - p).abs() <= 1e-5 * q.dist(p);
+    let ext = aligned.then(|| oblique_ext(basis, turn, direction, coords.unit)).flatten();
+    Some(vec![linear(p, q, coords, ext, offset, place, text)])
 }
 
 /// The ends a line across two silhouettes or faces (each from one end to the other) runs between: on
@@ -1475,7 +1553,7 @@ fn angular(a: [Vec2; 2], b: [Vec2; 2], other_side: bool, offset: f64, place: &Te
     // A place with no direction from the vertex (on it) gives none: the text goes as an unplaced one.
     let towards = at_of(place).and_then(|at| (at - vertex).normalized());
     let at = towards.map_or(DimText::Across(offset.abs()), |u| DimText::At(u * offset.abs()));
-    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach: [None, None], swapped: cross < 0.0, text })
+    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach: [None, None], swapped: cross < 0.0, ext: None, text })
 }
 
 /// A circle's or an arc's radius or diameter, from its centre and the arc's start, middle and end,
@@ -1499,6 +1577,7 @@ fn radial(centre: Vec2, arc: [Vec2; 3], diameter: bool, offset: f64, place: &Tex
         at: DimText::At(towards * (radius + offset).max(0.0)),
         reach: [None, None],
         swapped: false,
+        ext: None,
         text,
     })
 }
