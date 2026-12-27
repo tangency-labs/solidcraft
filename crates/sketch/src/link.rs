@@ -507,9 +507,10 @@ pub struct Link {
     /// the order they had among themselves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curve_edges: Vec<String>,
-    /// Complete single-loop boundary saved before exact whole-body projection. Only the
-    /// design-format migration sets this: downstream curve picks keep naming this source's
-    /// entire region when rebuilding the projection changes its curves and identifiers.
+    /// Complete single-loop boundary saved before exact whole-body projection. The
+    /// design-format migration sets this, and a body's section that was several curves and is
+    /// read as one: downstream curve picks keep naming this source's entire region when
+    /// rebuilding the projection changes its curves and identifiers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profile_boundary: Vec<String>,
     /// Automatically projected borders owned by a durable sketch face attachment.
@@ -2369,6 +2370,7 @@ impl Sketch {
         if let Some(pairs) = by_face {
             identities = pairs;
         }
+        let outline = self.outline_read_in_one(id, geom.len());
         let (update, read) = self.update_link_read_checked(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked)?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
@@ -2378,7 +2380,33 @@ impl Sketch {
         if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
             link.curve_edges = if keep { edges } else { Vec::new() };
         }
+        if let Some(outline) = outline
+            && !self.curves.iter().any(|c| outline.contains(&c.id))
+            && let Some(link) = self.links.iter_mut().find(|l| l.id == id)
+        {
+            link.profile_boundary = outline;
+        }
         Ok(update)
+    }
+
+    /// The curves of a body's section (link `id`) where they are one closed outline and nothing
+    /// else, and the fresh reading holds the section in one piece: solidcore gave a cone's
+    /// section as two splines, scx gives the ellipse. A region picked by those curves is then
+    /// the whole section, whatever its curve is now ([`Link::profile_boundary`]).
+    fn outline_read_in_one(&self, id: &str, pieces: usize) -> Option<Vec<String>> {
+        let link = self.link(id)?;
+        let sections = link.kind == LinkKind::Intersect && matches!(link.source, LinkSource::Body { .. });
+        if pieces != 1 || !sections || link.lost || !link.profile_boundary.is_empty() {
+            return None;
+        }
+        let mut held: Vec<String> = self.link_curves(id).into_iter().filter_map(|c| Some(self.curves.get(c)?.id.clone())).collect();
+        if held.len() < 2 {
+            return None;
+        }
+        held.sort();
+        let search = crate::find_profiles_checked(self);
+        let whole = |p: &crate::Profile| p.whole_curve_boundaries().is_some_and(|(outer, holes)| outer == held && holes.is_empty());
+        (!search.incomplete && search.profiles.iter().any(whole)).then_some(held)
     }
 
     /// Link `id` made again from `geom`, a fresh reading of its source, with new points and

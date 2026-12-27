@@ -43520,7 +43520,7 @@ fn eval_feature_kind(
             }
             let (result, achieved, removed_degenerate) = kernel::reduce_mesh_with_cleanup(&source.body, target).map_err(|error| match error {
                 // The kernel says only that there is a bad edge: say how many, and where to look (#36617).
-                kernel::KernelError::Invalid(why) if why.contains("inconsistently wound edge") => {
+                kernel::KernelError::Invalid(why) if why.contains("more than two triangles use it") || why.contains("runs a shared edge") => {
                     match solidcraft_feature_mesh_fit::bad_edges::bad_edges(positions, triangles) {
                         Some(bad) => DocError::Invalid(format!("the mesh can't be reduced: {bad}")),
                         None => kernel::KernelError::Invalid(why).into(),

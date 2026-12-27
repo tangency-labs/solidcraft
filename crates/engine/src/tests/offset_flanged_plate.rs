@@ -479,6 +479,11 @@ fn a_lost_bore_is_seen_where_another_holes_outline_makes_up_for_it() {
 }
 
 /// The same lug, saved by the SolidCraft 0.70.0 release: it rebuilds as saved, bore and all.
+///
+/// Test change (r46, behaviour decision 169): 0.70.0 left the corner round to be cut by the side, 20876.98991 mm³,
+/// and here it follows the side, 20822.70111 mm³ by the integral of the test above. So the lug opens as
+/// saved, the message says that it came out differently, and Undo shows it with the round moved. The bore
+/// is in both volumes.
 #[test]
 fn a_lug_saved_with_its_bore_keeps_it() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/lug-side-in-keeps-its-bore-0.70.0.sc");
@@ -486,10 +491,13 @@ fn a_lug_saved_with_its_bore_keeps_it() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!(s.recheck.is_some(), "the saved body is shown and its rebuild waits");
     let said = s.settle_recheck(true).join(" ");
-    assert!(s.recheck.is_none() && !said.contains("differently"), "{said}");
-    assert!(s.kept_as_saved().is_empty(), "the body shown is the rebuilt one");
+    assert!(s.recheck.is_none() && said.contains("Lug came out differently"), "{said}");
     let (volume, _) = sheet(&mut s);
-    assert!((volume - 20876.989907).abs() < 1e-3, "{volume}");
+    assert!((volume - 20_876.989_907).abs() < 1e-3, "kept as saved: {volume}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let (volume, _) = sheet(&mut s);
+    assert!((volume - 20_822.701_11).abs() < 1e-4, "the rebuild: {volume}");
 }
 
 /// A lug like these whose tip is cut at the first try, with the bore and the hole there: the

@@ -9197,6 +9197,9 @@ fn a_cut_by_a_floor_leaning_a_hair_against_a_cylinder_s_axis_builds() {
 /// was laid along that rim, a kink the check refused. The block loses the part of the ball with
 /// x > h and y > k: pi r^3 / 3 - (h + k) pi r^2 / 2 + 2 r h k, less terms in h^3 and k^3 under
 /// 1e-10 mm^3.
+///
+/// Test change (r46): 7 faces. scx's ball has no seam, so the part of it with x > h and y > k, one
+/// connected piece, is one face beside the block's six sides, as it is with a corner 3 mm from its centre.
 #[test]
 fn a_tilted_ball_is_cut_out_of_a_block_with_a_corner_beside_its_centre() {
     for (r, h, k, tilt) in [(20.0_f64, 0.00006_f64, -0.0000015_f64, 45), (50.0, -0.00006, -0.0000025, 30), (100.0, 0.0003, -0.0000025, 45)] {
@@ -9217,9 +9220,8 @@ fn a_tilted_ball_is_cut_out_of_a_block_with_a_corner_beside_its_centre() {
         assert_eq!(state.bodies.len(), 1, "{case}");
         let body = &state.bodies[0].body;
         assert!(body.validity().is_empty(), "{case}: {:?}", body.validity());
-        // The block's six sides, and the ball's part in two pieces that meet at the ball's seam, as
-        // with a corner 3 mm from its centre.
-        assert_eq!(body.face_count(), 8, "{case}");
+        // The block's six sides, and the ball's part.
+        assert_eq!(body.face_count(), 7, "{case}");
         let pi = std::f64::consts::PI;
         let r3 = r * r * r;
         let want = 16.0 * r3 - (pi * r3 / 3.0 - (h + k) * pi * r * r / 2.0 + 2.0 * r * h * k);

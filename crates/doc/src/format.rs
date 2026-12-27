@@ -4657,13 +4657,14 @@ mod tests {
         // `former_names::tests::a_large_design_has_its_chamfers_marked_by_who_saved_it`. The two that follow former numbers open such a
         // design in `former_names::tests::a_large_design_has_its_former_numbers_followed`; the fourth
         // leaves every design past format 88, so any the last release saved, before it builds any of it.
+        // They are pending here, so they come after all of main's: since 0.74.0 `pattern-combine-names` is in format 103.
         assert_eq!(
             on_text,
             [
                 "patch-3d-loop-arc-names",
+                "pattern-combine-names",
                 "chamfer-one-plane",
                 "exact-piece-numbers",
-                "pattern-combine-names",
                 "pole-edge-numbers",
                 "tied-profile-order"
             ],

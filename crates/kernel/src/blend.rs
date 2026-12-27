@@ -2218,7 +2218,10 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fi
         return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     if !of_its_own(first) {
-        return crate::scx::ops::blend::chamfer_sides(body, edges, d1, side, first.flip);
+        return match directions_by_up(body, edges, first.flip, false) {
+            Some(firsts) => crate::scx::ops::blend::chamfer_sides_each_along(body, edges, d1, side, &firsts),
+            None => crate::scx::ops::blend::chamfer_sides(body, edges, d1, side, first.flip),
+        };
     }
     match first_directions(body, edges, first) {
         Some(firsts) => crate::scx::ops::blend::chamfer_sides_each_along(body, edges, d1, side, &firsts),
@@ -2352,6 +2355,68 @@ fn first_directions(body: &Body, edges: &[Vec3], first: FirstFace) -> Option<Vec
     picked.iter().map(|e| once.iter().position(|g| g == e).and_then(|i| firsts.get(i).copied())).collect()
 }
 
+/// The direction each of `edges` is chamfered along by [`chamfer_sides`] on `body` where no
+/// direction or surface is named: up, (0, 0, 1), or down with `flip`, where that alone finds the
+/// edge's first face, and the face's own normal ([`face_singled_out`]) where it does not. Up does
+/// not tell the two faces of an upright edge apart: a tie takes the edge's first face
+/// (`scx_blend::edge_faces_along`), kept on one side along a tangent chain and across a face that
+/// tied edges share (`scx_blend::sides_kept_along_chains`, #24995, #25844), and with `flip` the
+/// edge's other face, so `flip` swaps the two distances there too.
+///
+/// With `normals`, every edge is asked along its face's normal. `None` where up (down) finds every
+/// face and `normals` is off, and where the faces cannot be told (a mesh body, picks that do not
+/// each take an edge, a face its normal does not single out with `normals`).
+fn directions_by_up(body: &Body, edges: &[Vec3], flip: bool, normals: bool) -> Option<Vec<Vec3>> {
+    let (picked, _) = crate::scx::ops::blend::picked_edges(body, edges).ok()?;
+    if picked.len() != edges.len() {
+        return None;
+    }
+    let mut once: Vec<usize> = Vec::with_capacity(picked.len());
+    for &e in &picked {
+        if !once.contains(&e) {
+            once.push(e);
+        }
+    }
+    let brep = body.scx().ok()?;
+    let mut leans: Vec<(EdgeId, [(FaceId, f64); 2])> = Vec::with_capacity(once.len());
+    for &e in &once {
+        let id = body.edge_id(e).ok()?;
+        let [(f0, l0), (f1, l1)] = crate::scx::with_cx(|cx| {
+            let mut budget = cx.budget();
+            scx_blend::edge_faces_along(brep, id, to_scx(Vec3::new(0.0, 0.0, 1.0)), &mut budget, cx.stop)
+        })
+        .ok()?;
+        // Alike but for rounding is a tie, as where the chamfer itself chooses.
+        let apart = (l1 - l0).abs() > LEANS_APART;
+        leans.push((id, [(f0, l0), (f1, if apart { l1 } else { l0 })]));
+    }
+    let kept = scx_blend::sides_kept_along_chains(brep, &leans).ok()?;
+    let up = Vec3::new(0.0, 0.0, if flip { -1.0 } else { 1.0 });
+    let mut by_up_alone = true;
+    let mut firsts = Vec::with_capacity(once.len());
+    for ((&e, &(_, [(f0, l0), (f1, l1)])), &unflipped) in once.iter().zip(&leans).zip(&kept) {
+        let leaning = if l1 > l0 { f1 } else { f0 };
+        if !normals && unflipped == leaning && !(flip && l0 == l1) {
+            firsts.push(up);
+            continue;
+        }
+        let other = if unflipped == f0 { f1 } else { f0 };
+        let face = if flip { other } else { unflipped };
+        match body.face_index(face).and_then(|face| face_singled_out(body, e, face)) {
+            Some(n) => {
+                by_up_alone = false;
+                firsts.push(n);
+            }
+            None if !normals => firsts.push(up),
+            None => return None,
+        }
+    }
+    if by_up_alone && !normals {
+        return None;
+    }
+    picked.iter().map(|e| once.iter().position(|g| g == e).and_then(|i| firsts.get(i).copied())).collect()
+}
+
 /// The outward unit normal of `face`, one of the two faces of the edge `e`, at the middle of the
 /// edge, where that face leans clearly more along it than the other ([`LEANS_APART`]), so that a
 /// chamfer asked along it takes that face on any body; `None` otherwise and where it cannot be told.
@@ -2458,11 +2523,8 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
     // Each step is on another body than the one before, so each edge keeps the first face it has
     // on `body`, by that face's normal there. Deliberate: where it cannot be told, scx's refusal
     // stands.
-    let firsts: Option<Vec<Vec3>> = if of_its_own(first) {
-        first_directions(body, edges, first)
-    } else {
-        edges.iter().map(|&pick| first_face_normal(body, pick, first)).collect()
-    };
+    let firsts: Option<Vec<Vec3>> =
+        if of_its_own(first) { first_directions(body, edges, first) } else { directions_by_up(body, edges, first.flip, true) };
     let Some(firsts) = firsts else { return Err(refused) };
     match chamfer_sides_carried(refused, body, edges, d1, side, &firsts) {
         Err(e) if edges.len() > 1 && may_carry(&e) => or_refused(e, || {
@@ -2533,9 +2595,7 @@ fn second_face_first(l0: f64, l1: f64) -> Option<bool> {
 }
 
 /// The outward unit normal, at the middle of the edge `pick` takes, of the face [`chamfer_sides`]
-/// gives its first distance on `body`: the edge's two faces and how far each leans along up (down
-/// with `flip`) are scx's (`scx_blend::edge_faces_along`), for the choice
-/// ([`second_face_first`]), and so is the chosen face's normal there.
+/// gives its first distance on `body` ([`directions_by_up`], for this edge alone).
 ///
 /// `None` where the edge, its faces or the choice cannot be told (a mesh body, an edge not
 /// between two faces, leans that rounding decides), and where the two faces do not lean clearly
@@ -2546,34 +2606,14 @@ fn first_face_normal(body: &Body, pick: Vec3, first: impl Into<FirstFace>) -> Op
     if of_its_own(first) {
         return first_directions(body, &[pick], first)?.first().copied();
     }
-    let flip = first.flip;
     let (picked, _) = crate::scx::ops::blend::picked_edges(body, &[pick]).ok()?;
     let [e] = picked.as_slice() else { return None };
-    let id = body.edge_id(*e).ok()?;
-    let brep = body.scx().ok()?;
-    let leans = |dir: Vec3| {
-        crate::scx::with_cx(|cx| {
-            let mut budget = cx.budget();
-            scx_blend::edge_faces_along(brep, id, to_scx(dir), &mut budget, cx.stop)
-        })
-        .ok()
-    };
-    let [(f0, l0), (f1, l1)] = leans(Vec3::new(0.0, 0.0, if flip { -1.0 } else { 1.0 }))?;
+    let [(f0, l0), (f1, l1)] = leans_along(body, *e, Vec3::new(0.0, 0.0, 1.0))?;
     if f0 == f1 {
         return None;
     }
-    let second = second_face_first(l0, l1)?;
-    let first = if second { f1 } else { f0 };
-    let middle = scx_bodyq::edge_middle(brep, id)?;
-    let n = crate::scx::with_cx(|cx| {
-        let mut budget = cx.budget();
-        let on = scx_bodyq::face_uv(brep, first, middle, &mut budget, cx.stop).ok()?;
-        scx_bodyq::outward_normal(brep, first, on.uv).ok().flatten()
-    })
-    .map(of_scx)?
-    .normalized()?;
-    let [(_, a), (_, b)] = leans(n)?;
-    (a != b && second_face_first(a, b)? == second).then_some(n)
+    second_face_first(l0, l1)?;
+    directions_by_up(body, &[pick], first.flip, true)?.first().copied()
 }
 
 /// The edge each pick takes, as a blend takes it (an index in the body's edge order, the order
@@ -3506,7 +3546,7 @@ mod tests {
                 for at in [[foot, rim], [rim, foot]] {
                     for d in [2.05, 2.25] {
                         let out = chamfer_carrying_face(&wide, &at, d);
-                        if !matches!(out, Err(KernelError::TooLarge(_))) {
+                        if !out.as_ref().is_err_and(|e| matches!(e.peeled(), KernelError::TooLarge(_))) {
                             wrong.push(format!("{name} {s}, {at:?}, {d}: {:?}", out.map(|b| crate::measure(&b).unwrap().volume)));
                         }
                     }
@@ -3542,9 +3582,9 @@ mod tests {
             assert!((got - 9437.5).abs() < 1e-6, "{at:?}: {got}");
             for d in [2.5, 3.5] {
                 let equal = chamfer_carrying_face(&block(4.0), &at, d);
-                assert!(matches!(equal, Err(KernelError::TooLarge(_))), "{at:?}, {d}: {:?}", equal.as_ref().err());
+                assert!(equal.as_ref().is_err_and(|e| matches!(e.peeled(), KernelError::TooLarge(_))), "{at:?}, {d}: {:?}", equal.as_ref().err());
                 let two = chamfer_sides_carrying_face(&block(4.0), &at, 1.5, ChamferSide::Distance(d), false);
-                assert!(matches!(two, Err(KernelError::TooLarge(_))), "{at:?}, 1.5 by {d}: {:?}", two.as_ref().err());
+                assert!(two.as_ref().is_err_and(|e| matches!(e.peeled(), KernelError::TooLarge(_))), "{at:?}, 1.5 by {d}: {:?}", two.as_ref().err());
             }
         }
     }
@@ -4193,22 +4233,31 @@ mod tests {
     /// A box's four upright edges, each between two upright faces that lean alike along up and
     /// down: on each, for either `flip`, the face found to be first is the one the plain chamfer
     /// gives the first distance (the chamfer asked along its normal is the plain body), and round the box it
-    /// is a face across x on some edges and a face across y on others.
+    /// is a face across x on some edges and a face across y on others. `flip` gives the first distance
+    /// to the edge's other face there too: the 2 and the 3 change places.
     #[test]
     fn the_first_face_of_an_upright_edge_is_the_one_the_plain_chamfer_takes() {
         let body = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let bytes = |b: &Body| crate::encode_native_body(b).unwrap();
         let mut across_x = 0;
         for edge in [Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 0.0, 15.0), Vec3::new(10.0, 20.0, 15.0), Vec3::new(0.0, 20.0, 15.0)] {
+            let mut two_along_x = Vec::new();
             for flip in [false, true] {
                 let plain = chamfer_sides(&body, &[edge], 2.0, ChamferSide::Distance(3.0), flip).unwrap();
+                let into = |x: f64, y: f64| {
+                    let (dx, dy) = (if edge.x > 5.0 { -x } else { x }, if edge.y > 10.0 { -y } else { y });
+                    has_vertex(&plain, Vec3::new(edge.x + dx, edge.y, 0.0), 1e-9) && has_vertex(&plain, Vec3::new(edge.x, edge.y + dy, 0.0), 1e-9)
+                };
+                assert!(into(2.0, 3.0) != into(3.0, 2.0), "{edge:?} flip {flip}");
+                two_along_x.push(into(2.0, 3.0));
                 let first = first_face_normal(&body, edge, flip).expect("the first face");
                 let along = crate::scx::ops::blend::chamfer_sides_along(&body, &[edge], 2.0, ChamferSide::Distance(3.0), first).unwrap();
                 assert_eq!(bytes(&along), bytes(&plain), "{edge:?} flip {flip}");
                 across_x += usize::from(first.x != 0.0);
             }
+            assert_ne!(two_along_x.first(), two_along_x.last(), "{edge:?}: flip swaps the distances");
         }
-        assert_eq!(across_x, 4, "two of the four edges, for either flip");
+        assert_eq!(across_x, 4, "one of each edge's two flips");
     }
 
     /// (#25844) A two-distance chamfer on two symmetric upright edges sharing the front face of a

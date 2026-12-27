@@ -1027,31 +1027,39 @@ fn ring_in_a_bore() -> Session {
 /// A pair the solid search gave up on is measured on its triangles for the rest of the sweep. It
 /// was searched again at every position, which made the sweep several times as long for the same
 /// gaps.
+///
+/// Test change (r46): scx proves the ring's gap in its bore, 12.4 - 10 - 2 = 0.4 mm, at every place, so that
+/// pair is never given up on. The pair here is a shaft of radius 14.9 in a bore of 15, a gap of 0.1 mm, which is
+/// searched too long from where the shaft's end is flush with the tube's (at 35 mm).
 #[test]
 fn a_sweep_gives_up_the_solid_search_of_a_pair_once() {
     use crate::cmd::motion::contact_sweep::counts;
-    let mut s = ring_in_a_bore();
-    counts::take_solid_run_outs();
-    let r = run(&mut s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": 5, "step": 1, "report_gaps": true}));
-    assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
-    assert!(r["stopped_by"].is_null() && r["gap_method"] == "mesh", "{r}");
-    let samples = r["samples"].as_array().unwrap();
-    assert_eq!(samples.len(), 6, "{r}");
-    let error = num(&r["gap_tolerance_mm"]);
-    assert!((0.0..0.2).contains(&error), "{r}");
-    for sample in samples {
-        assert!((num(&sample["min_gap_mm"]) - 0.4).abs() <= error, "{sample}: gap 0.4, reported error {error}");
+    for (mut s, to, gap, given_up) in [(ring_in_a_bore(), 5, 0.4, 0), (shaft_in_tube(15.0, 14.9), 40, 0.1, 1)] {
+        counts::take_solid_run_outs();
+        let r = run(&mut s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": to, "step": 1, "report_gaps": true}));
+        assert_eq!(counts::take_solid_run_outs(), given_up, "{r}");
+        assert!(r["stopped_by"].is_null() && r["gap_method"] == if given_up == 0 { "brep" } else { "mesh" }, "{r}");
+        let samples = r["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), to + 1, "{r}");
+        let error = num(&r["gap_tolerance_mm"]);
+        assert!((0.0..0.2).contains(&error), "{r}");
+        for sample in samples {
+            assert!((num(&sample["min_gap_mm"]) - gap).abs() <= error + 1e-12, "{sample}: gap {gap}, reported error {error}");
+        }
     }
 }
 
 /// The way down of a limit search does not search a pair again that the way up gave up on.
+///
+/// Test change (r46): scx decides the ring in its bore, 0.4 mm clear all round, both ways, so it gives up on no
+/// pair.
 #[test]
 fn find_limits_gives_up_the_solid_search_of_a_pair_once() {
     use crate::cmd::motion::contact_sweep::counts;
     let mut s = ring_in_a_bore();
     counts::take_solid_run_outs();
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
-    assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
+    assert_eq!(counts::take_solid_run_outs(), 0, "{r}");
     let v = &r["values"][0];
     assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
 }

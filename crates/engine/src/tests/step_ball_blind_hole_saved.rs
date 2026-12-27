@@ -48,10 +48,6 @@ fn a_ball_with_a_blind_hole_imported_by_0_69_0_says_it_came_out_differently() {
 ///
 /// By hand: each disc is `sqrt(25 - 2.25)` from the centre, so each cap is `h = 5 - sqrt(22.75)`
 /// high and holds `pi h^2 (15 - h) / 3`: the volume is `500 pi / 3` less three of those.
-///
-/// Test change (scx port, r45): the wrong saved ball is no body scx can keep, as one of its loops turns
-/// the wrong way. So the message says that it came out differently and could not be kept, and the
-/// whole ball is shown at once, without Undo.
 #[test]
 fn a_ball_with_openings_imported_by_0_70_0_says_it_came_out_differently() {
     let h = 5.0 - 22.75_f64.sqrt();
@@ -63,6 +59,9 @@ fn a_ball_with_openings_imported_by_0_70_0_says_it_came_out_differently() {
     assert!((saved - 0.8204).abs() < 1e-4, "shown as 0.70.0 saved it at first: {saved}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
+    let kept = ball(&mut opened);
+    assert!((kept - saved).abs() < 1e-9, "kept as saved: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
     let got = ball(&mut opened);
     assert!(rel(got, whole) < 1e-6, "the whole ball less its openings: {got} against {whole}");
 }

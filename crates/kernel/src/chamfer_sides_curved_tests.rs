@@ -485,6 +485,21 @@ fn sphere_ended_pin() -> Body {
     crate::revolve(&Plane::YZ, &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap()
 }
 
+/// The volume a chamfer `d` round the sphere at the angle `a` to it takes off the sphere-ended pin,
+/// where its line starts into the material and leaves through the cylinder: the ball's slice down to
+/// the chamfer's end on it, and the cylinder from there, less the cone the chamfer leaves.
+fn taken_at_the_sizes_asked(d: f64, a: f64) -> f64 {
+    let up = 5f64.sqrt();
+    // From the axis, about the sphere's middle: the rim, and the chamfer's end on the sphere.
+    let foot = 2f64.det_atan2(up) - d / 3.0;
+    let (rho, z) = (3.0 * foot.det_sin(), 3.0 * foot.det_cos());
+    // The line runs down from the sphere's tangent there, which falls at `foot`, by `a` more.
+    let low = z - (2.0 - rho) * (foot + a).det_tan();
+    assert!(low < up, "the line leaves through the cylinder");
+    let ball = PI * (9.0 * (z - up) - (z.powi(3) - up.powi(3)) / 3.0);
+    ball + PI * 4.0 * (up - low) - PI * (z - low) / 3.0 * (rho * rho + 2.0 * rho + 4.0)
+}
+
 /// A shallow distance-and-angle chamfer of the sphere-ended pin's rim (scx CHS1, PF4823): no
 /// chamfer of the asked sizes fits the sphere's curve, so scx builds the pin's chamfer measured on
 /// the straight section, and the feature says so: "built at X instead of Y", the built sizes
@@ -495,6 +510,11 @@ fn sphere_ended_pin() -> Body {
 /// chamfer built is the same; only its distance as named moves: 0.3 at 5° is built at
 /// 0.321032 mm (the chord 0.320879), 1 at 5° at 1.333378 (1.322430), 1 at 15° at 1.706963
 /// (1.684030); the angles built (10.369169° at 0.3 at 5°) are the same in either law.
+/// Test change (r46): scx now builds the sizes asked wherever they fit, and says nothing. From its
+/// end `d` round the sphere the chord back to the rim is `d / 6` off the tangent, so a steeper line
+/// goes into the pin and out through the cylinder: 5° against 2.9° at 0.3, 15° against 9.5° at 1.
+/// Those two take off [`taken_at_the_sizes_asked`]. At 1 and 5° the line passes outside the rim, no
+/// such chamfer exists, and the notice stays.
 #[test]
 fn a_chamfer_built_on_its_straight_section_warns_with_the_sizes_built_and_asked() {
     let pin = sphere_ended_pin();
@@ -510,6 +530,13 @@ fn a_chamfer_built_on_its_straight_section_warns_with_the_sizes_built_and_asked(
         let out = chamfer_sides(&pin, &[rim], d, ChamferSide::Angle(a), false).unwrap();
         sound(&out);
         let notices = crate::take_feature_notices();
+        if a > d / 6.0 {
+            assert!(notices.is_empty(), "{what}: built as asked: {notices:?}");
+            let volume = |b: &Body| crate::measure(b).unwrap().volume;
+            let (took, want) = (volume(&pin) - volume(&out), taken_at_the_sizes_asked(d, a));
+            assert!((took - want).abs() < 5e-6, "{what}: took {took} of {want}");
+            continue;
+        }
         // The built sizes in closed form (scx-blend `a_shallow_angle_on_the_sphere_that_folds_on_
         // its_curve_keeps_the_straight_section`), in the section's (axial, radial) plane: the
         // point standing off the cylinder and the sphere by the chamfer's feet, the sphere's foot

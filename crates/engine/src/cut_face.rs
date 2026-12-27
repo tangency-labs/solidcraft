@@ -151,7 +151,8 @@ impl CutFaceWork {
     pub fn run(&self) -> Result<Arc<CutFace>, String> {
         let slot = self.cache.slot(&self.cut, true);
         let faces = match &slot {
-            Some(slot) => slot.get_or_init(|| self.cut.faces()).clone(),
+            // Kept for every later ask, so a stop of this one does not end it.
+            Some(slot) => slot.get_or_init(|| kernel::stop::unstoppable(|| self.cut.faces())).clone(),
             None => self.cut.faces(),
         };
         let faces = faces.map_err(|e| format!("the cut face of `{}` can't be found: {e}", self.body))?;

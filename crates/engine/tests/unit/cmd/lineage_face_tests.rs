@@ -1744,21 +1744,19 @@ fn a_rim_rounds_piece_picked_in_0_70_0_is_still_that_piece() {
     }
 }
 
-/// The area of one piece of the chamfer of the disc of radius 20 mm in
-/// `disc-chamfer-piece-0.70.0.sc`, in mm².
-const CHAMFER_PIECE: f64 = 133.051_755_019;
-
-/// The area of that piece where the disc's radius is 22 mm.
+/// The area in mm² of the piece of the chamfer on one side of the slot, on a disc of this radius.
 ///
-/// The piece runs from the slot's wall, 1 mm beside the axis, to the chamfer's seam, a plane through
-/// the axis that no edit turns. At radius r it is so r (`turn` - asin(1 / r)) long, and r asin(1 / r) is
-/// 1 + 1 / 6r² to within 1e-6. Over the chamfer, from radius R - 2 to R and sqrt 2 long per mm of that,
-/// its area is sqrt 2 ((2R - 2) `turn` - 2 - (1 / (R - 2) - 1 / R) / 6).
-fn chamfer_piece_of_the_larger_disc() -> f64 {
-    let slope = std::f64::consts::SQRT_2;
-    let slot = |radius: f64| 2.0 + (1.0 / (radius - 2.0) - 1.0 / radius) / 6.0;
-    let turn = (CHAMFER_PIECE / slope + slot(20.0)) / 38.0;
-    slope * (42.0 * turn - slot(22.0))
+/// The piece runs from one of the slot's ends to the other, along a wall 1 mm beside the axis. At radius
+/// r it is so r (pi - 2 asin(1 / r)) long, and r asin(1 / r) is 1 + 1 / 6r² to within 1e-6. Over the
+/// chamfer, from radius R - 2 to R and sqrt 2 long per mm of that, its area is
+/// sqrt 2 ((2R - 2) pi - 2 (2 + (1 / (R - 2) - 1 / R) / 6)).
+///
+/// Test change (r46, behaviour decision 144): main cuts the piece in two at the chamfer's seam, and
+/// its part from the slot to the seam was 133.052 mm² for R = 20. Here a seam cuts no face, so the piece
+/// picked is the whole of it: 163.170 mm² for R = 20 and 180.942 for R = 22.
+fn chamfer_piece(radius: f64) -> f64 {
+    let slot = 2.0 + (1.0 / (radius - 2.0) - 1.0 / radius) / 6.0;
+    std::f64::consts::SQRT_2 * ((2.0 * radius - 2.0) * std::f64::consts::PI - 2.0 * slot)
 }
 
 /// `disc-chamfer-piece-0.70.0.sc` was saved by SolidCraft 0.70.0: a disc of radius 20 mm (`D`) and
@@ -1767,10 +1765,10 @@ fn chamfer_piece_of_the_larger_disc() -> f64 {
 /// the point the piece was picked at, 588 mm²: the copy is still the chamfer's piece.
 #[test]
 fn a_chamfers_piece_picked_in_0_70_0_stays_it_when_the_top_comes_to_its_point() {
-    let larger = chamfer_piece_of_the_larger_disc();
+    let (picked, larger) = (chamfer_piece(20.0), chamfer_piece(22.0));
     let area = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("K").unwrap().body).unwrap().area;
     for mut s in both_opens("disc-chamfer-piece-0.70.0.sc") {
-        assert!((area(&s) - CHAMFER_PIECE).abs() < 1e-3, "{} mm²", area(&s));
+        assert!((area(&s) - picked).abs() < 1e-3, "{} mm², not {picked}", area(&s));
         run(&mut s, "parameters.change", json!({"name": "D", "expression": "22 mm"}));
         run(&mut s, "parameters.change", json!({"name": "H", "expression": "11 mm"}));
         no_errors(&s);
@@ -1802,6 +1800,6 @@ fn a_chamfers_piece_keeps_its_name_where_the_top_came_to_its_point_before_the_sa
 
     let s = open_as_older(doc);
     no_errors(&s);
-    let want = chamfer_piece_of_the_larger_disc();
+    let want = chamfer_piece(22.0);
     assert!((copy_area(&s) - want).abs() < 1e-3, "{} mm², not {want}", copy_area(&s));
 }

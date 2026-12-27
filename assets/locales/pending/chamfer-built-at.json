@@ -32,6 +32,9 @@
   "eu": {
     "diagnostic.chamfer_built_at": "Txaflana {edge} puntuan: {built} neurriarekin egina, {asked} beharrean, eskatutako neurriko txaflanik ez baitago han dauden aurpegi kurbatuetan"
   },
+  "fa": {
+    "diagnostic.chamfer_built_at": "پخ در {edge}: به‌جای {asked} با {built} ساخته شد، زیرا هیچ پخی با اندازهٔ خواسته‌شده روی وجه‌های خمیدهٔ آنجا جا نمی‌گیرد"
+  },
   "fi": {
     "diagnostic.chamfer_built_at": "Viiste kohdassa {edge}: tehty mitoilla {built} mittojen {asked} sijaan, koska pyydetyn kokoinen viiste ei mahdu siellä oleville kaareville pinnoille"
   },
@@ -97,6 +100,9 @@
   },
   "ru": {
     "diagnostic.chamfer_built_at": "Фаска у {edge}: построена с размером {built} вместо {asked}, так как фаска запрошенного размера не помещается на изогнутых гранях там"
+  },
+  "sk": {
+    "diagnostic.chamfer_built_at": "Skosenie pri {edge}: vytvorené s {built} namiesto {asked}, pretože na zakrivené plochy sa tam žiadne skosenie požadovanej veľkosti nezmestí"
   },
   "sr": {
     "diagnostic.chamfer_built_at": "Скошење код {edge}: направљено са {built} уместо {asked}, јер скошење тражене величине не стаје на закривљене површи тамо"

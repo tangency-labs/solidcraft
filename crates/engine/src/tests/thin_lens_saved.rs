@@ -120,20 +120,32 @@ fn cylinders_overlapping_a_hair_far_out_refused_by_0_69_0_intersect_on_open() {
 /// 2e-5 inside the block's underside. 0.71.0 refused the join there ("UVEdge/UVEdge Gap") and saved
 /// the design with `Block` failing and `Cone` the cone alone. This build refuses it too: the design
 /// opens as it was saved, `Block` still says why, and the cone is untouched.
+///
+/// Test change (r46): scx builds the join, so the refusal is gone. The design still opens as it was
+/// saved, the cone alone, and keeps that until Undo, which shows the two joined. By hand: the cone's
+/// `pi 15^2 20 / 3 = 1500 pi` and the block's `60 x 40 x 25`, less what they share, the cone's tip
+/// 2e-5 high: about `pi (1.5e-5)^2 2e-5 / 3`, under 1e-14 mm³.
 #[test]
 fn a_leaning_cone_tip_in_a_block_refused_by_0_71_0_opens_as_saved() {
     let cone = 1500.0 * PI;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/leaning-cone-tip-join-refused-0.71.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({ "path": path }));
+    let refused = opened.model.results.iter().find(|r| r.name == "Block").unwrap();
+    assert!(refused.error.is_some(), "0.71.0 refused it");
     for when in ["opened", "checked again", "computed again"] {
         match when {
-            "checked again" => drop(opened.settle_recheck(true)),
+            "checked again" => {
+                let said = opened.settle_recheck(true).join(" ");
+                assert!(said.contains("Cone came out differently"), "{said}");
+            }
             "computed again" => drop(run(&mut opened, "timeline.compute_all", json!({}))),
             _ => {}
         }
         assert!(rel(volume(&mut opened), cone) < 1e-9, "{when}: {}", volume(&mut opened));
-        let refused = opened.model.results.iter().find(|r| r.name == "Block").unwrap();
-        assert!(refused.error.is_some(), "{when}: the join is refused");
     }
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let joined = cone + 60.0 * 40.0 * 25.0;
+    assert!(rel(volume(&mut opened), joined) < 1e-9, "joined: {} not {joined}", volume(&mut opened));
 }

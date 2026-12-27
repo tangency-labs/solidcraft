@@ -157,3 +157,23 @@ fn sheets_apart_or_touching_edge_to_edge_have_no_meeting_curve() {
         }
     }
 }
+
+/// A face and itself, and two faces of one block, share only edges that both have: no new curve. The block's
+/// side with another block's underside, which crosses it, gives that one line.
+#[test]
+fn faces_of_one_body_have_no_meeting_curve() {
+    let block = crate::box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 100.0)).unwrap();
+    for f in 0..block.face_count() {
+        for g in 0..block.face_count() {
+            let edges = crate::intersection::meeting_edges(&block, Some(&[f]), &block, Some(&[g]), 1e-2).unwrap();
+            assert!(edges.is_empty(), "faces {f} and {g}: {edges:?}");
+        }
+    }
+    let other = crate::box_solid(Vec3::new(-50.0, 25.0, 50.0), Vec3::new(50.0, 125.0, 150.0)).unwrap();
+    let at = |b: &crate::Body, p: Vec3| b.nearest_face(p).unwrap().1;
+    let (side, under) = (at(&block, Vec3::new(0.0, 50.0, 10.0)), at(&other, Vec3::new(-20.0, 50.0, 50.0)));
+    let edges = crate::intersection::meeting_edges(&block, Some(&[side]), &other, Some(&[under]), 1e-2).unwrap();
+    let length: f64 = edges.iter().map(|e| e.points.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()).sum();
+    assert!((length - 75.0).abs() < 1e-6, "{edges:?}");
+    assert!(edges.iter().all(|e| e.points.iter().all(|p| p.x.abs() < 1e-9 && (p.z - 50.0).abs() < 1e-9)), "{edges:?}");
+}

@@ -85,7 +85,18 @@ pub(crate) fn validate_whole(profiles: &[WholeProfileBoundary]) -> Result<()> {
 }
 
 fn whole_profile_indices(ss: &SolvedSketch, profiles: &[WholeProfileBoundary]) -> Result<Vec<usize>> {
-    whole_profile_indices_in(&ss.profiles, &ss.name, profiles)
+    if !profiles.iter().any(|identity| identity.holes.is_empty() && projected_boundary(ss, &identity.outer).is_some()) {
+        return whole_profile_indices_in(&ss.profiles, &ss.name, profiles);
+    }
+    validate_whole(profiles)?;
+    let mut indices = Vec::with_capacity(profiles.len());
+    for identity in profiles {
+        match projected_boundary(ss, &identity.outer).filter(|_| identity.holes.is_empty()) {
+            Some(index) => indices.push(index?),
+            None => indices.extend(whole_profile_indices_in(&ss.profiles, &ss.name, std::slice::from_ref(identity))?),
+        }
+    }
+    Ok(indices)
 }
 
 /// Lenient evaluation of [`ProfileSel::WholeBoundaries`] (#35262): matches exact complete
@@ -108,6 +119,16 @@ fn whole_profile_indices_lenient(
             if matches.next().is_some() {
                 return Err(DocError::Invalid(format!("ambiguous complete source profile in {}", ss.name)));
             }
+            if !indices.contains(&index) {
+                indices.push(index);
+            }
+            continue;
+        }
+        // The whole of a projection or section whose curves are others now.
+        if identity.holes.is_empty()
+            && let Some(index) = projected_boundary(ss, &identity.outer)
+        {
+            let index = index?;
             if !indices.contains(&index) {
                 indices.push(index);
             }
@@ -198,7 +219,11 @@ fn projected_boundary(ss: &SolvedSketch, curves: &[String]) -> Option<Result<usi
     let mut links = ss.sketch.links.iter().filter(|link| !link.profile_boundary.is_empty() && same_ids(curves, &link.profile_boundary));
     let link = links.next()?;
     let missing = || crate::curve_pick_error(CurvePick::Missing, curves, &ss.name);
-    if links.next().is_some() || link.lost || link.kind != LinkKind::Project || !matches!(link.source, LinkSource::Body { .. }) {
+    if links.next().is_some()
+        || link.lost
+        || !matches!(link.kind, LinkKind::Project | LinkKind::Intersect)
+        || !matches!(link.source, LinkSource::Body { .. })
+    {
         return Some(Err(missing()));
     }
     let output: Vec<String> =

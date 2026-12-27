@@ -5708,8 +5708,9 @@ mod tests {
         assert_eq!(done["holes"].as_array().map(Vec::len), Some(1), "{v}");
         assert_eq!(done["holes"][0]["patched"], json!(true), "{v}");
         assert_eq!(done["holes"][0]["continuity"], json!("g1"), "{v}");
-        // The bowl and its lid, and a patch to each corner of the hole.
-        assert_eq!(done["faces"], json!([2, 8]), "{v}");
+        // Test change (r46): the bowl and its lid, and one patch over the whole hole; main fills it
+        // with one to each corner. What is closed, and its volume, are held as main holds them.
+        assert_eq!(done["faces"], json!([2, 3]), "{v}");
         assert_eq!((done["closed"].clone(), done["modelling"].clone()), (json!(true), json!(true)), "{v}");
         let (volume, whole) = (done["volume"].as_f64().unwrap(), 2000.0 * std::f64::consts::PI);
         assert!((volume - whole).abs() < 55.0, "{volume} against {whole}");

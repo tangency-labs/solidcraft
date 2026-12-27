@@ -889,13 +889,17 @@ pub fn overlap_too_thin_to_tell(a: &Body, b: &Body) -> bool {
 /// 1536 polls a pair is then a search of a few hundredths of a second, half a second at most.
 const GAP_POLL: u64 = 16;
 
+/// The width (mm) a gap to report is closed to where that takes little more work: a design's tolerance.
+const GAP_FINE: f64 = 1e-6;
+
 /// The gap between two placed solids (main's `solid_gap_at`, #36159), by scx's certified contact
 /// search: its distance to within `precision` (mm), with the error the search proves and a point
 /// of each solid, in world coordinates, that far apart. Solids that overlap have a gap of 0.
 /// [`BodyGap::Apart`] where the gap is proved above `cutoff` (which may be infinite), and
 /// [`BodyGap::WorkLimit`] where it is not decided: `remaining` polls ran out (each stands for
 /// [`GAP_POLL`] of scx's work units), whether the solids overlap is not proved, or the
-/// coordinates are too coarse for `precision`.
+/// coordinates are too coarse for `precision`. Two solids within `precision` of each other have a gap
+/// between 0 and that distance either way, so they are always told.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for a mesh body, a placement that is not a finite affine matrix, a
@@ -932,42 +936,69 @@ pub fn solid_gap_at(
     let stop = crate::scx::call_stop();
     let mut budget = Budget::new(WORK.min(GAP_POLL.saturating_mul(*remaining as u64)));
     let aim = if cutoff.is_finite() { scx_surface::Aim::Bound { allowance: cutoff, width: precision } } else { scx_surface::Aim::Width(precision) };
-    let found = guard(WHAT, || Ok(scx_bodyq::contact(ra, rb, aim, &mut budget, &stop)))?;
+    let mut found = guard(WHAT, || Ok(scx_bodyq::contact(ra, rb, aim, &mut budget, &stop)))?;
+    // A gap to report, not a contact to find: closed to what a design holds where that takes
+    // little more work, as main's search ends far inside the precision asked for.
+    if cutoff.is_infinite()
+        && let Ok(contact) = &found
+        && contact.interiors == scx_bodyq::Interiors::Disjoint
+        && contact.closest.gap.upper() - contact.closest.gap.lower() > GAP_FINE
+    {
+        let left = (*remaining as u64).saturating_mul(GAP_POLL).saturating_sub(budget.used());
+        let mut finer = Budget::new(left.min(budget.used().saturating_mul(4).max(64 * GAP_POLL)));
+        let again = guard(WHAT, || Ok(scx_bodyq::contact(ra, rb, scx_surface::Aim::Width(GAP_FINE), &mut finer, &stop)))?;
+        *remaining = remaining.saturating_sub(usize::try_from(finer.used().div_ceil(GAP_POLL)).unwrap_or(usize::MAX));
+        if let Ok(closer) = again
+            && closer.interiors == scx_bodyq::Interiors::Disjoint
+        {
+            found = Ok(closer);
+        }
+    }
     // At least one poll: a search that spends none still set the pair up.
     let polls = usize::try_from(budget.used().div_ceil(GAP_POLL)).unwrap_or(usize::MAX);
     *remaining = remaining.saturating_sub(polls.max(1));
+    let world = |p: Vec3| {
+        let [x, y, z, _] = a_frame[3];
+        p + Vec3::new(x, y, z)
+    };
+    // Boundaries within the precision of each other: the gap is between 0 and that distance,
+    // also where the search does not tell whether the solids only touch.
+    let touching = |witness: Option<scx_bodyq::Witness>| {
+        let w = witness?;
+        let (p, q) = (v3(w.a.point), v3(w.b.point));
+        let distance = p.dist(q);
+        (distance <= precision).then(|| BodyGap::Within { distance, error: distance + rounding, at: [world(p), world(q)] })
+    };
     let contact = match found {
         Ok(contact) => contact,
         Err(scx_bodyq::ContactError::Short { why: scx_surface::Short::Stopped, .. }) => {
             return Err(KernelError::Stopped(format!("{WHAT} cancelled")));
         }
-        Err(scx_bodyq::ContactError::Short { .. }) => return Ok(BodyGap::WorkLimit),
+        Err(scx_bodyq::ContactError::Short { reached, .. }) => return Ok(touching(reached.witness).unwrap_or(BodyGap::WorkLimit)),
         Err(scx_bodyq::ContactError::Query(e)) => return Err(failed(&e)),
     };
     let gap = contact.closest.gap;
-    let world = |p: Point3| {
-        let [x, y, z, _] = a_frame[3];
-        v3(p) + Vec3::new(x, y, z)
-    };
     match contact.interiors {
-        scx_bodyq::Interiors::Undecided => Ok(BodyGap::WorkLimit),
+        scx_bodyq::Interiors::Undecided => Ok(touching(contact.closest.witness).unwrap_or(BodyGap::WorkLimit)),
         scx_bodyq::Interiors::Disjoint if gap.lower() > cutoff + rounding => Ok(BodyGap::Apart),
         scx_bodyq::Interiors::Disjoint => {
             let Some(w) = contact.closest.witness else { return Ok(BodyGap::WorkLimit) };
             let distance = v3(w.a.point).dist(v3(w.b.point));
-            Ok(BodyGap::Within { distance, error: (distance - gap.lower()).max(0.0) + rounding, at: [world(w.a.point), world(w.b.point)] })
+            Ok(BodyGap::Within { distance, error: (distance - gap.lower()).max(0.0) + rounding, at: [world(v3(w.a.point)), world(v3(w.b.point))] })
         }
         scx_bodyq::Interiors::Overlap => {
             // A point of one's boundary that is in the other, for both: where the boundaries cross
-            // the witness itself, else the one inside the other.
-            let Some(w) = contact.closest.witness else { return Ok(BodyGap::WorkLimit) };
-            let at = if pb.contains(v3(w.a.point)) {
-                w.a.point
-            } else if pa.contains(v3(w.b.point)) {
-                w.b.point
-            } else {
-                return Ok(BodyGap::WorkLimit);
+            // the witness itself, else the one inside the other. A search that ends as soon as the
+            // boundaries are past the cutoff has no witness: one solid, or a shell of it, is then
+            // inside the other, and with it every point of a face.
+            let of_face = |inner: &Body, outer: &Body| {
+                (0..inner.face_count()).filter_map(|face| inner.point_inside_face(face).ok()).find(|&p| outer.contains(p))
             };
+            let witness = contact.closest.witness.and_then(|w| {
+                let (p, q) = (v3(w.a.point), v3(w.b.point));
+                if pb.contains(p) { Some(p) } else { pa.contains(q).then_some(q) }
+            });
+            let Some(at) = witness.or_else(|| of_face(&pa, &pb)).or_else(|| of_face(&pb, &pa)) else { return Ok(BodyGap::WorkLimit) };
             Ok(BodyGap::Within { distance: 0.0, error: 0.0, at: [world(at), world(at)] })
         }
     }

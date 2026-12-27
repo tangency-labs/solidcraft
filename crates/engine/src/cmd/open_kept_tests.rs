@@ -2031,6 +2031,9 @@ fn a_body_an_older_version_kept_hides_one_that_came_out_differently() {
 /// #35653). Built again, it is there once too: as saved where a block and its cube stay apart now, as
 /// rebuilt where they are joined again. The copies that version made of it keep their names, and a
 /// design it is linked into gets each body once.
+///
+/// Test change (r46, decision 180): apart, the rebuilt block is 6000 mm³ and the kept one 6125, so it is
+/// said to have come out differently and to build again now, and one undo step shows the rebuilt one.
 #[test]
 fn a_kept_body_that_contains_others_is_there_once_when_it_builds_again() {
     use solidcraft_doc::{FeatureKind, newer_file::RawFeature};
@@ -2070,8 +2073,9 @@ fn a_kept_body_that_contains_others_is_there_once_when_it_builds_again() {
         for (mut s, said) in opened_both_ways(&path) {
             assert_eq!(placed(&mut s), shown, "{what}: {said}");
             assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {said}");
-            assert_eq!(said.matches("again, which").count(), pairs, "{what}, each is said: {said}");
-            assert!(s.undo.is_empty(), "{what}, part of opening the design: nothing to undo");
+            let words = if joined { "again, which" } else { "builds again now" };
+            assert_eq!(said.matches(words).count(), pairs, "{what}, each is said: {said}");
+            assert_eq!(s.undo.len(), usize::from(!joined), "{what}, part of opening the design");
             if !joined && copies == 0 {
                 s.execute("timeline.use_rebuilt", &json!({})).unwrap();
                 assert_eq!(volumes(&s).len(), 2 * pairs, "{what}: {:?}", volumes(&s));

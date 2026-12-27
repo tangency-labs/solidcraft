@@ -7,10 +7,19 @@ fn sliver(r: f64, d: f64) -> f64 {
     r * r * (t - t.det_sin()) / 2.0
 }
 
+/// The straight distance between the ends of an arc `d` long on a circle of radius `r`: how far from
+/// its edge a chamfer of `d` ends on a round face, where `d` is measured round the face (decision 99).
+fn across(r: f64, d: f64) -> f64 {
+    2.0 * r * (d / (2.0 * r)).det_sin()
+}
+
 /// #40686: chamfers on the edge of a flat on a shaft that fit, and which were refused or built at
 /// another size with no message. The chamfer is one flat between its two ends, so it takes off the
 /// triangle between those and the edge, and the shaft's bulge past the line from the edge to the end
 /// on it. The shaft has radius `r` and its middle `c` past the flat; the flat has the first distance.
+///
+/// Test change (r46, decision 99): the second distance is measured round the shaft, so the
+/// chamfer's end on it is [`across`] that far from the edge; main's was the straight distance itself.
 #[test]
 fn a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked() {
     // where the line at `angle` to the flat, from `d` along it, comes out of the shaft
@@ -23,9 +32,9 @@ fn a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked() {
     };
     let half_right = 45f64.to_radians();
     let cases: [(f64, f64, Value, f64, f64); 4] = [
-        (2.182, 0.973, json!({"distance": 0.359, "distance2": 1.124}), 0.359, 1.124),
-        (7.883, 0.258, json!({"distance": 8.027, "distance2": 13.801}), 8.027, 13.801),
-        (4.229, -2.356, json!({"distance": 4.761, "distance2": 1.843}), 4.761, 1.843),
+        (2.182, 0.973, json!({"distance": 0.359, "distance2": 1.124}), 0.359, across(2.182, 1.124)),
+        (7.883, 0.258, json!({"distance": 8.027, "distance2": 13.801}), 8.027, across(7.883, 13.801)),
+        (4.229, -2.356, json!({"distance": 4.761, "distance2": 1.843}), 4.761, across(4.229, 1.843)),
         (4.229, -2.356, json!({"distance": 4.761, "angle": "45 deg"}), 4.761, meets(4.229, -2.356, 4.761, half_right)),
     ];
     for (r, c, sizes, flat, round) in cases {
@@ -46,11 +55,14 @@ fn a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked() {
 /// A step after such a chamfer finds it again when the part is built anew: a round of 0.2 on the
 /// chamfer's edge on the flat, with the shaft made longer and the chamfer wider after it. The round
 /// takes off, over the whole length, what lies between its arc and the corner of the two flats.
+///
+/// Test change (r46, decision 99): the second distance is round the shaft, as above.
 #[test]
 fn a_round_on_the_edge_of_a_chamfer_beside_a_round_face_is_kept_through_a_rebuild() {
     let (r, c, first) = (2.182f64, -0.973f64, 0.359f64);
     let x = (r * r - c * c).sqrt();
     let part = |second: f64, length: f64| {
+        let second = across(r, second);
         let between = (c / r).det_acos() - (second / (2.0 * r)).det_asin();
         let across = (first * first + second * second - 2.0 * first * second * between.det_cos()).sqrt();
         let turn = (second * between.det_sin() / across).det_asin();
@@ -85,6 +97,8 @@ fn a_round_on_the_edge_of_a_chamfer_beside_a_round_face_is_kept_through_a_rebuil
 /// The same on the edge of a round bite of radius `q`, `d` from the middle of a bar of radius `r`:
 /// there the bite's hollow is missing from the triangle. The bar's wall is in two faces, split
 /// beside the edge.
+///
+/// Test change (r46, decision 99): both distances are measured round their faces ([`across`]).
 #[test]
 fn a_chamfer_beside_a_bite_out_of_a_bar_is_built_at_the_size_asked() {
     for (r, q, d, first, second) in [(7.54f64, 5.737, 6.63, 5.008f64, 0.78f64), (4.859, 2.823, 3.054, 3.617, 0.515)] {
@@ -95,6 +109,7 @@ fn a_chamfer_beside_a_bite_out_of_a_bar_is_built_at_the_size_asked() {
         let before = volume(&mut s);
         run(&mut s, "solid.chamfer", json!({"edges": [[x, (r * r - x * x).sqrt(), 5]], "distance": first, "distance2": second}));
         let cut = before - volume(&mut s);
+        let (first, second) = (across(r, first), across(q, second));
         let wedge = ((r * r + q * q - d * d) / (2.0 * r * q)).det_acos();
         let between = wedge - (first / (2.0 * r)).det_asin() + (second / (2.0 * q)).det_asin();
         let want = 10.0 * (first * second * between.det_sin() / 2.0 + sliver(r, first) - sliver(q, second));
@@ -136,6 +151,9 @@ fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
 /// cut at that edge, not at the other one. The part is the same on both sides of y = 0, so its volume
 /// does not tell them apart: the picked edge must be gone, the other one still there, and the
 /// chamfer's first side at the distance asked from the picked edge.
+///
+/// Test change (r46, decision 99): that distance is round the bar or round the bite, whichever face
+/// has it, and the corner stands [`across`] that far from the edge.
 #[test]
 fn a_large_chamfer_beside_a_bite_is_cut_at_the_picked_edge() {
     for (r, q, d, distance, angle, flip) in [
@@ -161,7 +179,7 @@ fn a_large_chamfer_beside_a_bite_is_cut_at_the_picked_edge() {
         let what = format!("{r}, {q}, {d}, {distance} at {angle}");
         assert!(off(y).iter().all(|o| *o > 0.1), "{what}: the picked edge is still there");
         assert!(off(-y).iter().any(|o| *o < 1e-4), "{what}: the other edge is gone");
-        assert!(off(y).iter().any(|o| (o - distance).abs() < 1e-3), "{what}: {:?}", off(y));
+        assert!(off(y).iter().any(|o| [r, q].iter().any(|&on| (o - across(on, distance)).abs() < 1e-3)), "{what}: {:?}", off(y));
     }
 }
 
@@ -169,6 +187,12 @@ fn a_large_chamfer_beside_a_bite_is_cut_at_the_picked_edge() {
 /// 0.72.0 cut its chamfer at the edge that was not picked. The part is the same on both sides of
 /// y = 0, so the volume is no other. The design opens as saved, the note says that it came out
 /// differently, and Undo shows the chamfer at the picked edge.
+///
+/// Test change (r46, decision 99): the 2.5 is on the bite and measured round it, so the rebuilt part
+/// is not as large as the saved one, whose 2.5 was straight. Its volume is worked out: in the
+/// section the chamfer starts 2.5 round the bite from the edge and runs at 45 degrees to the bite
+/// there, until it leaves the bar; it takes off the triangle between those two points and the edge,
+/// with the bar's bulge past it and without the bite's hollow.
 #[test]
 fn a_chamfer_saved_by_0_72_0_at_the_wrong_edge_opens_as_saved_and_says_so() {
     let picked = |s: &Session| {
@@ -187,7 +211,26 @@ fn a_chamfer_saved_by_0_72_0_at_the_wrong_edge_opens_as_saved_and_says_so() {
     assert!(picked(&opened), "kept as saved: the picked edge is still sharp");
     run(&mut opened, "edit.undo", json!({}));
     assert!(!picked(&opened), "rebuilt: the picked edge is gone");
-    assert!((volume(&mut opened) - saved).abs() < 1e-3, "{} against {saved}", volume(&mut opened));
+    let (r, q, d) = (3.0f64, 5.0f64, 5.5f64);
+    let edge = ((d * d + r * r - q * q) / (2.0 * d), 0.0);
+    let edge = (edge.0, (r * r - edge.0 * edge.0).sqrt());
+    let turn = edge.1.det_atan2(edge.0 - d) + 2.5 / q;
+    let (sin, cos) = turn.det_sin_cos();
+    let start = (d + q * cos, q * sin);
+    let half = 0.5f64.sqrt();
+    let way = ((sin + cos) * half, (sin - cos) * half);
+    let along = start.0 * way.0 + start.1 * way.1;
+    let far = (along * along - start.0 * start.0 - start.1 * start.1 + r * r).sqrt() - along;
+    let end = (start.0 + far * way.0, start.1 + far * way.1);
+    let from_edge = |p: (f64, f64)| (p.0 - edge.0, p.1 - edge.1);
+    let (a, b) = (from_edge(start), from_edge(end));
+    let cut = 10.0 * ((a.0 * b.1 - a.1 * b.0).abs() / 2.0 + sliver(r, b.0.det_hypot(b.1)) - sliver(q, a.0.det_hypot(a.1)));
+    // the bar less the lens it shares with the bite
+    let lens = |r: f64, to: f64| r * r * (to / r).det_acos() - to * edge.1;
+    let part = 10.0 * (PI * r * r - lens(r, edge.0) - lens(q, d - edge.0));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - (part - cut)).abs() < 1e-4, "{rebuilt} against {}", part - cut);
+    assert!((saved - 151.1071).abs() < 1e-3, "kept as saved: {saved}");
 }
 
 /// A chamfer beside a bite that ends at a cross hole, which breaks out through the bar's

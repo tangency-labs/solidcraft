@@ -42,13 +42,18 @@ fn face_ids(body: &Body, faces: Option<&[usize]>) -> Result<Option<BTreeSet<Face
     Ok(Some(out))
 }
 
-/// The points of `curve` over `[t0, t1]`, each chord within `chord` of the curve at its middle.
+/// The points of `curve` over `[t0, t1]`, each chord within `chord` of the curve at its middle: a
+/// line's two ends.
 fn sampled(curve: &scx_curve::Curve, [t0, t1]: [f64; 2], chord: f64) -> Vec<Vec3> {
     let at = |t: f64| {
         let p = curve.point(t);
         Vec3::new(p.x, p.y, p.z)
     };
     let mut out = vec![at(t0)];
+    if let scx_curve::Curve::Line(_) = curve {
+        out.push(at(t1));
+        return out;
+    }
     // Spans still to split, last first.
     let first = 8;
     let mut stack: Vec<(f64, f64)> =
@@ -66,6 +71,21 @@ fn sampled(curve: &scx_curve::Curve, [t0, t1]: [f64; 2], chord: f64) -> Vec<Vec3
         }
     }
     out
+}
+
+/// Whether the piece `iv` of `curve` lies along edges of `body`: its points a quarter, half and three
+/// quarters of the way are on them, within a billionth of the body's size.
+fn along_edges(body: &Body, curve: &scx_curve::Curve, iv: [f64; 2]) -> Result<bool> {
+    let edges: Vec<usize> = (0..body.edge_count()).collect();
+    let near = body.size() * 1e-9 + 1e-9;
+    for f in [0.25, 0.5, 0.75] {
+        let p = curve.point(iv[0] + (iv[1] - iv[0]) * f);
+        match body.closest_to_point(&[], &edges, [p.x, p.y, p.z])? {
+            Some(at) if at.distance <= near => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// Where `a` (or its faces `a_face`) meets `b` (or its faces `b_face`): every edge scx's
@@ -114,15 +134,17 @@ pub fn meeting_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Optio
             })
         };
         let on_own_edge = on_edge_of(0);
-        // A line both have an edge on is not where they meet anew.
-        if on_own_edge && on_edge_of(1) {
-            continue;
-        }
         if !on(&fa, 0, &origins) || !on(&fb, 1, &origins) {
             continue;
         }
         let scx_brep::EdgeShape::Curve { curve, interval } = e.shape() else { continue };
         let iv = [interval.min(), interval.max()];
+        // A line both have an edge on is not where they meet anew. The result names one of the two
+        // edges there, so the other body's is looked for along the piece.
+        let on_other_edge = on_edge_of(1);
+        if (on_own_edge && on_other_edge) || (on_own_edge && along_edges(b, curve, iv)?) || (on_other_edge && along_edges(a, curve, iv)?) {
+            continue;
+        }
         let points = sampled(curve, iv, chord);
         let into = if on_own_edge { &mut along_own } else { &mut out };
         into.push(MeetingEdge { curve: curve.clone(), interval: iv, points, on_own_edge });

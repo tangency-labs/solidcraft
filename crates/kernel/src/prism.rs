@@ -489,8 +489,11 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     let _ = tolerance;
     let brep = body.scx()?;
     let p = scx_plane(plane)?;
-    let regions =
-        crate::scx::with_cx(|cx| scx_boolean::plane_section_regions(brep, &p, cx)).map_err(|e| KernelError::Failed(format!("plane section: {e}")))?;
+    let regions = crate::scx::with_cx(|cx| scx_boolean::plane_section_regions(brep, &p, cx)).map_err(|e| match e {
+        // Said as a stop, which no caller keeps as the plane's answer.
+        scx_boolean::BooleanError::Cancelled => KernelError::Stopped("plane section cancelled".into()),
+        e => KernelError::Failed(format!("plane section: {e}")),
+    })?;
     regions.iter().map(loose::region_from).collect()
 }
 

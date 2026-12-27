@@ -1660,3 +1660,23 @@ Each entry says:
 - **Not marked:** with the setting off, a sampled distance has no `exact: false`, as in SolidCraft on solidcore.
 - **Decided:** Brett, 2026-12-26 (brett19/solidcraft pull request 2).
 - **Tests:** engine `linked_rings_of_a_design_that_does_not_certify_are_measured_on_a_sample`, `a_distance_taken_on_a_sample_is_not_reused_for_a_certified_design`; kernel `linked_rings_are_measured_within_a_measurements_budget`.
+
+### 194. A copy's carried rounds of several radii are not blended again with a later round, for now
+- **The case:** main #34474 lets a moved or mirrored copy remember the rounds it was copied with, so that a later round at their corner is made with them, as on the original.
+- **The trouble:** where those rounds have different radii, scx makes a wrong corner without a word: a 2 mm upright round between a 4 mm top rim and a 2 mm bottom one takes 96.250 mm³ where 76.311 is right. On the original body that fault is older; the copy came out right before.
+- **Now:** where the rounds blended again have more than one radius, the copy's round is made without them, as before #34474. Rounds of one radius are blended again.
+- **Until:** scx makes that corner right; then this goes.
+- **Decided:** this port, 2026-12-27.
+- **Tests:** engine `a_mirrored_prism_takes_an_upright_round_its_carried_rounds_do_not_blend_with`.
+
+### 195. Flip swaps a chamfer's two distances on an upright edge too
+- **Before (scx builds to round 45):** the two faces of an upright edge lean alike along up, and Flip changed nothing there. Several such edges in one chamfer could take the first distance on different sides.
+- **Now:** as in SolidCraft on solidcore, Flip gives the first distance to the edge's other face, and edges that share a face or a tangent chain keep one side. A design with such a chamfer, saved by an earlier scx build, keeps its saved shape as it opens and changes when it is edited.
+- **Decided:** this port, 2026-12-27 (parity).
+- **Tests:** kernel `the_first_face_of_an_upright_edge_is_the_one_the_plain_chamfer_takes`, `two_distance_chamfer_on_symmetric_upright_edges_is_symmetric`.
+
+### 196. A profile picked by a body section's old curves follows the section when scx gives it in one piece
+- **The case:** a sketch's intersection with a body, saved from solidcore, can be two curves that close one outline (a cone's oblique section: two splines). scx gives the same outline as one curve (an exact ellipse), so neither saved name is left, and an extrusion that picked both failed with "unknown complete source profile".
+- **Now:** where all of a body intersection's old curves made one closed outline, and the new reading is one curve with none of the old names, the link remembers that outline, and a profile picked by all of the old names takes the new one, as projected face boundaries already do. A partial pick is not replaced.
+- **Decided:** this port, 2026-12-26 (parity).
+- **Tests:** engine `cone_section_region_saved`.
