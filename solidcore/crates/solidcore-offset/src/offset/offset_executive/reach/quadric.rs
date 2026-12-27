@@ -3,7 +3,8 @@
 //! Not upstream. Krawczyk's operator (Krawczyk 1969; Moore 1977) proves a displacement
 //! `d` with `Q_a(p + d) = Q_b(p + d) = 0` and `n.d = h`. On an edge, `p` and `n` are
 //! the old point and tangent over an entire parameter piece, and `h = 0`. At a corner
-//! they are the vertex and the third face's normal, with `h = n.(origin - p)`.
+//! they are the vertex and the third face's normal, with `h = n.(origin - p)`; where the
+//! third face is curved too, its equation `Q_c(p + d) = 0` takes the plane's place.
 //! Newton supplies only the centre: acceptance is strict interval inclusion, for every
 //! section in the piece, followed by both cones' nappe checks. A tangent, separated or
 //! otherwise unproved meeting is refused. No recursion; the shared solvers have fixed caps.
@@ -101,14 +102,29 @@ fn evaluate(q: &Implicit, x: Dv) -> Option<(Di, Dv, Di)> {
             let v = x.sub(Dv::constant(centre));
             let a = Dv::constant(axis);
             let along = v.dot(a);
-            let g = v.dot(v) + Di::constant(major * major - minor * minor);
-            let rr4 = Di::constant(4.0 * major * major);
+            // products of the radii round: taken as intervals, not as rounded points
+            let (major, minor) = (Di::constant(major), Di::constant(minor));
+            let g = v.dot(v) + (major * major - minor * minor);
+            let rr4 = two * two * major * major;
             let radial = v.sub(a.scale(along));
             let f = g * g - rr4 * (v.dot(v) - along * along);
             let gradient = v.scale(two * two * g).sub(radial.scale(two * rr4));
             Some((f, gradient, Di::constant(1.0)))
         }
         Implicit::Plane { .. } => None,
+    }
+}
+
+/// [`evaluate`], and for a plane its height `n.(x − o)` over it with its normal as stored
+/// (not unit: the height is zero on the plane whatever its length), for [`meet`]'s
+/// equations: a plane beside a torus, or with one at a corner, is met as a quadric is.
+fn evaluate_or_plane(q: &Implicit, x: Dv) -> Option<(Di, Dv, Di)> {
+    match *q {
+        Implicit::Plane { origin, normal } => {
+            let n = Dv::constant(normal);
+            Some((x.sub(Dv::constant(origin)).dot(n), n, Di::constant(1.0)))
+        }
+        _ => evaluate(q, x),
     }
 }
 
@@ -155,9 +171,28 @@ pub(super) fn on_nappe(q: &Implicit, x: I3) -> bool {
 /// ([`Radical::quadric`]), in closed form; Newton started at the old edge would converge on
 /// the other nappe once the moved cone's apex passed the edge.
 ///
-/// Not for two cones, a cone and a cylinder whose axis lines are not certified one, a
-/// cylinder's radius below zero (or a cone's cylinder at radius zero), or axes that differ
-/// in any bit: [`meet`] decides those.
+/// Two cones with equal absolute slopes also have the same quadratic part. Express
+/// the second slope `s` along the first axis, set `w = o₂ − o₁`, `z = a·w`,
+/// `R = r₂ − s z`. Subtracting their polynomials cancels the quadratic terms:
+/// `n = w − a z + a (s R − t r₁)`, `h = (r₁² + w·w − z² − R²)/2`.
+/// Every meeting is on this plane and the first cone. The latter can include points
+/// on the second cone's other nappe; retaining them only enlarges the reach bound.
+/// In particular this bounds tangent generators of opposite-slope drafted rounds,
+/// where the two-equation Jacobian is singular.
+///
+/// Two cylinders whose stored axes differ, but only within the rounding of a unit vector
+/// ([`within_rounding`]), have their plane built on the first axis: it holds the meeting
+/// only with an allowance for the difference, bounded near the points it is used at
+/// ([`Radical::allowance`]).
+///
+/// A cone and a cylinder whose axis lines are one only within rounding ([`near_one_line`]: a
+/// countersink and its hole after a boolean, each axis computed on its own) have the plane of
+/// the exact pair, with an allowance in the same way.
+///
+/// Not for cones with unequal absolute slopes, a cone and a cylinder whose axis lines are
+/// farther from one, a cylinder's radius below zero (or a cone's cylinder at radius zero), two
+/// cones whose axes differ in any bit, or two cylinders' axes that differ by more than
+/// rounding: [`meet`] decides those.
 #[derive(Clone, Copy)]
 pub(super) struct Radical {
     origin: Vec3,
@@ -169,6 +204,38 @@ pub(super) struct Radical {
     /// Whether the two quadrics are proved to cross at an angle wherever they meet on the
     /// plane ([`Radical::crosses`]).
     crossing: bool,
+    /// Axes (or a cone's and a cylinder's axis lines) that agree within rounding, not exactly.
+    skew: Option<Skew>,
+}
+
+/// The axes of two cylinders whose radical plane was built on the first's
+/// ([`Radical::allowance`]): the first axis, the second in the first's sense, and the
+/// second cylinder's origin. For a cone and a cylinder the first is the cone's, and
+/// `cylinder` the cylinder's radius.
+#[derive(Clone, Copy)]
+struct Skew {
+    first: Vec3,
+    second: Vec3,
+    origin: Vec3,
+    cylinder: Option<f64>,
+}
+
+/// `b` in the sense of `a` (`b` or `−b`, negated exactly) where the two stored axes agree
+/// within the rounding of a unit vector: every component within `8 ε` (`ε` the machine
+/// epsilon) of `a`'s. A unit axis computed in a few rounded operations is off by a few ulps
+/// in each component, so two axes of one direction computed apart (a face's and its
+/// offset's, or two faces' about one axis) differ by that much and no more. `8 ε` is that
+/// rounding of the stored vectors, not a geometric tolerance: an axis tilted by 1e-13 or 1e-9
+/// is never taken, and the difference that is taken is carried into the plane as a certified
+/// bound ([`Radical::allowance`]).
+fn within_rounding(a: Vec3, b: Vec3) -> Option<Vec3> {
+    const ROUNDING: f64 = 8.0 * f64::EPSILON;
+    let close = |c: Vec3| {
+        (a.x - c.x).abs() <= ROUNDING
+            && (a.y - c.y).abs() <= ROUNDING
+            && (a.z - c.z).abs() <= ROUNDING
+    };
+    [b, -b].into_iter().find(|&c| close(c))
 }
 
 impl Radical {
@@ -191,69 +258,103 @@ impl Radical {
         else {
             return None;
         };
-        // the same stored axis line direction, exactly
-        if !(ab == aa || ab == -aa) {
-            return None;
+        // a cone and a cylinder: the plane is built on the cone's own axis, the cylinder's may
+        // be the opposite sense
+        match (ta == 0.0, tb == 0.0) {
+            (false, true) => return Self::cone_and_cylinder(oa, aa, ra, ta, *b),
+            (true, false) => return Self::cone_and_cylinder(ob, ab, rb, tb, *a),
+            _ => {}
         }
+        // the same stored axis line direction, exactly; or, for two cylinders, within the
+        // rounding of a unit vector, the difference allowed for where the plane is used
+        let skew = if ab == aa || ab == -aa {
+            None
+        } else {
+            if ta != 0.0 {
+                return None;
+            }
+            Some(Skew {
+                first: aa,
+                second: within_rounding(aa, ab)?,
+                origin: ob,
+                cylinder: None,
+            })
+        };
         let axis = Dv::constant(aa);
         let w = Dv::constant(ob).sub(Dv::constant(oa));
         let z = w.dot(axis);
         let pw = w.sub(axis.scale(z));
-        match (ta == 0.0, tb == 0.0) {
+        if ta == 0.0 {
             // two cylinders
-            (true, true) => {
-                if !(ra >= 0.0 && rb >= 0.0) {
-                    return None;
-                }
-                let k = Di::constant(2.0) - axis.dot(axis);
-                let (ra, rb) = (Di::constant(ra), Di::constant(rb));
-                Some(Self {
-                    origin: oa,
-                    normal: w.sub(axis.scale(k * z)),
-                    height: (ra * ra - rb * rb + pw.dot(pw)) * Di::constant(0.5),
-                    on: *a,
-                    crossing: false,
-                })
+            if !(ra >= 0.0 && rb >= 0.0) {
+                return None;
             }
-            // a cone and a cylinder, the cone's origin `o₁` (`n` from the other origin is
-            // its negation: zero the same)
-            (false, true) => {
-                Self::cone_and_cylinder(oa, axis, ra, ta, on_one_line(oa, ob, aa), rb, *b)
+            let k = Di::constant(2.0) - axis.dot(axis);
+            let (ra, rb) = (Di::constant(ra), Di::constant(rb));
+            Some(Self {
+                origin: oa,
+                normal: w.sub(axis.scale(k * z)),
+                height: (ra * ra - rb * rb + pw.dot(pw)) * Di::constant(0.5),
+                on: *a,
+                crossing: false,
+                skew,
+            })
+        } else {
+            let tb = if ab == aa { tb } else { -tb };
+            if !(ta == tb || ta == -tb) {
+                return None;
             }
-            // the cone's own axis: the cylinder's may be the opposite sense
-            (true, false) => Self::cone_and_cylinder(
-                ob,
-                Dv::constant(ab),
-                rb,
-                tb,
-                on_one_line(oa, ob, aa),
-                ra,
-                *a,
-            ),
-            (false, false) => None,
+            let (ra, rb, ta, tb) = (
+                Di::constant(ra),
+                Di::constant(rb),
+                Di::constant(ta),
+                Di::constant(tb),
+            );
+            let r = rb - tb * z;
+            Some(Self {
+                origin: oa,
+                normal: w.sub(axis.scale(z)).add(axis.scale(tb * r - ta * ra)),
+                height: (ra * ra + w.dot(w) - z * z - r * r) * Di::constant(0.5),
+                on: *a,
+                crossing: false,
+                skew: None,
+            })
         }
     }
 
-    /// [`Radical::of`] a cone `(o, a, r1, t)` and the cylinder `cylinder` of radius `r2`,
-    /// `one_line` whether their axis lines are shown one ([`on_one_line`]).
-    fn cone_and_cylinder(
-        o: Vec3,
-        axis: Dv,
-        r1: f64,
-        t: f64,
-        one_line: bool,
-        r2: f64,
-        cylinder: Implicit,
-    ) -> Option<Self> {
-        if !(r2 > 0.0 && one_line) {
+    /// [`Radical::of`] a cone `(o, a, r1, t)` and the cylinder `cylinder`, whose axis lines are
+    /// one exactly ([`on_one_line`]) or within rounding ([`near_one_line`]).
+    fn cone_and_cylinder(o: Vec3, a: Vec3, r1: f64, t: f64, cylinder: Implicit) -> Option<Self> {
+        let Implicit::Cone {
+            origin: o2,
+            axis: b,
+            radius: r2,
+            ..
+        } = cylinder
+        else {
+            return None;
+        };
+        if r2 <= 0.0 || r2.is_nan() {
             return None;
         }
+        let skew = if (b == a || b == -a) && on_one_line(o, o2, a) {
+            None
+        } else {
+            let second = near_one_line(o, a, o2, b, r2)?;
+            Some(Skew {
+                first: a,
+                second,
+                origin: o2,
+                cylinder: Some(r2),
+            })
+        };
         Some(Self {
             origin: o,
-            normal: axis.scale(Di::constant(t)),
+            normal: Dv::constant(a).scale(Di::constant(t)),
             height: Di::constant(r2) - Di::constant(r1),
             on: cylinder,
             crossing: false,
+            skew,
         })
     }
 
@@ -339,6 +440,7 @@ impl Radical {
             height,
             on: *cylinder,
             crossing,
+            skew: None,
         };
         if rs == rc {
             return kept.then(|| vec![plane(m, false)]);
@@ -369,10 +471,122 @@ impl Radical {
         (self.normal, height)
     }
 
+    /// Whether the two axes (or a cone's and a cylinder's axis lines) agree only within
+    /// rounding: the plane holds their meeting only with [`Radical::allowance`].
+    pub fn is_skewed(&self) -> bool {
+        self.skew.is_some()
+    }
+
+    /// [`Radical::over`] with the height widened by `half` either way.
+    pub fn widened(&self, p: Dv, half: f64) -> (Dv, Di) {
+        let (normal, height) = self.over(p);
+        if half == 0.0 {
+            return (normal, height);
+        }
+        let allowance = Di {
+            v: Ivl::new(-half, half),
+            d: Ivl::from(0.0),
+        };
+        (normal, height + allowance)
+    }
+
+    /// How far the height of a skewed plane ([`Radical::is_skewed`]) must be widened either
+    /// way ([`Radical::widened`]) to hold every meeting within `reach` of every point of `p`;
+    /// zero for any other plane. The plane was built on the first axis `a` for both
+    /// cylinders; the second's own function, on its axis `b`, differs from that by
+    /// `e = k_a (a·v)² − k_b (b·v)² = k_a ((a − b)·v)((a + b)·v) + (b·b − a·a)(b·v)²`, with
+    /// `v = x − o₂` and `k_q = 2 − q·q` (the projection's form, [`Radical`]). Where both
+    /// cylinders vanish the plane's function is then `e`, so the meeting lies on
+    /// `n·(x − o₁) = h + e/2`. `e` is enclosed in rounded interval arithmetic over the box
+    /// `p ± reach` (the factored form keeps it of the size of the axes' difference), so the
+    /// widened plane holds every meeting within `reach` of `p`; a meeting farther is not
+    /// covered, and the caller keeps a bound only where it stays within `reach`. `None`
+    /// where the allowance is not finite.
+    ///
+    /// For a cone `(o₁, a, r₁, t)` and a cylinder `(o₂, b, r₂)`, with `v = x − o₁`,
+    /// `u = x − o₂`, a point of both on the cone's own nappe has `r₁ + t a·v = D₁` and
+    /// `D₂ = r₂`, for `D₁² = v·v − (a·v)²` and `D₂² = u·u − (b·u)²`. So
+    /// `t a·v = r₂ − r₁ + (D₁ − D₂)`: the plane's height is off by `D₁ − D₂ =
+    /// (D₁² − D₂²)/(D₁ + D₂)`, at most `|D₁² − D₂²|/r₂` as `D₁ >= 0`. By Lagrange's identity
+    /// `D₁² = |a × v|² + (1 − a·a) v·v`, and the same for `D₂`, so
+    /// `D₁² − D₂² = (a × v − b × u)·(a × v + b × u) + (1 − a·a) v·v − (1 − b·b) u·u`, where
+    /// `a × v − b × u = (a − b) × v + b × (o₂ − o₁)` keeps it of the size of the difference.
+    pub fn allowance(&self, p: Dv, reach: f64) -> Option<f64> {
+        let Some(skew) = self.skew else {
+            return Some(0.0);
+        };
+        if !(reach >= 0.0 && reach.is_finite()) {
+            return None;
+        }
+        let i = Ivl::from;
+        let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
+        let dot = |a: I3, b: I3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let around = Ivl::new(-reach, reach);
+        let [px, py, pz] = values(p);
+        let o = skew.origin;
+        let v = [
+            px - i(o.x) + around,
+            py - i(o.y) + around,
+            pz - i(o.z) + around,
+        ];
+        let (a, b) = (of(skew.first), of(skew.second));
+        let difference = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        if let Some(radius) = skew.cylinder {
+            let c = self.origin;
+            let u = v;
+            let w = [i(o.x) - i(c.x), i(o.y) - i(c.y), i(o.z) - i(c.z)];
+            let v = [
+                px - i(c.x) + around,
+                py - i(c.y) + around,
+                pz - i(c.z) + around,
+            ];
+            let add = |x: I3, y: I3| [x[0] + y[0], x[1] + y[1], x[2] + y[2]];
+            let less = add(cross(difference, v), cross(b, w));
+            let sum = add(cross(a, v), cross(b, u));
+            let e = dot(less, sum) + (i(1.0) - dot(a, a)) * dot(v, v)
+                - (i(1.0) - dot(b, b)) * dot(u, u);
+            let half = (i(e.mag()) / i(radius)).hi;
+            return half.is_finite().then_some(half);
+        }
+        let sum = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+        let ka = i(2.0) - dot(a, a);
+        let bv = dot(b, v);
+        let e = ka * dot(difference, v) * dot(sum, v) + (dot(b, b) - dot(a, a)) * bv * bv;
+        let half = (Ivl::from(e.mag()) * i(0.5)).hi;
+        half.is_finite().then_some(half)
+    }
+
     /// The quadric whose meeting with the plane is the two quadrics' meeting.
     pub fn quadric(&self) -> &Implicit {
         &self.on
     }
+}
+
+fn cross(a: I3, b: I3) -> I3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// `b` in the sense of `a` where the lines through `oa` along `a` and through `ob` along `b`
+/// are meant as one, computed apart: `ob` within a billionth of `radius` of the first line, and
+/// the axes within a billionth of each other. A frame found from points of a face far from the
+/// origin is off by their rounding over the face's size, so more than a unit vector's own
+/// ([`within_rounding`]). How far off the lines are is carried into the plane as a certified
+/// bound ([`Radical::allowance`]), so this only keeps that bound far below any modelling
+/// tolerance; it proves nothing itself.
+pub(super) fn near_one_line(oa: Vec3, a: Vec3, ob: Vec3, b: Vec3, radius: f64) -> Option<Vec3> {
+    const NEAR: f64 = 1e-9;
+    let i = Ivl::from;
+    let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
+    let less = |x: Vec3, y: Vec3| [i(x.x) - i(y.x), i(x.y) - i(y.y), i(x.z) - i(y.z)];
+    let length = |v: I3| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().hi;
+    let near = length(cross(of(a), less(ob, oa))) <= NEAR * radius;
+    [b, -b]
+        .into_iter()
+        .find(|&c| near && length(less(a, c)) <= NEAR)
 }
 
 /// Whether `n = w − a (a·w)`, `w = ob − oa`, is zero exactly: computed in error-free
@@ -622,18 +836,108 @@ pub(super) fn plane_cylinder_apart_in_ball(
     height.lo > 0.0 || height.hi < 0.0
 }
 
+/// How the curve in which a plane meets a cylinder lies over a second plane
+/// ([`plane_cylinder_rise`]).
+pub(super) struct Rise {
+    /// The least height of the curve over the second plane.
+    pub least: Ivl,
+    /// Half the range of its heights: it reaches `least` plus twice this.
+    pub swing: Ivl,
+    /// An upper bound of `|u|`, how far a height moves for each unit the cylinder's wall
+    /// (or the plane, across the cylinder) moves: the rounding of the walls' points counts
+    /// that many times in `least`.
+    pub gain: f64,
+    /// A lower bound of the sine of the angle between the first plane and the cylinder's axis.
+    pub steep: f64,
+}
+
+/// (solidcraft#32232) The heights, over the plane through `point` along `out` (any length:
+/// the height of `x` is `out·(x − point) / |out|`), of the curve in which the plane through
+/// `wall` with normal `normal` meets the cylinder `q`.
+///
+/// For `v = x − origin` write `v = t a + w` with `w` square to the axis `a`. The wall holds
+/// `x` where `n·(origin − wall) + t n·a + n·w = 0`, so with `n·a` not zero `t` is a function
+/// of `w`, and the height is affine in `w`:
+/// `out·(x − point) = A + u·w`, `λ = out·a / n·a`, `u = out − λ n`,
+/// `A = out·(origin − point) − λ n·(origin − wall)`.
+/// On the cylinder `|w| = ρ`, so the heights are `A ± ρ |u|`: the curve (an ellipse) has one
+/// lowest and one highest point, `2 ρ |u|` apart in height. `ρ` is the radius, for a stored
+/// axis `a·a = 1 − δ` off unit length `ρ² = r² − t² (1 − δ) δ` ([`evaluate`]'s equation),
+/// taken over every `t` the wall reaches within twice the radius of the axis.
+///
+/// `None` for a cone, a wall along the axis (the two then meet in lines, or not at all) or
+/// where the arithmetic, rounded outward throughout, does not enclose a radius within twice
+/// the stored one.
+pub(super) fn plane_cylinder_rise(
+    (point, out): (Vec3, Vec3),
+    (wall, normal): (Vec3, Vec3),
+    q: &Implicit,
+) -> Option<Rise> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *q
+    else {
+        return None;
+    };
+    if tan_angle != 0.0 {
+        return None;
+    }
+    let i = Ivl::from;
+    let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
+    let dot = |v: I3, w: I3| v[0] * w[0] + v[1] * w[1] + v[2] * w[2];
+    let less = |v: I3, w: I3| [v[0] - w[0], v[1] - w[1], v[2] - w[2]];
+    let (m, n, a, o) = (of(out), of(normal), of(axis), of(origin));
+    let along = dot(n, a);
+    let (out_length, normal_length) = (dot(m, m).sqrt(), dot(n, n).sqrt());
+    if !(along.mig() > 0.0 && out_length.lo > 0.0 && normal_length.is_finite()) {
+        return None;
+    }
+    let lambda = dot(m, a) / along;
+    let u = [
+        m[0] - lambda * n[0],
+        m[1] - lambda * n[1],
+        m[2] - lambda * n[2],
+    ];
+    let wall_height = dot(n, less(o, of(wall)));
+    let base = dot(m, less(o, of(point))) - lambda * wall_height;
+    // every `t` at which the wall holds a point within twice the radius of the axis
+    let r = i(radius);
+    let across = (i(2.0) * r * normal_length).mag();
+    let t = (wall_height + Ivl::new(-across, across)) / along;
+    let defect = norm_defect(axis)?;
+    let rho_sq = r * r - t.square() * (i(1.0) - defect) * defect;
+    if !(rho_sq.lo > 0.0 && rho_sq.hi <= (i(4.0) * r * r).lo) {
+        return None;
+    }
+    let slope = dot(u, u).sqrt() / out_length;
+    let swing = rho_sq.sqrt() * slope;
+    let least = base / out_length - swing;
+    let steep = (i(along.mig()) / (normal_length * dot(a, a).sqrt())).lo;
+    (least.is_finite() && swing.is_finite() && steep.is_finite()).then_some(Rise {
+        least,
+        swing,
+        gain: slope.hi,
+        steep,
+    })
+}
+
 /// The gradient of `q`'s implicit function at `p`, enclosed (`None` for a surface
 /// [`evaluate`] does not take).
 pub(super) fn gradient_at(q: &Implicit, p: Vec3) -> Option<Dv> {
     evaluate(q, Dv::constant(p)).map(|(_, g, _)| g)
 }
 
-/// A plane through a displacement `d`, `normal.d = height`, based at `point`.
+/// A plane through a displacement `d`, `normal.d = height`, based at `point`; or, at a
+/// vertex of three curved surfaces, the third's equation in the plane's place.
 #[derive(Clone, Copy)]
 pub(super) struct Section {
     pub point: Dv,
     pub normal: Dv,
     pub height: Di,
+    third: Option<Implicit>,
 }
 
 impl Section {
@@ -643,6 +947,7 @@ impl Section {
             point,
             normal,
             height: Di::constant(0.0),
+            third: None,
         }
     }
 
@@ -654,17 +959,32 @@ impl Section {
             point,
             normal,
             height: Dv::constant(origin).sub(point).dot(normal),
+            third: None,
+        }
+    }
+
+    /// A vertex of three curved surfaces: the displacement lies on `third`, not on a plane.
+    pub fn surfaces(point: Vec3, third: Implicit) -> Self {
+        Self {
+            point: Dv::constant(point),
+            normal: Dv::constant(Vec3::new(0.0, 0.0, 0.0)),
+            height: Di::constant(0.0),
+            third: Some(third),
         }
     }
 
     fn equations(self, a: &Implicit, b: &Implicit, d: Dv) -> Option<([Di; 3], [Dv; 3])> {
         let x = self.point.add(d);
-        let (fa, ga, _) = evaluate(a, x)?;
-        let (fb, gb, _) = evaluate(b, x)?;
-        Some((
-            [fa, fb, self.normal.dot(d) - self.height],
-            [ga, gb, self.normal],
-        ))
+        let (fa, ga, _) = evaluate_or_plane(a, x)?;
+        let (fb, gb, _) = evaluate_or_plane(b, x)?;
+        let (fc, gc) = match self.third {
+            Some(c) => {
+                let (f, g, _) = evaluate_or_plane(&c, x)?;
+                (f, g)
+            }
+            None => (self.normal.dot(d) - self.height, self.normal),
+        };
+        Some(([fa, fb, fc], [ga, gb, gc]))
     }
 }
 
@@ -678,6 +998,7 @@ pub(super) struct Meeting {
 /// section's root. `mid` and `dt` give mean-value enclosures of the equations at the box's
 /// centre; their rates hold the displacement fixed, as Krawczyk's value requires.
 /// Failed convergence or a nappe not proved positive returns no meeting, never separation.
+#[allow(clippy::large_types_passed_by_value)] // a section and its third surface
 pub(super) fn meet(
     k: &Kernel,
     a: &Implicit,
@@ -742,7 +1063,8 @@ pub(super) fn meet(
     };
     let d = enclosed(root);
     let x = over.point.add(d);
-    let (Some((_, ga, ra)), Some((_, gb, rb))) = (evaluate(a, x), evaluate(b, x)) else {
+    let (Some((_, ga, ra)), Some((_, gb, rb))) = (evaluate_or_plane(a, x), evaluate_or_plane(b, x))
+    else {
         return Ok(None);
     };
     if !(ra.v.lo >= 0.0 && rb.v.lo >= 0.0) {
@@ -756,7 +1078,15 @@ pub(super) fn meet(
     if !distance.is_finite() {
         return Ok(None);
     }
-    let det = ga.cross(gb).dot(over.normal);
+    // a third surface's own nappe, and its gradient in the plane's normal's place
+    let across = match over.third {
+        Some(c) => match evaluate_or_plane(&c, x) {
+            Some((_, gc, rc)) if rc.v.lo >= 0.0 => gc,
+            _ => return Ok(None),
+        },
+        None => over.normal,
+    };
+    let det = ga.cross(gb).dot(across);
     Ok(Some(Meeting {
         distance,
         transverse: det.excludes_zero(),

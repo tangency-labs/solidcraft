@@ -12,7 +12,7 @@ fn step(h: &mut Harness, value: Value) {
 }
 fn fixture() -> Harness {
     let mut h = Harness::new();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.app.preferences.sketch_mirror_auto_line = false; // Exercise manual reference picking.
     for (command, params) in [
         ("sketch.create", json!({"plane":"XY"})),
@@ -191,6 +191,42 @@ fn sketch_modify_inputs_refuse_other_sketches_without_changing_hole_points() {
 }
 
 #[test]
+fn sketch_modify_dialogs_ignore_preselected_and_boxed_curves_from_other_sketches() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let first_sketch = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    assert_ne!(h.app.session.active_sketch, Some(first_sketch));
+
+    let foreign = vec![
+        Sel::ExternalSketchCurve { sketch: first_sketch, id: "l2".into() },
+        Sel::ExternalSketchCurve { sketch: first_sketch, id: "l4".into() },
+        Sel::SketchCurve { id: "l1".into(), sketch: Some(first_sketch) },
+        Sel::Profile { sketch: first_sketch, index: 0 },
+    ];
+    for command in ["sketch.offset", "sketch.mirror", "sketch.move", "sketch.scale", "sketch.pattern.rectangular", "sketch.pattern.circular"] {
+        h.app.session.selection = foreign.clone();
+        h.app.start(command);
+        let d = h.app.dialog.as_mut().unwrap();
+        assert!(d.inputs[0].items.is_empty(), "{command} must not preselect curves or profiles from another sketch");
+        d.take_box(&h.app.session, foreign.clone(), false);
+        assert!(d.inputs[0].items.is_empty(), "{command} must ignore foreign curves from box selection");
+        d.pick(&h.app.session, Sel::SketchCurve { id: "l2".into(), sketch: Some(first_sketch) });
+        assert!(d.inputs[0].items.is_empty(), "{command} must ignore direct picks from another sketch");
+    }
+
+    // Even if a foreign curve ends up in an Offset input directly, apply_commands refuses it
+    // cleanly rather than forwarding foreign ids to `sketch.offset`.
+    h.app.start("sketch.offset");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id: "l2".into(), sketch: Some(first_sketch) }];
+    let err = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(err.contains("sketch being edited"), "{err}");
+}
+
+#[test]
 fn sketch_preselected_points_toggle_once_and_empty_shift_box_keeps_reference() {
     let mut h = fixture();
     let state = h.app.session.world_state().unwrap();
@@ -277,7 +313,7 @@ fn sketch_modify_keeps_custom_point_ids_that_contain_colons() {
 fn tracking_fixture() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     for (command, params) in [
         ("sketch.create", json!({"plane":"XY"})),
         ("sketch.rectangle.two_point", json!({"p0":[-30,-20],"p1":[30,20]})),
@@ -351,7 +387,7 @@ fn a_corner_starts_a_guide_while_drawing_unless_turned_off() {
 fn a_rectangle_snaps_to_an_infinite_line_crossing() {
     use cad_values::Vec2;
     let mut h = Harness::new();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     for (command, params) in [
         ("sketch.create", json!({"plane":"XY"})),
         ("sketch.construction_line.vertical", json!({"at":[20,40]})),
@@ -513,7 +549,7 @@ fn tracking_does_not_leak_outside_the_viewport_or_into_another_sketch() {
 fn lining_up_fixture(points: &[(&str, Value)]) -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     assert!(!h.app.preferences.sketch_align_points, "off unless turned on");
     h.app.preferences.sketch_align_points = true;
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -733,7 +769,7 @@ fn holed_box_sketch() -> Harness {
     h.app.home.open = false;
     h.app.set_origin_shown(false);
     h.app.ui.show_browser = false;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10})).unwrap();
     h.app.run("solid.cylinder", json!({"radius": 3, "height": 12, "base": [15, 20, -1], "operation": "cut"})).unwrap();
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();

@@ -138,6 +138,27 @@ fn a_feature_name_two_features_share_marks_neither() {
     assert_eq!(m["anchor"]["feature"], b, "{m}");
 }
 
+/// A markup on a feature or a component is listed under its name now, not the one it had when it
+/// was marked, also once the feature is deleted.
+#[test]
+fn a_markup_names_a_renamed_feature_or_component_by_its_name_now() {
+    let (mut s, _dir) = session("renamed-names");
+    let part = run(&mut s, "component.create", json!({"name": "Old part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Boss"}));
+    let occurrence = s.doc.occurrences[0].id;
+    run(&mut s, "markup.add", json!({"occurrence": [occurrence], "text": "part"}));
+    run(&mut s, "markup.add", json!({"feature": "Boss", "text": "feature"}));
+    run(&mut s, "component.rename", json!({"component": part["component"], "name": "Bracket"}));
+    run(&mut s, "timeline.rename", json!({"feature": "Boss", "name": "Nub"}));
+    let names = |s: &mut Session| listed(s).iter().map(|m| m["anchor"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&mut s), [s.doc.occurrences[0].name.clone(), "Nub".to_string()]);
+    assert!(s.doc.occurrences[0].name.starts_with("Bracket"));
+
+    run(&mut s, "timeline.delete", json!({"feature": "Nub"}));
+    assert_eq!(names(&mut s)[1], "Nub");
+    assert_eq!(listed(&mut s)[1]["found"]["why"], json!("the feature `Nub` was deleted"));
+}
+
 #[test]
 fn an_edge_named_without_a_point_is_marked_at_a_point_on_it() {
     let (mut s, _dir) = session("edge-point");
@@ -431,4 +452,131 @@ fn hostile_markup_params_never_panic() {
         }
     }
     assert!(internal.is_empty(), "{internal:#?}");
+}
+
+/// The state of markup `id` as `markup.list` finds it.
+fn state_of(s: &mut Session, id: u64) -> String {
+    listed(s).iter().find(|m| m["id"] == json!(id)).and_then(|m| m["found"]["state"].as_str()).unwrap_or_default().to_string()
+}
+
+fn mark(s: &mut Session, what: Value) -> u64 {
+    run(s, "markup.add", what)["markup"].as_u64().unwrap()
+}
+
+#[test]
+fn a_markup_on_a_deleted_body_does_not_move_to_a_later_body_of_the_same_name() {
+    let (mut s, _dir) = session("reused-name");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "A"}));
+    let id = mark(&mut s, json!({"body": "Body1", "text": "n"}));
+    run(&mut s, "timeline.delete", json!({"features": ["A"]}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "name": "B"}));
+    assert_eq!(s.model.state().bodies[0].name, "Body1");
+    assert_eq!(state_of(&mut s, id), "gone");
+}
+
+#[test]
+fn a_markup_follows_its_body_when_bodies_of_one_feature_are_renamed() {
+    let (mut s, _dir) = session("renamed-bodies");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [30, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5}));
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names.len(), 2);
+    let face = mark(&mut s, json!({"body": names[0], "at": [5.0, 5.0, 5.0], "text": "face"}));
+    let edge = {
+        let at = s.model.state().bodies[0].body.exact_bounds().unwrap();
+        let at = [(at.min.x + at.max.x) / 2.0, at.min.y, at.max.z];
+        let edges = run(&mut s, "model.edges", json!({"body": names[0]}));
+        let named = edges["edges"].as_array().unwrap().iter().find_map(|e| {
+            let name = e["name"].as_str()?;
+            s.execute("markup.add", &json!({"body": names[0], "edge": name, "at": at, "text": "edge"})).ok()
+        });
+        named.and_then(|v| v["markup"].as_u64()).unwrap()
+    };
+    let anchored = |s: &mut Session| {
+        for id in [face, edge] {
+            assert_eq!(state_of(s, id), "anchored", "markup {id}");
+        }
+    };
+
+    run(&mut s, "body.rename", json!({"body": names[0], "name": "Lid"}));
+    anchored(&mut s);
+    // What the window selects when the face's pin is clicked.
+    let marked = |s: &mut Session| {
+        let rows = listed(s);
+        let a = rows.iter().find(|m| m["id"] == json!(face)).map(|m| m["anchor"].clone()).unwrap();
+        let st = s.model.state();
+        let (body, maker) = (a["body"].as_str().unwrap(), a["maker"].as_u64().unwrap());
+        crate::marked_body(&s.doc, &st, body, maker, a["face"].as_str(), None, Some([5.0, 5.0, 5.0])).map(|b| b.name.clone())
+    };
+    assert_eq!(marked(&mut s).as_deref(), Some("Lid"));
+    // The other body takes the old name: the face and edge stay where they were marked.
+    run(&mut s, "body.rename", json!({"body": names[1], "name": names[0]}));
+    anchored(&mut s);
+    assert_eq!(marked(&mut s).as_deref(), Some("Lid"));
+}
+
+#[test]
+fn a_markup_on_a_face_stays_on_it_when_its_body_is_joined_into_another() {
+    let (mut s, _dir) = session("joined");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Peg"}));
+    let id = mark(&mut s, json!({"body": "Peg", "at": [15.0, 2.0, 2.0], "text": "end"}));
+    run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Peg"], "operation": "join"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert_eq!(state_of(&mut s, id), "anchored");
+}
+
+#[test]
+fn a_markup_on_a_joined_face_is_not_given_to_a_far_body_of_the_same_feature() {
+    let (mut s, _dir) = session("joined-sibling");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 8, "corner": [40, 0, 0], "body_name": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 20], "p1": [10, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "operation": "new_body"}));
+    let beside_base = s
+        .model
+        .state()
+        .bodies
+        .iter()
+        .find(|b| b.name != "Base" && b.body.exact_bounds().is_ok_and(|bb| bb.min.x > 20.0 && bb.min.y < 15.0))
+        .map(|b| b.name.clone())
+        .unwrap();
+    let id = mark(&mut s, json!({"body": beside_base, "at": [35.0, 5.0, 5.0], "text": "top"}));
+    run(&mut s, "solid.combine", json!({"target": "Base", "tools": [beside_base], "operation": "join"}));
+    let row = listed(&mut s).into_iter().find(|m| m["id"] == json!(id)).unwrap();
+    assert_eq!(row["found"]["state"], "anchored", "{}", row["found"]);
+    // Base, and the two bodies of the extrude the marked one left.
+    assert_eq!(s.model.state().bodies.len(), 3);
+}
+
+#[test]
+fn a_markup_on_a_selected_mesh_body_is_found() {
+    let (mut s, dir) = session("mesh-body");
+    let stl = dir.join("cube.stl").to_string_lossy().to_string();
+    let mut cube = Session::default();
+    run(&mut cube, "solid.box", json!({"length": 20, "width": 20, "height": 20}));
+    run(&mut cube, "file.export", json!({"path": stl}));
+    run(&mut s, "file.insert_mesh", json!({"path": stl}));
+    let name = s.model.state().bodies[0].name.clone();
+    run(&mut s, "select.set", json!({"items": [{"type": "body", "name": name}]}));
+    let id = mark(&mut s, json!({"text": "Too coarse."}));
+    assert_eq!(state_of(&mut s, id), "anchored");
+}
+
+#[test]
+fn a_markup_on_a_body_converted_to_sheet_metal_stays_on_it() {
+    let (mut s, _dir) = session("converted");
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 2, "body_name": "Plate"}));
+    let id = mark(&mut s, json!({"body": "Plate", "text": "Too thin."}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, 2]}));
+    assert_eq!(state_of(&mut s, id), "anchored");
+    let maker = listed(&mut s)[0]["anchor"]["maker"].as_u64().unwrap();
+    let st = s.world_state().unwrap();
+    assert_eq!(crate::marked_body(&s.doc, &st, "Plate", maker, None, None, None).map(|b| b.name.as_str()), Some("Plate"));
 }

@@ -4,7 +4,9 @@
 //! material. That is an event of the geometry, read before the executives run: the kernel
 //! decides whether it holds and lays out the construction's tools
 //! ([`solidcore::blend::wall_carried_down`], whose note gives the construction); where it holds,
-//! this builds the round from the kernel's own blends and booleans, and nothing else is tried:
+//! this builds the round from the kernel's own blends and booleans, and nothing else is tried
+//! (where only the contact point is known to be off the face, the executives go first:
+//! [`When::BlendRefused`]):
 //! - at each touch point, the round of a local model of the three surfaces that meet there,
 //!   which the executives build with its tangent end, kept inside a small wedge;
 //! - everywhere else, what the round takes off the body less everything above the face it rolls
@@ -12,8 +14,8 @@
 //! - the pieces joined, the result checked, and the body takes it.
 
 use solidcore::blend::wall_carried_down::{
-    edge_between, lie_on, marks_of, may_apply, plan, same_volume, stands_upright, Prism, Stroke,
-    TangentEnd, WallCarriedDown,
+    edge_between, lie_on, marks_of, may_apply, plan, plan_off_the_face, same_volume,
+    stands_upright, Prism, Stroke, TangentEnd, WallCarriedDown,
 };
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
 use solidcore::math::Vec3;
@@ -22,7 +24,7 @@ use solidcore::EntityRef;
 
 use super::{
     blend_expect, blend_impl_in, done, picked_on, untagged, Asked, Blend, BlendOptions, Blended,
-    Corners, EdgeTurn, InTurn, Picked, TurnMade, PICKED_ID, TURN_MADE_ID,
+    Corners, EdgeTurn, InTurn, Picked, SplitEnds, TurnMade, PICKED_ID, TURN_MADE_ID,
 };
 use crate::body::{Body, Expect};
 use crate::boolean::{boolean_with, BooleanOp};
@@ -138,6 +140,7 @@ fn end_piece(
     end: &TangentEnd,
     size: f64,
     options: BlendOptions,
+    split: SplitEnds,
 ) -> Result<Option<(Body, Body)>> {
     let Some(model) = bool_op(
         prism(&end.lower)?,
@@ -173,6 +176,7 @@ fn end_piece(
         Corners::Filled,
         options,
         InTurn::Yes,
+        split,
     )?;
     mark_made(&model, &made.made)?;
     let wedge = prism(&end.wedge)?;
@@ -219,14 +223,26 @@ fn refusal(plan: &WallCarriedDown, size: f64) -> Error {
     }
 }
 
+/// When [`round_ending_under_a_wall`] is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum When {
+    /// Before the executives run: the contact line is under the wall at the touch point.
+    First,
+    /// After the executives refused the round: the contact point is off the face, whatever is
+    /// there ([`plan_off_the_face`]), such as the straight wall that carries on the arc at the
+    /// touch point, or a second boss close by.
+    BlendRefused,
+}
+
 /// (#29160) The round of `asked` where the event of the module doc holds, read before the
 /// executives run: built as that doc says, on a copy of `body` taken before anything else is
 /// tried, and `body` takes the result. The faces the rounds made, by index in the result's face
 /// list, are [`Blended::made`]. A cheap read of `body`'s topology ([`may_apply`]) comes first,
 /// so a round of any other edges costs no copy.
 ///
-/// `None`, `body` untouched, only where the event does not hold: the sizes differ, an index is
-/// past the edge list, or the kernel has no plan. Then the blend goes on as before.
+/// `None`, `body` untouched, only where the event does not hold as `when` reads it: the sizes
+/// differ, an index is past the edge list, or the kernel has no plan. Then the blend goes on as
+/// before.
 ///
 /// # Errors
 /// Once the event holds, `body` untouched: [`Error::TooLarge`] ([`refusal`]) where a step does
@@ -238,12 +254,14 @@ pub(super) fn round_ending_under_a_wall(
     body: &Body,
     asked: Asked<'_>,
     options: BlendOptions,
+    when: When,
 ) -> Result<Option<Blended>> {
     let Asked {
         order,
         edges,
         each,
         edge_turns,
+        split,
     } = asked;
     let Some((&size, rest)) = each.split_first() else {
         return Ok(None);
@@ -277,7 +295,11 @@ pub(super) fn round_ending_under_a_wall(
         let Some(picked) = picked(b, &edge_order, edges) else {
             return Ok(Ok(None));
         };
-        let Some(plan) = plan(k, b, &picked, size)? else {
+        let planned = match when {
+            When::First => plan(k, b, &picked, size)?,
+            When::BlendRefused => plan_off_the_face(k, b, &picked, size)?,
+        };
+        let Some(plan) = planned else {
             return Ok(Ok(None));
         };
         // where the edges to round are in the native edge list, which a copy keeps: the picked
@@ -309,7 +331,7 @@ pub(super) fn round_ending_under_a_wall(
         edge_turns,
         size,
     };
-    let (out, made) = match build(laid, options, expect) {
+    let (out, made) = match build(laid, options, expect, split) {
         Ok(Some(built)) => built,
         Err(e) if stops(&e) => return Err(e),
         Ok(None) | Err(_) => return Err(refusal(&plan, size)),
@@ -347,6 +369,7 @@ fn build(
     laid: Laid<'_>,
     options: BlendOptions,
     expect: Expect,
+    split: SplitEnds,
 ) -> Result<Option<(Body, Vec<usize>)>> {
     let Laid {
         snapshot,
@@ -363,7 +386,7 @@ fn build(
     // the pieces at the touch points, and their wedges
     let (mut pieces, mut wedges) = (Vec::new(), Vec::new());
     for end in &plan.ends {
-        let Some((piece, wedge)) = end_piece(snapshot, plan, end, size, options)? else {
+        let Some((piece, wedge)) = end_piece(snapshot, plan, end, size, options, split)? else {
             return Ok(None);
         };
         pieces.push(piece);
@@ -453,6 +476,7 @@ fn build(
         Corners::Filled,
         options,
         InTurn::Yes,
+        split,
     )?;
     mark_made(&rounded, &made.made)?;
     let Some(taken) = bool_op(lowered, rounded, BooleanOp::Subtract, options)? else {

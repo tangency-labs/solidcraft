@@ -7,8 +7,12 @@ use solidcore_kernel::{Result, SolidError, Vec3};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
+pub mod bridge;
 pub mod extrusion;
+pub mod interpolate;
 pub mod projection;
+pub mod pull;
+pub mod smooth;
 
 /// Maximum number of authored path points accepted by a primitive cage.
 pub const MAX_PATH_POINTS: usize = 128;
@@ -464,13 +468,15 @@ fn pipe(
     Ok(cage)
 }
 
-/// Displace each control by a fixed distance along its area-weighted incident face normal.
-pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> Result<Vec<Vec3>> {
-    if points.len() > MAX_POINTS || faces.len() > MAX_FACES || !distance.is_finite() {
-        return Err(bad("control normal budget or distance exceeded"));
+/// The normal at each control, as long as twice the area of the faces around it: the sum of their
+/// vector areas, each taken about the face's first corner so that it keeps its digits far from the
+/// origin. Zero for a control no face uses.
+fn control_normals(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Vec<Vec3>> {
+    if points.len() > MAX_POINTS || faces.len() > MAX_FACES {
+        return Err(bad("control normal budget exceeded"));
     }
     let mut normals = vec![Vec3::ZERO; points.len()];
-    let point = |index| {
+    let point = |index: usize| {
         points
             .get(index)
             .copied()
@@ -478,25 +484,34 @@ pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> 
             .ok_or_else(|| bad("invalid normal control"))
     };
     for face in faces {
-        let &[a, b, c, d] = face.as_slice() else {
-            return Err(bad("control normals require quad faces"));
+        let &[first, second, _, ..] = face.as_slice() else {
+            return Err(bad("control normals need at least three corners"));
         };
-        let origin = point(a)?;
-        let b = point(b)? - origin;
-        let c = point(c)? - origin;
-        let d = point(d)? - origin;
+        let origin = point(first)?;
+        let mut last = point(second)? - origin;
         let mut normal = Vec3::ZERO;
-        normal += b.cross(c);
-        normal += c.cross(d);
+        for &index in face.iter().skip(2) {
+            let next = point(index)? - origin;
+            normal += last.cross(next);
+            last = next;
+        }
         for &index in face {
             *normals
                 .get_mut(index)
                 .ok_or_else(|| bad("invalid normal control"))? += normal;
         }
     }
+    Ok(normals)
+}
+
+/// Displace each control by a fixed distance along its area-weighted incident face normal.
+pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> Result<Vec<Vec3>> {
+    if !distance.is_finite() || faces.iter().any(|face| face.len() != 4) {
+        return Err(bad("control offsets need quad faces and a finite distance"));
+    }
     points
         .iter()
-        .zip(normals)
+        .zip(control_normals(points, faces)?)
         .map(|(&p, normal)| {
             let n = unit(normal).ok_or_else(|| bad("undefined vertex normal"))?;
             let moved = p + n * distance;
@@ -506,6 +521,59 @@ pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> 
             Ok(moved)
         })
         .collect()
+}
+
+/// Whether the corners of a face lie on one line, so that the face has no area: every corner
+/// within a millionth of the face's size of the line through its two ends. The ends are the
+/// same in whatever order the corners come: the corner farthest from the first one in
+/// coordinate order (x, then y, then z), and the corner farthest from that one; the size is the
+/// distance between the two. For corners on one line, and for any three corners, these are the
+/// two farthest apart. A few passes, so the work grows with the number of corners. Corners are
+/// measured from the least corner of the box around them in units of its longest side, so no
+/// absolute length enters and a face of any size is told the same way. Corners that all
+/// coincide lie on one line too; so does a face with a corner that is not finite, or with
+/// corners too far apart for a side of that box to be finite, as nothing can be built on it.
+pub fn on_one_line(corners: &[Vec3]) -> bool {
+    let Some(&first) = corners.first() else {
+        return true;
+    };
+    if !corners.iter().all(|&p| finite(p)) {
+        return true;
+    }
+    let (low, high) = corners.iter().fold((first, first), |(low, high), p| {
+        (
+            Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)),
+            Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)),
+        )
+    });
+    let side = (high - low).max_dimension();
+    if !(side.is_finite() && side > 0.0) {
+        return true;
+    }
+    let local = || corners.iter().map(move |&p| (p - low) / side);
+    // By x, then y, then z, as numbers, so that a minus zero is a zero. All are finite here.
+    let order = |p: Vec3, q: Vec3| {
+        p.to_array()
+            .partial_cmp(&q.to_array())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
+    // Of corners equally far away, the first in coordinate order.
+    let farthest_from = |from: Vec3| {
+        local().max_by(|&p, &q| {
+            from.distance(p)
+                .total_cmp(&from.distance(q))
+                .then_with(|| order(q, p))
+        })
+    };
+    let Some(end) = local().min_by(|&p, &q| order(p, q)).and_then(farthest_from) else {
+        return true;
+    };
+    let Some(start) = farthest_from(end) else {
+        return true;
+    };
+    let chord = end - start;
+    // A corner's distance from the line is |offset x chord| / |chord|.
+    local().all(|p| (p - start).cross(chord).length() <= 1e-6 * chord.length_squared())
 }
 
 /// Construct the two homogeneous rows of a regular ruled strip on an oriented seam.
@@ -556,9 +624,140 @@ pub fn ruled_strip(seam: &[[f64; 4]], delta: Vec3) -> Result<Vec<[f64; 4]>> {
     Ok(controls)
 }
 
+/// A flat grid of `columns` by `rows` points, 10 mm apart, numbered row by row from the
+/// origin, and its quads: the sheet the tests of Smooth and Interpolate work on.
+#[cfg(test)]
+fn grid(columns: usize, rows: usize) -> (Vec<Vec3>, Vec<Vec<usize>>) {
+    let points = (0..rows)
+        .flat_map(|row| {
+            (0..columns).map(move |column| Vec3::new(10.0 * column as f64, 10.0 * row as f64, 0.0))
+        })
+        .collect();
+    let faces = (0..rows - 1)
+        .flat_map(|row| {
+            (0..columns - 1).map(move |column| {
+                let first = row * columns + column;
+                vec![first, first + 1, first + columns + 1, first + columns]
+            })
+        })
+        .collect();
+    (points, faces)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corners_on_one_line_are_told_within_a_millionth_of_the_face_size() {
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        // Three and four corners in a row, in any order along it.
+        assert!(on_one_line(&[at(0.0, 0.0), at(10.0, 0.0), at(20.0, 0.0)]));
+        let row = [at(10.0, 0.0), at(30.0, 0.0), at(0.0, 0.0), at(20.0, 0.0)];
+        assert!(on_one_line(&row));
+        // A slanted row, out of the XY plane: (1, 2, 3) steps.
+        let step = Vec3::new(1.0, 2.0, 3.0);
+        assert!(on_one_line(&[step, step * 2.0, step * 5.0]));
+        // The two ends are 20 apart, so a millionth of the face's size is 2e-5: the middle
+        // corner 1e-5 off the line is on it, 1e-4 off is not.
+        assert!(on_one_line(&[at(0.0, 0.0), at(10.0, 1e-5), at(20.0, 0.0)]));
+        assert!(!on_one_line(&[at(0.0, 0.0), at(10.0, 1e-4), at(20.0, 0.0)]));
+        // A triangle, a square and a crossed square span an area.
+        assert!(!on_one_line(&[at(0.0, 0.0), at(10.0, 0.0), at(0.0, 10.0)]));
+        let square = [at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0)];
+        let crossed = [at(0.0, 0.0), at(10.0, 10.0), at(10.0, 0.0), at(0.0, 10.0)];
+        assert!(!on_one_line(&square));
+        assert!(!on_one_line(&crossed));
+        // Coinciding, missing and unfinite corners give no face either.
+        assert!(on_one_line(&[at(5.0, 5.0); 3]));
+        assert!(on_one_line(&[]));
+        let unfinite = [at(0.0, 0.0), at(f64::NAN, 0.0), at(0.0, 10.0)];
+        assert!(on_one_line(&unfinite));
+    }
+
+    /// Every order of `corners`: 6 of three, 24 of four.
+    fn orders(corners: &[Vec3]) -> Vec<Vec<Vec3>> {
+        let n = corners.len();
+        (0..n.pow(n as u32))
+            .map(|code| {
+                (0..n)
+                    .map(|place| code / n.pow(place as u32) % n)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|picks| (0..n).all(|corner| picks.contains(&corner)))
+            .map(|picks| picks.iter().map(|&corner| corners[corner]).collect())
+            .collect()
+    }
+
+    #[test]
+    fn corners_on_one_line_are_told_the_same_in_every_order() {
+        // Ends 10 000 apart, so a millionth of the face's size is 0.01: a corner 0.008 off the
+        // line between them is on it and one 0.012 off is not, whichever corner comes first. In
+        // the second face the middle corner is also the first in coordinate order.
+        for (off, on_it) in [(0.008, true), (0.012, false)] {
+            let along_x = [Vec3::ZERO, Vec3::X * 10_000.0, Vec3::new(5_000.0, off, 0.0)];
+            let along_y = [
+                Vec3::ZERO,
+                Vec3::Y * 10_000.0,
+                Vec3::new(-off, 5_000.0, 0.0),
+            ];
+            for face in [along_x, along_y] {
+                let all = orders(&face);
+                assert_eq!(all.len(), 6);
+                for corners in all {
+                    assert_eq!(on_one_line(&corners), on_it, "{corners:?}");
+                }
+            }
+            // Four corners: one 0.008 off the line to +Y, the other by `off` to -Z.
+            let four = [
+                Vec3::ZERO,
+                Vec3::X * 10_000.0,
+                Vec3::new(4_000.0, 0.008, 0.0),
+                Vec3::new(7_000.0, 0.0, -off),
+            ];
+            let all = orders(&four);
+            assert_eq!(all.len(), 24);
+            for corners in all {
+                assert_eq!(on_one_line(&corners), on_it, "{corners:?}");
+            }
+        }
+        // A zero and a minus zero are the same coordinate: ends 1 apart, the other corners 0.8e-6
+        // and 0.9e-6 off the line between them, so on it in every order.
+        let (w, o) = (0.8e-6, 0.9e-6);
+        let zeros = [
+            Vec3::ZERO,
+            Vec3::new(-0.0, 1.0 / 3.0, -w),
+            Vec3::Y,
+            Vec3::new(0.0, 1.0 - o * o, o),
+        ];
+        for corners in orders(&zeros) {
+            assert!(on_one_line(&corners), "{corners:?}");
+        }
+    }
+
+    #[test]
+    fn corners_on_one_line_are_told_at_any_size_of_face() {
+        // A right triangle, a row of three, and rows with the middle corner off the line, from
+        // half a nanometre and far below it to far above any model. The ends of the rows are
+        // 2 sizes apart, so a millionth of the face's size is 2e-6 sizes.
+        for size in [5e-10, 1e-200, 1.0, 1e200] {
+            let triangle = [Vec3::ZERO, Vec3::X * size, Vec3::Y * size];
+            assert!(!on_one_line(&triangle), "{size}");
+            let row = |off: f64| {
+                [
+                    Vec3::ZERO,
+                    Vec3::new(size, off * size, 0.0),
+                    Vec3::X * (2.0 * size),
+                ]
+            };
+            assert!(on_one_line(&row(0.0)), "{size}");
+            assert!(on_one_line(&row(1e-6)), "{size}");
+            assert!(!on_one_line(&row(4e-6)), "{size}");
+        }
+        // Corners too far apart for their distance to be finite give no face.
+        let apart = [Vec3::X * -1.5e308, Vec3::X * 1.5e308, Vec3::Y * 1.5e308];
+        assert!(on_one_line(&apart));
+    }
 
     #[test]
     fn radial_box_reuses_canonical_cube_ids_and_preserves_its_radius() {

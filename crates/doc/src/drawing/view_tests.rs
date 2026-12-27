@@ -629,6 +629,9 @@ fn the_views_rules_are_kept_on_reading() {
         documents: None,
         excluded: Excluded::default(),
         line_group: None,
+        terminator: None,
+        saved_zones: false,
+        scale: None,
     }));
     let other_id = ids::encode(other);
     assert_eq!(
@@ -766,6 +769,48 @@ fn a_views_own_line_group_beats_its_sheets_and_its_children_follow() {
     assert_eq!(Drawing::from_json(&v.to_string()).unwrap().resolve_view(top).unwrap().line_group.value, LineGroup::Mm0_7);
 }
 
+/// A base view with no scale of its own, and the views projected from it, draw at its sheet's; its
+/// own beats the sheet's. With neither, the drawing is refused.
+#[test]
+fn a_base_view_with_no_scale_follows_its_sheets() {
+    let (mut d, _, [front, right, top]) = three();
+    assert!(file(&d)["sheets"][0].get("scale").is_none(), "a sheet with no scale saves none");
+    Arc::make_mut(&mut d.sheets[0]).scale = Some("1:5".parse().unwrap());
+    let scale = |d: &Drawing, view: u64| d.resolve_view(view).unwrap().scale;
+    assert_eq!(scale(&d, front), Setting { value: "1:2".parse().unwrap(), set_by: SetBy::This });
+    assert_eq!(scale(&d, top), Setting { value: "1:2".parse().unwrap(), set_by: SetBy::Parent(front) });
+    assert_eq!(d.sheet_scale(d.sheets[0].id), Some("1:5".parse().unwrap()), "the sheet's own, whatever its views draw at");
+    view_mut(&mut d, front).settings.scale = None;
+    d.validate().unwrap();
+    for view in [front, right, top] {
+        assert_eq!(scale(&d, view), Setting { value: "1:5".parse().unwrap(), set_by: SetBy::Sheet });
+    }
+    // Saved with the sheet, not the view, and read back.
+    let v = file(&d);
+    assert_eq!(v["sheets"][0]["scale"], json!("1:5"));
+    assert!(v["views"].as_array().unwrap().iter().all(|view| view["settings"].get("scale").is_none()), "{v}");
+    assert_eq!(scale(&Drawing::from_json(&v.to_string()).unwrap(), top).value, "1:5".parse().unwrap());
+    let why = refused(&d, |v| {
+        v["sheets"][0].as_object_mut().unwrap().remove("scale");
+    });
+    assert!(why.contains("has a scale"), "{why}");
+}
+
+/// When a sheet stops having a scale, the base views that followed it keep it as their own; a view
+/// with its own and the projected views, which follow their parents, are left as they are.
+#[test]
+fn views_keep_the_scale_their_sheet_had() {
+    let (mut d, mut id_source, [front, right, top]) = three();
+    let source = d.sources[0].id;
+    let base = ViewKind::Base { source, view: ViewDirection::Named(NamedView::Top) };
+    let own = add(&mut d, &mut id_source, base, ViewPlace::At([80.0, 80.0]), scaled("2:1"));
+    view_mut(&mut d, front).settings.scale = None;
+    d.keep_scale(d.sheets[0].id, "1:5".parse().unwrap());
+    let set = |id: u64| d.view(id).unwrap().settings.scale.map(|scale| scale.to_string());
+    assert_eq!([front, right, top, own].map(set), [Some("1:5".into()), None, None, Some("2:1".into())]);
+    d.validate().unwrap();
+}
+
 /// A view placed at a point is there; one lined up with its parent takes its own place along the
 /// free axis and its parent's centre across it, down a chain, and follows when the parent moves;
 /// one placed apart stays. A base view lined up with nothing has no place, nor its views.
@@ -792,7 +837,7 @@ fn automatic_centre_mark_rule_round_trips_and_keeps_missing_references() {
     let (mut d, _, id) = front();
     assert!(file(&d)["views"][0].get("centre_marks").is_none());
     let edge = ModelEdge { body: "Plate".into(), origin_feature: 1, name: "top|hole".into(), path: vec![7, 9] };
-    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()] });
+    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()], kinds: None });
     let saved = d.to_json().unwrap();
     let reopened = Drawing::from_json(&saved).unwrap();
     assert_eq!(reopened.view(id).unwrap().centre_marks.as_ref().unwrap().exclude, vec![edge]);
@@ -809,7 +854,7 @@ fn automatic_centre_mark_rule_round_trips_and_keeps_missing_references() {
 fn automatic_centre_mark_rule_refuses_invalid_or_duplicate_exclusions() {
     let (mut d, _, id) = front();
     let edge = ModelEdge { body: "Plate".into(), origin_feature: 1, name: "top|hole".into(), path: vec![7] };
-    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()] });
+    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()], kinds: None });
     assert!(d.validate().is_ok());
     let mut other = edge.clone();
     other.path = vec![8];
@@ -1161,7 +1206,7 @@ fn a_section_view_resolves_saves_and_goes_with_its_parent() {
     let right_basis = d.resolve_view(right).unwrap().basis;
     let resolved = d.resolve_view(cut).unwrap();
     assert_eq!(resolved.basis, line.basis(&right_basis).unwrap());
-    assert_eq!(resolved.cut, Some(Cut { line: line.clone(), parent: right_basis }));
+    assert_eq!(resolved.cut, Some(Cut { line: line.clone(), parent: right_basis, hatch_thin_faces: false }));
     assert_eq!(resolved.scale, Setting { value: "1:2".parse().unwrap(), set_by: SetBy::Parent(front) });
     assert_eq!(resolved.visual_style, Setting { value: VisualStyle::VisibleHidden, set_by: SetBy::Parent(right) });
     let after = d.resolve_view(beyond).unwrap();
@@ -1187,6 +1232,27 @@ fn a_section_view_resolves_saves_and_goes_with_its_parent() {
     assert!(d.view(cut).unwrap().needs_letter());
     assert_eq!((letter(&d, top).as_deref(), letter(&d, cut).as_deref()), (Some("A"), Some("B")));
     d.validate().unwrap();
+}
+
+#[test]
+fn thin_section_hatches_round_trip_by_view_id_and_leave_with_the_section() {
+    let (mut d, mut ids, front) = front();
+    let section = add(&mut d, &mut ids, section(front), ViewPlace::At([320.0, 60.0]), ViewOverrides::default());
+    let old = file(&d);
+    assert!(old.get("thin_section_hatches").is_none());
+    assert_eq!(Drawing::from_value(old).unwrap().hatch_thin_faces(section), Some(false));
+    d.thin_section_hatches.insert(HatchedSection(section));
+    let text = d.to_json().unwrap();
+    assert_eq!(file(&d)["thin_section_hatches"], json!([ids::encode(section)]));
+    for read in [Drawing::from_json(&text).unwrap(), Drawing::from_value(file(&d)).unwrap()] {
+        assert!(read.resolve_view(section).unwrap().cut.unwrap().hatch_thin_faces);
+        assert_eq!(read.to_json().unwrap(), text);
+    }
+    let bad = refused(&d, |v| v["thin_section_hatches"] = json!([ids::encode(front)]));
+    assert!(bad.contains("only a section view"), "{bad}");
+    d.remove_objects(&d.with_contents(vec![section]));
+    d.validate().unwrap();
+    assert!(file(&d).get("thin_section_hatches").is_none());
 }
 
 /// A section's label is named by its cutting line (ISO 128-30, #26386): its letter reads twice about a
@@ -2211,4 +2277,66 @@ fn broken_views_refuse_overlays_on_validation_and_reading() {
     assert!(why.contains("overlays on a broken view"), "{why}");
     view_mut(&mut drawing, base).settings.overlays = Some(Arc::from([]));
     drawing.validate().unwrap();
+}
+
+#[test]
+fn grid_lines_run_through_the_rows_and_columns_of_full_hole_grids() {
+    use crate::drawing::auto_marks::{GridLine, MarkCandidate, grid_lines};
+    use crate::drawing::dimension::ModelEdge;
+    use cad_values::{Plane, Vec2, Vec3};
+
+    let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+    let edge = |body: &str, name: String| ModelEdge { body: body.into(), origin_feature: 1, name, path: Vec::new() };
+    let mark = |body: &str, x: f64, y: f64, radius: f64| MarkCandidate {
+        center: Vec2::new(x, y),
+        radius,
+        sources: vec![edge(body, format!("hole {x} {y} {radius}"))],
+        exact: true,
+    };
+    // Six holes in `body`: rows of three 20 apart along x, two rows 12 apart.
+    let grid = |body: &str, radius: f64| -> Vec<MarkCandidate> {
+        [0.0, 12.0].iter().flat_map(|y| [0.0, 20.0, 40.0].map(|x| mark(body, x, *y, radius))).collect()
+    };
+    let sizes = |lines: &[GridLine]| {
+        let mut sizes: Vec<usize> = lines.iter().map(|line| line.holes.len()).collect();
+        sizes.sort_unstable();
+        sizes
+    };
+
+    // Two rows of three and three columns of two, each from its first hole's centre to its last.
+    let lines = grid_lines(&grid("Plate", 3.0), &top);
+    assert_eq!(sizes(&lines), vec![2, 2, 2, 3, 3], "{lines:?}");
+    for line in &lines {
+        let span = line.ends[0].dist(line.ends[1]);
+        let along = if line.holes.len() == 3 { 40.0 } else { 12.0 };
+        assert!((span - along).abs() < 1e-9, "{line:?}");
+        assert_eq!(line.radii, [3.0, 3.0]);
+    }
+
+    // Two plates bolted together through the same grid: each line once, through both plates' marks.
+    let stacked: Vec<_> = grid("Upper", 3.0).into_iter().chain(grid("Lower", 3.0)).collect();
+    assert_eq!(sizes(&grid_lines(&stacked, &top)), vec![4, 4, 4, 6, 6]);
+
+    // A Ø20 bore among them: the seven centres make no grid, so the six of one size are read alone.
+    let mut bored = grid("Plate", 3.0);
+    bored.push(mark("Plate", 20.0, 6.0, 10.0));
+    assert_eq!(sizes(&grid_lines(&bored, &top)), vec![2, 2, 2, 3, 3]);
+
+    // A counterbore's Ø10 rim folds onto its Ø6 hole's centre: the grid keeps it, and the line's
+    // end is drawn from the hole's radius.
+    let mut counterbored = grid("Plate", 3.0);
+    counterbored.push(mark("Plate", 0.0, 0.0, 5.0));
+    let lines = grid_lines(&counterbored, &top);
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert!(lines.iter().all(|line| line.radii == [3.0, 3.0]), "{lines:?}");
+    assert_eq!(lines.iter().filter(|line| line.holes.contains(&6)).count(), 2, "a row and a column through it");
+
+    // A place missing, a stagger, two holes, nothing and hostile values make none.
+    assert!(grid_lines(&grid("Plate", 3.0)[1..], &top).is_empty());
+    let stagger = [(0.0, 0.0), (20.0, 0.0), (40.0, 0.0), (10.0, 12.0), (30.0, 12.0)].map(|(x, y)| mark("Plate", x, y, 3.0));
+    assert!(grid_lines(&stagger, &top).is_empty());
+    assert!(grid_lines(&grid("Plate", 3.0)[..2], &top).is_empty());
+    assert!(grid_lines(&[], &top).is_empty());
+    let hostile = [mark("Plate", f64::NAN, 0.0, 3.0), mark("Plate", 1.0, f64::INFINITY, 3.0), mark("Plate", 0.0, 0.0, -3.0)];
+    assert!(grid_lines(&hostile, &top).is_empty());
 }

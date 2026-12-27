@@ -152,7 +152,8 @@ fn vertical_drop_bar_left(panel_left: f32, target: Option<ObjectId>, groups: &[s
 fn vertical_marker(app: &mut SolveApp, ui: &mut egui::Ui, drag: &mut Option<Drag>) -> f32 {
     let t = Tokens::get();
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.space_12), Sense::drag());
-    crate::ui_kit::history_marker(ui.painter(), rect, true, crate::workspace::tab_accent(&t, &app.ui.tab));
+    // The same margin at both ends, so the line sits centred under the rows.
+    crate::ui_kit::history_marker(ui.painter(), rect.shrink2(vec2(t.space_8, 0.0)), true, crate::workspace::tab_accent(&t, &app.ui.tab));
     crate::scenario::publish_handle("timeline:rollback", rect.center());
     crate::scenario::publish_rect("history:marker", rect);
     if response.drag_started() {
@@ -220,7 +221,7 @@ fn drag_x(items: &DragItems, pointer_x: f32) -> f32 {
 }
 
 fn select_only(app: &mut SolveApp, item: TimelineItem) {
-    app.tree.picked_joints.clear();
+    crate::browser::let_go_of_picks(app);
     match item {
         TimelineItem::Group(id) => {
             app.tree.picked_timeline_groups.clear();
@@ -238,7 +239,7 @@ fn select_only(app: &mut SolveApp, item: TimelineItem) {
 fn select_item(app: &mut SolveApp, ui: &egui::Ui, item: TimelineItem, order: &[TimelineItem]) {
     let modifiers = ui.input(|input| input.modifiers);
     if !modifiers.command && !modifiers.ctrl {
-        app.tree.picked_joints.clear();
+        crate::browser::let_go_of_picks(app);
     }
     if modifiers.shift
         && let Some(anchor) = app.tree.timeline_anchor.as_deref()
@@ -385,7 +386,8 @@ pub(crate) fn run_selection_item(app: &mut SolveApp, item: &crate::ui_kit::Item)
             }
         }
         "ui.history.removeFromFolder" => {
-            let _ = app.run("timeline.move_to_group", p.clone());
+            // Out of the middle of a folder, this rebuilds the features that move.
+            let _ = app.run_heavy("timeline.move_to_group", p.clone());
         }
         "ui.history.rollFolderBack" => {
             // The last feature the folders and the folders nested in them hold, which is the last
@@ -667,7 +669,7 @@ fn timeline_group_name(
     // The folder's name is edited in its row as a browser row's is, however the rename began.
     let row = folder_row_id(group.id);
     crate::row_rename::adopt(app, &crate::context_menu::RenameWhat::TimelineGroup(group.id), row);
-    let label_left = rect.left() + 40.0 + offset;
+    let label_left = rect.left() + 42.0 + offset;
     let label = Rect::from_min_max(pos2(label_left, rect.top() + 1.0), pos2(rect.right() - 3.0, rect.bottom() - 1.0));
     if crate::row_rename::editor(app, ui, row, label, &format!("timeline-folder-rename:{}", group.name)).is_some() {
         return true;
@@ -679,7 +681,7 @@ fn timeline_group_name(
             pos2(label_left, rect.center().y),
             egui::Align2::LEFT_CENTER,
             &display_name,
-            egui::FontId::proportional(solidcraft_theme::Tokens::get().font_body),
+            egui::FontId::proportional(t.font_button),
             if faint { t.text.gamma_multiply(0.42) } else { t.text },
         );
     }
@@ -717,7 +719,7 @@ fn vertical_group_row(
         group: group.parent,
         indent_group: previous_visible_group.filter(|previous| Some(*previous) != group.parent),
     });
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), crate::ui_kit::TREE_ROW_HEIGHT), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), crate::ui_kit::HistoryStyle::Names.height()), Sense::click_and_drag());
     drop_zones.push((rect, group.id));
     slots.push(VerticalSlot { y: rect.bottom(), position: if open { position } else { end_position }, group: Some(group.id), indent_group: None });
     if selected || response.hovered() {
@@ -738,7 +740,8 @@ fn vertical_group_row(
     if suppressed {
         painter.multiply_opacity(0.42);
     }
-    let icon = Rect::from_center_size(pos2(rect.left() + 27.5 + offset, rect.center().y), vec2(17.0, 17.0));
+    let icon =
+        Rect::from_center_size(pos2(rect.left() + 27.5 + offset, rect.center().y), egui::Vec2::splat(crate::ui_kit::HistoryChip::names_icon()));
     let kind = crate::timeline::folder_kind_icon(app, group.id).unwrap_or("feature_group");
     icons::paint_icon(&painter, icon, kind, f32::from(t.icon.a()) / 255.0);
     if suppressed {
@@ -885,7 +888,7 @@ pub(crate) fn vertical_features(app: &mut SolveApp, ui: &mut egui::Ui, names: bo
         ui.cursor().top()
     });
     let among_features = |y: f32| features_top.is_none_or(|top| y >= top);
-    ui.spacing_mut().item_spacing.y = if names { t.space_2 } else { t.space_4 };
+    ui.spacing_mut().item_spacing.y = if names { 0.0 } else { t.space_4 };
     // The narrow icon strip has no room for nesting: it keeps the creation order.
     let under_feature = names && nests(app);
     let table = RowPlan::cached(app, ui, under_feature);
@@ -1094,7 +1097,8 @@ fn feature_row(app: &mut SolveApp, ui: &mut egui::Ui, rows: &mut Rows, index: us
     let reference = matches!(row_kind, RowKind::Reference { .. });
     let listed =
         (row_kind == RowKind::Own).then(|| plan.row_at(index)).flatten().map(|row| row.listed.as_slice()).filter(|listed| !listed.is_empty());
-    // Its patterns and projections fold under a sketch.
+    // Its patterns and groups fold under a sketch, and its projections with the panel's
+    // "Show sketch contents" on (off by default, T-7454).
     let has_patterns = !reference && matches!(kind, TimelineKind::Sketch) && table.has_patterns.get(index).copied().unwrap_or(false);
     // One fold per row: a feature's listed sketches, or a sketch's patterns.
     let fold = match listed {
@@ -1147,7 +1151,9 @@ fn feature_row(app: &mut SolveApp, ui: &mut egui::Ui, rows: &mut Rows, index: us
     if names && has_patterns && fold_open {
         let depth = group_id.map_or(1, |group| table.depth_of(group) + 2) + usize::from(row_kind == RowKind::Nested);
         crate::sketch_pattern_tree::rows(app, ui, id, depth, "timeline", None, false);
-        crate::sketch_link_tree::rows(app, ui, id, depth, "timeline", false);
+        if app.preferences.history_sketch_contents {
+            crate::sketch_link_tree::rows(app, ui, id, depth, "timeline", false);
+        }
         crate::sketch_group_tree::rows(app, ui, id, depth, "timeline", None, false);
     }
     if let Some(listed) = listed.filter(|_| names && fold_open) {
@@ -1237,8 +1243,10 @@ fn feature_row_body(
         name: &display_name,
         icon_accent: crate::workspace::feature_icon_accent(ty, icon),
         selected,
+        editing: crate::timeline::editing_feature(app) == Some(id),
+        recent: crate::timeline::last_edited(app, id),
         hovered: response.hovered() || rows.from_view.contains(&Some(id)) || rows.linked_hover == Some(id),
-        dim: rolled,
+        dim: rolled && crate::timeline::editing_feature(app) != Some(id),
         suppressed: *suppressed,
         error: error.is_some(),
         warning: warning.is_some(),
@@ -1264,8 +1272,10 @@ fn feature_row_body(
     crate::ui_kit::Container::show_tooltip(response.id, tooltip, |ui| {
         // The tooltip the bottom History shows, so the two stay identical (#14027); written only
         // while it shows.
-        let transfer = app.session.doc.feature(id).and_then(|f| crate::timeline::transfer_tip(&app.session.doc, &f.kind));
-        crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state, transfer).show(ui);
+        let doc = &app.session.doc;
+        let transfer = doc.feature(id).and_then(|f| crate::timeline::transfer_tip(doc, &f.kind)).or_else(|| crate::timeline::kept_tip(doc, id));
+        let label = doc.feature(id).map(|f| crate::timeline::type_label(f.kind.default_name_kind())).unwrap_or_default();
+        crate::timeline::feature_tooltip(name, &label, app.session.model.result(id), rolled, sketch_state, transfer).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {
             let host = crate::i18n::tr_name(host);
@@ -2368,7 +2378,7 @@ mod tests {
         assert!(ys.windows(2).all(|pair| pair[0] < pair[1]), "creation order: {ys:?}");
         assert!(handle_at("timeline-sketches-fold:Block").is_none());
         let row = crate::scenario::rect_of("history:feature:Block").unwrap();
-        assert_eq!(row.height(), crate::ui_kit::TREE_ROW_HEIGHT);
+        assert_eq!(row.height(), crate::ui_kit::HistoryStyle::Names.height());
     }
 
     #[test]
@@ -2653,7 +2663,7 @@ mod tests {
                 sketch && table.has_patterns[index],
                 sketch
                     && (crate::sketch_pattern_tree::has_patterns(app, feature.0)
-                        || crate::sketch_link_tree::has_links(app, feature.0)
+                        || (app.preferences.history_sketch_contents && crate::sketch_link_tree::has_links(app, feature.0))
                         || crate::sketch_group_tree::has_groups(app, feature.0))
             );
         }

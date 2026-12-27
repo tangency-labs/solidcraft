@@ -311,6 +311,45 @@ pub fn gn_area_integrand<Z: Ring>(n: usize, t: f64, w: Z) -> Z {
 pub fn gn_area_sum<Z: Ring>(n: usize, w: Z) -> Z {
     let mut sum = Z::lift(0.0);
     for i in 0..=AREA_N {
+        sum = sum + area_term(n, i, w);
+    }
+    sum / Z::lift(3.0 * f64::from(AREA_N))
+}
+
+/// Term `i` of [`gn_area_sum`]: the integrand at node `i` times its Simpson weight.
+fn area_term<Z: Ring>(n: usize, i: i32, w: Z) -> Z {
+    let c = if i == 0 || i == AREA_N {
+        1.0
+    } else if i % 2 != 0 {
+        4.0
+    } else {
+        2.0
+    };
+    Z::lift(c) * gn_area_integrand(n, f64::from(i) / f64::from(AREA_N), w)
+}
+
+/// Node `i`'s factors of [`gn_area_integrand`] that do not depend on w, each formed as the
+/// integrand forms it (`Z::lift(t)`, `u = 1 - t`, `t^(n+1)`, `u^(n+1)`, `t u`, `D^2`), so
+/// [`area_term_at`] over them is [`area_term`], bit for bit.
+#[derive(Clone, Copy, Debug)]
+struct AreaNode<Z> {
+    /// The Simpson weight, lifted.
+    c: Z,
+    /// t, lifted.
+    t: Z,
+    /// `t^(n+1)`.
+    tn: Z,
+    /// `(1 - t)^(n+1)`.
+    un: Z,
+    /// `t (1 - t)`.
+    tu: Z,
+    /// `D^2`, `D = (1 - t)^(n+1) + t^(n+1)`.
+    dd: Z,
+}
+
+impl<Z: Ring> AreaNode<Z> {
+    /// Node `i` of the order-n sum.
+    fn new(n: usize, i: i32) -> Self {
         let c = if i == 0 || i == AREA_N {
             1.0
         } else if i % 2 != 0 {
@@ -318,9 +357,102 @@ pub fn gn_area_sum<Z: Ring>(n: usize, w: Z) -> Z {
         } else {
             2.0
         };
-        sum = sum + Z::lift(c) * gn_area_integrand(n, f64::from(i) / f64::from(AREA_N), w);
+        let one = Z::lift(1.0);
+        let t = Z::lift(f64::from(i) / f64::from(AREA_N));
+        let u = one - t;
+        let tn = pow_n(t, n + 1);
+        let un = pow_n(u, n + 1);
+        let d = un + tn;
+        Self {
+            c: Z::lift(c),
+            t,
+            tn,
+            un,
+            tu: t * u,
+            dd: d * d,
+        }
     }
-    sum / Z::lift(3.0 * f64::from(AREA_N))
+}
+
+/// [`area_term`] from the node's factors that do not depend on w: the same operations on
+/// the same operands, in the same order ([`gn_area_integrand`]'s `w t` and `1 - w`, each
+/// formed twice there, are formed once).
+fn area_term_at<Z: Ring>(n: usize, node: &AreaNode<Z>, w: Z) -> Z {
+    let one = Z::lift(1.0);
+    let wt = w * node.t;
+    let v = one - w;
+    let d1 = v + wt;
+    let d2 = one - wt;
+    let num = v
+        * v
+        * node.tn
+        * node.un
+        * (Z::lift((n + 2) as f64) * d1 * d2 + node.tu * w * (Z::lift(2.0) - w));
+    node.c * (num / (node.dd * d1 * d1 * d2 * d2))
+}
+
+/// The orders whose nodes [`area_nodes`] keeps for the process.
+const KEPT_ORDERS: usize = 8;
+
+/// The nodes of the order-n sum of series ([`AreaNode`]), formed once for the process for
+/// an order below [`KEPT_ORDERS`] (about 1 MB an order), else for this call.
+fn area_nodes(n: usize) -> std::borrow::Cow<'static, [AreaNode<Tay<Ivl>>]> {
+    static KEPT: [OnceLock<Vec<AreaNode<Tay<Ivl>>>>; KEPT_ORDERS] =
+        [const { OnceLock::new() }; KEPT_ORDERS];
+    let form = || {
+        (0..=AREA_N)
+            .map(|i| AreaNode::new(n, i))
+            .collect::<Vec<_>>()
+    };
+    match KEPT.get(n) {
+        Some(kept) => std::borrow::Cow::Borrowed(kept.get_or_init(form).as_slice()),
+        None => std::borrow::Cow::Owned(form()),
+    }
+}
+
+/// The nodes of one item of [`gn_area_sum_shared`].
+const AREA_NODES_PER_ITEM: usize = 128;
+
+/// The most threads [`gn_area_sum_shared`] shares one sum over.
+const AREA_MOST_THREADS: usize = 8;
+
+/// [`gn_area_sum`] of a series in w, its terms worked out from the nodes' factors that do
+/// not depend on w ([`area_nodes`], kept) on threads beside each other
+/// ([`solidcore_par::map`], [`AREA_NODES_PER_ITEM`] nodes an item), then added up on the
+/// calling thread in node order, as [`gn_area_sum`] adds them: the same sum, bit for bit.
+/// Not upstream: a sum of series over a cell of w took about 10 ms on one thread, and a
+/// G^n section certificate's root finding waits for them one after another
+/// ([`GnAreaCells`]). The threads are started for the call and the caller only waits for
+/// them: it may hold a cell's `OnceLock` while it fills it, so it must not take up other
+/// work meanwhile.
+#[must_use]
+pub fn gn_area_sum_shared(n: usize, w: Tay<Ivl>) -> Tay<Ivl> {
+    let nodes = area_nodes(n);
+    // each item's first node
+    let mut items = Vec::new();
+    let mut first = 0;
+    while first < nodes.len() {
+        items.push(first);
+        first += AREA_NODES_PER_ITEM;
+    }
+    let terms = solidcore_par::map("solidcore-area", &items, AREA_MOST_THREADS, |&first| {
+        let end = nodes.len().min(first + AREA_NODES_PER_ITEM);
+        nodes
+            .get(first..end)
+            .unwrap_or_default()
+            .iter()
+            .map(|node| area_term_at(n, node, w))
+            .collect::<Vec<_>>()
+    });
+    if terms.iter().any(Option::is_none) {
+        // an item panicked: the sum on this thread, which panics as it did
+        return gn_area_sum(n, w);
+    }
+    let mut sum = Tay::lift(0.0);
+    for term in terms.into_iter().flatten().flatten() {
+        sum = sum + term;
+    }
+    sum / Tay::lift(3.0 * f64::from(AREA_N))
 }
 
 /// `sm_GnWedgeCos`: the cosine of the angle between the ball's radii to its contacts,
@@ -557,7 +689,7 @@ impl GnAreaCells {
         let slot = Arc::clone(self.memo().off.entry(key).or_default());
         let series = *slot.get_or_init(|| {
             count_area_sum(k);
-            gn_area_sum(order, Tay::of_terms(w, Ivl::from(1.0)))
+            gn_area_sum_shared(order, Tay::of_terms(w, Ivl::from(1.0)))
         });
         (series, w)
     }
@@ -594,7 +726,7 @@ impl GnAreaCells {
                 continue;
             };
             let sk = *slot.get_or_init(|| {
-                gn_area_sum(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)))
+                gn_area_sum_shared(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)))
             });
             for (rm, &sm) in r.c.iter_mut().zip(&sk.c) {
                 *rm = if k == k0 { sm } else { rm.hull(sm) };
@@ -693,6 +825,33 @@ mod tests {
             // the interval sum holds the double one
             let iv = gn_area_sum(n, Ivl::from(-0.3));
             assert!(iv.lo <= i0 && i0 <= iv.hi && iv.hi - iv.lo < 1e-9);
+        }
+    }
+
+    /// The sum shared over threads from the kept node factors ([`gn_area_sum_shared`]) is
+    /// the serial sum, bit for bit: as series over points and intervals of w (a cell's sum,
+    /// an interval's off the grid), for orders whose nodes are kept and one whose are not;
+    /// and each node's term from its factors is the integrand's term.
+    #[test]
+    fn shared_area_sum_is_the_serial_sum_bit_for_bit() {
+        let bits = |v: Ivl| (v.lo.to_bits(), v.hi.to_bits());
+        for n in [2, 3, 4, KEPT_ORDERS] {
+            for (lo, hi) in [(-0.3, -0.3), (-0.31, -0.29), (-1.0, 0.5), (0.6, 0.7)] {
+                let series = Tay::of_terms(Ivl::new(lo, hi), Ivl::from(1.0));
+                let serial = gn_area_sum(n, series);
+                let shared = gn_area_sum_shared(n, series);
+                for (a, b) in serial.c.iter().zip(&shared.c) {
+                    assert_eq!(bits(*a), bits(*b), "{n} [{lo}, {hi}]");
+                }
+            }
+        }
+        let w = Tay::of_terms(Ivl::new(-0.31, -0.29), Ivl::from(1.0));
+        for i in [0, 1, 2, AREA_N / 2 + 1, AREA_N - 1, AREA_N] {
+            let a = area_term(3, i, w);
+            let b = area_term_at(3, &AreaNode::new(3, i), w);
+            for (x, y) in a.c.iter().zip(&b.c) {
+                assert_eq!(bits(*x), bits(*y), "node {i}");
+            }
         }
     }
 

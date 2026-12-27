@@ -101,7 +101,9 @@ fn style_volume(s: &SpotStyle, (t_u, t_l, d): (f64, f64, f64)) -> f64 {
     let mut v = 0.0;
     let ball = s.ball.map(|b| b.diameter * d / 2.0);
     if let Some(r) = ball {
-        v += 4.0 / 3.0 * PI * r.det_powi(3);
+        // less the caps past the outer faces: the ball is cut flush there
+        let cap = |t: f64| (r - t).max(0.0).det_powi(2) * PI * (2.0 * r + t) / 3.0;
+        v += 4.0 / 3.0 * PI * r.det_powi(3) - cap(t_u) - cap(t_l);
     }
     if let Some(p) = s.pin {
         let r = p.diameter * d / 2.0;
@@ -171,19 +173,19 @@ fn every_body_of_every_style_passes_the_check() {
 
 /// A ball of the spot diameter shows on a face only where its radius passes that sheet: on two
 /// 8 mm plates at the proposed `5 √8` (radius 7.07) it is hidden in both, so the marks stand in on
-/// both faces; on 1 mm over 8 mm it stands proud of the upper face only, and the marks stand in on
-/// the lower.
+/// both faces; on 1 mm over 8 mm it reaches the upper face only, cut flush there (guide SP16: it
+/// never stands out of the sheets), and the marks stand in on the lower.
 #[test]
-fn a_ball_that_does_not_reach_a_face_gets_marks_there() {
+fn a_ball_that_does_not_reach_a_face_gets_marks_there_and_one_that_does_is_cut_flush() {
     let d = proposed_spot_diameter(&[8.0, 8.0]).unwrap();
     for ((t_u, t_l), want) in [((8.0, 8.0), vec![SpotSide::Upper, SpotSide::Lower]), ((1.0, 8.0), vec![SpotSide::Lower]), ((1.0, 1.5), vec![])] {
         let got = pieces(&sized(STYLES[1], (t_u, t_l, d)));
         let ball = got.iter().find(|p| p.zone == SpotZone::Inside).unwrap();
         let (lo, hi) = extent(&ball.body);
         let r = d / 2.0;
-        assert!((hi - r).abs() < 1e-9 && (lo + r).abs() < 1e-9, "{lo}..{hi}");
-        assert_eq!(hi > t_u, !want.contains(&SpotSide::Upper));
-        assert_eq!(-lo > t_l, !want.contains(&SpotSide::Lower));
+        assert!((hi - r.min(t_u)).abs() < 1e-9 && (lo + r.min(t_l)).abs() < 1e-9, "{lo}..{hi}");
+        assert_eq!(r > t_u, !want.contains(&SpotSide::Upper));
+        assert_eq!(r > t_l, !want.contains(&SpotSide::Lower));
         let mut sides: Vec<SpotSide> = got.iter().filter(|p| p.zone == SpotZone::Core).map(|p| p.side).collect();
         sides.dedup();
         assert_eq!(sides, want, "{t_u} on {t_l}");
@@ -520,7 +522,7 @@ fn on_site(s: &SpotSite, style: SpotStyle) -> SpotWeld {
 
 /// As found, sheets 0.5 apart build with a notice naming the gap: the far marks lie on the far
 /// sheet's real face (z = 3), the picked marks on the picked face (z = 0), and a ball sits in the
-/// middle of the gap (z = 1.75).
+/// middle of the gap (z = 1.75), cut flush with the far sheet's outer face (z = 3).
 #[test]
 fn sheets_apart_build_as_found_with_the_gap_named_and_the_marks_on_the_real_faces() {
     let lower = sheet(0.0, 1.5);
@@ -543,7 +545,8 @@ fn sheets_apart_build_as_found_with_the_gap_named_and_the_marks_on_the_real_face
     let got = spot_weld_fitted(&on_site(&found.site, SpotLook::MarksSmallBall.style()), &found.fit).unwrap();
     let ball = got.iter().find(|p| p.side == SpotSide::Through).expect("a ball");
     let (lo, hi) = extent(&ball.body);
-    assert!(((lo + hi) / 2.0 - 1.75).abs() < 1e-6, "ball from {lo} to {hi}");
+    // the small ball (radius 1.5) from 0.25, held under the far face
+    assert!((lo - 0.25).abs() < 1e-6 && (hi - 3.0).abs() < 1e-6, "ball from {lo} to {hi}");
 }
 
 /// As found, sheets that overlap by 0.5 build with a notice naming the overlap; the far marks lie
@@ -645,12 +648,17 @@ fn a_sheet_missed_or_beyond_the_picked_face_is_refused() {
     assert_eq!(site(&[&lower, &upper, &below], 0, [0.0; 3]), Err(SpotRefusal::FaceNotOuter { sheet: 2 }));
 }
 
-/// A sheet the line crosses twice (two lumps, one above the other) is refused.
+/// A sheet the line crosses twice with open space between (two lumps one above the other, as a
+/// tube's two walls) is welded at its first wall only (SP30).
 #[test]
-fn a_sheet_crossed_twice_is_refused() {
+fn a_sheet_crossed_twice_apart_is_welded_at_its_first_wall() {
     let lower = sheet(0.0, 1.5);
     let twice = join_apart(&[sheet(1.5, 1.0), sheet(4.0, 1.0)]).unwrap().unwrap();
-    assert_eq!(site(&[&lower, &twice], 0, [0.0; 3]), Err(SpotRefusal::SheetCrossedAgain { sheet: 1 }));
+    let s = site(&[&lower, &twice], 0, [0.0; 3]).unwrap();
+    let got: Vec<(usize, f64)> = s.sheets.iter().map(|x| (x.sheet, x.thickness)).collect();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!((got[0].0, got[1].0), (0, 1));
+    assert!((got[0].1 - 1.5).abs() < 1e-9 && (got[1].1 - 1.0).abs() < 1e-9, "{got:?}");
 }
 
 /// A curved picked face is not flat; a sheet tilted 5° under the line is not square to it.
@@ -808,7 +816,7 @@ fn on_flat_square_sheets_the_curved_site_and_bodies_are_the_flat_ones() {
 /// its top off the revolve seam: the line runs radially in; every mark zone is the closed-form
 /// solid between its sphere and the sphere the marks' thickness out, on the convex top and on the
 /// concave underside, each outside its sheet; the thin pin is the solid between the outer spheres
-/// within its radius; the ball is a ball.
+/// within its radius; the ball is the part of a ball between the two outer faces.
 #[test]
 fn on_a_dome_each_mark_zone_and_the_pin_are_their_closed_form() {
     let lower = dome(50.0, 51.5, 0.5);
@@ -841,7 +849,44 @@ fn on_a_dome_each_mark_zone_and_the_pin_are_their_closed_form() {
     let ball = spot_weld_on(both, &site, D, SpotLook::Ball.style()).unwrap();
     let inside: Vec<_> = ball.iter().filter(|x| x.zone == SpotZone::Inside).collect();
     assert_eq!(inside.len(), 1);
-    close(volume(&inside[0].body), 4.0 / 3.0 * PI * (D / 2.0).det_powi(3), "dome ball");
+    // cut flush with both outer faces (guide SP16): the ball's lens inside R 52.5 less its lens
+    // inside R 50, the two spheres' closed-form intersection
+    let (r, d) = (D / 2.0, site.at.iter().map(|v| v * v).sum::<f64>().sqrt());
+    let lens = |big: f64| {
+        PI * (big + r - d).det_powi(2) * (d * d + 2.0 * d * r - 3.0 * r * r + 2.0 * d * big + 6.0 * r * big - 3.0 * big * big) / (12.0 * d)
+    };
+    close(volume(&inside[0].body), lens(52.5) - lens(50.0), "dome ball");
+}
+
+/// A footprint's column runs only along the face sheet's box ([`span`]), not the sheets' boxes
+/// summed: on the dome (line tilted off every axis) and inside a small pipe (R 2, line in the XY
+/// plane), every face the spot crosses has the footprint that a column 1000 each way cuts, at the
+/// spot's radius and at twice it.
+#[test]
+fn a_footprint_s_short_column_cuts_what_a_long_one_does() {
+    let area = |b: &Body| (0..b.face_count()).map(|f| b.face_area(f).unwrap().unwrap()).sum::<f64>();
+    let tol = profiles::zone_tolerance().unwrap();
+    let (dome_low, dome_up) = (dome(50.0, 51.5, 0.5), dome(51.5, 52.5, 0.5));
+    let (pipe_low, pipe_up) = (shell(2.0, 2.8, 2.5), shell(2.8, 3.6, 2.5));
+    let dir = radial(0.25, 1.0);
+    let on_dome = first_hit(&dome_up, dir.map(|v| 60.0 * v), dir.map(|v| -v));
+    let on_pipe = first_hit(&pipe_low, [0.0; 3], [1.25_f64.det_cos(), 1.25_f64.det_sin(), 0.0]);
+    for (both, picked, (face, p), d) in [([&dome_low, &dome_up], 1, on_dome, D), ([&pipe_low, &pipe_up], 0, on_pipe, 1.2)] {
+        let site = spot_site_curved(&both, picked, face, p, d).unwrap();
+        let (at, u) = (site.at, site.normal);
+        for s in &site.sheets {
+            for f in [s.near, s.far] {
+                let sheet = face_sheet(both[s.sheet], f, tol).unwrap();
+                for r in [d / 2.0, d] {
+                    let short = footprint(&sheet, at, u, r).unwrap().expect("a footprint");
+                    let long = cylinder(v3(along(at, u, -1000.0)), v3(u), r, 2000.0).unwrap();
+                    let long = boolean(&sheet, &long, BoolOp::Intersect).unwrap().expect("a footprint");
+                    let (a, b) = (area(&short), area(&long));
+                    assert!((a - b).abs() <= 1e-6 * b, "sheet {} face {f} r {r}: {a} != {b}", s.sheet);
+                }
+            }
+        }
+    }
 }
 
 /// `∫ 2πρ h dρ` from `a` to `b` of the height `h(ρ) = s (√(rf² - ρ²) - rf)` off its tangent plane

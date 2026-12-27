@@ -9,7 +9,8 @@
 //! ([`rational_controls_in_frame`], [`controls_follow`]), planar walls ([`coplanar_normal`],
 //! [`wall_offsets`]), a preview's vertex normals ([`vertex_normals`]), the
 //! point transforms ([`numeric`], [`translate`], [`rotate`], [`scale`]) and their readouts
-//! ([`scale_factors`], [`uniform_factors`], [`translation_measure`]), soft selection ([`weights`]),
+//! ([`scale_factors`], [`uniform_factors`], [`translation_measure`]), stepped scale factors
+//! ([`quantise_factors`]), soft selection ([`weights`]),
 //! placement frames ([`proper_axes`], [`from_frame`], [`frame_point`], [`frame_vector`]), the rigid
 //! or affine map that fits moved controls ([`fit_between`], [`mapped_axes`], [`vector`],
 //! [`is_rigid_placement`]), the editor's gesture maths ([`view_plane_basis`], [`SnapFrame`],
@@ -549,6 +550,12 @@ pub enum CapSupport<T = CapTensor> {
     PlanarRim(T),
 }
 
+/// The most pieces a quad cap takes, on one side and on all four together
+/// ([`quad_cap_support`] refuses more), in every build: solidcore's limit, checked equal to it.
+pub const QUAD_CAP_MAX_PIECES: usize = 64;
+#[cfg(feature = "solidcore")]
+const _: () = assert!(QUAD_CAP_MAX_PIECES == services::form_fill::quad_cap::MAX_PIECES);
+
 /// The certified support of a G0 tensor cap over four explicit, ordered rim sides (bottom, right,
 /// top, left), each one or more exact pieces: the kernel normalises the directed sides, embeds
 /// them exactly, blends and certifies the cap. Nothing is sampled or refitted.
@@ -560,9 +567,10 @@ pub fn quad_cap_support(sides: [&[CapPiece<'_>]; 4]) -> Result<CapSupport, FormR
     match which(OpKind::Curves) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => {
-            use services::form_fill::quad_cap::{self as cap, CapSupport as Support, MAX_PIECES, Piece};
+            use services::form_fill::quad_cap::{self as cap, CapSupport as Support, Piece};
             // Bound the data-only view allocation before building the borrowed piece rows.
-            if sides.iter().any(|side| side.is_empty() || side.len() > MAX_PIECES) || sides.iter().map(|side| side.len()).sum::<usize>() > MAX_PIECES
+            if sides.iter().any(|side| side.is_empty() || side.len() > QUAD_CAP_MAX_PIECES)
+                || sides.iter().map(|side| side.len()).sum::<usize>() > QUAD_CAP_MAX_PIECES
             {
                 return Err(FormRefused("quad cap needs four complete bounded sides".into()));
             }
@@ -600,6 +608,18 @@ pub fn uniform_factors(delta: Vec3, length: f64, right: Vec3, up: Vec3) -> [f64;
         Which::Solidcore => services::form_transform::uniform_factors(delta, length, right, up),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => unanswered("form_maths::uniform_factors", [f64::NAN; 3]),
+    }
+}
+
+/// Scale `factors` stepped to `1 + k * step` for a whole `k` (a factor of one stays one), each
+/// kept above zero; `None` for a step or factor the kernel does not take (always in the stub
+/// build).
+pub fn quantise_factors(factors: [f64; 3], step: f64) -> Option<[f64; 3]> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::quantise_factors(factors, step),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -905,6 +925,7 @@ mod tests {
         assert_eq!(pixel_component([3.0, 4.0], [0.0, 1.0]), 4.0);
         assert_eq!(scale_factors(Vec3::ZERO, 1.0, axes), [1.0; 3]);
         assert_eq!(uniform_factors(Vec3::ZERO, 1.0, axes[0], axes[1]), [1.0; 3]);
+        assert_eq!(quantise_factors([1.3, 1.0, 1.0], 0.25), Some([1.25, 1.0, 1.0]));
         assert_eq!(translation_measure(Vec3::new(3.0, 4.0, 0.0), axes), (5.0, [3.0, 4.0, 0.0]));
         const { assert!(MAX_WEIGHT_POINTS > 0) };
         let faces = vec![vec![0, 1, 2]];
@@ -1013,6 +1034,7 @@ mod tests {
         assert!(refused.contains(NO_KERNEL), "{refused}");
         assert!(scale_factors(x, 1.0, [x; 3]).iter().all(|f| f.is_nan()));
         assert!(uniform_factors(x, 1.0, x, x).iter().all(|f| f.is_nan()));
+        assert_eq!(quantise_factors([1.0; 3], 0.1), None);
         assert!(translation_measure(x, [x; 3]).0.is_nan());
         assert_eq!(MAX_WEIGHT_POINTS, 0);
         let none = BTreeSet::new();

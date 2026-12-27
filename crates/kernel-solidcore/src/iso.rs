@@ -20,8 +20,9 @@ use crate::body::Body;
 use crate::point_path::{MAX_CURVE_POINTS, curve_path};
 use crate::{KernelError, Result};
 
-/// Most iso curves each way [`iso_grid`] draws across one face.
-pub const MAX_ISO_COUNT: usize = 100;
+/// Most iso curves each way [`iso_grid`] draws across one face: kernel-api's, so every build
+/// names it.
+pub use solidcraft_kernel_api::op_values::MAX_ISO_COUNT;
 
 pub use solidcraft_kernel_api::op_values::IsoLine;
 
@@ -219,6 +220,16 @@ impl<'a> FaceTrims<'a> {
             }
         }
         false
+    }
+
+    /// Whether no trim runs through or along the box `[[u0, u1], [v0, v1]]`, so that it is inside
+    /// the face whole or outside it whole. A span turns in neither coordinate, so it stays in the box
+    /// of its ends.
+    pub(crate) fn clear_of(&self, [[u0, u1], [v0, v1]]: [[f64; 2]; 2]) -> bool {
+        self.spans.iter().all(|span| {
+            let (p, q) = (span.start.1, span.end.1);
+            p[0].max(q[0]) < u0 || p[0].min(q[0]) > u1 || p[1].max(q[1]) < v0 || p[1].min(q[1]) > v1
+        })
     }
 
     /// The ranges of the running parameter where the iso line at `fixed` is inside the face.

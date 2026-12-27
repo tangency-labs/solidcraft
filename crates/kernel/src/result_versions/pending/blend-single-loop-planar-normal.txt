@@ -1,1 +1,0 @@
-blend: single-loop planar patch and cap faces use the certified chord area normal (#32151)

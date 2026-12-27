@@ -43,6 +43,12 @@ impl Align {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Destination {
+    Insert,
+    Open { from_home: bool },
+}
+
 /// The drawing being placed: the insert command, its file, and where, how big and how turned
 /// it goes. `x` and `y` are where the drawing's middle lands, or the file's origin with
 /// [`Align::Origin`]; it scales and turns about that point.
@@ -50,8 +56,11 @@ impl Align {
 pub struct Place {
     pub command: String,
     pub path: String,
+    pub(crate) destination: Destination,
     pub x: f64,
     pub y: f64,
+    /// How far the 3D import's heights are moved up (mm), as X and Y move it across.
+    pub z: f64,
     pub scale: f64,
     /// Degrees, counter-clockwise.
     pub angle: f64,
@@ -83,6 +92,15 @@ pub struct Place {
     /// The drawing comes in as one group (`sketch.insert_svg`'s `group`): its curves keep their
     /// shape about an origin at the placed point, its axis along the angle.
     pub group: bool,
+    /// The file was dropped on the window, not picked: while it is placed, another drop is refused
+    /// (`SolveApp::drop_paths`). It stays with the window when the design's work is put aside.
+    pub(crate) dropped: bool,
+}
+
+impl Place {
+    pub(crate) fn opens_design(&self) -> bool {
+        matches!(self.destination, Destination::Open { .. })
+    }
 }
 
 /// The dots per inch an SVG's pixels are read at unless the dialog says otherwise.
@@ -99,6 +117,7 @@ pub struct InsertRead {
     pub serial: u64,
     command: String,
     path: String,
+    destination: Destination,
     done: Receiver<Result<Value, String>>,
     /// Cancelled from the operations panel: the answer is dropped and no window opens.
     pub cancelled: bool,
@@ -106,6 +125,8 @@ pub struct InsertRead {
     /// The sketch being edited and the design the picker ran in: the window opens only for them.
     sketch: Option<u64>,
     session: u64,
+    /// The file was dropped on the window (see [`Place::dropped`]).
+    pub(crate) dropped: bool,
 }
 
 impl InsertRead {
@@ -114,6 +135,19 @@ impl InsertRead {
     pub fn cancel(&mut self) {
         self.cancelled = true;
         self.progress.cancel();
+    }
+}
+
+/// The file a drop is placing, while it is read for its placement window or placed in the window
+/// shown: another drop is refused meanwhile (`SolveApp::drop_paths`). A read cancelled from the
+/// operations panel opens no window, so it refuses nothing while its worker finishes.
+pub(crate) fn dropped_placing(app: &SolveApp) -> Option<&str> {
+    if let Some(read) = app.insert_read.as_ref().filter(|read| read.dropped && !read.cancelled) {
+        return Some(&read.path);
+    }
+    match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::InsertDrawing(p)) if p.dropped => Some(&p.path),
+        _ => None,
     }
 }
 
@@ -126,6 +160,19 @@ pub fn reading_label(name: &str) -> String {
 /// the drawing read beside the window: the operations panel shows it while it takes, and the
 /// window opens when it is done. With no thread to read on (the browser), the file is read here.
 pub fn start(app: &mut SolveApp, command: &str, path: String) {
+    start_read(app, command, path, Destination::Insert);
+}
+
+/// File Open uses the same placement controls, with its own new design as the destination.
+pub(crate) fn start_open(app: &mut SolveApp, path: String) {
+    let started_from_home = std::mem::take(&mut app.file_load.home_at_start);
+    let from_home = app.home.open || started_from_home;
+    app.home.open = from_home;
+    start_read(app, "sketch.insert_svg", path, Destination::Open { from_home });
+}
+
+fn start_read(app: &mut SolveApp, command: &str, path: String, destination: Destination) {
+    let dropped = app.starting_drop;
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut copy = app.session.scratch();
@@ -156,22 +203,29 @@ pub fn start(app: &mut SolveApp, command: &str, path: String) {
                 serial: crate::operations::serial(),
                 command: command.to_string(),
                 path,
+                destination,
                 done,
                 cancelled: false,
                 progress,
                 sketch,
                 session,
+                dropped,
             });
             return;
         }
     }
-    open(app, command, path);
+    read_here(app, command, path, destination, dropped);
 }
 
 /// Takes up a read that finished: opens the window on the file's size, or drops the answer when
 /// the read was cancelled. Called once a frame.
 pub fn tick(app: &mut SolveApp) {
     let Some(read) = &app.insert_read else { return };
+    let asked = app.session.uid == read.session && crate::workspace::focused_sketch(app) == read.sketch;
+    // A File Open chosen while a modeling dialog is up can wait for its turn.
+    if matches!(read.destination, Destination::Open { .. }) && asked && !read.cancelled && app.dialog.is_some() {
+        return;
+    }
     let job = match read.done.try_recv() {
         Ok(job) => job,
         Err(TryRecvError::Empty) => {
@@ -188,7 +242,6 @@ pub fn tick(app: &mut SolveApp) {
     // The window is for the sketch and design the picker ran in, and only when nothing opened
     // meanwhile: an answer that arrives after the sketch is finished, another sketch is picked or
     // a dialog opens is dropped rather than put over what the person is doing.
-    let asked = app.session.uid == read.session && crate::workspace::focused_sketch(app) == read.sketch;
     if read.cancelled || !asked || app.dialog.is_some() {
         crate::operations::record_ended(app, &key, label, crate::operations::Outcome::Cancelled);
         return;
@@ -201,22 +254,26 @@ pub fn tick(app: &mut SolveApp) {
         }
     }
     let bounds = job.ok();
-    open_with_bounds(app, &read.command, read.path, bounds.as_ref());
+    open_with_bounds(app, &read.command, read.path, read.destination, bounds.as_ref(), read.dropped);
 }
 
-/// Open the placement for `path`, read here on the window's thread: the tests' path, and the
-/// browser's. The picker calls [`start`] instead.
-pub fn open(app: &mut SolveApp, command: &str, path: String) {
+#[cfg(test)]
+fn open(app: &mut SolveApp, command: &str, path: String) {
+    read_here(app, command, path, Destination::Insert, false);
+}
+
+/// Open the placement for `path` after reading it synchronously when no worker is available.
+fn read_here(app: &mut SolveApp, command: &str, path: String, destination: Destination, dropped: bool) {
     let bounds = app
         .session
         .execute("sketch.drawing_bounds", &json!({"path": path, "format": if command.ends_with("dxf") { "dxf" } else { "svg" }, "fit": true}))
         .ok();
-    open_with_bounds(app, command, path, bounds.as_ref());
+    open_with_bounds(app, command, path, destination, bounds.as_ref(), dropped);
 }
 
 /// The placement window for `path`, with what `sketch.drawing_bounds` answered (`None`: the file
 /// could not be read, and the window opens without a size).
-fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, bounds: Option<&Value>) {
+fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, destination: Destination, bounds: Option<&Value>, dropped: bool) {
     let (natural, middle, _edges, auto_value) = measured(bounds);
     // Auto is on when the drawing needs simplifying to fit: the engine's smallest distance that
     // does (measured on the drawing, so it means the same at any scale).
@@ -225,8 +282,10 @@ fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, bounds: Opt
     let place = Place {
         command: command.to_string(),
         path,
+        destination,
         x: 0.0,
         y: 0.0,
+        z: 0.0,
         scale: 1.0,
         angle: 0.0,
         natural,
@@ -236,11 +295,25 @@ fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, bounds: Opt
         auto,
         auto_value,
         middle,
-        align: Align::Middle,
+        align: match destination {
+            Destination::Insert => Align::Middle,
+            Destination::Open { .. } => Align::Origin,
+        },
         group: false,
         three_d: false,
+        dropped,
     };
+    if matches!(destination, Destination::Open { .. }) {
+        app.home.open = false;
+    }
     app.dialog = Some(Dialog::new(Kind::InsertDrawing(place), Vec::new()));
+}
+
+/// Return to Home when a placement asked from there is dismissed.
+pub(crate) fn cancel_open(app: &mut SolveApp, p: &Place) {
+    if matches!(p.destination, Destination::Open { from_home: true }) {
+        app.home.open = true;
+    }
 }
 
 /// The drawing's own width and height, the middle of its box and how many edges it has, from what
@@ -325,12 +398,16 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, p: &mut Place) {
     let mut selected = usize::from(p.align == Align::Origin);
     let labels = [tr!("ui.insert_drawing.middle"), tr!("ui.insert_drawing.file_origin")];
     let targets = ["dialog:insert:middle", "dialog:insert:origin"];
+    let opens_design = p.opens_design();
     let mut fields = vec![
         Field::value("file", "File", &name).with_help(&p.path),
         Field::segments("anchor", tr!("ui.insert_drawing.place_by"), &mut selected, &labels, &targets),
         number("dialog:insert:x", "X", &mut p.x, -1e9..=1e9, 0.5, " mm", true),
         number("dialog:insert:y", "Y", &mut p.y, -1e9..=1e9, 0.5, " mm", true),
     ];
+    if p.three_d {
+        fields.push(number("dialog:insert:z", "Z", &mut p.z, -1e9..=1e9, 0.5, " mm", true));
+    }
     let measured = p.dpi == p.measured_dpi;
     let svg = !p.command.ends_with("dxf");
     if svg {
@@ -349,12 +426,15 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, p: &mut Place) {
     fields.push(number("dialog:insert:scale", "Scale", &mut p.scale, 0.0001..=MAX_SCALE, 0.01, "", true));
     fields.push(number("dialog:insert:angle", "Angle", &mut p.angle, -360.0..=360.0, 1.0, "°", true));
     let flat = !p.three_d;
-    fields.push(
-        Field::toggle("group", tr!("ui.insert_as_group"), &mut p.group)
-            .enabled(flat)
-            .with_help(tr!("ui.insert_as_group_tip"))
-            .target("dialog:insert:group"),
-    );
+    // A File Open makes a new design: there is nothing to group the drawing apart from.
+    if !opens_design {
+        fields.push(
+            Field::toggle("group", tr!("ui.insert_as_group"), &mut p.group)
+                .enabled(flat)
+                .with_help(tr!("ui.insert_as_group_tip"))
+                .target("dialog:insert:group"),
+        );
+    }
     if p.command.ends_with("dxf") {
         fields.push(
             Field::toggle("three_d", tr!("ui.insert_keep_z"), &mut p.three_d).with_help(tr!("ui.insert_keep_z_tip")).target("dialog:insert:three_d"),
@@ -418,6 +498,15 @@ pub fn placed(q: Vec2, p: &Place) -> Vec2 {
     placement(p).map_or(q, |m| m.apply(q))
 }
 
+/// A point of a Keep Z drawing, as the preview has it (placed at the origin, at scale 1), where
+/// [`Place`] puts it: scaled, turned about Z and moved by X, Y and the Z box, as the import does.
+pub fn placed_3d(q: cad_values::Vec3, p: &Place) -> cad_values::Vec3 {
+    // The import's own placement (solidcore's `place_points`), with the drawing's anchor at the origin.
+    let mut at = q;
+    cad_geom::placement3::place_points([&mut at], [0.0; 3], p.scale, p.angle.to_radians(), [p.x, p.y, p.z]);
+    at
+}
+
 /// A piece of the drawing, as the preview has it, where [`Place`] puts it: the similarity keeps
 /// every piece's own kind, so lines stay lines and arcs keep their sweep (exactly).
 pub fn placed_seg(seg: Seg2, place: &Place) -> Seg2 {
@@ -440,19 +529,43 @@ pub fn preview_placement(p: &Place, cmds: &mut [(String, Value)]) {
         // placed mm) cannot be reproduced exactly there: at another scale it joins a different
         // file-unit gap. The preview keeps every end as drawn instead, rather than showing a
         // join the confirmed sketch may not make; the gaps it shows are at most the tolerance.
+        // A Keep Z import does not read `tolerance` at all: the engine joins its ends at a fixed
+        // 1e-9 mm, in file units here and in placed mm there, so the two differ only for gaps
+        // far below any DXF's precision (a Place scale of 1e5 or more, or well under 1).
         params["tolerance"] = json!(MIN_TOLERANCE_MM);
         // The preview is the drawing alone: a group's axis takes its length from the placed size.
-        // and a flat view of it: the preview draws 2D curves, so a 3D import is shown flattened.
+        // A Keep Z import stays a 3D import: its lines and points are drawn with their heights,
+        // at the height the file has (or its middle at 0) and moved by the Z box like X and Y
+        // ([`placed_3d`]).
+        if params.get("three_d").is_some() {
+            params["at_z"] = json!(0.0);
+        }
         if let Some(map) = params.as_object_mut() {
             map.remove("group");
-            map.remove("three_d");
         }
     }
 }
 
 /// The command OK runs (and the preview shows).
 pub fn commands(p: &Place) -> Result<Vec<(String, Value)>, String> {
-    if !(p.x.is_finite() && p.y.is_finite()) {
+    let mut params = params(p)?;
+    params.insert("path".into(), json!(p.path));
+    if p.group && !p.opens_design() && !(p.three_d && p.command.ends_with("dxf")) {
+        params.insert("group".into(), json!(true));
+    }
+    Ok(vec![(p.command.clone(), Value::Object(params))])
+}
+
+/// Confirmed placement for a File Open request. The regular open worker builds and lands the
+/// new design, keeping the current design intact on failure.
+pub(crate) fn apply_open(app: &mut SolveApp, p: &Place) -> Result<(), String> {
+    let mut request = crate::file_load::Request::new(&p.path, crate::file_load::Kind::Open);
+    request.options.insert("svg_placement".into(), Value::Object(params(p)?));
+    crate::file_load::begin_request(app, request)
+}
+
+fn params(p: &Place) -> Result<serde_json::Map<String, Value>, String> {
+    if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
         return Err("the position must be a number".into());
     }
     if !(p.scale.is_finite() && p.scale > 1e-9 && p.scale <= MAX_SCALE) {
@@ -461,25 +574,26 @@ pub fn commands(p: &Place) -> Result<Vec<(String, Value)>, String> {
     if !p.angle.is_finite() {
         return Err("the angle must be a number".into());
     }
-    let mut params = json!({"path": p.path, "at": [p.x, p.y], "scale": p.scale, "angle": p.angle, "align": p.align.word(), "simplify": p.simplify});
-    if p.group {
-        params["group"] = json!(true);
-    }
+    let mut params = serde_json::Map::from_iter([
+        ("at".into(), json!([p.x, p.y])),
+        ("scale".into(), json!(p.scale)),
+        ("angle".into(), json!(p.angle)),
+        ("align".into(), json!(p.align.word())),
+        ("simplify".into(), json!(p.simplify)),
+    ]);
     if p.three_d && p.command.ends_with("dxf") {
         // The 3D lines come in as drawn and ungrouped: neither option applies.
-        params["three_d"] = json!(true);
-        if let Some(map) = params.as_object_mut() {
-            map.remove("group");
-            map.remove("simplify");
-        }
+        params.insert("three_d".into(), json!(true));
+        params.insert("at_z".into(), json!(p.z));
+        params.remove("simplify");
     }
     if !p.command.ends_with("dxf") && p.dpi != DEFAULT_DPI {
         if !(p.dpi.is_finite() && (1.0..=10000.0).contains(&p.dpi)) {
             return Err("the resolution must be from 1 to 10000 dpi".into());
         }
-        params["dpi"] = json!(p.dpi);
+        params.insert("dpi".into(), json!(p.dpi));
     }
-    Ok(vec![(p.command.clone(), params)])
+    Ok(params)
 }
 
 #[cfg(test)]
@@ -627,9 +741,11 @@ mod tests {
     fn the_preview_command_imports_the_drawing_as_drawn() {
         let p = Place {
             command: "sketch.insert_svg".into(),
+            destination: Destination::Insert,
             path: "x.svg".into(),
             x: 5.0,
             y: -3.0,
+            z: 0.0,
             scale: 2.0,
             angle: 90.0,
             natural: Some((20.0, 10.0)),
@@ -640,6 +756,7 @@ mod tests {
             simplify: 0.0,
             group: false,
             three_d: false,
+            dropped: false,
             auto: false,
             auto_value: None,
         };
@@ -674,9 +791,11 @@ mod tests {
         use cad_values::Seg2;
         let p = Place {
             command: "sketch.insert_svg".into(),
+            destination: Destination::Insert,
             path: "x.svg".into(),
             x: 5.0,
             y: -3.0,
+            z: 0.0,
             scale: 2.0,
             angle: 90.0,
             natural: None,
@@ -687,6 +806,7 @@ mod tests {
             simplify: 0.0,
             group: false,
             three_d: false,
+            dropped: false,
             auto: false,
             auto_value: None,
         };
@@ -1004,14 +1124,27 @@ mod tests {
         let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the placement is open") };
         assert!(!p.three_d, "it opens off");
         assert!(commands(p).unwrap()[0].1.get("three_d").is_none(), "and asks for no 3D import");
+        assert!(handle_at("dialog:insert:z").is_none(), "a flat import has no Z field");
         h.step(&json!({"click": {"handle": "dialog:insert:three_d"}})).unwrap();
         h.frames(2);
         let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("still open") };
         assert!(p.three_d, "the box is ticked");
+        assert!(handle_at("dialog:insert:z").is_some(), "Keep Z offers a Z field");
+        let mut with_z = p.clone();
+        with_z.z = -1978.0;
+        assert_eq!(commands(&with_z).unwrap()[0].1["at_z"], json!(-1978.0));
         let mut shown = commands(&p).unwrap();
         assert_eq!(shown[0].1["three_d"], json!(true));
         preview_placement(&p, &mut shown);
-        assert!(shown[0].1.get("three_d").is_none(), "the preview is a flat view: {}", shown[0].1);
+        assert_eq!(shown[0].1["three_d"], json!(true), "the preview is the 3D import: {}", shown[0].1);
+        assert_eq!(shown[0].1["at_z"], json!(0.0), "imported where the drawing is, moved by the Z box: {}", shown[0].1);
+        // The preview draws the 3D line with its height, then puts it where the window has it.
+        h.step(&json!({"until": {"count": {"name": "sketch_preview_curves", "value": 1}}})).unwrap();
+        assert!(h.app.preview.sketches.iter().any(|s| s.wires.len() == 1), "the 3D line is previewed");
+        let mut moved = p.clone();
+        (moved.x, moved.y, moved.z, moved.scale) = (5.0, -3.0, -100.0, 2.0);
+        let end = placed_3d(cad_values::Vec3::new(10.0, 0.0, 7.0), &moved);
+        assert!((end.x - 25.0).abs() < 1e-9 && (end.y + 3.0).abs() < 1e-9 && (end.z + 86.0).abs() < 1e-9, "{end:?}");
         // An SVG has no Z: no box.
         h.step(&json!({"key": "Escape"})).unwrap();
         open(&mut h.app, "sketch.insert_svg", svg_file("no-keep-z.svg"));
@@ -1148,9 +1281,11 @@ mod tests {
         assert!(handle_at("dialog:insert:dpi").is_some(), "the resolution is drawn for an SVG");
         let svg = Place {
             command: "sketch.insert_svg".into(),
+            destination: Destination::Insert,
             path: "a.svg".into(),
             x: 0.0,
             y: 0.0,
+            z: 0.0,
             scale: 1.0,
             angle: 0.0,
             natural: None,
@@ -1163,6 +1298,7 @@ mod tests {
             align: Align::Middle,
             group: false,
             three_d: false,
+            dropped: false,
         };
         assert!(commands(&svg).unwrap()[0].1.get("dpi").is_none(), "96 dpi is what the command does without one");
         assert_eq!(commands(&Place { dpi: 72.0, ..svg.clone() }).unwrap()[0].1["dpi"], json!(72.0));
@@ -1214,9 +1350,11 @@ mod tests {
         h.frames(2);
         let bad = Place {
             command: "sketch.insert_svg".into(),
+            destination: Destination::Insert,
             path: "x.svg".into(),
             x: 0.0,
             y: 0.0,
+            z: 0.0,
             scale: 0.0,
             angle: 0.0,
             natural: None,
@@ -1229,6 +1367,7 @@ mod tests {
             simplify: 0.0,
             group: false,
             three_d: false,
+            dropped: false,
         };
         assert!(commands(&bad).is_err());
         h.step(&json!({"key": "Escape"})).unwrap();
