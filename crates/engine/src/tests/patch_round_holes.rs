@@ -1,6 +1,138 @@
 use super::*;
 use cad_geom::det::DetMath;
 
+/// A square 200 wide with the middle of one side `out` out and `up` up, times `size`, about `at`.
+fn pulled_loop(up: f64, out: f64, size: f64, at: [f64; 3]) -> Vec<[f64; 3]> {
+    [[-100.0, -100.0, 0.0], [0.0, -100.0 - out, up], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-100.0, 100.0, 0.0]]
+        .map(|p| [0, 1, 2].map(|d| p[d] * size + at[d]))
+        .to_vec()
+}
+
+/// `loop_` and its copy `up` higher drawn, walls `W` lofted between them, and a patch `E` over the
+/// lower loop and `T` over the upper one, with `extra` parameters. What the first patch answered.
+fn walls_and_patches(s: &mut Session, loop_: &[[f64; 3]], up: f64, extra: &Value) -> Value {
+    let n = loop_.len();
+    let raised = |z: f64| -> Vec<[f64; 3]> { loop_.iter().map(|p| [p[0], p[1], p[2] + z]).collect() };
+    let curves: Vec<String> = (1..=n).map(|k| format!("w{k}")).collect();
+    let middles = |l: &[[f64; 3]]| -> Vec<[f64; 3]> { (0..n).map(|k| [0, 1, 2].map(|d| 0.5 * (l[k][d] + l[(k + 1) % n][d]))).collect() };
+    for (name, l) in [("P", raised(0.0)), ("Q", raised(up))] {
+        run(s, "sketch.create3d", json!({"name": name}));
+        for k in 0..n {
+            run(s, "sketch.line3d", json!({"points": [l[k], l[(k + 1) % n]]}));
+        }
+        run(s, "sketch.finish", json!({}));
+    }
+    run(s, "surface.loft", json!({"sections": [{"sketch": "P", "curves": curves}, {"sketch": "Q", "curves": curves}], "body_name": "W"}));
+    let mut said = Value::Null;
+    for (name, l) in [("T", raised(up)), ("E", raised(0.0))] {
+        let mut p = json!({"body": "W", "edges": middles(&l), "body_name": name});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        said = run(s, "surface.patch", p);
+    }
+    said
+}
+
+/// The faces of `name` and its lowest and highest z.
+fn faces_and_heights(s: &mut Session, name: &str) -> (usize, [f64; 2]) {
+    let body = s.world_state().unwrap().body(name).unwrap().body.clone();
+    let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+    let z = mesh.positions.iter().fold([f64::MAX, f64::MIN], |[l, h], p| [l.min(p.z), h.max(p.z)]);
+    (body.face_count(), z)
+}
+
+/// A corner nearly straight from above and bent in height forced a steep slope on the one smooth
+/// sheet of a patch, which 0.75.0 carried to z = -98.3 under a loop from 0 to 20 (#42569). The
+/// patch is five patches about a centre now, within the loop's heights, at a hundredth and a
+/// hundred times the size and far from the origin too. Its copy 30 higher closes the walls to the plan
+/// area times 30: `(200^2 + 200 * 2 / 2) * 30` = 1206000.
+#[test]
+fn a_patch_over_a_corner_nearly_straight_from_above_stays_in_its_loops_heights() {
+    for (size, at) in [(1.0, [0.0; 3]), (0.01, [0.0; 3]), (100.0, [0.0; 3]), (1.0, [5000.0, -7000.0, 3000.0])] {
+        let mut s = Session::default();
+        let said = walls_and_patches(&mut s, &pulled_loop(20.0, 2.0, size, at), 30.0 * size, &json!({}));
+        assert!(!said.to_string().contains("past its loop"), "{said}");
+        let (faces, [low, high]) = faces_and_heights(&mut s, "E");
+        assert_eq!(faces, 5, "times {size} at {at:?}");
+        let share = [(low - at[2]) / size, (high - at[2]) / size];
+        assert!(share[0] > -0.02 && share[1] < 20.02, "times {size} at {at:?}: {share:?}");
+        run(&mut s, "surface.stitch", json!({"bodies": ["W", "E", "T"]}));
+        let want = 1_206_000.0 * size * size * size;
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-6, "times {size} at {at:?}: {got} against {want}");
+    }
+}
+
+/// What comes next works on the five patches. A sheet of area `A` thickened by `t` to one side and
+/// to the other has the volumes `t A +- t^2 M + t^3 K / 3` (Steiner; `M` and `K` its whole mean and
+/// Gauss curvature), so their mean is `t A` but for the last term, 9 K for 3 mm: `K` is minus what
+/// the sheet's normals sweep of the unit sphere, under 0.5 here, so within 5 mm^3 of 121311. An offset
+/// keeps the five faces, and a round of the closed solid's rims takes a little off.
+#[test]
+fn a_patch_about_a_centre_thickens_offsets_and_takes_a_round() {
+    let sheet = |then: &str, p: Value| {
+        let mut s = Session::default();
+        walls_and_patches(&mut s, &pulled_loop(20.0, 2.0, 1.0, [0.0; 3]), 30.0, &json!({}));
+        let area = solidcraft_kernel::measure(&s.world_state().unwrap().body("E").unwrap().body).unwrap().area;
+        run(&mut s, then, p);
+        (s, area)
+    };
+    let thick = [3, -3].map(|t| {
+        let (s, area) = sheet("surface.thicken", json!({"bodies": ["E"], "thickness": t, "body_name": "P"}));
+        (solidcraft_kernel::measure(&s.world_state().unwrap().body("P").unwrap().body).unwrap().volume, area)
+    });
+    let mean = 0.5 * (thick[0].0 + thick[1].0);
+    assert!((mean - 3.0 * thick[0].1).abs() < 5.0, "{thick:?}");
+    // A point a little in from each corner of the loop is on its own patch.
+    let corners = pulled_loop(20.0, 2.0, 1.0, [0.0; 3]);
+    let faces: Vec<[f64; 3]> = corners.iter().map(|p| [0.97 * p[0], 0.97 * p[1] - 0.012, 0.97 * p[2] + 0.12]).collect();
+    let (mut s, _) = sheet("surface.offset", json!({"body": "E", "faces": faces, "distance": 1, "body_name": "O"}));
+    assert_eq!(faces_and_heights(&mut s, "O").0, 5);
+    let (mut s, _) = sheet("surface.stitch", json!({"bodies": ["W", "E", "T"]}));
+    let along = |k: usize, f: f64| [0, 1, 2].map(|d| corners[k][d] + (corners[(k + 1) % 5][d] - corners[k][d]) * f);
+    let rim: Vec<[f64; 3]> = (0..5).flat_map(|k| [along(k, 0.25), along(k, 0.75)]).collect();
+    run(&mut s, "solid.fillet", json!({"edges": rim, "radius": 0.5}));
+    // At most r^2 off each of the rim's 5 edges, 801 mm long together.
+    let left = volume(&mut s);
+    assert!(left < 1_206_000.0 && left > 1_206_000.0 - 0.25 * 820.0, "{left}");
+}
+
+/// A crown is taken by one smooth sheet only, so there the patch still runs out, and says how far;
+/// a middle pulled 80 out forces a slope of 0.25 only, and keeps its one face without a word.
+#[test]
+fn a_patch_that_still_leaves_its_loop_says_so() {
+    let mut s = Session::default();
+    walls_and_patches(&mut s, &pulled_loop(20.0, 2.0, 1.0, [0.0; 3]), 30.0, &json!({"crown": 0.1}));
+    let (faces, [low, _]) = faces_and_heights(&mut s, "E");
+    assert!(faces == 1 && low < -20.0, "{faces} faces, lowest {low}");
+    let told = |s: &Session| s.model.results.iter().any(|r| r.warning.as_deref().is_some_and(|w| w.contains("mm past its loop")));
+    assert!(told(&s));
+    let mut s = Session::default();
+    walls_and_patches(&mut s, &pulled_loop(20.0, 80.0, 1.0, [0.0; 3]), 30.0, &json!({}));
+    assert_eq!(faces_and_heights(&mut s, "E").0, 1);
+    assert!(!told(&s));
+}
+
+/// `patch-steep-corner-0.75.0.sc`, saved by SolidCraft 0.75.0: walls on the loop above and the patch
+/// `E`, one face down to z = -98.3. It opens as saved and says that it came out differently; Undo shows
+/// this build's five patches.
+#[test]
+fn a_steep_patch_saved_by_0_75_0_opens_as_saved_and_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-steep-corner-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let as_saved = |s: &mut Session| {
+        let (faces, [low, _]) = faces_and_heights(s, "E");
+        assert!(faces == 1 && (low + 98.3).abs() < 0.1, "{faces} faces, lowest {low}");
+    };
+    as_saved(&mut s);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains('E') && said.contains("came out differently"), "{said}");
+    as_saved(&mut s);
+    run(&mut s, "edit.undo", json!({}));
+    let (faces, [low, _]) = faces_and_heights(&mut s, "E");
+    assert!(faces == 5 && low > -0.02, "{faces} faces, lowest {low}");
+}
+
 /// Round holes in a gently curved sheet are filled G1 and G2 (#38015): the edge has many uneven
 /// knots, rounding decided the control points only the fairing holds, and the fill was refused
 /// because it folded. The sheet is the cylinder through `(-50, -rise)`, `(0, 0)` and `(50, -rise)`

@@ -539,6 +539,39 @@ fn patches_about_a_centre_have_proper_corners_there() {
     }
 }
 
+/// A square of lines with the middle of one side 2 out and 20 up, five corners: five patches that
+/// join smoothly, on the loop's own lines. A loop of lines started at degree one, where a field
+/// with no crease is bilinear, so the patches could not join at any refinement. The least-bending
+/// patches stay within the loop's heights, 0 to 20, as far as they are held to it. Four lines are
+/// still one bilinear patch.
+#[test]
+fn a_loop_of_five_lines_is_filled_about_a_centre() {
+    let corners = [[-100.0, -100.0, 0.0], [0.0, -102.0, 20.0], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-100.0, 100.0, 0.0]];
+    let lines = |corners: &[[f64; 3]]| -> Vec<IsoEdge> {
+        let at = |k: usize| corners[k % corners.len()];
+        let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        (0..corners.len())
+            .map(|k| IsoEdge { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![point(at(k)), point(at(k + 1))], weights: None })
+            .collect()
+    };
+    let mut g0 = |_k: usize, ts: &[f64]| -> Result<Vec<Option<Across>>, String> { Ok(vec![None; ts.len()]) };
+    let fill = iso_fill(&lines(&corners), &mut g0, &spec()).unwrap();
+    assert_eq!(fill.patches.len(), 5);
+    assert!(fill.achieved.normal_deviation <= spec().angle_tol, "{:?}", fill.achieved);
+    let (mut low, mut high) = (f64::MAX, f64::MIN);
+    for patch in &fill.patches {
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let z = patch.surface.eval(f64::from(i) / 20.0, f64::from(j) / 20.0).unwrap().z;
+                (low, high) = (low.min(z), high.max(z));
+            }
+        }
+    }
+    assert!(low > -0.02 && high < 20.02, "{low}..{high}");
+    let four = iso_fill(&lines(&[corners[0], corners[1], corners[2], corners[3]]), &mut g0, &spec()).unwrap();
+    assert_eq!((four.patches.len(), four.patches[0].surface.degree()), (1, [1, 1]));
+}
+
 /// Half a round post's side, as SMLib holds it: its half circles are each two arcs, split at the
 /// cylinder's seam (35.12° round), so the loop has six edges but four corners. The seam vertices,
 /// where the loop runs straight on, are not corners of the region: one patch on four sides, each

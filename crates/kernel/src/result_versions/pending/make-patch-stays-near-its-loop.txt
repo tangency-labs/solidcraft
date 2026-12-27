@@ -1,0 +1,1 @@
+make: a surface patch over a loop with a corner too steep for one smooth sheet is made of patches about a centre instead of a sheet far outside the loop (#42569)

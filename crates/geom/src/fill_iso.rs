@@ -61,7 +61,7 @@
 //!   `p` is one of multiplicity `m + q − p` at degree `q`, NURBS Book §5.5), and the breaks
 //!   refinement adds are simple knots, so the fill is as smooth across them as its degree allows.
 //!   The degree is the sides' highest, and at least one more than the highest continuity order
-//!   n asked (G1 quadratic … G4 quintic), and at least quadratic for guide points, so the fill's own derivatives up to order n are
+//!   n asked (G1 quadratic … G4 quintic), and at least quadratic for guide points and about a centre, so the fill's own derivatives up to order n are
 //!   continuous across the knots refinement adds.
 //! - **The start**: each patch is the bilinearly blended Coons patch of its sides (S. A. Coons,
 //!   1967), built on the Greville abscissae (a linear function is reproduced exactly there), the
@@ -1740,11 +1740,6 @@ pub fn iso_fill(
     if order > MAX_CONTINUITY {
         return invalid(format!("a patch's continuity is at most G{MAX_CONTINUITY}"));
     }
-    // A linear patch has no free interior until it is refined, but its new C0 knots
-    // are constrained tangent below. A tangent-continuous piecewise-linear field is
-    // still globally bilinear, so it cannot follow any off-surface guide. Quadratics
-    // allow a smooth interior without changing the exact boundary rows.
-    let degree = (order + 1).max(if spec.points.is_empty() { 1 } else { 2 }).min(MAX_SPLINE_DEGREE);
     if !(spec.corner_turn.is_finite() && spec.corner_turn >= 0.0) {
         return invalid("the corner turn must be a finite angle");
     }
@@ -1755,6 +1750,14 @@ pub fn iso_fill(
             sides.len()
         )));
     }
+    // A linear patch has no free interior until it is refined, but its new C0 knots
+    // are constrained tangent below. A tangent-continuous piecewise-linear field is
+    // still globally bilinear, so it cannot follow any off-surface guide, and patches about a
+    // centre, bilinear each, cannot join smoothly either. Quadratics allow a smooth interior
+    // without changing the exact boundary rows. One bilinear patch on a loop of four lines, or a
+    // loop of three, has no neighbour to join.
+    let about_centre = cornered && sides.len() > 4;
+    let degree = (order + 1).max(if spec.points.is_empty() && !about_centre { 1 } else { 2 }).min(MAX_SPLINE_DEGREE);
     let corners = corner_orders(edges, &sides, &mut *across, size, spec.angle_tol)?;
     // The same curves at the same parameters, so the sides and the conditions stand.
     let levelled = levelled_edges(edges, &sides);

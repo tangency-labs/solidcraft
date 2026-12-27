@@ -155,7 +155,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
                     kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
-                made.push(from_shown(doc, st, f, *shown_pick, |st| {
+                let (patch, report) = from_shown(doc, st, f, *shown_pick, |st| {
                     let i = body_at(st, body, &crate::plain(edges))?;
                     let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
                     // The picks where their edges are now (#33103): the loop's, then the edges
@@ -175,7 +175,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
                     let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
                     Ok(kernel::patch_edges_across(&bodies, &edges, &spec)?)
-                })?);
+                })?;
+                if let Some(past) = report.past {
+                    // Found to a thousandth of the loop's height: three figures.
+                    let mm = |v: f64| show_mm(format!("{v:.2e}").parse().unwrap_or(v));
+                    append_warning(
+                        warning,
+                        format!(
+                            "the patch runs {} mm past its loop, which is {} mm high, as a smooth surface does over a corner that is nearly straight from above and bends in height: a point for the patch to pass through may keep it near",
+                            mm(past.distance),
+                            mm(past.height)
+                        ),
+                    );
+                }
+                made.push(patch);
             }
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));

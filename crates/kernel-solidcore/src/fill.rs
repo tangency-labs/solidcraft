@@ -33,6 +33,7 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::surfaces::nearest_rim_edge;
 use crate::{KernelError, Result};
+use solidcore_nurbs::loop_bulge::{corner_lift, past_patches, past_sheet};
 use solidcore_nurbs::loop_dome::{dome_loop, dome_loop_again, opens_inward};
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
@@ -154,15 +155,15 @@ pub fn patch_edges_with(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<Bo
 /// surfaces a pick may also lie on. When some pick lies on an edge of another surface and not of
 /// the first, those surfaces and the first are sewn together (tolerance 0) and the loop is filled
 /// on that, each edge with a continuity of its own found on the sewn surfaces (#36444); otherwise
-/// on the first.
-pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<Body> {
+/// on the first. With it, what the fill achieved.
+pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
     let first = *bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
     if let Some(owners) = loop_owners(bodies, at) {
         let parts: Vec<&Body> = owners.iter().filter_map(|k| bodies.get(*k).copied()).collect();
         let joined = crate::surfaces::stitch(&parts, 0.0)?;
-        return patch_edges_with(&joined, at, spec);
+        return patch_edges_report(&joined, at, spec);
     }
-    patch_edges_with(first, at, spec)
+    patch_edges_report(first, at, spec)
 }
 
 /// How far from an edge of `body` a pick may lie and still be that edge's: the features before
@@ -217,7 +218,10 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
         return Err(KernelError::Invalid(format!("a patch passes through at most {MAX_FILL_POINTS} finite points")));
     }
     if spec.is_plain() {
-        return patch_edges_crowned(body, at, spec.crown).map(|b| (b, PatchReport::default()));
+        body.require_brep("patch")?;
+        let record = crate::native::shared_brep_record(body)?;
+        let chain = picked_loop(&record, at, pick_reach(body))?;
+        return fill_chain_report(body, &record, &chain, spec.crown, None);
     }
     body.require_brep("patch")?;
     let record = crate::native::shared_brep_record(body)?;
@@ -283,6 +287,10 @@ fn general_fill(
     let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
     refuse_flat_corners(&made)?;
     let a = fill.achieved;
+    // A neighbour's tangent plane or a point may ask the fill to leave the loop's heights.
+    let plain = points.is_empty() && orders.iter().all(|g| *g == Continuity::G0);
+    let patches: Vec<_> = fill.patches.iter().map(|p| &p.surface).collect();
+    let past = if plain { loop_points(&mut loop_sides(record, chain)?, HEIGHT_POINTS).and_then(|p| past_patches(&p, &patches)) } else { None };
     let report = PatchReport {
         general: true,
         gap: 0.0,
@@ -291,6 +299,7 @@ fn general_fill(
         normal_excess_deg: a.normal_excess.to_degrees(),
         jumps: a.jumps,
         point_gap: a.point_deviation,
+        past,
     };
     Ok((made, report))
 }
@@ -742,15 +751,65 @@ struct SheetLoop {
 /// field, the dome over the loop ([`dome_loop`]), facing the way the sheet's face did and keeping
 /// its edges' tolerances ([`crown_loop_sheet`]).
 fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64, sheet: Option<SheetLoop>) -> Result<Body> {
-    let mut sides = Vec::with_capacity(chain.len());
-    for &(e, forward) in chain {
-        sides.push(Side::new(record, e, forward)?);
+    fill_chain_report(body, record, chain, crown, sheet).map(|(b, _)| b)
+}
+
+/// The sides of the loop `chain` of `record`'s edges.
+fn loop_sides(record: &b::Brep, chain: &[(usize, bool)]) -> Result<Vec<Side>> {
+    chain.iter().map(|&(e, forward)| Side::new(record, e, forward)).collect()
+}
+
+/// The loop's points at `each` even parameters of every side, in order.
+fn loop_points(sides: &mut [Side], each: u32) -> Option<Vec<Vec3>> {
+    sides.iter_mut().flat_map(|s| (0..each).map(move |i| s.point(f64::from(i) / f64::from(each)))).collect()
+}
+
+/// At how many parameters of each side a loop's plane is read to choose its fill, as the height
+/// field first reads it.
+const PLANE_POINTS: u32 = 16;
+/// At how many the loop's heights are, for how far a patch leaves them.
+const HEIGHT_POINTS: u32 = 64;
+
+/// Whether the loop `sides` is filled with patches that have its corners as their own, not with one
+/// smooth height field: one of its corners is so nearly straight seen from above, and bends so much
+/// in height, that the slope it forces on a smooth sheet may lift the sheet by more than the loop's
+/// own height ([`corner_lift`]). Told by the loop alone, before anything is fitted.
+///
+/// Never for a loop of more edges than the patches take, nor for one with fewer than three corners:
+/// its patches lie in a ring, two of them join smoothly at every corner, and so keep the slope.
+fn corners_too_steep(sides: &mut [Side]) -> bool {
+    let n = sides.len();
+    if n > solidcraft_geom::fill_iso::MAX_ISO_EDGES {
+        return false;
     }
+    let arriving = sides.iter().cycle().skip(n.saturating_sub(1)).map(|s| s.direction(1.0));
+    let corners: Option<Vec<[Vec3; 2]>> = sides.iter().zip(arriving).map(|(s, a)| Some([a?, s.direction(0.0)?])).collect();
+    let (Some(corners), Some(points)) = (corners, loop_points(sides, PLANE_POINTS)) else { return false };
+    corner_lift(&points, &corners, CORNER_TURN_DEG.to_radians()).is_some_and(|lift| lift > 1.0)
+}
+
+/// [`fill_chain`], and how far the patch leaves the loop's heights ([`PatchReport::past`]).
+///
+/// A loop with a corner too steep for one smooth height field ([`corners_too_steep`]) gets the
+/// general fill's patches. Where they can't fill it (they would fold), and with a crown, which only
+/// the height field takes, it keeps the height field, and the report tells how far that runs out.
+fn fill_chain_report(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64, sheet: Option<SheetLoop>) -> Result<(Body, PatchReport)> {
+    let mut sides = loop_sides(record, chain)?;
+    let mut report = PatchReport::default();
     let plane = if sheet.is_none() { planar(record, chain, &mut sides, planarity_tolerance(body)) } else { None };
     let (surface, ccw, pcurve): (b::Surface, bool, Option<Projection>) = match plane {
         Some(plane) => (plane, true, None),
         None => {
             let tol = face_tolerance(body);
+            let general = || general_fill(body, record, chain, &vec![Continuity::G0; chain.len()], &[], 0.0);
+            // What the patches said of a loop they were chosen for.
+            let mut refused = None;
+            if sheet.is_none() && crown == 0.0 && corners_too_steep(&mut sides) {
+                match general() {
+                    Ok(made) => return Ok(made),
+                    Err(e) => refused = Some(e),
+                }
+            }
             let mut point = |k: usize, t: f64| sides.get_mut(k).and_then(|s| s.point(t));
             let (mut dome, missed) = match sheet.map(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact)) {
                 Some(Ok(dome)) => (Some(dome), None),
@@ -786,18 +845,19 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
                 let projection = Projection { origin: dome.origin, axes: dome.axes };
                 let facing = Facing { ccw: dome.counter_clockwise, sheet: sheet.map(|s| s.forward) };
                 let surface = crate::surfaces::spline_surface(&dome.surface);
-                return patch_body(body, record, chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), tol);
+                let made = patch_body(body, record, chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), tol)?;
+                return Ok((made, report));
             }
             let fill = match fill.unwrap_or_else(|| solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown)) {
                 Ok(fill) => fill,
                 // Not a height field over its plane: the general fill, when no crown asks for the
                 // height field's bump.
-                Err(SplineError::Unsupported(_)) if crown == 0.0 => {
-                    let orders = vec![Continuity::G0; chain.len()];
-                    return general_fill(body, record, chain, &orders, &[], 0.0).map(|(b, _)| b);
-                }
+                Err(SplineError::Unsupported(_)) if crown == 0.0 => return refused.map_or_else(general, Err),
                 Err(e) => return Err(spline_error(e)),
             };
+            if sheet.is_none() {
+                report.past = loop_points(&mut sides, HEIGHT_POINTS).and_then(|p| past_sheet(&p, &fill));
+            }
             let projection = Projection { origin: fill.origin, axes: fill.axes };
             (crate::surfaces::spline_surface(&fill.surface), fill.counter_clockwise, Some(projection))
         }
@@ -806,7 +866,8 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
         Some(p) => Pcurves::Projected(p),
         None => Pcurves::Computed,
     };
-    patch_body(body, record, chain, &[chain.len()], surface, Facing { ccw, sheet: sheet.map(|s| s.forward) }, &pcurves, face_tolerance(body))
+    let facing = Facing { ccw, sheet: sheet.map(|s| s.forward) };
+    patch_body(body, record, chain, &[chain.len()], surface, facing, &pcurves, face_tolerance(body)).map(|made| (made, report))
 }
 
 /// The closed loop of `record`'s edges picked by points on them (the edge nearest each, within
