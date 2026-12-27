@@ -1884,34 +1884,108 @@ fn a_split_follows_its_face_when_a_trim_before_it_swaps_u_and_v() {
     bands_meet_at(&mut s, "Skin", 12.0, 25.0);
 }
 
-/// #35415: a loft through four cubics is cubic both ways: every parameter line on it is curved, and
-/// those across the sections lie in no plane. Split at 0.37, between knots, along u and along v, both pieces have nets of their own, and what
-/// the two nets share is the line's own four points: de Casteljau's at 0.37 of every row of the
-/// whole net across it. The area stays, and a saved design opens with the same pieces.
-#[test]
-fn a_face_cubic_both_ways_splits_along_a_line_that_is_not_flat() {
+/// The sheet `Skin`, a loft through four cubics at z = 0, 10, 20 and 30: one face on a net of 4 x 4
+/// points, cubic with one span both ways, from 0 to 1.
+fn skin_cubic_both_ways(s: &mut Session) {
     let sections = [
         [[0, 0], [10, 10], [20, -10], [30, 0]],
         [[0, 6], [10, -4], [20, 12], [30, 2]],
         [[0, -3], [10, 9], [20, 1], [30, 8]],
         [[0, 4], [10, 0], [20, -6], [30, -2]],
     ];
+    let mut through = Vec::new();
+    for (i, points) in sections.iter().enumerate() {
+        let sketch = format!("S{i}");
+        let plane = if i == 0 { "XY".to_string() } else { format!("P{i}") };
+        if i > 0 {
+            run(s, "construct.plane.offset", json!({"base": "XY", "offset": 10 * i, "name": plane}));
+        }
+        run(s, "sketch.create", json!({"plane": plane, "name": sketch}));
+        let r = run(s, "sketch.spline.control_point", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        through.push(json!({"sketch": sketch, "curves": [r["curves"][0]]}));
+    }
+    run(s, "surface.loft", json!({"sections": through, "body_name": "Skin"}));
+}
+
+/// #35415: a net that is the same both ways does not say that its u and v were swapped. A Trim of
+/// this loft swaps them and turns the sense; with a Reverse Normal before it or after it the sense
+/// is as it was, and the net too. A split made without the Reverse Normal, or with it, is refused
+/// where that changes, never run across the skin instead of up it; with the Trim alone put in or
+/// taken out, or the Reverse Normal alone, it follows. Made along u and along v.
+#[test]
+fn a_split_of_a_net_the_same_both_ways_keeps_its_direction_or_is_refused() {
+    // On or not: a Reverse Normal before the Trim, the Trim, a Reverse Normal after it.
+    let cases = [
+        ([false, true, false], [true, true, false], false),
+        ([true, true, false], [false, true, false], false),
+        ([false, false, false], [false, true, true], false),
+        ([false, false, false], [false, true, false], true),
+        ([false, true, false], [false, false, false], true),
+        ([false, false, false], [true, false, false], true),
+    ];
+    for way in ["u", "v"] {
+        for (made, now, told) in cases {
+            let mut s = Session::default();
+            skin_cubic_both_ways(&mut s);
+            let trim = json!({"body": "Skin", "plane": {"origin": [0, 0, 25], "normal": [0, 0, 1]}, "keep": [0, 0, 0]});
+            let reverse = json!({"body": "Skin"});
+            let before = [("surface.reverse_normal", reverse.clone()), ("surface.trim", trim), ("surface.reverse_normal", reverse)].map(
+                |(command, params)| {
+                    run(&mut s, command, params);
+                    s.doc.features.last().map(|f| f.id)
+                },
+            );
+            let mut on = [true; 3];
+            let mut set = |s: &mut Session, want: [bool; 3]| {
+                for (feature, (on, want)) in before.iter().zip(on.iter().zip(want)) {
+                    if *on != want {
+                        run(s, "timeline.suppress", json!({"feature": feature, "suppressed": !want}));
+                    }
+                }
+                on = want;
+            };
+            // whether the two pieces lie one above the other, not side by side
+            let level = |s: &mut Session| {
+                let r = run(s, "model.faces", json!({"body": "Skin"}));
+                assert_eq!(r["faces"].as_array().map(Vec::len), Some(2), "{r}");
+                let apart = |axis: usize| {
+                    let [a, b] = [0, 1].map(|face| r["faces"][face]["centroid"][axis].as_f64().unwrap_or_else(|| panic!("no centroid: {r}")));
+                    (a - b).abs()
+                };
+                apart(2) > apart(0)
+            };
+            let what = format!("{way}: {made:?} to {now:?}");
+            set(&mut s, made);
+            run(&mut s, "surface.split_at_knot", json!({"body": "Skin", "face": [0, 0, 0], "direction": way, "value": 0.37}));
+            let id = s.doc.features.last().map(|f| f.id).unwrap();
+            let was = level(&mut s);
+            set(&mut s, now);
+            let error = s.model.result(id).unwrap().error.clone();
+            if told {
+                assert!(error.is_none(), "{what}: {error:?}");
+                assert_eq!(level(&mut s), was, "{what}");
+            } else {
+                assert!(error.as_ref().is_some_and(|why| why.contains("(net_turned)")), "{what}: {error:?}");
+            }
+            set(&mut s, made);
+            let error = s.model.result(id).unwrap().error.clone();
+            assert!(error.is_none(), "{what} and back: {error:?}");
+            assert_eq!(level(&mut s), was, "{what} and back");
+        }
+    }
+}
+
+/// #35415: a loft through four cubics is cubic both ways: every parameter line on it is curved, and
+/// those across the sections lie in no plane. Split at 0.37, between knots, along u and along v, both pieces have nets of their own, and what
+/// the two nets share is the line's own four points: de Casteljau's at 0.37 of every row of the
+/// whole net across it. The area stays, and a saved design opens with the same pieces.
+#[test]
+fn a_face_cubic_both_ways_splits_along_a_line_that_is_not_flat() {
     let at = 0.37;
     for (axis, way) in ["u", "v"].into_iter().enumerate() {
         let mut s = Session::default();
-        let mut through = Vec::new();
-        for (i, points) in sections.iter().enumerate() {
-            let sketch = format!("S{i}");
-            let plane = if i == 0 { "XY".to_string() } else { format!("P{i}") };
-            if i > 0 {
-                run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10 * i, "name": plane}));
-            }
-            run(&mut s, "sketch.create", json!({"plane": plane, "name": sketch}));
-            let r = run(&mut s, "sketch.spline.control_point", json!({"points": points}));
-            run(&mut s, "sketch.finish", json!({}));
-            through.push(json!({"sketch": sketch, "curves": [r["curves"][0]]}));
-        }
-        run(&mut s, "surface.loft", json!({"sections": through, "body_name": "Skin"}));
+        skin_cubic_both_ways(&mut s);
         let r = run(&mut s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}));
         assert_eq!((&r["degree"], &r["count"]), (&json!({"u": 3, "v": 3}), &json!({"u": 4, "v": 4})), "{r}");
         assert_eq!(r["domain"][way], json!([0.0, 1.0]), "{r}");
