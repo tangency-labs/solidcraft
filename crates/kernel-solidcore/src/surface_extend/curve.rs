@@ -391,7 +391,7 @@ fn off_the_curve(body: &Body, out: &Body, tool: &SplitTool, chain: &[PathSeg]) -
     if new.is_empty() {
         return Err(KernelError::Failed("extend: the extension's new edge could not be found to measure it against the curve".into()));
     }
-    let told = (0.5 * crate::surfaces::default_stitch_tolerance(out.size())).max(WORKING);
+    let told = (0.5 * crate::surfaces::stitch_reach(out.size())).max(WORKING);
     let sweep = match tool {
         SplitTool::Curves3d { wires } => wires.first().map(|w| [w.along.x, w.along.y, w.along.z]),
         _ => None,
