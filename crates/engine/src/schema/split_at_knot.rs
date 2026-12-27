@@ -84,7 +84,8 @@ pub struct SplitPiece {
     pub face: usize,
     /// Its persistent name (`model.faces`).
     pub face_name: String,
-    /// Whether it is still less than its surface: one of its edges follows no parameter line.
+    /// Whether it is still less than its surface: one of its edges follows no parameter line, or
+    /// it goes the whole way round a surface on periodic knots.
     pub trimmed: bool,
     pub degree: Uv<usize>,
     pub count: Uv<usize>,

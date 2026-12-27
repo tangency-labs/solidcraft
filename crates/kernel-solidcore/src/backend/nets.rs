@@ -637,7 +637,7 @@ impl ControlNets for Solidcore {
 #[cfg(test)]
 mod tests {
     use solidcore_record::Vec3;
-    use solidcraft_kernel_api::nets::MAX_NET_POINTS;
+    use solidcraft_kernel_api::nets::{MAX_NET_POINTS, NetDirection};
     use solidcraft_kernel_api::{ControlNets, NetRefused};
 
     use crate::backend::Solidcore;
@@ -780,6 +780,36 @@ mod tests {
         assert_eq!(own.unchecked_faces(), vec![1]);
         assert_eq!(own.split_lines(), b.split_lines());
         assert!((0..2).all(|f| Solidcore.face_net(&own, f, MAX_NET_POINTS).is_ok_and(|net| !net.trimmed)));
+    }
+
+    /// A split along a parameter line keeps the body's colour and paint: both pieces of a red face are
+    /// red, the blue face beside it stays blue, and so do they once each has a surface of its own.
+    #[test]
+    fn a_split_along_a_parameter_line_keeps_the_body_s_colour_and_paint() {
+        let face = |face, color| crate::FacePaint { face, color, opacity: 0.8, name: None };
+        let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let paint = crate::Paint { opacity: 0.5, faces: vec![face(0, red), face(1, blue)], name: Some("Body grey".into()), layer: None };
+        let b = split_wall().with_color(Some([0.25, 0.5, 0.75])).with_paint(Some(paint));
+        let net = Solidcore.face_net(&b, 0, MAX_NET_POINTS).unwrap();
+        // halfway along the wall's cubic, whichever parameter that is
+        let way = usize::from(net.degree[1] == 3);
+        let along = [NetDirection::U, NetDirection::V][way];
+        let value = 0.5 * (net.knots[way][0] + net.knots[way][net.knots[way].len() - 1]);
+        let split = Solidcore.split_at_parameter(&b, 0, along, value).unwrap();
+        let mut from = split.from.clone();
+        from.sort_unstable();
+        assert_eq!(from, [0, 0, 1]);
+        let pieces: Vec<usize> = (0..3).filter(|&f| split.from[f] == 0).collect();
+        let (own, done) = Solidcore.own_surfaces(&split.body, &pieces).unwrap();
+        assert_eq!(done.made, pieces);
+        for body in [split.body, own.unwrap()] {
+            assert_eq!(body.color(), Some([0.25, 0.5, 0.75]));
+            let paint = body.paint().unwrap();
+            assert_eq!((paint.opacity, paint.name.as_deref()), (0.5, Some("Body grey")));
+            let on: Vec<(usize, [f32; 3])> = paint.faces.iter().map(|f| (f.face, f.color)).collect();
+            let want: Vec<(usize, [f32; 3])> = split.from.iter().map(|&was| if was == 0 { red } else { blue }).enumerate().collect();
+            assert_eq!(on, want);
+        }
     }
 
     /// solidcraft#32946's review: a cancelled or out-of-fuel sheet is passed on as stopped work,

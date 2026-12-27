@@ -35,7 +35,8 @@ pub static COMMANDS: &[CommandSpec] =
      surface.edit_face and surface.rebuild take one. surface.match works on a whole body, not on one piece: it refuses a solid, \
      and of a sheet it leaves the matched face alone. The body's shape, volume and other faces stay. Splitting \
      at a crease (a knot repeated degree times) leaves a smooth net on each side. A trimmed face is split too; a piece with an \
-     edge that follows no parameter line keeps the whole surface under it, with a warning. Refused: not_spline (a plane or \
+     edge that follows no parameter line, or one that goes the whole way round a surface on periodic knots, keeps the whole \
+     surface under it, with a warning. Refused: not_spline (a plane or \
      cylinder has no net: surface.convert_to_nurbs gives it one), knot_outside (with the ends), no_cut. The split makes the \
      body again, which can put the pieces of a converted cylinder back on their cylinder: the shape stays exact, but such a \
      piece has no net to read and is not in faces. → the feature's result, plus body and \

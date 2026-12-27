@@ -1392,7 +1392,7 @@ fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: boo
 /// `body` with face `face` split along `line`, a parameter line of its surface on it within
 /// `tolerance` (mm), and the body face each face of the result came from: `None` where the line cuts
 /// nothing off the face. The history is [`split_faces_with_map`]'s, and the line is kept as a split
-/// line as there.
+/// line as there. Each piece has the paint of the face it came from.
 pub(crate) fn split_face_along(
     name: &str,
     body: &Body,
@@ -1405,7 +1405,17 @@ pub(crate) fn split_face_along(
     let at = if ob.faces.is_empty() { Some(face) } else { ob.faces.iter().position(|c| *c == face) }
         .ok_or_else(|| failed(name, "the face is not in SMLib's body"))?;
     let Some(r) = sb.split_face_along(at, line, tolerance).map_err(|e| failed(name, e))? else { return Ok(None) };
-    split_brought_back(name, body, &ob, &r).map(Some)
+    let (out, from) = split_brought_back(name, body, &ob, &r)?;
+    let paint = body.paint().map(|p| paint_on_pieces(p, &from));
+    Ok(Some((out.with_paint(paint), from)))
+}
+
+/// `paint`, a body's, on the body it was split into: every face painted as the face `from` says it
+/// came from, the rest as it is.
+fn paint_on_pieces(paint: &crate::Paint, from: &[usize]) -> crate::Paint {
+    let of: std::collections::BTreeMap<usize, &crate::FacePaint> = paint.faces.iter().map(|f| (f.face, f)).collect();
+    let faces = from.iter().enumerate().filter_map(|(face, was)| of.get(was).map(|f| crate::FacePaint { face, ..(*f).clone() })).collect();
+    crate::Paint { faces, ..paint.clone() }
 }
 
 /// A split `r` of `body`'s faces in SMLib as a body with its history and split lines, and the body
