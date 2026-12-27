@@ -3866,3 +3866,60 @@ fn numbered_round_wall_rim_keeps_its_qualified_cap_on_reopen() {
     rim["edges"] = json!([[27, 15, 6], [33, 15, 6]]);
     assert!(reselect(&reopen(&saved), "Rim").is_some());
 }
+
+/// An elliptical block (20 x 10, 12 high) with its top rim rounded by `rim` ("Rim"), a 5 mm boss on
+/// the outline that round leaves of the top ("T", "Boss") and the boss's top rim rounded by 0.5 ("Top").
+fn boss_on_a_rounded_ellipse(rim: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [20, 0], "minor_radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 12, "name": "Block"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 10, 12]], "radius": rim, "name": "Rim"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 12]}, "name": "T"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": 5, "operation": "join", "name": "Boss"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 10.0 - rim, 17]], "radius": 0.5, "name": "Top"}));
+    assert_eq!(error(&s, "Top"), None, "premise: rim {rim}");
+    s
+}
+
+/// How many walls the boss of [`boss_on_a_rounded_ellipse`] has: one for each piece the sketch
+/// holds the outline in.
+fn boss_walls(s: &Session) -> usize {
+    let side = format!("F{}:side:", id(s, "Boss"));
+    names(s, "Body1").iter().filter(|(name, _)| name.starts_with(&side)).count()
+}
+
+/// `s` holds the part [`boss_on_a_rounded_ellipse`] builds with `rim` from the start: no feature
+/// fails, the volume is the same, and the body is the block's bottom, its wall, the rim's round and
+/// the boss's top, with a wall and a round for each piece of the outline.
+fn assert_boss_as_built_at(s: &Session, rim: f64, case: &str) {
+    for feature in ["Rim", "Boss", "Top"] {
+        assert_eq!(error(s, feature), None, "{case}: {feature}");
+    }
+    let built = boss_on_a_rounded_ellipse(rim);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1, "{case}");
+    assert_eq!(state.bodies[0].body.face_count(), 4 + 2 * boss_walls(s), "{case}: {:?}", names(s, "Body1"));
+    let (is, want) = (volume_of(s, "Body1"), volume_of(&built, "Body1"));
+    assert!((is - want).abs() < 1e-6 * want, "{case}: {is} mm³, {want} mm³ when built at {rim} mm");
+}
+
+/// #26530: the outline an earlier round leaves on a face is one edge of the model, but a sketch holds
+/// a curve of at most 500 points, so it projects as one or more pieces. Another radius moves the
+/// outline and the sketch lays its pieces out anew, as many as before or not. A round on the rim of
+/// the walls made from them keeps its edge: the walls are still those of the one projected edge.
+#[test]
+fn a_round_on_walls_from_a_projected_rim_keeps_its_edge_when_the_rim_moves() {
+    for (from, to, pieces) in [(4.0, 3.0, (2, 1)), (4.0, 3.9, (2, 2)), (2.0, 4.0, (1, 2))] {
+        let case = format!("{from} mm to {to} mm");
+        let mut s = boss_on_a_rounded_ellipse(from);
+        assert_eq!(boss_walls(&s), pieces.0, "premise: {case}");
+        run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": to}}));
+        assert_boss_as_built_at(&s, to, &case);
+        assert_eq!(boss_walls(&s), pieces.1, "premise: {case}");
+        run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": from}}));
+        assert_boss_as_built_at(&s, from, &format!("{case} and back"));
+    }
+}
