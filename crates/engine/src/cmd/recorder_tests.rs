@@ -535,3 +535,32 @@ fn recorder_rebinds_planes_axes_points_components_origins_and_joints() {
     fresh.execute("recorder.replay", &json!({ "source": live_ts })).unwrap();
     assert!((volume_mm3(&mut fresh) - expected).abs() < 1e-3);
 }
+
+#[test]
+fn recorder_keeps_sketch_edit_and_drawing_sketch_context_commands() {
+    let mut s = strict_session();
+    // Distractor Sketch1 so the recorded sketch is Sketch2.
+    s.execute("sketch.create", &json!({ "plane": "XY" })).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+
+    s.execute("recorder.start", &json!({ "name": "SketchEditReplay" })).unwrap();
+    let sk = s.execute("sketch.create", &json!({ "plane": "XY" })).unwrap();
+    let sk_name = sk["name"].as_str().unwrap().to_owned();
+    assert_eq!(sk_name, "Sketch2");
+    s.execute("sketch.rectangle.two_point", &json!({ "p0": [0, 0], "p1": [20, 20] })).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("sketch.edit", &json!({ "sketch": &sk_name })).unwrap();
+    s.execute("sketch.circle.center", &json!({ "center": [10, 10], "radius": 4 })).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({ "sketch": &sk_name, "distance": 10, "operation": "new" })).unwrap();
+    s.execute("recorder.stop", &json!({})).unwrap();
+    let expected = volume_mm3(&mut s);
+
+    let ts = s.recorder.emit_typescript();
+    assert!(ts.contains("const sketch1 = step1.name ?? \"Sketch2\";"), "{ts}");
+    assert!(ts.contains("sketch.edit({ sketch: sketch1 });"), "{ts}");
+
+    let mut fresh = strict_session();
+    fresh.execute("recorder.replay", &json!({ "source": &ts })).unwrap();
+    assert!((volume_mm3(&mut fresh) - expected).abs() < 1e-3);
+}
