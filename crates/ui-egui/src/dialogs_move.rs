@@ -298,7 +298,7 @@ pub(crate) fn travel_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBod
         return;
     }
     let mut mode = travel_mode(d);
-    let choices = ["move.along_free", "X", "Y", "Z", "move.along_pick"];
+    let choices = ["move.along_free", "forms.prototype.x", "forms.prototype.y", "forms.prototype.z", "move.along_pick"];
     render(host, [Field::choice("travel", "Direction", &mut mode, &choices).with_help(solidcraft_ui_text::tr_by_id("move.along_help"))]);
     if mode != travel_mode(d) {
         set_travel(d, mode);
