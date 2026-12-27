@@ -428,7 +428,7 @@ fn on_an_outline(e: &brep::Edge) -> bool {
 /// outline edge both end (where a full cylinder's seam meets its rim, [r, 0, h]), and
 /// [`picked_edges`] would take the first of them or a rim that closes on itself there: to the
 /// middle of that outline edge, so that every later pick from the point finds it.
-fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
+pub(crate) fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
     let on = size * 1e-9 + 1e-9;
     let curves = edge_curves(record)?;
     let mut out = at.to_vec();
@@ -457,7 +457,7 @@ fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
 /// The boundary edges the points pick, each with its face: for each point, the record edge
 /// nearest it ([`nearest_rim_edge`]), within a twentieth of the body's size. An edge two
 /// faces share, or one of a hole, is refused.
-fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
+pub(crate) fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
     let reach = size * 0.05 + 1e-6;
     let mut picked = Vec::with_capacity(at.len());
     for p in at {
@@ -1668,7 +1668,7 @@ fn ends(r: &brep::Brep, u: &brep::OrientedEdge) -> Result<[u32; 2]> {
 
 /// The sides of face `f` next to its edge `e` round its outer loop, each with the vertex it
 /// shares with `e`: the edges an extension past `e` lengthens.
-fn next_to(r: &brep::Brep, f: usize, e: usize) -> Result<Vec<(usize, u32)>> {
+pub(crate) fn next_to(r: &brep::Brep, f: usize, e: usize) -> Result<Vec<(usize, u32)>> {
     let (edges, i) = in_outer_loop(r, f, e)?;
     let n = edges.len();
     let (Some(prev), Some(this), Some(next)) = (edges.get((i + n - 1) % n), edges.get(i), edges.get((i + 1) % n)) else { return Ok(Vec::new()) };
@@ -2064,7 +2064,7 @@ pub(crate) fn stopped() -> bool {
 /// Whether the work on this thread was stopped (cancelled, or its allowance spent), whatever
 /// failure `e` it met: [`halts`] without the kernel's own failures ([`stopped`]). Taken where a
 /// failed check means only "not verified" (the several-face self-crossing check, #35119).
-fn was_stopped(_e: &KernelError) -> bool {
+pub(crate) fn was_stopped(_e: &KernelError) -> bool {
     stopped()
 }
 
@@ -2356,9 +2356,9 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
 /// (`missed`, the stop's refusal), stopped by the surfaces of the target's faces it meets first
 /// or passes beside ([`stopping_faces`], [`past_the_body`]), with those faces.
 fn met_first(body: &Body, long: &Body, grown: &[usize], inside: &[Vec3], target: &Body, missed: KernelError) -> Result<(Body, StoppedBy)> {
-    let (met, beside) = stopping_faces(body, long, inside, target, missed)?;
-    let cut = past_the_body(body, long, grown, inside, target, &met, beside)?;
-    Ok((cut, StoppedBy { faces: met.into_iter().map(|(f, _)| f).collect(), beside }))
+    let stops = stopping_faces(body, long, inside, target, missed)?;
+    let cut = past_the_body(body, long, grown, inside, target, &stops)?;
+    Ok((cut, stops.into()))
 }
 
 /// The most faces of a target whose surfaces, extended, cut an extension past it.
@@ -2372,15 +2372,33 @@ const MAX_BORDER_EDGES: usize = 256;
 /// extension passes beside).
 type MetFaces = Vec<(usize, Vec<Vec3>)>;
 
+/// Faces a target body met first, or passed beside, split into those whose extended surface passes
+/// the original surface by (`kept`) and those left out because their extended surface cuts the
+/// original surface (`dropped`).
+struct StoppingFaces {
+    kept: MetFaces,
+    dropped: MetFaces,
+    /// Whether the extension meets no face of the target from in front, and these are the ones it
+    /// passes beside ([`faces_passed_beside`]).
+    beside: bool,
+}
+
+impl From<StoppingFaces> for StoppedBy {
+    fn from(stops: StoppingFaces) -> StoppedBy {
+        StoppedBy { faces: stops.kept.into_iter().map(|(f, _)| f).collect(), beside: stops.beside }
+    }
+}
+
 /// The faces of `target` whose surfaces, extended, stop `long`, an extension of `body` that passes
-/// the target by in part, each with points along where they do, and whether it passes them
-/// beside: the faces it meets first ([`crate::surface_trim::faces_met_first`]), or, where it meets
-/// none from in front, those it passes beside ([`faces_passed_beside`]). Only the ones whose
-/// surfaces, extended, pass the surface itself by: a face whose extended surface cuts or runs into
-/// the surface (a side the extension runs nearly along, a face slanting back over the edge) is
-/// left out while others are left to stop the extension; where none is left, that is refused.
-/// `missed` (the stop's refusal) is told where there is no such face at all.
-fn stopping_faces(body: &Body, long: &Body, inside: &[Vec3], target: &Body, missed: KernelError) -> Result<(MetFaces, bool)> {
+/// the target by in part, each with points along where they do: the faces it meets first
+/// ([`crate::surface_trim::faces_met_first`]), or, where it meets none from in front, those it
+/// passes beside ([`faces_passed_beside`]). Splits out those whose surfaces, extended, pass the
+/// surface itself by (`kept`) from those that cut or run into it (`dropped`). A face in `dropped`
+/// (a side the extension runs nearly along, a face slanting back over the edge) is left out while
+/// others stop the extension in front of it; where none is left, that is refused, and where the
+/// kept faces leave the extension running through a dropped face, [`check_dropped_not_crossed`]
+/// refuses it. `missed` (the stop's refusal) is told where there is no such face at all.
+fn stopping_faces(body: &Body, long: &Body, inside: &[Vec3], target: &Body, missed: KernelError) -> Result<StoppingFaces> {
     let first = crate::surface_trim::faces_met_first(long, body, inside, target)?;
     let beside = first.is_empty();
     let met = if beside { faces_passed_beside(long, inside, target)? } else { first };
@@ -2394,7 +2412,7 @@ fn stopping_faces(body: &Body, long: &Body, inside: &[Vec3], target: &Body, miss
     }
     let all: Vec<usize> = (0..body.face_count()).collect();
     let mut kept = Vec::with_capacity(met.len());
-    let mut crossing = None;
+    let mut dropped = Vec::new();
     for (face, points) in met {
         let tool = SplitTool::Face { body: target, face };
         match crate::splitface::split_counted_if_crossed(body, &all, &tool) {
@@ -2403,17 +2421,24 @@ fn stopping_faces(body: &Body, long: &Body, inside: &[Vec3], target: &Body, miss
             Ok(Some((_, _, made))) if made.iter().all(|m| *m == 0) => kept.push((face, points)),
             // It crosses the surface, or runs into it and ends there.
             Ok(Some(_)) | Err(KernelError::Invalid(_)) => {
-                crossing.get_or_insert(face);
+                dropped.push((face, points));
             }
             Err(e) => return Err(e),
         }
     }
-    match (kept.is_empty(), crossing) {
-        (true, Some(face)) => Err(KernelError::Invalid(format!(
-            "the surface of face {face} of the body it extends up to, extended, cuts the surface itself: extend up to a face that passes it by instead"
-        ))),
-        _ => Ok((kept, beside)),
+    if kept.is_empty()
+        && let Some((face, _)) = dropped.first()
+    {
+        return Err(cuts_the_surface_itself(*face));
     }
+    Ok(StoppingFaces { kept, dropped, beside })
+}
+
+/// The refusal of a face met first whose extended surface cuts the original surface itself.
+fn cuts_the_surface_itself(face: usize) -> KernelError {
+    KernelError::Invalid(format!(
+        "the surface of face {face} of the body it extends up to, extended, cuts the surface itself: extend up to a face that passes it by instead"
+    ))
 }
 
 /// The faces of the surface body `target` that `long`, an extension that meets none of its faces,
@@ -2430,7 +2455,7 @@ fn faces_passed_beside(long: &Body, inside: &[Vec3], target: &Body) -> Result<Me
     }
     // Each border face, with its free edges.
     let mut border: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for e in free_edges(target) {
+    for e in boundary_edges(target) {
         if let Some([u]) = target.record().edges.get(e).map(|e| e.uses.as_slice()) {
             border.entry(u.face as usize).or_default().push(e);
         }
@@ -2462,11 +2487,6 @@ fn faces_passed_beside(long: &Body, inside: &[Vec3], target: &Body) -> Result<Me
     Ok(passed)
 }
 
-/// The free edges of `b`: those of one face only.
-fn free_edges(b: &Body) -> Vec<usize> {
-    b.record().edges.iter().enumerate().filter(|(_, e)| e.uses.len() == 1).map(|(i, _)| i).collect()
-}
-
 /// For each of `points`, every face of `target` as near it as the nearest one, within `tol`: at a
 /// joint or past a corner several are, and which one the kernel names first says nothing. None
 /// for a point the kernel can't measure.
@@ -2490,7 +2510,7 @@ fn cut_ends(cut: &Body) -> Result<Vec<(usize, Vec<Vec3>)>> {
     let form = cut.ops_body().ok_or_else(|| failed("stop", "the extension has no solidcore form"))?;
     let (ops, order) = &*form;
     let mut ends = Vec::new();
-    for i in free_edges(cut) {
+    for i in boundary_edges(cut) {
         let was = history.edges.get(i).is_some_and(|p| p.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })));
         if !was {
             let along = ops.edge_points(order, i, GROW_SAMPLES).map_err(|err| failed("stop", err.to_string()))?;
@@ -2607,7 +2627,7 @@ fn far_end(out: &Body, body: &Body, on: &mut Extended, faces: &[usize], tol: f64
     let (ops, order) = &*form;
     let r = out.record();
     let mut ends = Vec::new();
-    for i in free_edges(out) {
+    for i in boundary_edges(out) {
         let Some([Some(a), Some(b)]) =
             r.edges.get(i).map(|e| e.vertices.map(|v| r.vertices.get(v as usize).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))))
         else {
@@ -2657,7 +2677,7 @@ fn ends_past(body: &Body, out: &Body, target: &Body, faces: &[usize]) -> Result<
     }
     let tol = on_tolerance(out, target);
     let whole: Vec<usize> = (0..target.face_count()).collect();
-    let border = free_edges(target);
+    let border = boundary_edges(target);
     // The points off the target, each with its distance from it.
     let off = |points: Vec<Vec3>| -> Result<Vec<(Vec3, f64)>> {
         let on = on_a_face(target, &points, tol)?;
@@ -2732,7 +2752,7 @@ fn stops_off_the_nearest() -> KernelError {
 /// the nearest anywhere, or the extension is refused.
 fn ends_on_the_nearest(body: &Body, long: &Body, cut: &Body, target: &Body, faces: &[usize]) -> Result<bool> {
     let tol = on_tolerance(cut, target);
-    let border = free_edges(target);
+    let border = boundary_edges(target);
     let mut on = Extended::of(target, long);
     let ends = far_end(cut, body, &mut on, faces, tol)?;
     for (edge, points) in &ends {
@@ -2757,6 +2777,22 @@ pub(crate) fn on_tolerance(a: &Body, b: &Body) -> f64 {
     (10.0 * a.tolerance().max(b.tolerance())).max(1e-7 * a.size())
 }
 
+/// Open boundary edge indices of `cut`.
+fn boundary_edges(cut: &Body) -> Vec<usize> {
+    cut.record().edges.iter().enumerate().filter(|(_, e)| e.uses.len() == 1).map(|(i, _)| i).collect()
+}
+
+/// Whether `p` lies on one of `edges` of `ops` (in `order`) within `tol`.
+fn point_on_edges(ops: &solidcore_ops::body::Body, order: &solidcore_ops::order::Order, edges: &[usize], p: Vec3, tol: f64) -> Result<bool> {
+    for &i in edges {
+        let near = ops.edge_closest_point(order, i, [p.x, p.y, p.z]).map_err(|e| failed("stop", e.to_string()))?;
+        if near.is_some_and(|c| c.distance <= tol) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether every one of `points` lies on a boundary edge of `cut` within `tol` (the kernel's
 /// closest point of each edge): where the extension meets the faces it was cut by, it ends there,
 /// neither short of them (a face set back behind another's extended surface) nor past them (a
@@ -2764,44 +2800,48 @@ pub(crate) fn on_tolerance(a: &Body, b: &Body) -> f64 {
 fn ends_on(cut: &Body, points: &[Vec3], tol: f64) -> Result<bool> {
     let form = cut.ops_body().ok_or_else(|| failed("stop", "the extension has no solidcore form"))?;
     let (ops, order) = &*form;
-    let edges = cut.record().edges.iter().enumerate().filter(|(_, e)| e.uses.len() == 1).map(|(i, _)| i).collect::<Vec<_>>();
+    let edges = boundary_edges(cut);
     for p in points {
-        let mut on = false;
-        for &i in &edges {
-            let near = ops.edge_closest_point(order, i, [p.x, p.y, p.z]).map_err(|e| failed("stop", e.to_string()))?;
-            if near.is_some_and(|c| c.distance <= tol) {
-                on = true;
-                break;
-            }
-        }
-        if !on {
+        if !point_on_edges(ops, order, &edges, *p, tol)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
+/// Refuses `cut` when it runs through a face met first (`dropped`) that [`stopping_faces`] left
+/// out because its extended surface cuts the original surface (#41766): if any point where the
+/// extension met that face still lies strictly inside `cut` (on a face of `cut`, off its boundary
+/// edges within `tol`), the kept faces stopped the extension behind that face rather than in
+/// front of it.
+fn check_dropped_not_crossed(cut: &Body, dropped: &[(usize, Vec<Vec3>)], tol: f64) -> Result<()> {
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    let form = cut.ops_body().ok_or_else(|| failed("stop", "the extension has no solidcore form"))?;
+    let (ops, order) = &*form;
+    let edges = boundary_edges(cut);
+    for (face, points) in dropped {
+        for p in points {
+            if cut.face_at(*p, tol).is_some() && !point_on_edges(ops, order, &edges, *p, tol)? {
+                return Err(cuts_the_surface_itself(*face));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `long`, the faces `grown` of `body` extended past the whole of `target`, cut by the surfaces of
-/// the target's faces `met` (those it meets first, or passes beside, whose surfaces pass the
-/// surface by: [`stopping_faces`]), each extended as up to one face ([`SplitTool::Face`]), keeping the pieces
-/// the surface's own faces lie in (`inside`): so the extension stops where it first meets one of
-/// them, all along its edges. Its history is over `[body]`. Refused where part of the extension
-/// still runs on past them all, and where the cut does not end on the faces where the extension
-/// meets them ([`ends_on`]: a face set back behind another's surface, or a curved face's surface
-/// cutting where there is no body), or, where it passes them `beside`, does not end on the ones
-/// nearest there ([`ends_on_the_nearest`]).
-fn past_the_body(
-    body: &Body,
-    long: &Body,
-    grown: &[usize],
-    inside: &[Vec3],
-    target: &Body,
-    met: &[(usize, Vec<Vec3>)],
-    beside: bool,
-) -> Result<Body> {
+/// the target's faces that stop it (`stops`: those it meets first, or passes beside, whose surfaces
+/// pass the surface by, [`stopping_faces`]), each extended as up to one face ([`SplitTool::Face`]),
+/// keeping the pieces the surface's own faces lie in (`inside`): so the extension stops where it
+/// first meets one of them, all along its edges. Its history is over `[body]`. Refused where part of the extension
+/// still runs on past them all, or where the cut does not end where it should
+/// ([`ends_where_it_should`]).
+fn past_the_body(body: &Body, long: &Body, grown: &[usize], inside: &[Vec3], target: &Body, stops: &StoppingFaces) -> Result<Body> {
     let counts = crate::record::counts(&[body]);
     let mut cut = long.clone();
-    for (face, _) in met {
+    for (face, _) in &stops.kept {
         let tool = SplitTool::Face { body: target, face: *face };
         cut = match crate::surface_trim::trim_keep_if_crossed(&cut, &tool, TrimKeep::Regions(inside)) {
             Ok(Some(next)) => crate::record::after(next, &cut, &counts),
@@ -2814,20 +2854,41 @@ fn past_the_body(
     if keeps_far_edge(body, long, &grown_in(long, grown)?, &cut, far_tolerance(body.size(), long.size()))? {
         return Err(runs_past_the_body());
     }
-    ends_where_it_should(body, long, &cut, target, met, beside)?;
+    ends_where_it_should(body, long, &cut, target, stops)?;
     Ok(cut)
 }
 
-/// Refuses `cut`, `long` cut by the surfaces, extended, of `target`'s faces `met`, where it does
-/// not end on them where the extension meets them ([`ends_on`]) or, where it passes them `beside`,
-/// on those nearest there ([`ends_on_the_nearest`]).
-fn ends_where_it_should(body: &Body, long: &Body, cut: &Body, target: &Body, met: &[(usize, Vec<Vec3>)], beside: bool) -> Result<()> {
-    if beside {
-        let faces: Vec<usize> = met.iter().map(|(f, _)| *f).collect();
-        return if ends_on_the_nearest(body, long, cut, target, &faces)? { Ok(()) } else { Err(stops_off_the_nearest()) };
+/// Refuses `cut`, `long` cut by the surfaces, extended, of `target`'s faces that stop it (`stops`),
+/// where it does not end on them where the extension meets them ([`ends_on`]: a face set back behind
+/// another's surface, or a curved face's surface cutting where there is no body) or, where it passes
+/// them beside, on those nearest there ([`ends_on_the_nearest`]); where it runs through a face left
+/// out by [`stopping_faces`] ([`check_dropped_not_crossed`]); and where it runs through the target
+/// anywhere else ([`crate::surface_trim::crosses_body_interior`]).
+fn ends_where_it_should(body: &Body, long: &Body, cut: &Body, target: &Body, stops: &StoppingFaces) -> Result<()> {
+    let StoppingFaces { kept, dropped, beside } = stops;
+    let tol = on_tolerance(cut, target);
+    if *beside {
+        let faces: Vec<usize> = kept.iter().map(|(f, _)| *f).collect();
+        if !ends_on_the_nearest(body, long, cut, target, &faces)? {
+            return Err(stops_off_the_nearest());
+        }
+    } else {
+        let points: Vec<Vec3> = kept.iter().flat_map(|(_, p)| p.iter().copied()).collect();
+        if !ends_on(cut, &points, tol)? {
+            return Err(stops_off_the_body());
+        }
     }
-    let points: Vec<Vec3> = met.iter().flat_map(|(_, p)| p.iter().copied()).collect();
-    if ends_on(cut, &points, on_tolerance(cut, target))? { Ok(()) } else { Err(stops_off_the_body()) }
+    check_dropped_not_crossed(cut, dropped, tol)?;
+    if crate::surface_trim::crosses_body_interior(cut, target)? {
+        return Err(runs_through_the_body());
+    }
+    Ok(())
+}
+
+/// The refusal of an extension stopped on extended target surfaces that still passes through
+/// another part of the target body (#41766).
+fn runs_through_the_body() -> KernelError {
+    KernelError::Invalid("part of the extension runs through the body it would extend up to: extend up to one face instead".into())
 }
 
 /// Most rounds in which [`grown_target`] grows the target's face.
@@ -2943,7 +3004,7 @@ fn far_end_points(out: &Body, body: &Body, tol: f64) -> Result<Vec<Vec3>> {
 /// it, square across from `p`, before one whose nearest point is an end (within a billionth of
 /// its interval). Moved out that far along its surface, an edge square across from `p` reaches
 /// it; one through the corner nearest `p` brings `p` at least onto its side.
-fn nearest_boundary_edge(b: &Body, p: Vec3) -> Result<Option<(usize, f64)>> {
+pub(crate) fn nearest_boundary_edge(b: &Body, p: Vec3) -> Result<Option<(usize, f64)>> {
     let form = b.ops_body().ok_or_else(|| failed("grow", "the body has no solidcore form"))?;
     let (ops, order) = &*form;
     let mut best: Option<(usize, f64, bool)> = None;
@@ -3522,15 +3583,15 @@ fn law_past_the_body(
     missed: KernelError,
 ) -> Result<(Body, StoppedBy)> {
     let Ok(long) = law(body, at, edges.len(), angle, reach) else { return Err(missed) };
-    let (met, beside) = stopping_faces(body, &long, inside, target, missed)?;
-    let tools: Vec<SplitTool> = met.iter().map(|(face, _)| SplitTool::Face { body: target, face: *face }).collect();
+    let stops = stopping_faces(body, &long, inside, target, missed)?;
+    let tools: Vec<SplitTool> = stops.kept.iter().map(|(face, _)| SplitTool::Face { body: target, face: *face }).collect();
     // Already sewn to the surface.
     let out = law_up_to_tools(body, at, record, edges, angle, &tools, reach, reach).map_err(|e| match e {
         KernelError::Invalid(m) if m.contains("never reaches") => runs_past_the_body(),
         e => e,
     })?;
-    ends_where_it_should(body, &long, &out, target, &met, beside)?;
-    Ok((out, StoppedBy { faces: met.into_iter().map(|(f, _)| f).collect(), beside }))
+    ends_where_it_should(body, &long, &out, target, &stops)?;
+    Ok((out, stops.into()))
 }
 
 /// `e`, a failure of a law strip up to a body (`stopped`: the stop's, else building the strip),
@@ -3601,7 +3662,7 @@ fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeSet<usize>, cut: &Body,
     Ok(false)
 }
 
-fn failed(what: &str, e: impl crate::Cause) -> KernelError {
+pub(crate) fn failed(what: &str, e: impl crate::Cause) -> KernelError {
     crate::smlib_error(format!("SMLib extend: {what}"), e)
 }
 
@@ -5307,7 +5368,9 @@ mod tests {
     /// A face met first whose surface, extended, cuts the surface itself is left out while
     /// another stops the extension (#31077): a wall sheet of two faces, x = 30 over y 5…11 and a
     /// side slanting from (30, 5) to (34, 4), whose plane runs back into the square (y = 7.5 at
-    /// x = 20). The face x = 30 alone stops the sheet: 20 × 30 = 600.
+    /// x = 20). The face x = 30 alone stops the sheet: 20 × 30 = 600. It doesn't run through the
+    /// slanting side, which lies past that end, so it stands (#41766); and it is said that the end
+    /// goes past the wall: y 0…5 and 11…20 of it are off, (30, 20) the farthest, 9 from the wall.
     #[test]
     fn a_face_whose_surface_cuts_the_sheet_is_left_out() {
         let s = square20();
@@ -5319,9 +5382,79 @@ mod tests {
         let out = extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&bent), true)).unwrap();
         assert!(rel(area(&out), 600.0) < 1e-9, "{}", area(&out));
         assert!((measure(&out).unwrap().bbox.max.x - 30.0).abs() < 1e-9);
+        let (a, past) = up_to_whole(&s, at[0], &bent);
+        assert!(rel(a, 600.0) < 1e-9, "{a}");
+        let (p, far, edges) = past.unwrap();
+        assert!((p.x - 30.0).abs() < 1e-6 && (p.y < 5.0 || p.y > 11.0) && (far - 9.0).abs() < 1e-6 && edges == 1, "{p:?} {far} {edges}");
         // Its faces don't grow: there are two of them.
         let e = extend_surface_growing_target(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&bent), true)).unwrap_err();
         assert!(e.to_string().contains("more than one face"), "{e}");
+    }
+
+    /// SolidCraft #41766: an extension up to a body never silently runs through a face it meets
+    /// first to a wall behind it:
+    /// 1. A slanting wedge in front of a narrow wall (natural and law 0°): refused because the
+    ///    wedge's extended plane cuts the sheet, instead of running through the wedge to x = 40
+    ///    (800 mm²). With a wide wall, both still stop on the wedge and wall (725 mm²).
+    /// 2. A wall at x = 40 turning back into a fin at x = 30 over y = 15..20: natural stops on
+    ///    the fin (600 mm²) and law 0° refuses running past the fin, instead of running through
+    ///    the fin slit to x = 40 (800 mm²).
+    /// 3. An open 310° cylinder extended at law 0° to a solid with a block near the sheet's other
+    ///    end and a narrow wall behind it: refused instead of running through the block (1482.10 mm²).
+    #[test]
+    fn up_to_body_never_runs_through_a_face_met_first() {
+        let s = square20();
+        let at = [Vec3::new(20.0, 10.0, 0.0)];
+        let natural_to = |b: &Body| extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(b), true));
+        let law_to = |b: &Body| extend_surface(&s, &at, &law(0.0, ExtendLimit::UpToBody(b)));
+
+        // Case 1: wedge in front of narrow vs wide wall.
+        let wedge_region = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(30.0, 5.0), Vec2::new(41.0, 5.0), Vec2::new(41.0, 11.0), Vec2::new(25.0, 11.0)]),
+            holes: vec![],
+        };
+        let wedge = crate::extrude(&Plane::XY, &[wedge_region], -2.0, 2.0).unwrap().into_iter().next().unwrap();
+        let narrow_wall = crate::box_solid(Vec3::new(40.0, 2.0, -2.0), Vec3::new(45.0, 18.0, 2.0)).unwrap();
+        let narrow = crate::boolean(&wedge, &narrow_wall, crate::BoolOp::Union).unwrap().unwrap();
+        for e in [natural_to(&narrow).unwrap_err(), law_to(&narrow).unwrap_err()] {
+            assert!(e.to_string().contains("cuts the surface itself"), "{e}");
+        }
+        let wide_wall = crate::box_solid(Vec3::new(40.0, -2.0, -2.0), Vec3::new(45.0, 22.0, 2.0)).unwrap();
+        let wide = crate::boolean(&wedge, &wide_wall, crate::BoolOp::Union).unwrap().unwrap();
+        for out in [natural_to(&wide).unwrap(), law_to(&wide).unwrap()] {
+            assert!(rel(area(&out), 725.0) < 1e-6, "expected 725 mm², got {}", area(&out));
+        }
+
+        // Case 2: wall at x = 40 turning back into a fin at x = 30 over y = 15..20.
+        let fin_chain = vec![
+            Seg2::Line { a: Vec2::new(30.0, 15.0), b: Vec2::new(30.0, 22.0) },
+            Seg2::Line { a: Vec2::new(30.0, 22.0), b: Vec2::new(40.0, 22.0) },
+            Seg2::Line { a: Vec2::new(40.0, 22.0), b: Vec2::new(40.0, -2.0) },
+        ];
+        let fin = crate::extrude_sheet(&Plane::XY, &[fin_chain], -2.0, 2.0).unwrap();
+        match natural_to(&fin) {
+            Ok(out) => {
+                assert!(rel(area(&out), 600.0) < 1e-6, "natural fin: expected 600 mm², got {}", area(&out));
+                assert!((measure(&out).unwrap().bbox.max.x - 30.0).abs() < 1e-6);
+            }
+            Err(e) => assert!(e.to_string().contains("runs on past"), "natural fin: {e}"),
+        }
+        let e = law_to(&fin).unwrap_err();
+        assert!(e.to_string().contains("runs on past"), "law fin: {e}");
+
+        // Case 3: open 310° cylinder extended at law 0° past a block near its other end to a narrow wall.
+        let start_angle = 140.0_f64.to_radians();
+        let sweep = 310.0_f64.to_radians();
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: start_angle, sweep }];
+        let cyl = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 20.0).unwrap();
+        let b1 = crate::box_solid(Vec3::new(-9.0, 8.0, 2.0), Vec3::new(-7.0, 12.0, 15.0)).unwrap();
+        let b2 = crate::box_solid(Vec3::new(-26.0, 11.0, 2.0), Vec3::new(-9.0, 12.0, 15.0)).unwrap();
+        let b3 = crate::box_solid(Vec3::new(-26.0, 8.0, 2.0), Vec3::new(-20.0, 12.0, 15.0)).unwrap();
+        let b12 = crate::boolean(&b1, &b2, crate::BoolOp::Union).unwrap().unwrap();
+        let target = crate::boolean(&b12, &b3, crate::BoolOp::Union).unwrap().unwrap();
+        let e = extend_surface(&cyl, &[Vec3::new(0.0, 10.0, 10.0)], &law(0.0, ExtendLimit::UpToBody(&target))).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("runs through the body") || msg.contains("cuts the surface itself"), "cylinder law: {msg}");
     }
 
     /// Growing the target (#31077): a wall sheet at x = 30 over y 5…11, z −2…2 (24), in front of
@@ -5626,7 +5759,7 @@ mod tests {
             .collect();
         let plane = Plane { origin: Vec3::new(30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
         let many = patch_region(&plane, &Region2 { outer: rect(-5.0, -5.0, 25.0, 20.0), holes }).unwrap();
-        assert_eq!(free_edges(&many).len(), 4 * 58);
+        assert_eq!(boundary_edges(&many).len(), 4 * 58);
         let (a, past) = up_to_whole(&s, at, &many);
         assert!(rel(a, 600.0) < 1e-9, "{a}");
         let (p, far, edges) = past.unwrap();

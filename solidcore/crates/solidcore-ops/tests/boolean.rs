@@ -7687,12 +7687,12 @@ fn cylinders_crossing_by_a_hair_beside_a_seam_build() {
         failed.len(),
         failed.join("\n")
     );
-    // How many of each operation, overlap and share fail the check, 20 in all.
+    // How many of each operation, overlap and share fail the check, 19 in all.
     let still = [
         ("Union", 1e-4, 1.01, 4),
         ("Union", 1e-4, 1.02, 4),
         ("Union", 1e-4, -1.02, 4),
-        ("Union", 2.1e-5, 1.01, 2),
+        ("Union", 2.1e-5, 1.01, 1),
         ("Intersect", 1e-4, 0.98, 6),
     ];
     for (op, overlap, share, count) in still {
@@ -7700,7 +7700,7 @@ fn cylinders_crossing_by_a_hair_beside_a_seam_build() {
         let found = refused.iter().filter(of).count();
         assert_eq!(found, count, "{op}, overlap {overlap:e}, share {share}");
     }
-    assert_eq!(refused.len(), 20, "{refused:?}");
+    assert_eq!(refused.len(), 19, "{refused:?}");
 }
 
 /// The record's vertex nearest `corner`, its distance from the seam (`off_seam` of its
@@ -12812,6 +12812,119 @@ fn a_cylinder_touching_both_equators_of_a_torus_seamed_at_one_meets_it() {
             "{op:?}: volume {v}, closed form {want}"
         );
     }
+}
+
+/// Two flat rings that cross (#41230): radii 10 and 3 about the origin, radii 15 and 5 about
+/// (5, y, -5). The top circle of the second lies in the plane z = 0 of the first one's outer
+/// equator, which is the seam of its face, so the intersection touches that seam where the two
+/// circles meet. Cutting and joining leave a crescent of the first ring's face between the seam
+/// and the intersection, whose two edges leave each tip in one direction. At y = 8.75, 9.25 and
+/// 9.5 the last digits of those directions made the tip read as all the turn round the vertex,
+/// the seam as running on inside the face, and the results failed the model check with
+/// "Face crosses Seam". Far from the origin and at a hundredth of the size other positions failed.
+///
+/// Each slice z of the common is what two annuli share (radii 10 ∓ √(9 - z²) and
+/// 15 ∓ √(25 - (z + 5)²), centres hypot(5, y) apart), four lenses of circles; the volume is
+/// their integral over z from -3 to 0, by the midpoint rule in z = -1.5 - 1.5 cos t. The rings
+/// are 2π² · 10 · 9 and 2π² · 15 · 25; the other results follow.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn rings_crossing_where_one_touches_the_others_seam_combine() {
+    use solidcore_ops::{affine::rotation, make_torus};
+    session::set_thread_certify(false);
+    // the area of the lens of two circles of radii a and b, d apart
+    let lens = |a: f64, b: f64, d: f64| -> f64 {
+        if d >= a + b {
+            return 0.0;
+        }
+        if d <= (a - b).abs() {
+            return PI * a.min(b) * a.min(b);
+        }
+        let ca = ((d * d + a * a - b * b) / (2.0 * d * a)).clamp(-1.0, 1.0);
+        let cb = ((d * d + b * b - a * a) / (2.0 * d * b)).clamp(-1.0, 1.0);
+        let k = ((-d + a + b) * (d + a - b) * (d - a + b) * (d + a + b)).max(0.0);
+        a * a * det::acos(ca) + b * b * det::acos(cb) - 0.5 * k.sqrt()
+    };
+    let shared = |y: f64| -> f64 {
+        let (n, d) = (20_000, 5.0_f64.hypot(y));
+        let step = PI / f64::from(n);
+        (0..n)
+            .map(|i| {
+                let t = (f64::from(i) + 0.5) * step;
+                let z = -1.5 - 1.5 * t.cos();
+                let p = (9.0 - z * z).max(0.0).sqrt();
+                let q = (25.0 - (z + 5.0) * (z + 5.0)).max(0.0).sqrt();
+                let slice = lens(10.0 + p, 15.0 + q, d)
+                    - lens(10.0 - p, 15.0 + q, d)
+                    - lens(10.0 + p, 15.0 - q, d)
+                    + lens(10.0 - p, 15.0 - q, d);
+                slice * 1.5 * t.sin() * step
+            })
+            .sum()
+    };
+    let (first, second) = (180.0 * PI * PI, 750.0 * PI * PI);
+    let mut failures = Vec::new();
+    for (place, scale, turned, to) in [
+        ("as drawn", 1.0, None, [0.0; 3]),
+        ("turned", 1.0, Some([0.3, -0.5, 0.8]), [0.0; 3]),
+        ("far away", 1.0, Some([0.3, 0.5, 0.8]), [1e4, -2e4, 3e4]),
+        ("small", 0.01, None, [0.0; 3]),
+    ] {
+        for y in [8.75, 9.0, 9.25, 9.5] {
+            let common = shared(y);
+            let rings = || {
+                let a = make_torus([0.0; 3], 10.0 * scale, 3.0 * scale).unwrap();
+                let at = [5.0 * scale, y * scale, -5.0 * scale];
+                let b = make_torus(at, 15.0 * scale, 5.0 * scale).unwrap();
+                if let Some(axis) = turned {
+                    let mut pose = rotation([0.0; 3], axis, 0.7).unwrap();
+                    pose[3][..3].copy_from_slice(&to);
+                    a.transform(&pose).unwrap();
+                    b.transform(&pose).unwrap();
+                }
+                (a, b)
+            };
+            for (name, op, swapped, want) in [
+                ("common", BooleanOp::Intersect, false, common),
+                (
+                    "first less second",
+                    BooleanOp::Subtract,
+                    false,
+                    first - common,
+                ),
+                (
+                    "second less first",
+                    BooleanOp::Subtract,
+                    true,
+                    second - common,
+                ),
+                ("both", BooleanOp::Union, false, first + second - common),
+            ] {
+                let case = format!("{place}, y {y}, {name}");
+                let (a, b) = rings();
+                let (a, b) = if swapped { (b, a) } else { (a, b) };
+                let made = match boolean(a, b, op) {
+                    Ok(Some(made)) => made,
+                    other => {
+                        failures.push(format!("{case}: {other:?}"));
+                        continue;
+                    }
+                };
+                let report = made.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    failures.push(format!("{case}: {}", report.text));
+                    continue;
+                }
+                let v = made.volume(1e-9).unwrap() / (scale * scale * scale);
+                // The trims lie within the trace's tolerance of the intersection: 5e-6, over
+                // the rings' area 4π² · (30 + 75), at the smallest scale a hundred times that.
+                if (v - want).abs() > 4.0 * PI * PI * 105.0 * 1e-5 / scale.min(1.0) {
+                    failures.push(format!("{case}: volume {v}, closed form {want}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// #24628: a ring joined on a disc of its outside radius, overlapping the disc's top by a
@@ -21771,6 +21884,204 @@ fn clean_body_boolean_failure_keeps_mains_error_unchanged() {
     );
 }
 
+/// Box A = [0,10]^3 and a 10 x 10 x 20 box B turned 45 degrees about z, then x, so that B's edge
+/// runs along (0, -1, 1) and crosses A's edge y = z = 10 at x = 5, `depth` inside A. The whole
+/// scene is then turned `quarters` of a turn about the upright line through (5, 5).
+fn issue_29806_crossing_edges(depth: f64, quarters: usize) -> (Body, Body) {
+    let h = det::sqrt(0.5);
+    let s = 10.0 - depth * h;
+    let a = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let b = make_box([0.0, 0.0, -10.0], [10.0, 10.0, 20.0]).unwrap();
+    // rows: the images of x, y and z, and the shift
+    b.transform(&[
+        [h, 0.5, 0.5, 0.0],
+        [-h, 0.5, 0.5, 0.0],
+        [0.0, -h, h, 0.0],
+        [5.0, s, s, 1.0],
+    ])
+    .unwrap();
+    let turn = [
+        [0.0, 1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [10.0, 0.0, 0.0, 1.0],
+    ];
+    for _ in 0..quarters {
+        a.transform(&turn).unwrap();
+        b.transform(&turn).unwrap();
+    }
+    (a, b)
+}
+
+/// A Boolean of the two bodies `scene` makes, tried as the application tries it
+/// ([`session::settling_short_lines`]): once more where the first answer is refused or fails the
+/// full check.
+fn issue_29806_settled(
+    scene: impl Fn() -> (Body, Body),
+    op: BooleanOp,
+) -> Result<Option<Body>, Error> {
+    let stands = |made: &Result<Option<Body>, Error>| match made {
+        Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|c| c.is_valid()),
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    let once = || {
+        let (a, b) = scene();
+        boolean(a, b, op)
+    };
+    session::settling_short_lines(once, stands)
+}
+
+/// The `[faces, edges, vertices]` of the join, the cut and what is shared, of two edges that touch
+/// at one point and of two that cross.
+const ISSUE_29806_TOUCH: [Option<[usize; 3]>; 3] = [Some([12, 26, 17]), Some([6, 12, 8]), None];
+const ISSUE_29806_CROSS: [Option<[usize; 3]>; 3] =
+    [Some([12, 30, 20]), Some([8, 18, 12]), Some([4, 6, 4])];
+
+/// The three Booleans of [`issue_29806_crossing_edges`] in all four turns: each result valid,
+/// with a record, `[faces, edges, vertices]` as one of `readings` gives them and the volume of
+/// the boxes with `common` shared.
+fn issue_29806_builds(depth: f64, common: f64, readings: &[[Option<[usize; 3]>; 3]]) {
+    use BooleanOp::{Intersect, Subtract, Union};
+    let volumes = [3000.0 - common, 1000.0 - common, common];
+    for quarters in 0..4 {
+        for (i, (op, whole)) in [Union, Subtract, Intersect]
+            .into_iter()
+            .zip(volumes)
+            .enumerate()
+        {
+            let row = format!("depth {depth:e}, {quarters} quarter turns, {op:?}");
+            let made = issue_29806_settled(|| issue_29806_crossing_edges(depth, quarters), op)
+                .map_err(|e| format!("{row}: {e}"))
+                .unwrap();
+            let counts = made.as_ref().map(|body| body.counts().unwrap());
+            let known = readings.iter().any(|reading| reading[i] == counts);
+            assert!(known, "{row}: {counts:?}");
+            let Some(body) = made else {
+                continue;
+            };
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{row}: {}", report.text);
+            body.to_record().map_err(|e| format!("{row}: {e}")).unwrap();
+            let v = body.volume(1e-9).unwrap();
+            assert!((v - whole).abs() <= 1e-9 * whole, "{row}: {v} for {whole}");
+        }
+    }
+}
+
+/// #29806: an edge that crosses another deeper than the tolerance (1e-5) crosses it, whichever
+/// way the scene is turned. What the boxes share is the tetrahedron between the two edges: 2 d
+/// long along each, d deep, so 2/3 d^3. Below 1.41e-5 the four short curves between the
+/// crossings lie within the sum of the two tolerances of both edges, and were taken as running
+/// along them or were joined end for end, and some turns were refused. Where that reading does
+/// build, the two touch at one point, as below; elsewhere the edges cross.
+#[test]
+fn edges_crossing_just_past_the_tolerance_join_in_every_turn() {
+    all_fixes();
+    for depth in [1.01e-5, 1.2e-5, 1.4e-5, 1.45e-5, 3e-5] {
+        issue_29806_builds(
+            depth,
+            2.0 / 3.0 * depth * depth * depth,
+            &[ISSUE_29806_CROSS, ISSUE_29806_TOUCH],
+        );
+    }
+}
+
+/// #29806: up to the tolerance the two edges touch at one point. The join is the two boxes with
+/// that point on both edges (12 + 12 + 2 edges), the cut leaves the cube, and they share
+/// nothing, whichever way the scene is turned.
+#[test]
+fn edges_crossing_within_the_tolerance_touch_in_every_turn() {
+    all_fixes();
+    for depth in [3e-6, 7e-6, 9e-6, 1e-5] {
+        issue_29806_builds(depth, 0.0, &[ISSUE_29806_TOUCH]);
+    }
+}
+
+/// #29806: two edges that cross askew, or within 4e-5 of an end of one of them, touch as they did
+/// before short lines could cross an edge: read so at once, the short curves of such a crossing
+/// disagree, some along an edge and some across it, and every one of these was refused. Block B,
+/// its edge up, is rolled about that edge and leaned over the edge of A; `ends` is how far A's
+/// edge and B's run on past the crossing.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's turn of the block, not ops geometry
+fn edges_that_cross_askew_or_near_an_end_still_join() {
+    use BooleanOp::{Intersect, Subtract, Union};
+    all_fixes();
+    let row = |depth: f64, roll: f64, lean: f64, ends: [f64; 2], quarters: usize| {
+        let scene = || {
+            let a = make_box([-ends[0], -1.0, -1.0], [1.0 + ends[0], 1.0, 1.0]).unwrap();
+            let b = make_box([0.0, 0.0, -ends[1]], [1.0, 1.0, 1.0 + ends[1]]).unwrap();
+            let (sr, cr) = det::sin_cos(roll.to_radians());
+            let (sl, cl) = det::sin_cos(lean.to_radians());
+            // rows: the images of x, y and z, and the shift
+            b.transform(&[
+                [cr, sr * cl, sr * sl, 0.0],
+                [-sr, cr * cl, cr * sl, 0.0],
+                [0.0, -sl, cl, 0.0],
+                [0.0, -depth * cl, -depth * sl, 1.0],
+            ])
+            .unwrap();
+            let turn = [
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            for _ in 0..quarters {
+                a.transform(&turn).unwrap();
+                b.transform(&turn).unwrap();
+            }
+            (a, b)
+        };
+        let of_a = 1.0 + ends[0];
+        let volumes = [of_a + 1.0 + ends[1], of_a, 0.0];
+        for (op, whole) in [Union, Subtract, Intersect].into_iter().zip(volumes) {
+            let row = format!("{depth:e} {roll} {lean} {ends:?} {quarters} {op:?}");
+            let made = issue_29806_settled(scene, op)
+                .map_err(|e| format!("{row}: {e}"))
+                .unwrap();
+            let v = made.map_or(0.0, |body| {
+                assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{row}");
+                body.volume(1e-9).unwrap()
+            });
+            assert!((v - whole).abs() <= 1e-9, "{row}: {v} for {whole}");
+        }
+    };
+    let mid = [1.0, 1.0];
+    row(7.322e-6, 68.30536853902795, 65.10621112017864, mid, 1);
+    row(1.0909760412128233e-5, 20.70968531677046, 45.0, mid, 3);
+    row(
+        1.3709102826694003e-5,
+        44.59592456748114,
+        63.058098865901435,
+        mid,
+        1,
+    );
+    row(1.3765671491147326e-5, 45.0, 62.34282213058959, mid, 3);
+    row(
+        1.3060888327189613e-5,
+        45.0,
+        45.0,
+        [3.1470197683021396e-5, 1.0],
+        1,
+    );
+    row(
+        1.1924893386876546e-5,
+        45.0,
+        45.0,
+        [1.0, 2.279923057512323e-5],
+        1,
+    );
+    row(
+        1.1632391717478693e-5,
+        45.23339161462515,
+        45.0,
+        [1.0, 2.2696129989265897e-5],
+        0,
+    );
+}
+
 /// #33617: cutting a `31 x 29 x 10` block with a cylinder of radius `25`, height `12`,
 /// centered at `(18.5, 4, -1)` whose axis is tilted about `x` by `-t` (`(0, sin t, cos t)`):
 /// untilted (`t = 0`), the cylinder grazes the `y = 29` wall along `x = 18.5`. Tilted by
@@ -23414,5 +23725,168 @@ fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
         let report = cut.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{off:e}: {}", report.text);
         cut.to_record().unwrap();
+    }
+}
+
+/// tangency-labs/solidcraft#41283: a revolved groove whose end lies `past` a revolved rod's
+/// seam. More than 1e-5 and at most 2e-5 mm past it, the groove's end wall was made one line
+/// with the seam only in part: it stayed a second edge there, and the bit of the groove's floor
+/// and ceiling arcs between the two an edge from a point to itself. The cut was refused ("no
+/// radial sector lies between the faces") or gave a body with a fifth of the rod missing. With
+/// the rod as the second operand the body was right, and its check read the wall's side at the
+/// seam from the wrong end of the period.
+///
+/// (Exactly 1e-5 mm past, the cut meets another fault, of rounding, and is not in the list.)
+///
+/// Every boolean of the two, in both orders, at every distance across that range and on both
+/// sides of the groove: one valid body of the closed-form volume. The rod of radius `r` and
+/// height `h` loses `angle / 2 (r² - d²) w` to a groove `w` high down to the radius `d`, of the
+/// ring of outer radius `o` that cuts it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn a_groove_that_ends_a_hair_past_a_revolved_rods_seam_gives_valid_booleans() {
+    all_fixes();
+    let (r, h, d, o, z, w) = (20.0_f64, 30.0, 18.0_f64, 24.0_f64, 5.0, 5.0);
+    let rod_volume = PI * r * r * h;
+    // the axis' origin and direction, and the direction of the rod's seam
+    let upright = ([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let leaning = (
+        [1500.0, -700.0, 300.0],
+        [2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0],
+        [1.0 / 3.0, -2.0 / 3.0, -2.0 / 3.0],
+    );
+    for (origin, axis, x) in [upright, leaning] {
+        let y = [
+            axis[1] * x[2] - axis[2] * x[1],
+            axis[2] * x[0] - axis[0] * x[2],
+            axis[0] * x[1] - axis[1] * x[0],
+        ];
+        // a rectangle through the axis' half plane at `turn` from the seam
+        let section = |turn: f64, radii: [f64; 2], heights: [f64; 2]| {
+            let (sin, cos) = (det::sin(turn), det::cos(turn));
+            let at = |i: usize, j: usize| {
+                [0, 1, 2].map(|c| {
+                    origin[c] + radii[i] * (cos * x[c] + sin * y[c]) + heights[j] * axis[c]
+                })
+            };
+            let corners = [at(0, 0), at(1, 0), at(1, 1), at(0, 1)];
+            (0..4)
+                .map(|i| Curve::Line {
+                    start: corners[i],
+                    end: corners[(i + 1) % 4],
+                })
+                .collect::<Vec<_>>()
+        };
+        for angle in [PI / 3.0, 1.75 * PI] {
+            let taken = 0.5 * angle * (r * r - d * d) * w;
+            let ring_volume = 0.5 * angle * (o * o - d * d) * w;
+            for past in [
+                0.0,
+                1e-6,
+                9.9e-6,
+                1.01e-5,
+                1.1e-5,
+                1.5e-5,
+                1.9e-5,
+                1.999e-5,
+                2e-5,
+                2.0000001e-5,
+                2.000001e-5,
+                2.1e-5,
+                3e-5,
+                1e-3,
+                -1.5e-5,
+                -2e-5,
+            ] {
+                for ends_at_seam in [true, false] {
+                    // the ring ends, or begins, `past` the seam and covers it
+                    let start = if ends_at_seam {
+                        past / r - angle
+                    } else {
+                        -past / r
+                    };
+                    let rod = || {
+                        revolve(&section(0.0, [0.0, r], [0.0, h]), origin, axis, TAU, true).unwrap()
+                    };
+                    let ring = || {
+                        revolve(
+                            &section(start, [d, o], [z, z + w]),
+                            origin,
+                            axis,
+                            angle,
+                            true,
+                        )
+                        .unwrap()
+                    };
+                    let on = format!("{axis:?} {angle:.3} {past:e} {ends_at_seam}");
+                    for (what, made, want) in [
+                        (
+                            "rod less ring",
+                            boolean(rod(), ring(), BooleanOp::Subtract),
+                            rod_volume - taken,
+                        ),
+                        (
+                            "ring less rod",
+                            boolean(ring(), rod(), BooleanOp::Subtract),
+                            ring_volume - taken,
+                        ),
+                        (
+                            "union",
+                            boolean(rod(), ring(), BooleanOp::Union),
+                            rod_volume + ring_volume - taken,
+                        ),
+                        (
+                            "common part",
+                            boolean(rod(), ring(), BooleanOp::Intersect),
+                            taken,
+                        ),
+                        (
+                            "common part, ring first",
+                            boolean(ring(), rod(), BooleanOp::Intersect),
+                            taken,
+                        ),
+                    ] {
+                        let body = made
+                            .unwrap_or_else(|e| panic!("{what}, {on}: {e}"))
+                            .unwrap();
+                        let report = body.check(CheckLevel::All).unwrap();
+                        assert!(report.is_valid(), "{what}, {on}: {}", report.text);
+                        assert_eq!(body.solid_count().unwrap(), 1, "{what}, {on}");
+                        // faces, edges and vertices: the common part is a block of 6, 12 and 8, and
+                        // the rod adds its two flats, the rest of its wall, the seam on either
+                        // side of the groove and its rims (the ring's outside for the groove's
+                        // inside in the union). A seam past the wall crosses the groove, and parts
+                        // the block's round face, or two of the groove's arcs.
+                        let one_line = past < 2.05e-5;
+                        let want_counts = match (what, one_line) {
+                            ("rod less ring" | "union", true) => [8, 16, 10],
+                            ("rod less ring" | "union", false) => [8, 18, 12],
+                            (_, true) => [6, 12, 8],
+                            (_, false) => [7, 15, 10],
+                        };
+                        assert_eq!(body.counts().unwrap(), want_counts, "{what}, {on}");
+                        // every corner is on a cylinder and a flat side of the rod or the ring
+                        for v in &body.to_record().unwrap().0.vertices {
+                            let from = [0, 1, 2].map(|c| v.point[c] - origin[c]);
+                            let up = dot3(from, axis);
+                            let out = (dot3(from, from) - up * up).max(0.0).sqrt();
+                            let near =
+                                |of: &[f64], a: f64| of.iter().any(|b| (a - b).abs() <= 2e-5);
+                            assert!(
+                                near(&[d, r, o], out) && near(&[0.0, z, z + w, h], up),
+                                "{what}, {on}: a corner at radius {out}, height {up}"
+                            );
+                        }
+                        // (a wall moved onto the seam moves by 2e-5 at most)
+                        let v = volume(&body);
+                        let moved = 2e-5 * (o - d) * w;
+                        assert!(
+                            (v - want).abs() <= moved + 1e-7 * want,
+                            "{what}, {on}: {v}, closed form {want}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
