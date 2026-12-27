@@ -8505,9 +8505,9 @@ fn a_pick_on_a_view_of_another_configuration_names_that_configurations_edges() {
     run(&mut s, "explode.show", json!({"view": null}));
     run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"exploded": apart["view"]}}));
     let hole = json!({"point": [32, 0, 15], "path": [part]});
-    let radial = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"radial": {"edge": hole}}}));
+    let radial = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"radial": {"edge": hole, "diameter": true}}}));
     assert_eq!(radial["status"], "ok", "{radial}");
-    assert!((radial["value"].as_f64().unwrap() - 2.0).abs() < 1e-9, "{radial}");
+    assert!((radial["value"].as_f64().unwrap() - 4.0).abs() < 1e-9, "{radial}");
     let bottom = json!({"point": [30, 0, 0], "path": [part]});
     let balloon = run(&mut s, "drawing.balloon.add", json!({"view": view, "edge": bottom, "at": [50, -40]}));
     assert_eq!(balloon["status"], "ok", "{balloon}");
