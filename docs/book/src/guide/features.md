@@ -835,9 +835,10 @@ body the plane cuts is measured. Mesh bodies, open bodies and sections that can'
 are listed in `unmeasured` with the reason, and are not part of the total.
 
 `inspect.section.curves` gives the outline of the cut instead, as exact curves, without a sketch.
-It takes `bodies` and `planes` (each a `plane`, with an `offset` in millimetres along the plane's
-normal, the other way from `inspect.section`). For each body and plane it lists the regions, with
-the lines, arcs and other curves of their outer loop and holes, in the plane's own coordinates.
+It takes `bodies` and `planes` (each a `plane`, with `offset` or `at` as above). For each body and
+plane it lists the regions, with the lines, arcs and other curves of their outer loop and holes, in
+the plane's own coordinates. A cut that can't be read exactly is listed in `unmeasured` with the
+reason, and the others are still given.
 
 A design can keep several named sections and switch between them. In the Section Analysis
 dialog, **Saved sections** lists them: click one to show it in place of the section on show,

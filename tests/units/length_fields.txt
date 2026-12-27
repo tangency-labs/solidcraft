@@ -621,7 +621,10 @@ inspect.section .offset LengthExpr
 inspect.section .pivot Point3
 inspect.section .plane<Plane>.origin Point3
 inspect.section .slice LengthExpr
+inspect.section.curves .planes[]<SectionCurvesPlane>.at LengthExpr
+inspect.section.curves .planes[]<SectionCurvesPlane>.offset LengthExpr
 inspect.section.curves .planes[]<SectionCurvesPlane>.plane<Plane>.origin Point3
+inspect.section.curves .sample_tolerance LengthExpr
 inspect.section.measure .at LengthExpr
 inspect.section.measure .offset LengthExpr
 inspect.section.measure .plane<Plane>.origin Point3

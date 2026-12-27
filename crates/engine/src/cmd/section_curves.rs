@@ -9,9 +9,10 @@ use serde_json::Value;
 use solidcraft_kernel::plane_section_regions;
 
 use super::CommandSpec;
+use super::section::{cancelled, construction_plane, length, moved_plane};
 use crate::params::bad;
 use crate::schema::section_curves::{
-    BodyCurves, DEFAULT_SAMPLE_TOLERANCE, MAX_BODIES, MAX_PLANES, PlaneCurves, Point2, SAMPLE_TOLERANCE_RANGE, SectionCurvesParams,
+    BodyCurves, CurvesUnmeasured, DEFAULT_SAMPLE_TOLERANCE, MAX_BODIES, MAX_PLANES, PlaneCurves, Point2, SAMPLE_TOLERANCE_RANGE, SectionCurvesParams,
     SectionCurvesResult, SectionFrame, SectionLoop, SectionRegion, SectionSegment,
 };
 use crate::schema::{TypedContract, output_schema_for};
@@ -31,15 +32,17 @@ pub static COMMANDS: &[CommandSpec] =
         .contract(&CONTRACT)
         .output(output_schema_for::<SectionCurvesResult>)
         .params(
-            "bodies: 1-256 body names (exact bodies; mesh bodies refused); planes: 1-256 of {plane: XY|XZ|YZ | construction plane name or id | \
-         {origin?, normal}, offset?: mm along the plane's own normal (default 0; XZ's normal is +Y, so it moves the other way from \
-         inspect.section's offset)}; sample_tolerance?: mm, 1e-6 to 10 (default 0.01), the most a polyline may stray from its segment → \
-         bodies: [{body, planes: [{frame: {origin, x_dir, y_dir, normal} (world, mm), regions: [{area, outer, holes}]}]}] for each plane in the \
-         order given, sample_tolerance. A loop is {signed_area, segments}: the outer loop runs counter-clockwise (area > 0), holes clockwise \
-         (area < 0), area of a region = outer less holes, in mm2. Coordinates are in the plane's own frame (world = origin + u*x_dir + \
-         v*y_dir). Each segment is exact and has a `polyline` of points sampled within sample_tolerance: line {a, b}; arc {center, radius, \
-         start_angle, end_angle, sweep, direction: ccw|cw} (radians); cubic {p0..p3}; conic {a, apex, b, w} (end weights 1); bezier {degree, \
-         points}. A plane that misses the body gives no regions. Read only: the section view and the design are unchanged",
+            "bodies: 1-256 body names; planes: 1-256 of {plane: XY|XZ|YZ | construction plane name or id | {origin?, normal} (three numbers \
+             each, no axis name), offset?: expr or at?: expr, which move it as in inspect.section (offset runs against the normal)}; \
+             sample_tolerance?: expr, 1e-6 to 10 mm (default 0.01 mm), the most a polyline may stray from its segment, but never finer than a \
+             millionth of an arc's radius → bodies: [{body, planes: [{frame: {origin, x_dir, y_dir, normal} (world, mm), regions: [{area, outer, \
+             holes}]}]}] for each plane in the order given, unmeasured: [{body, plane (its index in planes, from 0), reason}], sample_tolerance \
+             (mm). A loop is {signed_area, segments}: the outer loop runs counter-clockwise (area > 0), holes clockwise (area < 0), area of a \
+             region = outer less holes, in mm2. Coordinates are in the plane's own frame (world = origin + u*x_dir + v*y_dir). Each segment is \
+             exact and has a `polyline` of sampled points: line {a, b}; arc {center, radius, start_angle, end_angle, sweep, direction: ccw|cw} \
+             (radians); cubic {p0..p3}; conic {a, apex, b, w} (end weights 1); bezier {degree, points}. A plane that misses the body gives no \
+             regions ([]); a cut that can't be read exactly, or of a mesh or open body, has regions null and its reason in unmeasured. Read \
+             only: the section view and the design are unchanged",
         )];
 
 fn point(v: Vec2) -> Point2 {
@@ -84,19 +87,27 @@ fn arr(v: cad_values::Vec3) -> [f64; 3] {
     [v.x + 0.0, v.y + 0.0, v.z + 0.0]
 }
 
-fn finite_number(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => match v.as_f64() {
-            Some(x) if x.is_finite() => Ok(Some(x)),
-            _ => Err(bad(cmd, format!("`{key}` must be a finite number"))),
-        },
+/// The plane of one entry of `planes`, where `inspect.section` and `inspect.section.measure` cut
+/// with the same `plane` and `offset` or `at`. A named plane or a construction plane keeps its own
+/// x and y axes; `{origin, normal}` gets a base made from the normal.
+fn cutting_plane(s: &Session, e: &Value, cmd: &str) -> Result<Plane> {
+    if !e.is_object() {
+        return Err(bad(cmd, "must be {plane, offset? or at?}"));
     }
+    let (origin, normal, _) = moved_plane(s, e, cmd)?;
+    let base = match e.get("plane") {
+        Some(Value::String(n)) if Plane::named(n.trim()).is_some() => Plane::named(n.trim()),
+        Some(v @ (Value::String(_) | Value::Number(_))) => Some(construction_plane(s, v, cmd)?),
+        _ => <Plane as PlaneGeom>::from_normal(origin, normal),
+    };
+    base.map(|b| Plane { origin, ..b })
+        .filter(|c| c.origin.is_finite() && c.x.is_finite() && c.y.is_finite())
+        .ok_or_else(|| bad(cmd, "the plane must be finite"))
 }
 
 fn section_curves(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.section.curves";
-    let sample = match finite_number(p, "sample_tolerance", cmd)? {
+    let sample = match length(s, p, "sample_tolerance", cmd)? {
         None => DEFAULT_SAMPLE_TOLERANCE,
         Some(t) if (SAMPLE_TOLERANCE_RANGE.0..=SAMPLE_TOLERANCE_RANGE.1).contains(&t) => t,
         Some(_) => {
@@ -116,50 +127,47 @@ fn section_curves(s: &mut Session, p: &Value) -> Result<Value> {
     // Every plane in the world, before any cut: the first bad one is named.
     let mut planes: Vec<Plane> = Vec::with_capacity(entries.len());
     for (i, e) in entries.iter().enumerate() {
-        if !e.is_object() {
-            return Err(bad(cmd, format!("`planes[{i}]` must be {{plane, offset?}}")));
-        }
-        let offset = match e.get("offset") {
-            None | Some(Value::Null) => 0.0,
-            Some(v) => v
-                .as_f64()
-                .filter(|x| x.is_finite() && x.abs() < 1e9)
-                .ok_or_else(|| bad(cmd, format!("`planes[{i}].offset` must be a finite number smaller than 1e9 mm")))?,
-        };
-        let (origin, normal, _) = super::section::plane(s, e, cmd).map_err(|err| bad(cmd, format!("`planes[{i}]`: {err}")))?;
-        // A named plane or a construction plane keeps its own x and y axes; `{origin, normal}` gets a base made from the normal.
-        let base = match e.get("plane") {
-            Some(Value::String(n)) if Plane::named(n.trim()).is_some() => Plane::named(n.trim()),
-            Some(v @ (Value::String(_) | Value::Number(_))) => {
-                Some(super::section::construction_plane(s, v, cmd).map_err(|err| bad(cmd, format!("`planes[{i}]`: {err}")))?)
-            }
-            _ => None,
-        };
-        let base = match base {
-            Some(pl) => pl,
-            None => <Plane as PlaneGeom>::from_normal(origin, normal).ok_or_else(|| bad(cmd, format!("`planes[{i}]` needs a non-zero `normal`")))?,
-        };
-        planes.push(base.offset(offset));
+        planes.push(cutting_plane(s, e, cmd).map_err(|err| bad(cmd, format!("`planes[{i}]`: {err}")))?);
     }
     let st = s.world_state()?;
-    let mut bodies = Vec::with_capacity(names.len());
-    for name in names {
-        let b = st.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
-        if b.body.is_mesh() {
-            return Err(bad(cmd, format!("body `{name}` is a mesh: sections need an exact body")));
-        }
+    if let Some(name) = names.iter().find(|n| st.body(n).is_none()) {
+        return Err(bad(cmd, format!("no body `{name}`")));
+    }
+    let (mut bodies, mut unmeasured) = (Vec::with_capacity(names.len()), Vec::new());
+    for b in names.iter().filter_map(|n| st.body(n)) {
+        let no_section = if b.body.is_mesh() {
+            Some("mesh body: it has no exact faces to section")
+        } else if b.body.is_surface() {
+            Some("open body: its section encloses no area")
+        } else {
+            None
+        };
         let mut out = Vec::with_capacity(planes.len());
         for (i, pl) in planes.iter().enumerate() {
-            let regions = plane_section_regions(&b.body, pl, JOIN_TOLERANCE)
-                .map_err(|e| bad(cmd, format!("body `{name}`, `planes[{i}]`: the kernel could not cut it: {e}")))?;
+            if cancelled() {
+                return Err(crate::EngineError::Cancelled(cmd.into()));
+            }
+            let cut = match no_section {
+                Some(reason) => Err(reason.to_string()),
+                None => plane_section_regions(&b.body, pl, JOIN_TOLERANCE).map_err(|e| e.to_string()),
+            };
+            let regions = match cut {
+                Ok(regions) => Some(regions.iter().map(|r| region(r, sample)).collect()),
+                // A stop inside the kernel ends the command: the cut is not one it can't make.
+                Err(_) if cancelled() => return Err(crate::EngineError::Cancelled(cmd.into())),
+                Err(reason) => {
+                    unmeasured.push(CurvesUnmeasured { body: b.name.clone(), plane: i, reason });
+                    None
+                }
+            };
             out.push(PlaneCurves {
                 frame: SectionFrame { origin: arr(pl.origin), x_dir: arr(pl.x), y_dir: arr(pl.y), normal: arr(pl.normal()) },
-                regions: regions.iter().map(|r| region(r, sample)).collect(),
+                regions,
             });
         }
-        bodies.push(BodyCurves { body: name.to_string(), planes: out });
+        bodies.push(BodyCurves { body: b.name.clone(), planes: out });
     }
-    let result = SectionCurvesResult { bodies, sample_tolerance: sample, param_warnings: Vec::new() };
+    let result = SectionCurvesResult { bodies, unmeasured, sample_tolerance: sample, param_warnings: Vec::new() };
     serde_json::to_value(result).map_err(|e| bad(cmd, e.to_string()))
 }
 

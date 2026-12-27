@@ -464,7 +464,7 @@ pub(super) fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Op
 
 /// The length `key` gives. A bare number is in the design's length unit, as the Section Analysis
 /// dialog shows it.
-fn length(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
+pub(super) fn length(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
     // Left out or null is no distance; a value no distance can take is refused, not read as left
     // out (the plane would be made at the origin).
     let Some(e) = expr(p, key) else {
@@ -479,7 +479,7 @@ fn length(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
 }
 
 /// The `plane` parameter ([`plane`]) moved by `offset` or to `at`.
-fn moved_plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
+pub(super) fn moved_plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
     let (origin, normal, axis) = plane(s, p, cmd)?;
     let (offset, at) = (length(s, p, "offset", cmd)?, length(s, p, "at", cmd)?);
     let offset = match (offset, at, axis) {
@@ -490,6 +490,11 @@ fn moved_plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<
         (offset, None, _) => offset.unwrap_or(0.0),
     };
     Ok((origin - normal * offset, normal, axis))
+}
+
+/// Whether the command was cancelled: a reading of many cuts asks before each.
+pub(super) fn cancelled() -> bool {
+    solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled()
 }
 
 /// `inspect.section.measure`: the area, perimeter and centroid of each region where a plane cuts
@@ -507,7 +512,6 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|c| c.origin.is_finite() && c.x.is_finite() && c.y.is_finite())
         .ok_or_else(|| bad(cmd, "the plane must be finite"))?;
     let named = string_list(cmd, p, "bodies")?;
-    let cancelled = || solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled();
     let state = s.world_state()?;
     if let Some(name) = named.iter().find(|n| !state.bodies.iter().any(|b| b.name == **n)) {
         return Err(bad(cmd, format!("unknown body name `{name}`")));

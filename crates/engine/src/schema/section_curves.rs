@@ -7,6 +7,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::LengthExpr;
 use super::section::Plane;
 
 /// The `sample_tolerance` used when none is given, in mm.
@@ -21,25 +22,29 @@ pub const MAX_PLANES: usize = 256;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionCurvesParams {
-    /// The bodies to cut, by name (exact bodies; mesh bodies are refused).
+    /// The bodies to cut, by name (a mesh or open body is listed in `unmeasured`).
     #[schemars(length(min = 1, max = 256))]
     pub bodies: Vec<String>,
     /// The planes to cut with, in the order the reply follows.
     #[schemars(length(min = 1, max = 256))]
     pub planes: Vec<SectionCurvesPlane>,
-    /// Largest distance in mm between a curved segment and its polyline (default 0.01, 1e-6 to 10).
-    pub sample_tolerance: Option<f64>,
+    /// Largest distance between a curved segment and its polyline, in design units or an expression
+    /// (1e-6 to 10 mm, default 0.01 mm); never finer than a millionth of an arc's radius.
+    pub sample_tolerance: Option<LengthExpr>,
 }
 
 /// One cutting plane.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionCurvesPlane {
-    /// XY/XZ/YZ, a construction plane name or id, or {origin?, normal}.
+    /// XY/XZ/YZ, a construction plane name or id, or {origin?, normal}, whose normal is three
+    /// numbers (an axis name is refused).
     #[schemars(with = "Plane")]
     pub plane: serde_json::Value,
-    /// Distance in mm the plane moves along its own normal (default 0; XZ's normal is +Y).
-    pub offset: Option<f64>,
+    /// Signed distance against the plane's normal, in design units or an expression.
+    pub offset: Option<LengthExpr>,
+    /// World coordinate on a named plane's normal axis; mutually exclusive with offset.
+    pub at: Option<LengthExpr>,
 }
 
 /// A point in the plane's own coordinates, in mm.
@@ -117,7 +122,17 @@ pub struct SectionFrame {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PlaneCurves {
     pub frame: SectionFrame,
-    pub regions: Vec<SectionRegion>,
+    /// Empty when the plane misses the body; null when the cut is in `unmeasured`.
+    pub regions: Option<Vec<SectionRegion>>,
+}
+
+/// A cut `inspect.section.curves` could not read.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CurvesUnmeasured {
+    pub body: String,
+    /// The plane's index in the `planes` given, from 0.
+    pub plane: usize,
+    pub reason: String,
 }
 
 /// The cuts of one body, one per plane, in the order given.
@@ -131,6 +146,8 @@ pub struct BodyCurves {
 pub struct SectionCurvesResult {
     /// One entry per body, in the order given.
     pub bodies: Vec<BodyCurves>,
+    /// The cuts that could not be read, with why.
+    pub unmeasured: Vec<CurvesUnmeasured>,
     /// The sampling tolerance used, in mm.
     pub sample_tolerance: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

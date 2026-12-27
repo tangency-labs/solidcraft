@@ -94,7 +94,7 @@ fn regions(r: &Value) -> &Vec<Value> {
 #[test]
 fn a_plate_with_a_through_hole_gives_one_region_and_one_hole() {
     let mut s = plate();
-    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 2.5}]}));
+    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "at": 2.5}]}));
     let regions = regions(&r);
     assert_eq!(regions.len(), 1, "{r}");
     let region = &regions[0];
@@ -141,9 +141,9 @@ fn a_tilted_cylinder_gives_one_closed_region() {
 #[test]
 fn conic_rounds_give_their_exact_area() {
     let mut s = conic_rounds();
-    // The part runs 55 mm from XZ along its normal, +Y (the sketch normal is x × y = X × -Z), and
-    // the plane's offset is along the same normal: +20 is inside the part.
-    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Part"], "planes": [{"plane": "XZ", "offset": 20}]}));
+    // The part runs 55 mm from XZ along its normal, +Y (the sketch normal is x × y = X × -Z):
+    // y = 20 is inside the part.
+    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Part"], "planes": [{"plane": "XZ", "at": 20}]}));
     assert_eq!(regions(&r).len(), 1, "{r}");
     close(regions(&r)[0]["area"].as_f64().unwrap(), 22417.8438, 1e-6);
     assert!(regions(&r)[0]["holes"].as_array().unwrap().is_empty());
@@ -161,7 +161,7 @@ fn conic_rounds_give_their_exact_area() {
 fn a_finer_sample_tolerance_gives_more_points_and_a_polyline_within_it() {
     let mut s = plate();
     let cut = |s: &mut Session, tol: f64| {
-        run(s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 2.5}], "sample_tolerance": tol}))
+        run(s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "at": 2.5}], "sample_tolerance": tol}))
     };
     let (fine, coarse) = (cut(&mut s, 0.001), cut(&mut s, 0.1));
     let count = |r: &Value| -> usize {
@@ -212,7 +212,7 @@ fn a_sample_tolerance_out_of_range_is_refused_by_name() {
 fn the_ends_of_the_sample_tolerance_range_are_accepted() {
     let mut s = plate();
     for ok in [1e-6, 10.0] {
-        run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 1}], "sample_tolerance": ok}));
+        run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "at": 1}], "sample_tolerance": ok}));
     }
 }
 
@@ -223,7 +223,7 @@ fn several_planes_give_one_result_each_in_the_order_given() {
     let r = run(
         &mut s,
         "inspect.section.curves",
-        json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 4}, {"plane": "XY", "offset": 1}, {"plane": "XY", "offset": 9}]}),
+        json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "at": 4}, {"plane": "XY", "at": 1}, {"plane": "XY", "at": 9}]}),
     );
     let planes = r["bodies"][0]["planes"].as_array().unwrap();
     let heights: Vec<f64> = planes.iter().map(|p| p["frame"]["origin"][2].as_f64().unwrap()).collect();
@@ -235,7 +235,7 @@ fn several_planes_give_one_result_each_in_the_order_given() {
 #[test]
 fn a_plane_beside_the_body_gives_no_regions_and_no_error() {
     let mut s = plate();
-    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 50}]}));
+    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "at": 50}]}));
     assert!(regions(&r).is_empty(), "{r}");
 }
 
@@ -256,7 +256,9 @@ fn bad_input_is_refused_by_name_and_changes_nothing() {
     let cases = [
         (json!({"bodies": ["Nope"], "planes": [{"plane": "XY"}]}), "Nope"),
         (json!({"bodies": ["Plate"], "planes": [{"plane": {"origin": [0, 0, 0], "normal": [0, 0, 0]}}]}), "normal"),
-        (json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 1e300}]}), "smaller than 1e9 mm"),
+        (json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 1e300}]}), "offset"),
+        (json!({"bodies": ["Plate"], "planes": [{"plane": "XY"}, {"plane": "XY", "offset": 1, "at": 1}]}), "planes[1]"),
+        (json!({"bodies": ["Plate"], "planes": [{"plane": {"normal": "Z"}}]}), "normal"),
         (json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": "far"}]}), "offset"),
         (json!({"bodies": [], "planes": [{"plane": "XY"}]}), "bodies"),
         (json!({"bodies": ["Plate"], "planes": []}), "planes"),
@@ -270,7 +272,7 @@ fn bad_input_is_refused_by_name_and_changes_nothing() {
 
 #[cfg(feature = "solidcore")]
 #[test]
-fn a_mesh_body_is_refused() {
+fn a_mesh_body_is_named_as_not_cut() {
     let dir = std::env::temp_dir().join(format!("solidcraft-section-curves-mesh-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -282,8 +284,10 @@ fn a_mesh_body_is_refused() {
     run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
     let _ = std::fs::remove_dir_all(&dir);
     let name = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["name"].as_str().unwrap().to_string();
-    let e = err(&mut s, json!({"bodies": [name], "planes": [{"plane": "XY", "offset": 5}]}));
-    assert!(e.contains("mesh") && e.contains(&name), "{e}");
+    let r = run(&mut s, "inspect.section.curves", json!({"bodies": [name], "planes": [{"plane": "XY", "at": 5}]}));
+    assert!(r["bodies"][0]["planes"][0]["regions"].is_null(), "{r}");
+    assert_eq!((&r["unmeasured"][0]["body"], &r["unmeasured"][0]["plane"]), (&json!(name), &json!(0)), "{r}");
+    assert!(r["unmeasured"][0]["reason"].as_str().unwrap().contains("mesh body"), "{r}");
 }
 
 /// The command reads: the document, the view's section and its hidden planes, and the undo stack
@@ -297,7 +301,7 @@ fn the_command_changes_nothing() {
     run(&mut s, "inspect.section", json!({"hide": 2}));
     s.mark_saved();
     let (doc, section, hidden, undo) = (s.doc.clone(), s.section.clone(), s.section_hidden.clone(), s.undo.len());
-    run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 2.5}, {"plane": "XZ"}]}));
+    run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "at": 2.5}, {"plane": "XZ"}]}));
     assert!(std::sync::Arc::ptr_eq(&doc, &s.doc), "the document was replaced");
     assert_eq!((s.section.clone(), s.section_hidden.clone(), s.undo.len()), (section, hidden, undo));
     assert!(!s.is_dirty());
@@ -341,7 +345,7 @@ fn a_vertex_in_the_plane_goes_back_to_a_vertex_of_the_body() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [10, 20, 30], "length": 40, "width": 20, "height": 5, "body_name": "Box"}));
     run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 25, "name": "Cut"}));
-    let planes = json!([{"plane": "XZ", "offset": 25}, {"plane": "Cut"}, {"plane": {"origin": [0, 25, 0], "normal": [0, 1, 0]}}]);
+    let planes = json!([{"plane": "XZ", "at": 25}, {"plane": "Cut"}, {"plane": {"origin": [0, 25, 0], "normal": [0, 1, 0]}}]);
     let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Box"], "planes": planes}));
     for p in r["bodies"][0]["planes"].as_array().unwrap() {
         let (o, x, y) = (v3(&p["frame"]["origin"]), v3(&p["frame"]["x_dir"]), v3(&p["frame"]["y_dir"]));
@@ -355,4 +359,77 @@ fn a_vertex_in_the_plane_goes_back_to_a_vertex_of_the_body() {
             assert!(corner && (w[1] - 25.0).abs() <= 1e-9, "{w:?} is not a vertex of the box cut at y = 25: {p}");
         }
     }
+}
+
+/// The same plane written the same way cuts where `inspect.section.measure` cuts, in a design in
+/// inches: `offset` runs against the normal, and it, `at` and `sample_tolerance` are in the
+/// design's unit or an expression.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_plane_cuts_where_a_measured_section_does_in_the_designs_unit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-60, -60, -60], "length": 120, "width": 120, "height": 120, "body_name": "Cube"}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": "5 mm", "name": "Side"}));
+    for plane in [
+        json!({"plane": "XY", "offset": 0.2}),
+        json!({"plane": "XZ", "offset": "3 mm + 0.1 in"}),
+        json!({"plane": "YZ", "at": 0.5}),
+        json!({"plane": "XZ", "at": "-7 mm"}),
+        json!({"plane": "Side", "offset": 0.2}),
+        json!({"plane": {"origin": [1, 2, 3], "normal": [0, 0, -4]}, "offset": 0.2}),
+    ] {
+        let measured = run(&mut s, "inspect.section.measure", plane.clone());
+        let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Cube"], "planes": [plane]}));
+        let frame = &r["bodies"][0]["planes"][0]["frame"];
+        near(v3(&frame["origin"]), v3(&measured["origin"]));
+        near(v3(&frame["normal"]), v3(&measured["normal"]));
+        close(regions(&r)[0]["area"].as_f64().unwrap(), measured["area_mm2"].as_f64().unwrap(), 1e-9);
+    }
+    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Cube"], "planes": [{"plane": "XY", "offset": 0.2}], "sample_tolerance": 0.01}));
+    close(r["bodies"][0]["planes"][0]["frame"]["origin"][2].as_f64().unwrap(), -5.08, 1e-9);
+    close(r["sample_tolerance"].as_f64().unwrap(), 0.254, 1e-9);
+    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Cube"], "planes": [{"plane": "XY"}]}));
+    assert_eq!(r["sample_tolerance"], 0.01, "the default is in mm in every design");
+}
+
+/// An open body, or a cut the kernel refuses (#41756: a box whose two rounds meet at a corner, at
+/// some heights), is listed with its reason, and the other cuts are still given.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_cut_that_cannot_be_read_loses_no_other() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[100, 0], [110, 0]], "ids": ["l1"]}));
+    run(&mut s, "surface.extrude", json!({"curves": ["l1"], "distance": 10, "body_name": "Sheet"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "Rounded"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10], [40, 15, 10]], "radius": 3.3}));
+    let r = run(
+        &mut s,
+        "inspect.section.curves",
+        json!({"bodies": ["Sheet", "Rounded"], "planes": [{"plane": "XY", "at": 7.112}, {"plane": "XY", "at": 5}]}),
+    );
+    let measured = run(&mut s, "inspect.section.measure", json!({"plane": "XY", "at": 7.112, "bodies": ["Rounded"]}));
+    // Once the kernel makes this cut, only the sheet's two are left.
+    let refused = usize::from(!measured["unmeasured"].as_array().unwrap().is_empty());
+    let left: Vec<(&str, u64)> =
+        r["unmeasured"].as_array().unwrap().iter().map(|u| (u["body"].as_str().unwrap(), u["plane"].as_u64().unwrap())).collect();
+    assert_eq!(left, [("Sheet", 0), ("Sheet", 1), ("Rounded", 0)][..2 + refused], "{r}");
+    assert!(r["unmeasured"][0]["reason"].as_str().unwrap().contains("open body"), "{r}");
+    let cut = |b: usize, p: usize| &r["bodies"][b]["planes"][p]["regions"];
+    assert!(cut(0, 0).is_null() && cut(0, 1).is_null() && cut(1, 0).is_null() == (refused == 1), "{r}");
+    close(cut(1, 1)[0]["area"].as_f64().unwrap(), 1200.0, 1e-9);
+}
+
+/// A cancelled call ends as cancelled, not as a list of cuts it could not make.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_cancelled_call_stops_before_its_next_cut() {
+    let mut s = plate();
+    let p = json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "at": 1}, {"plane": "XY", "at": 2}]});
+    run(&mut s, "inspect.section.curves", p.clone());
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let r = stop.within(|| super::section_curves(&mut s, &p));
+    assert!(matches!(r, Err(crate::EngineError::Cancelled(_))), "{r:?}");
 }
