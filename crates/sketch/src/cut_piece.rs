@@ -405,14 +405,7 @@ impl Source {
         match start {
             _ if self.closed != new.closed => Some(bspline::Carried::default()),
             Some(OwnStart(start)) => bspline::carried_from_start(was, now, self.closed, start),
-            None => {
-                let read = bspline::carried(was, now, self.closed, None)?;
-                let ends_turned = || Some((was(1.0)? - was(0.0)?).dot(now(1.0)? - now(0.0)?) < 0.0);
-                if read.reversed && !self.closed && ends_turned()? {
-                    return bspline::carried_from_start(was, now, false, None);
-                }
-                Some(read)
-            }
+            None => bspline::carried_edge(was, now, self.closed),
         }
     }
 }

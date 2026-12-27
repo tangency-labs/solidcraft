@@ -360,6 +360,22 @@ pub fn carried(
     Some(best)
 }
 
+/// As [`carried`], for an edge of a body: a rebuild can give it either direction, and its sketch can
+/// be mirrored. So an open one that is reversed by that, with its ends the other way round, is so only
+/// where [`carried_from_start`] tells it too. `None` where that tells nothing.
+pub fn carried_edge(
+    old: impl Fn(f64) -> Option<Vec3>,
+    new: impl Fn(f64) -> Option<Vec3>,
+    closed: bool,
+) -> Option<Carried> {
+    let read = carried(&old, &new, closed, None)?;
+    let turned = (old(1.0)? - old(0.0)?).dot(new(1.0)? - new(0.0)?) < 0.0;
+    if read.reversed && !closed && turned {
+        return carried_from_start(old, new, false, None);
+    }
+    Some(read)
+}
+
 /// The same curve on `count` control points: a knot goes in the middle of the widest span, the
 /// first of equals, until it has them. One that has as many already is as it was.
 pub fn padded(
@@ -1059,6 +1075,39 @@ mod tests {
                 "{back:?}"
             );
         }
+    }
+
+    /// An edge over a hill read from its other end, and that turned half round, is reversed; seen in a
+    /// mirror it isn't, though it is nearer to the reversed one then than to itself. Reversed and with
+    /// its top pressed down it is as near to either.
+    #[test]
+    fn an_edge_is_reversed_only_where_the_shape_tells() {
+        let hill = |high: f64| {
+            move |s: f64| Some(Vec3::new(10.0 * s, high * s * (1.0 - s) * (1.0 - s), 0.0))
+        };
+        let on = hill(30.0);
+        let with = |x: f64, y: f64, back: bool| {
+            move |s: f64| {
+                let p = on(if back { 1.0 - s } else { s })?;
+                Some(Vec3::new(x * p.x, y * p.y, 0.0))
+            }
+        };
+        for (x, y, back, want) in [
+            (1.0, 1.0, false, false),
+            (1.0, 1.0, true, true),
+            (-1.0, -1.0, false, false),
+            (-1.0, -1.0, true, true),
+            (-1.0, 1.0, false, false),
+        ] {
+            let read = carried_edge(on, with(x, y, back), false);
+            assert!(
+                read.is_some_and(|r| r.reversed == want),
+                "{x}, {y}, {back}: {read:?}"
+            );
+        }
+        let flat = hill(2.0);
+        let read = carried_edge(on, |s| flat(1.0 - s), false);
+        assert!(read.is_none(), "{read:?}");
     }
 
     /// A figure eight with equal loops goes round no more one way than the other, so the way round says
