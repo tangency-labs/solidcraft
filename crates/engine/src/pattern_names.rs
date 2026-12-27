@@ -37,11 +37,15 @@ impl Session {
         !self.model.is_stale() && !self.deferred_dirty && !self.sketch_finish_pending && !self.live_drag
     }
 
-    /// Pattern `id` as it is built now: of the design a drag's frames hold, while they do.
-    fn built_pattern(&self, id: u64) -> Option<NotedPattern> {
+    /// The design the model is built from: the one a drag's frames hold, while they do.
+    fn built_design(&self) -> Arc<Document> {
+        self.held_design().unwrap_or_else(|| self.doc.clone())
+    }
+
+    /// Pattern `id` as it is built now, of `doc` ([`Session::built_design`]).
+    fn built_pattern(&self, id: u64, doc: &Arc<Document>) -> Option<NotedPattern> {
         let r = self.model.result(id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept())?;
-        let doc = self.held_design().unwrap_or_else(|| self.doc.clone());
-        Some(NotedPattern { doc, before: self.model.state_before(id), after: r.state.clone(), pieces: None })
+        Some(NotedPattern { doc: doc.clone(), before: self.model.state_before(id), after: r.state.clone(), pieces: None })
     }
 
     /// Note each joined Pattern as it is now, before a command changes it.
@@ -51,8 +55,12 @@ impl Session {
         }
         let ids: Vec<u64> = self.doc.features.iter().filter(|f| solidcraft_doc::names_follow_copies(f)).map(|f| f.id).collect();
         self.noted_patterns.retain(|id, _| ids.contains(id));
+        if ids.is_empty() {
+            return;
+        }
+        let doc = self.built_design();
         for id in ids {
-            let Some(mut now) = self.built_pattern(id) else { continue };
+            let Some(mut now) = self.built_pattern(id, &doc) else { continue };
             if let Some(noted) = self.noted_patterns.get(&id).filter(|noted| Arc::ptr_eq(&noted.after, &now.after)) {
                 now.pieces.clone_from(&noted.pieces);
             }
@@ -79,7 +87,10 @@ impl Session {
     /// changed: the design must be evaluated then.
     pub(crate) fn follow_pattern_names(&mut self, id: u64) -> bool {
         let Some(noted) = self.noted_patterns.get(&id) else { return false };
-        let Some(mut now) = self.built_pattern(id).filter(|now| !Arc::ptr_eq(&now.after, &noted.after)) else { return false };
+        if self.model.result(id).is_none_or(|r| Arc::ptr_eq(&r.state, &noted.after)) {
+            return false;
+        }
+        let Some(mut now) = self.built_pattern(id, &self.built_design()) else { return false };
         let (Some(old), Some(f)) = (noted.doc.feature(id), self.doc.feature(id)) else { return false };
         // Names given with the edit stay as they were given.
         let given = old.requested_body_names != f.requested_body_names;

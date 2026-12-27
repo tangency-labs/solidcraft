@@ -1680,13 +1680,13 @@ fn joint_value_copies_added_at_the_release_look_like_their_source() {
 }
 
 /// Six plates in a joined Pattern, 100 apart less the slider's value, copies 3 and 5 skipped and
-/// each plate moved up by its own height. A drag brings them 40 apart: copies 1 and 2 touch, and
-/// copies 4 and 6 are pieces of their own as before, each with its own move.
+/// each plate moved up by its own height. A drag brings them 40 apart and adds a seventh: copy 4 is
+/// a piece of its own as before and copies 6 and 7 are one, each piece with its own move.
 #[test]
 fn joint_value_pattern_pieces_keep_their_names_at_the_release() {
     for by_command in [true, false] {
         let mut s = rail_and_reader();
-        let row = |skip: Value| json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": 6, "spacing1": "100 mm - slide", "join": true, "skip": skip, "name": "Row"});
+        let row = |skip: Value| json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": "6 + round(slide / 60 mm)", "spacing1": "100 mm - slide", "join": true, "skip": skip, "name": "Row"});
         run(
             &mut s,
             "solid.box",
@@ -1723,7 +1723,7 @@ fn joint_value_pattern_pieces_keep_their_names_at_the_release() {
         } else {
             s.end_joint_value_hold().unwrap();
         }
-        assert_eq!(lifted(&mut s), [(120, 160, 40), (200, 240, 60)], "together (release by a command: {by_command})");
+        assert_eq!(lifted(&mut s), [(120, 160, 40), (200, 280, 60)], "together (release by a command: {by_command})");
     }
 }
 
