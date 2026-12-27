@@ -1683,7 +1683,7 @@ Each entry says:
 
 ### 197. (Withdrawn) Offset Face refused to leave a rounded corner behind under a boss's foot round
 - **Was:** scx b6eba297e0 left the corner where it was and let the moved side cut it, without a word: 21946.779 mm³ where 21886.396 is right (scx PF10346), so round 46 refused the move itself.
-- **Withdrawn:** 2026-12-27, with scx a06090b3ed (PF10346, PF10364), which moves the corner along.
+- **Withdrawn:** 2026-12-27: scx a06090b3ed (PF10346, PF10364) refuses such a move itself, in every case found, two of which our own check missed. Building the shape is still to come at scx.
 - **Tests:** engine `a_side_that_would_leave_its_corner_behind_is_refused` and its neighbours in `offset_side_beside_foot_round.rs`.
 
 ### 198. A wall fitted less closely than usual says so
