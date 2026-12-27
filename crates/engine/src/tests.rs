@@ -2705,6 +2705,7 @@ fn join_of_two_overlapping_rings_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod creased_bulge_join_saved;
 mod leaning_walls_joined_saved;
 
 /// A disc with a lobe on its rim, patterned six times about its centre: every copy shares the
@@ -2769,6 +2770,7 @@ mod cone_section_region_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
+mod counterbore_on_bore_saved;
 mod countersink_seat_saved;
 mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
