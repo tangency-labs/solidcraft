@@ -2891,6 +2891,7 @@ fn paste_new_drops_stale_point_face_appearance_and_keeps_strict_refusal() {
         look: solidcraft_doc::appearance::Look::custom([0xff, 0x00, 0x00], 1.0),
         name: None,
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
     let part = component(&mut s, "Part");
@@ -2925,6 +2926,7 @@ fn paste_new_recovers_positional_face_name_on_frozen_body() {
         look: solidcraft_doc::appearance::Look::custom([0x00, 0xff, 0x00], 1.0),
         name: Some(format!("Foreign:face:{top_index}")),
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
     let part = component(&mut s, "Part");

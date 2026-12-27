@@ -37,6 +37,7 @@ fn schemas_and_the_key_check_agree() {
             "origin",
             "participants",
             "tolerance",
+            "transfer_appearance",
             "translate",
         ],
     );
@@ -110,6 +111,7 @@ fn schemas_and_the_key_check_agree() {
             "to_offset",
             "to_offset2",
             "touching",
+            "transfer_appearance",
             "whole_curves",
         ],
     );
@@ -144,6 +146,7 @@ fn schemas_and_the_key_check_agree() {
             "targets",
             "to",
             "touching",
+            "transfer_appearance",
         ],
     );
     assert_keys(
@@ -308,6 +311,7 @@ fn schemas_and_the_key_check_agree() {
             "smooth",
             "start",
             "tangent_chain",
+            "transfer_appearance",
             "turn",
             "type",
         ],
@@ -328,6 +332,7 @@ fn schemas_and_the_key_check_agree() {
             "overflow",
             "participants",
             "tangent_chain",
+            "transfer_appearance",
         ],
     );
 }
@@ -354,6 +359,7 @@ fn combine_schema_and_the_key_check_agree() {
             "tool_features",
             "tools",
             "touching",
+            "transfer_appearance",
         ],
     );
     assert_keys(
@@ -712,6 +718,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "touching",
         "whole_curves",
     ];
+    solid.push("transfer_appearance");
     solid.extend(shape);
     solid.sort_unstable();
     assert_keys(input_schema_for::<SweepParams>(), &solid);
@@ -1811,6 +1818,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "spacing2",
             "spacing_list1",
             "spacing_list2",
+            "transfer_appearance",
         ],
     );
     assert_keys(
@@ -2081,7 +2089,7 @@ fn press_pull_block(level: ParamCheck, rounded: bool) -> Session {
 /// output schema: a new feature from a flat face and from edges, and a fillet's size edited.
 #[test]
 fn press_pull_contract_and_replies() {
-    assert_keys(input_schema_for::<PressPullParams>(), &["body", "distance", "edges", "face", "face_body"]);
+    assert_keys(input_schema_for::<PressPullParams>(), &["body", "distance", "edges", "face", "face_body", "transfer_appearance"]);
     assert_strict_keeps_todays_errors(&[
         ("solid.press_pull", json!({"face": [0, 0, 0]})),
         ("solid.press_pull", json!({"distance": 1})),
@@ -2183,7 +2191,7 @@ fn with_key(base: &Value, key: &str, value: Value) -> Value {
 fn the_shell_and_draft_schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ShellParams>(),
-        &["body", "body_name", "body_names", "direction", "faces", "name", "participants", "tangent_chain", "thickness"],
+        &["body", "body_name", "body_names", "direction", "faces", "name", "participants", "tangent_chain", "thickness", "transfer_appearance"],
     );
     assert_keys(
         input_schema_for::<DraftParams>(),

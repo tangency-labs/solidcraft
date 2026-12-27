@@ -143,7 +143,7 @@ pub struct NameCell {
     /// adoption. Used only by manual Project compatibility, independently of general naming history.
     pub(crate) cached_construction: Option<u64>,
     /// What the body's faces came from, when the feature that made it reports it.
-    lineage: Option<Arc<Lineage>>,
+    pub(crate) lineage: Option<Arc<Lineage>>,
     names: Arc<OnceLock<Arc<Names>>>,
     /// Cached edge names paired with the body shape they were computed from (guards in-place `ModelBody.body` replacement).
     edge_names: Arc<OnceLock<(solidcraft_kernel::Body, Arc<EdgeNameIndex>)>>,

@@ -9,6 +9,39 @@ moves after it), rolled back to, and deleted. Deleting asks first when other fea
 it. In the view, double-click a body's face to edit the feature that made it, or a construction
 plane, axis or point to edit it.
 
+## Transfer appearance
+
+**Transfer appearance** starts on when you create a feature that offers it. Earlier
+versions left new faces with their usual body appearance. To keep that behaviour,
+clear the checkbox for that operation or pass `transfer_appearance: false`.
+
+- With **Combine**, join a blue tool to an orange plate. The exposed tool faces stay
+  blue. With **Cut**, the pocket walls and floor turn blue. A painted tool face takes
+  priority over the tool body. If a later size leaves no pocket, the other faces keep
+  their own paint, and the blue returns with the pocket.
+- **Extrude**, **Revolve** or **Sweep** a red face to make red faces. **Loft** carries
+  the paint when the source faces agree.
+- Select a blue face in **Fillet** to get blue rounds. Pick an edge in **Fillet** or
+  **Chamfer** to use the painted side. If the sides have different paints, an edge
+  alone does not choose between them.
+- **Shell**, **Offset Face**, **Offset Surface** and **Thicken** follow the source
+  faces where the operation records their origin. **Press Pull** follows the tool
+  it uses to make a new feature.
+- **Unstitch** keeps paint on detached faces. **Stitch** uses their current
+  finish, including changes you made while they were separate.
+- **Surface Fillet** and **Surface Chamfer** use the paint of the faces at
+  the seam. If their paints disagree, the new face keeps its usual appearance.
+- **Move** with **Create Copy** and **Rectangular Pattern** with separate
+  bodies copy face paint. Repaint the copy's body to change its unpainted
+  faces. Increasing the pattern count paints only the new copies.
+- An **Edge Flange** carries each side's finish around the bend and onto
+  the corresponding side of the new panel. The cut edges keep their usual finish.
+
+A face with no clear source keeps its usual appearance. Existing face assignments
+take priority. You can repaint or clear a transferred appearance just like any other
+face appearance. Opening or rebuilding a design does not apply the paint again.
+The physical material stays the same.
+
 ## Step by step
 
 The sketch from [Sketching step by step](sketching.md#step-by-step) becomes an open box: extruded,

@@ -78,12 +78,15 @@ fn schemas_and_the_key_check_agree() {
         keys.sort_unstable();
         keys
     };
-    assert_keys(input_schema_for::<StitchParams>(), &with(&["allow_open", "bodies", "body_features", "stays_surface", "tolerance"]));
+    assert_keys(
+        input_schema_for::<StitchParams>(),
+        &with(&["allow_open", "bodies", "body_features", "stays_surface", "tolerance", "transfer_appearance"]),
+    );
     assert_keys(
         input_schema_for::<PatchParams>(),
         &["body", "body_name", "body_names", "continuity", "crown", "edges", "name", "participants", "points", "profiles", "profiles_3d", "sketch"],
     );
-    assert_keys(input_schema_for::<UnstitchParams>(), &with(&["body", "edges", "faces"]));
+    assert_keys(input_schema_for::<UnstitchParams>(), &with(&["body", "edges", "faces", "transfer_appearance"]));
     assert_keys(input_schema_for::<ReverseNormalParams>(), &with(&["body", "faces"]));
     assert_keys(
         input_schema_for::<ThickenParams>(),
@@ -100,9 +103,13 @@ fn schemas_and_the_key_check_agree() {
             "targets",
             "thickness",
             "touching",
+            "transfer_appearance",
         ]),
     );
-    assert_keys(input_schema_for::<OffsetParams>(), &with(&["body", "chain", "corners", "distance", "faces", "stays_surface", "tolerance"]));
+    assert_keys(
+        input_schema_for::<OffsetParams>(),
+        &with(&["body", "chain", "corners", "distance", "faces", "stays_surface", "tolerance", "transfer_appearance"]),
+    );
     assert_keys(input_schema_for::<UntrimParams>(), &with(&["face", "holes", "in_place", "outer"]));
     assert_keys(input_schema_for::<FairParams>(), &with(&["body", "faces", "iterations", "keep_edges", "strength", "tolerance"]));
 }
@@ -740,6 +747,7 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
             "sections",
             "targets",
             "touching",
+            "transfer_appearance",
         ],
     );
     let schema = input_schema_for::<SolidLoftParams>();
