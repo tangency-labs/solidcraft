@@ -3503,11 +3503,11 @@ fn show_folder_ask(app: &mut SolveApp, ctx: &egui::Context) {
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_plugin_folder_ask"), "import", &title)
         .actions(tr!("parts_library.choose"), tr!("plugin_install.cancel"), None)
         .show(ctx, true, |ui| {
-            ui_kit::text(ui, &folder, ui_kit::Text::Heading("plugin_folder_ask_name"));
-            if let Some(purpose) = &purpose {
-                ui_kit::text(ui, purpose, ui_kit::Text::Report("plugin_folder_ask_purpose", false));
-            }
-            ui_kit::text(ui, &kept, ui_kit::Text::Hint("plugin_folder_ask_kept"));
+            let purpose = purpose.as_deref().map(|purpose| ToolField::content("plugin_folder_ask_purpose", Content::Note(purpose)));
+            let fields = std::iter::once(ToolField::content("plugin_folder_ask_name", Content::Heading(&folder)))
+                .chain(purpose)
+                .chain(std::iter::once(ToolField::hint("plugin_folder_ask_kept", &kept)));
+            render(ui, fields);
         });
     match action {
         ui_kit::Action::Ok => answer_folder_ask(app, ask, true),
