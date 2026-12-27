@@ -82,6 +82,22 @@ filter cuts an element exactly where its value crosses an end of the range, so a
 time property replays a path as it was drawn. A range track weighs each element by its measure,
 each kind over its own total: a dot counts 1, a segment its length, a triangle its area.
 
+## Gaussian splats
+
+A PLY file from 3D Gaussian splatting has a size, a rotation, an opacity and a colour for each
+point: the vertex properties `scale_0` to `scale_2`, `rot_0` to `rot_3`, `opacity` and `f_dc_0` to
+`f_dc_2`. Coloured by `file`, the desktop app draws such a cloud as splats: soft ellipsoids that
+blend with each other and with the model behind them. A body in front of a splat hides it. Filters,
+units, the up axis and the placement apply to splats as they do to points.
+
+Any other colouring draws the points as dots. So does the browser version, which takes the dots'
+colours from `f_dc_0` to `f_dc_2`. The colour of a splat does not change with the view direction:
+the file's other harmonics (`f_rest_*`) are kept as properties but not drawn. Picking and measuring
+use each splat's centre. Product renders leave splats out, as they do every point cloud.
+
+The splats are sorted again each time the view turns, so a cloud of several million splats turns
+slowly.
+
 ## Filters
 
 A filter keeps the points whose property lies in a range (both ends included) or, for a

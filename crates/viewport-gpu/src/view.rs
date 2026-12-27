@@ -30,6 +30,7 @@ mod gpu_cull;
 mod hiz;
 mod indirect;
 pub use clouds::{CELL_SIZE, Cell, CloudFilter, CloudStyle, ColorMode, FILTERS, GpuCloud, cloud_cell};
+pub use splats::{SPLAT_SIZE, splat_record};
 pub mod ground_shadow;
 mod motions;
 use motions::MotionTable;
@@ -42,6 +43,7 @@ mod opaque_overdraw_measurement;
 mod pass_times;
 pub use pass_times::PassTimes;
 mod product_highlights;
+mod splats;
 #[cfg(not(target_arch = "wasm32"))]
 pub use msaa_check::MsaaCheck;
 
@@ -3923,6 +3925,8 @@ pub struct Renderer {
     quads: Vec<(u64, Batch)>,
     cloud_pipes: clouds::CloudPipes,
     clouds: clouds::CloudDraws,
+    splat_pipe: Option<splats::SplatPipe>,
+    splats: splats::SplatDraws,
     access_bgl: wgpu::BindGroupLayout,
     /// The accessibility depth map (a 1 × 1 stand-in when there is none) and its version.
     access_bind: wgpu::BindGroup,
@@ -5091,6 +5095,10 @@ impl Renderer {
             )
         };
         let cloud_pipes = || clouds::CloudPipes::new(device, &module, &bgl, t, depth(wgpu::CompareFunction::Less, true));
+        let splat_pipe = || {
+            let source = format!("{viewport}\n{}", pbr::SOURCE);
+            splats::SplatPipe::new(device, &source, &bgl, t, depth(wgpu::CompareFunction::Less, false))
+        };
         let guide_trans = || pipeline("sc_guide_trans", "vs_tri", "fs_tri_all", tri_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha);
         // Each job on a thread of its own where the device allows it: D3D12 compiles every shader
         // as its pipeline is made, which took seconds one after another (#4860).
@@ -5109,6 +5117,7 @@ impl Renderer {
             let lines_all = jobs.spawn(lines_all);
             let guide_trans = jobs.spawn(guide_trans);
             let cloud_pipes = jobs.spawn(cloud_pipes);
+            let splat_pipe = jobs.spawn(splat_pipe);
             let image = jobs.spawn(image);
             let ao = jobs.spawn(ao);
             let ground_ao = jobs.spawn(ground_ao);
@@ -5234,6 +5243,8 @@ impl Renderer {
                 quads: Vec::new(),
                 cloud_pipes: cloud_pipes.join(),
                 clouds: Default::default(),
+                splat_pipe: splat_pipe.join(),
+                splats: Default::default(),
                 tri,
                 tri_cut: cut(tri_marks, tri_cap),
                 tri_planned,
@@ -6128,6 +6139,7 @@ impl Renderer {
             }
         }
         res.clouds.prepare(device, queue, &res.cloud_pipes, &cb.clouds);
+        res.splats.prepare(device, queue, res.splat_pipe.as_ref(), &cb.clouds, cb.back);
         res.pic.ss_ready = own.is_some();
         if let Some(size) = own {
             res.draw_own_frame(encoder, cb, size, see_through);
@@ -6666,6 +6678,10 @@ impl Renderer {
             }
         }
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
+        // Splats blend over everything opaque behind them, lines and images too.
+        if !cb.product {
+            res.splats.paint(pass, res.splat_pipe.as_ref(), tally);
+        }
         // The model's edges' depth, so the see-through faces drawn next do not blend over an edge
         // in front of them (they write no depth, and the edges were drawn before them). Only
         // where there are any: the edges are drawn a second time.
@@ -10279,7 +10295,15 @@ mod glass_tests {
         cloud_cell(&mut segments, &bead);
         let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 20.0 };
         let empty = Arc::new(Vec::new());
-        frame.clouds.push(GpuCloud { id: 1, version: 1, dots: Arc::new(dots), segments: Arc::new(segments), triangles: empty, style });
+        frame.clouds.push(GpuCloud {
+            id: 1,
+            version: 1,
+            dots: Arc::new(dots),
+            segments: Arc::new(segments),
+            triangles: empty,
+            splats: Default::default(),
+            style,
+        });
         let has = |img: &[u8], f: &dyn Fn(&[u8; 4]) -> bool| img.as_chunks::<4>().0.iter().any(f);
         let green = |p: &[u8; 4]| p[1] > 120 && p[0] < 30 && p[2] < 30;
         let own = render_frame(&mut renderer, &device, &queue, &frame, true);
@@ -10299,6 +10323,78 @@ mod glass_tests {
         frame.clouds.clear();
         let hidden = render_frame(&mut renderer, &device, &queue, &frame, true);
         assert!(!has(&hidden, &|p| p[0] > 200 && p[1] < 90 && p[2] < 90), "hiding the cloud removes it");
+    }
+
+    #[test]
+    fn splats_blend_over_what_is_behind_them_and_hide_behind_what_is_in_front() {
+        let Some((_, device, queue)) = crate::open_headless(crate::test_env::policy()).ok() else { return };
+        let depth = crate::depth_format(&device, true);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        for ssaa in [1.0, 2.0] {
+            let mut renderer =
+                Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false }, None);
+            if renderer.splat_pipe.is_none() {
+                return;
+            }
+            let mut frame = test_frame(GpuScene::default(), ssaa);
+            let back = frame.back;
+            // A green triangle over the whole view, moved `by` toward the eye, and at the middle
+            // a half opaque red splat with a blue one behind it, uploaded nearest first.
+            let toward = |by: f32| back.map(|v| v * by);
+            let triangle = |by: f32| {
+                let o = toward(by);
+                let mut out = Vec::new();
+                let corners = [[-90.0, -90.0], [90.0, -90.0], [0.0, 120.0]].map(|[x, y]: [f32; 2]| [x + o[0], y + o[1], o[2]]);
+                cloud_cell(&mut out, &Cell { corners, rgb: [0, 255, 0], ..Default::default() });
+                Arc::new(out)
+            };
+            let mut splats = Vec::new();
+            let ball = [4.0, 0.0, 0.0, 4.0, 0.0, 4.0];
+            assert!(splat_record(&mut splats, toward(1.0), ball, [255, 0, 0, 128]));
+            assert!(splat_record(&mut splats, toward(-1.0), ball, [0, 0, 255, 255]));
+            let empty = Arc::new(Vec::new());
+            let mut middle = |version: u64, by: f32| {
+                frame.clouds = vec![GpuCloud {
+                    id: 1,
+                    version,
+                    dots: empty.clone(),
+                    segments: empty.clone(),
+                    triangles: triangle(by),
+                    splats: Arc::new(splats.clone()),
+                    style: CloudStyle::default(),
+                }];
+                let img = render_frame(&mut renderer, &device, &queue, &frame, true);
+                let at = |x: usize, y: usize| img.as_chunks::<4>().0[y * 64 + x];
+                (at(32, 32), at(1, 62))
+            };
+            let (centre, corner) = middle(1, -3.0);
+            assert!((100..160).contains(&centre[0]) && centre[1] < 40 && (90..150).contains(&centre[2]), "red over blue at {ssaa}: {centre:?}");
+            assert!(corner[1] > 100 && corner[0] < 20, "the triangle where no splat reaches: {corner:?}");
+            let (centre, _) = middle(2, 3.0);
+            assert!(centre[1] > 100 && centre[0] < 20 && centre[2] < 20, "hidden behind the triangle at {ssaa}: {centre:?}");
+            // The two splats in a cloud each, the near one's cloud first: still blended far to near.
+            // Hiding a cloud leaves the other's splat alone.
+            let (near, far) = splats.split_at(splats::SPLAT_SIZE);
+            let one = |id: u128, records: &[u8]| GpuCloud {
+                id,
+                version: 1,
+                dots: empty.clone(),
+                segments: empty.clone(),
+                triangles: empty.clone(),
+                splats: Arc::new(records.to_vec()),
+                style: CloudStyle::default(),
+            };
+            let mut centre_of = |clouds: Vec<GpuCloud>| {
+                frame.clouds = clouds;
+                render_frame(&mut renderer, &device, &queue, &frame, true).as_chunks::<4>().0[32 * 64 + 32]
+            };
+            for clouds in [vec![one(2, near), one(3, far)], vec![one(3, far), one(2, near)]] {
+                let c = centre_of(clouds);
+                assert!((100..160).contains(&c[0]) && (90..150).contains(&c[2]), "red over blue across clouds at {ssaa}: {c:?}");
+            }
+            let c = centre_of(vec![one(3, far)]);
+            assert!(c[0] < 60 && c[2] > 150, "only the blue one at {ssaa}: {c:?}");
+        }
     }
 
     /// A set of values keeps the part of a bead where its rounded value is kept, as the range
@@ -10329,7 +10425,15 @@ mod glass_tests {
             filters[0] = CloudFilter::Values { offset: 0, mask };
             let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters, point_size: 1.0 };
             let empty = Arc::new(Vec::new());
-            frame.clouds.push(GpuCloud { id: 1, version, dots: empty.clone(), segments: Arc::new(segments), triangles: empty, style });
+            frame.clouds.push(GpuCloud {
+                id: 1,
+                version,
+                dots: empty.clone(),
+                segments: Arc::new(segments),
+                triangles: empty,
+                splats: Default::default(),
+                style,
+            });
             let img = render_frame(&mut renderer, &device, &queue, &frame, true);
             // The 64 by 64 picture, split down the middle.
             let side =
@@ -10362,7 +10466,15 @@ mod glass_tests {
             frame.view_proj = view_proj;
             let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 1.0 };
             let dots = Arc::new(Vec::new());
-            frame.clouds.push(GpuCloud { id: 1, version, dots, segments: Arc::new(segments), triangles: Arc::new(triangles), style });
+            frame.clouds.push(GpuCloud {
+                id: 1,
+                version,
+                dots,
+                segments: Arc::new(segments),
+                triangles: Arc::new(triangles),
+                splats: Default::default(),
+                style,
+            });
             render_frame(&mut renderer, &device, &queue, &frame, true)
         };
         // Green at pixel `x` of row `y`, counted from the top of the 64 by 64 picture.

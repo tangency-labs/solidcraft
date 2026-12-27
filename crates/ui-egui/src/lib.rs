@@ -520,6 +520,7 @@ pub mod space_mouse;
 pub mod space_mouse_calibration;
 pub mod space_mouse_model;
 pub mod space_mouse_offer;
+mod splats;
 pub mod stand_up;
 pub(crate) mod thickness_job;
 pub(crate) mod verify_job;

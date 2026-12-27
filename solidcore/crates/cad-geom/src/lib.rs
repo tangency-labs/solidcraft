@@ -41,6 +41,7 @@ pub mod close_points;
 pub mod conic_segment;
 pub mod constraint;
 pub mod correlation;
+pub mod covariance;
 pub mod cover;
 pub mod curve_joins;
 pub mod cylinder;

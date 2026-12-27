@@ -1106,6 +1106,14 @@ fn quat_slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
     ))
 }
 
+/// The images of the X, Y and Z axes under the turn the quaternion `q` (`[w, x, y, z]`, of any
+/// length) stands for. `None` when a number in it is not finite or it has no length.
+#[must_use]
+pub fn quaternion_axes(q: [f64; 4]) -> Option<[[f64; 3]; 3]> {
+    let l = quat_dot(q, q);
+    (l.is_finite() && l > 0.0).then(|| turn_axes(quat_unit(q)))
+}
+
 /// The images of the X, Y and Z axes under the turn of a unit quaternion.
 fn turn_axes([w, x, y, z]: [f64; 4]) -> [[f64; 3]; 3] {
     [
