@@ -2473,6 +2473,32 @@ pub(super) struct SeamSides {
     free: std::cell::RefCell<Vec<String>>,
     /// Whether any trim let the nearest side go, a try for the picked face alone included.
     let_go: std::cell::Cell<bool>,
+    /// The gap measured beside a side the last trim extended ([`extension_gap`]).
+    gap: std::cell::RefCell<Option<ExtensionGap>>,
+}
+
+/// An extended side of a surface that ends on nothing of the other ([`extension_gap`]).
+struct ExtensionGap {
+    /// Which of the two surfaces was extended, as [`kernel::FurtherSide::surface`] names it.
+    surface: &'static str,
+    /// The name of its body.
+    name: String,
+    /// What the feature says of the gap: a note for each side of the other beside it.
+    notes: Vec<String>,
+    /// Whether a side of the other that the gap is measured to is one it was cut along: that cut
+    /// has no edge to meet, which is what a side left short of a cut ([`kernel::OtherThere::Cut`])
+    /// is told for.
+    to_a_cut: bool,
+}
+
+impl ExtensionGap {
+    /// What is still to be said of `side`, left short of the cut this gap is measured to: why the
+    /// surface isn't extended there. The gap itself is told already.
+    fn reason(&self, side: &kernel::FurtherSide) -> Option<String> {
+        let why = side.left_short.as_ref()?;
+        let at = side.at.map_or_else(|| "another side".to_string(), |p| format!("its side at {}", seam_point(p)));
+        Some(format!("`{}` is not extended at {at} as well: {why}", self.name))
+    }
 }
 
 /// A further side as [`SeamSides`] keeps it.
@@ -2496,7 +2522,13 @@ impl Told {
 
 impl SeamSides {
     pub(super) fn new(take: kernel::ShortSides) -> Self {
-        Self { take, further: std::cell::RefCell::default(), free: std::cell::RefCell::default(), let_go: std::cell::Cell::default() }
+        Self {
+            take,
+            further: std::cell::RefCell::default(),
+            free: std::cell::RefCell::default(),
+            let_go: std::cell::Cell::default(),
+            gap: std::cell::RefCell::default(),
+        }
     }
 
     /// Keeps what a trim made of the further sides and left free, in place of an earlier try's.
@@ -2504,6 +2536,12 @@ impl SeamSides {
         self.let_go.set(self.let_go.get() || further.iter().any(|side| side.nearest_let_go));
         *self.further.borrow_mut() = further.into_iter().map(|side| Told { side, bodies: None }).collect();
         *self.free.borrow_mut() = free;
+        *self.gap.borrow_mut() = None;
+    }
+
+    /// Keeps the gap measured beside a side that the trim last [`told`](Self::told) extended.
+    fn measured(&self, gap: Option<ExtensionGap>) {
+        *self.gap.borrow_mut() = gap;
     }
 
     /// Adds what one of a feature's several trims, of the bodies `first` and `second`, made of the
@@ -2552,9 +2590,20 @@ impl SeamSides {
         self.further.borrow().iter().any(|told| told.side.left_short.is_none())
     }
 
-    /// What the feature says of the sides its trims left short or free, once it is built.
+    /// What the feature says of the gaps its trims leave and of the sides they left short or free,
+    /// once it is built. A gap is told once: where an extended side ends on nothing and the gap is
+    /// measured to a cut of the other, a side left short of that cut adds only why it is.
     pub(super) fn notes(&self) -> Vec<String> {
-        self.further.borrow().iter().filter_map(Told::note).chain(self.free.borrow().iter().cloned()).collect()
+        let gap = self.gap.borrow();
+        let short = |told: &Told| {
+            let side = &told.side;
+            match gap.as_ref().filter(|gap| gap.to_a_cut && gap.surface == side.surface && side.there == kernel::OtherThere::Cut) {
+                Some(gap) => gap.reason(side),
+                None => told.note(),
+            }
+        };
+        let measured = gap.iter().flat_map(|gap| gap.notes.iter().cloned());
+        measured.chain(self.further.borrow().iter().filter_map(short)).chain(self.free.borrow().iter().cloned()).collect()
     }
 
     /// What the feature says where it is built with the nearest side alone because `refused`
@@ -3125,6 +3174,105 @@ fn filled_where_still_closed(b: &ModelBody, made: Traced) -> Result<Traced> {
     Ok(Traced::step(kernel::fill_closed_shells(&made.body)?, &[&made]))
 }
 
+/// An extension reaches the other sheet's plane, which may be empty there.
+/// Measure against the kept rim in the common frame. The input must have
+/// been strictly short of the plane, so a cut or a pre-existing end is quiet.
+/// What to say of the gap, with the places on `target` it is measured to.
+fn extension_warnings(before: &Body, grown: &Body, target: &Body, name: &str, other: &str) -> Option<(Vec<String>, Vec<Vec3>)> {
+    use cad_geom::plane_geom::{gap_of_levels, gaps_beside_segment, segment_on_plane};
+
+    let plane = target.planar_face(0)?;
+    let tol = grown.tolerance().max(target.tolerance());
+    let [low, high] = kernel::levels_along(before, &plane).ok()?;
+    if gap_of_levels(low, high).0 <= tol {
+        return None;
+    }
+    let faces: Vec<_> = (0..target.face_count()).collect();
+    if let [first, others @ ..] = faces.as_slice()
+        && !others.is_empty()
+        && target.faces_flush_with(*first, others).ok()?.len() != others.len()
+    {
+        return None;
+    }
+    let mut ends = (0..grown.edge_count()).filter_map(|i| {
+        let line = grown.edge_line(i)?;
+        let ends = [line.start, line.end];
+        segment_on_plane(&plane, ends, tol).then_some((i, ends))
+    });
+    let (edge, end) = ends.next()?;
+    if ends.next().is_some() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut curves = Vec::new();
+    for i in target.rim_edges(&faces).ok()? {
+        if let Some(line) = target.edge_line(i) {
+            lines.push([line.start, line.end]);
+        } else {
+            curves.push(target.edge_exact(i)?);
+        }
+    }
+    let gaps = gaps_beside_segment(
+        &plane,
+        end,
+        &lines,
+        tol,
+        |at, along| kernel::levels_along_direction(target, at, along).ok(),
+        |section| curves.iter().map(|e| kernel::curves::plane_section(e.parameters(), e.interval, section).ok()).collect(),
+        |points| Some(target.points_within_faces(points, tol).ok()?.into_iter().any(|hit| hit)),
+    )?;
+    let short = |(at, gap)| format!("the side of `{other}` at {} stops {} mm short of extended `{name}`", seam_point(at), show_mm(gap));
+    if !gaps.is_empty() {
+        let places = gaps.iter().map(|(at, _)| *at).collect();
+        return Some((gaps.into_iter().map(short).collect(), places));
+    }
+    // The end has no supported stretch. A nearest point can locate an
+    // isolated contact or measure the separation beyond the sheet's span.
+    let (note, places) = match target.closest_to_edge_of(&faces, &[], grown, edge).ok().flatten() {
+        Some(near) if near.distance <= tol => {
+            (format!("extended `{name}` touches `{other}` only at {}, leaving an open gap", seam_point(near.to.into())), Vec::new())
+        }
+        Some(near) if near.distance.is_finite() => (short((near.to.into(), near.distance)), vec![near.to.into()]),
+        _ => (format!("there is an open gap between extended `{name}` and `{other}`"), Vec::new()),
+    };
+    Some((vec![note], places))
+}
+
+/// The gap beside the side at which `surface` (the body `name`, `before` the trim and `grown` by it)
+/// was extended, where that ends on nothing of the other, `whole` before the trim and `target` as
+/// the trim keeps it ([`extension_warnings`]).
+fn extension_gap(surface: &'static str, [before, grown]: [&Body; 2], [whole, target]: [&Body; 2], name: &str, other: &str) -> Option<ExtensionGap> {
+    let (notes, places) = extension_warnings(before, grown, target, name, other)?;
+    let tol = grown.tolerance().max(target.tolerance());
+    // Where that can't be measured, both are told, which hides nothing.
+    let to_a_cut = on_its_cuts(whole, target, &places, tol).unwrap_or(false);
+    Some(ExtensionGap { surface, name: name.to_string(), notes, to_a_cut })
+}
+
+/// Whether one of `places` lies, within `tol`, on an edge that `kept`, what a trim kept of `whole`,
+/// was cut along: one of its rim whose middle is off the rim of `whole`. The end of a cut counts.
+fn on_its_cuts(whole: &Body, kept: &Body, places: &[Vec3], tol: f64) -> kernel::Result<bool> {
+    let rim = |b: &Body| b.rim_edges(&(0..b.face_count()).collect::<Vec<_>>());
+    let near = |b: &Body, edges: &[usize], p: Vec3| -> kernel::Result<bool> {
+        Ok(!edges.is_empty() && b.closest_to_point(&[], edges, p.into())?.is_some_and(|near| near.distance <= tol))
+    };
+    let sides = rim(whole)?;
+    let mut cuts = Vec::new();
+    for edge in rim(kept)? {
+        if let Some(middle) = kernel::edge_middle(kept, edge)?
+            && !near(whole, &sides, middle)?
+        {
+            cuts.push(edge);
+        }
+    }
+    for p in places {
+        if near(kept, &cuts, *p)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the
 /// kept pieces sewn into the first when `stitch`; their faces named after the faces they are
 /// pieces of. One that stops short is extended (`extend`) at `sides`, which is told what came of
@@ -3180,6 +3328,14 @@ fn mutual_trim(
         }
         st.bodies.retain(|x| x.name != other);
     } else {
+        if extend {
+            // Each is asked of the other. Both answer only where both are flat and each was extended
+            // to the other's plane: the two sides then lie on the one line the planes share, and the
+            // gap between them is one, told of the first.
+            let (of_a, of_b) = ([&first.body, &ta.body], [&shown.body, &tb.body]);
+            let gap = extension_gap("first", of_a, of_b, &a.name, &b.name);
+            sides.measured(gap.or_else(|| extension_gap("second", of_b, of_a, &b.name, &a.name)));
+        }
         let tb = match placed {
             Some(m) => {
                 let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{other}`'s placement cannot be inverted")))?;

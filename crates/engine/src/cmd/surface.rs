@@ -13337,6 +13337,36 @@ mod tests {
         run(s, "surface.extrude", json!({"sketch": format!("S{name}"), "curves": ["s1"], "distance": 10, "body_name": name}));
     }
 
+    /// Two sheets that are both extended until they meet leave no gap to measure (#36989, #40143):
+    /// y = f(x) = x/10 − x²/200 over x = 5…15 and the flat sheet x = 0 over y = 5…15, both 10 high,
+    /// in either order. The first runs on along its parabola to the flat one's plane, 100 (G(1/10) +
+    /// G(1/20)) long from x = 0 to 15, G(u) = (u√(1 + u²) + asinh u)/2 of the slope u, and ends there
+    /// where the flat one, extended too, ends on it: 150.
+    #[test]
+    fn mutual_trim_measures_no_gap_between_two_sheets_extended_until_they_meet() {
+        let g = |u: f64| 0.5 * (u * (1.0 + u * u).sqrt() + u.det_asinh());
+        let bow = 1000.0 * (g(0.1) + g(0.05));
+        for bow_first in [true, false] {
+            let mut s = Session::default();
+            // the ends, and where the end tangents cross, halfway between them
+            parabolic(&mut s, "Bow", [[5.0, 0.375], [10.0, 0.625], [15.0, 0.375]]);
+            run(&mut s, "sketch.create", json!({"name": "SF", "plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 5], [0, 15]], "ids": ["f1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SF", "curves": ["f1"], "distance": 10, "body_name": "Flat"}));
+            let (on_bow, on_flat) = (json!([10, 0.5, 5]), json!([0, 10, 5]));
+            let trim = if bow_first {
+                json!({"body": "Bow", "with": "Flat", "keep": on_bow, "keep_with": on_flat, "extend": true})
+            } else {
+                json!({"body": "Flat", "with": "Bow", "keep": on_flat, "keep_with": on_bow, "extend": true})
+            };
+            let reply = run(&mut s, "surface.trim", trim);
+            assert!((area(&s, "Bow") - bow).abs() < 1e-6 * bow, "{} against {bow}", area(&s, "Bow"));
+            assert!((area(&s, "Flat") - 150.0).abs() < 1e-6 * 150.0, "{}", area(&s, "Flat"));
+            assert!(reply["warning"].is_null(), "bow first {bow_first}: {reply}");
+        }
+    }
+
     /// A round isn't made beside a solid (#36989): the wall x = 5…5.4, y = 3…13, and a block over
     /// x = −10…0 whose top is the parabola y = −0.016x(x + 10). The wall comes down past the block's
     /// end, and the top, which ends there, is not continued to meet it: refused, as 0.70.0 does.
@@ -14132,6 +14162,262 @@ mod tests {
                 assert_eq!(left_short, !both, "{case}: {out}");
                 assert_eq!(warning.is_empty(), both, "{case}: {out}");
             }
+        }
+    }
+
+    /// At z = 18 only a point of the extended wall meets the plate (#40143).
+    /// At z = 14 the wall meets the plate along the top 4 mm of its end.
+    #[test]
+    fn mutual_trim_warns_when_an_extension_ends_in_a_notch() {
+        for (top, y, reverse) in [(18, 30, false), (18, 28, true), (14, 30, false)] {
+            let mut s = Session::default();
+            let plate = json!({"origin": [30, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+            let wall = json!({"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+            let notch = json!([[0, 7], [25, 7], [25, top], [35, top], [35, 7], [60, 7], [60, 24], [0, 24]]);
+            for (name, plane, points) in [("Plate", plate, notch), ("Wall", wall, json!([[0, 7], [25, 7], [25, 18], [0, 18]]))] {
+                let sketch = format!("S{name}");
+                run(&mut s, "sketch.create", json!({"name": sketch, "plane": plane}));
+                run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
+            }
+            let plate_picks = json!([[30, 5, 12], [30, 55, 12]]);
+            let trim = if reverse {
+                json!({"body": "Plate", "with": "Wall", "keep": plate_picks, "keep_with": [5, y, 12], "extend": true, "stitch": false})
+            } else {
+                json!({"body": "Wall", "with": "Plate", "keep": [5, y, 12], "keep_with": plate_picks, "extend": true, "stitch": false})
+            };
+            let reply = run(&mut s, "surface.trim", trim);
+            let (plate, wall) = (area(&s, "Plate"), area(&s, "Wall"));
+            assert!((plate - f64::from(60 * 17 - 10 * (top - 7))).abs() < 1e-6, "{plate}");
+            assert!((wall - 330.0).abs() < 1e-6, "{wall}");
+            if top == 18 {
+                let warning = reply["warning"].as_str().unwrap_or_default();
+                for (side, gap) in [(25, y - 25), (35, 35 - y)] {
+                    let note = format!("the side of `Plate` at [30, {side}, 12.5] stops {gap} mm short of extended `Wall`");
+                    assert!(warning.contains(&note), "{reply}, Plate {plate}, Wall {wall}");
+                }
+                assert_eq!(warning.matches("stops").count(), 2, "{warning}");
+            } else {
+                assert!(reply["warning"].is_null(), "{reply}");
+            }
+        }
+    }
+
+    fn trim_wall_to_plate(points: Value, arc: Option<Value>, hole: bool, bottom: i32, reverse: bool, picks: Value) -> Value {
+        let mut s = Session::default();
+        let plate = json!({"origin": [30, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+        run(&mut s, "sketch.create", json!({"name": "P", "plane": plate}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": arc.is_none()}));
+        if let Some(arc) = arc {
+            run(&mut s, "sketch.arc.three_point", arc);
+        }
+        if hole {
+            run(&mut s, "sketch.circle.center", json!({"center": [15, 14], "radius": 2}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "P", "profiles": [0], "body_name": "Plate"}));
+        let wall = json!({"origin": [0, 30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+        let mut outline = [[0, bottom], [25, bottom], [25, 18], [0, 18]];
+        if reverse {
+            outline.reverse();
+        }
+        run(&mut s, "sketch.create", json!({"name": "W", "plane": wall}));
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "W", "body_name": "Wall"}));
+        let trim = json!({"body": "Wall", "with": "Plate", "keep": [5, 30, 12], "keep_with": picks, "extend": true, "stitch": false});
+        run(&mut s, "surface.trim", trim)
+    }
+
+    fn check_notch_sides(reply: &Value) {
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        for side in [25, 35] {
+            let note = format!("the side of `Plate` at [30, {side}, 12.5] stops 5 mm short of extended `Wall`");
+            assert!(warning.contains(&note), "{reply}");
+        }
+        assert_eq!(warning.matches("stops").count(), 2, "{reply}");
+    }
+
+    #[test]
+    fn mutual_trim_measures_past_a_rounded_outer_corner() {
+        let points = json!([[0, 22], [0, 7], [25, 7], [25, 18], [35, 18], [35, 7], [60, 7], [60, 24], [2, 24]]);
+        let d = 2.0_f64.sqrt();
+        let arc = json!({"start": [2, 24], "through": [2.0 - d, 22.0 + d], "end": [0, 22]});
+        check_notch_sides(&trim_wall_to_plate(points, Some(arc), false, 7, false, json!([[30, 5, 12], [30, 55, 12]])));
+    }
+
+    #[test]
+    fn mutual_trim_measures_a_notch_beside_a_round_hole() {
+        let points = json!([[0, 7], [25, 7], [25, 18], [35, 18], [35, 7], [60, 7], [60, 24], [0, 24]]);
+        check_notch_sides(&trim_wall_to_plate(points, None, true, 7, false, json!([[30, 5, 12], [30, 55, 12]])));
+    }
+
+    #[test]
+    fn mutual_trim_measures_the_sides_of_a_semicircular_notch() {
+        let points = json!([[41, 7], [60, 7], [60, 24], [0, 24], [0, 7], [19, 7]]);
+        let arc = json!({"start": [19, 7], "through": [30, 18], "end": [41, 7]});
+        let reply = trim_wall_to_plate(points, Some(arc), false, 7, false, json!([[30, 5, 12], [30, 55, 12]]));
+        // At half the radius above the centre, each half chord is 11 sqrt(3) / 2.
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        assert_eq!(warning.matches("9.526279 mm short").count(), 2, "{reply}");
+    }
+
+    #[test]
+    fn mutual_trim_measures_only_the_height_shared_with_the_plate() {
+        let points = json!([[0, 7], [25, 7], [25, 18], [35, 18], [35, 7], [60, 7], [60, 24], [0, 24]]);
+        check_notch_sides(&trim_wall_to_plate(points, None, false, -10, false, json!([[30, 5, 12], [30, 55, 12]])));
+    }
+
+    #[test]
+    fn mutual_trim_stops_at_a_triangle_tip() {
+        let reply = trim_wall_to_plate(json!([[0, 7], [30, 12.5], [0, 18]]), None, false, 7, false, json!([30, 5, 12]));
+        assert_eq!(reply["warning"], "extended `Wall` touches `Plate` only at [30, 30, 12.5], leaving an open gap");
+    }
+
+    #[test]
+    fn mutual_trim_uses_the_nearer_side_of_a_step_in_either_direction() {
+        for reverse in [false, true] {
+            let points = json!([[0, 7], [25, 7], [25, 12.5], [20, 12.5], [20, 18], [35, 18], [35, 7], [60, 7], [60, 24], [0, 24]]);
+            check_notch_sides(&trim_wall_to_plate(points, None, false, 7, reverse, json!([[30, 5, 12], [30, 55, 12]])));
+        }
+    }
+
+    /// The extended wall meets the floor along its edge, except when the wall starts
+    /// beyond y = 10. Then the gap is along the edge, not the 3 mm the wall grew.
+    #[test]
+    fn mutual_trim_checks_the_extent_of_the_kept_floor() {
+        for y in [0, 9, 10, 12] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "Floor", [-10.0, 0.0], [10.0, 10.0]);
+            sheet(&mut s, "YZ", "Wall", [f64::from(y), 3.0], [f64::from(y + 10), 10.0]);
+            let trim = json!({"body": "Floor", "keep": [5, 5, 0], "with": "Wall", "keep_with": [0, y + 5, 5], "extend": true});
+            let reply = run(&mut s, "surface.trim", trim);
+            if y == 10 {
+                assert_eq!(reply["warning"], "extended `Wall` touches `Floor` only at [0, 10, 0], leaving an open gap");
+            } else if y == 12 {
+                assert_eq!(reply["warning"], "the side of `Floor` at [0, 10, 0] stops 2 mm short of extended `Wall`");
+            } else {
+                assert!(reply["warning"].is_null(), "{reply}");
+            }
+        }
+    }
+
+    /// A wall in x = 0 with two feet over a floor z = 0, y 9…20, short of it at both and picked for
+    /// `keep` in either order; the floor is cut along x = 0. The near foot (y 0…4, 1 above the
+    /// floor's plane) comes down beside the floor, 9 − 4 = 5 from it. The far foot, over the
+    /// floor, stops 2 above it.
+    fn wall_on_two_feet(far: [[f64; 2]; 4], wall_first: bool) -> (Session, Value) {
+        let mut s = Session::default();
+        let mut outline = vec![[0.0, 1.0], [4.0, 1.0], [4.0, 6.0]];
+        outline.extend(far);
+        outline.extend([[16.0, 10.0], [0.0, 10.0]]);
+        run(&mut s, "sketch.create", json!({"name": "SW", "plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "SW", "body_name": "Wall"}));
+        sheet(&mut s, "XY", "Floor", [-10.0, 9.0], [10.0, 20.0]);
+        let (wall, floor) = (json!([0, 2, 9]), json!([5, 15, 0]));
+        let trim = if wall_first {
+            json!({"body": "Wall", "with": "Floor", "keep": wall, "keep_with": floor, "extend": true})
+        } else {
+            json!({"body": "Floor", "with": "Wall", "keep": floor, "keep_with": wall, "extend": true})
+        };
+        let reply = run(&mut s, "surface.trim", trim);
+        (s, reply)
+    }
+
+    /// A gap is named once (#36215, #40143). The far foot of [`wall_on_two_feet`] narrows from 6
+    /// (y 10…16) at z = 6 to 1 (y 12.5…13.5) at z = 2, so its sides cross at z = 2 − 4/5 = 1.2,
+    /// before the floor, and it can't be continued. The wall comes down at the near foot alone,
+    /// 16 × 4 + 4 × 6 + 4 (6 + 1)/2 = 102, and the floor's cut, 10 × 11 kept, has no edge to meet.
+    /// Both what measures the extended side and what tells the side left short know that gap: it
+    /// is measured once, and of the far foot only why it is short is said.
+    #[test]
+    fn mutual_trim_names_a_gap_beside_a_foot_left_short_once() {
+        for wall_first in [true, false] {
+            let (s, reply) = wall_on_two_feet([[10.0, 6.0], [12.5, 2.0], [13.5, 2.0], [16.0, 6.0]], wall_first);
+            assert!((area(&s, "Wall") - 102.0).abs() < 1e-6, "{wall_first}: {}", area(&s, "Wall"));
+            assert!((area(&s, "Floor") - 110.0).abs() < 1e-6, "{wall_first}: {}", area(&s, "Floor"));
+            let warning = reply["warning"].as_str().unwrap_or_default();
+            let gap = "the side of `Floor` at [0, 9, 0] stops 5 mm short of extended `Wall`; ";
+            let why = warning.strip_prefix(gap).unwrap_or_else(|| panic!("{wall_first}: {reply}"));
+            assert!(why.starts_with("`Wall` is not extended at its side at [0, 13, 2] as well: it can't be continued to the other: "), "{reply}");
+            assert!(why.contains("the neighbours cross before the distance"), "{reply}");
+            assert!(!why.contains("stops") && !why.contains("no edge to meet"), "{reply}");
+        }
+    }
+
+    /// Where the far foot of [`wall_on_two_feet`] is straight (y 10…16) it comes down on the floor, 6
+    /// × 2 more, and the near one, which would meet nothing, is left as it was: 64 + 4 × 5 + 6 × 6 =
+    /// 120, and there is no gap to name.
+    #[test]
+    fn mutual_trim_names_no_gap_where_the_foot_over_the_floor_comes_down() {
+        for wall_first in [true, false] {
+            let (s, reply) = wall_on_two_feet([[10.0, 6.0], [10.0, 2.0], [16.0, 2.0], [16.0, 6.0]], wall_first);
+            assert!((area(&s, "Wall") - 120.0).abs() < 1e-6, "{wall_first}: {}", area(&s, "Wall"));
+            assert!((area(&s, "Floor") - 110.0).abs() < 1e-6, "{wall_first}: {}", area(&s, "Floor"));
+            assert!(reply["warning"].is_null(), "{wall_first}: {reply}");
+        }
+    }
+
+    /// The gap beside an extended side and a side left short elsewhere are told apart, and a side
+    /// that meets the other is no gap (#36215, #40143). The arch of radius 5 about z = 1 over a longer
+    /// floor comes down at both ends, 30 (π + 2 asin(1/5)), the floor 2√24 × 10, and nothing is
+    /// said. The lopsided arch of [`floor_and_lopsided_arch`] comes down at its near end, on the
+    /// floor, and only its far end is told, as when the two are sewn.
+    #[test]
+    fn mutual_trim_measures_no_gap_beside_an_arch_that_meets_the_floor() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Floor", [-10.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "sketch.create", json!({"name": "SW", "plane": {"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 1], "start": [5, 1], "sweep": 180, "id": "w1"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "SW", "curves": ["w1"], "distance": 6, "body_name": "Wall"}));
+        let trim = json!({"body": "Wall", "with": "Floor", "keep": [0, 5, 6], "keep_with": [0, 5, 0], "extend": true});
+        let reply = run(&mut s, "surface.trim", trim);
+        let arch = 30.0 * (std::f64::consts::PI + 2.0 * 0.2_f64.det_asin());
+        assert!((area(&s, "Wall") - arch).abs() < 1e-6, "{} against {arch}", area(&s, "Wall"));
+        assert!((area(&s, "Floor") - 20.0 * 24.0_f64.sqrt()).abs() < 1e-6, "{}", area(&s, "Floor"));
+        assert!(reply["warning"].is_null(), "{reply}");
+
+        let mut s = Session::default();
+        floor_and_lopsided_arch(&mut s, 0.0);
+        let trim = json!({"body": "Floor", "with": "Wall", "keep": [0, 5, 0], "keep_with": [0, 5, 9], "extend": true});
+        let reply = run(&mut s, "surface.trim", trim);
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        assert!(warning.starts_with("the first surface is") || warning.starts_with("the second surface is"), "{reply}");
+        assert_eq!(warning.matches("its side at (-4.330, 5.000, 6.500) stops short of the other too").count(), 1, "{reply}");
+        assert!(!warning.contains("mm short of extended"), "{reply}");
+    }
+
+    /// Two flat sheets that are each extended, to the line their planes share, and miss each other
+    /// along it leave one gap, named once whichever is first (#40143). The floor (x 2…10, y 0…10)
+    /// grows to x = 0 and the wall (x = 0, y from `y` to 22, z 3…10) down to z = 0: 100 and
+    /// 10 (22 − y). From y = 12 they are 2 apart, from y = 10 they share a corner, and from y = 8
+    /// they meet along 2.
+    #[test]
+    fn mutual_trim_names_the_gap_between_two_extended_sheets_once() {
+        for (y, floor_first, warning) in [
+            (12, true, "the side of `Wall` at [0, 12, 0] stops 2 mm short of extended `Floor`"),
+            (12, false, "the side of `Floor` at [0, 10, 0] stops 2 mm short of extended `Wall`"),
+            (10, true, "extended `Floor` touches `Wall` only at [0, 10, 0], leaving an open gap"),
+            (10, false, "extended `Wall` touches `Floor` only at [0, 10, 0], leaving an open gap"),
+            (8, true, ""),
+            (8, false, ""),
+        ] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "Floor", [2.0, 0.0], [10.0, 10.0]);
+            sheet(&mut s, "YZ", "Wall", [f64::from(y), 3.0], [22.0, 10.0]);
+            let trim = if floor_first {
+                json!({"body": "Floor", "with": "Wall", "keep": [5, 5, 0], "keep_with": [0, 15, 5], "extend": true})
+            } else {
+                json!({"body": "Wall", "with": "Floor", "keep": [0, 15, 5], "keep_with": [5, 5, 0], "extend": true})
+            };
+            let reply = run(&mut s, "surface.trim", trim);
+            assert!((area(&s, "Floor") - 100.0).abs() < 1e-6, "{y}: {}", area(&s, "Floor"));
+            assert!((area(&s, "Wall") - f64::from(10 * (22 - y))).abs() < 1e-6, "{y}: {}", area(&s, "Wall"));
+            assert_eq!(reply["warning"].as_str().unwrap_or_default(), warning, "{y}, floor first {floor_first}");
         }
     }
 
