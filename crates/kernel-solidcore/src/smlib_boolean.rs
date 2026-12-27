@@ -493,15 +493,16 @@ mod smlib {
             let of: Vec<&solidcraft_smlib::Brep> = of.iter().map(|b| &**b).collect();
             body.smlib()?.holds_all_round(&of, kind(op)).map_err(|e| failed("operation", e))
         };
-        let what = if !solid(body) || !body.has_positive_volume() {
-            "is not a closed solid"
-        } else if body.material_region_count() > 1 && leaves().unwrap_or(true) {
-            "has a piece with no thickness"
-        } else if !holds().unwrap_or(false) {
-            "leaves a part of an operand out"
-        } else {
-            return made;
-        };
+        let wrong = leaving_no_form(Some(body), || {
+            if !solid(body) || !body.has_positive_volume() {
+                Some("is not a closed solid")
+            } else if body.material_region_count() > 1 && leaves().unwrap_or(true) {
+                Some("has a piece with no thickness")
+            } else {
+                (!holds().unwrap_or(false)).then_some("leaves a part of an operand out")
+            }
+        });
+        let Some(what) = wrong else { return made };
         // (stopped work cannot be measured, and is no answer about the bodies)
         if crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
             return made;
