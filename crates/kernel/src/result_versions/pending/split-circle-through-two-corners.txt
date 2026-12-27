@@ -1,0 +1,1 @@
+split: a circle that leaves a flat face through its corners, a hair past them, is kept where it runs over the face, instead of being taken as missing it (#41364)
