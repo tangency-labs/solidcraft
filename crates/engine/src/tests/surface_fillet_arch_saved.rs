@@ -93,12 +93,10 @@ fn arch_rounded_alone(s: &mut Session) {
 /// 3 (π/2 − t). Beside is that at radius 0.6: 3.6 (π/2 − t). Now the other foot is rounded too
 /// (#36215), and the design is the same mirrored in x = 0 there, so that round has Body1's area; it
 /// is a second body. What 0.70.0 saved comes back as it was, the sheets, the round and what was made
-/// from it, so nothing came out differently and nothing is kept as saved: the open shows the four
-/// saved bodies at first, and the five of the rebuild once it is taken, with no step for Undo. That
-/// a body was added is not said yet, for any feature that makes one more than it did (#38508), so
-/// what is said is checked for the saved bodies only.
+/// from it, so nothing came out differently. The design opens as saved, with the four bodies: the
+/// second round is said and left out, and Undo brings it in (#37589).
 #[test]
-fn surface_fillet_beside_an_arch_saved_by_0_70_0_with_one_round_opens_with_the_second_added() {
+fn surface_fillet_beside_an_arch_saved_by_0_70_0_with_one_round_opens_as_saved_and_undo_adds_the_second() {
     let turn = PI / 2.0 - (1.0_f64 / 9.0).det_asin();
     let saved = [("Beside", 3.6 * turn), ("Body1", 3.0 * turn), ("Floor", 96.0), ("Wall", 30.0 * PI * 185.0 / 180.0)];
     // Every body's name, area and whether it lies at x > 0, by name.
@@ -130,7 +128,8 @@ fn surface_fillet_beside_an_arch_saved_by_0_70_0_with_one_round_opens_with_the_s
         assert!(!said.contains(&format!("{name} came out differently")), "{name} came back as it was: {said}");
     }
     // The design has one name for the feature's bodies, Body1, so the second is called after it.
-    check(bodies(&mut opened), Some("Body1 (2)"), "as rebuilt");
-    assert!(opened.execute("edit.undo", &json!({})).is_err(), "nothing was kept as saved, so there is no step to undo");
-    check(bodies(&mut opened), Some("Body1 (2)"), "still as rebuilt");
+    assert!(said.contains("This version also builds Body1 (2)"), "the second round is said: {said}");
+    check(bodies(&mut opened), None, "opened as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    check(bodies(&mut opened), Some("Body1 (2)"), "the second round brought in by Undo");
 }
