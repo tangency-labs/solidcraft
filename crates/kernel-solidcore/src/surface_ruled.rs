@@ -750,7 +750,10 @@ impl Rulings<'_> {
         let part = |t: f64| ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
         let spans: Vec<(f64, f64)> = self.base.knots.windows(2).filter(|w| w[1] > w[0] && w[0] >= t0 && w[1] <= t1).map(|w| (w[0], w[1])).collect();
         let along = |t: f64| Some(a3(point_tangent(self.base, part(t))?.1));
-        let ruling = |t: f64| Some(a3(self.at(part(t)).ok()?.3));
+        // Rulings all one way are the first one: where the edge runs along them they can't be read
+        // (at 90 degrees on an arc from 0 to 120, along x), and the strip turns back just there.
+        let one_way = matches!(sampled.affine, Some(Affine::Translate(_))).then_some(sampled.first.3);
+        let ruling = |t: f64| Some(a3(one_way.or_else(|| self.at(part(t)).ok().map(|r| r.3))?));
         let (up_to, t) = solidcore_ops::ruled_strip::fold_limit(&spans, along, ruling)?;
         if d > up_to * (1.0 + FOLD_ROOM) {
             return Some(RuledNote::Folds { at: point(self.base, part(t))?, up_to });
@@ -762,7 +765,7 @@ impl Rulings<'_> {
         let per_span = (OUTLINE_POINTS / spans.len()).clamp(fewest, most);
         let params = spans.iter().flat_map(|&(a, z)| (0..per_span).map(move |i| a + (z - a) * i as f64 / per_span as f64)).chain([t1]);
         let (edge, across_edge): (Vec<_>, Vec<_>) =
-            params.map(|t| self.at(part(t)).map(|(p, _, _, r)| (a3(p), a3(r)))).collect::<Result<Vec<_>>>().ok()?.into_iter().unzip();
+            params.map(|t| Some((a3(point(self.base, part(t))?), ruling(t)?))).collect::<Option<Vec<_>>>()?.into_iter().unzip();
         let (_, along, _, across) = sampled.first;
         solidcore_ops::ruled_strip::flat_strip_crosses(&edge, &across_edge, d, a3(along), a3(across), eps)
             .then(|| point(self.base, 0.5))
@@ -2305,6 +2308,25 @@ mod tests {
         assert!(at.dist(foot) < 1e-6, "{at:?}");
         assert_eq!(strip(&horseshoe, foot, 6.0, false).1, []);
         assert_eq!(strip(&horseshoe, foot, 4.0, true).1, []);
+    }
+
+    /// Strips along x off an arc of radius 10 that starts at 0 degrees: past 90 the arc comes back and
+    /// the strip lies on itself. That is said (or the strip refused) for every such arc, also where
+    /// the 90 degrees fall on a parameter that is read, as halfway along the second half of one to
+    /// 120, where the strip runs along its edge.
+    #[test]
+    fn a_strip_off_an_arc_that_comes_back_is_never_passed_over() {
+        for end in [60.0_f64, 85.0, 95.0, 105.0, 112.5, 120.0, 135.0, 144.0, 150.0, 160.0, 170.0] {
+            let sweep = end.to_radians();
+            let arc = solidcore_record::Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep };
+            let wall = crate::extrude_sheet(&Plane::named("XY").unwrap(), &[vec![arc]], 0.0, 10.0).unwrap();
+            let at = Vec3::new(10.0 * (sweep / 2.0).det_cos(), 10.0 * (sweep / 2.0).det_sin(), 10.0);
+            for (direction, distance) in [(Vec3::X, 5.0), (Vec3::X, 1.0), (Vec3::X * -1.0, 5.0)] {
+                let r = Ruled { distance, mode: RuledMode::Direction(direction), flip: false, corners: RuledCorners::Mitre, face: None };
+                let said = planned(&wall, &[at], &r, &[], Follow::OrSmoother).map_or(true, |plan| !plan.notes.is_empty());
+                assert_eq!(said, end > 90.0, "{end} {direction:?} {distance}");
+            }
+        }
     }
 
     /// Each strip is made in place of the edge it stands on; a corner face in place of the two
