@@ -235,9 +235,9 @@ fn scaled_about_the_tube(
     let mut net = form.clone_exact();
     let nurb = net.get_or_create_gw_nurb()?;
     let (nu, nv) = (nurb.n(), nurb.m());
-    let mut points: Vec<Vec<Vec3>> = Vec::with_capacity(nu + 1);
+    let mut points: Vec<Vec<Vec3>> = Vec::new();
     for i in 0..=nu {
-        let mut row = Vec::with_capacity(nv + 1);
+        let mut row = Vec::new();
         for j in 0..=nv {
             row.push(euclid(nurb.cpt_mut(i, j)?));
         }
@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn a_tube_turned_over_and_a_net_over_the_axis_are_not_made() {
         let k = Kernel::default();
-        let one = |major, minor, tube, d| {
+        let one = |major, minor, tube, d: f64| {
             let from = net(&k, major, minor, tube, TorusOptions::default());
             [d, -d]
                 .iter()
