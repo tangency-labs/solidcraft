@@ -209,9 +209,14 @@ pub(crate) fn pick_held(app: &SolveApp, d: &mut Dialog, sel: &Sel) -> bool {
 /// The face place a click with `hits` would add to the dialog's first input: snapped to a sketch
 /// point as a click is when the input takes points; none when nothing there is a face.
 pub(crate) fn face_pick(app: &SolveApp, d: &Dialog, hits: &[Hit]) -> Option<Sel> {
+    face_pick_hit(app, d, hits).map(|(_, sel)| sel)
+}
+
+/// [`face_pick`] with the hit it takes, which names the sketch point it snapped to.
+pub(crate) fn face_pick_hit(app: &SolveApp, d: &Dialog, hits: &[Hit]) -> Option<(Hit, Sel)> {
     let s = &app.session;
     let snap = d.face_snap(s, hits, crate::hole_place::drops_off_face(app));
-    hits.iter().find_map(|h| d.candidate_on(s, h, snap.as_ref()).filter(|c| matches!(c, Sel::Face { .. })))
+    hits.iter().find_map(|h| d.candidate_on(s, h, snap.as_ref()).filter(|c| matches!(c, Sel::Face { .. })).map(|c| (h.clone(), c)))
 }
 
 /// A ring whose grip turns the feature about its face normal.

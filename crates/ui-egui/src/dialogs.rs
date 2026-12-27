@@ -4409,8 +4409,40 @@ fn single_profile(s: &Session, sketch: u64) -> Vec<Sel> {
 /// opened at, else a point a shown sketch shows exactly there (where a pick snapped to it).
 fn single_hole_point(app: &SolveApp, d: &Dialog, x: &Sel) -> Option<(u64, String)> {
     let Sel::Face { body, index, point } = x else { return None };
-    single_point_at(app, &d.extra, *point)
+    picked_point(d, *point)
+        .or_else(|| single_point_at(app, &d.extra, *point))
         .or_else(|| crate::hole_place::drops_off_face(app).then(|| single_point_over(app, body, *index, *point)).flatten())
+}
+
+/// The key of the sketch points a Hole dialog's face places were snapped to ([`keep_picked_point`]).
+const PICKED_POINTS: &str = "picked_points";
+
+/// Keeps which sketch point a Single hole's pick `hit` snapped the face place `sel` to: two points
+/// one above the other land on the same place of a face, so the place alone can't tell them apart
+/// (#34771).
+pub(crate) fn keep_picked_point(d: &mut Dialog, hit: &Hit, sel: &Sel) {
+    let (Kind::Hole { .. }, Hit::SketchPoint { sketch, id, .. }, Sel::Face { point, .. }) = (&d.kind, hit, sel) else { return };
+    let at = pt3(*point);
+    let mut kept: Vec<Value> = d.extra.get(PICKED_POINTS).and_then(Value::as_array).cloned().unwrap_or_default();
+    kept.retain(|k| k["point"] != at);
+    kept.push(json!({"point": at, "sketch": sketch, "id": id}));
+    d.extra.insert(PICKED_POINTS.into(), Value::Array(kept));
+}
+
+/// The sketch point the pick at `point` snapped to ([`keep_picked_point`]).
+fn picked_point(d: &Dialog, point: Vec3) -> Option<(u64, String)> {
+    let at = pt3(point);
+    let k = d.extra.get(PICKED_POINTS)?.as_array()?.iter().find(|k| k["point"] == at)?;
+    Some((k["sketch"].as_u64()?, k["id"].as_str()?.to_string()))
+}
+
+/// Whether the hole being edited was drilled onto its face from sketch point `id` (`onto_face`)
+/// and is still placed at `point`, where it opened: it stays so, also while the point happens to
+/// lie on the face.
+fn opened_onto_face(d: &Dialog, sketch: u64, id: &str, point: Vec3) -> bool {
+    d.extra
+        .get("single_point")
+        .is_some_and(|k| k["onto_face"] == json!(true) && k["point"] == pt3(point) && k["sketch"] == json!(sketch) && k["id"] == json!(id))
 }
 
 /// The shown sketch point off planar face `face` of `body` that lands on the face at `point`
@@ -4422,7 +4454,8 @@ fn single_point_over(app: &SolveApp, body: &str, face: usize, point: Vec3) -> Op
     crate::viewport::visible_sketches(app).into_iter().find_map(|sid| {
         let ss = st.sketch(sid)?;
         let shown = SnapPoints::of(&ss.sketch);
-        let p = ss.sketch.points.iter().find(|p| shown.takes(p) && drop_onto(plane, ss.plane.to_world(p.pos)).dist(point) < 1e-9)?;
+        let p =
+            ss.sketch.points.iter().find(|p| shown.takes(p) && drop_onto(plane, ss.plane.to_world(p.pos)).is_some_and(|q| q.dist(point) < 1e-9))?;
         Some((sid, p.id.clone()))
     })
 }
@@ -4571,8 +4604,8 @@ impl FaceSnap {
         for p in near {
             if near_plane(plane, *p) {
                 region.add(*p);
-            } else if drops {
-                region.add(drop_onto((origin, normal), *p));
+            } else if drops && let Some(q) = drop_onto((origin, normal), *p) {
+                region.add(q);
             }
         }
         snap.tris = tris
@@ -4601,7 +4634,7 @@ impl FaceSnap {
         }
         let p = match (near_plane(plane, p), self.drops) {
             (true, _) => p,
-            (false, true) => drop_onto((plane.0, plane.1), p),
+            (false, true) => drop_onto((plane.0, plane.1), p)?,
             (false, false) => return None,
         };
         let at = Aabb3 { min: p, max: p };
@@ -4623,8 +4656,8 @@ impl FaceSnap {
 
 /// Where `p` lands on the plane (a point of it, unit normal) moved along the normal: where a
 /// Single hole at a sketch point off its face is drilled (#34771), as `solid.hole` drills it.
-fn drop_onto((origin, normal): (Vec3, Vec3), p: Vec3) -> Vec3 {
-    p - normal * (p - origin).dot(normal)
+fn drop_onto((origin, normal): (Vec3, Vec3), p: Vec3) -> Option<Vec3> {
+    solidcraft_kernel::points::line_plane_point(&cad_values::Plane::from_normal(origin, normal)?, p, normal)
 }
 
 /// Is `p` within reach of the plane (a point of it, unit normal, reach)?
@@ -12196,7 +12229,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     let snapped = if kept.is_none() && !keep_position { single_hole_point(app, d, x) } else { None };
                     places.extend(face_point(x).map(|p| match snapped {
                         // A point off the face picks the face too, where the point lands on it.
-                        Some((sk, id)) if matches!(x, Sel::Face { point, .. } if point_off_place(s, sk, &id, *point)) => {
+                        Some((sk, id)) if matches!(x, Sel::Face { point, .. } if opened_onto_face(d, sk, &id, *point) || point_off_place(s, sk, &id, *point)) => {
                             json!({"sketch": sk, "points": [id], "single": true, "position": p})
                         }
                         Some((sk, id)) => json!({"sketch": sk, "points": [id], "single": true}),
@@ -14973,8 +15006,13 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     // A Single hole at a sketch point: picked on its face where the point is now.
                     let id = sp.ids.first().cloned().unwrap_or_default();
                     let st = crate::open_meshing::session_world(s);
-                    // A point off its face: where it lands on the face now (#34771).
-                    let dropped = if sp.onto_face { s.doc.hole_position_now(&st, &f) } else { None };
+                    // A point off its face: where it lands on the face now (#34771). When it lands
+                    // past the face, the hole's place on the face, so OK keeps both.
+                    let dropped = if sp.onto_face {
+                        Some(s.doc.hole_position_now(&st, &f).or_else(|| s.doc.hole_face_now(&st, &f)).unwrap_or(position.0))
+                    } else {
+                        None
+                    };
                     let at = dropped
                         .or_else(|| st.sketch(sp.sketch.0).and_then(|ss| ss.sketch.point_by_ref(&id).map(|p| ss.plane.to_world(p.pos))))
                         .unwrap_or(position.0);
@@ -14984,7 +15022,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         inp.items = vec![face_sel(s, at).unwrap_or(Sel::Face { body: String::new(), index: 0, point: at })];
                     }
                     d.extra.insert("direction".into(), pt_expr(direction));
-                    d.extra.insert("single_point".into(), json!({"point": pt3(at), "sketch": sp.sketch.0, "id": id}));
+                    d.extra.insert("single_point".into(), json!({"point": pt3(at), "sketch": sp.sketch.0, "id": id, "onto_face": sp.onto_face}));
                 }
                 Some(sp) => {
                     d.inputs = multiple_hole_inputs();

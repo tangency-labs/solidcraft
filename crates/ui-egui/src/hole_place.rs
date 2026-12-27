@@ -122,7 +122,7 @@ pub(crate) fn placing(app: &SolveApp) -> bool {
 }
 
 /// Does a Single hole's pick near a sketch point off the picked face take the point, where it lands
-/// on the face (the preference `hole_off_face_points` is on, #34771)?
+/// on the face (the option `hole_off_face_points` of the Hole dialog is on, #34771)?
 pub(crate) fn drops_off_face(app: &SolveApp) -> bool {
     app.preferences.hole_off_face_points
 }

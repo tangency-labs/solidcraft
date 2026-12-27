@@ -8242,7 +8242,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // further along, past the face, doesn't take them. Stored, so recomputes and
             // reopening keep the same scope.
             p["participants"] = json!([body]);
-        } else if points.is_none()
+        } else if (points.is_none() || onto_face)
             && !off_face
             && !position_in_component
             && let Some(body) = body_of_other_component_at(s, position, picked.as_deref())
@@ -8257,7 +8257,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // nothing. The body whose face was picked is drilled though hidden (picked through
             // Select Other, or hidden with the dialog open): it is the one the hole is for.
             if !shown.is_empty()
-                && points.is_none()
+                && (points.is_none() || onto_face)
                 && !position_in_component
                 && let Some(body) = hidden_body_picked_at(s, position, &shown)
             {
