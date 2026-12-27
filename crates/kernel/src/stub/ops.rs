@@ -1581,6 +1581,14 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
     refused("mutual trim")
 }
 
+/// [`mutual_trim`], saying which surface had a side left short.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_noted(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _extend: bool) -> Result<(Body, Body, [bool; 2])> {
+    refused("mutual trim")
+}
+
 /// Why Split Body by a face leaves the body whole where the face's surface can't be continued:
 /// never asked in the stub build.
 ///
@@ -2003,7 +2011,7 @@ pub fn loft_regions_shaped(_sections: &[(Plane, Region2)], _joins: &[bool], _sha
 
 /// `loft_with_rails_joined` with its shape control (#16528): `shape`'s connectors pair across
 /// the sections, and its ends leave as it says (an end angle or strength refused with rails;
-/// ends above g0 taken along one or two rails, #7830). With one or two rails, each rail's point
+/// ends above g0 taken along rails, #7830). With one or two rails, each rail's point
 /// on a section pairs with its point on the next: the rails turn the pairing of smooth sections
 /// without cutting any.
 ///

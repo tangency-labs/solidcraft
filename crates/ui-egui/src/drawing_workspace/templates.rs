@@ -4,6 +4,8 @@
 //! asks for a `.scdwgt` file with the save picker, as the engine always writes one. The menu items and `ui.start` of either command
 //! open them; `engine.execute` never does.
 
+use std::borrow::Cow;
+
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::{Drawing, Sheet, template};
 use solidcraft_engine::doc::ids;
@@ -175,7 +177,13 @@ fn answer(ui: &mut egui::Ui, drawing: &Drawing, reply: &Result<Value, String>) {
         let Some(sheet) = drawing.sheets.iter().find(|sheet| Some(sheet.id) == id) else { continue };
         let line = solidcraft_ui_text::format("ui.drawing_template.changes", &[("sheet", &sheet.name)]);
         ui_kit::text(ui, &line, ui_kit::Text::Report("drawing_template_changes", false));
-        let lost: Vec<&str> = change["lost"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|cell| cell_label(sheet, cell)).collect();
+        let lost: Vec<Cow<str>> = change["lost"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|cell| cell_label(&drawing.language, sheet, cell))
+            .collect();
         if !lost.is_empty() {
             let line = solidcraft_ui_text::format("ui.drawing_template.lost", &[("cells", &lost.join(", "))]);
             ui_kit::text(ui, &line, ui_kit::Text::Report("drawing_template_lost", false));
@@ -189,10 +197,11 @@ fn answer(ui: &mut egui::Ui, drawing: &Drawing, reply: &Result<Value, String>) {
     }
 }
 
-/// A title block cell by its label on `sheet`, else by its name.
-fn cell_label<'a>(sheet: &'a Sheet, name: &'a str) -> &'a str {
+/// A title block cell by its label on `sheet`, in the drawing's `language` as the sheet prints it,
+/// else by its name.
+fn cell_label<'a>(language: &str, sheet: &'a Sheet, name: &'a str) -> Cow<'a, str> {
     let cell = sheet.title_block.as_ref().and_then(|block| block.cells.iter().find(|cell| cell.name == name));
-    cell.and_then(|cell| cell.label.as_ref()).map_or(name, |label| label.text.as_str())
+    cell.and_then(|cell| cell.label.as_ref()).map_or(Cow::Borrowed(name), |label| solidcraft_engine::paper_words::resolve(language, &label.text))
 }
 
 /// Asks for a template file, then runs `then` with its path: only when one was picked and the same
