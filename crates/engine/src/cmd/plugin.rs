@@ -357,9 +357,16 @@ fn mesh(s: &mut Session, p: &Value) -> Result<Value> {
 /// A mesh of any size is handed over.
 pub(crate) fn shared_corners(positions: impl ExactSizeIterator<Item = [f64; 3]>, triangles: &[[u32; 3]]) -> Result<(Vec<[f64; 3]>, Vec<[u32; 3]>)> {
     let corners = positions.len();
-    let mut first: std::collections::HashMap<[u64; 3], u32> = std::collections::HashMap::with_capacity(corners);
-    let mut shared: Vec<[f64; 3]> = Vec::with_capacity(corners);
-    let mut remap: Vec<u32> = Vec::with_capacity(corners);
+    // Memory the computer cannot give for a large mesh fails this call, never the app.
+    let no_room = |_| crate::plugin::storage::out_of_memory();
+    let mut first: std::collections::HashMap<[u64; 3], u32> = std::collections::HashMap::new();
+    first.try_reserve(corners).map_err(no_room)?;
+    let mut shared: Vec<[f64; 3]> = Vec::new();
+    shared.try_reserve_exact(corners).map_err(no_room)?;
+    let mut remap: Vec<u32> = Vec::new();
+    remap.try_reserve_exact(corners).map_err(no_room)?;
+    let mut out: Vec<[u32; 3]> = Vec::new();
+    out.try_reserve_exact(triangles.len()).map_err(no_room)?;
     for p in positions {
         let next = u32::try_from(shared.len()).map_err(|_| bad("model.mesh", "mesh has too many vertices"))?;
         let index = if p.iter().all(|c| c.is_finite()) {
@@ -373,17 +380,14 @@ pub(crate) fn shared_corners(positions: impl ExactSizeIterator<Item = [f64; 3]>,
         }
         remap.push(index);
     }
-    let triangles = triangles
-        .iter()
-        .map(|t| {
-            let corner = |i: u32| usize::try_from(i).ok().and_then(|i| remap.get(i).copied());
-            match (corner(t[0]), corner(t[1]), corner(t[2])) {
-                (Some(a), Some(b), Some(c)) => Ok([a, b, c]),
-                _ => Err(bad("model.mesh", "mesh triangle names a vertex it does not have")),
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((shared, triangles))
+    for t in triangles {
+        let corner = |i: u32| usize::try_from(i).ok().and_then(|i| remap.get(i).copied());
+        let (Some(a), Some(b), Some(c)) = (corner(t[0]), corner(t[1]), corner(t[2])) else {
+            return Err(bad("model.mesh", "mesh triangle names a vertex it does not have"));
+        };
+        out.push([a, b, c]);
+    }
+    Ok((shared, out))
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {

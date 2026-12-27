@@ -1518,12 +1518,21 @@ impl PluginHost for SolidCraftHost {
         self.log_level(craft_plugin::LogLevel::Info, message);
     }
     fn log_level(&mut self, level: craft_plugin::LogLevel, message: &str) {
-        let clean: String = message.chars().filter(|c| !c.is_control()).collect();
-        if let Some(s) = self.transaction.as_mut() {
-            s.echo(format!("plugin: {clean}"));
-        }
         // A plugin logs as much as it likes; a message the computer has no memory left to keep is
         // dropped rather than aborting the app.
+        const PREFIX: &str = "plugin: ";
+        let (mut clean, mut echoed) = (String::new(), String::new());
+        if clean.try_reserve_exact(message.len()).is_err() {
+            return;
+        }
+        clean.extend(message.chars().filter(|c| !c.is_control()));
+        if let Some(s) = self.transaction.as_mut()
+            && echoed.try_reserve_exact(PREFIX.len().saturating_add(clean.len())).is_ok()
+        {
+            echoed.push_str(PREFIX);
+            echoed.push_str(&clean);
+            s.echo(echoed);
+        }
         if self.messages.try_reserve(1).is_ok() {
             self.messages.push(crate::schema::plugin::PluginMessage { level, message: clean });
         }

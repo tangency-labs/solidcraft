@@ -371,7 +371,7 @@ fn a_download_that_does_not_match_is_dropped() {
         std::fs::write(to, b"not the package").unwrap();
         Ok(())
     });
-    assert_eq!(fetch(&download, &item, &dir).err(), Some(Refusal::Checksum));
+    assert_eq!(fetch(&download, &item, &dir, &Transfer::default()).err(), Some(Refusal::Checksum));
     assert!(!dir.join("gears-1.2.0.zip").exists(), "nothing is kept");
     // Matching bytes are kept under a name made from the item, not the index's file name.
     let bytes = b"the package";
@@ -381,7 +381,7 @@ fn a_download_that_does_not_match_is_dropped() {
         std::fs::write(to, bytes).unwrap();
         Ok(())
     });
-    let (path, mut file) = fetch(&download, &good, &dir).unwrap();
+    let (path, mut file) = fetch(&download, &good, &dir, &Transfer::default()).unwrap();
     assert_eq!(path, dir.join("gears-1.2.0.zip"));
     // The handle the check read, rewound for whoever uses it.
     let mut read = Vec::new();
@@ -415,7 +415,7 @@ fn each_download_gets_a_new_private_folder() {
         let link = a.join("gears-1.2.0.zip");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let sum: String = <sha2::Sha256 as sha2::Digest>::digest(b"x").iter().map(|b| std::format!("{b:02x}")).collect();
-        assert!(matches!(open_checked(&link, &sum), Err(Refusal::Download(_))));
+        assert!(matches!(open_checked(&link, &sum, &|| false), Err(Refusal::Download(_))));
     }
     let _ = std::fs::remove_dir_all(&a);
     let _ = std::fs::remove_dir_all(&b);
@@ -461,6 +461,61 @@ fn a_parts_library_unpacks_only_parts() {
     }
     assert!(!dir.join("escape.sc").exists());
     assert!(matches!(library::install(&good, &root, "../x", "1.0.0"), Err(Refusal::BadItem(_))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A download may be any size, so it has a row with Cancel in the operations panel. Cancelled, it
+/// keeps nothing, says nothing and makes room for the next link.
+#[test]
+fn a_download_is_cancelled_from_the_operations_panel() {
+    let mut h = crate::scenario::Harness::new();
+    let ctx = egui::Context::default();
+    let item = run(signed(&index_json(&test_key().0)), "solidcraft://workshop/plugin/maker/gears", None).unwrap();
+    let written = Arc::new(std::sync::Mutex::new(None));
+    let to_file = written.clone();
+    // A download that never ends by itself.
+    h.app.services.http_download = Some(Arc::new(move |_: &str, to: &Path, progress: &dyn Fn(u64, Option<u64>) -> bool| {
+        std::fs::write(to, b"half of it").unwrap();
+        *to_file.lock().unwrap() = Some(to.to_path_buf());
+        while progress(10, None) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Err(crate::update::FetchError::Failed("stopped".into()))
+    }));
+    start_download(&mut h.app, &ctx, item);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while written.lock().unwrap().is_none() {
+        assert!(std::time::Instant::now() < until, "the download never began");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    tick(&mut h.app, &ctx);
+    h.frames(1);
+    let running = crate::operations::control(&mut h.app, &json!({})).unwrap();
+    assert!(running.to_string().contains("Downloading Gears 1.2.0"), "{running}");
+    crate::operations::control(&mut h.app, &json!({"cancel": OPERATION})).unwrap();
+    while h.app.workshop.job.is_some() {
+        assert!(std::time::Instant::now() < until, "the download still runs");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        tick(&mut h.app, &ctx);
+    }
+    let file = written.lock().unwrap().clone().unwrap();
+    assert!(!file.exists() && !file.parent().unwrap().exists(), "nothing is kept");
+    assert!(h.app.plugin_install.ask.is_none() && !crate::plugins::busy(&h.app), "and nothing is installed");
+    assert!(!h.app.status.as_ref().is_some_and(|status| status.2), "{:?}", h.app.status);
+    let ended = crate::operations::control(&mut h.app, &json!({})).unwrap()["finished"].clone();
+    assert!(ended.to_string().contains("cancelled"), "{ended}");
+}
+
+/// A library being unpacked stops too, and leaves nothing half there.
+#[test]
+fn a_cancelled_library_install_leaves_nothing() {
+    let dir = download_dir().unwrap();
+    let zip = dir.join("good.zip");
+    zip_with(&zip, &[("Fasteners/M3/bolt.sc", b"{}")], None);
+    let root = dir.join("libraries");
+    let file = std::fs::File::open(&zip).unwrap();
+    assert!(library::install_file(file, &root, "maker.lib", "1.0.0", &|| true).is_err());
+    assert_eq!(std::fs::read_dir(root.join("maker.lib")).unwrap().count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

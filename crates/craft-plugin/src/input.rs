@@ -137,7 +137,7 @@ fn scopes<'a>(schema: &'a Value, value: &Value, selection: bool, depth: usize, s
                 selected_branch(options, value, steps)?
             } else {
                 let context = CheckContext { conditions: Conditions::Ignore, selection };
-                options.iter().take(256).find(|option| check(option, value, "params", depth + 1, steps, false, context).is_ok())
+                options.iter().find(|option| check(option, value, "params", depth + 1, steps, false, context).is_ok())
             };
             if *steps > MAX_STEPS {
                 return Err(bad("params", "is nested too deeply to check"));
@@ -226,7 +226,7 @@ pub fn strict_input_schema(schema: &Value) -> Value {
         }
         for key in ["oneOf", "anyOf"] {
             if let Some(Value::Array(options)) = o.get_mut(key) {
-                for option in options.iter_mut().take(256) {
+                for option in options.iter_mut() {
                     strict(option, depth + 1, false, selection);
                 }
             }
@@ -361,7 +361,7 @@ fn check(schema: &Value, value: &Value, field: &str, depth: usize, steps: &mut u
                     matched = true;
                 }
             } else {
-                for option in options.iter().take(256) {
+                for option in options {
                     if check(option, value, field, depth + 1, steps, false, context).is_ok() {
                         matched = true;
                         break;
@@ -466,7 +466,7 @@ fn check(schema: &Value, value: &Value, field: &str, depth: usize, steps: &mut u
                     let child = CheckContext { selection: property.get("x-solidcraft-selection").is_some(), ..child };
                     if let (Some(rules), Some(options)) = (rules.fields.get(name), property.get("oneOf").and_then(Value::as_array))
                         && rules.has_choice_filter()
-                        && options.iter().take(256).enumerate().all(|(i, option)| {
+                        && options.iter().enumerate().all(|(i, option)| {
                             !rules.option_available(i, controls) || check(option, value, &field, depth + 1, steps, false, child).is_err()
                         })
                     {

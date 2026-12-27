@@ -1955,6 +1955,57 @@ fn conditional_inputs_hide_required_fields_and_reject_filtered_choices() {
     );
 }
 
+/// As many choices as a plugin offers can be picked, the last one too. Only choices with
+/// conditions of their own have a bound, and a manifest past it is refused as it is read.
+#[test]
+fn the_last_of_300_choices_can_be_picked() {
+    let options = |when: bool| -> Vec<Value> {
+        (0..300)
+            .map(|i| {
+                let mut option = json!({"const": format!("c{i}")});
+                if when {
+                    option["x-solidcraft-when"] = json!({"field":"on","eq":true});
+                }
+                option
+            })
+            .collect()
+    };
+    for (key, when) in [("oneOf", false), ("anyOf", false), ("oneOf", true)] {
+        let schema = json!({"type":"object","properties":{"on":{"type":"boolean"},"pick":{"type":"string",key:options(when)}}});
+        let last = json!({"on":true,"pick":"c299"});
+        assert_eq!(check_input(&schema, &last), Ok(()), "{key} {when}");
+        assert_eq!(prepare_input(&schema, &last).unwrap(), last, "{key} {when}");
+        let error = check_input(&schema, &json!({"on":true,"pick":"c300"})).unwrap_err();
+        assert!(matches!(error, HostError::InvalidInput { field, .. } if field == "params.pick"), "{key} {when}");
+    }
+    let branches = |count: usize| -> Value {
+        let options: Vec<Value> = (0..count)
+            .map(|i| {
+                json!({"type":"object","required":["kind"],"properties":{
+                    "kind":{"const":i},"mode":{"type":"boolean"},"depth":{"type":"number","x-solidcraft-visible-when":{"field":"mode","eq":true}}
+                }})
+            })
+            .collect();
+        json!({"type":"object","additionalProperties":true,"oneOf":options})
+    };
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":branches(150)}]);
+    let read = parse_manifest(value.to_string().as_bytes(), "sample").unwrap();
+    let schema = &read.runtime.unwrap().entries[0].input_schema;
+    assert_eq!(check_input(schema, &json!({"kind":149,"mode":true,"depth":2})), Ok(()));
+    value["runtime"]["entries"][0]["input_schema"] = branches(2000);
+    let error = parse_manifest(value.to_string().as_bytes(), "sample").unwrap_err().to_string();
+    assert!(error.contains("too large"), "{error}");
+    // A branch may be chosen by any of 300 values.
+    let kinds: Vec<u32> = (0..300).collect();
+    let by_list = json!({"type":"object","additionalProperties":true,"oneOf":[
+        {"type":"object","required":["kind"],"properties":{"kind":{"enum":kinds},"mode":{"type":"boolean"},
+            "depth":{"type":"number","x-solidcraft-visible-when":{"field":"mode","eq":true}}}},
+        {"type":"object","required":["kind"],"properties":{"kind":{"const":"other"}}}
+    ]});
+    assert_eq!(check_input(&by_list, &json!({"kind":299,"mode":true,"depth":2})), Ok(()));
+}
+
 #[test]
 fn plain_object_scopes_skip_the_conditional_property_limit() {
     let mut properties: serde_json::Map<String, Value> = (0..1025).map(|i| (format!("p{i}"), json!({"type":"boolean"}))).collect();

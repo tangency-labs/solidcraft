@@ -193,6 +193,72 @@ impl From<solidcraft_format::FormatError> for IoError {
 pub(crate) const DRAWING_NOT_A_DESIGN: &str =
     "this file is a SolidCraft drawing, not a design: give it a .scdwg name and open that (the design it draws opens with it)";
 
+/// The longest name of a part: the ZIP writer wants it and its 30 byte header below 65,535 bytes.
+const MAX_PART_NAME: usize = 65_504;
+
+/// Whether the design file of `doc` can hold `data` as its plugin data once plugin `id` has stored
+/// its file `path`, or why not. Asked when a plugin stores a file, so that the next save never
+/// fails on it. These are the file's own bounds, not a budget: the length of a part's name, and the
+/// number of parts, with the ones the design has beside its plugin data.
+///
+/// # Errors
+/// What the plugin can do instead, in words.
+pub fn plugin_file_fits(
+    doc: &Document,
+    data: &std::collections::BTreeMap<String, solidcraft_doc::blob::Blob>,
+    path: &str,
+    id: &str,
+) -> std::result::Result<(), String> {
+    let longest = MAX_PART_NAME.saturating_sub(solidcraft_doc::plugin_data::PREFIX.len() + id.len() + 1);
+    if path.len() > longest {
+        return Err(format!("the file name is {} bytes long, and a design file cannot hold one over {longest}: use a shorter name", path.len()));
+    }
+    // Fewer files than before, or as many, is always an improvement or no change.
+    if data.len() <= doc.plugin_data.len() {
+        return Ok(());
+    }
+    let free = MAX_ENTRIES.saturating_sub(data.len());
+    if most_other_parts(doc) <= free || other_parts(doc).is_some_and(|parts| parts.saturating_add(OPTIONAL_PARTS) <= free) {
+        return Ok(());
+    }
+    Err(format!("the design has no room for one more file: a design file holds at most {MAX_ENTRIES} parts. Keep several small files in one"))
+}
+
+/// The parts a save may add that a design does not say: the signature, the model cache, the
+/// preview and the thumbnail.
+const OPTIONAL_PARTS: usize = 16;
+
+/// At least as many parts as a save of `doc` writes beside its plugin data. Equal payloads share a
+/// part, so it can be fewer.
+fn most_other_parts(doc: &Document) -> usize {
+    let features = doc.features.iter().map(|feature| match &feature.kind {
+        FeatureKind::Import { .. } => 2,
+        FeatureKind::MeshImport { meshes, .. } => meshes.len(),
+        _ => 0,
+    });
+    // `document.json` and `container.json`, then the parts named here. A drawing has its record.
+    let drawings = doc.drawings.iter().map(|d| 1 + d.images.len() + d.newer_file.iter().flat_map(|file| file.part_names()).count());
+    features
+        .chain(drawings)
+        .sum::<usize>()
+        .saturating_add(doc.canvases.len())
+        .saturating_add(doc.point_clouds.len().saturating_mul(2))
+        .saturating_add(doc.render.resources.len())
+        .saturating_add(doc.render.texture_resources.len())
+        .saturating_add(doc.newer_file.as_ref().map_or(0, |file| file.parts.len()))
+        .saturating_add(doc.markup_images.len())
+        .saturating_add(2 + OPTIONAL_PARTS)
+}
+
+/// The parts of `doc` beside its plugin data, counted by writing them: for a design with so many
+/// payloads that it matters which of them are equal.
+fn other_parts(doc: &Document) -> Option<usize> {
+    let mut bare = doc.clone();
+    bare.plugin_data = Default::default();
+    let bytes = write_design_container(&bare).ok()?;
+    zip::ZipArchive::new(Cursor::new(bytes)).ok().map(|archive| archive.len())
+}
+
 /// Detect the package signature independently of the file name.
 pub fn is_design_container(bytes: &[u8]) -> bool {
     solidcraft_format::container::is_container(bytes)

@@ -33,6 +33,23 @@ fn edit_form_prefill_validates_fields_and_programmatic_open_is_refused() {
 }
 
 #[test]
+fn a_form_takes_300_fields_and_the_last_of_300_choices() {
+    let s = Session::default();
+    let options: Vec<Value> = (0..300).map(|i| json!({"const": i})).collect();
+    let mut properties: serde_json::Map<String, Value> = (0..299).map(|i| (format!("f{i}"), json!({"type":"number","maximum":10}))).collect();
+    properties.insert("pick".into(), json!({"oneOf":options}));
+    let schema = json!({"type":"object","properties":properties});
+    let mut values: serde_json::Map<String, Value> = (0..299).map(|i| (format!("f{i}"), json!(1))).collect();
+    values.insert("pick".into(), json!(299));
+    assert!(form_errors(&s, &schema, &json!(values)).is_empty(), "{:?}", form_errors(&s, &schema, &json!(values)));
+    values.insert("f298".into(), json!(11));
+    values.insert("pick".into(), json!(300));
+    let errors = form_errors(&s, &schema, &json!(values));
+    assert!(errors.contains_key("pick"), "{errors:?}");
+    assert!(errors.keys().all(|key| key == "pick" || key == "f298"), "{errors:?}");
+}
+
+#[test]
 fn edit_form_prefill_uses_visible_controllers_and_reports_condition_errors() {
     let s = Session::default();
     let mut schema = json!({"type":"object","required":["secret"],"properties":{
@@ -5411,6 +5428,67 @@ fn shared_corners_count_both_zeros_as_one_point_and_never_share_what_is_not_fini
     assert_eq!(triangles, vec![[0, 0, 3], [1, 2, 3]]);
     assert_eq!(positions[0], [0., 1., 0.]);
     assert!(crate::cmd::plugin_shared_corners(corners.into_iter(), &[[0, 1, 5]]).is_err(), "a corner it does not have");
+}
+
+/// A copy the computer has no memory for fails the plugin's call as `exhausted`; it used to end the app.
+#[test]
+fn copies_too_large_for_the_memory_fail_the_call() {
+    /// Says it holds more corners than any memory can.
+    struct Endless;
+    impl Iterator for Endless {
+        type Item = [f64; 3];
+        fn next(&mut self) -> Option<[f64; 3]> {
+            None
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (usize::MAX, Some(usize::MAX))
+        }
+    }
+    impl ExactSizeIterator for Endless {}
+    let error = crate::cmd::plugin_shared_corners(Endless, &[]).unwrap_err();
+    assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit, .. }) if limit == "memory_mib"), "{error}");
+    let error = storage::buffer(usize::MAX).unwrap_err();
+    assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit, .. }) if limit == "memory_mib"), "{error}");
+    assert!(storage::buffer(5).unwrap().capacity() >= 5);
+}
+
+/// What a plugin stores must fit in the design's file: a file it cannot hold is refused as the
+/// plugin stores it, and the design is saved and opened as before.
+#[test]
+fn stored_files_always_fit_in_the_saved_design() {
+    let caller = storage::StorageCaller { id: "gears".into(), name: "Gears".into(), version: "1".into(), data_format: 1 };
+    let mut s = Session::default();
+    s.plugin_state.storage_caller = Some(caller);
+    let reopened = |s: &Session| solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap().plugin_data;
+
+    let error = storage::write_blob(&mut s, &"n".repeat(70_000), &[1], false, false).unwrap_err().to_string();
+    assert!(error.contains("use a shorter name"), "{error}");
+    assert!(s.doc.plugin_data.is_empty());
+    // The longest name the file can hold, with `plugins/gears/blobs/` before it.
+    let longest = "n".repeat(65_504 - "plugins/gears/blobs/".len());
+    storage::write_blob(&mut s, &longest, &[1], false, false).unwrap();
+    assert!(storage::write_blob(&mut s, &format!("{longest}n"), &[1], false, false).is_err());
+    assert_eq!(reopened(&s), s.doc.plugin_data);
+
+    // A design nearly full of files: the plugin adds more until one is refused.
+    for i in 0..65_500 {
+        s.doc_mut().plugin_data.insert(format!("gears/blobs/f{i}"), (&[1_u8]).into());
+    }
+    let mut refused = None;
+    for i in 0..100 {
+        if let Err(error) = storage::write_blob(&mut s, &format!("g{i}"), &[2], false, false) {
+            refused = Some((i, error.to_string()));
+            break;
+        }
+    }
+    let (at, why) = refused.expect("a design file holds no more than 65,534 parts");
+    assert!(at > 0 && why.contains("no room for one more file"), "{at}: {why}");
+    // A file it has can still change, go away and make room for another.
+    storage::write_blob(&mut s, "f1", &[3, 4], false, false).unwrap();
+    storage::write_blob(&mut s, "f1", &[5], true, false).unwrap();
+    s.execute("storage.delete_blob", &json!({"name":"f2"})).unwrap();
+    storage::write_blob(&mut s, "instead", &[6], false, false).unwrap();
+    assert_eq!(reopened(&s), s.doc.plugin_data);
 }
 
 #[test]

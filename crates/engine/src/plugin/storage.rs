@@ -127,6 +127,8 @@ pub(crate) fn put_replacing(s: &mut Session, caller: &StorageCaller, path: &str,
     }
     match bytes {
         Some(bytes) => {
+            // The copy the design keeps is made only when there is memory for it.
+            drop(buffer(bytes.len())?);
             data.insert(key, bytes.into());
         }
         None => {
@@ -134,6 +136,10 @@ pub(crate) fn put_replacing(s: &mut Session, caller: &StorageCaller, path: &str,
         }
     }
     data.insert(meta_key, meta.into());
+    if bytes.is_some() {
+        // What a design file cannot hold is said to the plugin now, not to the user at the next save.
+        solidcraft_io::plugin_file_fits(&s.doc, &data, path, &caller.id).map_err(|why| crate::params::bad("storage", why))?;
+    }
     s.doc_mut().plugin_data = data;
     Ok(())
 }
@@ -182,10 +188,26 @@ pub struct BlobBytes {
 }
 
 /// `len` bytes of `bytes` from `offset`; none past the end.
-fn part_of(bytes: &[u8], offset: u64, len: u32) -> Vec<u8> {
+fn part_of(bytes: &[u8], offset: u64, len: u32) -> Result<Vec<u8>> {
     let start = usize::try_from(offset).unwrap_or(usize::MAX).min(bytes.len());
     let end = start.saturating_add(len as usize).min(bytes.len());
-    bytes.get(start..end).unwrap_or_default().to_vec()
+    let part = bytes.get(start..end).unwrap_or_default();
+    let mut out = buffer(part.len())?;
+    out.extend_from_slice(part);
+    Ok(out)
+}
+
+/// An empty buffer with room for `len` bytes. Memory the computer cannot give fails the plugin's
+/// call, never the app.
+pub(crate) fn buffer(len: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| out_of_memory())?;
+    Ok(out)
+}
+
+/// What a plugin's call gets when the computer has no memory left for what it asked.
+pub(crate) fn out_of_memory() -> HostError {
+    HostError::Exhausted { limit: "memory_mib".into(), allowed: craft_plugin::MAX_MEMORY_MIB as u64 }
 }
 
 fn check_len(cmd: &str, len: u32) -> Result<()> {
@@ -194,16 +216,15 @@ fn check_len(cmd: &str, len: u32) -> Result<()> {
 
 /// Writes the running plugin's file `name` from its bytes, as they are (the `storage` interface's
 /// `put-blob`): a cache file when `cache`; `append` adds them to its end. One name is one file, so
-/// writing it as the other kind moves it, checked with every limit before anything changes. The
-/// file's size.
+/// writing it as the other kind moves it. A file the design could not be saved with, or that there
+/// is no memory for, changes nothing. The file's size.
 pub(crate) fn write_blob(s: &mut Session, name: &str, data: &[u8], cache: bool, append: bool) -> Result<u64> {
     let caller = writer(s)?;
     let path = format!("{}{name}", if cache { CACHE } else { BLOBS });
-    let mut bytes = if append {
-        blob_path(&s.doc, &caller.id, name).and_then(|(path, _)| blob(&s.doc, &caller.id, &path)).map(<[u8]>::to_vec).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let kept =
+        if append { blob_path(&s.doc, &caller.id, name).and_then(|(path, _)| blob(&s.doc, &caller.id, &path)) } else { None }.unwrap_or_default();
+    let mut bytes = buffer(kept.len().saturating_add(data.len()))?;
+    bytes.extend_from_slice(kept);
     bytes.extend_from_slice(data);
     let other = format!("{}{name}", if cache { BLOBS } else { CACHE });
     put_replacing(s, &caller, &path, Some(&bytes), Some(&other))?;
@@ -217,7 +238,7 @@ pub(crate) fn read_blob(s: &Session, plugin: Option<&str>, name: &str, offset: u
     check_len(CMD, len)?;
     let (path, cache) = blob_path(&s.doc, &id, name).ok_or_else(|| crate::params::bad(CMD, format!("{id} keeps no file named {name}")))?;
     let bytes = blob(&s.doc, &id, &path).unwrap_or_default();
-    Ok(BlobBytes { data: part_of(bytes, offset, len), cache, bytes: bytes.len() as u64 })
+    Ok(BlobBytes { data: part_of(bytes, offset, len)?, cache, bytes: bytes.len() as u64 })
 }
 
 /// Up to `len` bytes of a plugin's main document, its saved JSON, from `offset`, and its whole
@@ -227,7 +248,7 @@ pub(crate) fn read_document(s: &Session, plugin: Option<&str>, offset: u64, len:
     let id = reader(s, CMD, plugin)?;
     check_len(CMD, len)?;
     let bytes = blob(&s.doc, &id, DATA).unwrap_or_default();
-    Ok((part_of(bytes, offset, len), bytes.len() as u64))
+    Ok((part_of(bytes, offset, len)?, bytes.len() as u64))
 }
 
 /// The bytes of one of a plugin's files, by its full name (`blobs/<name>` or `cache/<name>`).

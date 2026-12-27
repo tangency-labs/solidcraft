@@ -120,6 +120,8 @@ enum Cancel {
     DrawingCheck,
     /// A plugin package being downloaded, read or installed.
     PluginPackage,
+    /// A Workshop item being downloaded.
+    WorkshopDownload,
     /// Opening a feature's editor.
     FeatureEdit,
     /// An agent's command.
@@ -273,6 +275,15 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     }
     if let Some((key, command, cancelling, can_stop)) = crate::plugins::operation(app) {
         rows.push(Row { cancelling, cancel: can_stop.then_some(Cancel::PluginPackage), ..Row::new(key, command_name(command)) });
+    }
+    if let Some(download) = crate::workshop::operation(app) {
+        rows.push(Row {
+            steps: Some(download.steps),
+            percent: true,
+            cancelling: download.cancelling,
+            cancel: Some(Cancel::WorkshopDownload),
+            ..Row::new(download.key.into(), tr!(app, "workshop.downloading", name = &download.label))
+        });
     }
     if let Some(saving) = &app.saving {
         let command = saving.command();
@@ -553,6 +564,12 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // It stops at its next check and installs nothing; its own end says so.
         Cancel::PluginPackage => {
             if !crate::plugins::cancel_job(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        // It stops at its next check and keeps nothing.
+        Cancel::WorkshopDownload => {
+            if !crate::workshop::cancel_download(app) {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }

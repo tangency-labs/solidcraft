@@ -22,7 +22,8 @@ pub const PREFIX: &str = "plugins/";
 
 /// A plugin data key, `<plugin-id>/<path>`: a plugin id (lowercase letters, digits and inner
 /// hyphens), then a relative path of plain names (letters, digits, `.`, `_`, `-`; none starting
-/// with `.`). A design holds any number of them, of any length. Keys are never paths on disk.
+/// with `.`). Keys are never paths on disk. How long one may be, and how many a design holds, is what
+/// its file can say (`solidcraft_io::plugin_file_fits`).
 pub fn valid_key(key: &str) -> bool {
     let Some((id, path)) = key.split_once('/') else { return false };
     let id_ok =

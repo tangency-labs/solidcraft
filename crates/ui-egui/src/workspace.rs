@@ -1788,8 +1788,8 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         crate::plugin_workspaces::discovered(&mut h.app, &[workspace_plugin()]);
         enter(&mut h.app, "plugin:manufacture/cam").unwrap();
-        let reply = crate::plugin_workspaces::hook_reply_channel(&mut h.app, "plugin:manufacture/cam");
         enter(&mut h.app, "design").unwrap();
+        let reply = crate::plugin_workspaces::hook_reply_channel(&mut h.app, "plugin:manufacture/cam");
         h.app.set_status("After leaving", false);
         let status = h.app.status.clone();
         reply.send(Err("exit hook failed".into())).unwrap();
@@ -1799,6 +1799,97 @@ mod tests {
         assert_eq!(h.app.status, status, "an inactive workspace reports to Messages without replacing the current status");
         let message = h.app.messages.iter().next_back().unwrap();
         assert!(message.error && message.text.contains("plugin:manufacture/cam") && message.text.contains("exit hook failed"));
+    }
+
+    /// A hook has no time limit: leaving its workspace is what ends one that never finishes, also
+    /// when the workspace has no hook of its own for leaving.
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn leaving_a_workspace_ends_its_endless_enter_hook() {
+        // The UI fixture's description of itself with one workspace: `cam`, on_enter `make`, no on_exit.
+        const DESCRIPTION: &str = concat!(
+            r#"(data (i32.const 3000) "\01\00\00\00\1c\0c\00\00\01\00\00\00\88\13\00\00\01\00\00\00")"#,
+            r#"(data (i32.const 5000) "\ec\13\00\00\03\00\00\00\f8\13\00\00\09\00\00\00\04\14\00\00\06\00\00\00\14\14\00\00\01\00\00\00"#,
+            r#"\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\28\14\00\00\01\00\00\00"#,
+            r#"\01\00\00\00\32\14\00\00\04\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00")"#,
+            r#"(data (i32.const 5100) "cam")(data (i32.const 5112) "Machining")(data (i32.const 5124) "wrench")(data (i32.const 5140) "\00")"#,
+            r#"(data (i32.const 5144) "browser")(data (i32.const 5160) "\18\14\00\00\07\00\00\00")(data (i32.const 5170) "make")"#,
+        );
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("manufacture");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+        let (empty, call) =
+            (r#"(data (i32.const 3000) "\01\00\00\00\1c\0c\00\00\01\00\00\00\00\00\00\00\00\00\00\00")"#, "      call $box\n      i32.const 6016");
+        let fixture = include_str!("../../craft-plugin-wasm/src/ui_fixture.wat");
+        assert!(fixture.contains(empty) && fixture.contains(call));
+        let endless = fixture
+            .replacen(empty, DESCRIPTION, 1)
+            .replacen(call, "      (loop $forever br $forever)\n      i32.const 6016", 1)
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("__COMMAND__", "inspect.measure")
+            .replace("__COMMAND_LEN__", "15")
+            .replace("__ARGS__", "{}")
+            .replace("__ARGS_LEN__", "2");
+        std::fs::write(dir.join("plugin.wasm"), wat::parse_str(endless).unwrap()).unwrap();
+        let manifest = json!({
+            "id":"manufacture", "name":"Manufacture", "version":"1", "capabilities":["commands@0.2", "ui@0.1"],
+            "runtime":{"module":"plugin.wasm", "commands":["inspect.measure"],
+                "entries":[{"name":"make", "effect":"read", "input_schema":{"type":"object", "properties":{"workspace":{"type":"string"}}}}],
+                "ui":{"ui_version":1, "panels":[{"id":"jobs", "title":"Jobs", "zones":["bottom"], "layout":{"root":0, "nodes":[{"widget":{"table":{
+                    "bind":"/jobs", "row_id":"id", "columns":[{"key":"state", "label":"state", "unit":null}], "select":"single", "on_select":"make", "on_edit":"make"
+                }}}]}}], "workspaces":[{
+                    "id":"cam", "name":"Machining", "icon":"wrench", "applies_to":["part"],
+                    "ribbon":[], "panels":[], "builtin_panels":["browser"], "on_enter":"make"
+                }]}}
+        });
+        std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+        let mut plugin = workspace_plugin();
+        plugin.path = dir.to_string_lossy().into_owned();
+        plugin.approval = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap()["approval"].as_str().unwrap().to_owned();
+        plugin.declarations =
+            solidcraft_engine::plugin::parse_manifest(manifest.to_string().as_bytes(), "manufacture").unwrap().runtime.unwrap().ui.unwrap();
+        crate::plugin_workspaces::discovered(&mut h.app, &[plugin]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        crate::plugin_workspaces::tick(&mut h.app, &h.ctx);
+        let hook = crate::plugin_workspaces::hook_progress(&h.app).expect("the enter hook runs");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        crate::plugin_workspaces::poll_hook(&mut h.app);
+        assert!(crate::plugin_workspaces::hook_running(&h.app) && !hook.is_cancelled(), "nothing else ends it: {:?}", h.app.status);
+
+        enter(&mut h.app, "design").unwrap();
+        assert!(hook.is_cancelled());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::plugin_workspaces::hook_running(&h.app) {
+            assert!(std::time::Instant::now() < until, "the hook still runs after its workspace was left");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            crate::plugin_workspaces::poll_hook(&mut h.app);
+        }
+        assert!(!h.app.messages.iter().any(|message| message.error), "ending it is no failure");
+    }
+
+    /// A listener has no time limit either. One whose plugin the user leaves is cancelled.
+    #[test]
+    fn leaving_a_plugin_workspace_cancels_its_design_listener() {
+        let mut h = crate::scenario::Harness::new();
+        crate::plugin_workspaces::discovered(&mut h.app, &[workspace_plugin()]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        h.app.now = 1.0;
+        crate::plugin_events::observe(&mut h.app);
+        h.app.now = 1.11;
+        let (_running, done) = std::sync::mpsc::channel();
+        crate::plugin_events::tick_with_spawner_for_test(&mut h.app, &h.ctx, |scratch, _| {
+            assert!(scratch.plugin_state.listener_open_plugins.unwrap().contains("manufacture"));
+            Some(done)
+        });
+        let listener = crate::plugin_events::progress(&h.app).unwrap();
+        h.app.now = 1.2;
+        crate::plugin_events::tick_with_spawner_for_test(&mut h.app, &h.ctx, |_, _| None);
+        assert!(!listener.is_cancelled(), "it goes on while its plugin is shown");
+        enter(&mut h.app, "design").unwrap();
+        crate::plugin_events::tick_with_spawner_for_test(&mut h.app, &h.ctx, |_, _| None);
+        assert!(listener.is_cancelled());
     }
 
     #[test]

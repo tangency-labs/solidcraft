@@ -26,10 +26,6 @@ pub fn form_errors(session: &Session, schema: &Value, params: &Value) -> BTreeMa
         }
     };
     let properties = schema.get("properties").and_then(Value::as_object);
-    if values.len() > 256 || properties.is_some_and(|p| p.len() > 256) {
-        errors.insert("params".into(), invalid("at most 256 form fields".into()));
-        return errors;
-    }
     // Applicable root alternatives can constrain fields absent from root properties. Keep
     // their errors alongside the individual field checks, using the top-level field key.
     if let Err(error) = check_input(schema, params) {

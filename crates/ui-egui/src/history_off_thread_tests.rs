@@ -2538,6 +2538,64 @@ fn design_notifications_run_on_the_command_worker_and_return_panel_data() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A listener has no time limit. Switching its plugin off, or taking its approval back, ends one
+/// that never finishes, and leaves no failure behind.
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn switching_a_plugin_off_or_revoking_it_ends_its_endless_listener() {
+    let root = plugin_package_for_worker_test("endless-listener");
+    let dir = root.join("sample");
+    let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+    let endless = include_str!("plugin_fixture.wat")
+        .replace("PLUGIN_PACKAGE", package)
+        .replace("PLUGIN_VERSION", version)
+        .replace("i32.const 0\n    )\n    (data", "(loop $forever br $forever)\n      i32.const 0\n    )\n    (data");
+    std::fs::write(dir.join("plugin.wasm"), wat::parse_str(endless).unwrap()).unwrap();
+    let manifest = json!({
+        "id":"sample","name":"Worker sample","version":"1","capabilities":["commands@0.1","design@0.1"],
+        "runtime":{"module":"plugin.wasm","entries":[{"name":"refresh","effect":"read"}],"commands":[],
+            "listeners":[{"entry":"refresh","on":["design.changed"]}]}
+    });
+    std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+    for revoke in [false, true] {
+        let mut h = Harness::new();
+        let inspected = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap();
+        let grants = solidcraft_engine::plugin::Grants { package_hash: Some(inspected["approval"].as_str().unwrap().into()), ..Default::default() };
+        h.app.preferences.plugin_grants.insert("sample".into(), grants);
+        h.app.now = 1.0;
+        crate::plugin_events::observe(&mut h.app);
+        h.app.now = 1.11;
+        crate::plugin_events::tick(&mut h.app, &h.ctx);
+        let listener = crate::plugin_events::progress(&h.app).expect("the listener runs");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        h.app.now = 1.12;
+        crate::plugin_events::tick(&mut h.app, &h.ctx);
+        assert!(crate::plugin_events::progress(&h.app).is_some_and(|p| std::sync::Arc::ptr_eq(&p, &listener)) && !listener.is_cancelled());
+
+        if revoke {
+            h.app.preferences.plugin_grants.remove("sample");
+        } else {
+            h.app.preferences.disabled_plugins.insert("sample".into());
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::plugin_events::progress(&h.app).is_some_and(|p| std::sync::Arc::ptr_eq(&p, &listener)) {
+            assert!(std::time::Instant::now() < until, "revoke {revoke}: the listener still runs");
+            crate::plugin_events::tick(&mut h.app, &h.ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(listener.is_cancelled(), "revoke {revoke}");
+        assert!(h.app.session.plugin_state.listener_failures.is_empty(), "{:?}", h.app.session.plugin_state.listener_failures);
+        // The change is asked again of the plugins that still listen: none here, so it comes to rest.
+        for step in 1..=5 {
+            h.app.now = 2.0 + f64::from(step);
+            crate::plugin_events::tick(&mut h.app, &h.ctx);
+            crate::plugin_events::drain(&mut h.app).unwrap();
+        }
+        assert!(h.app.plugins.events.take_due(100.0).is_none(), "revoke {revoke}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A listener's time limit is the wall clock in the app, so a busy machine counts against it. In
 /// these tests the harness stops that clock, and the stopped clock goes with the call to the
 /// worker that runs it: the worker's session reads it, and a listener with a 1 ms limit returns its

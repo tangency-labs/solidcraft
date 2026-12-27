@@ -310,6 +310,10 @@ fn app_error(key: &str) -> String {
 }
 
 fn queue_hook(app: &mut SolveApp, workspace: Workspace, entering: bool) {
+    // The switch supersedes the hook still running, also when no hook of its own follows it.
+    if let Some(running) = &app.plugin_workspaces.running {
+        running.progress.cancel();
+    }
     let hook = if entering { &workspace.spec.on_enter } else { &workspace.spec.on_exit };
     if hook.is_none() {
         return;
@@ -369,6 +373,12 @@ pub(crate) fn hook_reply_channel(app: &mut SolveApp, workspace: &str) -> std::sy
     app.plugin_workspaces.running =
         Some(RunningHook { workspace: workspace.to_owned(), document: HookDocument::current(app), receiver, progress: Default::default() });
     sender
+}
+
+/// The running hook's Cancel, which outlives the hook.
+#[cfg(test)]
+pub(crate) fn hook_progress(app: &SolveApp) -> Option<std::sync::Arc<solidcraft_engine::doc::progress::Progress>> {
+    app.plugin_workspaces.running.as_ref().map(|running| running.progress.clone())
 }
 
 #[cfg(test)]

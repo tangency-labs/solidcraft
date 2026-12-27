@@ -79,7 +79,56 @@ enum Job {
     Download {
         item: Box<Resolved>,
         done: Receiver<Result<(PathBuf, Option<Seen>), Refusal>>,
+        transfer: Arc<Transfer>,
     },
+}
+
+/// A running download, as its worker and the operations panel share it.
+#[derive(Default)]
+pub(crate) struct Transfer {
+    cancelled: std::sync::atomic::AtomicBool,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+impl Transfer {
+    fn cancel(&self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The download's row in the operations panel.
+const OPERATION: &str = "workshop:download";
+
+/// The running download as the operations panel shows it.
+pub(crate) struct Operation {
+    pub key: &'static str,
+    pub label: String,
+    /// Bytes read of how many.
+    pub steps: (usize, usize),
+    pub cancelling: bool,
+}
+
+pub(crate) fn operation(app: &SolveApp) -> Option<Operation> {
+    let Some(Job::Download { item, transfer, .. }) = &app.workshop.job else { return None };
+    let bytes = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    let read = transfer.bytes.load(std::sync::atomic::Ordering::Relaxed).min(item.file.size);
+    Some(Operation {
+        key: OPERATION,
+        label: std::format!("{} {}", item.name, item.version),
+        steps: (bytes(read), bytes(item.file.size)),
+        cancelling: transfer.is_cancelled(),
+    })
+}
+
+/// Cancels the running download; it stops at its next check and nothing of it is kept. `false`
+/// when none runs.
+pub(crate) fn cancel_download(app: &SolveApp) -> bool {
+    let Some(Job::Download { transfer, .. }) = &app.workshop.job else { return false };
+    transfer.cancel();
+    true
 }
 
 /// Whether this build opens Workshop links: the desktop app, with its network services.
@@ -167,12 +216,21 @@ fn download_name(item: &Resolved) -> String {
 /// Download `item`'s file into `dir` (a fresh folder from [`download_dir`]) and check its size
 /// and sha256 through one open handle; nothing is kept on failure. Gives the path and that handle,
 /// rewound, so a parts library unpacks from the very file that was checked.
-pub(crate) fn fetch(download: &crate::update::install::HttpDownload, item: &Resolved, dir: &Path) -> Result<(PathBuf, std::fs::File), Refusal> {
+pub(crate) fn fetch(
+    download: &crate::update::install::HttpDownload,
+    item: &Resolved,
+    dir: &Path,
+    transfer: &Transfer,
+) -> Result<(PathBuf, std::fs::File), Refusal> {
     let path = dir.join(download_name(item));
     let limit = item.file.size;
-    let checked = download(&item.file.url, &path, &|done, _| done <= limit)
+    let on = |done, _| {
+        transfer.bytes.store(done, std::sync::atomic::Ordering::Relaxed);
+        done <= limit && !transfer.is_cancelled()
+    };
+    let checked = download(&item.file.url, &path, &on)
         .map_err(|e| Refusal::Download(e.to_string()))
-        .and_then(|()| open_checked(&path, &item.file.sha256));
+        .and_then(|()| open_checked(&path, &item.file.sha256, &|| transfer.is_cancelled()));
     match checked {
         Ok(file) => Ok((path, file)),
         Err(error) => {
@@ -183,8 +241,8 @@ pub(crate) fn fetch(download: &crate::update::install::HttpDownload, item: &Reso
 }
 
 /// Open the plain file at `path` (not a link) and check its sha256 through that handle; the file
-/// is made read-only and the handle is rewound for its reader.
-fn open_checked(path: &Path, sha256: &str) -> Result<std::fs::File, Refusal> {
+/// is made read-only and the handle is rewound for its reader. Stops once `cancelled`.
+fn open_checked(path: &Path, sha256: &str, cancelled: &dyn Fn() -> bool) -> Result<std::fs::File, Refusal> {
     use std::io::{Read, Seek};
     let fail = |e: std::io::Error| Refusal::Download(e.to_string());
     if !std::fs::symlink_metadata(path).map_err(fail)?.file_type().is_file() {
@@ -197,6 +255,9 @@ fn open_checked(path: &Path, sha256: &str) -> Result<std::fs::File, Refusal> {
     let mut hash = <sha2::Sha256 as sha2::Digest>::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
+        if cancelled() {
+            return Err(Refusal::Download("cancelled".into()));
+        }
         let n = file.read(&mut buf).map_err(fail)?;
         if n == 0 {
             break;
@@ -408,8 +469,17 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
                 ctx.request_repaint();
             }
         },
-        Job::Download { item, done } => match done.try_recv() {
-            Err(TryRecvError::Empty) => app.workshop.job = Some(Job::Download { item, done }),
+        Job::Download { item, done, transfer } => match done.try_recv() {
+            Err(TryRecvError::Empty) => app.workshop.job = Some(Job::Download { item, done, transfer }),
+            // A library that is in place already is shown: there is nothing left to cancel.
+            Ok(result) if transfer.is_cancelled() && !(item.kind == Kind::Part && result.is_ok()) => {
+                if let Ok((path, _)) = result {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = path.parent().map(std::fs::remove_dir);
+                }
+                app.set_status(String::new(), false);
+                crate::operations::ended(app, OPERATION, crate::operations::Outcome::Cancelled);
+            }
             Err(TryRecvError::Disconnected) => refuse(app, &Refusal::Download("the download stopped".into())),
             Ok(Err(refusal)) => refuse(app, &refusal),
             Ok(Ok((path, checked))) => downloaded(app, &item, &path, checked.as_ref()),
@@ -449,13 +519,15 @@ fn start_download(app: &mut SolveApp, ctx: &egui::Context, item: Resolved) {
     let (send, done) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     let worker = item.clone();
+    let transfer = Arc::new(Transfer::default());
+    let on = transfer.clone();
     let spawned = std::thread::Builder::new().name("workshop-download".into()).spawn(move || {
         let result = download_dir().and_then(|dir| {
-            let fetched = fetch(&download, &worker, &dir);
+            let fetched = fetch(&download, &worker, &dir, &on);
             let result = fetched.and_then(|(path, file)| match worker.kind {
                 Kind::Part => {
                     let root = library_root.ok_or_else(|| Refusal::Download("no data folder".into()))?;
-                    let folder = library::install_file(file, &root, &worker.id, &worker.version.to_string());
+                    let folder = library::install_file(file, &root, &worker.id, &worker.version.to_string(), &|| on.is_cancelled());
                     let _ = std::fs::remove_file(&path);
                     let _ = std::fs::remove_dir(&dir);
                     // Unpacked from the checked handle: nothing left to check before use.
@@ -474,7 +546,7 @@ fn start_download(app: &mut SolveApp, ctx: &egui::Context, item: Resolved) {
     if spawned.is_ok() {
         let name = std::format!("{} {}", item.name, item.version);
         app.set_status(tr!("workshop.downloading", name = &name), false);
-        app.workshop.job = Some(Job::Download { item: Box::new(item), done });
+        app.workshop.job = Some(Job::Download { item: Box::new(item), done, transfer });
     }
 }
 
