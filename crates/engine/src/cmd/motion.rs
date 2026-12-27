@@ -834,6 +834,8 @@ fn drive_with_contact_within(
     };
     let mut check_connections = apply;
     let mut place = |s: &mut Session, t: f64, cams: &CamTables| {
+        #[cfg(test)]
+        contact_sweep::counts::placed_at(t);
         s.pending_moves.clone_from(&moves0.0);
         s.exploded.clone_from(&moves0.1);
         s.pending_move_records.clone_from(&moves0.2);
@@ -1096,6 +1098,8 @@ fn drive_with_contact_within(
             } else {
                 sol = set(s, 1.0);
             }
+            #[cfg(test)]
+            contact_sweep::counts::spent(checked, &spent);
         } else if ran.is_some() {
             // The check at the start ran out: nothing past it is known clear.
             budget_lo = Some(0.0);

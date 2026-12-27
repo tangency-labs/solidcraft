@@ -207,7 +207,7 @@ fn a_spline_nose_whose_section_is_traced_in_short_pieces_is_read_from_its_caps_i
     assert!(bounded(&cut, &walls, band).is_none());
     // Read whole, without a cut.
     let before = crate::SECTIONS_CUT.with(std::cell::Cell::get);
-    let read = crate::outlines(&nose);
+    let read = crate::tests::outlines(&nose);
     assert_eq!(crate::SECTIONS_CUT.with(std::cell::Cell::get) - before, 0);
     assert_eq!(read.len(), 1);
     let [layer] = read[0].layers.as_slice() else { panic!("one layer") };
@@ -242,7 +242,7 @@ fn only_a_layer_between_the_lowest_and_the_highest_of_a_part_with_a_spline_wall_
     let three = with(&two, &slab(1.5, -3.0, 1.0));
     for (part, layers, cuts) in [(one, 1, 0), (two, 2, 0), (three, 3, 1)] {
         let before = crate::SECTIONS_CUT.with(std::cell::Cell::get);
-        let read = crate::outlines(&part);
+        let read = crate::tests::outlines(&part);
         assert_eq!(crate::SECTIONS_CUT.with(std::cell::Cell::get) - before, cuts, "{layers}");
         let o = read.iter().find(|o| o.plane.normal().z.abs() > 0.5).unwrap();
         assert_eq!(o.layers.len(), layers);
@@ -295,7 +295,7 @@ fn a_layer_read_from_a_cap_that_faces_down_lies_where_the_part_does() {
     let slab = solidcraft_kernel::extrude_planar_regions(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 4.0, 8.0).unwrap();
     let part = solidcraft_kernel::boolean(&nose_through(&TRACED), &slab, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
     let before = crate::SECTIONS_CUT.with(std::cell::Cell::get);
-    let read = crate::outlines(&part);
+    let read = crate::tests::outlines(&part);
     assert_eq!(crate::SECTIONS_CUT.with(std::cell::Cell::get) - before, 0);
     let o = read.iter().find(|o| o.plane.normal().z.abs() > 0.5).unwrap();
     assert_eq!(o.layers.len(), 2);

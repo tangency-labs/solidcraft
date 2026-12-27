@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 use solidcraft_doc::joints;
 use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_inverse, mat_mul};
-use solidcraft_feature_contact::{FlatPair, MetLayers, Outline, outlines};
+use solidcraft_feature_contact::{Directions, FlatPair, MetLayers, Part};
 use solidcraft_geom::{Aabb3, Bvh, Mesh};
 use solidcraft_kernel::api::record::Vec3;
 
@@ -106,8 +106,15 @@ struct CachedBody {
 const MAX_AXIS_FACES: usize = 4096;
 
 impl CachedBody {
-    fn outlines(&self) -> &[Outline] {
-        self.outlines.get_or_init(|| outlines(&self.body))
+    /// The body with the directions it may be a flat part along, its outline along each read when a pair
+    /// first needs it.
+    fn part(&self) -> Part<'_> {
+        let part = Part { body: &self.body, directions: self.outlines.get_or_init(|| Directions::of(&self.body)) };
+        #[cfg(test)]
+        if counts::every_direction() {
+            part.outlines().count();
+        }
+        part
     }
 
     /// A point on the axis it is a whole solid of revolution about and the axis's unit direction,
@@ -125,8 +132,9 @@ impl CachedBody {
     }
 }
 
-/// A body's outlines as a flat part (none when it is not flat), read when first asked for.
-type Outlines = Arc<OnceLock<Vec<Outline>>>;
+/// A body's outlines as a flat part (none when it is not flat), its directions looked for when first asked
+/// for, and its outline along each read when a pair first needs it.
+type Outlines = Arc<OnceLock<Directions>>;
 
 /// Bodies [`ContactMeshes`] keeps; it starts over when full.
 const MAX_CACHED_MESHES: usize = 4 * MAX_BODIES;
@@ -1096,7 +1104,12 @@ impl ContactGeometry {
     fn flat_pair(&self, (a, b): (usize, usize), frames: &[Mat]) -> Option<FlatPair<'_>> {
         #[cfg(test)]
         FLAT_PAIRS.with(|c| c.set(c.get() + 1));
-        FlatPair::new(self.bodies.get(a)?.outlines(), frames.get(a)?, self.bodies.get(b)?.outlines(), frames.get(b)?)
+        let (a, fa, b, fb) = (self.bodies.get(a)?, frames.get(a)?, self.bodies.get(b)?, frames.get(b)?);
+        let pair = FlatPair::between(a.part(), fa, b.part(), fb);
+        // Every test checks that it is the pair compared with every direction read.
+        #[cfg(test)]
+        counts::same_with_every_direction_read(pair.as_ref(), (a, fa), (b, fb));
+        pair
     }
 
     /// The layers in which two flat parts pass into each other; `None` leaves it to the solids.
@@ -1998,9 +2011,26 @@ thread_local! {
 /// Counts for tests: positions drives checked and placed, and a smaller check budget a test sets.
 #[cfg(test)]
 pub(crate) mod counts {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock};
+
+    use solidcraft_feature_contact::{Directions, FlatPair, Part};
+
+    use super::{CachedBody, Mat, Outlines};
+
+    /// Bodies' directions, all read, by where what a geometry has read of the body is held (with it, so that
+    /// it stays there).
+    type ReadWhole = HashMap<*const OnceLock<Directions>, (Outlines, Arc<Directions>)>;
 
     thread_local! {
+        /// Whether every direction of a body is read with the first.
+        static EVERY: Cell<bool> = const { Cell::new(false) };
+        static READ_WHOLE: RefCell<ReadWhole> = RefCell::default();
+        /// Where drives placed their joints, while a test asks for it ([`way_of`]).
+        static WAY: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+        /// What each drive used of its budgets ([`take_spent`]).
+        static SPENT: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
         /// Positions drives checked for contact.
         static CHECKED: Cell<usize> = const { Cell::new(0) };
         /// The most positions one drive may check for this test's thread: what the budgets allow
@@ -2017,6 +2047,59 @@ pub(crate) mod counts {
         static RESTS: Cell<usize> = const { Cell::new(0) };
         /// Solid gap searches that used up their allowance and left the pair to its triangles.
         static SOLID_RUN_OUTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Has every direction of a body read with the first, or each when a pair first needs it.
+    pub(crate) fn read_every_direction(on: bool) {
+        EVERY.with(|c| c.set(on));
+    }
+
+    pub(crate) fn every_direction() -> bool {
+        EVERY.with(Cell::get)
+    }
+
+    /// Asserts that `pair` is of the directions the two are compared along with every direction of both read.
+    pub(super) fn same_with_every_direction_read(pair: Option<&FlatPair>, (a, fa): (&CachedBody, &Mat), (b, fb): (&CachedBody, &Mat)) {
+        let every = |body: &CachedBody| {
+            READ_WHOLE.with(|kept| {
+                let mut kept = kept.borrow_mut();
+                let (_, every) = kept.entry(Arc::as_ptr(&body.outlines)).or_insert_with(|| {
+                    let every = Directions::of(&body.body);
+                    Part { body: &body.body, directions: &every }.outlines().count();
+                    (body.outlines.clone(), Arc::new(every))
+                });
+                every.clone()
+            })
+        };
+        let (da, db) = (every(a), every(b));
+        let whole = FlatPair::between(Part { body: &a.body, directions: &da }, fa, Part { body: &b.body, directions: &db }, fb);
+        match (pair, &whole) {
+            (None, None) => {}
+            (Some(pair), Some(whole)) => assert!(pair.keeps_levels(whole), "{} and {}", a.name, b.name),
+            _ => panic!("{} and {}: compared {}, with every direction read {}", a.name, b.name, pair.is_some(), whole.is_some()),
+        }
+    }
+
+    /// A drive places its joints at `t` of its way.
+    pub(crate) fn placed_at(t: f64) {
+        WAY.with_borrow_mut(|way| way.iter_mut().for_each(|way| way.push(t.to_bits())));
+    }
+
+    /// Where the drives `f` makes place their joints, in turn, to the bit, and what it gives.
+    pub(crate) fn way_of<T>(f: impl FnOnce() -> T) -> (Vec<u64>, T) {
+        WAY.set(Some(Vec::new()));
+        let out = f();
+        (WAY.take().unwrap_or_default(), out)
+    }
+
+    pub(in crate::cmd::motion) fn spent(checked: usize, spent: &super::Spent) {
+        SPENT.with_borrow_mut(|all| all.push((checked, spent.intersections, spent.compared)));
+    }
+
+    /// What each drive since the last call used of its budgets: positions checked, intersections, segments
+    /// compared.
+    pub(crate) fn take_spent() -> Vec<(usize, usize, usize)> {
+        SPENT.take()
     }
 
     pub(crate) fn solid_run_out() {
