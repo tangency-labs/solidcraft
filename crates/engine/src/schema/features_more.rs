@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::check::whole;
 use super::config::NameList;
+use super::hole::{blank_or_length, blank_or_length_schema};
 use super::motion::require;
 use super::types::{
     AngleExpr, AxisDir, CoilAxis, CoilEndCutParam, CoilHeightMeasureParam, CoilSectionParam, CoilSectionPositionParam, DomeShapeParam,
@@ -99,6 +100,10 @@ pub struct RibParams {
     /// How far the wall grows. Default: until it meets the part.
     #[serde(default)]
     pub depth: Option<LengthExpr>,
+    /// Root fillet radius where the sides meet the part. Leave blank or set to zero for sharp roots.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
+    pub fillet: Option<LengthExpr>,
     /// Angle on each wall face. Positive narrows the wall along the pull. Default: zero.
     #[serde(default)]
     pub draft: Option<AngleExpr>,
@@ -124,6 +129,11 @@ pub struct RibParams {
     /// of the sketch plane), each to the next face or `depth`. Default: false, one side.
     #[serde(default)]
     pub symmetric: Option<bool>,
+    /// Default true: with `direction: normal`, a mirrored or patterned copy of a one-sided wall
+    /// grows to the side of the sketch the wall itself took. False: each copy decides again, as
+    /// ribs saved before it keep.
+    #[serde(default)]
+    pub copies_keep_side: Option<bool>,
     /// What the join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,

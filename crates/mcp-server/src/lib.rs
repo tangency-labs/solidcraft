@@ -38,12 +38,16 @@ pub use server::ResourceError;
 pub use server::SUPPORTED_VERSIONS;
 pub use server::Server;
 pub use server::Tools;
+pub use server::Work;
 pub use server::cancelled_notification;
 pub use server::notification;
 pub use server::progress_notification;
 pub use server::progress_token;
 pub use server::read_message;
+pub use server::requests_in_progress;
 pub use server::response;
+pub use server::servers_holding_work;
+pub use server::stop_when_idle;
 
 #[cfg(test)]
 mod tests;

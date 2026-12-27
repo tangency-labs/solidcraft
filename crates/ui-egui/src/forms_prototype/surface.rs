@@ -20,6 +20,11 @@ impl Element {
 }
 pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
     let Some(form) = &app.session.forms_prototype else { return false };
+    let (mesh, index) = live_cad::occlusion(app).unwrap_or((&form.surface.mesh, &form.surface.index));
+    visible_on(app, proj, point, mesh, index)
+}
+/// [`visible`] in front of `mesh`, the Form as drawn.
+pub(super) fn visible_on(app: &SolveApp, proj: &Proj, point: Vec3, mesh: &Mesh, index: &solidcraft_engine::geom::MeshIndex) -> bool {
     let Some(p) = proj.to_screen(point) else { return false };
     let (o, d) = proj.ray(p);
     // The CAD tessellation and exact limit samples differ by their display/fit tolerances.
@@ -29,19 +34,22 @@ pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
     let Some(visibility) = solidcraft_kernel::form_maths::visibility(point, o, d, near, fit, proj.cam.fov > 0.0) else {
         return false;
     };
-    let hit = if let Some((mesh, index)) = live_cad::occlusion(app) {
-        index.face_hit(mesh, o, d)
-    } else {
-        form.surface.index.face_hit(&form.surface.mesh, o, d)
-    };
+    let hit = index.face_hit(mesh, o, d);
     // Test the exact world point rather than a ray quantized through f32 screen
     // coordinates: a touching support rim must not become a false nearer wall.
     let (context_origin, context_direction, context_depth) = visibility.context_ray();
     visibility.own_surface_visible(hit.map(|(depth, _)| depth)) && !context::occludes(app, context_origin, context_direction, context_depth)
 }
+/// The element under `pos` that a press picks: of the control cage with Cage chosen, else of the
+/// surface.
 pub(super) fn nearest(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Element> {
+    if cage::on(app) {
+        return cage::nearest(app, proj, pos);
+    }
     nearest_with(app, proj, pos, app.forms_prototype.pick)
 }
+/// The element of the surface under `pos`, whatever the panel's choice: what the tools that work on
+/// the surface pick.
 pub(super) fn nearest_with(app: &SolveApp, proj: &Proj, pos: Pos2, mode: Pick) -> Option<Element> {
     let form = app.session.forms_prototype.as_ref()?;
     let retained_collapse = form.hierarchy.as_ref().is_some_and(|h| h.has_boundary_collapse());
@@ -172,6 +180,10 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
         app.forms_prototype.projected.clear();
         return;
     }
+    if cage::on(app) && !(form.pipe.is_some() && tool_panel::active(app)) {
+        cage::overlay(app, ui, proj);
+        return;
+    }
     app.forms_prototype.projected = form
         .surface
         .vertices
@@ -183,29 +195,26 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
             visible(app, proj, p).then(|| proj.to_screen(p).map(|screen| (i, p, screen))).flatten()
         })
         .collect();
-    if app.forms_prototype.cage {
-        for ([a, b], _) in &form.surface.boundaries {
-            if let (Some(a), Some(b)) = (
-                form.logical.points.get(*a).and_then(|p| proj.to_screen(form.world_point(*p))),
-                form.logical.points.get(*b).and_then(|p| proj.to_screen(form.world_point(*p))),
-            ) {
-                ui.painter().line_segment([a, b], Stroke::new(0.8, tokens.grid_major));
-            }
-        }
-    }
+    // The cage check's marks, while it is on (`cage_check`): under the selection and hover.
+    let marks = cage_check::marks(app, ui.ctx());
     for (i, (edge, initial)) in form.surface.boundaries.iter().enumerate() {
         let curve = boundary_curve(app, i, initial);
         let selected = app.forms_prototype.elements.contains(&Element::Edge(*edge));
         let hovered = app.forms_prototype.hover == Some(Element::Edge(*edge));
-        if selected || hovered {
-            let exact = highlight_curve(app, *edge);
+        let marked = marks.and_then(|marks| marks.edge(*edge, &tokens));
+        if selected || hovered || marked.is_some() {
+            let exact = if selected || hovered { highlight_curve(app, *edge) } else { None };
             let curve = exact.as_ref().unwrap_or(curve);
+            let stroke = match marked {
+                Some(color) if !selected && !hovered => Stroke::new(2.0, color),
+                _ => Stroke::new(2.5, if selected { tokens.sel_edge } else { tokens.hover_edge }),
+            };
             for pair in curve.windows(2) {
                 if !visible(app, proj, (pair[0] + pair[1]) * 0.5) {
                     continue;
                 }
                 if let (Some(a), Some(b)) = (proj.to_screen(pair[0]), proj.to_screen(pair[1])) {
-                    ui.painter().line_segment([a, b], Stroke::new(2.5, if selected { tokens.sel_edge } else { tokens.hover_edge }));
+                    ui.painter().line_segment([a, b], stroke);
                 }
             }
         }
@@ -215,8 +224,10 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
         let hover = app.forms_prototype.hover == Some(Element::Vertex(i));
         // Frozen points always show, in the colour of locked sketch geometry.
         let frozen = form.frozen.contains(&i);
+        // A star point or T-point of the cage check shows too, with a ring of its colour.
+        let marked = marks.and_then(|marks| marks.point(i, &tokens));
         if !(form.pipe.is_some() && tool_panel::active(app))
-            && (selected || hover || frozen || app.forms_prototype.points || app.forms_prototype.pick == Pick::Vertex)
+            && (selected || hover || frozen || marked.is_some() || app.forms_prototype.points || app.forms_prototype.pick == Pick::Vertex)
         {
             let color = if selected {
                 tokens.sel_vertex
@@ -229,6 +240,9 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
             let ring = if frozen && selected { Stroke::new(2.0, tokens.sketch_locked) } else { Stroke::new(1.0, tokens.viewport_top) };
             ui.painter().circle_filled(p, radius, color);
             ui.painter().circle_stroke(p, radius, ring);
+            if let Some(mark) = marked {
+                ui.painter().circle_stroke(p, radius + 3.0, Stroke::new(2.0, mark));
+            }
         }
     }
 }

@@ -266,13 +266,19 @@ fn inverse3(a: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
 }
 
 const TURN_MESSAGE: &str =
-    "a box's `turn` must be a rotation: a 4 x 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
+    "a feature's `turn` must be a rotation: a 4 x 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
 
-/// Takes a box's `turn` where a feature enters the document: a rotation within the tolerance is
-/// replaced by the nearest exact one; anything else (a scale, a mirror, a shear, NaN, a
-/// translation) is refused in words that name `turn`.
+/// Takes the `turn` of a box, a wedge or a scale where a feature enters the document: a rotation
+/// within the tolerance is replaced by the nearest exact one; anything else (a scale, a mirror, a
+/// shear, NaN, a translation) is refused in words that name `turn`.
 pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
-    let (FeatureKind::Box { turn: Some(t), .. } | FeatureKind::Wedge { turn: Some(t), .. }) = kind else { return Ok(()) };
+    // A uniform scale has no directions to keep.
+    if let FeatureKind::Scale { factors: None, turn, .. } = kind {
+        *turn = None;
+    }
+    let (FeatureKind::Box { turn: Some(t), .. } | FeatureKind::Wedge { turn: Some(t), .. } | FeatureKind::Scale { turn: Some(t), .. }) = kind else {
+        return Ok(());
+    };
     if !is_turn(t) {
         return Err(DocError::Invalid(TURN_MESSAGE.into()));
     }
@@ -283,6 +289,33 @@ pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
 /// Refuses a box whose `turn` is not a rotation, without changing it (see [`normalise_box_turn`]).
 pub fn check_box_turn(kind: &FeatureKind) -> Result<()> {
     normalise_box_turn(&mut kind.clone())
+}
+
+/// The `turn` of a scale by `factors`, turned by `turn`, after its bodies move by `m`: its three
+/// directions turned with them. Unchanged when the bodies don't turn. Otherwise `None` when they
+/// are the component's own axes, and for the same factor on every axis, which has no directions.
+/// A direction scales the same both ways along it, so a half turn about an axis needs no `turn`,
+/// and a reflection is stored as the rotation with one direction reversed.
+fn moved_scale_turn(factors: Option<&[crate::Expr; 3]>, turn: Option<Mat>, m: &Mat) -> Option<Mat> {
+    let [x, y, z] = factors?;
+    // Nothing turns, so what is saved stays.
+    if m[..3] == IDENTITY[..3] {
+        return turn;
+    }
+    if x.trim() == y.trim() && y.trim() == z.trim() {
+        return None;
+    }
+    let mut rotation = *m;
+    rotation[3] = IDENTITY[3];
+    let product = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
+    let mut turned = nearest_rotation(&product).unwrap_or(product);
+    if linear_determinant(&turned) < 0.0 {
+        for v in turned[0].iter_mut() {
+            *v = -*v;
+        }
+    }
+    let along_the_axes = turned.iter().enumerate().take(3).all(|(i, row)| row.iter().enumerate().all(|(j, v)| i == j || v.abs() < 1e-12));
+    (!along_the_axes).then_some(turned)
 }
 
 /// Capture a sketch's foreign construction plane in its author's frame. A new choice replaces
@@ -758,15 +791,119 @@ pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
     map_exprs(&rotation, d, "");
 }
 
+/// The "up" of a Surface Chamfer (`None`: +Z) turned by `m`, as it is saved: `None` where none was
+/// and it comes out as +Z to rounding, so a part that is only moved or turned about Z saves nothing.
+/// One that was saved stays, also as +Z: only along a saved one are faces that lean alike but for
+/// rounding taken as alike, so without it rounding would choose the chamfer's sides again.
+pub(crate) fn turned_up(up: Option<[f64; 3]>, m: &Mat) -> Option<[f64; 3]> {
+    let [x, y, z] = up.unwrap_or([0.0, 0.0, 1.0]);
+    let v = apply_vector(m, Vec3::new(x, y, z));
+    let level = v.x.abs().max(v.y.abs()) < 1e-9 && v.z > 0.0;
+    (up.is_some() || !level).then_some([v.x, v.y, v.z])
+}
+
+/// Whether `v`, read from a design, is a direction: finite, with a length.
+pub fn is_direction(v: [f64; 3]) -> bool {
+    v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0)
+}
+
 impl FeatureKind {
+    /// Whether this is a Surface Chamfer by two sizes that chooses their surfaces by its "up".
+    pub fn chamfers_by_up(&self) -> bool {
+        matches!(self, FeatureKind::SurfaceChamfer { distance2, angle, reference: crate::ChamferReference::Upward, .. }
+            if distance2.is_some() || angle.is_some())
+    }
+
+    /// Turns the "up" of a Surface Chamfer that chooses by it ([`Self::chamfers_by_up`]), +Z where
+    /// none is saved, by `m`, as the surface whose frame it is in
+    /// ([`crate::ModelState::seam_frame_body`]) goes into another: its distances stay on their
+    /// surfaces. Any other feature is left as it is.
+    pub fn turn_chamfer_up(&mut self, m: &Mat) {
+        if self.chamfers_by_up()
+            && let FeatureKind::SurfaceChamfer { up, .. } = self
+        {
+            *up = turned_up(*up, m);
+        }
+    }
+
+    /// Whether any of its points are kept in the frame of the body they lie on, not in the frame of
+    /// the feature's component ([`Self::transform_geometry_with_bodies`]).
+    pub fn keeps_picks_on_bodies(&self) -> bool {
+        matches!(
+            self,
+            FeatureKind::SurfaceExtend { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceFillet { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceChamfer { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceOffset { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceRuled { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
+        )
+    }
+
+    /// The bodies a feature that [keeps picks on bodies](Self::keeps_picks_on_bodies) keeps them on;
+    /// none for any other.
+    pub fn bodies_picked_on(&self) -> Vec<&str> {
+        if !self.keeps_picks_on_bodies() {
+            return Vec::new();
+        }
+        match self {
+            FeatureKind::SurfaceExtend { body, up_to: Some(crate::ExtendTo::Face(face)), .. } => vec![body.as_ref(), face.body.as_ref()],
+            FeatureKind::SurfaceExtend { body, .. }
+            | FeatureKind::SurfaceOffset { body: Some(body), .. }
+            | FeatureKind::SurfaceRuled { body, .. } => {
+                vec![body.as_ref()]
+            }
+            FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
+            FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The body an Offset Surface, Ruled or Untrim keeps its picks on, with those picks in the order
+    /// of [`Self::source_picks_mut`]. `None` for one that keeps them in its component's frame.
+    fn picks_on_source(&mut self) -> Option<(crate::BodyName, Vec<Vec3>)> {
+        let body = match self {
+            FeatureKind::SurfaceOffset { body: Some(body), picks_on_bodies: true, .. }
+            | FeatureKind::SurfaceRuled { body, picks_on_bodies: true, .. } => body.clone(),
+            FeatureKind::SurfaceUntrim { face, picks_on_bodies: true, .. } => face.body.clone(),
+            _ => return None,
+        };
+        Some((body, self.source_picks_mut().into_iter().map(|p| *p).collect()))
+    }
+
+    /// Every point an Offset Surface, Ruled or Untrim picks on its source body; none for another kind.
+    pub fn source_picks_mut(&mut self) -> Vec<&mut Vec3> {
+        match self {
+            FeatureKind::SurfaceOffset { faces, .. } => faces.iter_mut().map(|p| &mut p.0).collect(),
+            FeatureKind::SurfaceRuled { edges, face, far, .. } => {
+                let handles = far.iter_mut().flatten().flatten();
+                edges.iter_mut().chain(handles).map(|p| &mut p.0).chain(face.iter_mut().map(|p| &mut p.0)).collect()
+            }
+            FeatureKind::SurfaceUntrim { face, holes, .. } => {
+                std::iter::once(&mut face.point).chain(holes.iter_mut().flatten()).map(|p| &mut p.0).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
     /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
     /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
     /// to the new component (re-expressed there), and stays as it is kept for one that does not.
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
-    /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too.
+    /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
+    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`).
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        if let Some((body, kept)) = self.picks_on_source() {
+            let delta = moved(&body);
+            self.transform_geometry(m);
+            let points = kept.into_iter().map(|p| delta.as_ref().map_or(p, |d| apply_point(d, p)));
+            for (slot, point) in self.source_picks_mut().into_iter().zip(points) {
+                *slot = point;
+            }
+            return;
+        }
         if let FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } = self
         {
             for face in [a, b] {
@@ -798,6 +935,23 @@ impl FeatureKind {
                 }
             }
             Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
+        }
+    }
+
+    /// As [`Self::transform_geometry`], for a feature that moves by `m` while the bodies it works
+    /// on move by `bodies`. A Scale's saved point and its directions are in its bodies' frame,
+    /// whichever component the Scale itself is in, so they go where the bodies go.
+    pub fn transform_geometry_on_bodies(&mut self, m: &Mat, bodies: &Mat) {
+        let kept = match self {
+            FeatureKind::Scale { origin, turn, .. } => Some((origin.0, *turn)),
+            _ => None,
+        };
+        if !is_identity(m) {
+            self.transform_geometry(m);
+        }
+        if let (Some((point, saved)), FeatureKind::Scale { origin, factors, turn, .. }) = (kept, self) {
+            origin.0 = apply_point(bodies, point);
+            *turn = moved_scale_turn(factors.as_ref(), saved, bodies);
         }
     }
 
@@ -917,6 +1071,10 @@ impl FeatureKind {
                 *turn = if is_identity(&flipped) { None } else { Some(flipped) };
             }
         }
+        // A scale by different factors turns its three directions with the frame.
+        if let FeatureKind::Scale { factors, turn, .. } = self {
+            *turn = moved_scale_turn(factors.as_ref(), *turn, m);
+        }
         // A transform copied or transferred with its body carries its displacement as a
         // vector, not a position. Reflecting its rotation reverses the sense of its axis.
         if let FeatureKind::TransformFace { translate, rotate_axis, .. } = self
@@ -929,10 +1087,13 @@ impl FeatureKind {
         }
         // So does a Move of bodies: its `translate` is how far the bodies go, in the frame it is
         // in, not a point.
-        if let FeatureKind::Move { translate, rotate_axis, .. } = self
+        if let FeatureKind::Move { translate, rotate_axis, follows_bodies, .. } = self
             && m[..3] != IDENTITY[..3]
         {
             map_vector_expr(m, translate);
+            if let Some(off) = follows_bodies {
+                *off = apply_vector(m, Vec3::from(*off)).into();
+            }
             if linear_determinant(m) < 0.0
                 && let Some(axis) = rotate_axis
             {
@@ -1074,6 +1235,19 @@ impl Document {
                 inactive.insert(*id);
             }
         }
+        self.with_unreached(inactive)
+    }
+
+    /// [`Self::inactive_pattern_occurrences`] with what only those placements hold, also while no
+    /// configuration suppresses one. The two differ only once the placement a pattern copies is
+    /// deleted: the parts inside are then placed by its copies alone, and by nothing while the
+    /// pattern is suppressed or rolled back, or once it is deleted too (#38976).
+    pub fn unplaced_occurrences(&self) -> std::collections::BTreeSet<u64> {
+        self.with_unreached(self.inactive_pattern_occurrences())
+    }
+
+    /// `inactive` and the occurrences that no other placement reaches from the design.
+    fn with_unreached(&self, mut inactive: std::collections::BTreeSet<u64>) -> std::collections::BTreeSet<u64> {
         // What a suppressed placement holds is placed only if another placement still reaches
         // it. Each component is walked once, however often it is placed.
         if self.occurrences.iter().any(|o| o.parent != 0) {
@@ -1606,6 +1780,30 @@ impl Document {
             c = o.parent;
         }
         path
+    }
+
+    /// Whether the world's name `name` for the body `source` of `component` ([`Self::world_body_name`]) can
+    /// have meant another placement before. A placement that is deleted passes its name on: the next one gets
+    /// the part's own names (`Pin`) from the first, and the next one made can get its number (`Pin (Part:2)`).
+    ///
+    /// Ids are given in order and none twice, so the deleted placement's id was between its component's and
+    /// that of the placement with the name now. While the design has an item for every id between, on each
+    /// level of the path, none was deleted. For an id that is missing there it doesn't keep what the item was,
+    /// so that can have been a placement.
+    pub(crate) fn world_name_may_have_passed(&self, name: &str, source: &str, component: u64) -> bool {
+        let by_id: std::collections::HashMap<u64, &Occurrence> = self.occurrences.iter().map(|o| (o.id, o)).collect();
+        let path = if name == source {
+            Some(self.first_path(component))
+        } else {
+            self.placements().into_iter().filter(|(c, ..)| *c == component).map(|(_, path, _)| path).find(|path| {
+                let names: Vec<&str> = path.iter().filter_map(|id| by_id.get(id)).map(|o| o.name.as_str()).collect();
+                labelled_name(source, &names) == name
+            })
+        };
+        // Any other name has the ids of its placement in it, so it is never another's.
+        let Some(path) = path else { return false };
+        let kept: std::collections::HashSet<u64> = self.item_ids().collect();
+        !path.iter().all(|id| by_id.get(id).is_some_and(|o| o.component < o.id && (o.component..o.id).all(|id| kept.contains(&id))))
     }
 
     /// The occurrence path of the first placement of a component that is placed now: the one
@@ -2424,6 +2622,11 @@ impl NameLookup for WorldNames<'_> {
     }
 }
 
+/// `Pin (Part:2)`: the body `source` with the names of the occurrences it is placed through.
+fn labelled_name(source: &str, names: &[&str]) -> String {
+    format!("{source} ({})", names.join("/"))
+}
+
 /// The world name of the body `source` of `component` placed through `path` (see
 /// [`Document::world_body_name`]).
 fn placed_name(l: &impl NameLookup, source: &str, component: u64, path: &[u64]) -> String {
@@ -2442,8 +2645,7 @@ fn placed_name(l: &impl NameLookup, source: &str, component: u64, path: &[u64]) 
         return source.to_string();
     }
     let names: Vec<&str> = path.iter().filter_map(|id| l.occurrence(*id)).map(|o| o.name.as_str()).collect();
-    let label = names.join("/");
-    let candidate = format!("{source} ({label})");
+    let candidate = labelled_name(source, &names);
     let mut counts = std::collections::BTreeMap::from([(0, 1usize)]);
     for name in &names {
         let mut next = std::collections::BTreeMap::<u64, usize>::new();

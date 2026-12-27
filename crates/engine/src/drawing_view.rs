@@ -22,6 +22,7 @@ use solidcraft_doc::drawing::cutting_line::SectionKind;
 use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::drawing_view::{Exploded, HiddenBody, Pose, Shows, StudyStep, ViewConfiguration};
+use solidcraft_doc::sheet::BendWords;
 use solidcraft_doc::{MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState, ids};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame};
@@ -39,6 +40,11 @@ use crate::{Result, Session};
 mod exact;
 #[path = "drawing_view_hatch.rs"]
 mod hatch;
+
+/// A piece of an edge as exact segments, none where a free-form curve has no exact ones.
+pub(crate) fn edge_piece_segs(piece: &solidcraft_kernel::PlanarPiece) -> Option<Vec<solidcraft_kernel::api::Seg2>> {
+    hatch::piece_segs(piece, true)
+}
 #[cfg(test)]
 pub(crate) use hatch::part_names_made;
 pub(crate) use hatch::polygonal;
@@ -60,6 +66,7 @@ pub use threads::ThreadLine;
 mod flat;
 
 pub use flat::{Flat, bend_dashes_mm, bend_note_items, flat, flat_from, flat_group};
+pub(crate) use flat::{HOLE_RECORDS, hole_items, holes_fit, holes_left_out};
 
 /// The paper millimetres each way of a view's boundary when there's nothing to measure, round its
 /// centre, so it can still be picked, moved and deleted.
@@ -377,6 +384,10 @@ pub struct DrawnView {
     /// A flat pattern view's bend notes, with the drawing's lettering ([`FlatNotes`]); none for any
     /// other view, or a flat whose bends have no notes.
     pub bend_notes: Option<Arc<FlatNotes>>,
+    /// The perforation fields of a flat pattern view's body; none for any other view. A field that
+    /// isn't cut into the solid (`cut: annotate`) leaves the body as it was, so the view keeps the
+    /// fields themselves: a change to one draws it again.
+    pub perforations: Vec<solidcraft_doc::sheet::SheetPerforation>,
 }
 
 /// What a flat pattern view writes along its bend lines (RFC 0025 §4.6): the text of each bend
@@ -401,48 +412,60 @@ impl DrawnView {
     /// that shows only what the design shows takes what `s`'s browser hides.
     pub fn new(s: &Session, view: ResolvedView) -> DrawnView {
         let design = (view.shows.value == Shows::Design).then(|| s.design_hidden());
-        DrawnView { view, design, bend_notes: None }
+        DrawnView { view, design, bend_notes: None, perforations: Vec::new() }
     }
 
     /// [`DrawnView::new`] for a view of `d`: a flat pattern view takes the bend notes its body has in
-    /// `s`'s design ([`FlatNotes`]).
+    /// `s`'s design ([`FlatNotes`]), and its perforation fields.
     pub fn of(s: &Session, d: &Drawing, view: ResolvedView) -> DrawnView {
         let bend_notes = view.flat.as_ref().and_then(|of| {
-            let notes = flat_bend_notes(s, &of.body, s.doc.drawing_units(d));
+            let notes = flat_bend_notes(s, d, &of.body);
             (!notes.is_empty()).then(|| Arc::new(FlatNotes { notes, font: d.font.clone(), language: d.language.clone() }))
         });
-        DrawnView { bend_notes, ..DrawnView::new(s, view) }
+        let sheet = |body: &str| s.model.state().surface_sheets.iter().find(|sheet| sheet.body == body).map(|sheet| sheet.perforations.clone());
+        let perforations = view.flat.as_ref().and_then(|of| sheet(&of.body)).unwrap_or_default();
+        DrawnView { bend_notes, perforations, ..DrawnView::new(s, view) }
     }
 
     /// `view` with its own choices alone, whatever the design hides: what a view is refused for
     /// leaving nothing to draw by (hiding everything in the browser gives its placeholder instead).
     pub fn own(view: ResolvedView) -> DrawnView {
-        DrawnView { view, design: None, bend_notes: None }
+        DrawnView { view, design: None, bend_notes: None, perforations: Vec::new() }
     }
 }
 
-/// [`solidcraft_doc::Document::flat_bend_notes`] of `body` in `s`'s design, in `units`, kept on each
+/// [`solidcraft_doc::Document::flat_bend_notes`] of `body` in `s`'s design, in `d`'s units and words, kept on each
 /// thread for the last few (design, model state) pairs: a sheet asks for it for each flat view every
 /// time it is read, and finding a note's bend folds the sheet. A body without notes asks nothing.
-fn flat_bend_notes(s: &Session, body: &str, units: &str) -> Vec<(usize, String)> {
-    type Kept = (std::sync::Weak<solidcraft_doc::Document>, std::sync::Weak<solidcraft_doc::ModelState>, String, String, Vec<(usize, String)>);
+fn flat_bend_notes(s: &Session, d: &Drawing, body: &str) -> Vec<(usize, String)> {
+    struct Kept {
+        doc: std::sync::Weak<solidcraft_doc::Document>,
+        model: std::sync::Weak<solidcraft_doc::ModelState>,
+        body: String,
+        units: String,
+        words: BendWords,
+        notes: Vec<(usize, String)>,
+    }
     thread_local! {
         static KEPT: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     if !s.doc.bend_notes.iter().any(|note| note.face.body == body) {
         return Vec::new();
     }
+    let (units, words) = (s.doc.drawing_units(d), crate::paper_words::bend_words(d));
     let state = s.model.state();
     // A weak handle keeps its allocation, so an address seen again is the same design and state.
-    let same = |(doc, model, of, unit, _): &Kept| {
-        doc.as_ptr() == Arc::as_ptr(&s.doc) && model.as_ptr() == Arc::as_ptr(&state) && of == body && unit == units
+    let same = |kept: &Kept| {
+        let model = kept.doc.as_ptr() == Arc::as_ptr(&s.doc) && kept.model.as_ptr() == Arc::as_ptr(&state);
+        model && kept.body == body && kept.units == units && kept.words == words
     };
-    if let Some(notes) = KEPT.with_borrow(|kept| kept.iter().find(|one| same(one)).map(|one| one.4.clone())) {
+    if let Some(notes) = KEPT.with_borrow(|kept| kept.iter().find(|one| same(one)).map(|one| one.notes.clone())) {
         return notes;
     }
-    let notes = s.doc.flat_bend_notes(&s.model, body, units);
+    let notes = s.doc.flat_bend_notes(&s.model, body, units, &words);
     KEPT.with_borrow_mut(|kept| {
-        kept.insert(0, (Arc::downgrade(&s.doc), Arc::downgrade(&state), body.to_string(), units.to_string(), notes.clone()));
+        let (doc, model) = (Arc::downgrade(&s.doc), Arc::downgrade(&state));
+        kept.insert(0, Kept { doc, model, body: body.to_string(), units: units.to_string(), words, notes: notes.clone() });
         kept.truncate(4);
     });
     notes
@@ -1634,7 +1657,7 @@ mod tests {
         let set = shown(&s).unwrap();
         let parent = NamedView::Front.basis();
         let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(300.0, 10.0)], ArrowSide::Left).unwrap();
-        let cut = Cut { parent, line };
+        let cut = Cut { parent, line, hatch_thin_faces: false };
         let plane = cut.line.planes(&cut.parent).unwrap().into_iter().next().unwrap();
 
         let par_a = sectioned(&set, &cut).unwrap();
@@ -1698,7 +1721,7 @@ mod tests {
         let set = shown(&s).unwrap();
         let parent = NamedView::Front.basis();
         let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(100.0, 10.0)], ArrowSide::Left).unwrap();
-        let cut = Cut { parent, line };
+        let cut = Cut { parent, line, hatch_thin_faces: false };
         let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&set, &cut)).unwrap();
         assert!(result.cut.is_empty());
         assert!(result.uncut.as_deref().is_some_and(|why| why.contains("cancelled")), "{:?}", result.uncut);
@@ -1718,7 +1741,11 @@ mod tests {
         s.execute("solid.box", &serde_json::json!({"length": 40, "width": 20, "height": 20})).unwrap();
         let set = shown(&s).unwrap();
         let points = vec![Vec2::new(-10.0, 10.0), Vec2::new(20.0, 10.0), Vec2::new(20.0, 30.0)];
-        let cut = Cut { parent: NamedView::Front.basis(), line: CuttingLine::new(SectionKind::Half, points, ArrowSide::Right).unwrap() };
+        let cut = Cut {
+            parent: NamedView::Front.basis(),
+            hatch_thin_faces: false,
+            line: CuttingLine::new(SectionKind::Half, points, ArrowSide::Right).unwrap(),
+        };
         assert_eq!(not_cut_yet_kind(SectionKind::Half), None);
 
         let half = sectioned(&set, &cut).unwrap();

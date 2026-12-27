@@ -9,7 +9,8 @@
 //! when it both leaves and returns on or beyond the cross section at the same end of the
 //! filleted edge (#1580; a run past one end and back past the other, round the far side
 //! of a closed rail, is judged, #2175, unless it crosses the face's one side edge that joins
-//! both ends both ways and no stretch of it lies in span: the extension past an end across
+//! both ends both ways and no stretch of it lies in span that the corners do not trim
+//! ([`judge_in_span`], SolidCraft #38178): the extension past an end across
 //! the short gap to the other end of an edge that runs nearly all round a closed loop lies
 //! in the end face between the ends, SolidCraft #19684);
 //! `518566f` tries [`leaves_past_an_end`] only for
@@ -48,7 +49,7 @@ use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover_at, FilletSolver, FilletSolverOps,
 };
 use crate::blend::fillet_standard_solver::p1::FilletSurfaceGeneratorType;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CrossingInput, FilletSetUp, SolverFailure};
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -102,6 +103,10 @@ pub struct RailsFit {
     /// walls a concave blend's run off its face is trimmed by (keep-surface overflow, only
     /// where [`RailClassificationContext::trims_concave_overflow`]).
     pub concave_overflow_trim: bool,
+    /// Not the fork's (#32426): a concave round's rail runs off its face across the rim beside
+    /// the edge's end wall ([`end_wall_past_rim`]), and was judged as if it did not, because
+    /// [`RailClassificationContext::trims_end_rims`] is off.
+    pub end_rim_passed: bool,
     /// Not the fork's (tangency-labs/solidcore#3466): whether a crossing in
     /// [`Self::continued_cliffs`] is a cliff join's rim (a corner's [`continued_cliff`]
     /// crossing), not a wall the concave overflow's trim found.
@@ -427,12 +432,86 @@ fn continued_cliff_crossing(
     Ok(None)
 }
 
+/// A flat split is neither concave nor convex. Require the sector on the
+/// void side to pass the same strict test used on the material side for
+/// concavity, so a coplanar neighbour cannot cap the round.
+pub(super) fn convex_end_side(k: &Kernel, target: &mut Brep, side: EdgeId) -> Result<bool> {
+    let Some(inside) = material_use(target, side)? else {
+        return Ok(false);
+    };
+    let Some(outside) = eu::mate(target, inside)? else {
+        return Ok(false);
+    };
+    eu2::is_convex_radial_sector(k, target, outside, 10, false, 0.0)
+}
+
+/// At an open end a round can cross the rim just before the side edge it
+/// would normally end on (#32426). The two walls together close the trim:
+/// the crossed rim clips the round and the short side caps it. Require that
+/// exact sequence in the support loop and a unique convex planar corner.
+fn end_wall_past_rim(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    source: EdgeId,
+    rim: EdgeId,
+) -> Result<Option<(EdgeId, FaceId)>> {
+    use crate::blend::fillet_overflow::ContinuedWall;
+    let mut found = None;
+    for use_ in edge::edgeuses(target, source, None, None)? {
+        if eu::face(target, use_)? != Some(face) || !eu::is_loop_edgeuse(target, use_)? {
+            continue;
+        }
+        for step in [eu::cw_edgeuse, eu::ccw_edgeuse] {
+            let Some(next) = step(target, use_)? else {
+                continue;
+            };
+            let Some(after) = step(target, next)? else {
+                continue;
+            };
+            if eu::edge(target, after)? != Some(rim) {
+                continue;
+            }
+            let Some(side) = eu::edge(target, next)? else {
+                continue;
+            };
+            // The two orientations of the same loop visit the same side.
+            if found.is_some_and(|(previous, _)| previous == side) {
+                continue;
+            }
+            if found.is_some()
+                || side == source
+                || side == rim
+                || !edge::is_manifold(target, side)?
+                || !convex_end_side(k, target, side)?
+            {
+                return Ok(None);
+            }
+            let faces = edge::faces(target, side, None)?;
+            let wall = match faces.as_slice() {
+                [a, b] if *a == face && *b != face => *b,
+                [a, b] if *b == face && *a != face => *a,
+                _ => return Ok(None),
+            };
+            if !matches!(
+                ContinuedWall::of(k, target, wall)?,
+                Some(ContinuedWall::Plane { .. })
+            ) {
+                return Ok(None);
+            }
+            found = Some((side, wall));
+        }
+    }
+    Ok(found)
+}
+
 /// The walls a concave blend's run off its face is trimmed by (not the fork's): where the
 /// blend adds material (its edge is concave) and the run leaves `face` and comes back onto
 /// it (`ends`) across edges (rims) that are convex there, each rim's other face (its wall)
 /// is planar or an analytic cylinder or cone that continues as itself, and the run's point at
 /// `outside_param` lies past one of the walls' surfaces: each rim with its wall. `None`
-/// otherwise, and for every blend that takes material off (the cliff overflow's own case).
+/// otherwise. When `cap_end_wall` is set, an open round leaving across one planar rim beside
+/// its end wall also collects that end wall ([`end_wall_past_rim`]).
 fn concave_blend_walls_past(
     solver: &FilletSolver,
     k: &Kernel,
@@ -441,6 +520,7 @@ fn concave_blend_walls_past(
     rail: &Curve,
     ends: &[&PointClassification<FilletClassObject>],
     outside_param: f64,
+    cap_end_wall: bool,
 ) -> Result<Option<Vec<(EdgeId, FaceId)>>> {
     let fil_edge = filleted_edge(solver, target)?;
     if !is_concave_edge(k, target, fil_edge)? {
@@ -469,6 +549,32 @@ fn concave_blend_walls_past(
         let Some(cliff) = crate::blend::fillet_overflow::ContinuedWall::of(k, target, wall)? else {
             return Ok(None);
         };
+        if cap_end_wall {
+            if !matches!(
+                cliff,
+                crate::blend::fillet_overflow::ContinuedWall::Plane { .. }
+            ) || !solver.fsg.as_ref().is_some_and(|g| {
+                g.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+            }) {
+                return Ok(None);
+            }
+            // The end plane clips the whole sheet. A curved rail could
+            // cross it earlier, cutting off a valid part of the round.
+            let straight = |c: &Curve| -> Result<bool> {
+                Ok(match c.kind() {
+                    CurveKind::Line(_) => true,
+                    CurveKind::BSpline(_) => c.number_control_points()? == 2,
+                    _ => false,
+                })
+            };
+            if !straight(rail)? || !straight(filleted_curve(target, fil_edge)?)? {
+                return Ok(None);
+            }
+            let Some(cap) = end_wall_past_rim(k, target, face, fil_edge, rim)? else {
+                return Ok(None);
+            };
+            walls.push(cap);
+        }
         past |= cliff.signed_outward_distance(point) > solver.approx_tol_3d;
         if !walls.contains(&(rim, wall)) {
             walls.push((rim, wall));
@@ -980,6 +1086,70 @@ fn in_span_stretches(
     Ok(stretches)
 }
 
+/// What the stretches in span ([`in_span_stretches`]) of a rail's run off its face come to
+/// ([`judge_in_span`]).
+#[derive(Debug, Default)]
+struct RunInSpan {
+    /// A stretch is off the face between the filleted edge's ends: no corner trims it.
+    judged: bool,
+    /// Such a stretch goes across the whole span, from one end's cross section to the other's.
+    across: bool,
+    /// The run's own crossings the corners take over: the rail parameter, and the end.
+    passed: Vec<(f64, usize)>,
+}
+
+/// Judge the run of `rail` off `face` from the first of `bounds` (where it leaves the face) to
+/// the second (where it comes back), each its rail parameter and classification, over `pieces`
+/// (as [`in_span_stretches`] takes them), by its stretches in span. One is passed where:
+/// - one bound is the cross section of an end E and the other the run's crossing of the face's
+///   side edge at E heading out past it (or in from beyond it), which [`run_end_past`] puts past
+///   E: the End at E judges what lies past the crossing; or
+/// - both bounds are the cross section of the same end E: the off-face loop beyond E dipped
+///   across E's normal plane and crossed back past E without touching the face or reaching the
+///   other end, so the corner at E trims it before the excursion.
+///
+/// A run with no stretch in span lies wholly past the ends, which trim it. Any other stretch is
+/// off the face between the ends.
+#[allow(clippy::too_many_arguments)] // the run's crossings, as `run_end_past` takes them
+fn judge_in_span(
+    solver: &FilletSolver,
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    rail: &Curve,
+    bounds: [(f64, &PointClassification<FilletClassObject>); 2],
+    pieces: &[Extent1d],
+    run_on: &[RunOnEdge],
+) -> Result<RunInSpan> {
+    let [leave, back] = bounds;
+    let mut run = RunInSpan::default();
+    for stretch in in_span_stretches(solver, k, target, rail, pieces)? {
+        let (end, (rail_param, at), leaving) = match (stretch.from, stretch.to) {
+            (Some(a), Some(b)) if a == b => continue,
+            (Some(_), Some(_)) => {
+                run.judged = true;
+                run.across = true;
+                continue;
+            }
+            (None, None) => {
+                run.judged = true;
+                continue;
+            }
+            (None, Some(end)) => (end, leave, true),
+            (Some(end), None) => (end, back, false),
+        };
+        let past = run_end_past(
+            solver, k, target, face, rail, rail_param, at, leaving, run_on,
+        )?;
+        if past == Some(end) {
+            run.passed.push((rail_param, end));
+        } else {
+            run.judged = true;
+        }
+    }
+    Ok(run)
+}
+
 /// A crossing of a rail with its face's side edge at an end of the filleted edge that
 /// [`FilletSolver::rails_fit_their_faces_judged_with_ops`] passes as past that end (#17646):
 /// where the End at that end takes the rail over. Nothing past the check reads it; the
@@ -1081,6 +1251,7 @@ impl FilletSolver {
         let mut crosses_gap = false;
         let mut wraps_past_both_ends = false;
         let mut concave_overflow_trim = false;
+        let mut end_rim_passed = false;
         let rides_edges = context.rides_edges();
         let mut ridden_edges = [Vec::new(), Vec::new()];
         let mut could_ride_edge = false;
@@ -1107,6 +1278,7 @@ impl FilletSolver {
                         continued_cliffs: Vec::new(),
                         wraps_past_both_ends: false,
                         concave_overflow_trim: false,
+                        end_rim_passed: false,
                         across_cliff_join: false,
                         rides_edge: false,
                         could_ride_edge: false,
@@ -1238,18 +1410,6 @@ impl FilletSolver {
                     };
                     // this run leaves past one end and comes back past the other
                     let mut wraps = false;
-                    let past_end = |point: &PointClassification<FilletClassObject>, d: f64| {
-                        leaves_past_an_end(
-                            solver.solver(),
-                            k,
-                            target,
-                            face,
-                            &curve,
-                            d,
-                            point,
-                            &run_on,
-                        )
-                    };
                     if closed_rail {
                         if let Some((rim, wall)) = continued_cliff_crossing(
                             solver.solver(),
@@ -1273,64 +1433,28 @@ impl FilletSolver {
                         } else {
                             vec![Extent1d::from_min_max(d_leave, d_back)]
                         };
-                        // A stretch in span is passed where:
-                        // - one bound is the cross section of an end E and the other the
-                        //   run's crossing of the face's side edge at E heading out past
-                        //   it (or in from beyond it), which `run_end_past` puts past E:
-                        //   the End at E judges what lies past the crossing; or
-                        // - both bounds are the cross section of the same end E: the off-
-                        //   face loop beyond E dipped across E's normal plane and crossed
-                        //   back past E without touching the face or reaching the other
-                        //   end, so the corner at E trims it before the excursion.
-                        // A run with no stretch in span lies wholly past the ends, which
-                        // trim it. Any other stretch is off the face between the ends.
-                        let mut judged = false;
-                        for stretch in
-                            in_span_stretches(solver.solver(), k, target, &curve, &pieces)?
-                        {
-                            if let (Some(a), Some(b)) = (stretch.from, stretch.to) {
-                                if a == b {
-                                    continue;
-                                }
-                            }
-                            let crossing = match (stretch.from, stretch.to) {
-                                (None, Some(end)) => Some((end, d_leave, leave, true)),
-                                (Some(end), None) => Some((end, d_back, &last.end, false)),
-                                _ => None,
-                            };
-                            let mut passed = false;
-                            if let Some((end, d, at, leaving)) = crossing {
-                                if run_end_past(
-                                    solver.solver(),
-                                    k,
-                                    target,
-                                    face,
-                                    &curve,
-                                    d,
-                                    at,
-                                    leaving,
-                                    across_gap,
-                                )? == Some(end)
-                                {
-                                    passed = true;
-                                    passed_crossings.push(PassedCrossing {
-                                        rail,
-                                        rail_param: d,
-                                        point: curve.evaluate_point(k, d)?,
-                                        end,
-                                    });
-                                }
-                            }
-                            if !passed {
-                                judged = true;
-                                // off the face across the whole span, from one end's cross
-                                // section to the other's
-                                if let (Some(a), Some(b)) = (stretch.from, stretch.to) {
-                                    wraps |= a != b;
-                                }
-                            }
+                        // A stretch in span the corners do not trim is off the face between
+                        // the ends; a run with none lies wholly past the ends.
+                        let run = judge_in_span(
+                            solver.solver(),
+                            k,
+                            target,
+                            face,
+                            &curve,
+                            [(d_leave, leave), (d_back, &last.end)],
+                            &pieces,
+                            across_gap,
+                        )?;
+                        for (rail_param, end) in run.passed {
+                            passed_crossings.push(PassedCrossing {
+                                rail,
+                                rail_param,
+                                point: curve.evaluate_point(k, rail_param)?,
+                                end,
+                            });
                         }
-                        if !judged {
+                        wraps |= run.across;
+                        if !run.judged {
                             continue;
                         }
                     } else if j == 0 || j_last + 1 == n {
@@ -1347,7 +1471,55 @@ impl FilletSolver {
                             across_cliff_join = true;
                             continue;
                         }
-                        if past_end(leave, d_leave)? {
+
+                        // A rim can clip the end section even when the crossing projects
+                        // beyond the source edge: both walls are recorded before that run is
+                        // skipped. Only in a blend's second try (`trims_end_rims`); the first
+                        // notes the rim and judges the run as it would without it, so a round
+                        // that builds that way keeps its faces.
+                        if trims_concave_overflow
+                            && !(j == 0 && j_last + 1 == n)
+                            && !curve.is_closed(k, &natural, 0.0)?
+                        {
+                            let walls = match concave_blend_walls_past(
+                                solver.solver(),
+                                k,
+                                target,
+                                face,
+                                &curve,
+                                &[leave],
+                                ivl.interval.evaluate(0.5),
+                                true,
+                            ) {
+                                Ok(walls) => walls,
+                                Err(e) if e.is_cancelled() => return Err(e),
+                                // walls that cannot be read are none: the run is judged without
+                                Err(_) => None,
+                            };
+                            match walls {
+                                Some(walls) if context.trims_end_rims() => {
+                                    concave_overflow_trim = true;
+                                    for wall in walls {
+                                        if !continued_cliffs.contains(&wall) {
+                                            continued_cliffs.push(wall);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                Some(_) => end_rim_passed = true,
+                                None => {}
+                            }
+                        }
+                        if leaves_past_an_end(
+                            solver.solver(),
+                            k,
+                            target,
+                            face,
+                            &curve,
+                            d_leave,
+                            leave,
+                            &run_on,
+                        )? {
                             let fil_edge = filleted_edge(solver.solver(), target)?;
                             if let Some(&end) =
                                 side_edge_ends(target, fil_edge, face, leave, &run_on)?.first()
@@ -1460,17 +1632,11 @@ impl FilletSolver {
                                 },
                                 _ => None,
                             };
-                            let one_side_edge = solver.solver().station_setbacks().is_some()
+                            let one_side_edge = solver.solver().station_size().is_some()
                                 && !left.is_empty()
                                 && left_edge.is_some()
                                 && left_edge == came_edge;
                             if one_side_edge {
-                                continue;
-                            }
-                            if across_the_gap
-                                && in_span_stretches(solver.solver(), k, target, &curve, &run)?
-                                    .is_empty()
-                            {
                                 continue;
                             }
                             // Not the fork's (SolidCraft #32866): a run that crosses the
@@ -1483,7 +1649,8 @@ impl FilletSolver {
                             // other end there (the edge point nearest the far wall is the
                             // edge's other end once the gap is wider than the way from that
                             // wall to it), and with no stretch in span between the crossings
-                            // the rail never came back alongside the edge to reach it.
+                            // but one the corner there trims the rail never came back
+                            // alongside the edge to reach it.
                             let out_past = past_end_through_side_edge(
                                 k, target, fil_edge, face, &curve, d_leave, leave, true, across_gap,
                             )?;
@@ -1493,11 +1660,33 @@ impl FilletSolver {
                             )?;
                             let past_one_end = (out_past.is_some() && came.is_empty())
                                 || (in_past.is_some() && left.is_empty());
-                            if past_one_end
-                                && in_span_stretches(solver.solver(), k, target, &curve, &run)?
-                                    .is_empty()
-                            {
-                                continue;
+                            // A side edge that slopes back under the filleted edge (a notch's
+                            // wall across a round rim) is crossed before the end's cross
+                            // section: the stretch from the crossing to that section is in
+                            // span, and the corner there trims it, as on a closed rail
+                            // (SolidCraft #38178).
+                            if across_the_gap || past_one_end {
+                                let spans = judge_in_span(
+                                    solver.solver(),
+                                    k,
+                                    target,
+                                    face,
+                                    &curve,
+                                    [(d_leave, leave), (d_back, &last.end)],
+                                    &run,
+                                    across_gap,
+                                )?;
+                                if !spans.judged {
+                                    for (rail_param, end) in spans.passed {
+                                        passed_crossings.push(PassedCrossing {
+                                            rail,
+                                            rail_param,
+                                            point: curve.evaluate_point(k, rail_param)?,
+                                            end,
+                                        });
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         wraps = back.is_some();
@@ -1585,6 +1774,7 @@ impl FilletSolver {
                                 &curve,
                                 &ends,
                                 ivl.interval.evaluate(0.5),
+                                false,
                             )? {
                                 concave_overflow_trim = true;
                                 for wall in walls {
@@ -1736,6 +1926,7 @@ impl FilletSolver {
                 continued_cliffs,
                 wraps_past_both_ends,
                 concave_overflow_trim,
+                end_rim_passed,
                 across_cliff_join,
                 rides_edge,
                 could_ride_edge,
