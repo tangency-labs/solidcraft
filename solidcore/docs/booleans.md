@@ -431,13 +431,14 @@ still take what lies within the sum of both operands' tolerances for one. For th
 operands are read at an eighth of that distance before the faces are paired, where each passes its
 check there (`distinct_parallel_planes`, `boolean/operand_tolerances.rs`). Two such cylinders, as a
 rod through a bore of its own radius, cross in two lines and leave a crescent on either side, whose
-thickness is the distance (`distinct_parallel_cylinders`). The lines run nearly along both walls, so
+thickness is the distance (`distinct_parallel_cylinders`; two rods end to end have none, only rims). The lines run nearly along both walls, so
 where a seam lies beside one of them the finer tolerance parts what the operands' own took for one
-line, and the boolean is refused. The ops boolean of two solids therefore runs first on copies that
-resolve the crescent (`with_walls_apart`, `solidcore-ops/src/boolean.rs`), takes a sound body that
-has every piece of the operands, and otherwise does what it does for any other operands (test
-`a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis`). Unions of a list, imprints and trims
-do not make that run.
+line, and the boolean can be refused. `boolean_with` of two solids therefore runs first with the
+operands tightened to resolve the crescent (`with_walls_apart`, `solidcore-ops/src/boolean.rs`), takes
+a sound body that has every piece of the operands, and otherwise puts both operands back and does
+what it does for any others (tests `a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis` and
+`a_rod_whose_seam_lies_where_its_wall_crosses_the_bores_joins`). The other entry points (the
+copying union and intersection, unions of a list, imprints, trims) do not make that run.
 
 **Near-coincident strips.** Two planar faces crossing at a small angle θ meet in a line fixed only
 to tol / sin θ. The crossing is no event when, on each side of it, one of the two faces lies over its

@@ -1833,6 +1833,36 @@ fn a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The ring and rod of [`a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis`], offset a
+/// quarter turn from the seams: each seam lies half the offset from a line the walls cross in. Read
+/// finely enough to tell the walls apart, the boolean also tells the seams from that line, and is
+/// refused; at the operands' own tolerance the three are one line, and it joins. The union's 11
+/// edges and 8 vertices without a seam, and the rod's seam on either side of the ring: 13 edges.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn a_rod_whose_seam_lies_where_its_wall_crosses_the_bores_joins() {
+    all_fixes();
+    let (outer, r, thick, long) = (31.75, 12.7, 12.7, 152.4);
+    let (s, c) = det::sin_cos(0.6131 + 0.5 * PI);
+    for d in [2.5e-5, 3.8e-5] {
+        let bore = rod([0.0, 0.0, -1.0], r, thick + 2.0);
+        let ring = boolean(rod([0.0; 3], outer, thick), bore, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let joined = boolean(ring, rod([d * c, d * s, -9.525], r, long), BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"))
+            .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+        assert_eq!(joined.solid_count().unwrap(), 1, "{d}");
+        assert_eq!(joined.counts().unwrap(), [7, 13, 8], "{d}");
+        // (the crescent to its first term: the next is under 1e-14 of it)
+        let want = PI * (outer * outer - r * r) * thick + PI * r * r * long - 2.0 * r * d * thick;
+        let v = joined.volume(1e-12).unwrap();
+        assert!((v - want).abs() <= 1e-6, "{d}: {v}, closed form {want}");
+    }
+}
+
 /// A 0.68 mm sphere and a box whose edge runs 1.5e-4 inside it, 4.2e-6 deep, across the
 /// sphere's seam, with a corner 9.8e-6 outside the sphere (`ub175` of the kernel's golden unit
 /// `boolean.api_brep`). The vertex on the seam stands for three points up to 2.17e-5 apart and

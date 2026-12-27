@@ -20,7 +20,7 @@ use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, matched_tolerances_or_without_planes, resolving_cylinder_walls,
+    matched_tolerances, matched_tolerances_or_without_planes, resolve_cylinder_walls,
     sized_tolerances, CoarserTolerance, WithoutPlanes,
 };
 use solidcore::error::boolean::BooleanFailure;
@@ -29,7 +29,7 @@ use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
-use solidcore::kernel::Kernel;
+use solidcore::kernel::{ContactReadings, Kernel};
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::boundary_points::boundary_points;
@@ -383,12 +383,11 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
         // (tangency-labs/solidcore#3745) Two cylinder walls a hair apart: first at the tolerance
-        // that tells them apart. Only a sound body with every piece is taken; else all goes on
-        // below as if this had not run. Not inside a later try of another kind either.
-        if expect.solid() && !later_try() {
-            match with_walls_apart(k, &ca, &cb, op, expect) {
-                Ok(Some(body)) if balls == BallReading::USUAL => return Ok(body),
-                Ok(Some(body)) => return balls_put_back(body),
+        // that tells them apart. Only a sound body with every piece is taken; else the operands and
+        // the contacts' record go on as they came. Not inside a [`later_try`] either.
+        if expect.solid() && balls == BallReading::USUAL && !later_try() {
+            match with_walls_apart(k, &mut ca, &mut cb, op, expect) {
+                Ok(Some(body)) => return Ok(body),
                 Err(stop) if stop.is_cancelled() => return Err(stop),
                 Ok(None) | Err(_) => {}
             }
@@ -465,23 +464,37 @@ fn without_the_gap(
 }
 
 /// The boolean of [`boolean_with`] on its operands at a tolerance that tells two cylinder walls a
-/// hair apart from one ([`resolving_cylinder_walls`]), where there are such walls and it gives a
-/// body [`without_the_gap`] would take; else `None`. An empty result is not taken: the walls cross,
-/// so each operand has material outside the other and some in common.
+/// hair apart from one ([`resolve_cylinder_walls`]), where there are such walls and it gives a
+/// body [`without_the_gap`] would take; else `None`, or the error, and both operands as they came.
+/// An empty result is not taken: the operands' own tolerance says it too.
+///
+/// It reads contacts the usual way and notes what was in doubt in a record of its own, so a later
+/// try goes by what the boolean after it noted alone.
 ///
 /// # Errors
 /// The kernel's, from the matching, the boolean and the checks.
 fn with_walls_apart(
     k: &mut Kernel,
-    a: &Brep,
-    b: &Brep,
+    a: &mut Brep,
+    b: &mut Brep,
     op: BooleanOp,
     expect: Expect,
 ) -> KernelResult<Option<Done>> {
-    let Some((a, b)) = resolving_cylinder_walls(k, a, b)? else {
+    let Some(given) = resolve_cylinder_walls(k, a, b)? else {
         return Ok(None);
     };
-    sound_with_every_piece(k, a, b, op, expect)
+    let (first, second) = (
+        std::mem::replace(a, Brep::new()),
+        std::mem::replace(b, Brep::new()),
+    );
+    let own = k.contact_readings().clone();
+    k.set_contact_readings(ContactReadings::default());
+    let made = sound_with_every_piece(k, first, second, op, expect);
+    k.set_contact_readings(own);
+    if !matches!(made, Ok(Some(_))) {
+        given.put_back(a, b);
+    }
+    made
 }
 
 /// `a` op `b` of operands whose tolerances are matched, where it gives a body that is proved,

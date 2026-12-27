@@ -14,7 +14,6 @@
 
 use std::collections::BTreeMap;
 
-use crate::boolean::apart::boxes_meet;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::RadialSupport;
 use crate::curve::from_parameters::zone_tolerance;
@@ -29,7 +28,7 @@ use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
-use crate::query::face::p1::proved_face_box;
+use crate::query::face::p2::face_vertices;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p2::{
     cover_widest_tolerance, create_missing_uv_trim_curves, widest_tolerance,
@@ -250,6 +249,16 @@ struct CylinderWall {
     tolerance: f64,
 }
 
+/// The least and the largest height of `face`'s vertices along `wall`'s axis, from its origin.
+fn heights(body: &Brep, face: FaceId, wall: &CylinderWall) -> Result<(f64, f64)> {
+    let mut range = (f64::INFINITY, f64::NEG_INFINITY);
+    for v in face_vertices(body, face, false, None)? {
+        let height = (body.vertex(v)?.point - wall.origin).dot(wall.axis);
+        range = (range.0.min(height), range.1.max(height));
+    }
+    Ok(range)
+}
+
 fn cylinder_walls(k: &Kernel, body: &Brep) -> Result<Vec<CylinderWall>> {
     let mut walls = Vec::new();
     for face in body.faces().ids() {
@@ -290,9 +299,12 @@ const OP_DISTINCT_CYLINDERS: &str = "boolean::operand_tolerances::distinct_paral
 ///
 /// The thinner crescent's thickness, bounded from below: the distance of the axes across them,
 /// less the radii's difference, the rounding of the stored coordinates and what a lean of the
-/// axes can take off it within `a`'s box. Walls that lie one inside the other all round, or
-/// whose faces lie apart along the axes, bound none, and nor does a crescent too thick to ask
-/// for a finer zone.
+/// axes can take off it within `a`'s box. Walls that lie one inside the other all round bound
+/// none, and nor do walls that stand too far apart anywhere to ask for a finer zone there: the
+/// thicker crescent, the distance and the radii's difference together. Nor do faces whose corners
+/// share no height along the axis, as two rods end to end: only their rims lie side by side, and
+/// the operands' own tolerances build those. The crescent is that of the whole walls; the faces
+/// may bound less of it.
 fn distinct_parallel_cylinders(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
     let theirs = cylinder_walls(k, b)?;
@@ -300,25 +312,27 @@ fn distinct_parallel_cylinders(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
         return Ok(smallest);
     }
     let coarsest = a.tolerance().max(b.tolerance());
+    let asks_for_finer = |apart: f64| zone_tolerance(FEATURE_MARGIN * apart) < coarsest;
     let mut a_box = None;
-    let (mut a_scratch, mut b_scratch) = (None, None);
     for wall in cylinder_walls(k, a)? {
+        k.check_cancelled(OP_DISTINCT_CYLINDERS)?;
         for other in &theirs {
-            k.check_cancelled(OP_DISTINCT_CYLINDERS)?;
             let delta = other.origin - wall.origin;
-            let across = delta - delta.dot(wall.axis) * wall.axis;
+            let across = (delta - delta.dot(wall.axis) * wall.axis).length();
+            let radii = (wall.radius.abs() - other.radius.abs()).abs();
+            if !asks_for_finer(across + radii) {
+                continue;
+            }
             let size = wall.origin.length().max(other.origin.length())
                 + wall.radius.abs().max(other.radius.abs());
             // The differences, the product along the axis and its subtraction, the length and
             // the radii each round relative to `size`; the unit axis is held to gamma(12).
             let round = gamma(32) * 2.0 * size + UNDERFLOW_ROOT;
-            let mut thickness =
-                across.length() - (wall.radius.abs() - other.radius.abs()).abs() - round;
-            let distinct = |thickness: f64| {
-                thickness > coincidence_reach_3d(k, wall.tolerance, other.tolerance, size)
-                    && zone_tolerance(FEATURE_MARGIN * thickness) < coarsest
-            };
-            if !distinct(thickness) {
+            let reach = coincidence_reach_3d(k, wall.tolerance, other.tolerance, size);
+            let mut thickness = across - radii - round;
+            // (one that is no thinner than the smallest changes nothing)
+            let counts = |thickness: f64| thickness > reach && thickness < smallest;
+            if !counts(thickness) {
                 continue;
             }
             if wall.axis.cross(other.axis).length() != 0.0 {
@@ -333,14 +347,14 @@ fn distinct_parallel_cylinders(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
                     .min((other.axis + wall.axis).length())
                     + gamma(12);
                 thickness -= lean * a_box.max_distance_to_point(other.origin);
-                if !distinct(thickness) {
+                if !counts(thickness) {
                     continue;
                 }
             }
-            let ours = proved_face_box(k, a, wall.face, &mut a_scratch)?;
-            let beside = proved_face_box(k, b, other.face, &mut b_scratch)?;
-            if boxes_meet(ours.as_ref(), beside.as_ref()) {
-                smallest = smallest.min(thickness);
+            let (low, high) = heights(a, wall.face, &wall)?;
+            let (other_low, other_high) = heights(b, other.face, &wall)?;
+            if high.min(other_high) - low.max(other_low) > reach {
+                smallest = thickness;
             }
         }
     }
@@ -706,41 +720,69 @@ pub fn matched_tolerances_or_without_planes(
     Ok(without)
 }
 
-/// The operands of a boolean, tightened to resolve the gap between two parallel cylinder walls
-/// ([`distinct_parallel_cylinders`]) and matched as [`matched_tolerances`] does, for a first run of
-/// the boolean on them; `a` and `b` stay as they are for the run after it. `None` where no such gap
-/// asks for a finer tolerance than the other clearances do, or an operand fails its check there.
+/// The operands of a boolean as they came to [`resolve_cylinder_walls`].
+pub struct AsGiven {
+    a: Snapshot,
+    b: Snapshot,
+}
+
+impl AsGiven {
+    /// Puts both back in their places.
+    pub fn put_back(self, a: &mut Brep, b: &mut Brep) {
+        a.restore(self.a);
+        b.restore(self.b);
+    }
+}
+
+/// Tightens `a` and `b`, the operands of a boolean, to resolve the gap between two parallel
+/// cylinder walls ([`distinct_parallel_cylinders`]) and matches them as [`matched_tolerances`]
+/// does, for a first run of the boolean on them; what it returns puts them back for the run after
+/// it. `None`, and both as they came, where no such gap asks for a finer tolerance than the other
+/// clearances do, or an operand fails its check there.
 ///
 /// A first run and no rule of [`matched_tolerances`]: the lines such walls cross in run nearly
-/// along both, so where a wall's seam lies beside one of them, the finer tolerance parts what the
-/// operands' own takes for one line, and only the boolean at their own builds.
+/// along both, so where a wall's seam lies beside one of them, the finer tolerance can part what
+/// the operands' own takes for one line, and the boolean may build at their own alone.
 ///
 /// # Errors
-/// As [`matched_tolerances`].
-pub fn resolving_cylinder_walls(
+/// As [`matched_tolerances`]; both operands are then as they came.
+pub fn resolve_cylinder_walls(
     k: &mut Kernel,
-    a: &Brep,
-    b: &Brep,
-) -> Result<Option<(Brep, Brep)>> {
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<Option<AsGiven>> {
     let gap = distinct_parallel_cylinders(k, a, b)?;
     if gap == f64::INFINITY {
         return Ok(None);
     }
-    let (mut first, mut second) = (Brep::new(), Brep::new());
-    first.restore(a.snapshot()?);
-    second.restore(b.snapshot()?);
-    tightened_to_finer(k, &mut first, &mut second)?;
-    let (feet, planes) = distinct_clearances(k, &first, &second)?;
+    let given = AsGiven {
+        a: a.snapshot()?,
+        b: b.snapshot()?,
+    };
+    match tightened_to_gap(k, a, b, gap) {
+        Ok(true) => Ok(Some(given)),
+        other => {
+            given.put_back(a, b);
+            other.map(|_| None)
+        }
+    }
+}
+
+/// `a` and `b` matched as [`matched_tolerances`] does, but to a clearance of `gap` where that is
+/// smaller than the feet's and the planes'; false where it is not, or tightens neither.
+fn tightened_to_gap(k: &mut Kernel, a: &mut Brep, b: &mut Brep, gap: f64) -> Result<bool> {
+    tightened_to_finer(k, a, b)?;
+    let (feet, planes) = distinct_clearances(k, a, b)?;
     if gap >= feet.min(planes) {
-        return Ok(None);
+        return Ok(false);
     }
-    let before = (first.tolerance(), second.tolerance());
-    tighten_for_clearance(k, &mut first, &mut second, gap)?;
-    if (first.tolerance(), second.tolerance()) == before {
-        return Ok(None);
+    let before = (a.tolerance(), b.tolerance());
+    tighten_for_clearance(k, a, b, gap)?;
+    if (a.tolerance(), b.tolerance()) == before {
+        return Ok(false);
     }
-    matched_after_clearance(k, &mut first, &mut second)?;
-    Ok(Some((first, second)))
+    matched_after_clearance(k, a, b)?;
+    Ok(true)
 }
 
 /// The rules of [`matched_tolerances`] after the feet's and the planes'.
@@ -1399,8 +1441,8 @@ mod tests {
     /// tangency-labs/solidcore#3745: the walls of two cylinders of one radius on axes `d` apart
     /// bound a crescent `d` thick, turned and far out too. Radii that differ take that off one of
     /// the two crescents. No gap: axes within the contact tolerance, a crescent too thick to ask
-    /// for a finer zone, a wall inside the other all round, walls apart along the axis, and axes
-    /// whose lean lets the walls meet inside the first one.
+    /// for a finer zone, a wall inside the other all round, a thin rod against the bore's wall,
+    /// walls end to end, and axes whose lean lets the walls meet inside the first one.
     #[test]
     fn two_cylinder_walls_a_hair_apart_bound_a_crescent() {
         use crate::geom::axis2_placement::Axis2Placement;
@@ -1440,7 +1482,8 @@ mod tests {
                     (Point3::new(9e-6, 0.0, 0.0), 12.7, 0.0),
                     (Point3::new(1e-3, 0.0, 0.0), 12.7, 0.0),
                     (Point3::new(1.5e-5, 0.0, 0.0), 12.6, 0.0),
-                    (Point3::new(1.5e-5, 0.0, 31.0), 12.7, 0.0),
+                    (Point3::new(7.700_015, 0.0, 0.0), 5.0, 0.0),
+                    (Point3::new(1.5e-5, 0.0, 30.0), 12.7, 0.0),
                     (Point3::new(1.5e-5, 0.0, 0.0), 12.7, 1e-6),
                 ] {
                     let found = gap(offset, radius, lean);
