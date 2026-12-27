@@ -6489,6 +6489,31 @@ mod tests {
         assert_eq!(s.doc.features.len(), features);
     }
 
+    /// To Object at a spline face 10 wide, as wide as one wall (#42540): the cubic (x, z) = (0, −15)
+    /// (10/3, −16) (20/3, −14) (10, −15), at −15 in the mean and falling by 0.3 at its end. One wall over it
+    /// is 150; one joined to it over x 10…20 meets the face's surface, extended, at 15 + 0.3 × 5 = 16.5: 315;
+    /// and one apart over x 30…40 at 15 + 0.3 × 25 = 22.5: 375.
+    #[test]
+    fn surface_extrude_to_a_spline_face_as_wide_as_one_wall_reaches_it_with_the_others() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "C"}));
+        let third = 10.0 / 3.0;
+        let points = [[0.0, 15.0], [third, 16.0], [2.0 * third, 14.0], [10.0, 15.0]];
+        run(&mut s, "sketch.spline.control_knots", json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "C", "curves": ["s1"], "distance": 10, "direction": "symmetric", "body_name": "Lid"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["over"]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]], "ids": ["beside"]}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 0], [40, 0]], "ids": ["apart"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        for (name, curves, want) in [("One", vec!["over"], 150.0), ("Joined", vec!["over", "beside"], 315.0), ("Two", vec!["over", "apart"], 375.0)] {
+            // on the face at x = 2: 15 + 3 × 0.2 × 0.8² − 3 × 0.2² × 0.8 = 15.288
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": curves, "to": [2, 2, -15.288], "body_name": name}));
+            assert!((area(&s, name) - want).abs() < want * 1e-6, "{name}: {}", area(&s, name));
+        }
+    }
+
     /// To Next (#16537): each wall runs on until it first meets a body, any face of a solid or
     /// surface body as it is, with no pick. The expected values are worked out by hand from the
     /// shapes, not taken from a run.

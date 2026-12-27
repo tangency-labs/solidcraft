@@ -79,7 +79,7 @@ fn sheet_trim(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Option<Body>>
         let made = if by_solid {
             let side = match keep {
                 TrimKeep::Side(p) => Some([p.x, p.y, p.z]),
-                TrimKeep::Regions(_) => None,
+                TrimKeep::Regions(_) | TrimKeep::CutOff { .. } => None,
             };
             target.trim_sheet_by_solid(&tool, side, &points)
         } else {
@@ -175,7 +175,11 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
 /// caller that goes on with the body as it is reads the miss here, not in the refusal's words);
 /// a tool that stops inside the body, and every other failure, is still an error.
 pub(crate) fn trim_keep_if_crossed(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Option<Body>> {
-    trim_keep_apart_if_crossed(body, tool, keep, None)
+    let apart = match keep {
+        TrimKeep::CutOff { at, off } => Some(crate::splitface::far_points(at, off)),
+        _ => None,
+    };
+    trim_keep_apart_if_crossed(body, tool, keep, apart.as_ref())
 }
 
 /// [`trim_keep_if_crossed`] by a face tool that has to part `apart`, if anything
@@ -205,10 +209,7 @@ type Picker = fn(&Body, &[Vec3], &[usize]) -> Result<Vec<usize>>;
 /// one point, or the regions of the faces `pick` says the points are on.
 fn keep_pieces(body: &Body, split: &Body, tool: &SplitTool, keep: TrimKeep, pick: Picker) -> Result<Body> {
     let kept: Vec<bool> = match keep {
-        TrimKeep::Side(p) if crate::splitface::field_count(tool)? == 1 => {
-            let kept = side_kept(body, split, tool, p)?;
-            if matches!(tool, SplitTool::Face { .. }) { kept_under(split, tool, p, kept)? } else { kept }
-        }
+        TrimKeep::Side(p) if crate::splitface::field_count(tool)? == 1 => side_kept(body, split, tool, p)?,
         _ => {
             let (region, count) = crate::splitface::regions(split, tool)?;
             let picked = pick(split, keep.points(), &region)?;
@@ -231,28 +232,6 @@ fn side_kept(body: &Body, split: &Body, tool: &SplitTool, p: Vec3) -> Result<Vec
         return Err(KernelError::Invalid("the side of the tool the point is on can't be told".into()));
     }
     Ok(face_sides(split, &side)?.into_iter().map(|x| (x >= 0.0) == (want >= 0.0)).collect())
-}
-
-/// `kept`, the faces of `split` on the side of the face tool `tool` that `p` is on, where that says what
-/// to keep: some of them and not all, with the one `p` is on if it is on any. A face tool ends, and a
-/// piece it cuts off one part of the sheet can lie on the same side of it as the rest (a tongue in a
-/// hole), or the rest on both sides of it. Then the region `p` is on, or nearest, is kept, and of what
-/// joined it before the cut nothing else.
-fn kept_under(split: &Body, tool: &SplitTool, p: Vec3, kept: Vec<bool>) -> Result<Vec<bool>> {
-    let under = split.faces_within(p, touch_of(split))?;
-    let thrown_away = !under.is_empty() && !under.iter().any(|(f, _)| kept.get(*f) == Some(&true));
-    if !thrown_away && kept.contains(&true) && kept.contains(&false) {
-        return Ok(kept);
-    }
-    let (region, count) = crate::splitface::regions(split, tool)?;
-    if count < 2 {
-        return Ok(kept);
-    }
-    let mine = regions_kept(&region, count, &nearest_faces(split, &[p], &region)?);
-    let (whole, parts) = crate::splitface::regions_where(split, |_, _| Ok(false))?;
-    let picked: Vec<usize> = mine.iter().enumerate().filter(|(_, k)| **k).map(|(f, _)| f).collect();
-    let joined = regions_kept(&whole, parts, &picked);
-    Ok(kept.iter().zip(&mine).zip(&joined).map(|((k, mine), joined)| if *joined { *mine } else { *k }).collect())
 }
 
 /// For each face, whether its region (`region`, each face's, of `count`) holds a face of
@@ -283,7 +262,7 @@ fn dropped_of(kept: &[bool]) -> Result<Vec<usize>> {
 fn keep_cut(x: &Body, split: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
     let kept = match keep {
         TrimKeep::Side(p) => side_kept(x, split, tool, p)?,
-        TrimKeep::Regions(at) => {
+        TrimKeep::Regions(at) | TrimKeep::CutOff { at, .. } => {
             let (region, count) = cut_regions(x, split, tool)?;
             regions_kept(&region, count, &closest_faces(split, at, &region)?)
         }
@@ -3062,6 +3041,17 @@ mod tests {
         let u = sewn(&[[0.0, -10.0, 10.0, 0.0], [10.0, -10.0, 30.0, 0.0], [30.0, -10.0, 40.0, 0.0], [0.0, 0.0, 10.0, 30.0], [30.0, 0.0, 40.0, 30.0]]);
         keeps(&u, &wall, [20.0, -5.0], true, 850.0, 5);
         keeps(&u, &wall, [5.0, 28.0], false, 150.0, 1);
+        // The right leg in two tiles, the upper one above the level of a nearly flat wall: by region, both
+        // hang together with the base.
+        let six = sewn(&[
+            [0.0, -10.0, 10.0, 0.0],
+            [10.0, -10.0, 30.0, 0.0],
+            [30.0, -10.0, 40.0, 0.0],
+            [0.0, 0.0, 10.0, 30.0],
+            [30.0, 0.0, 40.0, 20.0],
+            [30.0, 20.0, 40.0, 30.0],
+        ]);
+        keeps(&six, &s_wall_of(0.0, 10.0, 15.0, 0.01), [20.0, -5.0], false, 850.0, 6);
         let two = sewn(&[[0.0, 0.0, 10.0, 30.0], [10.0, 0.0, 20.0, 30.0]]);
         keeps(&two, &wall, [5.0, 5.0], true, 315.0, 2);
         keeps(&two, &wall, [5.0, 28.0], true, 285.0, 2);
@@ -3113,21 +3103,55 @@ mod tests {
         keeps(&sheet, &wall, [5.0, 28.0], true, 150.4, 1);
     }
 
-    /// One point to keep, where its side of the tool doesn't tell the pieces apart. A hole of 250 round a
-    /// tongue x 15…25 that ends at y = 15: from its rim to its rim at y = 20 the wall cuts the tongue's
-    /// end off, 10 × 5, and nothing of the other 1300, which lie on both sides of it. And the top of the
-    /// U's right leg, above the wall across the left one, is on the piece of 850.
+    /// A hole of 250 round a tongue x 15…25 that ends at y = 15: from its rim to its rim at y = 20 the
+    /// wall cuts the tongue's end off, 10 × 5, and nothing of the other 1300. Picked by region: the 1300
+    /// lie on both sides of the wall, which the pick by its side doesn't tell apart.
     #[test]
-    fn one_point_keeps_the_piece_it_is_on_where_the_tool_ends_beside_it() {
+    fn a_spline_tool_face_across_a_tongue_in_a_hole_cuts_the_tongue_only() {
         let sheet = holed(&[&[[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [25.0, 30.0], [25.0, 15.0], [15.0, 15.0], [15.0, 30.0], [10.0, 30.0]]]);
         for past in [0.0, 0.001] {
             let wall = s_wall(15.0 - past, 25.0 + past, 20.0);
-            keeps(&sheet, &wall, [20.0, 16.0], true, 50.0, 1);
+            keeps(&sheet, &wall, [20.0, 16.0], false, 50.0, 1);
             for at in [[5.0, 5.0], [5.0, 35.0], [20.0, 35.0]] {
-                keeps(&sheet, &wall, at, true, 1300.0, 1);
+                keeps(&sheet, &wall, at, false, 1300.0, 1);
             }
         }
-        let u = patch_region(&Plane::XY, &Region2 { outer: ring(&U), holes: vec![] }).unwrap();
-        keeps(&u, &s_wall(0.0, 10.0, 15.0), [35.0, 28.0], true, 850.0, 1);
+    }
+
+    /// A trough that only touches the square of 1600, along y = 20: the cubic (y, z) = (5, 10) (15, −10/3)
+    /// (25, −10/3) (35, 10) is at 2 × 10/8 − 2 × 3/8 × 10/3 = 0 in its middle, its lowest point. The whole
+    /// sheet is on one side of it, so one point keeps both pieces the touch line parts.
+    #[test]
+    fn a_spline_tool_face_that_only_touches_the_sheet_leaves_all_of_it() {
+        let sheet = holed(&[]);
+        let low = -10.0 / 3.0;
+        let cubic = Seg2::Cubic { p0: Vec2::new(5.0, 10.0), p1: Vec2::new(15.0, low), p2: Vec2::new(25.0, low), p3: Vec2::new(35.0, 10.0) };
+        let trough = extrude_sheet(&Plane::YZ, &[vec![cubic]], -5.0, 45.0).unwrap();
+        for y in [5.0, 35.0] {
+            let kept = trim_keep(&sheet, &SplitTool::Face { body: &trough, face: 0 }, TrimKeep::Side(Vec3::new(5.0, y, 0.0))).unwrap();
+            assert!(rel(area(&kept), 1600.0) < 1e-6 && kept.face_count() == 2, "{} in {} faces", area(&kept), kept.face_count());
+        }
+    }
+
+    /// Walls run out to a face have to be cut whole ([`TrimKeep::CutOff`]). Two upright walls 40 high over
+    /// x 0…10 and 30…40, and a spline face over the first alone, at z = 15 in the mean and rising by 0.3 at
+    /// its end: it parts the first, and is continued to the second, which it cuts at 15 + 0.3 × 25 = 22.5:
+    /// 150 + 225. Without corners to cut off it is not, and the second stays whole: 150 + 400.
+    #[test]
+    fn a_spline_tool_face_over_one_of_two_walls_is_continued_to_the_other_where_both_have_to_be_cut() {
+        let line = |x: f64| vec![Seg2::Line { a: Vec2::new(x, 0.0), b: Vec2::new(x + 10.0, 0.0) }];
+        let walls = extrude_sheet(&Plane::XY, &[line(0.0), line(30.0)], 0.0, 40.0).unwrap();
+        // (x, y) of the wall over the leg, turned to (x, z)
+        let upright = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let cubic =
+            Seg2::Cubic { p0: Vec2::new(0.0, 15.0), p1: Vec2::new(10.0 / 3.0, 16.0), p2: Vec2::new(20.0 / 3.0, 14.0), p3: Vec2::new(10.0, 15.0) };
+        let lid = extrude_sheet(&upright, &[vec![cubic]], -5.0, 5.0).unwrap();
+        let tool = SplitTool::Face { body: &lid, face: 0 };
+        let at = [Vec3::ZERO, Vec3::new(30.0, 0.0, 0.0)];
+        let off = [0.0, 10.0, 30.0, 40.0].map(|x| Vec3::new(x, 0.0, 40.0));
+        let cut = trim_keep(&walls, &tool, TrimKeep::CutOff { at: &at, off: &off }).unwrap();
+        assert!(rel(area(&cut), 375.0) < 1e-6, "{}", area(&cut));
+        let one = trim_keep(&walls, &tool, TrimKeep::Regions(&at)).unwrap();
+        assert!(rel(area(&one), 550.0) < 1e-6, "{}", area(&one));
     }
 }

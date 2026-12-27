@@ -38,6 +38,14 @@ use crate::{KernelError, PathSeg, Result, guard, record};
 /// What a face tool has to part of the faces it cuts ([`split_apart_if_crossed`]).
 pub(crate) use solidcore_ops::split::FarPoints;
 
+/// What a target face has to part of an extension or of walls run out to it: their corners `far` from
+/// the pieces the points `near`, where they start, are on. A target that parts less, cutting one of
+/// several through and ending on the rim beside it, is continued to the others.
+pub(crate) fn far_points(near: &[Vec3], far: &[Vec3]) -> FarPoints {
+    let of = |p: &[Vec3]| p.iter().map(|p| [p.x, p.y, p.z]).collect();
+    FarPoints { near: of(near), far: of(far) }
+}
+
 /// What splits the faces: a plane, another body's face, sketch curves swept, or curves in space
 /// swept ([`solidcraft_kernel_api::SplitTool`] over solidcore's body).
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;

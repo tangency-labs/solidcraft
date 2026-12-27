@@ -582,6 +582,15 @@ pub enum TrimKeep<'a> {
     /// The regions the points pick (a region: the pieces that hang together once the tool has
     /// cut the body, each picked by the piece nearest a point).
     Regions(&'a [Vec3]),
+    /// [`TrimKeep::Regions`] at the points `at`, of a body the tool has to cut whole: its corners
+    /// `off` from what is kept. A bounded tool face that parts less (it cuts one of several walls
+    /// through and ends on that wall's rim) is continued to the others.
+    CutOff {
+        /// The points that pick what is kept.
+        at: &'a [Vec3],
+        /// Corners of the body.
+        off: &'a [Vec3],
+    },
 }
 
 impl TrimKeep<'_> {
@@ -589,7 +598,7 @@ impl TrimKeep<'_> {
     pub fn points(&self) -> &[Vec3] {
         match self {
             TrimKeep::Side(p) => std::slice::from_ref(p),
-            TrimKeep::Regions(at) => at,
+            TrimKeep::Regions(at) | TrimKeep::CutOff { at, .. } => at,
         }
     }
 }

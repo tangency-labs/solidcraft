@@ -916,7 +916,10 @@ pub fn face_tool(
         for _ in 0..MAX_SIDE_ROUNDS {
             // a side beside a strip runs along it now, and one on the rim may part the sheet now
             let surface = continued.as_ref().map_or(&m.surface, |c| &c.surface);
-            let new = sides_past(k, &mut a, surface, &ask, &sides, tol)?;
+            let new = match sides_past(k, &mut a, surface, &ask, &sides, tol)? {
+                Ok(new) => new,
+                Err(e) => return Ok(Err(e)),
+            };
             if new.is_empty() {
                 break;
             }
@@ -986,7 +989,9 @@ struct Ask<'a> {
 /// The sides of `surface`, besides `had`, a cut of the faces `ask` of `a` by it has to be continued past
 /// next: those that end inside; where there are none, those that end on the rim of a sheet where the
 /// cut parts nothing ([`solidcore::query::tool_reach::sides_to_continue`]), read from the cut as far
-/// as the surface reaches on a copy of `a`. Where that cut can't be made, every side on the rim.
+/// as the surface reaches on a copy of `a`. Where the kernel can't make that cut, every side on the
+/// rim: the split by the surface as it reaches would make the same cut and be refused, so a continued
+/// one is all there is to try. A question that fails otherwise is an error.
 fn sides_past(
     k: &mut Kernel,
     a: &mut Brep,
@@ -994,7 +999,7 @@ fn sides_past(
     ask: &Ask<'_>,
     had: &[BoxSide],
     tol: f64,
-) -> solidcore::Result<Vec<BoxSide>> {
+) -> solidcore::Result<Result<Vec<BoxSide>>> {
     let mut target = Target {
         brep: &mut *a,
         faces: ask.faces,
@@ -1004,14 +1009,12 @@ fn sides_past(
     met.inside.retain(|s| !had.contains(s));
     met.on_rim.retain(|r| !had.contains(&r.side));
     if !met.inside.is_empty() || met.on_rim.is_empty() {
-        return Ok(met.inside);
+        return Ok(Ok(met.inside));
     }
-    let every = || -> Vec<BoxSide> { met.on_rim.iter().map(|r| r.side).collect() };
-    let (mut cut, faces, made) = match imprinted(k, a, ask.faces, surface, tol) {
+    let (mut cut, faces, made) = match imprinted(k, a, ask.faces, surface, tol)? {
         Ok(Some(cut)) => cut,
-        Ok(None) => return Ok(every()),
-        Err(e) if e.is_cancelled() => return Err(e),
-        Err(_) => return Ok(every()),
+        Ok(None) => return Ok(Ok(met.on_rim.iter().map(|r| r.side).collect())),
+        Err(e) => return Ok(Err(e)),
     };
     let points = |p: &[[f64; 3]]| p.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
     let named: Option<[Vec<Vec3>; 2]> = ask.apart.map(|p| [points(&p.near), points(&p.far)]);
@@ -1023,14 +1026,12 @@ fn sides_past(
         faces: &faces,
         solid: false,
     };
-    match sides_to_continue(k, &mut cut, &made, &met.on_rim, apart, tol) {
-        Err(e) if !e.is_cancelled() => Ok(every()),
-        next => next,
-    }
+    sides_to_continue(k, &mut cut, &made, &met.on_rim, apart, tol).map(Ok)
 }
 
 /// A copy of `a` with its faces `faces` cut where `surface` meets them, over its own box: the copy,
-/// the faces with those the cut made, and the edges of the cut. `None` where a face can't be cut.
+/// the faces with those the cut made, and the edges of the cut. `None` where the kernel can't cut one
+/// of them ([`cut_face`]'s refusal, not a call stopped part way).
 #[allow(clippy::type_complexity)] // the copy and what of it is asked about, used once
 fn imprinted(
     k: &mut Kernel,
@@ -1038,7 +1039,7 @@ fn imprinted(
     faces: &[FaceId],
     surface: &Surface,
     tol: f64,
-) -> solidcore::Result<Option<(Brep, Vec<FaceId>, Vec<EdgeId>)>> {
+) -> solidcore::Result<Result<Option<(Brep, Vec<FaceId>, Vec<EdgeId>)>>> {
     let tool = Made {
         surface: surface.copy(k)?,
         domain: surface.natural_uv_domain_with_nurb(k)?,
@@ -1049,7 +1050,7 @@ fn imprinted(
         EntityRef::Face(f) => Some(f),
         _ => None,
     }) else {
-        return Ok(None);
+        return Ok(Err(Error::Argument));
     };
     let (editing, doing) = (b.editing_enabled(), k.context.doing_boolean());
     b.set_editing_enabled(true);
@@ -1062,19 +1063,22 @@ fn imprinted(
                     pieces.extend(c.made);
                     edges.extend(c.edges);
                 }
-                Err(_) => return Ok(None),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Ok(Err(e)),
+                Err(_) => return Ok(Ok(None)),
             }
         }
-        Ok(Some((pieces, edges)))
+        Ok(Ok(Some((pieces, edges))))
     });
     b.set_editing_enabled(editing);
     k.context.set_doing_boolean(doing);
-    let Some((pieces, edges)) = cut? else {
-        return Ok(None);
+    let (pieces, edges) = match cut? {
+        Ok(Some(made)) => made,
+        Ok(None) => return Ok(Ok(None)),
+        Err(e) => return Ok(Err(e)),
     };
     b.refresh_cached_topology();
     faces.extend(pieces);
-    Ok(Some((b, faces, edges)))
+    Ok(Ok(Some((b, faces, edges))))
 }
 
 #[cfg(test)]
