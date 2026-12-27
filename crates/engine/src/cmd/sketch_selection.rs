@@ -106,6 +106,32 @@ fn external_ref(sel: &Sel, active: Option<u64>) -> Option<(Value, bool)> {
     }
 }
 
+/// The curves Equal takes from `selection`, leaving out constraints and the points of the selected
+/// curves, which a box selection takes along with them.
+fn equal_operands(selection: &[Sel], sketch: Option<&Sketch>, active: Option<u64>) -> Option<Vec<Value>> {
+    let mut own_points = std::collections::BTreeSet::new();
+    if let Some(sk) = sketch {
+        let ids = CurveIds::new(sk, selection, active);
+        let curves = selection.iter().filter_map(|s| own_curve(s, active)).filter_map(|id| ids.curve(id));
+        own_points.extend(curves.flat_map(|c| c.kind.point_ids()).filter_map(|i| sk.points.get(i)).map(|p| p.id.as_str()));
+    }
+    let mut operands = Vec::new();
+    for s in selection {
+        match s {
+            Sel::SketchConstraint { .. } => {}
+            Sel::SketchPoint { id } if own_points.contains(id.as_str()) => {}
+            _ => {
+                let op = curve_operand(s, active)?;
+                if operands.contains(&op) {
+                    return None;
+                }
+                operands.push(op);
+            }
+        }
+    }
+    (2..=MOST).contains(&operands.len()).then_some(operands)
+}
+
 fn curve_operand(sel: &Sel, active: Option<u64>) -> Option<Value> {
     if let Some(id) = own_curve(sel, active) {
         return Some(json!(id));
@@ -173,24 +199,11 @@ fn params_with_axes(
         let unique: std::collections::BTreeSet<_> = ids.iter().copied().collect();
         (unique.len() == ids.len()).then_some(ids)
     };
-    let selected_curve_operands = |minimum: usize| -> Option<Vec<Value>> {
-        if !(minimum..=MOST).contains(&selection.len()) {
-            return None;
-        }
-        let mut operands = Vec::with_capacity(selection.len());
-        for s in selection {
-            let op = curve_operand(s, active)?;
-            if operands.contains(&op) {
-                return None;
-            }
-            operands.push(op);
-        }
-        Some(operands)
-    };
     let rule = match (command, selection) {
         ("sketch.constraint.polygon", _) => selected_ids(true, 3).map(|ids| json!({"lines":ids})),
         // Three or more curves: all of them equal, in pick order (#4985). Two keep the `a, b` form.
-        ("sketch.constraint.equal", _) if selection.len() >= 3 => selected_curve_operands(3).map(|curves| json!({"curves":curves})),
+        // A box selection also takes the curves' own points and constraints (#42387).
+        ("sketch.constraint.equal", _) if selection.len() >= 3 => equal_operands(selection, sketch, active).map(|curves| json!({"curves":curves})),
         ("sketch.constraint.curvature", [a, b]) => {
             let (a, b) = (curve_operand(a, active)?, curve_operand(b, active)?);
             (a != b).then(|| json!({"a": a, "b": b}))

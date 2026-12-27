@@ -430,3 +430,22 @@ fn bench_menu_over_a_dense_sketch() {
         println!("| {m} curves picked | {old} | {new} | {:.1}x |", old as f64 / new as f64);
     }
 }
+
+/// A box selection takes the lines' points and constraints too; Equal reads the lines (#42387).
+#[test]
+fn equal_takes_the_lines_of_a_box_selection() {
+    let mut s = crate::Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    for y in [0.0, 5.0, 10.0] {
+        s.execute("sketch.line", &json!({"points": [[0.0, y], [10.0 + y, y]]})).unwrap();
+    }
+    let sid = s.active_sketch.unwrap();
+    let st = s.model.state();
+    let sk = &st.sketch(sid).unwrap().sketch;
+    let mut sel: Vec<Sel> = sk.points.iter().filter(|p| p.id != "origin").map(|p| Sel::SketchPoint { id: p.id.clone() }).collect();
+    sel.extend(sk.curves.iter().map(|c| Sel::SketchCurve { id: c.id.clone(), sketch: None }));
+    let ends: std::collections::BTreeSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
+    sel.retain(|x| !matches!(x, Sel::SketchPoint { id } if sk.point_index(id).is_some_and(|i| !ends.contains(&i))));
+    let got = super::constraint_params("sketch.constraint.equal", &sel, Some(sk)).expect("Equal takes the box");
+    assert_eq!(got["curves"].as_array().map(Vec::len), Some(3), "{got}");
+}
