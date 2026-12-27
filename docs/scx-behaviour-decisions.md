@@ -1669,11 +1669,14 @@ Each entry says:
 - **Decided:** this port, 2026-12-27.
 - **Tests:** engine `a_mirrored_prism_takes_an_upright_round_its_carried_rounds_do_not_blend_with`, `an_upright_round_between_rims_of_two_radii_takes_what_it_should_on_the_original_too`.
 
-### 195. Flip swaps a chamfer's two distances on an upright edge too
+### 195. An upright edge's first face goes by the shape, and Flip swaps a chamfer's two distances there too
 - **Before (scx builds to round 45):** the two faces of an upright edge lean alike along up, and Flip changed nothing there. Several such edges in one chamfer could take the first distance on different sides.
-- **Now:** as in SolidCraft on solidcore, Flip gives the first distance to the edge's other face, and edges that share a face or a tangent chain keep one side. A design with such a chamfer, saved by an earlier scx build, keeps its saved shape as it opens and changes when it is edited.
+- **Round 46:** Flip gives the first distance to the edge's other face, and edges that share a face or a tangent chain keep one side, as in SolidCraft on solidcore. Which face came first still went by the way the edge runs on the body, which is how scx's cut happened to make it: both edges of a flat on a shaft had the first distance on the shaft, where solidcore has it on the flat for the one and on the shaft for the other.
+- **Now:** the first distance is on the face to the right of the edge, seen from outside with up upward, however the part was made; Flip takes the other face. This is what solidcore does (its upright edges run up): SolidCraft 0.74.0 gives the same face on all 48 upright edges tried, of boxes, extrusions drawn either way round and up or down, pockets, bosses, steps, flats on a shaft and a bar with a bite. For several edges in one chamfer the first edge picked decides (main #41384), as before.
+- **Saved designs:** a design with such a chamfer, saved by an earlier build, keeps its saved shape as it opens and changes when it is edited.
+- **Unchanged:** a level edge between two faces that lean alike takes its first face by the way the edge runs. A distance on a round face is measured round it (decision 99).
 - **Decided:** this port, 2026-12-27 (parity).
-- **Tests:** kernel `the_first_face_of_an_upright_edge_is_the_one_the_plain_chamfer_takes`, `two_distance_chamfer_on_symmetric_upright_edges_is_symmetric`.
+- **Tests:** kernel `the_first_face_of_an_upright_edge_is_the_one_the_plain_chamfer_takes`, `the_first_face_of_a_flats_upright_edges_goes_by_the_shape`, `two_distance_chamfer_on_symmetric_upright_edges_is_symmetric`; engine `both_edges_of_a_flat_in_one_chamfer_are_built_at_the_size_asked` and its neighbours in `chamfer_beside_round_faces.rs`.
 
 ### 196. A profile picked by a body section's old curves follows the section when scx gives it in one piece
 - **The case:** a sketch's intersection with a body, saved from solidcore, can be two curves that close one outline (a cone's oblique section: two splines). scx gives the same outline as one curve (an exact ellipse), so neither saved name is left, and an extrusion that picked both failed with "unknown complete source profile".
