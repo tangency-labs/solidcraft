@@ -353,7 +353,7 @@ mod tests {
         {
             let plane = Plane { origin: Vec3::ZERO, x: turned(axis, deg, Vec3::X), y: turned(axis, deg, Vec3::Y) };
             for long in [past, 3000.0] {
-                let l = crate::surfaces::extrude_sheet(&plane, &[legs.clone()], 0.0, long).unwrap();
+                let l = crate::surfaces::extrude_sheet(&plane, std::slice::from_ref(&legs), 0.0, long).unwrap();
                 for d in [10.0, -10.0] {
                     let row = format!("{deg}° about {axis:?}, {long} long, by {d}");
                     let (out, kept_apart) = offset_surface_with(&l, &[0, 1], d, 0.01, OffsetCorners::Extended).unwrap();
