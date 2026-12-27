@@ -1878,6 +1878,33 @@ fn a_part_that_gets_a_former_name_back_keeps_what_it_has_now() {
     assert_eq!((of(&s, "B"), of(&s, "C")), (second, (None, None)));
 }
 
+/// #38132 review: a part that gets the mesh's name back, the first one or another, keeps what it has
+/// now. Steel and white, kept under that name since it was the first part's, came back with it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_that_gets_the_name_of_the_mesh_back_keeps_what_it_has_now() {
+    for names in [["Mesh", "B"], ["A", "Mesh"]] {
+        let mut s = mesh_of_blocks(2);
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        let id = s.doc.features.last().unwrap().id;
+        let of = |s: &Session, part: &str| (s.doc.materials.get(part).cloned(), s.doc.appearances.bodies.get(part).map(|l| l.name.clone()));
+        let looks = |s: &mut Session, part: &str, material: &str, color: &str, look: &str| {
+            run(s, "material.assign", json!({"bodies":[part],"material":material}));
+            run(s, "appearance.assign", json!({"bodies":[part],"color":color,"name":look}));
+        };
+        looks(&mut s, "Mesh", "Steel", "#ffffff", "white");
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B"]}}));
+        looks(&mut s, "A", "Aluminum", "#ff0000", "red");
+        looks(&mut s, "B", "Brass", "#00ff00", "green");
+        let before = ["A", "B"].map(|part| of(&s, part));
+        assert_ne!(before[0], before[1]);
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names": names}}));
+        assert_no_errors(&s);
+        assert_eq!(body_names(&s), names);
+        assert_eq!(names.map(|part| of(&s, part)), before, "{names:?}");
+    }
+}
+
 /// #38132 review: the mesh goes when it is converted, so a part past the first can have its name, where
 /// it lies as before also on a moved mesh. The parts without a name of their own are numbered after it.
 #[test]

@@ -8412,7 +8412,7 @@ pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[Strin
         .collect();
     carry_looks(s, &new);
     if renamed {
-        carry_exchanged_looks(s, before, &parts);
+        carry_exchanged_looks(s, before, &parts, Some(&mesh));
         // A name given up keeps nothing, or the part would get that back with the name (#38132 review).
         let given_up = names_given_up(s, id, &mesh, before);
         if !given_up.is_empty() {
@@ -8461,10 +8461,15 @@ pub(super) fn drop_looks(doc: &mut solidcraft_doc::Document, names: &[String]) {
 /// the looks along: each part keeps its material, appearance and identification colour, whatever its
 /// name is now. All are read before any is written. A column of the active configuration goes by the
 /// name, and its row says what that name has.
-fn carry_exchanged_looks(s: &mut Session, before: &[String], after: &[String]) {
+///
+/// The name of the converted `mesh`, given for one that is not there now, counts as one of them: what
+/// is kept under it is the mesh's, or an earlier part's, and not that of the part that gets the name
+/// back (#38132 review).
+fn carry_exchanged_looks(s: &mut Session, before: &[String], after: &[String], mesh: Option<&str>) {
     let (material_set, look_set) = looks_set_by_row(&s.doc);
+    let held = |name: &String| before.contains(name) || mesh == Some(name.as_str());
     let moved: Vec<(&String, &String)> =
-        before.iter().zip(after).filter(|(old, new)| old != new && !old.is_empty() && !new.is_empty() && before.contains(new)).collect();
+        before.iter().zip(after).filter(|(old, new)| old != new && !old.is_empty() && !new.is_empty() && held(new)).collect();
     let looks: Vec<_> = moved
         .iter()
         .map(|(old, _)| {
@@ -8521,7 +8526,8 @@ pub(super) fn carry_looks_to_named_parts(s: &mut Session, id: u64, before: &[Str
     let (old_names, names) = (ours(before), ours(&f.body_names));
     let mesh = body.0.clone();
     carry_looks(s, &new);
-    carry_exchanged_looks(s, &old_names, &names);
+    // (the mesh is there while its conversion is not built, and its name keeps its own)
+    carry_exchanged_looks(s, &old_names, &names, None);
     let given_up = names_given_up(s, id, &mesh, before);
     if !given_up.is_empty() {
         drop_looks(s.doc_mut(), &given_up);
