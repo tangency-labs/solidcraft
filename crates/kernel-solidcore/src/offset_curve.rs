@@ -59,6 +59,14 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
     offset_on_face_to(body, face, from, distance, toward, tolerance, false)
 }
 
+/// How the geodesics on a face read its knot lines: where what is worked on was made by a release to
+/// 0.75.0 ([`as_first_built`](crate::surface_extend::as_first_built)), only as that release read them. What
+/// it refused is refused then: a sketch goes on with the shape a refused offset curve had last, so what
+/// is built from it stays what it was only if it is refused again.
+pub(crate) fn knot_lines() -> KnotLines {
+    if crate::surface_extend::as_first_built() { KnotLines::PassedBy } else { KnotLines::Met }
+}
+
 /// [`offset_on_face`], to the side of curves lying on the face that `toward` gives (the side a
 /// point is on, or a side named by the curves' own direction), or to the other side when `flip`
 /// (`toward` stays what was picked; the offset goes the other way). From a face's edge the offset
@@ -84,36 +92,7 @@ pub fn offset_on_face_to(
         return Err(KernelError::Invalid("offset curve: the tolerance must be a positive number".into()));
     }
     let toward = toward.into();
-    by_geodesics(|lines| offset_reading(body, face, from, distance, toward, tolerance, flip, lines))
-}
-
-/// `make` with the geodesics of this build, or, where what is worked on was made by a release to
-/// 0.75.0 ([`as_first_built`](crate::surface_extend::as_first_built)), with that release's, and with
-/// these only where those are refused: what it built stays what it was, and nothing more is refused.
-/// The whole of what is made is tried again, not one curve of it, as what one refuses decides how the
-/// next is made. A stop is passed on.
-pub(crate) fn by_geodesics<T>(make: impl Fn(KnotLines) -> Result<T>) -> Result<T> {
-    if crate::surface_extend::as_first_built() {
-        match make(KnotLines::PassedBy) {
-            Err(e) if !matches!(e, KernelError::Stopped(_)) && !crate::surface_extend::halts(&e) => {}
-            made => return made,
-        }
-    }
-    make(KnotLines::Met)
-}
-
-/// [`offset_on_face_to`] once its numbers are checked, the face's knot lines read as `lines` says.
-#[allow(clippy::too_many_arguments)]
-fn offset_reading(
-    body: &Body,
-    face: usize,
-    from: OffsetFrom<'_>,
-    distance: f64,
-    toward: OffsetToward,
-    tolerance: f64,
-    flip: bool,
-    lines: KnotLines,
-) -> Result<FaceOffset> {
+    let lines = knot_lines();
     let trims = FaceTrims::new(body, face)?;
     let sheet = crate::surfaces::face_sheet(body, face)?;
     let size = body.size().max(1e-9);

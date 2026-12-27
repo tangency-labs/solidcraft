@@ -105,7 +105,7 @@ impl Offset {
 /// within the distance of an edge). [`KernelError::Failed`] where that can't be measured, and
 /// [`KernelError::Stopped`] for work that was cancelled: neither is a face kept unchecked.
 pub fn inset_face(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolerance: f64) -> Result<Body> {
-    let made = crate::offset_curve::by_geodesics(|lines| inset_unless_stopped(body, face, distance, keep, tolerance, lines));
+    let made = inset_unless_stopped(body, face, distance, keep, tolerance, crate::offset_curve::knot_lines());
     // Work stopped part way is a cancel whatever the step under way made of it: some take another
     // branch (which side of an edge the face is on, say), some fail with an error of their own.
     if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {

@@ -1934,7 +1934,7 @@ fn refusal(e: solidcraft_smlib::Error, p: Vec3, distance: f64) -> Refusal {
 /// Whether what is worked on was made by a release up to 0.75.0, and so is extended on curved sheets as
 /// those did it, and refused where they refused it: an extension up to a target goes on with a shorter
 /// length then, a trim without that side, so what they built stays what it was only if both do. Offset
-/// curves on faces and insets go by it too ([`crate::offset_curve::by_geodesics`]). The one place this
+/// curves on faces and insets go by it too ([`crate::offset_curve::knot_lines`]). The one place this
 /// adapter reads it.
 pub(crate) fn as_first_built() -> bool {
     !solidcraft_kernel_api::result_rules::has(solidcraft_kernel_api::result_rules::Rule::ExtendAlongLines)
