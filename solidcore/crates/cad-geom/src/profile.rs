@@ -1535,6 +1535,24 @@ pub fn cubic_cleanup_chord(points: [Vec2; 4], tolerance: f64, others: &[Vec<Seg2
     })
 }
 
+/// [`cubic_cleanup_chord`] for a quadratic Bezier (its start, apex and end), as the same curve one
+/// degree up. Only a curve that turns back past one of its ends qualifies; a short or flat one that
+/// runs forward all the way never does.
+pub fn quadratic_cleanup_chord(points: [Vec2; 3], tolerance: f64, others: &[Vec<Seg2>]) -> bool {
+    let [a, apex, b] = points;
+    let chord = b - a;
+    if (apex - a).dot(chord) >= 0.0 && (b - apex).dot(chord) >= 0.0 {
+        return false;
+    }
+    let raised = [
+        a,
+        a + (apex - a) * (2.0 / 3.0),
+        b + (apex - b) * (2.0 / 3.0),
+        b,
+    ];
+    cubic_cleanup_chord(raised, tolerance, others)
+}
+
 // A pair of outward-rounded coordinates. Every subdivision below encloses the
 // exact restriction of the input cubic, including de Casteljau rounding.
 #[derive(Clone, Copy)]
@@ -2543,6 +2561,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A quadratic is replaced by its chord only when it turns back past an end by less than the
+    /// tolerance: not when it runs forward, however short its handle, and not by a longer hook.
+    #[test]
+    fn a_quadratic_is_its_chord_only_where_it_turns_back_a_little() {
+        let (a, b) = (Vec2::ZERO, Vec2::new(10.0, 0.0));
+        let near = |x, y| quadratic_cleanup_chord([a, Vec2::new(x, y), b], 0.02, &[]);
+        assert!(near(10.02, 0.001) && near(-0.02, 0.001));
+        assert!(!near(5.0, 0.001) && !near(9.999, 0.001) && !near(0.001, 0.0));
+        assert!(!near(14.0, 0.001) && !near(10.02, 1.0));
+        assert!(!near(f64::NAN, 0.0));
+        let beside = Seg2::Line {
+            a: Vec2::new(4.0, 0.01),
+            b: Vec2::new(5.0, 0.01),
+        };
+        let apex = Vec2::new(10.02, 0.001);
+        assert!(!quadratic_cleanup_chord(
+            [a, apex, b],
+            0.02,
+            &[vec![beside]]
+        ));
     }
 
     /// #1602: the largest circle inside a region, which bounds how far a taper can go.
