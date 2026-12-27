@@ -301,6 +301,23 @@ fn an_extension_stays_up_to_the_curve_as_its_sheets_part_moves() {
     }
 }
 
+/// A face of a body is picked where it is shown, whatever else its target holds: a `sketch` beside the `body`
+/// is not read. The box `Stop` is 5 long from x = 27 in its part, moved 5 mm along x: its near face shows at
+/// x = 32, 640, where its far face is in the part (740 would be up to that one, shown at 37).
+#[test]
+fn a_face_of_a_moved_part_is_picked_where_it_shows_with_a_sketch_named_too() {
+    for target in [json!({"body": "Stop", "point": [32, 10, 0]}), json!({"body": "Stop", "point": [32, 10, 0], "sketch": "S"})] {
+        let mut s = Session::default();
+        sheet(&mut s);
+        run(&mut s, "component.create", json!({"name": "Tool", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [27, -5, -5], "length": 5, "width": 30, "height": 10, "body_name": "Stop"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Tool:1", "space": "world", "translate": [5, 0, 0]}));
+        run(&mut s, "surface.extend", extend(json!({"up_to": target})));
+        is(&s, 640.0, &target.to_string());
+    }
+}
+
 /// `extend-up-to-curve-0.72.0.sc` was saved by SolidCraft 0.72.0: the sheet's edge x = 20 extended up to the
 /// plane x = 27, 540, and a sketch `Curve` with a line on x = 31, before Extend took a curve. Opened and
 /// rebuilt it is that 540 still, and its edge, now at x = 27, extends up to the line: 31 · 20 = 620.

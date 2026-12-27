@@ -4154,35 +4154,38 @@ fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
     }
 }
 
+/// A distance, in mm, to a thousandth, or in full where that would round it to none.
+fn apart_mm(v: f64) -> String {
+    if v >= 0.0005 { super::show_mm((v * 1000.0).round() / 1000.0) } else { format!("{v:.1e}") }
+}
+
 /// What a Surface Extend up to a point or a vertex says where its curved extension does not pass
-/// through the point (#34040), how far by to a thousandth of a mm; nothing of another note.
+/// through the point (#34040), how far by ([`apart_mm`]); nothing of another note.
 fn passes_the_point_by(n: &kernel::ExtendNote) -> Option<String> {
     match n {
         kernel::ExtendNote::PassesPointBy { distance } => Some(format!(
             "Surface Extend: the point lies {} mm off the extended surface, so the new edge stops level with it and does not pass through it.",
-            super::show_mm((distance * 1000.0).round() / 1000.0)
+            apart_mm(*distance)
         )),
         _ => None,
     }
 }
 
 /// What a Surface Extend up to a curve says where its new edge is not that curve: how far they are
-/// apart at the most and where, to a thousandth of a mm (below that, in full); nothing of another
-/// note.
+/// apart at the most ([`apart_mm`]) and where, to a thousandth of a mm; nothing of another note.
 fn off_the_curve(n: &kernel::ExtendNote) -> Option<String> {
     let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
-    let apart = |v: f64| if v >= 0.0005 { mm(v) } else { format!("{v:.1e}") };
     match n {
         kernel::ExtendNote::PassesCurveBy { distance, at } => Some(format!(
             "Surface Extend: the curve does not lie on the extended surface: the new edge is up to {} mm from it, at [{}, {}, {}]. The surface is not bent to reach it, and Stitch at its default tolerance may leave that gap open.",
-            apart(*distance),
+            apart_mm(*distance),
             mm(at.x),
             mm(at.y),
             mm(at.z)
         )),
         kernel::ExtendNote::RunsPastCurveEnd { distance, at } => Some(format!(
             "Surface Extend: the curve ends short of the extension's side: the new edge runs on straight past its end by up to {} mm, to [{}, {}, {}].",
-            apart(*distance),
+            apart_mm(*distance),
             mm(at.x),
             mm(at.y),
             mm(at.z)
@@ -4264,6 +4267,16 @@ fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warni
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A point 0.0002 mm off the extension is not said to be 0 mm off it; one 0.2004 off is, to a
+    /// thousandth.
+    #[test]
+    fn a_point_a_hair_off_the_extension_is_not_said_to_be_on_it() {
+        for (distance, want) in [(2e-4, "lies 2.0e-4 mm off"), (0.2004, "lies 0.2 mm off")] {
+            let said = passes_the_point_by(&kernel::ExtendNote::PassesPointBy { distance }).unwrap_or_default();
+            assert!(said.contains(want), "{said}");
+        }
+    }
 
     /// #34464, #35352: an extension the self-crossing check could not be made on is built and
     /// said after a warning already said, in a plain sentence with none of the kernel's reason

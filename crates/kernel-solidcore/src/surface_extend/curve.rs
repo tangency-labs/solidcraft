@@ -425,8 +425,7 @@ const OWN_SAMPLES: usize = 3;
 
 /// The curves of the boundary edges of `out` that lie on `tool` all along, within `on`, each over its
 /// edge, but not of those that lie along an edge `body` had: an edge of the sheet that happens to lie in
-/// the tool's plane is no new edge. One whose curve is a traced intersection, which has no form to bound
-/// a distance by, is the line through [`GROW_SAMPLES`] of its points.
+/// the tool's plane is no new edge.
 fn new_edges(body: &Body, out: &Body, tool: &SplitTool, on: f64) -> Result<Vec<Piece>> {
     let side = ToolSide::of(tool, out)?;
     let form = out.ops_body().ok_or_else(|| failed("the new edge", "the extension has no solidcore form"))?;
@@ -449,13 +448,8 @@ fn new_edges(body: &Body, out: &Body, tool: &SplitTool, on: f64) -> Result<Vec<P
         if own {
             continue;
         }
-        new.push(match e.parameters() {
-            brep::Curve::SurfaceIntersection { .. } => {
-                let last = along.len().saturating_sub(1) as f64;
-                (brep::Curve::Polyline { points: along }, [0.0, last])
-            }
-            curve => (curve.clone(), e.interval),
-        });
+        // (a traced intersection has no form to bound a distance by, and the measuring says so)
+        new.push((e.parameters().clone(), e.interval));
     }
     Ok(new)
 }

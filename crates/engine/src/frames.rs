@@ -1237,6 +1237,8 @@ impl Mapper<'_> {
             Value::String(word) if matches!(word.trim(), "bounds" | "each_other") => return None,
             // A plane the design names stays its name: a copy of where it is now would not follow it.
             Value::String(_) | Value::Number(_) => return None,
+            // A body before a sketch, as the command reads them.
+            Value::Object(o) if o.contains_key("body") => o,
             // Curves of a sketch: named, and read where the sketch is shown.
             Value::Object(o) if o.contains_key("sketch") && !crate::cmd::PLANE_KEYS.iter().any(|k| o.contains_key(*k)) => {
                 if body.is_some_and(|sheet| further(self, sheet)) {
@@ -1246,7 +1248,6 @@ impl Mapper<'_> {
                 }
                 return None;
             }
-            Value::Object(o) if o.contains_key("body") => o,
             _ => return self.limit(v, body),
         };
         let target = o.get("body").and_then(Value::as_str)?.to_string();

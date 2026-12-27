@@ -42,7 +42,8 @@ pub struct Reading {
     pub closed: bool,
     /// The unit direction the chain is swept along, where it is.
     pub sweep: Option<[f64; 3]>,
-    /// A run past an end up to this is none, and no distance beside the chain either.
+    /// A run past an end up to this is none, and no distance beside the chain either; one larger
+    /// by no more than the curves are read off by counts as both.
     pub on: f64,
     /// How closely the largest distance is wanted.
     pub within: f64,
@@ -183,6 +184,31 @@ mod tests {
         // The chain's first part alone: the rest runs on past its end.
         let s = spread(&halves, &parts[..1], &HOW).unwrap().unwrap();
         assert!(s.past.unwrap().distance > 1.0, "{s:?}");
+    }
+
+    /// The quadratic rises from 9 to 11 over the chain's end, 1.001e-5 off its line where it starts
+    /// and stops and 9.99e-6 at its middle, 10 up: inside the 1e-5 that count as over the end from
+    /// 9.29 to 10.71 up. One chord is near enough to it, 1.001e-5 off all along: the height is found
+    /// all the same.
+    #[test]
+    fn a_curve_that_bows_over_an_end_is_a_gap_beside() {
+        let bow = Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [0.0, 1.001e-5, 9.0],
+                [0.0, 9.97e-6, 10.0],
+                [0.0, 1.001e-5, 11.0],
+            ],
+        };
+        let how = Reading {
+            within: 1e-6,
+            ..HOW
+        };
+        let chain = [line([0.0; 3], [1.0, 0.0, 0.0])];
+        let s = spread(&[(bow, [0.0, 1.0])], &chain, &how).unwrap().unwrap();
+        let beside = s.beside.unwrap().distance;
+        assert!((10.707..=11.0 + 1e-9).contains(&beside), "{s:?}");
+        assert!((s.past.unwrap().distance - 1.001e-5).abs() < 1e-12, "{s:?}");
     }
 
     /// The arc of radius 30 through 60 degrees, against its chord's line: at its middle it is
