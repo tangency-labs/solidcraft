@@ -5037,6 +5037,24 @@ fn placement_analysis_preserves_held_loop_constraints_and_diagnostics() {
     assert_eq!(placement.conflicts, full.conflicts);
 }
 
+/// Listing or inspecting joints solves them once, and counts the ways the parts can move (the long
+/// part of a solve with loops) only for the reply that gives them.
+#[test]
+fn listing_joints_counts_freedom_only_for_the_reply_that_gives_it() {
+    let (mut s, _, _) = four_bar();
+    super::solve_counts::take();
+    let full = run(&mut s, "joint.list", json!({}));
+    assert_eq!(super::solve_counts::take(), (1, 1), "the list gives the degrees of freedom");
+    let quiet = run(&mut s, "joint.list", json!({"quiet": true}));
+    assert_eq!(super::solve_counts::take(), (1, 0), "a quiet list does not");
+    run(&mut s, "joint.inspect", json!({}));
+    assert_eq!(super::solve_counts::take(), (1, 0), "nor does an inspection");
+    assert!(full["dof"].as_array().is_some_and(|d| !d.is_empty()) && quiet["dof"].is_null(), "{full} {quiet}");
+    for key in ["joints", "links", "origins", "floating", "errors", "conflicts"] {
+        assert_eq!(quiet[key], full[key], "{key}");
+    }
+}
+
 /// Ordinary commands publish one complete report; refresh only updates constraint placements.
 /// Counts are deterministic work assertions, not timing thresholds tied to a test machine.
 #[test]
@@ -8330,6 +8348,8 @@ fn an_over_constrained_loop_of_three_parts_names_its_joints_and_occurrences() {
     check(&r);
     check(&run(&mut s, "joint.solve", json!({})));
     check(&run(&mut s, "joint.list", json!({})));
+    // A quiet list leaves the degrees of freedom out, not the loop.
+    check(&run(&mut s, "joint.list", json!({"quiet": true})));
     let closing = r["conflicts"][0]["joint"].clone();
     let inspected = run(&mut s, "joint.inspect", json!({"joint": closing}));
     let joint = &inspected["joints"][0];
