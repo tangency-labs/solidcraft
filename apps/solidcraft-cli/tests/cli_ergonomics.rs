@@ -1,4 +1,4 @@
-//! CLI ergonomics and flag safety tests for `mcp`, `snapshot`, `run`, and `exec`.
+//! CLI ergonomics and flag safety tests for `mcp`, `snapshot`, `thumbnail`, `run`, and `exec`.
 
 use std::io::Write;
 use std::net::TcpListener;
@@ -28,7 +28,7 @@ impl Drop for Scratch {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    crate::cli_support::command()
 }
 
 fn json_output(output: Output) -> Value {
@@ -145,6 +145,38 @@ fn an_option_given_twice_is_refused_instead_of_using_the_first() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("mcp: --in may be given only once"), "{stderr}");
+}
+
+/// `check`, `recipe` and `icon` took the first file or value they understood and left the rest
+/// out: `check a.sc b.sc` checked `a.sc` alone and exited 0.
+#[test]
+fn check_recipe_and_icon_refuse_what_they_would_leave_out() {
+    let dir = Scratch::new("left-out");
+    let design = parametric_design(&dir);
+    let design = design.to_str().unwrap();
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/oracle/70-sm-flange-45/recipe.json");
+    let recipe = recipe.to_str().unwrap();
+    let png = dir.0.join("icon.png");
+    let png = png.to_str().unwrap();
+    let cases: [(&[&str], &str); 9] = [
+        (&["check", design, "other.sc"], "check takes one design, and `other.sc` is a second one"),
+        (&["check", "-q", design], "check doesn't take -q"),
+        (&["recipe", recipe, "other.json"], "recipe takes one recipe, and `other.json` is a second one"),
+        (&["recipe", recipe, "--out", png], "recipe doesn't take --out"),
+        (&["icon", "--out", png, "--sise", "32"], "icon doesn't take --sise"),
+        (&["icon", "--out", png, "32"], "icon doesn't take 32"),
+        (&["icon", "--out", png, "--size"], "icon: --size needs a value"),
+        (&["icon", "--out", png, "--size", "16", "--size", "32"], "icon: --size may be given only once"),
+        (&["icon", "--out"], "icon: --out needs a value"),
+    ];
+    for (args, expected) in cases {
+        let output = cli().args(args).current_dir(&dir.0).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&output.stdout));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!Path::new(png).exists(), "{args:?}: wrote a file");
+    }
 }
 
 #[test]
@@ -553,6 +585,139 @@ fn a_run_leaves_the_step_import_it_converted_for_the_next_one() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let kept = std::fs::read_dir(&cache).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "step-import")).count();
     assert_eq!(kept, 1, "the import is kept when the run has ended");
+}
+
+fn thumbnail(design: &Path, out: &Path) -> Output {
+    cli().arg("thumbnail").arg(design).arg("--out").arg(out).output().unwrap()
+}
+
+/// `thumbnail` writes the picture the save kept in the design, byte for byte, and leaves the design
+/// as it was. The size is the saved picture's own: 512 x 384 (docs/design-container.md).
+#[test]
+fn thumbnail_writes_the_picture_saved_in_the_design() {
+    let dir = Scratch::new("thumbnail");
+    let design = parametric_design(&dir);
+    let before = std::fs::read(&design).unwrap();
+    let mut saved = Vec::new();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&before)).unwrap();
+    std::io::Read::read_to_end(&mut archive.by_name("cache/thumbnail.png").unwrap(), &mut saved).unwrap();
+
+    let out = dir.0.join("picture.PNG");
+    let reply = json_output(thumbnail(&design, &out));
+    assert_eq!(std::fs::read(&out).unwrap(), saved);
+    assert_eq!(reply, json!({"path": out, "width": 512, "height": 384, "bytes": saved.len()}));
+    let picture = image::load_from_memory(&saved).unwrap();
+    assert_eq!((picture.width(), picture.height()), (512, 384));
+    assert_eq!(std::fs::read(&design).unwrap(), before, "the design changed");
+}
+
+/// A design with no saved picture, a file that is no design and a file that is not there are
+/// errors that name the file, and the picture that was at `--out` stays.
+#[test]
+fn thumbnail_refuses_a_file_without_a_saved_picture_and_keeps_the_old_one() {
+    let dir = Scratch::new("thumbnail-none");
+    let doc = solidcraft_engine::doc::Document::new("Plate");
+    let out = dir.0.join("picture.png");
+    std::fs::write(&out, b"previous picture").unwrap();
+    for (name, bytes, says) in [
+        ("plate.sc", Some(solidcraft_engine::io::write_design_container(&doc).unwrap()), "no saved preview picture"),
+        ("plate.json", Some(solidcraft_engine::io::write_design(&doc).unwrap()), "no saved preview picture"),
+        ("notes.sc", Some(b"not a design".to_vec()), "no saved preview picture"),
+        ("missing.sc", None, ""),
+    ] {
+        let design = dir.0.join(name);
+        if let Some(bytes) = &bytes {
+            std::fs::write(&design, bytes).unwrap();
+        }
+        let output = thumbnail(&design, &out);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
+        assert!(output.stdout.is_empty() && stderr.contains(name) && stderr.contains(says), "{name}: {stderr}");
+        assert_eq!(stderr.contains("no saved preview picture"), bytes.is_some(), "{name}: {stderr}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous picture", "{name}");
+    }
+}
+
+/// `thumbnail` takes one design and a `.png` file to write: anything else is refused before any
+/// file is written, and never replaces a design named as `--out` by mistake.
+#[test]
+fn thumbnail_refuses_arguments_it_does_not_take() {
+    let dir = Scratch::new("thumbnail-arguments");
+    let design = parametric_design(&dir);
+    let before = std::fs::read(&design).unwrap();
+    let path = design.to_str().unwrap();
+    for (args, says) in [
+        (&[][..], "solidcraft-cli thumbnail <design.sc> --out"),
+        (&[path][..], "thumbnail needs --out FILE.png"),
+        (&[path, "--out", path][..], "--out must be a .png file"),
+        (&[path, path, "--out", "picture.png"][..], "thumbnail takes one design"),
+        (&[path, "--out", "picture.png", "--width", "64"][..], "thumbnail doesn't take --width"),
+    ] {
+        let output = cli().arg("thumbnail").args(args).current_dir(&dir.0).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains(says), "{args:?}: {stderr}");
+    }
+    assert!(!dir.0.join("picture.png").exists());
+    assert_eq!(std::fs::read(&design).unwrap(), before, "the design changed");
+}
+
+/// A saved picture whose header reads but whose pixels don't decode is refused like a missing one,
+/// and the picture at `--out` stays: no viewer could show it.
+#[test]
+fn thumbnail_refuses_a_saved_picture_that_does_not_decode() {
+    let dir = Scratch::new("thumbnail-broken");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(parametric_design(&dir)).unwrap()).unwrap();
+    let design = dir.0.join("broken.sc");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&design).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+        if name == "cache/thumbnail.png" {
+            // The header and size stay; the pixel data after them is cut off.
+            bytes.truncate(40);
+        }
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    let out = dir.0.join("picture.png");
+    std::fs::write(&out, b"previous picture").unwrap();
+    let output = thumbnail(&design, &out);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("broken.sc") && stderr.contains("no saved preview picture"), "{stderr}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"previous picture");
+}
+
+/// A `.png` link as `--out` is refused and the design it points to stays whole, and a pipe as the
+/// design is refused at once instead of waiting for someone to write to it.
+#[cfg(unix)]
+#[test]
+fn thumbnail_refuses_a_link_as_out_and_a_pipe_as_the_design() {
+    let dir = Scratch::new("thumbnail-special");
+    let design = parametric_design(&dir);
+    let before = std::fs::read(&design).unwrap();
+    let link = dir.0.join("picture.png");
+    std::os::unix::fs::symlink(&design, &link).unwrap();
+    let output = thumbnail(&design, &link);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("not a regular file"), "{stderr}");
+    assert_eq!(stderr.matches("picture.png").count(), 1, "the message names the file once: {stderr}");
+    assert_eq!(std::fs::read(&design).unwrap(), before, "the design behind the link changed");
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+    let pipe = dir.0.join("pipe.sc");
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let out = dir.0.join("from-pipe.png");
+    let output = thumbnail(&pipe, &out);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("pipe.sc") && stderr.contains("not a regular file"), "{stderr}");
+    assert!(!out.exists());
 }
 
 #[test]

@@ -8,10 +8,11 @@ use solidcraft_doc::{BomType, CollisionShape, Document, Mat, PhysicalOverride};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::inertia::{self, Tensor3};
 
+use super::inertia_about::About;
 use crate::params::bad;
 use crate::schema::component::{
-    BodyProperties, BoundingBox, InertiaAbout, OccurrencePlacement, OccurrencePropertiesResult, PhysicalOverrideSaved, PhysicalProperties,
-    PlacementPose, PlacementRow, PropertiesResult, TotalProperties,
+    BodyProperties, BoundingBox, OccurrencePlacement, OccurrencePropertiesResult, PhysicalOverrideSaved, PhysicalProperties, PlacementPose,
+    PlacementRow, PropertiesResult, TotalProperties,
 };
 use crate::{Result, Session};
 
@@ -26,14 +27,6 @@ fn descendants(p: &Value, cmd: &str) -> Result<bool> {
 /// Principal moments this close (a share of the largest) count as equal: a round mesh body's
 /// triangles tell its two equal moments apart by about 1e-4, which turns their axes at random.
 const EQUAL_MOMENTS: f64 = 1e-3;
-
-/// The point `about` asks for the inertia tensor about, if any.
-fn about(p: &Value, cmd: &str) -> Result<Option<Vec3>> {
-    match p.get("about") {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => crate::params::vec3(v).map(Some).ok_or_else(|| bad(cmd, "`about` must be a point [x, y, z] in mm")),
-    }
-}
 
 /// The 3 × 3 linear part of a placement, row by row: its turn, and any scale or mirror.
 fn linear(m: &Mat) -> Tensor3 {
@@ -71,7 +64,7 @@ pub(super) fn component(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()).ok_or_else(|| bad(cmd, "no active component"))?
     };
-    let properties = measure(s, &doc, &path, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
+    let properties = measure(s, &doc, &path, descendants(p, cmd)?, About::read(s, p, &path, cmd)?, cmd)?;
     let physical_override = doc.components.iter().find(|c| c.id == id).and_then(|c| c.physical_override).map(|o| PhysicalOverrideSaved {
         mass: o.mass,
         com: o.com,
@@ -96,7 +89,7 @@ pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let with = with_placements(s, p, &path, cmd)?;
-    let properties = measure_together(s, &doc, &path, &with, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
+    let properties = measure_together(s, &doc, &path, &with, descendants(p, cmd)?, About::read(s, p, &path, cmd)?, cmd)?;
     let placements = if with.is_empty() { Vec::new() } else { placement_rows(&doc, &properties, std::iter::once(&path).chain(&with)) };
     let name = doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone());
     // Where the occurrence is shown and measured: pending moves, and inside a flexible occurrence
@@ -357,6 +350,8 @@ pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() {
         return Err(bad(cmd, "`bodies` is empty"));
     }
+    // A body named as another placement of its part shows it is the part's own.
+    let bodies = s.own_body_names(bodies);
     // One set of the model's names: a Select All can send tens of thousands of bodies.
     let known: HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
     if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
@@ -370,6 +365,7 @@ pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
             doc.massless_bodies.insert(b.clone());
         }
     }
+    crate::cmd::component_link::keep_mass_set_here(s, &bodies);
     Ok(json!({"bodies": bodies, "include": include}))
 }
 
@@ -393,6 +389,8 @@ pub(super) fn body_edge_lines(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() {
         return Err(bad(cmd, "`bodies` is empty"));
     }
+    // A body named as another placement of its part shows it is the part's own.
+    let bodies = s.own_body_names(bodies);
     // One set of the model's names: a Select All can send tens of thousands of bodies.
     let state = s.model.state();
     let known: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
@@ -435,6 +433,7 @@ pub(super) fn body_triangle_edges(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() {
         return Err(bad(cmd, "`bodies` is empty"));
     }
+    let bodies = s.own_body_names(bodies);
     // One map of the model's bodies: a Select All can send tens of thousands of names.
     let state = s.model.state();
     let mesh: std::collections::HashMap<&str, bool> = state.bodies.iter().map(|b| (b.name.as_str(), b.body.is_mesh())).collect();
@@ -489,8 +488,9 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(
                     cmd,
                     format!(
-                        "`mass` must be above 0 and at most {}, and `com` and `inertia` usable numbers, with the inertia's first three above 0",
-                        PhysicalOverride::MAX_MASS
+                        "`mass` must be above 0 and at most {}, and `com` and `inertia` usable numbers of at most {} either way, with the inertia's first three above 0",
+                        PhysicalOverride::MAX_MASS,
+                        solidcraft_doc::format::MAX_REAL
                     ),
                 ));
             }
@@ -507,7 +507,7 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"component": id, "mass": saved.map(|o| o.mass)}))
 }
 
-fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, about: Option<Vec3>, cmd: &str) -> Result<PhysicalProperties> {
+fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, about: Option<About>, cmd: &str) -> Result<PhysicalProperties> {
     measure_together(s, doc, selected, &[], descendants, about, cmd)
 }
 
@@ -519,7 +519,7 @@ fn measure_together(
     selected: &[u64],
     with: &[Vec<u64>],
     descendants: bool,
-    about: Option<Vec3>,
+    about: Option<About>,
     cmd: &str,
 ) -> Result<PhysicalProperties> {
     let state = s.model.state();
@@ -791,11 +791,7 @@ fn measure_together(
     });
     let principal = at_centre.and_then(|i| inertia::principal(&i, EQUAL_MOMENTS));
     let bbox = (!bodies.is_empty()).then_some(BoundingBox { min: bounds.min, max: bounds.max });
-    let inertia_about = about.map(|point| {
-        let shifted =
-            centroid.zip(at_centre).map(|(c, i)| inertia::shifted(&i, mass, point - c)).filter(|i| i.iter().flatten().all(|x| x.is_finite()));
-        InertiaAbout { point, inertia_g_mm2: shifted }
-    });
+    let inertia_about = about.map(|about| about.reply(centroid.zip(at_centre), mass));
     Ok(PhysicalProperties {
         path: selected.to_vec(),
         coordinate_frame: "world".to_string(),

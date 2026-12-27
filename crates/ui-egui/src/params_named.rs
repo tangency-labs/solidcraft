@@ -69,7 +69,8 @@ impl ParamsDialog {
     }
 }
 
-fn auto_name(name: &str) -> bool {
+/// Whether `name` is one the design gave (`d7`), which says nothing about what it sets.
+pub(crate) fn auto_name(name: &str) -> bool {
     name.strip_prefix('d').is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 

@@ -68,6 +68,8 @@
 //! any other (#13685: a cylinder inset by exactly its radius, `Q = 0` everywhere, has
 //! middles where `Q` rounds to `-1e-13`).
 
+use std::borrow::Cow;
+
 use crate::blend::fillet_section::certificate::nurbs_partials_over_box;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
@@ -82,6 +84,7 @@ use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_srf::{decompose_srf, srf_band_bezier};
 use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
+use crate::nurbs::srf_tool::p1::insert_knots;
 
 use super::bernstein::{
     add3_bounded, basis_table, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
@@ -209,13 +212,19 @@ fn coordinates(c: CPoint, rational: bool) -> Result<(Vec3, f64)> {
     Ok((Vec3::new(c.x, c.y, c.z), c.w))
 }
 
-/// A nonrational bilinear net with one repeated side has at most three distinct
+/// A polynomial bilinear net with one repeated side has at most three distinct
 /// control points and lies in their plane. This tests the original coefficients.
+/// A net is polynomial where its points carry no weight ([`NOW`]) and where every
+/// weight is 1, the form a body read from flat arrays has.
 pub fn is_exact_bilinear_triangle(s: &Nurb) -> Result<bool> {
-    if s.degrees() != (1, 1) || s.n() != 1 || s.m() != 1 || s.is_rational() {
+    if s.degrees() != (1, 1) || s.n() != 1 || s.m() != 1 {
         return Ok(false);
     }
-    let [a, b, c, d] = [s.cpt(0, 0)?, s.cpt(0, 1)?, s.cpt(1, 0)?, s.cpt(1, 1)?];
+    let net = [s.cpt(0, 0)?, s.cpt(0, 1)?, s.cpt(1, 0)?, s.cpt(1, 1)?];
+    if s.is_rational() && net.iter().any(|p| p.w != 1.0) {
+        return Ok(false);
+    }
+    let [a, b, c, d] = net;
     Ok(a == b || a == c || b == d || c == d)
 }
 
@@ -308,6 +317,11 @@ fn patches_by(s: &Nurb, weigh: fn(Homogeneous) -> Result<Homogeneous>) -> Result
     let (vb, _) = breakpoints(s.v_knots(), q)?;
     let rational = s.is_rational();
     let exact_bilinear_triangle = is_exact_bilinear_triangle(s)?;
+    if let Some(rows) = PatchRows::of(s, &ub, &vb)? {
+        let out = (0..rows.strips.len()).map(|iu| rows.row(iu));
+        let out = out.collect::<Result<Vec<_>>>()?;
+        return Ok((ub, vb, out));
+    }
     let bez = decompose_srf(s)?;
     if bez.len() + 1 != ub.len() {
         return Err(invalid("Bezier patches do not match the u breakpoints"));
@@ -370,6 +384,150 @@ fn patches_by(s: &Nurb, weigh: fn(Homogeneous) -> Result<Homogeneous>) -> Result
         out.push(prow);
     }
     Ok((ub, vb, out))
+}
+
+/// The Bezier pieces of the degree-`deg` B-spline on the knots `kn` with the `width` numbers wide
+/// control points `net`: each piece's `deg + 1` points in a row. The steps of [`decompose_srf`] in one
+/// direction, so the same numbers. `None` for a knot repeated more often than the degree inside, or
+/// for points that are not as many as the knots ask.
+fn bezier_pieces(net: &[Vec3], width: usize, kn: &[f64], deg: usize) -> Option<Vec<Vec<Vec3>>> {
+    let last = kn.len().checked_sub(1)?;
+    if deg == 0 || width == 0 || net.len() != kn.len().checked_sub(deg + 1)? * width {
+        return None;
+    }
+    let size = (deg + 1) * width;
+    let mut piece = net.get(..size)?.to_vec();
+    let mut pieces = Vec::new();
+    let (mut from, mut to) = (deg, deg + 1);
+    let mut shares = vec![(0.0, 0.0); deg];
+    while to < last {
+        let first = to;
+        while to < last && kn.get(to)? == kn.get(to + 1)? {
+            to += 1;
+        }
+        let times = to - first + 1;
+        if to < last && times > deg {
+            return None;
+        }
+        let missing = deg.saturating_sub(times);
+        let mut next = if to < last {
+            let start = to.checked_sub(deg)? * width;
+            net.get(start..start + size)?.to_vec()
+        } else {
+            Vec::new()
+        };
+        if times < deg {
+            let (start, long) = (*kn.get(from)?, *kn.get(to)? - *kn.get(from)?);
+            for i in times + 1..=deg {
+                let share = long / (*kn.get(from + i)? - start);
+                *shares.get_mut(i - times - 1)? = (share, 1.0 - share);
+            }
+            for i in 1..=missing {
+                let least = times + i;
+                for j in (least..=deg).rev() {
+                    let &(share, rest) = shares.get(j - least)?;
+                    let (before, here) = piece.split_at_mut_checked(j * width)?;
+                    let before = before.get((j - 1) * width..)?;
+                    for (a, &b) in here.iter_mut().take(width).zip(before) {
+                        *a = *a * share + b * rest;
+                    }
+                }
+                if to < last {
+                    let at = (missing - i) * width;
+                    let ends = piece.get(deg * width..)?;
+                    for (a, &b) in next.get_mut(at..at + width)?.iter_mut().zip(ends) {
+                        *a = b;
+                    }
+                }
+            }
+        }
+        pieces.push(std::mem::replace(&mut piece, next));
+        from = to;
+        to += 1;
+    }
+    Some(pieces)
+}
+
+/// The patches of a polynomial net, which are its points' own: the numbers [`decompose_srf`] gives,
+/// without a surface made for each patch (a fit asks for all the patches of every net it tries), a
+/// row of them at a time, so that rows can be made beside each other and none kept.
+struct PatchRows<'a> {
+    s: &'a Nurb,
+    ub: &'a [f64],
+    vb: &'a [f64],
+    exact_bilinear_triangle: bool,
+    /// The net cut into Bezier pieces along u: each strip's `p + 1` rows of points.
+    strips: Vec<Vec<Vec3>>,
+}
+
+impl<'a> PatchRows<'a> {
+    /// The rows of `s`, whose breakpoints are `ub` and `vb`. `None` for a rational net, where
+    /// [`bezier_pieces`] gives none in either direction, or not a patch for each pair of spans.
+    fn of(s: &'a Nurb, ub: &'a [f64], vb: &'a [f64]) -> Result<Option<Self>> {
+        if s.is_rational() {
+            return Ok(None);
+        }
+        let mut net = Vec::new();
+        for i in 0..=s.n() {
+            for j in 0..=s.m() {
+                net.push(coordinates(s.cpt(i, j)?, false)?.0);
+            }
+        }
+        let Some(strips) = bezier_pieces(&net, s.m() + 1, s.u_knots(), s.degrees().0) else {
+            return Ok(None);
+        };
+        let made = Self {
+            s,
+            ub,
+            vb,
+            exact_bilinear_triangle: is_exact_bilinear_triangle(s)?,
+            strips,
+        };
+        // the knots along v are every strip's, so what the first one gives all do
+        let whole = made.strips.len() + 1 == ub.len() && made.pieces(0).is_some();
+        Ok(whole.then_some(made))
+    }
+
+    /// Strip `iu` cut along v, each piece's points by v first, then by u.
+    fn pieces(&self, iu: usize) -> Option<Vec<Vec<Vec3>>> {
+        let (strip, width) = (self.strips.get(iu)?, self.s.m() + 1);
+        let (p, q) = self.s.degrees();
+        let across: Vec<Vec3> = (0..width)
+            .flat_map(|j| (0..=p).filter_map(move |i| strip.get(i * width + j).copied()))
+            .collect();
+        bezier_pieces(&across, p + 1, self.s.v_knots(), q)
+            .filter(|pieces| pieces.len() + 1 == self.vb.len())
+    }
+
+    /// The patches of the u span `iu`.
+    fn row(&self, iu: usize) -> Result<Vec<Patch>> {
+        let (p, q) = self.s.degrees();
+        let (Some(pieces), Some(&u0), Some(&u1)) =
+            (self.pieces(iu), self.ub.get(iu), self.ub.get(iu + 1))
+        else {
+            return Err(invalid("Bezier patches do not match the breakpoints"));
+        };
+        let mut row = Vec::new();
+        for (piece, vs) in pieces.iter().zip(self.vb.windows(2)) {
+            let &[v0, v1] = vs else {
+                return Err(invalid("v breakpoint"));
+            };
+            let form = |of: fn(&Vec3) -> f64| {
+                let mut c = Vec::new();
+                for i in 0..=p {
+                    c.extend((0..=q).filter_map(|j| piece.get(j * (p + 1) + i)).map(of));
+                }
+                Bernstein2::new(p, q, c)
+            };
+            row.push(Patch {
+                range: [u0, u1, v0, v1],
+                exact_bilinear_triangle: self.exact_bilinear_triangle,
+                p: [form(|c| c.x)?, form(|c| c.y)?, form(|c| c.z)?],
+                w: None,
+            });
+        }
+        Ok(row)
+    }
 }
 
 /// A surface's u and v breakpoints and its Bezier patches `[iu][iv]`.
@@ -1456,9 +1614,16 @@ impl PatchEval {
             let (du, dv) = b.degrees();
             b.values_on(&basis_table(du, &ss)?, &basis_table(dv, &ts)?)
         };
+        // a vector's coordinates are of one degree: one pair of tables serves the three
         let grid3 = |b: &Bernstein3| {
             let [x, y, z] = b;
-            Some([grid(x)?, grid(y)?, grid(z)?])
+            let (du, dv) = x.degrees();
+            let (bu, bv) = (basis_table(du, &ss)?, basis_table(dv, &ts)?);
+            Some([
+                x.values_on(&bu, &bv)?,
+                y.values_on(&bu, &bv).or_else(|| grid(y))?,
+                z.values_on(&bu, &bv).or_else(|| grid(z))?,
+            ])
         };
         let (gp, gu, gv) = (grid3(p)?, grid3(pu)?, grid3(pv)?);
         let gw = match w {
@@ -2262,15 +2427,10 @@ fn greville_of(k: &[f64], deg: usize) -> Vec<f64> {
         .collect()
 }
 
-/// The control points of the degree-[`DEGREE`] B-spline on the knots `k` taking the
-/// values `values[i]` at `params[i]` (Greville abscissae: the collocation matrix is
-/// banded, `|j - i| <= DEGREE`, and totally positive, so elimination needs no pivoting;
-/// de Boor, A Practical Guide to Splines, XIII).
-fn interpolate_1d(k: &[f64], params: &[f64], values: &[Vec3]) -> Result<Vec<Vec3>> {
-    interpolate_1d_held(DEGREE, k, params, values, &[])
-}
-
-/// [`interpolate_1d`] of degree `deg` with the control points `held[i]` (where `Some`) given: their rows
+/// The control points of the degree-`deg` B-spline on the knots `k` taking the values `values[i]` at
+/// `params[i]` (Greville abscissae: the collocation matrix is banded, `|j - i| <= deg`, and totally
+/// positive, so elimination needs no pivoting; de Boor, A Practical Guide to Splines, XIII), with the
+/// control points `held[i]` (where `Some`) given: their rows
 /// are the unit rows, in place of their abscissae's collocation. The other rows are a
 /// collocation matrix of the other control points at their own Greville abscissae, still
 /// totally positive, and a unit row has its one entry on the diagonal, so elimination
@@ -2282,85 +2442,125 @@ fn interpolate_1d_held(
     values: &[Vec3],
     held: &[Option<Vec3>],
 ) -> Result<Vec<Vec3>> {
-    let n = params.len();
-    if values.len() != n || k.len() != n + deg + 1 || held.len() > n {
-        return Err(invalid("interpolation sizes"));
-    }
-    let knots = KnotVector::from_slice(k)?;
-    let width = 2 * deg + 1;
-    // row i holds columns i - deg ..= i + deg at offsets 0 ..= 2 deg
-    let mut band = vec![0.0; n * width];
-    for (i, &t) in params.iter().enumerate() {
-        if held.get(i).is_some_and(Option::is_some) {
-            *band
-                .get_mut(i * width + deg)
-                .ok_or_else(|| invalid("band"))? = 1.0;
-            continue;
+    Collocation::of(deg, k, params, held)?.solve(values)
+}
+
+/// The collocation matrix of [`interpolate_1d_held`] eliminated once, for every curve on the same
+/// knots and abscissae: a net's columns all share one, and its rows another.
+struct Collocation<'a> {
+    deg: usize,
+    n: usize,
+    /// The upper triangle left by the elimination, row `i`'s columns `i - deg ..= i + deg` at
+    /// offsets `0 ..= 2 deg`.
+    band: Vec<f64>,
+    /// What row `c + 1 + s` had of row `c` taken from it, at `c deg + s`.
+    taken: Vec<f64>,
+    held: &'a [Option<Vec3>],
+}
+
+impl<'a> Collocation<'a> {
+    fn of(deg: usize, k: &[f64], params: &[f64], held: &'a [Option<Vec3>]) -> Result<Self> {
+        let n = params.len();
+        if k.len() != n + deg + 1 || held.len() > n {
+            return Err(invalid("interpolation sizes"));
         }
-        let basis = knots.basis_eval(deg, t, Side::Left)?;
-        for (jj, &b) in basis.values.iter().take(deg + 1).enumerate() {
-            let col = (basis.span + jj)
-                .checked_sub(deg)
-                .ok_or_else(|| invalid("basis span"))?;
-            let off = (col + deg)
-                .checked_sub(i)
-                .filter(|&o| o < width)
-                .ok_or_else(|| invalid("collocation outside its band"))?;
-            *band
-                .get_mut(i * width + off)
-                .ok_or_else(|| invalid("band"))? = b;
-        }
-    }
-    let at = |band: &[f64], r: usize, c: usize| -> f64 {
-        (c + deg)
-            .checked_sub(r)
-            .filter(|&o| o < width)
-            .and_then(|o| band.get(r * width + o))
-            .copied()
-            .unwrap_or(0.0)
-    };
-    let mut rhs: Vec<Vec3> = values
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| held.get(i).copied().flatten().unwrap_or(v))
-        .collect();
-    for c in 0..n {
-        let pivot = at(&band, c, c);
-        if !positive(pivot.abs()) {
-            return Err(invalid("singular collocation"));
-        }
-        let pivot_row = rhs.get(c).copied().ok_or_else(|| invalid("rhs"))?;
-        for r in c + 1..n.min(c + deg + 1) {
-            let f = at(&band, r, c) / pivot;
-            if f == 0.0 {
+        let knots = KnotVector::from_slice(k)?;
+        let width = 2 * deg + 1;
+        let mut made = Self {
+            deg,
+            n,
+            band: vec![0.0; n * width],
+            taken: vec![0.0; n * deg],
+            held,
+        };
+        for (i, &t) in params.iter().enumerate() {
+            if held.get(i).is_some_and(Option::is_some) {
+                *made
+                    .band
+                    .get_mut(i * width + deg)
+                    .ok_or_else(|| invalid("band"))? = 1.0;
                 continue;
             }
-            for cc in c..n.min(c + deg + 1) {
-                let v = at(&band, r, cc) - f * at(&band, c, cc);
-                if let Some(slot) = (cc + deg)
-                    .checked_sub(r)
-                    .filter(|&o| o < width)
-                    .and_then(|o| band.get_mut(r * width + o))
-                {
-                    *slot = v;
+            let basis = knots.basis_eval(deg, t, Side::Left)?;
+            for (jj, &b) in basis.values.iter().take(deg + 1).enumerate() {
+                let col = (basis.span + jj)
+                    .checked_sub(deg)
+                    .ok_or_else(|| invalid("basis span"))?;
+                let slot = made
+                    .slot(i, col)
+                    .ok_or_else(|| invalid("collocation outside its band"))?;
+                *made.band.get_mut(slot).ok_or_else(|| invalid("band"))? = b;
+            }
+        }
+        for c in 0..n {
+            let pivot = made.at(c, c);
+            if !positive(pivot.abs()) {
+                return Err(invalid("singular collocation"));
+            }
+            for r in c + 1..n.min(c + deg + 1) {
+                let f = made.at(r, c) / pivot;
+                if f == 0.0 {
+                    continue;
+                }
+                if let Some(taken) = made.taken.get_mut(c * deg + r - c - 1) {
+                    *taken = f;
+                }
+                for cc in c..n.min(c + deg + 1) {
+                    let v = made.at(r, cc) - f * made.at(c, cc);
+                    if let Some(slot) = made.slot(r, cc).and_then(|o| made.band.get_mut(o)) {
+                        *slot = v;
+                    }
                 }
             }
-            if let Some(slot) = rhs.get_mut(r) {
-                *slot -= pivot_row * f;
+        }
+        Ok(made)
+    }
+
+    /// Where `band` has row `r`'s column `c`; `None` outside it.
+    fn slot(&self, r: usize, c: usize) -> Option<usize> {
+        let width = 2 * self.deg + 1;
+        (c + self.deg)
+            .checked_sub(r)
+            .filter(|&o| o < width)
+            .map(|o| r * width + o)
+    }
+
+    fn at(&self, r: usize, c: usize) -> f64 {
+        let slot = self.slot(r, c);
+        slot.and_then(|o| self.band.get(o)).copied().unwrap_or(0.0)
+    }
+
+    /// The control points of the curve taking `values` at the abscissae.
+    fn solve(&self, values: &[Vec3]) -> Result<Vec<Vec3>> {
+        let (deg, n) = (self.deg, self.n);
+        if values.len() != n {
+            return Err(invalid("interpolation sizes"));
+        }
+        let mut x: Vec<Vec3> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| self.held.get(i).copied().flatten().unwrap_or(v))
+            .collect();
+        for c in 0..n {
+            let pivot_row = x.get(c).copied().ok_or_else(|| invalid("rhs"))?;
+            let taken = self.taken.iter().skip(c * deg).take(deg);
+            for (slot, &f) in x.iter_mut().skip(c + 1).zip(taken) {
+                if f != 0.0 {
+                    *slot -= pivot_row * f;
+                }
             }
         }
-    }
-    let mut x = vec![Vec3::ZERO; n];
-    for r in (0..n).rev() {
-        let mut v = rhs.get(r).copied().ok_or_else(|| invalid("rhs"))?;
-        for c in r + 1..n.min(r + deg + 1) {
-            v -= x.get(c).copied().unwrap_or(Vec3::ZERO) * at(&band, r, c);
+        for r in (0..n).rev() {
+            let mut v = x.get(r).copied().ok_or_else(|| invalid("rhs"))?;
+            for c in r + 1..n.min(r + deg + 1) {
+                v -= x.get(c).copied().unwrap_or(Vec3::ZERO) * self.at(r, c);
+            }
+            if let Some(slot) = x.get_mut(r) {
+                *slot = v * (1.0 / self.at(r, r));
+            }
         }
-        if let Some(slot) = x.get_mut(r) {
-            *slot = v * (1.0 / at(&band, r, r));
-        }
+        Ok(x)
     }
-    Ok(x)
 }
 
 /// Closes the degree-[`DEGREE`] curve with control points `line` on the clamped knots `k`
@@ -2429,13 +2629,17 @@ fn interpolate(
     seams: [bool; 2],
 ) -> Result<Nurb> {
     let m = gv.len();
+    let (along_u, along_v) = (
+        Collocation::of(DEGREE, ku, gu, &[])?,
+        Collocation::of(DEGREE, kv, gv, &[])?,
+    );
     let mut cols: Vec<Vec<Vec3>> = Vec::new();
     for j in 0..m {
         let column: Vec<Vec3> = grid
             .iter()
             .map(|row| row.get(j).copied().ok_or_else(|| invalid("grid")))
             .collect::<Result<_>>()?;
-        let mut column = interpolate_1d(ku, gu, &column)?;
+        let mut column = along_u.solve(&column)?;
         if seams[0] {
             close_seam(&mut column, ku)?;
         }
@@ -2447,7 +2651,7 @@ fn interpolate(
             .iter()
             .map(|c| c.get(i).copied().ok_or_else(|| invalid("grid")))
             .collect::<Result<_>>()?;
-        let mut row = interpolate_1d(kv, gv, &row)?;
+        let mut row = along_v.solve(&row)?;
         if seams[1] {
             close_seam(&mut row, kv)?;
         }
@@ -2826,7 +3030,7 @@ pub fn offset_bound(k: &Kernel, s: &Nurb, g: &Nurb, d: f64) -> Result<f64> {
         return Err(invalid("a zero offset distance"));
     }
     let b = Binomials::new();
-    let (ub, vb, ps) = patches(s)?;
+    let (ub, vb, ps) = patches(poles_apart(s)?.as_ref())?;
     let (gp_deg, gq_deg) = g.degrees();
     let (gub, _) = breakpoints(g.u_knots(), gp_deg)?;
     let (gvb, _) = breakpoints(g.v_knots(), gq_deg)?;
@@ -3174,9 +3378,9 @@ fn record_row_bound(
 /// points): dropping the weights changes no number, so the certificate reads it as one, with no
 /// tolerance on the weights. A net with a weight other than one is rational, and is itself (#28775:
 /// the certificate covers it, its weights joined to the base's, [`joint_weight`]).
-fn polynomial_form(g: &Nurb) -> Result<std::borrow::Cow<'_, Nurb>> {
+fn polynomial_form(g: &Nurb) -> Result<Cow<'_, Nurb>> {
     if !g.is_rational() || g.cpts().iter().flatten().any(|c| c.w != 1.0) {
-        return Ok(std::borrow::Cow::Borrowed(g));
+        return Ok(Cow::Borrowed(g));
     }
     let rows = g
         .cpts()
@@ -3187,7 +3391,7 @@ fn polynomial_form(g: &Nurb) -> Result<std::borrow::Cow<'_, Nurb>> {
                 .collect()
         })
         .collect();
-    Ok(std::borrow::Cow::Owned(Nurb::new(
+    Ok(Cow::Owned(Nurb::new(
         rows,
         g.p(),
         g.q(),
@@ -3355,7 +3559,7 @@ fn net_bound_by(
         ));
     }
     let b = Binomials::new();
-    let (ub, vb, ps) = base_patches(s)?;
+    let (ub, vb, ps) = base_patches(poles_apart(s)?.as_ref())?;
     let gp = offset_patches(g)?;
     let (gub, _) = breakpoints(g.u_knots(), gp_deg)?;
     let (gvb, _) = breakpoints(g.v_knots(), gq_deg)?;
@@ -3729,6 +3933,58 @@ pub fn sampled_offset_within(
     }
 }
 
+/// The local parameter of sample `i` of [`SAMPLES`]: the middle of its part.
+#[allow(clippy::cast_precision_loss)] // SAMPLES is small
+fn sample_at(i: usize) -> f64 {
+    (i as f64 + 0.5) / SAMPLES as f64
+}
+
+/// The Bernstein basis tables ([`basis_table`]) of every degree up to a surface's at one set of
+/// local parameters, made once for all the patches sampled there.
+struct GridTables<const N: usize> {
+    /// The table of degree `n` at `n`.
+    of_degree: Vec<Vec<[f64; N]>>,
+}
+
+impl<const N: usize> GridTables<N> {
+    /// The tables at `ts` for the degrees up to `most`, and no higher than [`MAX_DEGREE`].
+    fn up_to(most: usize, ts: &[f64; N]) -> Self {
+        Self {
+            of_degree: (0..=most).map_while(|n| basis_table(n, ts)).collect(),
+        }
+    }
+
+    /// `b` at every pair of the parameters ([`Bernstein2::values_on`]); `None` for a degree that
+    /// has no table.
+    fn values(&self, b: &Bernstein2) -> Option<[[f64; N]; N]> {
+        let (du, dv) = b.degrees();
+        b.values_on(self.of_degree.get(du)?, self.of_degree.get(dv)?)
+    }
+
+    /// [`Self::values`] of each coordinate.
+    fn values3(&self, b: &Bernstein3) -> Option<[[[f64; N]; N]; 3]> {
+        let [x, y, z] = b;
+        Some([self.values(x)?, self.values(y)?, self.values(z)?])
+    }
+}
+
+/// The highest degree of `patches` in either direction (0 for none).
+fn highest_degree<'a>(patches: impl Iterator<Item = &'a Patch>) -> usize {
+    patches
+        .map(|patch| {
+            let [x, _, _] = &patch.p;
+            let (du, dv) = x.degrees();
+            du.max(dv)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The tables of [`sampled_patch_bound`]'s samples for the degrees of a candidate net's `patches`.
+fn sample_tables<'a>(patches: impl Iterator<Item = &'a Patch>) -> GridTables<SAMPLES> {
+    GridTables::up_to(highest_degree(patches), &core::array::from_fn(sample_at))
+}
+
 /// The largest distance, times [`SAMPLED_BOUND_FACTOR`], of the offset patch `gpatch` (local
 /// coordinates over `sub`) from the exact offset `S + d n` of the base (patches `ps` over
 /// the breakpoints `ub`, `vb`), at the [`SAMPLES`] by [`SAMPLES`] middles of the patch, and
@@ -3749,27 +4005,18 @@ fn sampled_patch_bound(
     d: f64,
     tol: f64,
     mid: (f64, f64),
+    tables: &GridTables<SAMPLES>,
 ) -> Result<(f64, [Option<f64>; 2])> {
     let [a, bb, c, e] = sub;
-    #[allow(clippy::cast_precision_loss)] // SAMPLES is small
-    let at = |i: usize| (i as f64 + 0.5) / SAMPLES as f64;
+    let at = sample_at;
     // the candidate patch at every sample at once (a tensor product of basis tables), where
     // each of its coordinates is not of a degree the tables serve, at each sample alone (and a
     // rational patch, #28775's turned nets, at each sample alone: [`net_point`])
-    let ts: [f64; SAMPLES] = core::array::from_fn(at);
-    let [first, _, _] = &gpatch.p;
-    let (du, dv) = first.degrees();
-    let candidate = basis_table(du, &ts)
-        .zip(basis_table(dv, &ts))
-        .filter(|_| gpatch.w.is_none())
-        .and_then(|(bu, bv)| {
-            let [x, y, z] = &gpatch.p;
-            Some([
-                x.values_on(&bu, &bv)?,
-                y.values_on(&bu, &bv)?,
-                z.values_on(&bu, &bv)?,
-            ])
-        });
+    let candidate = if gpatch.w.is_none() {
+        tables.values3(&gpatch.p)
+    } else {
+        None
+    };
     // the base at every sample at once where they all lie on one plain patch of it (the net's
     // breakpoints hold the base's, so its patches lie within the base's); else point by point
     let us: [f64; SAMPLES] = core::array::from_fn(|i| a + (bb - a) * at(i));
@@ -3861,6 +4108,8 @@ fn offset_net(
     if !positive(d.abs()) || !positive(tol) {
         return Err(invalid("a zero offset distance or tolerance"));
     }
+    let apart = poles_apart(s)?;
+    let s = apart.as_ref();
     let b = Binomials::new();
     let (p, q) = s.degrees();
     let (sub, sub_mults) = breakpoints(s.u_knots(), p)?;
@@ -3916,7 +4165,7 @@ fn offset_net(
         let gv = greville(&kv);
         let (nu_g, nv_g) = (gu.len(), gv.len());
         // the exact offset at the net's Greville points, a row of them per item
-        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |wk, i| -> Result<Vec<Vec3>> {
+        let grid_row = |wk: &Kernel, i: usize| -> Result<Vec<Vec3>> {
             wk.check_cancelled(OP)?;
             let &u = gu
                 .get(i)
@@ -3941,18 +4190,40 @@ fn offset_net(
                 row.push(pt);
             }
             Ok(row)
-        })?;
+        };
+        // A small interpolation grid needs less work than dispatching rows
+        // to worker kernels. Keep the same row and error order on both paths.
+        let grid: Vec<Vec<Vec3>> = if nu_g.saturating_mul(nv_g) <= 256 {
+            (0..nu_g).map(|i| grid_row(k, i)).collect::<Result<_>>()?
+        } else {
+            each_beside(k, nu_g, grid_row)?
+        };
         let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps, seams)?;
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
-        let gp = offset_patches(&g)?;
+        // a sampled fit needs each patch only while it judges it (the records of a proved one are
+        // made from them all), so its patches are made a row at a time, by the row's own item
+        let rows = match judge {
+            Judge::Sampled => PatchRows::of(&g, &gub, &gvb)?,
+            Judge::Proved => None,
+        };
+        let gp = match rows {
+            Some(_) => Vec::new(),
+            None => offset_patches(&g)?,
+        };
+        let tables = GridTables::up_to(DEGREE, &core::array::from_fn(sample_at));
         // each patch judged, a row of them per item: its bound, the splits it asks for and
         // (proved) its certificates. The cancel token is polled before each patch (#28777
         // review, docs/offset-and-shell.md §8.7), so a cancel stops the judging at the next
         // patch, not after the row.
-        let judged = each_beside(k, gp.len(), |wk, iu| -> Result<Vec<Judged>> {
-            let (Some(row), Some(&a), Some(&bb)) = (gp.get(iu), gub.get(iu), gub.get(iu + 1))
-            else {
+        let spans = gub.len().saturating_sub(1);
+        let judged = each_beside(k, spans, |wk, iu| -> Result<Vec<Judged>> {
+            let made = rows.as_ref().map(|rows| rows.row(iu)).transpose()?;
+            let (Some(row), Some(&a), Some(&bb)) = (
+                made.as_ref().or_else(|| gp.get(iu)),
+                gub.get(iu),
+                gub.get(iu + 1),
+            ) else {
                 return Err(invalid("offset u breakpoint"));
             };
             let mut out = Vec::new();
@@ -3983,6 +4254,7 @@ fn offset_net(
                             d,
                             tol,
                             (um, vm),
+                            &tables,
                         )?;
                         (bound, splits, None)
                     }
@@ -5070,6 +5342,73 @@ fn restricted(c: &Bounded, [s0, s1, t0, t1]: [f64; 4]) -> Bounded {
 /// of one.
 const WITHIN_SLACK: f64 = 16.0 * f64::EPSILON;
 
+/// Whether the control points `points` are one point to rounding (`gamma(32)` of their size,
+/// as [`detect_pole`] asks of a patch's side).
+fn one_point(points: impl Iterator<Item = Result<CPoint>>, rational: bool) -> Result<bool> {
+    let mut first: Option<Vec3> = None;
+    for point in points {
+        let (p, w) = coordinates(point?, rational)?;
+        if !positive(w) {
+            return Ok(false);
+        }
+        let pole = *first.get_or_insert(p * (1.0 / w));
+        let near = [(p.x, pole.x), (p.y, pole.y), (p.z, pole.z)]
+            .into_iter()
+            .all(|(pc, cc)| {
+                (-cc).mul_add(w, pc).abs()
+                    <= gamma(32) * (pc.abs() + cc.abs() * w) + f64::MIN_POSITIVE
+            });
+        if !near {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `s` with a knot at the middle of each direction that is one span between two sides that each
+/// collapse to a point (solidcraft#37281: an arc turned about its chord). A pole's forms divide
+/// one collapsed side out of a patch ([`detect_pole`]), so a patch holding two was certified by
+/// neither: its normal vanishes on both. The surface and its parametrisation are unchanged, and
+/// each half holds one pole.
+fn poles_apart(s: &Nurb) -> Result<Cow<'_, Nurb>> {
+    let mut out = Cow::Borrowed(s);
+    for dir in [Direction::U, Direction::V] {
+        let along_u = dir == Direction::U;
+        let (p, q) = out.degrees();
+        let (degree, knots) = if along_u {
+            (p, out.u_knots())
+        } else {
+            (q, out.v_knots())
+        };
+        if degree < 2 {
+            continue;
+        }
+        let (breaks, _) = breakpoints(knots, degree)?;
+        let [lo, hi] = *breaks.as_slice() else {
+            continue;
+        };
+        let (last, across) = if along_u {
+            (out.n(), out.m())
+        } else {
+            (out.m(), out.n())
+        };
+        let collapsed = |end: usize| {
+            let side = (0..=across).map(|i| {
+                if along_u {
+                    out.cpt(end, i)
+                } else {
+                    out.cpt(i, end)
+                }
+            });
+            one_point(side, out.is_rational())
+        };
+        if collapsed(0)? && collapsed(last)? {
+            out = Cow::Owned(insert_knots(&out, &[0.5 * (lo + hi)], dir)?);
+        }
+    }
+    Ok(out)
+}
+
 /// The spans of `s` over the parameter box `[u0, u1] x [v0, v1]` (clipped to the domain),
 /// each with where the box cuts it ([`Piece`]).
 fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Piece>> {
@@ -5336,6 +5675,8 @@ fn certify_regular_giving_up(
     examined: &mut usize,
     few_step_boxes: usize,
 ) -> Result<Regularity> {
+    let apart = poles_apart(s)?;
+    let s = apart.as_ref();
     let b = Binomials::new();
     let keep = face.needs_reach();
     let mut region = Vec::new();
@@ -5641,6 +5982,33 @@ fn certify_regular_giving_up(
         Regularity::Folds { largest, at }
     } else {
         Regularity::NotCertified
+    })
+}
+
+/// The fold of the offset of `s` by `d` that `least`, what a search for the least radius found
+/// ([`least_wall_at`] for the same `d`), already shows: the radius is under the distance at a point
+/// of `face` (`None`: the box searched is the face), and the offset is proved to fold
+/// ([`proved_fold`]) there, past one of its two radii or both.
+/// It names the radius and point [`certify_regular_on`] looks for once its own search has proved a
+/// fold, without that search. `None` says nothing: the face may still fold.
+#[must_use]
+pub fn fold_at_least_wall(
+    s: &Nurb,
+    d: f64,
+    face: Option<&dyn FaceRegion>,
+    least: LeastWall,
+) -> Option<Regularity> {
+    let [u, v] = least.at;
+    if !(least.radius < d.abs() && face.is_none_or(|face| face.contains(u, v))) {
+        return None;
+    }
+    let net = witness_net(s).ok()?;
+    if !proved_fold(&net, d, u, v) {
+        return None;
+    }
+    Some(Regularity::Folds {
+        largest: least.radius,
+        at: surface_point(&net, u, v),
     })
 }
 
@@ -5970,31 +6338,88 @@ impl Derivatives {
         }
     }
 
-    /// The principal curvatures (signed along the NURB normal) of the patch at `(s, t)`.
-    fn principal_curvatures(&self, s: f64, t: f64) -> Option<(f64, f64)> {
-        let p = eval3(&self.p, s, t);
-        let pu = eval3(&self.pu, s, t);
-        let pv = eval3(&self.pv, s, t);
-        let puu = eval3(&self.puu, s, t);
-        let puv = eval3(&self.puv, s, t);
-        let pvv = eval3(&self.pvv, s, t);
-        let (w, au, av, l2, m2, n2) = match &self.w {
-            None => (1.0, pu, pv, puu, puv, pvv),
-            Some([w, wu_net, wv_net, wuu_net, wuv_net, wvv_net]) => {
-                let wv = w.eval(s, t);
-                let (wu, wvd) = (wu_net.eval(s, t), wv_net.eval(s, t));
-                let wuu = wuu_net.eval(s, t);
-                let wuv = wuv_net.eval(s, t);
-                let wvv = wvv_net.eval(s, t);
-                (
-                    wv,
-                    pu * wv - p * wu,
-                    pv * wv - p * wvd,
-                    puu * wv - p * wuu,
-                    puv * wv - p * wuv,
-                    pvv * wv - p * wvv,
-                )
+    /// The patch's partials at `(s, t)`.
+    fn at(&self, s: f64, t: f64) -> Partials {
+        Partials {
+            p: [&self.p, &self.pu, &self.pv, &self.puu, &self.puv, &self.pvv]
+                .map(|b| eval3(b, s, t)),
+            w: self.w.as_ref().map(|w| w.each_ref().map(|b| b.eval(s, t))),
+        }
+    }
+
+    /// The principal curvatures ([`Partials::principal_curvatures`]) at every pair of `tables`'
+    /// parameters, each net evaluated on the whole grid at once; `None` where a net's degree has
+    /// no table, or the box cuts the span (its samples lie elsewhere, [`Self::wall`]).
+    fn bends_on<const N: usize>(&self, tables: &GridTables<N>) -> Option<Bends<N>> {
+        if self.sampled.is_some() {
+            return None;
+        }
+        let [p, pu, pv, puu, puv, pvv] =
+            [&self.p, &self.pu, &self.pv, &self.puu, &self.puv, &self.pvv]
+                .map(|b| tables.values3(b));
+        let nets = [p?, pu?, pv?, puu?, puv?, pvv?];
+        let weights = match &self.w {
+            None => None,
+            Some(w) => {
+                let [w, wu, wv, wuu, wuv, wvv] = w.each_ref().map(|b| tables.values(b));
+                Some([w?, wu?, wv?, wuu?, wuv?, wvv?])
             }
+        };
+        let mut out = [[None; N]; N];
+        for (i, row) in out.iter_mut().enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                let pick = |g: &[[f64; N]; N]| {
+                    g.get(i).and_then(|r| r.get(j)).copied().unwrap_or(f64::NAN)
+                };
+                *slot = Partials {
+                    p: nets
+                        .each_ref()
+                        .map(|[x, y, z]| Vec3::new(pick(x), pick(y), pick(z))),
+                    w: weights.as_ref().map(|w| w.each_ref().map(pick)),
+                }
+                .principal_curvatures();
+            }
+        }
+        Some(out)
+    }
+
+    /// The radius `1 / k` of the largest curvature `k` on the side `side` (the sign of the
+    /// distance) at the piece's point `(a, b)` of its unit square; infinite where it bends
+    /// away or the normal vanishes.
+    fn wall(&self, side: f64, a: f64, b: f64) -> f64 {
+        let (s, t) = match self.sampled {
+            Some([s0, s1, t0, t1]) => (s0 + a * (s1 - s0), t0 + b * (t1 - t0)),
+            None => (a, b),
+        };
+        wall_of(self.at(s, t).principal_curvatures(), side)
+    }
+}
+
+/// The principal curvatures at each point of an `N` by `N` grid, `None` where the normal vanishes.
+type Bends<const N: usize> = [[Option<(f64, f64)>; N]; N];
+
+/// A patch's point and partials at one parameter point ([`Derivatives`]).
+struct Partials {
+    /// `P, P_u, P_v, P_uu, P_uv, P_vv`.
+    p: [Vec3; 6],
+    /// `w` and the same partials of it; `None` for a non-rational patch.
+    w: Option<[f64; 6]>,
+}
+
+impl Partials {
+    /// The principal curvatures (signed along the NURB normal).
+    fn principal_curvatures(&self) -> Option<(f64, f64)> {
+        let [p, pu, pv, puu, puv, pvv] = self.p;
+        let (w, au, av, l2, m2, n2) = match self.w {
+            None => (1.0, pu, pv, puu, puv, pvv),
+            Some([wv, wu, wvd, wuu, wuv, wvv]) => (
+                wv,
+                pu * wv - p * wu,
+                pv * wv - p * wvd,
+                puu * wv - p * wuu,
+                puv * wv - p * wuv,
+                pvv * wv - p * wvv,
+            ),
         };
         let ax = au.cross(av);
         let x = ax.length();
@@ -6014,26 +6439,21 @@ impl Derivatives {
             scale * (h + disc) / (2.0 * a),
         ))
     }
+}
 
-    /// The radius `1 / k` of the largest curvature `k` on the side `side` (the sign of the
-    /// distance) at the piece's point `(a, b)` of its unit square; infinite where it bends
-    /// away or the normal vanishes.
-    fn wall(&self, side: f64, a: f64, b: f64) -> f64 {
-        let (s, t) = match self.sampled {
-            Some([s0, s1, t0, t1]) => (s0 + a * (s1 - s0), t0 + b * (t1 - t0)),
-            None => (a, b),
-        };
-        match self.principal_curvatures(s, t) {
-            Some((k1, k2)) => {
-                let k = (k1 * side).max(k2 * side);
-                if k > 0.0 {
-                    1.0 / k
-                } else {
-                    f64::INFINITY
-                }
+/// The radius `1 / k` of the larger of two principal curvatures `k` on the side `side`; infinite
+/// where both bend away, or there are none (the normal vanishes).
+fn wall_of(bend: Option<(f64, f64)>, side: f64) -> f64 {
+    match bend {
+        Some((k1, k2)) => {
+            let k = (k1 * side).max(k2 * side);
+            if k > 0.0 {
+                1.0 / k
+            } else {
+                f64::INFINITY
             }
-            None => f64::INFINITY,
         }
+        None => f64::INFINITY,
     }
 }
 
@@ -6044,11 +6464,12 @@ fn largest_wall(k: &Kernel, region: &[Piece], side: f64) -> Result<LeastWall> {
     // each patch's least sampled radius and where, a run of patches per item (on threads
     // beside each other: a big net has hundreds of thousands of patches, 81 samples each)
     let runs = runs_of(region)?;
+    let tables = wall_tables(region.iter());
     let sampled = each_beside(k, runs.len(), |_, run| -> Result<Vec<(f64, f64, f64)>> {
         let mine = runs.get(run).ok_or_else(|| invalid("a run of patches"))?;
         Ok(mine
             .iter()
-            .map(|patch| sampled_least(&Derivatives::of(patch), side, |_, _| true))
+            .map(|patch| sampled_least(&Derivatives::of(patch), &tables, side, |_, _| true))
             .collect())
     })?;
     // the first patch with the least radius, as one pass over them in order takes it
@@ -6070,14 +6491,42 @@ fn largest_wall(k: &Kernel, region: &[Piece], side: f64) -> Result<LeastWall> {
     ))
 }
 
+/// The samples per direction of the wall search on a patch, its sides included.
+const WALL_SAMPLES: usize = 9;
+
+/// The local parameters of the wall search's samples.
+#[allow(clippy::cast_precision_loss)] // WALL_SAMPLES is small
+fn wall_samples() -> [f64; WALL_SAMPLES] {
+    core::array::from_fn(|i| i as f64 / (WALL_SAMPLES - 1) as f64)
+}
+
+/// The tables of the wall search's samples for the degrees of `pieces`.
+fn wall_tables<'a>(pieces: impl Iterator<Item = &'a Piece>) -> GridTables<WALL_SAMPLES> {
+    let spans = pieces.map(|piece| &piece.span);
+    GridTables::up_to(highest_degree(spans), &wall_samples())
+}
+
 /// The least radius on the side `side` of a patch (its derivative nets `nets`) at its 9 by 9
-/// samples where `on` holds, and where: `(r, s, t)`, `r` infinite at `(0.5, 0.5)` where none.
-fn sampled_least(nets: &Derivatives, side: f64, on: impl Fn(f64, f64) -> bool) -> (f64, f64, f64) {
+/// samples (`tables`' parameters, [`wall_tables`]) where `on` holds, and where: `(r, s, t)`, `r`
+/// infinite at `(0.5, 0.5)` where none.
+fn sampled_least(
+    nets: &Derivatives,
+    tables: &GridTables<WALL_SAMPLES>,
+    side: f64,
+    on: impl Fn(f64, f64) -> bool,
+) -> (f64, f64, f64) {
     let mut here = (f64::INFINITY, 0.5, 0.5);
-    for a in 0..=8 {
-        for c in 0..=8 {
-            let (s, t) = (f64::from(a) / 8.0, f64::from(c) / 8.0);
-            let r = nets.wall(side, s, t);
+    let bends = nets.bends_on(tables);
+    let at = wall_samples();
+    for (a, &s) in at.iter().enumerate() {
+        for (c, &t) in at.iter().enumerate() {
+            let r = match &bends {
+                Some(grid) => wall_of(
+                    grid.get(a).and_then(|row| row.get(c)).copied().flatten(),
+                    side,
+                ),
+                None => nets.wall(side, s, t),
+            };
             if r < here.0 && on(s, t) {
                 here = (r, s, t);
             }
@@ -6111,10 +6560,11 @@ fn largest_wall_among(
         let [u0, u1, v0, v1] = patch.range;
         inside || face.contains(u0 + s * (u1 - u0), v0 + t * (v1 - v0))
     };
+    let tables = wall_tables(region.iter().map(|(patch, _)| *patch));
     let mut best: Option<(f64, Derivatives, &Piece, bool, f64, f64)> = None;
     for &(patch, inside) in region {
         let nets = Derivatives::of(patch);
-        let here = sampled_least(&nets, side, |s, t| on(patch, inside, s, t));
+        let here = sampled_least(&nets, &tables, side, |s, t| on(patch, inside, s, t));
         let smallest = best.as_ref().map_or(f64::INFINITY, |b| b.0);
         if best.is_none() || here.0 < smallest {
             best = Some((here.0, nets, patch, inside, here.1, here.2));
@@ -6205,9 +6655,397 @@ fn wall_from(
     descend(&nets, patch, *inside, face, side, (r, s, t))
 }
 
+/// Maximum number of subdivided patches or spans explored per face by [`surface_folds`].
+const MAX_FOLD_SUBDIVISIONS: usize = 256;
+
+/// Angular sine tolerance (radians) within which two opposite ruling normals count as
+/// antiparallel (half a turn), matching `loft_sections::folds::HALF_TURN_TOL`.
+const ANTIPARALLEL_SIN_TOL: f64 = 1e-9;
+
+/// Extracts row `row_u` (`0` for `u = 0`, `du` for `u = 1`) of a bounded 2D Bernstein
+/// polynomial as a `deg_u = 0` bounded polynomial in `v`.
+fn slice_u_bounded(b: &Bounded, row_u: usize) -> Result<Bounded> {
+    let (du, dv) = b.f.degrees();
+    if row_u > du {
+        return Err(invalid("Bernstein u-row out of range"));
+    }
+    let stride = dv.saturating_add(1);
+    let start = row_u.saturating_mul(stride);
+    let end = start.saturating_add(stride);
+    let slice =
+        b.f.coefficients()
+            .get(start..end)
+            .ok_or_else(|| invalid("Bernstein coefficient slice out of range"))?;
+    let f = Bernstein2::new(0, dv, slice.to_vec())?;
+    Ok(Bounded { f, err: b.err })
+}
+
+/// Extracts row `row_u` of each component of a bounded 3-vector Bernstein polynomial.
+fn slice_u_bounded3(v: &Bounded3, row_u: usize) -> Result<Bounded3> {
+    let [x, y, z] = v;
+    Ok([
+        slice_u_bounded(x, row_u)?,
+        slice_u_bounded(y, row_u)?,
+        slice_u_bounded(z, row_u)?,
+    ])
+}
+
+/// The four corner coefficients of a 2D Bernstein polynomial (exact boundary evaluations).
+fn corners_of(f: &Bernstein2) -> Option<[f64; 4]> {
+    let (du, dv) = f.degrees();
+    let c = f.coefficients();
+    let stride = dv.saturating_add(1);
+    let c00 = *c.first()?;
+    let c01 = *c.get(dv)?;
+    let c10 = *c.get(du.saturating_mul(stride))?;
+    let c11 = *c.last()?;
+    Some([c00, c01, c10, c11])
+}
+
+/// Endpoint vector (`at_end == false` for `v = 0`, `true` for `v = 1`) of a `deg_u = 0`
+/// bounded 3-vector polynomial, together with the maximum component error bound.
+fn end_vec3(v: &Bounded3, at_end: bool) -> Option<(Vec3, f64)> {
+    let pick = |b: &Bounded| {
+        if at_end {
+            b.f.coefficients().last().copied()
+        } else {
+            b.f.coefficients().first().copied()
+        }
+    };
+    let [bx, by, bz] = v;
+    let x = pick(bx)?;
+    let y = pick(by)?;
+    let z = pick(bz)?;
+    let err = bx.err.max(by.err).max(bz.err);
+    Some((Vec3::new(x, y, z), err))
+}
+
+/// Checks whether a planar patch's signed normal projection `f = e . (A_u x A_v)` proves
+/// positive and/or negative values across `[0, 1]^2`, updating `saw_pos` and `saw_neg`.
+/// Returns `Ok(true)` as soon as both strictly positive and strictly negative values are proved.
+fn planar_patch_folds(
+    k: &Kernel,
+    f: Bounded,
+    saw_pos: &mut bool,
+    saw_neg: &mut bool,
+) -> Result<bool> {
+    let mut stack = vec![f];
+    let mut examined = 0usize;
+    while let Some(g) = stack.pop() {
+        k.check_cancelled(OP)?;
+        if !g.is_finite() {
+            continue;
+        }
+        if let Some(corners) = corners_of(&g.f) {
+            for c in corners {
+                if c > g.err {
+                    *saw_pos = true;
+                } else if c < -g.err {
+                    *saw_neg = true;
+                }
+            }
+        }
+        if *saw_pos && *saw_neg {
+            return Ok(true);
+        }
+        let min_c = g.f.min_coefficient();
+        let max_c = g.f.max_coefficient();
+        if min_c > g.err {
+            *saw_pos = true;
+            if *saw_neg {
+                return Ok(true);
+            }
+            continue;
+        }
+        if max_c < -g.err {
+            *saw_neg = true;
+            if *saw_pos {
+                return Ok(true);
+            }
+            continue;
+        }
+        // Convex hull of Bernstein coefficients: a descendant can only prove a sign if
+        // at least one coefficient exceeds the parent's rounding bound in that sign.
+        let need_pos = !*saw_pos && max_c > g.err;
+        let need_neg = !*saw_neg && min_c < -g.err;
+        if !(need_pos || need_neg) || examined >= MAX_FOLD_SUBDIVISIONS {
+            continue;
+        }
+        examined = examined.saturating_add(1);
+        for (upper_u, upper_v) in [(false, false), (false, true), (true, false), (true, true)] {
+            stack.push(g.quarter(upper_u, upper_v));
+        }
+    }
+    Ok(*saw_pos && *saw_neg)
+}
+
+/// Checks whether a degree-1-in-`u` ruled Bezier patch folds along any ruling `v in [0, 1]`.
+///
+/// For a ruled rational or polynomial patch `S(u, v)` between `u = 0` and `u = 1`, the
+/// homogeneous normal `N(u, v) = A_u(v) x A_v(u, v)` is a strictly positive linear
+/// combination of `N_0(v) = N(0, v)` and `N_1(v) = N(1, v)`, both orthogonal to `A_u(v)`.
+/// Thus `N(u, v)` vanishes at an interior `u in (0, 1)` if and only if `N_0(v)` and `N_1(v)`
+/// are both nonzero and antiparallel: `p(v) = N_0 . N_1 < 0` and `q(v) = A_u . (N_0 x N_1) = 0`.
+fn ruled_patch_folds(k: &Kernel, au: &Bounded3, n: &Bounded3, b: &Binomials) -> Result<bool> {
+    let [nx, _, _] = n;
+    let n_du = nx.f.degrees().0;
+    let n0 = slice_u_bounded3(n, 0)?;
+    let n1 = slice_u_bounded3(n, n_du)?;
+    let d = slice_u_bounded3(au, 0)?;
+    let Ok(p_dot) = dot_bounded(&n0, &n1, b) else {
+        return Ok(false);
+    };
+    let Ok(cross01) = cross_bounded(&n0, &n1, b) else {
+        return Ok(false);
+    };
+    let Ok(q_det) = dot_bounded(&d, &cross01, b) else {
+        return Ok(false);
+    };
+
+    let mut stack = vec![(p_dot, q_det, n0, n1)];
+    let mut examined = 0usize;
+    while let Some((p, q, v0, v1)) = stack.pop() {
+        k.check_cancelled(OP)?;
+        if !p.is_finite() || !q.is_finite() {
+            continue;
+        }
+        // `n0 . n1 >= 0` everywhere on this span: angle stays within 90 degrees, no fold.
+        if p.f.min_coefficient() >= -p.err {
+            continue;
+        }
+        // `A_u . (n0 x n1)` never vanishes on this span: ruling normals never turn antiparallel.
+        if q.f.min_coefficient() > q.err || q.f.max_coefficient() < -q.err {
+            continue;
+        }
+        // Check exact endpoints for antiparallel ruling normals (`p < 0` and `|n0 x n1| <= tol |n0| |n1|`).
+        for at_end in [false, true] {
+            let p_end = if at_end {
+                p.f.coefficients().last().copied()
+            } else {
+                p.f.coefficients().first().copied()
+            };
+            if let (Some(pe), Some((a_vec, a_err)), Some((b_vec, b_err))) =
+                (p_end, end_vec3(&v0, at_end), end_vec3(&v1, at_end))
+            {
+                let la = a_vec.length();
+                let lb = b_vec.length();
+                if pe < -p.err
+                    && la > 2.0 * a_err
+                    && lb > 2.0 * b_err
+                    && a_vec.dot(b_vec) < 0.0
+                    && a_vec.cross(b_vec).length() <= ANTIPARALLEL_SIN_TOL * la * lb
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        // Strictly `p < 0` on the entire span and `q` strictly changes sign across endpoints:
+        // by IVT there is an exact `v*` with `p(v*) < 0` and `q(v*) = 0`.
+        if p.f.max_coefficient() < -p.err {
+            if let (Some(&q0), Some(&q1)) = (q.f.coefficients().first(), q.f.coefficients().last())
+            {
+                if (q0 < -q.err && q1 > q.err) || (q0 > q.err && q1 < -q.err) {
+                    return Ok(true);
+                }
+            }
+        }
+        if examined >= MAX_FOLD_SUBDIVISIONS {
+            continue;
+        }
+        examined = examined.saturating_add(1);
+        let [v0x, v0y, v0z] = v0;
+        let [v1x, v1y, v1z] = v1;
+        for upper in [false, true] {
+            stack.push((
+                p.half_v(upper),
+                q.half_v(upper),
+                [v0x.half_v(upper), v0y.half_v(upper), v0z.half_v(upper)],
+                [v1x.half_v(upper), v1y.half_v(upper), v1z.half_v(upper)],
+            ));
+        }
+    }
+    Ok(false)
+}
+
+/// Proves whether a B-spline surface `s` folds or reverses its normal orientation over
+/// `uv_box` (`None`: the whole domain).
+///
+/// Unlike [`certify_regular`] (which requires a strict positive lower bound on `|N|^2` over
+/// the closed box and therefore rejects valid surfaces with tangent boundary corners or tiny
+/// tips), this function returns `Ok(true)` **only** when a genuine fold is proved:
+/// - For a planar surface (`plane_normal = Some(e)`), the exact signed normal projection
+///   `e . (A_u x A_v)` takes both strictly positive and strictly negative values (e.g. a
+///   planar bowtie or multi-section fold-back).
+/// - For a non-planar ruled surface (`u_order == 2`), the ruling end normals `N(0, v)` and
+///   `N(1, v)` are proved antiparallel at some `v` (`N_0 . N_1 < 0` and `A_u . (N_0 x N_1) = 0`).
+///
+/// # Errors
+///
+/// Cancellation or Bezier decomposition errors.
+pub fn surface_folds(
+    k: &Kernel,
+    s: &Nurb,
+    uv_box: Option<[f64; 4]>,
+    plane_normal: Option<Vec3>,
+) -> Result<bool> {
+    let is_ruled_u = s.p() == 1;
+    let plane_normal = plane_normal.and_then(|n| n.unitize().ok());
+    if plane_normal.is_none() && !is_ruled_u {
+        return Ok(false);
+    }
+    let ps = patches_in(s, uv_box)?;
+    if ps.is_empty() {
+        return Ok(false);
+    }
+    let b = Binomials::new();
+    let e_const = plane_normal.map(|e| {
+        [
+            Bounded::exact(Bernstein2::constant(e.x)),
+            Bounded::exact(Bernstein2::constant(e.y)),
+            Bounded::exact(Bernstein2::constant(e.z)),
+        ]
+    });
+    let mut saw_pos = false;
+    let mut saw_neg = false;
+    for piece in &ps {
+        k.check_cancelled(OP)?;
+        let (p, w) = own_frame(&piece.span)?;
+        let (mut au, av) = homogeneous_tangents_bounded(&p, w.as_ref(), &b)?;
+        let mut n = cross_bounded(&au, &av, &b)?;
+        // the span's forms on the box's own part, their rounding counted ([`Piece`]): not the
+        // widened part, whose rim is off the box
+        if let Some(part) = piece.sampled {
+            au = au.each_ref().map(|c| restricted(c, part));
+            n = n.each_ref().map(|c| restricted(c, part));
+        }
+        if let Some(ref e) = e_const {
+            let f = dot_bounded(&n, e, &b)?;
+            if planar_patch_folds(k, f, &mut saw_pos, &mut saw_neg)? {
+                return Ok(true);
+            }
+        } else {
+            let [px, _, _] = &piece.span.p;
+            if px.degrees().0 == 1 && ruled_patch_folds(k, &au, &n, &b)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The arc of the circle of radius 10 above a chord of 10, turned about the chord
+    /// (solidcraft#37281): one rational quadratic span, a sharp pole at each end. Its tangents
+    /// at the ends make 30 degrees with the chord, so they meet at (0, 5 tan 30) under the
+    /// weight cos 30. The offset grown outward is regular: the profile's offset is the arc of
+    /// radius 10 + d and the circles about the axis only widen.
+    #[test]
+    fn a_surface_with_a_sharp_pole_at_each_end_of_one_span_is_certified() {
+        use core::f64::consts::PI;
+        let k = Kernel::default();
+        let c = det::cos(PI / 6.0);
+        let mid = 5.0 / 3.0_f64.sqrt();
+        let profile = [(-5.0, 0.0, 1.0), (0.0, mid, c), (5.0, 0.0, 1.0)];
+        let quarter = core::f64::consts::FRAC_1_SQRT_2;
+        let circle = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, quarter),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, quarter),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, quarter),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, quarter),
+            (1.0, 0.0, 1.0),
+        ];
+        let net = circle
+            .iter()
+            .map(|&(a, b, wc)| {
+                profile
+                    .iter()
+                    .map(|&(x, r, wp)| {
+                        let w = wc * wp;
+                        CPoint::new(x * w, r * a * w, r * b * w, w)
+                    })
+                    .collect()
+            })
+            .collect();
+        let uk = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let vk = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let s = Nurb::new(net, 2, 2, uk, vk).unwrap();
+        assert_eq!(poles_apart(&s).unwrap().v_knots().len(), 7);
+        for d in [0.1, 1.0, 3.0] {
+            assert_eq!(
+                certify_regular(&k, &s, d, None).unwrap(),
+                Regularity::Regular,
+                "d {d}"
+            );
+            let made = certified_offset(&k, &s, d, 1e-6).unwrap();
+            assert!(made.bound <= 1e-6, "d {d}: {}", made.bound);
+        }
+    }
+
+    /// The patches made straight from a polynomial net's points are [`decompose_srf`]'s bit for bit,
+    /// with the knots inside repeated up to the degree in either direction.
+    #[test]
+    fn a_polynomial_nets_patches_are_its_decompositions() {
+        let mut seed = 7_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            f64::from(u32::try_from(seed >> 40).unwrap()) / 1.7e7
+        };
+        // the knots' multiplicities inside, in each direction
+        for (p, q, us, vs) in [
+            (3, 3, vec![1, 1, 1, 1], vec![1, 2, 1]),
+            (3, 3, vec![3, 1, 2], vec![2, 2, 3, 1]),
+            (1, 2, vec![1, 1], vec![2, 1, 1]),
+            (5, 4, vec![1, 4, 2], vec![3, 1]),
+            (2, 3, vec![], vec![1]),
+        ] {
+            let mut knots = |deg: usize, times: &[usize]| {
+                let (mut at, mut k) = (0.3, vec![0.3; deg + 1]);
+                for &m in times {
+                    at += 0.1 + next();
+                    k.extend(core::iter::repeat_n(at, m));
+                }
+                k.extend(core::iter::repeat_n(at + 0.4, deg + 1));
+                k
+            };
+            let (ku, kv) = (knots(p, &us), knots(q, &vs));
+            let net = (0..ku.len() - p - 1)
+                .map(|_| {
+                    (0..kv.len() - q - 1)
+                        .map(|_| CPoint::new(next() * 90.0, next() - 0.5, next() * 1e-3, NOW))
+                        .collect()
+                })
+                .collect();
+            let s = Nurb::new(net, p, q, ku, kv).unwrap();
+            let (ub, vb, got) = patches(&s).unwrap();
+            let want = decompose_srf(&s).unwrap();
+            assert!(PatchRows::of(&s, &ub, &vb).unwrap().is_some());
+            assert_eq!((got.len(), want.len()), (us.len() + 1, us.len() + 1));
+            for (row, wrow) in got.iter().zip(&want) {
+                assert_eq!((row.len(), wrow.len()), (vs.len() + 1, vs.len() + 1));
+                for (patch, bez) in row.iter().zip(wrow) {
+                    let [x, y, z] = &patch.p;
+                    let mut at = 0;
+                    for i in 0..=p {
+                        for j in 0..=q {
+                            let c = bez.cpt(i, j).unwrap();
+                            let g = [x, y, z].map(|b| b.coefficients()[at]);
+                            assert_eq!(g, [c.x, c.y, c.z], "{p} {q}: {i} {j}");
+                            at += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// The grid evaluation of a base patch is the point-by-point one to a stated rounding
     /// bound: on the rational quarter cylinder (r 10, 20 high) and the parabola, every point
@@ -6512,6 +7350,101 @@ mod tests {
             };
             assert!((largest - 10.0).abs() < 1e-9, "{largest}");
         }
+    }
+
+    /// The wall search's radii taken on a patch's whole grid at once are those taken point by
+    /// point, on a plain and on a rational patch: 10 on the cylinder's inner side, and
+    /// `10 (1 + x^2 / 100)^(3/2)` on the parabola's.
+    #[test]
+    fn walls_on_a_grid_are_the_walls_point_by_point() {
+        for (s, side) in [
+            (parabola(false), 1.0),
+            (parabola(true), 1.0),
+            (quarter_cylinder(), -1.0),
+        ] {
+            let ps = patches_in(&s, None).unwrap();
+            let tables = wall_tables(ps.iter());
+            for patch in &ps {
+                let nets = Derivatives::of(patch);
+                let grid = nets.bends_on(&tables).unwrap();
+                for (row, &u) in grid.iter().zip(&wall_samples()) {
+                    for (&got, &v) in row.iter().zip(&wall_samples()) {
+                        let got = wall_of(got, side);
+                        let x = patch.range[0] + u * (patch.range[1] - patch.range[0]);
+                        let x = 20.0 * x - 10.0;
+                        let want = if side < 0.0 {
+                            10.0
+                        } else {
+                            10.0 * det::powf(1.0 + x * x / 100.0, 1.5)
+                        };
+                        assert!((got - want).abs() < 1e-9 * want, "{got} {want}");
+                        assert!((got - nets.wall(side, u, v)).abs() < 1e-11 * want);
+                    }
+                }
+                // the other side bends away
+                assert!(wall_of(grid[4][4], -side).is_infinite());
+            }
+        }
+    }
+
+    /// The least radius' own point answers a fold only on the face, only where the distance passes
+    /// the radius, and names what the whole search names.
+    #[test]
+    fn a_fold_at_the_least_radius_is_the_searchs() {
+        let k = Kernel::default();
+        for two in [false, true] {
+            let s = parabola(two);
+            let at = |d: f64| least_wall_at(&k, &s, d, None).unwrap().unwrap();
+            let Some(Regularity::Folds { largest, at: named }) =
+                fold_at_least_wall(&s, 11.0, None, at(11.0))
+            else {
+                panic!("an 11 offset folds at the apex, of radius 10");
+            };
+            assert!((largest - 10.0).abs() < 1e-9, "{largest}");
+            let [x, y, _] = named.unwrap();
+            assert!(x.abs() < 1e-3 && (y - 5.0).abs() < 1e-3, "{x} {y}");
+            assert_eq!(
+                Some(certify_regular(&k, &s, 11.0, None).unwrap()),
+                fold_at_least_wall(&s, 11.0, None, at(11.0))
+            );
+            // the apex is off this part of the surface: nothing is said of it
+            assert_eq!(
+                fold_at_least_wall(&s, 11.0, Some(&FirstQuarter), at(11.0)),
+                None
+            );
+            // under the radius, and away from the centre
+            assert_eq!(fold_at_least_wall(&s, 9.5, None, at(9.5)), None);
+            assert_eq!(fold_at_least_wall(&s, -11.0, None, at(-11.0)), None);
+        }
+    }
+
+    /// A distance past both radii at the least radius' point turns the offset about there, which
+    /// folds it as one past the lesser radius alone does. The bowl
+    /// `z = x^2 / 4 + y^2 / 6` over `|x|, |y| <= 5` has the radii 2 and 3 at its middle, and offset
+    /// by 4 towards their centres it is past both there.
+    #[test]
+    fn a_tip_past_both_radii_folds() {
+        let k = Kernel::default();
+        // (t - 1/2) 10 squared, by its Bernstein coefficients: 25, -25, 25
+        let line = [(-5.0, 25.0), (0.0, -25.0), (5.0, 25.0)];
+        let net = line
+            .map(|(x, xx)| {
+                line.map(|(y, yy)| CPoint::new(x, y, xx / 4.0 + yy / 6.0, NOW))
+                    .to_vec()
+            })
+            .to_vec();
+        let ends = || vec![0., 0., 0., 1., 1., 1.];
+        let s = Nurb::new(net, 2, 2, ends(), ends()).unwrap();
+        // S_u x S_v points up, to the centres
+        let least = least_wall_at(&k, &s, 4.0, None).unwrap().unwrap();
+        assert!((least.radius - 2.0).abs() < 1e-9, "{least:?}");
+        let folds = fold_at_least_wall(&s, 4.0, None, least);
+        assert_eq!(folds, Some(certify_regular(&k, &s, 4.0, None).unwrap()));
+        assert!(matches!(folds, Some(Regularity::Folds { largest, .. }) if largest < 2.0 + 1e-9));
+        // under both radii nothing folds, and between them the middle does
+        let at = |d: f64| least_wall_at(&k, &s, d, None).unwrap().unwrap();
+        assert_eq!(fold_at_least_wall(&s, 1.9, None, at(1.9)), None);
+        assert!(fold_at_least_wall(&s, 2.5, None, at(2.5)).is_some());
     }
 
     /// The part `u <= 1/4` of a parameter box (x <= -5 on the parabola).
@@ -7933,6 +8866,44 @@ mod tests {
                 certify_regular(&k, &s, d, None).unwrap(),
                 Regularity::Regular
             );
+        }
+    }
+
+    /// The triangle `(0, 0, 0)`, `(10, 15, 0)`, `(20, 0, 1)` drawn to a point on each side of its
+    /// net in turn, its weights all 1: the same polynomial net as with none, so either offset is
+    /// regular. Weights that differ are no polynomial net.
+    #[test]
+    fn a_bilinear_triangle_whose_weights_are_all_one_is_polynomial() {
+        let (p, q, r) = ([0.0, 0.0, 0.0], [10.0, 15.0, 0.0], [20.0, 0.0, 1.0]);
+        let net = |rows: [[[f64; 3]; 2]; 2], w: [f64; 2]| {
+            let row =
+                |i: usize| rows[i].map(|[x, y, z]| CPoint::new(w[i] * x, w[i] * y, w[i] * z, w[i]));
+            let knots = vec![0.0, 0.0, 1.0, 1.0];
+            Nurb::new(
+                vec![row(0).to_vec(), row(1).to_vec()],
+                1,
+                1,
+                knots.clone(),
+                knots,
+            )
+            .unwrap()
+        };
+        for rows in [
+            [[p, p], [q, r]],
+            [[q, r], [p, p]],
+            [[p, q], [p, r]],
+            [[q, p], [r, p]],
+        ] {
+            let s = net(rows, [1.0, 1.0]);
+            assert!(s.is_rational());
+            assert!(is_exact_bilinear_triangle(&s).unwrap());
+            for d in [-2.0, 2.0] {
+                assert_eq!(
+                    certify_regular(&Kernel::default(), &s, d, None).unwrap(),
+                    Regularity::Regular
+                );
+            }
+            assert!(!is_exact_bilinear_triangle(&net(rows, [1.0, 2.0])).unwrap());
         }
     }
 
@@ -9816,6 +10787,71 @@ mod tests {
                 "{label}: expected inward Folds, got {inward:?}"
             );
         }
+    }
+
+    #[test]
+    fn surface_folds_distinguishes_bowties_from_valid_skins() {
+        let k = Kernel::default();
+        let pt = |x: f64, y: f64, z: f64| CPoint::new(x, y, z, NOW);
+        let k1 = vec![0.0, 0.0, 1.0, 1.0];
+
+        // Planar bowtie: (0,0,0)-(10,0,0) lofted to (10,0,5)-(0,0,5).
+        let bowtie = Nurb::new(
+            vec![
+                vec![pt(0.0, 0.0, 0.0), pt(10.0, 0.0, 0.0)],
+                vec![pt(10.0, 0.0, 5.0), pt(0.0, 0.0, 5.0)],
+            ],
+            1,
+            1,
+            k1.clone(),
+            k1.clone(),
+        )
+        .unwrap();
+        assert!(surface_folds(&k, &bowtie, None, Some(Vec3::new(0.0, 1.0, 0.0))).unwrap());
+
+        // Planar triangle (collapsed corner, never reverses sign): must not fold.
+        let tri = Nurb::new(
+            vec![
+                vec![pt(0.0, 0.0, 0.0), pt(10.0, 0.0, 0.0)],
+                vec![pt(0.0, 0.0, 0.0), pt(0.0, 10.0, 0.0)],
+            ],
+            1,
+            1,
+            k1.clone(),
+            k1.clone(),
+        )
+        .unwrap();
+        assert!(!surface_folds(&k, &tri, None, Some(Vec3::new(0.0, 0.0, 1.0))).unwrap());
+
+        // Non-planar 90-degree skew saddle: must not fold.
+        let saddle = Nurb::new(
+            vec![
+                vec![pt(0.0, 0.0, 0.0), pt(10.0, 0.0, 0.0)],
+                vec![pt(0.0, 0.0, 5.0), pt(0.0, 10.0, 5.0)],
+            ],
+            1,
+            1,
+            k1.clone(),
+            k1.clone(),
+        )
+        .unwrap();
+        assert!(!surface_folds(&k, &saddle, None, None).unwrap());
+
+        // Non-planar ruled surface between two opposite-running parabolas (curves in z = 0
+        // and z = 5 with out-of-plane bow): antiparallel ruling at midpoint v = 0.5 folds.
+        let k2 = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let twisted_bowtie = Nurb::new(
+            vec![
+                vec![pt(0.0, 0.0, 0.0), pt(5.0, 2.0, 0.0), pt(10.0, 0.0, 0.0)],
+                vec![pt(10.0, 0.0, 5.0), pt(5.0, 2.0, 5.0), pt(0.0, 0.0, 5.0)],
+            ],
+            1,
+            2,
+            k1,
+            k2,
+        )
+        .unwrap();
+        assert!(surface_folds(&k, &twisted_bowtie, None, None).unwrap());
     }
 
     #[test]
