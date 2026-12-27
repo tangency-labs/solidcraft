@@ -368,7 +368,7 @@ mod tests {
     /// Each body comes back as accurate as it was written, whatever is beside it: a box written
     /// beside a box whose edge may lie 0.3 mm off its faces was read back at 0.3 mm (the file
     /// stated one uncertainty, the loosest), and so was every body of an Insert Design beside
-    /// one loose body. The bodies come back in the order they were written, with their names.
+    /// one loose body. The loose one is read at what its edge needs. The bodies come back in the order they were written, with their names.
     #[test]
     fn each_body_reads_back_at_its_own_tolerance_in_order() {
         let bx = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 5.0)).unwrap();
@@ -386,7 +386,8 @@ mod tests {
             let r = b.body.record();
             let most = r.edges.iter().map(|e| e.tolerance).chain([r.tolerance]).fold(0.0, f64::max);
             if b.name == "Loose" {
-                assert!(most >= 0.3, "{}: {most}", b.name);
+                // A hundredth of its edge's tolerance: the edge itself lies on its faces (#42543).
+                assert!((most - 0.3 / 100.0).abs() < 1e-12, "{}: {most}", b.name);
             } else {
                 assert!(most <= own, "{} read at {most}, written at {own}", b.name);
             }
