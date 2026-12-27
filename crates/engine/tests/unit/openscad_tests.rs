@@ -383,7 +383,7 @@ fn shape(name: &str, a: &BTreeMap<String, Val>, children: Vec<Holds>) -> Holds {
         }
         "cylinder" => {
             let (h, r1, r2) = (need(&["h"]).num(), need(&["r", "r1"]).num(), need(&["r", "r2"]).num());
-            Rc::new(move |p| (0.0..=h).contains(&p[2]) && p[0].powi(2) + p[1].powi(2) <= (r1 + (r2 - r1) * p[2] / h).powi(2))
+            Rc::new(move |p| (0.0..=h).contains(&p[2]) && p[0].det_powi(2) + p[1].det_powi(2) <= (r1 + (r2 - r1) * p[2] / h).det_powi(2))
         }
         "sphere" => {
             let r = need(&["r"]).num();
@@ -391,7 +391,7 @@ fn shape(name: &str, a: &BTreeMap<String, Val>, children: Vec<Holds>) -> Holds {
         }
         "circle" => {
             let r = need(&["r"]).num();
-            Rc::new(move |p| p[0].powi(2) + p[1].powi(2) <= r * r)
+            Rc::new(move |p| p[0].det_powi(2) + p[1].det_powi(2) <= r * r)
         }
         "square" => {
             let size = need(&["0"]).nums();
