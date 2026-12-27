@@ -622,10 +622,24 @@ struct Walk {
     coverage_tags: Vec<Option<(Piece, bool)>>,
 }
 
+/// The parameters of the samples of each exact segment (by curve and segment), in order: its chord
+/// `j` was sampled from the j-th to the next.
+type Places = std::collections::HashMap<(usize, usize), Vec<f64>>;
+
+/// The parameter of the point of `seg` nearest `p`, which lies on the chord sampled between the
+/// parameters `lo` and `hi`: a segment that crosses itself, or ends where it starts, passes `p`
+/// twice, and the nearest point can be the other one (#41751).
+fn place_on(seg: &Seg2, p: Vec2, (lo, hi): (f64, f64)) -> f64 {
+    let t = seg.closest_param(p);
+    if (lo - 1e-6..=hi + 1e-6).contains(&t) { t } else { lo + (hi - lo) * seg.part(lo, hi).closest_param(p) }
+}
+
 /// Put exact free-form segments back. A loop that runs over all the pieces of one, in order,
 /// gets the whole segment; one that runs over part of it (cut by a crossing) gets the exact
 /// sub-segment, its ends moved to the true crossing with the neighbouring segment. Where that
-/// crossing cannot be found the loop keeps the polyline pieces.
+/// crossing cannot be found the loop keeps the polyline pieces. Where a segment crosses itself,
+/// or ends where it starts, a loop can go from one part of it straight on to another: `exact` has
+/// the segments with their [`Places`], which tell where one part ends and the next begins.
 ///
 /// Given `corners`, so do all the loops that meet there ([`Turns::ByPieces`]): a piece two regions
 /// share has to be the same in both. The corners in the set stay where the pieces meet (nodes,
@@ -635,7 +649,7 @@ fn restore_exact(
     segs: Vec<Seg2>,
     tags: &[Option<(Piece, bool)>],
     nodes: &[(usize, usize)],
-    exact: &std::collections::HashMap<usize, Vec<Seg2>>,
+    (exact, places): (&std::collections::HashMap<usize, Vec<Seg2>>, &Places),
     corners: Option<(&HashSet<usize>, &[Vec2])>,
 ) -> (Vec<Seg2>, Vec<usize>) {
     let n = segs.len();
@@ -643,8 +657,26 @@ fn restore_exact(
         return (segs, Vec::new());
     }
     let key = |i: usize| tags.get(i % n).copied().flatten().map(|((ci, k, _, _), fwd)| (ci, k, fwd));
+    // The parameters the piece `i`'s chord starts and ends at, on its segment the way the loop runs.
+    let chord = |i: usize| -> Option<(f64, f64)> {
+        let ((ci, k, j, _), fwd) = tags.get(i % n).copied().flatten()?;
+        let at = places.get(&(ci, k))?;
+        let (a, b) = (*at.get(j)?, *at.get(j + 1)?);
+        Some(if fwd { (a, b) } else { (1.0 - b, 1.0 - a) })
+    };
+    let directed = |(ci, k, fwd): (usize, usize, bool)| exact.get(&ci).and_then(|e| e.get(k)).map(|s| if fwd { *s } else { s.reversed() });
+    // Whether the piece `i + 1` carries the segment on from the piece `i`: it is of the same chord
+    // or of the next one. A chord too short to be a piece may lie between them.
+    let carries_on = |i: usize| -> bool {
+        let k = key(i);
+        if k != key(i + 1) {
+            return false;
+        }
+        let (Some(seg), Some(a), Some(b)) = (k.and_then(directed), chord(i), chord(i + 1)) else { return true };
+        a == b || a.1 == b.0 || (b.0 > a.1 && seg.point_at(0.5 * (a.1 + b.0)).dist(seg.point_at(a.1)) <= ENDPOINT_JOIN_TOL)
+    };
     // Start where a run begins so no run wraps around.
-    let r = (0..n).find(|i| key(*i) != key(*i + n - 1)).unwrap_or(0);
+    let r = (0..n).find(|i| !carries_on(*i + n - 1)).unwrap_or(0);
     let mut runs: Vec<Run> = Vec::new();
     // The node each run ends at.
     let mut ends_at: Vec<Option<usize>> = Vec::new();
@@ -652,13 +684,15 @@ fn restore_exact(
     while i < n {
         let k0 = key(r + i);
         let mut j = i + 1;
-        while j < n && key(r + j) == k0 && k0.is_some() {
+        while j < n && k0.is_some() && carries_on(r + j - 1) {
             j += 1;
         }
         let run: Vec<usize> = (i..j).map(|x| (r + x) % n).collect();
         let plain: Vec<Seg2> = run.iter().filter_map(|x| segs.get(*x).copied()).collect();
         ends_at.push(run.last().and_then(|x| nodes.get(*x)).map(|e| e.1));
-        let full = k0.and_then(|(ci, k, fwd)| exact.get(&ci).and_then(|e| e.get(k)).map(|s| if fwd { *s } else { s.reversed() }));
+        let full = k0.and_then(directed);
+        // The chords the run starts and ends on.
+        let chords_at = (chord(r + i).unwrap_or((0.0, 1.0)), chord(r + j - 1).unwrap_or((0.0, 1.0)));
         // A run over every piece in order is the whole segment only from end to end: one that
         // starts or stops at a crossing inside its first or last piece (a split piece keeps its
         // tag) has as many pieces but is a part of it (#17462).
@@ -675,15 +709,15 @@ fn restore_exact(
             _ => false,
         };
         runs.push(match full {
-            Some(seg) if whole => Run::Exact { seg, t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false) },
+            Some(seg) if whole => Run::Exact { seg, t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false), chords_at },
             Some(seg) => {
                 let (a, b) = (plain.first().map(Seg2::start).unwrap_or_default(), plain.last().map(Seg2::end).unwrap_or_default());
-                let (t0, t1) = (seg.closest_param(a), seg.closest_param(b));
+                let (t0, t1) = (place_on(&seg, a, chords_at.0), place_on(&seg, b, chords_at.1));
                 // Ends that are the segment's own ends need no search.
                 let snap = |t: f64, p: Vec2, at: f64| (t - at).abs() < 1e-6 && seg.point_at(at).dist(p) < 1e-6;
                 let fixed = (snap(t0, a, 0.0), snap(t1, b, 1.0));
                 let (t0, t1) = (if fixed.0 { 0.0 } else { t0 }, if fixed.1 { 1.0 } else { t1 });
-                if t1 - t0 > 1e-9 { Run::Exact { seg, t0, t1, fixed, plain, chords: (false, false) } } else { Run::Plain(plain) }
+                if t1 - t0 > 1e-9 { Run::Exact { seg, t0, t1, fixed, plain, chords: (false, false), chords_at } } else { Run::Plain(plain) }
             }
             None => Run::Plain(plain),
         });
@@ -803,7 +837,8 @@ enum Cut {
 enum Run {
     Plain(Vec<Seg2>),
     /// `seg` (in loop direction) between parameters `t0` and `t1`; `fixed` ends are exact;
-    /// `plain` is the polyline fallback; `chords` keep its first or last piece at an end given up.
+    /// `plain` is the polyline fallback; `chords` keep its first or last piece at an end given up;
+    /// `chords_at` are the parameters of the chords those two lie on.
     Exact {
         seg: Seg2,
         t0: f64,
@@ -811,6 +846,7 @@ enum Run {
         fixed: (bool, bool),
         plain: Vec<Seg2>,
         chords: (bool, bool),
+        chords_at: ((f64, f64), (f64, f64)),
     },
 }
 
@@ -885,11 +921,11 @@ impl Run {
     }
     /// No exact crossing at the end: the exact curve stops at the last piece's start, a chord after.
     fn give_up_end(&mut self) {
-        if let Run::Exact { seg, t0, t1, fixed, plain, chords } = self
+        if let Run::Exact { seg, t0, t1, fixed, plain, chords, chords_at } = self
             && !fixed.1
         {
             let t = match plain.as_slice() {
-                [_, .., last] => seg.closest_param(last.start()),
+                [_, .., last] => place_on(seg, last.start(), chords_at.1),
                 _ => *t0,
             };
             if t - *t0 > 1e-9 {
@@ -901,11 +937,11 @@ impl Run {
     }
     /// No exact crossing at the start: a chord, then the exact curve from the first piece's end.
     fn give_up_start(&mut self) {
-        if let Run::Exact { seg, t0, t1, fixed, plain, chords } = self
+        if let Run::Exact { seg, t0, t1, fixed, plain, chords, chords_at } = self
             && !fixed.0
         {
             let t = match plain.as_slice() {
-                [first, .., _] => seg.closest_param(first.end()),
+                [first, .., _] => place_on(seg, first.end(), chords_at.0),
                 _ => *t1,
             };
             if *t1 - t > 1e-9 {
@@ -2687,6 +2723,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     let mut shapes: Vec<(usize, Shape)> = Vec::new();
     let mut tags: Vec<Option<Piece>> = Vec::new();
     let mut exact: std::collections::HashMap<usize, Vec<Seg2>> = std::collections::HashMap::new();
+    // Where the samples of each exact segment lie on it: its chord `j` runs from the j-th to the next.
+    let mut places: Places = Places::new();
     let mut whole_graph_complete = true;
     let mut expected = std::collections::HashMap::<usize, Vec<usize>>::new();
     // End points of the profile curves, by x: free-form polylines pass through those lying on
@@ -2745,8 +2783,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 Some(ex) => {
                     let mut spans = Vec::with_capacity(ex.len());
                     for (k, seg) in ex.iter().enumerate() {
-                        let poly = polyline_through(seg, &curve_ends, tol);
+                        let (poly, at) = polyline_through(seg, &curve_ends, tol);
                         let n = poly.len().saturating_sub(1);
+                        places.insert((ci, k), at);
                         spans.push(n);
                         for (j, w) in poly.windows(2).enumerate() {
                             if w[0].dist(w[1]) > MERGE_TOL {
@@ -3437,7 +3476,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             let mut more: HashSet<usize> = HashSet::new();
             for &i in &again {
                 let (Some(w), Some(to)) = (traces.get(i), restored.get_mut(i)) else { continue };
-                let (segs, without) = restore_exact(w.segs.clone(), &w.ptags, &w.nodes, &exact, corners.map(|at| (&by_chords, at)));
+                let (segs, without) = restore_exact(w.segs.clone(), &w.ptags, &w.nodes, (&exact, &places), corners.map(|at| (&by_chords, at)));
                 *to = segs;
                 more.extend(without);
             }
@@ -3694,8 +3733,25 @@ const SAMPLE_TOL: f64 = 1e-3;
 /// [`SAMPLE_TOL`], far more than `tol`: a curve ending on the segment between two samples, on
 /// the side away from the chord, ended short of the polyline and never met it, so the regions
 /// it closes were not found (#12324). Each such end is a sample of the polyline instead.
-fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> Vec<Vec2> {
+///
+/// With the parameter of each point on the segment.
+fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> (Vec<Vec2>, Vec<f64>) {
     let poly = seg.polyline(SAMPLE_TOL);
+    // The points of a piece from `lo` to `hi` are evenly spaced in its own parameter, which a
+    // conic's split renormalises: a conic passes no point twice, so there the nearest place is it.
+    let along = |piece: &[Vec2], lo: f64, hi: f64| -> Vec<f64> {
+        let steps = piece.len().saturating_sub(1).max(1) as f64;
+        let even = |i: usize| if (i as f64) < steps { lo + (hi - lo) * i as f64 / steps } else { hi };
+        piece
+            .iter()
+            .enumerate()
+            .map(|(i, p)| if matches!(seg, Seg2::Conic { .. }) && (lo, hi) != (0.0, 1.0) { seg.closest_param(*p) } else { even(i) })
+            .collect()
+    };
+    let whole = |poly: Vec<Vec2>| {
+        let at = along(&poly, 0.0, 1.0);
+        (poly, at)
+    };
     let bounds = poly
         .iter()
         .fold(Aabb2::EMPTY, |mut b, p| {
@@ -3704,7 +3760,7 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> Vec<Vec2> {
         })
         .inflated(SAMPLE_TOL + tol);
     if !(bounds.min.is_finite() && bounds.max.is_finite()) {
-        return poly;
+        return whole(poly);
     }
     let from = ends.partition_point(|p| p.x < bounds.min.x);
     let mut on: Vec<(f64, Vec2)> = Vec::new();
@@ -3722,14 +3778,16 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> Vec<Vec2> {
         }
     }
     if on.is_empty() {
-        return poly;
+        return whole(poly);
     }
     on.sort_by(|a, b| a.0.total_cmp(&b.0));
     on.dedup_by(|a, b| a.1.dist(b.1) <= tol);
     // Split the segment at each end in turn and sample the pieces; the end itself joins them,
     // so the curve ending there meets the polyline at exactly its end point.
     let mut out: Vec<Vec2> = Vec::new();
+    let mut at: Vec<f64> = Vec::new();
     let mut rest = *seg;
+    let mut from = 0.0;
     for (s, e) in on {
         let u = rest.closest_param(seg.point_at(s));
         if !(1e-9..1.0 - 1e-9).contains(&u) {
@@ -3737,15 +3795,20 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> Vec<Vec2> {
         }
         let (left, right) = rest.split_at(u);
         let piece = left.polyline(SAMPLE_TOL);
+        let to = from + (1.0 - from) * u;
         if let Some((_, init)) = piece.split_last() {
+            at.extend(along(&piece, from, to).iter().take(init.len()).skip(usize::from(!out.is_empty())));
             out.extend(init.iter().skip(usize::from(!out.is_empty())));
         }
         out.push(e);
+        at.push(if matches!(seg, Seg2::Conic { .. }) { s } else { to });
         rest = right;
+        from = to;
     }
     let piece = rest.polyline(SAMPLE_TOL);
+    at.extend(along(&piece, from, 1.0).iter().skip(usize::from(!out.is_empty())));
     out.extend(piece.iter().skip(usize::from(!out.is_empty())));
-    out
+    (out, at)
 }
 
 /// Nest the loops of every island into profiles: a loop inside a loop of another connected
