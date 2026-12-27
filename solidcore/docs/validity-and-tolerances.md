@@ -243,7 +243,8 @@ reported. The explicit `validate_and_update_tolerances` repair API is unaffected
 A vertex gap past the half by its rounding only is taken as well, whatever the ball reaches: a stitch runs
 no tolerance update, so a vertex it takes over keeps the tolerance it came with, and a body made before
 #36333 has vertices at exactly twice their gap, with no room for reading it again. The amount is the room an
-update leaves today (§7.3).
+update leaves today (§7.3). It grows with the whole body, so the check memo keeps nothing of a check that
+passed by it (`geom/check_memo.rs`).
 
 The gaps themselves are measured, not enclosed. `calc_max_edge_face_gap`
 (`topology/edgeuse/p1.rs`) takes the largest of 20 samples of the distance from C to the face's

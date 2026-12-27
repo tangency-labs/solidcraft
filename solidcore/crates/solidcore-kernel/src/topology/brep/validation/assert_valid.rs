@@ -1603,7 +1603,8 @@ mod tests {
     /// so its check allows that rounding. A vertex 0.6 past the corner of a unit box has a gap of 0.6 to its three
     /// edges' ends; half its tolerance, 1.2, is that gap. Its ball reaches the faces opposite
     /// (1.17 away), so the zones the gap spans do not excuse it. A tolerance 1e-14 short is what
-    /// the same gap looks like read a few roundings wider (32 of a coordinate of 2 are 7.1e-15):
+    /// the same gap looks like read a few roundings wider (the box holds the ball, so it reaches 2.8;
+    /// 32 roundings of the power of two above, 4, are 1.4e-14, and the gap is 5e-15 past the half):
     /// no fault of a stitched body, and a fault of any other, as ever. One 2e-11 short leaves the
     /// gap past the half by 1e-11: a fault of both.
     #[test]
@@ -1644,6 +1645,90 @@ mod tests {
             let (ok, _) = brep::validate_and_update(&mut k, &mut b, &mut rep, true).unwrap();
             assert!(ok);
             assert_eq!(!reports.is_empty(), faulty, "{short} {stitched}");
+        }
+    }
+
+    /// Two unit boxes apart, the second `far` along x; with `off` a corner of the first is 0.6 off
+    /// and its gap 1e-11 past half its tolerance (as in the test above). The rounding allowed is
+    /// 4.7e-10 with the second box at 1e5 (32 roundings of 2^17) and 2.8e-14 with it at 5 (of 8).
+    fn box_with_a_corner_off(k: &mut Kernel, far: f64, off: bool) -> Brep {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        let near = create_box(k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let other = create_box(k, Point3::new(far, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let mut b = crate::boolean::api_brep::combine_disjoint_breps(k, vec![near, other]).unwrap();
+        // what the uses measured where the bodies were combined, before the corner is moved
+        for v in b.vertex_list().to_vec() {
+            for vu in b.vertex(v).unwrap().vertexuses.clone() {
+                let vu = b.vertexuse_mut(vu).unwrap();
+                vu.vertex_face_gap.reset();
+                vu.vertex_edge_gap.reset();
+            }
+        }
+        if off {
+            let corner = Point3::new(1.0, 1.0, 1.0);
+            let v = b
+                .vertex_list()
+                .iter()
+                .copied()
+                .find(|&v| b.vertex(v).unwrap().point.distance(corner) < 1e-9)
+                .unwrap();
+            let vertex = b.vertex_mut(v).unwrap();
+            vertex.point.x += 0.6;
+            vertex.tolerance = 2.0 * (vertex.point.x - 1.0) - 2e-11;
+        }
+        b
+    }
+
+    /// The tolerance pass of a check of `b` under the memo: whether it found a fault, and how many
+    /// faces it skipped as clean.
+    fn tolerance_pass_remembering(k: &mut Kernel, b: &mut Brep, stitched: bool) -> (bool, usize) {
+        use crate::geom::check_memo;
+        let salt = check_memo::salt(k, stitched).unwrap();
+        check_memo::begin(k, check_memo::Stars::of(b, salt, 0, |_| true));
+        let faces = b.face_list().iter();
+        let known = faces
+            .filter(|&&f| check_memo::face_tolerances_clean(k, f))
+            .count();
+        let mut reports = AssertArray::new();
+        let mut rep = Rep {
+            array: Some(&mut reports),
+            level: 0,
+            stitched,
+        };
+        let (ok, _) = brep::validate_and_update(k, b, &mut rep, true).unwrap();
+        assert!(ok);
+        let faulty = !reports.is_empty();
+        check_memo::end(k, !faulty, None);
+        (faulty, known)
+    }
+
+    /// What a check remembers never answers for one that allows another rounding. The first box of
+    /// [`box_with_a_corner_off`] is no fault of a stitched body that reaches 1e5, a fault of one
+    /// that reaches 6, and a fault of a body that isn't stitched. Whichever of the three is asked
+    /// first on a kernel, each answers as it does alone. With the corner in its place no rounding
+    /// is needed, and the box's 6 faces are remembered from the large body to the small one and
+    /// back, but not from a stitched body to another.
+    #[test]
+    fn a_gap_passed_by_its_rounding_is_not_remembered() {
+        let asked = [(1e5, true, false), (5.0, true, true), (1e5, false, true)];
+        for first in asked {
+            for second in asked {
+                let mut k = Kernel::default();
+                for (far, stitched, faulty) in [first, second] {
+                    let mut b = box_with_a_corner_off(&mut k, far, true);
+                    let found = tolerance_pass_remembering(&mut k, &mut b, stitched);
+                    assert_eq!(found, (faulty, 0), "{far} {stitched}: {first:?} {second:?}");
+                }
+            }
+        }
+        for (first, second) in [(1e5, 5.0), (5.0, 1e5)] {
+            let mut k = Kernel::default();
+            for (far, stitched, known) in [(first, true, 0), (second, true, 6), (first, false, 0)] {
+                let mut b = box_with_a_corner_off(&mut k, far, false);
+                let found = tolerance_pass_remembering(&mut k, &mut b, stitched);
+                assert_eq!(found, (false, known), "{far} {stitched}, {first} first");
+            }
         }
     }
 

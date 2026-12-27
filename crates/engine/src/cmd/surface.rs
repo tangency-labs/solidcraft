@@ -7815,6 +7815,34 @@ mod tests {
         }
     }
 
+    /// The floor and wall of the test above, joined and then thickened by 2: the floor is one sheet of
+    /// two faces and the wall another, so each becomes a slab, 100 x 60 x 2 = 12000 and 60 x 30 x 2 =
+    /// 3600, and the two are united. Half each way they share the wall's foot inside the floor,
+    /// 60 x 2 x 1 = 120: 15480. To the floor's upper side the wall stands 2 deep in it, 60 x 2 x 2 =
+    /// 240: 15360. To its lower side the wall stands on it and they share nothing: 15600. One closed
+    /// shell each time, in either pick order, and the same in a design saved and opened again.
+    #[test]
+    fn a_floor_divided_under_a_wall_thickens_with_the_wall() {
+        for bodies in [["Floor", "Wall"], ["Wall", "Floor"]] {
+            let mut s = Session::default();
+            floor_100_by_60(&mut s);
+            standing(&mut s, "Wall", [20.0, 30.0, 0.0], X, 60.0);
+            run(&mut s, "surface.stitch", json!({"bodies": bodies, "divide_faces": true}));
+            for (thickness, symmetric, mm3) in [(2, true, 15480.0), (2, false, 15360.0), (-2, false, 15600.0)] {
+                let what = format!("{bodies:?}, {thickness}, symmetric {symmetric}");
+                run(&mut s, "surface.thicken", json!({"bodies": [bodies[0]], "thickness": thickness, "symmetric": symmetric, "body_name": "Slab"}));
+                let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                for s in [&s, &cold] {
+                    let v = volume(s, "Slab");
+                    assert!((v - mm3).abs() < 1e-6, "{what}: {v} for {mm3}");
+                    let [_, _, _, shells, free] = topology(s, "Slab");
+                    assert_eq!((shells, free), (1, 0), "{what}");
+                }
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+
     /// `stitch-wall-inside-a-floor-0.73.0.sc`, written by the 0.73.0 release CLI: the floor and wall
     /// of the test above stitched ("Floor first"), and the same pair 100 further along y stitched
     /// the other way round ("Wall first"). Each is 100 x 60 + 60 x 30 = 7800 mm2 in two shells, the

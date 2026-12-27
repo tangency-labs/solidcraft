@@ -263,11 +263,12 @@ pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool) -> Result<
 /// Surface bodies sewn as [`stitch_at_requested_tolerance`] (with `stays_surface`,
 /// [`stitch_as_surface`]) sews them, each face that another's free edge stands inside first
 /// divided along it, and any number of sheets on one line joined at its ends
-/// ([`adapter::surfaces::stitch_dividing`]), with the faces divided and what was not. Nothing that
-/// sews without dividing is refused.
+/// ([`adapter::surfaces::stitch_dividing`]), with the faces divided and what was not. A face that
+/// can't be divided is left whole, and with a solid among the bodies none is divided.
 ///
 /// # Errors
-/// The kernel's refusal when the bodies cannot be sewn.
+/// The kernel's refusal when the bodies cannot be sewn. Where faces were divided and the bodies then
+/// can't be sewn along those lines it says so, even if they would sew undivided.
 pub fn stitch_dividing(bodies: &[&Body], tol: f64, stays_surface: bool) -> Result<(Body, crate::FeetDivided)> {
     let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     checks::stitch(bodies.len())?;

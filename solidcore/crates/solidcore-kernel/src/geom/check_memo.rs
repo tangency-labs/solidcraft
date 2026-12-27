@@ -156,6 +156,8 @@ pub(crate) struct Stars {
     /// The edges with a use that has no UV trim. A check builds the trim on its own copy, so
     /// what it measures with it is not in the edge's digest.
     untrimmed: HashSet<EdgeId>,
+    /// A test of this check passed by the size of the whole body ([`note_passed_by_body_size`]).
+    by_body_size: bool,
     clean_vertices: Vec<bool>,
     clean_vertices_overflow: HashSet<VertexId>,
     clean_vertices_count: usize,
@@ -358,6 +360,9 @@ pub(crate) fn salt(k: &Kernel, stitched: bool) -> Option<ContentId> {
     let kernel = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)?;
     let mut d = Digest::new();
     d.tag(0x5A18);
+    // This also tells a check that allows a gap its rounding from one that doesn't: only the
+    // stitch's does. How much depends on the whole body, so a pass that needed it isn't kept
+    // ([`note_passed_by_body_size`]).
     d.bool(stitched);
     // the kernel inputs are plain numbers and flags; their derived form writes every one
     kernel.write_debug(k, &mut d);
@@ -439,11 +444,12 @@ pub(crate) fn begin(k: &Kernel, mut stars: Stars) {
 /// check left it, `None` when the check wrote nothing to it, so they are the same) are kept as
 /// clean: each describes everything the skipped tests read, and the check passed
 /// both. The first is the one the next operation's body usually shares: the gaps its kept
-/// entities cached are the ones the operation cached, not the ones a check filled in.
+/// entities cached are the ones the operation cached, not the ones a check filled in. Nothing is
+/// kept of a check that passed by the body's size ([`note_passed_by_body_size`]).
 pub(crate) fn end(k: &Kernel, passed: bool, after: Option<&Stars>) {
     let mut memo = k.check_memo.borrow_mut();
     let before = memo.current.take();
-    if passed {
+    if passed && !before.as_ref().is_some_and(|s| s.by_body_size) {
         let mut ids: Vec<ContentId> = after.into_iter().flat_map(Stars::all).collect();
         if let Some(before) = &before {
             ids.extend(before.all());
@@ -540,6 +546,16 @@ pub(crate) fn note_radial_order_apart(k: &Kernel, e: EdgeId) {
         if !current.untrimmed.contains(&e) {
             current.radial_apart.insert(e);
         }
+    }
+}
+
+/// Notes that a test of the running check passed only by an amount read off the whole body: the
+/// rounding a stitched body's vertex gap is allowed, which grows with the body's largest
+/// coordinate. No digest holds that size, and the same face in a smaller body would not pass, so
+/// the check keeps nothing as clean.
+pub(crate) fn note_passed_by_body_size(k: &Kernel) {
+    if let Some(current) = k.check_memo.borrow_mut().current.as_mut() {
+        current.by_body_size = true;
     }
 }
 

@@ -1060,6 +1060,9 @@ fn validate_and_update_body(
                         };
                         stitch_rounding = Some(rounding);
                         ok = g <= tol / 2.0 + rounding;
+                        if ok {
+                            crate::geom::check_memo::note_passed_by_body_size(k);
+                        }
                     }
                 }
                 rep.add(b, ok, tolerance_test(index, eu, tol / 2.0), || {
