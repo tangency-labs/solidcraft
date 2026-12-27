@@ -2007,6 +2007,37 @@ fn ends_at(b: &Brep, wall: FaceId, e: EdgeId, deck: &Deck) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether something leans over the `floor`: whether a wall that stands on it ends at the top at
+/// a face that looks down, and is not one of the deck's.
+fn is_closed_over(
+    k: &Kernel,
+    b: &mut Brep,
+    m: &Moved<'_>,
+    deck: &Deck,
+    floor: FaceId,
+) -> Result<bool> {
+    let known = |g: &FaceId| deck.faces.contains(g) || m.picked.contains(g);
+    for e in face4::edges(b, floor, None, false, None)? {
+        for wall in edge::faces(b, e, None)? {
+            if wall == floor || known(&wall) || edge_inward(k, b, e, wall)?.dot(m.n) <= 1e-9 {
+                continue;
+            }
+            for top in face4::edges(b, wall, None, false, None)? {
+                for roof in edge::faces(b, top, None)? {
+                    if roof != wall
+                        && !known(&roof)
+                        && outward(k, b, roof)?.is_some_and(|(_, n)| n.dot(m.n) < -1e-9)
+                        && edge_inward(k, b, top, wall)?.dot(m.n) < -1e-9
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The walls that end at the `deck` on the way up, or at a face that leans over them on the way
 /// there. At a floor beside the deck a wall has ended in the open, and so has one round the corner
 /// from a side that leans back.
@@ -2019,8 +2050,10 @@ fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec
         let up = outward(k, b, g)?.map(|(_, n)| n.dot(m.n));
         let between = !deck.faces.contains(&g);
         let roof = between && up.is_some_and(|up| up < -1e-9);
-        // (at a floor a wall below it has ended, and there is the void over it)
-        let floor = between && up.is_some_and(|up| up >= 1.0 - 1e-9);
+        // (at a floor a wall below it has ended, and there is the void over it, but not at the floor
+        // of a groove: over that one the wall goes on)
+        let floor =
+            between && up.is_some_and(|up| up >= 1.0 - 1e-9) && !is_closed_over(k, b, m, deck, g)?;
         let leans_back = between && up.is_some_and(|up| up > 1e-9);
         for e in face4::edges(b, g, None, false, None)? {
             for h in edge::faces(b, e, None)? {

@@ -30,7 +30,8 @@
 //!
 //! **Where it declines** (no event: the general move builds, or refuses and says why). The faces
 //! are not on one plane, or face two ways, or run into a round tangentially (a blend on their
-//! edge: the general move carries it, the layer would take it along). Inward: a face beside them
+//! edge: the general move carries it, the layer would take it along), or a hole beside them parts
+//! such a round from them ([`hole_cuts_a_round_beside`], #41611). Inward: a face beside them
 //! rises from them (a pocket's floor: its walls bound the move, not the body's end); a plane face
 //! at the faces beside them (one of them, or one with an edge on one) lies in the new plane (a
 //! square hole's far side: nothing of it is left behind, but the layer ends on it); or a part of
@@ -56,6 +57,7 @@ use crate::geom::tol::ANG_TOL_DEG;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec2, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::offset::offset_faces::hole_cuts_a_round_beside;
 use crate::query::brep::{BrepQuery, Ray};
 use crate::surface::implicit::AnalyticSupport;
 use crate::topology::edge;
@@ -120,7 +122,9 @@ pub fn flat_event(
         return Ok(None);
     };
     let depth = distance.abs();
-    if !m.adds && runs_into_round(k, b, &m)? {
+    // (a round that a hole parts from the moved faces is on none of their edges, or on no more
+    // than a piece: the general move fills the hole and takes the round along)
+    if hole_cuts_a_round_beside(k, b, picked, m.tol)? || !m.adds && runs_into_round(k, b, &m)? {
         return Ok(None);
     }
     if !room {

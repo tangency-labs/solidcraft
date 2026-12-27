@@ -294,6 +294,26 @@ fn larger_end(
     Ok(false)
 }
 
+/// Whether a hole parts a round beside one of the plane `faces` from the faces it rolls on
+/// ([`cut_round_beside`]).
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub(crate) fn hole_cuts_a_round_beside(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    tol: f64,
+) -> Result<bool> {
+    for &moved in faces {
+        if cut_round_beside(k, b, moved, faces, &[], tol)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#41611) Refuses the move `how` of `faces` where a
     /// round beside one of them, none of those that `follow` it, would stay behind because a hole

@@ -27059,7 +27059,8 @@ fn a_flat_moved_out_past_a_hole_all_but_along_a_pocket_s_wall_comes_to_an_end() 
 /// move builds it. A chamfer along the hole is cut off the wall's own edge and does not tell where
 /// the wall ends, and a step that ends inside the hole ends the wall no further than itself, also
 /// where its end wall is seen over the hole alone or its floor is drilled in two: those moves are
-/// refused, or right.
+/// refused, or right. So are those of a pocket's wall that ends at the floor of a closed groove
+/// under the hole: over the groove it goes on.
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -27166,7 +27167,16 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         let bore = make_cylinder([8.4, 8.5, 5.0], 0.9, 60.0);
         cut(step_that_ends(plate, 8.0, 10.3), bore.unwrap())
     };
-    let cases: [(&str, Cuts<'_>, f64, f64); 9] = [
+    // a pocket's wall at x 10, a groove along it from z 8 to 9.7, and the hole over the groove
+    let closed_groove = |plate: Body, x: f64| {
+        let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
+        let b = cut(cut(plate, pocket), y_cylinder(x, 9.8, 1.0));
+        let b = cut(b, x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0));
+        cut(b, make_box([9.4, 4.8, 8.0], [1.2, 10.4, 1.7]).unwrap())
+    };
+    let groove_hidden = |plate: Body| closed_groove(plate, 9.5);
+    let groove_seen = |plate: Body| closed_groove(plate, 10.5);
+    let cases: [(&str, Cuts<'_>, f64, f64); 11] = [
         ("a step", &step, 30.0, 2.3646),
         ("a keyed groove", &groove, 30.0, 1.1885),
         ("a pocket", &pocket, 30.0, 0.9502),
@@ -27176,6 +27186,18 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         ("a step that ends", &short_step, 30.0, 0.75),
         ("a narrow step that ends", &narrow_step, 30.0, 0.35),
         ("a drilled step that ends", &drilled_step, 30.0, 0.35),
+        (
+            "a wall that a closed groove ends",
+            &groove_hidden,
+            30.0,
+            0.7,
+        ),
+        (
+            "another wall that a closed groove ends",
+            &groove_seen,
+            30.0,
+            0.79,
+        ),
     ];
     let mut wrong = Vec::new();
     for (name, cuts, length, d) in cases {
@@ -27195,7 +27217,8 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
                 .collect()
         };
         let moved = offset_faces_with(&b, &o, &top, d, Contract::Proved);
-        if moved.is_err() && (name == "a chamfer" || name.ends_with("that ends")) {
+        let may_refuse = name == "a chamfer" || name.ends_with("ends");
+        if moved.is_err() && may_refuse {
             continue;
         }
         if moved.is_err()
