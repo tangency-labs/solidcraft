@@ -6171,6 +6171,36 @@ fn leaning_walls_standing_side_by_side_share_nothing() {
     assert!(n == 0, "{n} of {tried}: {wrong:?}");
 }
 
+/// #41128: a plate 0.5 thick whose side is one cubic, intersected with a bar whose flat face, y = 0
+/// in the plate's sketch, touches that side and crosses it a hair further on. At t = x / L, L =
+/// 9.5792536, the side is y(t) = -0.0938308 + 0.4593992 t - 0.7496966 t² + 0.4077846 t³, which is
+/// 0.4077846 (t - 0.6078300)² (t - 0.6228022) - 8.1e-9: it reaches 8.1e-9 past the face at the
+/// touch and crosses it at t = 0.6228896, its one root. The plate keeps what lies below the face,
+/// so the volume is 0.5 L ∫₀^0.6228896 -y dt = 0.0688391622. Where the side lies within the
+/// intersection tolerance 2e-5 of the face, the plate holds 1.70e-6 between them (∫ |y| over
+/// that stretch, times 0.5 L): taking that stretch as touching moves the volume by at most that.
+/// Near the touch the result's faces are narrower than the step at which an edge's sectors are
+/// read. The rays that look for the outside aim at edges, and both their starts lay in the
+/// face's plane, so all three ended at such edges and read nothing. The check of the result read
+/// back from its record, as SolidCraft checks it, found no outside, and the intersect was
+/// refused. The operands are the ones SolidCraft passed.
+#[test]
+fn a_wavy_plate_touching_and_crossing_a_bars_face_intersects_in_either_order() {
+    all_fixes();
+    let body = traced_operands("issue_41128_wavy_plate_and_bar");
+    for (a, b) in [("plate", "bar"), ("bar", "plate")] {
+        let r = boolean(body(a), body(b), BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let v = volume(&r);
+        assert!((v - 0.068_839_162).abs() < 1.7e-6, "{a} with {b}: {v}");
+        let (record, _) = r.to_record().unwrap();
+        let read_back = Body::from_record(&record, true).unwrap().0;
+        let report = read_back.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{a} with {b}: {}", report.text);
+    }
+}
+
 /// #33591: a tube (bore 7.5, outside 15, z from -27.5 to 0) whose bore's bottom edge has a round
 /// of radius 1, and a box whose side y = 7.5 touches the bore along the line x = 0. The round's
 /// torus (radii 8.5 and 1 about z = -26.5) is a saddle at its inner equator, so that side also
@@ -24648,6 +24678,116 @@ fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
         let report = cut.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{off:e}: {}", report.text);
         cut.to_record().unwrap();
+    }
+}
+
+fn blended(body: &Body, kind: Blend, size: f64, at: &[[f64; 3]]) {
+    let edges: Vec<usize> = at.iter().map(|&p| common::edge_at(body, p)).collect();
+    blend(
+        body,
+        kind,
+        &edges,
+        &vec![size; edges.len()],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+}
+
+fn moved(body: &Body, [x, y, z]: [f64; 3]) {
+    let rows = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [x, y, z, 1.0],
+    ];
+    body.transform(&rows).unwrap();
+}
+
+/// A bar through a slab's rounded lower edge, its own lower edge chamfered, both undersides on
+/// one plane to a rounding. The slab's round meets the chamfer in an ellipse that passes the
+/// crossing of the bar's edge and the slab's.
+///
+/// The slab loses `(1 - π/4) r²` along its edge. The bar adds what it has past the slab's wall,
+/// and what it has under the round: over its width, less the chamfer's part there, `r³ / 6`.
+#[test]
+fn a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins() {
+    all_fixes();
+    let out = 2.0;
+    for r in [5.0, 8.0, 10.0] {
+        for lift in [0.0, 1e-9, -1e-9] {
+            let slab = make_box([0.0, 0.0, 0.0], [60.0, 80.0, 30.0]).unwrap();
+            blended(&slab, Blend::Round, r, &[[0.0, 40.0, 0.0]]);
+            let bar = make_box([-out, 20.0, 0.0], [30.0 + out, 20.0, r + 6.0]).unwrap();
+            blended(&bar, Blend::Chamfer, r, &[[0.0, 20.0, 0.0]]);
+            moved(&bar, [0.0, 0.0, lift]);
+            let joined = boolean(slab, bar, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("r = {r}, lifted {lift:e}: {e}"))
+                .unwrap();
+            let report = joined.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "r = {r}, {lift:e}: {}", report.text);
+            let corner = (1.0 - PI / 4.0) * r * r;
+            let want = 60.0 * 80.0 * 30.0 - 80.0 * corner
+                + out * (20.0 * (r + 6.0) - r * r / 2.0)
+                + 20.0 * corner
+                - r * r * r / 6.0;
+            let got = volume(&joined);
+            assert!(near(got, want), "r = {r}, {lift:e}: {got} for {want}");
+            assert_eq!(joined.counts().unwrap(), [13, 32, 21], "r = {r}, {lift:e}");
+        }
+    }
+}
+
+/// A post with rounded corners and a chamfered rim, its front a few 1e-4 past a slab's rounded
+/// wall. Each blend widens the corners it touches, past the gap between the two fronts.
+#[test]
+fn a_post_whose_corners_reach_past_its_shift_off_a_wall_joins() {
+    all_fixes();
+    let (top, r, rim) = (59.0, 10.0, 2.5);
+    let pair = |gap: f64| {
+        let slab = make_box([-60.0, 0.0, 0.0], [60.0, 80.0, top]).unwrap();
+        blended(
+            &slab,
+            Blend::Round,
+            r,
+            &[[0.0, 40.0, top], [0.0, 40.0, 0.0]],
+        );
+        let post = make_box([-40.0, 20.0, -12.0], [40.0, 34.0, top + 12.0]).unwrap();
+        blended(
+            &post,
+            Blend::Round,
+            r,
+            &[[0.0, 20.0, 23.5], [0.0, 54.0, 23.5]],
+        );
+        let q = r * std::f64::consts::FRAC_1_SQRT_2;
+        blended(
+            &post,
+            Blend::Chamfer,
+            rim,
+            &[
+                [0.0, 37.0, top],
+                [q - r, 20.0 + r - q, top],
+                [q - r, 54.0 - r + q, top],
+                [-25.0, 20.0, top],
+                [-25.0, 54.0, top],
+            ],
+        );
+        moved(&post, [gap, 0.0, 0.0]);
+        (slab, post)
+    };
+    for gap in [3.25e-4, 3.4e-4, 3.55e-4] {
+        let (slab, post) = pair(gap);
+        let both = volume(&slab) + volume(&post);
+        let joined = boolean(slab, post, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{gap:e}: {e}"))
+            .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{gap:e}: {}", report.text);
+        let (slab, post) = pair(gap);
+        let shared = boolean(slab, post, BooleanOp::Intersect).unwrap().unwrap();
+        let (got, want) = (volume(&joined), both - volume(&shared));
+        assert!((got - want).abs() < 1e-3, "{gap:e}: {got} for {want}");
+        assert_eq!(joined.counts().unwrap(), [21, 57, 38], "{gap:e}");
     }
 }
 
