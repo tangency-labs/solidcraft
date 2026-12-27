@@ -534,6 +534,18 @@ so. One that is refused is made again with the pair cut (`ZoneCrossings`), and k
 is lost and the wall is nowhere thinner than asked
 (`a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell`).
 
+A ledge between an open face and an outer side is gone from the hollow once the wall is as thick as
+the ledge is wide. The side's inset then lies in the plane of the open face, and of the ledge's
+inset two long edges are left that run back along one another, with an end of no length at either
+side. Merged so, the two edges are taken for one and the shell is refused. It is then made again
+with that part left out (`ClosedLedges`): where two stretches of a face's loops run along one
+another in opposite directions and the walls across them stand on opposite sides of the face, one
+wall ends where the other starts, and neither stretch bounds anything. Walls on one side of the
+face would lie on one another, and stay refused. An end is squeezed to its corner, also where
+its own inset got no trim, having no length. The second shell is kept on the terms above, so no
+shell that built the first time changes (`a_shell_as_thick_as_the_ledge_beside_its_open_side_builds`,
+`a_ledge_that_closes_round_a_corner_is_left_out`).
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
