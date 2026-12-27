@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
+use crate::cut_face::SECTION_JOIN;
 use crate::params::{bad, bool_, expr, expr_problem, str_, string_list};
 use crate::schema::{TypedContract, output_schema_for, section as contract};
 use crate::view::MAX_SECTION_PLANES;
@@ -485,9 +486,6 @@ fn moved_plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<
     Ok((origin - normal * offset, normal, axis))
 }
 
-/// How closely a section's curves must meet to close a loop (mm).
-const SECTION_JOIN: f64 = 1e-6;
-
 /// `inspect.section.measure`: the area, perimeter and centroid of each region where a plane cuts
 /// each body, on the exact faces. Reads only: the section on show stays as it is.
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {
@@ -632,6 +630,19 @@ fn state_of(saved: &SavedSection) -> std::result::Result<crate::SectionState, St
     state.planes.sort_by_key(|c| c.id);
     state.hidden.sort_by_key(|c| c.id);
     Ok(state)
+}
+
+/// The plane Look At faces for `view.normal_to`'s `section`: a plane of the section by its id,
+/// hidden or not, or a saved section's first plane by the section's name.
+pub(super) fn faced_plane(s: &Session, section: &Value, cmd: &str) -> Result<SectionPlane> {
+    if let Some(id) = section.as_u64() {
+        let plane = s.section.iter().chain(&s.section_hidden).find(|c| c.id == id).copied();
+        return plane.ok_or_else(|| bad(cmd, format!("the section has no plane {id}")));
+    }
+    let name = section.as_str().ok_or_else(|| bad(cmd, "`section` must be the id of one of the section's planes or the name of a saved section"))?;
+    let saved = s.doc.saved_sections.iter().find(|x| x.name == name).ok_or_else(|| bad(cmd, format!("no saved section `{name}`")))?;
+    let state = state_of(saved).map_err(|why| bad(cmd, why))?;
+    state.planes.first().or(state.hidden.first()).copied().ok_or_else(|| bad(cmd, format!("the saved section `{name}` has no plane")))
 }
 
 /// Saved planes are copies of the planes shown, so equal means the stored values are the same.

@@ -748,6 +748,12 @@ pub(super) fn try_bound_sampled_edge_face_gap_on_net(
     Ok(Some(upper))
 }
 
+/// The least power of two above `x`, a finite positive number (0 and the infinities stay).
+fn power_of_two_above(x: f64) -> f64 {
+    // (the exponent's bits alone: the greatest power of two at most `x`)
+    2.0 * f64::from_bits(x.to_bits() & 0x7FF0_0000_0000_0000)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_and_update_body(
     k: &mut Kernel,
@@ -772,22 +778,36 @@ fn validate_and_update_body(
     }
 
     // get bounding box and its size (used only when fixing)
-    let size = if validate_only {
-        0.0
+    // Not upstream (#36333): with it, the rounding a raised vertex's tolerance has room for.
+    // The check reads a gap again, off another copy of the body: a record of it read back, a
+    // move of it, a trim the vertex's foot is solved from remade. The distance is the same but
+    // for rounding, `rounding_of_copies` of the body's largest coordinate; a tolerance that
+    // covered the gap as it was read here was refused by the last digit, 1000 from the origin:
+    // 6.9937530472e-6 for a gap of 6.9937530301e-6 here, 6.9937530547e-6 read back. Rounded up
+    // to a power of two, so that a part that grows a little keeps its pairs' digests, which
+    // name the room as the pairs' tests read it.
+    let (size, room) = if validate_only {
+        (0.0, 0.0)
     } else {
-        crate::query::brep::calculate_bounding_box(
+        let bbox = crate::query::brep::calculate_bounding_box(
             k,
             &*b,
             crate::query::brep::BoundingBoxOptions::default(),
-        )?
-        .size()
-        .length()
+        )?;
+        (
+            bbox.size().length(),
+            tol::rounding_of_copies(power_of_two_above(bbox.max_dimension())),
+        )
     };
+    let memo = memo.map(|salt| crate::geom::check_memo::update_salt_with_room(salt, room));
 
     // Not upstream (WR-679): a gap is bad past half the vertex tolerance, as the report
     // below checks them; upstream takes the whole tolerance, so it reports gaps between
     // the two as bad and never fixes them.
-    let bad_vertex_gap = |gap: Option<f64>, tol: f64| gap.is_some_and(|g| g > tol / 2.0);
+    // Fixing, it is bad too where it has no room for its rounding under that half: the
+    // imprint sizes a contact's vertex (`certified_vertex_gaps`) with room for the rounding
+    // where the operands lie then, moved to the origin, not where the result ends.
+    let bad_vertex_gap = |gap: Option<f64>, tol: f64| gap.is_some_and(|g| g + room > tol / 2.0);
 
     // the marked edge uses (an unlocked mark): flat arena mask + overflow set
     let mut marked = MarkedEdgeuses::new(b);
@@ -969,7 +989,8 @@ fn validate_and_update_body(
                     out.violated_or_updated = true;
                     grew_or_violated = true;
                     if !validate_only {
-                        let gap = 2.0 * edge_gap.unwrap_or(0.0).max(face_gap.unwrap_or(0.0));
+                        let gap =
+                            2.0 * (edge_gap.unwrap_or(0.0).max(face_gap.unwrap_or(0.0)) + room);
                         // A tolerance grows to absorb a rounding or intersection gap, not a
                         // misplaced vertex: growth may pass the large/small size ratio of the
                         // body (Test #82) only up to `GROWTH_PAST_RATIO` times it, and the

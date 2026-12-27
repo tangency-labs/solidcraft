@@ -700,10 +700,10 @@ impl FileAction {
             // While a spline is being placed, Undo takes its last point back first, as Ctrl+Z does.
             Self::Undo => {
                 if !crate::tools::undo_spline_point(app) {
-                    drop(app.run("edit.undo", json!({})));
+                    app.undo_or_redo("edit.undo");
                 }
             }
-            Self::Redo => drop(app.run("edit.redo", json!({}))),
+            Self::Redo => app.undo_or_redo("edit.redo"),
             Self::SaveJson => save_as_with_extension(app, "json"),
             Self::Revert => crate::documents::revert(app),
             Self::VerifySignature => {
@@ -739,7 +739,8 @@ impl FileAction {
 fn new_drawing(app: &mut SolveApp) {
     let entered = !crate::drawing_workspace::active(app);
     let made = crate::workspace::enter(app, "drawing").and_then(|()| {
-        app.run("drawing.create", json!({})).map(drop).inspect_err(|_| {
+        let params = crate::prefs::drawing_started_in_app(app, json!({}));
+        app.run("drawing.create", params).map(drop).inspect_err(|_| {
             if entered {
                 let _ = crate::workspace::enter(app, "design");
             }
@@ -1129,7 +1130,7 @@ pub fn save(app: &mut SolveApp) {
         }
         return;
     }
-    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+    if crate::browser::asks_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::SAVE.into());
         return;
     }
@@ -1223,7 +1224,7 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
     }
     // The Capture Position question first, as Save asks it: the file can't hold a move not
     // captured yet (#9736).
-    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+    if crate::browser::asks_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::save_as_question(name, extension));
         return;
     }
@@ -1256,7 +1257,7 @@ pub(crate) fn download_design(app: &mut SolveApp) {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
     }
-    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+    if crate::browser::asks_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::DOWNLOAD.into());
         return;
     }
@@ -1338,7 +1339,7 @@ pub(crate) const STEP_PMI_BY_DEFAULT: bool = false;
 
 /// Whether the shown design's STEP export starts with its GD&T and dimensions included.
 fn step_pmi_default(app: &SolveApp) -> bool {
-    STEP_PMI_BY_DEFAULT && app.session.doc.annotations.has_pmi()
+    STEP_PMI_BY_DEFAULT && app.session.doc.has_pmi()
 }
 
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
@@ -1416,8 +1417,15 @@ fn takes_visible_only(name: &str) -> bool {
 
 /// The status line after an export: where the file went, with the bodies the exporter skipped and
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
-/// stays readable after the chip fades.
+/// stays readable after the chip fades. For an export of the design shown.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
+    let has_pmi = app.session.doc.has_pmi();
+    exported_design(app, path, result, visible_only, has_pmi);
+}
+
+/// [`exported`] for a design that may not be the one shown any more; `has_pmi`: it has GD&T or
+/// dimensions, so a STEP file without them says so.
+pub(crate) fn exported_design(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool, has_pmi: bool) {
     use crate::i18n::LocaleNames as _;
 
     let listed = |key: &str| -> Vec<String> {
@@ -1450,7 +1458,7 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
         line.push_str(" · ");
         line.push_str(&tr!(language, "ui.exported_pmi", datums = &datums, tolerances = &tolerances, dimensions = &dimensions));
         say_pmi_left_out(app, language, pmi.get("not_written"), &mut line, "ui.pmi_not_written");
-    } else if solidcraft_engine::io::is_step_path(path) && app.session.doc.annotations.has_pmi() {
+    } else if solidcraft_engine::io::is_step_path(path) && has_pmi {
         // Written without it: say so, so nobody sends the file on thinking it is there.
         line.push_str(" · ");
         line.push_str(tr!(language, "ui.exported_without_pmi"));
@@ -1859,8 +1867,9 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 /// The folded ribbon's tab, clicked: its panels open over the view, as the whole ribbon would
-/// show them, until a command starts (`SolveApp::start` closes it), the pointer leaves them,
-/// Escape is pressed or the open tab is clicked again (#10112).
+/// show them, until a command starts (`SolveApp::start` closes it), the pointer leaves them, a
+/// finger taps elsewhere (one lifted has not left them: [`pointer_or_last_touch`]), Escape is
+/// pressed or the open tab is clicked again (#10112).
 fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: Rect) {
     let t = Tokens::get();
     let layout = app.ui.layout;
@@ -1903,12 +1912,33 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
         || app.plugin_menu.open
         || app.viewport.context_menu.is_some()
         || ribbon::dragging(&ctx);
-    let left = ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| !r.expand(t.space_4).contains(p));
+    let left = pointer_or_last_touch(&ctx).is_none_or(|p| !r.expand(t.space_4).contains(p));
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     if tab_click == Some(true) || (!busy && (left || escape)) {
         app.ui.ribbon_open = false;
         ctx.request_repaint();
     }
+}
+
+/// Where the pointer is, or where the last finger was lifted: a lifted finger leaves egui no pointer,
+/// as a mouse leaving the window does (#39090). Called on each frame the folded ribbon's panels are
+/// open, the one whose tap opened them included. `None` once a mouse has left the window.
+fn pointer_or_last_touch(ctx: &egui::Context) -> Option<egui::Pos2> {
+    let id = egui::Id::unique("sc_ribbon_last_touch");
+    let (pointer, touch) = ctx.input(|i| {
+        let touch = i.events.iter().rev().find_map(|e| match e {
+            egui::Event::Touch { pos, .. } => Some(*pos),
+            _ => None,
+        });
+        (i.pointer.latest_pos(), touch)
+    });
+    if let Some(at) = touch {
+        ctx.data_mut(|d| d.insert_temp(id, at));
+    } else if pointer.is_some() && !ctx.input(|i| i.any_touches()) {
+        // A mouse has taken over from the finger.
+        ctx.data_mut(|d| d.remove::<egui::Pos2>(id));
+    }
+    pointer.or_else(|| ctx.data(|d| d.get_temp(id)))
 }
 
 /// One ribbon button as SolidCraft sees it: the command pinned there, the one a click runs (a
@@ -3581,8 +3611,12 @@ pub(crate) fn finish_tool(app: &mut SolveApp) {
 pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     let sketch = (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch)));
     let held = if !crate::workspace::tool_receives_input(app) { app.tool.take() } else { None };
+    // The Text tool that waits with its dialog after Apply ends with it: not put back once Esc
+    // closed the dialog.
+    let waiting = crate::sketch_text::waiting(app);
     shortcuts_focused(app, ctx);
     if let Some(tool) = held
+        && (!waiting || crate::sketch_text::waiting(app))
         && (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch))) == sketch
         && app.tool.is_none()
     {
@@ -3647,10 +3681,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::sketch3d::follow_view(app);
     crate::sketch3d::tab_shortcut(app, ctx);
-    // Insert Design's options panel and configuration picker, and an open Search commands box,
-    // handle Escape before clean view.
+    // Insert Design's options panel and configuration picker, an open Search commands box, and the
+    // card of an export that quitting waits for (`cad_ui`) handle Escape before clean view.
     if crate::view_windows::is_clean(app)
         && !app.ui.palette_open
+        && !(app.quit_waits_for_export() && app.file_load.card_shown)
         && app.insert_design_options.is_none()
         && !matches!(app.dialog.as_ref().map(|dialog| &dialog.kind), Some(crate::dialogs::Kind::InsertDesign(_)))
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -3778,7 +3813,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             let key = crate::keymap::key_name(press.key, press.raw);
             let commands = crate::keymap::commands_for(app, &key);
             if let Some(id) = ["edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
-                drop(app.run(id, json!({})));
+                app.undo_or_redo(id);
                 handled.push((press.key, press.raw));
             }
         }
@@ -3904,6 +3939,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         {
             continue;
         }
+        // Tab takes the model line under a centre annotation the Dimension tool shades, and back (#32487).
+        if drawing && k == Key::Tab && mods.is_none() && crate::drawing_workspace::dimension::cycle_pick(app) {
+            continue;
+        }
         // Delete and Backspace delete the selection through the model's own path.
         if drawing_history && matches!(k, Key::Delete | Key::Backspace) && !mods.command && !mods.alt {
             crate::viewport::delete_selection(app);
@@ -4009,7 +4048,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         continue;
                     }
                     match crate::keymap::command_for(app, &key) {
-                        Some(id @ ("edit.undo" | "edit.redo")) => drop(app.run(id, json!({}))),
+                        Some(id @ ("edit.undo" | "edit.redo")) => app.undo_or_redo(id),
                         _ => crate::keymap::press(app, &key, repeat),
                     }
                 }
@@ -4161,6 +4200,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     || app.tree.selected_weld.is_some()
                     || !app.tree.picked_canvases.is_empty()
                     || !app.tree.picked_joints.is_empty()
+                    || app.tree.picked_section.is_some()
                     || app.session.active_sketch.is_none()
                 {
                     crate::edit_clipboard::drop_cut(app);
@@ -5575,6 +5615,17 @@ mod header_report_tests {
         assert_eq!(crate::drawing_sheet_page::inspect(&h.app)["sheet"], first, "the first sheet is shown");
     }
 
+    /// With the app in French, File › New Drawing makes a French drawing (#19884).
+    #[test]
+    fn file_menu_new_drawing_in_french_is_a_french_drawing() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "fr".into();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        FileAction::NewDrawing.run(&mut h.app);
+        assert_eq!(h.app.session.drawing("drawing.inspect").ok().map(|d| d.language.as_str()), Some("fr"));
+    }
+
     /// A New Drawing the command refuses (the preferred template is gone) leaves the user in Design
     /// with no drawing open, so modelling goes on.
     #[test]
@@ -6271,6 +6322,100 @@ mod header_report_tests {
         assert!(!refused.exists());
     }
 
+    /// Two designs in tabs, a box each, the first one shown. `pmi` says which of them has a datum.
+    fn two_designs(h: &mut crate::scenario::Harness, pmi: [bool; 2]) {
+        h.app.home.open = false;
+        for (i, datum) in pmi.into_iter().enumerate() {
+            if i > 0 {
+                crate::documents::new_tab(&mut h.app);
+            }
+            h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+            if datum {
+                let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+                h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 15, 0]}, "at": [0, -10]})).unwrap();
+            }
+            assert_eq!(h.app.session.doc.annotations.has_pmi(), datum);
+        }
+        crate::documents::switch(&mut h.app, 0);
+        h.settle();
+        assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 0));
+    }
+
+    /// File › Export STEP of the design shown to `file`, held on the file worker until sent to.
+    fn held_step(h: &mut crate::scenario::Harness, file: &std::path::Path) -> std::sync::mpsc::Sender<()> {
+        answers(h, &[file]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(h, &started);
+        release
+    }
+
+    /// An export that ends while another design is shown is still said for its own (#40098): its log
+    /// lines, written or refused, go to the design exported, and STEP's status line says GD&T was
+    /// left out when that design has some, whatever the one shown has.
+    #[test]
+    fn an_export_that_ends_behind_another_tab_is_said_for_the_design_exported() {
+        for pmi in [[true, false], [false, true]] {
+            let mut h = crate::scenario::Harness::new();
+            two_designs(&mut h, pmi);
+            let not_a_folder = h.dir.join("not-a-folder");
+            std::fs::write(&not_a_folder, b"a file").unwrap();
+            let (written, refused) = (h.dir.join("behind.step"), not_a_folder.join("part.step"));
+            for (file, on_the_window) in [(&written, h.dir.join("shown.step")), (&refused, refused.clone())] {
+                // The lines of the same export run on the window, with its design shown.
+                let start = h.app.session.log.len();
+                export_on_the_window(&mut h, &on_the_window.to_string_lossy());
+                let lines = h.app.session.log[start..].to_vec();
+                assert!(!lines.is_empty());
+
+                let release = held_step(&mut h, file);
+                crate::documents::switch(&mut h.app, 1);
+                h.frames(3);
+                assert!(h.app.docs.active == 1 && h.app.file_load.busy(), "the other design is shown while the export runs");
+                let shown = h.app.session.log.clone();
+                let start = h.app.docs.slot(0).unwrap().session.log.len();
+                release.send(()).unwrap();
+                h.settle();
+                assert_eq!(h.app.session.log, shown, "{pmi:?}: nothing in the log of the design shown");
+                assert_eq!(h.app.docs.slot(0).unwrap().session.log[start..], lines[..], "{pmi:?}: the design exported has its lines");
+                let (status, _, error) = h.app.status.clone().expect("a status line");
+                if file == &written {
+                    assert!(written.is_file() && status.starts_with("Exported ") && !error, "{status}");
+                    let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+                    assert_eq!(status.contains(tr!(language, "ui.exported_without_pmi")), pmi[0], "{pmi:?}: {status}");
+                } else {
+                    assert!(error, "{status}");
+                }
+                crate::documents::switch(&mut h.app, 0);
+                h.settle();
+            }
+        }
+    }
+
+    /// The tab closed while its design is exported (#40098): the file is written and said, with the
+    /// GD&T it leaves out, and the design still open gets none of the log lines.
+    #[test]
+    fn an_export_whose_tab_is_closed_is_written_and_leaves_the_other_design_alone() {
+        let mut h = crate::scenario::Harness::new();
+        two_designs(&mut h, [true, false]);
+        let file = h.dir.join("closed.step");
+        let release = held_step(&mut h, &file);
+        crate::documents::switch(&mut h.app, 1);
+        crate::documents::close(&mut h.app, 0, true);
+        h.frames(3);
+        assert!(h.app.docs.count() == 1 && h.app.file_load.busy() && !file.exists());
+        let shown = h.app.session.log.clone();
+        release.send(()).unwrap();
+        h.settle();
+        assert!(std::fs::read(&file).unwrap().starts_with(b"ISO-10303-21;"));
+        assert_eq!(h.app.session.log, shown);
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+        assert!(status.starts_with("Exported ") && status.contains(tr!(language, "ui.exported_without_pmi")), "{status}");
+    }
+
     /// Quitting while File › Export is still being written waits for the file, and for one queued
     /// behind it: the app ending would leave neither. Cancelling lets the app close at once.
     #[test]
@@ -6302,12 +6447,17 @@ mod header_report_tests {
         quits_in_time(&mut h);
         assert!(first.exists() && second.exists(), "both are on disk before the app may close");
 
+        // The same quit again (the app that is closing takes no new export).
+        h.app.quit_requested = false;
         let (started_tx, started) = std::sync::mpsc::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
         h.app.file_load.worker_gate = Some((started_tx, release_rx));
         export(&mut h.app, "step");
         held_export(&mut h, &started);
-        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.quit_requested && !h.app.ready_to_quit(), "the export is still to be written");
         h.app.file_load.cancel();
         quits_in_time(&mut h);
         drop(release);
@@ -6376,6 +6526,60 @@ mod header_report_tests {
         h.app.force_close();
         assert!(h.app.ready_to_quit(), "the forced close does not");
         drop(release);
+    }
+
+    /// A clean view shows the export quitting waits for: in the operations panel, or on the card
+    /// where that panel is off, whose Cancel Escape is; it leaves the clean view as it is then.
+    #[test]
+    fn a_clean_view_shows_the_export_quitting_waits_for() {
+        let (mut h, out, release) = held_step_export();
+        h.app.home.open = false;
+        h.app.run("tab.window.clean", json!({"window": 0, "on": true})).unwrap();
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        assert!(h.app.operations.rect.is_some() && h.widget("Cancel").is_none(), "the panel shows it, and no card says it twice");
+        h.app.preferences.operations_panel = false;
+        h.frames(3);
+        assert!(h.app.operations.rect.is_none());
+        assert!(crate::view_windows::is_clean(&h.app) && h.widget("Cancel").is_some(), "the card says what the window waits for");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert!(crate::view_windows::is_clean(&h.app), "Escape went to the card");
+        quits_in_time(&mut h);
+        drop(release);
+        assert!(!out.exists(), "the export was cancelled");
+    }
+
+    /// The question about programs at work comes once the export is written: asked before, Escape
+    /// answered it and cancelled the export, and End them and quit ended them while the file was
+    /// still being written.
+    #[test]
+    fn quitting_asks_about_programs_at_work_after_the_export() {
+        use crate::update::{at_quit, others};
+        let (mut h, out, release) = held_step_export();
+        h.app.home.open = false;
+        at_quit::set_root(&mut h.app, Some(h.dir.join("installed")));
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        let at_work =
+            others::Other { pid: u32::MAX - 13, role: others::Role::Background, counted: true, launcher: false, started_by: None, busy: true };
+        let found = || Some(others::AtQuit { end: Vec::new(), ask: vec![at_work.clone()] });
+        at_quit::decide(&mut h.app, found());
+        h.frames(2);
+        assert!(!at_quit::asking(&h.app) && !h.app.ready_to_quit(), "the export comes first");
+        assert!(at_quit::take_ending(&mut h.app).is_none(), "nothing is ended meanwhile");
+        release.send(()).unwrap();
+        quits_in_time(&mut h);
+        assert!(out.exists());
+        at_quit::decide(&mut h.app, found());
+        h.frames(2);
+        assert!(at_quit::asking(&h.app) && !h.app.ready_to_quit(), "now it is asked");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.ready_to_quit() && at_quit::take_ending(&mut h.app).is_none(), "Escape leaves them running");
+        assert!(out.exists());
     }
 
     /// Frames until the app may close.
@@ -7774,6 +7978,56 @@ mod dropdown_toggle_tests {
             assert!(h.app.run("view.ribbon_tabs_only", json!({"on": true})).is_ok());
             assert!(h.app.preferences.ribbon_tabs_only, "{layout}: `on` sets it");
             assert!(h.app.session.undo.is_empty(), "{layout}: a window setting, not a design change");
+        }
+    }
+
+    /// #39090: a finger's tap on a folded ribbon's tab opens its panels, and they stay open once the
+    /// finger is lifted, until a tap elsewhere. A mouse that leaves the window still closes them.
+    #[test]
+    fn ribbon_tabs_only_stays_open_after_a_tap_until_a_tap_elsewhere() {
+        fn finger(at: egui::Pos2, down: bool) -> Vec<egui::Event> {
+            let phase = if down { egui::TouchPhase::Start } else { egui::TouchPhase::End };
+            let mut events = vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: at, force: None }];
+            events.extend(crate::test_support::pointer(at, down));
+            if !down {
+                events.push(egui::Event::PointerGone);
+            }
+            events
+        }
+        for layout in ["compact", "floating"] {
+            // The press and the lift in a frame each, or a tap so quick that one frame has both.
+            for quick in [false, true] {
+                let mut h = Harness::new();
+                h.app.home.open = false;
+                h.app.run("view.layout", json!({ "mode": layout })).unwrap();
+                h.app.start("view.ribbon_tabs_only");
+                h.frames(3);
+                let tap = |h: &mut Harness, at: egui::Pos2| {
+                    if quick {
+                        h.frame_with([finger(at, true), finger(at, false)].concat());
+                    } else {
+                        h.frame_with(finger(at, true));
+                        h.frame_with(finger(at, false));
+                    }
+                    h.frames(3);
+                };
+                let tab = rect_of("toolbar_tab:SURFACE").unwrap().center();
+                tap(&mut h, tab);
+                assert_eq!(h.app.ui.tab, "SURFACE");
+                assert!(h.app.ui.ribbon_open, "{layout}, quick: {quick}: the panels stay open once the finger is lifted");
+                assert!(rect_of("panel:SURFACE:CREATE").is_some(), "{layout}, quick: {quick}: the panels are drawn");
+
+                let away = h.app.viewport.rect.unwrap().center() + egui::vec2(0.0, 150.0);
+                tap(&mut h, away);
+                assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: a tap elsewhere closes the panels");
+
+                h.step(&json!({"click": [tab.x, tab.y]})).unwrap();
+                h.frames(2);
+                assert!(h.app.ui.ribbon_open, "{layout}, quick: {quick}: a mouse opens them after a finger");
+                h.frame_with(vec![egui::Event::PointerGone]);
+                h.frames(2);
+                assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: the mouse leaving the window closes the panels");
+            }
         }
     }
 
@@ -10309,6 +10563,41 @@ mod command_start_tab_tests {
         let (status, _, error) = h.app.status.clone().expect("the status line keeps a warning");
         assert!(status.contains("move on its own"), "the last warning stays on the status line: {status}");
         assert_ne!(status, tr!("ui.break_link_done", name = "hinge"));
+        assert!(!error);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #36025: a linked design's configuration table stays in its file when the assembly has one,
+    /// and the app says so, naming the rows, in Messages and on the status line. The reply's
+    /// notices were not shown in the window.
+    #[test]
+    fn ribbon_break_link_shows_the_configurations_it_leaves_behind() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-break-link-configurations-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("plate.sc");
+        let mut part = solidcraft_engine_app::session();
+        part.execute("parameters.add", &json!({"name": "w", "expression": "20 mm"})).unwrap();
+        part.execute("solid.box", &json!({"length": 10, "width": "w", "height": 5})).unwrap();
+        part.execute("config.configure", &json!({"params": ["w"]})).unwrap();
+        part.execute("config.row", &json!({"name": "Narrow", "values": {"param:w": "10 mm"}})).unwrap();
+        part.execute("file.save", &json!({"path": source})).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "gap", "expression": "3 mm"})).unwrap();
+        h.app.run("config.configure", json!({"params": ["gap"]})).unwrap();
+        let inserted = h.app.run("component.insert_design", json!({"path": source})).unwrap();
+        let (component, occurrence) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+        h.app.status = None;
+        h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occurrence]}]})).unwrap();
+        h.app.start("component.break_link");
+        assert!(!h.app.session.doc.links.contains_key(&component), "the link is broken: {:?}", h.app.status);
+        let names_the_row = |text: &str| text.contains("plate.sc") && text.contains("Narrow");
+        let said: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
+        assert!(said.iter().any(|m| names_the_row(m)), "Messages name the row left behind: {said:?}");
+        let (status, _, error) = h.app.status.clone().expect("the status line keeps the notice");
+        assert!(names_the_row(&status), "the notice stays on the status line: {status}");
         assert!(!error);
         let _ = std::fs::remove_dir_all(folder);
     }

@@ -59,6 +59,7 @@ use crate::nurbs::nurbs_crv::create_bez_segments;
 use crate::surface::extend::TorusForm;
 use crate::surface::extend::{round_the_axis, ExtendedSides, SideExtension};
 use crate::surface::implicit::{self, AnalyticSupport, Implicit};
+use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::recognise::{analytic_of, revolved_arc_of};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -246,12 +247,58 @@ pub fn extension_reach(
     Ok(met.then_some(reach))
 }
 
+/// Whether `base` is an [`OffsetSurface`] whose innermost base is a
+/// [`SurfaceKind::ProceduralBlend`].
+fn is_offset_of_blend(base: &Surface) -> bool {
+    let SurfaceKind::OffsetSurface(o) = base.kind() else {
+        return false;
+    };
+    let mut cur = o.base_surface();
+    loop {
+        match cur.kind() {
+            SurfaceKind::ProceduralBlend(_) => return true,
+            SurfaceKind::OffsetSurface(inner) => cur = inner.base_surface(),
+            _ => return false,
+        }
+    }
+}
+
+/// Replaces a [`SurfaceKind::ProceduralBlend`] beneath one or more [`OffsetSurface`]s with
+/// its B-spline net, keeping every enclosing offset distance intact. Returns `None` when
+/// `base` is neither a procedural blend nor an offset of one.
+///
+/// When an offset procedural blend's reach margin runs past where its definition holds (a
+/// round's supports end with the face, or across its section the certified bound grows fast),
+/// the net continued ruled gives the margin at any distance, as for every other spline face
+/// (#17373, #40033).
+fn blend_as_net(k: &Kernel, base: &Surface) -> Result<Option<Surface>> {
+    let mut distances = Vec::new();
+    let mut cur = base;
+    let net = loop {
+        match cur.kind() {
+            SurfaceKind::ProceduralBlend(pb) => break Surface::from(pb.net.clone()),
+            SurfaceKind::OffsetSurface(o) => {
+                distances.push(o.offset_distance());
+                cur = o.base_surface();
+            }
+            _ => return Ok(None),
+        }
+    };
+    let mut wrapped = net;
+    for d in distances.into_iter().rev() {
+        wrapped = Surface::from(OffsetSurface::new(k, d, wrapped, true, SS_UNKNOWN)?);
+    }
+    Ok(Some(wrapped))
+}
+
 /// `base` extended on every side by `margin` as the executive extends a face's surface
 /// (`get_create_extended_surface`, the one construction both use): ruled, keeping its
 /// parameters; an extension meets its distance at the middle of each side, and a margin is
 /// needed at every station of it (#2908), so where the rows narrow along a side it is
 /// asked again, scaled by the shortest length across (Ruled: the lengths at a station grow
-/// together). A margin of 0 is `base` itself.
+/// together). An offset of a procedural blend keeps its own definition where it reaches
+/// `margin`, falling back to its B-spline net continued ruled when the definition cannot
+/// reach the margin (#40033). A margin of 0 is `base` itself.
 ///
 /// # Errors
 ///
@@ -261,20 +308,60 @@ pub(crate) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Res
     if margin == 0.0 {
         return Ok(base.clone());
     }
-    let extend = |asked: f64| {
-        base.extended_sides_keeping_parameters(
-            k,
-            &BoxSide::ALL,
-            crate::surface::extend::Continuity::Ruled,
-            asked,
-        )
+    let extend_with = |surf: &Surface, asked: f64, no_naming: bool| {
+        if no_naming {
+            surf.extended_sides_keeping_parameters_no_naming(
+                k,
+                &BoxSide::ALL,
+                crate::surface::extend::Continuity::Ruled,
+                asked,
+            )
+        } else {
+            surf.extended_sides_keeping_parameters(
+                k,
+                &BoxSide::ALL,
+                crate::surface::extend::Continuity::Ruled,
+                asked,
+            )
+        }
     };
-    let mut made = extend(margin)?;
+    if is_offset_of_blend(base) {
+        // Keep the round's own definition when it reaches `margin` directly (in one pass,
+        // without the 60-try reach-naming search); only where the definition cannot reach
+        // the margin does it fall back to the blend's B-spline net continued ruled (#40033).
+        match extend_with(base, margin, true) {
+            Ok(mut made) => {
+                if let Some(shortest) = shortest_across(k, base, &made)? {
+                    if shortest < margin * (1.0 - 1.0e-9) {
+                        match extend_with(base, margin * margin / shortest, true) {
+                            Ok(grown) => made = grown,
+                            Err(SolidError::ExtendRefused { .. }) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                return Ok(made.surface);
+            }
+            Err(
+                SolidError::ExtendRefused { .. }
+                | SolidError::Unsupported { .. }
+                | SolidError::NotConverged { .. },
+            ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let unwrapped = if is_offset_of_blend(base) {
+        blend_as_net(k, base)?
+    } else {
+        None
+    };
+    let base = unwrapped.as_ref().unwrap_or(base);
+    let mut made = extend_with(base, margin, false)?;
     if let Some(shortest) = shortest_across(k, base, &made)? {
         if shortest < margin * (1.0 - 1.0e-9) {
             // a surface that cannot go that far keeps what it has: the extension
             // above is what its faces have always had
-            match extend(margin * margin / shortest) {
+            match extend_with(base, margin * margin / shortest, false) {
                 Ok(grown) => made = grown,
                 Err(SolidError::ExtendRefused { .. }) => {}
                 Err(e) => return Err(e),
@@ -1821,6 +1908,103 @@ pub fn beyond_surface(
     }
 }
 
+/// (tangency-labs/solidcraft#40939) As [`beyond_surface`], for a face on `own`, a cone or
+/// cylinder about the axis of `surface`, also one: `boundary` holds points whose convex hull
+/// holds the face's edges. Both radii are linear along the axis, so the face lies past the
+/// surface when it does at the lowest and the highest of those points, however wide it is.
+///
+/// The box [`beyond_surface`] reads has corners outside a round face: a hole's chamfer of
+/// radius 7 has them at 9.9 from the axis, and the hole drafted to 8 there was not shown to
+/// pass it. How far `own`'s axis is from `surface`'s over the face is added to `tolerance`, so
+/// a face about another axis is not shown past unless it lies clear by that much.
+///
+/// # Errors
+///
+/// Those of the surfaces' exact class.
+pub fn coaxial_face_beyond(
+    k: &Kernel,
+    surface: &Surface,
+    at: Vec3,
+    outward: Vec3,
+    own: &Surface,
+    boundary: &[(Vec3, f64)],
+    tolerance: f64,
+) -> Result<bool> {
+    let (
+        Some(Exact::Quadric(Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        })),
+        Some(Exact::Quadric(Implicit::Cone {
+            origin: own_origin,
+            axis: own_axis,
+            radius: own_radius,
+            tan_angle: own_tan,
+        })),
+    ) = (
+        exact_class(k, surface, tolerance)?,
+        exact_class(k, own, tolerance)?,
+    )
+    else {
+        return Ok(false);
+    };
+    // the side away from the material: +1 off the axis, -1 toward it
+    let from_axis = (at - origin) - axis * (at - origin).dot(axis);
+    let lengths = from_axis.length() * outward.length();
+    if lengths.is_nan() || lengths <= EFF_ZERO {
+        return Ok(false);
+    }
+    let cosine = from_axis.dot(outward) / lengths;
+    if cosine.is_nan() || cosine.abs() < 0.5 {
+        return Ok(false);
+    }
+    // the face's heights along the axis, from `origin`, and how far it reaches from `own_origin`
+    let (mut low, mut high, mut reach) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+    for &(p, error) in boundary {
+        let height = (p - origin).dot(axis);
+        let slack = 2.0 * error + tolerance;
+        low = low.min(height - slack);
+        high = high.max(height + slack);
+        reach = reach.max((p - own_origin).length() + slack);
+    }
+    let held = low <= high && reach.is_finite();
+    if !held {
+        return Ok(false);
+    }
+    let along = own_axis.dot(axis);
+    let own_height = (own_origin - origin).dot(axis);
+    let beside = ((own_origin - origin) - axis * own_height).length();
+    let turned = own_axis.cross(axis).length();
+    if along.is_nan() || along.abs() < 0.5 {
+        return Ok(false);
+    }
+    let own_tan = if along < 0.0 { -own_tan } else { own_tan };
+    // how far a point of the face is from the same cone put on the axis of `surface`, and the
+    // rounding of the lengths above
+    let rounding = 64.0 * f64::EPSILON * (reach + (own_origin - origin).length() + radius.abs());
+    let off = beside + 2.0 * turned * reach + tolerance + rounding;
+    // moving a point by `off` changes its distance from the axis less the surface's radius
+    // at its height by at most this
+    let margin = off * (1.0 + tan_angle.abs());
+    for h in [low, high] {
+        let h = Ivl::from(h);
+        let new = Ivl::from(radius) + Ivl::from(tan_angle) * h;
+        let old = Ivl::from(own_radius) + Ivl::from(own_tan) * (h - Ivl::from(own_height));
+        // both on their own nappes, and the face clear of the surface on the outward side
+        let clear = if cosine > 0.0 {
+            new.lo >= 0.0 && (old - new).lo > margin
+        } else {
+            old.lo >= -margin && (new - old).lo > margin
+        };
+        if !clear {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether the plane `flat` touches the torus `ring` along a circle: square to its axis within
 /// `tangent_sine`, and at its tube's top or bottom, where the tube's circle meets the plane at
 /// an angle of sine at most `2 tangent_sine` (its cosine is `h / r`, for the plane's height
@@ -1900,6 +2084,107 @@ fn past_extent(old: Tangent, new: Tangent, q: &Implicit, tolerance: f64) -> Opti
     } else {
         None
     }
+}
+
+/// At each end of a planar ridge interrupted by the rim, its oriented
+/// chord on the outside of A must run along nA × nB. A reflex ridge runs
+/// the other way. The two planes fix the direction along the whole edge.
+pub(super) fn convex_ridge(
+    body: &Brep,
+    rim: crate::topology::LoopId,
+    a: FaceId,
+    b: FaceId,
+    outward: [Vec3; 2],
+) -> Result<bool> {
+    let Some(outer) = crate::topology::face::p2::outer_faceuse(body, a)? else {
+        return Ok(false);
+    };
+    let [na, nb] = outward.map(Dv::constant);
+    let direction = na.cross(nb);
+    let mut ends = 0;
+    for v in loopuse::loop_vertices(body, rim)?.into_iter().flatten() {
+        for e in vertex_edges_between(body, v, a, b)? {
+            if !convex_on_plane(body, e, outer, direction)? {
+                return Ok(false);
+            }
+            ends += 1;
+        }
+    }
+    Ok(ends == 2)
+}
+
+fn convex_on_plane(
+    body: &Brep,
+    e: crate::topology::EdgeId,
+    outer: FaceuseId,
+    direction: Dv,
+) -> Result<bool> {
+    let (Some(s), Some(t)) = edge::start_end_vertices(body, e)? else {
+        return Ok(false);
+    };
+    let chord = Dv::constant(body.vertex(t)?.point).sub(Dv::constant(body.vertex(s)?.point));
+    let dot = direction.dot(chord).v;
+    for u in edge::edgeuses(body, e, None, None)? {
+        if eu::faceuse(body, u)? == Some(outer) {
+            return Ok(match eu::orientation(body, u)? {
+                OrientType::Same => dot.lo > 0.0,
+                OrientType::Opposite => dot.hi < 0.0,
+                OrientType::Unknown => false,
+            });
+        }
+    }
+    Ok(false)
+}
+
+/// The inset ridge must miss the wall on the exterior side of the wedge.
+/// A line missing the cylinder on the far side of its axis proves nothing
+/// about the two halfspaces. Check the common normal pointing to the axis
+/// lies strictly between the outward normals, so it separates both solids.
+pub(super) fn ridge_misses_wall(
+    k: &Kernel,
+    wall: &Surface,
+    a: &Surface,
+    b: &Surface,
+    outward: [Vec3; 2],
+    tolerance: f64,
+) -> Result<bool> {
+    let (Some(Exact::Quadric(q)), Some(Exact::Plane(a)), Some(Exact::Plane(b))) = (
+        exact_class(k, wall, tolerance)?,
+        exact_class(k, a, tolerance)?,
+        exact_class(k, b, tolerance)?,
+    ) else {
+        return Ok(false);
+    };
+    let Some(line) = planes_line(a.point, a, b, 0.0) else {
+        return Ok(false);
+    };
+    Ok(outside_wedge(line, &q, outward, tolerance))
+}
+
+fn outside_wedge(line: Trace, q: &Implicit, outward: [Vec3; 2], tolerance: f64) -> bool {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle: 0.0,
+    } = *q
+    else {
+        return false;
+    };
+    if line_with_quadric(Some(line), q, tolerance) != CornerMeeting::Nowhere {
+        return false;
+    }
+    let [a, b] = outward.map(Dv::constant);
+    let n = line.u.cross(Dv::constant(axis));
+    let side = n.dot(Dv::constant(origin).sub(line.x0));
+    // The axis projects beyond the whole disc, with tolerance. Check
+    // the signed side separately from the absence of a corner.
+    let clearance = Di::constant(radius) + Di::constant(tolerance);
+    let outside = side * side - clearance * clearance * n.dot(n);
+    let ridge = a.cross(b);
+    let alpha = n.cross(b).dot(ridge);
+    let beta = a.cross(n).dot(ridge);
+    outside.v.lo > 0.0 && (side * alpha).v.lo > 0.0 && (side * beta).v.lo > 0.0
 }
 
 /// Whether the offset plane and cylinder cannot meet in a ball that contains the
@@ -9043,6 +9328,73 @@ mod tests {
             assert!(bounds(&b, found.reach, 0.1), "{f:?}: {found:?}");
             assert!(bounds(&b, found.shift, 0.1), "{f:?}: {found:?}");
         }
+    }
+
+    /// The same two planes bound a convex block and the reflex edge of
+    /// a notch. Their outward normals are +X and +Z in both solids.
+    #[test]
+    fn a_bar_attachment_requires_a_convex_exterior_ridge() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::face::p2::outer_faceuse;
+
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Vec3::ZERO, 2.0, 4.0, 2.0).unwrap();
+        let blank = create_box(&mut k, Vec3::ZERO, 4.0, 4.0, 4.0).unwrap();
+        let cut = create_box(&mut k, Vec3::new(2.0, -1.0, 2.0), 3.0, 6.0, 3.0).unwrap();
+        let notch = boolean_difference(&mut k, blank, cut).unwrap();
+        for (body, convex) in [(&block, true), (&notch, false)] {
+            let on_ridge = |v| {
+                let p = body.vertex(v).unwrap().point;
+                (p.x - 2.0).abs() < 1e-9 && (p.z - 2.0).abs() < 1e-9
+            };
+            let edge = body
+                .edge_list()
+                .iter()
+                .copied()
+                .find(|&e| {
+                    let (s, t) = edge::start_end_vertices(body, e).unwrap();
+                    on_ridge(s.unwrap()) && on_ridge(t.unwrap())
+                })
+                .unwrap();
+            let faces = edge::faces(body, edge, None).unwrap();
+            let a = faces.into_iter().find(|&f| {
+                let s = body.face(f).unwrap().surface.as_ref().unwrap();
+                matches!(s.kind(), SurfaceKind::Plane(p) if p.position().z_axis().x.abs() > 0.99)
+            }).unwrap();
+            let outer = outer_faceuse(body, a).unwrap().unwrap();
+            let direction = Dv::constant(Vec3::X).cross(Dv::constant(Vec3::Z));
+            assert_eq!(
+                convex_on_plane(body, edge, outer, direction).unwrap(),
+                convex
+            );
+        }
+    }
+
+    #[test]
+    fn a_missed_ridge_only_separates_the_bar_on_the_exterior_side() {
+        let plane = |n| Tangent {
+            point: Vec3::ZERO,
+            normal: n,
+            raw: n,
+        };
+        let line = planes_line(Vec3::ZERO, plane(Vec3::X), plane(Vec3::Z), 0.0).unwrap();
+        let cylinder = |d| Implicit::Cone {
+            origin: Vec3::new(d, 0.0, d),
+            axis: (Vec3::X - Vec3::Z).unitize().unwrap(),
+            radius: 1.0,
+            tan_angle: 0.0,
+        };
+        let outward = [Vec3::X, Vec3::Z];
+        // Both axes miss the ridge by sqrt(2), but only the first is outside.
+        assert!(outside_wedge(line, &cylinder(1.0), outward, 1e-6));
+        assert!(!outside_wedge(line, &cylinder(-1.0), outward, 1e-6));
+        assert!(!outside_wedge(
+            line,
+            &cylinder(1.0),
+            [Vec3::X, -Vec3::Z],
+            1e-6
+        ));
     }
 
     /// The corner of the planes z = 0 and x = 0.2 with the unit sphere about the origin,
