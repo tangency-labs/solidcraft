@@ -2795,6 +2795,32 @@ fn a_moved_paste_keeps_its_distance_from_the_face() {
     near(solved_fit(&s, along, &q, 0), Vec3::new(4.0, 6.0, 20.0));
 }
 
+/// Symmetry across a face goes with the copy as well, unless the paste moves it off the face's middle.
+#[test]
+fn a_paste_keeps_its_symmetry_across_a_face() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": "h", "name": "Block"}));
+    sketch_3d_on_xy(&mut s);
+    let mut point = |at: Value| run(&mut s, "sketch.point3d", json!({"point": at}))["point"].as_str().unwrap().to_string();
+    let (low, high) = (point(json!([3, 4, 2])), point(json!([5, 5, 17])));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": low}));
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": low, "b": high, "line": {"face": [20, 10, 10]}}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = paste_of(&mut s, json!(["Path"]), json!({}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = pasted_id(&reply, "Path");
+    near(solved_fit(&s, copy, &high, 0), Vec3::new(3.0, 4.0, 18.0));
+    let off = paste_of(&mut s, json!(["Path"]), json!({"translate": [0, 0, 5]}));
+    assert_eq!(off["notices"].as_array().unwrap().len(), 1, "{off}");
+    let off = pasted_id(&off, "Path");
+    // The face goes up by 5: the copy's upper point by 10, the moved copy's not at all.
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "15 mm"}));
+    near(solved_fit(&s, copy, &low, 0), Vec3::new(3.0, 4.0, 2.0));
+    near(solved_fit(&s, copy, &high, 0), Vec3::new(3.0, 4.0, 28.0));
+    near(solved_fit(&s, off, &high, 0), Vec3::new(3.0, 4.0, 23.0));
+}
+
 /// Pasted together with its body and plane, the copy is held to theirs.
 #[test]
 fn a_paste_with_its_body_and_plane_is_held_to_the_copies() {
