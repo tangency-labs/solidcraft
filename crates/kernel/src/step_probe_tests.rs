@@ -19,7 +19,7 @@ fn named(e: &scx_step::BuildError) -> String {
         B::Pending { entity, .. } | B::Geometry { entity, .. } | B::Undecided { entity, .. } | B::Gap { entity, .. } => format!("#{entity}"),
         B::GapPastBody { entity, gap, size } => format!("#{entity} gap {gap:e} size {size:e}"),
         B::Curveless { edge, .. } | B::Degenerate { edge } => format!("#{edge}"),
-        B::PastPatch { face, edge } => format!("face #{face} edge #{edge}"),
+        B::PastPatch { face, edge, .. } => format!("face #{face} edge #{edge}"),
         B::Pcurve { face, .. } => format!("face #{face}"),
         B::NotOrientable { shell } | B::Flat { shell } | B::Mass { shell, .. } => format!("shell #{shell}"),
         _ => String::new(),
