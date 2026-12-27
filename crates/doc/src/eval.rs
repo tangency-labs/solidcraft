@@ -5575,6 +5575,20 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // And where that cut's inner corner is rounded by about the bend's size.
         "sheet-bend-end-beside-a-rounded-cut-38093".hash(&mut h);
     }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetPath { .. }
+            | FeatureKind::SheetHem { .. }
+            | FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetSurfaceConvert { .. }
+            | FeatureKind::SheetRecognize { .. }
+    ) {
+        // Saved sheets whose corners close predating a flange that reaches past the one beside it
+        // being set back only beside that one (#19758) rebuild once, so a design that comes out
+        // differently says so.
+        "sheet-uneven-corner-19758".hash(&mut h);
+    }
     let tears = |shape: &str| crate::sheet::BendReliefShape::parse(shape) == Some(crate::sheet::BendReliefShape::Tear);
     let slit = match &f.kind {
         FeatureKind::SheetFlange { bend_relief_shape, edges, .. } => {
@@ -32058,6 +32072,8 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             // start or To face, the tool face a sheet or a face is cut with, …) stay valid when an
             // unrelated split elsewhere on the same face appears (#22281) or disappears.
             crate::name_lookup::locate_level_face_on_body(input, body, n, from)
+        } else if matches!(f.kind, FeatureKind::OffsetFace { .. }) {
+            crate::name_lookup::locate_moved_face_on_body(input, body, n, from)
         } else {
             crate::name_lookup::locate_face_on_body(input, body, n, from)
         };
