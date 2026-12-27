@@ -6289,13 +6289,36 @@ mod imp {
         united_knots: UnitedKnots,
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
         let (curves, _) = sheet_skin(sections);
-        let (body, sources) = crate::watch::under_stop(|| {
-            solidcore_ops::sweep::loft_sheet_with_ends(&curves, ends, homogeneous_spacing, loft_shape::united_ops(united_knots))
-        })
-        .map_err(|e| match e {
-            solidcore_ops::Error::Argument => invalid("surface loft: a section or an end refused"),
-            e => failed(format!("surface loft: {e}")),
-        })?;
+        let make = |united_knots| {
+            crate::watch::under_stop(|| {
+                solidcore_ops::sweep::loft_sheet_with_ends(&curves, ends, homogeneous_spacing, loft_shape::united_ops(united_knots))
+            })
+            .map_err(|e| match e {
+                solidcore_ops::Error::Argument => invalid("surface loft: a section or an end refused"),
+                e => failed(format!("surface loft: {e}")),
+            })
+        };
+        unless_refused(united_knots, make, checked_sheet)
+    }
+
+    /// What `check` gives of the sheet `make` makes on the knots `united_knots` says. A sheet whose
+    /// rows were put on fewer knots may be refused here only for those rows, after `make`, which
+    /// goes back to the rows as given itself, has given it: it is then made on those
+    /// ([`UnitedKnots::Every`]), and that sheet's answer is the answer.
+    pub(super) fn unless_refused<M, T>(
+        united_knots: UnitedKnots,
+        make: impl Fn(UnitedKnots) -> Result<M>,
+        check: impl Fn(M) -> Result<T>,
+    ) -> Result<T> {
+        match check(make(united_knots)?) {
+            Err(e) if united_knots == UnitedKnots::Every || matches!(e, KernelError::Stopped(_)) => Err(e),
+            Err(_) => check(make(UnitedKnots::Every)?),
+            sound => sound,
+        }
+    }
+
+    /// The record of a lofted sheet the kernel's check passes, with its sources.
+    fn checked_sheet((body, sources): (solidcore_ops::Body, Option<Vec<Vec<usize>>>)) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
         let (r, _) = body.to_record().map_err(|e| failed(format!("surface loft: {e}")))?;
         let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
         if !check.is_valid() {
@@ -6328,16 +6351,13 @@ mod imp {
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
         let (curves, degree) = sheet_skin(sections);
         let ops = |e: solidcore_ops::Error| failed(format!("surface loft: {e}"));
-        let (body, sources) = crate::watch::under_stop(|| {
-            solidcore_ops::sweep::loft_sheet_leaving(&curves, degree, leaves, homogeneous_spacing, loft_shape::united_ops(united_knots))
-        })
-        .map_err(|e| crate::loft_shape::leave_refused(&e, reversed).unwrap_or_else(|| ops(e)))?;
-        let (r, _) = body.to_record().map_err(ops)?;
-        let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
-        if !check.is_valid() {
-            return Err(failed(format!("SMLib surface loft: SMLib's check refuses the result: {check}")));
-        }
-        Ok((r, sources))
+        let make = |united_knots| {
+            crate::watch::under_stop(|| {
+                solidcore_ops::sweep::loft_sheet_leaving(&curves, degree, leaves, homogeneous_spacing, loft_shape::united_ops(united_knots))
+            })
+            .map_err(|e| crate::loft_shape::leave_refused(&e, reversed).unwrap_or_else(|| ops(e)))
+        };
+        unless_refused(united_knots, make, checked_sheet)
     }
 }
 
@@ -6422,6 +6442,33 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::Loop2;
+
+    /// Only a sheet refused after it was made on other rows than the given ones is made again, on
+    /// those: `make` refuses for the given rows already, and a stop is the job's.
+    #[test]
+    fn a_sheet_the_check_refuses_is_made_again_on_the_rows_as_given() {
+        let made = std::cell::RefCell::new(Vec::new());
+        let make = |knots: UnitedKnots| {
+            made.borrow_mut().push(knots);
+            Ok(knots)
+        };
+        let refused = |knots: UnitedKnots| if knots == UnitedKnots::Every { Ok(knots) } else { Err(failed("refused")) };
+        assert_eq!(imp::unless_refused(UnitedKnots::No, make, refused).unwrap(), UnitedKnots::Every);
+        assert_eq!(made.take(), [UnitedKnots::No, UnitedKnots::Every]);
+        assert_eq!(imp::unless_refused(UnitedKnots::No, make, Ok).unwrap(), UnitedKnots::No);
+        assert_eq!(made.take(), [UnitedKnots::No]);
+        let never = |_: UnitedKnots| -> Result<()> { Err(failed("never")) };
+        assert!(imp::unless_refused(UnitedKnots::Every, make, never).is_err());
+        assert_eq!(made.take(), [UnitedKnots::Every]);
+        assert!(imp::unless_refused(UnitedKnots::No, make, never).is_err());
+        assert_eq!(made.take(), [UnitedKnots::No, UnitedKnots::Every]);
+        let none = |knots: UnitedKnots| -> Result<UnitedKnots> {
+            made.borrow_mut().push(knots);
+            Err(failed("no loft"))
+        };
+        assert!(imp::unless_refused(UnitedKnots::No, none, Ok).is_err());
+        assert_eq!(made.take(), [UnitedKnots::No]);
+    }
 
     /// A cancel, or work that ran out of its allowance, while a loft is cut at its sections is a
     /// stop, passed on by the caller, not a refusal of the loft; what the cut refuses is invalid.

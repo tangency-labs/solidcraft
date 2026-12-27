@@ -137,9 +137,11 @@ fn dense_loft(s: &mut Session) {
     run(s, "surface.loft", json!({"sections": [{"sketch": "Low", "curves": [a]}, {"sketch": "High", "curves": [b]}], "body_name": "Wave"}));
 }
 
-/// The most control points along a new dense loft can have: the exact union of its sections'
-/// knots, 199 and 149 inner ones (one at each fit point between the ends) and the cubic's 4.
-const DENSE_UNION: u64 = 199 + 149 + 4;
+/// The most a new dense loft has along it. On the exact union of its sections' knots it would be
+/// 352: 199 and 149 inner ones (one at each fit point between the ends) and the cubic's 4. On the
+/// knots they need it is 293, built and in a model of the removal, and a few more or less where a
+/// knot's error is near the tolerance.
+const DENSE_FEWER: u64 = 300;
 
 /// T3: the dense loft (one face the whole way along, its sections on the knots they need within
 /// the kernel's approximation tolerance, tangency-labs/solidcraft#34057: fewer than their exact
@@ -160,7 +162,7 @@ fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
     let (u, v) = count(&mut s, "Wave", on);
     eprintln!("the new dense loft: {u} x {v} control points in {} faces", face_count(&s, "Wave"));
     assert_eq!(face_count(&s, "Wave"), 1, "one face the whole way along");
-    assert!(u == 2 && v > 103 && v < DENSE_UNION, "{u} x {v}");
+    assert!(u == 2 && v > 103 && v <= DENSE_FEWER, "{u} x {v}");
     let r = run(&mut s, "surface.rebuild", json!({"faces": [on], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 100}, "tolerance": 0.02}));
     assert_eq!(r["faces"][0]["before"]["count"], json!({"u": u, "v": v}), "{r}");
     assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 2, "v": 103}), "{r}");
@@ -180,7 +182,7 @@ fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
 /// union: the window shows it as saved, the rebuild beside it finds nothing that came out
 /// differently, and the sheet keeps its 2 x 129 net, its 8 faces and its area (the same skin of
 /// the same rows). A new loft of the same sections is skinned on the knots they need, fewer than
-/// their union ([`DENSE_UNION`]), in one face, with the area within 1e-6 of the saved one (each
+/// their union ([`DENSE_FEWER`]), in one face, with the area within 1e-6 of the saved one (each
 /// section still on the face within the kernel's approximation tolerance).
 ///
 /// Built here, its faces all face one way (#36364): a sheet faces its first curve's direction
@@ -210,7 +212,7 @@ fn a_dense_loft_saved_by_0_69_0_reopens_on_the_knots_it_needs() {
     let mut fresh = Session::default();
     dense_loft(&mut fresh);
     let (u, v) = count(&mut fresh, "Wave", on);
-    assert!(u == 2 && v < DENSE_UNION, "a new loft of the same sections: {u} x {v}");
+    assert!(u == 2 && v <= DENSE_FEWER, "a new loft of the same sections: {u} x {v}");
     assert_eq!(face_count(&fresh, "Wave"), 1);
     assert!((area(&fresh, "Wave") - saved).abs() < 1e-6 * saved, "{} vs {saved}", area(&fresh, "Wave"));
     assert!(outward(&fresh, "Wave", on)[1] < 0.0, "a new loft faces the way the saved one does at x = 50");
@@ -307,7 +309,7 @@ fn a_dense_loft_with_an_edit_face_saved_by_0_69_0_opens_as_saved_and_a_new_loft_
     dense_loft(&mut fresh);
     assert_eq!(face_count(&fresh, "Wave"), 1, "a new loft");
     let [across, along] = net(&mut fresh, mid);
-    assert!(across == 2 && along < DENSE_UNION, "a new loft: {across} x {along}");
+    assert!(across == 2 && along <= DENSE_FEWER, "a new loft: {across} x {along}");
     assert!(!fresh.doc.to_json().contains("union_knots"), "a new loft saves no mark");
 }
 
