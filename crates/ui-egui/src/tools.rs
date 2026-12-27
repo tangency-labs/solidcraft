@@ -13,7 +13,12 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
-pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[];
+pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[|| {
+    Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+        command: "plugin.approve",
+        reason: "Preferences › Plugins changes the approvals in the plugin's own card",
+    })
+}];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
