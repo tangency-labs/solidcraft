@@ -1695,3 +1695,10 @@ Each entry says:
 - **Now:** Shell, Thicken, Offset Face, Move Face and Draft say how accurate such a face is, where it is past the model's tolerance. Within it nothing is said.
 - **Decided:** this port, 2026-12-27, at the kernel coordinator's suggestion.
 - **Tests:** kernel `a_face_fitted_past_the_resolution_is_said`.
+
+### 199. A STEP file's 3D scan is left out and said
+- **The case:** scx d9d18e1004 reads point clouds and scans in a STEP file. SolidCraft has nothing that shows points without faces.
+- **Before:** a scan beside a solid was left out without a word, and a file of a scan alone was said to have no solids.
+- **Now:** the import says how many scans or point clouds it left out, and a file of scans alone is refused saying that.
+- **Decided:** this port, 2026-12-27.
+- **Tests:** kernel `a_scan_is_not_imported_and_said`.
