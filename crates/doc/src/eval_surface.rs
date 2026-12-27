@@ -212,7 +212,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
-                if *stays_surface { kernel::stitch_as_surface(&refs, tol, true)? } else { kernel::stitch_at_requested_tolerance(&refs, tol)? }
+                let surfaces: Vec<bool> = idx.iter().map(|&i| st.bodies.get(i).is_some_and(ModelBody::is_surface)).collect();
+                stitched(&resolved_bodies, &refs, stays_surface.then_some(&surfaces), tol, |bodies| {
+                    if *stays_surface { kernel::stitch_as_surface(bodies, tol, true) } else { kernel::stitch_at_requested_tolerance(bodies, tol) }
+                })?
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -2288,6 +2291,46 @@ pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind:
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
+/// The names a patch by edges keeps once `old` is redefined as `kind`, whose picks are named `fresh`
+/// where they lie now ([`surface_edge_names`]). A loop sent as it was saved is the loop the patch had
+/// (#41739): its points are where the edges were when they were picked, and another edge may lie there
+/// by now. It is the whole list or nothing: one saved point alone may be a new pick of another edge.
+/// Each pick of such a loop has the name it had, while an edge of `st` (the model before the feature)
+/// still answers to it. An edge with a continuity of its own has the name of the loop's pick at its
+/// point, or the one it had there. Every other pick, and every other kind, has its `fresh` name.
+pub fn patch_names_kept(doc: &Document, st: &ModelState, component: u64, old: &Feature, kind: &FeatureKind, fresh: Vec<String>) -> Vec<String> {
+    let (FeatureKind::Patch { body: was_on, edges: was, continuity: had, .. }, FeatureKind::Patch { body, edges, continuity, shown_pick, .. }) =
+        (&old.kind, kind)
+    else {
+        return fresh;
+    };
+    let same = |a: &crate::Position, b: &crate::Position| a.0.dist(b.0) < 1e-9;
+    let as_saved = !edges.is_empty() && edges.len() == was.len() && edges.iter().zip(was).all(|(a, b)| same(a, b));
+    if !as_saved || (was_on.is_some() && body.is_some() && was_on != body) {
+        return fresh;
+    }
+    let shown = if *shown_pick { crate::eval::state_in_frame(doc, st, component).ok() } else { None };
+    let st = shown.as_deref().unwrap_or(st);
+    let Ok(first) = body_at(st, body, &crate::plain(edges)) else { return fresh };
+    let on = patch_pick_bodies(st, first);
+    let found = |b: &ModelBody, name: &str, at: &crate::Position| !name.is_empty() && crate::naming::find_edge(b, name, at.0).is_ok();
+    let (loop_names, own_names) = old.edge_names.split_at(was.len().min(old.edge_names.len()));
+    // A body named only now, that none of the loop's edges are on, is a new pick.
+    let on_first = |b: &&ModelBody| loop_names.iter().zip(was).any(|(name, at)| found(b, name, at));
+    if was_on != body && !on.first().is_some_and(on_first) {
+        return fresh;
+    }
+    let kept = |name: Option<&String>, at: &crate::Position| name.filter(|n| on.iter().any(|b| found(b, n, at))).cloned();
+    let anew = |k: usize| fresh.get(k).cloned().unwrap_or_default();
+    let mut names: Vec<String> = edges.iter().enumerate().map(|(k, at)| kept(loop_names.get(k), at).unwrap_or_else(|| anew(k))).collect();
+    for (k, e) in continuity.edges.iter().enumerate() {
+        let of_loop = || edges.iter().position(|at| same(at, &e.edge)).and_then(|i| kept(loop_names.get(i), &e.edge));
+        let of_own = || had.edges.iter().position(|w| same(&w.edge, &e.edge)).and_then(|i| kept(own_names.get(i), &e.edge));
+        names.push(of_loop().or_else(of_own).unwrap_or_else(|| anew(edges.len() + k)));
+    }
+    if names.iter().all(String::is_empty) { Vec::new() } else { names }
+}
+
 /// A network curve resolved: its label, its source, its continuity and its tangent strength.
 type Resolved = (String, NetSource, kernel::Continuity, f64);
 
@@ -2927,6 +2970,68 @@ fn filled_where_still_closed(b: &ModelBody, made: Traced) -> Result<Traced> {
     Ok(Traced::step(kernel::fill_closed_shells(&made.body)?, &[&made]))
 }
 
+/// An extension reaches the other sheet's plane, which may be empty there.
+/// Measure against the kept rim in the common frame. The input must have
+/// been strictly short of the plane, so a cut or a pre-existing end is quiet.
+fn extension_warnings(before: &Body, grown: &Body, target: &Body, name: &str, other: &str) -> Option<Vec<String>> {
+    use cad_geom::plane_geom::{gap_of_levels, gaps_beside_segment, segment_on_plane};
+
+    let plane = target.planar_face(0)?;
+    let tol = grown.tolerance().max(target.tolerance());
+    let [low, high] = kernel::levels_along(before, &plane).ok()?;
+    if gap_of_levels(low, high).0 <= tol {
+        return None;
+    }
+    let faces: Vec<_> = (0..target.face_count()).collect();
+    if let [first, others @ ..] = faces.as_slice()
+        && !others.is_empty()
+        && target.faces_flush_with(*first, others).ok()?.len() != others.len()
+    {
+        return None;
+    }
+    let mut ends = (0..grown.edge_count()).filter_map(|i| {
+        let line = grown.edge_line(i)?;
+        let ends = [line.start, line.end];
+        segment_on_plane(&plane, ends, tol).then_some((i, ends))
+    });
+    let (edge, end) = ends.next()?;
+    if ends.next().is_some() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut curves = Vec::new();
+    for i in target.rim_edges(&faces).ok()? {
+        if let Some(line) = target.edge_line(i) {
+            lines.push([line.start, line.end]);
+        } else {
+            curves.push(target.edge_exact(i)?);
+        }
+    }
+    let gaps = gaps_beside_segment(
+        &plane,
+        end,
+        &lines,
+        tol,
+        |at, along| kernel::levels_along_direction(target, at, along).ok(),
+        |section| curves.iter().map(|e| kernel::curves::plane_section(e.parameters(), e.interval, section).ok()).collect(),
+        |points| Some(target.points_within_faces(points, tol).ok()?.into_iter().any(|hit| hit)),
+    )?;
+    let short = |(at, gap)| format!("the side of `{other}` at {} stops {} mm short of extended `{name}`", seam_point(at), show_mm(gap));
+    if !gaps.is_empty() {
+        return Some(gaps.into_iter().map(short).collect());
+    }
+    // The end has no supported stretch. A nearest point can locate an
+    // isolated contact or measure the separation beyond the sheet's span.
+    let note = match target.closest_to_edge_of(&faces, &[], grown, edge).ok().flatten() {
+        Some(near) if near.distance <= tol => {
+            format!("extended `{name}` touches `{other}` only at {}, leaving an open gap", seam_point(near.to.into()))
+        }
+        Some(near) if near.distance.is_finite() => short((near.to.into(), near.distance)),
+        _ => format!("there is an open gap between extended `{name}` and `{other}`"),
+    };
+    Some(vec![note])
+}
+
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the
 /// kept pieces sewn into the first when `stitch`; their faces named after the faces they are
 /// pieces of.
@@ -2988,6 +3093,16 @@ fn mutual_trim(
         }
         st.bodies.retain(|x| x.name != other);
     } else {
+        if extend {
+            let mut report = |before: &Traced, grown: &Traced, target: &Traced, name: &str, other: &str| {
+                let Some(notes) = extension_warnings(&before.body, &grown.body, &target.body, name, other) else { return };
+                for note in notes {
+                    append_warning(warning, note);
+                }
+            };
+            report(&first, &ta, &tb, &a.name, &b.name);
+            report(&shown, &tb, &ta, &b.name, &a.name);
+        }
         let tb = match placed {
             Some(m) => {
                 let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{other}`'s placement cannot be inverted")))?;
@@ -3176,6 +3291,41 @@ fn all_joined(trimmed: &[Traced]) -> Result<bool> {
 /// else each where it is modelled.
 fn from_shown<T>(doc: &Document, st: &ModelState, f: &Feature, shown_pick: bool, build: impl FnOnce(&ModelState) -> Result<T>) -> Result<T> {
     if shown_pick { build(&*crate::eval::state_in_frame(doc, st, f.component)?) } else { build(st) }
+}
+
+/// `bodies` (called `names`) sewn by `sew` at `tol` (0: none given). Refused where two solids share
+/// material: sewing only joins surfaces along their edges, so it would leave both skins in one body
+/// that runs through itself, the shared part counted twice (#38986). Solids that touch, if a hair
+/// into each other, stand apart or lie loose in another's void are sewn. `surfaces` is given when
+/// the result stays a surface body, and says which of `bodies` are surface bodies, closed ones too:
+/// none of those holds material, and neither does the result, so they may cross.
+pub(super) fn stitched(
+    names: &[crate::BodyName],
+    bodies: &[&kernel::Body],
+    surfaces: Option<&Vec<bool>>,
+    tol: f64,
+    sew: impl FnOnce(&[&kernel::Body]) -> kernel::Result<kernel::Body>,
+) -> Result<kernel::Body> {
+    let is_surface = |k: usize| surfaces.is_some_and(|s| s.get(k).copied().unwrap_or(false));
+    let (at, compared): (Vec<usize>, Vec<&kernel::Body>) = bodies.iter().copied().enumerate().filter(|(k, _)| !is_surface(*k)).unzip();
+    if let Some([i, j]) = kernel::first_overlap(&compared, tol)? {
+        let name = |k: usize| at.get(k).and_then(|k| names.get(*k)).map_or("", |n| n.0.as_str());
+        return Err(DocError::Invalid(format!(
+            "`{}` and `{}` are solids that overlap, so stitching them would make a body that runs through itself: use Combine with Join instead",
+            name(i),
+            name(j)
+        )));
+    }
+    let made = sew(bodies)?;
+    // Surfaces that close make solids of their own.
+    if surfaces.is_none() && bodies.iter().any(|b| b.is_surface()) && kernel::pieces_overlap(&made, tol)? {
+        return Err(DocError::Invalid(
+            "the surfaces close into solids that overlap, so stitching them would make a body that runs through itself: \
+             stitch the surfaces of each solid on their own, then use Combine with Join"
+                .into(),
+        ));
+    }
+    Ok(made)
 }
 
 /// Where body `name`, or a piece split from it, is shown from `f`'s component: what takes a pick kept
