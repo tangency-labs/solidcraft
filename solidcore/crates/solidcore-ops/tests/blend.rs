@@ -9102,7 +9102,8 @@ fn a_round_is_carried_on_between_a_flat_end_and_a_sloped_one() {
 /// solidcraft#41797: a 20 x 40 x 30 plate with its top edge at y = 0 rounded 2 and a tab on its side
 /// that starts `off` past the round's end: the corner between them has its top vertex merged with
 /// the round's, half way between the two, so the edge's chord leaves both faces' planes. The slabs
-/// of both faces are laid along the line of the two planes all the same, square to the ends.
+/// along the chord come first, and after them those of both faces along the line of the two planes,
+/// square to the ends.
 #[test]
 fn a_corner_merged_with_one_a_hair_off_leaves_the_slabs_square() {
     all_fixes();
@@ -9116,8 +9117,10 @@ fn a_corner_merged_with_one_a_hair_off_leaves_the_slabs_square() {
             .unwrap();
         let inner = nearest_edge(&b, [20.0, 2.0 + off, 29.0]);
         let found = solidcore_ops::carried_faces(&b, inner, 2.0).unwrap();
-        assert_eq!(found.len(), 2, "{off}");
-        for c in found {
+        let (chord, planes) = found.split_at(found.len() - 2);
+        assert!(chord.iter().all(|c| !c.on_planes), "{off}");
+        for c in planes {
+            assert!(c.on_planes, "{off}");
             assert!((c.along[2].abs() - 1.0).abs() < 1e-15, "{off}: {c:?}");
             assert!((c.origin[0] - 20.0).abs() < 1e-12, "{off}: {c:?}");
             assert!((c.origin[1] - 2.0 - off).abs() < 1e-12, "{off}: {c:?}");
