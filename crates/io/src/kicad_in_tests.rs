@@ -1140,6 +1140,46 @@ fn a_wrl_reference_answered_by_an_stpz_file_is_read_as_step() {
     assert_eq!(imported.plan.bodies, vec![Some(0)], "{:?}", imported.plan.bodies);
 }
 
+/// A model packed with GZip is read as File > Open reads it. An archive Open refuses (two STEP
+/// files, or a name that leaves its folder) or does not see (other bytes come first) still gives
+/// the board its first file, as it always has.
+#[test]
+fn a_packed_model_is_read_however_it_is_packed() {
+    use std::io::Write;
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "part" (at 5 5) (layer "F.Cu") (property "Reference" "U1")
+        (model "part.stpZ")))"#;
+    let step = include_str!("../../../tests/step-conformance/cylinder.step").as_bytes();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(step).unwrap();
+    let zip = |files: &[(&str, &[u8])]| crate::safe_zip::write(files).unwrap();
+    for (what, bytes) in [
+        ("GZip", gzip.finish().unwrap()),
+        ("a note before the STEP file", zip(&[("readme.txt", b"about the part"), ("part.step", step)])),
+        ("two STEP files", zip(&[("part.step", step), ("other.step", b"not read")])),
+        ("a name that leaves its folder", zip(&[("../part.step", step)])),
+        ("a first file with another ending", zip(&[("part.txt", step)])),
+        ("other bytes before the archive", [b"made by a packing program\n".to_vec(), zip(&[("part.step", step)])].concat()),
+        ("plain text", step.to_vec()),
+    ] {
+        let mut load = |path: &str| Ok(KicadModelFile { path: path.to_string(), bytes: bytes.clone() });
+        let imported = read_kicad(source.as_bytes(), "board.kicad_pcb", &KicadOptions::default(), &mut load).unwrap();
+        assert_eq!(imported.plan.slots, vec!["part".to_string()], "{what}: {:?}", imported.feature.warnings);
+    }
+    // An archive with nothing to fall back on says why in a few whole words.
+    for (reason, bytes) in [
+        ("the archive is empty", zip(&[])),
+        ("the archive is encrypted", crate::safe_zip::tests::marked_encrypted(zip(&[("part.step", step)]))),
+        ("the archive has an entry with an unsafe path or type", zip(&[("readme.txt", b""), ("../part.step", step)])),
+    ] {
+        let mut load = |path: &str| Ok(KicadModelFile { path: path.to_string(), bytes: bytes.clone() });
+        let imported = read_kicad(source.as_bytes(), "board.kicad_pcb", &KicadOptions::default(), &mut load).unwrap();
+        let expected = format!("part.stpZ: not imported ({reason})");
+        assert!(imported.feature.warnings.contains(&expected), "{expected}: {:?}", imported.feature.warnings);
+    }
+}
+
 #[test]
 fn a_corrupt_stpz_is_warned_and_the_board_is_kept() {
     let source = r#"(kicad_pcb (general (thickness 1.6))
