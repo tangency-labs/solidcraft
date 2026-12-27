@@ -863,12 +863,17 @@ fn an_agent_continuous_frame_member_reuses_the_worker_result() {
 fn a_persons_edit_meanwhile_goes_first_and_the_agents_lands_after() {
     let (mut h, tx) = agent_harness();
     let features = h.app.session.doc.features.len();
+    let asked_at = h.app.session.design_revision();
     let hole = ask(&tx, "engine.execute", second_hole());
     h.frames(1);
     assert!(h.app.agent_computing().is_some());
     h.app.run("solid.box", json!({"corner": [40, 5, 10], "length": 5, "width": 5, "height": 5, "operation": "join"})).unwrap();
+    let theirs = h.app.session.design_revision();
     let r = reply_to(&mut h, &hole);
     assert_eq!(r["ok"], true, "{r}");
+    // The reply says it ran on the design with the person's edit in it (#41617).
+    assert!(theirs > asked_at);
+    assert_eq!(r["revisions"], json!({"before": theirs, "after": h.app.session.design_revision()}), "{r}");
     assert_eq!(h.app.session.doc.features.len(), features + 2, "both kept");
     // Undo takes the agent's hole first: it came last.
     h.app.run("edit.undo", json!({})).unwrap();
@@ -1683,6 +1688,10 @@ fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
             let want = 60.0 * 200.0 + 500.0 - std::f64::consts::PI * 4.0 * 15.0;
             assert!((v - want).abs() < 1.0, "batch {batch}: the design at the checkpoint: {v}");
             comparable(&mut r);
+            // Their numbers differ from one run to the next: whether the design changed.
+            if let Some(revisions) = r.get("revisions").cloned() {
+                r["revisions"] = json!(revisions["after"] != revisions["before"]);
+            }
             seen.push((r, h.app.session.doc.clone(), h.app.session.undo.len()));
         }
         let ((beside, doc, history), (here, twin, twin_history)) = (&seen[0], &seen[1]);
@@ -2261,6 +2270,41 @@ fn design_notifications_without_threads_are_delivered_and_come_to_rest() {
     assert_eq!(app.plugins.events.take_due(2.11), Some(Some(app.session.design_token())), "a later edit still notifies");
 }
 
+/// The answer comes in after the frame's panels are drawn: without another frame it would show
+/// only at the next mouse move.
+#[test]
+fn a_finished_listener_asks_for_one_frame_to_show_its_answer() {
+    let now = std::time::Duration::ZERO;
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    // A context of its own for each frame, so that every frame's request is seen.
+    let frame = || {
+        let ctx = egui::Context::default();
+        let asked = asked.clone();
+        ctx.set_request_repaint_callback(move |info| asked.lock().unwrap().push(info.delay));
+        ctx
+    };
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    crate::plugin_events::observe(&mut app);
+    app.now = 0.11;
+    let (send, done) = std::sync::mpsc::channel();
+    let mut reply = None;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &frame(), |scratch, _| {
+        reply = Some(scratch.plugin_state);
+        Some(done)
+    });
+    app.now = 0.12;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &frame(), |_, _| None);
+    assert!(!asked.lock().unwrap().contains(&now), "nothing to show while the listener runs");
+    send.send(reply.unwrap()).unwrap();
+    app.now = 0.13;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &frame(), |_, _| None);
+    assert!(asked.lock().unwrap().contains(&now), "the answer is shown at once");
+    asked.lock().unwrap().clear();
+    app.now = 0.14;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &frame(), |_, _| None);
+    assert!(asked.lock().unwrap().is_empty(), "one frame is enough");
+}
+
 #[test]
 fn design_notifications_retry_a_disconnected_worker_after_the_interval() {
     let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
@@ -2309,6 +2353,36 @@ fn design_notifications_preserve_a_newer_pending_token_when_a_worker_disconnects
     assert!(!spawned);
     assert!(app.plugins.events.take_due(0.219).is_none());
     assert_eq!(app.plugins.events.take_due(0.221), Some(Some(latest)), "a newer invalidation keeps its token and deadline");
+}
+
+/// Finishing a sketch right after drawing in it changes no geometry, so a panel that follows the
+/// design was not told until the next edit.
+#[test]
+fn design_notifications_fire_when_a_sketch_is_opened_or_finished() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    app.run("sketch.line", json!({"points": [[0, 0], [10, 0]]})).unwrap();
+    crate::plugin_events::observe(&mut app);
+    app.plugins.events.take_due(0.11);
+    let open = app.session.active_sketch;
+    assert!(open.is_some(), "drawing in it");
+    app.now = 1.0;
+    crate::plugin_events::observe(&mut app);
+    assert!(app.plugins.events.take_due(1.11).is_none(), "nothing changed");
+    // Only which sketch is open changes, so only that can be what notifies.
+    for (time, sketch) in [(2.0, None), (3.0, open)] {
+        app.session.active_sketch = sketch;
+        app.now = time;
+        crate::plugin_events::observe(&mut app);
+        let token = app.session.design_token();
+        assert_eq!(app.plugins.events.take_due(time + 0.11), Some(Some(token)), "{sketch:?}");
+        crate::plugin_events::observe(&mut app);
+        assert!(app.plugins.events.take_due(time + 0.5).is_none(), "once for {sketch:?}");
+    }
+    app.now = 4.0;
+    app.run("sketch.finish", json!({})).unwrap();
+    crate::plugin_events::observe(&mut app);
+    assert!(app.plugins.events.take_due(4.11).is_some(), "Finish Sketch notifies");
 }
 
 #[test]
