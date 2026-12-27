@@ -1392,3 +1392,62 @@ fn a_colour_still_crosses_a_seam_no_split_line_runs_along() {
     assert_eq!(want.len(), 3, "three faces");
     assert_eq!(coloured(&s, "B"), want);
 }
+
+/// A spline wall 25 high, W, with the offset of its bottom edge by `distance` in the 3D sketch O.
+fn wall_with_an_offset(distance: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SW"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 4], [22, 2], [34, 9]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "SW", "curves": ["s1"], "distance": 25, "body_name": "W"}));
+    run(&mut s, "sketch.create3d", json!({"name": "O"}));
+    let made = run(&mut s, "surface.offset_curve", json!({"face": [22, 2, 5], "body": "W", "distance": distance, "from": {"edge": [22, 2, 0]}}));
+    assert_eq!(made["wires"].as_array().unwrap().len(), 1, "one curve from side to side: {made}");
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// tangency-labs/solidcraft#42015: the offset came in 13 pieces with gaps, which the split refused
+/// at 3, 6 and 9 mm.
+#[test]
+fn a_spline_wall_splits_along_an_offset_curve_at_every_distance() {
+    for distance in [1.0, 3.0, 5.0, 6.0, 9.0] {
+        let mut s = wall_with_an_offset(distance);
+        run(&mut s, "solid.split_face", json!({"faces": [[22, 2, 12]], "body": "W", "sketch": "O"}));
+        assert_eq!(faces_volume(&mut s, "W").0, 2, "{distance}");
+    }
+}
+
+/// A design saved while an offset curve came in pieces, with the split along some of them (#42015):
+/// the pieces' link now makes the whole curve, and the split is along that.
+#[test]
+fn a_saved_split_along_pieces_of_an_offset_curve_takes_the_whole_curve() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-split-pieces-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for picked in [json!(["w3"]), json!(["w1", "w2", "w3"])] {
+        let mut s = wall_with_an_offset(4.0);
+        run(&mut s, "solid.split_face", json!({"faces": [[22, 2, 12]], "body": "W", "sketch": "O", "wires": ["w1"]}));
+        let file = dir.join("wall.json");
+        run(&mut s, "file.save", json!({"path": file, "overwrite": true}));
+        let mut design: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        for feature in design["features"].as_array_mut().unwrap() {
+            if feature["name"] == "O" {
+                let wires = feature["sketch"]["wires"].as_array_mut().unwrap();
+                for id in ["w2", "w3"] {
+                    let mut piece = wires[0].clone();
+                    piece["id"] = json!(id);
+                    wires.push(piece);
+                }
+                feature["sketch"]["counters"]["w"] = json!(3);
+            }
+            if feature["type"] == "split_face" {
+                feature["wires"] = picked.clone();
+            }
+        }
+        std::fs::write(&file, design.to_string()).unwrap();
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": file}));
+        assert_eq!(faces_volume(&mut s, "W").0, 2, "{picked}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
