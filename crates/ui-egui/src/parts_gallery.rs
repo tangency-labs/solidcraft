@@ -574,7 +574,7 @@ mod tests {
 
         let flange = lib.iter().find(|f| f.id == "hex_nut_flange").expect("hex_nut_flange in gallery");
         assert!(in_system(flange, 1) && !in_system(flange, 2));
-        assert_eq!((dialogs_parts::family_name(flange), pill_standard(&flange.standard)), ("Hex flange nut".into(), "ISO 4161".into()));
+        assert_eq!((dialogs_parts::family_name(flange), pill_standard(&flange.standard)), ("Hex flange nut".into(), "ISO 4161"));
         assert_eq!(size_range(flange), "M5 – M20");
         assert_eq!(flange.materials, thin.materials);
         assert_eq!(match_family(flange, "flange nut m8"), Some(Some("M8".into())));
