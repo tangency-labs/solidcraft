@@ -457,12 +457,12 @@ thread_local! {
 
 /// `dir` resolved, if it exists.
 fn canonical(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    canonicalize(dir).ok()
+    one_spelling(dir).ok()
 }
 
 /// `std::fs::canonicalize`, with one spelling for a network share: Windows keeps the server and
 /// the share as they were typed, whatever their case, and compares them exactly.
-fn canonicalize(path: &std::path::Path) -> Result<std::path::PathBuf> {
+fn one_spelling(path: &std::path::Path) -> Result<std::path::PathBuf> {
     std::fs::canonicalize(path).map(one_share_spelling)
 }
 
@@ -702,7 +702,7 @@ impl PathScope {
     pub fn new_reporting(roots: impl IntoIterator<Item = std::path::PathBuf>) -> (PathScope, Vec<RejectedRoot>) {
         let mut out = PathScope::default();
         for r in roots {
-            match canonicalize(&r) {
+            match one_spelling(&r) {
                 Ok(c) => {
                     if !out.roots.contains(&c) {
                         out.roots.push(c);
@@ -1034,7 +1034,7 @@ impl PathScope {
         let mut missing = given.parent()?;
         let existing = loop {
             let here = if missing.as_os_str().is_empty() { std::path::Path::new(".") } else { missing };
-            if let Ok(c) = canonicalize(here) {
+            if let Ok(c) = one_spelling(here) {
                 break c;
             }
             if std::fs::symlink_metadata(here).is_ok() {
@@ -1519,7 +1519,7 @@ pub fn same_file(a: &str, b: &str) -> bool {
         let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none();
         if reachable(a, b)
             && reachable(b, a)
-            && let (Ok(a), Ok(b)) = (canonicalize(a), canonicalize(b))
+            && let (Ok(a), Ok(b)) = (one_spelling(a.as_ref()), one_spelling(b.as_ref()))
         {
             return a == b;
         }
@@ -1564,12 +1564,12 @@ pub fn agent_path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
 /// folder, which must exist; a symlink whose target is missing is refused (writing through it
 /// would land wherever it points).
 fn resolve(path: &std::path::Path) -> Result<std::path::PathBuf> {
-    match canonicalize(path) {
+    match one_spelling(path) {
         Ok(p) => Ok(p),
         Err(e) if e.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return Err(e) };
             let parent = if parent.as_os_str().is_empty() { std::path::Path::new(".") } else { parent };
-            Ok(canonicalize(parent)?.join(name))
+            Ok(one_spelling(parent)?.join(name))
         }
         Err(e) => Err(e),
     }
@@ -1590,7 +1590,7 @@ fn resolve_new(path: &std::path::Path) -> Result<std::path::PathBuf> {
     let mut at = path;
     let mut missing = Vec::new();
     loop {
-        match canonicalize(at) {
+        match one_spelling(at) {
             Ok(root) => return Ok(missing.iter().rev().fold(root, |root, name| root.join(name))),
             Err(error) if error.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(at).is_err() => {
                 let (Some(parent), Some(std::path::Component::Normal(name))) = (at.parent(), at.components().next_back()) else {
