@@ -84,6 +84,7 @@ fn a_curve_off_the_extension_is_said_with_its_gap() {
     let made = run(&mut s, "surface.extend", extend(json!({})));
     let said = made["warning"].as_str().unwrap_or_default();
     assert!(said.contains("does not lie on the extended surface") && said.contains("up to 3 mm"), "{made}");
+    assert!(said.contains("] in the sheet's own frame"), "{made}");
     is(&s, 540.0, "flat");
 }
 

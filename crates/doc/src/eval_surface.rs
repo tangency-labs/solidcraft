@@ -4172,19 +4172,20 @@ fn passes_the_point_by(n: &kernel::ExtendNote) -> Option<String> {
 }
 
 /// What a Surface Extend up to a curve says where its new edge is not that curve: how far they are
-/// apart at the most ([`apart_mm`]) and where, to a thousandth of a mm; nothing of another note.
+/// apart at the most ([`apart_mm`]) and where in the sheet's frame, to a thousandth of a mm;
+/// nothing of another note.
 fn off_the_curve(n: &kernel::ExtendNote) -> Option<String> {
     let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
     match n {
         kernel::ExtendNote::PassesCurveBy { distance, at } => Some(format!(
-            "Surface Extend: the curve does not lie on the extended surface: the new edge is up to {} mm from it, at [{}, {}, {}]. The surface is not bent to reach it, and Stitch at its default tolerance may leave that gap open.",
+            "Surface Extend: the curve does not lie on the extended surface: the new edge is up to {} mm from it, at [{}, {}, {}] in the sheet's own frame. The surface is not bent to reach it, and Stitch at its default tolerance may leave that gap open.",
             apart_mm(*distance),
             mm(at.x),
             mm(at.y),
             mm(at.z)
         )),
         kernel::ExtendNote::RunsPastCurveEnd { distance, at } => Some(format!(
-            "Surface Extend: the curve ends short of the extension's side: the new edge runs on straight past its end by up to {} mm, to [{}, {}, {}].",
+            "Surface Extend: the curve ends short of the extension's side: the new edge runs on straight past its end by up to {} mm, to [{}, {}, {}] in the sheet's own frame.",
             apart_mm(*distance),
             mm(at.x),
             mm(at.y),
