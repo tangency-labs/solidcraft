@@ -6,6 +6,9 @@ use solidcore_record::{brep::Curve, Vec3};
 
 use crate::{Error, Result};
 
+/// Recognise a circular rational spline using the kernel's whole-curve certificate.
+pub use solidcore::eval::circle::spline_circle;
+
 /// A curve's differential geometry at one parameter, in the record's vectors
 /// ([`solidcore::eval::CurveJet`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
