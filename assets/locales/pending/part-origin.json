@@ -3,6 +3,9 @@
     "bom.column.source_version": "Source version",
     "bom.sources": "Source and license",
     "cmd.assembly_sources": "Sources and Licenses",
+    "drawing.paper.heading.library_license": "LICENSE",
+    "drawing.paper.heading.library_source": "SOURCE",
+    "drawing.paper.heading.library_version": "SOURCE VERSION",
     "ui.part_origin.changed": "The linked file has changed since it was inserted from this library.",
     "ui.part_origin.file": "File in the library",
     "ui.part_origin.library": "Library",
@@ -12,12 +15,16 @@
   },
   "en-GB": {
     "bom.sources": "Source and licence",
-    "cmd.assembly_sources": "Sources and Licences"
+    "cmd.assembly_sources": "Sources and Licences",
+    "drawing.paper.heading.library_license": "LICENCE"
   },
   "ar": {
     "bom.column.source_version": "إصدار المصدر",
     "bom.sources": "المصدر والترخيص",
     "cmd.assembly_sources": "المصادر والتراخيص",
+    "drawing.paper.heading.library_license": "الترخيص",
+    "drawing.paper.heading.library_source": "المصدر",
+    "drawing.paper.heading.library_version": "إصدار المصدر",
     "ui.part_origin.changed": "تغيّر الملف المرتبط منذ إدراجه من هذه المكتبة.",
     "ui.part_origin.file": "الملف في المكتبة",
     "ui.part_origin.library": "المكتبة",
@@ -25,10 +32,38 @@
     "ui.part_origin.repository": "المستودع",
     "ui.part_origin.title": "المصدر"
   },
+  "bg": {
+    "drawing.paper.heading.library_license": "ЛИЦЕНЗ",
+    "drawing.paper.heading.library_source": "ИЗТОЧНИК",
+    "drawing.paper.heading.library_version": "ВЕРСИЯ НА ИЗТОЧНИКА"
+  },
+  "bs": {
+    "drawing.paper.heading.library_license": "LICENCA",
+    "drawing.paper.heading.library_source": "IZVOR",
+    "drawing.paper.heading.library_version": "VERZIJA IZVORA"
+  },
+  "ca": {
+    "drawing.paper.heading.library_license": "LLICÈNCIA",
+    "drawing.paper.heading.library_source": "ORIGEN",
+    "drawing.paper.heading.library_version": "VERSIÓ DE L'ORIGEN"
+  },
+  "cs": {
+    "drawing.paper.heading.library_license": "LICENCE",
+    "drawing.paper.heading.library_source": "ZDROJ",
+    "drawing.paper.heading.library_version": "VERZE ZDROJE"
+  },
+  "da": {
+    "drawing.paper.heading.library_license": "LICENS",
+    "drawing.paper.heading.library_source": "KILDE",
+    "drawing.paper.heading.library_version": "KILDEVERSION"
+  },
   "de": {
     "bom.column.source_version": "Quellversion",
     "bom.sources": "Quelle und Lizenz",
     "cmd.assembly_sources": "Quellen und Lizenzen",
+    "drawing.paper.heading.library_license": "LIZENZ",
+    "drawing.paper.heading.library_source": "QUELLE",
+    "drawing.paper.heading.library_version": "QUELLVERSION",
     "ui.part_origin.changed": "Die verknüpfte Datei wurde geändert, seit sie aus dieser Bibliothek eingefügt wurde.",
     "ui.part_origin.file": "Datei in der Bibliothek",
     "ui.part_origin.library": "Bibliothek",
@@ -36,10 +71,48 @@
     "ui.part_origin.repository": "Repository",
     "ui.part_origin.title": "Quelle"
   },
+  "el": {
+    "drawing.paper.heading.library_license": "ΑΔΕΙΑ ΧΡΗΣΗΣ",
+    "drawing.paper.heading.library_source": "ΠΗΓΗ",
+    "drawing.paper.heading.library_version": "ΕΚΔΟΣΗ ΠΗΓΗΣ"
+  },
+  "es": {
+    "drawing.paper.heading.library_license": "LICENCIA",
+    "drawing.paper.heading.library_source": "ORIGEN",
+    "drawing.paper.heading.library_version": "VERSIÓN DEL ORIGEN"
+  },
+  "eu": {
+    "drawing.paper.heading.library_license": "LIZENTZIA",
+    "drawing.paper.heading.library_source": "ITURBURUA",
+    "drawing.paper.heading.library_version": "ITURBURUAREN BERTSIOA"
+  },
+  "fa": {
+    "drawing.paper.heading.library_license": "مجوز",
+    "drawing.paper.heading.library_source": "منبع",
+    "drawing.paper.heading.library_version": "نسخهٔ منبع"
+  },
+  "fi": {
+    "drawing.paper.heading.library_license": "LISENSSI",
+    "drawing.paper.heading.library_source": "LÄHDE",
+    "drawing.paper.heading.library_version": "LÄHTEEN VERSIO"
+  },
+  "fr": {
+    "drawing.paper.heading.library_license": "LICENCE",
+    "drawing.paper.heading.library_source": "SOURCE",
+    "drawing.paper.heading.library_version": "VERSION DE LA SOURCE"
+  },
+  "gl": {
+    "drawing.paper.heading.library_license": "LICENZA",
+    "drawing.paper.heading.library_source": "ORIXE",
+    "drawing.paper.heading.library_version": "VERSIÓN DA ORIXE"
+  },
   "he": {
     "bom.column.source_version": "גרסת המקור",
     "bom.sources": "מקור ורישיון",
     "cmd.assembly_sources": "מקורות ורישיונות",
+    "drawing.paper.heading.library_license": "רישיון",
+    "drawing.paper.heading.library_source": "מקור",
+    "drawing.paper.heading.library_version": "גרסת המקור",
     "ui.part_origin.changed": "הקובץ המקושר השתנה מאז שהוכנס מהספרייה הזאת.",
     "ui.part_origin.file": "הקובץ בספרייה",
     "ui.part_origin.library": "ספרייה",
@@ -47,10 +120,38 @@
     "ui.part_origin.repository": "מאגר",
     "ui.part_origin.title": "מקור"
   },
+  "hi": {
+    "drawing.paper.heading.library_license": "लाइसेंस",
+    "drawing.paper.heading.library_source": "स्रोत",
+    "drawing.paper.heading.library_version": "स्रोत संस्करण"
+  },
+  "hr": {
+    "drawing.paper.heading.library_license": "LICENCA",
+    "drawing.paper.heading.library_source": "IZVOR",
+    "drawing.paper.heading.library_version": "VERZIJA IZVORA"
+  },
+  "hu": {
+    "drawing.paper.heading.library_license": "LICENC",
+    "drawing.paper.heading.library_source": "FORRÁS",
+    "drawing.paper.heading.library_version": "FORRÁS VERZIÓJA"
+  },
+  "id": {
+    "drawing.paper.heading.library_license": "LISENSI",
+    "drawing.paper.heading.library_source": "SUMBER",
+    "drawing.paper.heading.library_version": "VERSI SUMBER"
+  },
+  "it": {
+    "drawing.paper.heading.library_license": "LICENZA",
+    "drawing.paper.heading.library_source": "ORIGINE",
+    "drawing.paper.heading.library_version": "VERSIONE DELL'ORIGINE"
+  },
   "ja": {
     "bom.column.source_version": "入手元のバージョン",
     "bom.sources": "入手元とライセンス",
     "cmd.assembly_sources": "入手元とライセンスの一覧",
+    "drawing.paper.heading.library_license": "ライセンス",
+    "drawing.paper.heading.library_source": "入手元",
+    "drawing.paper.heading.library_version": "入手元のバージョン",
     "ui.part_origin.changed": "リンク先のファイルは、このライブラリから挿入した後に変更されています。",
     "ui.part_origin.file": "ライブラリ内のファイル",
     "ui.part_origin.library": "ライブラリ",
@@ -58,10 +159,18 @@
     "ui.part_origin.repository": "リポジトリ",
     "ui.part_origin.title": "入手元"
   },
+  "ka": {
+    "drawing.paper.heading.library_license": "ლიცენზია",
+    "drawing.paper.heading.library_source": "წყარო",
+    "drawing.paper.heading.library_version": "წყაროს ვერსია"
+  },
   "ko": {
     "bom.column.source_version": "출처 버전",
     "bom.sources": "출처 및 라이선스",
     "cmd.assembly_sources": "출처 및 라이선스 목록",
+    "drawing.paper.heading.library_license": "라이선스",
+    "drawing.paper.heading.library_source": "출처",
+    "drawing.paper.heading.library_version": "출처 버전",
     "ui.part_origin.changed": "이 라이브러리에서 삽입한 후 링크된 파일이 변경되었습니다.",
     "ui.part_origin.file": "라이브러리 안의 파일",
     "ui.part_origin.library": "라이브러리",
@@ -69,10 +178,88 @@
     "ui.part_origin.repository": "저장소",
     "ui.part_origin.title": "출처"
   },
+  "lo": {
+    "drawing.paper.heading.library_license": "ໃບອະນຸຍາດ",
+    "drawing.paper.heading.library_source": "ແຫຼ່ງທີ່ມາ",
+    "drawing.paper.heading.library_version": "ເວີຊັນຂອງແຫຼ່ງທີ່ມາ"
+  },
+  "lv": {
+    "drawing.paper.heading.library_license": "LICENCE",
+    "drawing.paper.heading.library_source": "AVOTS",
+    "drawing.paper.heading.library_version": "AVOTA VERSIJA"
+  },
+  "ms": {
+    "drawing.paper.heading.library_license": "LESEN",
+    "drawing.paper.heading.library_source": "SUMBER",
+    "drawing.paper.heading.library_version": "VERSI SUMBER"
+  },
+  "nb": {
+    "drawing.paper.heading.library_license": "LISENS",
+    "drawing.paper.heading.library_source": "KILDE",
+    "drawing.paper.heading.library_version": "KILDEVERSJON"
+  },
+  "nl": {
+    "drawing.paper.heading.library_license": "LICENTIE",
+    "drawing.paper.heading.library_source": "BRON",
+    "drawing.paper.heading.library_version": "BRONVERSIE"
+  },
+  "pl": {
+    "drawing.paper.heading.library_license": "LICENCJA",
+    "drawing.paper.heading.library_source": "ŹRÓDŁO",
+    "drawing.paper.heading.library_version": "WERSJA ŹRÓDŁA"
+  },
+  "pt-BR": {
+    "drawing.paper.heading.library_license": "LICENÇA",
+    "drawing.paper.heading.library_source": "ORIGEM",
+    "drawing.paper.heading.library_version": "VERSÃO DA ORIGEM"
+  },
+  "pt-PT": {
+    "drawing.paper.heading.library_license": "LICENÇA",
+    "drawing.paper.heading.library_source": "ORIGEM",
+    "drawing.paper.heading.library_version": "VERSÃO DA ORIGEM"
+  },
+  "ro": {
+    "drawing.paper.heading.library_license": "LICENȚĂ",
+    "drawing.paper.heading.library_source": "SURSĂ",
+    "drawing.paper.heading.library_version": "VERSIUNEA SURSEI"
+  },
+  "ru": {
+    "drawing.paper.heading.library_license": "ЛИЦЕНЗИЯ",
+    "drawing.paper.heading.library_source": "ИСТОЧНИК",
+    "drawing.paper.heading.library_version": "ВЕРСИЯ ИСТОЧНИКА"
+  },
+  "sk": {
+    "drawing.paper.heading.library_license": "LICENCIA",
+    "drawing.paper.heading.library_source": "ZDROJ",
+    "drawing.paper.heading.library_version": "VERZIA ZDROJA"
+  },
+  "sr": {
+    "drawing.paper.heading.library_license": "ЛИЦЕНЦА",
+    "drawing.paper.heading.library_source": "ИЗВОР",
+    "drawing.paper.heading.library_version": "ВЕРЗИЈА ИЗВОРА"
+  },
+  "sv": {
+    "drawing.paper.heading.library_license": "LICENS",
+    "drawing.paper.heading.library_source": "KÄLLA",
+    "drawing.paper.heading.library_version": "KÄLLVERSION"
+  },
+  "tr": {
+    "drawing.paper.heading.library_license": "LİSANS",
+    "drawing.paper.heading.library_source": "KAYNAK",
+    "drawing.paper.heading.library_version": "KAYNAK SÜRÜMÜ"
+  },
+  "uk": {
+    "drawing.paper.heading.library_license": "ЛІЦЕНЗІЯ",
+    "drawing.paper.heading.library_source": "ДЖЕРЕЛО",
+    "drawing.paper.heading.library_version": "ВЕРСІЯ ДЖЕРЕЛА"
+  },
   "vi": {
     "bom.column.source_version": "Phiên bản nguồn",
     "bom.sources": "Nguồn và giấy phép",
     "cmd.assembly_sources": "Các nguồn và giấy phép",
+    "drawing.paper.heading.library_license": "GIẤY PHÉP BẢN QUYỀN",
+    "drawing.paper.heading.library_source": "NGUỒN",
+    "drawing.paper.heading.library_version": "PHIÊN BẢN NGUỒN",
     "ui.part_origin.changed": "Tệp liên kết đã thay đổi kể từ khi được chèn từ thư viện này.",
     "ui.part_origin.file": "Tệp trong thư viện",
     "ui.part_origin.library": "Thư viện",
@@ -84,11 +271,19 @@
     "bom.column.source_version": "来源版本",
     "bom.sources": "来源和许可证",
     "cmd.assembly_sources": "来源与许可证列表",
+    "drawing.paper.heading.library_license": "许可证",
+    "drawing.paper.heading.library_source": "来源",
+    "drawing.paper.heading.library_version": "来源版本",
     "ui.part_origin.changed": "自从此库插入后，链接的文件已更改。",
     "ui.part_origin.file": "库中的文件",
     "ui.part_origin.library": "库",
     "ui.part_origin.release": "发布版本",
     "ui.part_origin.repository": "仓库",
     "ui.part_origin.title": "来源"
+  },
+  "zh-TW": {
+    "drawing.paper.heading.library_license": "認可證",
+    "drawing.paper.heading.library_source": "來源",
+    "drawing.paper.heading.library_version": "來源版本"
   }
 }
