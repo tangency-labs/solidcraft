@@ -1845,6 +1845,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !numbered(n)).cloned().collect();
         for n in names.iter_mut().filter(|n| !n.is_empty() && numbered(n)) {
             let free = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+            if free.chars().count() > super::browser::MAX_BODY_NAME {
+                return Err(EngineError::Other(format!(
+                    "body name `{n}` is kept for another body of the history, and with a number it is longer than {} characters; choose a shorter name",
+                    super::browser::MAX_BODY_NAME
+                )));
+            }
             if gone.contains(n) {
                 renumbered
                     .push(format!("`{n}` still keeps the material or other settings of a body that is gone, so the new body is called `{free}`"));

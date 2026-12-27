@@ -7538,6 +7538,24 @@ fn a_new_body_is_numbered_while_the_body_that_is_gone_can_not_move_aside() {
     }
 }
 
+/// A name that has no room for a number is refused, and the design stays as it was.
+#[test]
+fn a_new_body_is_refused_when_its_numbered_name_would_be_too_long() {
+    let mut s = Session::default();
+    let long = "R".repeat(128);
+    small_box(&mut s, &long, 0.0);
+    steel_without_mass(&mut s, &long);
+    run(&mut s, "solid.remove", json!({"bodies": [&long]}));
+    let before = s.doc.clone();
+    let size = json!({"length": 15, "width": 10, "height": 4, "operation": "new", "body_name": &long});
+    let e = s.execute("solid.box", &size).unwrap_err().to_string();
+    assert!(e.contains("choose a shorter name"), "{e}");
+    assert_eq!(*s.doc, *before);
+    // A shorter one is given as asked.
+    let fits = "R".repeat(100);
+    assert_eq!(small_box(&mut s, &fits, 60.0)["created_bodies"], json!([fits]));
+}
+
 /// A script that makes a tool of the same name again and again, gives it a material and joins it
 /// goes on working: each step finds the new body by the name it was given.
 #[test]
