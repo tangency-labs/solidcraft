@@ -148,6 +148,8 @@ syntect = { version = "5.3", default-features = false }
 sys-locale = "0.3.2"
 tempfile = "3.27"
 thiserror = "2.0"
+# SolidCraft: monochrome glyph outline rasterization in epaint without pulling vello_cpu/fearless_simd on wasm32.
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 tokio = "1.54"
 toml = { version = "1.2", default-features = false }
 type-map = "0.5.1"
@@ -156,10 +158,10 @@ unicode-general-category = "1.1"
 unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
 unicode-script = "0.5.9"
 unicode-segmentation = "1.13"
+# SolidCraft: drop unused f32_pipeline (epaint constructs OptimizeSpeed u8_pipeline only).
 vello_cpu = { version = "0.4.0", default-features = false, features = [
   "std",
   "u8_pipeline",
-  "f32_pipeline",
 ] }
 wasm-bindgen = "0.2.126" # Keep wasm-bindgen version in sync in: setup_web.sh, Cargo.toml, Cargo.lock, rust.yml. Don't update this spuriously, because of https://github.com/rerun-io/rerun/issues/8766
 wasm-bindgen-futures = "0.4.76"

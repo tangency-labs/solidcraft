@@ -1627,6 +1627,7 @@ dependencies = [
  "similar-asserts",
  "skrifa",
  "smallvec",
+ "tiny-skia 0.12.0",
  "unicode-general-category",
  "unicode-properties",
  "unicode-segmentation",

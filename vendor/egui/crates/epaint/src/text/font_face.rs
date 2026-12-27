@@ -7,6 +7,8 @@ use ecolor::Color32;
 use emath::{GuiRounding as _, OrderedFloat, vec2};
 use self_cell::self_cell;
 use skrifa::{GlyphId, MetadataProvider as _};
+// SolidCraft: only pull vello_cpu when color_fonts is enabled; monochrome outlines use tiny-skia.
+#[cfg(feature = "color_fonts")]
 use vello_cpu::{color, kurbo};
 
 use crate::{
@@ -122,12 +124,90 @@ impl FontCell {
             _ => {}
         }
 
-        let mut path = kurbo::BezPath::new();
-        let mut pen = VelloPen {
-            path: &mut path,
-            x_offset: bin.as_float() as f64,
-        };
+        #[cfg(feature = "color_fonts")]
+        {
+            let mut path = kurbo::BezPath::new();
+            let mut pen = VelloPen {
+                path: &mut path,
+                x_offset: bin.as_float() as f64,
+            };
 
+            self.draw_outline(metrics, glyph_id, location, hinting_target, &mut pen)?;
+
+            let bounds = path.control_box().expand();
+            let width = bounds.width() as u16;
+            let height = bounds.height() as u16;
+            if width == 0 || height == 0 {
+                return None;
+            }
+
+            let mut ctx = vello_cpu::RenderContext::new_with(width, height, render_settings());
+            ctx.set_transform(kurbo::Affine::translate((-bounds.x0, -bounds.y0)));
+            ctx.set_paint(color::OpaqueColor::<color::Srgb>::WHITE);
+            ctx.fill_path(&path);
+            let mut dest = vello_cpu::Pixmap::new(width, height);
+            let mut resources = vello_cpu::Resources::new();
+            ctx.flush();
+            ctx.render(&mut dest, &mut resources);
+
+            let pixels = dest
+                .data_as_u8_slice()
+                .chunks_exact(4)
+                .map(|px| Color32::from_rgba_premultiplied(px[0], px[1], px[2], px[3]))
+                .collect();
+            let image = ColorImage::new([width as usize, height as usize], pixels);
+
+            Some(GlyphBitmap {
+                image,
+                offset_px: vec2(bounds.x0 as f32, bounds.y0 as f32),
+                is_color: false,
+            })
+        }
+
+        // SolidCraft: rasterize monochrome glyph outlines directly with tiny-skia when
+        // `color_fonts` is disabled so wasm32 builds do not link vello_cpu/fearless_simd.
+        #[cfg(not(feature = "color_fonts"))]
+        {
+            let mut pen = SkiaPen::new(bin.as_float());
+            self.draw_outline(metrics, glyph_id, location, hinting_target, &mut pen)?;
+
+            let (x0, y0, width, height) = pen.expanded_bounds()?;
+            let path = pen.builder.finish()?;
+            let mut pixmap = tiny_skia::Pixmap::new(width as u32, height as u32)?;
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color(tiny_skia::Color::WHITE);
+            paint.anti_alias = true;
+            pixmap.fill_path(
+                &path,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                tiny_skia::Transform::from_translate(-x0, -y0),
+                None,
+            );
+
+            let pixels = pixmap
+                .data()
+                .chunks_exact(4)
+                .map(|px| Color32::from_rgba_premultiplied(px[0], px[1], px[2], px[3]))
+                .collect();
+            let image = ColorImage::new([width as usize, height as usize], pixels);
+
+            Some(GlyphBitmap {
+                image,
+                offset_px: vec2(x0, y0),
+                is_color: false,
+            })
+        }
+    }
+
+    fn draw_outline<P: skrifa::outline::OutlinePen>(
+        &mut self,
+        metrics: &StyledMetrics,
+        glyph_id: GlyphId,
+        location: skrifa::instance::LocationRef<'_>,
+        hinting_target: skrifa::outline::Target,
+        pen: &mut P,
+    ) -> Option<()> {
         self.with_dependent_mut(|_, font_data| {
             let outline = font_data.outline_glyphs.get(glyph_id)?;
 
@@ -146,45 +226,16 @@ impl FontCell {
                         .ok()?;
                 }
                 let draw_settings = skrifa::outline::DrawSettings::hinted(instance, false);
-                outline.draw(draw_settings, &mut pen).ok()?;
+                outline.draw(draw_settings, pen).ok()?;
             } else {
                 let draw_settings = skrifa::outline::DrawSettings::unhinted(
                     skrifa::instance::Size::new(metrics.scale),
                     location,
                 );
-                outline.draw(draw_settings, &mut pen).ok()?;
+                outline.draw(draw_settings, pen).ok()?;
             }
 
             Some(())
-        })?;
-
-        let bounds = path.control_box().expand();
-        let width = bounds.width() as u16;
-        let height = bounds.height() as u16;
-        if width == 0 || height == 0 {
-            return None;
-        }
-
-        let mut ctx = vello_cpu::RenderContext::new_with(width, height, render_settings());
-        ctx.set_transform(kurbo::Affine::translate((-bounds.x0, -bounds.y0)));
-        ctx.set_paint(color::OpaqueColor::<color::Srgb>::WHITE);
-        ctx.fill_path(&path);
-        let mut dest = vello_cpu::Pixmap::new(width, height);
-        let mut resources = vello_cpu::Resources::new();
-        ctx.flush();
-        ctx.render(&mut dest, &mut resources);
-
-        let pixels = dest
-            .data_as_u8_slice()
-            .chunks_exact(4)
-            .map(|px| Color32::from_rgba_premultiplied(px[0], px[1], px[2], px[3]))
-            .collect();
-        let image = ColorImage::new([width as usize, height as usize], pixels);
-
-        Some(GlyphBitmap {
-            image,
-            offset_px: vec2(bounds.x0 as f32, bounds.y0 as f32),
-            is_color: false,
         })
     }
 
@@ -359,11 +410,13 @@ fn same_location(
 }
 
 /// Collects a `skrifa` glyph outline into a `kurbo` path, flipping Y to point down.
+#[cfg(feature = "color_fonts")]
 struct VelloPen<'a> {
     path: &'a mut kurbo::BezPath,
     x_offset: f64,
 }
 
+#[cfg(feature = "color_fonts")]
 impl skrifa::outline::OutlinePen for VelloPen<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
         self.path.move_to((x as f64 + self.x_offset, -y as f64));
@@ -390,6 +443,103 @@ impl skrifa::outline::OutlinePen for VelloPen<'_> {
 
     fn close(&mut self) {
         self.path.close_path();
+    }
+}
+
+/// SolidCraft: collects a `skrifa` glyph outline into a `tiny_skia::PathBuilder` while
+/// tracking the integer-expanded control-point bounding box.
+#[cfg(not(feature = "color_fonts"))]
+struct SkiaPen {
+    builder: tiny_skia::PathBuilder,
+    x_offset: f32,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+#[cfg(not(feature = "color_fonts"))]
+impl SkiaPen {
+    fn new(x_offset: f32) -> Self {
+        Self {
+            builder: tiny_skia::PathBuilder::new(),
+            x_offset,
+            min_x: f32::INFINITY,
+            min_y: f32::INFINITY,
+            max_x: f32::NEG_INFINITY,
+            max_y: f32::NEG_INFINITY,
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, x: f32, y: f32) {
+        self.min_x = self.min_x.min(x);
+        self.min_y = self.min_y.min(y);
+        self.max_x = self.max_x.max(x);
+        self.max_y = self.max_y.max(y);
+    }
+
+    fn expanded_bounds(&self) -> Option<(f32, f32, u16, u16)> {
+        if !(self.min_x.is_finite()
+            && self.min_y.is_finite()
+            && self.max_x.is_finite()
+            && self.max_y.is_finite())
+        {
+            return None;
+        }
+        let x0 = self.min_x.floor();
+        let y0 = self.min_y.floor();
+        let x1 = self.max_x.ceil();
+        let y1 = self.max_y.ceil();
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if !(w > 0.0 && h > 0.0 && w <= u16::MAX as f32 && h <= u16::MAX as f32) {
+            return None;
+        }
+        let width = w as u16;
+        let height = h as u16;
+        Some((x0, y0, width, height))
+    }
+}
+
+#[cfg(not(feature = "color_fonts"))]
+impl skrifa::outline::OutlinePen for SkiaPen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        let (x, y) = (x + self.x_offset, -y);
+        self.record(x, y);
+        self.builder.move_to(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        let (x, y) = (x + self.x_offset, -y);
+        self.record(x, y);
+        self.builder.line_to(x, y);
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        let (cx0, cy0, x, y) = (cx0 + self.x_offset, -cy0, x + self.x_offset, -y);
+        self.record(cx0, cy0);
+        self.record(x, y);
+        self.builder.quad_to(cx0, cy0, x, y);
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        let (cx0, cy0, cx1, cy1, x, y) = (
+            cx0 + self.x_offset,
+            -cy0,
+            cx1 + self.x_offset,
+            -cy1,
+            x + self.x_offset,
+            -y,
+        );
+        self.record(cx0, cy0);
+        self.record(cx1, cy1);
+        self.record(x, y);
+        self.builder.cubic_to(cx0, cy0, cx1, cy1, x, y);
+    }
+
+    fn close(&mut self) {
+        self.builder.close();
     }
 }
 
@@ -738,6 +888,7 @@ pub(crate) struct ShapedGlyph {
 /// If another crate enables the `multithreading` feature of `vello_cpu`,
 /// [`vello_cpu::RenderContext::new`] creates a new thread pool for every glyph,
 /// which is very slow.
+#[cfg(feature = "color_fonts")]
 fn render_settings() -> vello_cpu::RenderSettings {
     vello_cpu::RenderSettings {
         num_threads: 0,

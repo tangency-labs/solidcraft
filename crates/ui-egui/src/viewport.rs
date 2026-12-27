@@ -11841,10 +11841,11 @@ fn patch_edges<'a>(m: &'a solidcraft_engine::geom::Mesh, patch: &'a [usize]) -> 
 
 /// The highlight scene: origin widget, construction planes, selection and hover.
 pub(crate) fn build_highlight(app: &SolveApp) -> GpuScene {
-    build_highlight_with_projection(app, &shown_route_lines(app), || display_proj(app))
+    build_highlight_with_projection(app, &shown_route_lines(app), None)
 }
 
-fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)], projection: impl FnOnce() -> Proj) -> GpuScene {
+#[inline(never)]
+fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)], projection: Option<Proj>) -> GpuScene {
     let began = crate::now_ms();
     let t = Tokens::get();
     // The model scene's stable palette slots first: whole faded or see-through bodies are drawn
@@ -12025,7 +12026,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // axis inside a body stays visible to pick (#28555).
         let axes_through = through || app.picking_axis();
         let axes: Vec<_> = origin_axes(app).into_iter().chain(hidden_axis).collect();
-        let across = (app.preferences.origin_axes_across_view && !axes.is_empty()).then(projection);
+        let across = (app.preferences.origin_axes_across_view && !axes.is_empty()).then(|| projection.unwrap_or_else(|| display_proj(app)));
         for (name, dir) in axes {
             let col = match name {
                 "X" => t.axis_x,
@@ -13867,7 +13868,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let routes = shown_route_lines(app);
         let hk = highlight_key_with_projection_and_scene(app, key, &routes, || proj);
         if hk != app.viewport.hl_key {
-            let hl = build_highlight_with_projection(app, &routes, || proj);
+            let hl = build_highlight_with_projection(app, &routes, Some(proj));
             app.viewport.hover_body = hl.hover_body.clone();
             if let Ok(mut slot) = app.viewport.hl_slot.lock() {
                 *slot = Some(hl);

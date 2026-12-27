@@ -177,6 +177,13 @@ impl CollapsingState {
         ui: &mut Ui,
         add_body: impl FnOnce(&mut Ui) -> R,
     ) -> Option<InnerResponse<R>> {
+        let (mut child_ui, clipped_child_height) = self.begin_body_unindented(ui)?;
+        let ret = add_body(&mut child_ui);
+        Some(self.end_body_unindented(ui, child_ui, clipped_child_height, ret))
+    }
+
+    #[inline(never)]
+    fn begin_body_unindented(&mut self, ui: &mut Ui) -> Option<(Ui, Option<f32>)> {
         let openness = self.openness(ui.ctx());
 
         let builder = UiBuilder::new()
@@ -201,42 +208,66 @@ impl CollapsingState {
                 ui.add_space(clipped_child_height); // animate the spacing!
             }
 
-            Some(ui.scope_builder(builder, |child_ui| {
-                let clipped_child_height = clipped_child_height.at_least(0.0);
-
-                {
-                    let mut clip_rect = child_ui.clip_rect();
-                    clip_rect.max.y = f32::min(
-                        clip_rect.max.y,
-                        child_ui.max_rect().top() + clipped_child_height,
-                    );
-                    child_ui.set_clip_rect(clip_rect);
-                }
-
-                let ret = add_body(child_ui);
-
-                let mut min_rect = child_ui.min_rect();
-                self.state.open_height = Some(min_rect.height());
-                if child_ui.should_close() {
-                    self.state.open = false;
-                }
-                self.store(child_ui.ctx()); // remember the height
-
-                // Pretend children took up at most `clipped_child_height` space:
-                min_rect.max.y = f32::min(min_rect.max.y, min_rect.top() + clipped_child_height);
-                child_ui.force_set_min_rect(min_rect);
-                ret
-            }))
+            let mut child_ui = ui.new_child(builder);
+            let clipped_child_height = clipped_child_height.at_least(0.0);
+            {
+                let mut clip_rect = child_ui.clip_rect();
+                clip_rect.max.y = f32::min(
+                    clip_rect.max.y,
+                    child_ui.max_rect().top() + clipped_child_height,
+                );
+                child_ui.set_clip_rect(clip_rect);
+            }
+            Some((child_ui, Some(clipped_child_height)))
         } else {
-            let ret_response = ui.scope_builder(builder, add_body);
-            if ret_response.response.should_close() {
+            Some((ui.new_child(builder), None))
+        }
+    }
+
+    #[inline(never)]
+    fn end_body_unindented_void(
+        &mut self,
+        ui: &mut Ui,
+        mut child_ui: Ui,
+        clipped_child_height: Option<f32>,
+    ) -> Response {
+        if let Some(clipped_child_height) = clipped_child_height {
+            let mut min_rect = child_ui.min_rect();
+            self.state.open_height = Some(min_rect.height());
+            if child_ui.should_close() {
                 self.state.open = false;
             }
-            let full_size = ret_response.response.rect.size();
+            self.store(child_ui.ctx()); // remember the height
+
+            // Pretend children took up at most `clipped_child_height` space:
+            min_rect.max.y = f32::min(min_rect.max.y, min_rect.top() + clipped_child_height);
+            child_ui.force_set_min_rect(min_rect);
+
+            ui.allocate_rect(child_ui.min_rect(), Sense::hover());
+            child_ui.response()
+        } else {
+            ui.allocate_rect(child_ui.min_rect(), Sense::hover());
+            let response = child_ui.response();
+            if response.should_close() {
+                self.state.open = false;
+            }
+            let full_size = response.rect.size();
             self.state.open_height = Some(full_size.y);
             self.store(ui.ctx()); // remember the height
-            Some(ret_response)
+            response
         }
+    }
+
+    #[inline]
+    fn end_body_unindented<R>(
+        &mut self,
+        ui: &mut Ui,
+        child_ui: Ui,
+        clipped_child_height: Option<f32>,
+        inner: R,
+    ) -> InnerResponse<R> {
+        let response = self.end_body_unindented_void(ui, child_ui, clipped_child_height);
+        InnerResponse::new(inner, response)
     }
 
     /// Paint this [`CollapsingState`]'s toggle button. Takes an [`IconPainter`] as the icon.
@@ -667,7 +698,7 @@ impl CollapsingHeader<'_> {
         ui: &mut Ui,
         add_body: impl FnOnce(&mut Ui) -> R,
     ) -> CollapsingResponse<R> {
-        self.show_dyn(ui, Box::new(add_body), true)
+        self.show_inner(ui, add_body, true)
     }
 
     #[inline]
@@ -676,13 +707,13 @@ impl CollapsingHeader<'_> {
         ui: &mut Ui,
         add_body: impl FnOnce(&mut Ui) -> R,
     ) -> CollapsingResponse<R> {
-        self.show_dyn(ui, Box::new(add_body), false)
+        self.show_inner(ui, add_body, false)
     }
 
-    fn show_dyn<'c, R>(
+    fn show_inner<R>(
         self,
         ui: &mut Ui,
-        add_body: Box<dyn FnOnce(&mut Ui) -> R + 'c>,
+        add_body: impl FnOnce(&mut Ui) -> R,
         indented: bool,
     ) -> CollapsingResponse<R> {
         // Make sure body is bellow header,

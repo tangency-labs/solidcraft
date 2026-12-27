@@ -409,6 +409,7 @@ impl Frame {
     /// Usually you want to use [`Self::show`] instead.
     ///
     /// See docs for [`Frame`] for an example.
+    #[inline(never)]
     pub fn begin(self, ui: &mut Ui) -> Prepared {
         let where_to_put_background = ui.painter().add(Shape::Noop);
         let outer_rect_bounds = ui.available_rect_before_wrap();
@@ -435,8 +436,12 @@ impl Frame {
     /// Show the given ui surrounded by this frame.
     ///
     /// The returned [`InnerResponse::response`] will have the rect of the entire frame, including margins.
+    #[inline]
     pub fn show<R>(self, ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
-        self.show_dyn(ui, Box::new(add_contents))
+        let mut prepared = self.begin(ui);
+        let ret = add_contents(&mut prepared.content_ui);
+        let response = prepared.end(ui);
+        InnerResponse::new(ret, response)
     }
 
     /// Show using dynamic dispatch.
@@ -447,10 +452,7 @@ impl Frame {
         ui: &mut Ui,
         add_contents: Box<dyn FnOnce(&mut Ui) -> R + 'c>,
     ) -> InnerResponse<R> {
-        let mut prepared = self.begin(ui);
-        let ret = add_contents(&mut prepared.content_ui);
-        let response = prepared.end(ui);
-        InnerResponse::new(ret, response)
+        self.show(ui, add_contents)
     }
 
     /// Paint this frame as a shape.
@@ -517,6 +519,7 @@ impl Prepared {
     /// Convenience for calling [`Self::allocate_space`] and [`Self::paint`].
     ///
     /// Returns the outer rect, i.e. including the outer margin.
+    #[inline(never)]
     pub fn end(self, ui: &mut Ui) -> Response {
         self.paint(ui);
         self.allocate_space(ui)
