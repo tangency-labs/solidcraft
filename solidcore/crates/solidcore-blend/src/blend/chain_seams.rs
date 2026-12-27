@@ -46,6 +46,7 @@
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
 //! | [`seams_back`]            | the turned seams put back once the blend has built         |
 //! | [`analytic_seam_in_gap`]  | a cylinder, cone, sphere, torus or other surface of revolution turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
+//! | [`analytic_seam_in_clear_gap`] | the same, only where the seam clears the edges' ends on both sides |
 //! | [`spline_seam_in_gap`]    | a closed B-spline's or extrusion's, by the chain's trim curves' certified boxes ([`spline_seam_at`]); for `seam_pieces` |
 //!
 //! The Roll-over's second pass (`blend_corner::rollover::chain_off_seams`, #19505) and the
@@ -506,8 +507,8 @@ fn chain_seam_turns(
         let Some(tol) = window_tolerance(b, &on)? else {
             continue;
         };
-        let Some((turned, _)) = seam_in_gap(k, b, f, &on, tol, stored_arc)?
-            .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
+        let Some((turned, _, _)) = seam_in_gap(k, b, f, &on, tol, stored_arc)?
+            .filter(|&(_, by, _)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
         else {
             continue;
         };
@@ -663,13 +664,33 @@ pub fn analytic_seam_in_gap(
     arcs: &[EdgeId],
     tol: f64,
 ) -> Result<Option<(Surface, f64)>> {
-    seam_in_gap(k, b, f, arcs, tol, step_arc)
+    Ok(seam_in_gap(k, b, f, arcs, tol, step_arc)?.map(|(surface, by, _)| (surface, by)))
+}
+
+/// [`analytic_seam_in_gap`]'s surface where the gap is wider than twice the angular tolerance, so
+/// that the seam clears the arc ends on both sides by that tolerance. `None` also where it is
+/// not: arcs that together go all the way round leave a gap of a rounding's width where they
+/// join, and a seam there would end at that joint.
+///
+/// # Errors
+/// As [`analytic_seam_in_gap`].
+pub fn analytic_seam_in_clear_gap(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    arcs: &[EdgeId],
+    tol: f64,
+) -> Result<Option<Surface>> {
+    let min_gap = 2.0 * k.tolerances.ang_tol_deg;
+    Ok(seam_in_gap(k, b, f, arcs, tol, step_arc)?
+        .filter(|&(_, _, gap)| gap > min_gap)
+        .map(|(surface, _, _)| surface))
 }
 
 /// A chain edge's curve and STEP interval, read with a tolerance ([`step_arc`], [`stored_arc`]).
 type ArcReader = fn(&Kernel, &Brep, EdgeId, f64) -> Result<(Curve, Extent1d)>;
 
-/// [`analytic_seam_in_gap`] with each arc read by `read`.
+/// [`analytic_seam_in_gap`] with each arc read by `read`, and the gap's width in degrees.
 fn seam_in_gap(
     k: &Kernel,
     b: &Brep,
@@ -677,7 +698,7 @@ fn seam_in_gap(
     arcs: &[EdgeId],
     tol: f64,
     read: ArcReader,
-) -> Result<Option<(Surface, f64)>> {
+) -> Result<Option<(Surface, f64, f64)>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -699,7 +720,8 @@ fn seam_in_gap(
         })
         .collect();
     let placed = seam_into_widest_gap(k, surface, &loops, &[], None, tol)?;
-    Ok(placed.u.angle.map(|by| (placed.surface, by)))
+    let gap = placed.u.gap.map_or(0.0, |gap| gap.length());
+    Ok(placed.u.angle.map(|by| (placed.surface, by, gap)))
 }
 
 /// The surface of face `f` (a closed B-spline or extrusion) with its seam on the u isoline in

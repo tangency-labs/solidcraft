@@ -3928,6 +3928,13 @@ impl FilletBrep {
                     param2 = first.start.parameters[0];
                     if n > 1 {
                         let mut best = first.start.solution_value;
+                        // Not upstream (#22901): a rail that closes on itself passes V1 at both
+                        // its ends, equally near but for rounding. The end is the one past the
+                        // start: a solution before the start gives way to any within the
+                        // tolerance beyond it.
+                        if v0_processed && param2 < param1 {
+                            best = best.max(app_tol);
+                        }
                         for s in sols.as_slice().iter().skip(1) {
                             // Check only those beyond dParam1
                             if s.start.parameters[0] > param1 && s.start.solution_value <= best {

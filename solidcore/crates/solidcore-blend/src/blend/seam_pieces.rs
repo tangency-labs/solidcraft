@@ -179,7 +179,9 @@
 
 use crate::blend::blend_corner::end::{side_edgeuse_across_seam_vertex, SIDE_EDGE_CHAIN_STEPS};
 use crate::blend::carried_face::face_normal_at;
-use crate::blend::chain_seams::{analytic_seam_in_gap, spline_seam_in_gap};
+use crate::blend::chain_seams::{
+    analytic_seam_in_clear_gap, analytic_seam_in_gap, spline_seam_in_gap,
+};
 use crate::blend::fillet_corner::g1::ignored;
 use crate::blend::fillet_executive::p2::RunOn;
 use crate::blend::fillet_executive::session::runs_on_across_seams;
@@ -2392,8 +2394,10 @@ fn ball_turned_mid_chain(
 
 /// The surface of face `f`, a cone or a torus, turned about its axis so that its seam
 /// is in the middle of the widest gap the chain's arcs on `f` leave about the axis
-/// ([`analytic_seam_in_gap`], the arcs as its boundary, each there and back; closed edges left
-/// out). `None` where the chain has no arc on `f` that is not closed, or its arcs leave no gap.
+/// ([`analytic_seam_in_clear_gap`], the arcs as its boundary, each there and back; closed edges
+/// left out), or, where they leave none the seam clears, in the widest gap between its vertices
+/// ([`cone_seam_in_vertex_gap`]). `None` where the chain has no arc on `f` that is not closed, or
+/// neither gap is there.
 fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<Option<Surface>> {
     let mut arcs = Vec::new();
     for &e in edges {
@@ -2404,7 +2408,7 @@ fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
     if arcs.is_empty() {
         return Ok(None);
     }
-    if let Some((turned, _)) = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())? {
+    if let Some(turned) = analytic_seam_in_clear_gap(k, b, f, &arcs, b.tolerance())? {
         return Ok(Some(turned));
     }
     let Some(surface) = b.face(f)?.surface.clone() else {

@@ -7,7 +7,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::p1::FilletSolverOps;
+use super::p1::{FilletSolverOps, SeamDomain};
 use crate::blend::fillet_tangent_rollover::section_seeds;
 use crate::curve::curve::Curve;
 use crate::error::Result;
@@ -87,6 +87,12 @@ pub(crate) fn edge_section(
     }
     let [g0, g1] = guess;
     let mut section = TsectPnt::new();
+    // Solved on each closed base across its seam ([`SeamDomain::Wrapped`]), as the edge's
+    // regularity check solves it: where the edge ends at a seam, the contact can lie just past
+    // it. Stopped at the seam, the solve finds no section in this plane, moves the plane and can
+    // settle on a section elsewhere on the same two faces. The solver's own flag is put back
+    // whatever the solve did.
+    let seam_domain = std::mem::replace(&mut ops.solver_mut().seam_domain, SeamDomain::Wrapped);
     let found = ops.point_on_plane_solve(
         k,
         Some(brep),
@@ -97,6 +103,8 @@ pub(crate) fn edge_section(
         g0,
         g1,
         &mut section,
-    )?;
+    );
+    ops.solver_mut().seam_domain = seam_domain;
+    let found = found?;
     Ok(found.then_some(section))
 }

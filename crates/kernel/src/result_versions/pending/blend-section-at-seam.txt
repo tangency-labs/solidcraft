@@ -1,0 +1,1 @@
+blend: a chamfer or round whose edge ends at a closed face's seam finds its section past the seam (#22901)

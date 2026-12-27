@@ -1,5 +1,6 @@
 //! What a sphere's own parameterisation must not change in a blend beside it: its seam at a
-//! corner (T-7759), and where a section circle of it starts (#36541, at its test).
+//! corner (T-7759), where a section circle of it starts (#36541, at its test), and where it
+//! crosses a bore's rim (#22901, at its test).
 //!
 //! T-7759: a box set into a sphere, turned about the sphere's axis so that one of its bottom
 //! corners lies on the sphere's seam (the meridian its seam edge runs on), all twelve of the
@@ -334,6 +335,102 @@ fn a_corner_on_the_spheres_pole_rounds_the_same_whichever_way_it_points() {
                     "{picks:?} r {r} turned {spin}: area {a} vs {c}"
                 );
             }
+        }
+    }
+}
+
+/// The ball r 3 at the origin with a bore r 1.5 along Z cut through it, the bore's axis 1 from
+/// the ball's centre in the direction `turn` degrees about Z. The bore's own seam lies at
+/// acos(0.8178681931579773) (35.12 degrees) from +X, clear of the ball's seam, so the two seams cut
+/// each rim into a longer and a shorter half.
+fn off_centre_bore(turn: f64) -> Body {
+    let (s, c) = turn.to_radians().sin_cos();
+    let bore = make_cylinder([c, s, -5.0], 1.5, 10.0).unwrap();
+    let seam = 0.817_868_193_157_977_3_f64.acos();
+    bore.transform(&rotation([c, s, 0.0], [0.0, 0.0, 1.0], seam).unwrap())
+        .unwrap();
+    let ball = make_sphere([0.0; 3], 3.0).unwrap();
+    boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The two halves of [`off_centre_bore`]'s upper rim, the longer first.
+fn upper_rim(b: &Body, turn: f64) -> [usize; 2] {
+    let (s, c) = turn.to_radians().sin_cos();
+    let (k, brep) = kernel_copy(b);
+    let mut halves = Vec::new();
+    for (i, &e) in brep.edge_list().iter().enumerate() {
+        let interval = brep.edge(e).unwrap().interval;
+        let curve = edge::curve(&brep, e).unwrap().unwrap();
+        let at = |f: f64| {
+            let t = interval.min() + f * (interval.max() - interval.min());
+            curve.evaluate_point(&k, t).unwrap()
+        };
+        let mid = at(0.5);
+        let on_bore = ((mid.x - c).hypot(mid.y - s) - 1.5).abs() < 1e-3;
+        // (a seam of the bore runs straight down it, its middle at z 0)
+        if on_bore && mid.z > 0.5 {
+            let long: f64 = (0..32_u32)
+                .map(|n| at(f64::from(n) / 32.0).distance(at(f64::from(n + 1) / 32.0)))
+                .sum();
+            halves.push((long, i));
+        }
+    }
+    halves.sort_by(|a, b| b.0.total_cmp(&a.0));
+    assert_eq!(halves.len(), 2, "the rim's two halves");
+    [halves[0].1, halves[1].1]
+}
+
+/// The volume a chamfer of `d` on both faces takes off [`off_centre_bore`]'s upper rim, to first
+/// order in `d`: `d^2 / 2` times the integral of `sin psi` along the rim, `psi` the angle between
+/// the two faces' normals. Smooth and periodic in the angle about the bore, so 2000 even steps
+/// give it to rounding.
+fn first_order_chamfer(d: f64) -> f64 {
+    let steps = 2000_u32;
+    let h = std::f64::consts::TAU / f64::from(steps);
+    let sum: f64 = (0..steps)
+        .map(|i| {
+            let (s, c) = (f64::from(i) * h).sin_cos();
+            let (x, y) = (1.0 + 1.5 * c, 1.5 * s);
+            let z = (9.0 - x * x - y * y).sqrt();
+            let dz = -(x * -1.5 * s + y * 1.5 * c) / z;
+            let cos_psi = (x * c + y * s) / 3.0;
+            (1.0 - cos_psi * cos_psi).sqrt() * (1.5_f64 * 1.5 + dz * dz).sqrt()
+        })
+        .sum();
+    0.5 * d * d * h * sum
+}
+
+/// #22901: the ball is the same all round Z, so the same bore set off its centre in any
+/// direction takes the same chamfer. Only the ball's seam then lies elsewhere on the rim. Beside
+/// it the chamfer was refused at some directions and sizes, and built at the sizes next to them:
+/// - with the longer half picked (the chamfer runs on into the other), the section at the seam's
+///   end was looked for on one side of the seam only, and one on the far rim was taken;
+/// - with both halves picked, the bore's seam was turned onto the ball's, where the halves meet.
+#[test]
+fn a_chamfer_on_an_off_centre_bores_rim_is_the_same_all_round_the_ball() {
+    all_fixes();
+    let removed = |turn: f64, both: bool, d: f64| {
+        let b = off_centre_bore(turn);
+        let whole = volume(&b);
+        let halves = upper_rim(&b, turn);
+        let picks = if both { &halves[..] } else { &halves[..1] };
+        let sizes = vec![d; picks.len()];
+        blend(&b, Blend::Chamfer, picks, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{turn} degrees, both {both}, {d}: {e:?}"));
+        b.check_solid().unwrap();
+        whole - volume(&b)
+    };
+    for d in [0.08, 0.1] {
+        let plain = removed(30.0, true, d);
+        // the next order in d is about d / 10 of the first
+        let first = first_order_chamfer(d);
+        assert!(rel(plain, first) < 0.02, "{d}: {plain} against {first}");
+        for (turn, both) in [(120.0, false), (130.0, false), (233.0, true)] {
+            let got = removed(turn, both, d);
+            assert!(
+                rel(got, plain) < 1e-4,
+                "{turn} degrees, both {both}, {d}: {got} against {plain}"
+            );
         }
     }
 }
