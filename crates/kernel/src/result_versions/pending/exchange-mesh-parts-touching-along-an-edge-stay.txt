@@ -1,1 +1,0 @@
-exchange: Convert Mesh leaves overlapping parts of a mesh as they are again where two of the parts meet along an edge alone, as 0.72.0 did, whose designs name their faces so (#38968)

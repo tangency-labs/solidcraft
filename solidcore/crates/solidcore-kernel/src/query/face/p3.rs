@@ -456,14 +456,10 @@ pub fn check_face_coordinates(
     f: FaceId,
     operation: &'static str,
 ) -> Result<()> {
-    use crate::limits::exceeds_coordinate_bound as beyond;
-    let point_beyond = |p: Point3| beyond(p.x) || beyond(p.y) || beyond(p.z);
-    let box_beyond = |e: &Extent3d| {
-        (0..3).any(|i| {
-            let (lo, hi) = (e.min_at(i), e.max_at(i));
-            lo <= hi && (beyond(lo) || beyond(hi))
-        })
-    };
+    // (not upstream) the kept outline of a face with many edges has the answer for them
+    if super::outline_memo::outline(k, b, f).is_some_and(|o| o.within_bound()) {
+        return check_face_coordinates_checked(k, b, f, true, operation);
+    }
     let refuse = || {
         Err(SolidError::invalid_input(
             operation,
@@ -473,21 +469,16 @@ pub fn check_face_coordinates(
     let Ok(face) = b.face(f) else {
         return Ok(());
     };
-    for v in face_vertices(b, f, false, None).unwrap_or_default() {
-        if b.vertex(v).is_ok_and(|v| point_beyond(v.point)) {
-            return refuse();
-        }
-    }
-    for e in face_edges(b, f).unwrap_or_default() {
-        if let Ok(boxes) = qe::calculate_bounding_box(k, b, e, EDGE_NORMAL_BOX, false) {
-            if boxes.normal.as_ref().is_some_and(box_beyond) {
-                return refuse();
-            }
-        }
+    let vertices = face_vertices(b, f, false, None).unwrap_or_default();
+    let edges = face_edges(b, f).unwrap_or_default();
+    if !outline_within_coordinate_bound(k, b, &vertices, &edges) {
+        return refuse();
     }
     if let Some(s) = face.surface.as_ref() {
         let uv_domain = face.uv_domain;
-        if surface_bounding_box(k, b, f, s, &uv_domain).is_ok_and(|e| box_beyond(&e)) {
+        if surface_bounding_box(k, b, f, s, &uv_domain)
+            .is_ok_and(|e| box_exceeds_coordinate_bound(&e))
+        {
             return refuse();
         }
     }
@@ -538,6 +529,25 @@ pub(crate) fn check_loopuse_coordinates(
         }
     }
     Ok(())
+}
+
+/// Whether the points of `vertices` and the loose boxes of `edges` are within the bound of
+/// [`check_face_coordinates`]; one that cannot be read is left to the query itself.
+pub(crate) fn outline_within_coordinate_bound(
+    k: &Kernel,
+    b: &Brep,
+    vertices: &[crate::topology::VertexId],
+    edges: &[EdgeId],
+) -> bool {
+    use crate::limits::exceeds_coordinate_bound as beyond;
+    let point_beyond = |p: Point3| beyond(p.x) || beyond(p.y) || beyond(p.z);
+    !vertices
+        .iter()
+        .any(|&v| b.vertex(v).is_ok_and(|v| point_beyond(v.point)))
+        && !edges.iter().any(|&e| {
+            qe::calculate_bounding_box(k, b, e, EDGE_NORMAL_BOX, false)
+                .is_ok_and(|b| b.normal.as_ref().is_some_and(box_exceeds_coordinate_bound))
+        })
 }
 
 pub(crate) fn box_exceeds_coordinate_bound(e: &Extent3d) -> bool {
@@ -4659,9 +4669,17 @@ pub fn sector_classify_curve_on(
         // A curve that turns there has two tangents, and the one read may be that of the
         // span past the crossing (for a use that ends there): such a reading is stepped off,
         // as upstream.
+        // The curve has to leave along the face too: across it, its tangent has no direction in
+        // the face to place (#40957: a chamfer 1e-4 larger than the step beside its edge, whose
+        // short end runs square to the step's face from its corner).
+        let along_face = match (tan1.cross(bin1).unitize(), curve_pv[1].unitize()) {
+            (Ok(normal), Ok(t)) => normal.dot(t).abs() < det::sin(ten_deg),
+            _ => false,
+        };
         let at_crossing = count == 0
             && !input.on_singularity
             && first_max_dist < one_point
+            && along_face
             && !turns_at(k, cp_curve, curve_param)?
             && !turns_at(k, &eu1_curve, eu1_in.param)?
             && !turns_at(k, &eu2_curve, eu2_in.param)?;
@@ -6871,6 +6889,25 @@ mod tests {
             Some(edges),
         );
         assert!(r.inside, "{r:?}");
+    }
+
+    /// #40957: a short curve that leaves the corner (1, 0) square to the face, a hair longer than
+    /// the tolerances. Its tangent has no part in the face, so the tangents at the corner do not
+    /// settle where it lies: it is stepped along, runs out, and is marked as doubtful.
+    #[test]
+    fn a_short_curve_that_leaves_across_the_face_is_not_settled_at_the_corner() {
+        for up in [1.0, -1.0] {
+            // (a spline, as a cut's curve is: a line among lines is read at the corner alone)
+            let long = 1.1e-4;
+            let points = vec![
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 0.0, up * long, NOW),
+            ];
+            let net = NurbCurve::new(points, 1, vec![0.0, 0.0, long, long]).unwrap();
+            let curve = Curve::from(BSplineCurve::from_nurb(net, 3, false));
+            let r = classify_at_corner(&curve, curve.natural_interval(), OrientType::Same, None);
+            assert!(r.possible_problem, "up {up}: {r:?}");
+        }
     }
 
     /// A curve that runs 2.5e-5 inside the bottom edge and then leaves the face: outside, with no

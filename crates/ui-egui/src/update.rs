@@ -1138,7 +1138,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = ctx.clone();
-        let staging = std::env::temp_dir().join("solidcraft-update");
+        let staging = install::staging_dir();
         let net = install::Net { get, download, feed, feed_url, cap };
         let spawned = std::thread::Builder::new().name("update-install".into()).spawn(move || {
             let result = install::run(&release, &kind, &method, std::env::consts::ARCH, &net, &staging, &progress);
@@ -1338,9 +1338,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.updater.open {
         return;
     }
-    // Two app instances may share a staging directory. A different instance's
-    // cleanup can remove our verified DMG; offer a fresh download instead of
-    // promising a Quit and update action that cannot open anything (#18844).
+    // The verified DMG can be gone: another instance's update clears downloads
+    // older than a day, and the user can empty the cache. Then offer a fresh download
+    // instead of promising a Quit and update action that cannot open anything (#18844).
     if matches!(&app.updater.installed, Some(Ok(install::Outcome::DmgReady(path))) if !path.is_file()) {
         app.updater.installed = None;
     }

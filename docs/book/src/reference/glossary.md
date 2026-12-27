@@ -81,7 +81,7 @@ first and last point are apart, and a line then closes the profile.
 How a body, face or component looks on screen and in renders.
 
 An appearance sets colour and surface finish only. It has no effect on mass or strength. Compare
-*material* and *display opacity*.
+*material*, *display opacity* and *identification colour*.
 
 - **In SolidCraft:** `appearance.assign`, `appearance.library`, `appearance.list`; the
   `appearances` design-file key.
@@ -97,6 +97,18 @@ The part of the 2D Timeline that lists a design's joints in order, with a row fo
 - **Don't use:** joint timeline, assembly history.
 - **Elsewhere:** joint track.
 - **For translators:** not an assembly, which is a design with several components.
+
+### automatic centre marks
+
+Centre marks, centre lines and bolt circles a drawing view works out from the model each time it
+is drawn, when they are on for that view. Its kinds (holes, other round edges, axes seen from the
+side, bolt circles, lines through the rows and columns of hole grids) and sizes (a radius range,
+the least arc angle) are its own, else its parent view's, else the drawing's. A mark hidden on a view stays hidden when the rule is applied again.
+
+- **In SolidCraft:** `drawing.auto_center_mark.set`, `drawing.auto_center_mark.defaults`,
+  `drawing.auto_center_mark.hide`, a view's `centre_marks` and the drawing's `auto_centres`.
+- **Elsewhere:** automated centerlines.
+- **For translators:** not manual centre marks, which are placed one by one.
 
 ### base feature
 
@@ -233,9 +245,12 @@ Variation of refractive index with wavelength that can separate colours along re
 A patterned line that shows a feature's centre or axis in a drawing view.
 
 The initial command joins two named model points and extends beyond each end by a distance in
-paper millimetres. This selection and extent interface is proposed in issue #9419.
+paper millimetres. This selection and extent interface is proposed in issue #9419. A centre line
+can also run between two straight edges: midway between them when they are parallel, otherwise
+halving the angle between them, over the length both edges share.
 
-- **In SolidCraft:** `drawing.center_line.add`, `drawing.center_line.inspect`, and the drawing's
+- **In SolidCraft:** `drawing.center_line.add`, `drawing.center_line.between`,
+  `drawing.center_line.inspect`, and the drawing's
   `centre_lines` records.
 - **Don't use:** construction line (for this drawing annotation).
 - **Elsewhere:** centerline, centreline.
@@ -246,13 +261,27 @@ paper millimetres. This selection and extent interface is proposed in issue #941
 Two crossing patterned lines that show the centre of a circular feature in a drawing view.
 
 A manual mark follows a named model edge. Its extension beyond the circle is measured in paper
-millimetres, so changing the view scale does not change that extension.
+millimetres, so changing the view scale does not change that extension. Its lines run along the
+sheet's axes, or along a straight edge it is aligned to, turning with that edge.
 
-- **In SolidCraft:** `drawing.center_mark.add`, `drawing.center_mark.inspect`, and the drawing's
-  `centre_marks` records.
+- **In SolidCraft:** `drawing.center_mark.add`, `drawing.center_mark.inspect`,
+  `drawing.center_mark.align`, and the drawing's `centre_marks` records.
 - **Don't use:** crosshair (for this saved drawing annotation).
 - **Elsewhere:** center mark, centermark.
 - **For translators:** a mark printed on the drawing, not the mouse pointer.
+
+### centre style
+
+How a drawing draws its centre marks and centre lines, as lengths on paper: how far automatic marks
+and lines run past their circle or ends (where the Center Mark and Center Line tools start too), and
+the gap between a centre mark's small cross and its arms, with the small cross's size, and the break
+each side of a dimension that a centre mark or line crosses. It also says what breaks them: a
+dimension's lines and text (the default) or its text only, and whether every other annotation that
+carries text breaks them too (`break_at_text`: notes, balloons, GD&T, view labels, detail and section
+letters, symbols' text and revision tags). A drawing without a style of its own draws the default.
+
+- **In SolidCraft:** `drawing.center_style.set`, and the drawing's `centre_style`.
+- **Elsewhere:** center mark style, centerline style.
 
 ### circular symmetry
 
@@ -570,6 +599,20 @@ On a bar with parallel sides, the radius is half the distance between the sides.
 In SolidCraft, choose **Full round** in Fillet or use `solid.fillet` with `type: full_round`.
 The three face picks are a side, the end to round and the opposite side, in that order.
 
+### fullness
+
+How far a surface swells beyond the plain one: 0 is the plain surface, more is fuller, less is
+flatter.
+
+On a patch or a boundary surface it moves the middle and leaves the picked edges where they are.
+
+- **In SolidCraft:** the **Fullness** row of Patch and Boundary Surface; the `crown` parameter of
+  `surface.patch` and `surface.boundary`, from -0.9 to 3, and of `surface.loft`, one for each end.
+- **Don't use:** crown (in the window), tension, tangent weight.
+- **Elsewhere:** bulge, crown, tangent length, tangent magnitude.
+- **For translators:** how full or rounded the shape is, not how much of something is filled in, and
+  not a volume.
+
 ### gather radius
 
 Radius of the surface neighbourhood used to estimate illumination from nearby photon hits.
@@ -592,6 +635,16 @@ features are computed.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
 
+### identification colour
+
+A colour that distinguishes a feature, body or component in the modelling view.
+
+The design saves the colour separately from the *appearance* and *material*. Renders and
+exports ignore it.
+
+- **In SolidCraft:** **Identification Color** (`appearance.identification_color`) assigns the colour.
+  **Component Colors** (`inspect.colored_components`) shows or hides it in the view.
+
 ### interleaved grooves
 
 The count of separate helical grooves a thread has wound side by side at an even spacing, each turn
@@ -603,6 +656,23 @@ of the thread then advancing that many pitches.
 - **Elsewhere:** number of starts, multi-start thread, multiple-start thread, number of leads.
 - **For translators:** a count of grooves wound together; not the turns of one groove along the
   thread, and not the end the thread starts from.
+
+### Interpolate
+
+A Form edit that moves control points until the Form's surface passes through the places where
+the points were.
+
+A Form's surface lies inside its cage and misses its control points. Interpolate solves for the
+cage whose surface passes through them, and tells the largest deviation that remains.
+
+- **In SolidCraft:** `form.prototype.interpolate` with `vertices`; the `interpolate` of its reply
+  and of a `form.prototype.tool.preview` reply (`points`, `held`, `moved`, `largest_move`,
+  `before`, `deviation`); **Interpolate** in the Forms panel's alignment section.
+- **Don't use:** fit (Finish fits CAD surfaces to a Form), snap, pull (Pull moves points onto a
+  body), surface points (a choice of which points an edit moves).
+- **Elsewhere:** interpolating subdivision, limit-point fitting, pass through points, cage fitting.
+- **For translators:** the mathematical term, as in "the curve interpolates its points": the
+  surface passes through them. Not a blend between two shapes or two values.
 
 ### item number
 
@@ -881,7 +951,8 @@ that axis, summed over the body.
 
 SolidCraft reports the whole inertia tensor about the centre of mass in world axes, with its
 *principal moments* and *principal axes*: the three axes with no products of inertia between
-them. The *first moments* are the mass times the centre of mass.
+them. The *first moments* are the mass times the centre of mass. About one axis it is a single
+number, and the *radius of gyration* is how far from that axis the whole mass would sit for it.
 
 - **In SolidCraft:** `inertia_g_mm2`, `principal_moments_g_mm2`, `principal_axes`,
   `first_moment_g_mm` and `about` in `component.properties` and `occurrence.properties`; the
@@ -1066,6 +1137,22 @@ design, which then keeps a copy of its own. It is an app setting, not part of a 
 - **Elsewhere:** rule library, sheet metal style library.
 - **For translators:** "personal" as in the user's own, not private or confidential.
 
+### pitch circle diameter (PCD)
+
+The diameter of a drawing's pitch circle: the circle through the centres of three or more holes,
+drawn as a centre line.
+
+A pitch circle dimension names its circle, not the holes, so it follows the holes as the model
+moves them, and is lost while the circle is deleted. Its text starts as the drawing's text for new
+ones, `{value} PCD` unless the drawing sets its own, and is the dimension's own to edit after that.
+
+- **In SolidCraft:** `drawing.dimension.add` with `kind: {pitch: {circle}}`; the drawing's
+  `pitch_text`, set by `drawing.center_style.set`.
+- **Don't use:** bolt circle diameter, BCD (for the dimension itself).
+- **Elsewhere:** bolt circle, pitch circle diameter, PCD.
+- **For translators:** "pitch" as the spacing of holes round a circle, not a thread's pitch or a
+  view's tilt.
+
 ### pose (of a flexible occurrence)
 
 The arrangement of the components inside one flexible occurrence of a linked subassembly.
@@ -1202,7 +1289,8 @@ are kept, not deleted.
 A plane of a Section Analysis; the view hides what lies beyond any section plane.
 
 One section plane hides its normal's side, and the view keeps what every plane keeps: two square
-to each other keep a quarter, three an eighth. A section has at most six.
+to each other keep a quarter, three an eighth. A section has at most six. A saved plane can stay
+fixed in the world or follow a reference on a specific part or occurrence.
 
 - **In SolidCraft:** `inspect.section` (`plane`, `add`, `replace`, `remove`, `hide`, `show`, `folder`, `clear`); the
   `section_plane` of a `view.pick` hit on a cut face; the viewport menu's Section View, Edit Section View
@@ -1341,6 +1429,19 @@ Smooth takes the whole step, Even out only the part of it that lies along the ca
 - **For translators:** Smooth is the action here, not the soft selection falloff of the same
   name; Even out spreads the points evenly and is not "flatten".
 
+### snap (while drawing)
+
+The place near the cursor that a drawing tool puts the next point on: a sketch point, the crossing
+of two curves, the midpoint of a line, or the nearest place on a curve.
+
+The tool takes one by itself. Next Snap and Previous Snap choose another, which is then *held*: the
+point stays on it while the cursor moves.
+
+- **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`.
+- **Don't use:** magnet, osnap.
+- **Elsewhere:** object snap, inference, quick snap.
+- **For translators:** not a snap fit, which is a plastic part's catch.
+
 ### standard part
 
 A ready-made component, such as a screw, nut, washer, pin or bearing, that SolidCraft builds from
@@ -1372,7 +1473,8 @@ A point of a Form where more or fewer than four patches meet, or more than three
 boundary.
 
 - **In SolidCraft:** Check Form CAD (`form.prototype.validate`) sorts the fitted patches' seams by
-  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`). On a
+  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`); Check Form
+  Cage (`form.prototype.cage_check`) lists them (`star_points`, with each one's `valence`). On a
   T-spline Surface, an inner cage point where 3, or 5 and more, charts meet: `surface.tspline`
   with `sides` makes one, `surface.tspline.net` lists them (`stars`), and the cage editor's Split
   Round Star Point and Merge Round Star Point act on the rings round one.
@@ -1406,6 +1508,16 @@ parameters and a production-process symbol.
   standard, parameter limits, lay, process note and all-round intent.
 - **Don't use:** appearance, render material.
 - **For translators:** describes manufactured geometry and acceptance requirements.
+
+### T-point
+
+A point of a refined Form that lies on the side of a face, where an edge of a finer neighboring
+face ends.
+
+- **In SolidCraft:** Check Form Cage (`form.prototype.cage_check`) lists them (`t_points`).
+- **Don't use:** hanging node (for the Form's point).
+- **Elsewhere:** T-junction, T-vertex, hanging vertex.
+- **For translators:** the letter T, for the shape the edges make there; not a T-spline.
 
 ### tab and slot
 
