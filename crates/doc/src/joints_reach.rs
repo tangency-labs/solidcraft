@@ -12,8 +12,9 @@ use cad_values::Vec3;
 use solidcraft_sketch::linalg;
 
 use super::{
-    Assembly, Held, JointKind, MAX_CLOSING, MAX_LOOP_VALUES, MAX_LOOP_WORK, MAX_LOOPS, Solution, Tree, Values, apply_links, bounded_step, build,
-    close_within, jacobian, joint_values, largest, limit_bounds, link_chains, loop_groups, loop_scale, loose_gap, unknowns,
+    Assembly, Held, JointKind, MAX_CLOSING, MAX_LOOP_VALUES, MAX_LOOP_WORK, MAX_LOOPS, Sloped, Solution, Tree, Values, apply_links, bounded_step,
+    build, close_within_by, jacobian, joint_values, largest, limit_bounds, link_chains, loop_groups, loop_scale, loose_gap, sloped_jacobian,
+    sloped_values, unknowns,
 };
 use crate::{Document, ModelState, apply_point, apply_vector, mat_mul};
 
@@ -304,14 +305,29 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     let mut work = vals.clone();
     let mut workspace = super::PlacementWorkspace::new(tree);
     let miss = |res: &[f64]| res.iter().take(mt).map(|v| v * v).sum::<f64>().sqrt();
-    let before =
-        misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(&x, &balls), &mut work, &spent).map_or(f64::INFINITY, |r| miss(&r));
+    let before = misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(&x, &balls), &mut work, &spent, &[], None)
+        .map_or(f64::INFINITY, |r| miss(&r));
+    // The Jacobian's columns taken from the joints' motion: not a ball joint's turn (`balls`),
+    // nor a value a motion link reads.
+    let sloped_for = |balls: &[BallTurn]| {
+        let mut sloped = sloped_values(asm, &vars);
+        for k in balls.iter().flat_map(|b| b.at..b.at + 3) {
+            if let Some(s) = sloped.get_mut(k) {
+                *s = false;
+            }
+        }
+        sloped
+    };
+    let sloped = sloped_for(&balls);
     let effort = if explain { THOROUGH } else { FRAME };
     let mut damping = frame.as_ref().map_or(START_DAMPING, |carry| carry.damping);
     let mut res = {
-        let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent);
+        let mut f = |x: &[f64], jac: Option<&mut [f64]>| {
+            misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent, &sloped, jac)
+        };
         approach(
             &mut f,
+            sloped.contains(&true),
             &|a, b| stride(asm, &vals, &vars, &paced, &apply_balls(a, &balls), &apply_balls(b, &balls)),
             mt,
             &mut x,
@@ -334,9 +350,13 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
             let (mut x2, bounds2, paced2) = parametrise(tree, &around, &raw_bounds, span, &reached, &next_balls);
             let mut damping2 = START_DAMPING;
             let res2 = {
-                let mut f2 = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &next_balls), &mut work, &spent);
+                let sloped2 = sloped_for(&next_balls);
+                let mut f2 = |x: &[f64], jac: Option<&mut [f64]>| {
+                    misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &next_balls), &mut work, &spent, &sloped2, jac)
+                };
                 approach(
                     &mut f2,
+                    sloped2.contains(&true),
                     &|a, b| stride(asm, &vals, &vars, &paced2, &apply_balls(a, &next_balls), &apply_balls(b, &next_balls)),
                     mt,
                     &mut x2,
@@ -361,7 +381,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     let mut out = Reached::default();
     let point_miss = res.iter().take(3).map(|v| v * v).sum::<f64>().sqrt();
     let turn_miss = (res.iter().skip(3).take(mt - 3).map(|v| v * v).sum::<f64>().sqrt() / scale).to_degrees();
-    let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent);
+    let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent, &[], None);
     if explain && (point_miss > REACH_TOL || turn_miss > REACH_TOL) {
         // The limits it rests on: the target pulls the value past them (−Jᵀr over the target's
         // rows, ignoring pulls at right angles to the miss: under a millionth of the value's own
@@ -426,11 +446,11 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
             let k = drive.len();
             let mut alone = vals.clone();
             let mut alone_workspace = super::PlacementWorkspace::new(tree);
-            let mut g = |x: &[f64]| misses(&mut alone_workspace, asm, r, scale, &drive, &[], x, &mut alone, &spent);
+            let mut g = |x: &[f64], _: Option<&mut [f64]>| misses(&mut alone_workspace, asm, r, scale, &drive, &[], x, &mut alone, &spent, &[], None);
             let (mut xo, bo, co) =
                 (start.get(..k).unwrap_or_default().to_vec(), raw_bounds.get(..k).unwrap_or_default(), cap.get(..k).unwrap_or_default());
             // The loops left open, nothing to pace.
-            if let Some(ro) = approach(&mut g, &|_, _| 0.0, mt, &mut xo, bo, co, tol, loose_gap(scale), THOROUGH, &mut { START_DAMPING })
+            if let Some(ro) = approach(&mut g, false, &|_, _| 0.0, mt, &mut xo, bo, co, tol, loose_gap(scale), THOROUGH, &mut { START_DAMPING })
                 && miss(&ro) < miss(&res) - REACH_TOL.max(1e-9 * miss(&res))
             {
                 out.stopped_by_loop = Some(*first);
@@ -654,6 +674,8 @@ fn misses(
     x: &[f64],
     work: &mut Values,
     spent: &Cell<usize>,
+    sloped: &[bool],
+    jac: Option<&mut [f64]>,
 ) -> Option<Vec<f64>> {
     spent.set(spent.get() + 1);
     if spent.get() > MAX_LOOP_WORK {
@@ -680,7 +702,64 @@ fn misses(
     for v in out.iter_mut().skip(n) {
         *v *= LOOP_WEIGHT;
     }
+    if let Some(jac) = jac {
+        // Columns it can't work out stay NaN, and are taken by differences.
+        if slopes(workspace, r, scale, vars, closers, work, sloped, jac).is_none() {
+            jac.fill(f64::NAN);
+        }
+        // The work the central differences of those columns would have spent, so the reach's
+        // budget runs out where it did.
+        for _ in 1..2 * sloped.iter().filter(|s| **s).count() {
+            spent.set(spent.get() + 1);
+            if spent.get() > MAX_LOOP_WORK {
+                return None;
+            }
+        }
+    }
     out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+/// The Jacobian of `misses` at the values `work` into `jac` (row-major, `vars.len()` columns), in
+/// the columns `sloped` marks: a value on the occurrence's chain moves its point (and turns its
+/// axis) at its joint's world rate (`Placements::rates`); the loops' rows are their gaps' slopes,
+/// weighted as `misses` weighs them.
+fn slopes(
+    workspace: &mut super::PlacementWorkspace,
+    r: &Reach,
+    scale: f64,
+    vars: &[(u64, usize)],
+    closers: &[u64],
+    work: &Values,
+    sloped: &[bool],
+    jac: &mut [f64],
+) -> Option<()> {
+    #[cfg(test)]
+    super::tests::SLOPED_JACOBIANS.with(|n| n.set(n.get() + 1));
+    let tree = workspace.tree;
+    let n = vars.len();
+    let mut placed = workspace.at(work);
+    let rates = placed.rates(vars, sloped)?;
+    let t = placed.world(r.occurrence)?;
+    let point = apply_point(&t, r.point);
+    let axis = r.axis.map(|(a, _)| apply_vector(&t, a));
+    let chain: BTreeSet<u64> = tree.path(r.occurrence).1.iter().map(|(k, _)| *k).collect();
+    for (k, (((id, _), s), rate)) in vars.iter().zip(sloped).zip(&rates).enumerate() {
+        if !*s {
+            continue;
+        }
+        let rate = rate.as_ref().filter(|_| chain.contains(id));
+        let p = rate.map_or(Vec3::ZERO, |m| apply_point(m, point));
+        let mut rows = vec![p.x, p.y, p.z];
+        if let Some(a) = axis {
+            let w = rate.map_or(Vec3::ZERO, |m| apply_vector(m, a) * scale);
+            rows.extend([w.x, w.y, w.z]);
+        }
+        for (row, v) in rows.into_iter().enumerate() {
+            *jac.get_mut(row * n + k)? = v;
+        }
+    }
+    let mt = if r.axis.is_some() { 6 } else { 3 };
+    placed.closure_slopes(closers, scale, vars, sloped, &rates, LOOP_WEIGHT, mt, jac)
 }
 
 /// The target's misses for these values: the point's (mm), then the axis's (as mm across `scale`).
@@ -723,7 +802,8 @@ fn stride(asm: &Assembly, vals: &Values, vars: &[(u64, usize)], paced: &[((u64, 
 /// when it gets closer. It ends at the target, or as close as the limits and loops let it get.
 /// Returns `f` there, or `None` when the loops don't close at the start (within `loose`).
 fn approach(
-    f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>,
+    f: &mut Sloped,
+    sloped: bool,
     stride: &dyn Fn(&[f64], &[f64]) -> f64,
     mt: usize,
     x: &mut Vec<f64>,
@@ -738,15 +818,23 @@ fn approach(
     let miss = |r: &[f64]| r.iter().take(mt).map(|v| v * v).sum::<f64>();
     // The loops close first, to `tol` or as near as they come within `loose` (`close_within`),
     // and stay that closed, or within `loose` where their gap grows as they move (#6211).
-    let loops = f(x)?.len() > mt;
+    let loops = f(x, None)?.len() > mt;
+    // The loops' rows of `f` alone, and of its Jacobian.
+    let loop_rows = |f: &mut Sloped, y: &[f64], jac: Option<&mut [f64]>| -> Option<Vec<f64>> {
+        let Some(jac) = jac else { return f(y, None).map(|r| r.get(mt..).unwrap_or_default().to_vec()) };
+        let mut whole = vec![f64::NAN; mt * y.len() + jac.len()];
+        let r = f(y, Some(&mut whole))?;
+        jac.copy_from_slice(whole.get(mt * y.len()..)?);
+        Some(r.get(mt..).unwrap_or_default().to_vec())
+    };
     let mut loop_tol = tol * LOOP_WEIGHT;
     if loops {
-        loop_tol = close_within(&mut |y| f(y).map(|r| r.get(mt..).unwrap_or_default().to_vec()), x, bounds, loop_tol, loose * LOOP_WEIGHT)?;
+        loop_tol = close_within_by(&mut |y, jac| loop_rows(f, y, jac), x, bounds, loop_tol, loose * LOOP_WEIGHT, sloped)?;
     }
-    let close = |f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &mut Vec<f64>| {
-        close_within(&mut |y| f(y).map(|r| r.get(mt..).unwrap_or_default().to_vec()), x, bounds, loop_tol, loose * LOOP_WEIGHT).is_some()
+    let close = |f: &mut Sloped, x: &mut Vec<f64>| {
+        close_within_by(&mut |y, jac| loop_rows(f, y, jac), x, bounds, loop_tol, loose * LOOP_WEIGHT, sloped).is_some()
     };
-    let mut r = f(x)?;
+    let mut r = f(x, None)?;
     // The damping it starts with, and hands back as it ends (a drag's next frame goes on from it).
     let (mut lambda, mut kicked) = (*damping, false);
     for _ in 0..effort.steps {
@@ -755,7 +843,7 @@ fn approach(
         }
         let from = x.clone();
         let m = r.len();
-        let Some(jac) = jacobian(f, x, m) else { break };
+        let Some(jac) = sloped_jacobian(f, x, m, sloped) else { break };
         // The normal equations JᵀJ δ = −Jᵀr, and the target rows' share of the diagonal (the
         // damping scales with it, so the loops' weight doesn't slow the step along them).
         let (mut jtj, mut g, mut diag) = (linalg::Mat::zeros(n, n), vec![0.0; n], vec![0.0; n]);
@@ -797,7 +885,7 @@ fn approach(
                 // move it further than foreseen (joint.drive halves such steps too).
                 if (!loops || close(f, &mut next))
                     && stride(x, &next) <= 2.0
-                    && let Some(rn) = f(&next)
+                    && let Some(rn) = f(&next, None)
                     && miss(&rn) < miss(&r)
                 {
                     (*x, r) = (next, rn);
@@ -833,7 +921,7 @@ fn approach(
                     .collect();
                 if (!loops || close(f, &mut next))
                     && stride(x, &next) <= 2.0
-                    && let Some(rn) = f(&next)
+                    && let Some(rn) = f(&next, None)
                     && miss(&rn) < miss(&r)
                 {
                     (*x, r, lambda, stepped) = (next, rn, 1e-3, true);
@@ -949,7 +1037,7 @@ mod tests {
                 let spent = Cell::new(0);
                 PLACEMENT_STEPS.with(|steps| steps.set(0));
                 PLACEMENT_INSERTS.with(|inserts| inserts.set(0));
-                let actual = misses(&mut workspace, &asm, &r, 37.0, &[(1, 0)], &[6], &[x], &mut work, &spent);
+                let actual = misses(&mut workspace, &asm, &r, 37.0, &[(1, 0)], &[6], &[x], &mut work, &spent, &[], None);
                 assert_eq!(actual, Some(expected));
                 assert_eq!(
                     PLACEMENT_INSERTS.with(|inserts| inserts.get()),
@@ -963,8 +1051,61 @@ mod tests {
             let mut work = base.clone();
             let spent = Cell::new(MAX_LOOP_WORK);
             PLACEMENT_STEPS.with(|steps| steps.set(0));
-            assert!(misses(&mut workspace, &asm, &r, 37.0, &[(1, 0)], &[6], &[0.2], &mut work, &spent).is_none());
+            assert!(misses(&mut workspace, &asm, &r, 37.0, &[(1, 0)], &[6], &[0.2], &mut work, &spent, &[], None).is_none());
             assert_eq!(PLACEMENT_STEPS.with(|steps| steps.get()), 0);
+        }
+    }
+
+    /// The reach's Jacobian from the joints' motion (the target's point and axis rows, then the
+    /// loop's weighted gaps) equals the central-difference one, for a chain with a loop and
+    /// for the chain alone; and it spends the work the differences would have spent.
+    #[test]
+    fn a_reachs_jacobian_from_the_joints_motion_matches_central_differences() {
+        use JointKind::{Ball, Cylindrical, Planar, Revolute, Slider};
+        for kinds in [[Revolute, Slider, Revolute, Slider, Revolute, Slider], [Slider, Cylindrical, Ball, Revolute, Planar, Cylindrical]] {
+            let mut asm = chain(6, 0.0);
+            asm.links.clear();
+            for (j, kind) in asm.joints.iter_mut().zip(kinds) {
+                j.kind = kind;
+                j.values = (0..kind.dofs().len()).map(|i| 0.3 + 0.2 * i as f64 + 0.1 * j.id as f64).collect();
+                j.limits = vec![None; kind.dofs().len()];
+                j.flip = j.id % 2 == 1;
+            }
+            asm.joints[5].a.occurrence = 3;
+            asm.joints[5].b.occurrence = 4;
+            let tree = placement_tree(&asm);
+            let base = joint_values(&asm);
+            let vars: Vec<(u64, usize)> = asm.joints.iter().flat_map(|j| (0..j.kind.dofs().len()).map(|i| (j.id, i))).collect();
+            let x: Vec<f64> = vars.iter().map(|(id, i)| base[id][*i]).collect();
+            let sloped = vec![true; vars.len()];
+            for (axis, closers) in [(None, vec![6]), (Some((Vec3::Y, Vec3::Z)), vec![6]), (Some((Vec3::X, Vec3::Y)), vec![])] {
+                let r = Reach {
+                    occurrence: 3,
+                    point: Vec3::new(1.0, 2.0, 3.0),
+                    to: Vec3::new(7.0, 11.0, 13.0),
+                    axis,
+                    joints: None,
+                    path: Vec::new(),
+                    scope: ReachScope::Chain,
+                };
+                let mut workspace = super::super::PlacementWorkspace::new(&tree);
+                let mut work = base.clone();
+                let spent = Cell::new(0);
+                let mut f =
+                    |y: &[f64], jac: Option<&mut [f64]>| misses(&mut workspace, &asm, &r, 37.0, &vars, &closers, y, &mut work, &spent, &sloped, jac);
+                let m = f(&x, None).unwrap().len();
+                spent.set(0);
+                let from_motion = sloped_jacobian(&mut f, &x, m, true).unwrap();
+                assert_eq!(spent.get(), 2 * vars.len(), "{kinds:?}: the work of the differences");
+                let by_differences = jacobian(&mut |y| f(y, None), &x, m).unwrap();
+                assert!(from_motion.iter().take(3 * vars.len()).any(|v| v.abs() > 1e-3), "{kinds:?}: the point moves");
+                super::super::tests::assert_jacobians_agree(
+                    &from_motion,
+                    &by_differences,
+                    &f(&x, None).unwrap(),
+                    &format!("{kinds:?}, axis {axis:?}, loops {closers:?}"),
+                );
+            }
         }
     }
 }

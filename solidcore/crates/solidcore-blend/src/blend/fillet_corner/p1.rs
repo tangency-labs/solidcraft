@@ -951,7 +951,7 @@ impl FilletCorner {
     /// [`SolidError::NotFound`] for a dangling id.
     pub fn re_initialize_corner_edges(&self, pseudo: &mut FilletBrep) -> Result<()> {
         let b = pseudo.brep_mut();
-        for &e in &self.edges {
+        for &e in self.edges.iter().chain(&self.foot_ribs) {
             if b.edge(e)?.curve.is_none() {
                 continue;
             }
@@ -2286,6 +2286,22 @@ impl FilletCorner {
         mut delete_edge: impl FnMut(&mut C, EdgeId) -> Result<()>,
     ) -> Result<()> {
         // for every filletEdge (not a rail) ordered around this corner
+        // (not upstream: first the rib's pieces past the end face's corner, whose ends are both
+        // placed: a piece that fails fails the corner)
+        for foot in self.foot_ribs.clone() {
+            calculate(context, self, foot)?;
+            let ivl = pseudo(context)
+                .brep()
+                .edge(foot)?
+                .curve
+                .as_ref()
+                .map(Curve::natural_interval)
+                .ok_or_else(|| no_curve(OP_EDGE_GEOM, foot, SM_ERR_NULL_POINTER))?;
+            edge::set_interval(pseudo(context).brep_mut(), foot, &ivl)?;
+            pseudo(context)
+                .fillet_edge_mut(foot)?
+                .set_status(FilStatus::Processed);
+        }
         let mut slots: Vec<Option<EdgeId>> = self.edges.iter().copied().map(Some).collect();
         for ii in 0..slots.len() {
             // skip deleted edges (possibly from degenerate corners)
@@ -2474,7 +2490,9 @@ impl FilletCorner {
         // of origVertex point
 
         // delete all corner edges (not rails)
-        for e in std::mem::take(&mut self.edges) {
+        let feet = std::mem::take(&mut self.foot_ribs);
+        self.foot_ends.clear();
+        for e in std::mem::take(&mut self.edges).into_iter().chain(feet) {
             pseudo.remove_edge(e);
             remove_topo_edge(e);
             pseudo.delete_fillet_edge(e)?;
@@ -2780,6 +2798,7 @@ impl FilletCorner {
             seed: env.k.seed,
             memoize_curve_caches: env.k.memoize_curve_caches,
             certify_geometry: env.k.certify_geometry,
+            trying_size: env.k.trying_size,
             fixes: env.k.fixes,
             cancel: env.k.cancel.clone(),
             ..Kernel::default()

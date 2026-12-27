@@ -1647,6 +1647,9 @@ pub struct TimelineGroupRenamed {
 
 /// Move features, joints and folders into a timeline folder, or to the top level. They leave the
 /// folders they were in, and each folder must still hold one unbroken run of features. Features
+/// that are not next to the folder they go into move to its end, or to its start when they stand
+/// before it or the end would break a feature; they are then active or rolled back as the features
+/// there. Refused when a feature that worked would fail in both places. Features
 /// moved to the top level from the middle of a folder go right after that folder; refused when a
 /// feature that worked would fail there, or when an active one would end up behind the history
 /// marker. Give at least one of `features`, `joints` and `groups`. One undo step.
@@ -1950,6 +1953,10 @@ pub struct TimelineRedefined {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// Why the feature fails to build, when the edit was kept with the feature in its failed
+    /// state (`Session::set_keep_failed_features`, #34504). Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Choose what a click on the model picks while no dialog or tool takes the pick: faces, edges
