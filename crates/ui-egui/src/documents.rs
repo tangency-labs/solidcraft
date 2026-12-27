@@ -6100,6 +6100,7 @@ mod tests {
 
     #[test]
     fn window_title_formats_dirty_state_and_suppresses_unchanged_titles() {
+        crate::i18n::install();
         let mut title = WindowTitle::default();
         assert_eq!(title.update(Some("Plate"), false, "en", None).as_deref(), Some("Plate — SolidCraft"));
         assert!(title.update(Some("Plate"), false, "en", None).is_none());
