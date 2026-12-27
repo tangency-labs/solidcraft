@@ -2272,11 +2272,13 @@ impl OriginFailures {
 /// The frames joint origins on a face, an edge or a round face resolved to, kept so that solving
 /// the joints again (a drive, a drag) does not search the bodies' triangles again for an origin
 /// whose bodies did not change. An entry is keyed by the origin's definition, its component and
-/// the identity ([`ModelBody::geometry_key`]) and offset of every body of the component, so a
-/// body that changed finds none, and copies of a state may share one.
+/// the identity ([`ModelBody::geometry_key`]), owner and offset of every body of the component, so
+/// a body that changed finds none, and copies of a state may share one. An origin whose face was
+/// looked for on every body of the model has no frame under that key (`None`): its frame is under
+/// the key of all the bodies.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OriginFrames {
-    found: Arc<std::sync::Mutex<std::collections::HashMap<(String, u64, Vec<u64>), (Mat, Vec<Body>)>>>,
+    found: Arc<std::sync::Mutex<std::collections::HashMap<(String, u64, Vec<u64>), (Option<Mat>, Vec<Body>)>>>,
     /// How many origins were resolved from the bodies (not found here).
     resolved: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -2285,10 +2287,11 @@ impl OriginFrames {
     /// Most frames kept; past it all are dropped, as the contact meshes' cache does.
     const MAX: usize = 1 << 14;
 
-    /// The frame kept for `key`, if the bodies it was found on are still the very same bodies as
-    /// `bodies`: `ModelBody::body` is public, so a body replaced in place keeps its
-    /// [`ModelBody::geometry_key`] and must not be answered from the old geometry.
-    pub(crate) fn get(&self, key: &(String, u64, Vec<u64>), bodies: &[Body]) -> Option<Mat> {
+    /// What was kept for `key` (`Some(None)`: the frame is under all the bodies), if the bodies it
+    /// was found on are still the very same bodies as `bodies`: `ModelBody::body` is public, so a
+    /// body replaced in place keeps its [`ModelBody::geometry_key`] and must not be answered from
+    /// the old geometry.
+    pub(crate) fn get(&self, key: &(String, u64, Vec<u64>), bodies: &[Body]) -> Option<Option<Mat>> {
         let found = self.found.lock().ok()?;
         let (frame, kept) = found.get(key)?;
         (kept.len() == bodies.len() && kept.iter().zip(bodies).all(|(a, b)| a.same(b))).then_some(*frame)
@@ -2299,7 +2302,7 @@ impl OriginFrames {
         self.resolved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(crate) fn put(&self, key: (String, u64, Vec<u64>), frame: Mat, bodies: Vec<Body>) {
+    pub(crate) fn put(&self, key: (String, u64, Vec<u64>), frame: Option<Mat>, bodies: Vec<Body>) {
         if let Ok(mut found) = self.found.lock() {
             if found.len() >= Self::MAX {
                 found.clear();
@@ -2732,6 +2735,15 @@ impl ModelState {
             }
         }
         out
+    }
+
+    /// The bodies feature `feature` made or changed, by name, those used up since too
+    /// ([`ModelState::feature_body_names`] has only the live ones).
+    pub(crate) fn bodies_worked_on(&self, feature: u64) -> Vec<&str> {
+        match self.feature_bodies.get(&feature) {
+            Some(names) => names.iter().map(String::as_str).collect(),
+            None => self.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.as_str()).collect(),
+        }
     }
 
     /// The feature that made the first live body a Scale of `bodies` and `body_features` works
@@ -6816,6 +6828,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         plate_face_history,
         sheet_walls,
         closed_surface_models,
+        rules,
         kind,
     } = a;
     let (
@@ -6859,6 +6872,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *plate_face_history == b.plate_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
+        && *rules == b.rules
         && file == file_b
         && components == components_b
         && skip == skip_b
@@ -39831,6 +39845,9 @@ fn eval_feature(
     };
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     let _old = crate::old_cap_names::reading(&f.old_cap_names);
+    // Inside the feature's own evaluation, so that one built ahead on another thread, or a step built
+    // again for a copy, has its own.
+    let _rules = kernel::result_rules::hold(crate::saved_rules::built_by(doc, f));
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
     // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.

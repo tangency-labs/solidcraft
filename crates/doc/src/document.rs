@@ -7810,6 +7810,11 @@ pub struct Feature {
     /// `0.69.0`'s solid reading so downstream cuts and fillets rebuild unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_surface_models: bool,
+    /// The names of the result rules it is made by (`kernel::result_rules`): those of its kind when
+    /// it is made ([`crate::saved_rules`]), kept through edits and copies. One missing (every design
+    /// saved before the rule) is built as before that rule. A name this build doesn't know stays.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -11355,6 +11360,7 @@ impl Document {
             sheet_walls: Vec::new(),
             plate_face_history: false,
             closed_surface_models,
+            rules: crate::saved_rules::of_new(&kind),
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             made_component: None,
