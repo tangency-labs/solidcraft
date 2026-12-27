@@ -7284,6 +7284,76 @@ mod tests {
         }
     }
 
+    /// A folded sheet, y 2 to 8, over a floor z 0 only y 3 to 7 wide, is grown down to it at every end
+    /// that reaches it (#37815), and its foot runs on past the floor by 1 either way at each. (x, z) =
+    /// (-6, 2) (0, 8) (5, 1.5) reaches it at x -8 and 80 / 13: two feet, 4 edges, and 4 wide of the
+    /// floor between them is kept. (-10.16, 7.435) (0, 8) (3.63, 1.66) reaches it on the right only, at
+    /// x 3.63 * 8 / 6.34: its far side would come down past the floor's end at x -27.37 and is left as
+    /// it was. The Trim says that, and then of the one foot, 2 edges, that it runs on. Picked in either
+    /// order, stitched or not. A list Trim with an upright sheet at x -5 as well, y 2 to 8, which cuts
+    /// the far side off, says all of it too, and of that sheet's foot the same.
+    #[test]
+    fn a_folded_sheet_grown_down_at_each_end_is_named_past_the_base_at_each() {
+        let left = "Surface Trim: a side of `Bent` heads toward the other surface but can't be extended to it: it is left as it was; ";
+        let left_of_a_list = "Surface Trim: a side of a surface heads toward another but can't be extended to it: it is left as it was; ";
+        // The foot of `Bent` is told of at the middle of one of its free edges.
+        let foot = |found: &(usize, String, String, [f64; 3]), count: usize, body: &str, at: &[f64]| {
+            let (n, b, past, [x, y, z]) = found;
+            let on_a_foot = at.iter().any(|a| (x - a).abs() < 1e-3) && [2.5, 7.5].contains(y) && *z == 0.0;
+            (*n, b.as_str(), past.as_str()) == (count, body, "Floor") && on_a_foot
+        };
+        let length = |x: f64, z: f64| (x * x + z * z).sqrt();
+        let near = 3.63 * 8.0 / 6.34;
+        let both = 6.0 * (length(8.0, 8.0) + length(80.0 / 13.0, 8.0)) + 4.0 * (8.0 + 80.0 / 13.0);
+        let one = 6.0 * (length(10.16, 0.565) + length(near, 8.0)) + 4.0 * (27.37 + near);
+        let reopened = |s: &Session, said: &str| {
+            let id = s.doc.features.last().unwrap().id;
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some(said), "reopened");
+        };
+        let sheets = |points: &Value| {
+            let mut s = Session::default();
+            wall(&mut s, "Bent", [[0.0, 8.0, 0.0], X, Z], ("sketch.line", json!({"points": points})), 6.0);
+            rectangle(&mut s, "Floor", [[-27.37, 3.0, 0.0], X, Y], 53.49, 4.0);
+            s
+        };
+        let far_side_flat = json!([[-10.16, 7.435], [0, 8], [3.63, 1.66]]);
+        for (points, before, count, at, want) in
+            [(json!([[-6, 2], [0, 8], [5, 1.5]]), "", 4, vec![-8.0, 80.0 / 13.0], both), (far_side_flat.clone(), left, 2, vec![near], one)]
+        {
+            for (floor_first, stitch) in [(false, true), (true, true), (false, false), (true, false)] {
+                let mut s = sheets(&points);
+                let (bent, floor) = (json!([0, 5, 8]), json!([2.29, 5, 0]));
+                let (body, with, keep, keep_with) = if floor_first { ("Floor", "Bent", floor, bent) } else { ("Bent", "Floor", bent, floor) };
+                let trim = json!({"body": body, "with": with, "keep": keep, "keep_with": keep_with, "extend": true, "stitch": stitch});
+                let reply = run(&mut s, "surface.trim", trim);
+                assert!((total_area(&s) - want).abs() < 1e-4, "{points}: {} for {want}", total_area(&s));
+                let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{points}: {reply}"));
+                let past = sides_past(said.strip_prefix(before).unwrap_or_else(|| panic!("{points}: {said}")));
+                let [found] = &past[..] else { panic!("{points}: {said}") };
+                assert!(foot(found, count, "Bent", &at), "{points}, floor first {floor_first}, stitch {stitch}: {said}");
+                reopened(&s, said);
+            }
+        }
+        // The far side at x -5 is at z 8 - 5 * 0.565 / 10.16.
+        let drop = 5.0 * 0.565 / 10.16;
+        let want = 6.0 * (length(5.0, drop) + length(near, 8.0)) + 4.0 * (5.0 + near) + 6.0 * (8.0 - drop);
+        for stitch in [true, false] {
+            let mut s = sheets(&far_side_flat);
+            rectangle(&mut s, "Side", [[-5.0, 2.0, -1.0], Y, Z], 6.0, 10.0);
+            let trim = json!({"body": "Bent", "with": ["Floor", "Side"], "keep": [0, 5, 8], "keep_with": [[0, 5, 0], [-5, 5, 4]],
+                "extend": true, "stitch": stitch});
+            let reply = run(&mut s, "surface.trim", trim);
+            assert!((total_area(&s) - want).abs() < 1e-4, "{} for {want}", total_area(&s));
+            let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
+            let mut past = sides_past(said.strip_prefix(left_of_a_list).unwrap_or_else(|| panic!("{said}")));
+            past.sort_by(|a, b| a.1.cmp(&b.1));
+            let [bent, side] = &past[..] else { panic!("{said}") };
+            assert!(foot(bent, 2, "Bent", &[near]) && foot(side, 2, "Side", &[-5.0]), "stitch {stitch}: {said}");
+            reopened(&s, said);
+        }
+    }
+
     /// The same of a sheet beside a lower one, whose side stands free above it, and of a wall that
     /// reaches past a round base. SheetA, 20 high, is grown 3 to `Low`, 12 high: 40 x 20 and 40 x 12,
     /// and its side is free from z 12 to 20. The wall, 60 wide, stands on a chord of a disc of radius
