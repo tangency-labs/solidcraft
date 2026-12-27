@@ -3699,6 +3699,81 @@ mod tests {
             assert!((thinnest - 0.2).abs() < 1e-3, "thinnest must be ~0.2 mm, got {thinnest}: {out}");
         }
     }
+
+    /// The thickness checks of a 40 x 20 x 5 plate with what `steps` do to it, upright and then turned
+    /// about each of `axes` by each of `angles` degrees: how many points were measured, how many are
+    /// under 1 mm, and the thinnest.
+    fn turned_thicknesses(steps: &[(&str, Value)], axes: &[[i32; 3]], angles: impl Iterator<Item = u32> + Clone) -> Vec<(String, u64, u64, f64)> {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"})).unwrap();
+        for (command, params) in steps {
+            s.execute(command, params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+        }
+        let read = |s: &mut Session, what: String| {
+            let b = thickness_of(s, json!({}));
+            let count = |key: &str| b[key].as_u64().unwrap();
+            (what, count("measured"), count("below_min"), b["thinnest"]["thickness"].as_f64().unwrap())
+        };
+        let mut all = vec![read(&mut s, "upright".into())];
+        for axis in axes {
+            for angle in angles.clone() {
+                let turn = json!({"bodies": ["Plate"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")});
+                s.execute("solid.move", &turn).unwrap();
+                all.push(read(&mut s, format!("{angle} deg about {axis:?}")));
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+        }
+        all
+    }
+
+    /// #41970: turning a part doesn't change its walls. A ray from a hole's rim runs along the hole's
+    /// wall; turned, rounding lets it meet that wall somewhere on the way, and the plate came out
+    /// 0.0036 mm thick at 39° about X, 2.725 mm at 21° about Y, and too thin at 25 angles in all.
+    #[test]
+    fn a_plate_with_a_hole_is_as_thick_at_every_angle() {
+        let hole = [("solid.hole", json!({"position": [10, 10, 5], "diameter": 6}))];
+        let angles = (1..=90).chain((100..360).step_by(10));
+        for (at, measured, below, thinnest) in turned_thicknesses(&hole, &[[1, 0, 0], [0, 1, 0]], angles) {
+            assert!(measured == 233 && below == 0 && (thinnest - 5.0).abs() < 1e-9, "{at}: {measured} measured, {below} below, {thinnest}");
+        }
+    }
+
+    /// A wall that really is thin is still found beside a ray that runs along another face (#41970),
+    /// at every angle: 0.3 and 0.01 mm of plate between a hole and the plate's side, which the rays
+    /// from the hole's rim run along as well. The display mesh's points on the hole read a little more.
+    #[test]
+    fn a_thin_wall_beside_a_hole_is_found_at_every_angle() {
+        for (x, wall) in [(3.3, 0.3), (3.01, 0.01)] {
+            let hole = [("solid.hole", json!({"position": [x, 10, 5], "diameter": 6}))];
+            let all = turned_thicknesses(&hole, &[[1, 0, 0], [0, 1, 0]], (3..=90).step_by(3));
+            let (_, measured, below, upright) = all[0].clone();
+            assert!(upright >= wall - 1e-9 && upright < wall + 0.002 && below > 0, "{wall}: {upright}, {below} below");
+            for (at, m, b, thinnest) in &all {
+                assert!((*m, *b) == (measured, below) && (thinnest - upright).abs() < 1e-9, "{wall}, {at}: {m}, {b}, {thinnest}, upright {upright}");
+            }
+        }
+    }
+
+    /// The same for faces a ray nearly runs along, and for bodies with a round, whose rays go to the
+    /// kernel's general ray fire (#41970): the plate is 5 mm thick in each. A hole that widens by 0.044
+    /// or 0.01 mm over the plate, a rounded corner of the plate, and a hole with a rounded rim beside a
+    /// plain one, which came out 2.725 mm upright as well.
+    #[test]
+    fn a_plate_with_tapered_or_rounded_edges_is_as_thick_at_every_angle() {
+        let hole = |x: i32| ("solid.hole", json!({"position": [x, 10, 5], "diameter": 6}));
+        let taper = |radius: f64| ("solid.cone", json!({"radius": radius, "top_radius": 3, "height": 5, "base": [10, 10, 0], "operation": "cut"}));
+        let round = |edge: [f64; 3], radius: i32| ("solid.fillet", json!({"edges": [edge], "radius": radius}));
+        for (what, steps) in [
+            ("a taper of 0.044", vec![taper(3.044)]),
+            ("a taper of 0.01", vec![taper(3.01)]),
+            ("a rounded corner", vec![hole(10), round([40.0, 0.0, 2.5], 2)]),
+            ("a rounded rim", vec![hole(10), hole(30), round([33.0, 10.0, 5.0], 1)]),
+        ] {
+            for (at, measured, below, thinnest) in turned_thicknesses(&steps, &[[1, 0, 0], [0, 1, 0]], [9, 21, 30, 39, 45, 62, 78].into_iter()) {
+                assert!(measured > 0 && below == 0 && (thinnest - 5.0).abs() < 1e-6, "{what}, {at}: {measured}, {below}, {thinnest}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
