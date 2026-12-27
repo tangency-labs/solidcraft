@@ -1348,7 +1348,8 @@ pub fn call_tool_with(b: &mut dyn Backend, name: &str, args: &Value, opts: Optio
 /// [`Backend`] wrapper injecting a `document` tab selector into design/view control requests.
 struct DocumentScopedBackend<'a> {
     inner: &'a mut dyn Backend,
-    /// The design each request names: the one the call named, or the id it got since.
+    /// The design each request names: the one the call named, or the id it got since. None while
+    /// it is null: the requests act on the design shown.
     document: Value,
     /// What the call named.
     named: Value,
@@ -1407,6 +1408,9 @@ impl DocumentScopedBackend<'_> {
 
 impl Backend for DocumentScopedBackend<'_> {
     fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+        if self.document.is_null() {
+            return self.inner.call(method, params);
+        }
         if matches!(
             method,
             "engine.execute"
@@ -4270,6 +4274,10 @@ fn batch_run(
     // The kernel's share can only be measured where the commands run: in this process.
     let profile = profile && b.in_process();
     let total = steps.len() as f64;
+    // A step that turns to a design names it for the steps after it: the user can turn to another
+    // one between two steps.
+    let unnamed = a.get("document").is_none_or(Value::is_null);
+    let b = &mut DocumentScopedBackend { inner: b, document: Value::Null, named: Value::Null, moved: false };
     // With `delta`, the design as the last step left it: the next step's "before".
     let mut last: Option<crate::step_delta::Snapshot> = None;
     // With `coalesce_parameters`, each run of plain parameter edits as one edit (#5822); a run
@@ -4332,6 +4340,11 @@ fn batch_run(
             }
             match r {
                 Ok(v) => {
+                    if switches && unnamed && !b.in_process() && !command.is_some_and(|id| rereads_design(id, Some(&params))) {
+                        // Without a name in the reply, the steps go to the design shown.
+                        b.document = v.get("document_id").filter(|id| id.is_string()).cloned().unwrap_or_default();
+                        b.named = b.document.clone();
+                    }
                     if watch.is_none() {
                         // A step with no delta may still change the design (`edit.undo` keeps no
                         // undo step), or switch to another one: the next delta reads it afresh.

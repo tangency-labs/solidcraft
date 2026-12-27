@@ -10834,7 +10834,9 @@ fn two_saved_designs(dir: &std::path::Path) -> (String, TwoSaved) {
             *front = find(tabs, &id).unwrap();
             return json!({"ok": true, "result": {"document_id": id}});
         }
-        let on = match params.as_object_mut().and_then(|p| p.remove("document")) {
+        let named = params.as_object_mut().and_then(|p| p.remove("document"));
+        let unnamed = named.is_none();
+        let on = match named {
             Some(id) => find(tabs, &id),
             None => Some(*front),
         };
@@ -10843,6 +10845,9 @@ fn two_saved_designs(dir: &std::path::Path) -> (String, TwoSaved) {
         };
         let replaces =
             matches!(command.as_str(), "file.revert_saved" | "doc.recover") || (command == "file.new" && params["params"]["new_tab"] != true);
+        if replaces && unnamed && tabs[on].session.is_dirty() {
+            return json!({"ok": false, "error": format!("not run: `{command}` would drop the unsaved changes of the design in front")});
+        }
         if replaces && on != *front {
             return json!({"ok": false, "error": format!("not run: `{command}` requires the design tab to be active")});
         }
@@ -10992,6 +10997,29 @@ fn a_client_goes_on_in_its_design_after_reverting_it() {
         let app = app.lock().unwrap();
         assert_eq!(bodies_of(&app.0[0]), bodies, "{name}: {reply}");
         assert_eq!(bodies_of(&app.0[1]), ["B", "B unsaved"], "{name}: {reply}");
+    }
+}
+
+/// The steps after a `document.activate` in a batch are for the design it turned to: they name it,
+/// and go on in it once it is reverted or replaced. Unnamed, the app refused to drop its changes.
+#[test]
+fn a_batch_that_turns_to_a_design_names_it_for_the_steps_after() {
+    let dir = tempfile::tempdir().unwrap();
+    for (command, bodies) in [("file.revert_saved", vec!["A", "Then"]), ("file.new", vec!["Then"])] {
+        let (addr, app) = two_saved_designs(dir.path());
+        let a = app.lock().unwrap().0[0].session.document_id.clone();
+        app.lock().unwrap().1 = 1;
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        let steps = json!([
+            {"command": "document.activate", "params": {"document_id": a}},
+            {"command": command, "params": {}},
+            {"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Then"}},
+        ]);
+        let reply = raw_tool(&mut s, "batch", json!({"commands": steps, "rollback": false}));
+        assert_ne!(reply["result"]["isError"], true, "{command}: {reply}");
+        let app = app.lock().unwrap();
+        assert_eq!(bodies_of(&app.0[0]), bodies, "{command}: {reply}");
+        assert_eq!(bodies_of(&app.0[1]), ["B", "B unsaved"], "{command}: {reply}");
     }
 }
 

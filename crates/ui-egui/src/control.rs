@@ -4038,6 +4038,13 @@ pub(crate) mod tests {
             let why = refused["error"].as_str().unwrap_or_default().to_owned();
             assert!(why.starts_with(solidcraft_control::NOT_RUN) && why.contains("unsaved changes"), "{method} {params}: {refused}");
             assert!(kept(&h), "{method} {params}: the work in front is still there");
+
+            // A batch that turns to a design first says which one it means. Its answer has the client
+            // send the steps one by one, naming that design.
+            let turns = json!([step("document.activate", json!({"document_id": behind})), step("file.revert_saved", json!({}))]);
+            let answer = h.call_queued("engine.batch", json!({"commands": turns})).0;
+            assert!(answer["error"].as_str().is_some_and(|e| e.contains("engine.batch unavailable:")), "{answer}");
+            assert!(kept(&h), "nothing ran: {answer}");
             if method == "ui.documents" {
                 continue;
             }

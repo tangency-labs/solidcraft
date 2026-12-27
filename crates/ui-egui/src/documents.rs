@@ -2570,7 +2570,12 @@ fn unnamed_loss(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<
         }
         // A dry run puts the design back.
         "engine.batch" | "engine.script" if !is_true(Some(p), "discard") => {
-            p.as_array().or_else(|| p.get("commands").and_then(Value::as_array))?.iter().find_map(of)?
+            let steps = p.as_array().or_else(|| p.get("commands").and_then(Value::as_array))?;
+            // Refused with an answer of its own: the client sends the steps one by one.
+            if req.method == "engine.batch" && crate::control::batch_refusal(steps).is_some() {
+                return None;
+            }
+            steps.iter().find_map(of)?
         }
         _ => return None,
     };
