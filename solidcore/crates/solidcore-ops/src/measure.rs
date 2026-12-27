@@ -4794,6 +4794,41 @@ pub(crate) mod tests {
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
 
+    /// A wide witness zone still reaches a nearby wall at the origin. It must not
+    /// alter the region of a point well inside or well outside the box.
+    #[test]
+    fn witness_tolerances_apply_at_the_point_and_preserve_its_boundary_band() {
+        let b = make_box([0.0; 3], [4.0; 3]).unwrap();
+        let points = [
+            ([2.0; 3], 5e-4),
+            ([-1.0, 2.0, 2.0], 5e-4),
+            ([-2e-4, 2.0, 2.0], 5e-4),
+            ([-2e-4, 2.0, 2.0], 2e-5),
+        ];
+        let locations = session::run("locate", |k| {
+            Ok(Some(locate_points_with_tolerances(k, &b.lock(), &points)))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            locations[0],
+            Ok(Located::InRegion {
+                material: Some(true),
+                ..
+            })
+        ));
+        for i in [1, 3] {
+            assert!(matches!(
+                locations[i],
+                Ok(Located::InRegion {
+                    material: Some(false),
+                    ..
+                })
+            ));
+        }
+        assert_eq!(locations[2], Ok(Located::OnBoundary));
+    }
+
     /// A diagonal starts at the top corner. Its perpendicular run goes toward
     /// negative X, where a second plate can support the end of the run.
     #[test]

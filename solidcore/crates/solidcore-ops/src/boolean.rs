@@ -42,6 +42,7 @@ use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_with_source_map, collapse_proved_coincident_two_edge_faces,
 };
 use solidcore::topology::brep::p4::shrink_folded_faces;
+use solidcore::topology::brep::p9::boundary_reach_of_vertex;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::topology::edge;
@@ -1476,8 +1477,16 @@ impl Held {
 /// vertices, and where those lie on the other operand nothing else would tell that the cylinder
 /// was lost (#37969).
 fn held_points(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
-    let mut points = vertices(k, b)?;
     let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut points = vertices(k, b)?;
+    for (point, &v) in points.iter_mut().zip(b.vertex_list()) {
+        match boundary_reach_of_vertex(k, b, v, body_tol) {
+            Ok(reach) => point.1 = point.1.max(reach),
+            Err(stop) if stop.is_cancelled() => return Err(stop),
+            // an edge's end that does not evaluate says nothing about the point
+            Err(_) => {}
+        }
+    }
     for &e in b.edge_list() {
         let rec = b.edge(e)?;
         let p = match edge::closed_edge_middle(k, b, e) {
