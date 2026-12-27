@@ -981,6 +981,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         // Object (above), Selection, then the Move Type and its own picks.
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
         crate::dialogs_move::type_row(app, d, host);
+        crate::dialogs_move::direction_row(app, d, host);
         let n = d.inputs.len();
         picks_range(host, d, &app.session, 1..n, PickLayout::Inline);
     } else if matches!(d.kind, Kind::TransformFace { .. }) {
@@ -2544,7 +2545,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         k @ Kind::Move { .. } => {
-            enter |= crate::dialogs_move::rows(host, k, &move_constraint, offers_handles.then_some(&mut handles));
+            enter |= crate::dialogs_move::rows(host, k, &d.inputs, &move_constraint, offers_handles.then_some(&mut handles));
             if handles {
                 crate::dialogs_move::ask_handles(d);
             }

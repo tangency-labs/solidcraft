@@ -6251,7 +6251,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
     const EXCEPTIONS: [&str; 1] = ["construct.plane.axis_point: Axis"];
     let kinds = |purpose| match purpose {
         Purpose::Other => None,
-        Purpose::Axis => Some(selection::AXIS_PICKS),
+        Purpose::Axis | Purpose::Direction => Some(selection::AXIS_PICKS),
     };
     let h = fixture();
     let mut fields: Vec<(String, SelInput)> = Vec::new();

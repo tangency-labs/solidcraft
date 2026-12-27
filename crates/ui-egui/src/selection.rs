@@ -152,6 +152,8 @@ pub enum Purpose {
     Other,
     /// One axis in space ([`SelInput::axis`]).
     Axis,
+    /// One direction in space ([`SelInput::direction`]).
+    Direction,
 }
 
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
@@ -238,9 +240,15 @@ impl SelInput {
         SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
     }
 
-    /// Is this a field for an axis ([`SelInput::axis`])?
+    /// A field for one direction: an axis field ([`SelInput::axis`]) that also takes a flat face,
+    /// for the direction square to it, out of the material.
+    pub fn direction(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Direction, ..SelInput::axis(label) }
+    }
+
+    /// Is this a field for an axis ([`SelInput::axis`]), or for a direction, which takes every axis?
     pub fn is_axis(&self) -> bool {
-        self.purpose == Purpose::Axis
+        matches!(self.purpose, Purpose::Axis | Purpose::Direction)
     }
 
     /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
