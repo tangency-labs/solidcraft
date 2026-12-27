@@ -3368,7 +3368,7 @@ fn solved_for(sk: &Sketch, old: &DrivingValues) -> bool {
 /// sketch (or turn it half round a point) and still report it solved. Empty when the two
 /// sketches are not the same entities (a link was rebuilt).
 pub fn flips_from_stored(solved: &Sketch, stored: &Sketch) -> Vec<String> {
-    flips(solved, stored, Turned::Both, 0.0)
+    flips(solved, stored, Turned::WithAxes, 0.0)
 }
 
 /// [`flips_from_stored`] without the senses of parallel and perpendicular lines and the sides of
@@ -3385,12 +3385,11 @@ pub fn side_flips_from_stored(solved: &Sketch, stored: &Sketch) -> Vec<String> {
 enum Turned {
     /// The sides and turns a value edit keeps too ([`orients`]).
     Sides,
-    /// What only asks for the walk: the senses of parallel and perpendicular lines ([`senses`]) and
-    /// the sides of level and upright lines ([`level_sides`]).
+    /// The senses of parallel and perpendicular lines ([`senses`]).
     Senses,
     Both,
-    /// Both without the sides of level and upright lines.
-    ButAxes,
+    /// Both, and the sides of level and upright lines along the axes ([`level_sides`]).
+    WithAxes,
 }
 
 /// [`flips_from_stored`] of the orientations `which` names; a sense is no reference for a line
@@ -3411,7 +3410,7 @@ fn flips(solved: &Sketch, stored: &Sketch, which: Turned, reach: f64) -> Vec<Str
     let now = State { sk: solved, lay: &lay_now, x: &x_now };
     let (blocks, _) = build_blocks(stored, &lay_before, &points_on_curves(stored));
     let mut checked = orients(&before, &blocks);
-    let across = if matches!(which, Turned::Senses | Turned::Both) { level_sides(&before, &now, &blocks, &checked, reach) } else { Vec::new() };
+    let across = if which == Turned::WithAxes { level_sides(&before, &now, &blocks, &checked, reach) } else { Vec::new() };
     if which == Turned::Senses {
         checked.clear();
     }
@@ -3459,19 +3458,22 @@ const THROUGH_ZERO: f64 = 4.0;
 /// solved for. `None` (and `sk` left as it was) when nothing moved, the point lists differ (a
 /// link was rebuilt), or the walk does not reach the end.
 ///
-/// A walk that keeps the sides of level and upright lines too ([`level_sides`]) can end where the links
-/// take a point across such a line. Unless `sk`, as the jump left it, is solved and turned nothing
-/// else, it is walked again without them.
+/// The walk keeps the sides of level and upright lines too ([`level_sides`]), and those can stop it
+/// where the links take a point across such a line. Then it is walked again without them, unless
+/// `sk`, as the jump left it, is solved and turned nothing else.
 pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValues, analysis: Analysis) -> Option<SolveReport> {
-    if let Some(report) = walk_links(sk, stored, old, analysis, Turned::Both) {
-        return Some(report);
+    let mut stopped = false;
+    let walked = walk_links(sk, stored, old, analysis, Turned::WithAxes, &mut stopped);
+    if walked.is_some() || !stopped {
+        return walked;
     }
-    let jumped = solved_for(sk, &sk.driving_values()) && flips(sk, stored, Turned::ButAxes, 0.0).is_empty();
-    if jumped { None } else { walk_links(sk, stored, old, analysis, Turned::ButAxes) }
+    let jump_stands = solved_for(sk, &sk.driving_values()) && flips(sk, stored, Turned::Both, 0.0).is_empty();
+    if jump_stands { None } else { walk_links(sk, stored, old, analysis, Turned::Both, &mut stopped) }
 }
 
-/// One walk of [`solve_after_link_move`], each step keeping what `keep` names.
-fn walk_links(sk: &mut Sketch, stored: &Sketch, old: &DrivingValues, analysis: Analysis, keep: Turned) -> Option<SolveReport> {
+/// One walk of [`solve_after_link_move`], each step keeping what `keep` names. `stopped` is set where a
+/// step kept everything but the side of a level or upright line.
+fn walk_links(sk: &mut Sketch, stored: &Sketch, old: &DrivingValues, analysis: Analysis, keep: Turned, stopped: &mut bool) -> Option<SolveReport> {
     let aligned = sk.points.len() == stored.points.len() && sk.points.iter().zip(&stored.points).all(|(p, q)| p.id == q.id);
     if !aligned || sk.curves.len() != stored.curves.len() {
         return None;
@@ -3576,9 +3578,12 @@ fn walk_links(sk: &mut Sketch, stored: &Sketch, old: &DrivingValues, analysis: A
         // A sense that turns in a larger step halves it; in a finest one, a line the links move
         // across zero length may come out end for end.
         let reach = if h == 1 { THROUGH_ZERO * span * (next - t) as f64 / LINK_STEPS as f64 } else { 0.0 };
-        if solve_after_edit_with_analysis(&mut step, &values, before.as_deref(), Analysis::StatusOnly).keeps_orientation()
-            && flips(&step, &last, keep, reach).is_empty()
-        {
+        let solves = solve_after_edit_with_analysis(&mut step, &values, before.as_deref(), Analysis::StatusOnly).keeps_orientation();
+        let kept = solves && flips(&step, &last, keep, reach).is_empty();
+        if solves && !kept && keep == Turned::WithAxes && !*stopped {
+            *stopped = flips(&step, &last, Turned::Both, reach).is_empty();
+        }
+        if kept {
             prev = Some((t, std::mem::replace(&mut solved, walked(&step))));
             t = next;
             run += 1;
