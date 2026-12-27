@@ -48,10 +48,11 @@ pub fn line_feeds(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// A text field, quoted only when it needs quotes.
+/// A text field, quoted only when it needs quotes. Spaces at its ends need them too: a reader may
+/// take them off a field without quotes, as the parameter import does.
 pub fn field(text: &str) -> String {
     let text = guard(text);
-    if text.contains(NEEDS_QUOTES) { quote(&text) } else { text.into_owned() }
+    if text.contains(NEEDS_QUOTES) || text.trim() != text { quote(&text) } else { text.into_owned() }
 }
 
 /// A text field, always in quotes.
