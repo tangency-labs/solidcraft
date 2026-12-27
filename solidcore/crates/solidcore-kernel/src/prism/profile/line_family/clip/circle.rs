@@ -7,8 +7,8 @@ use crate::prism::profile::line_family::support::HatchSeg;
 use crate::prism::profile::Loop2;
 
 use super::{
-    difference, event, product, sum, sweep, Bound, Budget, ClippedLine, Event, Exact, Frame,
-    Invalid, Key, Line, Region2, Result, Seg2, Site, Vec2, MAX_LENGTH_MM, UNCERTAIN,
+    difference, event, product, push, sum, sweep, Bound, Budget, ClippedLine, Event, Exact, Frame,
+    Invalid, Key, Limits, Line, Region2, Result, Seg2, Site, Vec2, MAX_LENGTH_MM, UNCERTAIN,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -20,56 +20,99 @@ pub(super) struct Circle {
 #[derive(Debug)]
 pub(super) struct CircularRegion {
     outer: Circle,
-    inner: Option<Circle>,
+    holes: Vec<Circle>,
+    /// True when there is at most one concentric hole, enabling exact `Site::Circle`
+    /// ordering even at sub-ULP concentric radial gaps.
+    concentric: bool,
 }
 
 impl CircularRegion {
     pub(super) fn new(region: &Region2, budget: &mut Budget) -> Result<Self> {
         budget.work(1)?;
-        if region.holes.len() > 1 {
-            return Err(Invalid("not supported yet: multiple circular hatch holes"));
+        if region.holes.len() > Limits::default().input_pieces {
+            return Err(Invalid("too many region holes"));
         }
-        // Charge the original Arc records, before reducing a boundary to one
+        // Charge the original Arc records, before reducing each boundary to one
         // circle. No unchecked traversal or allocation precedes these charges.
         for boundary in region.loops() {
             budget.input_pieces(boundary.segs.len())?;
             budget.work(boundary.segs.len())?;
         }
         let outer = Circle::new(&region.outer, budget)?;
-        let inner = region
-            .holes
-            .first()
-            .map(|boundary| Circle::new(boundary, budget))
-            .transpose()?;
-        if let Some(inner) = inner {
+        let mut holes = Vec::new();
+        for boundary in &region.holes {
+            let hole = Circle::new(boundary, budget)?;
             budget.work(1)?;
-            if inner.center != outer.center {
-                return Err(Invalid("not supported yet: eccentric circular hatch hole"));
-            }
-            if inner.radius >= outer.radius {
+            if hole.radius >= outer.radius
+                || dist_sq_minus_sq_sign(
+                    hole.center,
+                    outer.center,
+                    outer.radius,
+                    -hole.radius,
+                    budget,
+                )? >= 0
+            {
                 return Err(Invalid(
                     "circular hatch hole must be strictly inside outer circle",
                 ));
             }
+            push(&mut holes, hole)?;
         }
-        Ok(Self { outer, inner })
+        if holes.len() > 1 {
+            sweep::validate_circle_pairs(&holes, budget)?;
+        }
+        let concentric = holes.len() <= 1 && holes.first().is_none_or(|h| h.center == outer.center);
+        Ok(Self {
+            outer,
+            holes,
+            concentric,
+        })
+    }
+
+    pub(super) fn outer(&self) -> Circle {
+        self.outer
+    }
+
+    pub(super) fn holes(&self) -> &[Circle] {
+        &self.holes
+    }
+
+    pub(super) fn is_concentric(&self) -> bool {
+        self.concentric
     }
 
     pub(super) fn normal_bounds(&self, frame: &Frame, budget: &mut Budget) -> Result<(f64, f64)> {
-        budget.work(1)?;
-        let (_, height) = frame.project(self.outer.center)?;
-        budget.work(1)?;
-        let radius = square_root(self.outer.scaled_radius_squared(frame)?, budget)?;
-        budget.work(1)?;
-        Ok((height.sub(radius)?.lo, height.add(radius)?.hi))
+        self.outer.normal_bounds(frame, budget)
     }
 
     pub(super) fn clip(&self, line: &Line<'_>, budget: &mut Budget) -> Result<ClippedLine> {
         budget.work(1)?;
         let mut events = Vec::new();
-        self.outer.events(line, 0, 2, &mut events, budget)?;
-        if let Some(inner) = self.inner {
-            inner.events(line, 1, 1, &mut events, budget)?;
+        if self.concentric {
+            self.outer.events(line, 0, 2, &mut events, budget)?;
+            if let Some(&inner) = self.holes.first() {
+                inner.events(line, 1, 1, &mut events, budget)?;
+            }
+        } else {
+            self.outer.events_with_site(
+                line,
+                0,
+                Site::Enclosed,
+                Site::Enclosed,
+                &mut events,
+                budget,
+            )?;
+            for (i, &hole) in self.holes.iter().enumerate() {
+                let boundary = i.checked_add(1).ok_or(UNCERTAIN)?;
+                hole.events_with_site(
+                    line,
+                    boundary,
+                    Site::Enclosed,
+                    Site::Enclosed,
+                    &mut events,
+                    budget,
+                )?;
+            }
         }
         sweep(events, line.frame.tangent, budget)
     }

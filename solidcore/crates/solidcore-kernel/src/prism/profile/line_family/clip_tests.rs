@@ -1509,11 +1509,6 @@ fn circular_regions_reject_eccentric_multiple_and_mixed_holes_without_radius_sna
             center,
             crate::geom::certified::next_up(5.0_f64),
         )],
-        vec![Loop2::circle(
-            p(crate::geom::certified::next_up(2.0_f64), -1.0),
-            3.0,
-        )],
-        vec![Loop2::circle(p(3.0, -1.0), 1.0)], // Strictly inside, but eccentric is deferred.
         vec![Loop2::circle(p(6.0, -1.0), 1.0)], // Region boundaries touch.
         vec![Loop2::circle(p(6.5, -1.0), 1.0)], // Region boundaries cross.
         vec![Loop2::circle(p(9.0, -1.0), 1.0)], // Hole outside outer circle.
@@ -1528,6 +1523,17 @@ fn circular_regions_reject_eccentric_multiple_and_mixed_holes_without_radius_sna
         let before = region.clone();
         assert!(PreparedRegion::new(&region, &mut Budget::default()).is_err());
         assert_eq!(region, before);
+    }
+    // Strictly interior eccentric circular holes are admitted without snapping.
+    for hole in [
+        Loop2::circle(p(crate::geom::certified::next_up(2.0_f64), -1.0), 3.0),
+        Loop2::circle(p(3.0, -1.0), 1.0),
+    ] {
+        let region = Region2 {
+            outer: outer.clone(),
+            holes: vec![hole],
+        };
+        assert!(PreparedRegion::new(&region, &mut Budget::default()).is_ok());
     }
     // A distinct concentric radius is not malformed merely because its gap is
     // below a geometry epsilon.
@@ -2612,4 +2618,50 @@ fn polygon_with_circular_holes_rejects_touching_overlapping_outside_and_nested()
         .unwrap_err(),
         Invalid("holes must not overlap or nest")
     );
+}
+
+#[test]
+fn circular_outer_with_eccentric_and_multiple_holes_clips_analytically() {
+    use crate::math::det;
+
+    // Thin eccentric annulus: outer R=10 at (0,0), inner R=9.98 at (0.005,0) -> 0.015 mm min wall.
+    let eccentric = Region2 {
+        outer: single_turn_circle(Vec2::ZERO, 10.0),
+        holes: vec![single_turn_circle(p(0.005, 0.0), 9.98)],
+    };
+    let (mid, _) = horizontal(&eccentric, 0.0);
+    assert_spans(&mid, &[(-10.0, -9.975), (9.985, 10.0)]);
+
+    // Circular flange (R=100) with 12 bolt holes around a R=75 pitch circle + center bore (R=25).
+    let mut holes = vec![single_turn_circle(Vec2::ZERO, 25.0)];
+    for i in 0..12 {
+        let angle = TAU * f64::from(i) / 12.0;
+        holes.push(single_turn_circle(
+            p(75.0 * det::cos(angle), 75.0 * det::sin(angle)),
+            6.0,
+        ));
+    }
+    let flange = Region2 {
+        outer: single_turn_circle(Vec2::ZERO, 100.0),
+        holes,
+    };
+    let pattern = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: 4.0,
+        dashes: vec![],
+    }];
+    let marks = clip(&pattern, &flange).expect("circular flange with 13 analytic holes must hatch");
+    assert!(marks.len() > 80);
+    // Negative delta_y must produce the same number of marks.
+    let neg_pattern = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: -4.0,
+        dashes: vec![],
+    }];
+    let neg_marks = clip(&neg_pattern, &flange).expect("descending sweep on circular flange");
+    assert_eq!(marks.len(), neg_marks.len());
 }

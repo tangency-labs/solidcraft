@@ -609,7 +609,14 @@ enum PreparedFamilyState<'a> {
         next_circle: usize,
         ascending: bool,
     },
-    Circular(&'a circle::CircularRegion),
+    Circular {
+        region: &'a circle::CircularRegion,
+        /// Scanline-indexed holes used when `!region.is_concentric()` and there are multiple holes.
+        holes: Vec<ProjectedCircle>,
+        active_holes: Vec<usize>,
+        next_hole: usize,
+        ascending: bool,
+    },
 }
 
 impl<'a> PreparedFamily<'a> {
@@ -624,10 +631,49 @@ impl<'a> PreparedFamily<'a> {
         match &region.shape {
             PreparedShape::Circular(circular) => {
                 let normal_bounds = circular.normal_bounds(&frame, budget)?;
+                let mut holes = Vec::new();
+                if !circular.is_concentric() && circular.holes().len() > 1 {
+                    for (i, &c) in circular.holes().iter().enumerate() {
+                        let boundary = i.checked_add(1).ok_or(UNCERTAIN)?;
+                        let (h_lo, h_hi) = c.normal_bounds(&frame, budget)?;
+                        push(
+                            &mut holes,
+                            ProjectedCircle {
+                                circle: c,
+                                boundary,
+                                h_lo,
+                                h_hi,
+                            },
+                        )?;
+                    }
+                    if ascending {
+                        sweep::merge_sort(&mut holes, budget, |a, b| {
+                            Ok(a.h_lo
+                                .partial_cmp(&b.h_lo)
+                                .ok_or(UNCERTAIN)?
+                                .then_with(|| a.boundary.cmp(&b.boundary))
+                                .is_lt())
+                        })?;
+                    } else {
+                        sweep::merge_sort(&mut holes, budget, |a, b| {
+                            Ok(b.h_hi
+                                .partial_cmp(&a.h_hi)
+                                .ok_or(UNCERTAIN)?
+                                .then_with(|| a.boundary.cmp(&b.boundary))
+                                .is_lt())
+                        })?;
+                    }
+                }
                 Ok(Self {
                     frame,
                     normal_bounds,
-                    state: PreparedFamilyState::Circular(circular),
+                    state: PreparedFamilyState::Circular {
+                        region: circular,
+                        holes,
+                        active_holes: Vec::new(),
+                        next_hole: 0,
+                        ascending,
+                    },
                 })
             }
             PreparedShape::Polygonal { loops, circles } => {
@@ -745,7 +791,65 @@ impl<'a> PreparedFamily<'a> {
         let line = Line::new(&self.frame, Exact::parameter(offset)?)?;
         let offset = line.offset;
         match &mut self.state {
-            PreparedFamilyState::Circular(circular) => circular.clip(&line, budget),
+            PreparedFamilyState::Circular {
+                region: circular,
+                holes,
+                active_holes,
+                next_hole,
+                ascending,
+            } => {
+                if holes.is_empty() {
+                    return circular.clip(&line, budget);
+                }
+                let mut events = Vec::new();
+                circular.outer().events_with_site(
+                    &line,
+                    0,
+                    Site::Enclosed,
+                    Site::Enclosed,
+                    &mut events,
+                    budget,
+                )?;
+                while let Some(pc) = holes.get(*next_hole) {
+                    let entered = if *ascending {
+                        pc.h_lo <= offset.hi
+                    } else {
+                        pc.h_hi >= offset.lo
+                    };
+                    if !entered {
+                        break;
+                    }
+                    budget.work(1)?;
+                    push(active_holes, *next_hole)?;
+                    *next_hole = next_hole.checked_add(1).ok_or(UNCERTAIN)?;
+                }
+                let mut hwrite = 0usize;
+                for read in 0..active_holes.len() {
+                    budget.work(1)?;
+                    let idx = *active_holes.get(read).ok_or(UNCERTAIN)?;
+                    let pc = *holes.get(idx).ok_or(UNCERTAIN)?;
+                    let still_active = if *ascending {
+                        pc.h_hi >= offset.lo
+                    } else {
+                        pc.h_lo <= offset.hi
+                    };
+                    if !still_active {
+                        continue;
+                    }
+                    *active_holes.get_mut(hwrite).ok_or(UNCERTAIN)? = idx;
+                    hwrite += 1;
+                    pc.circle.events_with_site(
+                        &line,
+                        pc.boundary,
+                        Site::Enclosed,
+                        Site::Enclosed,
+                        &mut events,
+                        budget,
+                    )?;
+                }
+                active_holes.truncate(hwrite);
+                sweep(events, line.frame.tangent, budget)
+            }
             PreparedFamilyState::Polygonal {
                 edges,
                 active,

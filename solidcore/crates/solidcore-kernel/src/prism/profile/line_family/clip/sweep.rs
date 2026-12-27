@@ -900,14 +900,17 @@ struct CircleBox {
     y_hi: f64,
 }
 
-/// Validates pairwise circle-circle disjointness, circle-polygon edge disjointness,
-/// and non-nesting of polygonal holes inside circular holes via sweep-and-prune.
-fn validate_circles(
-    edges: &[SweepEdge],
-    poly_hole_mins: &[Vec2],
-    circles: &[Circle],
-    budget: &mut Budget,
-) -> Result<()> {
+/// Validates pairwise circle-circle disjointness for `circles` via sweep-and-prune
+/// along the wider center-coordinate spread axis.
+pub(super) fn validate_circle_pairs(circles: &[Circle], budget: &mut Budget) -> Result<()> {
+    if circles.len() <= 1 {
+        return Ok(());
+    }
+    let (mut boxes, sweep_y) = build_circle_boxes(circles, budget)?;
+    check_circle_pairs(&mut boxes, circles, sweep_y, budget)
+}
+
+fn build_circle_boxes(circles: &[Circle], budget: &mut Budget) -> Result<(Vec<CircleBox>, bool)> {
     let mut boxes = Vec::new();
     let mut min_cx = f64::INFINITY;
     let mut max_cx = f64::NEG_INFINITY;
@@ -933,10 +936,16 @@ fn validate_circles(
             },
         )?;
     }
+    Ok((boxes, (max_cy - min_cy) > (max_cx - min_cx)))
+}
 
-    // 1. Pairwise circle-circle disjointness along the wider spread axis.
-    let sweep_y = (max_cy - min_cy) > (max_cx - min_cx);
-    merge_sort(&mut boxes, budget, |a, b| {
+fn check_circle_pairs(
+    boxes: &mut [CircleBox],
+    circles: &[Circle],
+    sweep_y: bool,
+    budget: &mut Budget,
+) -> Result<()> {
+    merge_sort(boxes, budget, |a, b| {
         let (a_lo, b_lo) = if sweep_y {
             (a.y_lo, b.y_lo)
         } else {
@@ -967,6 +976,21 @@ fn validate_circles(
             }
         }
     }
+    Ok(())
+}
+
+/// Validates pairwise circle-circle disjointness, circle-polygon edge disjointness,
+/// and non-nesting of polygonal holes inside circular holes via sweep-and-prune.
+fn validate_circles(
+    edges: &[SweepEdge],
+    poly_hole_mins: &[Vec2],
+    circles: &[Circle],
+    budget: &mut Budget,
+) -> Result<()> {
+    let (mut boxes, sweep_y) = build_circle_boxes(circles, budget)?;
+
+    // 1. Pairwise circle-circle disjointness along the wider spread axis.
+    check_circle_pairs(&mut boxes, circles, sweep_y, budget)?;
 
     // 2. Circle vs. polygon edge disjointness via X-interval sweep.
     if sweep_y {
