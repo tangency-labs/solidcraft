@@ -1397,8 +1397,9 @@ struct Deck {
     tapers: Vec<Implicit>,
     /// Whether it is a post that stands out over the old plane.
     high: bool,
-    /// The edges of the moved faces, each with whether it is one of the deck's.
-    rim: Vec<(EdgeId, bool)>,
+    /// The edges of the moved faces, each with whether it is one of the deck's. `None` where that is
+    /// not known: the face there is in line with one that a hole ends at, and may be a piece of it.
+    rim: Vec<(EdgeId, Option<bool>)>,
 }
 
 impl Deck {
@@ -1460,9 +1461,16 @@ impl Deck {
         for &f in m.picked {
             for e in face4::edges(b, f, None, false, None)? {
                 for g in edge::faces(b, e, None)? {
-                    if !m.picked.contains(&g) {
-                        rim.push((e, faces.contains(&g)));
+                    if m.picked.contains(&g) {
+                        continue;
                     }
+                    let mut own = Some(faces.contains(&g));
+                    for &h in faces.iter().filter(|_| !solid) {
+                        if own == Some(false) && in_line(k, b, m, h, g)? {
+                            own = None;
+                        }
+                    }
+                    rim.push((e, own));
                 }
             }
         }
@@ -1697,15 +1705,23 @@ fn took(k: &Kernel, b: &mut Brep, m: &Moved<'_>, f: FaceId) -> Result<bool> {
 }
 
 /// Whether the faces `f` and `g` are two pieces of one side of a hole, parted by a pocket: they are
-/// on one surface, with the solid on the same side of it. On an upright one they are the end of a
-/// hole, parted by the next hole ([`share_a_side`]).
+/// [`in_line`]. Upright ones are the end of a hole, parted by the next hole ([`share_a_side`]).
 fn one_side(k: &Kernel, b: &Brep, m: &Moved<'_>, f: FaceId, g: FaceId) -> Result<bool> {
+    if !in_line(k, b, m, f, g)? {
+        return Ok(false);
+    }
+    let on = face_ops::surface(b, f)?.and_then(AnalyticSupport::of);
+    Ok(on.is_some_and(|s| !runs_along(&s, m.n)) || share_a_side(b, m, f, g)?)
+}
+
+/// Whether the faces `f` and `g` are on one surface, with the solid on the same side of it.
+fn in_line(k: &Kernel, b: &Brep, m: &Moved<'_>, f: FaceId, g: FaceId) -> Result<bool> {
     let on =
         |f: FaceId| -> Result<_> { Ok(face_ops::surface(b, f)?.and_then(AnalyticSupport::of)) };
     let (Some(s), Some(t)) = (on(f)?, on(g)?) else {
         return Ok(false);
     };
-    if !same_surface(&s, &t, m.tol) || runs_along(&s, m.n) && !share_a_side(b, m, f, g)? {
+    if !same_surface(&s, &t, m.tol) {
         return Ok(false);
     }
     let (Some((bound, fills)), Some((at, n))) = (filled(k, b, f)?, outward(k, b, g)?) else {
@@ -2025,12 +2041,12 @@ struct Told<'a> {
 /// At the first edge of the moved faces that way it is as they are just before it (the solid, if one
 /// of them is there) if that edge is not one of the deck's. If it is, there is the solid past a hole
 /// and past the foot of a post, and the void past the end of a post that goes no higher than the
-/// moved faces; it can be either where the post runs out level. Where there is no such edge there
-/// is the void. From there back, each of the `walls` under the deck has
-/// the void before it and the solid behind: for certain one that is beside the moved faces
-/// elsewhere and ends no lower than the wall asked about, at `height` over the old plane (one that
-/// ends lower may have ended at a step before that wall); any other may, or may have ended under
-/// the deck.
+/// moved faces; it can be either where the post runs out level, and where nothing tells whether the
+/// edge is one of the deck's. Where there is no such edge there is the void. From there back, each
+/// of the `walls` under the deck has the void before it and the solid behind: for certain one that
+/// is beside the moved faces elsewhere and ends no lower than the wall asked about, at `height` over
+/// the old plane (one that ends lower may have ended at a step before that wall); any other may, or
+/// may have ended under the deck.
 fn can_be(
     k: &Kernel,
     b: &mut Brep,
@@ -2056,12 +2072,13 @@ fn can_be(
     }
     let mut solid = false;
     match first {
-        Some((e, true)) if deck.solid => match rises(k, b, m, e)? {
+        Some((e, Some(true))) if deck.solid => match rises(k, b, m, e)? {
             Some(up) => solid = up,
             None => return Ok([true; 2]),
         },
-        Some((_, true)) => solid = true,
-        Some((_, false)) if deck.solid => {
+        Some((_, Some(true))) => solid = true,
+        Some((_, None)) => return Ok([true; 2]),
+        Some((_, Some(false))) if deck.solid => {
             for &f in m.picked {
                 solid = solid || point_on_face(k, b, f, from + way * (0.5 * far), m.tol)?.is_some();
             }

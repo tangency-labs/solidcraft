@@ -26090,6 +26090,27 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         let b = cut(b, y_cylinder([15.0, 9.2], 0.6, 13.0));
         cut(b, x_cylinder(-5.0, 17.5, 9.3, 0.95, 9.0))
     };
+    // a wide hole that ends in the round tip of a nose, that end parted by a slot across it or by a
+    // hole across it
+    let end_parted = |h: f64, across: Body| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.0, 14.0, 1.0], 2.0, h - 1.0).unwrap());
+        cut(cut(b, y_cylinder([15.0, 9.5], 2.5, 13.0)), across)
+    };
+    let end_slot = |h: f64| {
+        let slot = make_box([11.0, 12.0, 8.0], [8.0, 1.6, 0.6]).unwrap();
+        end_parted(h, slot)
+    };
+    // (its seam in the middle of the half that is left of it)
+    let end_bore = |h: f64| {
+        let bore = x_cylinder(10.0, 0.0, 0.0, 0.3, 10.0);
+        let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], 0.5 * PI).unwrap();
+        bore.transform(&turn).unwrap();
+        bore.transform(&crate::affine::translation([0.0, 13.0, 8.5]).unwrap())
+            .unwrap();
+        end_parted(h, bore)
+    };
     // the tip of a drill over a thin pin in the pocket
     let drilled = |h: f64| {
         let b = block([30.0, 20.0, h]);
@@ -26149,7 +26170,7 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         offset_faces_with(b, &o, &top, d, Contract::Proved).map(|_| volume(b))
     };
     let mut wrong = Vec::new();
-    let shapes: [(&str, Shape<'_>, &[f64], bool); 46] = [
+    let shapes: [(&str, Shape<'_>, &[f64], bool); 50] = [
         ("ledge", &ledge, &[0.3, 1.0, 1.14, 1.4], true),
         ("leaning back", &back, &[0.5, 0.997, 1.05], true),
         ("tilted", &|h| tilted(h, 31.5, 5.7), &[3.3], true),
@@ -26253,6 +26274,30 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
             "a hole's end in two pieces, under it",
             &end_in_two,
             &[0.1],
+            true,
+        ),
+        (
+            "a hole's end parted by a slot",
+            &end_slot,
+            &[2.2, 4.0],
+            false,
+        ),
+        (
+            "a hole's end parted by a hole",
+            &end_bore,
+            &[2.2, 4.0],
+            false,
+        ),
+        (
+            "a hole's end parted by a slot, under it",
+            &end_slot,
+            &[1.0],
+            true,
+        ),
+        (
+            "a hole's end parted by a hole, under it",
+            &end_bore,
+            &[1.0],
             true,
         ),
         ("a drill's tip over a pin", &drilled, &[2.8, 4.0], false),
