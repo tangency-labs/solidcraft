@@ -1032,7 +1032,7 @@ impl Brep {
             surface_owner_cleared: Stamped::new((*self.surface_owner_cleared).clone(), &origin),
             naming: Stamped::new(*self.naming, &origin),
             locked_bounding_box: Stamped::new(*self.locked_bounding_box, &origin),
-            notify_identity: Stamped::new((*self.notify_identity).clone(), &origin),
+            notify_identity: Stamped::new(self.notify_identity.of_a_copy(), &origin),
             progress_tag: Stamped::new((*self.progress_tag).clone(), &origin),
             removals: Stamped::new((*self.removals).clone(), &origin),
             geometry_owner_keys: Stamped::new((*self.geometry_owner_keys).clone(), &origin),
