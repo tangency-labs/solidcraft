@@ -28,7 +28,7 @@ pub struct Glyphs {
     /// A path separator centred on the point.
     pub breadcrumb: fn(&Painter, Pos2, Color32),
     /// A view compass axis end: compass centre, axis name, direction, tip position, depth,
-    /// hovered, tokens and uniform scale.
+    /// hovered, inks and uniform scale.
     pub axis_tip: fn(&Painter, Pos2, &str, [f64; 3], Pos2, f64, bool, &CompassInks, f32),
     /// The pointer target radius around a compass end, in points.
     pub axis_radius: f32,
