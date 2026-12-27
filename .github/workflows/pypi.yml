@@ -109,7 +109,7 @@ jobs:
           ref: ${{ inputs.tag }}
           path: src
       - if: steps.fetch.outputs.source == 'true'
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.0
       - name: Build the post release's wheel from python/ at the tag
         if: steps.fetch.outputs.source == 'true'
         env:
