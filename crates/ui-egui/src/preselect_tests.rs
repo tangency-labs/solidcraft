@@ -8647,7 +8647,7 @@ fn press_pull_takes_every_profile_of_a_sketch_selected_in_the_browser_before_it_
 #[test]
 fn enter_after_a_sketch_clicked_in_the_browser_into_extrude_presses_ok() {
     let mut h = crate::scenario::Harness::new();
-    assert!(h.app.preferences.browser_arrow_keys, "the Browser takes Enter after a row click by default");
+    assert!(h.app.preferences.navigation.browser_arrow_keys, "the Browser takes Enter after a row click by default");
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
