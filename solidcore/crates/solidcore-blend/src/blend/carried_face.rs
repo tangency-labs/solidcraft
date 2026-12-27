@@ -39,6 +39,7 @@ use crate::topology::face::p2::outer_faceuse;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, vertex, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
+use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
 const OP: &str = "blend::carried_face::carried_faces";
@@ -337,6 +338,14 @@ pub fn before_other(
     behind_other(along, across, length, other.map(|n| -n), None, room)
 }
 
+/// A square in the plane of a carried face, in the frame of its slab, that a blend of `reach` on a
+/// body of `size` stays inside.
+#[must_use]
+pub fn all_round(reach: f64, size: f64) -> [[f64; 2]; 4] {
+    let far = 2.0 * (size + reach);
+    [[-far, -far], [far, -far], [far, far], [-far, far]]
+}
+
 impl CarriedFace {
     /// The outline of the region past the edge's line on the other face's side of it, out
     /// to `room` from the line ([`past_edge_outline`]).
@@ -593,6 +602,9 @@ pub struct Raised {
     /// directions of the plane square to the hole's axis it is drawn in, from the slab's origin: a
     /// blend that covers one is open over it along that axis, their cross product.
     pub open_aside: Vec<([Vec3; 2], Region2)>,
+    /// The outlines, square to the face, of what stands beside those holes and covers some of them
+    /// ([`leaning_beside_a_foot`]): the blend is not open over these.
+    pub aside_feet: Vec<Region2>,
     /// Whether one of the holes in the face is in neither of these: a blend that covers it can't be
     /// opened over it.
     pub unopened: bool,
@@ -693,7 +705,11 @@ fn widened(outline: &Loop2, per: usize) -> Loop2 {
 /// The lid that closes the hole of mouth `outline`, a polygon: [`WIDER`] wider than it, so that no
 /// side of the lid lies on the hole's own wall, and turning to the left.
 fn lid(outline: &Loop2) -> Result<Region2> {
-    let outer = widened(outline, 1);
+    left_turning(widened(outline, 1))
+}
+
+/// The region in `outer`, turning to the left.
+fn left_turning(outer: Loop2) -> Result<Region2> {
     let right = outer.signed_area()?.sign() == Some(false);
     Ok(Region2 {
         outer: if right { outer.reversed() } else { outer },
@@ -730,6 +746,10 @@ fn contact_beside_a_cylinder(cos: f64, curvature: f64, radius: f64) -> Option<f6
 /// How thick a hole's lid is, as a share of the round's contact distance on the face: thick enough
 /// for the booleans, and thin beside the part.
 const LID: f64 = 0.05;
+
+/// How much wider all round than the hole the lid of one that leans a little is, as a share of the
+/// lid's thickness: over that the hole's wall moves aside by up to twice [`BORE_ASIDE`].
+const LID_WIDER: f64 = 0.04;
 
 /// How far short of the contact line, as a share of its distance from the edge, a face may end and
 /// still hold it.
@@ -959,7 +979,8 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     } else {
         (holes_at(shallow)?, holes_at(0.5 * shallow)?)
     };
-    for beside in &mouths {
+    let mut leaning_lids: BTreeMap<usize, Vec<Region2>> = BTreeMap::new();
+    for (at, beside) in mouths.iter().enumerate() {
         let Mouth {
             piece,
             rim,
@@ -970,7 +991,39 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             // what can't be read of the part above the face is not known to cover the hole
             let above = section_at(-shallow).ok();
             let open = match above {
-                Some(above) => open_beside_a_foot(k, b, beside, &under_mouths, &above, tol)?,
+                Some(above) => {
+                    let leaning = leaning_beside_a_foot(k, b, beside, tol)?;
+                    let made_up = match &leaning {
+                        // its rim is a circle only within `oval`
+                        Some(hole) => {
+                            let near = tol + hole.oval;
+                            beside_a_foot(k, b, beside, &under_mouths, &above, near)?
+                        }
+                        None => None,
+                    };
+                    if let (Some(leaning), Some((open, feet))) = (leaning, made_up) {
+                        // a bore in what covers it runs on up as it does over any foot
+                        let in_a_foot = |hole: &Region2| {
+                            feet.iter().any(|foot| {
+                                let mut sides = hole.outer.segs.iter();
+                                sides.all(|s| foot.outer.holds(s.point_at(0.5)) == Some(true))
+                            })
+                        };
+                        let bores: Vec<Region2> = open.into_iter().filter(in_a_foot).collect();
+                        // its rim is not quite the arcs of the lid read above, whose sides would lie
+                        // almost on the hole's walls
+                        let mut lids = vec![leaning.lid(LID_WIDER * LID * contact)];
+                        for bore in &bores {
+                            lids.push(left_turning(widened(&bore.outer, FOOT_SAMPLES))?);
+                        }
+                        leaning_lids.insert(at, lids);
+                        out.open.extend(bores);
+                        out.open_aside.push((leaning.plane, leaning.outline));
+                        out.aside_feet.extend(feet);
+                        continue;
+                    }
+                    open_beside_a_foot(k, b, beside, &under_mouths, &above, tol)?
+                }
                 None => None,
             };
             out.unopened |= open.is_none();
@@ -1022,6 +1075,17 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             });
         }
     }
+    if !leaning_lids.is_empty() {
+        let read = std::mem::take(&mut out.lids);
+        out.covered.clear();
+        for (at, (lid, m)) in read.into_iter().zip(&mouths).enumerate() {
+            let lids = leaning_lids.remove(&at).unwrap_or_else(|| vec![lid]);
+            if m.falls.len() < m.rim.len() {
+                out.covered.extend(lids.iter().cloned());
+            }
+            out.lids.extend(lids);
+        }
+    }
     for foot in feet {
         let outer = if foot.signed_area()?.sign() == Some(false) {
             foot.reversed()
@@ -1049,10 +1113,23 @@ fn open_beside_a_foot(
     above: &[Region2],
     tol: f64,
 ) -> Result<Option<Vec<Region2>>> {
-    let up = mouth.piece.along.cross(mouth.piece.across);
-    for &(e, _) in &mouth.rim {
+    if !square_walls(k, b, &mouth.piece, &mouth.rim)? {
+        return Ok(None);
+    }
+    Ok(beside_a_foot(k, b, mouth, below, above, tol)?.map(|(open, _)| open))
+}
+
+/// Whether the walls beside the edges `rim` of the face of `c` all stand square to it.
+fn square_walls(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    rim: &[(EdgeId, OrientType)],
+) -> Result<bool> {
+    let up = c.along.cross(c.across);
+    for &(e, _) in rim {
         for wall in edge::faces(b, e, None)? {
-            let square = wall == mouth.piece.face
+            let square = wall == c.face
                 || match wall_support(k, b, wall)? {
                     Some(AnalyticSupport::Plane { placement, .. }) => {
                         placement.z_axis().dot(up).abs() <= SQUARE
@@ -1063,10 +1140,123 @@ fn open_beside_a_foot(
                     _ => false,
                 };
             if !square {
-                return Ok(None);
+                return Ok(false);
             }
         }
     }
+    Ok(true)
+}
+
+/// A round hole that leans a little and whose mouth something covers in part
+/// ([`leaning_beside_a_foot`]).
+struct LeaningHole {
+    /// The directions of the plane square to its axis, from the slab's origin.
+    plane: [Vec3; 2],
+    /// Its circle there.
+    outline: Region2,
+    /// Where its axis meets the face, in the face's frame.
+    middle: Point2,
+    /// Its radius.
+    radius: f64,
+    /// More than its rim on the face, an ellipse, is off its circle.
+    oval: f64,
+}
+
+impl LeaningHole {
+    /// The circle on the face `wider` than the hole all round.
+    fn lid(&self, wider: f64) -> Region2 {
+        whole_circle(self.middle, self.radius + wider)
+    }
+}
+
+/// The disc round `center`.
+fn whole_circle(center: Point2, radius: f64) -> Region2 {
+    let circle = Seg2::Arc {
+        center,
+        radius,
+        start: 0.0,
+        sweep: TAU,
+    };
+    Region2 {
+        outer: Loop2 { segs: vec![circle] },
+        holes: Vec::new(),
+    }
+}
+
+/// The opening over `mouth`, a hole that leans a little ([`BORE_ASIDE`]) and whose mouth what stands
+/// square to the face beside it covers in part, as in [`Raised::open_aside`]: its whole circle, the
+/// covered part too. `None` where the hole is not one cylinder.
+fn leaning_beside_a_foot(
+    k: &Kernel,
+    b: &Brep,
+    mouth: &Mouth,
+    tol: f64,
+) -> Result<Option<LeaningHole>> {
+    let c = &mouth.piece;
+    let feet: Vec<_> = mouth
+        .rim
+        .iter()
+        .filter(|edge| !mouth.falls.contains(edge))
+        .copied()
+        .collect();
+    if !square_walls(k, b, c, &feet)? {
+        return Ok(None);
+    }
+    let Some(axis) = hole_axis(k, b, c, &mouth.falls)?.filter(|a| {
+        let aside = a.cross(c.along.cross(c.across)).length();
+        aside > SQUARE && aside <= 2.0 * BORE_ASIDE
+    }) else {
+        return Ok(None);
+    };
+    let Ok(along) = (c.along - axis * axis.dot(c.along)).unitize() else {
+        return Ok(None);
+    };
+    let across = axis.cross(along);
+    let aside = CarriedFace {
+        along,
+        across,
+        ..*c
+    };
+    let mut circle: Option<(Point2, f64, Vec3)> = None;
+    for &(e, _) in &mouth.falls {
+        let Some((middle, radius)) = wall_circle(k, b, &aside, e)? else {
+            return Ok(None);
+        };
+        let d = middle - c.origin;
+        let center = Point2::new(d.dot(along), d.dot(across));
+        let same = circle.is_none_or(|(at, r, _)| {
+            crate::math::det::hypot(at.x - center.x, at.y - center.y) <= tol
+                && (r - radius).abs() <= tol
+        });
+        if !same {
+            return Ok(None);
+        }
+        circle = Some((center, radius, d));
+    }
+    let up = c.along.cross(c.across);
+    Ok(circle.map(|(center, radius, d)| {
+        let on_face = d - axis * (d.dot(up) / axis.dot(up));
+        let aside = axis.cross(up).length();
+        LeaningHole {
+            plane: [along, across],
+            outline: whole_circle(center, radius),
+            middle: Point2::new(on_face.dot(c.along), on_face.dot(c.across)),
+            radius,
+            oval: radius * aside * aside,
+        }
+    }))
+}
+
+/// The holes just `below` the face in `mouth`, and what stands just `above` the face in it. `None`
+/// unless they make up all of it. `tol`: how far off an arc an edge of the mouth may be.
+fn beside_a_foot(
+    k: &Kernel,
+    b: &Brep,
+    mouth: &Mouth,
+    below: &[Loop2],
+    above: &[Region2],
+    tol: f64,
+) -> Result<Option<(Vec<Region2>, Vec<Region2>)>> {
     let Some(whole) = mouth_outline(k, b, &mouth.piece, &mouth.rim, tol)? else {
         return Ok(None);
     };
@@ -1080,14 +1270,15 @@ fn open_beside_a_foot(
             holes: Vec::new(),
         })
         .collect();
+    let feet: Vec<Region2> = above.iter().filter(|r| within(&r.outer)).cloned().collect();
     let mut made_up = 0.0;
-    for region in open.iter().chain(above.iter().filter(|r| within(&r.outer))) {
+    for region in open.iter().chain(&feet) {
         for outline in std::iter::once(&region.outer).chain(&region.holes) {
             made_up += outline.signed_area()?.value;
         }
     }
     let all = (made_up - whole).abs() <= BORE_BELOW * whole;
-    Ok((all && !open.is_empty()).then_some(open))
+    Ok((all && !open.is_empty()).then_some((open, feet)))
 }
 
 /// Half the longer side of the box round `outline`, a polygon.
@@ -1575,8 +1766,7 @@ pub fn carried_loop(
         return Ok(None);
     };
     // A loop: each vertex at two of the edges (an edge closed on itself has none).
-    let mut at_vertex: std::collections::BTreeMap<crate::topology::VertexId, usize> =
-        std::collections::BTreeMap::new();
+    let mut at_vertex: BTreeMap<crate::topology::VertexId, usize> = BTreeMap::new();
     for &e in &edges {
         let (Some(v0), Some(v1)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
             return Ok(None);
