@@ -757,8 +757,10 @@ under; point at it to see which. **Remove unsupported areas**, right of Snap, cu
 (`trim_unsupported` in the command). The cut follows the model: it is worked out again when the member
 underneath or the plate changes, and unticking gives the whole plate back.
 
-- A flat face of any body that touches the outer plate counts as support, all bodies together, and a
-  rounded tube's edges count out to its full width. Two plates of the type back to back (a splice)
+- A flat face that touches the outer plate counts as support, of every body in the connector's own
+  component together. Bodies in other components, or placed by an offset of their own (as some imports
+  are), are not seen yet: a part of the plate that only they support can be cut off.
+- A rounded tube's edges count out to its full width. Two plates of the type back to back (a splice)
   support each other, and a bolt hole or opening closed in all round is no overhang. A plate held off
   its member by a gap has no support. Nor does one against another member's bare end: that is half a
   splice, plated later.
