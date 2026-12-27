@@ -1,0 +1,1 @@
+make: merge collinear linear-extension corner pieces into straight tapered walls so their corners can be chamfered and filleted (#40711)

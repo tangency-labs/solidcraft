@@ -6269,3 +6269,114 @@ fn a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it() {
         }
     }
 }
+
+/// A 20 x 5 mm strip with a spline dome on its long edge extruded 5 mm with a 3 deg outward taper
+/// (tangency-labs/solidcraft#40711): the strip's plain corner edge must chamfer and fillet cleanly
+/// (removing the same volume as on the strip alone) instead of failing on degenerate coplanar
+/// corner-extension triangles.
+#[test]
+fn tapered_touching_regions_corner_blend() {
+    use solidcore::curve::composite_curve::p1::OffsetCornerType;
+    use solidcore::nurbs::b_spline_curve::BSplineCurve;
+    use solidcore::nurbs::crv_fit::p1::ParamMethod;
+    use solidcore::sweep::api_brep::{create_taper_extrude_with_corner, TaperExtrude};
+    all_fixes();
+    let angle = 3.0_f64;
+    let strip_only = built(|k| {
+        let pts = [(0.0, 0.0), (20.0, 0.0), (20.0, 5.0), (0.0, 5.0)];
+        let mut curves = Vec::new();
+        for i in 0..4 {
+            let (a, c) = (pts[i], pts[(i + 1) % 4]);
+            curves.push(Curve::from(create_line_segment(
+                Vec3::new(a.0, a.1, 0.0),
+                Vec3::new(c.0, c.1, 0.0),
+            )?));
+        }
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        match create_taper_extrude_with_corner(
+            k,
+            &refs,
+            5.0,
+            -angle,
+            3,
+            OffsetCornerType::LinearExtension,
+        )? {
+            TaperExtrude::Solid(b) => Ok(b),
+            TaperExtrude::Refused(r) => panic!("refused: {r:?}"),
+        }
+    });
+    let with_dome = built(|k| {
+        let curves = [
+            Curve::from(create_line_segment(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(20.0, 0.0, 0.0),
+            )?),
+            Curve::from(create_line_segment(
+                Vec3::new(20.0, 0.0, 0.0),
+                Vec3::new(20.0, 5.0, 0.0),
+            )?),
+            Curve::from(create_line_segment(
+                Vec3::new(20.0, 5.0, 0.0),
+                Vec3::new(16.0, 5.0, 0.0),
+            )?),
+            Curve::from(BSplineCurve::interpolate_points(
+                &[
+                    Vec3::new(16.0, 5.0, 0.0),
+                    Vec3::new(13.0, 11.0, 0.0),
+                    Vec3::new(8.0, 12.0, 0.0),
+                    Vec3::new(4.0, 5.0, 0.0),
+                ],
+                None,
+                3,
+                None,
+                None,
+                false,
+                ParamMethod::ChordLength,
+            )?),
+            Curve::from(create_line_segment(
+                Vec3::new(4.0, 5.0, 0.0),
+                Vec3::new(0.0, 5.0, 0.0),
+            )?),
+            Curve::from(create_line_segment(
+                Vec3::new(0.0, 5.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+            )?),
+        ];
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        match create_taper_extrude_with_corner(
+            k,
+            &refs,
+            5.0,
+            -angle,
+            3,
+            OffsetCornerType::LinearExtension,
+        )? {
+            TaperExtrude::Solid(b) => Ok(b),
+            TaperExtrude::Refused(r) => panic!("refused: {r:?}"),
+        }
+    });
+    assert!(with_dome.check(CheckLevel::All).unwrap().is_valid());
+    // 2.5 * tan(3 deg)
+    let d = 0.131_019_525_349_520_6;
+    let pick = [-d, -d, 2.5];
+    for (name, kind) in [("chamfer", Blend::Chamfer), ("fillet", Blend::Round)] {
+        let s_ref = strip_only.copy().unwrap();
+        let e_ref = edge_at(&s_ref, pick);
+        let v_ref0 = s_ref.volume(1e-9).unwrap();
+        blend(&s_ref, kind, &[e_ref], &[0.2], &[], Corners::Filled).unwrap();
+        let rem_ref = v_ref0 - s_ref.volume(1e-9).unwrap();
+
+        let b = with_dome.copy().unwrap();
+        let e = edge_at(&b, pick);
+        let v0 = b.volume(1e-9).unwrap();
+        blend(&b, kind, &[e], &[0.2], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("{name} failed: {err:?}"));
+        let rep = b.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "{name}: {}", rep.text);
+        let rem = v0 - b.volume(1e-9).unwrap();
+        assert!(
+            (rem - rem_ref).abs() < 1e-6,
+            "{name}: removed {rem:.6} vs strip-only {rem_ref:.6}"
+        );
+    }
+}
