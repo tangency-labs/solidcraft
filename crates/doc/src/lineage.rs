@@ -245,6 +245,14 @@ impl Lineage {
             .collect()
     }
 
+    /// Whether each of `lumps`, the lumps of the body this is the lineage of, has a face that came from body
+    /// `name` of the model before the feature ([`Self::faces_from_body`]).
+    pub(crate) fn lumps_with_faces_of(&self, name: &str, lumps: &[Body]) -> Vec<bool> {
+        let from = self.faces_from_body(name);
+        let of_body = |origin: &FaceOrigin| matches!(*origin, FaceOrigin::Face { face, .. } if from.get(face) == Some(&true));
+        lumps.iter().map(|lump| lump.history().is_some_and(|history| history.faces.iter().any(|face| face.origins.iter().any(of_body)))).collect()
+    }
+
     /// The names (without piece qualifiers) of the faces of the bodies `names` of the model `before`
     /// the feature that the body this is the lineage of holds, in whole or in part. Read from the
     /// history alone, through every stage: a pattern has one for each copy.

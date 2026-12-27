@@ -6781,6 +6781,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         plain_face_names,
         piece_face_names,
         sheet_by_order: _,
+        join_named_after_first,
         old_cap_names,
         participants,
         participant_features,
@@ -6825,6 +6826,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
+        && *join_named_after_first == b.join_named_after_first
         && *old_cap_names == b.old_cap_names
         && *participants == b.participants
         && *participant_features == b.participant_features
@@ -6878,8 +6880,18 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // document serialization or the full Feature equality used by history and script replay.
     // How an older feature finds its sheet is left out too: the result a design was saved with
     // holds, and the mark goes only where it changes nothing (`Document::with_sheet_bodies`).
+    // So is the mark of a joined Pattern that names its pieces as before: its saved result holds. One
+    // whose pieces keep their bodies' names says so instead.
+    if f.pieces_keep_bodies() {
+        return written_feature(f, steps) + "|pieces keep their bodies' names";
+    }
+    written_feature(f, steps)
+}
+
+/// [`feature_json`] as builds before #41807 wrote it.
+fn written_feature(f: &Feature, steps: &ImportDigests) -> String {
     let definition;
-    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() && !f.sheet_by_order {
+    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() && !f.sheet_by_order && !f.join_named_after_first {
         f
     } else {
         definition = {
@@ -6887,6 +6899,7 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
             feature.requested_body_names.clear();
             feature.requested_kept_names.clear();
             feature.sheet_by_order = false;
+            feature.join_named_after_first = false;
             feature
         };
         &definition
@@ -16406,7 +16419,8 @@ fn collect_pattern_seed_bodies<'a>(doc: &'a Document, features: &[FeatureId]) ->
 /// `before` on, made by `f`) are joined into one where they touch or overlap. The bodies copied
 /// from are the bodies picked, or, for a pattern of features, the bodies those features made.
 /// The first keeps its name and place; each piece that touches nothing of the rest stays a body
-/// of its own, named as a copy. A join the kernel refuses fails the feature, saying so.
+/// of its own, named as a copy. Where several bodies are picked, a piece that holds one of them is
+/// that body still ([`join_kept_bodies`]). A join the kernel refuses fails the feature, saying so.
 fn join_pattern_copies(
     doc: &Document,
     st: &mut ModelState,
@@ -16436,6 +16450,10 @@ fn join_pattern_copies(
     let pieces = joined.body.lumps()?;
     let lineages = crate::lineage::Lineage::lumps(&joined.body, joined.lineage.as_ref(), &pieces);
     let sources: Vec<String> = group.iter().filter_map(|i| st.bodies.get(*i).map(|b| b.name.clone())).collect();
+    if f.pieces_keep_bodies() && pieces.len() > 1 {
+        let outputs = join_kept_bodies(st, f, &group, before, bodies.len(), &joined, pieces, lineages, all_surfaces);
+        return joined_threads(st, &sources, &outputs);
+    }
     let mut outputs = vec![kept.name.clone()];
     // The joined bodies go; the first piece takes the first one's place and name.
     for i in rest.iter().rev() {
@@ -16468,6 +16486,96 @@ fn join_pattern_copies(
         }
     }
     joined_threads(st, &sources, &outputs)
+}
+
+/// The `pieces` that joining the bodies `group` of a Pattern of several bodies left (those before `before` are
+/// the picked ones), put in their place: a piece that holds a picked body is that body, with its name and place;
+/// where it holds several, it is the first of them and the others go. The pieces that hold none are named as
+/// copies of the first. Returns the names of all pieces.
+#[allow(clippy::too_many_arguments)]
+fn join_kept_bodies(
+    st: &mut ModelState,
+    f: &Feature,
+    group: &[usize],
+    before: usize,
+    picked: usize,
+    joined: &Traced,
+    pieces: Vec<Body>,
+    lineages: Vec<Option<crate::lineage::Lineage>>,
+    all_surfaces: bool,
+) -> Vec<String> {
+    let mut owners: Vec<Option<usize>> = vec![None; pieces.len()];
+    let picks: Vec<(usize, ModelBody)> = group.iter().filter(|i| **i < before).filter_map(|i| Some((*i, st.bodies.get(*i)?.clone()))).collect();
+    let Some((_, first)) = picks.first() else { return Vec::new() };
+    let base = first.name.clone();
+    for (nth, (_, body)) in picks.iter().enumerate() {
+        // The first one always has a piece, as the join is made into it.
+        let piece = piece_with(body, joined, &pieces).or_else(|| if nth == 0 { owners.iter().position(Option::is_none) } else { None });
+        if let Some(owner) = piece.and_then(|k| owners.get_mut(k)) {
+            owner.get_or_insert(nth);
+        }
+    }
+    // A body told apart by its faces: each piece that is one is named through a stage of its own, so that it never
+    // trades its name with a copy; the copies are ordered among themselves by their faces.
+    let mut own = crate::lineage::Lineage::pieces(&joined.body, joined.lineage.as_ref(), &pieces);
+    let (mut names, mut loose) = (vec![String::new(); picks.len()], Vec::new());
+    for (k, ((piece, lineage), owner)) in pieces.into_iter().zip(lineages).zip(owners).enumerate() {
+        match owner.and_then(|nth| Some((nth, picks.get(nth)?))) {
+            Some((nth, (place, picked))) => {
+                let lineage = own.get_mut(k).and_then(Option::take);
+                let mut body = ModelBody::new(picked.name.clone(), piece, picked.feature).with_lineage(lineage);
+                body.sheet = all_surfaces;
+                if let Some(slot) = st.bodies.get_mut(*place) {
+                    *slot = body;
+                }
+                if let Some(name) = names.get_mut(nth) {
+                    name.clone_from(&picked.name);
+                }
+            }
+            None => loose.push((piece, lineage)),
+        }
+    }
+    // The copies go, and so do the picked bodies that grew into another one.
+    let kept: std::collections::BTreeSet<usize> =
+        picks.iter().zip(&names).filter(|(_, name)| !name.is_empty()).map(|((place, _), _)| *place).collect();
+    for i in group.iter().rev().filter(|i| !kept.contains(i)) {
+        if *i < st.bodies.len() {
+            st.bodies.remove(*i);
+        }
+    }
+    let mut outputs: Vec<String> = names.into_iter().filter(|name| !name.is_empty()).collect();
+    let places = joined_name_places(st, f, picked, loose.len());
+    let mut taken = BodyNames::new(st);
+    for (output, (piece, lineage)) in loose.into_iter().enumerate() {
+        let name = match places.get(output) {
+            Some(place) => pattern_copy_name(&mut taken, f, Some(*place), &base),
+            None => copy_body_name(st, f, output, &base),
+        };
+        outputs.push(name.clone());
+        let mut body = ModelBody::new(name, piece, f.id).with_lineage(lineage);
+        body.sheet = all_surfaces;
+        st.bodies.push(body);
+    }
+    outputs
+}
+
+/// Which of `pieces`, the lumps of `joined`, holds `body`, one of the bodies joined: the one with a face of it. Where
+/// none has one, or no history says so, the only one whose box holds the body's.
+fn piece_with(body: &ModelBody, joined: &Traced, pieces: &[Body]) -> Option<usize> {
+    if let Some(k) = joined.lineage.as_ref().and_then(|lineage| lineage.lumps_with_faces_of(&body.name, pieces).into_iter().position(|has| has)) {
+        return Some(k);
+    }
+    let own = body.body.exact_bounds().ok()?;
+    let mut around = pieces.iter().enumerate().filter(|(_, piece)| {
+        piece.exact_bounds().is_ok_and(|bounds| {
+            let bounds = bounds.inflated(1e-6);
+            bounds.contains(own.min) && bounds.contains(own.max)
+        })
+    });
+    match (around.next(), around.next()) {
+        (Some((k, _)), None) => Some(k),
+        _ => None,
+    }
 }
 
 /// The name of the solid Convert Mesh adds beside a kept mesh: its stored name unless that is
