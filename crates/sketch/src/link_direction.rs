@@ -45,11 +45,11 @@ pub struct SourcePoints {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MadeFrom {
     pub source: SourcePoints,
-    /// Where the copy started and ended then; for a closed one, which does both at one point whichever
-    /// way it runs, its second point and the last one before it is closed. A release that doesn't know
-    /// this record keeps it when it stores the copy again, from the source as that is by then: these
-    /// two are elsewhere if the source ran the other way, and the record says nothing any more. A copy
-    /// without such ends has no record, as nothing could tell whether that still holds.
+    /// Where the copy started and ended then, a closed one at the last point before its start again. A
+    /// release that doesn't know this record keeps it when it stores the copy again, from the source as
+    /// that is by then: the end is elsewhere if the source ran the other way, and the record says
+    /// nothing any more. A copy without such ends has no record, as nothing could tell whether that
+    /// still holds.
     pub ends: [Vec2; 2],
 }
 
@@ -377,12 +377,11 @@ impl Sketch {
         (along.len() > 1).then_some((along, closed))
     }
 
-    /// Two places on the copy that link `id` holds that change when it is reversed ([`MadeFrom::ends`]).
-    /// An open one: its first point and its last. A closed one starts and ends at the same point both
-    /// ways, so its second point and the last one before it is closed.
+    /// Where the first and the last point of link `id` are ([`MadeFrom::ends`]). The last one of a
+    /// closed curve is the one before its start again, which is elsewhere once it is reversed.
     fn link_ends(&self, id: &str) -> Option<[Vec2; 2]> {
-        let (along, closed) = self.link_run(id)?;
-        Some([self.point(*along.get(usize::from(closed))?)?, self.point(*along.last()?)?])
+        let (along, _) = self.link_run(id)?;
+        Some([self.point(*along.first()?)?, self.point(*along.last()?)?])
     }
 
     /// [`Sketch::link_run`] of a link that [`Sketch::turn_link_curves`] can turn: its points are laid out

@@ -12848,7 +12848,7 @@ fn an_included_spline_stored_again_by_0_74_0_reads_as_there() {
 /// points (70, 0), (55, 12), (10, 0) and (50, -10), moved along X by `T`, and its projection `B`, with
 /// what that says it was made from, and the lines `hang` from its second point and `late` from its last.
 /// The spline was reversed there, and `B` edited, so it is stored as reversed, and the record no longer
-/// holds, though the copy starts and ends where it did: the points beside its start tell. Both lines
+/// holds, though the copy starts where it did: the last point before its start again tells. Both lines
 /// stay where they were saved, when the design opens, when the spline is reversed again, and go along
 /// with `T`, also once the spline is suppressed.
 #[test]
