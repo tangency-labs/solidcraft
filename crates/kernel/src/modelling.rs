@@ -293,6 +293,15 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     }
 }
 
+/// `body` cut by `tools` one after the other: what each left, up to the first that left nothing
+/// (`None`). The answers are those of a [`boolean`] for each tool on what the one before left.
+///
+/// # Errors
+/// The first cut the kernel refuses.
+pub fn cut_in_turn(body: &Body, tools: &[&Body]) -> Result<Vec<Option<Body>>> {
+    solidcraft_kernel_solidcore::cut_in_turn(body, tools, &|a, b| boolean(a, b, BoolOp::Cut))
+}
+
 /// The union of `bodies` in one operation, its history over `bodies` in order; at least one
 /// body. Made by the registered kernel the route asks first for booleans when it holds (or
 /// imports) every body and takes it, adopted (`adopt::union_all`); else solidcore's
@@ -482,7 +491,14 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 /// As [`chamfer`].
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
     let first = first.into();
-    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_sides_carrying_face(h, edges, d1, side, first)) {
+    // Which surface a face was sewn from is in `body`'s history, which a held body need not have.
+    if let Some(made) =
+        held_body(
+            body,
+            OpKind::Chamfer,
+            |k, h| if first.sewn_from.is_some() { None } else { k.chamfer_sides_carrying_face(h, edges, d1, side, first) },
+        )
+    {
         return made;
     }
     match which(OpKind::Chamfer) {
