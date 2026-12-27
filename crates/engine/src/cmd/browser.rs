@@ -2827,26 +2827,7 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, kind) in rewritten {
         s.doc_mut().feature_mut(id).ok_or_else(|| bad(cmd, "missing feature"))?.kind = kind;
     }
-    let scale = match solidcraft_doc::expr::unit_info(&old) {
-        Some((solidcraft_doc::expr::Kind::Length, scale)) => Some(scale),
-        _ => None,
-    };
-    let with_unit = |cell: &str, values: &std::collections::BTreeMap<String, solidcraft_doc::expr::Value>| {
-        use solidcraft_doc::expr;
-        let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
-        // `w / (n + 1)` with `n` a length: a unit after the whole would leave the 1 to the design's.
-        // `w * (n + 1)` with `n` a count: right in every unit, also when `n` is 0 now and 1 later.
-        let stays = if expr::eval_with(cell, &look).ok()?.unitless() {
-            expr::differs_between_design_units(cell, &look)
-        } else {
-            expr::eval_with_units_given(cell, &look).is_some()
-        };
-        if stays {
-            return None;
-        }
-        super::clipboard_foreign::length_with_unit(cell, &old, scale?, values)
-    };
-    s.doc_mut().preserve_configuration_units(&old, &kept, &with_unit);
+    s.doc_mut().preserve_configuration_units(&old, &kept, &|cell, values| super::clipboard_foreign::cell_with_unit(cell, &old, values));
     if let Some(row) = matched_configuration {
         s.doc_mut().apply_configuration(row.as_str())?;
     }
@@ -10454,8 +10435,8 @@ mod tests {
     /// feature does not look for: the loft of a 20-edge comb outline to a circle (kernel case
     /// sweeps/2570, #34009) folds its side faces through each other on the +x side, from about
     /// z 22.6 to 28.2, where a mesh of the body shows its triangles crossing and the mirror
-    /// side shows none. The loft builds, and the check on request names the body and a point of the
-    /// fold.
+    /// side shows none. The loft builds, and the checks on request (`diagnostics.validation` with
+    /// `prove`, `inspect.check_body`) name the body and a point of the fold.
     #[test]
     fn a_check_on_request_finds_the_comb_loft_whose_faces_cross() {
         let mut s = Session::default();
@@ -10478,6 +10459,17 @@ mod tests {
         // crossing from about (11.25, 5.06, 22.87) up to (10.61, 5.20, 27.91), and none at the
         // mirror points; which edge is met first depends on the body's edge order)
         assert!((10.0..12.0).contains(&at[0]) && (4.5..6.0).contains(&at[1]) && (22.0..29.0).contains(&at[2]), "{checked}");
+
+        // Check Body gives the same edge, face and point, as an error (#39289).
+        let r = run(&mut s, "inspect.check_body", json!({}));
+        assert_eq!((&r["verdict"], &r["complete"]), (&json!("errors"), &json!(true)), "{r}");
+        let body = &r["bodies"][0];
+        assert_eq!((&body["body"], &body["errors"]), (&crossings[0]["body"], &json!(1)), "{r}");
+        let f = &body["findings"][0];
+        assert_eq!((&f["kind"], &f["severity"]), (&json!("crossing"), &json!("error")), "{r}");
+        for key in ["edge", "face", "at"] {
+            assert_eq!(f[key], crossings[0][key], "{key}: {r}");
+        }
     }
 
     /// The round of a straight spline-sided extrusion's open top edge is built in closed form on

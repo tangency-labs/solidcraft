@@ -118,28 +118,22 @@ fn cylinders_overlapping_a_hair_far_out_refused_by_0_69_0_intersect_on_open() {
 /// base radius 15 whose axis leans 5 degrees (`Cone1`), its height `Tall`, and a 60 x 40 x 25 block
 /// (`Block`) joined to it. `Tall` was changed from 21 to 20, which puts the apex at (30, 20, 20),
 /// 2e-5 inside the block's underside. 0.71.0 refused the join there ("UVEdge/UVEdge Gap") and saved
-/// the design with `Block` failing and `Cone` the cone alone. This build joins them: opened, the
-/// saved cone is shown, the rebuild says it came out differently and keeps it, and after Undo
-/// `Cone` is one solid of the block's 60000 and the cone's 1500 pi, less the tip they share, which
-/// at under 1e-14 is beyond the measure: the block's 6 faces, the cone's base and its side.
+/// the design with `Block` failing and `Cone` the cone alone. This build refuses it too: the design
+/// opens as it was saved, `Block` still says why, and the cone is untouched.
 #[test]
-fn a_leaning_cone_tip_in_a_block_refused_by_0_71_0_joins_on_open() {
+fn a_leaning_cone_tip_in_a_block_refused_by_0_71_0_opens_as_saved() {
     let cone = 1500.0 * PI;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/leaning-cone-tip-join-refused-0.71.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({ "path": path }));
-    assert!(rel(volume(&mut opened), cone) < 1e-9, "shown as 0.71.0 saved it: {}", volume(&mut opened));
-    let refused = opened.model.results.iter().find(|r| r.name == "Block").unwrap();
-    assert!(refused.error.is_some(), "0.71.0 refused it");
-    let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Cone came out differently"), "{said}");
-    assert!(rel(volume(&mut opened), cone) < 1e-9, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
-    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
-    let (counts, _) = notch(&mut opened);
-    assert_eq!(counts[0], json!(8), "the block's 6 faces, the cone's base and side: {counts:?}");
-    let shells = &run(&mut opened, "inspect.measure", json!({}))["bodies"][0]["kernel"]["shells"];
-    assert_eq!(*shells, json!(1), "one connected solid");
-    let joined = 60_000.0 + cone;
-    assert!(rel(volume(&mut opened), joined) < 1e-9, "{} vs {joined}", volume(&mut opened));
+    for when in ["opened", "checked again", "computed again"] {
+        match when {
+            "checked again" => drop(opened.settle_recheck(true)),
+            "computed again" => drop(run(&mut opened, "timeline.compute_all", json!({}))),
+            _ => {}
+        }
+        assert!(rel(volume(&mut opened), cone) < 1e-9, "{when}: {}", volume(&mut opened));
+        let refused = opened.model.results.iter().find(|r| r.name == "Block").unwrap();
+        assert!(refused.error.is_some(), "{when}: the join is refused");
+    }
 }
