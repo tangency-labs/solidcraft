@@ -54,6 +54,12 @@ fn number(typed: &str) -> Result<f64, String> {
     crate::ui_kit::parse_number(number).ok_or_else(|| solidcraft_ui_text::tr_label("Not a number").to_string())
 }
 
+/// What each number field here reads `typed` as, for `typed_number_tests`: the two read alike.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    vec![("scale and angle", number(typed).ok())]
+}
+
 /// Placement `selected`'s card. It closes when an undo or a delete takes the placement away.
 pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: u64) {
     let read = app.session.drawing("drawing.inspect").ok().and_then(|drawing| {
