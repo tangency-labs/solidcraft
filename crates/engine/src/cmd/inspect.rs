@@ -126,7 +126,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "measure?: bool (include body measurements); sketch_counts?: bool (each sketch also gives its plane and its number of points and constraints); \
              history?: bool (also undo_history and redo_history: the labels of the steps edit.undo and edit.redo would take, next first, with how many commands each takes back; nothing is undone); \
              timeline?: true (default) | \"summary\" (each feature as id, name, type, with error, warning, suppressed and rolled_back only when set) | false (left out); \
-             bodies?: true (default) | \"names\" (only the body names, nothing measured) | false (left out); \
+             bodies?: true (default; each body with visible, false when it is hidden itself, by a placement above it, by its Browser folder or by an Isolate) | \
+             \"names\" (only the body names, nothing measured) | false (left out); \
              limit?: integer (>=1, at most this many entries in bodies and in timeline; adds bodies_total, bodies_truncated, timeline_total, timeline_truncated, offset and truncated); \
              offset?: integer (>=0, skip this many entries first in bodies and in timeline)",
         ),
@@ -408,7 +409,7 @@ pub(super) fn unbuilt_body<'a>(s: &'a Session, name: &str) -> Option<(&'a str, &
     let definitions = s.model.state();
     let placements = s.doc.placements();
     let names = |f: &solidcraft_doc::Feature| {
-        f.body_names.iter().any(|own| {
+        f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).any(|own| {
             own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
         })
     };
