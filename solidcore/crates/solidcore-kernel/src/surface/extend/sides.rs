@@ -77,6 +77,9 @@ pub(super) struct Keeping<'a> {
     pub(super) ends_apart: bool,
     /// The runs round the axis to hold ([`Surface::extended_sides_to_hold`]).
     pub(super) runs: &'a [AxisRun],
+    /// Whether a refusal gives the distance of the one failed pass, no longest one that works
+    /// searched for ([`Surface::extended_sides_keeping_parameters_no_naming`]).
+    pub(super) no_naming: bool,
 }
 
 /// What [`Surface::extended_sides`] did at one side of the source's box.
@@ -260,6 +263,30 @@ impl Surface {
         self.extended_sides_with(k, asked, how, distance, keep)
     }
 
+    /// As [`Surface::extended_sides_keeping_parameters`], without searching for the longest
+    /// shorter reachable distance on an [`ExtendRefusal::NotExact`] refusal (for callers that
+    /// fall back immediately when the requested margin cannot be met, avoiding up to
+    /// [`NAMING_TRIES`] redundant multi-side retries).
+    ///
+    /// # Errors
+    ///
+    /// As [`Surface::extended_sides_keeping_parameters`], with `distance` left as reported by
+    /// the single failed pass.
+    pub fn extended_sides_keeping_parameters_no_naming(
+        &self,
+        k: &Kernel,
+        asked: &[BoxSide],
+        how: Continuity,
+        distance: f64,
+    ) -> Result<ExtendedSides> {
+        let keep = Keeping {
+            parameters: true,
+            no_naming: true,
+            ..Keeping::default()
+        };
+        self.extended_sides_with(k, asked, how, distance, keep)
+    }
+
     fn extended_sides_with(
         &self,
         k: &Kernel,
@@ -303,7 +330,7 @@ impl Surface {
                 operation,
                 refusal: ExtendRefusal::NotExact,
                 distance: reached,
-            }) if reached.is_none() || asked.len() > 1 => {
+            }) if !keep.no_naming && (reached.is_none() || asked.len() > 1) => {
                 // A reach measured for one side may be too far for a later side. Check the
                 // complete operation, using a shorter certified reach when a side gives one.
                 let mut tried = reached
