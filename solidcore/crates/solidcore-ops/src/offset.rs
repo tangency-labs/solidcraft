@@ -2016,7 +2016,7 @@ fn complete_step_wall(
     if !is_manifold_solid(&made)? {
         make_manifold(k, &mut made, None, false)?;
     }
-    match solidcore::topology::brep::p3::edit_brep(k, &mut made, |k, b, scope| {
+    match edit_brep(k, &mut made, |k, b, scope| {
         solidcore::heal::curve_cusps::heal_fitted_curves(k, b, scope.env)
     }) {
         Err(e) if e.is_cancelled() => return Err(e),
