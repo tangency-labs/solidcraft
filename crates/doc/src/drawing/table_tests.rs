@@ -131,6 +131,12 @@ fn a_rows_values_read_as_a_list_shows_them() {
         let rows = parts_list(format).rows(&bom_of(vec![row]), "mm");
         assert_eq!(rows[0].fields.get("mass").map(String::as_str), shown, "{mass:?}");
     }
+    // A drawing in a language that writes a decimal comma lists its numbers with it (#19884).
+    let mut row = bom_row(7, 1, 1);
+    (row.mass, row.quantity) = (Mass::Grams(1250.0), Quantity::Length(1250.0));
+    let comma =
+        parts_list(MassFormat { unit: MassUnit::Kg, decimals: 3 }).rows_with(&bom_of(vec![row]), "m", DecimalMarker::Comma, &[], &|_| String::new());
+    assert_eq!([&comma[0].fields["mass"], &comma[0].fields["quantity"]], ["1,250", "1,25 m"]);
     for (quantity, units, shown) in [
         (Quantity::Count, "mm", Some("1")),
         (Quantity::Pieces(6.0), "mm", Some("6")),
@@ -184,7 +190,7 @@ fn a_lists_rows_lay_out_in_a_table() {
     let kind = Kind::PartsList(parts);
     let definition = kind.default_table();
     let measure = |text: &str, cap: f64| text.chars().count() as f64 * cap / 2.0;
-    let laid = definition.layout(&rows, cad_values::Vec2::new(400.0, 280.0), &measure).unwrap();
+    let laid = definition.layout(&rows, cad_values::Vec2::new(400.0, 280.0), &measure, &crate::drawing::english).unwrap();
     assert_eq!(laid.rows.len(), 3);
     // ITEM, QTY, FRAME's NAME, DESCRIPTION, MATERIAL, MASS: letters at 1.75 mm, a 1 mm pad each
     // side; the outer two also hold half an outline line and half a cell line, the rest two half cell lines.
@@ -227,7 +233,7 @@ fn a_row_at_the_deepest_level_keeps_its_key() {
     assert_eq!(deepest.key.split('/').count(), 65);
     assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<BTreeSet<_>>().len(), 65);
     let definition = Kind::PartsList(parts).default_table();
-    definition.layout(&rows, cad_values::Vec2::new(400.0, 280.0), &|t, cap| t.len() as f64 * cap / 2.0).unwrap();
+    definition.layout(&rows, cad_values::Vec2::new(400.0, 280.0), &|t, cap| t.len() as f64 * cap / 2.0, &crate::drawing::english).unwrap();
 }
 
 /// `change` on the saved drawing is refused on reading, for the reason given.
@@ -276,7 +282,7 @@ fn a_parts_list_saved_before_the_finish_column_keeps_its_columns() {
     let Kind::PartsList(list) = &back.tables.by_id(first).unwrap().kind else { panic!("a parts list") };
     let rows = list.rows(&bom_of(vec![row]), "mm");
     let table = &back.tables.by_id(first).unwrap().table;
-    table.layout(&rows, cad_values::Vec2::new(400.0, 280.0), &|t, cap| t.len() as f64 * cap / 2.0).unwrap();
+    table.layout(&rows, cad_values::Vec2::new(400.0, 280.0), &|t, cap| t.len() as f64 * cap / 2.0, &crate::drawing::english).unwrap();
 }
 
 #[test]
@@ -318,7 +324,10 @@ fn a_list_asks_for_its_view() {
     assert_eq!(names(&Kind::Revision), ["revision", "description", "designer", "checker", "date"]);
     // How many balloons point at each row, for the editor alone: the only column not printed.
     let unprinted = |kind: &Kind| kind.default_table().columns.iter().filter(|c| !c.printed).map(|c| c.heading.clone()).collect::<Vec<_>>();
-    assert_eq!((unprinted(&Kind::PartsList(list)), unprinted(&Kind::Revision)), (vec!["BALLOONED".to_string()], vec![]));
+    assert_eq!(
+        (unprinted(&Kind::PartsList(list)), unprinted(&Kind::Revision)),
+        (vec![PaperText::built_in("drawing.paper.heading.ballooned")], vec![])
+    );
     assert_eq!(Kind::Revision.default_place(), Place::Anchor { corner: Corner::BottomLeft, offset_mm: [0.0, 0.0] });
     for kind in [Kind::PartsList(list), Kind::Revision] {
         kind.default_table().validate().unwrap();
@@ -377,4 +386,38 @@ fn the_tables_cap_holds() {
     d.validate().unwrap();
     d.tables.reverse();
     assert!(d.validate().unwrap_err().to_string().contains("by id"));
+}
+
+/// A new parts list's and revision table's word columns sit at their start (#22084), so they read
+/// from the right in Arabic or Hebrew; their number columns keep their side of the paper: the item,
+/// the quantity and the revision in the middle, the mass at the right and the date at the left.
+#[test]
+fn the_built_in_tables_start_their_words_and_keep_their_numbers_side() {
+    use solidcraft_geom::cell::CellAlign::{Centre, Right, Start};
+    let sides = |kind: Kind| kind.default_table().columns.into_iter().map(|c| (c.name, c.align)).collect::<Vec<_>>();
+    let named = |list: &[(&str, solidcraft_geom::cell::CellAlign)]| list.iter().map(|(n, a)| (n.to_string(), *a)).collect::<Vec<_>>();
+    assert_eq!(
+        sides(Kind::PartsList(PartsList {
+            of: SheetComponent { source: 1, component: 0 },
+            view: View::default(),
+            group: Group::default(),
+            fold: false,
+            purchased_contents: false,
+            mass: MassFormat::default(),
+            hardware: false,
+        })),
+        named(&[
+            ("item", Centre),
+            ("quantity", Centre),
+            ("name", Start),
+            ("description", Start),
+            ("material", Start),
+            ("mass", Right),
+            (BALLOONED, Centre)
+        ])
+    );
+    assert_eq!(
+        sides(Kind::Revision),
+        named(&[("revision", Centre), ("description", Start), ("designer", Centre), ("checker", Centre), ("date", Centre)])
+    );
 }

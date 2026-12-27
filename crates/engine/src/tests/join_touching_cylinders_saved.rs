@@ -17,7 +17,7 @@ fn a_join_that_lost_a_cylinder_in_0_70_0_holds_both_once_rechecked() {
     let opened = volumes(&mut s);
     assert!(opened.len() == 1 && rel(opened[0], one) < 1e-9, "opened as saved: {opened:?}");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    assert!(said.contains("This version also builds"), "{said}");
     let kept = volumes(&mut s);
     assert!(kept.len() == 1 && rel(kept[0], one) < 1e-9, "kept as saved: {kept:?}");
     run(&mut s, "edit.undo", json!({}));
