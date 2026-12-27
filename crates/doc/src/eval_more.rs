@@ -758,7 +758,11 @@ fn contour_profile(ss: &SolvedSketch, ids: &[String]) -> Result<(Vec<Seg2>, Vec<
         let Some((start, end)) = ends(pieces.as_slice()) else { continue };
         let back = match segs.last().map(Seg2::end) {
             Some(at) => end.dist(at) < start.dist(at),
-            None => curves.get(k + 1).and_then(|(_, next)| ends(next.as_slice())).is_some_and(|(s, e)| start.dist(s) < 1e-6 || start.dist(e) < 1e-6),
+            // The first runs toward the end nearer the next curve, however far apart the chain let them lie.
+            None => curves.get(k + 1).and_then(|(_, next)| ends(next.as_slice())).is_some_and(|(s, e)| {
+                let from = |p: Vec2| s.dist(p).min(e.dist(p));
+                from(start) < from(end)
+            }),
         };
         let n = pieces.len();
         let key = |i: usize| ((*id).clone(), if n == 1 { (*id).clone() } else { format!("{id}.{}", i + 1) });
@@ -1797,7 +1801,12 @@ fn convert_to_sheet(
     // Converting, the body has none of its own: only the engravings the user picked are kept,
     // and the conversion has them already.
     let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(1.0);
-    let as_ruled = |own: f64| same(own, sheet.thickness) && conversion.modelled_radii.iter().all(|(_, r)| same(*r, conversion.rule_radius));
+    let bend_radius = |j: usize| match conversion.sheet.joints.get(j).map(|joint| &joint.kind) {
+        Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) => Some(bend.radius),
+        _ => None,
+    };
+    let as_ruled =
+        |own: f64| same(own, sheet.thickness) && conversion.modelled_radii.iter().all(|(j, r)| bend_radius(*j).is_some_and(|b| same(*r, b)));
     let (sheet, solid) = match conversion.own_thickness {
         None => (sheet, solid),
         Some(own) if as_ruled(own) => crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?,
@@ -2956,8 +2965,8 @@ pub(super) fn sheet_eval(
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
             // The profile as the sketch draws it, exactly, end to end, and the sketch curve each
             // of its pieces was drawn on with the piece's key, the curves put in chain order first
-            // (main's #15364).
-            let (segs, drawn) = contour_profile(&ss, &ss.chain_order(curves)?)?;
+            // (main's #15364), one order however they were picked: the metal's side follows it.
+            let (segs, drawn) = contour_profile(&ss, &ss.chain_as_drawn(curves)?)?;
             let w = val(vals, distance, Kind::Length)?;
             if !(w > 0.0) {
                 return Err(DocError::Invalid("the contour flange distance must be positive".into()));
@@ -3814,9 +3823,9 @@ pub(super) fn sheet_eval(
             let faces = crate::SheetFaces::Picked(&picked);
             convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &engrave, direction, Some(*keep_body))
         }
-        FeatureKind::SheetRecognize { body, face, skip, bends, rule } => {
+        FeatureKind::SheetRecognize { body, face, skip, bends, rule, keep_radii } => {
             let skip: Vec<Vec3> = skip.iter().map(|p| p.0).collect();
-            let faces = crate::SheetFaces::Sheet { face: face.as_ref().map(|p| p.0), skip: &skip };
+            let faces = crate::SheetFaces::Sheet { face: face.as_ref().map(|p| p.0), skip: &skip, keep_radii: *keep_radii };
             convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &[], "", None)
         }
         _ => Err(DocError::Invalid(format!("{} is not a sheet metal feature", f.name))),
