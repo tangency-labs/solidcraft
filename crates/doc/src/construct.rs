@@ -616,7 +616,8 @@ fn placed_edge<'a>(
     let body = st.body(body).filter(|body| !body.body.is_mesh()).ok_or_else(|| DocError::reselect(name))?;
     let frame = doc.path_transform(doc.model_body_component(body), path).ok_or_else(|| DocError::reselect(name))?;
     let frame = doc.model_body_offset(body).map_or(frame, |offset| crate::mat_mul(&frame, offset));
-    let hit = crate::name_lookup::locate_edge(body, name, at).map_err(|_| DocError::reselect(name))?;
+    // Every caller takes an axis from it, so a straight edge's line is enough.
+    let hit = crate::name_lookup::locate_line_edge(body, name, at).map_err(|_| DocError::reselect(name))?;
     Ok((body, frame, hit))
 }
 

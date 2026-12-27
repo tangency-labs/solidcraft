@@ -3988,3 +3988,41 @@ fn a_hole_and_a_plane_keep_a_split_edge_that_moved_past_their_pick() {
     assert!((v - (18_000.0 - 360.0 - 180.0 - bore)).abs() < 1e-3, "{v}");
     assert!(!solid_at(&s, [25.0, 24.0, 8.0]), "the hole is where it was");
 }
+
+/// The same for a coil about the edge of a moved component, saved as that placement's edge.
+#[test]
+fn a_coil_keeps_a_moved_components_split_edge_that_moved_past_its_pick() {
+    let mut s = crate::session();
+    let component = run(&mut s, "component.create", json!({"name": "Holder", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "name": "Plate"}));
+    let slot = |s: &mut Session, name: &str, x: f64, width: f64| {
+        let p = json!({"length": width, "width": 30, "height": 3, "corner": [x, 0, 7], "operation": "cut", "name": name});
+        run(s, "solid.box", p);
+    };
+    slot(&mut s, "Slot", 18.0, 4.0);
+    let split_at = s.doc.features.len();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let occurrence = s.doc.occurrence_of(component).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [0, 0, 100]}));
+    let coil = json!({"axis": {"edge": [25, 30, 110]}, "diameter": 6, "section_size": 0.5, "revolutions": 1, "pitch": 4, "name": "Spring"});
+    run(&mut s, "solid.coil", coil);
+    let saved = serde_json::to_value(&s.doc.find_feature("Spring").unwrap().kind).unwrap();
+    assert_eq!(saved["axis_ref"]["geo"]["type"], "placed_edge", "{saved}");
+    run(&mut s, "timeline.roll_to", json!({"position": split_at}));
+    run(&mut s, "component.activate", json!({"component": component}));
+    // The component has moved up by 100, and the cut is placed where it is now.
+    let second = json!({"length": 2, "width": 30, "height": 3, "corner": [36, 0, 107], "operation": "cut", "name": "Second"});
+    run(&mut s, "solid.box", second);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    run(&mut s, "timeline.edit", json!({"feature": "Slot", "set": {"corner": [30, 0, 7]}}));
+    assert_eq!(error(&s, "Spring"), None);
+    let plate = run(&mut s, "inspect.measure", json!({}))["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["name"] == "Body1")
+        .and_then(|b| b["volume_mm3"].as_f64())
+        .unwrap();
+    assert!((plate - (18_000.0 - 360.0 - 180.0)).abs() < 1e-3, "{plate}");
+}
