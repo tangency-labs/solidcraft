@@ -2330,6 +2330,28 @@ fn a_section_box_is_set_saved_and_opened_again_in_the_window() {
     assert_eq!((box_form(&h).0, box_corners(&mut h)), (true, sides), "not the one slice the two share");
 }
 
+#[test]
+fn editing_one_saved_slice_of_a_shown_box_keeps_only_that_slice() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"box":{"min":[0,0,0],"max":[40,30,20]}})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Slab","plane":1})).unwrap();
+    crate::dialogs::edit_saved_section(&mut h.app, "Slab");
+    h.frames(2);
+    assert!(!box_form(&h).0);
+    let Some(crate::dialogs::Kind::Section { slice: true, thickness, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+        panic!("expected a slice");
+    };
+    *thickness = "12 mm".into();
+    ok(&mut h);
+    let saved = &h.app.session.doc.saved_sections;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].name, "Slab");
+    assert_eq!(saved[0].planes.len(), 1);
+    assert_eq!(saved[0].planes[0].slice, Some(12.0));
+    let sizes = h.app.session.section_box().unwrap().size();
+    assert_eq!(sizes, cad_values::Vec3::new(12.0, 30.0, 20.0));
+}
+
 /// The box goes around the parts selected before, keeps to their exact size, and the space moves
 /// every side while a side changed by itself keeps its own place.
 #[test]

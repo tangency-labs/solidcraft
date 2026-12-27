@@ -11673,6 +11673,11 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
         if let Some(d) = app.dialog.as_mut()
             && matches!(d.kind, Kind::Section { .. })
         {
+            // The plane may also be one side of the box on show. Edit the saved
+            // slice in that case, keeping the other two slices out of Save.
+            if boxed.is_none() {
+                section_box::choose(&app.session, d, false);
+            }
             if section_box::by_plane(&d.kind) && !d.extra.contains_key("plane") && !d.inputs.first().is_some_and(|i| !i.items.is_empty()) {
                 section_from_geometry(&app.session, d, c, hatch, Some(c.id));
                 if let Some(&t) = app.session.section_slices.get(&c.id) {
