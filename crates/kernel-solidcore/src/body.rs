@@ -3033,6 +3033,8 @@ impl Body {
         let mut out = Vec::new();
         for chunk in pts.chunks(NEAR_POINTS_PER_PASS) {
             let xyz: Vec<[f64; 3]> = chunk.iter().map(|p| [p.x, p.y, p.z]).collect();
+            #[cfg(test)]
+            FACE_PASSES.with(|n| n.set(n.get() + 1));
             let dists = ops.face_distances_within(order, &xyz, reach).map_err(|e| KernelError::Failed(format!("face at point: {e}")))?;
             let mut near = vec![Vec::new(); chunk.len()];
             for (f, row) in dists.into_iter().enumerate() {
@@ -6833,6 +6835,8 @@ impl Body {
 thread_local! {
     /// How many exact face distances [`Body::measured_nearest_faces`] was given on this thread.
     pub(crate) static PICK_SOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many kernel passes [`Body::face_distances_near_each`] made on this thread.
+    pub(crate) static FACE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The reaches [`Body::nearest_face`] asks at, in turn, for a body of span `size`: from 1 mm,

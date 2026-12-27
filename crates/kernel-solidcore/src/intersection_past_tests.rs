@@ -569,3 +569,40 @@ fn sheets_that_pass_beside_each_other_are_refused() {
         }
     }
 }
+
+/// Two sheets of eight flat strips each that cross all along, 40 x 24 and 39.6 x 13: every side but the
+/// ends heads toward strips of the other, continued without end, and none comes to the other however far it
+/// is continued. So the curve is the one without the option. What is asked for it, by count: the way into
+/// the surface once for each of the 18 edges of a sheet's outline, not once for each strip of the other
+/// (288); the distance to an edge only near an end of the curve, three for each end, not one for every
+/// corner of the curve at every length (over 600); and no sides at one length twice, where a search farther
+/// off began again.
+#[test]
+fn sheets_of_many_strips_that_cross_are_asked_little() {
+    use crate::intersection_past::{BUILT, SOLVED};
+    use crate::surface_trim::INWARD_READ;
+    let strips = |plane: &Plane, from: f64, step: f64, rise: f64, along: [f64; 2]| {
+        let corner = |i: usize| Vec2::new(from + step * i as f64, if i % 2 == 1 { rise } else { 0.0 });
+        let outline = (0..8).map(|i| Seg2::Line { a: corner(i), b: corner(i + 1) }).collect();
+        crate::extrude_sheet(plane, &[outline], along[0], along[1]).unwrap()
+    };
+    let floor = strips(&Plane::XZ, -20.0, 5.0, 1.5, [-12.0, 12.0]);
+    let wall = strips(&Plane::XY, -19.8, 4.95, 4.0, [-5.0, 8.0]);
+    assert_eq!((floor.face_count(), wall.face_count()), (8, 8));
+    let as_is = meeting_edges(&wall, None, &floor, None, 1e-3).unwrap();
+    INWARD_READ.with(|n| n.set(0));
+    SOLVED.with(|n| n.set(0));
+    BUILT.with(|b| b.borrow_mut().clear());
+    let past = meeting_edges_past(&wall, None, &floor, None, 1e-3).unwrap();
+    assert_eq!(past.edges.len(), as_is.len());
+    assert_eq!(INWARD_READ.with(std::cell::Cell::get), 2 * 18);
+    let solved = SOLVED.with(std::cell::Cell::get);
+    assert!(solved <= 6, "{solved} distances to edges");
+    BUILT.with(|b| {
+        let built = b.borrow();
+        assert!(!built.is_empty());
+        for (i, one) in built.iter().enumerate() {
+            assert!(!built[..i].contains(one), "built twice, {} long", one.1);
+        }
+    });
+}

@@ -27,7 +27,8 @@
 //! other, the nearest pair and how far a further side is looked at. Not its first choice, by the distance
 //! of the sides' middles alone: with the sides chosen here, it would build saved trims otherwise.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use solidcore_ops::eval_curve::ExactCurve;
@@ -198,6 +199,14 @@ struct Past<'a> {
     why: Option<KernelError>,
     /// The longest continuation tried.
     looked: Cell<f64>,
+    /// The searches that found nothing new, since something was last found ([`Past::search`]).
+    missed: RefCell<Vec<Missed>>,
+}
+
+/// The lengths at which the surfaces continued at the sides `at` were too short, each built and asked.
+struct Missed {
+    at: [Vec<Vec3>; 2],
+    lengths: Vec<f64>,
 }
 
 impl<'a> Past<'a> {
@@ -216,6 +225,7 @@ impl<'a> Past<'a> {
             refused: Vec::new(),
             why: None,
             looked: Cell::new(0.0),
+            missed: RefCell::new(Vec::new()),
         })
     }
 
@@ -325,6 +335,8 @@ impl<'a> Past<'a> {
         self.cut_short |= !whole;
         self.take(&at);
         self.grown = both(&self.grown, &at);
+        // What was too short was told against what was found, which changes now.
+        self.missed.get_mut().clear();
         self.keep(set, &Rc::new(at))
     }
 
@@ -409,14 +421,21 @@ impl<'a> Past<'a> {
     /// The surfaces continued at the sides `at` until they meet along something `known` doesn't hold,
     /// all of it ([`runs_past`]): what they then meet along. Where no length shows all of it, what one
     /// does show whose ends lie off the far edges of what was continued, as not whole: the longest with
-    /// no more lines than the shortest has, as another line may be a second crossing.
+    /// no more lines than the shortest has, as another line may be a second crossing. A length these sides
+    /// were too short at before, with nothing found since, still is, and isn't built again: a search for
+    /// one farther off ([`Past::farther`]) goes on where the one before ended.
     fn search(&self, at: &[Vec<Vec3>; 2], within: f64, known: &[Met]) -> Result<Option<Reached>> {
         let ([a, b], [at_a, at_b]) = (self.bodies, at);
         let tol = on_tolerance(a, b).max(on_tolerance(b, a));
         let mut looked = self.looked.get();
         let mut part: Option<(f64, usize, Vec<Met>)> = None;
-        let found = continued_until([&Facing { body: a, at: at_a }, &Facing { body: b, at: at_b }], within, |length, shown| {
+        let before: Vec<f64> = self.missed.borrow().iter().filter(|m| m.at == *at).flat_map(|m| m.lengths.iter().copied()).collect();
+        let mut asked = Vec::new();
+        let found = continued_until([&Facing { body: a, at: at_a }, &Facing { body: b, at: at_b }], within, &before, |length, shown| {
             looked = looked.max(length);
+            asked.push(length);
+            #[cfg(test)]
+            BUILT.with(|b| b.borrow_mut().push((at.clone(), length)));
             let [sa, sb] = shown;
             let set = met(&sa.body, None, &sb.body, None)?;
             let mut lines = 0usize;
@@ -452,7 +471,13 @@ impl<'a> Past<'a> {
             Err(e) if halted(&e) => Err(e),
             found => match part {
                 Some((_, _, set)) => Ok(Some(Reached { set, whole: false })),
-                None => found.map(|_| None),
+                None => {
+                    // Too short at every length asked, whatever else is known besides.
+                    if found.is_ok() && known.is_empty() {
+                        self.missed.borrow_mut().push(Missed { at: at.clone(), lengths: asked });
+                    }
+                    found.map(|_| None)
+                }
             },
         }
     }
@@ -464,6 +489,7 @@ impl<'a> Past<'a> {
     /// curve runs out through. A side is one or the other by the angle where the curve ends on it.
     fn stops(&self, set: &[Met], at: &[Vec<Vec3>; 2]) -> Result<Stops> {
         let mut stops = Stops { at: [Vec::new(), Vec::new()], out: [Vec::new(), Vec::new()], goes_on: false };
+        let boxes = [0usize, 1].map(|x| self.rims[x].edge_ids.iter().map(|id| boxed(self.bodies[x], *id)).collect::<Vec<_>>());
         for met in set {
             let record = met.cut.record();
             for &edge in &met.edges {
@@ -482,11 +508,9 @@ impl<'a> Past<'a> {
                         let (body, rim, touch) = (self.bodies[x], &self.rims[x], touch_of(self.bodies[x]).max(touch_of(&met.cut)));
                         // An edge of its face's first loop, as [`crate::surface_trim::sides_facing`] takes them.
                         let outer = |id: usize| body.record().edges.get(id).and_then(|e| e.uses.first()).is_some_and(|u| u.r#loop == 0);
-                        for (k, ((mid, _), id)) in rim.edges.iter().zip(&rim.edge_ids).enumerate() {
-                            let off = |q: Vec3| -> Result<f64> {
-                                Ok(crate::distance::point_closest(q, body, Members::Edges(&[*id]))?.ok_or_else(|| lost(edge))?.distance)
-                            };
-                            if at[x].contains(mid) || off(p)? > touch || off(middle)? <= touch {
+                        for (k, (((mid, _), id), hold)) in rim.edges.iter().zip(&rim.edge_ids).zip(&boxes[x]).enumerate() {
+                            let off = |q: Vec3| off_edges(q, body, &[*id], edge);
+                            if at[x].contains(mid) || !may_touch(*hold, p, touch) || off(p)? > touch || off(middle)? <= touch {
                                 continue;
                             }
                             if outer(*id) && runs_along(off(inside)?, (inside - p).len()) {
@@ -734,17 +758,50 @@ fn edges_bounds(body: &Body, face: usize) -> Option<Aabb3> {
     Some(bounds)
 }
 
+/// The box of edge `edge` of `body` ([`edge_box`]).
+fn boxed(body: &Body, edge: usize) -> Option<Aabb3> {
+    body.record().edges.get(edge).and_then(edge_box)
+}
+
+/// Whether `p` may lie within `touch` of an edge held by the box `hold`: no only where the box is proved
+/// to be farther off. Twice the tolerance, room for rounding, as in [`part_lies_on`]. Asked first, as the
+/// distance itself is a solve on a copy of the whole body.
+fn may_touch(hold: Option<Aabb3>, p: Vec3, touch: f64) -> bool {
+    hold.is_none_or(|hold| hold.inflated(2.0 * touch).meets(&[p].into_iter().collect()))
+}
+
+/// How far `p`, a point of the curve's edge `of`, is from the nearest of the edges `edges` of `body`.
+fn off_edges(p: Vec3, body: &Body, edges: &[usize], of: usize) -> Result<f64> {
+    #[cfg(test)]
+    SOLVED.with(|n| n.set(n.get() + 1));
+    Ok(crate::distance::point_closest(p, body, Members::Edges(edges))?.ok_or_else(|| lost(of))?.distance)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many distances to edges [`off_edges`] solved on this thread.
+    pub(crate) static SOLVED: Cell<usize> = const { Cell::new(0) };
+    /// The sides and the length of each continuation [`Past::search`] built on this thread.
+    pub(crate) static BUILT: RefCell<Vec<([Vec<Vec3>; 2], f64)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Whether an end of an edge of `met` lies on a far edge of a surface as `shown`.
 fn touches_far_edge(met: &Met, shown: &Shown) -> Result<bool> {
     if shown.far.is_empty() {
         return Ok(false);
     }
     let (record, touch) = (met.cut.record(), touch_of(&shown.body).max(touch_of(&met.cut)));
+    let far: Vec<(usize, Option<Aabb3>)> = shown.far.iter().map(|&e| (e, boxed(&shown.body, e))).collect();
+    let mut asked = BTreeSet::new();
     for &edge in &met.edges {
         for v in record.edges.get(edge).ok_or_else(|| lost(edge))?.vertices {
+            // Two edges of the curve share a vertex where it goes on.
+            if !asked.insert(v) {
+                continue;
+            }
             let p = record.vertices.get(v as usize).map(|v| Vec3::from(v.point)).ok_or_else(|| lost(edge))?;
-            let off = crate::distance::point_closest(p, &shown.body, Members::Edges(&shown.far))?.ok_or_else(|| lost(edge))?;
-            if off.distance <= touch {
+            let near: Vec<usize> = far.iter().filter(|(_, hold)| may_touch(*hold, p, touch)).map(|(e, _)| *e).collect();
+            if !near.is_empty() && off_edges(p, &shown.body, &near, edge)? <= touch {
                 return Ok(true);
             }
         }

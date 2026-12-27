@@ -3595,10 +3595,12 @@ pub(crate) enum Common<T> {
 /// ([`length_past`]). Where `common` finds more than one, the length is halved toward the last that was
 /// too short ([`CROSSING_HALVINGS`] times), as [`extend_to_meet`] tells crossings apart: the shortest
 /// length that has any is the answer.
-/// So the answer is the same whichever is `a`.
+/// So the answer is the same whichever is `a`. A length of `missed`, known to be too short for `common`,
+/// is not built again.
 pub(crate) fn continued_until<T>(
     [a, b]: [&Facing; 2],
     within: f64,
+    missed: &[f64],
     mut common: impl FnMut(f64, [&Shown; 2]) -> Result<Common<T>>,
 ) -> Result<Option<T>> {
     let picks = |x: &Facing| -> Result<Vec<(usize, usize)>> {
@@ -3630,22 +3632,17 @@ pub(crate) fn continued_until<T>(
             Err(refused) if !refused.halts() => return x.pushed_out(picked, length)?.ok_or(refused),
             long => long?,
         };
-        let tol = far_tolerance(x.body.size(), long.length);
-        let edges = edges_of_grown(&long.body, &grown_in(&long.body, &long.grown)?);
-        let mut far = Vec::new();
-        for e in long.body.edges(tol)? {
-            if let Some(was) = edges.get(&e.index)
-                && is_far_edge(x.body, &e, was, tol)?
-            {
-                far.push(e.index);
-            }
-        }
+        let far = far_edges(x.body, &long.body, &grown_in(&long.body, &long.grown)?, far_tolerance(x.body.size(), long.length))?;
         Ok(Shown { body: long.body, far })
     };
     let mut at_length =
         |length: f64| -> Attempted<Common<T>> { Ok(common(length, [&show(a, &for_a, &pa, length)?, &show(b, &for_b, &pb, length)?])?) };
     let mut short = 0.0f64;
     let found = searched(first, longest, "other surface", |length| {
+        if missed.contains(&length) {
+            short = short.max(length);
+            return Ok(None);
+        }
         Ok(match at_length(length)? {
             Common::TooShort => {
                 short = short.max(length);
@@ -4015,6 +4012,37 @@ fn is_far_edge(body: &Body, e: &crate::EdgeInfo, was: &BTreeSet<usize>, tol: f64
     Ok(was.is_empty() || !body.faces_within(e.mid, tol)?.iter().any(|(f, _)| was.contains(f)))
 }
 
+/// The far edges of `long`, the extension of `body` whose faces `faces` grew: those [`is_far_edge`] tells
+/// one by one, all told in a few kernel passes. Each point it asks about alone is a pass, and the kernel
+/// copies the body for each.
+fn far_edges(body: &Body, long: &Body, faces: &BTreeMap<usize, Option<usize>>, tol: f64) -> Result<Vec<usize>> {
+    let edges = edges_of_grown(long, faces);
+    let mut open = Vec::new();
+    let mut ends = Vec::new();
+    for e in long.edges(tol)? {
+        if let (Some(was), Some(a), Some(b)) = (edges.get(&e.index), e.points.first(), e.points.last()) {
+            ends.extend([*a, *b]);
+            open.push((e.index, e.mid, was));
+        }
+    }
+    // Where the points can't be measured together, each still has its own answer.
+    let on: Vec<bool> = match body.faces_and_dists_at(&ends, tol) {
+        Ok(near) => near.iter().map(Option::is_some).collect(),
+        Err(_) => ends.iter().map(|p| body.face_at(*p, tol).is_some()).collect(),
+    };
+    let off: Vec<_> = open.into_iter().zip(on.chunks(2)).filter(|(_, on)| !on.contains(&true)).map(|(e, _)| e).collect();
+    let mids: Vec<Vec3> = off.iter().filter(|(_, _, was)| !was.is_empty()).map(|(_, mid, _)| *mid).collect();
+    let mut near = body.face_distances_near_each(&mids, tol, |near| near)?.into_iter();
+    let mut far = Vec::new();
+    for (e, _, was) in off {
+        let beside = !was.is_empty() && near.next().is_some_and(|near| near.iter().any(|(f, d)| *d <= tol && was.contains(f)));
+        if !beside {
+            far.push(e);
+        }
+    }
+    Ok(far)
+}
+
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
     crate::smlib_error(format!("SMLib extend: {what}"), e)
 }
@@ -4026,6 +4054,33 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
+
+    /// A wall of 20 flat strips, 10 high, its top continued by 5: its far edges are the 20 new top ones, the
+    /// same as told edge by edge. The 61 edges have 122 ends, two kernel passes of 64 points, and the
+    /// middles of those off the wall are a third; edge by edge it is a pass or more for each edge.
+    #[test]
+    fn the_far_edges_of_many_strips_are_told_in_a_few_passes() {
+        use crate::body::FACE_PASSES;
+        let corner = |i: usize| Vec2::new(5.0 * i as f64, if i % 2 == 1 { 4.0 } else { 0.0 });
+        let outline = (0..20).map(|i| Seg2::Line { a: corner(i), b: corner(i + 1) }).collect();
+        let wall = crate::extrude_sheet(&Plane::XY, &[outline], 0.0, 10.0).unwrap();
+        let top: Vec<Vec3> = (0..20).map(|i| Vec3::new(5.0 * i as f64 + 2.5, 2.0, 10.0)).collect();
+        let picked = picked_edges(&crate::native::brep_record(&wall).unwrap(), wall.size(), &top).unwrap();
+        let (long, grown, _) = Builds::default().continued(&wall, &top, &picked, 5.0).unwrap();
+        let (faces, tol) = (grown_in(&long, &grown).unwrap(), far_tolerance(wall.size(), 5.0));
+        let passes = |of: &dyn Fn() -> Vec<usize>| {
+            FACE_PASSES.with(|n| n.set(0));
+            (of(), FACE_PASSES.with(std::cell::Cell::get))
+        };
+        let (together, few) = passes(&|| far_edges(&wall, &long, &faces, tol).unwrap());
+        let edges = edges_of_grown(&long, &faces);
+        let (one_by_one, many) = passes(&|| {
+            let far = |e: &crate::EdgeInfo| edges.get(&e.index).is_some_and(|was| is_far_edge(&wall, e, was, tol).unwrap());
+            long.edges(tol).unwrap().iter().filter(|e| far(e)).map(|e| e.index).collect()
+        });
+        assert_eq!((together.len(), &together), (20, &one_by_one));
+        assert!(few <= 3 && many >= 61, "{few} passes together, {many} one by one");
+    }
 
     /// The neighbouring piece's conversion for the join keeps its errors, as
     /// [`a_kernel_defect_joining_the_edges_is_internal`] keeps the join's: a kernel defect

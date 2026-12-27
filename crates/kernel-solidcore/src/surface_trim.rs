@@ -1297,25 +1297,31 @@ impl<'a> Toward<'a> {
         Ok(Toward { x, rim, record, gaps })
     }
 
-    /// Whether the surface, continued across its boundary edge `k` (its place in the boundary), comes
-    /// nearer the surface `gap` measures ([`heads_toward`]).
-    fn heads(&self, k: usize, gap: &Gap) -> Result<bool> {
-        let (Some((mid, _)), Some(edge)) = (self.rim.edges.get(k), self.rim.edge_ids.get(k)) else { return Ok(false) };
-        heads_toward(self.x, &self.record, *edge, *mid, gap)
+    /// The way into the surface at its boundary edge `k` (its place in the boundary; [`inward_at`]): one
+    /// for the edge, whatever it is measured to, so it is read once and not for each of the other's faces
+    /// (the kernel copies the body to read it).
+    fn inward(&self, k: usize) -> Result<Option<Vec3>> {
+        self.rim.edge_ids.get(k).map_or(Ok(None), |edge| inward_at(self.x, &self.record, *edge))
+    }
+
+    /// Whether the surface, continued across its boundary edge `k`, comes nearer the surface `gap`
+    /// measures ([`heads_toward`]): the gaps and the step it is told by ([`gap_across`]) where it does.
+    fn heads(&self, k: usize, inward: Vec3, gap: &Gap) -> Result<Option<([f64; 2], f64)>> {
+        let Some((mid, _)) = self.rim.edges.get(k) else { return Ok(None) };
+        let across = gap_across(self.x, inward, *mid, gap)?;
+        Ok(comes_nearer(self.x, &across).then_some(across))
     }
 
     /// How much faster the surface `gap` measures comes nearer along the boundary edge `k`, which heads
-    /// toward it, than straight out across it ([`gap_across`]), read at its middle: the slope of the line
-    /// the two would meet along to the edge, 0 where they run side by side. A closed edge (a tube's end)
-    /// is a side all round: 0. `None` where it can't be read.
-    fn slope(&self, k: usize, gap: &Gap) -> Result<Option<f64>> {
+    /// toward it (`across`, of [`Toward::heads`]), than straight out across it, read at its middle: the
+    /// slope of the line the two would meet along to the edge, 0 where they run side by side. A closed edge
+    /// (a tube's end) is a side all round: 0. `None` where it can't be read.
+    fn slope(&self, k: usize, ([here, out], step): ([f64; 2], f64), gap: &Gap) -> Result<Option<f64>> {
         let (Some((mid, ends)), Some(edge)) = (self.rim.edges.get(k), self.rim.edge_ids.get(k)) else { return Ok(None) };
         if ends[0] == ends[1] {
             return Ok(Some(0.0));
         }
-        let (Some(([here, out], step)), Some(e)) = (gap_across(self.x, &self.record, *edge, *mid, gap)?, self.record.edges.get(*edge)) else {
-            return Ok(None);
-        };
+        let Some(e) = self.record.edges.get(*edge) else { return Ok(None) };
         let curve = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("trim: an edge's curve: {err}")))?;
         // A point of the edge about one step along it: the step's share of the tangent over the edge.
         let Some((_, tangent)) = curve.at(e.interval, 0.5) else { return Ok(None) };
@@ -1337,8 +1343,9 @@ fn sides_toward(x: &Body, y: &Body, one: bool) -> Result<Vec<Vec<Vec3>>> {
         if sides.iter().any(|side| side.contains(mid)) {
             continue;
         }
+        let Some(inward) = toward.inward(k)? else { continue };
         for gap in &toward.gaps {
-            if toward.heads(k, gap)? {
+            if toward.heads(k, inward, gap)?.is_some() {
                 sides.push(run_from(&toward.rim, k));
                 break;
             }
@@ -1381,9 +1388,10 @@ pub(crate) fn sides_facing(x: &Body, y: &Body, one: bool, leaning: bool) -> Resu
     let edges = &toward.rim.edges;
     let mut slopes: Vec<(usize, f64)> = Vec::new();
     for k in 0..edges.len() {
+        let Some(inward) = toward.inward(k)? else { continue };
         for gap in &toward.gaps {
-            if toward.heads(k, gap)?
-                && let Some(slope) = toward.slope(k, gap)?
+            if let Some(across) = toward.heads(k, inward, gap)?
+                && let Some(slope) = toward.slope(k, across, gap)?
             {
                 slopes.push((k, slope));
             }
@@ -2357,26 +2365,44 @@ fn short_side_facing(
 /// more than [`touch_of`]. An edge of a hole (not its face's first loop, as SMLib keeps them), which
 /// Extend refuses, or an edge with no direction into its face there, heads nowhere.
 fn heads_toward(x: &Body, record: &solidcore_record::brep::Brep, edge: usize, mid: Vec3, gap: &Gap) -> Result<bool> {
-    Ok(gap_across(x, record, edge, mid, gap)?.is_some_and(|([here, out], _)| out < here - touch_of(x)))
+    let Some(inward) = inward_at(x, record, edge)? else { return Ok(false) };
+    Ok(comes_nearer(x, &gap_across(x, inward, mid, gap)?))
 }
 
-/// The gap of the target `gap` measures at the middle `mid` of the boundary edge `edge` of `x` (of
-/// `record`) and a step out across it, and the step's length: one [`STEP`], square to the edge within
-/// the surface (back along the direction into its face, [`Body::edge_inward`], read from the face's
-/// loop). The step is at most half the gap at the edge, so the point stepped to never lies past the
-/// target, where its gap would grow again: an end a hair above the target still heads toward it.
-/// `None` for an edge of a hole and one with no direction into its face there.
-fn gap_across(x: &Body, record: &solidcore_record::brep::Brep, edge: usize, mid: Vec3, gap: &Gap) -> Result<Option<([f64; 2], f64)>> {
+/// Whether the gap of `x` falls by more than [`touch_of`] over the step out ([`gap_across`]).
+fn comes_nearer(x: &Body, ([here, out], _): &([f64; 2], f64)) -> bool {
+    *out < *here - touch_of(x)
+}
+
+/// The direction into the face of `x` at the middle of its boundary edge `edge` (of `record`), square to
+/// the edge within the surface ([`Body::edge_inward`], read from the face's loop). `None` for an edge of
+/// a hole and one with no direction into its face there.
+fn inward_at(x: &Body, record: &solidcore_record::brep::Brep, edge: usize) -> Result<Option<Vec3>> {
     let Some(e) = record.edges.get(edge) else { return Ok(None) };
     let Some(face) = e.uses.first().filter(|u| u.r#loop == 0).map(|u| u.face as usize) else { return Ok(None) };
-    let inward = match x.edge_inward(edge, face) {
-        Ok(v) => Vec3::from(v),
-        Err(KernelError::Invalid(_) | KernelError::Failed(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    };
+    #[cfg(test)]
+    INWARD_READ.with(|n| n.set(n.get() + 1));
+    match x.edge_inward(edge, face) {
+        Ok(v) => Ok(Some(Vec3::from(v))),
+        Err(KernelError::Invalid(_) | KernelError::Failed(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many directions into a face [`inward_at`] read on this thread.
+    pub(crate) static INWARD_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The gap of the target `gap` measures at the middle `mid` of a boundary edge of `x` and a step out
+/// across it, back along `inward` ([`inward_at`]), and the step's length: one [`STEP`]. The step is at
+/// most half the gap at the edge, so the point stepped to never lies past the target, where its gap would
+/// grow again: an end a hair above the target still heads toward it.
+fn gap_across(x: &Body, inward: Vec3, mid: Vec3, gap: &Gap) -> Result<([f64; 2], f64)> {
     let here = gap.at(mid)?;
     let step = (x.size() * STEP).min(0.5 * here);
-    Ok(Some(([here, gap.at(mid - inward * step)?], step)))
+    Ok(([here, gap.at(mid - inward * step)?], step))
 }
 
 /// What a mutual trim keeps of `x`, which met the other as `m` ([`meet`]): `x` extended, where it
