@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier, split};
+use crate::ellipse_distance::Cancelled;
 use crate::path::{PathSpan, rotate_about};
 use crate::polyline::point_segment_distance;
 use crate::profile::{Seg2Geom as _, bezier};
@@ -27,6 +28,10 @@ const END: f64 = 1e-12;
 /// The least length (mm) a span's projection has, and how far off its span a part may lie: the
 /// join tolerance of a sketch chain, below which the matcher takes a piece for none.
 const JOIN: f64 = 1e-6;
+
+/// The cosine of the angle (60°) from which on an outline leans too far to a ring's plane for the
+/// ring to be looked for square to that plane ([`loops_inside`]).
+const LEAST_FACING: f64 = 0.5;
 
 /// The largest angle (radians) of one rational quadratic piece of an arc that leans to the frame.
 const CONIC_ANGLE: f64 = std::f64::consts::FRAC_PI_2;
@@ -521,27 +526,42 @@ pub fn points_on_one_line(points: &[Vec3]) -> bool {
 /// `outline` need not be flat, nor near the curves: only where they lie as seen in a direction
 /// counts, however far over or under it they are. A hole of a flat loop stays where it is when an
 /// edit moves or bends the loop alone. Two directions are looked in: square to the outline's vector
-/// area, and square to each plane that two of the curves that meet lie in. In the second a flat
-/// ring left behind by an outline moved square to it is inside for as long as it was a hole, also
-/// where the outline leans so far that the ring sticks out of it in the first.
+/// area, and square to each plane that two of the curves that meet lie in, where the outline leans
+/// less than 60° to it ([`LEAST_FACING`]). In the second a flat ring left behind by an outline
+/// moved square to it is inside for as long as it was a hole, also where the outline leans so far
+/// that the ring sticks out of it in the first. Farther round, the outline is seen from its side: a
+/// ring that stands upright beside it would lie within what is seen of it, and is no hole.
 ///
 /// Curves that lie wholly on the outline, as seen, are another such outline and no hole. Only the
 /// curves wholly inside are followed round, so what joins a loop inside to one outside does not
 /// hide it.
-#[must_use]
-pub fn loops_inside(outline: &[Vec3], curves: &[Vec<Vec3>], join: f64) -> Vec<usize> {
+///
+/// `cancelled` is asked for each curve whose neighbours are looked for, and before each look square
+/// to a plane of theirs.
+///
+/// # Errors
+/// [`Cancelled`] once `cancelled` says so.
+pub fn loops_inside(
+    outline: &[Vec3],
+    curves: &[Vec<Vec3>],
+    join: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<usize>, Cancelled> {
     let ring: Ring<Vec3> = outline.iter().copied().collect();
     let Some(normal) = ring.area_vector().normalized() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let all: Vec<usize> = (0..curves.len()).collect();
     let mut out: BTreeSet<usize> = seen_inside(outline, normal, curves, &all, join).collect();
     for group in closed_groups(curves, &all, join) {
-        for normal in planes_of(curves, &group, join) {
-            out.extend(seen_inside(outline, normal, curves, &group, join));
+        for plane in planes_of(curves, &group, normal, join, cancelled)? {
+            if cancelled() {
+                return Err(Cancelled);
+            }
+            out.extend(seen_inside(outline, plane, curves, &group, join));
         }
     }
-    out.into_iter().collect()
+    Ok(out.into_iter().collect())
 }
 
 /// Those of the curves `of` that close round something inside `outline`, all seen along `normal`
@@ -573,7 +593,14 @@ fn seen_inside(
 
 /// The unit normals of the planes in which two of the curves `of` that meet lie, or one that
 /// closes, each once: every flat loop of them has two neighbours not on one line, or is one curve.
-fn planes_of(curves: &[Vec<Vec3>], of: &[usize], join: f64) -> Vec<Vec3> {
+/// Only those within 60° of the unit vector `facing` or its opposite ([`LEAST_FACING`]).
+fn planes_of(
+    curves: &[Vec<Vec3>],
+    of: &[usize],
+    facing: Vec3,
+    join: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Vec3>, Cancelled> {
     let ends = |k: usize| {
         let c = curves.get(k).map_or(&[][..], Vec::as_slice);
         [c.first().copied(), c.last().copied()]
@@ -581,6 +608,9 @@ fn planes_of(curves: &[Vec<Vec3>], of: &[usize], join: f64) -> Vec<Vec3> {
     let meet = |a: Option<Vec3>, b: Option<Vec3>| a.zip(b).is_some_and(|(a, b)| a.dist(b) <= join);
     let mut out: Vec<Vec3> = Vec::new();
     for (i, &k) in of.iter().enumerate() {
+        if cancelled() {
+            return Err(Cancelled);
+        }
         for &l in of.get(i..).unwrap_or_default() {
             let ([a, b], [c, d]) = (ends(k), ends(l));
             let joined = if k == l {
@@ -598,13 +628,14 @@ fn planes_of(curves: &[Vec<Vec3>], of: &[usize], join: f64) -> Vec<Vec3> {
                     .flatten()
             };
             if let Some(n) = plane_through(points, join)
+                && n.dot(facing).abs() > LEAST_FACING
                 && out.iter().all(|m| m.cross(n).len() > PARALLEL)
             {
                 out.push(n);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The unit normal of the plane through the first of `points`, the one farthest from it and the

@@ -145,7 +145,7 @@ pub(super) fn through_loops(doc: &Document, st: &ModelState, f: &Feature, sectio
 /// from the same sketch.
 ///
 /// # Errors
-/// A profile the sketch no longer has.
+/// A profile the sketch no longer has; the work stopped.
 fn holes_within(ss: &SolvedSketch, outline: &kernel::PointPath, sec: &LoftSection, sections: &[LoftSection]) -> Result<Vec<String>> {
     let mut used = std::collections::BTreeSet::new();
     for s in sections.iter().filter(|s| s.sketch == sec.sketch) {
@@ -165,7 +165,9 @@ fn holes_within(ss: &SolvedSketch, outline: &kernel::PointPath, sec: &LoftSectio
         (c.id.as_str(), kernel::PointPiece::Spans(spans))
     });
     let (ids, points): (Vec<&str>, Vec<Vec<Vec3>>) = drawn.chain(planar).map(|(id, piece)| (id, kernel::piece_points(&piece))).unzip();
-    let inside = cad_geom::space_section::loops_inside(&kernel::point_path_points(outline), &points, kernel::PATH_JOIN);
+    let cancelled = || kernel::stop_token().is_some_and(|t| t.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled();
+    let inside = cad_geom::space_section::loops_inside(&kernel::point_path_points(outline), &points, kernel::PATH_JOIN, &cancelled)
+        .map_err(|_| kernel::KernelError::Stopped("loft: cancelled".into()))?;
     Ok(inside.iter().filter_map(|k| ids.get(*k)).map(|id| format!("`{id}`")).collect())
 }
 

@@ -6,6 +6,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier};
+use crate::ellipse_distance::Cancelled;
 use crate::path::{PathSpan, rotate_about};
 use crate::profile::Seg2Geom;
 use crate::sketch::plane_normal;
@@ -1520,11 +1521,16 @@ fn a_short_line_a_joint_draws_to_nothing_is_found() {
     assert_eq!(short_segment(&kept), None);
 }
 
+/// [`loops_inside`], never stopped.
+fn inside(outline: &[Vec3], curves: &[Vec<Vec3>], join: f64) -> Vec<usize> {
+    loops_inside(outline, curves, join, &|| false).unwrap()
+}
+
 /// The outline of a square of side 20 with its corners 2 up and 2 down, and beside it what a
 /// sketch may hold: two half circles that make a ring inside it, a triangle of three lines drawn
-/// in no order, a line across it, a ring beside it, a square 30 above it (the next section of a
-/// loft) and three lines from one point. Only the ring and the triangle are loops inside it, also
-/// when the outline is raised at one corner only, seen from below, and turned far from the origin.
+/// in no order, a line across it, a ring beside it, a smaller square 30 above it and three lines
+/// from one point. The ring, the triangle and the square above are the loops inside it, also when
+/// the outline is raised at one corner only, seen from below, and turned far from the origin.
 ///
 /// A line from a corner of the triangle that ends loose inside it or out is no part of it, and the
 /// triangle is a loop still, whichever of them comes first; so is a closed curve with a line from
@@ -1568,9 +1574,9 @@ fn the_loops_inside_a_bent_outline_are_told_from_what_else_a_sketch_holds() {
     let want = vec![0, 1, 3, 4, 7, 8];
     for up in [[2.0, -2.0, 2.0, -2.0], [0.0, 0.0, 0.5, 0.0]] {
         let outline = square(10.0, 0.0, up);
-        assert_eq!(loops_inside(&outline, &curves, 1e-3), want, "{up:?}");
+        assert_eq!(inside(&outline, &curves, 1e-3), want, "{up:?}");
         let back: Vec<Vec3> = outline.iter().rev().copied().collect();
-        assert_eq!(loops_inside(&back, &curves, 1e-3), want, "{up:?} back");
+        assert_eq!(inside(&back, &curves, 1e-3), want, "{up:?} back");
         let axis = v(1.0, 2.0, 3.0) * (1.0 / 14.0_f64.sqrt());
         let moved = |p: &Vec3| rotate_about(*p, Vec3::ZERO, axis, 1.1) + v(5e3, -2e3, 7e3);
         let outline: Vec<Vec3> = outline.iter().map(moved).collect();
@@ -1578,16 +1584,16 @@ fn the_loops_inside_a_bent_outline_are_told_from_what_else_a_sketch_holds() {
             .iter()
             .map(|c| c.iter().map(moved).collect())
             .collect();
-        assert_eq!(loops_inside(&outline, &curves, 1e-3), want, "{up:?} moved");
+        assert_eq!(inside(&outline, &curves, 1e-3), want, "{up:?} moved");
     }
-    assert!(loops_inside(&[a, b], &curves, 1e-3).is_empty());
+    assert!(inside(&[a, b], &curves, 1e-3).is_empty());
 
     let outline = square(10.0, 0.0, [2.0, -2.0, 2.0, -2.0]);
     let triangle = [vec![a, b], vec![b, c], vec![c, a]];
     let far = v(5.0, 5.0, 0.0) + v(-2.0, -2.0, 0.0);
     let ring: Vec<Vec3> = half(0.0, 0.0).into_iter().chain(half(0.0, PI)).collect();
     let on_ring = v(3.0, 0.0, 0.0);
-    let closed = |curves: Vec<Vec<Vec3>>| loops_inside(&outline, &curves, 1e-3);
+    let closed = |curves: Vec<Vec<Vec3>>| inside(&outline, &curves, 1e-3);
     for turn in 0..3 {
         let mut curves = triangle.to_vec();
         curves.rotate_left(turn);
@@ -1652,25 +1658,85 @@ fn a_loop_moved_off_its_holes_still_has_them_inside() {
         for half in [3.0, 9.0] {
             let ring = square(half, 0.0, 0.0);
             assert_eq!(
-                loops_inside(&bent, &sides(&ring), 1e-3),
+                inside(&bent, &sides(&ring), 1e-3),
                 [0, 1, 2, 3],
                 "{half} wide, {far} off"
             );
             let mut whole = ring.clone();
             whole.extend(ring.first().copied());
-            assert_eq!(
-                loops_inside(&bent, &[whole], 1e-3),
-                [0],
-                "{half}, one curve"
-            );
+            assert_eq!(inside(&bent, &[whole], 1e-3), [0], "{half}, one curve");
         }
         let copy = sides(&square(10.0, 0.0, 2.0));
-        assert!(loops_inside(&bent, &copy, 1e-3).is_empty(), "{far}: a copy");
+        assert!(inside(&bent, &copy, 1e-3).is_empty(), "{far}: a copy");
         let flat = square(10.0, far, 0.0);
         for other in [10.0, 11.0] {
             let other = sides(&square(other, 0.0, 0.0));
-            assert!(loops_inside(&flat, &other, 1e-3).is_empty(), "{far}");
-            assert!(loops_inside(&bent, &other, 1e-3).is_empty(), "{far}: bent");
+            assert!(inside(&flat, &other, 1e-3).is_empty(), "{far}");
+            assert!(inside(&bent, &other, 1e-3).is_empty(), "{far}: bent");
         }
+    }
+}
+
+/// A ring of radius 1 that stands upright in the plane y = ±100, at x = −8, far beside a 20 × 20
+/// loop with its corners 2 up and down in turn, is no hole of it, though the loop seen along y has
+/// an area with the ring in it. A flat ring 200 under a loop that leans by atan √2, 54.7°, is one.
+#[test]
+fn a_ring_upright_beside_a_loop_is_not_inside_it() {
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let ring = |centre: Vec3, axis: Vec3, from: Vec3| -> Vec<Vec3> {
+        (0..=32)
+            .map(|k| PI * f64::from(k % 32) / 16.0)
+            .map(|a| rotate_about(from, Vec3::ZERO, axis, a) + centre)
+            .collect()
+    };
+    let square = |up: [f64; 4]| {
+        let corners = [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)];
+        corners
+            .iter()
+            .zip(up)
+            .map(|((x, y), z)| v(*x, *y, z))
+            .collect::<Vec<Vec3>>()
+    };
+    let loop_up_and_down = square([2.0, -2.0, 2.0, -2.0]);
+    for y in [100.0, -100.0] {
+        let upright = ring(v(-8.0, y, 0.0), v(0.0, 1.0, 0.0), v(1.0, 0.0, 0.0));
+        assert!(
+            inside(&loop_up_and_down, &[upright], 1e-3).is_empty(),
+            "{y}"
+        );
+    }
+    let leaning = square([200.0, 200.0, 240.0, 200.0]);
+    let flat = ring(Vec3::ZERO, v(0.0, 0.0, 1.0), v(5.0, 0.0, 0.0));
+    assert_eq!(inside(&leaning, &[flat], 1e-3), [0]);
+}
+
+/// The look for loops inside asks whether to stop once for each of a triangle's three sides and once
+/// for its plane, and stops at the first and at the last of them.
+#[test]
+fn a_look_for_loops_inside_can_be_stopped() {
+    let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let outline = [
+        v(-10.0, -10.0),
+        v(10.0, -10.0),
+        v(10.0, 10.0),
+        v(-10.0, 10.0),
+    ];
+    let (a, b, c) = (v(0.0, 0.0), v(3.0, 0.0), v(0.0, 3.0));
+    let curves = [vec![a, b], vec![b, c], vec![c, a]];
+    for (stop, want) in [
+        (1, Err(Cancelled)),
+        (4, Err(Cancelled)),
+        (5, Ok(vec![0, 1, 2])),
+    ] {
+        let asked = std::cell::Cell::new(0);
+        let cancelled = || {
+            asked.set(asked.get() + 1);
+            asked.get() == stop
+        };
+        assert_eq!(
+            loops_inside(&outline, &curves, 1e-3, &cancelled),
+            want,
+            "{stop}"
+        );
     }
 }
