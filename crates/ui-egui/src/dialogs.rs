@@ -9392,12 +9392,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         || crate::thread_sizes::name_prompt_open(Some(&d))
         || matches!(&d.kind, Kind::Weld(weld) if weld.panel.symbol_open)
         || opacity_card;
-    if own_window && prompt_open && !app.dialog_window.prompt_focused {
+    let prompt_focused = app.dialog_window.prompt_focused == Some(d.opened);
+    if own_window && prompt_open && !prompt_focused {
         // The card is always drawn in the root window; a name prompt in the one that shows it.
         let to = if opacity_card { egui::ViewportId::ROOT } else { ctx.viewport_id() };
         ctx.send_viewport_cmd_to(to, egui::ViewportCommand::Focus);
     }
-    app.dialog_window.prompt_focused = own_window && prompt_open;
+    if own_window && prompt_open {
+        app.dialog_window.prompt_focused = Some(d.opened);
+    } else if prompt_focused {
+        app.dialog_window.prompt_focused = None;
+    }
     if preset_prompt {
         enter = false;
         ok = false;

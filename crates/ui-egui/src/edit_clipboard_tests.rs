@@ -227,7 +227,11 @@ fn an_edit_menu_item_does_what_its_key_does() {
     let mut there = egui::RawInput::default();
     there.viewports.insert(own, egui::ViewportInfo { focused: Some(true), ..Default::default() });
     super::menu_edit(&mut h.app, &ctx, &mut there, MenuEdit::Paste);
-    let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+    // (egui passes on what is asked of a window only while that window is shown)
+    ctx.set_embed_viewports(false);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.ctx().show_viewport_deferred(own, egui::ViewportBuilder::default(), |_, _| {});
+    });
     out.textures_delta.clear();
     let asked = |id| out.viewport_output.get(&id).is_some_and(|v| v.commands.contains(&RequestPaste));
     assert_eq!((asked(own), asked(egui::ViewportId::ROOT)), (true, false));

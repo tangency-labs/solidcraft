@@ -11,6 +11,8 @@ pub struct Waiting {
     pub click: bool,
     /// An Enter or an Escape: a dialog's OK or Cancel.
     pub answer: bool,
+    /// Another key: a shortcut the window may hand on to the app (Save, an Undo of the design).
+    pub key: bool,
 }
 
 impl Waiting {
@@ -27,16 +29,23 @@ impl Waiting {
             )
         };
         let answer = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Escape, pressed: true, .. });
+        let key = |e: &egui::Event| matches!(e, egui::Event::Key { pressed: true, .. }) && !typing(e) && !answer(e);
         Self {
             typing: events.iter().any(typing),
             click: events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. })),
             answer: events.iter().any(answer),
+            key: events.iter().any(key),
         }
     }
 
     /// What waits here or in `other`.
     pub fn or(self, other: Self) -> Self {
-        Self { typing: self.typing || other.typing, click: self.click || other.click, answer: self.answer || other.answer }
+        Self {
+            typing: self.typing || other.typing,
+            click: self.click || other.click,
+            answer: self.answer || other.answer,
+            key: self.key || other.key,
+        }
     }
 }
 
@@ -77,9 +86,9 @@ mod tests {
         assert_eq!(Waiting::of(std::slice::from_ref(&click)), clicked);
         assert_eq!(Waiting::of(&[click, text]), typed.or(clicked));
         assert_eq!(Waiting::of(&[egui::Event::Ime(egui::ImeEvent::Commit("日本".into()))]), typed, "an input method types too");
-        for (key, answer) in [(egui::Key::Enter, true), (egui::Key::Escape, true), (egui::Key::F10, false)] {
+        for (key, answer) in [(egui::Key::Enter, true), (egui::Key::Escape, true), (egui::Key::F10, false), (egui::Key::S, false)] {
             let press = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-            assert_eq!(Waiting::of(&[press]), Waiting { answer, ..Default::default() }, "{key:?}");
+            assert_eq!(Waiting::of(&[press]), Waiting { answer, key: !answer, ..Default::default() }, "{key:?}");
         }
         let (ctx, dialog) = (egui::Context::default(), egui::ViewportId::from_hash_of("dialog"));
         set_waiting(&ctx, dialog, typed);

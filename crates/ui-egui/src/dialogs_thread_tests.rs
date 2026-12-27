@@ -2120,7 +2120,7 @@ fn naming_a_thread_size_takes_the_keyboard_from_the_dialogs_own_window() {
     h.app.start("ui.dialog_pop_out");
     h.frames(3);
     assert!(h.app.dialog.as_ref().is_some_and(|d| crate::dialog_window::shows(&h.app.dialog_window, d)), "in its own window");
-    assert!(!h.app.dialog_window.prompt_focused, "no prompt yet");
+    assert_eq!(h.app.dialog_window.prompt_focused, None, "no prompt yet");
     let prompt = |h: &mut Harness, name: Option<&str>| {
         let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Hole dialog") };
         let rows = opts.custom_rows.as_deref_mut().expect("the Custom series' rows");
@@ -2129,12 +2129,21 @@ fn naming_a_thread_size_takes_the_keyboard_from_the_dialogs_own_window() {
     prompt(&mut h, Some("Twelve"));
     assert_eq!(h.focus_asked(egui::ViewportId::ROOT, 3), [1, 0, 0], "the system's keyboard moves to the main window, once");
     assert!(crate::thread_sizes::name_prompt_open(h.app.dialog.as_ref()), "the prompt is open");
-    assert!(h.app.dialog_window.prompt_focused, "and the main window was given the keyboard for it");
+    assert!(h.app.dialog_window.prompt_focused.is_some(), "and the main window was given the keyboard for it");
     prompt(&mut h, None);
     h.frames(2);
-    assert!(!h.app.dialog_window.prompt_focused, "the next prompt asks again");
+    assert_eq!(h.app.dialog_window.prompt_focused, None, "the next prompt asks again");
     prompt(&mut h, Some("Thirteen"));
     assert_eq!(h.focus_asked(egui::ViewportId::ROOT, 2), [1, 0], "and gets it");
+    // A docked dialog, as another design's drawn in the same frame, does not take that back: the
+    // prompt would be given the keyboard again in every frame.
+    let given = h.app.dialog_window.prompt_focused;
+    assert!(given.is_some());
+    h.app.dialog = None;
+    h.app.start("solid.box");
+    h.frames(1);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| !crate::dialog_window::shows(&h.app.dialog_window, d)), "a docked dialog");
+    assert_eq!(h.app.dialog_window.prompt_focused, given);
 }
 
 /// The three follow-ups of CodeRabbit's review of the stale-size fix (#6134 review). Each picks

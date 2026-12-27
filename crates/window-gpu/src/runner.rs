@@ -620,6 +620,13 @@ impl Shared {
 
     /// The input of `id`'s next pass, with every viewport's info, if it has a window.
     fn take_input(&mut self, id: ViewportId) -> Option<(egui::RawInput, Arc<Window>)> {
+        // Which window has the keyboard is asked of every window now: a window that gave it up may
+        // have no pass of its own before this one, and two would say they have it.
+        for viewport in self.viewports.values_mut() {
+            if let Some(window) = &viewport.window {
+                viewport.info.focused = Some(window.has_focus());
+            }
+        }
         let infos: ViewportIdMap<ViewportInfo> = self.viewports.iter().map(|(id, v)| (*id, v.info.clone())).collect();
         let viewport = self.viewports.get_mut(&id)?;
         let window = viewport.window.clone()?;
@@ -693,6 +700,7 @@ impl Shared {
                         settings.after_first_show(&window);
                     }
                 }
+                let asked = !viewport.actions.is_empty();
                 for action in viewport.actions.drain(..) {
                     let event = match action {
                         egui_winit::ActionRequested::Cut => Some(egui::Event::Cut),
@@ -701,6 +709,11 @@ impl Shared {
                         _ => None,
                     };
                     state.egui_input_mut().events.extend(event);
+                }
+                // A paste or a cut waits for the window's next pass as typing does.
+                if asked && child {
+                    let arrived = Waiting::of(&state.egui_input().events).or(Waiting::of(&viewport.held));
+                    waiting::set_waiting(&self.ctx, id, arrived);
                 }
             }
             // Each paint configures a refused surface again: painted until one is taken.

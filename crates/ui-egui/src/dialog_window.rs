@@ -63,9 +63,10 @@ pub(crate) struct DialogWindow {
     /// waits: the dialog docks once it has been answered, so an OK given just before is not lost
     /// (#34244 review).
     dock_later: bool,
-    /// A name prompt (Save Preset) of the dialog in its window is open, and the main window,
-    /// where it is drawn, was given the system's keyboard for it.
-    pub(crate) prompt_focused: bool,
+    /// The dialog in its window, by its `opened` stamp, a name prompt (Save Preset) of which is open
+    /// and was given the system's keyboard in the window it is drawn in. The dialogs of the other
+    /// designs share this state, so only that one takes it back.
+    pub(crate) prompt_focused: Option<u64>,
 }
 
 /// How long the system may take to open the window before the dialog docks back.
@@ -187,7 +188,7 @@ fn unread_answer(ctx: &egui::Context) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let waiting = solidcraft_window_gpu::waiting::waiting(ctx, viewport());
-        waiting.click || waiting.answer || waiting.typing
+        waiting.click || waiting.answer || waiting.typing || waiting.key
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -226,7 +227,7 @@ pub(crate) fn answer(window: &mut DialogWindow, clicked: crate::ui_kit::Action) 
 pub(crate) fn leave_design(app: &mut SolveApp) {
     // An Enter left by a dialog that has closed since is nobody's, and nothing to report.
     let shown = app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d));
-    if !app.dialog_window.keys_out.is_empty() || shown && keys_wait(&app.dialog_window) {
+    if !app.dialog_window.keys_out.is_empty() || shown && answers_wait(&app.dialog_window) {
         say_keys_dropped(app);
     }
     end_showing(&mut app.dialog_window);
@@ -1342,7 +1343,8 @@ mod tests {
         // One made after the window's last pass is seen too, and so is an Enter or an Escape.
         let key = solidcraft_window_gpu::waiting::Waiting { answer: true, ..Default::default() };
         let typed = solidcraft_window_gpu::waiting::Waiting { typing: true, ..Default::default() };
-        for unread in [click, key, typed] {
+        let save = solidcraft_window_gpu::waiting::Waiting { key: true, ..Default::default() };
+        for unread in [click, key, typed, save] {
             let mut h = box_dialog_out();
             crate::keymap::bind(&mut h.app, "ui.dialog_pop_out", "F10", false).expect("F10 is free");
             let ctx = h.ctx.clone();
@@ -1648,6 +1650,18 @@ mod tests {
         let dropped = crate::tr!(&h.app, "ui.dialog_window_keys_dropped").to_owned();
         assert_eq!(status(&h), Some(dropped.as_str()));
         assert!(h.app.session.doc.features.is_empty(), "nothing was made in the new design");
+
+        // So is a click the window has not read yet: it may have been on Apply, which the draft kept
+        // for the way back does not show.
+        for unread in [false, true] {
+            let mut h = box_dialog_out();
+            let click = solidcraft_window_gpu::waiting::Waiting { click: unread, ..Default::default() };
+            let ctx = h.ctx.clone();
+            solidcraft_window_gpu::waiting::set_waiting(&ctx, viewport(), click);
+            run_keys(&mut h.app, &ctx);
+            crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).expect("a second design");
+            assert_eq!(status(&h) == Some(dropped.as_str()), unread);
+        }
     }
 
     /// Keys queued by a window whose dialog has closed since (Esc in the same batch as a bound
