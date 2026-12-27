@@ -1472,6 +1472,222 @@ mod tests {
             }
         }
     }
+    /// A 2 mm box (8 points, 6 faces) cut around its top face: `a` is the top face (4 points),
+    /// `b` the open box (8 points, 5 faces), their rims at the same places.
+    fn top_and_open_box() -> (super::super::Cage, super::super::Cage, super::super::Cage) {
+        let cage = Parameters { segments: [1; 3], dimensions: [2.0; 3], ..Default::default() }.build().unwrap();
+        let face = &cage.faces[0];
+        let seam: Vec<_> = face.iter().copied().zip(face.iter().copied().cycle().skip(1)).take(4).map(|(a, b)| [a, b]).collect();
+        let [a, b] = cage.split_seam(&seam).unwrap();
+        assert_eq!([a.points.len(), b.points.len(), a.faces.len(), b.faces.len()], [4, 8, 1, 5]);
+        (cage, a, b)
+    }
+    #[test]
+    fn weld_within_joins_rim_points_closer_than_the_distance_and_only_those() {
+        use super::super::topology_tools::WeldCount;
+        use cad_values::Vec3;
+        let (cage, a, b) = top_and_open_box();
+        let both = a.disjoint_union(&b).unwrap();
+        assert_eq!((both.points.len(), both.boundary_loops().unwrap().len()), (12, 2));
+        // The four pairs of rim points join; the box's four bottom corners lie inside the surface.
+        let (welded, map, count) = both.weld_within_with_map(&[], 0.01).unwrap();
+        assert_eq!(count, WeldCount { points: 8, into: 4 });
+        assert_eq!((welded.points.len(), welded.faces.len(), map.len()), (8, 6, 8));
+        assert!(welded.boundary_loops().unwrap().is_empty());
+        let mut expected: Vec<_> = cage.points.iter().map(|p| <[f64; 3]>::from(*p)).collect();
+        let mut got: Vec<_> = welded.points.iter().map(|p| <[f64; 3]>::from(*p)).collect();
+        expected.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        got.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        assert_eq!(got, expected);
+        // Picked points limit it: one edge's two pairs, 4 points into 2, leave one rim of 3 + 3 edges.
+        let rim = both.boundary_loops().unwrap().remove(0);
+        let mut picked = Vec::new();
+        for &p in &rim[..2] {
+            picked.extend((0..both.points.len()).filter(|&id| both.points[id] == both.points[p]));
+        }
+        assert_eq!(picked.len(), 4);
+        let (edge, _, count) = both.weld_within_with_map(&picked, 0.01).unwrap();
+        assert_eq!(count, WeldCount { points: 4, into: 2 });
+        assert_eq!((edge.points.len(), edge.faces.len()), (10, 6));
+        assert_eq!(edge.boundary_loops().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), [6]);
+        // The top lifted 0.5 mm: nothing within 0.4 mm, all four pairs at 0.5 mm, met halfway.
+        let mut lifted = a.clone();
+        lifted.points.iter_mut().for_each(|p| *p += Vec3::Z * 0.5);
+        let apart = lifted.disjoint_union(&b).unwrap();
+        let error = apart.weld_within_with_map(&[], 0.4).unwrap_err().0;
+        assert_eq!(error, "no two points on open rims, other than points of one face, lie within 0.4 mm of each other");
+        let error = apart.weld_within_with_map(&[0, 4, 5], 0.4).unwrap_err().0;
+        assert_eq!(error, "no two of the picked points on open rims, other than points of one face, lie within 0.4 mm of each other");
+        let (met, _, count) = apart.weld_within_with_map(&[], 0.5).unwrap();
+        assert_eq!(count, WeldCount { points: 8, into: 4 });
+        assert!(a.points.iter().all(|&p| met.points.contains(&(p + Vec3::Z * 0.25))));
+        for distance in [0.0, -1.0, f64::NAN, 10_001.0] {
+            let error = both.weld_within_with_map(&[], distance).unwrap_err().0;
+            assert_eq!(error, "the weld distance must be greater than 0 and at most 10000 mm", "{distance}");
+        }
+        assert_eq!(both.weld_within_with_map(&[12], 0.01).unwrap_err().0, "there is no point 12 to weld");
+    }
+    #[test]
+    fn weld_within_refuses_what_would_not_leave_a_valid_cage() {
+        use super::super::Cage;
+        use cad_values::Vec3;
+        let (_, a, b) = top_and_open_box();
+        let both = a.disjoint_union(&b).unwrap();
+        // One pair alone: the two pieces would touch at a single point.
+        let rim = &both.boundary_loops().unwrap()[0];
+        let partner = (0..both.points.len()).find(|&id| id != rim[0] && both.points[id] == both.points[rim[0]]).unwrap();
+        let error = both.weld_within_with_map(&[rim[0], partner], 0.01).unwrap_err().0;
+        assert!(error.starts_with("welding the points within 0.01 mm would not leave a valid cage (unused or nonmanifold vertex)"), "{error}");
+        // Within 2.5 mm each rim point also reaches the other piece's points beside its partner (2 mm
+        // away), so two corners of the top face would join each other.
+        let error = both.weld_within_with_map(&[], 2.5).unwrap_err().0;
+        assert!(
+            error.starts_with("welding within 2.5 mm would join points ") && error.ends_with(", which lie on one face; set a smaller distance"),
+            "{error}"
+        );
+        // The top face turned over: its rim runs the same way as the open box's, so no seam forms.
+        let mut flipped = a.clone();
+        flipped.faces[0].reverse();
+        let error = flipped.disjoint_union(&b).unwrap().weld_within_with_map(&[], 0.01).unwrap_err().0;
+        assert!(error.contains("would not leave a valid cage (nonmanifold edge or inconsistent winding)"), "{error}");
+        // A quad whose corner sits on the inner point of a 2 x 2 grid: that point is inside the
+        // surface, so nothing is welded.
+        let grid = Parameters { kind: "face".into(), dimensions: [10.0, 10.0, 1.0], segments: [2, 2, 1], ..Default::default() }.build().unwrap();
+        let rim: Vec<_> = grid.boundary_loops().unwrap().concat();
+        let inner = (0..grid.points.len()).find(|id| !rim.contains(id)).unwrap();
+        let c = grid.points[inner];
+        let quad = Cage { points: vec![c, c + Vec3::X, c + Vec3::X + Vec3::Z, c + Vec3::Z], faces: vec![vec![0, 1, 2, 3]], ..Default::default() };
+        let error = grid.disjoint_union(&quad).unwrap().weld_within_with_map(&[], 0.01).unwrap_err().0;
+        assert_eq!(error, "no two points on open rims, other than points of one face, lie within 0.01 mm of each other");
+        // Within 6 mm the grid's rim points reach only their neighbours 5 mm along the rim, each
+        // of one face with them (the next rim points are 7.07 mm away), so nothing is welded.
+        let error = grid.weld_within_with_map(&[], 6.0).unwrap_err().0;
+        assert_eq!(error, "no two points on open rims, other than points of one face, lie within 6 mm of each other");
+    }
+    #[test]
+    fn weld_of_another_form_within_a_distance_joins_its_rim_points_to_this_one() {
+        use super::super::topology_tools::WeldCount;
+        use cad_values::Vec3;
+        let (cage, a, b) = top_and_open_box();
+        let (welded, map, count) = b.weld_rims_within(&a, 0.01).unwrap();
+        assert_eq!(count, WeldCount { points: 8, into: 4 });
+        assert!((0..8).all(|id| map.get(&id) == Some(&id)), "{map:?}");
+        assert_eq!((welded.points.len(), welded.faces.len()), (8, 6));
+        assert!(welded.boundary_loops().unwrap().is_empty());
+        assert!(welded.points.iter().all(|p| cage.points.contains(p)));
+        // This Form's points keep their numbers; the other's welded points are gone.
+        assert_eq!(welded.points[..8], b.points[..]);
+        let mut far = a.clone();
+        far.points.iter_mut().for_each(|p| *p += Vec3::Z * 5.0);
+        let error = b.weld_rims_within(&far, 0.01).unwrap_err().0;
+        assert_eq!(error, "no rim point of the other Form lies within 0.01 mm of a rim point of this Form");
+        // Rims of this Form that meet each other stay as they are: only the other Form's points join.
+        let both = a.disjoint_union(&b).unwrap();
+        let error = both.weld_rims_within(&far, 0.01).unwrap_err().0;
+        assert_eq!(error, "no rim point of the other Form lies within 0.01 mm of a rim point of this Form");
+        // Within 2.5 mm a top corner reaches two open-box points of one face.
+        let error = b.weld_rims_within(&a, 2.5).unwrap_err().0;
+        assert!(
+            error.starts_with("welding within 2.5 mm would join points ") && error.ends_with(", which lie on one face; set a smaller distance"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn weld_within_takes_a_gap_typed_exactly_as_it_is() {
+        use super::super::topology_tools::WeldCount;
+        // The open box's rim at z 0.1 and the top at z 0.4: in binary the gap comes out as
+        // 0.30000000000000004, and still a typed 0.3 takes it.
+        let (_, mut a, mut b) = top_and_open_box();
+        let top = b.points.iter().map(|p| p.z).fold(f64::MIN, f64::max);
+        b.points.iter_mut().for_each(|p| p.z = if p.z == top { 0.1 } else { -1.9 });
+        a.points.iter_mut().for_each(|p| p.z = 0.4);
+        let (welded, _, count) = b.weld_rims_within(&a, 0.3).unwrap();
+        assert_eq!(count, WeldCount { points: 8, into: 4 });
+        assert!(welded.boundary_loops().unwrap().is_empty());
+    }
+    #[test]
+    fn weld_of_another_form_is_not_refused_for_many_points_of_this_form_close_together() {
+        use super::super::{Cage, topology_tools::WeldCount};
+        use cad_values::Vec3;
+        // This Form: a 200 mm quad and, about 150 mm from its right edge, a grille of 9 x 7 cells
+        // of 0.5 mm with every second cell of every second row left open, 4 x 3 holes. All its
+        // 80 points lie on rims, within 4.5 x 3.5 mm, inside one cube of side 10 / sqrt 3 mm.
+        let mut this = Cage::default();
+        this.points.extend([Vec3::new(150.0, 0.0, 0.0), Vec3::new(350.0, 0.0, 0.0), Vec3::new(350.0, 200.0, 0.0), Vec3::new(150.0, 200.0, 0.0)]);
+        this.faces.push(vec![0, 1, 2, 3]);
+        let at = |i: usize, j: usize| 4 + j * 10 + i;
+        for j in 0..8 {
+            for i in 0..10 {
+                this.points.push(Vec3::new(0.1 + 0.5 * i as f64, 0.1 + 0.5 * j as f64, 0.0));
+            }
+        }
+        for j in 0..7 {
+            for i in 0..9 {
+                if i % 2 == 0 || j % 2 == 0 {
+                    this.faces.push(vec![at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
+                }
+            }
+        }
+        assert_eq!((this.points.len(), this.faces.len(), this.boundary_loops().unwrap().len()), (84, 52, 14));
+        // The other Form: a quad 8 mm right of the big one, its left edge against the seam.
+        let other = Cage {
+            points: vec![Vec3::new(358.0, 0.0, 0.0), Vec3::new(458.0, 0.0, 0.0), Vec3::new(458.0, 200.0, 0.0), Vec3::new(358.0, 200.0, 0.0)],
+            faces: vec![vec![0, 1, 2, 3]],
+            ..Default::default()
+        };
+        let (welded, _, count) = this.weld_rims_within(&other, 10.0).unwrap();
+        assert_eq!(count, WeldCount { points: 4, into: 2 });
+        assert_eq!((welded.points.len(), welded.faces.len()), (86, 53));
+    }
+    #[test]
+    fn weld_within_refuses_to_put_two_points_of_one_face_at_the_same_place() {
+        // A box 4 x 20 x 10 mm of 2 x 1 x 1 segments with both top faces deleted: one rim of six
+        // points, three on each end, 2 mm apart. Within 5 mm the two outer points of an end (4 mm
+        // apart, of no face together) join midway, where the end's middle point already lies, so
+        // both end faces would get an edge of no length.
+        let cage = Parameters { segments: [2, 1, 1], dimensions: [4.0, 20.0, 10.0], ..Default::default() }.build().unwrap();
+        let top = cage.points.iter().map(|p| p.z).fold(f64::MIN, f64::max);
+        let tops: Vec<_> = (0..cage.faces.len()).filter(|&f| cage.faces[f].iter().all(|&v| cage.points[v].z == top)).collect();
+        assert_eq!(tops.len(), 2);
+        let open = cage.delete_faces(&tops).unwrap();
+        assert_eq!(open.boundary_loops().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), [6]);
+        let error = open.weld_within_with_map(&[], 5.0).unwrap_err().0;
+        assert_eq!(error, "welding within 5 mm would put two points of one face at the same place; set a smaller distance");
+        // The same box moved 0.1 mm along x: the joined point lands a rounding step beside the
+        // middle point, and that is still the same place.
+        let mut moved = open.clone();
+        moved.points.iter_mut().for_each(|p| p.x += 0.1);
+        let error = moved.weld_within_with_map(&[], 5.0).unwrap_err().0;
+        assert_eq!(error, "welding within 5 mm would put two points of one face at the same place; set a smaller distance");
+        // Within 3 mm the outer points find only the middle ones, each of one face with them.
+        let error = open.weld_within_with_map(&[], 3.0).unwrap_err().0;
+        assert_eq!(error, "no two points on open rims, other than points of one face, lie within 3 mm of each other");
+    }
+    #[test]
+    fn weld_within_refuses_more_points_than_one_point_can_take_at_once() {
+        use super::super::Cage;
+        use cad_values::Vec3;
+        // n separate 1 mm quads with one corner each at the origin: welding all n corners would
+        // give the origin 2n edges.
+        let fan = |n: usize| {
+            let mut cage = Cage::default();
+            for q in 0..n {
+                let turn = q as f64 / n as f64 * std::f64::consts::TAU;
+                let (u, v) = (Vec3::new(cad_geom::det::cos(turn), cad_geom::det::sin(turn), 0.0), Vec3::Z);
+                let base = cage.points.len();
+                cage.points.extend([Vec3::ZERO, u, u + v, v]);
+                cage.faces.push(vec![base, base + 1, base + 2, base + 3]);
+            }
+            cage
+        };
+        // 65 corners in one place are more than the limit of 64 points in one small cube.
+        let error = fan(65).weld_within_with_map(&[], 0.01).unwrap_err().0;
+        assert_eq!(error, "too many points lie within 0.01 mm of one another; set a smaller distance");
+        // 64 pass that limit and are welded, and the cage check refuses the fan of quads that
+        // meet only at that point.
+        let error = fan(64).weld_within_with_map(&[], 0.01).unwrap_err().0;
+        assert!(error.starts_with("welding the points within 0.01 mm would not leave a valid cage ("), "{error}");
+    }
     #[test]
     fn ring_insertion_keeps_quads_and_transfers_sharpness_to_split_edges() {
         let cage = Parameters { segments: [1; 3], dimensions: [2.0; 3], ..Default::default() }.build().unwrap();
