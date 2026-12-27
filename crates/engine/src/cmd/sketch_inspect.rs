@@ -933,40 +933,18 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
     // Each body's exact mass properties, as `inspect.measure` takes them: a body that encloses no
     // volume (a surface body, an open mesh) or that cannot be measured has no centre of mass.
     for b in st.bodies.iter().filter(|b| names.is_empty() || names.contains(&b.name)) {
-        if !b.is_closed() {
-            skipped.push(SkippedBody { body: b.name.clone(), reason: "it encloses no volume".into() });
-            continue;
-        }
-        if !s.doc.adds_mass(b.definition_name()) {
-            skipped.push(SkippedBody { body: b.name.clone(), reason: "it is left out of the mass (body.mass)".into() });
-            continue;
-        }
-        // Volume and centre alone: the topology counts a full measure adds are not wanted here,
-        // and on curved faces counting them can take as long as the integration (#24991). A
-        // full measure already worked out is read back.
-        // A perforated sheet's holes are not in its B-rep: as Measure, take them off what it measures.
-        let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty());
-        let measured = if perforated {
-            super::inspect::measure_body(b, Some(&definitions)).map(|m| (m.volume, m.centroid))
-        } else if b.has_cached_measure() {
-            b.measure().map(|m| (m.volume, m.centroid)).map_err(EngineError::from)
-        } else {
-            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid)).map_err(EngineError::from)
-        };
-        let (volume, centroid) = match measured {
-            Ok((v, c)) if v.is_finite() && c.is_finite() => (v, c),
-            Ok(_) => {
-                skipped.push(SkippedBody { body: b.name.clone(), reason: "its measure is not finite".into() });
-                continue;
-            }
-            Err(e) => {
-                skipped.push(SkippedBody { body: b.name.clone(), reason: e.to_string() });
+        // The rule of what counts, and by how much, is shared with the construction geometry
+        // placed by the mass (`solidcraft_doc::weigh`). A full measure already worked out is read back.
+        let weight = match solidcraft_doc::weigh::weigh(&s.doc, &definitions, b, solidcraft_doc::weigh::Measured::Kept) {
+            Ok(weight) => weight,
+            Err(why) => {
+                skipped.push(SkippedBody { body: b.name.clone(), reason: why.to_string() });
                 continue;
             }
         };
-        weighed.push((volume, s.doc.density(b.definition_name()), centroid));
-        vol += volume;
-        out.push(BodyCenter { body: b.name.clone(), center: centroid.into(), volume });
+        vol += weight.volume;
+        out.push(BodyCenter { body: b.name.clone(), center: weight.centroid.into(), volume: weight.volume });
+        weighed.push(weight);
     }
     if out.is_empty() {
         return Err(bad(
@@ -977,17 +955,7 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
             },
         ));
     }
-    // Weights are volume times density over the largest density, so that a density far below 1e-300
-    // (a material accepts any above 0) does not underflow the weights to zero and put the centre
-    // at the origin.
-    let top = weighed.iter().map(|w| w.1).fold(0.0f64, f64::max);
-    let (mut mass, mut moment) = (0.0, Vec3::ZERO);
-    for (volume, density, centroid) in &weighed {
-        let weight = if top > 0.0 { volume * (density / top) } else { *volume };
-        mass += weight;
-        moment += *centroid * weight;
-    }
-    let c = if mass.abs() > 1e-300 { moment / mass } else { Vec3::ZERO };
+    let c = solidcraft_doc::weigh::center(&weighed).ok_or_else(|| bad(cmd, "the center of mass exceeds the supported numeric range"))?;
     reply(cmd, CentersOfMass { center: c.into(), volume: vol, bodies: out, skipped, param_warnings: Vec::new() })
 }
 

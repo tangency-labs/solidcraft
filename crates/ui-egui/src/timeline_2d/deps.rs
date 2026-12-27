@@ -93,6 +93,11 @@ impl DependencyGraph {
         let mut active_shell_by_component: HashMap<u64, u64> = HashMap::new();
         let mut component_body_makers: HashMap<u64, BTreeSet<u64>> = HashMap::new();
 
+        // A step of the root can weigh a further placement of a body, which the body's own feature
+        // makes: its name there (`Block (Part:2)`) is no producer's.
+        let weighed: HashSet<&str> = doc.features.iter().flat_map(|f| f.kind.weighed_bodies()).map(|b| b.as_ref()).collect();
+        let copies: HashMap<String, String> = doc.placed_bodies_named(&weighed).into_iter().map(|(world, own, ..)| (world, own)).collect();
+
         for f in &doc.features {
             let mut prereqs = BTreeSet::new();
 
@@ -275,6 +280,11 @@ impl DependencyGraph {
                     }
                 }
                 _ => {}
+            }
+
+            for body in f.kind.weighed_bodies() {
+                let own = copies.get::<str>(body.as_ref()).map_or(body.as_ref(), String::as_str);
+                prereqs.extend(body_producers.get(own));
             }
 
             // 4. Body reference & modification tracking
@@ -750,6 +760,8 @@ fn collect_point_prereqs(def: &PointDef, prereqs: &mut BTreeSet<u64>, name_to_id
                 collect_geo_prereqs(point, prereqs, name_to_id, body_producers);
             }
         }
+        // Its whole bodies are looked up with every step's that weighs some.
+        PointDef::MassCenter { .. } => {}
     }
 }
 
@@ -1032,6 +1044,36 @@ mod tests {
 
         assert!(graph.is_prerequisite(edge_point_id, box_id));
         assert!(graph.corridor_for(edge_point_id).expect("edge point corridor").min_slot > box_slot);
+    }
+
+    /// #36623: a step of the root that weighs only a further placement of a body
+    /// (`Block (Part:2)`) needs the feature that makes the body, as one that weighs the body does.
+    #[test]
+    fn a_step_that_weighs_a_placed_body_needs_the_feature_that_makes_it() {
+        let mut s = solidcraft_engine_app::session();
+        for (cmd, p) in [
+            ("component.create", serde_json::json!({"name": "Part", "grounded": false})),
+            ("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "Block", "name": "BlockBox"})),
+            ("component.activate", serde_json::json!({"component": "root"})),
+            ("occurrence.copy", serde_json::json!({"component": "Part", "translate": [50, 0, 0]})),
+            (
+                "solid.box",
+                serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "body_name": "Other", "name": "OtherBox"}),
+            ),
+            ("construct.point.mass_center", serde_json::json!({"bodies": ["Block (Part:2)"], "name": "Far"})),
+            ("construct.point.mass_center", serde_json::json!({"bodies": ["Block"], "name": "Near"})),
+        ] {
+            s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let id = |name: &str| s.doc.find_feature(name).unwrap().id;
+        let graph = DependencyGraph::from_doc(&s.doc);
+        for point in ["Far", "Near"] {
+            assert!(graph.is_prerequisite(id(point), id("BlockBox")), "{point}");
+            assert!(!graph.is_prerequisite(id(point), id("OtherBox")), "{point}");
+            assert!(graph.is_dependent(id("BlockBox"), id(point)), "{point}");
+            let corridor = graph.corridor_for(id(point)).expect("a corridor");
+            assert!(corridor.min_slot > graph.id_to_index[&id("BlockBox")], "{point} cannot go before the box: {corridor:?}");
+        }
     }
 
     /// Features referencing upstream features via `tool_features`, `body_features`, or

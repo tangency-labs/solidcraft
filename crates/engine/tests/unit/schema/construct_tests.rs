@@ -4,8 +4,8 @@ use solidcraft_derive::json;
 use super::{
     AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
     PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneTangentParams, PlaneThreePointsParams, PlaneTwoEdgesParams,
-    PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams, PointTwoEdgesParams,
-    PointVertexParams,
+    PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointMassCenterParams, PointThreePlanesParams,
+    PointTwoEdgesParams, PointVertexParams,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -25,6 +25,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<PointEdgePlaneParams>(), &["edge", "name", "other_side", "participants", "plane"]);
     assert_keys(input_schema_for::<PointAlongPathParams>(), &["chain", "name", "participants", "path", "t"]);
     assert_keys(input_schema_for::<PointAverageParams>(), &["name", "participants", "points"]);
+    assert_keys(input_schema_for::<PointMassCenterParams>(), &["bodies", "name", "participants"]);
     assert_keys(input_schema_for::<MidplaneParams>(), &["a", "b", "name", "other_bisector", "participants", "reverse"]);
     assert_keys(input_schema_for::<PlaneAxisPointParams>(), &["axis", "name", "participants", "point", "reverse"]);
     assert_keys(input_schema_for::<PlaneTwoEdgesParams>(), &["a", "b", "name", "participants", "reverse"]);

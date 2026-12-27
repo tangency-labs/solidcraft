@@ -204,6 +204,11 @@ fn center_of_mass_of_a_perforated_sheet_includes_its_holes() {
     for (axis, want) in center.into_iter().enumerate() {
         close(&r["center"][axis], want);
     }
+    // A construction point there weighs the sheet by the same rule.
+    let bodies = json!([r["bodies"][0]["body"]]);
+    run(&mut s, "construct.point.mass_center", json!({"bodies": bodies, "name": "Balance"}));
+    let at = crate::view::construction_points(&s).into_iter().find(|p| p.1 == "Balance").map(|p| p.2).unwrap();
+    assert!(at.dist(Vec3::from(center)) < 1e-9, "{at:?} {center:?}");
 }
 
 #[test]
