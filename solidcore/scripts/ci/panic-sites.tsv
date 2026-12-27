@@ -205,6 +205,7 @@ crates/solidcore-kernel/src/blend/blend_setback/certify.rs	t_det4	int-rem	1	prov
 crates/solidcore-kernel/src/blend/blend_setback/convexity.rs	SectorRows::add_patch	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/blend_setback/convexity.rs	patch_curvatures	with_capacity	1	proven	Vec::with_capacity(patches.len())	patches.len(), an in-memory slice
 crates/solidcore-kernel/src/blend/blend_setback/curved.rs	containment_curved	int-rem	1	open	(i + 1) % n	
+crates/solidcore-kernel/src/blend/blend_setback/curved.rs	graph_g1_curved	chunks	1	proven	chunks_exact(free.max(1))	size is max(.., 1)
 crates/solidcore-kernel/src/blend/blend_setback/curved.rs	graph_g1_curved	int-rem	1	open	m % n	
 crates/solidcore-kernel/src/blend/blend_setback/curved.rs	graph_g1_curved	int-rem	2	open	(m + n - 1) % n	
 crates/solidcore-kernel/src/blend/blend_setback/curved.rs	graph_g1_curved	int-rem	3	open	(m + 1) % n	
@@ -238,6 +239,13 @@ crates/solidcore-kernel/src/blend/blend_setback/graph.rs	graph_gk	with_capacity	
 crates/solidcore-kernel/src/blend/blend_setback/graph.rs	graph_gk	with_capacity	2	open	Vec::with_capacity(2 * n)	
 crates/solidcore-kernel/src/blend/blend_setback/qp.rs	dual_run	Vec::remove	1	proven	remove(drop)	drop < active.len(): the function returns above when it is not
 crates/solidcore-kernel/src/blend/blend_setback/qp.rs	dual_run	Vec::remove	2	proven	remove(drop)	u is pushed and removed with active, so u.len() == active.len() > drop
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	dual_start	chunks	1	proven	chunks_exact(n)	Only inside the loop over i in 0..n, so n is at least 1.
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	dual_start	chunks	2	proven	chunks_exact(n.max(1))	size is max(.., 1)
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	pick	chunks	1	proven	chunks(LANES)	LANES is the constant 4
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	product_from	chunks	1	proven	chunks_exact(n.max(1))	size is max(.., 1)
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	product_from	chunks	2	proven	chunks_mut(LANES)	LANES is the constant 4
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	transposed_product	chunks	1	proven	chunks_exact(n.max(1))	size is max(.., 1)
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	turn_columns	chunks	1	proven	chunks_mut(TURNED * n.max(1))	TURNED is the constant 8 and n.max(1) is at least 1; the matrix holds n x n numbers, so 8 n cannot wrap to 0
 crates/solidcore-kernel/src/blend/blend_setback/scale.rs	Model::run	with_capacity	1	open	Vec::with_capacity(surfaces.len())	
 crates/solidcore-kernel/src/blend/blend_setback/scale.rs	bisect_thousandths	int-div	1	proven	(lo + hi) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/blend/blend_setback/scale.rs	model_rounds	with_capacity	1	open	Vec::with_capacity(n)	

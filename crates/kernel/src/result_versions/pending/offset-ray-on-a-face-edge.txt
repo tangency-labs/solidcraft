@@ -1,1 +1,0 @@
-offset: a point is not taken for inside a body when its test ray runs along an edge and meets only one of the edge's faces

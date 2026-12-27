@@ -478,7 +478,7 @@ fn a_joint_drive_evaluates_only_what_reads_the_mirrored_copy() {
 fn a_joint_drive_keeps_a_combined_mirror_inside_the_part_it_moves() {
     for inside in [true, false] {
         let mut s = Session::default();
-        let (component, _) = moved_arm(&mut s);
+        let (component, occurrence) = moved_arm(&mut s);
         run(
             &mut s,
             "joint.as_built",
@@ -487,7 +487,14 @@ fn a_joint_drive_keeps_a_combined_mirror_inside_the_part_it_moves() {
         if inside {
             run(&mut s, "component.activate", json!({"component": component}));
         }
-        run(&mut s, "solid.mirror", json!({"bodies": ["ArmBody"], "plane": "YZ", "combine": true}));
+        // Bare picks of the active component's own bodies leave `placements` empty, so pass
+        // `placements` explicitly here to keep exercising relative-frame caching (#14271).
+        let params = if inside {
+            json!({"bodies": ["ArmBody"], "plane": "YZ", "combine": true, "placements": [[occurrence]]})
+        } else {
+            json!({"bodies": ["ArmBody"], "plane": "YZ", "combine": true})
+        };
+        run(&mut s, "solid.mirror", params);
         let placed =
             s.doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Mirror { placements, .. } if !placements.is_empty()));
         assert!(placed, "the mirror keeps the placement it picked the body at");

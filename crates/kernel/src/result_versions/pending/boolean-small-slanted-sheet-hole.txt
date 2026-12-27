@@ -1,1 +1,0 @@
-boolean: a small slanted hole in a sheet no longer ends at the corner across it (#39198)
