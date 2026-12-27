@@ -17,6 +17,7 @@ use solidcore::geom::tol::{
     SmallTopoType,
 };
 use solidcore::heal::gap::GapFunction;
+use solidcore::intersect::api_intersectors::curve_contacts;
 use solidcore::intersect::point_class::{PointClassType, PointClassification};
 use solidcore::mass::integrator::properties::{
     brep_area_about, brep_area_about_prepared, brep_clearly_encloses_volume,
@@ -76,6 +77,7 @@ impl Answer for Vec<Vec<Option<f64>>> {}
 impl Answer for Vec<Result<PointClass>> {}
 impl Answer for Vec<Result<PointLocation>> {}
 impl Answer for Vec<f64> {}
+impl Answer for Vec<EdgePoint> {}
 impl Answer for Vec<(usize, [f64; 3])> {}
 impl Answer for Vec<[[f64; 3]; 2]> {}
 impl Answer for Vec<solidcore::query::FaceLineHit> {}
@@ -542,14 +544,16 @@ pub struct GapSample {
     pub surface_bound: Option<f64>,
 }
 
-/// The point of an edge nearest a point ([`Body::edge_closest_point`]).
+/// The point of an edge nearest a point ([`Body::edge_closest_point`]), or where it meets a curve
+/// ([`Body::edge_meets_curve`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgePoint {
     /// The point on the edge.
     pub point: [f64; 3],
     /// The edge curve's parameter there.
     pub parameter: f64,
-    /// The kernel solve's distance (not certified: a local solve's).
+    /// The kernel solve's distance (not certified: a local solve's) from the point, or to the
+    /// curve's point there.
     pub distance: f64,
 }
 
@@ -1565,6 +1569,47 @@ impl Body {
             parameter: c.parameter,
             distance: c.closest.distance,
         }))
+    }
+
+    /// Every place where record edge `edge` meets `curve` (over its edge's interval) within `tol`:
+    /// each crossing and touch, and both ends of each stretch they share, in order along the edge
+    /// (`intersect::api_intersectors::curve_contacts`). A curve that crosses the edge twice is
+    /// met at both places, where a closest-point solve ([`Body::closest_to_curve`]) gives one.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the edges or a tolerance not finite and positive; the
+    /// kernel's refusal of an edge without a curve; any other kernel error.
+    pub fn edge_meets_curve(
+        &self,
+        order: &Order,
+        edge: usize,
+        curve: &EdgeCurve,
+        tol: f64,
+    ) -> Result<Vec<EdgePoint>> {
+        if !(tol.is_finite() && tol > 0.0) {
+            return Err(Error::Argument);
+        }
+        let e = order::edge(order, edge)?;
+        read_body("edge_meets_curve", self, |k, b| {
+            let interval = edge::interval(b, e)?;
+            let own = edge::curve(b, e)?
+                .ok_or_else(|| solidcore::SolidError::null_pointer("ops::edge_meets_curve"))?;
+            let met = curve_contacts(k, own, &interval, &curve.curve, &curve.interval, tol)?;
+            let mut at = met.points;
+            at.extend(met.stretches.into_iter().flatten());
+            at.sort_by(|a, b| a.0.total_cmp(&b.0));
+            at.into_iter()
+                .map(|(t, s)| {
+                    let point = own.evaluate_point(k, t)?;
+                    let there = curve.curve.evaluate_point(k, s)?;
+                    Ok(EdgePoint {
+                        point: array(point),
+                        parameter: t,
+                        distance: point.distance(there),
+                    })
+                })
+                .collect()
+        })
     }
 
     /// Whether a trimmed curve lies within `tol` of one of the given record edges. The kernel
@@ -3783,6 +3828,53 @@ impl Body {
         Ok(points)
     }
 
+    /// The points of record edge `edge`'s curve at the parameters `at` (one past an end of the
+    /// edge's interval is taken at that end), at the edge's two ends, and at the middle, in
+    /// parameter, between each two neighbours of all these, in order along the edge. For a caller
+    /// that knows where something may change along an edge ([`Body::edge_meets_curve`]) and asks
+    /// about each stretch between.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a parameter that is not finite; otherwise as [`Body::edge_middle`].
+    pub fn edge_points_between(
+        &self,
+        order: &Order,
+        edge: usize,
+        at: &[f64],
+    ) -> Result<Vec<[f64; 3]>> {
+        if !at.iter().all(|t| t.is_finite()) {
+            return Err(Error::Argument);
+        }
+        let e = order::edge(order, edge)?;
+        let points = read_body("edge_points_between", self, |k, b| {
+            let interval = edge::interval(b, e)?;
+            let curve = edge::curve(b, e)?
+                .ok_or_else(|| solidcore::SolidError::null_pointer("ops::edge_points_between"))?;
+            let (lo, hi) = (interval.min(), interval.max());
+            let mut at: Vec<f64> = at
+                .iter()
+                .map(|t| t.max(lo).min(hi))
+                .chain([lo, hi])
+                .collect();
+            at.sort_by(f64::total_cmp);
+            at.dedup();
+            let between: Vec<f64> = at
+                .iter()
+                .zip(at.iter().skip(1))
+                .map(|(a, b)| inside(*a, *b, 1, 1))
+                .collect();
+            at.extend(between);
+            at.sort_by(f64::total_cmp);
+            at.into_iter()
+                .map(|t| curve.evaluate_point(k, t).map(array))
+                .collect::<solidcore::Result<Vec<_>>>()
+        })?;
+        if !points.iter().flatten().all(|x| x.is_finite()) {
+            return Err(Error::Status(crate::error::INVALID_INPUT));
+        }
+        Ok(points)
+    }
+
     /// An interior point of record face `face` (`SmFace::CalculateAnInternalPoint`): on the
     /// face's surface and inside its trims. The line classifications run on the body in place
     /// so lazy UV trim curves and caches stay on it (rolled back on error, refusal, cancel or
@@ -4917,6 +5009,80 @@ pub(crate) mod tests {
         assert_eq!(
             body.curve_on_edges(&order, &[edge], &bowed_away, [0.0, 1.0], tol),
             Ok(false)
+        );
+    }
+
+    /// The top rim of a cylinder of radius 5 about z, 4 high, and a box over x 3…20, y −10…10,
+    /// z 0…4: the box's top edge along x = 3 crosses the rim at y = ±√(25 − 9) = ±4, 6 and 14
+    /// along the 20 long edge, both found from either side. Between them, its ends and the middles
+    /// of the three stretches the edge has the points y = −10, −7, −4, 0, 4, 7, 10. The box's top
+    /// edge along x = 20 meets the rim nowhere. A second box, moved by 3 along y, shares the edge
+    /// from y = −7 on: the two ends of that stretch, y = −7 and 10.
+    #[test]
+    fn an_edge_meets_a_curve_at_every_crossing() {
+        all_fixes();
+        let rod = crate::make_cylinder([0.0; 3], 5.0, 4.0).unwrap();
+        let block = make_box([3.0, -10.0, 0.0], [17.0, 20.0, 4.0]).unwrap();
+        let (ro, bo) = (kernel_order(&rod), kernel_order(&block));
+        let edge_at = |middle: [f64; 3]| {
+            (0..bo.edges.len())
+                .find(|&i| close(&block.edge_middle(&bo, i).unwrap(), &middle))
+                .unwrap()
+        };
+        let (near, far) = (edge_at([3.0, 0.0, 4.0]), edge_at([20.0, 0.0, 4.0]));
+        let rims: Vec<usize> = (0..ro.edges.len())
+            .filter(|&i| {
+                let around = rod.edge_points(&ro, i, 7).unwrap();
+                around.iter().all(|p| (p[2] - 4.0).abs() < 1e-9)
+            })
+            .collect();
+        assert!(!rims.is_empty());
+        let sorted = |mut y: Vec<f64>| {
+            y.sort_by(f64::total_cmp);
+            y
+        };
+        let (mut on_edge, mut on_rim) = (Vec::new(), Vec::new());
+        let along = block.edge_curve(&bo, near).unwrap();
+        for &rim in &rims {
+            let round = rod.edge_curve(&ro, rim).unwrap();
+            on_edge.extend(block.edge_meets_curve(&bo, near, &round, 1e-6).unwrap());
+            on_rim.extend(rod.edge_meets_curve(&ro, rim, &along, 1e-6).unwrap());
+            assert_eq!(block.edge_meets_curve(&bo, far, &round, 1e-6), Ok(vec![]));
+        }
+        for met in [&on_edge, &on_rim] {
+            let y = sorted(met.iter().map(|m| m.point[1]).collect());
+            assert!(
+                y.len() == 2 && (y[0] + 4.0).abs() < 1e-6 && (y[1] - 4.0).abs() < 1e-6,
+                "{met:?}"
+            );
+        }
+        let at: Vec<f64> = on_edge.iter().map(|m| m.parameter).collect();
+        let points = block.edge_points_between(&bo, near, &at).unwrap();
+        let y = sorted(points.iter().map(|p| p[1]).collect());
+        let expected = [-10.0, -7.0, -4.0, 0.0, 4.0, 7.0, 10.0];
+        assert!(
+            y.len() == 7 && y.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6),
+            "{y:?}"
+        );
+        let moved = make_box([3.0, -7.0, 0.0], [17.0, 20.0, 4.0]).unwrap();
+        let mo = kernel_order(&moved);
+        let same_line = (0..mo.edges.len())
+            .find(|&i| close(&moved.edge_middle(&mo, i).unwrap(), &[3.0, 3.0, 4.0]))
+            .unwrap();
+        let shared = moved.edge_curve(&mo, same_line).unwrap();
+        let ends = block.edge_meets_curve(&bo, near, &shared, 1e-6).unwrap();
+        let y = sorted(ends.iter().map(|m| m.point[1]).collect());
+        assert!(
+            y.len() == 2 && (y[0] + 7.0).abs() < 1e-6 && (y[1] - 10.0).abs() < 1e-6,
+            "{ends:?}"
+        );
+        assert_eq!(
+            block.edge_meets_curve(&bo, near, &along, 0.0),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            block.edge_points_between(&bo, near, &[f64::NAN]),
+            Err(Error::Argument)
         );
     }
 

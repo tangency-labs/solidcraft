@@ -158,7 +158,8 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
 /// ([`ExtendNote::TangentFollowsSurface`]); and an extension by a distance of a face (of a sheet
 /// of one face or of several) that could not be checked for running back through the face it extends
 /// ([`ExtendNote::SelfCrossingUnchecked`]); and an extension up to a whole body that ends past it
-/// ([`ExtendNote::EndsPastBody`]). Otherwise the limits stop where they are asked to (a target,
+/// ([`ExtendNote::EndsPastBody`]), or whose end could not be measured against it
+/// ([`ExtendNote::EndUnchecked`]). Otherwise the limits stop where they are asked to (a target,
 /// the bounds, each other), and say nothing.
 pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Body, Vec<ExtendNote>)> {
     let mut notes = Vec::new();
@@ -166,14 +167,27 @@ pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> R
     if let ExtendLimit::UpToBody(target) = opts.limit
         && !stopped.faces.is_empty()
     {
-        match ends_past(body, &out, target, &stopped.faces) {
-            Ok(note) => notes.extend(note),
-            Err(e) if halts(&e) => return Err(e),
-            // Only words: the extension stands where its end can't be measured.
-            Err(_) => {}
-        }
+        notes.extend(said_of_the_end(|past| ends_past(body, &out, target, &stopped.faces, past))?);
     }
     Ok((out, notes))
+}
+
+/// What is said of the end of an extension that is built, by `look`, which measures the end
+/// ([`ends_past`]). Words only: whatever `look` meets, the extension stands. So the look runs under a
+/// stop of its own, which stops with the work it is part of and spends none of the kernel checks
+/// that work may be allowed (with none of those left, the look finds itself stopped). Only a cancel
+/// ends the work here. What the look saw past the body before it failed is said; where it
+/// failed and saw nothing, that the end was not checked.
+fn said_of_the_end(look: impl FnOnce(&mut Option<Past>) -> Result<()>) -> Result<Option<ExtendNote>> {
+    let mut past = None;
+    let looked = solidcraft_smlib::stop::Stop::new().within(|| look(&mut past));
+    let cancelled = || crate::watch::cancelled() || solidcraft_smlib::stop::token().is_some_and(|t| t.is_explicitly_cancelled());
+    match (past, looked) {
+        (_, Err(e)) if cancelled() => Err(e),
+        (Some(Past { at, farthest, edges }), _) => Ok(Some(ExtendNote::EndsPastBody { at, farthest, edges })),
+        (None, Ok(())) => Ok(None),
+        (None, Err(e)) => Ok(Some(ExtendNote::EndUnchecked { why: e.failed_words().unwrap_or_else(|| e.to_string()) })),
+    }
 }
 
 /// [`extend_surface`] up to a whole body (`opts.limit` [`ExtendLimit::UpToBody`]) the extension has
@@ -2364,8 +2378,8 @@ fn met_first(body: &Body, long: &Body, grown: &[usize], inside: &[Vec3], target:
 /// The most faces of a target whose surfaces, extended, cut an extension past it.
 const MAX_STOP_FACES: usize = 64;
 
-/// The most free edges of a target an extension's far end is compared with one by one
-/// ([`places_between`]).
+/// The most free edges of a target an extension that passes beside it is compared with one by one
+/// ([`faces_passed_beside`]).
 const MAX_BORDER_EDGES: usize = 256;
 
 /// Faces of a target body, each with points where an extension meets it (none for a face the
@@ -2478,7 +2492,7 @@ fn faces_passed_beside(long: &Body, inside: &[Vec3], target: &Body) -> Result<Me
         let mut along = Vec::new();
         for (end, points) in cut_ends(&cut)? {
             along.extend(points);
-            along.extend(places_between(&cut, end, target, &edges, f64::INFINITY)?);
+            along.extend(places_between(&cut, end, target, &edges, f64::INFINITY)?.at);
         }
         if nearest_faces_of(target, &along, tol)?.iter().any(|n| n.contains(&face)) {
             passed.push((face, Vec::new()));
@@ -2520,32 +2534,43 @@ fn cut_ends(cut: &Body) -> Result<Vec<(usize, Vec<Vec3>)>> {
     Ok(ends)
 }
 
+/// The places [`places_between`] finds along an edge.
+struct Places {
+    /// The places, in order along the edge.
+    at: Vec<Vec3>,
+    /// The first failure to measure a free edge against the edge, if any: a place by that one may
+    /// be missing, while the others still split the edge.
+    missing: Option<KernelError>,
+}
+
 /// Places along edge `edge` of `out` by the free edges `border` of `target`, however close together
-/// those are: the places nearest the ends and the middle of each and where the two come nearest
-/// (where they cross, if they do), the edge's own ends, and the middle between each two
-/// neighbours of all these. So a slot or a narrow face that evenly spaced points step over has a
-/// place inside it. In order along the edge. Only the free edges that come within `reach` of the
-/// edge count (all of them, at infinity): one that stays farther is left out by its box, or by
-/// that nearest place, before anything else is asked of it.
-fn places_between(out: &Body, edge: usize, target: &Body, border: &[usize], reach: f64) -> Result<Vec<Vec3>> {
+/// those are: the places nearest the ends and the middle of each and where the two come nearest,
+/// every place where they meet (both ends of a stretch they share), the edge's own ends, and the
+/// middle between each two neighbours of all these. So a slot or a narrow face that evenly spaced
+/// points step over has a place inside it, also where one free edge crosses into it and out
+/// again. Only the free edges that come within `reach` of the edge count (all of them, at
+/// infinity): one that stays farther is left out by its box, or by that nearest place, before
+/// anything else is asked of it.
+fn places_between(out: &Body, edge: usize, target: &Body, border: &[usize], reach: f64) -> Result<Places> {
     let e = record_edge(out.record(), edge)?;
-    let curve = ExactCurve::read(e.parameters()).map_err(|err| failed("stop", format!("edge {edge}'s curve: {err}")))?;
     let form = out.ops_body().ok_or_else(|| failed("stop", "the extension has no solidcore form"))?;
     let (ops, order) = &*form;
     let form = target.ops_body().ok_or_else(|| failed("stop", "the target has no solidcore form"))?;
     let (target_ops, target_order) = &*form;
     let r = target.record();
+    let tol = on_tolerance(out, target);
     // `None` where no box is proved: such an edge is measured.
     let held = |e: &brep::Edge| {
         let mut b = solidcraft_geom::Aabb3::EMPTY;
         crate::body::edge_curve_bounds(e.parameters(), e.interval, &mut b).map(|()| b)
     };
     let hold = held(e);
-    let mut at = e.interval.to_vec();
+    let mut at = Vec::new();
+    let mut missing = None;
     for &b in border {
         let free = record_edge(r, b)?;
         // An imported edge may lie off its face by its own tolerance.
-        let reach = reach + free.tolerance;
+        let (reach, tol) = (reach + free.tolerance, tol + free.tolerance);
         if hold.zip(held(free)).is_some_and(|(x, y)| crate::body::shell_groups::boxes_separate(x, y, reach)) {
             continue;
         }
@@ -2553,23 +2578,32 @@ fn places_between(out: &Body, edge: usize, target: &Body, border: &[usize], reac
         let ends = ends.iter().filter_map(|v| r.vertices.get(*v as usize)).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]));
         let nearest = match crate::distance::edges_closest(out, &[edge], target, crate::distance::Members::Edges(&[b])) {
             Ok(Some(c)) if c.distance > reach => continue,
-            Ok(found) => found.map(|c| c.from),
+            Ok(found) => found,
             Err(e) if halts(&e) => return Err(e),
-            // The other places still split the edge.
-            Err(_) => None,
+            Err(e) => {
+                missing.get_or_insert(e);
+                None
+            }
         };
+        // The nearest place is one: an edge that crosses more than once is met at each.
+        if nearest.is_none_or(|c| c.distance <= tol) {
+            let met = crate::watch::under_stop(|| ops.edge_meets_curve(order, edge, &target_ops.edge_curve(target_order, b)?, tol));
+            match met.map_err(|err| crate::body::ops_failure("stop", err)) {
+                Ok(met) => at.extend(met.into_iter().map(|m| m.parameter)),
+                Err(e) if halts(&e) => return Err(e),
+                Err(e) => {
+                    missing.get_or_insert(e);
+                }
+            }
+        }
         let middle = target_ops.edge_points(target_order, b, 1).map_err(|err| failed("stop", err.to_string()))?;
-        for p in ends.chain(middle.into_iter().map(|[x, y, z]| Vec3::new(x, y, z))).chain(nearest) {
+        for p in ends.chain(middle.into_iter().map(|[x, y, z]| Vec3::new(x, y, z))).chain(nearest.map(|c| c.from)) {
             let near = ops.edge_closest_point(order, edge, [p.x, p.y, p.z]).map_err(|err| failed("stop", err.to_string()))?;
             at.extend(near.map(|c| c.parameter));
         }
     }
-    at.sort_by(f64::total_cmp);
-    at.dedup();
-    let between: Vec<f64> = at.iter().zip(at.iter().skip(1)).map(|(a, b)| 0.5 * (a + b)).collect();
-    at.extend(between);
-    at.sort_by(f64::total_cmp);
-    Ok(at.into_iter().filter_map(|t| curve.point(t)).collect())
+    let at = ops.edge_points_between(order, edge, &at).map_err(|err| failed("stop", err.to_string()))?;
+    Ok(Places { at: at.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect(), missing })
 }
 
 /// The surfaces of faces of `target`, each extended as it cuts `near`, prepared once for many
@@ -2662,18 +2696,25 @@ fn on_a_face(b: &Body, points: &[Vec3], tol: f64) -> Result<Vec<bool>> {
     }
 }
 
+/// Where an extension ends past the body it extends up to ([`ExtendNote::EndsPastBody`]).
+struct Past {
+    at: Vec3,
+    farthest: f64,
+    edges: usize,
+}
+
 /// Where `out`, `body` extended up to `target` and cut by the surfaces, extended, of its faces
-/// `faces`, ends past the target ([`ExtendNote::EndsPastBody`]): the edges of its far end
-/// ([`far_end`]) with a point off the target. Each is asked at its evenly spaced points and at the
-/// places by those of the target's free edges it crosses or touches ([`places_between`], a target
-/// with up to [`MAX_BORDER_EDGES`] of them), where a slot narrower than the spacing shows: between
-/// two such places the edge is on the target all along, or off it. The note names the middle one
-/// of the first such edge's evenly spaced points off the target, or, where those all lie on it,
-/// the place farthest from it, and says the farthest any point or place lies from it. `None` where
-/// the extension ends on the target all along.
-fn ends_past(body: &Body, out: &Body, target: &Body, faces: &[usize]) -> Result<Option<ExtendNote>> {
+/// `faces`, ends past the target: the edges of its far end ([`far_end`]) with a point off the
+/// target. Each is asked at its evenly spaced points and at the places by those of the target's
+/// free edges it crosses or touches ([`places_between`]), where a slot narrower than the spacing
+/// shows: between two such places the edge is on the target all along, or off it. `past` names the
+/// middle one of the first such edge's evenly spaced points off the target, or, where those all lie
+/// on it, the place farthest from it, and says the farthest any point or place lies from it. It
+/// stays `None` where the extension ends on the target all along. An edge that can't be measured
+/// whole is the failure, told once the others are looked at; what was seen is in `past`.
+fn ends_past(body: &Body, out: &Body, target: &Body, faces: &[usize], past: &mut Option<Past>) -> Result<()> {
     if target.is_mesh() {
-        return Ok(None);
+        return Ok(());
     }
     let tol = on_tolerance(out, target);
     let whole: Vec<usize> = (0..target.face_count()).collect();
@@ -2692,28 +2733,39 @@ fn ends_past(body: &Body, out: &Body, target: &Body, faces: &[usize]) -> Result<
             .map(|(p, c)| c.map(|c| (p, c.distance)).ok_or_else(|| failed("stop", format!("the kernel found no point of the body nearest {p}"))))
             .collect()
     };
-    let (mut named, mut farthest, mut edges) = (None, 0.0_f64, 0_usize);
+    let mut unread = None;
     for (edge, points) in far_end(out, body, &mut Extended::of(target, out), faces, tol)? {
-        let past = off(points)?;
-        let mut between = Vec::new();
-        if border.len() <= MAX_BORDER_EDGES {
-            between = match places_between(out, edge, target, &border, 2.0 * tol) {
-                Ok(places) => places,
-                // What the evenly spaced points say stands without them.
-                Err(e) if halts(&e) || past.is_empty() => return Err(e),
-                Err(_) => Vec::new(),
-            };
-            let on = on_a_face(body, &between, tol)?;
-            between = between.into_iter().zip(on).filter(|(_, on)| !on).map(|(p, _)| p).collect();
+        let evenly = off(points);
+        let places = places_between(out, edge, target, &border, 2.0 * tol);
+        let (places, missing) = match places {
+            Ok(Places { at, missing }) => (Ok(at), missing),
+            Err(e) => (Err(e), None),
+        };
+        let between = places.and_then(|at| {
+            let on = on_a_face(body, &at, tol)?;
+            off(at.into_iter().zip(on).filter(|(_, on)| !on).map(|(p, _)| p).collect())
+        });
+        let mut read = |got: Result<Vec<(Vec3, f64)>>| {
+            got.unwrap_or_else(|e| {
+                unread.get_or_insert(e);
+                Vec::new()
+            })
+        };
+        let (evenly, between) = (read(evenly), read(between));
+        if let Some(e) = missing {
+            unread.get_or_insert(e);
         }
-        let between = off(between)?;
-        let middle = past.get(past.len() / 2).or_else(|| between.iter().max_by(|a, b| a.1.total_cmp(&b.1)));
-        let Some(&(middle, _)) = middle else { continue };
-        farthest = past.iter().chain(&between).fold(farthest, |far, (_, d)| far.max(*d));
-        named = named.or(Some(middle));
-        edges += 1;
+        let middle = evenly.get(evenly.len() / 2).or_else(|| between.iter().max_by(|a, b| a.1.total_cmp(&b.1)));
+        if let Some(&(middle, _)) = middle {
+            let seen = past.get_or_insert(Past { at: middle, farthest: 0.0, edges: 0 });
+            seen.farthest = evenly.iter().chain(&between).fold(seen.farthest, |far, (_, d)| far.max(*d));
+            seen.edges += 1;
+        }
+        if stopped() {
+            return Err(unread.unwrap_or_else(|| KernelError::Stopped("stop: the end was not looked at whole".into())));
+        }
     }
-    Ok(named.map(|at| ExtendNote::EndsPastBody { at, farthest, edges }))
+    unread.map_or(Ok(()), Err)
 }
 
 /// The refusal of an extension that runs on past the body it extends up to, and past the
@@ -2757,7 +2809,7 @@ fn ends_on_the_nearest(body: &Body, long: &Body, cut: &Body, target: &Body, face
     let ends = far_end(cut, body, &mut on, faces, tol)?;
     for (edge, points) in &ends {
         let mut points = points.clone();
-        points.extend(places_between(cut, *edge, target, &border, f64::INFINITY)?);
+        points.extend(places_between(cut, *edge, target, &border, f64::INFINITY)?.at);
         for (p, nearest) in points.iter().zip(nearest_faces_of(target, &points, tol)?) {
             let mut lies = false;
             for face in nearest {
@@ -5751,15 +5803,16 @@ mod tests {
         let (p, far, edges) = past.unwrap();
         assert!(p.dist(Vec3::new(30.0, 20.0, 0.0)) < 1e-6 && (far - 0.5).abs() < 1e-6 && edges == 1, "{p:?} {far} {edges}");
 
-        // With 56 square holes beside the slot, none of which the end comes near, it says the same.
+        // With 70 square holes beside the slot, none of which the end comes near, it says the same,
+        // however many free edges they make.
         let holes: Vec<Loop2> = (0..14)
-            .flat_map(|i| (0..4).map(move |j| (-4.0 + 2.0 * f64::from(i), 10.0 + 2.0 * f64::from(j))))
+            .flat_map(|i| (0..5).map(move |j| (-4.0 + 2.0 * f64::from(i), 10.0 + 2.0 * f64::from(j))))
             .map(|(y, z)| rect(y, z, y + 1.0, z + 1.0))
             .chain(slot())
             .collect();
         let plane = Plane { origin: Vec3::new(30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
         let many = patch_region(&plane, &Region2 { outer: rect(-5.0, -5.0, 25.0, 20.0), holes }).unwrap();
-        assert_eq!(boundary_edges(&many).len(), 4 * 58);
+        assert_eq!(boundary_edges(&many).len(), 4 * 72);
         let (a, past) = up_to_whole(&s, at, &many);
         assert!(rel(a, 600.0) < 1e-9, "{a}");
         let (p, far, edges) = past.unwrap();
@@ -5771,6 +5824,88 @@ mod tests {
         assert!(rel(a, 500.0) < 1e-9, "{a}");
         let (p, far, edges) = past.unwrap();
         assert!(p.dist(Vec3::new(27.5, 15.0, 0.0)) < 1e-6 && (far - (500f64.sqrt() - 14.0)).abs() < 1e-6 && edges == 1, "{p:?} {far} {edges}");
+    }
+
+    /// One free edge that crosses the end twice opens it between: the square up to an upright sheet at
+    /// x = 30, y −150…100, z −30…30, whose hole is a single closed cubic in (y, z) from (0, 72/35)
+    /// back to it. Its z = −100t³ + (930/7)t² − (230/7)t + 72/35 is 0 at t = 1/10, 1/5 and 36/35, so
+    /// the hole reaches the end (z = 0) at y = 13 and 14 only. The hole's ends and its middle
+    /// (y = −125/6) are nearest the end's own corner y = 0, and the evenly spaced points lie at
+    /// 12.5 and 15. The point between the two, (30, 13.5), is √((y(t) − 13.5)² + z(t)²) from the
+    /// hole's edge, least at t = 0.108255: 0.070376. The area is 600 as without the hole.
+    #[test]
+    fn an_end_that_one_free_edge_crosses_twice_is_open_between() {
+        let closed = Vec2::new(0.0, 72.0 / 35.0);
+        let hole = Loop2 {
+            segs: vec![Seg2::Cubic {
+                p0: closed,
+                p1: Vec2::new(3625.0 / 54.0, -934.0 / 105.0),
+                p2: Vec2::new(-6625.0 / 54.0, 2566.0 / 105.0),
+                p3: closed,
+            }],
+        };
+        let outer = Loop2::polygon(&[Vec2::new(-150.0, -30.0), Vec2::new(100.0, -30.0), Vec2::new(100.0, 30.0), Vec2::new(-150.0, 30.0)]);
+        let plane = Plane { origin: Vec3::new(30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let wall = patch_region(&plane, &Region2 { outer, holes: vec![hole] }).unwrap();
+        assert_eq!(boundary_edges(&wall).len(), 5);
+        let (a, past) = up_to_whole(&square20(), Vec3::new(20.0, 10.0, 0.0), &wall);
+        assert!(rel(a, 600.0) < 1e-9, "{a}");
+        let (p, far, edges) = past.unwrap();
+        assert!(p.dist(Vec3::new(30.0, 13.5, 0.0)) < 1e-3 && (far - 0.070376).abs() < 1e-3 && edges == 1, "{p:?} {far} {edges}");
+    }
+
+    /// The look at an extension's end only finds words: whatever it fails with (an internal error,
+    /// a stop with no cancel), the extension stands, with what the look had seen past the body or,
+    /// where it saw nothing, the note that the end is unchecked. A cancel ends the work. Work with
+    /// all its kernel checks spent keeps the extension it built, too.
+    #[test]
+    fn a_failed_look_at_the_end_keeps_the_extension() {
+        let failures = || [KernelError::Internal("panic".into()), KernelError::Failed("no point".into()), KernelError::Stopped("stop".into())];
+        for e in failures() {
+            let got = said_of_the_end(|_| Err(e.clone()));
+            assert!(matches!(&got, Ok(Some(ExtendNote::EndUnchecked { .. }))), "{got:?}");
+            let seen = said_of_the_end(|past| {
+                *past = Some(Past { at: Vec3::X, farthest: 2.0, edges: 1 });
+                Err(e.clone())
+            });
+            assert_eq!(seen, Ok(Some(ExtendNote::EndsPastBody { at: Vec3::X, farthest: 2.0, edges: 1 })));
+            let stop = solidcraft_smlib::stop::Stop::new();
+            let cancelled = stop.within(|| {
+                said_of_the_end(|_| {
+                    stop.stop();
+                    assert!(stopped());
+                    Err(e.clone())
+                })
+            });
+            assert_eq!(cancelled, Err(e));
+        }
+        assert_eq!(said_of_the_end(|_| Ok(())), Ok(None));
+        let look = |_: &mut Option<Past>| if stopped() { Err(KernelError::Stopped("stop".into())) } else { Ok(()) };
+        let (spent, _) = solidcraft_smlib::stop::within_polls(1, || said_of_the_end(look));
+        assert!(matches!(&spent, Ok(Some(ExtendNote::EndUnchecked { .. }))), "{spent:?}");
+    }
+
+    /// The look at the end takes no part of the kernel checks the work is allowed: with as many as
+    /// the extension alone takes, and two more, the square extended up to the narrow slot of a wall
+    /// is still built, and the slot said.
+    #[test]
+    fn the_look_at_the_end_spends_none_of_the_works_allowance() {
+        let (s, at) = (square20(), [Vec3::new(20.0, 10.0, 0.0)]);
+        let rect = |x0, y0, x1, y1| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+        let plane = Plane { origin: Vec3::new(30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let wall = patch_region(&plane, &Region2 { outer: rect(-5.0, -5.0, 25.0, 5.0), holes: vec![rect(13.0, -3.0, 14.0, 3.0)] }).unwrap();
+        let opts = with(ExtendMode::Natural, ExtendLimit::UpToBody(&wall), true);
+        // Once before, so that what the bodies keep of their own shape is there each time.
+        extend_surface_noted(&s, &at, &opts).unwrap();
+        let (alone, _) = solidcraft_smlib::stop::within_polls(u64::MAX, || {
+            extend_surface(&s, &at, &opts).unwrap();
+            solidcraft_smlib::stop::token().and_then(|t| t.polls()).unwrap()
+        });
+        assert!(alone > 0);
+        let (got, spent) = solidcraft_smlib::stop::within_polls(alone + 2, || extend_surface_noted(&s, &at, &opts));
+        let (out, notes) = got.unwrap();
+        assert!(!spent && rel(area(&out), 600.0) < 1e-9, "{spent} {}", area(&out));
+        assert!(matches!(notes.as_slice(), [ExtendNote::EndsPastBody { edges: 1, .. }]), "{notes:?}");
     }
 
     /// Past the end of a round sheet, the round goes on: a quarter of a cylinder of radius 10

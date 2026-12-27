@@ -295,6 +295,13 @@ pub enum ExtendNote {
         /// How many edges of the extension end off the body.
         edges: usize,
     },
+    /// The end of an extension up to a whole body, which stops on the surfaces of the body's faces,
+    /// extended, could not be measured against the body everywhere, and nowhere it could be was it
+    /// off it: it may end past the body ([`ExtendNote::EndsPastBody`]) unseen.
+    EndUnchecked {
+        /// Why the end could not be measured, in the kernel's words.
+        why: String,
+    },
 }
 
 /// Where an extended surface has come away from a sheet a side of it lay on (`side_parted`).
