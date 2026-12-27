@@ -34,7 +34,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-use crate::painter::Painter;
+use crate::painter::{Painter, display_lost};
 use crate::recovery::{DeviceReset, Request};
 use egui_wgpu::{RenderState, WgpuConfiguration};
 
@@ -234,11 +234,20 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
     });
     let mut runner =
         Runner { shared, app: None, create: Some(Box::new(create)), waker, saved_at: Instant::now(), error: None, reset: DeviceReset::default() };
-    event_loop.run_app(&mut runner)?;
-    match runner.error.take() {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    let result = event_loop.run_app(&mut runner);
+    finish_loop(result, &mut runner.app, runner.error)
+}
+
+/// A backend can return an error without delivering LoopExiting. There is then no window
+/// to query, but the app still owns unsaved work.
+fn finish_loop(
+    result: Result<(), winit::error::EventLoopError>,
+    app: &mut Option<Box<dyn App + '_>>,
+    error: Option<RunError>,
+) -> Result<(), RunError> {
+    finish_app(app, None);
+    result?;
+    error.map_or(Ok(()), Err)
 }
 
 /// One native window and its egui viewport.
@@ -541,6 +550,9 @@ impl Shared {
         egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, false);
         let state = viewport.state.as_mut()?;
         let mut input = on_clock(state.take_egui_input(&window), self.began);
+        if display_lost(&window) {
+            return None;
+        }
         input.viewports = infos;
         if let Some(info) = input.viewports.get_mut(&id) {
             *info = viewport.info.clone();
@@ -873,7 +885,7 @@ impl Runner<'_> {
         let mut shared = self.shared.borrow_mut();
         let zoom = shared.ctx.zoom_factor();
         let window = shared.viewports.get(&ViewportId::ROOT).and_then(|root| root.window.clone());
-        window.map(|window| {
+        window.filter(|window| !display_lost(window)).map(|window| {
             let settings = egui_winit::WindowSettings::from_window(zoom, &window, shared.normal_geometry);
             shared.normal_geometry = Some(settings.normal_geometry());
             settings
@@ -885,7 +897,9 @@ impl Runner<'_> {
     /// tear down (#25422).
     fn hide_windows(&self) {
         for viewport in self.shared.borrow().viewports.values() {
-            if let Some(window) = &viewport.window {
+            if let Some(window) = &viewport.window
+                && !display_lost(window)
+            {
                 window.set_visible(false);
             }
         }
@@ -1097,15 +1111,19 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         let settings = self.capture_window_settings();
         self.hide_windows();
-        if let Some(app) = self.app.as_mut() {
-            if let Some(settings) = settings {
-                app.window_settings(settings);
-            }
-            app.save();
-            app.on_exit();
-        }
+        finish_app(&mut self.app, settings);
         self.shared.borrow_mut().painter.destroy();
     }
+}
+
+/// Take the app once, whether called from LoopExiting or after run_app returns.
+fn finish_app(app: &mut Option<Box<dyn App + '_>>, settings: Option<egui_winit::WindowSettings>) {
+    let Some(mut app) = app.take() else { return };
+    if let Some(settings) = settings {
+        app.window_settings(settings);
+    }
+    app.save();
+    app.on_exit();
 }
 
 /// Whether a repaint asked for during pass `asked_in` still needs a pass, now that `current`
@@ -1223,6 +1241,34 @@ mod tests {
     use web_time::Instant;
 
     use super::{DueRepaint, NewSurface, due_repaint, new_surface, next_to_open, paints_without_redraw_request, throttled_repaint_at};
+
+    #[test]
+    fn shutdown_without_a_window_saves_and_exits_once() {
+        struct TestApp<'a>(&'a mut Vec<&'static str>);
+        impl super::App for TestApp<'_> {
+            fn ui(&mut self, _: &mut egui::Ui, _: &super::Frame<'_>) {}
+            fn save(&mut self) {
+                self.0.push("save");
+            }
+            fn on_exit(&mut self) {
+                self.0.push("exit");
+            }
+        }
+        use winit::error::EventLoopError;
+
+        for exiting_delivered in [true, false] {
+            let mut calls = Vec::new();
+            {
+                let mut app: Option<Box<dyn super::App + '_>> = Some(Box::new(TestApp(&mut calls)));
+                if exiting_delivered {
+                    super::finish_app(&mut app, None);
+                }
+                let result = super::finish_loop(Err(EventLoopError::ExitFailure(1)), &mut app, None);
+                assert!(matches!(result, Err(super::RunError::EventLoop(EventLoopError::ExitFailure(1)))));
+            }
+            assert_eq!(calls, ["save", "exit"]);
+        }
+    }
 
     /// #20963: a pop-out is made with its owner's live window, so the owner's opens first, whatever
     /// order the viewports are listed in. An owner that isn't waiting for a window holds nothing up.

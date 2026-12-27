@@ -8,11 +8,14 @@ use x11rb::connection::Connection;
 use crate::platform_impl::PlatformCustomCursorSource;
 use crate::window::CursorIcon;
 
-use super::super::ActiveEventLoop;
+use super::super::{ActiveEventLoop, RequestResultExt};
 use super::*;
 
 impl XConnection {
     pub fn set_cursor_icon(&self, window: xproto::Window, cursor: Option<CursorIcon>) {
+        if self.check_connection().is_err() {
+            return;
+        }
         let cursor = *self
             .cursor_cache
             .lock()
@@ -20,11 +23,11 @@ impl XConnection {
             .entry(cursor)
             .or_insert_with(|| self.get_cursor(cursor));
 
-        self.update_cursor(window, cursor).expect("Failed to set cursor");
+        self.update_cursor(window, cursor).warn_on_error("Failed to set cursor");
     }
 
     pub(crate) fn set_custom_cursor(&self, window: xproto::Window, cursor: &CustomCursor) {
-        self.update_cursor(window, cursor.inner.cursor).expect("Failed to set cursor");
+        self.update_cursor(window, cursor.inner.cursor).warn_on_error("Failed to set cursor");
     }
 
     fn create_empty_cursor(&self) -> ffi::Cursor {
@@ -36,7 +39,7 @@ impl XConnection {
         };
 
         if pixmap == 0 {
-            panic!("failed to allocate pixmap for cursor");
+            return 0;
         }
 
         unsafe {
@@ -135,6 +138,12 @@ impl CustomCursor {
         event_loop: &ActiveEventLoop,
         cursor: PlatformCustomCursorSource,
     ) -> CustomCursor {
+        // SolidCraft: avoid calling Xlib when the X server connection is already lost.
+        if event_loop.xconn.check_connection().is_err() {
+            return Self {
+                inner: Arc::new(CustomCursorInner { xconn: event_loop.xconn.clone(), cursor: 0 }),
+            };
+        }
         unsafe {
             let ximage = (event_loop.xconn.xcursor.XcursorImageCreate)(
                 cursor.0.width as i32,
@@ -171,6 +180,9 @@ struct CustomCursorInner {
 
 impl Drop for CustomCursorInner {
     fn drop(&mut self) {
+        if self.cursor == 0 || self.xconn.check_connection().is_err() {
+            return;
+        }
         unsafe {
             (self.xconn.xlib.XFreeCursor)(self.xconn.display, self.cursor);
         }

@@ -30,7 +30,7 @@ pub use self::wm::*;
 pub use self::xmodmap::ModifierKeymap;
 
 use super::atoms::*;
-use super::{ffi, VoidCookie, X11Error, XConnection, XError};
+use super::{ffi, VoidCookie, X11Error, XConnection};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 
 pub fn maybe_change<T: PartialEq>(field: &mut Option<T>, value: T) -> bool {
@@ -61,17 +61,19 @@ impl XConnection {
     //    internally. When in doubt, check the X11 source; if a function calls `_XReply`, it flushes
     //    and waits.
     // All util functions that abstract an async function will return a `Flusher`.
-    pub fn flush_requests(&self) -> Result<(), XError> {
+    pub fn flush_requests(&self) -> Result<(), X11Error> {
+        self.check_connection()?;
         unsafe { (self.xlib.XFlush)(self.display) };
         // println!("XFlush");
         // This isn't necessarily a useful time to check for errors (since our request hasn't
         // necessarily been processed yet)
-        self.check_errors()
+        self.check_errors().map_err(Into::into)
     }
 
-    pub fn sync_with_server(&self) -> Result<(), XError> {
+    pub fn sync_with_server(&self) -> Result<(), X11Error> {
+        self.check_connection()?;
         unsafe { (self.xlib.XSync)(self.display, ffi::False) };
         // println!("XSync");
-        self.check_errors()
+        self.check_errors().map_err(Into::into)
     }
 }

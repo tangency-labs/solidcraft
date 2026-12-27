@@ -35,7 +35,7 @@ use crate::platform_impl::x11::atoms::*;
 use crate::platform_impl::x11::util::cookie::GenericEventCookie;
 use crate::platform_impl::x11::{
     mkdid, mkwid, util, CookieResultExt, Device, DeviceId, DeviceInfo, Dnd, DndState, ImeReceiver,
-    ScrollOrientation, UnownedWindow, WindowId,
+    RequestResultExt, ScrollOrientation, UnownedWindow, WindowId,
 };
 
 /// The maximum amount of X modifiers to replay.
@@ -447,7 +447,7 @@ impl EventProcessor {
                         | xproto::EventMask::SUBSTRUCTURE_REDIRECT,
                     client_msg.serialize(),
                 )
-                .expect_then_ignore_error("Failed to send `ClientMessage` event.");
+                .send_or_warn("Failed to send `ClientMessage` event.");
             return;
         }
 
@@ -506,7 +506,7 @@ impl EventProcessor {
                 unsafe {
                     self.dnd
                         .send_status(window, source_window, DndState::Rejected)
-                        .expect("Failed to send `XdndStatus` message.");
+                        .warn_on_error("Failed to send `XdndStatus` message.");
                 }
                 self.dnd.reset();
                 return;
@@ -548,7 +548,7 @@ impl EventProcessor {
             unsafe {
                 self.dnd
                     .send_status(window, source_window, DndState::Accepted)
-                    .expect("Failed to send `XdndStatus` message.");
+                    .warn_on_error("Failed to send `XdndStatus` message.");
             }
             return;
         }
@@ -575,7 +575,7 @@ impl EventProcessor {
             unsafe {
                 self.dnd
                     .send_finished(window, source_window, state)
-                    .expect("Failed to send `XdndFinished` message.");
+                    .warn_on_error("Failed to send `XdndFinished` message.");
             }
 
             self.dnd.reset();
@@ -653,6 +653,7 @@ impl EventProcessor {
         let (mut resized, moved) = {
             let mut shared_state_lock = window.shared_state_lock();
 
+            shared_state_lock.configured(new_inner_size, is_synthetic.then_some(new_inner_position));
             let resized = util::maybe_change(&mut shared_state_lock.size, new_inner_size);
             let moved = if is_synthetic {
                 util::maybe_change(&mut shared_state_lock.inner_position, new_inner_position)
@@ -678,21 +679,9 @@ impl EventProcessor {
         let new_outer_position = if let (Some(position), false) = (position, moved) {
             position
         } else {
-            let mut shared_state_lock = window.shared_state_lock();
-
-            // We need to convert client area position to window position.
-            let frame_extents =
-                shared_state_lock.frame_extents.as_ref().cloned().unwrap_or_else(|| {
-                    let frame_extents = wt.xconn.get_frame_extents_heuristic(xwindow, wt.root);
-                    shared_state_lock.frame_extents = Some(frame_extents.clone());
-                    frame_extents
-                });
-            let outer =
-                frame_extents.inner_pos_to_outer(new_inner_position.0, new_inner_position.1);
-            shared_state_lock.position = Some(outer);
-
-            // Unlock shared state to prevent deadlock in callback below
-            drop(shared_state_lock);
+            let (x, y) = new_inner_position;
+            let outer = window.frame_extents().map_or((x, y), |frame| frame.inner_pos_to_outer(x, y));
+            window.shared_state_lock().position = Some(outer);
 
             if moved {
                 callback(&self.target, Event::WindowEvent {
@@ -717,7 +706,7 @@ impl EventProcessor {
                 let monitor = wt
                     .xconn
                     .get_monitor_for_window(Some(window_rect))
-                    .expect("Failed to find monitor for window");
+                    .unwrap_or_else(|_| shared_state_lock.last_monitor.clone());
 
                 if monitor.is_dummy() {
                     // Avoid updating monitor using a dummy monitor handle
@@ -854,7 +843,7 @@ impl EventProcessor {
         if let Some(ime) = wt.ime.as_ref() {
             ime.borrow_mut()
                 .remove_context(window as XWindow)
-                .expect("Failed to destroy input context");
+                .warn_on_error("Failed to destroy input context");
         }
 
         callback(&self.target, Event::WindowEvent { window_id, event: WindowEvent::Destroyed });
@@ -1273,7 +1262,7 @@ impl EventProcessor {
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
         if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut().focus(xev.event).expect("Failed to focus input context");
+            ime.borrow_mut().focus(xev.event).warn_on_error("Failed to focus input context");
         }
 
         if self.active_window == Some(window) {
@@ -1336,7 +1325,7 @@ impl EventProcessor {
         }
 
         if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut().unfocus(xev.event).expect("Failed to unfocus input context");
+            ime.borrow_mut().unfocus(xev.event).warn_on_error("Failed to unfocus input context");
         }
 
         if self.active_window.take() == Some(window) {
@@ -1842,7 +1831,7 @@ impl EventProcessor {
         F: FnMut(&RootAEL, Event<T>),
     {
         let wt = Self::window_target(&self.target);
-        wt.xconn.reload_database().expect("failed to reload Xft database");
+        wt.xconn.reload_database().warn_on_error("Failed to reload Xft database");
 
         // In the future, it would be quite easy to emit monitor hotplug events.
         let prev_list = {
@@ -1853,7 +1842,7 @@ impl EventProcessor {
             }
         };
 
-        let new_list = wt.xconn.available_monitors().expect("Failed to get monitor list");
+        let Ok(new_list) = wt.xconn.available_monitors() else { return };
         for new_monitor in new_list {
             // Previous list may be empty, in case of disconnecting and
             // reconnecting the only one monitor. We still need to emit events in

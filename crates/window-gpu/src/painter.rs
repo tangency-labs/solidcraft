@@ -677,6 +677,10 @@ impl Painter {
         let mut vsync_sec = 0.0;
         let extent = window.inner_size();
         let can_present = window_can_present(extent.width, extent.height, window.is_minimized());
+        // A failed X11 query returns cached geometry. The GPU must not present to that window.
+        if display_lost(window) {
+            return vsync_sec;
+        }
 
         let mut configured_this_frame = false;
 
@@ -1079,6 +1083,15 @@ pub(crate) fn survive_lost_release(release: impl FnOnce()) -> bool {
         log::warn!("graphics: releasing the lost device's surfaces failed; releasing the rest anyway");
     }
     released
+}
+
+pub(crate) fn display_lost(_window: &winit::window::Window) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        winit::platform::x11::WindowExtX11::x11_connection_lost(_window)
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 /// Whether a window has a drawable client area to acquire a swapchain frame and present to.

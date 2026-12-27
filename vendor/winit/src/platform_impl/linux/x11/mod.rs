@@ -172,15 +172,14 @@ impl<T: 'static> Clone for EventLoopProxy<T> {
 }
 
 impl<T: 'static> EventLoop<T> {
-    pub(crate) fn new(xconn: Arc<XConnection>) -> EventLoop<T> {
+    pub(crate) fn new(xconn: Arc<XConnection>) -> Result<EventLoop<T>, X11Error> {
         let root = xconn.default_root().root;
         let atoms = xconn.atoms();
 
         let wm_delete_window = atoms[WM_DELETE_WINDOW];
         let net_wm_ping = atoms[_NET_WM_PING];
 
-        let dnd = Dnd::new(Arc::clone(&xconn))
-            .expect("Failed to call XInternAtoms when initializing drag and drop");
+        let dnd = Dnd::new(Arc::clone(&xconn))?;
 
         let (ime_sender, ime_receiver) = mpsc::channel();
         let (ime_event_sender, ime_event_receiver) = mpsc::channel();
@@ -217,27 +216,19 @@ impl<T: 'static> EventLoop<T> {
 
         let ime = ime.ok().map(RefCell::new);
 
-        let randr_event_offset =
-            xconn.select_xrandr_input(root).expect("Failed to query XRandR extension");
+        let randr_event_offset = xconn.select_xrandr_input(root)?;
 
         let xi2ext = xconn
             .xcb_connection()
-            .extension_information(xinput::X11_EXTENSION_NAME)
-            .expect("Failed to query XInput extension")
-            .expect("X server missing XInput extension");
+            .extension_information(xinput::X11_EXTENSION_NAME)?
+            .ok_or(X11Error::MissingExtension(xinput::X11_EXTENSION_NAME))?;
         let xkbext = xconn
             .xcb_connection()
-            .extension_information(xkb::X11_EXTENSION_NAME)
-            .expect("Failed to query XKB extension")
-            .expect("X server missing XKB extension");
+            .extension_information(xkb::X11_EXTENSION_NAME)?
+            .ok_or(X11Error::MissingExtension(xkb::X11_EXTENSION_NAME))?;
 
         // Check for XInput2 support.
-        xconn
-            .xcb_connection()
-            .xinput_xi_query_version(2, 3)
-            .expect("Failed to send XInput2 query version request")
-            .reply()
-            .expect("Error while checking for XInput2 query version reply");
+        xconn.xcb_connection().xinput_xi_query_version(2, 3)?.reply()?;
 
         xconn.update_cached_wm_info(root);
 
@@ -278,8 +269,8 @@ impl<T: 'static> EventLoop<T> {
         // Create a channel for sending user events.
         let (user_sender, user_channel) = mpsc::channel();
 
-        let xkb_context =
-            Context::from_x11_xkb(xconn.xcb_connection().get_raw_xcb_connection()).unwrap();
+        let xkb_context = Context::from_x11_xkb(xconn.xcb_connection().get_raw_xcb_connection())
+            .map_err(|_| X11Error::MissingExtension(xkb::X11_EXTENSION_NAME))?;
 
         let mut xmodmap = util::ModifierKeymap::new();
         xmodmap.reload_from_x_connection(&xconn);
@@ -340,21 +331,19 @@ impl<T: 'static> EventLoop<T> {
                 root,
                 ALL_DEVICES,
                 x11rb::protocol::xinput::XIEventMask::HIERARCHY,
-            )
-            .expect_then_ignore_error("Failed to register for XInput2 device hotplug events");
+            )?
+            .ignore_error();
 
-        xconn
-            .select_xkb_events(
-                0x100, // Use the "core keyboard device"
-                xkb::EventType::NEW_KEYBOARD_NOTIFY
-                    | xkb::EventType::MAP_NOTIFY
-                    | xkb::EventType::STATE_NOTIFY,
-            )
-            .unwrap();
+        xconn.select_xkb_events(
+            0x100, // Use the "core keyboard device"
+            xkb::EventType::NEW_KEYBOARD_NOTIFY
+                | xkb::EventType::MAP_NOTIFY
+                | xkb::EventType::STATE_NOTIFY,
+        )?;
 
         event_processor.init_device(ALL_DEVICES);
 
-        EventLoop {
+        Ok(EventLoop {
             loop_running: false,
             event_loop,
             waker,
@@ -364,7 +353,7 @@ impl<T: 'static> EventLoop<T> {
             user_receiver: PeekableReceiver::from_recv(user_channel),
             user_sender,
             state: EventLoopState { x11_readiness: Readiness::EMPTY },
-        }
+        })
     }
 
     pub fn create_proxy(&self) -> EventLoopProxy<T> {
@@ -400,9 +389,7 @@ impl<T: 'static> EventLoop<T> {
         // windows we need to make sure those last requests are sent to the
         // X Server.
         let wt = EventProcessor::window_target(&self.event_processor.target);
-        wt.x_connection().sync_with_server().map_err(|x_err| {
-            EventLoopError::Os(os_error!(OsError::XError(Arc::new(X11Error::Xlib(x_err)))))
-        })?;
+        wt.x_connection().sync_with_server()?;
 
         exit
     }
@@ -434,6 +421,17 @@ impl<T: 'static> EventLoop<T> {
         }
     }
 
+    // Use the normal LoopExiting callback so the application can save its work.
+    fn disconnected(&self) -> bool {
+        let wt = EventProcessor::window_target(&self.event_processor.target);
+        if let Err(error) = wt.x_connection().check_connection() {
+            tracing::error!("{error}");
+            self.set_exit_code(1);
+            return true;
+        }
+        false
+    }
+
     fn has_pending(&mut self) -> bool {
         self.event_processor.poll()
             || self.user_receiver.has_incoming()
@@ -446,6 +444,9 @@ impl<T: 'static> EventLoop<T> {
     {
         let start = Instant::now();
 
+        if self.disconnected() {
+            return;
+        }
         let has_pending = self.has_pending();
 
         timeout = if has_pending {
@@ -470,6 +471,11 @@ impl<T: 'static> EventLoop<T> {
             tracing::error!("Failed to poll for events: {error:?}");
             let exit_code = error.raw_os_error().unwrap_or(1);
             self.set_exit_code(exit_code);
+            return;
+        }
+
+        // A closed socket also wakes a blocking dispatch as readable.
+        if self.disconnected() {
             return;
         }
 
@@ -518,7 +524,9 @@ impl<T: 'static> EventLoop<T> {
         }
 
         // Process all pending events
-        self.drain_events(callback);
+        if !self.drain_events(callback) {
+            return;
+        }
 
         // Empty activation tokens.
         while let Ok((window_id, serial)) = self.activation_receiver.try_recv() {
@@ -560,6 +568,9 @@ impl<T: 'static> EventLoop<T> {
             }
 
             for window_id in windows {
+                if self.disconnected() {
+                    return;
+                }
                 let window_id = crate::window::WindowId(window_id);
                 callback(
                     Event::WindowEvent { window_id, event: WindowEvent::RedrawRequested },
@@ -568,18 +579,22 @@ impl<T: 'static> EventLoop<T> {
             }
         }
 
-        // This is always the last event we dispatch before poll again
-        {
+        // A redraw may have detected the lost connection in a window query.
+        if !self.disconnected() {
             callback(Event::AboutToWait, &self.event_processor.target);
         }
     }
 
-    fn drain_events<F>(&mut self, callback: &mut F)
+    // Stop before another Xlib read if a callback lost the connection.
+    fn drain_events<F>(&mut self, callback: &mut F) -> bool
     where
         F: FnMut(Event<T>, &RootAEL),
     {
         let mut xev = MaybeUninit::uninit();
 
+        if self.disconnected() {
+            return false;
+        }
         while unsafe { self.event_processor.poll_one_event(xev.as_mut_ptr()) } {
             let mut xev = unsafe { xev.assume_init() };
             self.event_processor.process_event(&mut xev, |window_target, event| {
@@ -589,12 +604,16 @@ impl<T: 'static> EventLoop<T> {
                 } = event
                 {
                     let window_target = EventProcessor::window_target(window_target);
-                    window_target.redraw_sender.send(wid).unwrap();
+                    let _ = window_target.redraw_sender.send(wid);
                 } else {
                     callback(event, window_target);
                 }
             });
+            if self.disconnected() {
+                return false;
+            }
         }
+        true
     }
 
     fn control_flow(&self) -> ControlFlow {
@@ -669,7 +688,7 @@ impl ActiveEventLoop {
 
         self.xconn
             .select_xinput_events(self.root, ALL_MASTER_DEVICES, mask)
-            .expect_then_ignore_error("Failed to update device event filter");
+            .send_or_warn("Failed to update device event filter");
     }
 
     #[cfg(feature = "rwh_05")]
@@ -819,6 +838,9 @@ pub enum X11Error {
     /// An error that occurred while trying to connect to the X server.
     Connect(ConnectError),
 
+    /// The X server closed the connection while the loop was running.
+    ConnectionLost,
+
     /// An error that occurred over the connection medium.
     Connection(ConnectionError),
 
@@ -852,6 +874,7 @@ impl fmt::Display for X11Error {
         match self {
             X11Error::Xlib(e) => write!(f, "Xlib error: {e}"),
             X11Error::Connect(e) => write!(f, "X11 connection error: {e}"),
+            X11Error::ConnectionLost => write!(f, "Lost connection to the X server"),
             X11Error::Connection(e) => write!(f, "X11 connection error: {e}"),
             X11Error::XidsExhausted(e) => write!(f, "XID range exhausted: {e}"),
             X11Error::GetProperty(e) => write!(f, "Failed to get X property {e}"),
@@ -882,6 +905,12 @@ impl std::error::Error for X11Error {
             X11Error::XidsExhausted(e) => Some(e),
             _ => None,
         }
+    }
+}
+
+impl From<X11Error> for EventLoopError {
+    fn from(err: X11Error) -> Self {
+        EventLoopError::Os(os_error!(OsError::XError(Arc::new(err))))
     }
 }
 
@@ -952,15 +981,32 @@ impl From<util::GetPropertyError> for X11Error {
 /// Type alias for a void cookie.
 type VoidCookie<'a> = x11rb::cookie::VoidCookie<'a, X11rbConnection>;
 
+// Window setters have no error return. Report failures without panicking while
+// the event loop handles a lost connection.
+trait RequestResultExt {
+    fn warn_on_error(self, msg: &str);
+}
+
+impl<T, E: fmt::Debug> RequestResultExt for Result<T, E> {
+    fn warn_on_error(self, msg: &str) {
+        if let Err(err) = self {
+            warn!("{msg}: {err:?}");
+        }
+    }
+}
+
 /// Extension trait for `Result<VoidCookie, E>`.
 trait CookieResultExt {
-    /// Unwrap the send error and ignore the result.
-    fn expect_then_ignore_error(self, msg: &str);
+    /// Log a failed send and discard the asynchronous reply.
+    fn send_or_warn(self, msg: &str);
 }
 
 impl<E: fmt::Debug> CookieResultExt for Result<VoidCookie<'_>, E> {
-    fn expect_then_ignore_error(self, msg: &str) {
-        self.expect(msg).ignore_error()
+    fn send_or_warn(self, msg: &str) {
+        match self {
+            Ok(cookie) => cookie.ignore_error(),
+            Err(err) => warn!("{msg}: {err:?}"),
+        }
     }
 }
 

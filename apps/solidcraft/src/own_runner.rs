@@ -207,7 +207,14 @@ pub fn run(
     if let Some(e) = failed.borrow_mut().take() {
         return Err(eframe::Error::AppCreation(e.into()));
     }
-    ran.map_err(|e| eframe::Error::AppCreation(e.to_string().into()))
+    ran.map_err(|error| match error {
+        runner::RunError::EventLoop(error) => {
+            log::error!("Window event loop failed: {error}");
+            solidcraft_engine::note!("SolidCraft: window event loop failed: {error}");
+            eframe::Error::WinitEventLoop(error)
+        }
+        other => eframe::Error::AppCreation(other.to_string().into()),
+    })
 }
 
 /// What runs when the app could not be made: it closes the window at once.

@@ -7,8 +7,8 @@ use std::{fmt, ptr};
 use crate::window::CursorIcon;
 
 use super::atoms::Atoms;
-use super::ffi;
 use super::monitor::MonitorHandle;
+use super::{ffi, X11Error};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{self, ConnectionExt};
@@ -65,7 +65,37 @@ unsafe impl Sync for XConnection {}
 pub type XErrorHandler =
     Option<unsafe extern "C" fn(*mut ffi::Display, *mut ffi::XErrorEvent) -> std::os::raw::c_int>;
 
+// XPending and XCheckIfEvent can invoke Xlib's fatal I/O handler on EOF.
+// Check the socket without reading any bytes belonging to Xlib or XCB.
+fn check_socket(socket: &impl std::os::unix::io::AsFd) -> Result<(), X11Error> {
+    use rustix::event::{poll, PollFd, PollFlags};
+
+    #[cfg(target_os = "linux")]
+    let interest = PollFlags::RDHUP;
+    #[cfg(not(target_os = "linux"))]
+    let interest = PollFlags::empty();
+    // ERR, HUP and NVAL are always reported, even without a requested event.
+    let mut fds = [PollFd::new(socket, interest)];
+    loop {
+        match poll(&mut fds, 0) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(X11Error::ConnectionLost),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(X11Error::Connection(std::io::Error::from(err).into())),
+        }
+    }
+}
+
 impl XConnection {
+    pub(crate) fn check_connection(&self) -> Result<(), X11Error> {
+        let xcb = self.xcb_connection();
+        // XCB may already have detected a failure while waiting for a geometry reply.
+        if xcb.has_error().is_some() {
+            return Err(X11Error::ConnectionLost);
+        }
+        check_socket(xcb)
+    }
+
     pub fn new(error_handler: XErrorHandler) -> Result<XConnection, XNotSupported> {
         // opening the libraries
         let xlib = ffi::Xlib::open()?;
@@ -109,9 +139,9 @@ impl XConnection {
         // Load the RandR version.
         let randr_version = xcb
             .randr_query_version(1, 3)
-            .expect("failed to request XRandR version")
+            .map_err(|e| XNotSupported::XcbConversionError(Arc::new(e)))?
             .reply()
-            .expect("failed to query XRandR version");
+            .map_err(|e| XNotSupported::XcbConversionError(Arc::new(e)))?;
 
         let xsettings_screen = Self::new_xsettings_screen(&xcb, default_screen);
         if xsettings_screen.is_none() {
@@ -266,6 +296,10 @@ impl fmt::Debug for XConnection {
 impl Drop for XConnection {
     #[inline]
     fn drop(&mut self) {
+        // XCloseDisplay would try to sync with the dead server.
+        if self.check_connection().is_err() {
+            return;
+        }
         self.xcb = None;
         unsafe { (self.xlib.XCloseDisplay)(self.display) };
     }
@@ -353,4 +387,29 @@ impl fmt::Display for WrapConnectError {
 
 impl Error for WrapConnectError {
     // We can't implement `source()` here or otherwise risk exposing `x11rb`.
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn socket_hangup_is_detected_even_with_unread_events() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        super::check_socket(&client).unwrap();
+        server.write_all(b"event").unwrap();
+        super::check_socket(&client).unwrap();
+        drop(server);
+        assert!(matches!(super::check_socket(&client), Err(super::X11Error::ConnectionLost)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn socket_eof_ends_an_idle_wait() {
+        let (client, server) = UnixStream::pair().unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        let error = crate::error::EventLoopError::from(super::check_socket(&client).unwrap_err());
+        assert!(error.to_string().contains("Lost connection to the X server"));
+    }
 }

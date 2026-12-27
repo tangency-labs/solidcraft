@@ -225,6 +225,9 @@ impl Ime {
 
 impl Drop for Ime {
     fn drop(&mut self) {
+        if self.xconn.check_connection().is_err() {
+            return;
+        }
         unsafe {
             let _ = self.inner.destroy_all_contexts_if_necessary();
             let _ = self.inner.close_im_if_necessary();

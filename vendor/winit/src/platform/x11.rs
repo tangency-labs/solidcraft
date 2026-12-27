@@ -137,9 +137,20 @@ impl<T> EventLoopBuilderExtX11 for EventLoopBuilder<T> {
 }
 
 /// Additional methods on [`Window`] that are specific to X11.
-pub trait WindowExtX11 {}
+pub trait WindowExtX11 {
+    /// Whether the connection to this window's X server has been lost.
+    fn x11_connection_lost(&self) -> bool;
+}
 
-impl WindowExtX11 for Window {}
+impl WindowExtX11 for Window {
+    fn x11_connection_lost(&self) -> bool {
+        match &self.window {
+            crate::platform_impl::Window::X(window) => window.xconn.check_connection().is_err(),
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(_) => false,
+        }
+    }
+}
 
 /// Additional methods on [`WindowAttributes`] that are specific to X11.
 pub trait WindowAttributesExtX11 {

@@ -325,6 +325,14 @@ SolidCraft changes:
   to `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST)` instead of skipping the work-area
   clamp and leaving the `WS_THICKFRAME` overhang in the client area. Test:
   `maximized_nccalcsize_monitor_falls_back_when_rect_misses_all_monitors`.
+- `src/platform_impl/linux/x11/{mod,window,event_processor,xdisplay,dnd,ime/mod}.rs`,
+  `src/platform_impl/linux/x11/util/{mod,geometry,cursor}.rs`, `src/platform_impl/linux/mod.rs`,
+  `src/platform/x11.rs`: when the connection to the X server is lost, X11 geometry queries
+  (`inner_size_physical`, `inner_position_physical`, outer size/position) fall back to the last
+  known cached size or position instead of panicking on `.unwrap()` (#41238), Xlib/XCB calls check
+  connection liveness before invoking fatal Xlib paths, and the X11 event loop exits cleanly with
+  an `EventLoopError::Os` naming the lost X server connection so SolidCraft can flush unsaved
+  recovery copies before exiting.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 

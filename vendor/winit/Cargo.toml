@@ -121,6 +121,7 @@ x11 = [
     "percent-encoding",
     "xkbcommon-dl/x11",
     "x11rb",
+    "rustix/event",
 ]
 
 [lib]
