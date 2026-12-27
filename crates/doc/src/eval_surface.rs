@@ -2262,8 +2262,11 @@ fn names_at(bodies: &[&ModelBody], picks: &[crate::Position]) -> Vec<String> {
 /// picked for it in `st` (the model before it), so they are found again when a change before it
 /// moves them (#33103; `Feature::edge_names`). A patch: its loop's edges, then the edges with a
 /// continuity of their own. A boundary surface: the edges of its U curves, then of its V curves.
-/// `component` is the feature's. Empty for every other kind, and where no pick has a name.
-pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind: &FeatureKind) -> Vec<String> {
+/// `component` and `exact_box_pick` are the feature's. Empty for every other kind, and where no pick has a name.
+pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind: &FeatureKind, exact_box_pick: bool) -> Vec<String> {
+    // On the body a saved patch finds by its picks, as it is built.
+    let saved = exact_box_pick.then(|| ModelState { exact_box_pick, ..st.clone() });
+    let st = saved.as_ref().unwrap_or(st);
     let names = match kind {
         FeatureKind::Patch { body, edges, continuity, shown_pick, .. } if !edges.is_empty() => {
             // In the model the picks were made in, as the patch is built ([`from_shown`]).
@@ -2288,6 +2291,46 @@ pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind:
         FeatureKind::SurfaceExtend { body, edges, picks_on_bodies: true, .. } => st.body(body).map(|b| names_at(&[b], edges)).unwrap_or_default(),
         _ => Vec::new(),
     };
+    if names.iter().all(String::is_empty) { Vec::new() } else { names }
+}
+
+/// The names a patch by edges keeps once `old` is redefined as `kind`, whose picks are named `fresh`
+/// where they lie now ([`surface_edge_names`]). A loop sent as it was saved is the loop the patch had
+/// (#41739): its points are where the edges were when they were picked, and another edge may lie there
+/// by now. It is the whole list or nothing: one saved point alone may be a new pick of another edge.
+/// Each pick of such a loop has the name it had, while an edge of `st` (the model before the feature)
+/// still answers to it. An edge with a continuity of its own has the name of the loop's pick at its
+/// point, or the one it had there. Every other pick, and every other kind, has its `fresh` name.
+pub fn patch_names_kept(doc: &Document, st: &ModelState, component: u64, old: &Feature, kind: &FeatureKind, fresh: Vec<String>) -> Vec<String> {
+    let (FeatureKind::Patch { body: was_on, edges: was, continuity: had, .. }, FeatureKind::Patch { body, edges, continuity, shown_pick, .. }) =
+        (&old.kind, kind)
+    else {
+        return fresh;
+    };
+    let same = |a: &crate::Position, b: &crate::Position| a.0.dist(b.0) < 1e-9;
+    let as_saved = !edges.is_empty() && edges.len() == was.len() && edges.iter().zip(was).all(|(a, b)| same(a, b));
+    if !as_saved || (was_on.is_some() && body.is_some() && was_on != body) {
+        return fresh;
+    }
+    let shown = if *shown_pick { crate::eval::state_in_frame(doc, st, component).ok() } else { None };
+    let st = shown.as_deref().unwrap_or(st);
+    let Ok(first) = body_at(st, body, &crate::plain(edges)) else { return fresh };
+    let on = patch_pick_bodies(st, first);
+    let found = |b: &ModelBody, name: &str, at: &crate::Position| !name.is_empty() && crate::naming::find_edge(b, name, at.0).is_ok();
+    let (loop_names, own_names) = old.edge_names.split_at(was.len().min(old.edge_names.len()));
+    // A body named only now, that none of the loop's edges are on, is a new pick.
+    let on_first = |b: &&ModelBody| loop_names.iter().zip(was).any(|(name, at)| found(b, name, at));
+    if was_on != body && !on.first().is_some_and(on_first) {
+        return fresh;
+    }
+    let kept = |name: Option<&String>, at: &crate::Position| name.filter(|n| on.iter().any(|b| found(b, n, at))).cloned();
+    let anew = |k: usize| fresh.get(k).cloned().unwrap_or_default();
+    let mut names: Vec<String> = edges.iter().enumerate().map(|(k, at)| kept(loop_names.get(k), at).unwrap_or_else(|| anew(k))).collect();
+    for (k, e) in continuity.edges.iter().enumerate() {
+        let of_loop = || edges.iter().position(|at| same(at, &e.edge)).and_then(|i| kept(loop_names.get(i), &e.edge));
+        let of_own = || had.edges.iter().position(|w| same(&w.edge, &e.edge)).and_then(|i| kept(own_names.get(i), &e.edge));
+        names.push(of_loop().or_else(of_own).unwrap_or_else(|| anew(edges.len() + k)));
+    }
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
@@ -2930,6 +2973,68 @@ fn filled_where_still_closed(b: &ModelBody, made: Traced) -> Result<Traced> {
     Ok(Traced::step(kernel::fill_closed_shells(&made.body)?, &[&made]))
 }
 
+/// An extension reaches the other sheet's plane, which may be empty there.
+/// Measure against the kept rim in the common frame. The input must have
+/// been strictly short of the plane, so a cut or a pre-existing end is quiet.
+fn extension_warnings(before: &Body, grown: &Body, target: &Body, name: &str, other: &str) -> Option<Vec<String>> {
+    use cad_geom::plane_geom::{gap_of_levels, gaps_beside_segment, segment_on_plane};
+
+    let plane = target.planar_face(0)?;
+    let tol = grown.tolerance().max(target.tolerance());
+    let [low, high] = kernel::levels_along(before, &plane).ok()?;
+    if gap_of_levels(low, high).0 <= tol {
+        return None;
+    }
+    let faces: Vec<_> = (0..target.face_count()).collect();
+    if let [first, others @ ..] = faces.as_slice()
+        && !others.is_empty()
+        && target.faces_flush_with(*first, others).ok()?.len() != others.len()
+    {
+        return None;
+    }
+    let mut ends = (0..grown.edge_count()).filter_map(|i| {
+        let line = grown.edge_line(i)?;
+        let ends = [line.start, line.end];
+        segment_on_plane(&plane, ends, tol).then_some((i, ends))
+    });
+    let (edge, end) = ends.next()?;
+    if ends.next().is_some() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut curves = Vec::new();
+    for i in target.rim_edges(&faces).ok()? {
+        if let Some(line) = target.edge_line(i) {
+            lines.push([line.start, line.end]);
+        } else {
+            curves.push(target.edge_exact(i)?);
+        }
+    }
+    let gaps = gaps_beside_segment(
+        &plane,
+        end,
+        &lines,
+        tol,
+        |at, along| kernel::levels_along_direction(target, at, along).ok(),
+        |section| curves.iter().map(|e| kernel::curves::plane_section(e.parameters(), e.interval, section).ok()).collect(),
+        |points| Some(target.points_within_faces(points, tol).ok()?.into_iter().any(|hit| hit)),
+    )?;
+    let short = |(at, gap)| format!("the side of `{other}` at {} stops {} mm short of extended `{name}`", seam_point(at), show_mm(gap));
+    if !gaps.is_empty() {
+        return Some(gaps.into_iter().map(short).collect());
+    }
+    // The end has no supported stretch. A nearest point can locate an
+    // isolated contact or measure the separation beyond the sheet's span.
+    let note = match target.closest_to_edge_of(&faces, &[], grown, edge).ok().flatten() {
+        Some(near) if near.distance <= tol => {
+            format!("extended `{name}` touches `{other}` only at {}, leaving an open gap", seam_point(near.to.into()))
+        }
+        Some(near) if near.distance.is_finite() => short((near.to.into(), near.distance)),
+        _ => format!("there is an open gap between extended `{name}` and `{other}`"),
+    };
+    Some(vec![note])
+}
+
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the
 /// kept pieces sewn into the first when `stitch`; their faces named after the faces they are
 /// pieces of.
@@ -2991,6 +3096,16 @@ fn mutual_trim(
         }
         st.bodies.retain(|x| x.name != other);
     } else {
+        if extend {
+            let mut report = |before: &Traced, grown: &Traced, target: &Traced, name: &str, other: &str| {
+                let Some(notes) = extension_warnings(&before.body, &grown.body, &target.body, name, other) else { return };
+                for note in notes {
+                    append_warning(warning, note);
+                }
+            };
+            report(&first, &ta, &tb, &a.name, &b.name);
+            report(&shown, &tb, &ta, &b.name, &a.name);
+        }
         let tb = match placed {
             Some(m) => {
                 let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{other}`'s placement cannot be inverted")))?;
@@ -3106,17 +3221,42 @@ fn several_trim(
 /// cut parted. Instead each point is carried through all the cuts alone, keeping only its own
 /// region each time, and the pieces the points end on are sewn into one body. A point on a
 /// piece another point already ended on adds nothing.
+///
+/// Whether the surface meets a tool is asked of all of it, not of the piece the cuts before left:
+/// a piece the next tool passes by stays as it is (#41914). So with `extend` a surface that stops
+/// short of a tool, or a tool that stops short of it, is extended before the first cut, and the
+/// extension is cut with the rest. One that can't be extended whole is extended from the piece
+/// left, and that extension is then cut again by the tools before.
 fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], extend: bool, short: &mut bool) -> Result<Traced> {
-    let mut cut_through = |mut cut: Traced, keep: kernel::TrimKeep<'_>| -> Result<Traced> {
-        for (tool, tool_picks) in tools {
-            let (kept, _, [left, right]) = kernel::mutual_trim_noted(&cut.body, &tool.body, keep, keep_of(tool_picks), extend)?;
+    let mut shown = shown.clone();
+    let mut tools: Vec<(Traced, &[Vec3])> = tools.iter().map(|(tool, tool_picks)| ((*tool).clone(), *tool_picks)).collect();
+    if extend {
+        for (tool, tool_picks) in &mut tools {
+            let ([own, other], [left, right]) = kernel::extended_to_meet(&shown.body, &tool.body, keep_of(picks), keep_of(tool_picks))?;
+            *short |= left || right;
+            if let Some(own) = own {
+                shown = Traced::step(own, &[&shown]);
+            }
+            if let Some(other) = other {
+                *tool = Traced::step(other, &[&*tool]);
+            }
+        }
+    }
+    let mut cut_through = |keep: kernel::TrimKeep<'_>| -> Result<Traced> {
+        let mut cut = shown.clone();
+        for (k, (tool, tool_picks)) in tools.iter().enumerate() {
+            let (kept, extended, [left, right]) = kernel::mutual_trim_part(&cut.body, &shown.body, &tool.body, keep, keep_of(tool_picks), extend)?;
             *short |= left || right;
             cut = Traced::step(kept, &[&cut]);
+            for (before, before_picks) in tools.iter().take(if extended && extend { k } else { 0 }) {
+                let (kept, _, _) = kernel::mutual_trim_part(&cut.body, &shown.body, &before.body, keep, keep_of(before_picks), false)?;
+                cut = Traced::step(kept, &[&cut]);
+            }
         }
         Ok(cut)
     };
     if picks.len() <= 1 {
-        return cut_through(shown.clone(), keep_of(picks));
+        return cut_through(keep_of(picks));
     }
     // Within a few millionths of the surface's size, a point lies on a piece already kept.
     let tolerance = 4e-6 * shown.body.size().max(1e-9);
@@ -3124,7 +3264,7 @@ fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], exte
     for p in picks {
         let on_a_cell = cells.iter().any(|c| (0..c.body.face_count()).any(|f| matches!(c.body.point_lies_on_face(f, *p, tolerance), Ok(Some(_)))));
         if !on_a_cell {
-            cells.push(cut_through(shown.clone(), kernel::TrimKeep::Regions(std::slice::from_ref(p)))?);
+            cells.push(cut_through(kernel::TrimKeep::Regions(std::slice::from_ref(p)))?);
         }
     }
     match cells.len() {
