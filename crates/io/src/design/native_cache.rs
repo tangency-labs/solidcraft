@@ -857,7 +857,9 @@ fn write_records<S: serde::Serializer>(records: &Value, serializer: S) -> std::r
     }
 
     let Some(fields) = records.as_object() else { return records.serialize(serializer) };
-    let left_out = |feature: &Value| feature.get("state").is_none() && feature.get("errored").and_then(Value::as_bool) != Some(true);
+    let left_out = |feature: &Value| {
+        feature.get("state").is_none() && feature.get("errored").and_then(Value::as_bool) != Some(true) && feature.get("step").is_none()
+    };
     if fields.get("features").and_then(Value::as_array).is_some_and(|features| features.iter().any(left_out)) {
         return records.serialize(serializer);
     }

@@ -2281,6 +2281,12 @@ pub fn steps_ahead(_base: &Body, _steps: Vec<(Body, BoolOp)>) -> Result<Option<S
     Ok(None)
 }
 
+/// The bodies some cuts and joins of a saved model left.
+#[must_use]
+pub fn steps_left(_base: &Body, _steps: Vec<(Body, BoolOp)>, _sizes: &[f64]) -> Option<StepsAhead> {
+    None
+}
+
 /// The union of `bodies`.
 ///
 /// # Errors

@@ -5217,6 +5217,9 @@ pub struct Model {
     /// The [`Document::body_components`] the components on the results' bodies were stamped from
     /// ([`Stamps`]); `None` when unknown.
     stamped_records: Option<BTreeMap<String, u64>>,
+    /// The features of a saved model whose bodies were never made on their own (#17793), and how
+    /// far each body reaches: they are taken as the run they were made in, not evaluated again.
+    pub(crate) saved_steps: std::collections::HashMap<u64, f64>,
     /// `evaluate` returns without waiting for the SMLib checks of its last features still running
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
@@ -13959,7 +13962,11 @@ impl Model {
                             || carried.as_ref().is_some_and(|c| c.id == g.id)
                             || (reuse && self.results.get(j).is_some_and(|r| r.id == g.id && !r.unkept))
                     };
-                    runs.take(i, &state, || together::Plan::from(eval_doc, vals, perr, i, &state, validation, stops))
+                    let saved = |j: usize| {
+                        let old = self.results.get(j).filter(|r| unkept && r.unkept && !r.unkept_error)?;
+                        self.saved_steps.get(&old.id).map(|&size| together::SavedStep { size, ms: old.ms, used: old.results })
+                    };
+                    runs.take(i, &state, unkept, || together::Plan::from(eval_doc, vals, perr, i, &state, validation, stops, saved))
                 };
                 // Each feature computed is a profiler span named after its kind, with its id and
                 // name: the spans it runs (a STEP import's) are inside it on this thread (#22473).

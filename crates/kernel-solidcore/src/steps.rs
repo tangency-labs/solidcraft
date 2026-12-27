@@ -226,13 +226,26 @@ pub fn steps_ahead(base: &Body, steps: Vec<(Body, BoolOp)>) -> Result<Option<Ste
         if count == 0 {
             continue;
         }
-        let mut body = Body::bare(crate::body::empty_record(), None);
-        body.record = RecordCell::Step(Arc::new(LazyStep { run: run.clone(), count, made: OnceLock::new() }));
-        body.size = crate::body::span_across(&bounds);
-        bodies.push(body);
+        bodies.push(unmade(&run, count, crate::body::span_across(&bounds)));
     }
     bodies.push(last);
     Ok(Some(StepsAhead { run, bodies }))
+}
+
+/// [`steps_ahead`] of steps that it made before, each body `sizes` across ([`Body::size`]), as a
+/// saved model has them. None is made or checked now; each is when something first reads it.
+pub fn steps_left(base: &Body, steps: Vec<(Body, BoolOp)>, sizes: &[f64]) -> StepsAhead {
+    let run = Arc::new(Run { base: base.clone(), steps, rigor: crate::rigor::rigor() });
+    let bodies = (1..=run.steps.len()).zip(sizes).map(|(count, size)| unmade(&run, count, *size)).collect();
+    StepsAhead { run, bodies }
+}
+
+/// The body after the first `count` steps of `run`, not made yet.
+fn unmade(run: &Arc<Run>, count: usize, size: f64) -> Body {
+    let mut body = Body::bare(crate::body::empty_record(), None);
+    body.record = RecordCell::Step(Arc::new(LazyStep { run: run.clone(), count, made: OnceLock::new() }));
+    body.size = size;
+    body
 }
 
 /// The steps by number in groups that are each made in one operation: cuts apart from joins, and
@@ -628,6 +641,13 @@ mod tests {
             fn progress(&self, _: &'static str, _: usize, _: usize) {}
         }
         crate::watch::watching(Arc::new(Stopped), || assert!(again.bodies()[1].record() == left[1].record()));
+        // as a saved model has them: nothing is made until it is read
+        let sizes: Vec<f64> = left.iter().map(Body::size).collect();
+        let saved = steps_left(&plate, tools.to_vec(), &sizes);
+        assert!(saved.bodies().iter().all(unread) && saved.bodies().len() == tools.len());
+        for (a, b) in saved.bodies().iter().zip(left) {
+            assert!(a.record() == b.record() && a.size() == b.size() && a.face_sources() == b.face_sources());
+        }
         // the same step read twice is one body; another step is another
         assert!(left[0].same_shape(&left[0].clone()) && !left[0].same_shape(&left[1]) && !left[0].same_shape(&again.bodies()[0]));
     }

@@ -74,6 +74,16 @@ impl Step {
         read(&origin, lineage.as_ref()?)
     }
 
+    /// The feature.
+    pub(crate) fn feature(&self) -> Option<u64> {
+        self.steps.tools.get(self.at).map(|(_, id)| *id)
+    }
+
+    /// Whether it is the last of the features made together.
+    pub(crate) fn is_last(&self) -> bool {
+        self.at + 1 >= self.steps.tools.len()
+    }
+
     /// The body as it was before the first of the features.
     pub(crate) fn source(&self) -> Option<&crate::ModelBody> {
         self.steps.before.body(&self.steps.body)

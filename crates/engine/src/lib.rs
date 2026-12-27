@@ -74,6 +74,7 @@ pub mod slicer_files;
 mod slicer_icon;
 pub mod slicers;
 pub mod snap;
+mod solids_ahead;
 pub mod status_details;
 pub mod status_items;
 pub mod step_delta;
@@ -2067,6 +2068,9 @@ pub struct Session {
     /// whether the model is still older than the design they left.
     deferred_edits: Vec<u64>,
     deferred_dirty: bool,
+    /// Commands change the design and leave the model as it is, on a copy that evaluates it after
+    /// the last of them ([`solids_ahead`]).
+    hold_refreshes: bool,
     world_cache: std::sync::Mutex<Option<WorldCache>>,
     /// The welds' beads in the view (display only), shared with this session's copies.
     weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
@@ -3163,6 +3167,7 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
+            hold_refreshes: false,
             saved: doc.clone(),
             forms_prototype: None,
             doc,
@@ -4522,6 +4527,9 @@ impl Session {
     }
 
     pub fn refresh(&mut self) {
+        if self.hold_refreshes {
+            return;
+        }
         self.sketch_finish_pending = false;
         self.deferred_dirty = false;
         let token_current = self.design_token_is_current();
@@ -7473,6 +7481,7 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
+            hold_refreshes: false,
             doc: self.doc.clone(),
             model: self.model.clone(),
             undo: Vec::new(),
@@ -7774,6 +7783,7 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
+            hold_refreshes: false,
             doc: Arc::clone(&self.doc),
             model: Model::default(),
             undo: Vec::new(),
@@ -9078,6 +9088,7 @@ impl Session {
             return Err(EngineError::Other("nothing to preview".into()));
         }
         let mut replies = Vec::with_capacity(commands.len());
+        let mut ahead = solids_ahead::SolidsAhead::default();
         for (i, (id, params)) in commands.iter().enumerate() {
             if let Some(step) = step {
                 step.store(i + 1, std::sync::atomic::Ordering::Relaxed);
@@ -9085,9 +9096,10 @@ impl Session {
             // A run of edits evaluates once, as a window's batch runs it.
             let edit = |c: Option<&(String, Value)>| c.and_then(|(c, _)| find_command(c)).is_some_and(|spec| spec.id == "timeline.edit");
             self.set_defer_edit_refreshes(edit(commands.get(i)) && edit(commands.get(i + 1)));
+            ahead.before(self, i, |j| commands.get(j).cloned());
             let r = self.execute(id, params);
             self.set_defer_edit_refreshes(false);
-            let r = r?;
+            let r = r.inspect_err(|_| ahead.end(self))?;
             replies.push(r.clone());
             if id == "timeline.redefine"
                 && let Some(fid) = r.get("feature").and_then(Value::as_u64)
@@ -9103,6 +9115,7 @@ impl Session {
                 }
             }
         }
+        ahead.end(self);
         Ok(replies)
     }
 
@@ -9153,12 +9166,21 @@ impl Session {
         let mut steps = Vec::new();
         let mut failure = None;
         let clock = timing::Clock::start();
+        let mut ahead = solids_ahead::SolidsAhead::default();
+        let step = |j: usize| {
+            let c = list.get(j)?;
+            let id = c.get("command").or_else(|| c.get("id")).and_then(Value::as_str)?;
+            Some((id.to_owned(), script_step_params(script, c).ok()?))
+        };
         for (i, c) in list.iter().enumerate() {
             let Some(id) = c.get("command").or_else(|| c.get("id")).and_then(Value::as_str) else {
                 failure = Some(StepFailure { index: i, command: None, error: EngineError::Other("missing `command`".into()) });
                 break;
             };
-            let mut run = || script_step_params(script, c).and_then(|p| self.execute(id, &p));
+            let mut run = || {
+                ahead.before(self, i, &step);
+                script_step_params(script, c).and_then(|p| self.execute(id, &p))
+            };
             let r = match profile {
                 Some(profile) => {
                     let (r, step) = timing::time(profile, run);
@@ -9178,6 +9200,7 @@ impl Session {
                 }
             }
         }
+        ahead.end(self);
         let timings = profile.map(|_| serde_json::json!({"timings": steps, "total_ms": timing::round_ms(clock.ms())}));
         Ok(ScriptRun { results, timings, failure })
     }

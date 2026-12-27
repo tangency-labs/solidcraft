@@ -317,6 +317,12 @@ pub fn steps_ahead(base: &Body, steps: Vec<(Body, BoolOp)>) -> Result<Option<sol
     }
 }
 
+/// [`steps_ahead`] of steps a saved model has as made that way, their bodies `sizes` across: none
+/// is made before something reads it.
+pub fn steps_left(base: &Body, steps: Vec<(Body, BoolOp)>, sizes: &[f64]) -> Option<solidcraft_kernel_solidcore::StepsAhead> {
+    (!cfg!(feature = "backend-occt")).then(|| solidcraft_kernel_solidcore::steps_left(base, steps, sizes))
+}
+
 /// The union of `bodies` in one operation, its history over `bodies` in order; at least one
 /// body. Made by the registered kernel the route asks first for booleans when it holds (or
 /// imports) every body and takes it, adopted (`adopt::union_all`); else solidcore's

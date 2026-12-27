@@ -1049,6 +1049,8 @@ impl Model {
             let mut w = Writer { keep_moved: has_move_read_by_copier(doc), ..Writer::default() };
             let mut features = Vec::with_capacity(self.results.len());
             let mut pending = Vec::new();
+            // The final state is what the design shows: always kept.
+            let last = self.results.iter().rposition(|r| !r.skipped).unwrap_or(0);
             for (k, (feature, r)) in doc.features.iter().zip(&self.results).enumerate() {
                 // An import is saved as it was read: opening finds the repaired parts again.
                 let r = self.repaired_imports.as_read(r);
@@ -1091,8 +1093,17 @@ impl Model {
                 if let Some(report) = r.import_report.as_ref().filter(|i| !i.checks.is_empty()) {
                     pending.push((k, self.import_digests.heal_digest(feature.id), report.clone()));
                 }
-                let state = w.state(&r.state).ok_or_else(|| kernel::KernelError::Invalid("not kept".into()))?;
-                let mut f = json!({"id": r.id, "fingerprint": hex(r.fingerprint), "ms": r.ms, "skipped": r.skipped, "state": state});
+                let mut f = json!({"id": r.id, "fingerprint": hex(r.fingerprint), "ms": r.ms, "skipped": r.skipped});
+                // A body made together with others' (#17793) follows from the design: the record says
+                // so, and keeps only the last of those bodies.
+                let step = r.state.bodies.iter().find_map(|b| b.step_made().filter(|s| s.feature() == Some(r.id)).map(|s| (b, s)));
+                if let Some((b, _)) = step {
+                    f["step"] = json!(hex(b.body.size().to_bits()));
+                }
+                if k == last || step.is_none_or(|(_, s)| s.is_last()) {
+                    let state = w.state(&r.state).ok_or_else(|| kernel::KernelError::Invalid("not kept".into()))?;
+                    f["state"] = json!(state);
+                }
                 // The kernel families it used, with this build's number for each: another build
                 // whose numbers are the same made the same result (`result_versions`).
                 if let Some(used) = r.results {
@@ -1256,6 +1267,7 @@ impl SavedModel {
         let mut kept = SavedModel { records: self.records.clone(), bodies: self.bodies.clone() };
         for r in kept.records.get_mut("features")?.as_array_mut()?.iter_mut().skip(first).filter_map(Json::as_object_mut) {
             r.remove("state");
+            r.remove("step");
         }
         Some(kept)
     }
@@ -1948,7 +1960,7 @@ impl SavedModel {
         let mut last = None;
         for f in features.iter().filter(|f| f.get("skipped").and_then(Json::as_bool) == Some(false)) {
             let Some(state_val) = f.get("state") else {
-                if f.get("errored").and_then(Json::as_bool) == Some(true) {
+                if f.get("errored").and_then(Json::as_bool) == Some(true) || f.get("step").is_some() {
                     continue;
                 }
                 return None;
@@ -2076,7 +2088,7 @@ impl SavedModel {
         for f in features {
             let state = match f.get("state") {
                 Some(v) => new(&new_state, at(Some(v), states.len())?),
-                None if f.get("errored").and_then(Json::as_bool) == Some(true) => None,
+                None if f.get("errored").and_then(Json::as_bool) == Some(true) || f.get("step").is_some() => None,
                 None => return None,
             };
             let mut f = f.clone();
@@ -2364,6 +2376,7 @@ impl Model {
         let mut pass1_component_keys = HashMap::new();
         let mut any_errored = false;
         let mut skipped_matches_doc = true;
+        let mut saved_steps = HashMap::new();
         for (i, (f, r)) in doc.features.iter().zip(features).enumerate() {
             if let Some(s) = stepper.as_mut() {
                 s.flush_for_feature(f, &before);
@@ -2456,6 +2469,9 @@ impl Model {
                 && pose == placement_digest(eval_doc, f, Some(&before), &feature_components)
             {
                 poses.insert(f.id, pose);
+            }
+            if let Some(size) = r.get("step").filter(|_| state.is_none() && fingerprints_match).map(unhex).transpose()? {
+                saved_steps.insert(f.id, f64::from_bits(size));
             }
             let mut result = FeatureResult {
                 id: f.id,
@@ -2591,6 +2607,7 @@ impl Model {
             resolved_occurrences,
             resolved_joints,
             poses,
+            saved_steps,
             ..Model::default()
         };
         if !evaluate_missing && !skip_unkept_eval && (unkept > 0 || posed) {

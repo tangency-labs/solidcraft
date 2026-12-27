@@ -27,6 +27,17 @@ pub(super) struct Together {
     used: kernel::result_versions::Used,
     /// The time each took, an equal share of the whole.
     ms: f64,
+    /// What a saved model says of each, where the features were made together before it was saved.
+    saved: Vec<SavedStep>,
+}
+
+/// What a saved model keeps of a feature made together with others whose own body was never made.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SavedStep {
+    /// How far its body reaches ([`Body::size`]).
+    pub size: f64,
+    pub ms: f64,
+    pub used: Option<kernel::result_versions::Used>,
 }
 
 /// Where the timeline makes features together.
@@ -50,16 +61,21 @@ pub(super) struct Taken {
 impl Runs {
     /// The features made together that feature `i` is one of, its model before being `state`:
     /// those made already, else as many as `plan` finds and the kernel makes. `None` where it is
-    /// evaluated on its own.
-    pub(super) fn take(&mut self, i: usize, state: &Arc<ModelState>, plan: impl FnOnce() -> Option<Plan>) -> Option<Taken> {
-        if let Some(taken) = self.now.as_ref().and_then(|t| t.at(i, state)) {
+    /// evaluated on its own. `saved`: a saved model holds the feature's result as it is now, but
+    /// not its state.
+    pub(super) fn take(&mut self, i: usize, state: &Arc<ModelState>, saved: bool, plan: impl FnOnce() -> Option<Plan>) -> Option<Taken> {
+        if let Some(taken) = self.now.as_ref().filter(|t| saved || t.saved.is_empty()).and_then(|t| t.at(i, state)) {
             return Some(taken);
         }
         self.now = None;
-        if i < self.from {
+        if i < self.from && !saved {
             return None;
         }
         let mut plan = plan()?;
+        if !plan.saved.is_empty() {
+            self.now = plan.left(i, state);
+            return self.now.as_ref().and_then(|t| t.at(i, state));
+        }
         while plan.tools.len() >= LEAST {
             if let Some(made) = plan.make(i, state) {
                 self.refused = 0;
@@ -92,7 +108,8 @@ impl Together {
             None => &self.steps.before.body(&self.steps.body)?.body,
         };
         let is_next = at < self.steps.tools.len() && state.body(&self.steps.body).is_some_and(|b| b.body.same(found));
-        is_next.then(|| Taken { steps: self.steps.clone(), at, used: self.used, ms: self.ms })
+        let (used, ms) = self.saved.get(at).map_or((self.used, self.ms), |s| (s.used.unwrap_or(self.used), s.ms));
+        is_next.then(|| Taken { steps: self.steps.clone(), at, used, ms })
     }
 }
 
@@ -119,12 +136,14 @@ pub(super) struct Plan {
     tools: Vec<(Traced, u64, BoolOp)>,
     validation: kernel::Validation,
     rigor: kernel::rigor::Rigor,
+    saved: Vec<SavedStep>,
 }
 
 impl Plan {
     /// The features from `i` on that each cut the same one body of `state`, or join to it, a box
     /// or a cylinder clear of the others', up to the first that does anything else, or that
-    /// `stops` says is not evaluated now.
+    /// `stops` says is not evaluated now. Where `saved` knows the first of them, those it knows.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from(
         doc: &Document,
         vals: &BTreeMap<String, Value>,
@@ -133,16 +152,19 @@ impl Plan {
         state: &ModelState,
         validation: kernel::Validation,
         stops: impl Fn(usize, &Feature) -> bool,
+        saved: impl Fn(usize) -> Option<SavedStep>,
     ) -> Option<Plan> {
         let features = || doc.features.iter().enumerate().skip(i).take(MOST);
+        let of_saved: Vec<SavedStep> = features().map_while(|(j, _)| saved(j)).collect();
+        let least = if of_saved.is_empty() { LEAST } else { 1 };
         // (a cheap look first: most features are none of these)
-        if features().take(LEAST).filter(|(j, f)| operation(f).is_some() && !stops(*j, f)).count() < LEAST {
+        if of_saved.is_empty() && features().take(LEAST).filter(|(j, f)| operation(f).is_some() && !stops(*j, f)).count() < LEAST {
             return None;
         }
         let mut target = None;
         let mut tools = Vec::new();
         let mut boxes: Vec<solidcraft_geom::Aabb3> = Vec::new();
-        for (j, f) in features() {
+        for (j, f) in features().take(if of_saved.is_empty() { MOST } else { of_saved.len() }) {
             let Some(op) = operation(f).filter(|_| !stops(j, f)) else { break };
             if param_names(f).iter().any(|n| perr.contains_key(n)) || target_of(doc, state, f).is_none_or(|t| *target.get_or_insert(t) != t) {
                 break;
@@ -161,11 +183,26 @@ impl Plan {
         }
         let body = state.bodies.get(target?)?;
         // Another body split from this one has a say in what a join leaves in it.
-        if tools.len() < LEAST || body.is_surface() || state.bodies.iter().any(|b| b.split_from.as_deref() == Some(&body.name)) {
+        if tools.len() < least || body.is_surface() || state.bodies.iter().any(|b| b.split_from.as_deref() == Some(&body.name)) {
             return None;
         }
         let rigor = feature_rigor(doc, doc.features.get(i)?);
-        Some(Plan { body: body.name.clone(), tools, validation, rigor })
+        Some(Plan { body: body.name.clone(), tools, validation, rigor, saved: of_saved })
+    }
+
+    /// These features' bodies as a saved model has them: made together before it was saved.
+    fn left(&self, first: usize, state: &Arc<ModelState>) -> Option<Together> {
+        let base = &state.body(&self.body)?.body;
+        let steps = self.tools.iter().map(|(tool, _, op)| (tool.body.clone(), *op)).collect();
+        let sizes: Vec<f64> = self.saved.iter().map(|s| s.size).collect();
+        let ahead = kernel::with_rigor(self.rigor, || kernel::steps_left(base, steps, &sizes))?;
+        Some(self.together(ahead, first, state, kernel::result_versions::Used::default(), 0.0))
+    }
+
+    fn together(&self, ahead: kernel::StepsAhead, first: usize, state: &Arc<ModelState>, used: kernel::result_versions::Used, ms: f64) -> Together {
+        let tools = self.tools.iter().map(|(tool, id, _)| (tool.clone(), *id)).collect();
+        let steps = Arc::new(Steps { ahead, before: state.clone(), body: self.body.clone(), tools });
+        Together { steps, first, used, ms, saved: self.saved.clone() }
     }
 
     /// These features' bodies, the last of them made and checked; `None` where the kernel or its
@@ -194,9 +231,8 @@ impl Plan {
                 return None;
             }
         };
-        let tools: Vec<(Traced, u64)> = self.tools.iter().map(|(tool, id, _)| (tool.clone(), *id)).collect();
-        let ms = ms_since(t0) / tools.len().max(1) as f64;
-        Some(Together { steps: Arc::new(Steps { ahead, before: state.clone(), body: self.body.clone(), tools }), first, used, ms })
+        let ms = ms_since(t0) / self.tools.len().max(1) as f64;
+        Some(self.together(ahead, first, state, used, ms))
     }
 }
 
