@@ -2223,7 +2223,7 @@ pub(crate) fn edge_sheet(doc: &Document, st: &ModelState, body: &Option<crate::B
 #[doc(hidden)]
 pub fn edge_flange_cut_salt() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash("edge-flange-edge-left-by-cut-across-joint", &mut h);
+    std::hash::Hash::hash("edge-flange-edge-left-by-cut-across-joint-42424", &mut h);
     std::hash::Hasher::finish(&h)
 }
 

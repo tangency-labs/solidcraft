@@ -4271,13 +4271,13 @@ impl SurfaceSheet {
     /// (see [`SurfaceSheet::take_cuts_into_panel_at`]), gained since then. A flange on an edge
     /// such a cut left lies flat where the cut took the material: the cut takes what was there
     /// when it was made, not what is added on its edge later, as a tab over it fills it (see
-    /// `tab_on`). Refused where what it would give back lies on the flat of a panel or a bend
+    /// `tab_on`). A flange on such a flange gets the same, with `panels` empty (#42424). Refused where what it would give back lies on the flat of a panel or a bend
     /// that `before` has: that material would come back too.
     /// A stopgap: it rewrites `Sheet.cuts` from the built flat, and it goes when cuts across a
     /// tangent line move onto the panels' outlines (#34174, step 2), so don't build anything new
     /// on it.
     pub fn give_back_cuts(&mut self, before: &SurfaceSheet, panels: &[usize]) -> Result<()> {
-        if self.sheet.cuts.is_empty() || panels.is_empty() {
+        if self.sheet.cuts.is_empty() {
             return Ok(());
         }
         let (n0, j0) = (before.sheet.panels.len(), before.sheet.joints.len());
@@ -4323,6 +4323,10 @@ impl SurfaceSheet {
             for r in &there {
                 let both = solidcraft_kernel::planar_regions_boolean(&back, std::slice::from_ref(r), BoolOp::Intersect, 1e-9)?;
                 if area(&both) > 1e-6 {
+                    // With no edge the cut left, the flange is elsewhere: keep the cuts as they are.
+                    if panels.is_empty() {
+                        return Ok(());
+                    }
                     return err(
                         "not supported yet: the flange lies flat where the cut across the bend took material of another panel or bend; make the flange lower",
                     );
