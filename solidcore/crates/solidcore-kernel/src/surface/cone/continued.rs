@@ -275,6 +275,42 @@ mod tests {
     }
 
     #[test]
+    fn a_cone_to_its_point_grows_at_the_other_end_only() {
+        // radius 0 at the origin to 2 at height 6, and the same upside down
+        for (bot, top, pointed_high) in [(0.0, 2.0, false), (2.0, 0.0, true)] {
+            for swap in [false, true] {
+                let (c, dom) = cone(bot, top, 6.0, [0.0, 90.0], [0.0, 6.0], swap);
+                let open = side_of(&c, &dom, true, !pointed_high);
+                // a slant of 40^(1/2) from the point to the rim: by a little, and past that
+                for distance in [0.5, 10.0] {
+                    let d = c.continued(&k(), &dom, open, distance).unwrap();
+                    let dh = distance * 3.0 / 10f64.sqrt();
+                    let b = step_box(&d);
+                    let want = if pointed_high {
+                        [-dh, 6.0]
+                    } else {
+                        [0.0, 6.0 + dh]
+                    };
+                    assert!((b.min().y - want[0]).abs() < 1e-12, "{b:?} {want:?}");
+                    assert!((b.max().y - want[1]).abs() < 1e-12, "{b:?} {want:?}");
+                    let rim = if pointed_high { b.min().y } else { b.max().y };
+                    assert!((d.radius(rim) - (2.0 + dh / 3.0)).abs() < 1e-12);
+                }
+                // past its point there is nothing, however short, and no length is named
+                let point = side_of(&c, &dom, true, pointed_high);
+                match c.continued(&k(), &dom, point, 1e-3).unwrap_err() {
+                    SolidError::ExtendRefused {
+                        refusal: ExtendRefusal::PastApex,
+                        distance: None,
+                        ..
+                    } => {}
+                    e => panic!("{e:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_moved_form_is_refused() {
         // the NURBS form moved off the label: no longer an exact class
         let (mut c, dom) = cone(1.0, 2.0, 3.0, [0.0, 90.0], [0.0, 3.0], false);
