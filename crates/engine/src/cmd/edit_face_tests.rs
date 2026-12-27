@@ -294,6 +294,49 @@ fn a_named_occurrence_keeps_the_pick_where_another_occurrence_coincides() {
     assert!(pick.x.abs() < 1e-9 && pick.y.abs() < 1e-9 && (pick.z - 15.0).abs() < 1e-9, "picked on the copy: {pick:?}");
 }
 
+/// #41753: without `body` a pick takes a face of a shown body, also where the part is placed more
+/// than once. The panel and its copy, 10 mm lower, both have a face through (0, 0, 5): the one shown
+/// is picked, at (0, 0, 5) of the panel's own frame on the first placement and (0, 0, 15) on the
+/// copy, on the model and in Form mode. With both hidden, or the only one there, nothing is picked.
+#[test]
+fn a_hidden_occurrence_does_not_take_a_pick_that_names_no_body() {
+    let (first, copy) = ("Panel", "Panel (Part:2)");
+    let placed = |hidden: &[&str]| {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part"}));
+        panel(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [0, 0, -10]}));
+        run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+        s
+    };
+    let edit = json!({"face": [0, 0, 5], "moves": [{"at": [1, 1], "by": [0.0, 4.0, 3.0]}]});
+    for (hidden, own) in [(first, 15.0), (copy, 5.0)] {
+        let mut s = placed(&[hidden]);
+        run(&mut s, "form.edit_face", json!({"face": [0, 0, 5]}));
+        let face = s.forms_prototype.as_ref().and_then(|f| f.edit_face.as_ref()).unwrap().face;
+        assert!(near(face, [0.0, 0.0, own]), "Form mode, {hidden} hidden: {face:?}");
+        run(&mut s, "form.prototype.close", json!({}));
+        run(&mut s, "surface.edit_face", edit.clone());
+        let pick = s.doc.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::EditFace { face, .. } => Some([face.0.x, face.0.y, face.0.z]),
+            _ => None,
+        });
+        let pick = pick.expect("the Edit Face");
+        assert!(near(pick, [0.0, 0.0, own]), "{hidden} hidden: {pick:?}");
+    }
+    // (0, 0, 15) is on the first placement alone, (0, 0, -5) on the copy alone.
+    for (hidden, at) in [(vec![first, copy], [0, 0, 5]), (vec![first], [0, 0, 15]), (vec![copy], [0, 0, -5])] {
+        let mut s = placed(&hidden);
+        for (command, params) in [("surface.edit_face", edit.clone()), ("form.edit_face", json!({}))] {
+            let mut params = params;
+            params["face"] = json!(at);
+            let e = s.execute(command, &params).expect_err(command).to_string();
+            assert!(e.contains("no face of a shown body"), "{command}, {hidden:?} hidden: {e}");
+        }
+    }
+}
+
 fn volume(s: &Session, name: &str) -> f64 {
     solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume
 }
