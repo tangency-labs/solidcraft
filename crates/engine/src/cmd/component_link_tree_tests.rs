@@ -4564,7 +4564,7 @@ fn update_links_keeps_the_root_component_of_a_selected_step_body() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #393: `component.update_links` names each uncarried joint (id, name, linked component, and
+/// #42025: `component.update_links` names each uncarried joint (id, name, linked component, and
 /// exact reason) instead of collapsing them into one generic sentence.
 #[test]
 fn update_links_names_each_uncarried_joint_component_and_reason() {
@@ -4629,7 +4629,39 @@ fn update_links_names_each_uncarried_joint_component_and_reason() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #393: `SourceTree::with_joints` and `tree::sync_doc` distinguish a second-place side from a
+/// #42025: when the linked design's only joint loses a side, nothing is left to carry and the
+/// occurrence turns rigid; Update Links still names the joint. One made rigid before stays quiet.
+#[test]
+fn update_links_names_the_only_joint_when_it_can_no_longer_be_carried() {
+    let dir = scratch("uncarried-only-joint");
+    for rigid in [false, true] {
+        let dir = dir.join(if rigid { "rigid" } else { "flexible" });
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = save_hinge(&dir);
+        let mut host = Session::default();
+        let rig = run(&mut host, "component.insert_design", json!({"path": path, "name": "Rig", "flexible": true}))["component"].as_u64().unwrap();
+        assert_eq!(host.doc.assembly.joints.len(), 1);
+        if rigid {
+            run(&mut host, "component.link_mode", json!({"component": rig, "flexible": false}));
+        }
+
+        let mut hinge = open(&path);
+        let joint = &mut hinge.doc_mut().assembly.joints[0];
+        joint.b.occurrence = 999_999;
+        let id = joint.id;
+        run(&mut hinge, "file.save", json!({"path": path}));
+
+        let updated = run(&mut host, "component.update_links", json!({"components": [rig]}));
+        let said = format!("Rig (component {rig}): joint Hinge (id {id}) is not carried: side b can't be found");
+        let lines = updated["warnings"].as_array().into_iter().flatten().filter(|w| w.as_str().is_some_and(|w| w.contains("is not carried")));
+        let lines: Vec<&str> = lines.filter_map(Value::as_str).collect();
+        assert_eq!(lines, if rigid { vec![] } else { vec![said.as_str()] }, "rigid {rigid}: {updated}");
+        assert!(host.doc.assembly.joints.is_empty() && host.doc.links[&rig].tree.as_ref().is_some_and(|tree| tree.flexible.is_empty()));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #42025: `SourceTree::with_joints` and `tree::sync_doc` distinguish a second-place side from a
 /// missing side (including when one joint has both problems) and from both sides moving as one.
 #[test]
 fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {

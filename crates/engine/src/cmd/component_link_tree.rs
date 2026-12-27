@@ -197,6 +197,13 @@ impl Keep {
 }
 
 impl SourceTree {
+    /// One warning for each joint that a flexible occurrence of linked component `top` can't have.
+    fn uncarried_warnings(&self, top_name: &str, top: u64) -> Vec<String> {
+        let line =
+            |j: &UncarriedJoint| format!("{top_name} (component {top}): joint {} (id {}) is not carried: {}", j.name, j.id, j.reason.description());
+        self.uncarried.iter().map(line).collect()
+    }
+
     /// The components `doc` places and their placements, found from the design down: a
     /// component nothing places is not part of what the design shows. `bodies` is left empty.
     pub(super) fn of(doc: &Document) -> SourceTree {
@@ -602,9 +609,12 @@ fn sync_doc_inner(
     let fail = |e: solidcraft_doc::DocError| EngineError::Other(format!("{top_name}: {e}"));
     fits_doc(d, top, source, keep)?;
     let kept = d.links.get(&top).and_then(|link| link.tree.clone()).unwrap_or_default();
+    let asked = keep.flexible_in(d, top);
+    // Said also when no joint can be carried any more, which leaves the occurrence rigid.
+    let uncarried = if asked.is_empty() { Vec::new() } else { source.uncarried_warnings(&top_name, top) };
     // An occurrence is flexible by the joints it has from the linked design: a design without
     // any that can be carried leaves every occurrence rigid.
-    let flexible = if source.joints.is_empty() { BTreeSet::new() } else { keep.flexible_in(d, top) };
+    let flexible = if source.joints.is_empty() { BTreeSet::new() } else { asked };
     let recorded: BTreeSet<u64> = kept.flexible.values().flat_map(|joints| joints.values().copied()).collect();
     // A design without components, linked by a link that keeps none (a part): nothing to make
     // or to remove, and only whether the link keeps structure can change.
@@ -615,6 +625,7 @@ fn sync_doc_inner(
         if changed && let Some(link) = d.links.get_mut(&top) {
             link.tree = tree;
         }
+        warnings.extend(uncarried);
         return Ok(SyncedDoc { synced: Synced { changed, ..Synced::default() }, gone_joints: BTreeSet::new(), needs_refresh: false });
     }
     let mut changed = false;
@@ -1168,16 +1179,7 @@ fn sync_doc_inner(
     if full {
         warnings.push(format!("{top_name}: this design has no room for all of the linked design's joints"));
     }
-    if !flexible.is_empty() {
-        for uncarried in &source.uncarried {
-            warnings.push(format!(
-                "{top_name} (component {top}): joint {} (id {}) is not carried: {}",
-                uncarried.name,
-                uncarried.id,
-                uncarried.reason.description()
-            ));
-        }
-    }
+    warnings.extend(uncarried);
     // A joint the design no longer has, or of an occurrence that is rigid again, goes: one the
     // record names that is on an occurrence of the linked component, and no other.
     let dropped: BTreeSet<u64> = d.assembly.joints.iter().filter(|j| theirs(j) && !carried.contains(&j.id)).map(|j| j.id).collect();
