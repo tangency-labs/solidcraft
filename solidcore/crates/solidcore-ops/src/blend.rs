@@ -14168,7 +14168,8 @@ fn chamfer_sides_impl_in(
 ///
 /// These two come first where `attempt` itself, or with the seams cleared, builds a chamfer that
 /// ends on that other edge: its mirror image there, of which only the cut-off strip can be left.
-/// Refused, they leave it standing.
+/// Refused, they leave it standing, and are not run again. For a size only tried to see what fits it
+/// stands at once: the size named builds, and asked for itself it is built as here.
 ///
 /// [`watching_traces_past_the_edge`]: solidcore::blend::fillet_executive::session::watching_traces_past_the_edge
 fn held_or_one_offset<T>(
@@ -14196,9 +14197,14 @@ fn held_or_one_offset<T>(
         return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
     }
     // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
-    // seams cleared, where one was met: `seams` says so of a run before. `None` where refused
+    // seams cleared, where one was met: `seams` says so of a run before. `None` where refused, and
+    // where they were run already
     let cleared = || with_seams_cleared(&attempt);
+    let ended_run = std::cell::Cell::new(false);
     let ended = |mut seams: bool| -> Result<Option<T>> {
+        if ended_run.replace(true) {
+            return Ok(None);
+        }
         let note = crate::session::note();
         let code = crate::session::code_now();
         let held: [&dyn Fn() -> Result<T>; 2] = [&attempt, &cleared];
@@ -14229,8 +14235,12 @@ fn held_or_one_offset<T>(
     };
     // `attempt` as it is, but where what it builds ends on another edge that the same two faces
     // meet along (the mirror image of the edge's own end), the attempt that ends on the edge's own
-    // comes first. Where that is refused, what `attempt` builds stands
+    // comes first. Where that is refused, what `attempt` builds stands; and at once for a size only
+    // tried to see what fits: up to three builds more for each would make a refusal wait
     let own_ends_first = |attempt: &dyn Fn() -> Result<T>| -> Result<T> {
+        if estimated_sizes() || ended_run.get() {
+            return attempt();
+        }
         let note = crate::session::note();
         let code = crate::session::code_now();
         let ((made, elsewhere), seams) =
