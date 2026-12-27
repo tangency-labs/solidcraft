@@ -626,7 +626,7 @@ fn assemble_mode_drags_are_captured_and_keep_earlier_cuts_on_the_part() {
 /// that describe an entry are refused with it.
 #[test]
 fn a_position_is_captured_without_a_timeline_entry() {
-    let mut s = Session::new();
+    let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "gap", "expression": "7 mm"}));
     let (_, a) = part(&mut s, "A", [0.0, 0.0, 0.0]);
     let (_, b) = part(&mut s, "B", [20.0, 0.0, 0.0]);
@@ -664,7 +664,7 @@ fn a_position_is_captured_without_a_timeline_entry() {
 /// again goes back as before, and with two entries only the ones before the placing lose their hold.
 #[test]
 fn deleting_a_capture_leaves_a_part_that_was_placed_again() {
-    let mut s = Session::new();
+    let mut s = Session::default();
     let (_, held) = part(&mut s, "Held", [0.0, 0.0, 0.0]);
     let (_, again) = part(&mut s, "Again", [20.0, 0.0, 0.0]);
     let capture = |s: &mut Session, by: [f64; 3]| {

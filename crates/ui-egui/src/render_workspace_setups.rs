@@ -558,6 +558,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         components,
         next_component_color_index,
         occurrences,
+        placed_after,
         assembly,
         cable_routes,
         sheet,
