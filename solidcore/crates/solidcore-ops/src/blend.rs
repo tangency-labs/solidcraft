@@ -5629,6 +5629,10 @@ fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 /// leaves the piece out, one at the tolerance that tells the piece from none (`solidcore::blend::short_piece`,
 /// tangency-labs/solidcraft#41706). Where that does not build, what the first makes stands, the
 /// piece left out.
+///
+/// The finer tolerance is known before the blend, but can't be all it is worked at: it holds for the
+/// whole body, and what else is picked with the edge that passes the corner (a boss's foot, an edge
+/// it meets there) may build at the body's own tolerance only.
 fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if tolerance_try() != ToleranceTry::Outside || trimming_at_end_rims() {
         return run();
