@@ -1312,13 +1312,27 @@ pub(crate) fn net_of_definition(
     pb: &ProceduralBlend,
     target: f64,
 ) -> Result<(BSplineSurface, f64)> {
-    let (ss, spans, certified, ld, _) = spans_of_definition(k, pb, target, None)?;
+    let (ss, spans, certified, ld, _) = spans_of_definition(k, pb, Some(target), None)?;
     let net = net_of_spans(&ss, &spans, ld)?;
     let faces = pb.supports();
     let bound = certified
         + stored_net_distance(&net, &spans, ld)?
         + 3.0 * precision_floor(k, faces, pb.definition().order, &net)?;
     Ok((net, bound))
+}
+
+/// [`net_of_definition`] without a proof: the net alone, for a caller that measures it (not the
+/// fork's).
+///
+/// # Errors
+///
+/// Those of [`net_of_definition`], but for a span not proved.
+pub(crate) fn unproved_net_of_definition(
+    k: &Kernel,
+    pb: &ProceduralBlend,
+) -> Result<BSplineSurface> {
+    let (ss, spans, _, ld, _) = spans_of_definition(k, pb, None, None)?;
+    net_of_spans(&ss, &spans, ld)
 }
 
 /// One span of a definition's net, as [`net_of_definition`] makes it: its homogeneous rows
@@ -1346,7 +1360,8 @@ pub(crate) fn span_of_definition(
     first: usize,
     target: f64,
 ) -> Result<DefinitionSpan> {
-    let (_, mut spans, certified, ld, stations) = spans_of_definition(k, pb, target, Some(first))?;
+    let (_, mut spans, certified, ld, stations) =
+        spans_of_definition(k, pb, Some(target), Some(first))?;
     let (homog, weights) = spans.pop().ok_or_else(|| {
         SolidError::blend(
             OP,
@@ -1375,11 +1390,11 @@ type SpansOfDefinition = (
 );
 
 /// The spans of a definition's net on its stations (all, or only the one from station
-/// `only`), each certified ([`SpansOfDefinition`]).
+/// `only`), each certified toward `target` where one is given ([`SpansOfDefinition`]).
 fn spans_of_definition(
     k: &Kernel,
     pb: &ProceduralBlend,
-    target: f64,
+    target: Option<f64>,
     only: Option<usize>,
 ) -> Result<SpansOfDefinition> {
     let d = pb.definition();
@@ -1448,6 +1463,9 @@ fn spans_of_definition(
         refuse_knot_crossing([&n0, &n1], a, b)?;
         let (ra, rb) = (net_form.station_rows(a)?, net_form.station_rows(b)?);
         spans.push(net_form.span(a, &ra, b, &rb));
+        let Some(target) = target else {
+            continue;
+        };
         let c = gn_certify_span(
             k,
             [&n0, &n1],

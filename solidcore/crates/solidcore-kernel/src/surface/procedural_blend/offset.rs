@@ -41,8 +41,8 @@
 //! most [`super::BLEND_MAX_DEPTH`] deep.
 
 use super::exact::ExactRound;
-use super::{BlendDefinitionInput, ProceduralBlend};
-use crate::blend::fillet_section::recertify::net_of_definition;
+use super::{BlendDefinitionInput, NetScope, ProceduralBlend};
+use crate::blend::fillet_section::recertify::{net_of_definition, unproved_net_of_definition};
 use crate::blend::fillet_section::section::GnSectionFsg;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::surface::SurfaceFailure;
@@ -258,6 +258,145 @@ pub fn procedural_offset(
         }
     }
     Ok(Some(BlendOffset::Round(Box::new(made))))
+}
+
+/// How often [`net_measured_near`] halves a round's spans: a net's distance falls about sixteen
+/// times with each.
+const NET_HALVINGS: usize = 3;
+
+/// The largest distance measured from a blend's net to its definition's surface, at the points that
+/// part each of the net's spans in quarters, along the blend and across it. At the knots the net
+/// runs through the definition's sections. A measurement, no bound.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+pub fn measured_net_distance(k: &Kernel, p: &ProceduralBlend) -> Result<f64> {
+    let inside = |param: SurfParamType| -> Result<Vec<f64>> {
+        let (knots, _) = p.net.knots(param, None)?;
+        Ok(parted(&knots, &[0.25, 0.5, 0.75]))
+    };
+    let (us, vs) = (inside(SurfParamType::U)?, inside(SurfParamType::V)?);
+    let _exact = NetScope::exact(k);
+    let mut farthest = 0.0_f64;
+    for &u in &us {
+        k.check_cancelled(OP)?;
+        for &v in &vs {
+            let at = Point2::new(u, v);
+            let apart = distance_to_definition(k, p, at)?;
+            farthest = farthest.max(apart);
+        }
+    }
+    Ok(farthest)
+}
+
+/// How often [`distance_to_definition`] steps along the definition.
+const NEAREST_STEPS: usize = 3;
+
+/// How far the net's point at `uv` lies from the definition's surface: the smallest distance to
+/// the definition's point at `uv` and at those that Newton's steps reach from there. Each is a
+/// point of that surface, so the net's point is no farther. The net's parameters can run off the
+/// definition's along the blend (by 2.3e-3 on the round of a closed rim) where the two surfaces
+/// are the same.
+fn distance_to_definition(k: &Kernel, p: &ProceduralBlend, uv: Point2) -> Result<f64> {
+    let on_net = p.net.evaluate_point(uv)?;
+    let mut at = uv;
+    let mut nearest = f64::INFINITY;
+    for _ in 0..=NEAREST_STEPS {
+        let d = p.evaluate(k, at, 1, 1, EvaluateFlags::default())?;
+        let partial = |i: usize, j: usize| d.get(i).and_then(|row| row.get(j)).copied();
+        let (Some(point), Some(su), Some(sv)) = (partial(0, 0), partial(1, 0), partial(0, 1))
+        else {
+            break;
+        };
+        let off = on_net - point;
+        nearest = nearest.min(off.length());
+        let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let (a, b) = (off.dot(su), off.dot(sv));
+        let det = e * g - f * f;
+        let (du, dv) = ((a * g - b * f) / det, (b * e - a * f) / det);
+        if !(du.is_finite() && dv.is_finite()) {
+            break;
+        }
+        // (the evaluation holds it to the domain)
+        at = Point2::new(at.x + du, at.y + dv);
+    }
+    Ok(nearest)
+}
+
+/// The parameters at the shares `at` of each span between `knots`.
+fn parted(knots: &[f64], at: &[f64]) -> Vec<f64> {
+    let spans = knots.windows(2).filter_map(|w| match w {
+        [a, b] if a < b => Some((*a, *b)),
+        _ => None,
+    });
+    spans
+        .flat_map(|(a, b)| at.iter().map(move |t| a + (b - a) * t))
+        .collect()
+}
+
+/// A net of the round `p` that lies within `tol` of its definition as measured
+/// ([`measured_net_distance`]), in `p`'s parameters: its own, or one through more of the
+/// definition's sections. A round by a radius law may have a net proved to a coarse bound only
+/// (tangency-labs/solidcraft#32976), and what is built on that net is off by as much as it is
+/// (tangency-labs/solidcraft#40078). `None` for a section of order 2 and up, and where no net made
+/// here comes as near.
+///
+/// # Errors
+///
+/// Those of the measurements, and a cancel.
+pub fn net_measured_near(
+    k: &Kernel,
+    p: &ProceduralBlend,
+    tol: f64,
+) -> Result<Option<BSplineSurface>> {
+    if measured_net_distance(k, p)? <= tol {
+        return Ok(Some(p.net.copy()));
+    }
+    if p.order() != 1 {
+        return Ok(None);
+    }
+    let def = p.definition();
+    let [s0, s1] = p.supports();
+    let mut seeds = def.seeds.clone();
+    for _ in 0..NET_HALVINGS {
+        for seed in &mut seeds {
+            let (knots, _) = seed.knots(None)?;
+            seed.insert_knots(&parted(&knots, &[0.5]))?;
+        }
+        let [seed0, seed1] = &seeds;
+        let input = BlendDefinitionInput {
+            supports: [s0, s1],
+            sides: def.sides,
+            offsets: def.offsets,
+            law: def.law.as_ref(),
+            order: 1,
+            thumbweight: 0.0,
+            leader: &def.leader,
+            seeds: [seed0, seed1],
+            bound: def.bound,
+            chamfer: None,
+        };
+        let valid = |n: u32, w: f64| GnSectionFsg::is_valid(n as usize, w);
+        let near = || -> Result<Option<BSplineSurface>> {
+            let draft = ProceduralBlend::create(k, &p.net, &input, valid)?;
+            let net = unproved_net_of_definition(k, &draft)?;
+            let mut made = Surface::from(ProceduralBlend::create(k, &net, &input, valid)?);
+            into_parameters_of(k, &mut made, p)?;
+            Ok(match made.kind() {
+                SurfaceKind::ProceduralBlend(b) if measured_net_distance(k, b)? <= tol => {
+                    Some(b.net.copy())
+                }
+                _ => None,
+            })
+        };
+        match near() {
+            Ok(None) => {}
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(None),
+            answer => return answer,
+        }
+    }
+    Ok(None)
 }
 
 /// Puts `made`, a procedural blend over its definition's own (s, t), into the parameters
