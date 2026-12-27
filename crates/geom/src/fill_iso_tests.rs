@@ -539,23 +539,50 @@ fn patches_about_a_centre_have_proper_corners_there() {
     }
 }
 
+/// The closed loop of lines through `corners`.
+fn closed_lines(corners: &[[f64; 3]]) -> Vec<IsoEdge> {
+    let point = |k: usize| {
+        let [x, y, z] = corners[k % corners.len()];
+        Vec3::new(x, y, z)
+    };
+    (0..corners.len()).map(|k| IsoEdge { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![point(k), point(k + 1)], weights: None }).collect()
+}
+
+/// Edges with nothing asked across them.
+fn g0(_k: usize, ts: &[f64]) -> Result<Vec<Option<Across>>, String> {
+    Ok(vec![None; ts.len()])
+}
+
+/// Six corners round a circle of radius 100, 30 up and down in turn: the sides' middles are a flat
+/// regular hexagon, so bilinear patches about its centre join smoothly as they are, and stay
+/// bilinear. A patch's middle is the mean of its corners, a loop corner at +-30 and three points
+/// at nought: +-7.5.
+#[test]
+fn bilinear_patches_that_join_stay_bilinear() {
+    let corners: Vec<[f64; 3]> = (0..6)
+        .map(|k| {
+            let a = std::f64::consts::FRAC_PI_3 * f64::from(k);
+            [100.0 * a.det_cos(), 100.0 * a.det_sin(), if k % 2 == 0 { 30.0 } else { -30.0 }]
+        })
+        .collect();
+    let fill = iso_fill(&closed_lines(&corners), &mut g0, &spec()).unwrap();
+    assert_eq!(fill.patches.len(), 6);
+    for patch in &fill.patches {
+        assert_eq!(patch.surface.degree(), [1, 1]);
+        let z = patch.surface.eval(0.5, 0.5).unwrap().z;
+        assert!((z.abs() - 7.5).abs() < 1e-6, "{z}");
+    }
+}
+
 /// A square of lines with the middle of one side 2 out and 20 up, five corners: five patches that
-/// join smoothly, on the loop's own lines. A loop of lines started at degree one, where a field
+/// join smoothly, on the loop's own lines. A loop of lines stayed at degree one, where a field
 /// with no crease is bilinear, so the patches could not join at any refinement. The least-bending
 /// patches stay within the loop's heights, 0 to 20, as far as they are held to it. Four lines are
 /// still one bilinear patch.
 #[test]
 fn a_loop_of_five_lines_is_filled_about_a_centre() {
     let corners = [[-100.0, -100.0, 0.0], [0.0, -102.0, 20.0], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-100.0, 100.0, 0.0]];
-    let lines = |corners: &[[f64; 3]]| -> Vec<IsoEdge> {
-        let at = |k: usize| corners[k % corners.len()];
-        let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-        (0..corners.len())
-            .map(|k| IsoEdge { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![point(at(k)), point(at(k + 1))], weights: None })
-            .collect()
-    };
-    let mut g0 = |_k: usize, ts: &[f64]| -> Result<Vec<Option<Across>>, String> { Ok(vec![None; ts.len()]) };
-    let fill = iso_fill(&lines(&corners), &mut g0, &spec()).unwrap();
+    let fill = iso_fill(&closed_lines(&corners), &mut g0, &spec()).unwrap();
     assert_eq!(fill.patches.len(), 5);
     assert!(fill.achieved.normal_deviation <= spec().angle_tol, "{:?}", fill.achieved);
     let (mut low, mut high) = (f64::MAX, f64::MIN);
@@ -568,7 +595,7 @@ fn a_loop_of_five_lines_is_filled_about_a_centre() {
         }
     }
     assert!(low > -0.02 && high < 20.02, "{low}..{high}");
-    let four = iso_fill(&lines(&[corners[0], corners[1], corners[2], corners[3]]), &mut g0, &spec()).unwrap();
+    let four = iso_fill(&closed_lines(&[corners[0], corners[1], corners[2], corners[3]]), &mut g0, &spec()).unwrap();
     assert_eq!((four.patches.len(), four.patches[0].surface.degree()), (1, [1, 1]));
 }
 

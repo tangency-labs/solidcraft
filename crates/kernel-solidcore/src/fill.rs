@@ -33,7 +33,7 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::surfaces::nearest_rim_edge;
 use crate::{KernelError, Result};
-use solidcore_nurbs::loop_bulge::{corner_lift, past_patches, past_sheet};
+use solidcore_nurbs::loop_bulge::{past_patches, past_sheet};
 use solidcore_nurbs::loop_dome::{dome_loop, dome_loop_again, opens_inward};
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
@@ -290,7 +290,11 @@ fn general_fill(
     // A neighbour's tangent plane or a point may ask the fill to leave the loop's heights.
     let plain = points.is_empty() && orders.iter().all(|g| *g == Continuity::G0);
     let patches: Vec<_> = fill.patches.iter().map(|p| &p.surface).collect();
-    let past = if plain { loop_points(&mut loop_sides(record, chain)?, HEIGHT_POINTS).and_then(|p| past_patches(&p, &patches)) } else { None };
+    let past = if plain {
+        loop_points(&mut loop_sides(record, chain)?, HEIGHT_POINTS).and_then(|p| past_patches(&p, &patches, PATCH_ANGLE_TOL_DEG.to_radians()))
+    } else {
+        None
+    };
     let report = PatchReport {
         general: true,
         gap: 0.0,
@@ -764,35 +768,33 @@ fn loop_points(sides: &mut [Side], each: u32) -> Option<Vec<Vec3>> {
     sides.iter_mut().flat_map(|s| (0..each).map(move |i| s.point(f64::from(i) / f64::from(each)))).collect()
 }
 
-/// At how many parameters of each side a loop's plane is read to choose its fill, as the height
-/// field first reads it.
-const PLANE_POINTS: u32 = 16;
-/// At how many the loop's heights are, for how far a patch leaves them.
+/// At how many parameters of each side a loop's heights are read, for how far a patch leaves them.
 const HEIGHT_POINTS: u32 = 64;
 
-/// Whether the loop `sides` is filled with patches that have its corners as their own, not with one
-/// smooth height field: one of its corners is so nearly straight seen from above, and bends so much
-/// in height, that the slope it forces on a smooth sheet may lift the sheet by more than the loop's
-/// own height ([`corner_lift`]). Told by the loop alone, before anything is fitted.
-///
-/// Never for a loop of more edges than the patches take, nor for one with fewer than three corners:
-/// its patches lie in a ring, two of them join smoothly at every corner, and so keep the slope.
-fn corners_too_steep(sides: &mut [Side]) -> bool {
-    let n = sides.len();
-    if n > solidcraft_geom::fill_iso::MAX_ISO_EDGES {
-        return false;
-    }
-    let arriving = sides.iter().cycle().skip(n.saturating_sub(1)).map(|s| s.direction(1.0));
-    let corners: Option<Vec<[Vec3; 2]>> = sides.iter().zip(arriving).map(|(s, a)| Some([a?, s.direction(0.0)?])).collect();
-    let (Some(corners), Some(points)) = (corners, loop_points(sides, PLANE_POINTS)) else { return false };
-    corner_lift(&points, &corners, CORNER_TURN_DEG.to_radians()).is_some_and(|lift| lift > 1.0)
+/// Whether the loop `sides` turns at three joints or more, as the general fill counts its corners: it
+/// then has patches about a centre (or one, on three or four sides) with the loop's corners as their
+/// own. With fewer they lie in a ring, two of them join smoothly at every corner of the loop, and so
+/// keep the slope it forces on one sheet.
+fn has_corners(sides: &[Side]) -> bool {
+    let arriving = sides.iter().cycle().skip(sides.len().saturating_sub(1)).map(|s| s.direction(1.0));
+    let straight = CORNER_TURN_DEG.to_radians().det_cos();
+    let turns = sides.iter().zip(arriving).filter(|(s, a)| match (*a, s.direction(0.0)) {
+        (Some(arrive), Some(leave)) => arrive.dot(leave) < straight,
+        _ => true,
+    });
+    turns.count() >= 3
 }
 
 /// [`fill_chain`], and how far the patch leaves the loop's heights ([`PatchReport::past`]).
 ///
-/// A loop with a corner too steep for one smooth height field ([`corners_too_steep`]) gets the
-/// general fill's patches. Where they can't fill it (they would fold), and with a crown, which only
-/// the height field takes, it keeps the height field, and the report tells how far that runs out.
+/// The height field is made and measured. Where it leaves its loop's heights by more than is worth
+/// telling (`solidcore_nurbs::loop_bulge`), it is the slopes the loop's corners force on one smooth
+/// sheet that carry it out, so on a loop with corners the general fill's patches take its place.
+/// Whether they can fill the loop without folding only their fit tells: the loop alone doesn't
+/// (their bilinear start folds on half the loops they do fill). On a loop the general fill refuses,
+/// the height field stays, as with a crown, which only it takes, and the report tells how far it
+/// runs out. Only a refusal of the loop does that ([`KernelError::Invalid`]): a stop or a failure is
+/// passed on.
 fn fill_chain_report(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64, sheet: Option<SheetLoop>) -> Result<(Body, PatchReport)> {
     let mut sides = loop_sides(record, chain)?;
     let mut report = PatchReport::default();
@@ -802,14 +804,6 @@ fn fill_chain_report(body: &Body, record: &b::Brep, chain: &[(usize, bool)], cro
         None => {
             let tol = face_tolerance(body);
             let general = || general_fill(body, record, chain, &vec![Continuity::G0; chain.len()], &[], 0.0);
-            // What the patches said of a loop they were chosen for.
-            let mut refused = None;
-            if sheet.is_none() && crown == 0.0 && corners_too_steep(&mut sides) {
-                match general() {
-                    Ok(made) => return Ok(made),
-                    Err(e) => refused = Some(e),
-                }
-            }
             let mut point = |k: usize, t: f64| sides.get_mut(k).and_then(|s| s.point(t));
             let (mut dome, missed) = match sheet.map(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact)) {
                 Some(Ok(dome)) => (Some(dome), None),
@@ -852,11 +846,17 @@ fn fill_chain_report(body: &Body, record: &b::Brep, chain: &[(usize, bool)], cro
                 Ok(fill) => fill,
                 // Not a height field over its plane: the general fill, when no crown asks for the
                 // height field's bump.
-                Err(SplineError::Unsupported(_)) if crown == 0.0 => return refused.map_or_else(general, Err),
+                Err(SplineError::Unsupported(_)) if crown == 0.0 => return general(),
                 Err(e) => return Err(spline_error(e)),
             };
             if sheet.is_none() {
-                report.past = loop_points(&mut sides, HEIGHT_POINTS).and_then(|p| past_sheet(&p, &fill));
+                report.past = loop_points(&mut sides, HEIGHT_POINTS).and_then(|p| past_sheet(&p, &fill, PATCH_ANGLE_TOL_DEG.to_radians()));
+                if report.past.is_some() && crown == 0.0 && has_corners(&sides) {
+                    match general() {
+                        Err(KernelError::Invalid(_)) => {}
+                        made => return made,
+                    }
+                }
             }
             let projection = Projection { origin: fill.origin, axes: fill.axes };
             (crate::surfaces::spline_surface(&fill.surface), fill.counter_clockwise, Some(projection))

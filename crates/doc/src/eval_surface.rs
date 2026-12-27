@@ -177,12 +177,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     Ok(kernel::patch_edges_across(&bodies, &edges, &spec)?)
                 })?;
                 if let Some(past) = report.past {
-                    // Found to a thousandth of the loop's height: three figures.
+                    // Found to a thousandth of itself: three figures.
                     let mm = |v: f64| show_mm(format!("{v:.2e}").parse().unwrap_or(v));
                     append_warning(
                         warning,
                         format!(
-                            "the patch runs {} mm past its loop, which is {} mm high, as a smooth surface does over a corner that is nearly straight from above and bends in height: a point for the patch to pass through may keep it near",
+                            "the patch runs {} mm past its loop, which is {} mm high, as a smooth surface can where the loop is nearly straight from above and bends in height",
                             mm(past.distance),
                             mm(past.height)
                         ),

@@ -1,14 +1,13 @@
-//! How far a smooth surface over a closed loop leaves the loop's heights: what the loop's corners
-//! alone let expect before anything is fitted ([`corner_lift`]), and what a surface does
-//! ([`past_sheet`], [`past_patches`]).
+//! How far a smooth surface over a closed loop leaves the loop's heights ([`past_sheet`],
+//! [`past_patches`]), and when that is worth telling.
 //!
 //! A smooth sheet has one tangent plane at a corner of its loop, and both sides lie in it. Where
 //! the two sides run nearly straight on seen from above and bend in height, that plane is steep,
 //! and the sheet of least bending energy ([`crate::fill::fill_loop`]) carries the slope far into
-//! the loop. Patches about a centre have the corner as a corner of their own, and turn right
-//! beside it.
+//! the loop; several such corners add up, for the fit is linear in the loop's heights. Patches
+//! about a centre have the corner as a corner of their own, and turn right beside it.
 //!
-//! Heights are over the loop's mean plane ([`loop_frame`]).
+//! Heights are over the loop's mean plane ([`crate::fill::loop_frame`]).
 
 use cad_geom::det::DetMath as _;
 use cad_geom::vec_geom::Vec3Geom as _;
@@ -18,18 +17,11 @@ use crate::fill::{inside_loop, loop_frame, LoopFill};
 use crate::find_span;
 use crate::spline::NurbsSurface;
 
-/// How far a sheet rises for a slope of one forced at a corner, as a share of the loop's size.
-///
-/// The fit is linear in the loop's heights and has no length of its own, so over one plan the rise
-/// is a constant times slope times size. The constant depends on the plan and the grid, and no
-/// useful bound is known for it: this one is measured. Of 294 loops fitted to 1e-5 of their size (264 of
-/// 4 to 12 random corners, 18 squares and 12 triangles with the middle of a side pulled out by 1 %
-/// to 20 % of the size and up by 2 % to 10 %) none rose by more than 0.0698.
-const RISE: f64 = 0.07;
-/// A surface that leaves its loop's heights by less than this share of them isn't reported: a soap
-/// film never leaves them, and the fills without a steep corner came to 0.03 at most.
+/// A surface that leaves its loop's heights by less than this share of them isn't reported. A soap
+/// film never leaves them. Of 255 least-bending sheets over random loops of 4 to 12 corners, fitted
+/// to 1e-6 of their size, 241 left by under 0.07 of them, none by 0.07 to 0.1, and 14 by more.
 const WORTH_TELLING: f64 = 0.1;
-/// How closely the distance is found, as a share of the loop's height.
+/// How closely the distance is found, as a share of itself.
 const CLOSE: f64 = 1e-3;
 /// Most Bezier cells looked at; past it the distance found so far is given, which the surface does
 /// reach.
@@ -46,57 +38,6 @@ pub struct PastLoop {
     pub height: f64,
 }
 
-/// How high the steepest corner of a closed loop may lift a smooth sheet over it, as a share of the
-/// loop's own height: over one, the corner alone can take the sheet farther out than the loop is
-/// high. `points` are points along the loop in order, `corners` the directions the loop arrives and
-/// leaves in at each joint of its sides; a joint that turns by no more than `corner_turn` (radians) is no
-/// corner. `None` for a loop with fewer than three corners, a flat one, or one with no plane.
-///
-/// The slope a corner forces is taken along its bisector. With `s` the slopes of the two sides
-/// there and `u` their unit directions in plan, a plane holding both has the slope
-/// `(s1 - s0) / |u1 - u0|` along `u1 - u0`, which is the bisector.
-#[must_use]
-pub fn corner_lift(points: &[Vec3], corners: &[[Vec3; 2]], corner_turn: f64) -> Option<f64> {
-    let frame = loop_frame(points).ok()?;
-    let [low, high] = heights(points, frame.n)?;
-    let mut size = 0.0f64;
-    for (k, p) in points.iter().enumerate() {
-        size = points
-            .iter()
-            .skip(k + 1)
-            .fold(size, |s, q| s.max(p.dist(*q)));
-    }
-    let (mut count, mut steepest) = (0usize, 0.0f64);
-    for [arrives, leaves] in corners {
-        let (a, b) = (arrives.normalized()?, leaves.normalized()?);
-        if a.dot(b) >= corner_turn.det_cos() {
-            continue;
-        }
-        count += 1;
-        steepest = steepest.max(forced_slope(a, b, frame.n));
-    }
-    (count >= 3 && high > low).then(|| RISE * steepest * size / (high - low))
-}
-
-/// The slope along its bisector of the plane through the directions `a` and `b`, over the plane of
-/// normal `n` ([`corner_lift`]); infinite where one runs along the normal, or where they run
-/// straight on in plan.
-fn forced_slope(a: Vec3, b: Vec3, n: Vec3) -> f64 {
-    let plan = |d: Vec3| {
-        let flat = d - n * d.dot(n);
-        Some((flat.normalized()?, d.dot(n) / flat.len()))
-    };
-    let (Some((ua, sa)), Some((ub, sb))) = (plan(a), plan(b)) else {
-        return f64::INFINITY;
-    };
-    let bend = (sb - sa).abs();
-    if bend == 0.0 {
-        0.0
-    } else {
-        bend / ub.dist(ua)
-    }
-}
-
 /// The lowest and highest of `points` along `n`.
 fn heights(points: &[Vec3], n: Vec3) -> Option<[f64; 2]> {
     let mut all = points.iter().map(|p| p.dot(n));
@@ -106,10 +47,10 @@ fn heights(points: &[Vec3], n: Vec3) -> Option<[f64; 2]> {
 }
 
 /// How far the height field `fill` over the loop leaves the heights of the loop's points `points`
-/// (in order), inside the loop: `None` within a tenth of the loop's height, over what the fill's
-/// crown was asked to add on its side.
+/// (in order), inside the loop: `None` where that isn't worth telling ([`least_told`]), over what
+/// the fill's crown was asked to add on its side.
 #[must_use]
-pub fn past_sheet(points: &[Vec3], fill: &LoopFill) -> Option<PastLoop> {
+pub fn past_sheet(points: &[Vec3], fill: &LoopFill, angle: f64) -> Option<PastLoop> {
     let [x, y] = fill.axes;
     let seen: Vec<[f64; 2]> = points
         .iter()
@@ -119,14 +60,28 @@ pub fn past_sheet(points: &[Vec3], fill: &LoopFill) -> Option<PastLoop> {
     let [[u0, u1], [v0, v1]] = fill.surface.domain();
     let crown = fill.crown * Vec3::new(u1 - u0, v1 - v0, 0.0).len();
     let asked = [(-crown).max(0.0), crown.max(0.0)];
-    past(points, fill.normal, &[&fill.surface], Some(&seen), asked)
+    past(
+        points,
+        fill.normal,
+        &[&fill.surface],
+        Some(&seen),
+        asked,
+        angle,
+    )
 }
 
 /// How far the patches `patches`, which together fill the loop of points `points` (in order), leave
-/// its heights: `None` within a tenth of the loop's height.
+/// its heights: `None` where that isn't worth telling ([`least_told`]).
 #[must_use]
-pub fn past_patches(points: &[Vec3], patches: &[&NurbsSurface]) -> Option<PastLoop> {
-    past(points, loop_frame(points).ok()?.n, patches, None, [0.0; 2])
+pub fn past_patches(points: &[Vec3], patches: &[&NurbsSurface], angle: f64) -> Option<PastLoop> {
+    past(
+        points,
+        loop_frame(points).ok()?.n,
+        patches,
+        None,
+        [0.0; 2],
+        angle,
+    )
 }
 
 /// A Bezier cell of a surface's height: `net` its control values `(w * height, w)`, u fastest.
@@ -306,6 +261,20 @@ fn clear_of(uv: [[f64; 2]; 2], seen: &[[f64; 2]]) -> bool {
         .all(|(a, b)| apart(uv[0], a[0], b[0]) || apart(uv[1], a[1], b[1]))
 }
 
+/// The least distance past a loop of points `points` and height `height` worth telling: a tenth of
+/// the height, and at least what tilts the surface by `angle` (radians), the angle under which its
+/// maker takes two surfaces to be one smooth one. Seen along the loop's normal no point inside the
+/// loop is farther from it than the loop's farthest point is from their middle, `r`; so a surface a
+/// distance `d` past the loop's heights tilts by `d / r` or more somewhere, and one that nowhere
+/// tilts by `angle` leaves them by under `r tan(angle)`. Without that a loop flat but for
+/// rounding or its edges' own tolerance would be told of its microns.
+fn least_told(points: &[Vec3], height: f64, angle: f64) -> f64 {
+    let middle =
+        points.iter().fold(Vec3::ZERO, |sum, p| sum + *p) * (1.0 / points.len().max(1) as f64);
+    let r = points.iter().fold(0.0f64, |r, p| r.max(p.dist(middle)));
+    (WORTH_TELLING * height).max(r * angle.det_tan())
+}
+
 /// How far `surfaces` leave the heights of `points` along `n`, over the parts of the (u, v) plane
 /// inside the closed polyline `seen` (`None`: everywhere), where that is more than is worth telling
 /// and `asked` below and above.
@@ -315,15 +284,17 @@ fn past(
     surfaces: &[&NurbsSurface],
     seen: Option<&[[f64; 2]]>,
     asked: [f64; 2],
+    angle: f64,
 ) -> Option<PastLoop> {
     let [low, high] = heights(points, n)?;
     let height = high - low;
     if !(height > 0.0) {
         return None;
     }
+    let least = least_told(points, height, angle);
     let mut farthest: Option<f64> = None;
     for (sign, edge, asked) in [(-1.0, -low, asked[0]), (1.0, high, asked[1])] {
-        let floor = edge + asked + WORTH_TELLING * height;
+        let floor = edge + asked + least;
         let mut stack = Vec::new();
         for s in surfaces {
             stack.extend(cells(s, n, sign, floor, seen.is_none())?);
@@ -336,7 +307,7 @@ fn past(
             if looked > MAX_CELLS {
                 break;
             }
-            if cell.top <= best + CLOSE * height {
+            if cell.top <= best + CLOSE * (best - edge) {
                 continue;
             }
             if let Some(seen) = seen.filter(|_| !cell.inside) {
