@@ -160,9 +160,9 @@ use crate::nurbs::b_spline_curve::trim_image::{
     radius_clears_on_surface, sliver_within, speed_clears_on_surface,
 };
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::nurbs::cone_section::ConeSection;
 use crate::nurbs::geom::dist_cpt_cpt;
 use crate::nurbs::nurbs_crv::to_euclid;
-use crate::surface::cone::ConeSection;
 use crate::surface::surface::Surface;
 
 /// `SmLine_TYPE` (`CURV_BASE_TYPE + 10`).

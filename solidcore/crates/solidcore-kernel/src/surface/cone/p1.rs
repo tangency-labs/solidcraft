@@ -157,6 +157,7 @@ use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, IsoCurveOptions, LocationType, SurfParamType,
 };
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+use crate::nurbs::cone_section::ConeSection;
 use crate::surface::surf_of_revolution::p1::gen_max_analytic_domain;
 use crate::surface::surf_of_revolution::{RevolutionIsoCurve, SurfOfRevolution};
 use crate::surface::surface::p2::{scale_step_angular_derivatives, CONE_TYPE, CYLINDER_TYPE};
@@ -534,48 +535,6 @@ pub(crate) fn cone_iso_curve(
         max_gap_3d: iso.max_gap_3d,
         uv_iso_curve: iso.uv_iso_curve,
     })
-}
-
-/// Not upstream (tangency-labs/solidcraft#32271): the conic in which a plane cuts a cone
-/// ([`Cone::section`]), for its exact radius of curvature.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ConeSection {
-    apex: Point3,
-    axis: Vec3,
-    cos_squared: f64,
-    normal: Vec3,
-    least_radius: f64,
-}
-
-impl ConeSection {
-    /// The conic's smallest radius of curvature: its semi-latus rectum, `d tan(a)` for a plane
-    /// `d` from the apex and a semi-angle `a`, however the plane leans. It is the radius at an
-    /// ellipse's ends, a parabola's vertex and a hyperbola's.
-    #[must_use]
-    pub const fn least_radius(&self) -> f64 {
-        self.least_radius
-    }
-
-    /// The conic's radius of curvature at its point `p`. The conic is where
-    /// `(x . axis)² - cos²(a) x . x` vanishes in the plane, `x` taken from the apex, and that is
-    /// the length of the form's gradient in the plane over its second derivative along the
-    /// conic. A `p` a little off the conic gets no less than [`Self::least_radius`].
-    #[must_use]
-    pub fn radius_at(&self, p: Point3) -> f64 {
-        let x = p - self.apex;
-        let half_gradient = self.axis * x.dot(self.axis) - x * self.cos_squared;
-        let along = self.normal.cross(half_gradient);
-        let length = along.length();
-        let along_axis = along.dot(self.axis);
-        let bend = (along_axis * along_axis - self.cos_squared * length * length).abs();
-        let radius = length * length * length / bend;
-        // (straight there, or a point that says nothing: NaN is less than nothing)
-        if radius > self.least_radius {
-            radius
-        } else {
-            self.least_radius
-        }
-    }
 }
 
 impl Cone {
@@ -1709,13 +1668,8 @@ impl Cone {
         // (the difference rounds with the coordinates it is taken from)
         let rounding = EFF_ZERO * (1.0 + apex.point.length() + point.length());
         let tan = self.tan_semi_angle().abs();
-        Ok((away > rounding).then(|| ConeSection {
-            apex: apex.point,
-            axis: self.rev.position.z_axis(),
-            cos_squared: 1.0 / (1.0 + tan * tan),
-            normal,
-            least_radius: away * tan,
-        }))
+        Ok((away > rounding)
+            .then(|| ConeSection::new(apex.point, self.rev.position.z_axis(), tan, normal, away)))
     }
 
     /// The height (`GetHeight`): the STEP domain's height span without NURB, else the
