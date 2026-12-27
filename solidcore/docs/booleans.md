@@ -221,8 +221,17 @@ the edge's points where the two are more than the tolerance apart on the side th
 on. Faces that only touch never are, so a coil cut out of the rod it touches keeps the first
 reading. A cylinder's wall that leaves a plane at 0.0061° along the cylinder's axis crosses it in a
 hairpin, and where the crossing line's middle lay 0.013 mm from the hairpin's other branch, the
-walls within 2e-5 between them, an Intersect kept the whole cylinder. The sector's region gives the
-class: `region_keep` reads its void flag.
+walls within 2e-5 between them, an Intersect kept the whole cylinder. A step is the face's point at
+the step's distance from the edge, in the plane square to the edge. Where the local solve finds no
+such point in the face's domain, the step has left the face, as one that lands outside the domain
+has (`evaluate_binormal_step_reached_into`, `topology/edgeuse/p2.rs`). Upstream takes the solve's
+guess for the step, clamped to the face's domain: a point of the face elsewhere, and two faces'
+guesses are clamped to two domains. A ring cut by a tube of its own radius that starts 0.001 before
+the meridian the tube is tangent to leaves a band of the ring under the tube's end, within 3e-8 of
+the tube's wall. Stepped round the tube from the ring's seam, the two stayed together until the
+steps passed the band's end, where the guesses of the two lay 4.8e-5 apart: that was read as a
+parting, the band and the wall beside it were both kept, four faces met at the tube's rim and the
+cut was refused. The sector's region gives the class: `region_keep` reads its void flag.
 
 A sector whose faces coincide is the coincident case of §5.
 

@@ -663,6 +663,59 @@ fn a_torus_cut_a_hair_beside_its_axis_keeps_the_half_less_the_slab() {
     one_valid_solid_of_volume(&cut, [3, 3, 2], want, 1e-9);
 }
 
+/// #42263: a ring (centre circle R = 16.006, tube r = 3.322 about z) and a tube of radius r
+/// along y from (R, -d, 0), d = 0.001, h = 18.432 long, kept where x > a = R + r/3 by a box, as
+/// SolidCraft hands them to the boolean (each read back from its record; the tube's seam lies
+/// 0.6131 rad round). The tube's wall touches the ring along the meridian y = 0 and lies
+/// outside it elsewhere, as √(x² + y²) > x; its end, d before that meridian, leaves a band of
+/// the ring under it within 3e-8 of the wall. Read from the ring's seam round the tube, the
+/// band and the wall stayed together until the steps passed the band's end, where the step-off
+/// solve took guesses clamped to each face's domain, 4.8e-5 apart: that read as a parting, the
+/// band and the wall beside it were both kept, and the cut was refused ("an edge where more
+/// than two faces meet whose faces do not read in order"). The join and the intersect were
+/// right, and stay so.
+///
+/// Inside the tube the ring is the tighter bound, so the cut takes the ring over x > a, y > -d
+/// (the tube's far end, h - d along y, is past the ring's √((R + r)² − a²) = 8.98 there). In
+/// polar coordinates about z that part is
+/// X = ∫_a^{R+r} 2ρ √(r² − (ρ − R)²) (acos(a/ρ) + min(asin(d/ρ), acos(a/ρ))) dρ = 54.98074167903,
+/// by tanh-sinh quadrature, which slices in z with the area of each in closed form match to
+/// 4e-11. The tube's piece is S = (r² acos(1/3) − (r/3) √(r² − r²/9)) h and the ring 2π²Rr², so
+/// the cut is 2π²Rr² − X, the join 2π²Rr² + S − X and the intersect X.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed forms, not ops computing geometry
+fn a_ring_less_a_cut_down_tube_that_starts_a_hair_before_the_meridian_it_touches() {
+    all_fixes();
+    let (big, small, h) = (16.006, 3.322, 18.432);
+    let removed = 54.98074167903;
+    let ring = 2.0 * PI * PI * big * small * small;
+    let third = small / 3.0;
+    let piece = (small * small * (1.0f64 / 3.0).acos()
+        - third * (small * small - third * third).sqrt())
+        * h;
+    for (op, want) in [
+        (BooleanOp::Subtract, ring - removed),
+        (BooleanOp::Union, ring + piece - removed),
+        (BooleanOp::Intersect, removed),
+    ] {
+        let made = boolean(
+            smb_gz(include_bytes!("data/issue_42263_ring.smb.gz")),
+            smb_gz(include_bytes!("data/issue_42263_tube.smb.gz")),
+            op,
+        )
+        .unwrap_or_else(|e| panic!("{op:?}: {e}"))
+        .unwrap();
+        let report = made.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{op:?}: {}", report.text);
+        assert_eq!(made.solid_count().unwrap(), 1, "{op:?}");
+        let v = made.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= 1e-9 * ring,
+            "{op:?}: volume {v}, want {want}"
+        );
+    }
+}
+
 /// Two 2° wedges of a ring (radii 4 to 10, 4 high) grooved by a whole turn of a torus (radii
 /// 7 and 1, its centre circle in the top face), the second the first's mirror image in the
 /// plane at 2°, both through their records: they meet in that plane only, and their union is

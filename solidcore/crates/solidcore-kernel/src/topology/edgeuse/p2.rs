@@ -11,6 +11,7 @@
 //! | [`is_tangent_sector`]                  | `SmEdgeuse::IsTangentSector`                     |
 //! | [`evaluate_binormal_step_off`], [`StepOffOptions`], [`BinormalEval`] | `SmEdgeuse::EvaluateBinormalStepOff` |
 //! | [`evaluate_binormal_step_off_into`]   | `SmEdgeuse::EvaluateBinormalStepOff` (out-params in place) |
+//! | [`evaluate_binormal_step_reached_into`] | `SmEdgeuse::EvaluateBinormalStepOff` (out-params in place; an unreached step leaves the face) |
 //! | [`is_convex_radial_sector`]            | `SmEdgeuse::IsConvexRadialSector`                |
 //! | [`rebuild_uv_trim_curve`]              | `SmEdgeuse::RebuildUVTrimCurve`                  |
 //! | [`check_and_set_uv_trim_curve`], [`CheckAndSetUvTrimCurve`] | `SmEdgeuse::CheckAndSetUVTrimCurve` |
@@ -40,6 +41,11 @@
 //!   curve is not good enough) with `rbTrimReplaced`. Its returned status (that of the
 //!   first sampled distance measurement) is the `Err` returned after the old curve is
 //!   restored.
+//! - **An unreached step** (not upstream, [`evaluate_binormal_step_reached_into`]). Where the
+//!   local solve does not converge, `EvaluateBinormalStepOff` takes its guess, clamped to the
+//!   face's UV domain, as the step-off point. The radial sector classification reads how far
+//!   two faces' step-off points are apart, and a guess is no point at the step: it asks for the
+//!   step to fail as one that leaves the face instead.
 //! - **Ignored statuses.** `IsTangentSector` ignores (`SE`) the statuses of
 //!   `EvaluateBinormal` and `Unitize`. A failed `Unitize` stores `(0, 0, 1)`
 //!   ([`Vec3::unitize_or_z`]), as upstream. A failed `EvaluateBinormal` leaves its
@@ -353,7 +359,51 @@ pub fn evaluate_binormal_step_off_into<'a>(
     options: &StepOffOptions,
     out: &mut BinormalEval,
 ) -> Result<()> {
-    match step_off_into(k, b.into(), eu, parameter, step_off_distance, options, out)? {
+    match step_off_into(
+        k,
+        b.into(),
+        eu,
+        parameter,
+        step_off_distance,
+        options,
+        false,
+        out,
+    )? {
+        Some(left_face) => Err(left_face),
+        None => Ok(()),
+    }
+}
+
+/// [`evaluate_binormal_step_off_into`] where a step the solve does not reach has left the face
+/// (not upstream). The step is the face's point at the step distance from the centre, in the
+/// plane through it square to the tangent. Where the local solve finds none within the face's
+/// UV domain, upstream takes the guess, clamped to that domain, as good enough: a point of the
+/// face elsewhere, at no step from the edge. Two faces' guesses are clamped to two domains, so
+/// the distance between them measures no parting.
+///
+/// # Errors
+///
+/// As [`evaluate_binormal_step_off_into`], and `SM_ERR` ([`TopologyFailure::SteppedOffFace`])
+/// for a step the solve does not reach.
+pub fn evaluate_binormal_step_reached_into<'a>(
+    k: &Kernel,
+    b: impl Into<BrepEdit<'a>>,
+    eu: EdgeuseId,
+    parameter: f64,
+    step_off_distance: f64,
+    options: &StepOffOptions,
+    out: &mut BinormalEval,
+) -> Result<()> {
+    match step_off_into(
+        k,
+        b.into(),
+        eu,
+        parameter,
+        step_off_distance,
+        options,
+        true,
+        out,
+    )? {
         Some(left_face) => Err(left_face),
         None => Ok(()),
     }
@@ -389,6 +439,7 @@ pub(crate) fn evaluate_binormal_step_off_or_left_face(
             parameter,
             step_off_distance,
             options,
+            false,
             &mut out,
         )? {
             Some(left_face) => Err(left_face),
@@ -398,7 +449,9 @@ pub(crate) fn evaluate_binormal_step_off_or_left_face(
 }
 
 // The body of `evaluate_binormal_step_off_into`. `Some`: the step leaves the face's UV
-// domain (the error the entry returns for it); `out` then holds the values at the edge.
+// domain (the error the entry returns for it), or with `reached` the solve does not reach it;
+// `out` then holds the values at the edge.
+#[allow(clippy::too_many_arguments)] // upstream's arguments and the unreached step's reading
 fn step_off_into(
     k: &Kernel,
     mut b: BrepEdit<'_>,
@@ -406,6 +459,7 @@ fn step_off_into(
     parameter: f64,
     step_off_distance: f64,
     options: &StepOffOptions,
+    reached: bool,
     out: &mut BinormalEval,
 ) -> Result<Option<SolidError>> {
     // evaluate binormal at the edge - set outputs for stepOffDistance = 0.0
@@ -522,7 +576,14 @@ fn step_off_into(
         sol.x.get(1).copied().unwrap_or(0.0),
     ];
 
-    // If we didn't converge just take the guess point as good enough.
+    // If we didn't converge just take the guess point as good enough; (not upstream) a caller
+    // that reads where the step lands has none
+    if !sol.found && reached {
+        return Ok(Some(SolidError::topology(
+            OP,
+            TopologyFailure::SteppedOffFace,
+        )));
+    }
     if !sol.found {
         let uv_pnt = uv_domain.clamp_point(uv_guess);
         solution_vector = [uv_pnt.x, uv_pnt.y];
@@ -1772,6 +1833,77 @@ mod tests {
         // as `false`, and `num_samples == 0` stays `true`.
         assert!(!is_convex_radial_sector(&k, &mut b, concave_eu, 3, false, 0.0).unwrap());
         assert!(is_convex_radial_sector(&k, &mut b, concave_eu, 0, true, 0.0).unwrap());
+    }
+
+    /// A step no point of the face lies at: from the seam of a cylinder of radius 1, the wall's
+    /// points in the plane square to the seam lie on the unit circle, at most 2 from the seam's
+    /// point, so none is 3 away and the solve does not converge. Upstream takes its guess,
+    /// clamped to the wall's domain, a point of the wall no step from the seam; where the step
+    /// is read ([`evaluate_binormal_step_reached_into`]) it has left the face. A step of 1, which
+    /// the wall reaches, lands 1 from the seam's point either way.
+    #[test]
+    fn a_step_the_solve_does_not_reach_leaves_the_face_where_it_is_read() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            1.0,
+            2.0,
+        )
+        .unwrap();
+        let blank = || BinormalEval {
+            point: Point3::UNDEF,
+            binormal: Vec3::UNDEF,
+            tangent: Vec3::UNDEF,
+            face_normal: Vec3::UNDEF,
+            uv: Point2::UNDEF,
+        };
+        let options = StepOffOptions::default();
+        // the seam: an edge all of whose uses lie on the wall
+        let seam = b
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                let on: Vec<_> = b
+                    .edge(e)
+                    .unwrap()
+                    .edgeuses
+                    .iter()
+                    .map(|&eu| face(&b, eu).unwrap())
+                    .collect();
+                on.first()
+                    .is_some_and(|f| f.is_some() && on.iter().all(|g| g == f))
+            })
+            .unwrap();
+        let t = b.edge(seam).unwrap().interval.evaluate(0.5);
+        let mut guessed = 0;
+        for eu in b.edge(seam).unwrap().edgeuses.clone() {
+            let mut at = blank();
+            evaluate_binormal_step_off_into(&k, &mut b, eu, t, 0.0, &options, &mut at).unwrap();
+            let mut far = blank();
+            let reached =
+                evaluate_binormal_step_reached_into(&k, &mut b, eu, t, 3.0, &options, &mut far)
+                    .unwrap_err();
+            let mut guess = blank();
+            match evaluate_binormal_step_off_into(&k, &mut b, eu, t, 3.0, &options, &mut guess) {
+                Ok(()) => {
+                    guessed += 1;
+                    assert_eq!(
+                        reached.topology_failure(),
+                        Some(&TopologyFailure::SteppedOffFace)
+                    );
+                    assert!((guess.point - at.point).length() <= 2.0 + 1e-9);
+                    let mut one = blank();
+                    evaluate_binormal_step_reached_into(&k, &mut b, eu, t, 1.0, &options, &mut one)
+                        .unwrap();
+                    assert!(((one.point - at.point).length() - 1.0).abs() < 1e-9);
+                }
+                // a step that lands past the wall's domain fails alike either way
+                Err(e) => assert_eq!(e.topology_failure(), reached.topology_failure()),
+            }
+        }
+        assert!(guessed > 0, "no use of the seam took a guess");
     }
 
     #[test]

@@ -14,7 +14,7 @@
 //! | [`radial_sector_of_curve_classify`], [`CurveSectorClass`] | `SmEdge::RadialSectorOfCurveClassify` |
 //! | [`edge_vertices`]                     | `SmEdge::GetVertices(SmTArray&, ULONG*)` (CO-PORTED, `topology.edge`) |
 //! | [`edge_faces`]                        | `SmEdge::GetFaces` (CO-PORTED, `topology.edge`) |
-//! | `evaluate_binormal_step_off` (private)| `SmEdgeuse::EvaluateBinormalStepOff` (`topology.edgeuse_p2`, [`evaluate_binormal_step_off_into`]) |
+//! | `evaluate_binormal_step_off` (private)| `SmEdgeuse::EvaluateBinormalStepOff` (`topology.edgeuse_p2`, [`evaluate_binormal_step_reached_into`]) |
 //!
 //! Deviations:
 //! - **Object model.** The methods are free functions taking the [`Brep`] and the
@@ -37,9 +37,13 @@
 //! - **Step-offs.** `SmEdgeuse::EvaluateBinormalStepOff` (unit `topology.edgeuse_p2`)
 //!   is called with the B-rep mutably (it may attach UV trim curves, as upstream's
 //!   `const_cast`s): both radial classifications take `&mut Brep`. Its out-params keep
-//!   the values a failing call leaves ([`evaluate_binormal_step_off_into`]), as
+//!   the values a failing call leaves ([`evaluate_binormal_step_reached_into`]), as
 //!   `RadialSectorClassify` reads them after a failed step-off; the step-off vectors
-//!   start at `SM_UNDEF_DOUBLE`, as upstream's default-constructed `SmVector3d`s.
+//!   start at `SM_UNDEF_DOUBLE`, as upstream's default-constructed `SmVector3d`s. (not
+//!   upstream) A step the step-off's solve does not reach has left the face
+//!   ([`evaluate_binormal_step_reached_into`]): upstream takes the guess, clamped to the face's
+//!   UV domain, a point at no step from the edge, and the distance between two faces' guesses
+//!   read as a parting where none was.
 //! - `pInsideFaceuses` of `RadialSectorClassify` is unused upstream and dropped; the
 //!   optional attribute filters of the co-ported `GetVertices` / `GetFaces` are not
 //!   ported (no caller here passes one).
@@ -94,7 +98,9 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::surface::p2::PLANE_TYPE;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::edgeuse::p2::{evaluate_binormal_step_off_into, BinormalEval, StepOffOptions};
+use crate::topology::edgeuse::p2::{
+    evaluate_binormal_step_reached_into, BinormalEval, StepOffOptions,
+};
 use crate::topology::{Brep, BrepEdit, EdgeId, EdgeuseId, FaceId, VertexId};
 
 /// The angle (10°, radians) every face at an edge must leave the classified face's binormal by
@@ -535,9 +541,9 @@ impl Default for StepOffVectors {
 
 /// `SmEdgeuse::EvaluateBinormalStepOff(param, dist, point, binormal, &tangent, NULL,
 /// center, plane_normal)`: writes the out-params in place (a failing call leaves what it
-/// wrote, [`evaluate_binormal_step_off_into`]) and returns its status. The face normal
+/// wrote, [`evaluate_binormal_step_reached_into`]) and returns its status. The face normal
 /// and UV outputs are not asked for (`NULL`); `bOKToMakeUVTrimCurve` is its default
-/// `TRUE`.
+/// `TRUE`. (not upstream) A step the solve does not reach fails as one that leaves the face.
 fn evaluate_binormal_step_off(
     k: &Kernel,
     brep: BrepEdit<'_>,
@@ -560,8 +566,15 @@ fn evaluate_binormal_step_off(
         plane_normal,
         ok_to_make_uv_trim_curve: true,
     };
-    let r =
-        evaluate_binormal_step_off_into(k, brep, eu, param, step_off_distance, &options, &mut eval);
+    let r = evaluate_binormal_step_reached_into(
+        k,
+        brep,
+        eu,
+        param,
+        step_off_distance,
+        &options,
+        &mut eval,
+    );
     out.point = eval.point;
     out.binormal = eval.binormal;
     out.tangent = eval.tangent;
