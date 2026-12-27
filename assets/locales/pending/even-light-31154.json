@@ -2,7 +2,7 @@
   "en": {
     "prefs.viewport_look_even": "Even light",
     "prefs.viewport_even_light": "Brightness",
-    "prefs.viewport_look_even_help": "Even light: light from three sides that turns with the view, so no face goes dark or white however the model is turned. Every face shows its plain colour, and Ambient occlusion is turned off"
+    "prefs.viewport_look_even_help": "Even light: light from three sides that turns with the view, so no face goes dark or white however the model is turned. Every face shows its plain color, and Ambient occlusion is turned off"
   },
   "ar": {
     "prefs.viewport_look_even": "إضاءة متساوية",
