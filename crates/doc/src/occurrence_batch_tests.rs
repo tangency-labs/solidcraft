@@ -399,6 +399,68 @@ fn copies_stay_where_they_stand_once_their_original_is_gone() {
     }
 }
 
+/// A pattern can copy a copy that another pattern placed, named in its `seeds` (an edit of the
+/// feature can put it there): it follows that copy when the other pattern's spacing changes, also in the
+/// design saved and opened, as before #41887.
+#[test]
+fn a_pattern_follows_the_copy_another_pattern_placed() {
+    row_and_column_from_its_copy();
+}
+
+/// #41887: a pattern that names its own copy, or a copy made from one of its own, copies nothing: its
+/// copies stay.
+#[test]
+fn a_pattern_told_to_copy_its_own_copy_leaves_its_copies_where_they_are() {
+    let (doc, row, first_copy, over) = row_and_column_from_its_copy();
+    for seed in [first_copy, over] {
+        let mut turned = doc.clone();
+        if let Some(FeatureKind::Pattern { seeds, .. }) = turned.feature_mut(row).map(|f| &mut f.kind) {
+            *seeds = vec![seed];
+        }
+        let before = turned.occurrences.clone();
+        for _ in 0..3 {
+            crate::reconcile_component_patterns(&mut turned, &ModelState::default()).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(turned.occurrences, before, "seed {seed}");
+        }
+    }
+}
+
+/// A row of three along X and a pattern along Y of the row's first copy, checked to follow it as the
+/// row's spacing changes: the design, the row, its first copy and the copy above that one.
+fn row_and_column_from_its_copy() -> (Document, u64, u64, u64) {
+    let place = |doc: &mut Document| crate::reconcile_component_patterns(doc, &ModelState::default()).unwrap_or_else(|e| panic!("{e}"));
+    let at = |doc: &Document, id: u64| doc.occurrences.iter().find(|o| o.id == id).map(|o| [o.transform[3][0], o.transform[3][1]]);
+    let made = |doc: &Document, id: u64| match doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
+        _ => Vec::new(),
+    };
+    let mut doc = component_pattern(1, 3);
+    let row = doc.features[0].id;
+    let mut kind = doc.features[0].kind.clone();
+    if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { dir1, count1, .. }, .. } = &mut kind {
+        (*dir1, *count1) = (Dir(cad_values::Vec3::Y), "2".into());
+    }
+    let column = doc.add_feature(kind, Some("Column")).unwrap_or_else(|e| panic!("{e}"));
+    place(&mut doc);
+    let (first_copy, over) = (made(&doc, row)[0], made(&doc, column)[0]);
+    assert_eq!(at(&doc, over), Some([0.0, 10.0]));
+    if let Some(FeatureKind::Pattern { seeds, .. }) = doc.feature_mut(column).map(|f| &mut f.kind) {
+        *seeds = vec![first_copy];
+    }
+    for (spacing, x) in [("10", 10.0), ("25", 25.0)] {
+        if let Some(FeatureKind::Pattern { pattern: PatternKind::Rectangular { spacing1, .. }, .. }) = doc.feature_mut(row).map(|f| &mut f.kind) {
+            *spacing1 = spacing.into();
+        }
+        for _ in 0..2 {
+            assert!(place(&mut doc).is_empty());
+            assert_eq!((at(&doc, first_copy), at(&doc, over)), (Some([x, 0.0]), Some([x, 10.0])));
+        }
+        assert_eq!(doc.pattern_occurrence_seeds().get(&over), Some(&first_copy));
+        doc = Document::from_json(&doc.to_json()).unwrap_or_else(|e| panic!("{e}"));
+    }
+    (doc, row, first_copy, over)
+}
+
 /// #41887: a pattern of two components that lost the original of one keeps placing the other while
 /// the number of copies stays.
 #[test]
