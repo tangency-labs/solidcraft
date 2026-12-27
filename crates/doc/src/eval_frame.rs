@@ -1877,9 +1877,9 @@ fn fit_reach(segments: &[(String, Vec3, Vec3)], regions: &[Region2], placed: &dy
     // farther off is no joint this end makes.
     let off = |k: &usize| {
         let (_, c, d) = segments.get(*k)?;
-        let along = (*d - *c).normalized()?;
-        let square = |q: &Vec2| (placed(*k, *c).to_world(*q) - *c).cross(along).len();
-        corners.iter().map(square).reduce(f64::max)
+        let plane = placed(*k, *c);
+        let section: Vec<Vec3> = corners.iter().map(|q| plane.to_world(*q)).collect();
+        Some(cad_geom::passing::stands_off((*c, *d - *c), &section))
     };
     let cap = f.against.iter().filter_map(off).fold(length, f64::max);
     if reach.is_finite() { reach.clamp(0.0, cap) } else { 0.0 }

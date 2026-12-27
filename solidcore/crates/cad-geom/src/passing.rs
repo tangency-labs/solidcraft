@@ -39,6 +39,17 @@ pub fn within_width((p, d): (Vec3, Vec3), section: &[Vec3], other: Vec3, tol: f6
     section.iter().any(|q| at(q) <= tol) && section.iter().any(|q| at(q) >= -tol)
 }
 
+/// How far a member's section, given by its corners, reaches from the line it runs along, from `p`
+/// along `d`: 0 for a line with no direction.
+#[must_use]
+pub fn stands_off((p, d): (Vec3, Vec3), section: &[Vec3]) -> f64 {
+    let Some(d) = d.normalized() else { return 0.0 };
+    section
+        .iter()
+        .map(|q| (*q - p).cross(d).len())
+        .fold(0.0, f64::max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +90,12 @@ mod tests {
         assert!(!holds(21.0, Vec3::X));
         assert!(!holds(-21.0, Vec3::new(1.0, 1.0, 0.0)));
         assert!(holds(21.0, Vec3::Y), "parallel");
+    }
+
+    #[test]
+    fn a_section_stands_off_its_line_by_its_farthest_corner() {
+        let section = square(Vec3::new(10.0, 500.0, 20.0), Vec3::X, Vec3::Z);
+        assert_eq!(stands_off((Vec3::ZERO, Vec3::Y * 7.0), &section), 50.0);
+        assert_eq!(stands_off((Vec3::ZERO, Vec3::ZERO), &section), 0.0);
     }
 }
