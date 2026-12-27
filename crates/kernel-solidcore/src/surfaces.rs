@@ -222,9 +222,10 @@ impl Parts {
         Ok(at)
     }
 
-    /// The faces in shells, shells in the order of their first face, each shell's faces in part
-    /// order: faces joined by an edge are in one shell, and so are sheets (faces joined by edges,
-    /// one of them an edge of one face) that share a vertex. That is the kernel's shell: its walk
+    /// The faces in shells, shells in the order of their first face, each shell's faces sheet by
+    /// sheet (the sheets in the order of their first face, each sheet's faces in part order):
+    /// faces joined by an edge are in one shell, and so are sheets (faces joined by edges, one of
+    /// them an edge of one face) that share a vertex. That is the kernel's shell: its walk
     /// over a shell passes through every use of a vertex, so sheets sewn where they only meet at a
     /// point, or a third sheet held by the two ends of an edge two others share, are one shell.
     /// Split by edges alone, their record gave two shells the same vertices, which the kernel
@@ -244,7 +245,9 @@ impl Parts {
     }
 
     /// The faces in the sets their shared edges join, and with `vertices` the sets that are
-    /// sheets joined where they share a vertex too: [`Parts::shells`], [`Parts::sheets`].
+    /// sheets joined where they share a vertex too, each set's faces sheet by sheet:
+    /// [`Parts::shells`], [`Parts::sheets`]. Listed so, a shell of sheets joined at a vertex
+    /// numbers its faces as the sheets were numbered when each was a shell of its own.
     fn joined_through(&self, vertices: bool) -> Result<Vec<Vec<usize>>> {
         let n = self.faces.len();
         let mut root: Vec<usize> = (0..n).collect();
@@ -274,6 +277,8 @@ impl Parts {
                 }
             }
         }
+        // Each face's sheet by its first face (a set's root is its least face).
+        let sheet_of: Vec<usize> = (0..n).map(|fi| find(&root, fi)).collect();
         if vertices {
             // The sets that are sheets: an edge of theirs bounds one face.
             let mut sheet = vec![false; n];
@@ -309,6 +314,10 @@ impl Parts {
             if let Some(list) = shells.get_mut(s) {
                 list.push(fi);
             }
+        }
+        // Sheet by sheet: a stable sort keeps each sheet's faces in part order.
+        for list in &mut shells {
+            list.sort_by_key(|fi| sheet_of.get(*fi).copied().unwrap_or(*fi));
         }
         Ok(shells)
     }
