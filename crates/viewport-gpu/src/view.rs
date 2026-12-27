@@ -8170,6 +8170,7 @@ mod tests {
     /// in the middle of the picture as far off it. Skipped without a GPU.
     #[test]
     fn the_even_light_is_the_same_wherever_the_view_stands_in_the_picture() {
+        use super::*;
         let scene = || {
             let mut b = BlockBuilder::default();
             b.triangle([[-90.0, -90.0, 0.0], [90.0, -90.0, 0.0], [0.0, 90.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
