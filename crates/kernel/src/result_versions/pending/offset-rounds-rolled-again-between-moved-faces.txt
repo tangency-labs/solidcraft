@@ -1,0 +1,1 @@
+offset: a round picked with both faces it rolls on is rolled again at its new radius where moving it as a face is refused, so an outside Shell of a post with a rounded foot builds (#40886)
