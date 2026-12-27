@@ -181,7 +181,8 @@ mod smlib {
         };
         let passes = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
         let integrates = |r: &Result<Option<Body>>| passes(r) && r.as_ref().map_or(true, |made| made.as_ref().is_none_or(integrates));
-        // the pole's second try is part of every way the operation is made, a turned ball's too
+        // the pole's second try is part of the first way the operation is made; a later one, a turned ball's
+        // too, reads the pole so from the start
         let attempt = |turn| solidcore_ops::session::settling_poles(|| contacts(turn), integrates);
         let mut refused = None;
         if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
@@ -475,11 +476,15 @@ mod smlib {
         matches!(e, KernelError::Stopped(_)) || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
     }
 
-    /// [`boolean`] with the contacts read as this thread's calls read them and whole balls
-    /// [`turned`] by `turn`, tried again where two edges that cross by a hair may need it
-    /// ([`solidcore_ops::session::settling_short_lines`], #29806).
+    /// [`boolean`] with the contacts read as this thread's calls read them, tried again where two
+    /// edges that cross by a hair may need it
+    /// ([`solidcore_ops::session::settling_short_lines`], #29806), or once with whole balls
+    /// [`turned`] by `turn`: a turned ball's try starts no other.
     pub(crate) fn boolean_as_read(a: &Body, b: &Body, op: BoolOp, turn: Option<BallTurn>) -> Result<Option<Body>> {
-        solidcore_ops::session::settling_short_lines(|| boolean_once(a, b, op, turn), |r| stands(r.as_ref().map(Option::as_ref)))
+        if turn.is_some() {
+            return boolean_once(a, b, op, turn);
+        }
+        solidcore_ops::session::settling_short_lines(|| boolean_once(a, b, op, None), |r| stands(r.as_ref().map(Option::as_ref)))
     }
 
     /// One try of [`boolean_as_read`].
@@ -632,10 +637,13 @@ mod smlib {
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 
-    /// [`union_all`] with the contacts read as this thread's calls read them and whole balls
-    /// [`turned`] by `turn`, tried again as [`boolean_as_read`] is.
+    /// [`union_all`] with the contacts read as this thread's calls read them, tried again, or with
+    /// whole balls [`turned`] by `turn` once, as [`boolean_as_read`] is.
     fn union_all_as_read(bodies: &[&Body], turn: Option<BallTurn>) -> Result<Body> {
-        solidcore_ops::session::settling_short_lines(|| union_all_once(bodies, turn), |r| stands(r.as_ref().map(Some)))
+        if turn.is_some() {
+            return union_all_once(bodies, turn);
+        }
+        solidcore_ops::session::settling_short_lines(|| union_all_once(bodies, None), |r| stands(r.as_ref().map(Some)))
     }
 
     /// One try of [`union_all_as_read`].

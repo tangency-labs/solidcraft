@@ -809,7 +809,8 @@ pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) 
 /// the ball is the same body with its poles and seam elsewhere. An operation that stands as the
 /// ball lies is never made again, so what built keeps its faces and edges. Where no turn helps it
 /// is `first`, with its failure's words and code for [`take_failure_detail`] and
-/// [`take_failure_code`].
+/// [`take_failure_code`]. A try with the ball turned does not start the second tries of
+/// [`settling_poles`] and [`settling_splits`] ([`trying_again`]).
 ///
 /// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_turned_balls<T>(
@@ -822,7 +823,7 @@ pub fn settling_turned_balls<T>(
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     for turn in BallTurn::ALL {
-        let answer = attempt(turn);
+        let answer = trying_again(|| attempt(turn));
         if stands(&answer) {
             return answer;
         }

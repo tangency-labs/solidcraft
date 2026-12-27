@@ -1807,3 +1807,22 @@ fn a_whole_ball_is_turned_only_where_the_first_answer_does_not_stand() {
     let block = make_box([0.0; 3], [1.0; 3]).unwrap();
     assert!(turned_ball(&block, BallTurn::First).unwrap().is_none());
 }
+
+/// The tries with a ball turned are later tries: the second tries of [`settling_poles`] and
+/// [`settling_splits`], which only an operation's first is given, do not start again inside them.
+#[test]
+fn a_try_with_a_ball_turned_starts_no_second_try_for_poles_or_splits() {
+    let again = || TRYING_AGAIN.with(Cell::get);
+    let mut later = Vec::new();
+    let stands = |made: &bool| *made;
+    assert!(!settling_turned_balls(
+        false,
+        |turn| {
+            later.push((turn, again()));
+            false
+        },
+        stands
+    ));
+    assert_eq!(later, BallTurn::ALL.map(|turn| (turn, true)));
+    assert!(!again());
+}
