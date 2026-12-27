@@ -7,6 +7,7 @@
 use std::f64::consts::PI;
 
 use cad_geom::det::DetMath as _;
+use cad_geom::vec_geom::Vec3Geom as _;
 use solidcore_record::brep::Surface;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 
@@ -354,7 +355,7 @@ fn end_net(b: &Body, last: bool) -> Vec<Vec3> {
 /// kernel's same-point tolerance.
 fn one_end(a: &[Vec3], b: &[Vec3], what: &str) {
     assert_eq!(a.len(), b.len(), "{what}");
-    let off = a.iter().zip(b).map(|(p, q)| (*p - *q).len()).fold(0.0, f64::max);
+    let off = a.iter().zip(b).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
     assert!(off <= 1e-6, "{what}: {off}");
 }
 
@@ -512,7 +513,7 @@ fn a_loose_end_beside_a_short_side_still_meets_the_walls() {
         assert!(around.iter().all(|e| e.tolerance >= off), "{z}: an edge that claims less than the gap");
         let long = |e: &solidcore_record::brep::Edge| {
             let [p, q] = e.vertices.map(|v| Vec3::from(r.vertices[v as usize].point));
-            (p - q).len()
+            p.dist(q)
         };
         let short: Vec<f64> = r.edges.iter().map(long).filter(|l| *l < 1.0).collect();
         assert_eq!(short.len(), 2, "{z}: {short:?}");
