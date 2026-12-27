@@ -8095,7 +8095,8 @@ fn closed_ring_drawn_and_read() -> (Session, Session) {
         solidcraft_kernel::step_export(&[ring.as_ref()], "SolidCraft").unwrap()
     };
     let mut read = Session::default();
-    let import = json!({"feature": {"type": "import", "name": "Ring", "file": "ring.step", "body_names": ["Ring"], "step": step}});
+    // As a new STEP import is made: without the marker the closed shells are read as a solid, as 0.69.0 did.
+    let import = json!({"feature": {"type": "import", "name": "Ring", "file": "ring.step", "body_names": ["Ring"], "step": step, "closed_surface_models": true}});
     read.execute("timeline.add", &import).unwrap();
     (drawn, read)
 }
