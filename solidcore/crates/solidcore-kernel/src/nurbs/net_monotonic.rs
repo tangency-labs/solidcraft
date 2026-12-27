@@ -243,9 +243,6 @@ pub(crate) fn grid_non_monotonic(
     poles: Poles,
     seam_gap: f64,
 ) -> Result<bool> {
-    if row_size == 0 {
-        return Err(invalid("point grid row size is zero"));
-    }
     let at = |i: usize| -> Result<Point3> {
         points
             .get(i)
@@ -254,7 +251,9 @@ pub(crate) fn grid_non_monotonic(
     };
     let size = points.len();
     let col_cnt = row_size;
-    let row_cnt = size / row_size;
+    let row_cnt = size
+        .checked_div(row_size)
+        .ok_or_else(|| invalid("point grid row size is zero"))?;
     let monotonic_col = true;
     let mut monotonic_row = true;
 
