@@ -1035,6 +1035,61 @@ fn a_flanged_enclosure_s_near_coplanar_walls_merge_and_the_body_is_valid() {
     assert!(v.ok(), "{v:?}");
 }
 
+/// #13701: the flanged enclosure's rim, floor, one side wall and the gusset's side, drafted 2
+/// degrees along -x about the gusset's face x = 69 or the pocket's end wall x = 77. Both were refused
+/// once ("Bad Edge fails pE->ValidateGeometry"). Over x each drafted face moves by (xn - x) t,
+/// with xn the neutral plane and t = tan 2 degrees.
+///
+/// - The outline, 80 x 79 with corners of radius 3, has the area A and its middle at x = 40. The rim
+///   tilts over it: A (32.5 - (xn - 40) t). The flange adds 20 x 79 x 2.5.
+/// - The pocket stays 30 deep, as rim and floor tilt alike. About x = 69 its wall y = 76 moves with
+///   the gusset's side y = 68, so the gusset stays 8 x 8. About x = 77 its wall y = 3 moves and the
+///   gusset narrows.
+/// - The two pins, radius 2.5, stand at x = 31.11 and 59.05 and reach down to the tilted floor.
+///
+/// About x = 77 the floor, 2.5 thick, is at the underside where (77 - x) t = 2.5, at x = 5.409, and
+/// the pocket ends at x = 3. There it opens in a slot, which adds three edges and two vertices. 0.66.0
+/// still left the underside closed. It subtracted the pocket's wedge below the underside too,
+/// 7.658 mm3 that lie outside the body, and gave 38062.692 mm3.
+#[test]
+fn drafts_of_a_flanged_enclosure_have_their_closed_forms_and_open_the_floor() {
+    let t = 2.0_f64.to_radians().det_tan();
+    let outline = 80.0 * 79.0 - 9.0 * (4.0 - std::f64::consts::PI);
+    for (wall, neutral, counts, by_hand) in [
+        ([10.333333333333336, 76.0, 12.5], [69.0, 73.33333333333333, 7.5], [29, 72, 48], 40468.873946),
+        ([60.55555555555555, 3.0, 7.5], [77.0, 53.55555555555555, 7.500000000000001], [29, 75, 50], 38070.350252),
+    ] {
+        let mut s = replay(include_str!("../../../../examples/regressions/step_export_flanged_enclosure.json"));
+        let faces =
+            json!([[75.33333333333333, 73.33333333333333, 32.5], wall, [22.242280892049127, 18.989983911611844, 2.5], [71.66666666666666, 68, 7.5]]);
+        let plane = json!({"normal": [-1, 0, 0], "origin": neutral});
+        s.execute("solid.draft", &json!({"angle": "2 deg", "faces": faces, "neutral": plane})).unwrap();
+        let xn = neutral[0];
+        // the integral of (xn - x) t over x from a to b
+        let moved = |a: f64, b: f64| ((xn - a) * (xn - a) - (xn - b) * (xn - b)) * t / 2.0;
+        let mut want = outline * (32.5 - (xn - 40.0) * t) + 20.0 * 79.0 * 2.5;
+        want -= 30.0 * (73.0 * 74.0 + moved(3.0, 77.0));
+        want += 30.0 * if xn == 69.0 { 64.0 } else { 64.0 - moved(69.0, 77.0) };
+        want += std::f64::consts::PI * 6.25 * (6.0 + (2.0 * xn - 31.11 - 59.05) * t);
+        // the slot, as long as the floor would lie below the underside: 73 + u t wide and u t - 2.5
+        // deep at u = xn - x
+        let (from, to) = (2.5 / t, xn - 3.0);
+        if to > from {
+            let below = |u: f64| 73.0 * (u * u * t / 2.0 - 2.5 * u) + u * u * u * t * t / 3.0 - 2.5 * u * u * t / 2.0;
+            want += below(to) - below(from);
+        }
+        assert!((want - by_hand).abs() < 1e-6, "closed form {want}, not {by_hand}");
+        let state = s.model.state();
+        let body = &state.body("Unterteil").unwrap().body;
+        let m = solidcraft_kernel::measure(body).unwrap();
+        assert!((m.volume - want).abs() < 1e-9 * want, "about x = {xn}: {}, not {want}", m.volume);
+        assert_eq!([m.merged.faces, m.merged.edges, m.merged.vertices], counts, "about x = {xn}");
+        assert_eq!(m.shells, 1, "about x = {xn}");
+        let v = solidcraft_kernel::validity(body);
+        assert!(v.ok(), "about x = {xn}: {v:?}");
+    }
+}
+
 #[cfg(feature = "solidcore")]
 /// The body's STEP text, which reads back without warnings as one closed solid of the same
 /// volume and area, and the number of faces the file holds.
