@@ -712,19 +712,33 @@ fn mating_result<T>(r: Result<T>) -> Result<Option<T>> {
 }
 
 /// Not upstream (solidcraft#39735): whether `surfaces` are proved tangent, within `tangency`
-/// radians, all along `curve` over `over`, which they have in common. `false` where it is not proved, so for
-/// surfaces that cross anywhere along it.
+/// radians, all along `curve` over `over`, which they have in common and whose curves in their
+/// parameters are `uvs`. `false` where it is not proved, so for surfaces that cross anywhere along
+/// it. Nearly all do, and show it at the middle: the proof is worked out only for those that are
+/// tangent there.
 fn touch_along(
     k: &Kernel,
     curve: &Curve,
     over: Extent1d,
     surfaces: [&Surface; 2],
+    uvs: [&Curve; 2],
     tangency: f64,
 ) -> Result<bool> {
+    let limit = tangency.abs().min(PI / 2.0);
+    let middle = over.evaluate(0.5);
+    let mut normals = [Vec3::ZERO; 2];
+    for ((normal, surface), uv) in normals.iter_mut().zip(surfaces).zip(uvs) {
+        let p = uv.evaluate_point(k, middle)?;
+        let p = Point2::new(p.x, p.y);
+        *normal = surface.evaluate_normal(k, p, Side::Right, Side::Right)?;
+    }
+    let [n1, n2] = normals;
+    if n1.cross(n2).length() > det::sin(limit) {
+        return Ok(false);
+    }
     let Some(spline) = curve_b_spline(curve) else {
         return Ok(false);
     };
-    let limit = tangency.abs().min(PI / 2.0);
     let angle = seam_angle_enclosure(k, spline, over, surfaces, limit)?;
     Ok(angle.is_some_and(|angle| angle.upper <= limit))
 }
@@ -10777,9 +10791,11 @@ impl OffsetGeometryCreation {
 
         // (not upstream, solidcraft#39735) where the insets of an inside edge's faces only touch
         // along the curve chosen, a shell refused with it is tried with the edge round
-        if let (false, Some((c3, _, _))) = (k.parted_edges.rounded(), &min_curve) {
-            if Self::closes_with_round(k, brep, executive, edgeuse, Some(other_edgeuse))?
-                && touch_along(k, curve_of(brep, *c3)?, trim_ivl, [&s1, other], tangency)?
+        if let (false, Some((c3, uv1, uv2))) = (k.parted_edges.rounded(), &min_curve) {
+            let uvs = [curve_of(brep, *uv1)?, curve_of(brep, *uv2)?];
+            let curve = curve_of(brep, *c3)?;
+            if touch_along(k, curve, trim_ivl, [&s1, other], uvs, tangency)?
+                && Self::closes_with_round(k, brep, executive, edgeuse, Some(other_edgeuse))?
             {
                 k.parted_edges.note();
             }
@@ -11453,12 +11469,16 @@ impl OffsetGeometryCreation {
         let Some(ssi) = ignore_soft(made)? else {
             return Ok(false);
         };
-        for curve in &ssi.curves_3d {
+        let uvs = ssi.surface1_uv_curves.iter().zip(&ssi.surface2_uv_curves);
+        for (curve, uvs) in ssi.curves_3d.iter().zip(uvs) {
             if curve.is_degenerate(k, EFF_ZERO, None)? {
                 continue;
             }
-            let over = curve.natural_interval();
-            if !touch_along(k, curve, over, [&s1, &s2], self.tangency_tol_radians())? {
+            let (Some(uv1), Some(uv2)) = uvs else {
+                return Ok(false);
+            };
+            let (over, tangency) = (curve.natural_interval(), self.tangency_tol_radians());
+            if !touch_along(k, curve, over, [&s1, &s2], [uv1, uv2], tangency)? {
                 return Ok(false);
             }
         }
