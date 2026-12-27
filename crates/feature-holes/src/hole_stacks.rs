@@ -717,7 +717,7 @@ pub fn frame_axis(frame: &Frame) -> Option<(Vec3, Vec3)> {
 /// the tighter of the two holds. A face with no loops takes its domain. On a face held on a NURBS
 /// form the span is in the form's `v`, and the extent is the heights of its two ends along the
 /// label's axis ([`form_heights`]).
-fn frame_extent(f: &Face) -> Option<[f64; 2]> {
+pub fn frame_extent(f: &Face) -> Option<[f64; 2]> {
     let (d0, d1) = (f.domain[1][0], f.domain[1][1]);
     if !(d0.is_finite() && d1.is_finite() && d0 < d1) {
         return None;
