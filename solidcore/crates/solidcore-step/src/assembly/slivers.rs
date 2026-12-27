@@ -563,7 +563,9 @@ impl Assembly<'_> {
         // Each merged vertex's tolerance covers its representative's, and how far apart they lie.
         for (&v, &r) in &c.merged {
             let (Some(x), Some(y)) = (self.vertices.get(v as usize), self.vertices.get(r as usize)) else { continue };
-            let reach = x.tolerance + Vec3::from(x.point).dist(Vec3::from(y.point));
+            let apart = Vec3::from(x.point).dist(Vec3::from(y.point));
+            // The room over the gap stops at the largest tolerance a vertex may have.
+            let reach = (x.tolerance + apart).min(super::MAX_TOLERANCE.max(apart));
             if let Some(y) = self.vertices.get_mut(r as usize) {
                 y.tolerance = y.tolerance.max(reach);
             }

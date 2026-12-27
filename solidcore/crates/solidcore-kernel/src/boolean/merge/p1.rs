@@ -65,6 +65,10 @@
 //! transforms attempt all surviving operands before returning their first error. A
 //! callback that fails may already have mutated its operand; this does not promise
 //! transactionality within a transform.
+//! Not upstream (#39222): `boolean_post_process` also deletes a vertex loop that an edge
+//! removal left at a vertex the same face's edges run through
+//! (`topology::brep::p4::delete_redundant_vertex_loops`); upstream keeps it, and the check
+//! refuses the face, whose two loops share the vertex.
 //! Not upstream (#3090, WR-756): [`place_vertices_on_face_corners`] (after the boolean's
 //! cleanup, a vertex more than the intersection tolerance off one of its faces moves to the
 //! corner its faces define, within half its tolerance and only when that cures the gap).
@@ -274,7 +278,9 @@ pub fn finish_face_coincidence(
 /// only when their surfaces are. Plane, cone (a cylinder is a cone of semi-angle 0),
 /// sphere and torus pairs are decided from their definitions within the larger face
 /// tolerance ([`crate::surface::surface::p2::Surface::same_analytic_surface`]), two planes and every other kind keep
-/// the sector's answer.
+/// the sector's answer. A plane and a cylinder that stay together only along a strip keep it too,
+/// unless the operation is done again with such pairs apart
+/// ([`crate::kernel::ContactReadings::along_all_over`], tangency-labs/solidcraft#41541).
 ///
 /// # Errors
 ///
@@ -297,6 +303,16 @@ pub fn faces_coincide(
     // The larger face tolerance, and the two faces together: where the surfaces must agree.
     let (tol, region) =
         crate::query::face::p1::surface_comparison_extent(k, brep, face, other, other_face)?;
+    // A flat side a hair inside a bore stays by its wall along a strip only.
+    let along = crate::boolean::wall_strips::plane_lies_along_wall(
+        k,
+        (brep, face),
+        (other, other_face),
+        tol,
+    )?;
+    if along == Some(false) {
+        return Ok(k.contact_readings().coincides_in_part());
+    }
     // Two quadrics of one kind part where the sector cannot see: decided from their
     // definitions. The sector decides the rest: two planes (their gap is what its step-off
     // measures), two different kinds (tangent, they can stay within the tolerance over a
@@ -462,9 +478,9 @@ pub(crate) fn recheck_wrong_void_region(
         };
         let Some(Some(eu_id)) = ignore_failure(edge::find_radial_sector_at_edge(
             k,
-            brep,
+            (&mut *brep).into(),
             mate,
-            Some(&mut *other),
+            Some((&mut *other).into()),
             other_eu,
             OrientType::Same,
         ))?
@@ -722,6 +738,39 @@ fn find_brep_region_of_other_face_inner(
         })
     };
     let mut fallback: Option<RegionId> = None;
+    // Where `other_face` is a proved shallow strip, band or skew-cylinder lens of a wall of
+    // `brep`, classify its witness point against `brep` (matching `strip_region` in
+    // `merge/p4.rs`) so kept strips/lenses copied into `brep` find their region even when
+    // every mated edge is near-tangent and within tolerance.
+    if let Some(other_face) = eu::faceuse_face(other, other_faceuse)? {
+        if let Some(witness) =
+            crate::boolean::wall_strips::strip_witness(k, other, other_face, brep)?
+        {
+            let mut region = witness.region;
+            if region.is_none() {
+                let query = BrepQuery::of_brep(brep);
+                let located = ignore_failure(classify_point_editing_disabled(
+                    k,
+                    &query,
+                    brep,
+                    witness.point,
+                    crate::math::EFF_ZERO,
+                    true,
+                ))?;
+                if let Some(pc) = located.filter(|c| c.point_class() == PointClassType::Region) {
+                    if let Some(EntityRef::Region(r)) = pc.object() {
+                        region = Some(r);
+                    }
+                }
+            }
+            if let Some(r) = region {
+                if is_eligible(brep, r)? {
+                    return Ok(Some(r));
+                }
+                fallback.get_or_insert(r);
+            }
+        }
+    }
     // On the constrained path, check every mated edge whose faces leave the edge at a clear
     // angle (>= 10 deg, read at the edge alone) before stepping off any near-tangent edge. A
     // short edge in a grazing tangency neck narrower than the edge tolerance can otherwise
@@ -743,9 +792,9 @@ fn find_brep_region_of_other_face_inner(
             };
             let Some(Some(eu_id)) = ignore_failure(edge::find_radial_sector_at_edge(
                 k,
-                brep,
+                (&mut *brep).into(),
                 mate,
-                Some(&mut *other),
+                Some((&mut *other).into()),
                 other_eu,
                 OrientType::Same,
             ))?
@@ -1368,6 +1417,23 @@ pub fn boolean_post_process_with_notifications(
             }
             continue;
         }
+        // Not upstream (#39222): the last of a chain of removed edges leaves its end behind as
+        // a vertex loop, also where the merged face's own boundary runs through that vertex (a
+        // notch whose tip ends on the block's bottom edge, in the plane of the cut's wall). The
+        // face would have two loops sharing the vertex, which no valid face has.
+        match notifications.as_deref_mut() {
+            Some(env) => {
+                p4::delete_redundant_vertex_loops(
+                    k,
+                    brep,
+                    &mut p4::DeleteEnv::from_notify(env),
+                    v,
+                )?;
+            }
+            None => {
+                p4::with_local_env(|env| p4::delete_redundant_vertex_loops(k, brep, env, v))?;
+            }
+        }
         if vertex::is_topological_vertex(k, brep, v)? {
             let editing = brep.editing_enabled();
             // The owners of the two edges' curves: the survivor's joined curve is owned
@@ -1916,6 +1982,15 @@ pub struct TemporaryBrepTransform {
 }
 
 impl TemporaryBrepTransform {
+    /// Magnitude of the world-coordinate origin shift applied to the operands, or `0.0`
+    /// when no shift was applied.
+    #[must_use]
+    pub fn shift_scale(&self) -> f64 {
+        self.inverse
+            .as_ref()
+            .map_or(0.0, |xfm| xfm.origin().max_dimension())
+    }
+
     /// The inverse placement that maps points from the temporarily shifted frame back to the
     /// caller's model frame, if a shift was applied.
     #[must_use]

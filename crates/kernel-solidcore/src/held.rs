@@ -685,6 +685,15 @@ mod tests {
         let (a, b) = (crate::measure_mass(&solid).unwrap(), crate::measure_mass(&held).unwrap());
         assert_eq!(a.volume.to_bits(), b.volume.to_bits());
         assert!(held.held_record_reads().is_some_and(|(made, _)| made));
+        let expected = solid.faces(0.01).unwrap();
+        let received = held.faces(0.01).unwrap();
+        assert_eq!((received.len(), held.edge_count(), held.vertex_count()), (6, 12, 8));
+        for (index, (got, want)) in received.iter().zip(&expected).enumerate() {
+            assert_eq!(got.index, index);
+            assert!((got.area - want.area).abs() < 1e-8, "{got:?} vs {want:?}");
+            assert!(got.centroid.dist(want.centroid) < 1e-8, "{got:?} vs {want:?}");
+            assert_eq!(got.plane_normal, want.plane_normal, "face {index}");
+        }
     }
 
     #[test]
@@ -713,6 +722,8 @@ mod tests {
             }
         }
         let held = Body::held(Arc::new(Refuses));
+        let faces = held.faces(0.01);
+        assert!(faces.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{faces:?}");
         // Deriving the contact reach needs a size. An unavailable record must
         // be reported on the first attempt as well as on later calls.
         for _ in 0..2 {
@@ -1185,6 +1196,82 @@ mod tests {
             assert_eq!(refusing.face_and_dist_at(p, 0.05).map(|(d, f)| (d.to_bits(), f)), want, "{p:?}: the record answers");
         }
         assert!(refusing.held_record_reads().is_some_and(|(made, _)| made), "the refusal had the record answer");
+    }
+
+    /// Many points measured together on a body another kernel holds are its kernel's answers,
+    /// asked once a point as [`Body::face_distances_near`] asks it (#28832 review): the same faces
+    /// and distances as each point's own call, and the same face a point lies on or lies within
+    /// reach of, with no record made. A point the kernel gives no answer for is measured on the
+    /// record with the others, in its place.
+    #[test]
+    fn a_held_bodys_faces_at_many_points_are_its_kernels_point_by_point() {
+        use cad_geom::det::DetMath;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        #[derive(Debug)]
+        struct Counted {
+            solid: Body,
+            asked: AtomicUsize,
+            /// The kernel answers no point further along x than this one: the record does.
+            answers_to: f64,
+        }
+        impl HeldBody for Counted {
+            fn backend(&self) -> BackendId {
+                BackendId("counted")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.solid.record().clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn tolerance(&self) -> Option<f64> {
+                Some(self.solid.tolerance())
+            }
+            fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel_api::topology::of_record(self.solid.record())))
+            }
+            fn face_distances(&self, point: [f64; 3], reach: f64) -> Option<Result<Vec<(u64, f64)>, BackendError>> {
+                self.asked.fetch_add(1, Relaxed);
+                if point[0] > self.answers_to {
+                    return None;
+                }
+                let near = self.solid.face_distances_near(Vec3::from(point), reach);
+                Some(near.map(|all| all.into_iter().map(|(f, d)| (f as u64, d)).collect()).map_err(BackendError::from))
+            }
+        }
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let drilled = crate::boolean(&block, &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        // On, near and off the hole's wall and its rims, then the block's corners, a side, just
+        // over its top and away from it.
+        let mut pts: Vec<Vec3> = (0..80)
+            .map(|k: i32| {
+                let (t, d) = (f64::from(k) / 80.0 * std::f64::consts::TAU, [0.0, 1e-9, 1e-4, 0.03, 0.5][k as usize % 5]);
+                Vec3::new(5.0 + (3.0 + d) * t.det_cos(), 5.0 + (3.0 + d) * t.det_sin(), 30.0 * f64::from(k % 7) / 6.0)
+            })
+            .collect();
+        pts.extend([Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0), Vec3::new(0.0, 15.0, 15.0), Vec3::new(5.0, 15.0, 30.01), Vec3::new(50.0, 50.0, 50.0)]);
+        let tol = 0.05;
+        // Every point answered by the kernel, then those past x = 5 by the record.
+        for answers_to in [f64::INFINITY, 5.0] {
+            let kernel = Arc::new(Counted { solid: drilled.clone(), asked: AtomicUsize::new(0), answers_to });
+            let held = Body::held(kernel.clone());
+            let one: Vec<Vec<(usize, f64)>> = pts.iter().map(|p| held.face_distances_near(*p, tol).unwrap()).collect();
+            assert_eq!(kernel.asked.load(Relaxed), pts.len(), "answers_to {answers_to}");
+            let all = held.face_distances_near_each(&pts, tol, |near| near).unwrap();
+            assert_eq!(kernel.asked.load(Relaxed), 2 * pts.len(), "answers_to {answers_to}: the kernel asked once a point");
+            assert_eq!(all, one, "answers_to {answers_to}");
+            let at: Vec<Option<usize>> = pts.iter().map(|p| held.face_at_point(*p).unwrap()).collect();
+            let near: Vec<Option<(f64, usize)>> = pts.iter().map(|p| held.face_and_dist_at(*p, tol)).collect();
+            assert_eq!(held.faces_at_points(&pts).unwrap(), at, "answers_to {answers_to}");
+            assert_eq!(held.faces_and_dists_at(&pts, tol).unwrap(), near, "answers_to {answers_to}");
+            // Solidcore's own answers on the same shape.
+            assert_eq!(near, drilled.faces_and_dists_at(&pts, tol).unwrap(), "answers_to {answers_to}");
+            let (on, within) = (at.iter().flatten().count(), near.iter().flatten().count());
+            assert!(on > 20 && within > on && within < pts.len(), "answers_to {answers_to}: {on} on a face, {within} within reach");
+            let made = held.held_record_reads().is_some_and(|(made, _)| made);
+            assert_eq!(made, answers_to.is_finite(), "answers_to {answers_to}: {:?}", record_reads().sites);
+        }
     }
 
     /// A body another kernel holds is shown and picked from that kernel's own answers: its

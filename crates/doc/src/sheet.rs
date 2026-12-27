@@ -16,13 +16,14 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
+use crate::display_units::DecimalMarker;
 use crate::expr::{self, Kind, Value};
 use crate::{DocError, Document, Result};
 
 #[path = "sheet_face_names.rs"]
 mod face_names;
 pub use crate::sheet_surface_convert::bend_edge_names;
-pub(crate) use face_names::{FOLD_ROLE, FaceNamer, FaceRole, carried, carried_from, fold_cap_roles, ranked};
+pub(crate) use face_names::{FOLD_ROLE, FaceNamer, FaceRole, carried, carried_from, carried_joined, fold_cap_roles, ranked};
 
 /// The most work one sheet's flat may take (see [`FlatWork`]).
 const MAX_FLAT_WORK: usize = 500_000_000;
@@ -871,14 +872,46 @@ impl BendInfo {
     /// inner radius, times `scale` (a drawing's units per mm) with at most `digits` decimals. The
     /// one text a flat pattern's DXF and the folded sheet's bend notes both show.
     pub fn note(&self, display: AngleDisplay, scale: f64, digits: usize) -> String {
-        format!(
-            "B{} {} {}° R{}",
-            self.index,
-            if self.up { "UP" } else { "DOWN" },
-            compact_number(display.of(self.angle_deg), 3),
-            compact_number(self.radius * scale, digits)
-        )
+        self.note_in(display, scale, digits, &BendWords::default())
     }
+
+    /// [`BendInfo::note`] in a drawing's words and with its decimal mark: `B1 NACH OBEN 90° R2,5`.
+    pub fn note_in(&self, display: AngleDisplay, scale: f64, digits: usize, words: &BendWords) -> String {
+        let angle = compact_number(display.of(self.angle_deg), 3);
+        let radius = radius_text(self.radius * scale, digits);
+        let way = if self.up { &words.up } else { &words.down };
+        format!("B{} {way} {}° R{}", self.index, words.marker.written(&angle), words.marker.written(&radius))
+    }
+}
+
+/// The words a bend's note is written with, and its decimal mark: English and a point unless a
+/// drawing gives its own (#22084).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BendWords {
+    pub up: String,
+    pub down: String,
+    pub marker: DecimalMarker,
+}
+
+impl Default for BendWords {
+    fn default() -> Self {
+        BendWords { up: "UP".into(), down: "DOWN".into(), marker: DecimalMarker::Point }
+    }
+}
+
+/// A bend radius as a note shows it: at most `digits` decimals, but never `0` for a radius above
+/// zero: one that would round away (0.4 mm in a metre design) keeps two significant figures.
+fn radius_text(radius: f64, digits: usize) -> String {
+    let text = compact_number(radius, digits);
+    if text != "0" || !radius.is_finite() || radius <= 0.0 {
+        return text;
+    }
+    // 0.0004 shows its first figure at the fourth decimal; a second needs the fifth.
+    let mut decimals = digits;
+    while decimals < 20 && compact_number(radius, decimals) == "0" {
+        decimals += 1;
+    }
+    compact_number(radius, (decimals + 1).min(20))
 }
 
 /// A number as a note shows it: at most `digits` decimals, none when they are zeros (`90`, `2.5`).
@@ -1054,18 +1087,12 @@ pub fn sheet_edge_names(st: &crate::ModelState, pts: &[Vec3]) -> Vec<String> {
     sheet_edge_names_in(st, pts, |_| true)
 }
 
-/// Persistent names of free sheet edges at `pts`, restricted to `body` when named, else preferring
-/// sheets owned by `owner` before any subcomponent within `owner` (#25467). Sheets outside `owner`
-/// (hidden or inactive sibling/parent components) never match.
+/// Persistent names of the free edges at `pts` of the one sheet a feature on them works on: the
+/// `body` named, else the sheet the first of them is found on (see [`crate::eval::edge_sheet`]).
+/// Empty where that is none, or not one.
 pub fn sheet_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body: &Option<crate::BodyName>, owner: u64, pts: &[Vec3]) -> Vec<String> {
-    if let Some(name) = body {
-        return sheet_edge_names_in(st, pts, |s| &s.body == name);
-    }
-    let exact = sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.model_body_component(b) == owner));
-    if exact.iter().any(|n| !n.is_empty()) {
-        return exact;
-    }
-    sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.component_within(doc.model_body_component(b), owner)))
+    let found = pts.first().and_then(|p| crate::eval::edge_sheet(doc, st, body, *p, owner)).and_then(|i| st.surface_sheets.get(i));
+    sheet_edge_names_in(st, pts, |s| found.is_some_and(|sheet| sheet.body == s.body))
 }
 
 fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&crate::SurfaceSheet) -> bool) -> Vec<String> {
@@ -1458,6 +1485,38 @@ mod tests {
 
     /// The included angle is what a bend leaves between its sides: 180° less the bend angle, so a
     /// 90° bend reads the same both ways. The bend's other numbers do not enter.
+    #[test]
+    fn a_bend_note_never_rounds_a_real_radius_to_zero() {
+        let bend = |radius: f64| BendInfo {
+            index: 1,
+            angle_deg: 90.0,
+            radius,
+            up: true,
+            allowance: 0.0,
+            k_factor: None,
+            length: 100.0,
+            start: Vec2::ZERO,
+            end: Vec2::new(100.0, 0.0),
+        };
+        // 0.4 mm in a metre design, 0.004 mm in inches, and radii the decimals already show.
+        for (radius, scale, digits, text) in [
+            (0.4, 0.001, 3, "B1 UP 90° R0.0004"),
+            (0.1, 1.0 / 25.4, 4, "B1 UP 90° R0.0039"),
+            (2.5, 1.0, 3, "B1 UP 90° R2.5"),
+            (1.0, 1.0 / 25.4, 4, "B1 UP 90° R0.0394"),
+            (0.0, 0.001, 3, "B1 UP 90° R0"),
+        ] {
+            assert_eq!(bend(radius).note(AngleDisplay::Bend, scale, digits), text, "radius {radius} scale {scale}");
+        }
+        // The same in a German drawing's words (#22084): each radius has the drawing's decimal mark, a small one's too.
+        let german = BendWords { up: "NACH OBEN".into(), down: "NACH UNTEN".into(), marker: DecimalMarker::Comma };
+        for (radius, scale, digits, text) in
+            [(2.5, 1.0, 3, "B1 NACH OBEN 90° R2,5"), (1.0, 1.0 / 25.4, 4, "B1 NACH OBEN 90° R0,0394"), (0.4, 0.001, 3, "B1 NACH OBEN 90° R0,0004")]
+        {
+            assert_eq!(bend(radius).note_in(AngleDisplay::Bend, scale, digits, &german), text, "radius {radius} scale {scale}");
+        }
+    }
+
     #[test]
     fn the_included_angle_is_180_less_the_bend_angle() {
         // 180 − 58 = 122, 180 − 90 = 90, 180 − 120 = 60.

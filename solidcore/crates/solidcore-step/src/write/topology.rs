@@ -54,7 +54,7 @@ const SIMILAR: f64 = 1e-9;
 /// between the poles.
 const MERIDIAN_SAMPLES: usize = 8;
 
-fn unsupported(what: impl std::fmt::Display) -> String {
+pub(super) fn unsupported(what: impl std::fmt::Display) -> String {
     format!("not supported yet: STEP export of {what}")
 }
 
@@ -109,7 +109,7 @@ fn knots_of(full: &[f64]) -> (Vec<f64>, Vec<usize>) {
     (knots, mults)
 }
 
-fn degree(knots: &[f64], count: usize) -> R<usize> {
+pub(super) fn degree(knots: &[f64], count: usize) -> R<usize> {
     knots.len().checked_sub(count + 1).filter(|d| *d >= 1).ok_or_else(|| "a B-spline whose knots do not fit its points".to_string())
 }
 
@@ -145,7 +145,7 @@ fn rational(h: &[f64; 4]) -> R<(P3, f64)> {
 /// A record curve as the STEP curve, and the parameter shift `t_step - t_record` (non-zero only
 /// for an ellipse with `radii[0] < radii[1]`, which is turned a quarter turn about its normal so
 /// `semi_axis_1 >= semi_axis_2` while keeping its 3D points and direction).
-fn curve_with_shift(c: &BCurve, tolerance: f64) -> R<(Curve, f64)> {
+pub(super) fn curve_with_shift(c: &BCurve, tolerance: f64) -> R<(Curve, f64)> {
     Ok(match c {
         BCurve::Line { start, end } => {
             let d = sub(*end, *start);
@@ -441,6 +441,9 @@ pub struct Written {
     pub solids: Vec<u64>,
     /// The SHELL_BASED_SURFACE_MODEL of the open shells, if there are any.
     pub sheets: Option<u64>,
+    /// The SHELL_BASED_SURFACE_MODEL of the standalone closed void shells, if there are any
+    /// (kept separate from open shells so readers never split mixed models into solids).
+    pub closed_sheets: Option<u64>,
     /// The ADVANCED_FACE of each record face, in the record's face order (0 for a face no shell
     /// lists, which a valid record has none of).
     pub faces: Vec<u64>,
@@ -460,12 +463,14 @@ pub struct SolidShells {
 }
 
 /// How a record's shells make up exchange items: a solid per material region, in region order,
-/// and the open shells (sheets), in shell order. Wire and vertex shells, and material regions
-/// that meet across a shell, have no exchange form here and are refused.
+/// the open shells (sheets), and the closed shells whose bounded region is void rather than
+/// solid (closed surface bodies, #35269), each in shell order. Wire and vertex shells, and
+/// material regions that meet across a shell, have no exchange form here and are refused.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub solids: Vec<SolidShells>,
     pub sheets: Vec<u32>,
+    pub closed_sheets: Vec<u32>,
 }
 
 /// The record's [`Layout`].
@@ -478,12 +483,18 @@ pub fn layout(b: &Brep) -> R<Layout> {
         }
     }
     let mut out = Layout::default();
+    let mut void_used = vec![false; b.shells.len()];
     for region in b.regions.iter().skip(1).filter(|r| !r.void) {
         let (Some(&outer), inner) = (region.shells.first(), region.shells.get(1..).unwrap_or(&[])) else { continue };
         let mut voids = Vec::new();
         for &shell in inner {
             match outer_of.get(shell as usize).copied().flatten() {
-                Some(v) if b.regions.get(v).is_some_and(|r| r.void) => voids.push(shell),
+                Some(v) if b.regions.get(v).is_some_and(|r| r.void) => {
+                    if let Some(used) = void_used.get_mut(shell as usize) {
+                        *used = true;
+                    }
+                    voids.push(shell);
+                }
                 Some(_) => return Err(unsupported("material regions that meet across a shell")),
                 // An open shell inside the material: one of the sheets.
                 None => {}
@@ -493,8 +504,13 @@ pub fn layout(b: &Brep) -> R<Layout> {
     }
     for (si, shell) in b.shells.iter().enumerate() {
         match shell {
-            Shell::Faces { .. } if outer_of.get(si).copied().flatten().is_none() => out.sheets.push(index(si)?),
-            Shell::Faces { .. } => {}
+            Shell::Faces { .. } => match outer_of.get(si).copied().flatten() {
+                None => out.sheets.push(index(si)?),
+                Some(ri) if b.regions.get(ri).is_some_and(|r| r.void) && !void_used.get(si).copied().unwrap_or(false) => {
+                    out.closed_sheets.push(index(si)?);
+                }
+                Some(_) => {}
+            },
             Shell::Wire { .. } | Shell::Vertex { .. } => return Err(unsupported("wire and vertex shells")),
         }
     }
@@ -622,12 +638,19 @@ fn named_brep(
             w.g.w.add_distinct("BREP_WITH_VOIDS", &[item_name.clone(), r(shell), list(voids)])
         });
     }
-    let mut sheets = Vec::with_capacity(layout.sheets.len());
+    let mut open_sheets = Vec::new();
     for &si in &layout.sheets {
-        sheets.push(r(w.shell(si, false)?));
+        open_sheets.push(r(w.shell(si, false)?));
     }
-    if !sheets.is_empty() {
-        out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(sheets)]));
+    if !open_sheets.is_empty() {
+        out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name.clone(), list(open_sheets)]));
+    }
+    let mut closed_sheets = Vec::new();
+    for &si in &layout.closed_sheets {
+        closed_sheets.push(r(w.shell(si, true)?));
+    }
+    if !closed_sheets.is_empty() {
+        out.closed_sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(closed_sheets)]));
     }
     out.faces = w.faces.iter().map(|f| f.map_or(0, |(id, _)| id)).collect();
     out.edges = w.edges.iter().map(|e| e.unwrap_or(0)).collect();
@@ -803,7 +826,7 @@ impl BrepWriter<'_, '_, '_> {
             let surface = self.surface_id(*f)?;
             associated.push(r(self.g.pcurve(surface, in_uv)));
         }
-        Ok(self.g.surface_curve(kind, curve_3d, associated, PreferredRep::Curve3d))
+        Ok(self.g.surface_curve("", kind, curve_3d, associated, PreferredRep::Curve3d))
     }
 
     /// The vertex at a pole of the sphere `surface` when `loops`, all the loops of a face on it,
