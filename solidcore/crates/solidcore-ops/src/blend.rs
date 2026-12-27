@@ -4270,7 +4270,7 @@ fn blend_impl_tried(
         }
     };
     let turns = TurnsNoted::from_here();
-    let folds = FoldNoted::from_here();
+    let _folds = FoldNoted::from_here();
     let made = or_size_carried_past(|| match over() {
         Ok(Some(made)) => Ok(made),
         Err(e) => Err(e),
@@ -4406,7 +4406,7 @@ fn blend_impl_tried(
         }
         made => made,
     };
-    let made = folds.or_refused_for_room(made);
+    let made = FoldNoted::or_refused_for_room(made);
     let Err(Error::TooLarge {
         size: estimate,
         kind: fit,
@@ -11071,10 +11071,10 @@ impl FoldNoted {
         Ok(())
     }
 
-    /// `made`, what everything the blend tries made: a result refused as not valid, because its
+    /// `made`, what everything the blend under way tries made: a result refused as not valid, because its
     /// blend's net doubles back, is refused for want of room instead, so that a caller that fits
     /// the size looks for one that builds.
-    fn or_refused_for_room<T>(&self, made: Result<T>) -> Result<T> {
+    fn or_refused_for_room<T>(made: Result<T>) -> Result<T> {
         match made {
             Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
                 if FOLD_NOTED.with(std::cell::Cell::get) == Some(true) =>

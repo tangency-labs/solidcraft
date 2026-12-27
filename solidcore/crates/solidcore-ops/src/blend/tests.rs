@@ -756,7 +756,7 @@ fn a_folded_net_is_refused_for_room_only_after_the_looser_try() {
         FOLD_NOTED.with(|c| c.set(Some(!folds)));
         let tries = std::cell::Cell::new(0);
         {
-            let noted = FoldNoted::from_here();
+            let _noted = FoldNoted::from_here();
             let made = or_at_a_looser_tolerance(|| {
                 tries.set(tries.get() + 1);
                 FOLD_NOTED.with(|c| c.set(Some(folds)));
@@ -771,7 +771,7 @@ fn a_folded_net_is_refused_for_room_only_after_the_looser_try() {
                 (false, true) => Err(Error::NoRoom),
                 (false, false) => Err(invalid()),
             };
-            assert_eq!(noted.or_refused_for_room(made), want, "folds: {folds}");
+            assert_eq!(FoldNoted::or_refused_for_room(made), want, "folds: {folds}");
         }
         assert_eq!(tries.get(), 2, "folds: {folds}");
         // what the enclosing blend noted is back
