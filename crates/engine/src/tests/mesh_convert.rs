@@ -1543,7 +1543,7 @@ fn reconstruct_beside_a_kept_mesh_adds_a_body_for_every_part() {
     assert_no_errors(&s);
     let world = s.world_state().unwrap();
     for (name, at) in [("Mesh Solid", [19., 3.]), ("Mesh Solid (2)", [130., 0.])] {
-        let b = world.bodies.iter().find(|b| b.definition_name() == name).unwrap().body.mesh().bounds();
+        let b = world.bodies.iter().find(|b| b.definition_name() == name).unwrap().mesh().bounds();
         assert!((b.min.x - at[0]).abs() < 1e-6 && (b.min.y - at[1]).abs() < 1e-6, "{name}: {b:?}");
     }
 }
