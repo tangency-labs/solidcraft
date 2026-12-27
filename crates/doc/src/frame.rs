@@ -967,6 +967,15 @@ const GL5: [(f64, f64); 5] = [
 fn loop_moments(l: &Loop2) -> [f64; 6] {
     let mut m = [0.0; 6];
     for seg in &l.segs {
+        if let Seg2::Rational { .. } = seg {
+            // Weights far apart crowd the curve into slivers of its parameter that even pieces miss.
+            // One that does not settle has no figures, never wrong ones.
+            let share = cad_geom::profile::rational_moments(seg).unwrap_or([f64::NAN; 6]);
+            for (acc, v) in m.iter_mut().zip(share) {
+                *acc += v;
+            }
+            continue;
+        }
         let pieces = match seg {
             Seg2::Line { .. } => 1,
             _ => 16,

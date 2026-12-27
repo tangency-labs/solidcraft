@@ -1246,3 +1246,53 @@ fn joint_plate_checks_name_a_member_without_holes() {
     let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
     assert!(!checks.iter().any(|c| c.text.starts_with("No holes fit")), "{checks:?}");
 }
+
+/// The cubic (0, 0) (10, 14) (25, 18) (40, 0) with `weights`, closed by its chord.
+fn weighted_bow(weights: [f64; 4]) -> Region2 {
+    let ends = [Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0)];
+    let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+    p[..4].copy_from_slice(&[ends[0], Vec2::new(10.0, 14.0), Vec2::new(25.0, 18.0), ends[1]]);
+    let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+    w[..4].copy_from_slice(&weights);
+    let segs = vec![Seg2::Rational { n: 3, p, w }, Seg2::Line { a: ends[1], b: ends[0] }];
+    Region2 { outer: Loop2 { segs }, holes: Vec::new() }
+}
+
+/// Weights 1, r, r², r³ draw the plain cubic at another pace, so its figures stay however far
+/// apart they are.
+#[test]
+fn weights_that_only_change_the_pace_keep_a_sections_figures() {
+    let mut plain = weighted_bow([1.0; 4]);
+    let [p0, p1, p2, p3] = [(0.0, 0.0), (10.0, 14.0), (25.0, 18.0), (40.0, 0.0)].map(|(x, y)| Vec2::new(x, y));
+    plain.outer.segs[0] = Seg2::Cubic { p0, p1, p2, p3 };
+    let want = section(&plain);
+    for r in [2.0, 30.0, 1000.0] {
+        let got = section(&weighted_bow([1.0, r, r * r, r * r * r]));
+        close(got.area, want.area, "area");
+        close(got.centroid[0], want.centroid[0], "centroid x");
+        close(got.centroid[1], want.centroid[1], "centroid y");
+        close(got.ixx, want.ixx, "ixx");
+        close(got.iyy, want.iyy, "iyy");
+        assert!((got.ixy - want.ixy).abs() < 1e-10 * want.iyy, "ixy: got {}, want {}", got.ixy, want.ixy);
+    }
+}
+
+/// Heavy inner weights pull the curve to its control polygon and crowd it into the ends of its
+/// parameter. The figures are Green's integrals summed apart from this code, over 4000 parts
+/// graded towards both ends (1000 parts agree to 1e-10 of the largest).
+#[test]
+fn a_section_with_heavy_inner_weights_has_its_exact_figures() {
+    let cases = [
+        (100.0, [438.681358265, 19.7525154913, 6.77226108436, 8766.21249444, 33264.7175362, 57.2100342327]),
+        (1000.0, [443.996729973, 19.7560202002, 6.87157598093, 9160.23347256, 33565.0097415, 113.489432695]),
+    ];
+    for (r, [area, x, y, ixx, iyy, ixy]) in cases {
+        let got = section(&weighted_bow([1.0, r, r, 1.0]));
+        close(got.area, area, "area");
+        close(got.centroid[0], x, "centroid x");
+        close(got.centroid[1], y, "centroid y");
+        close(got.ixx, ixx, "ixx");
+        close(got.iyy, iyy, "iyy");
+        assert!((got.ixy - ixy).abs() < 1e-10 * iyy, "ixy: got {}, want {ixy}", got.ixy);
+    }
+}

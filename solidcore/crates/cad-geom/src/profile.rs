@@ -1734,6 +1734,29 @@ pub fn piece_integral(seg: &Seg2, scale: f64, f: impl Fn(&Seg2, f64) -> f64) -> 
     integrate_pieces(seg, scale, INTEGRAL_BUDGET, f)
 }
 
+/// A rational piece's share of its loop's boundary integrals (counter-clockwise positive): area,
+/// ∫x dA, ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA by Green's theorem, each settled as [`piece_integral`]
+/// does however far apart the weights are. `None` for another kind of segment, or where one does
+/// not settle.
+pub fn rational_moments(seg: &Seg2) -> Option<[f64; 6]> {
+    if !matches!(seg, Seg2::Rational { .. }) {
+        return None;
+    }
+    let r = reach(seg);
+    let term = |scale: f64, f: fn(Vec2, Vec2) -> f64| {
+        piece_integral(seg, scale, |s, t| f(s.point_at(t), s.derivative(t)))
+    };
+    let (r2, r3, r4) = (r * r, r * r * r, r * r * r * r);
+    Some([
+        term(r2, |p, d| p.x * d.y)?,
+        term(r3, |p, d| 0.5 * p.x * p.x * d.y)?,
+        term(r3, |p, d| -0.5 * p.y * p.y * d.x)?,
+        term(r4, |p, d| p.x * p.x * p.x * d.y / 3.0)?,
+        term(r4, |p, d| -p.y * p.y * p.y * d.x / 3.0)?,
+        term(r4, |p, d| 0.5 * p.x * p.x * p.y * d.y)?,
+    ])
+}
+
 /// ∫ f over rational piece `seg`, `f(piece, t)` an integrand that does not change when a piece's
 /// parameter is moved (a length's `|C′|`, an area term's `½ C × C′`), so it can be summed over
 /// parts of the curve, each in its own parameter. The parts are [`rational_piece::halves`]:
