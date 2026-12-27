@@ -27,6 +27,7 @@ pub use crate::data::BeadOutline;
 pub use crate::data::BeadPart;
 pub use crate::data::BeadSection;
 pub use crate::data::Bend;
+pub use crate::data::ConvertedEdge;
 pub use crate::data::Corner;
 pub use crate::data::CornerRelief;
 pub use crate::data::Cut;
