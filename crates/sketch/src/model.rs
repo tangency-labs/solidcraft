@@ -1487,7 +1487,7 @@ impl Sketch {
         if in_range(p) {
             Ok(p)
         } else if p.is_finite() {
-            Err(SketchError::Invalid(format!("the point {:?} is outside the range of a sketch (+-{MAX_COORD} mm)", [p.x, p.y])))
+            Err(SketchError::Invalid(format!("the point {:?} is outside the range of a sketch (±{MAX_COORD} mm)", [p.x, p.y])))
         } else {
             Err(SketchError::Invalid("a point of a sketch must have finite coordinates".into()))
         }
@@ -2648,11 +2648,18 @@ impl Sketch {
             v.extend(f.radii.iter().map(|(c, _)| n + c));
             v
         });
-        let edges = own.chain(groups).chain(self.constraints.iter().filter(|c| !c.driven).map(|c| {
-            let (mut v, curves) = c.kind.indices();
-            v.extend(curves.into_iter().flat_map(curve_nodes));
-            v
-        }));
+        let held_constraints = self.held_mask();
+        let edges = own.chain(groups).chain(
+            self.constraints
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| !c.driven && !held_constraints.as_ref().is_some_and(|h| h.get(*i).copied().unwrap_or(false)))
+                .map(|(_, c)| {
+                    let (mut v, curves) = c.kind.indices();
+                    v.extend(curves.into_iter().flat_map(curve_nodes));
+                    v
+                }),
+        );
         for e in edges {
             let mut join = e.iter().copied().filter(|&v| free(v));
             let first = if e.iter().any(|v| seed.get(*v).copied().unwrap_or(false)) { Some(held) } else { join.next() };
@@ -3204,7 +3211,7 @@ impl Sketch {
     /// sketch before that check, and a whole number such as `18446744073709551615` passes it.
     pub fn validate_point_positions(&self) -> Result<()> {
         match self.points.iter().find(|p| !in_range(p.pos)) {
-            Some(p) => Err(SketchError::Invalid(format!("point {} is outside the range of a sketch (+-{MAX_COORD} mm)", p.id))),
+            Some(p) => Err(SketchError::Invalid(format!("point {} is outside the range of a sketch (±{MAX_COORD} mm)", p.id))),
             None => Ok(()),
         }
     }
@@ -3366,6 +3373,7 @@ impl Sketch {
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);
+        self.prune_patterns();
     }
 
     /// Points held on one of the curves `which` exactly at one of its ends, and that end: a point
@@ -3545,6 +3553,7 @@ impl Sketch {
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);
+        self.prune_patterns();
     }
 
     /// Resolve a point reference: a point id (`origin`, `l1.end`, `p3`) or `<curve>.start|end|center`.

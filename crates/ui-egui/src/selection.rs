@@ -134,6 +134,8 @@ pub const OCCURRENCES: Accept = 131072;
 pub const CLOUD_POINTS: Accept = 262144;
 /// The place on a sketch curve where it is clicked, picked as a point of no body (#37017).
 pub const CURVE_PLACES: Accept = 524288;
+/// Cut faces of the section on show (#6620): no faces of a body, so only what measures takes them.
+pub const CUT_FACES: Accept = 1_048_576;
 /// What a 3D axis input takes (Revolve, Circular Pattern, Plane at Angle, Move's Rotate): an
 /// origin or construction axis, a straight sketch line, and an edge or face of the model that
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
@@ -358,6 +360,7 @@ impl SelInput {
             Hit::PointCloudPoint { cloud, index, point, .. } if a & CLOUD_POINTS != 0 => {
                 Some(Sel::PointCloudPoint { cloud: *cloud, index: *index, point: *point })
             }
+            Hit::CutFace { body, plane, point, .. } if a & CUT_FACES != 0 => Some(Sel::CutFace { body: body.clone(), plane: *plane, point: *point }),
             _ => None,
         }
     }
@@ -746,6 +749,7 @@ mod shared_geometry_baseline_tests {
             CONSTRUCTION_POINTS,
             SNAP_POINTS,
             CURVE_PLACES,
+            CUT_FACES,
         ];
         assert!(bits.iter().all(|b| b.count_ones() == 1));
         assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones() as usize, bits.len());
