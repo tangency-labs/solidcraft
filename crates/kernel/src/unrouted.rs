@@ -83,23 +83,26 @@ pub fn loft_sheet_space_with_rails_joined(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
+    united_knots: crate::UnitedKnots,
     steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit, homogeneous_spacing, steady)
+    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit, homogeneous_spacing, united_knots, steady)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_space_connected`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
 pub fn loft_sheet_space_connected(
     sections: &[SpaceLoftSection],
     joins: &[Vec<bool>],
     connectors: &[Vec<SpaceLoftPoint>],
     faced: bool,
     homogeneous_spacing: bool,
+    united_knots: crate::UnitedKnots,
     steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_space_connected(sections, joins, connectors, faced, homogeneous_spacing, steady)
+    solidcraft_kernel_solidcore::loft_sheet_space_connected(sections, joins, connectors, faced, homogeneous_spacing, united_knots, steady)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides`], marking the Loft operation's family used.
@@ -110,10 +113,11 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
+    united_knots: crate::UnitedKnots,
     steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing, steady)
+    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing, united_knots, steady)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_relimited`], marking the Loft operation's family used.
@@ -131,11 +135,22 @@ pub fn loft_sheet_square_ends(
     continuity: [crate::Continuity; 2],
     crown: [f64; 2],
     homogeneous_spacing: bool,
+    united_knots: crate::UnitedKnots,
     control_point_ends: bool,
     steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_square_ends(sections, joins, faced, continuity, crown, homogeneous_spacing, control_point_ends, steady)
+    solidcraft_kernel_solidcore::loft_sheet_square_ends(
+        sections,
+        joins,
+        faced,
+        continuity,
+        crown,
+        homogeneous_spacing,
+        united_knots,
+        control_point_ends,
+        steady,
+    )
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_join`], marking the Loft operation's family used.

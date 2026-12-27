@@ -4490,6 +4490,22 @@ pub enum FeatureKind {
         /// anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         measured_spacing: bool,
+        /// The sections' knots are united exactly, as designs saved before #34057 skinned them, so
+        /// their net and what was made on it (an Edit Face's field, which needs the net it was made
+        /// on to move a side) stay as they were (`format/pending/surface-loft-union-knots.rs`). Off
+        /// for a new surface loft and after an edit that changes its sections: each column of the
+        /// sections is then put on the knots its curves need within the kernel's approximation
+        /// tolerance. Kept between two of its sections (`keep_between`), a loft has the exact union
+        /// whatever this says: it is cut along the sections' lines on its walls.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        union_knots: bool,
+        /// The same for the columns of the sections with a rational curve (an arc, a conic) alone:
+        /// designs saved before #35142 united the knots of those exactly
+        /// (`format/pending/surface-loft-union-rational-knots.rs`). It says nothing more where
+        /// `union_knots` is on, and goes with it: off for a new surface loft and after an edit that
+        /// changes its sections.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        union_rational_knots: bool,
         /// Leave construction curves out of every planar section. A body's edges and a 3D wire
         /// are not construction. New features save it. Designs saved before have none, and still
         /// loft a construction curve that was picked in a section.

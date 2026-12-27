@@ -20,7 +20,7 @@ use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 
 use crate::{KernelError, Result};
 
-pub use solidcraft_kernel_api::op_values::{LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown};
+pub use solidcraft_kernel_api::op_values::{LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, UnitedKnots};
 
 /// An end as solidcore takes it: the angle in radians. The one place degrees become radians.
 fn leave_ops(leave: LoftLeave) -> OpsLeave {
@@ -73,6 +73,16 @@ pub(crate) fn leaves(shape: &LoftShape, reversed: bool) -> Result<[OpsLeave; 2]>
     }
     let [a, b] = shape.leave;
     Ok(if reversed { [leave_ops(b), leave_ops(a)] } else { [leave_ops(a), leave_ops(b)] })
+}
+
+/// Which columns of a sheet loft's rows keep the exact union of their knots, as solidcore takes it.
+pub(crate) fn united_ops(united: UnitedKnots) -> solidcore_ops::sweep::UnitedKnots {
+    use solidcore_ops::sweep::UnitedKnots as Ops;
+    match united {
+        UnitedKnots::No => Ops::No,
+        UnitedKnots::Rational => Ops::Rational,
+        UnitedKnots::Every => Ops::Every,
+    }
 }
 
 /// The refusal of end angles and strengths, and of ends above `g0`, on a surface loft that

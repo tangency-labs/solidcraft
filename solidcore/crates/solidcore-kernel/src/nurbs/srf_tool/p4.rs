@@ -21,12 +21,15 @@
 //!   check; a list that is empty or holds nothing but that value (upstream reads
 //!   past the array) returns [`SolidError::InvalidInput`]. A list is only read for a
 //!   direction that is removed.
+//! - `remove_knots_constrained_polled` is [`remove_knots_constrained`] with a cancel token
+//!   (not upstream).
 //! - `N_MakeSrfsCompatibleUV` passes `k` (the highest index); [`make_compatible_uv`]
 //!   takes the slice of surfaces (see `nurbs::srf_tool::p3::make_compatible`).
 
 use crate::error::Result;
 #[cfg(doc)]
 use crate::error::SolidError;
+use crate::kernel::CancelToken;
 use crate::nurbs::srf_basic::{Direction, Surface};
 
 use super::p3::{make_compatible, remove_knots_kept};
@@ -52,12 +55,28 @@ pub fn remove_knots_constrained(
     tol: f64,
     dir: Direction,
 ) -> Result<Surface> {
+    remove_knots_constrained_polled(sur, keep_u, keep_v, tol, dir, None)
+}
+
+/// [`remove_knots_constrained`] that polls `cancel` for each distinct knot and each removal
+/// step (not upstream). An unfired token changes nothing.
+///
+/// Errors: as [`remove_knots_constrained`], and the token's stop.
+pub(crate) fn remove_knots_constrained_polled(
+    sur: &Surface,
+    keep_u: Option<&[f64]>,
+    keep_v: Option<&[f64]>,
+    tol: f64,
+    dir: Direction,
+    cancel: Option<&CancelToken>,
+) -> Result<Surface> {
     remove_knots_kept(
         sur,
         [keep_u, keep_v],
         tol,
         dir,
         "nurbs::srf_tool::p4::remove_knots_constrained",
+        cancel,
     )
 }
 

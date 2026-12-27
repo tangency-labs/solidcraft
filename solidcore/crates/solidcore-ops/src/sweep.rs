@@ -124,6 +124,7 @@ type Out<T> = std::result::Result<T, Error>;
 
 pub mod birail;
 pub mod centerline;
+mod common_knots;
 pub mod controlled;
 pub mod railed;
 mod record;
@@ -538,7 +539,7 @@ fn parse(k: &Kernel, curves: &[Curve]) -> Out<Made> {
     for c in curves {
         let piece = match c {
             Curve::Line { start, end } => {
-                reals += 6;
+                reals = reals.saturating_add(flat_len(c));
                 PathPiece::of_curve(line(*start, *end)?)
             }
             Curve::Arc {
@@ -549,7 +550,7 @@ fn parse(k: &Kernel, curves: &[Curve]) -> Out<Made> {
                 start,
                 end,
             } => {
-                reals += 12;
+                reals = reals.saturating_add(flat_len(c));
                 if ![*radius, *start, *end].iter().all(|x| x.is_finite()) {
                     return Err(Error::Argument);
                 }
@@ -564,9 +565,7 @@ fn parse(k: &Kernel, curves: &[Curve]) -> Out<Made> {
                 knots,
             } => {
                 // (the degree, the counts and the knots are checked by `nurbs`)
-                reals = reals
-                    .saturating_add(points.len().saturating_mul(5))
-                    .saturating_add(knots.len());
+                reals = reals.saturating_add(flat_len(c));
                 if reals > FLAT_MAX_LEN {
                     return Err(Error::Argument);
                 }
@@ -580,6 +579,18 @@ fn parse(k: &Kernel, curves: &[Curve]) -> Out<Made> {
         made.pieces.push(piece);
     }
     Ok(made)
+}
+
+/// The reals [`parse`] counts for `c` against [`FLAT_MAX_LEN`]: a line's two points, an arc's
+/// twelve numbers, a NURBS curve's points (four numbers each, and one more) and knots.
+fn flat_len(c: &Curve) -> usize {
+    match c {
+        Curve::Line { .. } => 6,
+        Curve::Arc { .. } => 12,
+        Curve::Nurbs { points, knots, .. } => {
+            points.len().saturating_mul(5).saturating_add(knots.len())
+        }
+    }
 }
 
 /// The kernel's curves of a curve list, as [`parse`] makes them, for the families outside this
@@ -2836,7 +2847,7 @@ pub fn loft_leaving_with(
 
 /// The starts of sections matched and started alike, spaced as
 /// [`LoftOptions::homogeneous_spacing`] says.
-fn matched(homogeneous_spacing: bool) -> SkinStarts {
+fn matched(homogeneous_spacing: bool) -> SkinStarts<'static> {
     SkinStarts {
         homogeneous_spacing,
         ..SkinStarts::MATCHED
@@ -3107,7 +3118,12 @@ type Traced = Option<Vec<(FaceId, Vec<usize>)>>;
 /// take parameters of their own, and their seams part (tangency-labs/solidcraft#14048). The skin
 /// joins each section's curves into one, each over its own parameter span, so a line is first a
 /// NURBS line and every B-spline is reparameterised onto [0, 1] (the same curve): the sections
-/// then join at the same knots. The sources are the kernel's trace of the skin
+/// then join at the same knots. Each column of B-splines (curve `k` of every section), rational
+/// or not, is first put on the knots its curves need rather than the exact union of theirs,
+/// each curve within the kernel's approximation tolerance of itself and its ends, end weights
+/// and end tangents kept (tangency-labs/solidcraft#34057 and #35142, `common_knots`); the curves
+/// as given where
+/// that changes nothing, is not proved, or the skin on it fails. The sources are the kernel's trace of the skin
 /// (`create_skin_primitive_with_sources`): a curve with a kink of its own runs along several
 /// faces, curves that continue each other at the same speed can share one, and a closed section
 /// the skin turns to match its neighbour gives a face other curves there than in the others.
@@ -3117,13 +3133,38 @@ type Traced = Option<Vec<(FaceId, Vec<usize>)>>;
 /// degree outside 1 to 3, more than [`MAX_CURVES`] curves in all or a curve refused; the
 /// kernel's status; [`Error::Empty`].
 pub fn loft_sheet(sections: &[Vec<Curve>], degree: u32) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
-    skinned_sheet(sections, degree, [SkinEnd::Free; 2], SkinStarts::default())
+    skinned_sheet(
+        sections,
+        degree,
+        [SkinEnd::Free; 2],
+        SkinStarts::default(),
+        UnitedKnots::No,
+    )
+}
+
+/// Which columns of a sheet loft's sections (curve `k` of every section) keep the exact union of
+/// their knots instead of the knots their curves need ([`loft_sheet`]): for a loft a design saved
+/// before those columns were put on fewer. What was made on its net (an Edit Face's field, which
+/// needs the net it was made on to move a side) then still finds it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnitedKnots {
+    /// None: every column is put on the knots its curves need.
+    #[default]
+    No,
+    /// The columns with a rational curve (an arc, a conic, a weight that is not 1), as before
+    /// tangency-labs/solidcraft#35142.
+    Rational,
+    /// Every column, as before tangency-labs/solidcraft#34057.
+    Every,
 }
 
 /// [`loft_sheet`] through sections matched and started alike, leaving its first section and
 /// arriving at its last as `leaves` say, as [`loft_leaving`] takes them (an angle needs an end
 /// section that lies in a plane: a straight open section has none; a section whose plane turns
 /// keeps its start).
+///
+/// `united` says which columns keep the exact union of their knots ([`UnitedKnots`]), for a loft a
+/// design saved before.
 ///
 /// # Errors
 /// As [`loft_sheet`]; [`Error::Refused`] for a leave the kernel refuses, as [`loft_leaving`].
@@ -3132,16 +3173,17 @@ pub fn loft_sheet_leaving(
     degree: u32,
     leaves: [LoftLeave; 2],
     homogeneous_spacing: bool,
+    united: UnitedKnots,
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
     let starts = matched(homogeneous_spacing);
-    skinned_sheet(sections, degree, leave_ends(leaves), starts)
+    skinned_sheet(sections, degree, leave_ends(leaves), starts, united)
 }
 
 /// [`loft_sheet_leaving`] with how it leaves its first section and arrives at its last given
 /// as [`loft_with_ends`] takes them (at least one [`LoftEnd::Square`]): the sheet of
 /// [`loft_with_ends`]'s skin, uncapped, cubic across the sections (quartic for an end of
 /// order 3), with the sources [`loft_sheet`] gives. Every section must lie in a plane for a
-/// square end, as there.
+/// square end, as there. `united` as [`loft_sheet_leaving`] takes it.
 ///
 /// # Errors
 /// As [`loft_sheet`]; [`Error::Argument`] for no square end, a weight that is not a number above
@@ -3150,9 +3192,10 @@ pub fn loft_sheet_with_ends(
     sections: &[Vec<Curve>],
     ends: [LoftEnd; 2],
     homogeneous_spacing: bool,
+    united: UnitedKnots,
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
     let starts = matched(homogeneous_spacing);
-    skinned_sheet(sections, 3, square_ends(ends)?, starts)
+    skinned_sheet(sections, 3, square_ends(ends)?, starts, united)
 }
 
 /// `ends` as the kernel's skin takes them, checked: at least one square or drafted, each one's
@@ -3251,13 +3294,85 @@ pub fn loft_strip_without_area(
         .find_map(|(k, pair)| (0..curves).find(|j| on_a_line(pair, *j)).map(|j| (k, j)))
 }
 
+/// A sheet loft's skin but for its rows: what [`skinned_sheet`] builds on the rows its knots are
+/// chosen for, and [`end_frames`] too, so that both choose the same.
+struct SheetSkin<'a> {
+    /// Curves to a section, and sections.
+    columns: usize,
+    rows: usize,
+    degree: usize,
+    ends: [SkinEnd; 2],
+    starts: SkinStarts<'a>,
+}
+
+impl SheetSkin<'_> {
+    /// The sheet through `all` (the sections' curves, section by section), its sections at
+    /// `section_params` where they are given, with the trace of its faces.
+    fn on(
+        &self,
+        k: &mut Kernel,
+        all: &[Curve],
+        section_params: Option<&[f64]>,
+    ) -> solidcore::Result<Out<(Brep, Traced)>> {
+        let mut made = parsed!(parse(k, all));
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        for c in &mut made.curves {
+            if matches!(c.kind(), CurveKind::BSpline(_)) {
+                c.edit_parameterization(k, &unit)?;
+            }
+        }
+        let counts = vec![self.columns; self.rows];
+        let refs = made.refs();
+        // A wall made again because it ran through itself (#38194) leans by how far the
+        // sections' control points move, which other knots change. On common-knot rows,
+        // which bring their parameters, such a wall is refused instead, and so made again
+        // on the rows as given.
+        let walls = if section_params.is_some() {
+            LoftWalls::Refused
+        } else {
+            LoftWalls::MadeAgain
+        };
+        let (skin, _) = k.with_loft_walls_noted(walls, |k| {
+            create_skin_primitive_with_sources_and_ends(
+                k,
+                &counts,
+                &refs,
+                self.degree,
+                false,
+                self.ends,
+                SkinStarts {
+                    section_params,
+                    ..self.starts
+                },
+            )
+        });
+        let (skin, sources) = match skin {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
+        };
+        // (a wall refused on the common-knot rows is judged again on the rows as given)
+        if let Err(e) = refuse_folded_wall(k, &skin, &refs) {
+            return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e))));
+        }
+        let traced = match sources {
+            SkinSources::Traced(faces) => Some(faces),
+            SkinSources::NotTraced { .. } => None,
+        };
+        let mut brep = skin.brep;
+        // a ruling tangent to its section at the section's end (an oloid's patch, #30146)
+        solidcore::topology::brep::flat_corners_off::moved_off_flat_corners(k, &mut brep)?;
+        Ok(finish_closed(k, brep, Expect::FACES)?.map(|b| (b, traced)))
+    }
+}
+
 /// The skin of [`loft_sheet`], [`loft_sheet_leaving`] and [`loft_sheet_with_ends`], its sections
-/// started as `starts` says.
+/// started as `starts` says, the columns `united` names on the exact union of their knots.
 fn skinned_sheet(
     sections: &[Vec<Curve>],
     degree: u32,
     ends: [SkinEnd; 2],
     starts: SkinStarts,
+    united: UnitedKnots,
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
     let n = sections.first().map_or(0, Vec::len);
     if sections.len() < 2
@@ -3268,43 +3383,25 @@ fn skinned_sheet(
         return Err(Error::Argument);
     }
     let all: Vec<Curve> = sections.iter().flatten().map(nurbs_line).collect();
-    let made = run(
-        "loft_sheet",
-        |k| -> solidcore::Result<Out<(Brep, Traced)>> {
-            let mut made = parsed!(parse(k, &all));
-            let unit = Extent1d::from_min_max(0.0, 1.0);
-            for c in &mut made.curves {
-                if matches!(c.kind(), CurveKind::BSpline(_)) {
-                    c.edit_parameterization(k, &unit)?;
-                }
-            }
-            let counts = vec![n; sections.len()];
-            let refs = made.refs();
-            let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
-                k,
-                &counts,
-                &refs,
-                degree as usize,
-                false,
-                ends,
-                starts,
-            ) {
-                Ok(r) => r,
-                Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
-            };
-            if let Err(e) = refuse_folded_wall(k, &skin, &refs) {
-                return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e))));
-            }
-            let traced = match sources {
-                SkinSources::Traced(faces) => Some(faces),
-                SkinSources::NotTraced { .. } => None,
-            };
-            let mut brep = skin.brep;
-            // a ruling tangent to its section at the section's end (an oloid's patch, #30146)
-            solidcore::topology::brep::flat_corners_off::moved_off_flat_corners(k, &mut brep)?;
-            Ok(finish_closed(k, brep, Expect::FACES)?.map(|b| (b, traced)))
-        },
-    )?;
+    let sheet = SheetSkin {
+        columns: n,
+        rows: sections.len(),
+        degree: degree as usize,
+        ends,
+        starts,
+    };
+    let made = run("loft_sheet", |k| {
+        // each column on the knots its curves need, not the exact union of theirs (#34057);
+        // the rows as given where that fails
+        common_knots::with_common_knots(
+            k,
+            &all,
+            n,
+            united,
+            starts.homogeneous_spacing,
+            |k, all, section_params| sheet.on(k, all, section_params),
+        )
+    })?;
     let (brep, traced) = made?;
     let body = Body::new(brep);
     let Some(traced) = traced else {
@@ -3395,23 +3492,33 @@ pub fn loft_end_frames(
         degree,
         cap,
         at,
-        false,
+        None,
         homogeneous_spacing,
     )
+    .map(|(frames, _)| frames)
 }
 
 /// [`loft_end_frames`] for the sheet [`loft_sheet_leaving`] measures its leaves against: its
 /// curves as [`loft_sheet`] takes them (a line as a NURBS line, a B-spline on [0, 1]),
-/// uncapped.
+/// uncapped, on the same knots (`leaves` and `united` as given there). Whether those are
+/// the knots its sections need or the exact union is found as the sheet finds it, by building it:
+/// where the sheet goes back to its rows as given (tangency-labs/solidcraft#38194), so do the
+/// frames.
+///
+/// With the frames comes the sheet as built, where they are read on the knots its sections need:
+/// a caller that refuses that sheet by a check of its own, and makes it again with
+/// [`UnitedKnots::Every`], asks for the frames again so too. `None` on the rows as given.
 ///
 /// # Errors
 /// As [`loft_end_frames`].
 pub fn loft_sheet_end_frames(
     sections: &[Vec<Curve>],
     degree: u32,
+    leaves: [LoftLeave; 2],
     at: [LoftEndAt; 2],
     homogeneous_spacing: bool,
-) -> Result<[LoftEndFrame; 2]> {
+    united: UnitedKnots,
+) -> Result<([LoftEndFrame; 2], Option<Body>)> {
     let n = sections.first().map_or(0, Vec::len);
     if sections.len() < 2
         || !(1..=3).contains(&degree)
@@ -3428,13 +3535,15 @@ pub fn loft_sheet_end_frames(
         degree,
         false,
         at,
-        true,
+        Some((united, leave_ends(leaves))),
         homogeneous_spacing,
     )
 }
 
 /// The kernel's end frames of the skin through `all` (the curves of `sections`, as the loft
-/// takes them; with `unit`, each B-spline on [0, 1] as [`loft_sheet`] puts it).
+/// takes them; for a `sheet`, each B-spline on [0, 1] as [`loft_sheet`] puts it). A `sheet` is
+/// the columns that keep their union and its ends: its other columns are on common knots, where the
+/// sheet with those ends is built on them ([`SheetSkin::on`]), and it comes with the frames.
 fn end_frames(
     name: &'static str,
     sections: &[Vec<Curve>],
@@ -3442,13 +3551,16 @@ fn end_frames(
     degree: u32,
     cap: bool,
     at: [LoftEndAt; 2],
-    unit: bool,
+    sheet: Option<(UnitedKnots, [SkinEnd; 2])>,
     homogeneous_spacing: bool,
-) -> Result<[LoftEndFrame; 2]> {
+) -> Result<([LoftEndFrame; 2], Option<Body>)> {
     use solidcore::sweep::loft_end_frames::{loft_end_frames as frames, EndAt};
-    run(name, |k| -> solidcore::Result<Out<[LoftEndFrame; 2]>> {
+    let attempt = |k: &mut Kernel,
+                   all: &[Curve],
+                   section_params: Option<&[f64]>|
+     -> solidcore::Result<Out<[LoftEndFrame; 2]>> {
         let mut made = parsed!(parse(k, all));
-        if unit {
+        if sheet.is_some() {
             let range = Extent1d::from_min_max(0.0, 1.0);
             for c in &mut made.curves {
                 if matches!(c.kind(), CurveKind::BSpline(_)) {
@@ -3474,12 +3586,48 @@ fn end_frames(
             degree as usize,
             cap,
             at,
-            homogeneous_spacing,
+            SkinStarts {
+                section_params,
+                ..matched(homogeneous_spacing)
+            },
         ) {
             Ok(f) => Ok(Ok(f.map(LoftEndFrame::of))),
             Err(e) => Ok(Err(argument_or_status(e))),
         }
+    };
+    run(name, |k| {
+        let Some((united, ends)) = sheet else {
+            return Ok(attempt(k, all, None)?.map(|frames| (frames, None)));
+        };
+        // the sheet's frames: its rows on the knots `loft_sheet` skins them on (#34057)
+        let columns = sections.first().map_or(0, Vec::len);
+        let skin = SheetSkin {
+            columns,
+            rows: sections.len(),
+            degree: degree as usize,
+            ends,
+            starts: matched(homogeneous_spacing),
+        };
+        common_knots::with_common_knots(
+            k,
+            all,
+            columns,
+            united,
+            homogeneous_spacing,
+            |k, rows, section_params| {
+                // on the common-knot rows only where the sheet stands on them: a sheet refused
+                // there is made on the rows as given, and so are its frames, whatever that
+                // sheet's own answer is
+                let built = if rows == all {
+                    None
+                } else {
+                    Some(parsed!(skin.on(k, rows, section_params)?).0)
+                };
+                Ok(attempt(k, rows, section_params)?.map(|frames| (frames, built)))
+            },
+        )
     })?
+    .map(|(frames, built)| (frames, built.map(Body::new)))
 }
 
 /// An exported sheet through two closed planar sections, tangent at one end along their centre connector.

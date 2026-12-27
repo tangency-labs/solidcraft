@@ -49,8 +49,11 @@
 //!   error bound in u with no removable v knot sends every `NL_UVDIR` step to v);
 //!   [`remove_all_knots`] detects exactly that and returns
 //!   [`SolidError::NotConverged`].
+//! - Cancellation: `remove_knots_kept` takes an optional cancel token, polled once per knot
+//!   bounded and once per removal step; `None` or an unfired token changes nothing.
 
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
+use crate::kernel::CancelToken;
 use crate::math::max2;
 use crate::nurbs::basis_basic::{compatible_knot_array, find_all_span_maxima};
 use crate::nurbs::geom::Rectangle;
@@ -226,6 +229,7 @@ pub fn remove_all_knots(sur: &Surface, tol: f64, dir: Direction) -> Result<Surfa
         tol,
         dir,
         "nurbs::srf_tool::p3::remove_all_knots",
+        None,
     )
 }
 
@@ -235,14 +239,17 @@ pub fn remove_all_knots(sur: &Surface, tol: f64, dir: Direction) -> Result<Surfa
 /// removable instead of getting its one-step bound. Each list is sorted and is
 /// walked alongside the distinct knots exactly as upstream walks `UK` / `VK`; a list
 /// whose entries all equal the first knot (upstream reads past it) is
-/// `InvalidInput`.
+/// `InvalidInput`. `cancel` is polled for each distinct knot and each removal step (not
+/// upstream): its stop ends the removal, and an unfired token changes nothing.
 pub(super) fn remove_knots_kept(
     sur: &Surface,
     keep: [Option<&[f64]>; 2],
     tol: f64,
     dir: Direction,
     op: &'static str,
+    cancel: Option<&CancelToken>,
 ) -> Result<Surface> {
+    let poll = || cancel.map_or(Ok(()), |token| token.check(op));
     let Local {
         n,
         m,
@@ -314,6 +321,7 @@ pub(super) fn remove_knots_kept(
         }
         let mut rd = deg + 1;
         while rd <= hi {
+            poll()?;
             let i = rd;
             while rd <= hi && at(kn, rd, op)? == at(kn, rd + 1, op)? {
                 rd += 1;
@@ -347,6 +355,7 @@ pub(super) fn remove_knots_kept(
     let (mut bv, mut sv, mut rv) = (0.0, 0, 0);
     let mut steps: u32 = 0;
     loop {
+        poll()?;
         // Find knot with smallest error.
         let x = w.sq.indices();
         if do_u {

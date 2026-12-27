@@ -202,8 +202,8 @@ impl Leave {
 /// nearest the section before, and a loop that is one full circle, after a full circle on a
 /// parallel section, is started at the angle the circle before starts at, so the wall between
 /// them does not twist (tangency-labs/solidcraft#33724).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SkinStarts {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkinStarts<'a> {
     /// The sections come matched, wound and started alike
     /// ([`crate::sweep::loft_sections::match_loft_section_runs`]): every start is kept as given
     /// (a turned section is only wound the way the one before winds), circles included.
@@ -219,23 +219,32 @@ pub struct SkinStarts {
     /// caller that keeps the shape of a loft it made then. No effect where the sections are
     /// spaced by their planes, nor through sections of plain (not rational) curves.
     pub homogeneous_spacing: bool,
+    /// The parameters of the sections, from 0 at the first to 1 at the last, one for each, in
+    /// place of the chord-length ones of the sections as they are given here (`None`): for a
+    /// caller that writes its sections on other knots than it was given them on, whose
+    /// chord-length parameters would move with the knots and take the skin between the sections
+    /// with them ([`chord_length_section_params`] of the sections before that). No effect where
+    /// the sections are spaced by their planes.
+    pub section_params: Option<&'a [f64]>,
 }
 
-impl SkinStarts {
+impl SkinStarts<'_> {
     /// Sections matched and started alike: every start kept.
     pub const MATCHED: Self = Self {
         matched: true,
         align_circle_seams: true,
         homogeneous_spacing: false,
+        section_params: None,
     };
 }
 
-impl Default for SkinStarts {
+impl Default for SkinStarts<'_> {
     fn default() -> Self {
         Self {
             matched: false,
             align_circle_seams: true,
             homogeneous_spacing: false,
+            section_params: None,
         }
     }
 }
@@ -834,6 +843,59 @@ pub(super) fn prepared(
         return Err(bad("one skinning parameter for each section"));
     }
     Ok(ts)
+}
+
+/// The chord-length parameters a skin through `curves` (`columns` curves to a section, section
+/// by section) with no other choice made is built at, without building it: each section's
+/// B-splines on [0, 1], joined into one curve and made compatible as the skin makes them, then
+/// spaced by the distances between them (as before #33625 with `homogeneous_spacing`). For
+/// [`SkinStarts::section_params`]. The skin of a closed section can start the loop at another of
+/// its curves than the first given; that point counts twice in the mean over the section, so the
+/// parameters are then the skin's own only to the size of one point's share of that mean.
+///
+/// # Errors
+///
+/// `InvalidInput` for no columns and a section that is not one connected curve; those of the
+/// join and of making the sections compatible; `Cancelled` and `OutOfFuel`.
+pub fn chord_length_section_params(
+    k: &Kernel,
+    columns: usize,
+    curves: &[crate::curve::curve::Curve],
+    homogeneous_spacing: bool,
+) -> Result<Vec<f64>> {
+    use crate::curve::composite_curve::CompositeCurve;
+    use crate::curve::curve::CurveKind;
+    let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
+    if columns == 0 {
+        return Err(bad("a section of no curves"));
+    }
+    let unit = crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0);
+    let mut sections = Vec::new();
+    for section in curves.chunks(columns) {
+        k.check_cancelled(OP)?;
+        let mut profile = Vec::new();
+        for curve in section {
+            let mut curve = curve.copy(k)?;
+            if let CurveKind::BSpline(spline) = curve.kind_mut() {
+                spline.edit_parameterization(&unit)?;
+            }
+            profile.push(curve);
+        }
+        let built = CompositeCurve::build_composites_from_curves(k, profile, MODEL_TOL, 0.0)?;
+        let Ok([mut composite]) = <[CompositeCurve; 1]>::try_from(built.composites) else {
+            return Err(bad("a section is not one connected curve"));
+        };
+        sections.push(create_nlib_curve(&composite.make_composite_nurb()?)?);
+    }
+    k.check_cancelled(OP)?;
+    prepared(
+        &mut sections,
+        None,
+        None,
+        &mut Vec::new(),
+        false,
+        homogeneous_spacing,
+    )
 }
 
 /// The skin through B-spline `cross_sections` whose first and last ends, as `ends` asks, leave

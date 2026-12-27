@@ -7,6 +7,7 @@
 //! | Rust                           | Upstream |
 //! |--------------------------------|----------|
 //! | [`certified_distance`]         | none     |
+//! | [`certified_distance_close`]   | none     |
 //! | [`certified_distance_by_span`] | none     |
 //! | [`certified_distance_floor`]   | none     |
 //! | [`SpanDistance`]               | none     |
@@ -15,6 +16,7 @@
 //! | [`certified_chain_hausdorff`]  | none     |
 //! | [`CHAIN_PIECES`]               | none     |
 //! | [`certified_rational_distance_by_span`] | none |
+//! | [`certified_rational_rows_distance`] | none |
 //! | [`interpolation_bound`]        | none     |
 //! | [`unweighted`]                 | none     |
 //!
@@ -47,6 +49,9 @@
 //! `M`, `q` the degree reached. The norm of each difference is rounded up by `γ_8`, and a
 //! coordinate error `e` moves a point by at most `2 e` (`√3 e`).
 //!
+//! [`certified_distance_close`] looks closer where that hull is wider than the curves are apart:
+//! it halves the pieces of the differences until the hull is within [`CLOSE`] of them (its docs).
+//!
 //! [`interpolation_bound`] bounds how far a curve misses points it was fitted through at
 //! their parameters: each point of the curve is evaluated (the basis functions of The NURBS
 //! Book's A2.3 at order 0, the general basis whatever the knots, and their sum with the
@@ -57,22 +62,33 @@
 //! lost to underflow.
 //!
 //! [`certified_rational_distance_by_span`] is the span bound for two rational curves, formed
-//! from the bounds of their homogeneous points and of their weights (its docs).
+//! from the bounds of their homogeneous points and of their weights (its docs);
+//! [`certified_rational_rows_distance`] is one bound for the rows of a skin, and for what lies
+//! between them.
+//!
+//! `certified_distance_polled`, [`certified_distance_close`] and
+//! [`certified_rational_rows_distance`] poll a caller's cancel token as
+//! they go: once for each knot the refinement puts in, all through the cut into pieces
+//! ([`Curve::decompose_bez`]), once for each piece raised, each pair compared and each piece
+//! halved or passed over. The bound is the one without a token, to the bit.
 //!
 //! Deviations: none (no upstream counterpart). Non-rational 3D curves only, of degree 1 to
-//! [`MAX_DEGREE`], but for [`certified_rational_distance_by_span`] (rational 3D curves with
-//! positive weights; elsewhere a rational curve is bounded through its non-rational twin,
+//! [`MAX_DEGREE`], but for [`certified_rational_distance_by_span`] and
+//! [`certified_rational_rows_distance`] (rational 3D curves with positive weights; elsewhere a rational curve is bounded through its non-rational twin,
 //! [`unweighted`]); their knot vectors clamped, on one domain for [`certified_distance`],
-//! [`certified_distance_by_span`] and [`certified_rational_distance_by_span`].
+//! [`certified_distance_by_span`], [`certified_rational_distance_by_span`] and
+//! [`certified_rational_rows_distance`].
 
 use crate::error::query::QueryFailure;
 use crate::error::{Result, SolidError};
+use crate::kernel::CancelToken;
 use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::knots::{Side, MAX_DEGREE};
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 
 const OP: &str = "nurbs::crv_deviation::certified_distance";
+const OP_CLOSE: &str = "nurbs::crv_deviation::certified_distance_close";
 const OP_BY_SPAN: &str = "nurbs::crv_deviation::certified_distance_by_span";
 const OP_FLOOR: &str = "nurbs::crv_deviation::certified_distance_floor";
 const OP_HAUSDORFF: &str = "nurbs::crv_deviation::certified_hausdorff";
@@ -81,6 +97,7 @@ const OP_CHAIN: &str = "nurbs::crv_deviation::certified_chain_hausdorff";
 const OP_FIT: &str = "nurbs::crv_deviation::interpolation_bound";
 const OP_UNWEIGHTED: &str = "nurbs::crv_deviation::unweighted";
 const OP_RATIONAL: &str = "nurbs::crv_deviation::certified_rational_distance_by_span";
+const OP_ROWS: &str = "nurbs::crv_deviation::certified_rational_rows_distance";
 
 /// A bound `d` with `|c(u_k) - q_k| <= d` for every point `q_k` of `points` and its
 /// parameter `u_k` of `params`, every rounding of computing it included (module docs): how
@@ -151,13 +168,171 @@ pub fn interpolation_bound(c: &Curve, params: &[f64], points: &[Vec3]) -> Result
 /// curves on different domains; [`QueryFailure::BoundOverflows`] when the bound overflows the
 /// floating range; those of the refinement, the extraction and the elevation.
 pub fn certified_distance(a: &Curve, b: &Curve) -> Result<f64> {
+    certified_distance_polled(a, b, None)
+}
+
+/// [`certified_distance`], stopped by `cancel`, polled all through its work (module docs).
+///
+/// # Errors
+///
+/// Those of [`certified_distance`]; `Cancelled` or `OutOfFuel` when `cancel` says stop.
+pub(crate) fn certified_distance_polled(
+    a: &Curve,
+    b: &Curve,
+    cancel: Option<&CancelToken>,
+) -> Result<f64> {
     // the largest of the spans' bounds: the bound of the largest difference, to the bit
     // (module docs)
-    by_span(a, b, OP)?
+    by_span(a, b, OP, cancel)?
         .iter()
         .map(|s| s.bound)
         .reduce(f64::max)
         .ok_or_else(|| SolidError::query(OP, QueryFailure::Defect { why: "the Bézier extraction refuses a curve without a span of non-zero length, so it gives at least one piece" }))
+}
+
+/// How far past the curves' largest distance [`certified_distance_close`] may be, as a share of it,
+/// before rounding.
+pub const CLOSE: f64 = 0.01;
+
+/// [`certified_distance`] by a closer hull: a bound `d` with `|a(t) - b(t)| <= d` at every
+/// parameter `t` of the curves' common domain, every rounding of computing it included, that is
+/// past the largest of those distances by no more than [`CLOSE`] of it and the rounding terms.
+///
+/// The control points of a Bezier piece can lie much farther out than the piece: those of the
+/// Chebyshev polynomial of degree 3, which stays within 1, are 1, -5, 5 and -1. So each piece of
+/// the differences whose control points reach past the distances already found is halved (de
+/// Casteljau at the middle; the curve is in the hull of either half's points), and its halves
+/// again, [`halvings`] times at the most. The ends of a piece are points of it, so their
+/// distances are attained. The bound is the largest of the distances attained and those of the
+/// control points of the last halves, and never above [`certified_distance`].
+///
+/// How far out the control points of a last half are: [`halvings`].
+///
+/// Rounding: each average is one addition, so after `n` of them, one inside the other, a
+/// coordinate of a difference is off by `γ_(n+1)` of the largest difference at the most, the
+/// subtraction included, and by a smallest subnormal for each.
+///
+/// # Errors
+///
+/// Those of [`certified_distance`]; `Cancelled` or `OutOfFuel` when `cancel`, polled all through
+/// the work (module docs), says stop.
+pub fn certified_distance_close(a: &Curve, b: &Curve, cancel: Option<&CancelToken>) -> Result<f64> {
+    close(a, b, OP_CLOSE, cancel)
+}
+
+/// [`certified_distance_close`], the refusals and the stops named by `op`.
+fn close(a: &Curve, b: &Curve, op: &'static str, cancel: Option<&CancelToken>) -> Result<f64> {
+    let pairs = paired(a, b, op, cancel)?;
+    let hull = |piece: &[[f64; 3]]| -> Result<f64> {
+        piece.iter().try_fold(0.0_f64, |m, &[x, y, z]| {
+            norm_up(x, y, z)
+                .map(|d| m.max(d))
+                .ok_or_else(|| SolidError::query(op, QueryFailure::BoundOverflows))
+        })
+    };
+    let most = pairs.gaps.iter().fold(0.0_f64, |m, &gap| m.max(gap));
+    let times = halvings(pairs.degree);
+    let apart: Vec<Vec<[f64; 3]>> = pairs
+        .a
+        .iter()
+        .zip(&pairs.b)
+        .map(|(x, y)| {
+            let both = x.cpts().iter().zip(y.cpts());
+            both.map(|(p, r)| [p.x - r.x, p.y - r.y, p.z - r.z])
+                .collect()
+        })
+        .collect();
+    let mut largest = 0.0_f64;
+    for piece in &apart {
+        for end in piece.first().into_iter().chain(piece.last()) {
+            largest = largest.max(hull(&[*end])?);
+        }
+    }
+    let mut left: Vec<(Vec<[f64; 3]>, usize)> = apart.into_iter().map(|p| (p, times)).collect();
+    while let Some((piece, times)) = left.pop() {
+        poll(cancel, op)?;
+        let out = hull(&piece)?;
+        if out <= largest {
+            continue;
+        }
+        let Some(times) = times.checked_sub(1) else {
+            largest = out;
+            continue;
+        };
+        let (before, after) = halves(piece);
+        if let Some(middle) = after.first() {
+            largest = largest.max(hull(&[*middle])?);
+        }
+        left.push((before, times));
+        left.push((after, times));
+    }
+    let averages = times.saturating_mul(pairs.degree);
+    // (a coordinate error moves a point by under twice it; there are under 512 averages)
+    let rounding = 2.0 * gamma(averages.saturating_add(1)) * most + 1024.0 * f64::from_bits(1);
+    let gap = ((largest + rounding) * (1.0 + gamma(3))).min(most);
+    let bound = (gap + pairs.err) * (1.0 + gamma(2));
+    if !bound.is_finite() {
+        return Err(SolidError::query(op, QueryFailure::BoundOverflows));
+    }
+    Ok(bound)
+}
+
+/// How often a Bezier piece of degree `q` is halved until its control points are farther out than
+/// the piece by no more than [`CLOSE`] of its largest distance `m` ([`certified_distance_close`]).
+///
+/// The control point `i` of a piece whose control points' second differences are at most `s` long
+/// is within `⌊q/2⌋ ⌈q/2⌉ / (2 q) · s <= q/8 · s` of the piece's point at `i / q` (Nairn, Peters and
+/// Lutterkort, *Sharp, quantitative bounds on the distance between a polynomial piece and its
+/// Bézier control polygon*, 1999). Halving a piece divides `s` by 4 at the least. No control point
+/// of a piece within `m` is farther out than `m` times the same one of the Chebyshev polynomial,
+/// `C(2q, 2i) / C(q, i)`: 1, then each `(2q - 2i - 1) / (2i + 1)` times
+/// the one before. (The control point is a sum `Σ λ_j d(x_j)` over that polynomial's `q + 1` extrema
+/// `x_j`, and the `λ_j` alternate in sign, since the control points of a polynomial with all its
+/// roots in `[0, 1]` do: so the sum is the largest where the `d(x_j)` alternate too.)
+/// So `s` starts at most at `m` times the largest `c_i + 2 c_(i+1) + c_(i+2)` of
+/// these: 16 for a cubic, whose points are then within `6 m`, and within `6 m / 4^5` after five
+/// halvings.
+fn halvings(q: usize) -> usize {
+    if q < 2 {
+        return 0;
+    }
+    let n = f64::from(u8::try_from(q.min(MAX_DEGREE)).unwrap_or(u8::MAX));
+    let (mut before, mut point, mut i, mut second) = (0.0_f64, 1.0_f64, 0.0_f64, 0.0_f64);
+    while i < n {
+        let next = point * (2.0 * n - 2.0 * i - 1.0) / (2.0 * i + 1.0);
+        second = second.max(before + 2.0 * point + next);
+        (before, point) = (point, next);
+        i += 1.0;
+    }
+    let (mut out, mut times) = (n / 8.0 * second, 0_usize);
+    while out > CLOSE {
+        out /= 4.0;
+        times = times.saturating_add(1);
+    }
+    times
+}
+
+/// The two halves of the Bezier piece on the control points `piece` (de Casteljau's algorithm at
+/// the middle).
+fn halves(mut piece: Vec<[f64; 3]>) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    while let (Some(&first), Some(&last)) = (piece.first(), piece.last()) {
+        before.push(first);
+        after.push(last);
+        piece = piece
+            .windows(2)
+            .filter_map(|two| match two {
+                &[[ax, ay, az], [bx, by, bz]] => Some([
+                    0.5 * ax + 0.5 * bx,
+                    0.5 * ay + 0.5 * by,
+                    0.5 * az + 0.5 * bz,
+                ]),
+                _ => None,
+            })
+            .collect();
+    }
+    after.reverse();
+    (before, after)
 }
 
 /// One common span of two curves and how far apart they are over it
@@ -186,7 +361,7 @@ pub struct SpanDistance {
 /// [`QueryFailure::BoundOverflows`] when a bound overflows the floating range; those of the
 /// refinement, the extraction and the elevation.
 pub fn certified_distance_by_span(a: &Curve, b: &Curve) -> Result<Vec<SpanDistance>> {
-    by_span(a, b, OP_BY_SPAN)
+    by_span(a, b, OP_BY_SPAN, None)
 }
 
 /// A number that no bound of [`certified_distance`] for `a` and another curve, and no span's
@@ -226,11 +401,26 @@ pub fn certified_distance_floor(a: &Curve) -> Result<f64> {
     Ok(2.0 * (least + least) * (1.0 + gamma(2)))
 }
 
-/// The common spans of `a` and `b` with their bounds, the refusals named by `op`: the one
-/// implementation behind [`certified_distance`] and [`certified_distance_by_span`]. Every
-/// difference is computed before any bound, so the refusals come in the order they always
-/// came.
-fn by_span(a: &Curve, b: &Curve, op: &'static str) -> Result<Vec<SpanDistance>> {
+/// Two curves as [`paired`] cuts them.
+struct Paired {
+    /// Each curve's Bezier pieces of degree `degree`, span by span.
+    a: Vec<Curve>,
+    b: Vec<Curve>,
+    /// The largest distance between the control points of each pair of pieces ([`span_gaps`]).
+    gaps: Vec<f64>,
+    /// What the coordinates' errors add to a distance.
+    err: f64,
+    degree: usize,
+}
+
+/// Stops `op` where the caller's token says so.
+fn poll(cancel: Option<&CancelToken>, op: &'static str) -> Result<()> {
+    cancel.map_or(Ok(()), |token| token.check(op))
+}
+
+/// `a` and `b` in one frame, cut into Bezier pieces of one degree over their common spans, the
+/// refusals named by `op`, `cancel` polled as it goes.
+fn paired(a: &Curve, b: &Curve, op: &'static str, cancel: Option<&CancelToken>) -> Result<Paired> {
     check(a, op)?;
     check(b, op)?;
     if a.knots().first() != b.knots().first() || a.knots().last() != b.knots().last() {
@@ -244,12 +434,33 @@ fn by_span(a: &Curve, b: &Curve, op: &'static str) -> Result<Vec<SpanDistance>> 
     let q = a.degree().max(b.degree());
     let size = largest_coordinate(a).max(largest_coordinate(b));
     let moved = gamma(2) * size;
-    let (pa, ea) = pieces(a, b, &[], q, size, op)?;
-    let (pb, eb) = pieces(b, a, &[], q, size, op)?;
+    let (pa, ea) = pieces(a, b, &[], q, size, op, cancel)?;
+    let (pb, eb) = pieces(b, a, &[], q, size, op, cancel)?;
     let (ea, eb) = (ea + moved, eb + moved);
-    let gaps = span_gaps(&pa, &pb, op)?;
+    let gaps = span_gaps(&pa, &pb, op, cancel)?;
+    Ok(Paired {
+        a: pa,
+        b: pb,
+        gaps,
+        err: 2.0 * (ea + eb),
+        degree: q,
+    })
+}
+
+/// The common spans of `a` and `b` with their bounds, the refusals named by `op`: the one
+/// implementation behind [`certified_distance`] and [`certified_distance_by_span`]. Every
+/// difference is computed before any bound, so the refusals come in the order they always
+/// came.
+fn by_span(
+    a: &Curve,
+    b: &Curve,
+    op: &'static str,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<SpanDistance>> {
     // one rounding term and one factor for every span, each formed as the whole curves'
-    let err = 2.0 * (ea + eb);
+    let Paired {
+        a: pa, gaps, err, ..
+    } = paired(a, b, op, cancel)?;
     let grow = 1.0 + gamma(2);
     let mut spans = Vec::new();
     for (piece, gap) in pa.iter().zip(gaps) {
@@ -321,8 +532,8 @@ pub fn certified_hausdorff(a: &Curve, ia: [f64; 2], b: &Curve, ib: [f64; 2]) -> 
     let size = largest_coordinate(a).max(largest_coordinate(b));
     let moved = gamma(2) * size;
     let ends = [ia[0], ia[1], ib[0], ib[1]];
-    let (pa, ea) = pieces(a, b, &ends, q, size, OP_HAUSDORFF)?;
-    let (pb, eb) = pieces(b, a, &ends, q, size, OP_HAUSDORFF)?;
+    let (pa, ea) = pieces(a, b, &ends, q, size, OP_HAUSDORFF, None)?;
+    let (pb, eb) = pieces(b, a, &ends, q, size, OP_HAUSDORFF, None)?;
     let (ea, eb) = (ea + moved, eb + moved);
     // the pieces over [lo, hi]; every interval end is a breakpoint of both curves' pieces
     let over = |p: &[Curve], lo: f64, hi: f64| -> Vec<Curve> {
@@ -441,7 +652,15 @@ pub fn certified_segment_hausdorff(
     let end = Vec3::new(a1.x - a0.x, a1.y - a0.y, a1.z - a0.z);
     let size = largest_coordinate(&local).max(end.x.abs().max(end.y.abs()).max(end.z.abs()));
     let moved = gamma(2) * size;
-    let (all, eb) = pieces(&local, &local, &[lo, hi], local.degree(), size, OP_SEGMENT)?;
+    let (all, eb) = pieces(
+        &local,
+        &local,
+        &[lo, hi],
+        local.degree(),
+        size,
+        OP_SEGMENT,
+        None,
+    )?;
     let over: Vec<&Curve> = all
         .iter()
         .filter(|x| {
@@ -743,30 +962,7 @@ pub fn unweighted(c: &Curve) -> Result<(Curve, f64)> {
 pub fn certified_rational_distance_by_span(a: &Curve, b: &Curve) -> Result<Vec<SpanDistance>> {
     const OP: &str = OP_RATIONAL;
     for c in [a, b] {
-        if !shaped(c) {
-            return Err(SolidError::invalid_input(
-                OP,
-                "a degree of 0 or past the most, or knots that do not fit the points",
-            ));
-        }
-        if !finite(c) || !c.cpts().iter().all(|p| p.w.is_finite()) {
-            return Err(SolidError::invalid_input(OP, "numbers not finite"));
-        }
-        if c.cpts().iter().any(|p| p.w == NOW) {
-            return Err(SolidError::invalid_input(
-                OP,
-                "a curve that is not rational",
-            ));
-        }
-        if c.cpts().iter().any(|p| p.z == NOZ) {
-            return Err(SolidError::invalid_input(OP, "a 2D curve"));
-        }
-        if !c.cpts().iter().all(|p| p.w > 0.0) {
-            return Err(SolidError::invalid_input(
-                OP,
-                "a weight that is not positive",
-            ));
-        }
+        check_rational(c, OP)?;
     }
     let Some(&a0) = a.cpts().first() else {
         return Err(SolidError::invalid_input(OP, "a curve without points"));
@@ -778,8 +974,8 @@ pub fn certified_rational_distance_by_span(a: &Curve, b: &Curve) -> Result<Vec<S
     let c_max = c.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
     let (xa, wa, sa) = moved_homogeneous(a, c, c_max)?;
     let (xb, wb, sb) = moved_homogeneous(b, c, c_max)?;
-    let gx = by_span(&xa, &xb, OP)?;
-    let gw = by_span(&wa, &wb, OP)?;
+    let gx = by_span(&xa, &xb, OP, None)?;
+    let gw = by_span(&wa, &wb, OP, None)?;
     if gx.len() != gw.len() {
         return Err(SolidError::query(OP, QueryFailure::Defect { why: "the homogeneous points and the weights of each curve share its knots, so their common spans are the same" }));
     }
@@ -790,14 +986,7 @@ pub fn certified_rational_distance_by_span(a: &Curve, b: &Curve) -> Result<Vec<S
         if x.from != w.from || x.to != w.to {
             return Err(SolidError::query(OP, QueryFailure::Defect { why: "the homogeneous points and the weights of each curve share its knots, so their common spans are the same" }));
         }
-        let mut reach = 0.0_f64;
-        for q in span_points(a, x.from)? {
-            let (qx, qy, qz) = (q.x / q.w, q.y / q.w, q.z / q.w);
-            let d = norm_up(qx - c[0], qy - c[1], qz - c[2])
-                .ok_or_else(|| SolidError::query(OP, QueryFailure::BoundOverflows))?;
-            let size = qx.abs().max(qy.abs()).max(qz.abs()) + c_max;
-            reach = reach.max(d + 2.0 * gamma(2) * size);
-        }
+        let reach = reach_from(span_points(a, x.from)?, c, c_max, OP)?;
         let least = span_points(b, x.from)?
             .iter()
             .fold(f64::INFINITY, |m, q| m.min(q.w));
@@ -815,6 +1004,126 @@ pub fn certified_rational_distance_by_span(a: &Curve, b: &Curve) -> Result<Vec<S
         });
     }
     Ok(spans)
+}
+
+/// A bound `d` with `|a_i(t) - b_i(t)| <= d` at every parameter `t` for each pair of rational
+/// curves `a_i`, `b_i` of `a` and `b`, and for every combination of the rows: with factors `m_i`
+/// that are not negative and not all 0, `Σ m_i X_i / Σ m_i W_i` of the one set of rows is within
+/// `d` of that of the other (the point between the rows of a surface of degree 1 across them, on
+/// any scales of the rows' weights). Every rounding of computing it included.
+///
+/// With `X`, `W` the homogeneous point and the weight of a row and `c` the given point, let `e_i`
+/// bound `|(X_b - c W_b) - (X_a - c W_a)|` and `f_i` bound `|W_b - W_a|` over the domain, both
+/// curves of their own ([`certified_distance_close`]). For a combination, `X_a / W_a` lies in the hull of
+/// the control points of all of `a`, so `|X_a / W_a - c| <= R`, their largest distance from `c`,
+/// and as in [`certified_rational_distance_by_span`]
+/// `b - a = [(X_b - c W_b) - (X_a - c W_a) - (X_a / W_a - c) (W_b - W_a)] / W_b`: at most
+/// `Σ m_i (e_i + R f_i) / Σ m_i W_(b,i)`. A weight of `a_i` is nowhere below the least of its
+/// control points' `w_i`, so `W_(b,i) >= w_i - f_i`, and with
+/// `d = max_i (e_i + R f_i) / (w_i - f_i)` the sum is at most `d`. One row alone is the
+/// combination with the other factors 0.
+///
+/// The weights and the reach are read off `a`'s control points, so a finer `a` gives the closer
+/// bound, however few control points `b` has. `c` is best in the middle of the rows; it is any
+/// point, so its own rounding is none. The moved coordinates round as in
+/// [`certified_rational_distance_by_span`]; the sums, the products, the difference and the
+/// quotient of the last step by `γ_8`. Infinite where some `f_i` reaches `w_i`: nothing is
+/// proved.
+///
+/// # Errors
+///
+/// `InvalidInput` for no rows, two lists of different lengths, `c` not finite, and what
+/// [`certified_rational_distance_by_span`] refuses of a pair; [`QueryFailure::BoundOverflows`]
+/// when a bound overflows the floating range; those of the refinement, the extraction and the
+/// elevation; `Cancelled` or `OutOfFuel` when `cancel`, polled for each row and all through the
+/// two bounds of each (module docs), says stop.
+pub fn certified_rational_rows_distance(
+    a: &[Curve],
+    b: &[Curve],
+    c: [f64; 3],
+    cancel: Option<&CancelToken>,
+) -> Result<f64> {
+    const OP: &str = OP_ROWS;
+    if a.is_empty() || a.len() != b.len() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "no rows, or two lists of rows of different lengths",
+        ));
+    }
+    if !c.iter().all(|v| v.is_finite()) {
+        return Err(SolidError::invalid_input(OP, "numbers not finite"));
+    }
+    for row in a.iter().chain(b) {
+        check_rational(row, OP)?;
+    }
+    let c_max = c.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let mut reach = 0.0_f64;
+    for row in a {
+        reach = reach.max(reach_from(row.cpts(), c, c_max, OP)?);
+    }
+    let grow = 1.0 + gamma(8);
+    let mut most = 0.0_f64;
+    for (a, b) in a.iter().zip(b) {
+        poll(cancel, OP)?;
+        let (xa, wa, sa) = moved_homogeneous(a, c, c_max)?;
+        let (xb, wb, sb) = moved_homogeneous(b, c, c_max)?;
+        let points = close(&xa, &xb, OP, cancel)? + 4.0 * gamma(2) * sa.max(sb);
+        let weights = close(&wa, &wb, OP, cancel)?;
+        let least = a.cpts().iter().fold(f64::INFINITY, |m, q| m.min(q.w)) - weights;
+        if least.is_nan() || least <= 0.0 {
+            return Ok(f64::INFINITY);
+        }
+        let bound = (points + reach * weights) / least * grow;
+        if !bound.is_finite() {
+            return Err(SolidError::query(OP, QueryFailure::BoundOverflows));
+        }
+        most = most.max(bound);
+    }
+    Ok(most)
+}
+
+/// The largest distance of the rational control points `points` from `c`, `c_max` its largest
+/// coordinate, each distance's rounding included ([`certified_rational_distance_by_span`]).
+fn reach_from(points: &[CPoint], c: [f64; 3], c_max: f64, op: &'static str) -> Result<f64> {
+    let mut reach = 0.0_f64;
+    for q in points {
+        let (qx, qy, qz) = (q.x / q.w, q.y / q.w, q.z / q.w);
+        let d = norm_up(qx - c[0], qy - c[1], qz - c[2])
+            .ok_or_else(|| SolidError::query(op, QueryFailure::BoundOverflows))?;
+        let size = qx.abs().max(qy.abs()).max(qz.abs()) + c_max;
+        reach = reach.max(d + 2.0 * gamma(2) * size);
+    }
+    Ok(reach)
+}
+
+/// Refuses a curve the rational bounds do not take: not rational, 2D, with a weight that is not
+/// positive or a number not finite, or with a degree or knots that do not fit.
+fn check_rational(c: &Curve, op: &'static str) -> Result<()> {
+    if !shaped(c) {
+        return Err(SolidError::invalid_input(
+            op,
+            "a degree of 0 or past the most, or knots that do not fit the points",
+        ));
+    }
+    if !finite(c) || !c.cpts().iter().all(|p| p.w.is_finite()) {
+        return Err(SolidError::invalid_input(op, "numbers not finite"));
+    }
+    if c.cpts().iter().any(|p| p.w == NOW) {
+        return Err(SolidError::invalid_input(
+            op,
+            "a curve that is not rational",
+        ));
+    }
+    if c.cpts().iter().any(|p| p.z == NOZ) {
+        return Err(SolidError::invalid_input(op, "a 2D curve"));
+    }
+    if !c.cpts().iter().all(|p| p.w > 0.0) {
+        return Err(SolidError::invalid_input(
+            op,
+            "a weight that is not positive",
+        ));
+    }
+    Ok(())
 }
 
 /// A rational curve's homogeneous points moved to `c` (`X - c W`) and its weights, each as a
@@ -881,17 +1190,25 @@ fn in_own_frame(a: &Curve, b: &Curve, op: &'static str) -> Result<(Curve, Curve)
 /// `span_gaps`. Every distance is finite and not negative, so the largest of the spans'
 /// largest is the largest of all, to the bit.
 fn largest_gap(pa: &[Curve], pb: &[Curve], op: &'static str) -> Result<f64> {
-    Ok(span_gaps(pa, pb, op)?.into_iter().fold(0.0_f64, f64::max))
+    Ok(span_gaps(pa, pb, op, None)?
+        .into_iter()
+        .fold(0.0_f64, f64::max))
 }
 
 /// For each pair of Bézier pieces of one degree on the same span, in order, the largest
 /// distance between their control points (computed, each rounded up by `γ_8`).
-fn span_gaps(pa: &[Curve], pb: &[Curve], op: &'static str) -> Result<Vec<f64>> {
+fn span_gaps(
+    pa: &[Curve],
+    pb: &[Curve],
+    op: &'static str,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<f64>> {
     if pa.len() != pb.len() {
         return Err(SolidError::query(op, QueryFailure::Defect { why: "both curves are cut into Bézier pieces at the union of their breakpoints, so their pieces pair up span by span" }));
     }
     let mut gaps = Vec::new();
     for (x, y) in pa.iter().zip(pb) {
+        poll(cancel, op)?;
         if x.knots().first() != y.knots().first() || x.knots().last() != y.knots().last() {
             return Err(SolidError::query(op, QueryFailure::Defect { why: "both curves are cut into Bézier pieces at the union of their breakpoints, so their pieces pair up span by span" }));
         }
@@ -996,7 +1313,7 @@ fn unbroken(c: &Curve, op: &'static str) -> Result<()> {
 }
 
 /// The largest absolute coordinate of `c`'s control points.
-fn largest_coordinate(c: &Curve) -> f64 {
+pub(crate) fn largest_coordinate(c: &Curve) -> f64 {
     c.cpts().iter().fold(0.0_f64, |m, p| {
         m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
     })
@@ -1004,7 +1321,8 @@ fn largest_coordinate(c: &Curve) -> f64 {
 
 /// The Bézier pieces of `c` over the union of its breakpoints, `other`'s and `ends`, each
 /// raised to degree `q`, and the error each of their coordinates may carry (module docs),
-/// `size` the largest coordinate of both nets.
+/// `size` the largest coordinate of both nets, `cancel` polled for each knot put in and all
+/// through the pieces.
 fn pieces(
     c: &Curve,
     other: &Curve,
@@ -1012,6 +1330,7 @@ fn pieces(
     q: usize,
     size: f64,
     op: &'static str,
+    cancel: Option<&CancelToken>,
 ) -> Result<(Vec<Curve>, f64)> {
     let (Some(&lo), Some(&hi)) = (c.knots().first(), c.knots().last()) else {
         return Err(SolidError::invalid_input(op, "a curve without knots"));
@@ -1040,10 +1359,10 @@ fn pieces(
     let refined = if missing.is_empty() {
         c.clone()
     } else {
-        c.refine(&missing)?
+        c.refine_with_poll(&missing, || poll(cancel, op))?
     };
     let p = c.degree();
-    let pieces = refined.decompose_bez()?;
+    let pieces = refined.decompose_bez_with_poll(|| poll(cancel, op))?;
     // knots inserted: those of the pieces' joined knot vector, 2 (p + 1) + (s - 1) p, past c's
     let joined = pieces
         .len()
@@ -1059,7 +1378,10 @@ fn pieces(
     err += gamma(q.saturating_mul(8)) * (size + err);
     let raised = pieces
         .iter()
-        .map(|piece| piece.elevate_degree(raise))
+        .map(|piece| {
+            poll(cancel, op)?;
+            piece.elevate_degree(raise)
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok((raised, err))
 }
@@ -1557,8 +1879,8 @@ mod tests {
         let q = a.degree().max(b.degree());
         let size = largest_coordinate(&a).max(largest_coordinate(&b));
         let moved = gamma(2) * size;
-        let (pa, ea) = pieces(&a, &b, &[], q, size, OP).unwrap();
-        let (pb, eb) = pieces(&b, &a, &[], q, size, OP).unwrap();
+        let (pa, ea) = pieces(&a, &b, &[], q, size, OP, None).unwrap();
+        let (pb, eb) = pieces(&b, &a, &[], q, size, OP, None).unwrap();
         let (ea, eb) = (ea + moved, eb + moved);
         let mut largest = 0.0_f64;
         for (x, y) in pa.iter().zip(&pb) {
@@ -1567,6 +1889,116 @@ mod tests {
             }
         }
         (largest + 2.0 * (ea + eb)) * (1.0 + gamma(2))
+    }
+
+    /// Two straight lines, their pieces raised to degree 3 and moved apart by `gap` times the
+    /// Chebyshev polynomial of degree 3 along z: 1, -5, 5 and -1 times `gap` between the control
+    /// points, `gap` between the curves at the most (at the ends, and at t = 1/4 and 3/4). The
+    /// control points prove 5 `gap`; halved, `gap` within 1%.
+    #[test]
+    fn the_close_bound_is_within_a_hundredth_of_the_distance() {
+        let gap = 1e-6;
+        let line = |z: [f64; 4]| {
+            let points: Vec<[f64; 3]> = z
+                .iter()
+                .zip([0.0, 1.0, 2.0, 3.0])
+                .map(|(&z, x)| [x, 0.0, z])
+                .collect();
+            spline(&points, 3)
+        };
+        let (a, b) = (line([0.0; 4]), line([-gap, 5.0 * gap, -5.0 * gap, gap]));
+        let (far, close) = (
+            certified_distance(&a, &b).unwrap(),
+            certified_distance_close(&a, &b, None).unwrap(),
+        );
+        assert!(far >= 5.0 * gap && far < 5.001 * gap, "{far:e}");
+        assert!(close >= gap && close < 1.011 * gap, "{close:e}");
+        assert_eq!([1, 2, 3].map(halvings), [0, 4, 5]);
+    }
+
+    /// The close bound holds the distance at every one of 2000 parameters, and is never
+    /// above the control points' own, for each pair of curves of these tests.
+    #[test]
+    fn the_close_bound_holds_the_gaps_and_is_not_above_the_other() {
+        for (a, b) in pairs() {
+            let (far, close) = (
+                certified_distance(&a, &b).unwrap(),
+                certified_distance_close(&a, &b, None).unwrap(),
+            );
+            assert!(close <= far, "{close:e} {far:e}");
+            let (Some(&lo), Some(&hi)) = (a.knots().first(), a.knots().last()) else {
+                panic!("knots");
+            };
+            for i in 0..=2000 {
+                let t = lo + (hi - lo) * f64::from(i) / 2000.0;
+                let at = |c: &Curve| c.derivs(t, Side::Left, 0).unwrap()[0];
+                let (p, q) = (at(&a), at(&b));
+                let apart = norm_up(p.x - q.x, p.y - q.y, p.z - q.z).unwrap();
+                // (the evaluation's own rounding)
+                let slack = 1e-13 * (1.0 + largest_coordinate(&a).max(largest_coordinate(&b)));
+                assert!(apart <= close + slack, "{t}: {apart:e} {close:e}");
+            }
+        }
+    }
+
+    /// The certificate stops wherever its caller's token says (`CodeRabbit` on #35144), and the
+    /// token changes no bound. For each pair of these tests: a poll for each knot put in, for each
+    /// piece cut and for each pair compared, so more than one for each span; cancelled at any one
+    /// of them it stops there; and fuel for every poll is enough, one unit less is not.
+    #[test]
+    fn the_certificate_stops_at_any_poll_and_charges_each() {
+        type Certificate = fn(&Curve, &Curve, Option<&CancelToken>) -> Result<f64>;
+        let both: [Certificate; 2] = [certified_distance_polled, certified_distance_close];
+        for (a, b) in pairs() {
+            let spans = certified_distance_by_span(&a, &b).unwrap().len();
+            for certify in both {
+                let counting = CancelToken::after_polls(u64::MAX);
+                let bound = certify(&a, &b, Some(&counting)).unwrap();
+                assert_eq!(
+                    bound.to_bits(),
+                    certify(&a, &b, None).unwrap().to_bits(),
+                    "{bound:e}"
+                );
+                let polls = counting.polls().unwrap();
+                assert!(polls > u64::try_from(spans).unwrap(), "{polls} {spans}");
+                for n in 1..=polls {
+                    let token = CancelToken::after_polls(n);
+                    let r = certify(&a, &b, Some(&token));
+                    assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{n}: {r:?}");
+                    assert_eq!(token.polls(), Some(n));
+                }
+                let enough = certify(&a, &b, Some(&CancelToken::with_fuel(polls))).unwrap();
+                assert_eq!(enough.to_bits(), bound.to_bits());
+                let short = certify(&a, &b, Some(&CancelToken::with_fuel(polls - 1)));
+                assert!(
+                    matches!(short, Err(SolidError::OutOfFuel { .. })),
+                    "{short:?}"
+                );
+            }
+        }
+    }
+
+    /// The halving polls too: the one piece of `the_close_bound_is_within_a_hundredth_of_the_distance`
+    /// has control points five times as far out as it is, so it is halved, and the piece and its
+    /// two halves are three polls more than the same preparation without halving at the least.
+    #[test]
+    fn the_halving_is_polled() {
+        let line = |z: [f64; 4]| {
+            let x = [0.0, 1.0, 2.0, 3.0];
+            let points: Vec<[f64; 3]> = z.iter().zip(x).map(|(&z, x)| [x, 0.0, z]).collect();
+            spline(&points, 3)
+        };
+        let (a, b) = (line([0.0; 4]), line([-1e-6, 5e-6, -5e-6, 1e-6]));
+        let (whole, halved) = (
+            CancelToken::after_polls(u64::MAX),
+            CancelToken::after_polls(u64::MAX),
+        );
+        certified_distance_polled(&a, &b, Some(&whole)).unwrap();
+        certified_distance_close(&a, &b, Some(&halved)).unwrap();
+        let (whole, halved) = (whole.polls().unwrap(), halved.polls().unwrap());
+        assert!(halved >= whole + 3, "{whole} {halved}");
+        let r = certified_distance_close(&a, &b, Some(&CancelToken::with_fuel(whole + 1)));
+        assert!(matches!(r, Err(SolidError::OutOfFuel { .. })), "{r:?}");
     }
 
     /// The largest span bound is the whole curves' bound to the bit, by both routes: the one
@@ -1865,5 +2297,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A rational row whose homogeneous points are moved along z by `gap` times the Chebyshev
+    /// polynomial of degree 3: 1, -5, 5 and -1 times `gap` between the control points, `gap` between
+    /// the curves at the most. The least weight is 1/2 and no weight moves, so the rows' bound is
+    /// `gap / (1/2)` and within 1% of it; from the control points alone it is five times that.
+    #[test]
+    fn a_rational_rows_bound_is_that_of_the_curves_not_of_their_control_points() {
+        let gap = 1e-6;
+        let row = |z: [f64; 4]| {
+            let points = [(0.0, 1.0), (1.0, 0.5), (2.0, 0.5), (3.0, 1.0)]
+                .iter()
+                .zip(z)
+                .map(|(&(x, w), z)| CPoint::new(x * w, 0.0, z, w))
+                .collect();
+            Curve::new(points, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap()
+        };
+        let (a, b) = (row([0.0; 4]), row([-gap, 5.0 * gap, -5.0 * gap, gap]));
+        let spans = certified_rational_distance_by_span(&a, &b).unwrap();
+        let far = spans.iter().fold(0.0_f64, |m, s| m.max(s.bound));
+        assert!(far >= 10.0 * gap, "{far:e}");
+        let rows = [a.clone(), a];
+        let moved = [b, rows[0].clone()];
+        let close = certified_rational_rows_distance(&rows, &moved, [1.5, 0.0, 0.0], None).unwrap();
+        assert!(close >= 2.0 * gap && close < 2.022 * gap, "{close:e}");
+    }
+
+    /// The rows' bound where it can be worked out by hand, about c = 0. A line from (-1, 0, 0) to
+    /// (1, 0, 0) on weights `w` has the reach R = 1. Shifted by 1/4 in z its homogeneous points
+    /// move by w / 4 and its weights do not: d = (w / 4) / w = 1/4 on any weight. On weights 1/8
+    /// larger it is the same line, but its homogeneous points and its weights each differ by 1/8:
+    /// d = (1/8 + 1 · 1/8) / (1 - 1/8) = 2/7. With both as rows the bound is the larger. On weights
+    /// twice its own, the weights differ by all of them: nothing is proved.
+    #[test]
+    fn rational_rows_bound_is_the_worked_out_one() {
+        let line = |z: f64, w: f64| {
+            let points = [-1.0, 1.0]
+                .iter()
+                .map(|&x| CPoint::weighted(Vec3::new(x, 0.0, z), w))
+                .collect();
+            Curve::new(points, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap()
+        };
+        let bound = |a: &[Curve], b: &[Curve]| {
+            certified_rational_rows_distance(a, b, [0.0; 3], None).unwrap()
+        };
+        let near = |d: f64, want: f64| assert!(d >= want && d <= want + 1e-13, "{d} {want}");
+        for w in [1.0, 2.0, 0.5] {
+            near(bound(&[line(0.0, w)], &[line(0.25, w)]), 0.25);
+        }
+        near(bound(&[line(0.0, 1.0)], &[line(0.0, 1.125)]), 2.0 / 7.0);
+        let a = [line(0.0, 1.0), line(0.0, 1.0)];
+        near(bound(&a, &[line(0.25, 1.0), line(0.0, 1.125)]), 2.0 / 7.0);
+        assert_eq!(bound(&[line(0.0, 1.0)], &[line(0.0, 2.0)]), f64::INFINITY);
+
+        let c = [0.0; 3];
+        assert!(certified_rational_rows_distance(&[], &[], c, None).is_err());
+        assert!(certified_rational_rows_distance(&a, &a[..1], c, None).is_err());
+        assert!(certified_rational_rows_distance(&a, &a, [f64::NAN, 0.0, 0.0], None).is_err());
+        let mut plain = line(0.0, 1.0);
+        plain.make_non_rat();
+        assert!(certified_rational_rows_distance(&a[..1], &[plain], c, None).is_err());
+
+        // a poll for each row, and those of its two bounds: the one pair of pieces of each, and
+        // the halving, are two more each at the least, so five a row
+        let token = CancelToken::after_polls(u64::MAX);
+        let within = |cancel: Option<&CancelToken>| {
+            certified_rational_rows_distance(&a, &[line(0.25, 1.0), line(0.0, 1.125)], c, cancel)
+        };
+        let whole = within(Some(&token)).unwrap();
+        assert_eq!(whole.to_bits(), within(None).unwrap().to_bits());
+        let polls = token.polls().unwrap();
+        assert!(polls >= 10, "{polls}");
+        for n in 1..=polls {
+            let token = CancelToken::after_polls(n);
+            let r = within(Some(&token));
+            assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{n}: {r:?}");
+            assert_eq!(token.polls(), Some(n));
+        }
+        let enough = within(Some(&CancelToken::with_fuel(polls))).unwrap();
+        assert_eq!(enough.to_bits(), whole.to_bits());
+        let short = within(Some(&CancelToken::with_fuel(polls - 1)));
+        assert!(
+            matches!(short, Err(SolidError::OutOfFuel { .. })),
+            "{short:?}"
+        );
     }
 }

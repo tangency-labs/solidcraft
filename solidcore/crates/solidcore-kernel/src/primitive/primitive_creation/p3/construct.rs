@@ -1352,7 +1352,8 @@ impl PrimitiveCreation {
         }
         // The certificate covers one wall. Leave conditioning rebuilds the checked wall below.
         let can_certify_wall = layer_count == 1 && leaves.is_none();
-        // Each layer's skin at chord-length parameters, as upstream.
+        // Each layer's skin at chord-length parameters, as upstream, or at the ones given with
+        // the sections ([`SkinStarts::section_params`], not upstream).
         let skin = |k: &crate::kernel::Kernel, curves: &[BSplineCurve], params: Option<&[f64]>| {
             if end_tangents.iter().any(Option::is_some) {
                 return skinned_surface_with_end_tangents(
@@ -1388,7 +1389,7 @@ impl PrimitiveCreation {
                 .filter(|(_, l)| **l == layer)
                 .map(|(c, _)| c.clone())
                 .collect();
-            surfaces.push(skin(a.kernel(brep)?, &curves, None)?);
+            surfaces.push(skin(a.kernel(brep)?, &curves, starts.section_params)?);
             layer_curves.push(curves);
         }
         // Not upstream: sections on parallel planes whose chord-length skin leaves the slab
@@ -1467,8 +1468,9 @@ impl PrimitiveCreation {
                 SkinPlan::ChordEnds(left)
             })
         })();
-        // The parameters the skins were made at: chord-length ones (`None`) or the planes'.
-        let mut made_at: Option<Vec<f64>> = None;
+        // The parameters the skins were made at: the ones given with the sections, else
+        // chord-length ones (`None`), or the planes'.
+        let mut made_at: Option<Vec<f64>> = starts.section_params.map(<[f64]>::to_vec);
         match plan {
             Ok(SkinPlan::PlaneDistances(again, params)) => {
                 surfaces = again;
@@ -1484,7 +1486,7 @@ impl PrimitiveCreation {
                         left,
                         degree,
                         approx_tol,
-                        None,
+                        starts.section_params,
                         starts.homogeneous_spacing,
                         want_maps,
                     )?);
