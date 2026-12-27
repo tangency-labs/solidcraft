@@ -58,7 +58,6 @@ pub use helix::{loft_sections_to_point, loft_to_point, loft_to_point_tangent, lo
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
 pub use offset_backend::transform_face;
-pub use offset_backend::{KeptRounds, kept_rounds_scope};
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
 pub use ops::boolean;
@@ -545,7 +544,7 @@ pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
 };
-pub use matchsurf::match_surface;
+pub use matchsurf::match_surface_with_warning;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
 pub use measure::MassMeasure;
