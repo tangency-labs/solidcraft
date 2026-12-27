@@ -164,12 +164,10 @@ fn target_edge(object: FilletObject) -> Result<EdgeId> {
 }
 
 /// The topology entity of an intersector mate (an intermediate or target object).
-const fn mate_entity(object: FilletObject) -> Option<EntityRef> {
-    match object {
-        FilletObject::Topology(_, entity) | FilletObject::IntermediateTopology(entity) => {
-            Some(entity)
-        }
-        _ => None,
+const fn mate_entity(object: crate::geom::solution_array::OperandObject) -> Option<EntityRef> {
+    match super::insertion::handle::unpack_topology(object) {
+        Some((_, entity)) => Some(entity),
+        None => None,
     }
 }
 
@@ -735,7 +733,10 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         // vertex filters and `GetCommonVertices`): only whether a mate exists is read, so
         // each mate is recorded under its own operand-local id.
         for edge in p1::edges(self.0.target, None)? {
-            let key = FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge));
+            let key = super::insertion::handle::pack_topology(
+                super::insertion::geometry::InsertionBody::Target,
+                EntityRef::Edge(edge),
+            );
             if let Some(EntityRef::Edge(other)) = executive
                 .intersector
                 .other_mate(Some(key))
@@ -745,7 +746,10 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
             }
         }
         for vertex in p1::vertices(self.0.target, None)? {
-            let key = FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(vertex));
+            let key = super::insertion::handle::pack_topology(
+                super::insertion::geometry::InsertionBody::Target,
+                EntityRef::Vertex(vertex),
+            );
             if let Some(EntityRef::Vertex(other)) = executive
                 .intersector
                 .other_mate(Some(key))
@@ -1570,12 +1574,14 @@ impl FilletSession<'_> {
 
     fn merge_fillet(&mut self, k: &mut Kernel) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::session::merge");
-        self.executive
-            .intersector
-            .set_primary_brep(Some(FilletObject::Body(FilletBody::Target)));
-        self.executive
-            .intersector
-            .set_other_brep(Some(FilletObject::IntermediateBrep));
+        self.executive.intersector.set_primary_brep(Some(
+            super::insertion::handle::pack_body(super::insertion::geometry::InsertionBody::Target),
+        ));
+        self.executive.intersector.set_other_brep(Some(
+            super::insertion::handle::pack_body(
+                super::insertion::geometry::InsertionBody::Intermediate,
+            ),
+        ));
         if self.executive.options.piecewise_merge {
             // DoPiecewiseMerge deletes m_pFilletBrep inside its mark scope
             return self.do_piecewise_merge(k);
@@ -1616,7 +1622,7 @@ impl FilletSession<'_> {
             );
             self.executive.intersector.set_this_approx_tol_3d(tolerance);
             self.with_insertion_geometry(k, |k, ti, geometry| {
-                ti.intersect_insert_relate(k, geometry, FilletObject::Intersector)
+                ti.intersect_insert_relate(k, geometry, super::insertion::handle::pack_intersector())
                     .map(|_| ())
             })?;
         }

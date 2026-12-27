@@ -1,9 +1,7 @@
 //! `SmFilletExecutive::UpdateTopologyChanges` (SmFilletExecutive.cpp4481–4535).
 //! The executive lists and attribute users remain in their actual traversal order.
 
-use super::p3::FilletExecutive;
-use crate::geom::solution_array::SolutionObject;
-use crate::intersect::point_class::ClassObject;
+use super::p3::{FilletExecutive, IntersectorObject};
 use crate::kernel::Kernel;
 use crate::Result;
 
@@ -77,7 +75,7 @@ pub fn update_topology_changes<O: Copy + PartialEq>(
     Ok(())
 }
 
-impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+impl<O: IntersectorObject> FilletExecutive<O> {
     /// Reconcile actual retained fillet objects with faces copied from a marker.
     /// # Errors
     /// Actual lookup errors or a genuine missing split-face update capability.

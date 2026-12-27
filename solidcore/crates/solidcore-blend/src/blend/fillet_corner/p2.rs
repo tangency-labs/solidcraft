@@ -95,7 +95,7 @@ use crate::blend::fillet_corner::p3::{
 };
 use crate::blend::fillet_corner::topology::{corner_input, no_original_face, set_up};
 use crate::blend::fillet_custom_solver::SurfaceId;
-use crate::blend::fillet_executive::p3::{ErrorInfo, FilletExecutive};
+use crate::blend::fillet_executive::p3::{ErrorInfo, FilletExecutive, IntersectorObject};
 use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletCornerId, FilletCornerType, FilletEdgeType, FilletGeomId,
     FilletGeomType, FilletSolverId, FilletVertex, FilletVertexType,
@@ -114,9 +114,7 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerPatchMiss, FilletSetUp, SolverFailure};
 use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::SolutionObject;
 use crate::geom::vector2d::Point2;
-use crate::intersect::point_class::ClassObject;
 use crate::intersect::point_class::PointClassType;
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
@@ -2027,7 +2025,7 @@ impl FilletCorner {
     /// vertex). The objects are the executive's identities: `filleted_vertex` is the
     /// caller's identity of `m_cpVertex` ([`FilletCorner::vertex`]), `surfaces` and
     /// `fillet_vertices` those of the two fillet surfaces and fillet vertices.
-    pub fn record_fillet_error<O: ClassObject + SolutionObject + Ord>(
+    pub fn record_fillet_error<O: IntersectorObject>(
         &self,
         executive: &mut FilletExecutive<O>,
         error_type: FilletErrorType,

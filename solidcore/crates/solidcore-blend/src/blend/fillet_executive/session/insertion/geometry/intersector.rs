@@ -1,6 +1,7 @@
 //! Existing topology-intersector operations on the retained insertion bodies.
 
-use super::{invalid, EntityRef, FilletObject, InsertionBody, InsertionGeometry, Result};
+use super::super::handle;
+use super::{invalid, EntityRef, InsertionBody, InsertionGeometry, OperandObject, Result};
 use crate::boolean::topology_intersector::{
     p1 as ti, p2::IntersectorBrepP2, p3::IntersectorBrepP3,
 };
@@ -18,7 +19,7 @@ use crate::{Kernel, SolidError};
 
 macro_rules! projection {
     ($name:ident, $variant:ident, $id:ty) => {
-        fn $name(object: FilletObject) -> Result<(InsertionBody, $id)> {
+        fn $name(object: OperandObject) -> Result<(InsertionBody, $id)> {
             match InsertionGeometry::topology(object) {
                 Some((role, EntityRef::$variant(id))) => Ok((role, id)),
                 _ => Err(invalid(concat!(
@@ -76,7 +77,7 @@ impl InsertionGeometry<'_> {
     fn register_optional_curves(
         &mut self,
         curves: Vec<Option<crate::curve::curve::Curve>>,
-    ) -> Result<Vec<Option<FilletObject>>> {
+    ) -> Result<Vec<Option<OperandObject>>> {
         curves
             .into_iter()
             .map(|curve| curve.map(|c| self.insert_curve_copy(c)).transpose())
@@ -84,15 +85,15 @@ impl InsertionGeometry<'_> {
     }
 }
 
-impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
+impl ti::IntersectorBrep<OperandObject> for InsertionGeometry<'_> {
     fn face_point_3d_classify(
         &mut self,
         k: &Kernel,
-        object: FilletObject,
+        object: OperandObject,
         point: Point3,
         tolerance: f64,
         boundaries: bool,
-        pc: &mut PointClassification<FilletObject>,
+        pc: &mut PointClassification<OperandObject>,
         guess: Option<Point2>,
     ) -> Result<()> {
         let (role, face) = fid(object)?;
@@ -120,10 +121,10 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
     }
     fn make_vertex_loop(
         &mut self,
-        body: FilletObject,
-        face: FilletObject,
+        body: OperandObject,
+        face: OperandObject,
         point: Point3,
-    ) -> Result<(FilletObject, FilletObject)> {
+    ) -> Result<(OperandObject, OperandObject)> {
         let role = super::edits::body_role(body)?;
         let (actual, face) = fid(face)?;
         same(role, actual)?;
@@ -139,10 +140,10 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
     fn make_vertex_split_edge(
         &mut self,
         k: &mut Kernel,
-        body: FilletObject,
-        edge: FilletObject,
+        body: OperandObject,
+        edge: OperandObject,
         parameter: f64,
-    ) -> Result<(FilletObject, FilletObject, FilletObject)> {
+    ) -> Result<(OperandObject, OperandObject, OperandObject)> {
         let role = super::edits::body_role(body)?;
         let (actual, edge) = eid(edge)?;
         same(role, actual)?;
@@ -174,7 +175,7 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
             ))
         })
     }
-    fn vertex_brep(&self, object: FilletObject) -> Result<Option<FilletObject>> {
+    fn vertex_brep(&self, object: OperandObject) -> Result<Option<OperandObject>> {
         let (role, id) = vid(object)?;
         Ok(vertex::brep(self.body(role), id)?.map(|_| {
             Self::handle(
@@ -183,10 +184,10 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
             )
         }))
     }
-    fn brep_arena(&self, body: FilletObject) -> Result<&Brep> {
+    fn brep_arena(&self, body: OperandObject) -> Result<&Brep> {
         Ok(self.body(super::edits::body_role(body)?))
     }
-    fn edge_brep_handle(&self, object: FilletObject) -> Result<Option<FilletObject>> {
+    fn edge_brep_handle(&self, object: OperandObject) -> Result<Option<OperandObject>> {
         let (role, id) = eid(object)?;
         Ok(edge::brep(self.body(role), id)?.map(|_| {
             Self::handle(
@@ -195,13 +196,13 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
             )
         }))
     }
-    fn vertex_update_edge_intervals(&mut self, k: &Kernel, vertex: FilletObject) -> Result<()> {
+    fn vertex_update_edge_intervals(&mut self, k: &Kernel, vertex: OperandObject) -> Result<()> {
         let (role, id) = vid(vertex)?;
         self.with_edit(role, |b, env| {
             brep::p1::update_vertex_edge_intervals(k, b, env, id)
         })
     }
-    fn set_vertex_point(&mut self, _k: &Kernel, object: FilletObject, point: Point3) -> Result<()> {
+    fn set_vertex_point(&mut self, _k: &Kernel, object: OperandObject, point: Point3) -> Result<()> {
         let (role, id) = vid(object)?;
         self.with_edit(role, |b, env| {
             vertex::set_point(
@@ -219,7 +220,7 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
     fn set_topology_tolerance(
         &mut self,
         k: &Kernel,
-        object: FilletObject,
+        object: OperandObject,
         tol: f64,
         larger: bool,
         cascade: bool,
@@ -253,7 +254,7 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
     fn update_object_tolerance(
         &mut self,
         k: &Kernel,
-        object: FilletObject,
+        object: OperandObject,
         gap: f64,
         tol: f64,
         check: bool,
@@ -277,49 +278,49 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
         // false.
         update_object_tolerance(k, self.body_mut(role), Some(target), gap, tol, check)
     }
-    fn vertex_is_shell_vertex(&self, object: FilletObject) -> Result<bool> {
+    fn vertex_is_shell_vertex(&self, object: OperandObject) -> Result<bool> {
         let (r, v) = vid(object)?;
         vertex::is_shell_vertex(self.body(r), v)
     }
-    fn edge_is_wire(&self, object: FilletObject) -> Result<bool> {
+    fn edge_is_wire(&self, object: OperandObject) -> Result<bool> {
         let (r, e) = eid(object)?;
         edge::is_wire(self.body(r), e)
     }
-    fn edge_is_lamina(&self, object: FilletObject) -> Result<bool> {
+    fn edge_is_lamina(&self, object: OperandObject) -> Result<bool> {
         let (r, e) = eid(object)?;
         edge::is_lamina(self.body(r), e)
     }
-    fn edge_vertex(&self, object: FilletObject) -> Result<Option<FilletObject>> {
+    fn edge_vertex(&self, object: OperandObject) -> Result<Option<OperandObject>> {
         let (r, e) = eid(object)?;
         Ok(edge::vertex(self.body(r), e)?.map(|v| Self::handle(r, EntityRef::Vertex(v))))
     }
-    fn face_brep(&self, object: FilletObject) -> Result<Option<FilletObject>> {
+    fn face_brep(&self, object: OperandObject) -> Result<Option<OperandObject>> {
         let (r, f) = fid(object)?;
         Ok(face::p4::brep(self.body(r), f)?
             .map(|_| Self::handle(r, EntityRef::Brep(crate::topology::BrepId::from_index(0)))))
     }
-    fn face_vertices(&self, object: FilletObject) -> Result<Vec<FilletObject>> {
+    fn face_vertices(&self, object: OperandObject) -> Result<Vec<OperandObject>> {
         let (r, f) = fid(object)?;
         Ok(face::p4::vertices(self.body(r), f, None, false, None)?
             .into_iter()
             .map(|v| Self::handle(r, EntityRef::Vertex(v)))
             .collect())
     }
-    fn face_edges(&self, object: FilletObject) -> Result<Vec<FilletObject>> {
+    fn face_edges(&self, object: OperandObject) -> Result<Vec<OperandObject>> {
         let (r, f) = fid(object)?;
         Ok(face::p4::edges(self.body(r), f, None, false, None)?
             .into_iter()
             .map(|e| Self::handle(r, EntityRef::Edge(e)))
             .collect())
     }
-    fn edge_primary_edgeuse_orientation(&self, object: FilletObject) -> Result<Option<OrientType>> {
+    fn edge_primary_edgeuse_orientation(&self, object: OperandObject) -> Result<Option<OrientType>> {
         let (r, e) = eid(object)?;
         let b = self.body(r);
         edgeuse::p1::primary_edgeuse(b, e)?
             .map(|eu| edgeuse::p1::orientation(b, eu))
             .transpose()
     }
-    fn edge_bounding_box(&self, k: &Kernel, object: FilletObject) -> Result<Extent3d> {
+    fn edge_bounding_box(&self, k: &Kernel, object: OperandObject) -> Result<Extent3d> {
         let (r, e) = eid(object)?;
         crate::query::edge::calculate_bounding_box(
             k,
@@ -337,7 +338,7 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
     fn face_uv_domain_from_uv_trim_curves(
         &mut self,
         k: &Kernel,
-        object: FilletObject,
+        object: OperandObject,
     ) -> Result<Extent2d> {
         let (r, f) = fid(object)?;
         Ok(face::p1::calculate_uv_domain_from_uv_trim_curves(
@@ -353,9 +354,9 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
     fn face_point_classify(
         &mut self,
         k: &Kernel,
-        object: FilletObject,
+        object: OperandObject,
         uv: Point2,
-        pc: &mut PointClassification<FilletObject>,
+        pc: &mut PointClassification<OperandObject>,
     ) -> Result<()> {
         let (r, f) = fid(object)?;
         let mut actual = pc.map_objects(&mut |object| {
@@ -378,13 +379,13 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
     fn face_intersect(
         &mut self,
         k: &Kernel,
-        first: FilletObject,
-        second: FilletObject,
+        first: OperandObject,
+        second: OperandObject,
         tol: f64,
         angle: f64,
         wants: ti::FaceIntersectWants,
         coincident: Option<bool>,
-    ) -> Result<ti::FaceIntersection<FilletObject>> {
+    ) -> Result<ti::FaceIntersection<OperandObject>> {
         use face::p3::{FaceBreps, FaceIntersectOptions, IntersectObject};
         let (a, fa) = fid(first)?;
         let (b, fb) = fid(second)?;
@@ -438,7 +439,7 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
             self.register_optional_curves(out.this_uv_curves.unwrap_or_default())?;
         let other_uv_curves =
             self.register_optional_curves(out.other_uv_curves.unwrap_or_default())?;
-        let mut map = |object| -> Result<FilletObject> {
+        let mut map = |object| -> Result<OperandObject> {
             let bad = || invalid("intersection output without actual geometry");
             Ok(match object {
                 IntersectObject::Curve(i) => cc3d.get(i).copied().flatten().ok_or_else(bad)?,
@@ -449,7 +450,7 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
                     uv2.get(i).copied().flatten().ok_or_else(bad)?
                 }
                 IntersectObject::Surface(f, side) => {
-                    FilletObject::FaceSurface(if side { b } else { a }, f)
+                    handle::pack_face_surface(if side { b } else { a }, f)
                 }
                 IntersectObject::EdgeCurve(e, side) => InsertionGeometry::edge_curve(
                     self,
@@ -457,11 +458,9 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
                 )
                 .flatten()
                 .ok_or_else(bad)?,
-                IntersectObject::Trim(eu, side) => match if side { b } else { a } {
-                    InsertionBody::Target => FilletObject::UvCurve(super::FilletBody::Target, eu),
-                    InsertionBody::Pseudo => FilletObject::UvCurve(super::FilletBody::Pseudo, eu),
-                    InsertionBody::Intermediate => FilletObject::IntermediateUvCurve(eu),
-                },
+                IntersectObject::Trim(eu, side) => {
+                    handle::pack_uv_curve(if side { b } else { a }, eu)
+                }
                 IntersectObject::Topology(entity, side) => {
                     Self::handle(if side { b } else { a }, entity)
                 }
@@ -495,28 +494,28 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
             points_3d: out.points_3d.unwrap_or_default(),
         })
     }
-    fn set_editing_enabled(&mut self, body: FilletObject, enabled: bool) -> Result<bool> {
+    fn set_editing_enabled(&mut self, body: OperandObject, enabled: bool) -> Result<bool> {
         let r = super::edits::body_role(body)?;
         let b = self.body_mut(r);
         let old = b.editing_enabled();
         b.set_editing_enabled(enabled);
         Ok(old)
     }
-    fn editing_enabled(&self, body: FilletObject) -> Result<bool> {
+    fn editing_enabled(&self, body: OperandObject) -> Result<bool> {
         Ok(self.body(super::edits::body_role(body)?).editing_enabled())
     }
-    fn brep_tolerance(&self, body: FilletObject) -> Result<f64> {
+    fn brep_tolerance(&self, body: OperandObject) -> Result<f64> {
         Ok(self.body(super::edits::body_role(body)?).tolerance())
     }
-    fn topology_objects(&self) -> &dyn TopologyObjects<FilletObject> {
+    fn topology_objects(&self) -> &dyn TopologyObjects<OperandObject> {
         self
     }
     /// The body of `face` lent for its surface's trimmed cache, with the handles of
     /// that body's entities and their inverse.
     fn face_cache_target(
         &mut self,
-        face: FilletObject,
-    ) -> Result<ti::FaceCacheTarget<'_, FilletObject>> {
+        face: OperandObject,
+    ) -> Result<ti::FaceCacheTarget<'_, OperandObject>> {
         let (role, id) = fid(face)?;
         let surface = self
             .face_surface(face)
@@ -533,15 +532,15 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
             }),
         })
     }
-    fn face_entity_handles(&self, face: FilletObject) -> Result<ti::EntityHandles<FilletObject>> {
+    fn face_entity_handles(&self, face: OperandObject) -> Result<ti::EntityHandles<OperandObject>> {
         let (role, _) = fid(face)?;
         Ok(Box::new(move |e| Ok(InsertionGeometry::handle(role, e))))
     }
     fn brep_delete_face(
         &mut self,
         k: &mut Kernel,
-        body: FilletObject,
-        object: FilletObject,
+        body: OperandObject,
+        object: OperandObject,
     ) -> Result<()> {
         let r = super::edits::body_role(body)?;
         let (a, f) = fid(object)?;
@@ -562,16 +561,16 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
     fn brep_delete_edge(
         &mut self,
         k: &mut Kernel,
-        body: FilletObject,
-        object: FilletObject,
+        body: OperandObject,
+        object: OperandObject,
     ) -> Result<()> {
         crate::topology::proto_topology::p3::BrepGlue::delete_edge(self, k, body, object)
     }
     fn brep_delete_vertex(
         &mut self,
         k: &mut Kernel,
-        body: FilletObject,
-        object: FilletObject,
+        body: OperandObject,
+        object: OperandObject,
     ) -> Result<()> {
         let r = super::edits::body_role(body)?;
         let (a, v) = vid(object)?;
@@ -590,13 +589,13 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
     fn brep_glue_edges_general(
         &mut self,
         k: &mut Kernel,
-        body: FilletObject,
-        surviving: Option<FilletObject>,
+        body: OperandObject,
+        surviving: Option<OperandObject>,
         orientation: OrientType,
         gap: f64,
         nesting: bool,
-        to_delete: Option<FilletObject>,
-        inside: Option<&[FilletObject]>,
+        to_delete: Option<OperandObject>,
+        inside: Option<&[OperandObject]>,
     ) -> Result<()> {
         let r = super::edits::body_role(body)?;
         let edge = |o| -> Result<EdgeId> {
@@ -632,14 +631,14 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
             )
         })
     }
-    fn brep_edges(&self, body: FilletObject) -> Result<Vec<FilletObject>> {
+    fn brep_edges(&self, body: OperandObject) -> Result<Vec<OperandObject>> {
         let r = super::edits::body_role(body)?;
         Ok(brep::p1::edges(self.body(r), None)?
             .into_iter()
             .map(|e| Self::handle(r, EntityRef::Edge(e)))
             .collect())
     }
-    fn brep_vertices(&self, body: FilletObject) -> Result<Vec<FilletObject>> {
+    fn brep_vertices(&self, body: OperandObject) -> Result<Vec<OperandObject>> {
         let r = super::edits::body_role(body)?;
         Ok(brep::p1::vertices(self.body(r), None)?
             .into_iter()
@@ -649,7 +648,7 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
     fn face_calculate_bounding_box(
         &self,
         k: &Kernel,
-        object: FilletObject,
+        object: OperandObject,
         tight: bool,
     ) -> Result<Extent3d> {
         let (r, f) = fid(object)?;
@@ -657,22 +656,22 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
     }
 }
 
-impl IntersectorBrepP2<FilletObject> for InsertionGeometry<'_> {
-    fn vertex_edges(&self, object: FilletObject) -> Result<Vec<FilletObject>> {
+impl IntersectorBrepP2<OperandObject> for InsertionGeometry<'_> {
+    fn vertex_edges(&self, object: OperandObject) -> Result<Vec<OperandObject>> {
         let (r, v) = vid(object)?;
         Ok(vertex::edges(self.body(r), v, None)?
             .into_iter()
             .map(|e| Self::handle(r, EntityRef::Edge(e)))
             .collect())
     }
-    fn vertex_faces(&self, object: FilletObject) -> Result<Vec<FilletObject>> {
+    fn vertex_faces(&self, object: OperandObject) -> Result<Vec<OperandObject>> {
         let (r, v) = vid(object)?;
         Ok(vertex::faces(self.body(r), v)?
             .into_iter()
             .map(|f| Self::handle(r, EntityRef::Face(f)))
             .collect())
     }
-    fn brep_faces(&self, body: FilletObject) -> Result<Vec<FilletObject>> {
+    fn brep_faces(&self, body: OperandObject) -> Result<Vec<OperandObject>> {
         let r = super::edits::body_role(body)?;
         Ok(brep::p1::faces(self.body(r), None)?
             .into_iter()
@@ -682,10 +681,10 @@ impl IntersectorBrepP2<FilletObject> for InsertionGeometry<'_> {
     fn brep_combine_coincident_vertices(
         &mut self,
         k: &mut Kernel,
-        body: FilletObject,
-        surviving: FilletObject,
-        deleted: FilletObject,
-    ) -> Result<Option<FilletObject>> {
+        body: OperandObject,
+        surviving: OperandObject,
+        deleted: OperandObject,
+    ) -> Result<Option<OperandObject>> {
         let r = super::edits::body_role(body)?;
         let (a, s) = vid(surviving)?;
         same(r, a)?;
@@ -704,7 +703,7 @@ impl IntersectorBrepP2<FilletObject> for InsertionGeometry<'_> {
     fn edge_normalized_evaluate(
         &mut self,
         k: &Kernel,
-        object: FilletObject,
+        object: OperandObject,
         t: f64,
     ) -> Result<Point3> {
         let (r, e) = eid(object)?;
@@ -715,26 +714,26 @@ impl IntersectorBrepP2<FilletObject> for InsertionGeometry<'_> {
     }
 }
 
-impl IntersectorBrepP3<FilletObject> for InsertionGeometry<'_> {
-    fn surface_face(&self, object: FilletObject) -> Result<Option<FilletObject>> {
+impl IntersectorBrepP3<OperandObject> for InsertionGeometry<'_> {
+    fn surface_face(&self, object: OperandObject) -> Result<Option<OperandObject>> {
         TopologyObjects::surface_face(self, object)
     }
-    fn edge_is_manifold(&self, object: FilletObject) -> Result<bool> {
+    fn edge_is_manifold(&self, object: OperandObject) -> Result<bool> {
         let (r, e) = eid(object)?;
         edge::is_manifold(self.body(r), e)
     }
-    fn loopuse_is_vertex_loopuse(&self, object: FilletObject) -> Result<bool> {
+    fn loopuse_is_vertex_loopuse(&self, object: OperandObject) -> Result<bool> {
         let (r, l) = luid(object)?;
         loopuse::is_vertex_loopuse(self.body(r), l)
     }
-    fn loopuse_edgeuses(&self, object: FilletObject) -> Result<Vec<FilletObject>> {
+    fn loopuse_edgeuses(&self, object: OperandObject) -> Result<Vec<OperandObject>> {
         let (r, l) = luid(object)?;
         Ok(loopuse::edgeuses(self.body(r), l, None, None)?
             .into_iter()
             .map(|eu| Self::handle(r, EntityRef::Edgeuse(eu)))
             .collect())
     }
-    fn edgeuse_edge(&self, object: FilletObject) -> Result<Option<FilletObject>> {
+    fn edgeuse_edge(&self, object: OperandObject) -> Result<Option<OperandObject>> {
         let (r, eu) = euid(object)?;
         Ok(self
             .body(r)
@@ -742,11 +741,11 @@ impl IntersectorBrepP3<FilletObject> for InsertionGeometry<'_> {
             .edge
             .map(|e| Self::handle(r, EntityRef::Edge(e))))
     }
-    fn edgeuse_face(&self, object: FilletObject) -> Result<Option<FilletObject>> {
+    fn edgeuse_face(&self, object: OperandObject) -> Result<Option<OperandObject>> {
         let (r, eu) = euid(object)?;
         Ok(edgeuse::p1::face(self.body(r), eu)?.map(|f| Self::handle(r, EntityRef::Face(f))))
     }
-    fn faceuse_face(&self, object: FilletObject) -> Result<Option<FilletObject>> {
+    fn faceuse_face(&self, object: OperandObject) -> Result<Option<OperandObject>> {
         let (r, fu) = fuid(object)?;
         Ok(self
             .body(r)
@@ -757,10 +756,10 @@ impl IntersectorBrepP3<FilletObject> for InsertionGeometry<'_> {
     fn edge_find_radial_sector(
         &mut self,
         k: &Kernel,
-        edge: FilletObject,
-        classify: FilletObject,
+        edge: OperandObject,
+        classify: OperandObject,
         orientation: OrientType,
-    ) -> Result<(Option<FilletObject>, Option<FilletObject>)> {
+    ) -> Result<(Option<OperandObject>, Option<OperandObject>)> {
         let (a, e) = eid(edge)?;
         let (b, eu) = euid(classify)?;
         let sector = if a == b {
@@ -788,11 +787,11 @@ impl IntersectorBrepP3<FilletObject> for InsertionGeometry<'_> {
                 .map(|fu| Self::handle(a, EntityRef::Faceuse(fu))),
         ))
     }
-    fn face_bounding_box(&self, k: &Kernel, object: FilletObject) -> Result<Extent3d> {
+    fn face_bounding_box(&self, k: &Kernel, object: OperandObject) -> Result<Extent3d> {
         let (r, f) = fid(object)?;
         crate::query::face::p1::calculate_bounding_box(k, self.body(r), f, false)
     }
-    fn face_upward_loopuses(&self, object: FilletObject) -> Result<Vec<FilletObject>> {
+    fn face_upward_loopuses(&self, object: OperandObject) -> Result<Vec<OperandObject>> {
         let (r, f) = fid(object)?;
         Ok(face::p4::upward_loopuses(self.body(r), f, false, None)?
             .into_iter()

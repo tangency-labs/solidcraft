@@ -535,7 +535,7 @@ struct SecondBase<'target> {
     body: &'target mut Brep,
     serial: u64,
     intersector:
-        Option<crate::boolean::topology_intersector::p1::TopologyIntersector<FilletObject>>,
+        Option<crate::boolean::topology_intersector::p1::TopologyIntersector<crate::geom::solution_array::OperandObject>>,
 }
 
 /// WR-459: the target's edges before filleting, each with its end vertices

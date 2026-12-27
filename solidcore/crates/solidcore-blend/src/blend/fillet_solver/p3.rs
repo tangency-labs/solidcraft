@@ -1009,11 +1009,12 @@ impl FilletSolver {
         )
     }
 
+    #[inline(never)]
     fn split_and_trim_fillet_surface_in(
         &mut self,
         k: &Kernel,
         fillets: &mut FilletBrep,
-        geometry: &impl ClassGeometry<FilletClassObject>,
+        geometry: &dyn ClassGeometry<FilletClassObject>,
         fillet_geom_index: usize,
         trim_type: BoundaryTrimmingType,
         bases: [&Brep; 2],
@@ -1128,7 +1129,7 @@ impl FilletSolver {
         }
 
         if found_intersection {
-            self.split_fillet_geom_with_target(
+            self.split_fillet_geom_in(
                 k,
                 fillets,
                 geometry,
@@ -1150,7 +1151,7 @@ impl FilletSolver {
 
 /// `pCC->GetCurve()`, dereferenced.
 fn class_curve<'g>(
-    geometry: &'g impl ClassGeometry<FilletClassObject>,
+    geometry: &'g (dyn ClassGeometry<FilletClassObject> + '_),
     cc: &CurveClassification<FilletClassObject>,
 ) -> Result<&'g Curve> {
     cc.curve()

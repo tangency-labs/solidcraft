@@ -6,8 +6,8 @@ mod proto;
 mod query;
 mod topology_objects;
 
-use super::super::{FilletBody, FilletObject};
 use super::curves::InsertionCurves;
+use super::handle;
 use crate::blend::fillet_geom::p1::FilletBrep;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
@@ -16,6 +16,7 @@ use crate::geom::attribute::AttributeStore;
 use crate::geom::attribute::ObjectKey;
 use crate::geom::context::Context;
 use crate::geom::object::ObjectRef;
+use crate::geom::solution_array::OperandObject;
 use crate::intersect::curve_class::p5::ClassGeometryMut;
 use crate::intersect::point_class::ClassGeometry;
 use crate::math::Point3;
@@ -65,8 +66,8 @@ pub struct SurfaceBinding {
 impl SurfaceBinding {
     /// The face-surface handle the intersector's face loops name this surface by
     /// ([`InsertionGeometry::face_surface`] of its face).
-    pub(super) const fn face_surface(&self) -> FilletObject {
-        FilletObject::FaceSurface(self.role, self.face)
+    pub(super) const fn face_surface(&self) -> OperandObject {
+        handle::pack_face_surface(self.role, self.face)
     }
     pub(super) fn capture_in_body(
         context: &mut Context,
@@ -140,6 +141,7 @@ pub struct InsertionGeometry<'a> {
     curves: Option<&'a mut InsertionCurves>,
     notifications: Option<InsertionNotifications<'a>>,
     topology_keys: Option<BodyKeys<'a>>,
+    bound_surfaces: Vec<SurfaceBinding>,
 }
 
 type TopologyKey<'a> = Box<dyn Fn(EntityRef) -> ObjectRef + 'a>;
@@ -183,6 +185,7 @@ impl<'a> InsertionGeometry<'a> {
             curves: None,
             notifications: None,
             topology_keys: None,
+            bound_surfaces: Vec::new(),
         };
         let mut identities = Vec::new();
         for role in [
@@ -242,7 +245,7 @@ impl<'a> InsertionGeometry<'a> {
     /// Retain a real curve copy and return its actual issued operation handle.
     /// # Errors
     /// Missing actual edit stores or identity issuance failure.
-    pub fn insert_curve_copy(&mut self, curve: Curve) -> Result<FilletObject> {
+    pub fn insert_curve_copy(&mut self, curve: Curve) -> Result<OperandObject> {
         let notifications = self
             .notifications
             .as_mut()
@@ -251,8 +254,10 @@ impl<'a> InsertionGeometry<'a> {
             .curves
             .as_mut()
             .ok_or_else(|| invalid("missing insertion curve ownership"))?;
-        Ok(FilletObject::InsertionCurve(
-            curves.insert(notifications.context, curve)?,
+        let binding = curves.insert(notifications.context, curve)?;
+        Ok(handle::pack_insertion_curve(
+            curves.store_id(),
+            binding.slot(),
         ))
     }
     /// Free a temporary curve copy an intersector call reported for deletion
@@ -260,8 +265,8 @@ impl<'a> InsertionGeometry<'a> {
     /// # Errors
     /// Not an operation-owned curve handle, missing edit stores, or those of
     /// [`InsertionCurves::destroy`].
-    pub fn destroy_curve_copy(&mut self, curve: FilletObject) -> Result<()> {
-        let FilletObject::InsertionCurve(binding) = curve else {
+    pub fn destroy_curve_copy(&mut self, curve: OperandObject) -> Result<()> {
+        let Some((store_id, slot)) = handle::unpack_insertion_curve(curve) else {
             return Err(invalid("deleted curve is not an operation-owned copy"));
         };
         let notifications = self
@@ -272,6 +277,9 @@ impl<'a> InsertionGeometry<'a> {
             .curves
             .as_mut()
             .ok_or_else(|| invalid("missing insertion curve ownership"))?;
+        let binding = curves
+            .binding_at(store_id, slot)
+            .ok_or_else(|| invalid("deleted curve is not an operation-owned copy"))?;
         curves.destroy(notifications.context, notifications.attributes, binding)
     }
     /// Run one edit against the actual body and retained notification stores.
@@ -307,7 +315,7 @@ impl<'a> InsertionGeometry<'a> {
     }
     /// Native edge interval, including actual curve-domain fallback.
     #[must_use]
-    pub fn edge_interval(&self, edge: FilletObject) -> Option<crate::geom::extent1d::Extent1d> {
+    pub fn edge_interval(&self, edge: OperandObject) -> Option<crate::geom::extent1d::Extent1d> {
         let (role, EntityRef::Edge(edge)) = Self::topology(edge)? else {
             return None;
         };
@@ -315,7 +323,7 @@ impl<'a> InsertionGeometry<'a> {
     }
     /// Current edge Curve getter; distinct from the Edge topology object.
     #[must_use]
-    pub fn edge_curve(&self, edge: FilletObject) -> Option<Option<FilletObject>> {
+    pub fn edge_curve(&self, edge: OperandObject) -> Option<Option<OperandObject>> {
         let (role, EntityRef::Edge(edge)) = Self::topology(edge)? else {
             return None;
         };
@@ -325,16 +333,12 @@ impl<'a> InsertionGeometry<'a> {
                 .ok()?
                 .curve
                 .as_ref()
-                .map(|_| match role {
-                    InsertionBody::Target => FilletObject::Curve(FilletBody::Target, edge),
-                    InsertionBody::Pseudo => FilletObject::Curve(FilletBody::Pseudo, edge),
-                    InsertionBody::Intermediate => FilletObject::IntermediateCurve(edge),
-                }),
+                .map(|_| handle::pack_curve(role, edge)),
         )
     }
     /// Current Face UV domain.
     #[must_use]
-    pub fn face_uv_domain(&self, face: FilletObject) -> Option<crate::geom::extent2d::Extent2d> {
+    pub fn face_uv_domain(&self, face: OperandObject) -> Option<crate::geom::extent2d::Extent2d> {
         let (role, EntityRef::Face(face)) = Self::topology(face)? else {
             return None;
         };
@@ -343,7 +347,7 @@ impl<'a> InsertionGeometry<'a> {
     /// Write the actual Face UV domain through its existing setter.
     pub fn set_face_uv_domain(
         &mut self,
-        face: FilletObject,
+        face: OperandObject,
         domain: crate::geom::extent2d::Extent2d,
     ) -> Option<()> {
         let (role, EntityRef::Face(face)) = Self::topology(face)? else {
@@ -353,7 +357,7 @@ impl<'a> InsertionGeometry<'a> {
     }
     /// Current Face Surface getter, distinct from a captured original binding.
     #[must_use]
-    pub fn face_surface(&self, face: FilletObject) -> Option<Option<FilletObject>> {
+    pub fn face_surface(&self, face: OperandObject) -> Option<Option<OperandObject>> {
         let (role, EntityRef::Face(face)) = Self::topology(face)? else {
             return None;
         };
@@ -363,7 +367,7 @@ impl<'a> InsertionGeometry<'a> {
                 .ok()?
                 .surface
                 .as_ref()
-                .map(|_| FilletObject::FaceSurface(role, face)),
+                .map(|_| handle::pack_face_surface(role, face)),
         )
     }
     /// Find the actual edge use belonging to a Face in the same body.
@@ -371,9 +375,9 @@ impl<'a> InsertionGeometry<'a> {
     /// Invalid Edge/Face handles or topology walk failures.
     pub fn edge_edgeuse_of_face(
         &self,
-        edge: FilletObject,
-        face: FilletObject,
-    ) -> Result<Option<FilletObject>> {
+        edge: OperandObject,
+        face: OperandObject,
+    ) -> Result<Option<OperandObject>> {
         let (role, EntityRef::Edge(edge)) =
             Self::topology(edge).ok_or_else(|| invalid("unknown Edge role"))?
         else {
@@ -397,8 +401,8 @@ impl<'a> InsertionGeometry<'a> {
     /// Invalid handles or topology walk failures.
     pub fn edge_is_connected_to_face(
         &self,
-        edge: FilletObject,
-        face: FilletObject,
+        edge: OperandObject,
+        face: OperandObject,
     ) -> Result<bool> {
         let (role, EntityRef::Edge(edge)) =
             Self::topology(edge).ok_or_else(|| invalid("unknown Edge role"))?
@@ -420,9 +424,9 @@ impl<'a> InsertionGeometry<'a> {
     /// Invalid/cross-body operands or topology walk failures.
     pub fn vertex_common_edges(
         &self,
-        first: FilletObject,
-        second: FilletObject,
-    ) -> Result<Vec<FilletObject>> {
+        first: OperandObject,
+        second: OperandObject,
+    ) -> Result<Vec<OperandObject>> {
         let (role, EntityRef::Vertex(first)) =
             Self::topology(first).ok_or_else(|| invalid("unknown Vertex role"))?
         else {
@@ -453,14 +457,14 @@ impl<'a> InsertionGeometry<'a> {
     pub fn face_edge_proved_along(
         &self,
         k: &crate::Kernel,
-        face: FilletObject,
-        start: FilletObject,
-        end: FilletObject,
+        face: OperandObject,
+        start: OperandObject,
+        end: OperandObject,
         curve: &Curve,
         interval: crate::geom::extent1d::Extent1d,
         tolerance: f64,
-        crossing: Option<FilletObject>,
-    ) -> Result<Option<FilletObject>> {
+        crossing: Option<OperandObject>,
+    ) -> Result<Option<OperandObject>> {
         let (role, EntityRef::Face(face)) =
             Self::topology(face).ok_or_else(|| invalid("unknown Face role"))?
         else {
@@ -502,13 +506,13 @@ impl<'a> InsertionGeometry<'a> {
     pub fn face_coincident_edge(
         &self,
         k: &crate::Kernel,
-        face: FilletObject,
-        start: FilletObject,
-        end: FilletObject,
+        face: OperandObject,
+        start: OperandObject,
+        end: OperandObject,
         curve: &Curve,
         interval: crate::geom::extent1d::Extent1d,
         tolerance: f64,
-    ) -> Result<Option<(FilletObject, f64)>> {
+    ) -> Result<Option<(OperandObject, f64)>> {
         let (role, EntityRef::Face(face)) =
             Self::topology(face).ok_or_else(|| invalid("unknown Face role"))?
         else {
@@ -547,11 +551,11 @@ impl<'a> InsertionGeometry<'a> {
     pub fn brep_point_3d_classify(
         &mut self,
         k: &crate::Kernel,
-        body: FilletObject,
+        body: OperandObject,
         point: Point3,
         tolerance: f64,
         boundary_intersections: bool,
-    ) -> Result<crate::intersect::point_class::PointClassification<FilletObject>> {
+    ) -> Result<crate::intersect::point_class::PointClassification<OperandObject>> {
         let (role, EntityRef::Brep(_)) =
             Self::topology(body).ok_or_else(|| invalid("unknown B-rep role"))?
         else {
@@ -575,7 +579,7 @@ impl<'a> InsertionGeometry<'a> {
     pub fn edgeuse_evaluate_binormal(
         &mut self,
         k: &crate::Kernel,
-        edgeuse: FilletObject,
+        edgeuse: OperandObject,
         parameter: f64,
     ) -> Result<crate::math::Vec3> {
         let (role, EntityRef::Edgeuse(edgeuse)) =
@@ -599,9 +603,9 @@ impl<'a> InsertionGeometry<'a> {
     pub fn face_curve_on_classify_mut(
         &mut self,
         k: &crate::Kernel,
-        face: FilletObject,
+        face: OperandObject,
         do_point_classify: bool,
-        cc: &mut crate::intersect::curve_class::CurveClassification<FilletObject>,
+        cc: &mut crate::intersect::curve_class::CurveClassification<OperandObject>,
     ) -> Result<bool> {
         query::classify(self, k, face, do_point_classify, cc)
     }
@@ -611,7 +615,7 @@ impl<'a> InsertionGeometry<'a> {
     pub fn face_trim_uv_domain(
         &mut self,
         k: &crate::Kernel,
-        face: FilletObject,
+        face: OperandObject,
     ) -> Result<crate::geom::extent2d::Extent2d> {
         let (role, EntityRef::Face(face)) =
             Self::topology(face).ok_or_else(|| invalid("unknown Face role"))?
@@ -647,7 +651,7 @@ impl<'a> InsertionGeometry<'a> {
     pub fn face_point_classify_uv(
         &mut self,
         k: &crate::Kernel,
-        face: FilletObject,
+        face: OperandObject,
         uv: crate::math::Point2,
         tolerance: f64,
     ) -> Result<crate::intersect::point_class::PointClassType> {
@@ -700,39 +704,21 @@ impl<'a> InsertionGeometry<'a> {
             .ok_or_else(|| invalid("insertion body has no issued identity"))?;
         Ok(topology_ref(serial, EntityRef::Brep(BrepId::from_index(0))))
     }
-    fn topology(object: FilletObject) -> Option<(InsertionBody, EntityRef)> {
-        match object {
-            FilletObject::Body(FilletBody::Target) => Some((
-                InsertionBody::Target,
-                EntityRef::Brep(BrepId::from_index(0)),
-            )),
-            FilletObject::Body(FilletBody::Pseudo) => Some((
-                InsertionBody::Pseudo,
-                EntityRef::Brep(BrepId::from_index(0)),
-            )),
-            FilletObject::IntermediateBrep => Some((
-                InsertionBody::Intermediate,
-                EntityRef::Brep(BrepId::from_index(0)),
-            )),
-            FilletObject::Topology(FilletBody::Target, e) => Some((InsertionBody::Target, e)),
-            FilletObject::Topology(FilletBody::Pseudo, e) => Some((InsertionBody::Pseudo, e)),
-            FilletObject::IntermediateTopology(e) => Some((InsertionBody::Intermediate, e)),
-            _ => None,
-        }
+    fn topology(object: OperandObject) -> Option<(InsertionBody, EntityRef)> {
+        handle::unpack_topology(object)
     }
-    fn handle(role: InsertionBody, entity: EntityRef) -> FilletObject {
-        if matches!(entity, EntityRef::Brep(_)) {
-            return match role {
-                InsertionBody::Target => FilletObject::Body(FilletBody::Target),
-                InsertionBody::Pseudo => FilletObject::Body(FilletBody::Pseudo),
-                InsertionBody::Intermediate => FilletObject::IntermediateBrep,
-            };
-        }
-        match role {
-            InsertionBody::Target => FilletObject::Topology(FilletBody::Target, entity),
-            InsertionBody::Pseudo => FilletObject::Topology(FilletBody::Pseudo, entity),
-            InsertionBody::Intermediate => FilletObject::IntermediateTopology(entity),
-        }
+    fn handle(role: InsertionBody, entity: EntityRef) -> OperandObject {
+        handle::pack_topology(role, entity)
+    }
+    /// Bind a captured original surface to a compact intersector handle on this view.
+    pub fn bind_surface(&mut self, binding: SurfaceBinding) -> OperandObject {
+        let slot = self.bound_surfaces.len();
+        self.bound_surfaces.push(binding);
+        handle::pack_bound_surface(slot)
+    }
+    pub(super) fn surface_binding_of(&self, object: OperandObject) -> Option<SurfaceBinding> {
+        let slot = handle::unpack_bound_surface(object)?;
+        self.bound_surfaces.get(slot).copied()
     }
     fn role_of(&self, brep: &Brep) -> Option<InsertionBody> {
         [
@@ -765,14 +751,14 @@ impl<'a> InsertionGeometry<'a> {
     /// # Errors
     /// Missing original Surface, or an owner no insertion body resolves to one
     /// entity.
-    pub fn surface_face(&self, binding: SurfaceBinding) -> Result<Option<FilletObject>> {
+    pub fn surface_face(&self, binding: SurfaceBinding) -> Result<Option<OperandObject>> {
         self.face_slot_surface_face(self.bound_surface(binding)?)
     }
     /// `SmSurface::GetFace()` of a surface held in an insertion body's face slot (a
     /// bound original or a face's current surface).
     /// # Errors
     /// An owner no insertion body resolves to one entity.
-    fn face_slot_surface_face(&self, surface: &Surface) -> Result<Option<FilletObject>> {
+    fn face_slot_surface_face(&self, surface: &Surface) -> Result<Option<OperandObject>> {
         let Some(owner) = surface.owner() else {
             return Ok(None);
         };
@@ -835,63 +821,41 @@ impl<'a> InsertionGeometry<'a> {
     }
 }
 
-/// The insertion role of a body-qualified geometry handle. A second base B-rep is
-/// never one of an insertion view's bodies (its rails merge with it as the target).
-fn insertion_role(body: FilletBody) -> Option<InsertionBody> {
-    match body {
-        FilletBody::Target => Some(InsertionBody::Target),
-        FilletBody::Pseudo => Some(InsertionBody::Pseudo),
-        FilletBody::SecondBase => None,
-    }
-}
-
-impl ClassGeometry<FilletObject> for InsertionGeometry<'_> {
-    fn curve(&self, object: FilletObject) -> Option<&Curve> {
-        match object {
-            FilletObject::InsertionCurve(binding) => self.curves.as_ref()?.get(binding),
-            FilletObject::Curve(body, edge) => self
-                .body(insertion_role(body)?)
-                .edge(edge)
-                .ok()?
-                .curve
-                .as_ref(),
-            FilletObject::IntermediateCurve(edge) => {
-                self.intermediate.edge(edge).ok()?.curve.as_ref()
-            }
-            FilletObject::UvCurve(body, eu) => self
-                .body(insertion_role(body)?)
-                .edgeuse(eu)
-                .ok()?
-                .uv_trim_curve
-                .as_ref(),
-            FilletObject::IntermediateUvCurve(eu) => {
-                self.intermediate.edgeuse(eu).ok()?.uv_trim_curve.as_ref()
-            }
-            _ => None,
+impl ClassGeometry<OperandObject> for InsertionGeometry<'_> {
+    fn curve(&self, object: OperandObject) -> Option<&Curve> {
+        if let Some((store_id, slot)) = handle::unpack_insertion_curve(object) {
+            return self.curves.as_ref()?.get_slot(store_id, slot);
         }
-    }
-    fn surface(&self, object: FilletObject) -> Option<&Surface> {
-        match object {
-            FilletObject::Surface(binding) => self.bound_surface(binding).ok(),
-            FilletObject::FaceSurface(role, face) => {
-                self.body(role).face(face).ok()?.surface.as_ref()
-            }
-            _ => None,
+        if let Some((role, edge)) = handle::unpack_curve(object) {
+            return self.body(role).edge(edge).ok()?.curve.as_ref();
         }
-    }
-    fn volume(&self, _: FilletObject) -> Option<&Volume> {
+        if let Some((role, eu)) = handle::unpack_uv_curve(object) {
+            return self.body(role).edgeuse(eu).ok()?.uv_trim_curve.as_ref();
+        }
         None
     }
-    fn point(&self, object: FilletObject) -> Option<Point3> {
+    fn surface(&self, object: OperandObject) -> Option<&Surface> {
+        if let Some(binding) = self.surface_binding_of(object) {
+            return self.bound_surface(binding).ok();
+        }
+        if let Some((role, face)) = handle::unpack_face_surface(object) {
+            return self.body(role).face(face).ok()?.surface.as_ref();
+        }
+        None
+    }
+    fn volume(&self, _: OperandObject) -> Option<&Volume> {
+        None
+    }
+    fn point(&self, object: OperandObject) -> Option<Point3> {
         let (role, EntityRef::Vertex(vertex)) = Self::topology(object)? else {
             return None;
         };
         Some(self.body(role).vertex(vertex).ok()?.point)
     }
-    fn classification_vertex_point(&self, object: FilletObject) -> Option<Point3> {
+    fn classification_vertex_point(&self, object: OperandObject) -> Option<Point3> {
         self.point(object)
     }
-    fn topology_zone_tol_3d(&self, object: FilletObject) -> Option<f64> {
+    fn topology_zone_tol_3d(&self, object: OperandObject) -> Option<f64> {
         let (role, entity) = Self::topology(object)?;
         let body = self.body(role);
         match entity {
@@ -902,11 +866,11 @@ impl ClassGeometry<FilletObject> for InsertionGeometry<'_> {
             _ => None,
         }
     }
-    fn topology_entity(&self, object: FilletObject) -> Option<(&Brep, EntityRef)> {
+    fn topology_entity(&self, object: OperandObject) -> Option<(&Brep, EntityRef)> {
         let (role, entity) = Self::topology(object)?;
         Some((self.body(role), entity))
     }
-    fn topology_handle_in(&self, brep: &Brep, entity: EntityRef) -> Option<FilletObject> {
+    fn topology_handle_in(&self, brep: &Brep, entity: EntityRef) -> Option<OperandObject> {
         Some(Self::handle(self.role_of(brep)?, entity))
     }
     fn owner_entity(&self, owner: ObjectRef) -> Option<(&Brep, EntityRef)> {
@@ -920,51 +884,41 @@ impl ClassGeometry<FilletObject> for InsertionGeometry<'_> {
         ))
     }
 }
-impl ClassGeometryMut<FilletObject> for InsertionGeometry<'_> {
-    fn set_filleting_edge_curve(&mut self, object: FilletObject, curve: Curve) -> Result<()> {
+impl ClassGeometryMut<OperandObject> for InsertionGeometry<'_> {
+    fn set_filleting_edge_curve(&mut self, object: OperandObject, curve: Curve) -> Result<()> {
         self.replace_filleting_curve(object, curve)
     }
-    fn curve_mut(&mut self, object: FilletObject) -> Option<&mut Curve> {
-        match object {
-            FilletObject::InsertionCurve(binding) => self.curves.as_mut()?.get_mut(binding),
-            FilletObject::Curve(body, edge) => self
-                .body_mut(insertion_role(body)?)
-                .edge_mut(edge)
-                .ok()?
-                .curve
-                .as_mut(),
-            FilletObject::IntermediateCurve(edge) => {
-                self.intermediate.edge_mut(edge).ok()?.curve.as_mut()
-            }
-            FilletObject::UvCurve(body, eu) => self
-                .body_mut(insertion_role(body)?)
-                .edgeuse_mut(eu)
-                .ok()?
-                .uv_trim_curve
-                .as_mut(),
-            FilletObject::IntermediateUvCurve(eu) => self
-                .intermediate
-                .edgeuse_mut(eu)
-                .ok()?
-                .uv_trim_curve
-                .as_mut(),
-            _ => None,
+    fn curve_mut(&mut self, object: OperandObject) -> Option<&mut Curve> {
+        if let Some((store_id, slot)) = handle::unpack_insertion_curve(object) {
+            return self.curves.as_mut()?.get_slot_mut(store_id, slot);
         }
+        if let Some((role, edge)) = handle::unpack_curve(object) {
+            return self.body_mut(role).edge_mut(edge).ok()?.curve.as_mut();
+        }
+        if let Some((role, eu)) = handle::unpack_uv_curve(object) {
+            return self
+                .body_mut(role)
+                .edgeuse_mut(eu)
+                .ok()?
+                .uv_trim_curve
+                .as_mut();
+        }
+        None
     }
-    fn topology_entity_mut(&mut self, object: FilletObject) -> Option<(&mut Brep, EntityRef)> {
+    fn topology_entity_mut(&mut self, object: OperandObject) -> Option<(&mut Brep, EntityRef)> {
         let (role, entity) = Self::topology(object)?;
         Some((self.body_mut(role), entity))
     }
 }
 
-impl ProtoGeometry<FilletObject> for InsertionGeometry<'_> {
-    fn curve_mut(&mut self, object: FilletObject) -> Option<&mut Curve> {
+impl ProtoGeometry<OperandObject> for InsertionGeometry<'_> {
+    fn curve_mut(&mut self, object: OperandObject) -> Option<&mut Curve> {
         ClassGeometryMut::curve_mut(self, object)
     }
 }
 
-impl ProtoTopology<FilletObject> for InsertionGeometry<'_> {
-    fn vertex_use_faces(&self, vertex: FilletObject) -> Result<Vec<Option<FilletObject>>> {
+impl ProtoTopology<OperandObject> for InsertionGeometry<'_> {
+    fn vertex_use_faces(&self, vertex: OperandObject) -> Result<Vec<Option<OperandObject>>> {
         let (role, entity) =
             Self::topology(vertex).ok_or_else(|| invalid("unknown topology role"))?;
         Ok(ProtoTopology::vertex_use_faces(self.body(role), entity)?
@@ -972,7 +926,7 @@ impl ProtoTopology<FilletObject> for InsertionGeometry<'_> {
             .map(|value| value.map(|entity| Self::handle(role, entity)))
             .collect())
     }
-    fn edge_use_faces(&self, edge: FilletObject) -> Result<Vec<Option<FilletObject>>> {
+    fn edge_use_faces(&self, edge: OperandObject) -> Result<Vec<Option<OperandObject>>> {
         let (role, entity) =
             Self::topology(edge).ok_or_else(|| invalid("unknown topology role"))?;
         Ok(ProtoTopology::edge_use_faces(self.body(role), entity)?
@@ -980,7 +934,7 @@ impl ProtoTopology<FilletObject> for InsertionGeometry<'_> {
             .map(|value| value.map(|entity| Self::handle(role, entity)))
             .collect())
     }
-    fn edge_start_vertex(&self, edge: FilletObject) -> Result<Option<FilletObject>> {
+    fn edge_start_vertex(&self, edge: OperandObject) -> Result<Option<OperandObject>> {
         let (role, entity) =
             Self::topology(edge).ok_or_else(|| invalid("unknown topology role"))?;
         Ok(ProtoTopology::edge_start_vertex(self.body(role), entity)?
@@ -988,9 +942,9 @@ impl ProtoTopology<FilletObject> for InsertionGeometry<'_> {
     }
     fn edge_other_vertex(
         &self,
-        edge: FilletObject,
-        vertex: Option<FilletObject>,
-    ) -> Result<Option<FilletObject>> {
+        edge: OperandObject,
+        vertex: Option<OperandObject>,
+    ) -> Result<Option<OperandObject>> {
         let (role, entity) =
             Self::topology(edge).ok_or_else(|| invalid("unknown topology role"))?;
         let vertex = vertex
@@ -1008,12 +962,12 @@ impl ProtoTopology<FilletObject> for InsertionGeometry<'_> {
                 .map(|entity| Self::handle(role, entity)),
         )
     }
-    fn vertex_point(&self, vertex: FilletObject) -> Result<Point3> {
+    fn vertex_point(&self, vertex: OperandObject) -> Result<Point3> {
         let (role, entity) =
             Self::topology(vertex).ok_or_else(|| invalid("unknown topology role"))?;
         ProtoTopology::vertex_point(self.body(role), entity)
     }
-    fn edge_brep(&self, edge: FilletObject) -> Result<Option<ObjectKey>> {
+    fn edge_brep(&self, edge: OperandObject) -> Result<Option<ObjectKey>> {
         let (role, entity) =
             Self::topology(edge).ok_or_else(|| invalid("unknown topology role"))?;
         let actual_body = ProtoTopology::edge_brep(self.body(role), entity)?;
@@ -1021,7 +975,7 @@ impl ProtoTopology<FilletObject> for InsertionGeometry<'_> {
             .map(|_| self.body_identity(role).map(|identity| identity.key))
             .transpose()
     }
-    fn edge_faces(&self, edge: FilletObject) -> Result<Vec<FilletObject>> {
+    fn edge_faces(&self, edge: OperandObject) -> Result<Vec<OperandObject>> {
         let (role, entity) =
             Self::topology(edge).ok_or_else(|| invalid("unknown topology role"))?;
         Ok(ProtoTopology::edge_faces(self.body(role), entity)?
@@ -1072,24 +1026,25 @@ mod tests {
             .find(|&id| view.target.edge(id).unwrap().curve.is_some())
             .unwrap();
         assert!(!std::ptr::eq(
-            view.curve(FilletObject::Curve(FilletBody::Target, edge))
+            view.curve(handle::pack_curve(InsertionBody::Target, edge))
                 .unwrap(),
-            view.curve(FilletObject::IntermediateCurve(edge)).unwrap()
+            view.curve(handle::pack_curve(InsertionBody::Intermediate, edge))
+                .unwrap()
         ));
         let vertex = view.target.vertices().ids().next().unwrap();
-        let target_edge = FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge));
+        let target_edge = handle::pack_topology(InsertionBody::Target, EntityRef::Edge(edge));
         let start = view.edge_start_vertex(target_edge).unwrap().unwrap();
         assert!(matches!(
-            start,
-            FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(_))
+            handle::unpack_topology(start),
+            Some((InsertionBody::Target, EntityRef::Vertex(_)))
         ));
         assert!(view
             .edge_faces(target_edge)
             .unwrap()
             .iter()
-            .all(|face| matches!(
-                face,
-                FilletObject::Topology(FilletBody::Target, EntityRef::Face(_))
+            .all(|&face| matches!(
+                handle::unpack_topology(face),
+                Some((InsertionBody::Target, EntityRef::Face(_)))
             )));
         let faces = view.edge_faces(target_edge).unwrap();
         let actual_face = faces.first().copied().unwrap();
@@ -1100,10 +1055,11 @@ mod tests {
             .edge_edgeuse_of_face(target_edge, actual_face)
             .unwrap()
             .is_some());
-        let FilletObject::Topology(_, EntityRef::Face(face_id)) = actual_face else {
+        let Some((_, EntityRef::Face(face_id))) = handle::unpack_topology(actual_face) else {
             panic!("actual Face expected")
         };
-        let foreign_face = FilletObject::IntermediateTopology(EntityRef::Face(face_id));
+        let foreign_face =
+            handle::pack_topology(InsertionBody::Intermediate, EntityRef::Face(face_id));
         assert!(!view
             .edge_is_connected_to_face(target_edge, foreign_face)
             .unwrap());
@@ -1116,12 +1072,12 @@ mod tests {
             view.surface(current).unwrap(),
             view.target.face(face_id).unwrap().surface.as_ref().unwrap()
         ));
-        let foreign = FilletObject::Topology(FilletBody::Pseudo, EntityRef::Vertex(vertex));
+        let foreign = handle::pack_topology(InsertionBody::Pseudo, EntityRef::Vertex(vertex));
         assert!(view.edge_other_vertex(target_edge, Some(foreign)).is_err());
         let inside_target = view
             .brep_point_3d_classify(
                 &k,
-                FilletObject::Body(FilletBody::Target),
+                handle::pack_body(InsertionBody::Target),
                 Point3::new(5.0, 10.0, 15.0),
                 1e-5,
                 false,
@@ -1130,7 +1086,7 @@ mod tests {
         let inside_intermediate = view
             .brep_point_3d_classify(
                 &k,
-                FilletObject::IntermediateBrep,
+                handle::pack_body(InsertionBody::Intermediate),
                 Point3::new(105.0, 10.0, 15.0),
                 1e-5,
                 false,
@@ -1145,18 +1101,17 @@ mod tests {
             crate::intersect::point_class::PointClassType::Region
         );
         assert!(matches!(
-            inside_target.object(),
-            Some(FilletObject::Topology(
-                FilletBody::Target,
-                EntityRef::Region(_)
-            ))
+            inside_target.object().and_then(handle::unpack_topology),
+            Some((InsertionBody::Target, EntityRef::Region(_)))
         ));
         assert!(matches!(
-            inside_intermediate.object(),
-            Some(FilletObject::IntermediateTopology(EntityRef::Region(_)))
+            inside_intermediate
+                .object()
+                .and_then(handle::unpack_topology),
+            Some((InsertionBody::Intermediate, EntityRef::Region(_)))
         ));
         let before = view.target.vertex(vertex).unwrap().point;
-        let object = FilletObject::Topology(FilletBody::Pseudo, EntityRef::Vertex(vertex));
+        let object = handle::pack_topology(InsertionBody::Pseudo, EntityRef::Vertex(vertex));
         let (body, _) = view.topology_entity_mut(object).unwrap();
         body.vertex_mut(vertex).unwrap().point.x += 7.0;
         assert_eq!(view.target.vertex(vertex).unwrap().point, before);
@@ -1178,12 +1133,13 @@ mod tests {
             .unwrap();
         let vertex = target.vertices().ids().next().unwrap();
         let view = InsertionGeometry::new(&mut target, &mut pseudo, &mut intermediate).unwrap();
-        let target_vertex = FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(vertex));
-        let other_vertex = FilletObject::IntermediateTopology(EntityRef::Vertex(vertex));
+        let target_vertex = handle::pack_topology(InsertionBody::Target, EntityRef::Vertex(vertex));
+        let other_vertex =
+            handle::pack_topology(InsertionBody::Intermediate, EntityRef::Vertex(vertex));
         let first = TopologyObjects::vertex_point(&view, target_vertex).unwrap();
         let second = TopologyObjects::vertex_point(&view, other_vertex).unwrap();
         assert_eq!(second.x - first.x, 100.0);
-        let curve = FilletObject::Curve(FilletBody::Target, edge);
+        let curve = handle::pack_curve(InsertionBody::Target, edge);
         view.target
             .edge_mut(edge)
             .unwrap()
@@ -1210,7 +1166,7 @@ mod tests {
             Some(foreign)
         );
         assert!(
-            TopologyObjects::brep_cache(&view, FilletObject::Body(FilletBody::Target)).is_err()
+            TopologyObjects::brep_cache(&view, handle::pack_body(InsertionBody::Target)).is_err()
         );
     }
 
@@ -1240,8 +1196,8 @@ mod tests {
         set_owner(&mut view, Some(topology_ref(serial, EntityRef::Face(face))));
         assert_eq!(
             view.surface_face(binding).unwrap(),
-            Some(FilletObject::Topology(
-                FilletBody::Target,
+            Some(handle::pack_topology(
+                InsertionBody::Target,
                 EntityRef::Face(face)
             ))
         );
@@ -1283,7 +1239,10 @@ mod tests {
         view.intermediate.face_mut(face).unwrap().surface = actual;
         assert!(view.bound_surface(binding).is_err());
         let current = view
-            .face_surface(FilletObject::IntermediateTopology(EntityRef::Face(face)))
+            .face_surface(handle::pack_topology(
+                InsertionBody::Intermediate,
+                EntityRef::Face(face),
+            ))
             .unwrap()
             .unwrap();
         assert!(std::ptr::eq(
@@ -1336,8 +1295,8 @@ mod tests {
             assert_callers_face_error(&error, face);
         }
         for object in [
-            FilletObject::Topology(FilletBody::Pseudo, EntityRef::Face(face)),
-            FilletObject::IntermediateTopology(EntityRef::Face(face)),
+            handle::pack_topology(InsertionBody::Pseudo, EntityRef::Face(face)),
+            handle::pack_topology(InsertionBody::Intermediate, EntityRef::Face(face)),
         ] {
             let error = TopologyObjects::face_surface(&view, object).unwrap_err();
             assert_callers_face_error(&error, face);
@@ -1419,7 +1378,7 @@ mod tests {
             .set_user_notify_callback(Some(Box::new(Capture(events.clone()))));
         let binding = crate::topology::brep::p3::with_lent_context(
             &mut k,
-            |k, context| -> Result<FilletObject> {
+            |k, context| -> Result<OperandObject> {
                 let mut view = InsertionGeometry::new(&mut target, &mut pseudo, &mut intermediate)?
                     .with_notifications(
                         &mut curves,
@@ -1429,12 +1388,12 @@ mod tests {
                             context,
                         },
                     )?;
-                let foreign = FilletObject::Topology(FilletBody::Pseudo, EntityRef::Vertex(vertex));
-                let own = FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(vertex));
+                let foreign = handle::pack_topology(InsertionBody::Pseudo, EntityRef::Vertex(vertex));
+                let own = handle::pack_topology(InsertionBody::Target, EntityRef::Vertex(vertex));
                 let rejected = crate::topology::proto_topology::p3::BrepGlue::glue_vertices(
                     &mut view,
                     k,
-                    FilletObject::Body(FilletBody::Target),
+                    handle::pack_body(InsertionBody::Target),
                     own,
                     foreign,
                     None,
@@ -1464,11 +1423,13 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let FilletObject::InsertionCurve(binding) = binding else {
+        let Some((store_id, slot)) = handle::unpack_insertion_curve(binding) else {
             panic!("actual curve binding required")
         };
+        let binding = curves.binding_at(store_id, slot).unwrap();
         assert_eq!(curves.checked(binding).unwrap().owner(), owner);
         assert!(InsertionCurves::default().get(binding).is_none());
+        assert!(InsertionCurves::default().get_slot(store_id, slot).is_none());
         assert!(records.contains_key(&caller.key));
         assert!(events
             .lock()
@@ -1536,11 +1497,11 @@ mod tests {
                 let face = record.original_face().unwrap();
                 let managed = record.fillet_brep_edge().unwrap();
                 let tolerance = geometry.intermediate.edge(managed)?.tolerance;
-                let curve = FilletObject::Curve(FilletBody::Pseudo, rail);
+                let curve = handle::pack_curve(InsertionBody::Pseudo, rail);
                 let interval = geometry.curve(curve).unwrap().natural_interval();
                 let mut cc =
                     CurveClassification::with_curve_interval(k, curve, interval, tolerance);
-                let face = FilletObject::Topology(FilletBody::Target, EntityRef::Face(face));
+                let face = handle::pack_topology(InsertionBody::Target, EntityRef::Face(face));
                 cc.set_surface1(geometry.face_surface(face).unwrap());
                 geometry.face_curve_on_classify_mut(k, face, true, &mut cc)?;
                 assert!(cc.size() > 0);
@@ -1579,21 +1540,24 @@ mod tests {
             let uv = geometry
                 .pseudo
                 .original_uv_curve(rail)?
-                .map(|_| FilletObject::UvCurve(FilletBody::Pseudo, mate));
-            let face = FilletObject::Topology(FilletBody::Target, EntityRef::Face(face));
-            ti.set_primary_brep(Some(FilletObject::Body(FilletBody::Target)));
-            ti.set_other_brep(Some(FilletObject::IntermediateBrep));
+                .map(|_| handle::pack_uv_curve(InsertionBody::Pseudo, mate));
+            let face = handle::pack_topology(InsertionBody::Target, EntityRef::Face(face));
+            ti.set_primary_brep(Some(handle::pack_body(InsertionBody::Target)));
+            ti.set_other_brep(Some(handle::pack_body(InsertionBody::Intermediate)));
             geometry.target.set_editing_enabled(true);
             let input = CurveOnSurfaces {
                 surface: geometry.face_surface(face).unwrap(),
                 other_surface: None,
                 curve_tolerance: tolerance,
-                curve: FilletObject::Curve(FilletBody::Pseudo, rail),
+                curve: handle::pack_curve(InsertionBody::Pseudo, rail),
                 uv_curve1: uv,
                 uv_curve2: None,
                 brep_edge: None,
-                other_edge: Some(FilletObject::IntermediateTopology(EntityRef::Edge(managed))),
-                ti: Some(FilletObject::Intersector),
+                other_edge: Some(handle::pack_topology(
+                    InsertionBody::Intermediate,
+                    EntityRef::Edge(managed),
+                )),
+                ti: Some(handle::pack_intersector()),
                 classifications: None,
             };
             let attempt = ti.merge_curve_on_surfaces_linked_attempt(k, geometry, &input);
@@ -1607,9 +1571,12 @@ mod tests {
             assert!(attempt.output.deleted_curves.is_empty());
             assert_eq!(
                 ti.primary_brep(),
-                Some(FilletObject::Body(FilletBody::Target))
+                Some(handle::pack_body(InsertionBody::Target))
             );
-            assert_eq!(ti.other_brep(), Some(FilletObject::IntermediateBrep));
+            assert_eq!(
+                ti.other_brep(),
+                Some(handle::pack_body(InsertionBody::Intermediate))
+            );
             Ok(())
         });
         assert!(result.is_ok(), "{result:?}");
@@ -1637,7 +1604,7 @@ mod tests {
             .unwrap()
             .natural_uv_domain_if_built()
             .min();
-        let face_handle = FilletObject::Topology(FilletBody::Target, EntityRef::Face(face));
+        let face_handle = handle::pack_topology(InsertionBody::Target, EntityRef::Face(face));
         let mut geometry =
             InsertionGeometry::new(&mut target, &mut pseudo, &mut intermediate).unwrap();
         let mut pc = PointClassification::new(1e-7);
@@ -1698,8 +1665,8 @@ mod tests {
             let mut pc = PointClassification::new(1e-5);
             pc.set_class_object(
                 PointClassType::Edge,
-                Some(FilletObject::Topology(
-                    FilletBody::Target,
+                Some(handle::pack_topology(
+                    InsertionBody::Target,
                     EntityRef::Edge(edge),
                 )),
             );
@@ -1709,7 +1676,8 @@ mod tests {
             assert_eq!(output.new_vertices.len(), 1);
             let mut identities = Vec::new();
             for handle in output.new_edges {
-                let FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge)) = handle
+                let Some((InsertionBody::Target, EntityRef::Edge(edge))) =
+                    handle::unpack_topology(handle)
                 else {
                     panic!("actual target Edge required")
                 };
@@ -1749,7 +1717,7 @@ mod tests {
 
             // 1. Invalid handle returns error (not a vertex)
             let edge = view.target.edges().ids().next().unwrap();
-            let edge_handle = FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge));
+            let edge_handle = handle::pack_topology(InsertionBody::Target, EntityRef::Edge(edge));
             assert!(
                 crate::boolean::topology_intersector::p1::IntersectorBrep::vertex_update_edge_intervals(
                     &mut view,
@@ -1761,7 +1729,8 @@ mod tests {
 
             // 2. Valid vertex handle updates edge intervals successfully without UNPORTED error
             let vertex = view.target.vertices().ids().next().unwrap();
-            let vertex_handle = FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(vertex));
+            let vertex_handle =
+                handle::pack_topology(InsertionBody::Target, EntityRef::Vertex(vertex));
             let res = crate::boolean::topology_intersector::p1::IntersectorBrep::vertex_update_edge_intervals(
                 &mut view,
                 k,

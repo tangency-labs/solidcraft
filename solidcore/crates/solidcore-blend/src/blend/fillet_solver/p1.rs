@@ -2115,11 +2115,12 @@ impl FilletSolver {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn split_fillet_geom_in(
+    #[inline(never)]
+    pub(super) fn split_fillet_geom_in(
         &mut self,
         k: &Kernel,
         pseudo: &mut FilletBrep,
-        geometry: &impl ClassGeometry<FilletClassObject>,
+        geometry: &dyn ClassGeometry<FilletClassObject>,
         fillet_geom_index: usize,
         trim_type: i32,
         ivls1: &[Extent1d],
@@ -2128,6 +2129,46 @@ impl FilletSolver {
         cc2: &CurveClassification<FilletClassObject>,
         bases: [&Brep; 2],
     ) -> Result<()> {
+        struct DynClassGeometry<'a>(&'a dyn ClassGeometry<FilletClassObject>);
+        impl ClassGeometry<FilletClassObject> for DynClassGeometry<'_> {
+            fn curve(&self, o: FilletClassObject) -> Option<&Curve> {
+                self.0.curve(o)
+            }
+            fn surface(&self, o: FilletClassObject) -> Option<&Surface> {
+                self.0.surface(o)
+            }
+            fn volume(&self, o: FilletClassObject) -> Option<&crate::surface::volume::Volume> {
+                self.0.volume(o)
+            }
+            fn point(&self, o: FilletClassObject) -> Option<Point3> {
+                self.0.point(o)
+            }
+            fn classification_vertex_point(&self, o: FilletClassObject) -> Option<Point3> {
+                self.0.classification_vertex_point(o)
+            }
+            fn topology_zone_tol_3d(&self, o: FilletClassObject) -> Option<f64> {
+                self.0.topology_zone_tol_3d(o)
+            }
+            fn topology_entity(&self, o: FilletClassObject) -> Option<(&Brep, EntityRef)> {
+                self.0.topology_entity(o)
+            }
+            fn topology_handle(&self, e: EntityRef) -> Option<FilletClassObject> {
+                self.0.topology_handle(e)
+            }
+            fn topology_handle_in(&self, b: &Brep, e: EntityRef) -> Option<FilletClassObject> {
+                self.0.topology_handle_in(b, e)
+            }
+            fn brep_id(&self, b: &Brep) -> Option<crate::topology::BrepId> {
+                self.0.brep_id(b)
+            }
+            fn owner_entity(
+                &self,
+                owner: crate::geom::object::ObjectRef,
+            ) -> Option<(&Brep, EntityRef)> {
+                self.0.owner_entity(owner)
+            }
+        }
+        let geometry = DynClassGeometry(geometry);
         // SM_ASSERT(sizes equal) is a no-op; a shorter crIvls2 is read past its end.
         if ivls2.len() < ivls1.len() {
             return Err(invalid("fewer second intervals than first ones"));
@@ -2179,10 +2220,10 @@ impl FilletSolver {
             }
 
             // Found classifications of each interval
-            let pc00 = cc1.find_point_class(k, geometry, ivl1.min(), 0.0)?;
-            let pc01 = cc1.find_point_class(k, geometry, ivl1.max(), 0.0)?;
-            let pc10 = cc2.find_point_class(k, geometry, ivl2.min(), 0.0)?;
-            let pc11 = cc2.find_point_class(k, geometry, ivl2.max(), 0.0)?;
+            let pc00 = cc1.find_point_class(k, &geometry, ivl1.min(), 0.0)?;
+            let pc01 = cc1.find_point_class(k, &geometry, ivl1.max(), 0.0)?;
+            let pc10 = cc2.find_point_class(k, &geometry, ivl2.min(), 0.0)?;
+            let pc11 = cc2.find_point_class(k, &geometry, ivl2.max(), 0.0)?;
 
             // Create the fillet points using the rail and parameter value
             for (rail, end, t, pc) in [

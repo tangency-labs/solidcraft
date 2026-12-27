@@ -324,7 +324,24 @@ pub enum VertexEntry<O> {
 }
 
 /// Actual face-selection capabilities, sharing the executive's ordered loop.
-pub trait OriginalSurfaceTrimAccess<O: Copy + Ord, F> {
+/// The handle type stored inside [`FilletExecutive::intersector`].
+///
+/// Mock test handles map to `Self`; live [`super::session::FilletObject`] maps bijectively
+/// onto [`crate::geom::solution_array::OperandObject`] so the live fillet session shares
+/// `solidcore-kernel`'s single `OperandObject` intersector monomorphization.
+pub trait IntersectorObject: ClassObject + SolutionObject + Ord {
+    /// Handle type used by [`TopologyIntersector`].
+    type Handle: ClassObject + SolutionObject + Ord + std::fmt::Debug;
+
+    /// Convert an executive object into its intersector handle, if representable.
+    fn into_intersector(self) -> Option<Self::Handle>;
+
+    /// Recover an executive object from an intersector handle, if representable.
+    fn from_intersector(handle: Self::Handle) -> Option<Self>;
+}
+
+/// Accessor hooks for original-surface trimming during fillet merge.
+pub trait OriginalSurfaceTrimAccess<O: IntersectorObject, F> {
     /// Retained geometries of the actual solver, in order.
     fn original_trim_geometries(&self, solver: O) -> Result<Vec<O>>;
     /// Execute one geometry's selection with the caller's existing marks and outputs.
@@ -343,7 +360,7 @@ struct IndexedOriginalTrim<'a, A> {
     marks: &'a [ContextMark],
 }
 
-impl<O: ClassObject + SolutionObject + Ord, A: ExecutiveAccess<O>> OriginalSurfaceTrimAccess<O, O>
+impl<O: IntersectorObject, A: ExecutiveAccess<O>> OriginalSurfaceTrimAccess<O, O>
     for IndexedOriginalTrim<'_, A>
 {
     fn original_trim_geometries(&self, solver: O) -> Result<Vec<O>> {
@@ -391,7 +408,7 @@ pub trait FilletTagMergeAccess<O: Copy + Ord> {
     fn tag_merge_bodies(&mut self, k: &mut Kernel, target: O, fillet: O) -> Result<()>;
 }
 
-impl<O: ClassObject + SolutionObject + Ord, A: ExecutiveAccess<O>> FilletTagMergeAccess<O> for A {
+impl<O: IntersectorObject, A: ExecutiveAccess<O>> FilletTagMergeAccess<O> for A {
     fn tag_merge_edges(&self, body: O) -> Result<Vec<O>> {
         self.edges(body)
     }
@@ -414,7 +431,7 @@ impl<O: ClassObject + SolutionObject + Ord, A: ExecutiveAccess<O>> FilletTagMerg
 /// `RemoveTopoEdges`, `BooleanPostProcess`, the per-face `PreEdit` notification and
 /// `OrientTrimmedSurfaces`. Each method is the [`ExecutiveAccess`] method of the same
 /// name without its `finish_` prefix.
-pub trait FilletFinishAccess<O: ClassObject + SolutionObject + Ord> {
+pub trait FilletFinishAccess<O: IntersectorObject> {
     /// `delete m_pFilletBrep` after its intersector references have been cleared.
     ///
     /// # Errors
@@ -527,7 +544,7 @@ pub trait FilletFinishAccess<O: ClassObject + SolutionObject + Ord> {
     ) -> Result<bool>;
 }
 
-impl<O: ClassObject + SolutionObject + Ord, A: ExecutiveAccess<O>> FilletFinishAccess<O> for A {
+impl<O: IntersectorObject, A: ExecutiveAccess<O>> FilletFinishAccess<O> for A {
     fn finish_keeps_open_result(
         &mut self,
         k: &mut Kernel,
@@ -596,18 +613,18 @@ impl<O: ClassObject + SolutionObject + Ord, A: ExecutiveAccess<O>> FilletFinishA
 }
 
 /// Native face-list completion and deletion through the retained intersector.
-pub trait OriginalSurfaceDeletionAccess<O: ClassObject + SolutionObject + Ord> {
+pub trait OriginalSurfaceDeletionAccess<O: IntersectorObject> {
     /// Current owning faces of the actual fillet body, in traversal order.
     fn original_managed_faces(&self, body: O) -> Result<Vec<O>>;
     /// Delete the qualified list through the actual intersector and body provider.
     fn original_delete_faces(
         &mut self,
         k: &mut Kernel,
-        intersector: &mut TopologyIntersector<O>,
+        intersector: &mut TopologyIntersector<O::Handle>,
         faces: &[O],
     ) -> Result<()>;
 }
-impl<O: ClassObject + SolutionObject + Ord, A: ExecutiveAccess<O>> OriginalSurfaceDeletionAccess<O>
+impl<O: IntersectorObject, A: ExecutiveAccess<O>> OriginalSurfaceDeletionAccess<O>
     for A
 {
     fn original_managed_faces(&self, body: O) -> Result<Vec<O>> {
@@ -616,7 +633,7 @@ impl<O: ClassObject + SolutionObject + Ord, A: ExecutiveAccess<O>> OriginalSurfa
     fn original_delete_faces(
         &mut self,
         k: &mut Kernel,
-        intersector: &mut TopologyIntersector<O>,
+        intersector: &mut TopologyIntersector<O::Handle>,
         faces: &[O],
     ) -> Result<()> {
         self.delete_faces(k, intersector, faces, None)
@@ -627,7 +644,7 @@ impl<O: ClassObject + SolutionObject + Ord, A: ExecutiveAccess<O>> OriginalSurfa
 /// constructor: p1 must supply its constructor/setup defaults and intersector.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // the executive's boolean members, as upstream's
-pub struct FilletExecutive<O> {
+pub struct FilletExecutive<O: IntersectorObject> {
     /// `m_vFilletedVertices`, in first-insertion order (a null vertex is retained).
     pub filleted_vertices: Vec<Option<O>>,
     /// `m_pTargetBrep`.
@@ -649,7 +666,7 @@ pub struct FilletExecutive<O> {
     /// `m_sErrorInfo`.
     pub error: ErrorInfo<O>,
     /// The inherited `m_vTI`; this is the existing intersector type.
-    pub intersector: TopologyIntersector<O>,
+    pub intersector: TopologyIntersector<O::Handle>,
     /// Inherited `m_sIntersectionEdges` (null casts retained).
     pub intersection_edges: Vec<Option<O>>,
     /// Inherited `m_sIntersectionVertices` (null casts retained).
@@ -870,7 +887,7 @@ pub struct RailRetry<O> {
     pub fit_setback: f64,
 }
 
-impl<O: Copy> FilletExecutive<O> {
+impl<O: IntersectorObject> FilletExecutive<O> {
     /// `NoteFitRadius(dRadius, pEdge, lKind)` (the fork's): a refusal's largest size that
     /// builds, for the blend of `edge`.
     pub fn note_fit_radius(&mut self, radius: f64, edge: Option<O>, kind: FitKind) {
@@ -904,7 +921,7 @@ impl<O: Copy> FilletExecutive<O> {
     }
 }
 
-impl<O: Copy + PartialEq> FilletExecutive<O> {
+impl<O: IntersectorObject> FilletExecutive<O> {
     /// The fork's `NoteError(SM_FILERR_NO_ROOM, comment)` and `NoteFitRadius(fit, edge)` of an
     /// End's `refusal`, whose fit names `edge`, with its typed reason where it has one, for an
     /// application to answer (not the fork's).
@@ -1048,7 +1065,7 @@ impl StitchAttempt {
 }
 
 /// Retained operations for the native ordered geometry/corner insertion component.
-pub trait TopologyInsertionAccess<O: ClassObject + SolutionObject + Ord> {
+pub trait TopologyInsertionAccess<O: IntersectorObject> {
     /// Copy the current solver's geometry list at its native traversal position.
     /// # Errors
     /// Missing actual solver context.
@@ -1074,7 +1091,7 @@ pub trait TopologyInsertionAccess<O: ClassObject + SolutionObject + Ord> {
 }
 impl<O, A> TopologyInsertionAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn insertion_solver_geoms(&self, solver: O) -> Result<Vec<O>> {
@@ -1105,7 +1122,7 @@ where
 /// including its options, lists, error info and intersector. Adapters must not
 /// retain a second executive or intersector; writes must be visible to the next phase.
 /// No claimed solver/corner implementation or record is reproduced here.
-pub trait ExecutiveAccess<O: ClassObject + SolutionObject + Ord> {
+pub trait ExecutiveAccess<O: IntersectorObject> {
     /// The actual retained solver base, borrowed from its concrete solver object.
     fn solver_base(&self, solver: O) -> Result<&crate::blend::fillet_solver::p1::FilletSolver>;
     /// The same actual solver for a native member write.
@@ -1514,7 +1531,7 @@ pub trait ExecutiveAccess<O: ClassObject + SolutionObject + Ord> {
     fn intersect_insert_relate(
         &mut self,
         k: &mut Kernel,
-        intersector: &mut TopologyIntersector<O>,
+        intersector: &mut TopologyIntersector<O::Handle>,
     ) -> Result<()>;
 
     /// `SmFilletGeom::TrimOriginalSurfaces(rKept, rDeleted, rMarkLocks)`: delegate to
@@ -1540,7 +1557,7 @@ pub trait ExecutiveAccess<O: ClassObject + SolutionObject + Ord> {
     fn delete_faces(
         &mut self,
         k: &mut Kernel,
-        intersector: &mut TopologyIntersector<O>,
+        intersector: &mut TopologyIntersector<O::Handle>,
         faces: &[O],
         keep_as_wires: Option<&[O]>,
     ) -> Result<()>;
@@ -1871,7 +1888,7 @@ pub trait ExecutiveAccess<O: ClassObject + SolutionObject + Ord> {
 
 impl<O, T> super::p1::SmoothSequenceAccess<O> for T
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     T: ExecutiveAccess<O> + ?Sized,
 {
     fn smooth_edge_edgeuses(&self, edge: O) -> Result<Vec<O>> {
@@ -1971,7 +1988,7 @@ pub struct ContextMark {
 
 /// Live operations consumed by the executive's ordered corner-vertex stage.
 /// Full executive adapters delegate these operations without changing behavior.
-pub trait CornerVertexAccess<O: ClassObject + SolutionObject + Ord> {
+pub trait CornerVertexAccess<O: IntersectorObject> {
     /// Construct actual corner topology.
     ///
     /// # Errors
@@ -2050,7 +2067,7 @@ pub trait CornerVertexAccess<O: ClassObject + SolutionObject + Ord> {
 
 impl<O, A> CornerVertexAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn vertices_make_topology(
@@ -2106,7 +2123,7 @@ where
 }
 
 /// Live operations for the post-vertex corner topology-adjustment stage.
-pub trait CornerAdjustmentAccess<O: ClassObject + SolutionObject + Ord>:
+pub trait CornerAdjustmentAccess<O: IntersectorObject>:
     CornerVertexAccess<O>
 {
     /// Check and fix the actual corner's degeneracy.
@@ -2133,7 +2150,7 @@ pub trait CornerAdjustmentAccess<O: ClassObject + SolutionObject + Ord>:
 
 impl<O, A> CornerAdjustmentAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn adjustment_check_degeneracy(
@@ -2155,7 +2172,7 @@ where
 }
 
 /// Live operations for each corner's post-surface geometry stage.
-pub trait CornerEdgeAccess<O: ClassObject + SolutionObject + Ord>: CornerVertexAccess<O> {
+pub trait CornerEdgeAccess<O: IntersectorObject>: CornerVertexAccess<O> {
     /// Not upstream: continue the Ends' end faces as far round their axes as the traced rails
     /// end on them, before any corner's edges are computed. `false` where the rails' ends on a
     /// face take all of the turn it leaves open. Nothing by default.
@@ -2189,7 +2206,7 @@ pub trait CornerEdgeAccess<O: ClassObject + SolutionObject + Ord>: CornerVertexA
 
 impl<O, A> CornerEdgeAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn edges_adjust_tangent(
@@ -2211,7 +2228,7 @@ where
 }
 
 /// Actual solver operations for the executive's ordered rail-trimming stage.
-pub trait RailTrimAccess<O: ClassObject + SolutionObject + Ord>: SolverGeometryAccess<O> {
+pub trait RailTrimAccess<O: IntersectorObject>: SolverGeometryAccess<O> {
     /// Trim every retained geometry's real rails through the actual solver.
     ///
     /// # Errors
@@ -2242,7 +2259,7 @@ pub trait RailTrimAccess<O: ClassObject + SolutionObject + Ord>: SolverGeometryA
 
 impl<O, A> RailTrimAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn rails_trim(
@@ -2256,7 +2273,7 @@ where
 }
 
 /// Actual operations for enabled rail classification and adjusted-corner repair.
-pub trait RailClassificationAccess<O: ClassObject + SolutionObject + Ord>:
+pub trait RailClassificationAccess<O: IntersectorObject>:
     SolverGeometryAccess<O> + CornerEdgeAccess<O>
 {
     /// Classify the actual solver's rails and append its adjusted corners.
@@ -2284,7 +2301,7 @@ pub trait RailClassificationAccess<O: ClassObject + SolutionObject + Ord>:
 
 impl<O, A> RailClassificationAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn rails_classify(
@@ -2308,7 +2325,7 @@ where
 
 /// Actual capabilities used by the complete intermediate-body constructor.
 /// Every stage delegates its existing algorithm and the caller's real object stores.
-pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
+pub trait BrepCreationAccess<O: IntersectorObject>:
     FaceStitchAccess<O>
     + CornerAdjustmentAccess<O>
     + CornerEdgeAccess<O>
@@ -2689,7 +2706,7 @@ pub struct SolverFit<O> {
 
 impl<O, A> BrepCreationAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn creation_smooth(
@@ -2801,7 +2818,7 @@ where
 }
 
 /// Actual surface-owner resolution and face shrinking after fillet construction.
-pub trait FaceShrinkAccess<O: ClassObject + SolutionObject + Ord>:
+pub trait FaceShrinkAccess<O: IntersectorObject>:
     FaceConstructionAccess<O>
 {
     /// Resolve the actual face owning this geometry's surface.
@@ -2816,7 +2833,7 @@ pub trait FaceShrinkAccess<O: ClassObject + SolutionObject + Ord>:
 }
 impl<O, A> FaceShrinkAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn shrink_geometry_face(&self, geom: O) -> Result<Option<O>> {
@@ -2828,7 +2845,7 @@ where
 }
 
 /// Actual attribute attachment and stitching of the intermediate fillet body.
-pub trait FaceStitchAccess<O: ClassObject + SolutionObject + Ord>:
+pub trait FaceStitchAccess<O: IntersectorObject>:
     FaceConstructionAccess<O>
 {
     /// Enumerate actual owning edges.
@@ -2865,7 +2882,7 @@ pub trait FaceStitchAccess<O: ClassObject + SolutionObject + Ord>:
 }
 impl<O, A> FaceStitchAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn stitch_edges(&self, body: O) -> Result<Vec<O>> {
@@ -2889,7 +2906,7 @@ where
 }
 
 /// Actual construction operations for the intermediate fillet faces.
-pub trait FaceConstructionAccess<O: ClassObject + SolutionObject + Ord>:
+pub trait FaceConstructionAccess<O: IntersectorObject>:
     SolverGeometryAccess<O> + CornerVertexAccess<O>
 {
     /// Allocate and retain the actual intermediate B-rep.
@@ -2976,7 +2993,7 @@ pub trait FaceConstructionAccess<O: ClassObject + SolutionObject + Ord>:
 }
 impl<O, A> FaceConstructionAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn faces_new_brep(&mut self, k: &mut Kernel) -> Result<O> {
@@ -3017,7 +3034,7 @@ where
 }
 
 /// Actual operations for the executive's ordered solver-geometry stage.
-pub trait SolverGeometryAccess<O: ClassObject + SolutionObject + Ord> {
+pub trait SolverGeometryAccess<O: IntersectorObject> {
     /// Run the actual retained solver's geometry calculation.
     ///
     /// # Errors
@@ -3232,7 +3249,7 @@ pub trait SolverGeometryAccess<O: ClassObject + SolutionObject + Ord> {
 
 impl<O, A> SolverGeometryAccess<O> for A
 where
-    O: ClassObject + SolutionObject + Ord,
+    O: IntersectorObject,
     A: ExecutiveAccess<O> + ?Sized,
 {
     fn geometry_calculate(
@@ -3311,7 +3328,7 @@ impl Default for StitchSettings {
     }
 }
 
-impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+impl<O: IntersectorObject> FilletExecutive<O> {
     /// Execute edge filleting after parameter setup, with the upstream initialized
     /// check and default null error-info argument to `CreateFilletCorners`.
     pub fn do_fillet(
@@ -6111,8 +6128,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         fillet: O,
         error_out: Option<&mut ErrorInfo<O>>,
     ) -> Result<()> {
-        self.intersector.set_primary_brep(Some(target));
-        self.intersector.set_other_brep(Some(fillet));
+        self.intersector.set_primary_brep(target.into_intersector());
+        self.intersector.set_other_brep(fillet.into_intersector());
         if self.options.piecewise_merge {
             access.piecewise_merge(k, self)?;
             if let Some(output) = error_out {
@@ -6131,12 +6148,20 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if self.options.trimming {
             let mut mates = Vec::new();
             for vertex in access.vertices(target)? {
-                if let Some(other) = self.intersector.other_mate(Some(vertex)) {
+                if let Some(other) = self
+                    .intersector
+                    .other_mate(vertex.into_intersector())
+                    .and_then(O::from_intersector)
+                {
                     mates.push((other, vertex)); // fillet mark first, target second
                 }
             }
             for edge in access.edges(target)? {
-                if let Some(other) = self.intersector.other_mate(Some(edge)) {
+                if let Some(other) = self
+                    .intersector
+                    .other_mate(edge.into_intersector())
+                    .and_then(O::from_intersector)
+                {
                     mates.push((edge, other)); // original first for edges (C++:3311)
                 }
             }
@@ -6246,10 +6271,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         fillet: O,
         attributes: &[O],
     ) -> Result<()> {
-        if self.intersector.other_brep() == Some(fillet) {
+        if self.intersector.other_brep() == fillet.into_intersector() {
             self.intersector.set_other_brep(None);
         }
-        if self.intersector.primary_brep() == Some(fillet) {
+        if self.intersector.primary_brep() == fillet.into_intersector() {
             self.intersector.set_primary_brep(None);
         }
         access.finish_delete_brep(k, fillet)?;
@@ -6283,7 +6308,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
             tolerance *= 2.0;
         }
-        self.intersector.set_primary_brep(Some(target));
+        self.intersector.set_primary_brep(target.into_intersector());
         self.topo_edges.clear();
         for attribute in attributes {
             if let Some(user) = access.finish_attribute_users(*attribute)?.first().copied() {

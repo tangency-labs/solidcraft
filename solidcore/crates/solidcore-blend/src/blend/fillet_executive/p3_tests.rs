@@ -25,6 +25,15 @@ impl SolutionObject for Handle {
         ObjectKind::Other
     }
 }
+impl IntersectorObject for Handle {
+    type Handle = Self;
+    fn into_intersector(self) -> Option<Self> {
+        Some(self)
+    }
+    fn from_intersector(handle: Self) -> Option<Self> {
+        Some(handle)
+    }
+}
 
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)] // independent scripted callback scenarios

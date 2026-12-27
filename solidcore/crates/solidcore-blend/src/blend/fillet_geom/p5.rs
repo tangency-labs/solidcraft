@@ -1722,13 +1722,14 @@ impl FilletBrep {
     }
 
     #[allow(clippy::too_many_lines)] // one upstream routine
+    #[inline(never)]
     fn calc_cross_section_in<'solver>(
         &mut self,
         k: &Kernel,
         e: EdgeId,
         corner: Option<FilletCornerId>,
         corners: CornerLookup<'_>,
-        resolve: &impl Fn(FilletSolverId) -> Result<&'solver FilletSolver>,
+        resolve: &dyn Fn(FilletSolverId) -> Result<&'solver FilletSolver>,
         mut target: CrossSectionTarget<'_>,
     ) -> Result<()> {
         // the original face whose surface the cross section lies on (`None` on a
@@ -1813,7 +1814,7 @@ impl FilletBrep {
                         // The status is ignored upstream (no `SER`). Each geometry's
                         // `GetFilletSolver()` is resolved here for the adjusting path.
                         let solver_of = |g: FilletGeomId| -> Result<Option<&FilletSolver>> {
-                            self.geom(g)?.fillet_solver().map(resolve).transpose()
+                            self.geom(g)?.fillet_solver().map(|sid| resolve(sid)).transpose()
                         };
                         let solvers = [solver_of(g1)?, solver_of(g2)?];
                         // fork 9b7cd48 passes this on (SER)
@@ -2086,6 +2087,7 @@ impl FilletBrep {
     /// with iso lines of its own domain instead of using the shared edge, and that cap
     /// can run along the domain boundary away from the section (#20757). The section is
     /// dropped onto the rolled piece's surface as the step above drops it onto `g2`'s.
+    #[inline(never)]
     fn rolled_piece_side_curve<'solver>(
         &mut self,
         k: &Kernel,
@@ -2093,7 +2095,7 @@ impl FilletBrep {
         g1: Option<FilletGeomId>,
         start_fv: VertexId,
         end_fv: VertexId,
-        resolve: &impl Fn(FilletSolverId) -> Result<&'solver FilletSolver>,
+        resolve: &dyn Fn(FilletSolverId) -> Result<&'solver FilletSolver>,
     ) -> Result<()> {
         let rolled = self.geoms().iter().enumerate().find_map(|(i, g)| {
             (g.fillet_geom_type() == FilletGeomType::TangentRollover && g.side_eus.contains(&mate))

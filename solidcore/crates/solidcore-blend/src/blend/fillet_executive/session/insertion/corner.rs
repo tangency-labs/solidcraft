@@ -4,7 +4,6 @@ use super::geometry::{InsertionBody, SurfaceBinding};
 use super::live::{LiveCurveBinding, LiveGeometryInsertion};
 use super::FaceMarker;
 use crate::blend::fillet_corner::p1::CornerInsertionContext;
-use crate::blend::fillet_executive::session::FilletObject;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletCornerId};
 use crate::blend::fillet_geom::p4::IntersectionTopologyContext;
 use crate::error::{Result, SolidError};
@@ -131,7 +130,7 @@ impl CornerInsertionContext for LiveGeometryInsertion<'_> {
             return self.register_bound_handle(
                 target,
                 face,
-                Some(FilletObject::FaceSurface(
+                Some(super::handle::pack_face_surface(
                     InsertionBody::Intermediate,
                     surface_face,
                 )),

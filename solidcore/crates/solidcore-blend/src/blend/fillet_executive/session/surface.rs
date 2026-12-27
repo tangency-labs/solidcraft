@@ -170,22 +170,12 @@ impl SurfaceSurfaceContext for SurfaceSurfaceSession<'_> {
             return self.classify(k, target, pseudo, face, cc);
         };
         // The second rail's original face lies in the second base B-rep: classify it
-        // there, naming that body's topology as the second base's.
-        let mut cache = crate::query::face::p2::CurveOnClassifyCache::default();
-        let result = {
-            let objects = classification::Objects {
-                target,
-                pseudo,
-                second: Some(second),
-                classified: FilletBody::SecondBase,
-                free: [None, None],
-            };
-            crate::query::face::p2::curve_on_classify_cached(
-                k, second, face, &objects, true, cc, true, false, true, &mut cache,
-            )
-        };
-        cache.apply_uv_trim_updates(second)?;
-        result.map(|_| ())
+        // directly on `second`, naming that body's topology as the second base's.
+        let mut objects = classification::ObjectsMut::for_second_base(second, target, pseudo);
+        crate::query::face::p2::curve_on_classify_mut(
+            k, face, &mut objects, true, cc, true, false, true,
+        )
+        .map(|_| ())
     }
     fn split_and_trim(
         &mut self,
