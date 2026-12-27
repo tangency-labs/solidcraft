@@ -11271,8 +11271,7 @@ fn a_profile_on_a_projected_arch_stays_closed_when_the_arch_gains_a_point() {
 /// A piece trimmed from a projected spline is the same stretch of it when the source is reversed,
 /// and goes along when it is then moved by (1, 2), with a save and an open before that or not, and
 /// after Undo and Redo. The hill keeps its part right of x = -10, and the closed spline its half left
-/// of x = 0. The S curve is the same after half a turn: it counts as reversed where its ends
-/// changed places.
+/// of x = 0. The S curve is the same after half a turn: only its points say that it was reversed.
 #[test]
 fn a_piece_stays_on_its_part_when_its_source_is_reversed_and_then_moved() {
     let s_points: Vec<[f64; 2]> = [-30.0, -20.0, -10.0, 0.0, 10.0, 20.0, 30.0].map(at_s).to_vec();
@@ -11486,6 +11485,143 @@ fn a_piece_stays_on_its_part_however_its_source_came_to_run_the_other_way() {
         near(&s, by, "moved");
         run(&mut s, "timeline.suppress", json!({"feature": source, "suppressed": true}));
         near(&s, by, "source suppressed");
+    }
+}
+
+/// Puts the point `p2` of sketch `name` at `to`.
+fn put_inner_point(s: &mut Session, name: &str, to: [f64; 2]) {
+    run(s, "sketch.edit", json!({"sketch": name}));
+    run(s, "sketch.move_point", json!({"point": "p2", "to": to}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A design with the hill over (-20, 16) in `Station`, by the points `p1` to `p3` from left to right
+/// or the other way, projected into `Target`, or into `Middle` and from there into `Target`, and cut
+/// there at x = 5: the piece from (-30, 0) is kept. `Other`, before them all, has the same hill drawn
+/// from right to left. Returns the piece.
+fn hill_cut_at_five(drawn_back: bool, through: bool) -> (Session, String) {
+    let mut s = Session::default();
+    drawn_on_xy(&mut s, "Other", json!([[30, 0], [-20, 16], [-30, 0]]), false);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Station"}));
+    let ends = if drawn_back { [30, -30] } else { [-30, 30] };
+    for at in [[ends[0], 0], [-20, 16], [ends[1], 0]] {
+        run(&mut s, "sketch.point", json!({"point": at}));
+    }
+    run(&mut s, "sketch.spline.fit_point", json!({"points": ["p1", "p2", "p3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    if through {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Middle"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": if through { "Middle" } else { "Station" }, "curve": "s1"}]}));
+    rail(&mut s, "cut", 5.0);
+    let r = run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [30, 0]}));
+    let piece = ids(&r["result"]["pieces"])[0].clone();
+    run(&mut s, "sketch.delete", json!({"entities": ["cut"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    (s, piece)
+}
+
+/// The end of the hill's piece that was never cut, and the one that was.
+fn ends_of_hill(s: &Session, piece: &str) -> [cad_values::Vec2; 2] {
+    let along = along_piece(&shown(s, "Target"), piece);
+    let ends = [along[0], along[along.len() - 1]];
+    if ends[0].y.abs() < 1e-6 && ends[0].x.abs() > 29.0 { ends } else { [ends[1], ends[0]] }
+}
+
+/// The plane of the hill is flipped, so its piece is mirrored: from (30, 0) to x = -5. Then the inner
+/// point is dragged step by step from y = 16 down to -16: by 6, 6.5 and 16.5 mm among them, where the
+/// shapes stop telling and tell again. The piece starts at (30, 0) all the way, and its other end is
+/// at the same share of the length, which is at x = -5, -6.221, -6.559, -6.221 and -5 for y = 16, 8,
+/// 0, -8 and -16. So it is in a design that is saved and opened at each step, after Undo, and once the
+/// source is reversed. Of a spline drawn either way, and of a projection of a projection.
+#[test]
+fn a_piece_goes_with_a_flipped_source_while_its_point_is_dragged() {
+    let steps = [(16.0, Some(-5.0)), (10.0, None), (9.5, None), (8.0, Some(-6.221)), (0.0, Some(-6.559)), (-0.5, None), (-8.0, Some(-6.221))];
+    for (drawn_back, through) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut s, piece) = hill_cut_at_five(drawn_back, through);
+        let is_at = |s: &Session, x: Option<f64>, step: &str| {
+            let what = format!("drawn back {drawn_back}, through another {through}, {step}");
+            assert_eq!(said(s), Vec::<String>::new(), "{what}");
+            let [start, cut] = ends_of_hill(s, &piece);
+            assert!(start.dist(cad_values::Vec2::new(30.0, 0.0)) < 1e-6, "{what}: starts at {start:?}");
+            assert!((cut.x - x.unwrap_or(-5.8)).abs() < if x.is_some() { 0.01 } else { 1.0 }, "{what}: cut at {cut:?}");
+        };
+        run(&mut s, "sketch.redefine", json!({"sketch": "Station", "plane": "XY", "flip": "y"}));
+        is_at(&s, Some(-5.0), "flipped");
+        for (y, x) in steps.into_iter().chain([(-16.0, Some(-5.0))]) {
+            put_inner_point(&mut s, "Station", [-20.0, y]);
+            is_at(&s, x, &format!("at {y}"));
+            let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            is_at(&opened, x, &format!("at {y}, opened"));
+            edit_spline(&mut opened, "Station", "sketch.spline.reverse", json!({}));
+            is_at(&opened, x, &format!("at {y}, opened and reversed"));
+            run(&mut opened, "edit.undo", json!({}));
+            is_at(&opened, x, &format!("at {y}, the reversal undone"));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        is_at(&s, Some(-6.221), "the last step undone");
+        run(&mut s, "sketch.redefine", json!({"sketch": "Station", "plane": "XY", "flip": "y"}));
+        let [start, _] = ends_of_hill(&s, &piece);
+        assert!(start.dist(cad_values::Vec2::new(-30.0, 0.0)) < 1e-6, "flipped back: {start:?}");
+    }
+}
+
+/// A design that a release without `cut_order` stored has a piece without it. After the flip and the
+/// drag to y = 8 the shapes don't tell which way the source runs: the piece is an ordinary spline where
+/// it was stored, and a warning names it. It is live again, on its part, when the point is back at
+/// y = 16, where they tell. It is never on another part.
+#[test]
+fn a_piece_whose_source_nothing_tells_of_is_released_in_place_with_a_warning() {
+    let (s, piece) = hill_cut_at_five(false, false);
+    let before = ends_of_hill(&s, &piece);
+    let mut design: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let mut dropped = 0;
+    for feature in design["features"].as_array_mut().unwrap() {
+        for curve in feature["sketch"]["curves"].as_array_mut().into_iter().flatten() {
+            dropped += usize::from(curve.as_object_mut().unwrap().remove("cut_order").is_some());
+        }
+    }
+    assert_eq!(dropped, 1);
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
+    run(&mut s, "sketch.redefine", json!({"sketch": "Station", "plane": "XY", "flip": "y"}));
+    assert!(ends_of_hill(&s, &piece)[0].dist(cad_values::Vec2::new(30.0, 0.0)) < 1e-6);
+    put_inner_point(&mut s, "Station", [-20.0, 8.0]);
+    let [start, _] = ends_of_hill(&s, &piece);
+    let warned = said(&s);
+    if warned.is_empty() {
+        // Stored again since it was opened, it has the order.
+        assert!(start.dist(cad_values::Vec2::new(30.0, 0.0)) < 1e-6, "{start:?}");
+    } else {
+        assert!(warned.iter().any(|w| w.contains(&piece)), "{warned:?}");
+        assert!(start.dist(before[0]) < 1e-6, "{start:?}");
+    }
+    put_inner_point(&mut s, "Station", [-20.0, 16.0]);
+    assert_eq!(said(&s), Vec::<String>::new());
+    assert!(ends_of_hill(&s, &piece)[0].dist(cad_values::Vec2::new(30.0, 0.0)) < 1e-6);
+}
+
+/// The projection between is repaired to a spline drawn the other way, whose points have the same ids
+/// as those of the old one in their order: they are others, and the piece in the last sketch stays where
+/// it is. So it does when the sketch between is replaced by such a one with the ids kept.
+#[test]
+fn a_piece_of_a_projection_of_a_projection_stays_when_that_gets_another_source() {
+    for what in ["repaired", "replaced"] {
+        let (mut s, piece) = hill_cut_at_five(false, true);
+        let before = ends_of_hill(&s, &piece);
+        if what == "repaired" {
+            run(&mut s, "sketch.edit", json!({"sketch": "Middle"}));
+            run(&mut s, "sketch.repair_link", json!({"link": "j1", "ref": {"sketch": "Other", "curve": "s1"}}));
+            run(&mut s, "sketch.finish", json!({}));
+        } else {
+            run(&mut s, "sketch.replace", json!({"sketch": "Middle", "from": "Other", "keep_ids": true}));
+        }
+        assert_eq!(said(&s), Vec::<String>::new(), "{what}");
+        for (now, was) in ends_of_hill(&s, &piece).iter().zip(&before) {
+            assert!(now.dist(*was) < 1e-5, "{what}: {now:?}, not {was:?}");
+        }
     }
 }
 
