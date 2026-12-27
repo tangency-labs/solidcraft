@@ -22,7 +22,7 @@ use crate::topology::brep::validation::{edge_tube_reaches_trimmed, vertex_ball_r
 use crate::topology::face::{p2 as face2, p4 as face4};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
-use super::tolerance_defects::{b_spline_of, curve_of, short_edge_bound};
+use super::tolerance_defects::{b_spline_of, curve_of, short_edge_bound, within};
 
 const OP: &str = "heal::narrow_sides";
 
@@ -192,7 +192,7 @@ fn side_at(
     for x in edges.iter_mut().filter(|x| x.0 == l || x.0 == m) {
         x.1 = both;
     }
-    if !(tolerance <= most) {
+    if !within(tolerance, most) {
         return Ok(None);
     }
     let points = [
@@ -209,7 +209,8 @@ fn side_at(
         return Ok(None);
     }
     for &(e, _) in edges.iter().filter(|x| x.0 != short && x.0 != other) {
-        if !(chord(b, e)? > room) {
+        let long = chord(b, e)? > room;
+        if !long {
             return Ok(None);
         }
     }
