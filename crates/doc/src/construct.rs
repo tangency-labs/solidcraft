@@ -572,7 +572,22 @@ fn supporting_edge<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> R
 }
 
 fn named_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
-    let mut candidates: Vec<_> = bodies(st).filter_map(|body| crate::name_lookup::locate_edge(body, name, at).ok().map(|hit| (body, hit))).collect();
+    named_edge_by(st, at, name, crate::name_lookup::locate_edge)
+}
+
+/// [`named_edge`] for a reference that uses only the line a straight edge lies on, such as a
+/// Coil's axis: a piece of the edge across a later cut still does.
+fn named_line_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
+    named_edge_by(st, at, name, crate::name_lookup::locate_line_edge)
+}
+
+fn named_edge_by<'a>(
+    st: &'a ModelState,
+    at: Vec3,
+    name: &str,
+    locate: fn(&ModelBody, &str, Vec3) -> std::result::Result<crate::name_lookup::EdgeHit, String>,
+) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
+    let mut candidates: Vec<_> = bodies(st).filter_map(|body| locate(body, name, at).ok().map(|hit| (body, hit))).collect();
     candidates.sort_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)));
     let mut named = candidates.into_iter();
     let nearest = named.next()?;
@@ -1139,7 +1154,7 @@ pub fn coil_model_axis(st: &ModelState, geo: &GeoRef) -> Result<(Vec3, Vec3)> {
         return Ok((centre, normal));
     }
     let GeoRef::Edge { at, name: Some(name) } = geo else { return model_axis(st, geo) };
-    let (body, hit) = named_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
+    let (body, hit) = named_line_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
     oriented_axis(line_of_edge(body, hit.edge)?)
 }
 
@@ -1181,7 +1196,7 @@ fn coil_end_face_on(st: &ModelState, at: Vec3, name: &Option<String>, body: &Opt
 pub fn coil_model_diameter(st: &ModelState, geo: &GeoRef) -> Result<Option<f64>> {
     match geo {
         GeoRef::Edge { at, name: Some(name) } => {
-            let (body, hit) = named_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
+            let (body, hit) = named_line_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
             Ok(kernel::edge_circle(&body.body, hit.edge).map(|c| 2.0 * c.radius))
         }
         GeoRef::Edge { at, name } => {
@@ -2354,7 +2369,7 @@ impl GeoRef {
         match self {
             GeoRef::Edge { at, name } => match name.as_deref() {
                 Some(n) => {
-                    let (body, hit) = named_edge(st, *at, n)?;
+                    let (body, hit) = named_line_edge(st, *at, n)?;
                     (hit.edge < body.body.edge_count()).then(|| ModelAxisPick::Edge { body: body.name.clone(), index: hit.edge, point: hit.point })
                 }
                 None => {

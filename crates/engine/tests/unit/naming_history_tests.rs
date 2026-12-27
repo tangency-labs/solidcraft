@@ -3953,8 +3953,8 @@ fn a_blend_stays_on_a_middle_piece_between_slots_of_the_same_cut() {
     assert!((v - (12_000.0 - 360.0 - 360.0 - 16.0)).abs() < 1e-3, "{v}");
 }
 
-/// A hole measured from the back edge, a plane through it and an axis along it use only the
-/// edge's line, which every piece lies on: they keep finding it where a chamfer is asked again.
+/// A hole measured from the back edge, a plane through it, an axis along it and a coil about it
+/// use only the edge's line, which every piece lies on: they keep finding it where a chamfer is asked again.
 #[test]
 fn a_hole_and_a_plane_keep_a_split_edge_that_moved_past_their_pick() {
     let mut s = crate::session();
@@ -3969,15 +3969,21 @@ fn a_hole_and_a_plane_keep_a_split_edge_that_moved_past_their_pick() {
     run(&mut s, "solid.hole", json!({"position": [25, 24, 10], "diameter": 4, "depth": 4, "references": references, "name": "H"}));
     run(&mut s, "construct.plane.axis_point", json!({"axis": edge, "point": {"point": [0, 0, 0]}, "name": "Through"}));
     run(&mut s, "construct.axis.edge", json!({"edge": edge, "name": "Along"}));
+    let coil = json!({"axis": edge, "diameter": 6, "section_size": 0.5, "revolutions": 1, "pitch": 4, "operation": "new", "body_name": "Coil", "name": "Spring"});
+    run(&mut s, "solid.coil", coil);
     run(&mut s, "timeline.roll_to", json!({"position": 2}));
     slot(&mut s, "Second", 36.0, 2.0);
     run(&mut s, "timeline.roll_to", json!({}));
     run(&mut s, "timeline.edit", json!({"feature": "Slot", "set": {"corner": [30, 0, 7]}}));
-    for name in ["H", "Through", "Along"] {
+    for name in ["H", "Through", "Along", "Spring"] {
         assert_eq!(error(&s, name), None, "{name}");
     }
     // The hole stays 6 mm from the back edge: the slots and a 4 mm bore 4 mm deep.
-    let v = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let body = |name: &str| measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap().clone();
+    let spring = body("Coil");
+    assert!((spring["volume_mm3"].as_f64().unwrap() - 3.7011).abs() < 1e-3, "{spring}");
+    let v = measured["total"]["volume_mm3"].as_f64().unwrap() - spring["volume_mm3"].as_f64().unwrap();
     let bore = std::f64::consts::PI * 4.0 * 4.0;
     assert!((v - (18_000.0 - 360.0 - 180.0 - bore)).abs() < 1e-3, "{v}");
     assert!(!solid_at(&s, [25.0, 24.0, 8.0]), "the hole is where it was");
