@@ -365,7 +365,54 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
         }
-        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, section, picks_on_bodies } => {
+        FeatureKind::SurfaceFillet { a, b, trim, extend, hold: Some(line), section, picks_on_bodies, .. } => {
+            if *section != crate::SurfaceFilletType::Constant {
+                return Err(DocError::Invalid("Surface Fillet: a round along a hold line is circular: leave its type constant".into()));
+            }
+            // The surface the two are sewn onto, `a` or, where `a` is a solid, `b` (`round_seam`):
+            // `a`'s face is sewn first or second, and the round is made in that body's own frame.
+            let solid = st.bodies.iter().any(|m| m.name == a.body.0 && !m.body.is_surface());
+            let body = |x: &FaceAt| st.body(&x.body).cloned().ok_or_else(|| DocError::Unknown(format!("body `{}`", x.body)));
+            let body_a = body(a)?;
+            let onto = if solid { body(b)? } else { body_a.clone() };
+            // `a`'s point where the round is made, and from the feature's frame, where the line is.
+            let into_onto = into_body_frame(doc, f.component, &onto)?;
+            let at = if *picks_on_bodies && solid {
+                shown_from(doc, &onto, &body_a, false)?.map_or(a.point.0, |m| crate::apply_point(&m, a.point.0))
+            } else {
+                a.point.0
+            };
+            let near = match &into_onto {
+                Some(m) => crate::apply_point(
+                    &crate::mat_inverse(m).ok_or_else(|| DocError::Invalid(format!("body `{}`'s frame cannot be inverted", onto.name)))?,
+                    at,
+                ),
+                None => at,
+            };
+            // The hold line as the points the round meets `a` along, from the feature's frame.
+            let mut line = super::rail_polylines_within(doc, st, std::slice::from_ref(line), f.component, near, HOLD_LINE_CHORD, &[])?
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if line.len() < 2 {
+                return Err(DocError::Invalid("Surface Fillet: the hold line needs its curves".into()));
+            }
+            if let Some(m) = &into_onto {
+                for p in &mut line {
+                    *p = crate::apply_point(m, *p);
+                }
+            }
+            let first = usize::from(solid);
+            let round = |body: &kernel::Body, seams: &[Vec<Vec3>], _whole: bool| match seams {
+                [seam] => Ok(kernel::fillet_hold_line(body, seam, &line, first, at)?),
+                _ => Err(DocError::Invalid(format!(
+                    "Surface Fillet: a hold line rounds one seam, and these surfaces meet along {}: trim them so they meet along one",
+                    seams.len()
+                ))),
+            };
+            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round)
+        }
+        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, hold: None, section, picks_on_bodies } => {
             let r = val(vals, radius, Kind::Length)?;
             if !(r.is_finite() && r > 0.0) {
                 return Err(DocError::Invalid("Surface Fillet: the radius must be positive".into()));
@@ -446,9 +493,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         .map(|n| &**n)
                         .zip(picks_with.iter().map(Vec::as_slice).chain(std::iter::repeat(&[][..])))
                         .collect();
-                    return several_trim(doc, st, i, &picks, &others, *stitch, *extend);
+                    return several_trim(doc, st, i, &picks, &others, *stitch, *extend, warning);
                 }
-                return mutual_trim(doc, st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend);
+                return mutual_trim(doc, st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend, warning);
             }
             // A tool face, a cutting sheet and curves are read where they are shown from this
             // feature's component, so the sheet is cut there too (with its points to keep), and
@@ -714,6 +761,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             for said in notes.iter().filter_map(tangent_bends) {
                 append_warning(warning, said);
             }
+            // Nor a sheet that a side of this one lay on and no longer does (#37159).
+            for beside in sheets_beside(doc, st, &mb, &FeatureComponents::new(doc)) {
+                if let Some(part) = kernel::side_parted(sheet, &edges, &out, &beside.body)? {
+                    append_warning(warning, side_comes_away(&part, body, &beside.name));
+                }
+            }
             // Never silent: an extension that runs through another face of the sheet is built, as
             // it may be trimmed afterwards, and says where (#39926).
             if let Some(said) = runs_through_the_sheet(&kernel::extension_crossings(sheet, &out)?) {
@@ -858,7 +911,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             let us = network_sources(doc, vals, st, f, u, ("U", 0))?;
             let vs = network_sources(doc, vals, st, f, v, ("V", u.iter().map(|c| c.edges.len()).sum()))?;
-            let made = kernel::boundary_surface(&network_curves(&us), &network_curves(&vs))?;
+            let (made, notes) = kernel::boundary_surface_noted(&network_curves(&us), &network_curves(&vs))?;
+            for note in &notes {
+                append_warning(warning, boundary_notice(note));
+            }
             if *operation == crate::Operation::Join {
                 // Into the body of the first curve picked on a body's edges.
                 let target = u
@@ -892,7 +948,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             } else {
                 crate::plain(faces)
             };
-            let made = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
+            // A trim at the kept side the match could not keep is named in the warning: the face
+            // is rebuilt without it, as before such trims were carried (#34302).
+            let (made, trims) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
+            if let Some(trims) = trims {
+                append_warning(warning, trims);
+            }
             // The result is the rebuilt face alone: a body of several faces loses the others.
             let lost = mb.body.face_count().saturating_sub(made.face_count());
             if lost > 0 {
@@ -1265,9 +1326,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let start = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
                 let segs = crate::eval::edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
-                let rails = crate::eval::rail_polylines(doc, st, rails, f.component, path_start)?;
-                let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                let body = sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?;
+                let planes = [crate::eval::rail_plane(&ss.plane)];
+                let body = crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
+                    let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                    sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)
+                })?;
                 let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
                 push_sheet(st, f, traced);
                 stays_a_surface(st, *stays_surface && *edge_path_stays);
@@ -1288,26 +1351,30 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // The path runs on from the end nearest the middle of the curves.
             let pts: Vec<Vec2> = chains.iter().flatten().flat_map(|s| s.polyline(1e-2)).collect();
             let start = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
+            let planes = [crate::eval::rail_plane(&ss.plane)];
             let body = match path_points(&curves_in(ps, path), start)? {
                 Some(path) => {
                     let pts = kernel::point_path_points(&path);
-                    let rails = crate::eval::rail_polylines(doc, st, rails, f.component, pts.first().copied().unwrap_or(start))?;
-                    let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                    if *spline_as_samples {
-                        kernel::sweep_sheet_points_with(&ss.plane, &chains, &pts, &ctl)?
-                    } else if *whole_curves {
-                        let one = one_curve(ss);
-                        kernel::sweep_sheet_point_path_whole_curves(&ss.plane, &chains, &path, &ctl, &|s, t| one.joins(s, t))?
-                    } else {
-                        kernel::sweep_sheet_point_path_with(&ss.plane, &chains, &path, &ctl)?
-                    }
+                    let path_start = pts.first().copied().unwrap_or(start);
+                    crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
+                        let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                        Ok(if *spline_as_samples {
+                            kernel::sweep_sheet_points_with(&ss.plane, &chains, &pts, &ctl)?
+                        } else if *whole_curves {
+                            let one = one_curve(ss);
+                            kernel::sweep_sheet_point_path_whole_curves(&ss.plane, &chains, &path, &ctl, &|s, t| one.joins(s, t))?
+                        } else {
+                            kernel::sweep_sheet_point_path_with(&ss.plane, &chains, &path, &ctl)?
+                        })
+                    })?
                 }
                 None => {
                     let segs = path_segments_at(&curves_in(ps, path), start, Some(&ss.plane))?;
                     let path_start = segs.first().map_or(start, kernel::PathSeg::start);
-                    let rails = crate::eval::rail_polylines(doc, st, rails, f.component, path_start)?;
-                    let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                    sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?
+                    crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
+                        let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                        sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)
+                    })?
                 }
             };
             let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
@@ -1333,6 +1400,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             measured_spacing,
             omit_construction,
             measured_ends,
+            steady_halves,
         } => {
             // How its sections are spaced (#33625): a loft saved before keeps the spacing it had.
             let homogeneous_spacing = !*measured_spacing;
@@ -1411,8 +1479,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if space_connected && !connectors.is_empty() {
                 let (secs, joins) = space_loft_sections(doc, st, f, sections, *omit_construction)?;
                 let points = space_connector_points(doc, st, f, sections, connectors, *omit_construction)?;
-                let body =
-                    kernel::loft_sheet_space_connected(&secs, &joins, &points, *faced, homogeneous_spacing).map_err(space_connected_failure)?;
+                let body = kernel::loft_sheet_space_connected(&secs, &joins, &points, *faced, homogeneous_spacing, *steady_halves)
+                    .map_err(space_connected_failure)?;
                 let body = loft_kept_between(body, keep_between, &secs)?;
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
@@ -1436,7 +1504,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     sketches.push(ss);
                 }
                 if secs.iter().all(|(_, chain)| kernel::loft_section_spans_plane(chain)) {
-                    let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *continuity, *crown, homogeneous_spacing, !*measured_ends)?;
+                    let body = kernel::loft_sheet_square_ends(
+                        &secs,
+                        &joins,
+                        *faced,
+                        *continuity,
+                        *crown,
+                        homogeneous_spacing,
+                        !*measured_ends,
+                        *steady_halves,
+                    )?;
                     let body = planar_loft_kept_between(body, keep_between, &secs)?;
                     let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
                     let traced = crate::lineage::SectionRoles {
@@ -1483,16 +1560,22 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     return Err(DocError::Invalid("a loft's crown must be between -0.9 and 3".into()));
                 }
                 // The loft through the sections' own curves.
-                let made = (|| -> Result<_> {
-                    let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
-                    let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
+                let planes: Vec<_> = secs
+                    .iter()
+                    .filter_map(|s| match s {
+                        kernel::SpaceLoftSection::Planar { plane, .. } => Some(crate::eval::rail_plane(plane)),
+                        kernel::SpaceLoftSection::Space(_) => None,
+                    })
+                    .collect();
+                let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
+                let made = crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
                     // The pieces of one drawn curve are one curve for the loft (#17014).
                     Ok(if *faced {
-                        kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit, homogeneous_spacing)?
+                        kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit, homogeneous_spacing, *steady_halves)?
                     } else {
-                        kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit, homogeneous_spacing)?
+                        kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit, homogeneous_spacing, *steady_halves)?
                     })
-                })();
+                });
                 let body = match made {
                     Ok(body) => body,
                     // With rails main refused what the exact loft refuses, and still does. The
@@ -1549,20 +1632,22 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 kernel::loft_sheet_planar_g1(pair, at, end_crown, *faced)?
             } else {
-                let rails = if rails.is_empty() {
-                    Vec::new()
-                } else {
-                    // The rails run from the end at the first section.
-                    let start = secs.first().and_then(|(p, c)| c.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                    crate::eval::rail_polylines(doc, st, rails, f.component, start)?
-                };
+                // The rails run from the end at the first section.
+                let start = secs.first().and_then(|(p, c)| c.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
+                let planes: Vec<_> = secs.iter().map(|(p, _)| crate::eval::rail_plane(p)).collect();
                 let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
                 let shaped: Vec<super::loft_shape::ShapeSection> =
                     sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
-                let shape = kernel::LoftShape { homogeneous_spacing, ..super::loft_shape::kernel_shape(connectors, leave, &shaped)? };
+                let shape = kernel::LoftShape {
+                    homogeneous_spacing,
+                    steady_halves: *steady_halves,
+                    ..super::loft_shape::kernel_shape(connectors, leave, &shaped)?
+                };
                 // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
                 // off, each wall along its skinned surface's normal, as designs saved before it.
-                kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
+                crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+                    Ok(kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?)
+                })?
             };
             let body = planar_loft_kept_between(body, keep_between, &secs)?;
             // Each wall named by the section curves it runs between, as a loft's sides are.
@@ -1575,7 +1660,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, corners } => {
+        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, picks_on_bodies, corners } => {
             let d = val(vals, distance, Kind::Length)?;
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
@@ -1583,10 +1668,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             // a design saved before `corners` moves each face on its own, as it always did (#32027)
             let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
+            let placed = body.as_ref().filter(|_| *picks_on_bodies).map(|b| source_shown(doc, st, f, b)).transpose()?;
+            let faces: Vec<Vec3> = crate::plain(faces).into_iter().map(|p| where_shown(placed.as_ref(), p)).collect();
             let (made, kept_apart) = from_shown(doc, st, f, *shown_pick, |st| {
-                let i = body_at(st, body, &crate::plain(faces))?;
+                let i = body_at(st, body, &faces)?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
-                let picks = if *chain { smooth_chain(mb, &crate::plain(faces)) } else { crate::plain(faces) };
+                let picks = if *chain { smooth_chain(mb, &faces) } else { faces.clone() };
                 let mut picked: Vec<usize> = Vec::new();
                 for p in &picks {
                     let fi = crate::appearance::face_index_at(mb, *p)
@@ -1692,7 +1779,21 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, far, stays_surface, shown_pick } => {
+        FeatureKind::SurfaceRuled {
+            body,
+            edges,
+            distance,
+            mode,
+            angle,
+            direction,
+            flip,
+            corners,
+            face,
+            far,
+            stays_surface,
+            shown_pick,
+            picks_on_bodies,
+        } => {
             let d = val(vals, distance, Kind::Length)?;
             let mode = match mode {
                 RuledMode::Normal => kernel::RuledMode::Normal,
@@ -1709,29 +1810,34 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 RuledCorners::Mitre => kernel::RuledCorners::Mitre,
                 RuledCorners::Round => kernel::RuledCorners::Round,
             };
-            let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(Vec3::from) };
-            let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| crate::plain(pts))).collect();
+            let placed = if *picks_on_bodies { Some(source_shown(doc, st, f, body)?) } else { None };
+            let shown = |points: &[crate::Position]| -> Vec<Vec3> { points.iter().map(|p| where_shown(placed.as_ref(), p.0)).collect() };
+            let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(|p| where_shown(placed.as_ref(), p.0)) };
+            let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| shown(pts))).collect();
+            let edges = shown(edges);
             let made = from_shown(doc, st, f, *shown_pick, |st| {
                 let mb = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-                Ok(Traced::step(kernel::ruled_surface_with(&mb.body, &crate::plain(edges), &r, &handles)?, &[&mb.traced()]))
+                Ok(Traced::step(kernel::ruled_surface_with(&mb.body, &edges, &r, &handles)?, &[&mb.traced()]))
             })?;
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, shown_pick } => {
+        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, shown_pick, picks_on_bodies } => {
             let i = st.bodies.iter().position(|b| b.name == face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let hole_points = holes.as_ref().map(|points| crate::plain(points));
             // A surface body's face is untrimmed where it is when asked; a solid's is copied out.
             let replace = *in_place && mb.body.is_surface();
+            let placed = if *picks_on_bodies && !replace { Some(source_shown(doc, st, f, &face.body)?) } else { None };
+            let face_point = where_shown(placed.as_ref(), face.point.0);
+            let hole_points: Option<Vec<Vec3>> = holes.as_ref().map(|points| points.iter().map(|p| where_shown(placed.as_ref(), p.0)).collect());
             // Full on a face that isn't held as a cylinder, cone, sphere or torus restores its span:
             // said so (#34053).
             let span_only = std::cell::Cell::new(false);
             let build = |mb: &ModelBody| -> Result<Traced> {
-                let fi = crate::appearance::face_index_at(mb, face.point.0)
-                    .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {}", mb.name, face.point.0)))?;
+                let fi = crate::appearance::face_index_at(mb, face_point)
+                    .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {face_point}", mb.name)))?;
                 if *outer && *full {
                     // as the kernel decides: a face held as its analytic cylinder, cone, sphere or
                     // torus, not a spline found to be one
@@ -2228,6 +2334,21 @@ fn network_sources(
     Ok(out)
 }
 
+/// What Boundary Surface says of a side whose tangent, at its full length, turns the surface back
+/// over itself (#37172): the strength it was built with there, or that Stitch will refuse it.
+pub fn boundary_notice(note: &kernel::BoundaryNote) -> String {
+    match note {
+        kernel::BoundaryNote::Eased { label, strength } => format!(
+            "Boundary Surface: the tangent across {label} is shortened to strength {strength:.4}, \
+             because at full length the surface would turn back over itself there"
+        ),
+        kernel::BoundaryNote::TurnsBack { label } => format!(
+            "Boundary Surface: the surface turns back over itself near {label}, so Stitch refuses it: \
+             try another tangent strength or continuity there"
+        ),
+    }
+}
+
 /// The kernel's curves over resolved sources (borrowing their bodies).
 fn network_curves(sources: &[Resolved]) -> Vec<kernel::BoundaryCurve<'_>> {
     sources
@@ -2384,7 +2505,8 @@ fn round_seam(
     }
     let i = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", a.body)))?;
     let before = (trim != FilletTrim::Both).then(|| st.clone());
-    mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend)?;
+    // A side the extension leaves short shows in the seam the round follows: nothing more is said.
+    mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend, &mut None)?;
     // The second body is gone now, so the sewn one may have moved down: find it again by its name.
     let sewn_at = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Invalid("the sewn body is missing".into()))?;
     let Some(sewn) = st.bodies.get(sewn_at).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -2652,15 +2774,7 @@ fn round_to_solid_face(
         Some(m) => Traced::step(kernel::transform_matrix(&solid_body.body, m)?, &[&solid_body.traced()]),
         None => solid_body.traced(),
     };
-    // Unstitch reads the pick by exact distance; `copy_faces` keeps the reading surfacing welds are
-    // saved with. A body of one face has no other to take.
-    let face = if solid_shown.body.face_count() > 1 {
-        let (mut picked, _) = kernel::unstitch(&solid_shown.body, &[solid.point.0])?;
-        picked.pop().ok_or_else(|| DocError::Invalid("no face there".into()))?
-    } else {
-        kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
-    };
-    let face = Traced::step(face, &[&solid_shown]);
+    let face = Traced::step(kernel::copy_faces(&solid_shown.body, &[solid.point.0])?, &[&solid_shown]);
     let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round) {
         Ok(true) => return Ok(()),
         Ok(false) => None,
@@ -2805,6 +2919,7 @@ fn mutual_trim(
     keep_with: &[Vec3],
     stitch: bool,
     extend: bool,
+    warning: &mut Option<String>,
 ) -> Result<()> {
     let j = st.bodies.iter().position(|b| b.name == other).ok_or_else(|| DocError::Unknown(format!("body `{other}`")))?;
     if i == j {
@@ -2824,7 +2939,15 @@ fn mutual_trim(
         None => b.traced(),
     };
     let (first, shown) = (trimmed_as_a_surface(&a, a.traced())?, trimmed_as_a_surface(&b, shown)?);
-    let (ta, tb) = kernel::mutual_trim(&first.body, &shown.body, keeps, keeps_with, extend)?;
+    let (ta, tb, short) = kernel::mutual_trim_noted(&first.body, &shown.body, keeps, keeps_with, extend)?;
+    for (name, short) in [a.name.as_str(), other].into_iter().zip(short) {
+        if short {
+            append_warning(
+                warning,
+                format!("Surface Trim: a side of `{name}` heads toward the other surface but can't be extended to it: it is left as it was"),
+            );
+        }
+    }
     let (ta, tb) = (filled_where_still_closed(&a, Traced::step(ta, &[&first]))?, filled_where_still_closed(&b, Traced::step(tb, &[&shown]))?);
     if stitch {
         let sewn = kernel::stitch(&[&ta.body, &tb.body], 0.0)?;
@@ -2879,7 +3002,16 @@ fn keep_of(picks: &[Vec3]) -> kernel::TrimKeep<'_> {
 /// into the first, and the others are then gone; refused unless every surface joins the rest
 /// along an edge ([`all_joined`]). Each other surface is cut where it is shown from the first's
 /// body, and its kept piece goes back where it was.
-fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], others: &[(&str, &[Vec3])], stitch: bool, extend: bool) -> Result<()> {
+fn several_trim(
+    doc: &Document,
+    st: &mut ModelState,
+    i: usize,
+    keep: &[Vec3],
+    others: &[(&str, &[Vec3])],
+    stitch: bool,
+    extend: bool,
+    warning: &mut Option<String>,
+) -> Result<()> {
     let Some(a) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     // Every surface: its slot, the body, where it is shown from the first (none: in place), the
     // body as shown, and its points to keep.
@@ -2902,9 +3034,16 @@ fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], ot
         members.push((j, b, placed, shown, *picks));
     }
     let mut trimmed = Vec::with_capacity(members.len());
+    let mut short = false;
     for (k, (_, _, _, shown, picks)) in members.iter().enumerate() {
         let tools: Vec<(&Traced, &[Vec3])> = members.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, m)| (&m.3, m.4)).collect();
-        trimmed.push(kept_cells(shown, picks, &tools, extend)?);
+        trimmed.push(kept_cells(shown, picks, &tools, extend, &mut short)?);
+    }
+    if short {
+        append_warning(
+            warning,
+            "Surface Trim: a side of a surface heads toward another but can't be extended to it: it is left as it was".to_string(),
+        );
     }
     if stitch {
         if !all_joined(&trimmed)? {
@@ -2944,10 +3083,11 @@ fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], ot
 /// cut parted. Instead each point is carried through all the cuts alone, keeping only its own
 /// region each time, and the pieces the points end on are sewn into one body. A point on a
 /// piece another point already ended on adds nothing.
-fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], extend: bool) -> Result<Traced> {
-    let cut_through = |mut cut: Traced, keep: kernel::TrimKeep<'_>| -> Result<Traced> {
+fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], extend: bool, short: &mut bool) -> Result<Traced> {
+    let mut cut_through = |mut cut: Traced, keep: kernel::TrimKeep<'_>| -> Result<Traced> {
         for (tool, tool_picks) in tools {
-            let (kept, _) = kernel::mutual_trim(&cut.body, &tool.body, keep, keep_of(tool_picks), extend)?;
+            let (kept, _, [left, right]) = kernel::mutual_trim_noted(&cut.body, &tool.body, keep, keep_of(tool_picks), extend)?;
+            *short |= left || right;
             cut = Traced::step(kept, &[&cut]);
         }
         Ok(cut)
@@ -3016,6 +3156,39 @@ fn all_joined(trimmed: &[Traced]) -> Result<bool> {
 /// else each where it is modelled.
 fn from_shown<T>(doc: &Document, st: &ModelState, f: &Feature, shown_pick: bool, build: impl FnOnce(&ModelState) -> Result<T>) -> Result<T> {
     if shown_pick { build(&*crate::eval::state_in_frame(doc, st, f.component)?) } else { build(st) }
+}
+
+/// Where body `name`, or a piece split from it, is shown from `f`'s component: what takes a pick kept
+/// in the body's own frame (`picks_on_bodies`, #41126) to the model [`from_shown`] builds from.
+fn source_shown(doc: &Document, st: &ModelState, f: &Feature, name: &str) -> Result<crate::Mat> {
+    let Some(body) = st.body(name).or_else(|| st.bodies.iter().find(|b| b.split_from.as_deref() == Some(name))) else {
+        return Err(DocError::Unknown(format!("body `{name}`")));
+    };
+    let frame = doc.component_transform(f.component);
+    let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+    Ok(crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], body))
+}
+
+/// The pick `p` where [`source_shown`] shows it; as it is kept without a placement.
+fn where_shown(placed: Option<&crate::Mat>, p: Vec3) -> Vec3 {
+    placed.map_or(p, |m| crate::apply_point(m, p))
+}
+
+/// How near the points a hold line is read at keep to its curves, in mm: its law is then held to
+/// them within 0.001 mm ([`kernel::fillet_hold_line`]).
+const HOLD_LINE_CHORD: f64 = 1e-4;
+
+/// The map from component `comp`'s frame to the one `body` is kept in, where it is shown (its
+/// component's placement and its own offset taken out); `None` where they are one frame.
+fn into_body_frame(doc: &Document, comp: u64, body: &ModelBody) -> Result<Option<crate::Mat>> {
+    if doc.occurrences.is_empty() && doc.body_offsets.is_empty() {
+        return Ok(None);
+    }
+    let frame = doc.component_transform(comp);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+    let placed = crate::eval::body_frame_in(doc, comp, &frame, &inv, &[], body);
+    let m = crate::mat_inverse(&placed).ok_or_else(|| DocError::Invalid(format!("body `{}`'s placement cannot be inverted", body.name)))?;
+    Ok((!crate::is_identity(&m)).then_some(m))
 }
 
 /// How `body` is placed to be shown from the frame `first` is kept in: its component's placement
@@ -3698,6 +3871,39 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .into_iter()
         .map(|f| kernel::Frame { p: f.p.into(), leave: f.leave.into(), bend: f.bend.into(), bend_change: f.bend_change.into() })
         .collect())
+}
+
+/// The other sheets kept in the frame of the sheet `of` (in its component, moved as it is), which
+/// a side of it may lie on: they are read as they are. The feature's placement key reads the same
+/// ones ([`crate::eval`], `placement_digest`), for each extension of a walk that evaluates none, so
+/// a body's component comes from the walk's `components`, never from a search of the timeline.
+pub(super) fn sheets_beside<'a>(doc: &Document, st: &'a ModelState, of: &ModelBody, components: &FeatureComponents) -> Vec<&'a ModelBody> {
+    let component_of = |b: &ModelBody| doc.model_body_component_with(b, |id| components.component(doc, id));
+    // In one component, two bodies are shown apart only by moves of their own.
+    let moved = |b: &ModelBody| doc.model_body_offset(b).copied().unwrap_or(crate::IDENTITY);
+    let Some(back) = crate::mat_inverse(&moved(of)) else { return Vec::new() };
+    let component = component_of(of);
+    st.bodies
+        .iter()
+        .filter(|b| b.name != of.name && component_of(b) == component)
+        .filter(|b| crate::is_identity(&crate::mat_mul(&back, &moved(b))) && b.body.is_surface())
+        .collect()
+}
+
+/// What Surface Extend says where the extended sheet `sheet` has come away from the sheet
+/// `beside` that a side of it lay on ([`kernel::side_parted`], #37159): where, to a thousandth of a mm, and
+/// what to do if the two should stay together. The extension is built as asked.
+fn side_comes_away(part: &kernel::SidePart, sheet: &str, beside: &str) -> String {
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    let gap = if part.gap < 0.001 { "less than 0.001".to_string() } else { mm(part.gap) };
+    let at = part.at;
+    format!(
+        "`{sheet}` no longer meets `{beside}` along its extended side: at [{}, {}, {}] it is {gap} mm away. \
+         To keep them together, extend `{sheet}` before it is trimmed to `{beside}`",
+        mm(at.x),
+        mm(at.y),
+        mm(at.z)
+    )
 }
 
 /// What a Surface Extend says of a tangent extension that could not run off flat and follows

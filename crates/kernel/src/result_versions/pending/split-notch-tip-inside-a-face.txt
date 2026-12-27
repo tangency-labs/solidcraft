@@ -1,1 +1,0 @@
-split: a body that touches itself along a line inside one of its faces (the tip of a notch that ends inside the bottom face) is two solids where a split with a closed tool separates its sides there, not one (#38620)

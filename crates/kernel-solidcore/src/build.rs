@@ -42,8 +42,11 @@ pub(crate) fn oriented_outer(r: &Region2) -> Result<Loop2> {
     Ok(oriented(r)?.map_loops(|l| l.merged_lines(continues_straight)).outer.lp)
 }
 
+/// A profile the kernel can build on: an area above the square of the kernel's zone tolerance (a
+/// square no wider than the tolerance has none it can tell from a point), and finite numbers.
 pub(crate) fn region_ok(r: &Region2) -> Result<()> {
-    if r.area().abs() < 1e-9 {
+    let tol = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("profile area: zone tolerance: {e}")))?;
+    if r.area().abs() <= tol * tol {
         return Err(KernelError::Invalid("profile has no area".into()));
     }
     if !std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).all(seg_ok) {
@@ -1405,7 +1408,7 @@ pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails
 
 /// [`loft_with_rails_joined`] with its shape control (#16528): `shape`'s connectors pair across
 /// the sections, and its ends leave as it says (an end angle or strength refused with rails;
-/// ends above g0 taken along one or two rails, #7830). With one or two rails, each rail's point
+/// ends above g0 taken along rails, #7830). With one or two rails, each rail's point
 /// on a section pairs with its point on the next: the rails turn the pairing of smooth sections
 /// without cutting any.
 pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
@@ -1443,15 +1446,15 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         };
     }
     loft_shape::refuse_angle_with_rails(shape, rails.len())?;
-    loft_shape::refuse_ends_with_many_rails(shape, rails.len())?;
     if rails.len() > 2 {
         if !shape.connectors.is_empty() {
             return Err(loft_shape::refuse_many_rails());
         }
         // Along three or more rails too, each run of one curve goes to solidcore's railed skin as
-        // one curve (#25084).
+        // one curve (#25084); ends above g0 leave square as along one or two (#7830).
         let (_, _, loops, first) = loft_start(sections, joins, Pins::default())?;
-        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit, joins.is_some(), shape.homogeneous_spacing);
+        let ends = loft_shape::ends(shape, first != 0)?;
+        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit, joins.is_some(), ends, shape.homogeneous_spacing);
     }
     // Where each rail meets each section as given, for the matching: the rails turn the pairing of
     // smooth sections (#16528). A rail that misses a section is refused where the stations are
@@ -1999,10 +2002,16 @@ fn smlib_sweep(
 /// The path as a polyline: its first point, then each segment's points (arcs within 0.01 mm of
 /// their chords).
 pub fn path_polyline(path: &[PathSeg]) -> Result<Vec<Vec3>> {
+    path_polyline_at_planes(path, &[])
+}
+
+/// [`path_polyline`], also inserting exact interior crossing points where curved segments meet
+/// any plane `(origin, normal)` in `planes` (#35852).
+pub fn path_polyline_at_planes(path: &[PathSeg], planes: &[(Vec3, Vec3)]) -> Result<Vec<Vec3>> {
     let first = path.first().map(PathSeg::start).ok_or_else(|| KernelError::Invalid("the path needs 1…1000 segments".into()))?;
     let mut pts = vec![first];
     for seg in path {
-        pts.extend(seg.points_after_start(1e-2));
+        pts.extend(seg.points_after_start_at_planes(1e-2, planes));
     }
     Ok(pts)
 }
