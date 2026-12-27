@@ -1028,16 +1028,18 @@ fn map_surface_in(
 const CONE_ROUNDING: f64 = 1e-6;
 
 /// The cotangent of a semi-angle that is a right angle but for the rounding of a writer with
-/// seven decimals (`1.5707963` is 2.7e-8 short of one): a plane however wide the face.
+/// seven decimals (`1.5707963` is 2.7e-8 short of one): a plane however wide the face, which
+/// loses at most 1e-4 mm of height at 1000 mm from the axis, and never more than the file's
+/// accuracy.
 const RIGHT_ANGLE_ROUNDING: f64 = 1e-7;
 
-/// How far the cone's own surface climbs over the face `ext` bounds, `cot` being its semi-angle's
-/// cotangent: the span of the face's distances from the axis times it, from the axis itself where
-/// the loops wind round it. The boundary's own heights are not the cone's: they hold how far the
-/// file's edges miss it.
-fn cone_climb(ext: &Extent, o: Vec3, k: Vec3, cot: f64) -> f64 {
+/// How far the cone's own surface lies from its plane over the face `ext` bounds, `cot` being its
+/// semi-angle's cotangent: `(rho - radius) cot a` over the face's distances `rho` from the axis,
+/// down to the axis itself where the loops wind round it or none are given. The boundary's own
+/// heights are not the cone's: they hold how far the file's edges miss it.
+fn cone_climb(ext: &Extent, o: Vec3, k: Vec3, radius: f64, cot: f64) -> f64 {
     let flat = |p: Vec3| (p - o) - k * (p - o).dot(k);
-    let (lo, hi) = ext.points.iter().map(|p| flat(*p).len()).fold((f64::INFINITY, 0.0f64), |(lo, hi), r| (lo.min(r), hi.max(r)));
+    let widest = ext.points.iter().map(|p| (flat(*p).len() - radius).abs()).fold(0.0, f64::max);
     let turn: f64 = ext
         .walks
         .iter()
@@ -1048,8 +1050,8 @@ fn cone_climb(ext: &Extent, o: Vec3, k: Vec3, cot: f64) -> f64 {
         })
         .map(|(p, q)| det::atan2(p.cross(q).dot(k), p.dot(q)))
         .sum();
-    let nearest = if turn.abs() >= PI { 0.0 } else { lo };
-    (hi - nearest) * cot.abs()
+    let holds_axis = ext.walks.is_empty() || turn.abs() >= PI;
+    if holds_axis { widest.max(radius.abs()) * cot.abs() } else { widest * cot.abs() }
 }
 
 /// A cone written for a plane (a semi-angle a whisker short of 90°, as exporters write one) as
@@ -1059,7 +1061,7 @@ fn cone_climb(ext: &Extent, o: Vec3, k: Vec3, cot: f64) -> f64 {
 /// heights of the boundary — each boundary curve's support bounding them between its samples —
 /// and, should the face hold the axis, the apex's (`radius cot a`). `None` unless those heights
 /// are within `tol`, which covers how far the file's edges miss the surface, and the cone's own
-/// climb over the face is a rounding: within [`CONE_ROUNDING`], or of a semi-angle within
+/// distance from the plane over the face is a rounding: within [`CONE_ROUNDING`], or of a semi-angle within
 /// [`RIGHT_ANGLE_ROUNDING`] of a right one. STEP's normal there is `-rho tan a` along the axis, so
 /// the record's (the axis) is opposite STEP's where `rho tan a > 0`.
 fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, tol: f64, reversed: &mut bool) -> Option<BSurface> {
@@ -1080,7 +1082,7 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
         deviation = deviation.max(support_bound(c, *interval, &o, &k, 0));
     }
     let (_, h) = widest?;
-    if !(deviation <= tol) || !(cot.abs() <= RIGHT_ANGLE_ROUNDING || cone_climb(ext, o, k, cot) <= CONE_ROUNDING) {
+    if !(deviation <= tol) || !(cot.abs() <= RIGHT_ANGLE_ROUNDING || cone_climb(ext, o, k, radius, cot) <= CONE_ROUNDING) {
         return None;
     }
     // The parameter radius at the widest boundary point (it keeps one sign off the apex).

@@ -582,18 +582,20 @@ fn a_cone_of_nearly_a_right_angle_is_its_plane_and_a_steeper_one_a_cone() {
 /// miss it (#42542): in a file good to 1e-3 mm a square whose edges lie 2e-6 mm off a cone a
 /// rounding from its plane is that plane, as is one whose right angle is written with seven
 /// decimals, however wide; a cone that climbs 7e-5 mm over the square stays a cone, and so does
-/// one whose edges lie further off than the file's accuracy.
+/// one whose edges lie further off than the file's accuracy, and one a small face of which, 100 mm
+/// from the axis, is flat to 1e-6 mm but lies 1e-3 mm off the plane.
 #[test]
 fn a_cone_is_its_plane_by_its_own_climb_not_its_edges_misfit() {
     let right = std::f64::consts::FRAC_PI_2;
     // 1.5707963, as a writer with seven decimals has it.
     let seven_decimals = (right * 1e7).floor() / 1e7;
-    for (half_angle, side, off, plane) in [
-        (right - 7e-12, 10.0, 2e-6, true),
-        (seven_decimals, 10.0, 0.0, true),
-        (seven_decimals, 1000.0, 2e-6, true),
-        (right - 1e-5, 10.0, 0.0, false),
-        (right - 7e-12, 10.0, 2e-3, false),
+    for (half_angle, side, off, away, plane) in [
+        (right - 7e-12, 10.0, 2e-6, 0.0, true),
+        (seven_decimals, 10.0, 0.0, 0.0, true),
+        (seven_decimals, 1000.0, 2e-6, 0.0, true),
+        (right - 1e-5, 10.0, 0.0, 0.0, false),
+        (right - 7e-12, 10.0, 2e-3, 0.0, false),
+        (right - 1e-5, 0.05, 9.9e-4, 100.0, false),
     ] {
         let mut asm = Assembly::new(1e-3, None);
         let h = 0.5 * side;
@@ -605,9 +607,9 @@ fn a_cone_is_its_plane_by_its_own_climb_not_its_edges_misfit() {
                 (asm.add_edge(i as u64, line, [0.0, 1.0], [a, z]).unwrap().0, true)
             })
             .collect();
-        let frame = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+        let frame = Frame { origin: [-away, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
         let (surface, _) = asm.swept_surface(&SweptSurface::Cone { frame, radius: 1.0, half_angle }, &[Bound::Edges(uses)]).unwrap();
-        assert_eq!(matches!(surface, BSurface::Plane { .. }), plane, "{half_angle} {side} {off}: {surface:?}");
+        assert_eq!(matches!(surface, BSurface::Plane { .. }), plane, "{half_angle} {side} {off} {away}: {surface:?}");
     }
 }
 
