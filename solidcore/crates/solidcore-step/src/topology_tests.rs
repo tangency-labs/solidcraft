@@ -344,6 +344,47 @@ fn cube(style: BoxStyle) -> p21::Exchange {
 }
 
 #[test]
+fn ap242_declaration_warnings_leave_the_solid_intact() {
+    use crate::protocol::{Ap242Edition, Protocol, declared, import_warning};
+    use crate::write::product::{Header, solidcore_bodies};
+
+    let block = solidcore_ops::make_box([0.0; 3], [10.0, 20.0, 5.0]).unwrap();
+    let header = Header { edition: Ap242Edition::Fourth, ..Default::default() };
+    let text = solidcore_bodies(&[("Block", &block)], &header).unwrap();
+    let e4 = "{ 1 0 10303 442 7 1 4 }";
+    let unknown = "{ 1 0 10303 442 9 1 4 }";
+    let fourth = Protocol::Ap242(Some(Ap242Edition::Fourth));
+    let unspecified = Protocol::Ap242(None);
+    let other = "DATA;
+        #901=APPLICATION_CONTEXT('managed model based 3d engineering');
+        #902=APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2014,#901);";
+    for (input, protocol, expected) in [
+        (text.clone(), fourth, None),
+        (text.replace(e4, &format!("{e4}   ")), fourth, None),
+        (text.replace(e4, &format!("{e4} {unknown}")), unspecified, Some("malformed")),
+        (text.replace(e4, &format!("{unknown} {e4}")), unspecified, Some("malformed")),
+        (text.replace(e4, &format!("{e4} X")), unspecified, Some("malformed")),
+        (text.replace(e4, unknown), unspecified, Some("names no edition")),
+        (text.replace(e4, "{ 1 0 10303 442 7 1 4"), unspecified, Some("malformed")),
+        (text.replace(e4, &format!("{e4}', 'AUTOMOTIVE_DESIGN")), fourth, None),
+        (text.replace(",2025,", ",2014,"), fourth, Some("APPLICATION_PROTOCOL_DEFINITION")),
+        (text.replace("DATA;", other), fourth, None),
+    ] {
+        let ex = p21::parse(&input).unwrap();
+        assert_eq!(declared(&ex.schemas).protocol, protocol, "{:?}", ex.schemas);
+        let definitions = ex.entities.iter().filter_map(|(&id, e)| e.has("PRODUCT_DEFINITION").then_some(id));
+        let warning = import_warning(&ex, definitions);
+        assert_eq!(warning.is_some(), expected.is_some(), "{:?}: {warning:?}", ex.schemas);
+        if let Some(message) = expected {
+            assert!(warning.unwrap().contains(message));
+        }
+        let solid = one_solid(&ex);
+        let (body, _) = solidcore_ops::Body::from_record(&solid.brep, false).unwrap();
+        assert!((body.volume(1e-9).unwrap() - 1000.0).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn step_lines_held_from_1_km_are_read_from_their_first_vertex() {
     // The STEP reader holds each LINE from its first vertex's projection itself (`map_line`),
     // so a far-held LINE never reaches the record held far off; the CADIR reader, which keeps

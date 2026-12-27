@@ -2859,7 +2859,8 @@ impl LiveReading {
         if let Some(first) = ex.duplicates.first() {
             rd.warn(format!("{} entity ids are defined twice (first #{first}); the first definitions were used", ex.duplicates.len()));
         }
-        if let Some(warning) = solidcore_record::step::protocol::declared(&ex.schemas).warning {
+        let definitions = rd.plan.iter().filter_map(|item| rd.batches.get(item.batch)?.owner);
+        if let Some(warning) = solidcore_step::protocol::import_warning(&ex, definitions) {
             rd.warn(warning);
         }
         // Curves on their own are left out: the import takes solids and surfaces only.

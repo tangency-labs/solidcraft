@@ -21,7 +21,7 @@ mod eval;
 pub mod geom;
 mod kernel;
 pub mod material;
-pub use solidcore_record::step::p21;
+pub use solidcore_record::step::{p21, protocol};
 pub mod read;
 pub mod tessellated;
 pub mod topology;

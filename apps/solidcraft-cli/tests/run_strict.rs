@@ -148,6 +148,141 @@ fn run_and_eval_report_import_refusals_even_when_quiet() {
 }
 
 #[test]
+fn eval_checks_the_step_declaration_without_losing_the_plate() {
+    let dir = Scratch::new();
+    let path = dir.0.join("plate.step");
+    let mut model = crate::cli_support::session();
+    model.execute("solid.box", &json!({"length":24,"width":16,"height":5,"body_name":"Plate","corner":[0,0,0]})).unwrap();
+    model.execute("solid.cylinder", &json!({"radius":3,"height":7,"base":[8,8,-1],"operation":"cut","targets":["Plate"]})).unwrap();
+    let plane = model.execute("annotation.plane.add", &json!({"on":{"view":"front"}})).unwrap()["plane"].clone();
+    model.execute("annotation.datum.add", &json!({"plane":plane,"controls":{"face":[16,8,0]},"at":[16,-4],"letters":"A"})).unwrap();
+    model
+        .execute(
+            "annotation.frame.add",
+            &json!({
+                "plane": plane, "controls": {"face": [11,8,2]}, "at": [28,9],
+                "characteristic": "surface_profile", "tolerance_mm": 0.12, "datums": [{"letters": "A"}]
+            }),
+        )
+        .unwrap();
+    model.execute("file.export_step", &json!({"path":path,"pmi":true,"ap242_edition":4})).unwrap();
+    let original = std::fs::read_to_string(&path).unwrap();
+    let e4 = "{ 1 0 10303 442 7 1 4 }";
+    let unknown = "{ 1 0 10303 442 9 1 4 }";
+    assert!(original.contains(e4) && original.contains(",2025,"));
+    let with_year = original.replace(",2025,", ",2014,");
+    let e1 = original.replace(e4, "{ 1 0 10303 442 1 1 4 }");
+    let schema = format!("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF {e4}");
+    assert!(original.contains(&schema));
+    let declare = |name: &str| original.replace(&schema, name);
+    // The second product has its own AP242 context and no shape in this import.
+    let other = "DATA;
+        #9001=APPLICATION_CONTEXT('managed model based 3d engineering');
+        #9002=APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2014,#9001);
+        #9003=PRODUCT_CONTEXT('',#9001,'mechanical');
+        #9004=PRODUCT_DEFINITION_CONTEXT('part definition',#9001,'design');
+        #9005=PRODUCT('Other','Other','',(#9003));
+        #9006=PRODUCT_DEFINITION_FORMATION('','',#9005);
+        #9007=PRODUCT_DEFINITION('design','',#9006,#9004);";
+    let malformed = Some("malformed AP242 identifier in FILE_SCHEMA");
+    let bad_ap214 = Some("malformed AP214 identifier in FILE_SCHEMA");
+    let mismatch = Some("AP242 edition 4 (2025), but APPLICATION_PROTOCOL_DEFINITION gives the year 2014");
+    for (case, text, expected) in [
+        ("original", original.clone(), None),
+        ("spaces", original.replace(e4, &format!("{e4}   \t")), None),
+        ("stray brace", original.replace(e4, "}"), malformed),
+        ("second", original.replace(e4, &format!("{e4} {unknown}")), malformed),
+        ("suffix", original.replace(e4, &format!("{e4} X")), malformed),
+        ("reversed", original.replace(e4, &format!("{unknown} {e4}")), malformed),
+        ("unknown", original.replace(e4, unknown), Some("names no edition")),
+        ("unclosed", original.replace(e4, "{ 1 0 10303 442 7 1 4"), malformed),
+        ("two names", original.replace(e4, &format!("{e4}', 'AUTOMOTIVE_DESIGN")), None),
+        ("year", with_year.clone(), mismatch),
+        ("E1 2011", e1.replace(",2025,", ",2011,"), None),
+        ("E1 2013", e1.replace(",2025,", ",2013,"), None),
+        ("unset year", original.replace(",2025,", ",0,"), None),
+        ("AP214", declare("AUTOMOTIVE_DESIGN"), None),
+        ("AP214 identifier", declare("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }"), None),
+        ("AP214 stray brace", declare("AUTOMOTIVE_DESIGN }"), bad_ap214),
+        ("AP214 extra brace", declare("AUTOMOTIVE_DESIGN } { 1 0 10303 214 1 1 1 1 }"), bad_ap214),
+        ("AP203 stray brace", declare("CONFIG_CONTROL_DESIGN }"), Some("malformed AP203 identifier in FILE_SCHEMA")),
+        ("other product", original.replace("DATA;", other), None),
+        ("plate year", with_year.replace("DATA;", &other.replace(",2014,", ",2025,")), mismatch),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let opened = crate::cli_support::session().execute("doc.open", &json!({"path":path,"reuse_import":false})).unwrap();
+        assert_eq!(opened["bodies"].as_array().unwrap().len(), 1, "{case}: {opened}");
+        let warnings = opened["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), usize::from(expected.is_some()), "{case}: {opened}");
+        if let Some(message) = expected {
+            assert!(warnings[0].as_str().unwrap().contains(message), "{case}: {opened}");
+        }
+        for strict in [false, true] {
+            let mut command = cli();
+            command.arg("eval").arg(&path);
+            if strict {
+                command.arg("--fail-on-import-warnings");
+            }
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stop = strict && expected.is_some();
+            assert_eq!(output.status.code(), Some(i32::from(stop)), "{case}: {stderr}");
+            assert_eq!(stderr.contains("warning:"), expected.is_some(), "{case}: {stderr}");
+            if let Some(message) = expected {
+                assert!(stderr.contains(message), "{case}: {stderr}");
+                if expected != mismatch {
+                    assert!(!stderr.contains("AP242 edition 4"), "{case}: {stderr}");
+                }
+            }
+            if stop {
+                assert!(stderr.contains("--fail-on-import-warnings") && output.stdout.is_empty(), "{case}: {stderr}");
+            } else {
+                let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["bodies"].as_array().unwrap().len(), 1, "{case}: {report}");
+                let volume = report["total"]["volume_mm3"].as_f64().unwrap();
+                let plate = (24.0 * 16.0 - std::f64::consts::PI * 3.0 * 3.0) * 5.0;
+                assert!((volume - plate).abs() < 1e-9, "{case}: {volume}");
+            }
+        }
+    }
+}
+
+#[test]
+fn eval_checks_the_year_across_both_parts_of_an_assembly() {
+    let dir = Scratch::new();
+    let path = dir.0.join("assembly.step");
+    let mut model = crate::cli_support::session();
+    for (name, x) in [("Left", 0), ("Right", 10)] {
+        model.execute("solid.box", &json!({"length":2,"width":3,"height":4,"body_name":name,"corner":[x,0,0]})).unwrap();
+    }
+    model.execute("component.from_bodies", &json!({"bodies":["Left","Right"]})).unwrap();
+    model.execute("file.export_step", &json!({"path":path,"ap242_edition":4})).unwrap();
+    let original = std::fs::read_to_string(&path).unwrap();
+    // Give one child its own application context. The other keeps the shared one.
+    let usage = original.lines().find(|line| line.contains("=NEXT_ASSEMBLY_USAGE_OCCURRENCE(")).unwrap();
+    let child = usage.rsplit(',').nth(1).unwrap();
+    let definition = original.lines().find(|line| line.starts_with(&format!("{child}=PRODUCT_DEFINITION("))).unwrap();
+    let (prefix, _) = definition.rsplit_once(',').unwrap();
+    let assembly = original.replace(definition, &format!("{prefix},#9003);")).replace(",2025,", ",2014,");
+    for (year, warns) in [(2014, true), (2025, false)] {
+        let contexts = format!(
+            "DATA;
+             #9001=APPLICATION_CONTEXT('managed model based 3d engineering');
+             #9002=APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',{year},#9001);
+             #9003=PRODUCT_DEFINITION_CONTEXT('part definition',#9001,'design');"
+        );
+        std::fs::write(&path, assembly.replace("DATA;", &contexts)).unwrap();
+        let opened = crate::cli_support::session().execute("doc.open", &json!({"path":path,"reuse_import":false})).unwrap();
+        assert_eq!(opened["bodies"].as_array().unwrap().len(), 2, "{opened}");
+        assert_eq!(opened["warnings"].as_array().unwrap().len(), usize::from(warns), "{opened}");
+        let output = cli().arg("eval").arg(&path).arg("--fail-on-import-warnings").output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(i32::from(warns)), "{year}: {stderr}");
+        assert_eq!(stderr.contains("APPLICATION_PROTOCOL_DEFINITION gives the year 2014"), warns, "{year}: {stderr}");
+    }
+}
+
+#[test]
 fn fail_on_import_warnings_stops_before_scripts_exports_and_reports() {
     let dir = Scratch::new();
     let (valid, partial, refusal) = step_inputs(&dir);

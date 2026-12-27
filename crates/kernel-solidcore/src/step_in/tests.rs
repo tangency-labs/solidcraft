@@ -9727,8 +9727,9 @@ fn an_unknown_ap242_edition_is_read_with_a_warning() {
     let ours = step_export(&[&body], "edition").unwrap();
     let edition_1 = "{ 1 0 10303 442 1 1 4 }";
     assert!(ours.contains(edition_1), "SolidCraft writes an AP242 identifier");
-    for (id, warned) in [(edition_1, false), ("{ 1 0 10303 442 7 1 4 }", false), ("{ 1 0 10303 442 9 1 4 }", true)] {
-        let imp = step_import(&ours.replace(edition_1, id)).unwrap();
+    for (id, year, warned) in [(edition_1, 2014, false), ("{ 1 0 10303 442 7 1 4 }", 2025, false), ("{ 1 0 10303 442 9 1 4 }", 2014, true)] {
+        let text = ours.replace(edition_1, id).replace(",2014,", &format!(",{year},"));
+        let imp = step_import(&text).unwrap();
         assert_eq!(imp.bodies.len(), 1, "{id}: {:?}", imp.warnings);
         assert!((measure(&imp.bodies[0].body).unwrap().volume - 6000.0).abs() < 1e-6, "{id}");
         let files: Vec<_> = imp.report.issues.iter().filter(|i| i.kind == IssueKind::File).map(|i| i.detail.as_str()).collect();

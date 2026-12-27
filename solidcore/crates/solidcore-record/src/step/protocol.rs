@@ -14,7 +14,10 @@
 //!
 //! Deviations: none.
 
+use std::collections::BTreeSet;
 use std::fmt;
+
+use super::p21::Exchange;
 
 /// Most `FILE_SCHEMA` names looked at for a protocol.
 pub const MAX_SCHEMAS: usize = 16;
@@ -68,6 +71,13 @@ impl Ap242Edition {
             Ap242Edition::Third => 2022,
             Ap242Edition::Fourth => 2025,
         }
+    }
+
+    /// Exporters also write draft years or zero. Only a publication year identifies an edition.
+    fn from_year(year: i64) -> Option<Self> {
+        [Self::First, Self::Second, Self::Third, Self::Fourth]
+            .into_iter()
+            .find(|edition| edition.year() == year)
     }
 
     /// The `FILE_SCHEMA` name a written file declares the edition with. Edition 4 is written as
@@ -128,12 +138,19 @@ pub fn declared(schemas: &[String]) -> Declared {
         let (name, identifier) = split(schema);
         let named = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
         if name.eq_ignore_ascii_case(AP242) {
-            Some(match identifier {
-                None => warned(
+            return Some(match identifier {
+                Identifier::Missing => warned(
                     Protocol::Ap242(None),
                     "the file declares AP242 without its edition; it is read as AP242".into(),
                 ),
-                Some((id, closed)) => match edition(id).filter(|_| closed) {
+                Identifier::Malformed(text) => warned(
+                    Protocol::Ap242(None),
+                    format!(
+                        "malformed AP242 identifier in FILE_SCHEMA: {} names no edition. The file is read as AP242",
+                        shown(text)
+                    ),
+                ),
+                Identifier::Present(id) => match edition(id) {
                     Some(edition) => known(Protocol::Ap242(Some(edition))),
                     None => warned(
                         Protocol::Ap242(None),
@@ -143,14 +160,25 @@ pub fn declared(schemas: &[String]) -> Declared {
                         ),
                     ),
                 },
-            })
-        } else if named(&AP203) {
-            Some(known(Protocol::Ap203))
-        } else if named(&AP214) {
-            Some(known(Protocol::Ap214))
-        } else {
-            None
+            });
         }
+        let protocol = if named(&AP203) {
+            Protocol::Ap203
+        } else if named(&AP214) {
+            Protocol::Ap214
+        } else {
+            return None;
+        };
+        Some(match identifier {
+            Identifier::Malformed(text) => warned(
+                protocol,
+                format!(
+                    "malformed {protocol} identifier in FILE_SCHEMA: {}. The file is read as {protocol}",
+                    shown(text)
+                ),
+            ),
+            Identifier::Missing | Identifier::Present(_) => known(protocol),
+        })
     });
     known.unwrap_or_else(|| {
         let warning = match schemas.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -162,6 +190,65 @@ pub fn declared(schemas: &[String]) -> Declared {
         };
         warned(Protocol::Unknown, warning)
     })
+}
+
+/// The import warning for the selected schema. Only a known AP242 edition can disagree
+/// with the protocol year, and only in the context of the products being imported.
+pub fn import_warning(ex: &Exchange, definitions: impl Iterator<Item = u64>) -> Option<String> {
+    let declaration = declared(&ex.schemas);
+    let Protocol::Ap242(Some(edition)) = declaration.protocol else {
+        return declaration.warning;
+    };
+    let year = protocol_year(ex, definitions)?;
+    let other = Ap242Edition::from_year(year)?;
+    (other != edition).then(|| {
+        format!(
+            "FILE_SCHEMA declares AP242 edition {} ({}), but APPLICATION_PROTOCOL_DEFINITION gives the year {year}",
+            edition.number(),
+            edition.year()
+        )
+    })
+}
+
+/// Follow each body's product definition to its application context. Separate parts
+/// may have separate contexts. Use the year only if their AP242 declarations agree.
+fn protocol_year(ex: &Exchange, definitions: impl Iterator<Item = u64>) -> Option<i64> {
+    let contexts: BTreeSet<_> = definitions
+        .filter_map(|id| {
+            let pd = ex.get(id)?.records.iter().find(|r| {
+                matches!(
+                    r.name.as_str(),
+                    "PRODUCT_DEFINITION" | "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS"
+                )
+            })?;
+            let context = ex.get(pd.params.get(3)?.as_ref_id()?)?;
+            let record = context.records.iter().find(|r| {
+                matches!(
+                    r.name.as_str(),
+                    "PRODUCT_DEFINITION_CONTEXT" | "DESIGN_CONTEXT"
+                )
+            })?;
+            let app = record.params.get(1)?.as_ref_id()?;
+            ex.get(app)?.has("APPLICATION_CONTEXT").then_some(app)
+        })
+        .collect();
+    if contexts.is_empty() {
+        return None;
+    }
+    let mut protocols = ex.entities.values().filter_map(|entity| {
+        let p = entity.record("APPLICATION_PROTOCOL_DEFINITION")?;
+        let name = p.get(1)?.as_str()?.trim();
+        let app = p.get(3)?.as_ref_id()?;
+        if !contexts.contains(&app)
+            || !(name.eq_ignore_ascii_case("ap242_managed_model_based_3d_engineering")
+                || name.eq_ignore_ascii_case(AP242))
+        {
+            return None;
+        }
+        p.get(2)?.as_i64()
+    });
+    let first = protocols.next()?;
+    protocols.all(|year| year == first).then_some(first)
 }
 
 fn known(protocol: Protocol) -> Declared {
@@ -178,19 +265,29 @@ fn warned(protocol: Protocol, warning: String) -> Declared {
     }
 }
 
-/// A schema's name and its identifier, both trimmed: the text inside the braces, and whether its
-/// `}` closes it. An identifier that isn't closed names no edition, but is shown in the warning.
-fn split(schema: &str) -> (&str, Option<(&str, bool)>) {
-    match schema.split_once('{') {
-        Some((name, rest)) => {
-            let identifier = match rest.split_once('}') {
-                Some((inside, _)) => (inside.trim(), true),
-                None => (rest.trim(), false),
-            };
-            (name.trim(), Some(identifier))
+enum Identifier<'a> {
+    Missing,
+    Present(&'a str),
+    Malformed(&'a str),
+}
+
+/// A schema name and its optional identifier. Exactly one pair of braces must enclose
+/// the entire suffix of this string. Keep malformed text intact for the warning.
+fn split(schema: &str) -> (&str, Identifier<'_>) {
+    let schema = schema.trim();
+    let Some((name, suffix)) = schema
+        .find(['{', '}'])
+        .and_then(|i| schema.split_at_checked(i))
+    else {
+        return (schema, Identifier::Missing);
+    };
+    let identifier = match suffix.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        Some(id) if !id.trim().is_empty() && !id.contains(['{', '}']) => {
+            Identifier::Present(id.trim())
         }
-        None => (schema.trim(), None),
-    }
+        _ => Identifier::Malformed(suffix),
+    };
+    (name.trim_end(), identifier)
 }
 
 /// The AP242 edition an identifier's arcs name, if it names one.
@@ -284,6 +381,24 @@ mod tests {
     }
 
     #[test]
+    fn malformed_identifiers_warn_for_ap203_and_ap214() {
+        for schema in [
+            "AUTOMOTIVE_DESIGN }",
+            "AUTOMOTIVE_DESIGN } { 1 0 10303 214 1 1 1 1 }",
+            "CONFIG_CONTROL_DESIGN }",
+            "CONFIG_CONTROL_DESIGN { 1 0 10303 403 2 1 2",
+            "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 } X",
+            "CONFIG_CONTROL_DESIGN { 1 } { 2 }",
+        ] {
+            let warning = of(&[schema]).warning.unwrap();
+            assert!(
+                warning.contains("malformed") && warning.contains("FILE_SCHEMA"),
+                "{schema}"
+            );
+        }
+    }
+
+    #[test]
     fn names_ignore_case_and_spaces() {
         let third = known(Protocol::Ap242(Some(Ap242Edition::Third)));
         for schema in [
@@ -302,6 +417,110 @@ mod tests {
         let d = of(&["AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF"]);
         assert_eq!(d.protocol, Protocol::Ap242(None));
         assert!(d.warning.is_some_and(|w| w.contains("without its edition")));
+    }
+
+    #[test]
+    fn one_ap242_string_must_end_after_one_identifier() {
+        let fourth = ap242("1 0 10303 442 7 1 4");
+        let other = "{ 1 0 10303 442 9 1 4 }";
+        for schema in [
+            format!("{fourth} {other}"),
+            format!("{fourth} X"),
+            format!("{AP242} {other} {{ 1 0 10303 442 7 1 4 }}"),
+            format!("{fourth}}}"),
+            format!("{fourth}{{"),
+            format!("{AP242} {{ {{ 1 0 10303 442 7 1 4 }} }}"),
+            format!("{AP242} }}"),
+            format!("{fourth} {}", "é".repeat(10_000)),
+        ] {
+            let d = of(&[&schema]);
+            assert_eq!(d.protocol, Protocol::Ap242(None), "{schema}");
+            let warning = d.warning.unwrap();
+            assert!(warning.contains("malformed") && warning.contains("FILE_SCHEMA"));
+            assert!(!warning.contains("edition 4") && warning.chars().count() < MAX_SHOWN + 200);
+        }
+        let e4 = known(Protocol::Ap242(Some(Ap242Edition::Fourth)));
+        assert_eq!(of(&[&format!("{fourth}   \t")]), e4);
+        assert_eq!(of(&[&fourth, "AUTOMOTIVE_DESIGN"]), e4);
+        assert_eq!(
+            of(&["AUTOMOTIVE_DESIGN", &format!("{fourth} X")]),
+            known(Protocol::Ap214)
+        );
+    }
+
+    #[test]
+    fn only_another_published_ap242_year_contradicts_the_edition() {
+        use Ap242Edition::{First, Fourth, Second, Third};
+
+        for (edition, year, warns) in [
+            (First, 2011, false),
+            (First, 2013, false),
+            (Fourth, 0, false),
+            (Fourth, 2025, false),
+            (First, 2020, true),
+            (Second, 2014, true),
+            (Third, 2014, true),
+            (Fourth, 2014, true),
+            (Fourth, 2022, true),
+        ] {
+            let ex = super::super::p21::parse(&format!(
+                "ISO-10303-21;HEADER;FILE_SCHEMA(('{}'));ENDSEC;
+                 DATA;
+                 #1=APPLICATION_CONTEXT('');
+                 #2=APPLICATION_PROTOCOL_DEFINITION('','ap242_managed_model_based_3d_engineering',{year},#1);
+                 #3=PRODUCT_DEFINITION_CONTEXT('',#1,'design');
+                 #4=PRODUCT_DEFINITION('','',$,#3);
+                 ENDSEC;END-ISO-10303-21;",
+                edition.schema()
+            ))
+            .unwrap();
+            let warning = import_warning(&ex, [4].into_iter());
+            assert_eq!(
+                warning.is_some(),
+                warns,
+                "{edition:?} + {year}: {warning:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_imported_products_ap242_context_can_contradict_the_edition() {
+        use super::super::p21::parse;
+
+        let input = "ISO-10303-21;HEADER;FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 7 1 4 }'));ENDSEC;
+             DATA;
+             #1=APPLICATION_CONTEXT('managed model based 3d engineering');
+             #2=APPLICATION_CONTEXT('managed model based 3d engineering');
+             #3=PRODUCT_DEFINITION_CONTEXT('',#1,'design');
+             #4=PRODUCT_DEFINITION_CONTEXT('',#2,'design');
+             #5=PRODUCT_DEFINITION('','',$,#3);
+             #6=PRODUCT_DEFINITION('','',$,#4);
+             #7=APPLICATION_PROTOCOL_DEFINITION('','ap242_managed_model_based_3d_engineering',2014,#1);
+             #8=APPLICATION_PROTOCOL_DEFINITION('','AP242_MANAGED_MODEL_BASED_3D_ENGINEERING',2025,#2);
+             #9=APPLICATION_PROTOCOL_DEFINITION('','automotive_design',2000,#2);
+             ENDSEC;END-ISO-10303-21;";
+        let mut ex = parse(input).unwrap();
+        let warning = |ex: &Exchange, ids: &[u64]| import_warning(ex, ids.iter().copied());
+        assert_eq!(warning(&ex, &[6]), None);
+        assert_eq!(warning(&ex, &[5, 6]), None);
+        assert_eq!(warning(&ex, &[]), None);
+        let mismatch = warning(&ex, &[5]).unwrap();
+        assert!(mismatch.contains("APPLICATION_PROTOCOL_DEFINITION"));
+        assert!(mismatch.contains("2014") && mismatch.contains("2025"));
+        let unanimous = parse(&input.replace(",2025,", ",2014,")).unwrap();
+        assert_eq!(warning(&unanimous, &[5, 6]), Some(mismatch.clone()));
+        let subtypes = input
+            .replace("PRODUCT_DEFINITION_CONTEXT", "DESIGN_CONTEXT")
+            .replace(
+                "PRODUCT_DEFINITION('','',$,#3)",
+                "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS('','',$,#3,())",
+            );
+        assert_eq!(warning(&parse(&subtypes).unwrap(), &[5]), Some(mismatch));
+        ex.schemas = vec![Ap242Edition::First.schema()];
+        assert_eq!(warning(&ex, &[5]), None);
+        assert!(warning(&ex, &[6]).unwrap().contains("2014"));
+        ex.schemas = vec![ap242("1 0 10303 442 9 1 4")];
+        assert!(warning(&ex, &[6]).unwrap().contains("names no edition"));
     }
 
     #[test]
@@ -419,7 +638,7 @@ mod tests {
             }
             // The first schema decides when it is AP242 with a known identifier.
             if let Some(first) = schemas.first()
-                && let (name, Some((id, true))) = split(first)
+                && let (name, Identifier::Present(id)) = split(first)
                 && name.eq_ignore_ascii_case(AP242)
                 && let Some(edition) = edition(id)
             {

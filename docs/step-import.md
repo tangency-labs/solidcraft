@@ -2,6 +2,10 @@
 
 SolidCraft reads STEP (ISO 10303-21; AP203, AP214 and AP242 geometry) with its own reader in `crates/kernel-solidcore/src/step_in` (written from the public standards; no third-party STEP code). The reader tells which protocol a file declares, and for AP242 which edition, 1 to 4, from the identifier after the schema name (`solidcore-record`'s `step::protocol`). A file is read the same whatever it declares: an AP242 file without a known edition, or a file with no known schema, is read with a warning. A STEP file becomes an **Import** base feature on the timeline: it holds the file's B-rep (the STEP text is kept in the design, so the design reopens without the file) and later features — fillets, holes, cuts sketched on its faces, shells — build on its bodies.
 
+The first recognized name in `FILE_SCHEMA` determines the protocol. Stray braces, a second identifier or extra text after the closing brace in the same string produce a warning. Trailing whitespace is fine. A malformed AP242 identifier leaves the edition unknown.
+
+For a known AP242 edition, SolidCraft checks the years in the imported parts’ AP242 `APPLICATION_PROTOCOL_DEFINITION` records. It warns only when those years agree and identify a different published edition (2014 for Edition 1, 2020 for Edition 2, 2022 for Edition 3 and 2025 for Edition 4). Years such as 2011, 2013 and 0 produce no warning. With `--fail-on-import-warnings`, either a schema warning or a year conflict makes `solidcraft-cli eval` exit with code 1.
+
 - **Open**: File → Open (`doc.open`) accepts `.step`/`.stp` in any case and starts a new design; `solidcraft part.step`; `solidcraft-cli eval part.step`, `solidcraft-cli run script.json --in part.step`; the MCP `open` tool.
 - **Insert** into the current design: File → Insert STEP… or SOLID → INSERT (`file.insert_step {path}`).
 - **Drag and drop** a STEP file on the window: inserted when the design has features, opened otherwise.
