@@ -1035,6 +1035,23 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the concave chamfer's rails and nothing else of the part comes near (`blend/fill_past_flat.rs`,
   #38112). An earlier flat too wide for that keeps both Ends as they are. Equal distances and the
   Mitre only.
+- **A concave round's End on two flats.** An inside corner's edge whose walls' feet were chamfered
+  ends on the two chamfers' flats, and its round leaves one wall onto one flat and the other wall
+  onto the other. The End caps the round with one flat, extended, which rises towards the other
+  wall and leaves the space between the two flats open there. Both flats run on under the round
+  until they meet, so the End is the further of the two everywhere: what the one flat's cap lacks
+  is the round's section kept between the two flats, on the side of the line they meet in where
+  the other is the further one. With flats of different sizes the edge ends on one of them, and a
+  short edge of the other's wall leads backwards to where their line starts; the open corner
+  beside that short edge is taken in, so that the line runs on unbroken. Where the line reaches the
+  first flat's wall only past the round's contact, the other flat is the End under the whole
+  round, and that wall runs on down to it as far as the line. The piece is planned from the planes
+  before the rounds and joined on after them, where its middle is open air and nothing of its
+  faces against the walls and the cap is left over (`blend/fill_to_mitre.rs`). Constant
+  rounds of an edge between two planes only; an opening in a wall there keeps the End as it is,
+  and so do flats whose line does not run up into the part (an end under an overhang,
+  `a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond`,
+  `solidcore-ops/tests/blend.rs`).
 
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,
