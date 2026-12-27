@@ -1089,3 +1089,95 @@ fn a_round_over_a_leaning_hole_is_not_open_over_the_boss_beside_it() {
     );
     assert!((made - right).abs() < 1e-2, "{made} against {right}");
 }
+
+/// The wall is 8 high; a ball of radius 12 touching the floor at z=20 has centre z=32.
+/// Passing through (y,z)=(60,28) puts its centre at b=60-8√2. The added section is
+/// A=integral[b..60](12-sqrt(144-(y-b)^2))dy=80√2-72acos(1/3).
+/// The exposed boss takes 0.5*pi*1.5²=9pi/8 out of 100A. It covers the bore up to z=20.5.
+/// Above that, write u=z-20, s=sin(15°), c=cos(15°), Y=b+sqrt(144-(u-12)^2).
+/// The bore removes D=integral[0.5..8](F(q1)-F(q0))/c du, where
+/// q0=max(-1,c(Y-57)-su), q1=min(1,3c-su), F(q)=q*sqrt(1-q²)+asin(q), and an empty
+/// interval contributes zero. Both limits move inward monotonically on this range, so the
+/// endpoint sums enclose D within 7.5*pi/(60000c)<0.000407 mm³. The addition is in
+/// [2432.5046115,2432.5050181] mm³, independently of any kernel result.
+/// Each pose also checks the working boss-only neighbour against 100A-9pi/8, then checks a
+/// two-mm slice far from both features against 2A. The old carried-wall result has 2A+16(12-8√2)
+/// there, so every caller fails on the covered bore even though its neighbour already passes.
+fn check_low_wall_round_over_a_covered_bore(mirrored: bool, swapped: bool) {
+    let point = |[x, y, z]: [f64; 3]| {
+        let y = if mirrored { 80.0 - y } else { y };
+        if swapped { [y, x, z] } else { [x, y, z] }
+    };
+    let vector = |[x, y, z]: [f64; 3]| {
+        let y = if mirrored { -y } else { y };
+        if swapped { [y, x, z] } else { [x, y, z] }
+    };
+    let box_params = |[x, y, z]: [f64; 3], [l, w, h]: [f64; 3], operation: &str| {
+        let (a, b) = (point([x, y, z]), point([x + l, y + w, z + h]));
+        let mut params = json!({"corner": [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])],
+            "length": (b[0]-a[0]).abs(), "width": (b[1]-a[1]).abs(), "height": (b[2]-a[2]).abs(),
+            "operation": operation});
+        if operation == "new" {
+            params["body_name"] = json!("B");
+        } else {
+            params["targets"] = json!(["B"]);
+        }
+        params
+    };
+    let (sin, cos) = (15.0_f64.to_radians().det_sin(), 15.0_f64.to_radians().det_cos());
+    let centre = 60.0 - 8.0 * 2.0_f64.sqrt();
+    let area = 80.0 * 2.0_f64.sqrt() - 72.0 * (1.0_f64 / 3.0).det_acos();
+    let primitive = |q: f64| q * (1.0 - q * q).max(0.0).sqrt() + q.det_asin();
+    let width = |u: f64| {
+        let y = centre + (144.0 - (u - 12.0) * (u - 12.0)).sqrt();
+        let low = (-1.0_f64).max(cos * (y - 57.0) - sin * u);
+        let high = 1.0_f64.min(3.0 * cos - sin * u);
+        if low < high { (primitive(high) - primitive(low)) / cos } else { 0.0 }
+    };
+    let strips = 60_000_u32;
+    let step = 7.5 / f64::from(strips);
+    let lower = step * (1..=strips).map(|i| width(0.5 + f64::from(i) * step)).sum::<f64>();
+    let upper = step * (0..strips).map(|i| width(0.5 + f64::from(i) * step)).sum::<f64>();
+    let boss_only = 100.0 * area - 9.0 * PI / 8.0;
+    for bore in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", box_params([0.0, 0.0, 0.0], [100.0, 80.0, 20.0], "new"));
+        run(&mut s, "solid.box", box_params([0.0, 60.0, 20.0], [100.0, 20.0, 8.0], "join"));
+        if bore {
+            run(&mut s, "solid.cylinder", json!({"base": point([50.0, 57.0 - 5.0*sin, 20.0 - 5.0*cos]),
+                "axis": vector([0.0, sin, cos]), "radius": 1, "height": 60, "operation": "cut", "targets": ["B"]}));
+        }
+        run(&mut s, "solid.cylinder", json!({"base": point([50.0, 57.0, 19.0]), "axis": vector([0.0, 0.0, 1.0]),
+            "radius": 1.5, "height": 1.5, "operation": "join", "targets": ["B"]}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [point([3.0, 60.0, 20.0])], "radius": 12}));
+        let added = volume(&mut s) - before;
+        let (low, high) = if bore { (boss_only - upper, boss_only - lower) } else { (boss_only, boss_only) };
+        assert!(added >= low - 1e-3 && added <= high + 1e-3, "mirror={mirrored}, swap={swapped}, bore={bore}: {added}, expected [{low}, {high}]");
+        run(&mut s, "solid.box", box_params([2.0, 40.0, 20.0], [2.0, 20.0, 8.0], "intersect"));
+        let slice = volume(&mut s);
+        assert!((slice - 2.0 * area).abs() < 1e-3, "mirror={mirrored}, swap={swapped}, bore={bore}: slice {slice}");
+    }
+}
+
+/// #42476: the covered 15-degree bore must not change the round's low-wall section. The addition
+/// is 100A-9pi/8-D, as derived in `check_low_wall_round_over_a_covered_bore`, rather than 2995.899.
+#[test]
+fn a_low_wall_round_over_a_covered_bore_keeps_the_rollover() {
+    check_low_wall_round_over_a_covered_bore(false, false);
+}
+
+/// Reflect the part through y=40, reversing the wall normal and bore lean. Volumes are invariant;
+/// the old outer-loop reader still finds no lids and admits the clipped carried-wall profile.
+#[test]
+fn a_mirrored_low_wall_round_over_a_covered_bore_keeps_the_rollover() {
+    check_low_wall_round_over_a_covered_bore(true, false);
+}
+
+/// Swap x and y and reflect y before the swap: a quarter turn exchanges the box dimensions and
+/// the support order. Check the working boss-only neighbour and the covered-bore member together;
+/// the latter fails without the fix while both must keep the same hand-derived volumes.
+#[test]
+fn a_turned_low_wall_round_and_its_boss_only_neighbour_keep_their_volumes() {
+    check_low_wall_round_over_a_covered_bore(true, true);
+}
