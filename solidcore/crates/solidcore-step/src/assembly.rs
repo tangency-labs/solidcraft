@@ -1339,13 +1339,21 @@ impl<'t> Assembly<'t> {
                     Some(bound) => (bound, PROVED_GAP_FACTOR),
                     None => {
                         let eval = CurveEval::new(curve).map_err(|m| m.to_string())?;
-                        let mut gap = 0.0f64;
-                        for t in gap_samples(curve, [t0, t1], true) {
+                        let (mut gap, mut even) = (0.0f64, 0.0f64);
+                        for (k, t) in gap_samples(curve, [t0, t1], true).into_iter().enumerate() {
                             // A point a pcurve or surface lacks is the record check's to name.
                             let (Some(q), Some(p)) = (solidcore_ops::pcurve::eval(c, t), eval.point(t)) else { continue };
                             if let Some(s) = on.point(q) {
                                 gap = gap.max(s.dist(p));
+                                if k <= EDGE_GAP_SAMPLES {
+                                    even = even.max(s.dist(p));
+                                }
                             }
+                        }
+                        // A rise only the knot spans' middles show, past what an edge may hold: the
+                        // face is not refused for it. It reads as the even samples have it.
+                        if EDGE_GAP_MARGIN * gap > MAX_TOLERANCE && EDGE_GAP_MARGIN * even <= MAX_TOLERANCE {
+                            gap = even;
                         }
                         let margin = if gap <= 0.5 * tolerance {
                             EDGE_GAP_MARGIN

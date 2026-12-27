@@ -222,8 +222,24 @@ fn a_spline_edge_off_its_plane_between_the_even_samples_keeps_its_face() {
 /// the edge to it.
 #[test]
 fn a_spline_edge_off_its_spline_face_between_the_even_samples_is_covered() {
-    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.01, 0.02, 0.03, 0.04, 1.0, 1.0, 1.0, 1.0];
     let lift = 0.05;
+    let solid = box_with_a_rise_between_the_even_samples(lift);
+    let edge = solid.brep.edges.iter().find(|e| matches!(e.curve, BCurve::Spline { .. })).unwrap();
+    // The curve rises to more than half its control point's lift.
+    assert!(edge.tolerance >= 0.5 * lift, "the tolerance {} covers the edge's rise off its face", edge.tolerance);
+}
+
+/// A rise only the knot spans' middles show, past what an edge may hold: the face is not refused
+/// for it (#42234).
+#[test]
+fn a_rise_past_what_an_edge_may_hold_between_the_even_samples_still_builds() {
+    box_with_a_rise_between_the_even_samples(3.0);
+}
+
+/// The box whose top is a spline patch, its edge from corner 4 to corner 5 rising by a
+/// control point's `lift` within the first few knot spans, between the even samples.
+fn box_with_a_rise_between_the_even_samples(lift: f64) -> Solid {
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.01, 0.02, 0.03, 0.04, 1.0, 1.0, 1.0, 1.0];
     let (from, to) = (corner(4), corner(5));
     let points: Vec<[f64; 3]> = (0..8)
         .map(|j| {
@@ -275,10 +291,7 @@ fn a_spline_edge_off_its_spline_face_between_the_even_samples_is_covered() {
         };
         faces.push((face, true));
     }
-    let solid = asm.finish(0, "box".into(), vec![faces], Kind::Solid).unwrap();
-    let edge = solid.brep.edges.iter().find(|e| matches!(e.curve, BCurve::Spline { .. })).unwrap();
-    // The curve rises to more than half its control point's lift.
-    assert!(edge.tolerance >= 0.5 * lift, "the tolerance {} covers the edge's rise off its face", edge.tolerance);
+    asm.finish(0, "box".into(), vec![faces], Kind::Solid).unwrap()
 }
 
 /// A solid's shell still closed when faces are left out bounds a region of its own: the
