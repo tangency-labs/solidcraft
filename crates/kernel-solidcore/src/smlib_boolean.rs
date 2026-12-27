@@ -162,7 +162,11 @@ mod smlib {
     /// #29854), and where a body with a spherical face still fails, up to three times more with its
     /// sphere read another way ([`settled`]). A union of a body with a spherical face that holds
     /// less than one of its pieces is tried again too, and refused where no try holds them
-    /// ([`lost_a_piece`]).
+    /// ([`lost_a_piece`]). Where an edge that grazes a face crossed it twice close together, the
+    /// answer is held against points of the two bodies ([`disproved`]): where all that fails or a
+    /// point proves it wrong, it is tried again with one vertex for both
+    /// ([`solidcore_ops::session::settling_grazes`], #37299), and that answer is to pass the same
+    /// ([`agrees`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
@@ -171,7 +175,7 @@ mod smlib {
                 || boolean_as_read(a, b, op),
                 |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
                 |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
-                |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
+                |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips, 0.0).map(Err),
             )
         };
         let passes = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
@@ -179,9 +183,11 @@ mod smlib {
         let attempt = || solidcore_ops::session::settling_poles(contacts, integrates);
         if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
-            // the second way now
-            let made = attempt();
+            // the second way now, and so is one that may be wrong however it is judged, for two
+            // crossings kept apart
+            let (made, apart) = solidcore_ops::session::noting_grazes(attempt);
             match &made {
+                Ok(_) if apart => {}
                 Ok(Some(body)) => {
                     let unjudged = Unjudged { operands: [a.clone(), b.clone()], made: body.clone() };
                     AHEAD.with(|h| {
@@ -196,7 +202,12 @@ mod smlib {
                 Err(_) => {}
             }
         }
-        let made = settled(&[a, b], attempt, passes);
+        let made = solidcore_ops::session::settling_grazes(
+            || settled(&[a, b], attempt, passes),
+            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r)),
+            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
+            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
+        );
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
@@ -267,13 +278,13 @@ mod smlib {
     /// The refusal of `result`, the answer of `a` op `b`, where one of `dips` shows it is wrong
     /// ([`solidcraft_smlib::Brep::refuting_point`], #36862), or the stop where the work was stopped.
     /// `None` where none does, or where that cannot be told.
-    fn refuted(a: &Body, b: &Body, op: BoolOp, result: Option<&Body>, dips: &[[f64; 3]]) -> Option<KernelError> {
+    fn refuted(a: &Body, b: &Body, op: BoolOp, result: Option<&Body>, dips: &[[f64; 3]], reach: f64) -> Option<KernelError> {
         if dips.is_empty() {
             return None;
         }
         let at = || -> Result<Option<[f64; 3]>> {
             let (sa, sb, whole) = (a.smlib()?, b.smlib()?, result.map(Body::smlib).transpose()?);
-            sa.refuting_point(&sb, kind(op), whole.as_deref(), dips).map_err(|e| failed("operation", e))
+            sa.refuting_point(&sb, kind(op), whole.as_deref(), dips, reach).map_err(|e| failed("operation", e))
         };
         match at() {
             Ok(at) => at.map(|[x, y, z]| {
@@ -283,6 +294,75 @@ mod smlib {
             }),
             Err(e) => stopped(&e).then_some(e),
         }
+    }
+
+    /// How many points of each operand's faces [`held_against`] takes, at most.
+    const HELD_AGAINST: usize = 512;
+
+    /// Which of `points` lie within `reach` of a face of `body`.
+    fn within(body: &Body, points: &[[f64; 3]], reach: f64) -> Result<Vec<bool>> {
+        let form = body.ops_body_result("distance to faces", || KernelError::Invalid("distance to faces: a mesh body".into()))?;
+        let (ops, order) = &*form;
+        let faces = ops.face_distances_within(order, points, reach).map_err(|e| crate::body::ops_failure("distance to faces", e))?;
+        Ok((0..points.len()).map(|i| faces.iter().any(|f| f.get(i).copied().flatten().is_some_and(|d| d <= reach))).collect())
+    }
+
+    /// How far one vertex for two crossings can move the result's walls, in mm, at most: the crossings
+    /// it holds are up to 0.01 mm apart.
+    const MOVED: f64 = 0.02;
+
+    /// The refusal of `made`, `a` op `b` where an edge crossed a face twice close together, if a
+    /// point of those spread over the faces of `a` and `b` proves it wrong ([`refuted`]): with a
+    /// vertex for each crossing or with one for both, edges there can close a wrong piece that passes
+    /// the check. A point within [`MOVED`] of both bodies' faces says nothing: the result's own wall
+    /// can run past it on either side there. Where an edge of `a` or `b` is looser than that, as an
+    /// imported one can be, its tolerance is what the result's walls can be off by (#39348). Nor does
+    /// a point that belongs on the result's own wall and has that wall within as much: on a tube of a
+    /// quarter of a millimetre the wall can lie further off than the result's tolerance, and the
+    /// result still be right.
+    ///
+    /// # Errors
+    /// Where the points cannot be had, or the work was stopped.
+    fn held_against(a: &Body, b: &Body, op: BoolOp, made: Option<&Body>) -> Result<Option<KernelError>> {
+        let mut points: Vec<[f64; 3]> = Vec::new();
+        for body in [a, b] {
+            // (a spacing this small is coarsened to give the most points allowed)
+            points.extend(body.area_samples(1e-3, HELD_AGAINST)?.points.into_iter().map(|p| p.point));
+        }
+        let loosest = |body: &Body| (0..body.edge_count()).filter_map(|e| body.edge_tolerance(e)).fold(0.0, f64::max);
+        let moved = MOVED.max(loosest(a)).max(loosest(b));
+        let (by_a, by_b) = (within(a, &points, moved)?, within(b, &points, moved)?);
+        let points: Vec<_> = points.into_iter().zip(by_a.into_iter().zip(by_b)).filter(|(_, (a, b))| !(*a && *b)).map(|(p, _)| p).collect();
+        Ok(refuted(a, b, op, made, &points, moved))
+    }
+
+    /// Whether `made` is an answer no point proves wrong ([`held_against`]). `false` where that
+    /// cannot be told, `true` for stopped work.
+    fn agrees(a: &Body, b: &Body, op: BoolOp, made: std::result::Result<Option<&Body>, &KernelError>) -> bool {
+        match made.map(|made| held_against(a, b, op, made)) {
+            Ok(Ok(wrong)) => wrong.is_none_or(|e| stopped(&e)),
+            Ok(Err(e)) => stopped(&e),
+            Err(e) => stopped(e),
+        }
+    }
+
+    /// The refusal of `made` where a point proves it wrong ([`held_against`]), or the stop where the
+    /// work was stopped. `None` where none does, or where that cannot be told.
+    fn disproved(a: &Body, b: &Body, op: BoolOp, made: std::result::Result<Option<&Body>, &KernelError>) -> Option<KernelError> {
+        held_against(a, b, op, made.ok()?).unwrap_or_else(|e| stopped(&e).then_some(e))
+    }
+
+    /// `look` at the answer `made`, without the kernel forms it leaves on the body. A look can fill in
+    /// what its form lacks and widen tolerances there, and what follows the boolean reads that form: the
+    /// two pieces of a plane split along a graze were then no longer joined to one face
+    /// ([`Body::regularize_certified_planar_faces`], #39348).
+    fn leaving_no_form<T>(made: Option<&Body>, look: impl FnOnce() -> T) -> T {
+        let before = made.map(Body::kernel_forms_snapshot);
+        let seen = look();
+        if let (Some(body), Some(before)) = (made, before) {
+            body.release_kernel_forms_since(before);
+        }
+        seen
     }
 
     /// `op` as SMLib names it.
@@ -500,7 +580,17 @@ mod smlib {
         };
         let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
         let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
-        let made = settled(bodies, || solidcore_ops::session::settling_poles(contacts, integrates), passes);
+        let attempt = || settled(bodies, || solidcore_ops::session::settling_poles(contacts, integrates), passes);
+        // (only the union of two can be held against points of its pieces)
+        let made = match bodies {
+            [a, b] => solidcore_ops::session::settling_grazes(
+                attempt,
+                |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
+                |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
+                |r| leaving_no_form(r.as_ref().ok(), || agrees(a, b, BoolOp::Union, r.as_ref().map(Some))),
+            ),
+            _ => attempt(),
+        };
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 
