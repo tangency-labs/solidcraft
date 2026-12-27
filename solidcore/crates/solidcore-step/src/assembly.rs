@@ -551,6 +551,10 @@ pub struct Assembly<'t> {
     /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
     /// ([`Assembly::cones_as_stored`]).
     pub(crate) cone_simplification: bool,
+    /// Whether an edge's pcurve gap is proved over the whole edge where the kernel can
+    /// ([`Assembly::raise_edges`]); off, it is measured at the samples only
+    /// ([`Assembly::edge_gaps_at_samples`]).
+    edge_gap_proof: bool,
 }
 
 impl<'t> Assembly<'t> {
@@ -590,6 +594,7 @@ impl<'t> Assembly<'t> {
             beside: None,
             ahead: ahead::Ahead::default(),
             cone_simplification: true,
+            edge_gap_proof: true,
         }
     }
 
@@ -607,6 +612,17 @@ impl<'t> Assembly<'t> {
     /// plane is still read as that plane.
     pub fn cones_as_stored(mut self) -> Self {
         self.cone_simplification = false;
+        self
+    }
+
+    /// This assembly, with each edge's pcurve gap measured at 17 even parameters of
+    /// the edge and not proved over all of it: for a reader of bodies a modeller wrote and
+    /// checked already, as a drawing's are, which are read back each time it opens. The proof can
+    /// take most of such a read where many edges lie on spline faces (#40448). The gap found is
+    /// covered with the margin of any edge the kernel does not prove, so a pcurve that strays
+    /// from its edge only between two samples keeps a tolerance that does not hold it (#17740).
+    pub fn edge_gaps_at_samples(mut self) -> Self {
+        self.edge_gap_proof = false;
         self
     }
 
@@ -1284,7 +1300,8 @@ impl<'t> Assembly<'t> {
     /// Where the kernel proves the gap over the whole edge
     /// ([`GapFace::same_parameter_gap`], #17740) the tolerance covers the bound
     /// [`PROVED_GAP_FACTOR`] times, with no margin: the bound holds between any two parameters.
-    /// Elsewhere (a face whose trims the kernel builds itself, a pair it has no exact data for, a
+    /// Elsewhere (an assembly that asks for no proof, [`Self::edge_gaps_at_samples`], a face whose
+    /// trims the kernel builds itself, a pair it has no exact data for, a
     /// gap it does not enclose or one whose cover would pass [`MAX_TOLERANCE`] or
     /// [`EDGE_GROWTH_RATIO`] times the body's tolerance) the gap is measured at
     /// [`EDGE_GAP_SAMPLES`] intervals, and one past the zone is raised with
@@ -1304,7 +1321,8 @@ impl<'t> Assembly<'t> {
         // proof bisects the circle instead (#17740). A surface the kernel does not take (or
         // whose trims it builds itself) leaves every gap to the samples, as a proof the reader
         // asks for elsewhere does (`measure_boundary_edges`); a cancelled read stops.
-        let proving = match natural_box(surface).or_else(|| face_domain(surface, pcs).ok()).map(|domain| GapFace::new(surface, domain)) {
+        let domain = if self.edge_gap_proof { natural_box(surface).or_else(|| face_domain(surface, pcs).ok()) } else { None };
+        let proving = match domain.map(|domain| GapFace::new(surface, domain)) {
             Some(Ok(face)) => face,
             Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
             Some(Err(_)) | None => None,
