@@ -15,15 +15,31 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "persistent_face_names", "pmi", "stamp", "structure"]);
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality"]);
+    assert_keys(
+        input_schema_for::<ExportStepParams>(),
+        &[
+            "ap242_edition",
+            "bodies",
+            "face_names",
+            "instance_suffix",
+            "named_selections",
+            "path",
+            "persistent_face_names",
+            "pmi",
+            "sketch_curves",
+            "stamp",
+            "structure",
+            "visible_only",
+        ],
+    );
+    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality", "visible_only"]);
     assert_keys(
         input_schema_for::<ExportStlParams>(),
-        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids"],
+        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids", "visible_only"],
     );
     assert_keys(
         input_schema_for::<Export3mfParams>(),
-        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality"],
+        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "visible_only"],
     );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
@@ -31,26 +47,46 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<ExportSdfParams>(),
-        &["bodies", "chord", "expand_linked", "gravity", "kinematics", "model_uris", "name", "path", "pose", "quality", "static"],
+        &[
+            "bodies",
+            "chord",
+            "expand_linked",
+            "gravity",
+            "kinematics",
+            "mesh_uris",
+            "model_uris",
+            "name",
+            "path",
+            "pose",
+            "quality",
+            "simple_collisions",
+            "static",
+        ],
     );
-    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose"]);
+    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose", "tendons"]);
     assert_keys(
         input_schema_for::<ExportParams>(),
         &[
             "bodies",
             "chord",
+            "couplings",
             "curved_faces",
             "effort",
             "exact_brep",
             "expand_linked",
             "flat_faces",
+            "floating_base",
+            "follower_margin",
             "format",
             "gravity",
             "hierarchy",
             "images",
+            "instance_suffix",
             "kinematics",
             "lay_on_print_faces",
+            "link_names",
             "mesh_prefix",
+            "mesh_uris",
             "mimic",
             "model_threads",
             "model_uris",
@@ -60,15 +96,22 @@ fn schemas_and_the_key_check_agree() {
             "overwrite",
             "path",
             "physics",
+            "physics_scene",
             "place_meshes",
             "pose",
             "purpose",
             "quality",
             "render_setup",
+            "self_collision",
+            "simple_collisions",
+            "sketch_curves",
+            "sketch_curves_only",
             "solids",
             "stamp",
             "static",
+            "tendons",
             "velocity",
+            "visible_only",
             "writer",
         ],
     );
@@ -77,6 +120,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "body_index",
             "color",
+            "component_bodies",
             "components",
             "copper",
             "folder",
@@ -92,14 +136,18 @@ fn schemas_and_the_key_check_agree() {
             "origin",
             "overwrite",
             "path",
+            "pmi",
             "read_only",
             "reader",
             "representation",
             "reuse_import",
             "silkscreen",
+            "solder_mask",
             "split_folder",
             "split_to_files",
+            "stackup",
             "structure",
+            "svg_placement",
             "tab",
             "thickness",
             "units",
@@ -110,6 +158,17 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<RecoveryListParams>(), &["dir"]);
     assert_keys(input_schema_for::<RecoverParams>(), &["dir", "discard", "id", "linked_bodies"]);
     assert_keys(input_schema_for::<RecoveryDiscardParams>(), &["all", "dir", "id"]);
+}
+
+/// The schema lists the AP242 editions the type reads: a number each, and nothing else.
+#[test]
+fn the_step_edition_schema_lists_what_the_type_reads() {
+    let schema = input_schema_for::<ExportStepParams>();
+    assert_eq!(schema.as_value()["$defs"]["StepEditionParam"]["enum"], json!([1, 3, 4]));
+    for (edition, reads) in [(json!(1), true), (json!(3), true), (json!(4), true), (json!(null), true), (json!(2), false), (json!("3"), false)] {
+        let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "ap242_edition": edition}));
+        assert_eq!(read.is_ok(), reads, "{edition}");
+    }
 }
 
 /// The words the open contract takes are the ones the handler's readers take, and its limits
@@ -231,6 +290,7 @@ fn replies_match_the_output_schema() {
         errors: 0,
         name: "a".into(),
         read_only: None,
+        read_only_on_disk: None,
         open_elsewhere: Some(OpenElsewhere { host: "h".into(), user: "u".into(), app: "1".into(), opened: 7 }),
         newer_file: None,
         warnings: None,
@@ -248,6 +308,7 @@ fn replies_match_the_output_schema() {
         errors: 0,
         name: "a".into(),
         read_only: None,
+        read_only_on_disk: None,
         open_elsewhere: None,
         newer_file: Some(NewerFileReport {
             format: 99,
@@ -336,6 +397,17 @@ fn bad_calls_say_what_is_wrong_and_write_nothing() {
     for (key, value) in [("static", json!("yes")), ("model_uris", json!(1)), ("name", json!("a/b")), ("bodies", json!(["Nope"]))] {
         let e = s.execute("file.export_sdf", &json!({"path": model, key: value})).unwrap_err().to_string();
         assert!(e.contains(key) || e.contains("Nope") || e.contains("a/b"), "{key}: {e}");
+    }
+    // Mesh paths that are none of the four, a tick that is not true or false, and simple
+    // collision shapes for a model of one link, which has no links to fit them to (#35273).
+    for (key, value) in [("mesh_uris", json!("ftp")), ("simple_collisions", json!("yes")), ("simple_collisions", json!(true))] {
+        let e = s.execute("file.export_sdf", &json!({"path": model, key: value})).unwrap_err().to_string();
+        assert!(e.contains(key), "{key}: {e}");
+    }
+    // The older `model_uris` is `mesh_uris: model` when true and `relative` when false.
+    for (model_uris, mesh_uris) in [(true, "file"), (false, "file"), (false, "model"), (true, "relative")] {
+        let e = s.execute("file.export_sdf", &json!({"path": model, "model_uris": model_uris, "mesh_uris": mesh_uris})).unwrap_err().to_string();
+        assert!(e.contains("disagree"), "{model_uris} {mesh_uris}: {e}");
     }
     assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 0, "nothing written");
     let _ = std::fs::remove_dir_all(&dir);
@@ -488,6 +560,45 @@ fn the_export_type_reads_each_key_only_for_its_format() {
     assert_eq!(ok(json!({"path": "a.usda", "purpose": "distribution"})).purpose, Some(UsdPurpose::Distribution));
     let e = read(json!({"path": "a.usda", "purpose": "viewer"})).expect_err("a purpose OpenUSD does not have");
     assert!(e.contains("`purpose` must be interchange or distribution"), "{e}");
+}
+
+/// #40200: `sketch_curves` is every shown sketch or a list by name or id, for STEP and IGES by
+/// SolidCraft's own writers, and `sketch_curves_only` takes it and no choice of bodies. The type,
+/// the schema and the handler read both the same.
+#[test]
+fn the_export_type_reads_the_curves_of_sketches_as_the_handler_does() {
+    let schema = input_schema_for::<ExportParams>();
+    let schema = schema.as_value();
+    for path in ["a.step", "a.igs"] {
+        for asked in [json!(true), json!("Rim"), json!(["Rim", 3])] {
+            let p = json!({"path": path, "sketch_curves": asked, "sketch_curves_only": true});
+            let read = serde_json::from_value::<ExportParams>(p.clone()).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert!(read.sketch_curves.is_some_and(|c| c.0.is_some()) && read.sketch_curves_only == Some(true), "{p}");
+            assert!(conforms(schema, schema, &p), "{p}");
+        }
+        for off in [Value::Null, json!(false), json!([])] {
+            let read = serde_json::from_value::<ExportParams>(json!({"path": path, "sketch_curves": off, "sketch_curves_only": false})).unwrap();
+            assert!(read.sketch_curves.is_none() && read.sketch_curves_only.is_none(), "{off}");
+        }
+    }
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    for (p, says) in [
+        (json!({"path": "a.step", "sketch_curves": 5}), "`sketch_curves` must be"),
+        (json!({"path": "a.stl", "sketch_curves": true}), "`sketch_curves` is for STEP and IGES"),
+        (json!({"path": "a.igs", "sketch_curves": true, "writer": "cadmpeg"}), "not cadmpeg's"),
+        (json!({"path": "a.step", "sketch_curves_only": true}), "needs `sketch_curves`"),
+        (json!({"path": "a.step", "sketch_curves_only": true, "writer": "cadmpeg"}), "needs `sketch_curves`"),
+        (json!({"path": "a.urdf", "sketch_curves_only": true}), "needs `sketch_curves`"),
+        (json!({"path": "a.step", "sketch_curves": true, "sketch_curves_only": "yes"}), "must be true or false"),
+        (json!({"path": "a.step", "sketch_curves": true, "sketch_curves_only": true, "bodies": ["Body1"]}), "leave out `bodies`"),
+        (json!({"path": "a.step", "sketch_curves": true, "sketch_curves_only": true, "visible_only": true}), "leave out `bodies`"),
+    ] {
+        let typed = serde_json::from_value::<ExportParams>(p.clone()).expect_err("the type refuses").to_string();
+        assert!(typed.contains(says), "{p}: {typed}");
+        let handled = s.execute("file.export", &p).expect_err("the handler refuses").to_string();
+        assert!(handled.contains(says), "{p}: {handled}");
+    }
 }
 
 /// OpenUSD's `purpose` and `exact_brep` are refused for every other format, URDF, SDF and laid-out

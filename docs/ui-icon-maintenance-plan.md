@@ -19,7 +19,7 @@ The SVG masters and valid acceptance records must survive this work unchanged.
 
 ## 2. Give future authors an unmissable specification
 
-- Link the rules from root AGENTS.md, assets/AGENTS.md and icons/ui/AGENTS.md.
+- Link the rules from root AGENTS.md, assets/AGENTS.md and crates/look/icons/AGENTS.md.
 - Specify the categories, exact palette and weights, isometric projection and
   face shading, canonical cube/slab bases, action arrows, points, holes, badges,
   overlap order, detail limits and optical padding.

@@ -31,6 +31,14 @@ fn app_with_server(status: Option<u16>) -> (SolveApp, Requests) {
     (app, requests)
 }
 
+/// An app as a user who set no opt-out variable has it: these tests do not read the
+/// developer's own `DO_NOT_TRACK` or `SOLIDCRAFT_NO_TELEMETRY` (#34469).
+fn plain_app() -> SolveApp {
+    let mut app = SolveApp::new(Session::default(), crate::Services::default());
+    app.usage.env_off = false;
+    app
+}
+
 /// An operation: a command that changes the design (an undo step).
 fn make_box(app: &mut SolveApp) {
     app.session.execute("solid.box", &json!({"length": 2, "width": 2, "height": 2})).unwrap();
@@ -460,7 +468,7 @@ fn a_0_46_installation_sees_the_new_notice_and_counting_pauses_until_ok() {
         r#"{"install_id": "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed", "notice_shown": true, "days": {"2023-11-14": {"active_minutes": 3}}}"#,
         r#"{"install_id": "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed", "notice_shown": true, "notice_dismissed": true}"#,
     ] {
-        let mut app = SolveApp::new(Session::default(), crate::Services::default());
+        let mut app = plain_app();
         app.load_usage_stats(Some(stored));
         assert!(!app.usage.store.notice_ok);
         assert!(notice_pending(&app), "the new notice shows");
@@ -469,7 +477,7 @@ fn a_0_46_installation_sees_the_new_notice_and_counting_pauses_until_ok() {
         assert!(app.usage.store.days.is_empty(), "and what 0.46 queued isn't sent");
     }
     // Someone who turned sharing off stays off, with no notice.
-    let mut off_before = SolveApp::new(Session::default(), crate::Services::default());
+    let mut off_before = plain_app();
     off_before.preferences.usage_statistics = false;
     off_before.load_usage_stats(Some(r#"{"notice_shown": true}"#));
     assert!(!notice_pending(&off_before) && !active(&off_before));
@@ -553,7 +561,7 @@ fn the_privacy_page_turns_statistics_off_and_shows_the_next_report() {
 fn the_notice_shows_on_a_real_first_start_and_never_in_an_app_that_keeps_nothing() {
     let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Tests, scenarios and hosts that keep nothing between runs: no notice, nothing counted.
-    let mut kept_nothing = SolveApp::new(Session::default(), crate::Services::default());
+    let mut kept_nothing = plain_app();
     assert!(!notice_pending(&kept_nothing));
     tick_at(&mut kept_nothing, T0, 0.0, true);
     assert!(!kept_nothing.session.count_usage);
@@ -562,13 +570,13 @@ fn the_notice_shows_on_a_real_first_start_and_never_in_an_app_that_keeps_nothing
     h.frames(5);
     assert!(crate::scenario::rect_of("toast:usage_stats").is_none(), "the harness never shows it");
     // The app's first start: the host loads what it kept, which is nothing yet.
-    let mut first = SolveApp::new(Session::default(), crate::Services::default());
+    let mut first = plain_app();
     first.load_usage_stats(None);
     assert!(notice_pending(&first), "the first start shows the notice");
     act(&mut first, NoticeAction::Ok);
     // The next start loads what this one kept: answered, no second notice.
     let kept = first.usage_stats_for_storage();
-    let mut next = SolveApp::new(Session::default(), crate::Services::default());
+    let mut next = plain_app();
     next.load_usage_stats(Some(&kept));
     assert!(!notice_pending(&next));
     // And the real first start shows it as the shared toast.
@@ -687,7 +695,7 @@ fn the_x_hides_the_notice_until_the_next_start_and_counts_nothing() {
     assert!(crate::scenario::rect_of("toast:usage_stats").is_none());
     assert!(!h.app.usage.store.notice_ok && !h.app.session.count_usage);
     let kept = h.app.usage_stats_for_storage();
-    let mut next = SolveApp::new(Session::default(), crate::Services::default());
+    let mut next = plain_app();
     next.load_usage_stats(Some(&kept));
     assert!(notice_pending(&next), "back at the next start");
 }

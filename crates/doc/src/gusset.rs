@@ -112,9 +112,10 @@ fn face(doc: &Document, st: &ModelState, f: &Feature, support: &Support) -> Resu
 }
 
 /// Bound geometry inputs; signed offsets share the size limit but need no positive minimum.
-fn length(v: f64, positive: bool) -> Result<f64> {
+/// `refusal` says so for the feature.
+pub(crate) fn length(v: f64, positive: bool, refusal: &str) -> Result<f64> {
     if !v.is_finite() || v.abs() > 1e6 || (positive && v < 0.01) {
-        return Err(invalid("gusset sizes must be 0.01…1e6 mm; offsets must be finite and within 1e6 mm"));
+        return Err(invalid(refusal));
     }
     Ok(v)
 }
@@ -129,7 +130,8 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         return Err(invalid("select two different support faces"));
     }
     let (a, b) = (face(doc, st, f, a)?, face(doc, st, f, b)?);
-    let value = |e: &Expr, positive| length(crate::eval::val(vals, e, Kind::Length)?, positive);
+    let refusal = "gusset sizes must be 0.01…1e6 mm; offsets must be finite and within 1e6 mm";
+    let value = |e: &Expr, positive| length(crate::eval::val(vals, e, Kind::Length)?, positive, refusal);
     let dimensions = geometry::Dimensions {
         leg1: value(leg1, true)?,
         leg2: value(leg2, true)?,
@@ -164,11 +166,12 @@ fn gusset_name(st: &mut ModelState, f: &Feature) -> String {
     if f.body_names.first().is_some_and(|n| !n.is_empty()) {
         return crate::eval::new_name(st, f, 0);
     }
-    let base = "Gusset";
-    // Not a name the design keeps for a suppressed feature or a rename (#4302, #4957).
+    free_name(st, |i| if i == 1 { "Gusset".into() } else { format!("Gusset ({i})") })
+}
+
+/// The first of `name(1)`, `name(2)`… no body has and the design doesn't keep for a suppressed
+/// feature or a rename (#4302, #4957).
+pub(crate) fn free_name(st: &ModelState, name: impl Fn(usize) -> String) -> String {
     let tries = st.bodies.len() + st.reserved_body_names.len() + 2;
-    (1..=tries)
-        .map(|i| if i == 1 { base.to_string() } else { format!("{base} ({i})") })
-        .find(|n| st.body(n).is_none() && !st.reserved_body_names.contains(n))
-        .unwrap_or_else(|| base.to_string())
+    (1..=tries).map(&name).find(|n| st.body(n).is_none() && !st.reserved_body_names.contains(n)).unwrap_or_else(|| name(1))
 }

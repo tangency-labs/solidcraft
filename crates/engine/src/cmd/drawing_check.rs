@@ -13,27 +13,32 @@ use std::sync::Arc;
 
 use cad_values::Vec2;
 use serde_json::Value;
-use solidcraft_doc::bom::Tree;
-use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::bom::{Tree, Unmade};
 use solidcraft_doc::drawing::coverage;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::fields::Values;
+use solidcraft_doc::drawing::table::Kind;
+use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::{ModelState, ids};
+use solidcraft_geom::cell::{Part, Warning};
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Group, Item, MAX_RECORDS, ObjectKind, Scene};
+use solidcraft_geom::table::Column;
 use solidcraft_geom::{Aabb2, EPS};
+use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
 use crate::drawing_dimension_paper::{path_over, shares_area};
-use crate::drawing_scene::{SheetScene, Status as ViewStatus, TableState, ViewState};
-use crate::drawing_view::Room;
+use crate::drawing_scene::{SheetObject, SheetScene, Status as ViewStatus, TableState, ViewState};
+use crate::drawing_table_paper::parts_of;
+use crate::drawing_view::{Room, turned_into};
 use crate::params::bad;
 use crate::schema::drawing_check::{
     CheckParams, CheckResult, CheckedKind, CheckedObject, Coverage, CoverageState, Finding, FindingKind, KindCount, SheetRecords, StateCount,
     ViewRecords,
 };
 use crate::schema::{TypedContract, output_schema_for};
-use crate::title_block_text;
+use crate::title_block_text::{self, CellText, Note};
 use crate::{EngineError, Result, Session};
 
 const CHECK: &str = "drawing.check";
@@ -46,7 +51,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Drawing",
     .doc_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<CheckResult>)
-    .params("sheet?: id or name (default: every sheet) → {sheet?, findings: [{kind, sheet, object: {kind: view|sketch|fill|dimension|centre_line|centre_mark|balloon|note|symbol|table|image|title_block|view_label|revision_tag|feature_frame|datum_feature, id}, cell?, field?, item?, why}], counts: [{kind, count}], coverage: [{feature, name, state, by?: [{kind: dimension|note, id}], why?}], coverage_counts: [{state, count}], records: [{sheet, records, limit, views: [{view, records}]}]}: what makes the drawing wrong or incomplete, in sheet order, then by the record each names. kind is one of a closed list: lost, ambiguous, unmeasurable, suppressed, failed (a dimension, balloon, note or placed symbol whose reference isn't found as one thing, can't be measured, or depends on a suppressed or failed feature; failed is also a view, centre annotation, feature control frame or datum feature that can't be drawn, or a refused sheet note; an automatic centre mark failure names its view), overridden (a dimension whose text is typed over its value, or a title block cell whose typed text hides a value), out_of_date (a view, a dimension, balloon or note on a view, or a sketch or fill on the sheet, that a deferred drawing shows as it last was), nothing_shown (a view with nothing to measure), empty_field (a title block field with no value, as source.key; a revision field only once the drawing has a revision row; a cell whose typed text fills it is none; or a placed symbol's, each once, a prompt it doesn't answer as prompt.key), not_ballooned (a row of a parts list on the sheet that no balloon points at, by item), outside_sheet (a view outside its sheet's drawing space or over its title block; a dimension, centre annotation, balloon, image or table off the paper), overlapping_views (a view whose boundary shares paper area with another view on the same sheet, or a dimension drawn over another view than its own, its lines passing inside that view's boundary or its texts sharing area with it; why lists the other views' ids in numeric order; edge and corner contact is allowed), missing_datum (a feature control frame naming a datum letter no datum feature has), invalid_frame (a frame whose grammar the drawing's GD&T standard or its pick refuses), duplicate_datum (a datum feature whose letters another has too); a frame or datum feature's lost or ambiguous reference is lost or ambiguous as a dimension's is. coverage lists each feature of the design in timeline order, apart from the findings: covered (a dimension or note points at a face it made: an edge covers the latest feature among the faces it separates, a corner the latest among its edges' faces, a pattern's copy the pattern; by lists them), not_covered (a view draws a face it made, named from exact history, and nothing points at it), unknown (the faces a view draws of it aren't named from exact history), not_applicable (it is suppressed or rolled back, only reference parts draw it, or no view draws a face it made: a sketch, a plane). Coverage says a dimension or a note points at a feature, not that it is fully dimensioned. With sheet, the findings and the coverage are of that sheet only, and sheet echoes its id. The sheet is read as an export reads it: a deferred drawing is checked as it shows the model, with what it shows as it last was listed. Read-only: nothing is drawn or saved, and the same drawing always gives the same answer.")];
+    .params("sheet?: id or name (default: every sheet) → {sheet?, findings: [{kind, sheet, object: {kind: view|sketch|fill|dimension|centre_line|centre_mark|balloon|note|symbol|table|image|title_block|view_label|revision_tag|feature_frame|datum_feature|weld_annotation, id}, cell?, field?, item?, why}], counts: [{kind, count}], coverage: [{feature, name, state, by?: [{kind: dimension|note, id}], why?}], coverage_counts: [{state, count}], records: [{sheet, records, limit, views: [{view, records}]}]}: what makes the drawing wrong or incomplete, in sheet order, then by the record each names. kind is one of a closed list: lost, ambiguous, unmeasurable, suppressed, failed (a dimension, balloon, note or placed symbol whose reference isn't found as one thing, can't be measured, or depends on a suppressed or failed feature; failed is also a view, centre annotation, feature control frame, datum feature or weld annotation that can't be drawn, a flat pattern view that leaves its perforations' holes out, or a refused sheet note; an automatic centre mark failure names its view), overridden (a dimension whose text is typed over its value, or a title block cell whose typed text hides a value), out_of_date (a view, a dimension, balloon or note on a view, or a sketch or fill on the sheet, that a deferred drawing shows as it last was), nothing_shown (a view with nothing to measure), empty_field (a title block field with no value, as source.key; a revision field only once the drawing has a revision row; a cell whose typed text fills it is none; or a placed symbol's, each once, a prompt it doesn't answer as prompt.key), text_too_long (a title block cell whose text is too long for it, so its letters are below the least size), not_ballooned (a row of a parts list on the sheet that no balloon points at, by item), outside_sheet (a view or an automatically placed view label outside the drawing space or over the title block; other objects off the paper), overlapping_views (a view whose boundary shares paper area with another view on the same sheet, or a dimension drawn over another view than its own, its lines passing inside that view's boundary or its texts sharing area with it, or a note whose text, or a parts list whose outline, has a view's lines or fills in it, the note's own view included: a note's leader, a view's blank paper and a view shaded without its edges don't count; why lists the views' ids in numeric order; edge and corner contact is allowed), missing_datum (a feature control frame naming a datum letter no datum feature has), invalid_frame (a frame whose grammar the drawing's GD&T standard or its pick refuses), duplicate_datum (a datum feature whose letters another has too); a frame, datum feature or weld annotation's lost or ambiguous reference is lost or ambiguous as a dimension's is. coverage lists each feature of the design in timeline order, apart from the findings: covered (a dimension or note points at a face it made: an edge covers the latest feature among the faces it separates, a corner the latest among its edges' faces, a pattern's copy the pattern; by lists them), not_covered (a view draws a face it made, named from exact history, and nothing points at it), unknown (the faces a view draws of it aren't named from exact history), not_applicable (it is suppressed or rolled back, only reference parts draw it, or no view draws a face it made: a sketch, a plane). Coverage says a dimension or a note points at a feature, not that it is fully dimensioned. With sheet, the findings and the coverage are of that sheet only, and sheet echoes its id. The sheet is read as an export reads it: a deferred drawing is checked as it shows the model, with what it shows as it last was listed. Read-only: nothing is drawn or saved, and the same drawing always gives the same answer.")];
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CheckParams = crate::schema::read(CHECK, p)?;
@@ -69,6 +74,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     findings.extend(references(s, &d, &sheets, &held)?);
     findings.extend(fields_and_rows(s, &d, &sheets));
     findings.extend(gdt(s, &d, &sheets));
+    findings.extend(weld(s, &d, &sheets));
     // In sheet order, then by the record each names: ids decode, as every finding's came from one.
     let at = |id: &str| ids::decode(id).and_then(|id| d.sheets.iter().position(|sheet| sheet.id == id));
     let key = |f: &Finding| (at(&f.sheet), ids::decode(&f.object.id), f.kind, f.cell.clone(), f.field.clone(), f.item.clone());
@@ -143,6 +149,7 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
             ObjectKind::PlacedSymbol => CheckedKind::Symbol,
             ObjectKind::FeatureFrame if !invalid.contains(&failure.object) => CheckedKind::FeatureFrame,
             ObjectKind::DatumFeature => CheckedKind::DatumFeature,
+            ObjectKind::WeldAnnotation => CheckedKind::WeldAnnotation,
             _ => return None,
         };
         Some(finding(FindingKind::Failed, sheet, object(kind, failure.object), failure.reason))
@@ -154,6 +161,7 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
             out.push(finding(FindingKind::OutOfDate, sheet, object(kind, id), last.into()));
         }
     }
+    out.extend(automatic_labels_outside_room(d, sheet, &shown.objects, &outside)?);
     out.extend(outside);
     // Compare the boundaries shown on this sheet, apart from view labels and annotations. List
     // each view once, with peers in numeric id order; edge and corner contact share no paper area.
@@ -169,7 +177,7 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
             .iter()
             .filter(|(peer, other)| {
                 let shared = boundary.intersection(other).size();
-                peer != view && shared.x > EPS && shared.y > EPS
+                peer != view && !turned_into(d, *view, *peer) && shared.x > EPS && shared.y > EPS
             })
             .map(|(peer, _)| ids::encode(*peer))
             .collect();
@@ -178,13 +186,16 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
             out.push(finding(FindingKind::OverlappingViews, sheet, object(CheckedKind::View, *view), why));
         }
     }
+    out.extend(over_views(sheet, &shown.scene));
     // A dimension drawn over another view than its own, by its lines and its texts' ink: what an
     // ordinate set that finds no place clear of the other views is left doing.
     for group in shown.scene.groups.iter().filter(|group| group.kind == ObjectKind::Dimension) {
         let Some(&home) = own.get(&group.object) else { continue };
         let over: Vec<_> = views
             .iter()
-            .filter(|(view, boundary)| *view != home && group.items.iter().any(|item| drawn_over(item, &shown.scene.fonts, boundary)))
+            .filter(|(view, boundary)| {
+                *view != home && !turned_into(d, *view, home) && group.items.iter().any(|item| drawn_over(item, &shown.scene.fonts, boundary))
+            })
             .map(|(view, _)| ids::encode(*view))
             .collect();
         if !over.is_empty() {
@@ -204,6 +215,84 @@ fn drawn_over(item: &Item, fonts: &[Font], area: &Aabb2) -> bool {
     }
 }
 
+/// The notes and parts lists on `scene` that lie over what a view draws ([`draws_in`]), each once,
+/// naming the views in numeric id order (#34905). A note counts by the ink of each of its texts, so
+/// its leader may cross its view; a parts list by its outline. Unlike a dimension, a note is held
+/// to its own view too, and only to its lines: a view's box holds blank paper that a note may use.
+fn over_views(sheet: u64, scene: &Scene) -> Vec<Finding> {
+    let bounds = |group: &Group| crate::drawing_scene::group_bounds(group, &scene.fonts);
+    let mut views: Vec<_> = scene.groups.iter().filter(|group| group.kind == ObjectKind::View).map(|view| (view, bounds(view))).collect();
+    views.sort_unstable_by_key(|(view, _)| view.object);
+    let mut out = Vec::new();
+    for group in &scene.groups {
+        let (kind, areas): (_, Vec<Aabb2>) = match group.kind {
+            ObjectKind::Note => {
+                let texts = group.items.iter().filter(|item| matches!(item, Item::Text(_)));
+                (CheckedKind::Note, texts.map(|text| crate::drawing_scene::item_bounds(text, &scene.fonts)).collect())
+            }
+            ObjectKind::PartsList => (CheckedKind::Table, vec![bounds(group)]),
+            _ => continue,
+        };
+        let over: Vec<_> = views
+            .iter()
+            .filter(|(view, reach)| areas.iter().any(|area| area.meets(reach) && draws_in(view, area)))
+            .map(|(view, _)| ids::encode(view.object))
+            .collect();
+        if !over.is_empty() {
+            let why = format!("it is drawn over the lines of views: {}", over.join(", "));
+            out.push(finding(FindingKind::OverlappingViews, sheet, object(kind, group.object), why));
+        }
+    }
+    out
+}
+
+/// Whether `view` draws a line or a fill inside `area`, not only along its edge: what is left of them
+/// cut to it, so an arc counts where it runs and not by the box round it. A picture doesn't count:
+/// its rectangle holds the blank paper round the part too.
+fn draws_in(view: &Group, area: &Aabb2) -> bool {
+    use solidcraft_geom::paper::{Clip, clip::clipped};
+    // The cut keeps what lies along its edge within EPS.
+    let inside = area.inflated(-2.0 * EPS);
+    if inside.is_empty() {
+        return false;
+    }
+    let near = |item: &&Item| match item {
+        Item::Stroke { .. } | Item::Fill { .. } => crate::drawing_scene::item_bounds(item, &[]).meets(&inside),
+        Item::Text(_) | Item::Picture(_) => false,
+    };
+    let items: Vec<Item> = view.items.iter().filter(near).cloned().collect();
+    if items.is_empty() {
+        return false;
+    }
+    // Refused is a fill that crosses the area's edge or lies round it, or a curve too close along it.
+    let near = Group { object: view.object, kind: view.kind, items };
+    !clipped(&near, &Clip::Rect { min: inside.min, max: inside.max }).is_ok_and(|cut| cut.items.is_empty())
+}
+
+/// Check Drawing holds automatic labels to the drawing space, too. Preserve the paper-edge rule
+/// for labels placed by hand and reuse the existing finding if a label is already off the paper.
+fn automatic_labels_outside_room(d: &Drawing, sheet: u64, objects: &[SheetObject], outside: &[Finding]) -> Result<Vec<Finding>> {
+    let room = Room::on(crate::drawing_view::paper(d, sheet, CHECK)?.as_ref(), CHECK)?;
+    let off_paper: HashSet<_> =
+        outside.iter().filter(|f| f.object.kind == CheckedKind::ViewLabel).filter_map(|f| ids::decode(&f.object.id)).collect();
+    let mut findings = Vec::new();
+    // A detail's outline shares the ViewLabel kind but has a boundary of its own.
+    for placed in objects.iter().filter(|object| object.kind == ObjectKind::ViewLabel && object.boundary_mm.is_none()) {
+        if room.holds(&placed.bounds_mm) || off_paper.contains(&placed.object) {
+            continue;
+        }
+        if d.view(placed.object).and_then(|view| view.label.as_ref()).is_some_and(|label| label.offset.is_none()) {
+            findings.push(finding(
+                FindingKind::OutsideSheet,
+                sheet,
+                object(CheckedKind::ViewLabel, placed.object),
+                "its automatic position lies outside the drawing space or over the title block".into(),
+            ));
+        }
+    }
+    Ok(findings)
+}
+
 /// What lies outside sheet `sheet` as it is shown (`shown`), in the order of the records named: the
 /// one rule for `drawing.check` and for what `drawing.export` and `drawing.print` say of the sheets
 /// they write. `cmd` is the command an error names.
@@ -213,7 +302,7 @@ pub(super) fn outside_sheet(d: &Drawing, sheet: u64, shown: &SheetScene, cmd: &s
     // else is held to the paper, whose box is display data, as the scene's boxes are: it decides
     // nothing in the model.
     let record = crate::drawing_view::sheet(d, sheet, cmd)?;
-    let room = Room::on(record, cmd)?;
+    let room = Room::on(d.resolved_sheet(record).map_err(|error| bad(cmd, error.to_string()))?.as_ref(), cmd)?;
     let size = record.sheet.size_mm().map_err(|e| bad(cmd, e.to_string()))?;
     let paper = Aabb2 { min: Vec2::ZERO, max: size }.inflated(EPS);
     let off = |bounds: Aabb2| !(paper.contains(bounds.min) && paper.contains(bounds.max));
@@ -273,20 +362,21 @@ fn checked_kind(kind: ObjectKind) -> Option<CheckedKind> {
         ObjectKind::RevisionTag => Some(CheckedKind::RevisionTag),
         ObjectKind::FeatureFrame => Some(CheckedKind::FeatureFrame),
         ObjectKind::DatumFeature => Some(CheckedKind::DatumFeature),
+        ObjectKind::WeldAnnotation => Some(CheckedKind::WeldAnnotation),
         ObjectKind::PartsList | ObjectKind::RevisionTable => Some(CheckedKind::Table),
         ObjectKind::SheetImage => Some(CheckedKind::Image),
         ObjectKind::SheetBorder | ObjectKind::DrawingBorder | ObjectKind::TitleBlock | ObjectKind::Provenance => None,
     }
 }
 
-/// A view's finding: one that draws nothing, with why.
+/// A view's finding: one that draws nothing, or that leaves its perforations' holes out, with why.
 fn view_finding(sheet: u64, view: &ViewState) -> Option<Finding> {
-    let kind = match view.status {
-        ViewStatus::Drawn => return None,
-        ViewStatus::Placeholder(_) => FindingKind::NothingShown,
-        ViewStatus::Failed(_) => FindingKind::Failed,
+    let (kind, why) = match view.status {
+        ViewStatus::Drawn => (FindingKind::Failed, Some(view.left_out.clone()?)),
+        ViewStatus::Placeholder(_) => (FindingKind::NothingShown, view.status.reason()),
+        ViewStatus::Failed(_) => (FindingKind::Failed, view.status.reason()),
     };
-    Some(finding(kind, sheet, object(CheckedKind::View, view.view), view.status.reason().unwrap_or_default()))
+    Some(finding(kind, sheet, object(CheckedKind::View, view.view), why.unwrap_or_default()))
 }
 
 /// A reference's finding, by where it stands with the model: none when it is found and measured.
@@ -376,16 +466,92 @@ fn gdt(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     out
 }
 
-/// The title block fields on `sheets` with no value, the cells whose typed text hides one, the
-/// placed symbols' fields with no value, and the rows of their parts lists that no balloon points
+/// The cells of `sheet`'s title block whose text, as `cells` gives it, is too long for them, their label's too.
+fn overfull(d: &Drawing, sheet: &Sheet, cells: &[CellText]) -> BTreeSet<String> {
+    // A block with no layout is a drawing's own error, which `Drawing::validate` names.
+    let Some((block, placed)) = sheet.title_block.as_ref().zip(d.sheet_title_block_layout(sheet).ok().flatten()) else { return BTreeSet::new() };
+    let laid = title_block_text::lay(block, &placed, &PaperFonts::new(&d.font, &d.language, true), cells, &d.language, d.dates, d.prints_as_saved);
+    laid.notes.into_iter().filter(|(_, note)| matches!(note, Note::Fit(Warning::Clipped | Warning::TooLong))).map(|(cell, _)| cell).collect()
+}
+
+/// Why a mass is empty, by the bodies that have no material to weigh them by: nothing when each has one.
+fn no_material(unmade: &Unmade) -> Option<String> {
+    let body = |(body, material): &(String, Option<String>)| match material {
+        Some(material) => format!("{body} (its {material} isn't in the design or has no density)"),
+        None => body.clone(),
+    };
+    let named: Vec<String> = unmade.bodies.iter().map(body).collect();
+    let more = if unmade.more > 0 { format!(" and {} more", unmade.more) } else { String::new() };
+    (!named.is_empty()).then(|| format!("no usable material on {}{more}", named.join(", ")))
+}
+
+/// The parts lists on `sheets` that show masses or materials and leave some out, each once: the first row that
+/// does, and the bodies in it. Only what the sheet shows is asked: a row its filter leaves out, a column that
+/// isn't printed and a cell typed over have nothing missing.
+fn lists_without_material(s: &Session, d: &Drawing, sheets: &[u64], tree: &mut Tree<'_>) -> Vec<Finding> {
+    if d.prints_as_saved {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for table in d.tables.iter().filter(|table| sheets.contains(&table.sheet)) {
+        let Kind::PartsList(list) = &table.kind else { continue };
+        let printing = |field: &str| -> Vec<&str> {
+            let reads = |column: &&Column| column.content.0.iter().any(|part| matches!(part, Part::Field { key, .. } if key == field));
+            table.table.columns.iter().filter(|column| column.printed).filter(reads).map(|column| column.name.as_str()).collect()
+        };
+        let asked = ["mass", "material"].map(|field| (field, printing(field)));
+        if asked.iter().all(|(_, columns)| columns.is_empty()) || !s.drawn(d, list.of.source).is_ok_and(|on| std::ptr::eq(on, s)) {
+            continue;
+        }
+        let Ok((rows, listed)) = parts_of(s, d, (table, list), tree) else { continue };
+        let Ok(shown) = table.table.rows_shown(&rows) else { continue };
+        let shown: HashSet<&str> = shown.into_iter().map(|row| row.key.as_str()).collect();
+        let typed: HashSet<(&str, &str)> = table.table.overrides.iter().map(|over| (over.row.as_str(), over.column.as_str())).collect();
+        let deep = listed.rows_deep();
+        let mut missing = |field: &str, columns: &[&str]| {
+            rows.iter().zip(&deep).find_map(|(row, (_, of))| {
+                let empty = row.fields.get(field).is_none_or(String::is_empty)
+                    && shown.contains(row.key.as_str())
+                    && columns.iter().any(|column| !typed.contains(&(row.key.as_str(), *column)));
+                if empty { no_material(&tree.unmade_in_row(of)) } else { None }
+            })
+        };
+        if let Some((field, why)) = asked.iter().find_map(|(field, columns)| Some((field, missing(field, columns)?))) {
+            let why = format!("a row's {field} has no value: {why}");
+            out.push(Finding {
+                field: Some(format!("row.{field}")),
+                ..finding(FindingKind::EmptyField, table.sheet, object(CheckedKind::Table, table.id), why)
+            });
+        }
+    }
+    out
+}
+
+/// The weld annotations in views on `sheets` whose model reference is lost, ambiguous or suppressed.
+fn weld(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
+    let on = |view: u64| d.view(view).map(|v| v.sheet).filter(|sheet| sheets.contains(sheet));
+    d.weld_annotations
+        .iter()
+        .filter_map(|w| {
+            let sheet = on(w.view)?;
+            status_finding(sheet, object(CheckedKind::WeldAnnotation, w.id), s.doc.resolve_weld(&s.model, d, w).0)
+        })
+        .collect()
+}
+
+/// The title block fields on `sheets` with no value, the cells whose typed text hides one or whose text
+/// is too long for them ([`overfull`]), the placed symbols' fields with no value, and the rows of their parts lists that no balloon points
 /// at: one tree for the drawing, so each component is weighed and listed once.
 fn fields_and_rows(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let state = s.model.state();
     let mut tree = Tree::new(&s.doc, &state);
     let mut out = Vec::new();
     for (at, sheet) in d.sheets.iter().enumerate().filter(|(_, sheet)| sheets.contains(&sheet.id)) {
+        let mut cells = Vec::new();
+        let no_material = no_material(&title_block_text::unmade_on(s, &mut tree, d, at));
         title_block_text::shown_with(s, &mut tree, d, at, |cell, content, values| {
             let block = object(CheckedKind::TitleBlock, sheet.id);
+            cells.push(cell.clone());
             match cell.replaced {
                 // Typed text over an empty value fills the cell: nothing is hidden.
                 Some(hidden) if !hidden.is_empty() => {
@@ -395,11 +561,20 @@ fn fields_and_rows(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
                 Some(_) => {}
                 // Read only here: the sheet itself never needs them.
                 None => out.extend(values.empty_fields(content).into_iter().map(|field| {
-                    let why = format!("{field} has no value");
+                    let made = ["component.mass", "component.material"].contains(&field.as_str());
+                    let why = match no_material.as_ref().filter(|_| made) {
+                        Some(why) => format!("{field} has no value: {why}"),
+                        None => format!("{field} has no value"),
+                    };
                     Finding { cell: Some(cell.name.clone()), field: Some(field), ..finding(FindingKind::EmptyField, sheet.id, block.clone(), why) }
                 })),
             }
         });
+        for name in overfull(d, sheet, &cells) {
+            let block = object(CheckedKind::TitleBlock, sheet.id);
+            let why = "its text is too long for the cell: shorten it, or make the cell larger".into();
+            out.push(Finding { cell: Some(name), ..finding(FindingKind::TextTooLong, sheet.id, block, why) });
+        }
     }
     // A placement's texts read their sheet's fields as a note's do, and its prompts from its answers:
     // each field with no value once, however many of its texts read it.
@@ -416,6 +591,7 @@ fn fields_and_rows(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
             out.push(Finding { field: Some(field), ..finding(FindingKind::EmptyField, sheet, object(CheckedKind::Symbol, placed.id), why) });
         }
     }
+    out.extend(lists_without_material(s, d, sheets, &mut tree));
     // A parts list that can't be made has no rows to count.
     for (table, rows) in super::drawing::ballooned(s, d, &mut tree) {
         let Some(sheet) = d.tables.by_id(table).map(|t| t.sheet).filter(|sheet| sheets.contains(sheet)) else { continue };

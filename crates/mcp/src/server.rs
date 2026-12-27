@@ -3,9 +3,9 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, mpsc};
 #[cfg(not(target_arch = "wasm32"))]
@@ -15,13 +15,13 @@ use serde_json::{Value, json};
 use solidcraft_engine::io::vfs::{self, PathScope};
 use solidcraft_mcp_server::{Contents, Info, ProgressReporter, Reference, ResourceError, Tools, notification};
 #[cfg(not(target_arch = "wasm32"))]
-use solidcraft_mcp_server::{Incoming, cancelled_notification, read_message, response};
+use solidcraft_mcp_server::{Incoming, Work, cancelled_notification, read_message, response};
 
 use crate::backend::{Backend, DesignState};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::{ChangeEvent, Remote, SubscribeOutcome};
 use crate::options::Options;
-use crate::tools::{ASSISTANT_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
+use crate::tools::{ASSISTANT_TOOLS, CONJURE_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tools::{call_tool_with, text_result};
 
@@ -66,6 +66,10 @@ impl ResourceSubscriptions {
         Ok(())
     }
 
+    pub(crate) fn contains(&self, uri: &str) -> bool {
+        self.uris.contains(uri)
+    }
+
     pub(crate) fn unsubscribe(&mut self, uri: &str) -> bool {
         self.uris.remove(uri)
     }
@@ -90,10 +94,10 @@ impl ResourceSubscriptions {
 }
 
 /// Whether `uri` reflects the active design and should receive `notifications/resources/updated`
-/// when the design changes. The static command catalog (`solidcraft://commands`) is unaffected by
-/// design edits.
+/// when the design changes. The command catalog, one command's documentation and the bundled skill
+/// documents are unaffected by design edits.
 fn uri_affected_by_design_change(uri: &str) -> bool {
-    uri != "solidcraft://commands"
+    uri != "solidcraft://commands" && !uri.starts_with("solidcraft://command/") && !uri.starts_with("solidcraft://skill/")
 }
 
 /// Whether calling `name` with `args` may mutate the active design or switch tabs, so post-call
@@ -102,7 +106,8 @@ fn uri_affected_by_design_change(uri: &str) -> bool {
 fn tool_may_change_design(name: &str, args: &Value) -> bool {
     match name {
         "running" | "quit_app" | "find_commands" | "skill_reference" | "list_commands" | "describe_command" | "version" | "crash_reports"
-        | "preferences" | "agent_cursor" | "assistant_list" | "assistant_read" | "inspect_design" | "measure" | "body_topology" => false,
+        | "preferences" | "agent_cursor" | "assistant_list" | "assistant_read" | "inspect_design" | "measure" | "body_topology" | "capture_views"
+        | "cross_section" | "checkpoint" | "conjure_mode" => false,
         "documents" => args.get("action").is_some_and(|a| !a.is_null() && a.as_str() != Some("list")),
         "execute" => args.get("command").and_then(Value::as_str).is_none_or(|cmd| !crate::tools::is_read_only_command(cmd)),
         "call_command" => args.get("id").and_then(Value::as_str).is_none_or(|cmd| !crate::tools::is_read_only_command(cmd)),
@@ -238,7 +243,8 @@ const INSTRUCTIONS: &str = "SolidCraft is an independent parametric 3D CAD app, 
 open the user watches the model appear, otherwise a headless session builds it. When asked to design or build a part, do it \
 with these tools straight away. Units are millimetres and degrees in expressions, Z is up.\n\n\
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
-ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
+ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow); when asked for \
+Conjure mode, call `conjure_mode {}` first. Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
 Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
 dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
@@ -253,20 +259,22 @@ Plan: work the numbers out first (the parameters and the checks above, the world
 pick). Then build the part in one `run_script` program: TypeScript in which each command is a function, with your own \
 loops and maths and an `{expect}` on the steps that matter. It stops at the first wrong step, names its line and puts the \
 design back, so fix that line and send the program again (`skill_reference` file `code-mode.md` has examples). For a few fixed \
-steps a `batch` call is enough (all-or-nothing; the reply names the failing step; `save`, `measure` and `set_parameter` can be \
-steps). Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
-gives ids and one-line parameter docs (never unfiltered: it also takes prefix, panel, compact: true and limit); `describe_command` gives one command's docs and schemas.\n\n\
-Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
-`solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle. \
+steps a `batch` call is enough (all-or-nothing; each step is {command, params}; the reply names the failing step; `save`, `measure` and `set_parameter` can be \
+steps, never `screenshot` or `body_topology`). Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
+gives ids and one-line parameter docs (never unfiltered: it also takes prefix, panel, compact: true and limit); `describe_command {\"id\": \"solid.fillet\"}` gives one command's docs and compact signature (schemas: true returns raw schemas; argument is id, not command).\n\n\
+Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box` {length, width, height} placed by corner: [x,y,z] (minimum corner, default origin) or center: [x,y,z] (3D centroid in mm, never booleans); `solid.cylinder` uses bottom center base [x,y,z], not center/position, plus operation; `solid.combine` for booleans; \
+`solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle \
+(`sketch.line {\"points\": [[0,0],[30,0],[0,20]], \"closed\": true}`; `sketch.constraint.fix` takes entity/entities, horizontal/vertical take line). \
+Appearance uses top-level fields via `execute` or `batch`: `appearance.assign {\"bodies\": [\"Body1\"], \"color\": \"#2f353d\", \"opacity\": 1, \"pbr\": {\"metallic\": 0.8, \"roughness\": 0.35, \"dielectric_ior\": 1.5}}` (body is only for faces; appearance is a preset string, never an object). \
 Fillet outside edges before shelling, build inside features after the shell, then the holes and cuts through walls. Give a blind \
 hole or a hole through one wall of a hollow part its depth.\n\n\
 Parametric: a size or position that must follow a parameter is an expression in a feature field (`\"L/2 - 10\"`), a sketch \
 dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
 dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
-or face and follows it when parameters change.\n\n\
+or face and follows it when parameters change — for edges, give an edge midpoint (from `body_topology`), never a corner vertex where 3 edges meet.\n\n\
 Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
 did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
-`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
+`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox; omit args for all bodies or pass body for one, no bodies arg). \
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check \
 that the design follows its parameters, `check_parameters {\"set\": {name: value}}` tries the values and puts the design \
@@ -280,7 +288,7 @@ the bodies a step added or moved against the rest (a call made with `delta: true
 others against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, \
 `budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
 another way or say which were not checked.\n\n\
-Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
+Fix, don't rebuild: `set_parameter` is for user parameters only (a feature's field is not a parameter: use `timeline.edit`). To change a feature's field in place, call `execute` with command `timeline.inspect` (params {feature}) to see its stored keys, then `execute` with command `timeline.edit` (params {feature, set: {...}}; Cylinder stores radius, Extrude stores extent.distance, Box stores corner/centred), or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
 drives these same commands and tools as typed methods; a script with loops or computed positions costs fewer tokens than \
@@ -295,7 +303,8 @@ const CORE_INSTRUCTIONS: &str = "SolidCraft is an independent parametric 3D CAD 
 open the user watches the model appear, otherwise a headless session builds it. When asked to design or build a part, do it \
 with these tools straight away. Units are millimetres and degrees in expressions, Z is up.\n\n\
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
-ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
+ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow); when asked for \
+Conjure mode, call `conjure_mode {}` first. Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
 Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
 dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
@@ -310,20 +319,22 @@ Plan: work the numbers out first (the parameters and the checks above, the world
 pick). Then build the part in one `run_script` program: TypeScript in which each command is a function, with your own \
 loops and maths and an `{expect}` on the steps that matter. It stops at the first wrong step, names its line and puts the \
 design back, so fix that line and send the program again (`skill_reference` file `code-mode.md` has examples). For a few fixed \
-steps a `batch` call is enough (all-or-nothing; the reply names the failing step; `save`, `measure` and `set_parameter` can be \
-steps). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
-gives the matching command ids with their parameters; `call_command {\"id\", \"params\"}` runs one, checked against its schema first.\n\n\
-Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
-`solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle. \
+steps a `batch` call is enough (all-or-nothing; each step is {command, params}; the reply names the failing step; `save`, `measure` and `set_parameter` can be \
+steps, never `screenshot` or `body_topology`). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
+gives the matching command ids with their parameters; `call_command {\"id\", \"params\"}` runs one (argument is id, not command), checked against its schema first.\n\n\
+Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box` {length, width, height} placed by corner: [x,y,z] (minimum corner, default origin) or center: [x,y,z] (3D centroid in mm, never booleans); `solid.cylinder` uses bottom center base [x,y,z], not center/position, plus operation; `solid.combine` for booleans; \
+`solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle \
+(`sketch.line {\"points\": [[0,0],[30,0],[0,20]], \"closed\": true}`; `sketch.constraint.fix` takes entity/entities, horizontal/vertical take line). \
+Appearance uses top-level fields via `call_command` or `batch`: `appearance.assign {\"bodies\": [\"Body1\"], \"color\": \"#2f353d\", \"opacity\": 1, \"pbr\": {\"metallic\": 0.8, \"roughness\": 0.35, \"dielectric_ior\": 1.5}}` (body is only for faces; appearance is a preset string, never an object). \
 Fillet outside edges before shelling, build inside features after the shell, then the holes and cuts through walls. Give a blind \
 hole or a hole through one wall of a hollow part its depth.\n\n\
 Parametric: a size or position that must follow a parameter is an expression in a feature field (`\"L/2 - 10\"`), a sketch \
 dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
 dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
-or face and follows it when parameters change.\n\n\
+or face and follows it when parameters change — for edges, give an edge midpoint (from `body_topology`), never a corner vertex where 3 edges meet.\n\n\
 Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
 did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
-`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
+`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox; omit args for all bodies or pass body for one, no bodies arg). \
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check that the design follows its parameters, change them in one `batch` with \
 `coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
@@ -335,7 +346,7 @@ the bodies a step added or moved against the rest (a call made with `delta: true
 others against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, \
 `budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
 another way or say which were not checked.\n\n\
-Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
+Fix, don't rebuild: `set_parameter` is for user parameters only (a feature's field is not a parameter: use `timeline.edit`). To change a feature's field in place, call `call_command` with id `timeline.inspect` (params {feature}) to see its stored keys, then `call_command` with id `timeline.edit` (params {feature, set: {...}}; Cylinder stores radius, Extrude stores extent.distance, Box stores corner/centred), or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
 drives these same commands and tools as typed methods; a script with loops or computed positions costs fewer tokens than \
@@ -344,6 +355,41 @@ The user's current selection comes with every reply; when they say 'this', 'thes
 A call whose error starts `still running:` was not cancelled: don't send it again; `pending` waits for its result.\n\n\
 These are the core tools: every other SolidCraft action is a command, found with `find_commands` and run with `call_command` or \
 as a `batch` step.";
+
+/// [`INSTRUCTIONS`] for Conjure mode ([`Options::conjure`]): closed visual + numeric CAD loop
+/// where every mutating call carries a `delta` and automatic isometric screenshot, invalid solids
+/// auto-roll back with corrective hints, and multi-view, cross-section, silhouette-overlay and
+/// round-trip STEP finalization tools are first-class.
+/// `tests::conjure_instructions_name_only_listed_tools` checks every backticked name.
+pub(crate) const CONJURE_INSTRUCTIONS: &str = "SolidCraft Conjure mode (active via `conjure_mode` or `--conjure`): a closed visual + numeric parametric CAD loop. Units are millimetres \
+and degrees, Z is up.\n\n\
+You have two eyes on every step — use both:\n\
+1. Pictures: every geometry-mutating call automatically returns an isometric model render PNG alongside its JSON result \
+(unless `screenshot: false` or `--conjure-text-only`). Call `capture_views {}` for Top, Front, Right and Iso in one call, \
+`cross_section` to slice open the solid with hatched cut faces and see internal bores/pockets/walls, and `compare_picture` \
+to overlay your model's orthographic silhouette onto a reference drawing in red/blue with mm edge deviations.\n\
+2. Numbers: every mutating call automatically returns a kernel `delta` (exact bbox, volume, face/edge counts, `closed`, \
+`valid`, `problems`, `warnings`). Use `measure {}`, `body_topology`, `inspect.holes`, `inspect.thickness` and \
+`inspect.interference` for exact geometry checks.\n\n\
+Start: call `skill_reference {\"skill\":\"solidcraft-conjure\"}` for the Conjure workflow and command shapes (or \
+`skill_reference {\"skill\":\"solidcraft-modeling\"}` for full traps). Before touching CAD on a drawing or brief, read every \
+reference image and write down the views, overall envelope, and every feature with exact dimensions and positions.\n\n\
+Build & self-correct: build one logical feature or cohesive sketch+extrude stage at a time with `call_command` or `batch` \
+(`find_commands` finds any command's id and parameter signature). Check the returned screenshot for shape and `delta` for size \
+after every step. Verify the base solid's bbox equals the target envelope right away. If a call breaks a solid or makes a \
+feature fail, Conjure mode automatically rolls back to the pre-call checkpoint and returns `rolled_back: true`, \
+`failure_type`, `suggestion`, `current_measurements` and a screenshot of the restored model: follow the suggestion, never \
+repeat a failing call unchanged. If a step looks wrong visually, call `undo` or `restore_checkpoint` immediately. Save named \
+milestones with `checkpoint` before risky cuts, shells or fillets.\n\n\
+Editing STEP files: call `open` on the STEP file, run `capture_views {}` and `measure {}` to confirm the +X/+Y/+Z frame \
+(keep the input coordinate frame), locate exact faces/bores with `body_topology`, `inspect.holes` and `cross_section`, and \
+prefer direct B-rep edits (`solid.offset_face`, `solid.press_pull`, `face.delete`) or clean primitives/sketches with \
+`solid.combine` / `solid.extrude`.\n\n\
+Verify & finalize: fillets and chamfers go last. Before finishing, compare every view with `capture_views {}`, section hidden \
+internal features with `cross_section`, verify hole/wall numbers, and finish with `finalize_part` — you are done only when \
+`finalize_part` returns `ok: true` with passing independent STEP round-trip verification.\n\n\
+The user's current selection comes with every reply when connected to the desktop app. A call whose error starts \
+`still running:` was not cancelled: wait for it with `pending`.";
 
 /// The design files a call opens or saves (#7181): `open` and `save`, and the commands they run
 /// (`doc.open`, `file.save`, `file.save_as`) through `execute` or as `batch` steps. Each reads or
@@ -545,10 +591,18 @@ impl FlightState {
     }
 }
 
+/// A line for the stdout writer, with the message it answers counted as at work until the line
+/// is written and flushed (`solidcraft_mcp_server::Work`): the process never agrees to stop
+/// (`solidcraft_io::at_work`) between a reply made and a reply delivered. Notifications carry none.
+#[cfg(not(target_arch = "wasm32"))]
+type Outgoing = (String, Option<Work>);
+
 /// Items processed by the main [`Server::serve`] loop without polling timers when subscribed.
 #[cfg(not(target_arch = "wasm32"))]
 enum ServeEvent {
-    Message(Incoming, Vec<Value>),
+    /// A message read, its requests' ids, and the message counted as at work until its reply is
+    /// flushed.
+    Message(Incoming, Vec<Value>, Work),
     ReaderClosed,
     WriterClosed,
     ExternalChange(ChangeEvent),
@@ -609,6 +663,8 @@ struct Agent {
     pending_notifications: VecDeque<Value>,
     /// Where each step that gets a `delta` is logged (`--step-log`).
     step_log: Option<crate::StepLog>,
+    /// Per-session named checkpoint bookmarks (`checkpoint` / `restore_checkpoint`).
+    checkpoints: crate::conjure::CheckpointStore,
     /// True while [`Server::serve`] manages remote change subscriptions, avoiding a redundant
     /// synchronous `document.revision` baseline probe inside `on_initialized` / `subscribe_resource`.
     defer_remote_baseline: bool,
@@ -632,9 +688,17 @@ impl Agent {
         self.initialized || !self.subscriptions.is_empty() || self.notification_sink.is_some()
     }
 
-    /// Whether `uri` names a resource currently served by this server.
-    fn is_known_resource(&self, uri: &str) -> bool {
-        self.resources().iter().any(|r| r.get("uri").and_then(Value::as_str) == Some(uri))
+    /// `Ok` when `resources/read` would serve `uri`: a listed resource, or one made from a
+    /// resource template whose target exists.
+    fn check_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
+        if self.resources().iter().any(|r| r.get("uri").and_then(Value::as_str) == Some(uri)) {
+            return Ok(());
+        }
+        match crate::resources::read_template(self.backend.as_mut(), uri) {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(ResourceError::Internal(e)),
+            None => Err(ResourceError::NotFound(format!("unknown resource `{uri}`"))),
+        }
     }
 
     /// Capture the baseline design state without emitting notifications if none is recorded yet.
@@ -725,6 +789,40 @@ impl Agent {
         }
         self.options.or(self.app_options.unwrap_or_default())
     }
+
+    /// Replace the active MCP mode in memory with Conjure mode (or standard mode when `enable` is
+    /// `false`), dropping the previous MCP configuration from memory and notifying the client to
+    /// refresh its tool and prompt lists while preserving named checkpoints.
+    fn switch_conjure_mode(&mut self, enable: bool, text_only: bool) {
+        let mut next = self.options();
+        next.conjure = enable;
+        next.conjure_text_only = enable && text_only;
+        let prev_options = std::mem::replace(&mut self.options, next);
+        let prev_listed = std::mem::replace(&mut self.listed, next);
+        if let Some(app_opts) = self.app_options.as_mut() {
+            app_opts.conjure = enable;
+            app_opts.conjure_text_only = enable && text_only;
+        }
+        let changed = prev_options.conjure != enable
+            || prev_options.conjure_text_only != (enable && text_only)
+            || prev_listed.conjure != enable
+            || prev_listed.conjure_text_only != (enable && text_only);
+        if changed {
+            self.emit(notification("notifications/tools/list_changed", None));
+            self.emit(notification("notifications/prompts/list_changed", None));
+        }
+    }
+}
+
+/// Instructions string for the given [`Options`].
+pub(crate) fn instructions_for(effective: Options) -> &'static str {
+    if effective.conjure {
+        CONJURE_INSTRUCTIONS
+    } else if effective.core_tools {
+        CORE_INSTRUCTIONS
+    } else {
+        INSTRUCTIONS
+    }
 }
 
 /// `--structured`: the result's reply as data, `structuredContent: {"result", "notes"?}`, for a
@@ -750,18 +848,19 @@ pub(crate) fn structure(result: &mut Value) {
 }
 
 impl Tools for Agent {
+    fn holds_work(&mut self) -> bool {
+        self.backend.holds_work()
+    }
+
     fn instructions(&self) -> String {
-        let instructions = if self.options.core_tools { CORE_INSTRUCTIONS } else { INSTRUCTIONS };
+        let effective = self.options.or(self.app_options.unwrap_or_default());
+        let instructions = instructions_for(effective);
         format!("{instructions} Backend: {}.", self.backend.describe())
     }
 
     fn list(&mut self) -> Vec<Value> {
         self.listed = self.options();
-        let mut tools = tool_definitions_with(self.listed);
-        if self.listed.core_tools {
-            let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
-            tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
-        }
+        let mut tools = self.builtin_definitions();
         // Every installed, enabled plugin's entries, read afresh: a plugin turned off or removed
         // since the last listing is gone from this one.
         tools.extend(crate::plugin_tools::definitions(self.backend.as_mut()));
@@ -775,6 +874,18 @@ impl Tools for Agent {
         } else {
             tool_definitions_with(self.listed).into_iter().find(|t| t["name"].as_str() == Some(name))
         }
+    }
+
+    fn builtin_definitions(&mut self) -> Vec<Value> {
+        let mut tools = tool_definitions_with(self.listed);
+        if self.listed.conjure && self.listed.core_tools {
+            let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
+            tools.retain(|t| t["name"].as_str().is_some_and(|n| CONJURE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
+        } else if self.listed.core_tools {
+            let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
+            tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
+        }
+        tools
     }
 
     fn call(&mut self, name: &str, args: &Value) -> Value {
@@ -809,8 +920,28 @@ impl Tools for Agent {
         if track_changes {
             self.ensure_design_baseline();
         }
+        let cancelled = self.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
+        if !cancelled && name == "conjure_mode" {
+            let empty = serde_json::Map::new();
+            let a = args.as_object().unwrap_or(&empty);
+            if let Ok((enable, text_only)) = crate::conjure::parse_conjure_mode_args(a) {
+                self.switch_conjure_mode(enable, text_only);
+            }
+        } else if !cancelled
+            && name == "skill_reference"
+            && args.get("skill").and_then(Value::as_str).is_some_and(|s| s == "solidcraft-conjure")
+            && !self.listed.conjure
+            && args.as_object().is_some_and(|a| crate::skill_reference::read(a).is_ok())
+        {
+            self.switch_conjure_mode(true, false);
+        }
         let options = self.listed;
-        let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone(), step_log: self.step_log.clone() };
+        let ctx = CallContext {
+            progress: progress.cloned(),
+            cancel: self.cancel.clone(),
+            step_log: self.step_log.clone(),
+            checkpoints: self.checkpoints.clone(),
+        };
         self.backend.set_progress(progress.cloned());
         self.backend.set_cancel_flag(self.cancel.clone());
         let backend = self.backend.as_mut();
@@ -916,7 +1047,8 @@ impl Tools for Agent {
     }
 
     fn prompts(&self) -> Vec<Value> {
-        crate::prompts::definitions()
+        let conjure = self.options.or(self.app_options.unwrap_or_default()).conjure;
+        crate::prompts::definitions(conjure)
     }
 
     fn get_prompt(&mut self, name: &str, args: &Value) -> Result<Value, String> {
@@ -935,9 +1067,18 @@ impl Tools for Agent {
         true
     }
 
+    fn tool_list_changed(&self) -> bool {
+        true
+    }
+
+    fn prompt_list_changed(&self) -> bool {
+        true
+    }
+
     fn subscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
-        if !self.is_known_resource(uri) {
-            return Err(ResourceError::NotFound(format!("unknown resource `{uri}`")));
+        // An existing subscription stays valid after its target is deleted.
+        if !self.subscriptions.contains(uri) {
+            self.check_resource(uri)?;
         }
         self.subscriptions.subscribe(uri)?;
         if self.backend.in_process() || !self.defer_remote_baseline {
@@ -947,10 +1088,10 @@ impl Tools for Agent {
     }
 
     fn unsubscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
-        if self.subscriptions.unsubscribe(uri) || self.is_known_resource(uri) {
+        if self.subscriptions.unsubscribe(uri) {
             return Ok(());
         }
-        Err(ResourceError::NotFound(format!("unknown resource `{uri}`")))
+        self.check_resource(uri)
     }
 
     fn on_initialized(&mut self) {
@@ -1015,7 +1156,7 @@ fn run_stdin_reader(
     side: &Mutex<Option<Side>>,
     shutdown: &AtomicBool,
     reader_tx: &mpsc::Sender<ServeEvent>,
-    reader_out: &mpsc::Sender<String>,
+    reader_out: &mpsc::Sender<Outgoing>,
     refuse: &Refuse,
 ) -> std::io::Result<()> {
     let _done = EventDoneGuard(reader_tx, || ServeEvent::ReaderClosed);
@@ -1058,6 +1199,7 @@ fn run_stdin_reader(
                 {
                     let side_out = reader_out.clone();
                     let own_args = with_own_document(&tool_name, &args, own.as_deref());
+                    let work = Work::begin();
                     // A side call with no thread of its own takes its turn below, as when
                     // nothing is in flight (#26214).
                     let answered = start_thread(refuse, "mcp side call", scope, move || {
@@ -1071,7 +1213,7 @@ fn run_stdin_reader(
                             structure(&mut result);
                         }
                         // The client may be gone; the main loop sees that on its own write.
-                        let _ = side_out.send(response(id, result).to_string());
+                        let _ = side_out.send((response(id, result).to_string(), Some(work)));
                     });
                     if answered.is_ok() {
                         continue;
@@ -1095,7 +1237,7 @@ fn run_stdin_reader(
                         structure(&mut result);
                     }
                     // The client may be gone; the main loop sees that on its own write.
-                    let _ = reader_out.send(response(id, result).to_string());
+                    let _ = reader_out.send((response(id, result).to_string(), Some(Work::begin())));
                     continue;
                 }
             }
@@ -1107,8 +1249,11 @@ fn run_stdin_reader(
                 f.enqueue(&requests);
             }
             let ids = requests.into_iter().map(|mut r| r["id"].take()).collect();
+            // At work from here, while it waits its turn, to its reply flushed. Once the process
+            // has agreed to stop this doesn't return, and the message is not started.
+            let work = Work::begin();
             in_flight.fetch_add(1, Ordering::SeqCst);
-            if reader_tx.send(ServeEvent::Message(incoming, ids)).is_err() {
+            if reader_tx.send(ServeEvent::Message(incoming, ids, work)).is_err() {
                 break;
             }
         }
@@ -1147,6 +1292,7 @@ impl Server {
             notification_sink: None,
             pending_notifications: VecDeque::new(),
             step_log: None,
+            checkpoints: crate::conjure::CheckpointStore::default(),
             defer_remote_baseline: false,
             #[cfg(not(target_arch = "wasm32"))]
             remote_call_succeeded: false,
@@ -1244,12 +1390,12 @@ impl Server {
         let in_flight = AtomicUsize::new(0);
         let flight = Mutex::new(FlightState::new(self.inner.tools().listed));
         let side: Mutex<Option<Side>> = Mutex::new(self.side());
-        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (out_tx, out_rx) = mpsc::channel::<Outgoing>();
         let (tx, rx) = mpsc::channel::<ServeEvent>();
         let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
         self.inner.set_notifier(Some(Arc::new(move |msg: Value| {
             if let Ok(tx) = notify_tx.lock() {
-                let _ = tx.send(msg.to_string());
+                let _ = tx.send((msg.to_string(), None));
             }
         })));
         self.inner.tools().defer_remote_baseline = true;
@@ -1263,7 +1409,9 @@ impl Server {
             let writer = start_thread(&refuse, "mcp stdout writer", outer, move || -> std::io::Result<()> {
                 let _done = EventDoneGuard(&writer_tx, || ServeEvent::WriterClosed);
                 let mut output = output;
-                for line in out_rx {
+                // A reply's message stops counting as at work only once it is flushed (`_work`
+                // lives to the end of each turn).
+                for (line, _work) in out_rx {
                     output.write_all(line.as_bytes())?;
                     output.write_all(b"\n")?;
                     output.flush()?;
@@ -1310,12 +1458,12 @@ impl Server {
         let flight = Arc::new(Mutex::new(FlightState::new(self.inner.tools().listed)));
         let side: Arc<Mutex<Option<Side>>> = Arc::new(Mutex::new(self.side()));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let (out_tx, out_rx) = mpsc::channel::<Outgoing>();
         let (tx, rx) = mpsc::channel::<ServeEvent>();
         let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
         self.inner.set_notifier(Some(Arc::new(move |msg: Value| {
             if let Ok(tx) = notify_tx.lock() {
-                let _ = tx.send(msg.to_string());
+                let _ = tx.send((msg.to_string(), None));
             }
         })));
         self.inner.tools().defer_remote_baseline = true;
@@ -1327,7 +1475,9 @@ impl Server {
         let writer = match spawn_thread(&refuse, "mcp stdout writer", move || -> std::io::Result<()> {
             let _done = EventDoneGuard(&writer_tx, || ServeEvent::WriterClosed);
             let mut output = output;
-            for line in out_rx {
+            // A reply's message stops counting as at work only once it is flushed (`_work` lives
+            // to the end of each turn).
+            for (line, _work) in out_rx {
                 output.write_all(line.as_bytes())?;
                 output.write_all(b"\n")?;
                 output.flush()?;
@@ -1377,7 +1527,7 @@ impl Server {
         &mut self,
         rx: &mpsc::Receiver<ServeEvent>,
         tx: &mpsc::Sender<ServeEvent>,
-        out_tx: &mpsc::Sender<String>,
+        out_tx: &mpsc::Sender<Outgoing>,
         in_flight: &AtomicUsize,
         flight: &Mutex<FlightState>,
         side: &Mutex<Option<Side>>,
@@ -1386,7 +1536,7 @@ impl Server {
         let mut watch = WatchMode::Idle;
         let mut use_poll_timeout = self.sync_watch(&mut watch, tx, out_tx);
         let mut reader_closed = false;
-        while let Some((incoming, ids)) = self.next_serve_message(rx, tx, out_tx, &mut watch, &mut use_poll_timeout, &mut reader_closed) {
+        while let Some((incoming, ids, work)) = self.next_serve_message(rx, tx, out_tx, &mut watch, &mut use_poll_timeout, &mut reader_closed) {
             let listed = self.inner.tools().listed;
             let cancel_flag = flight.lock().ok().map(|mut f| f.start(ids, listed));
             self.inner.tools().cancel = cancel_flag;
@@ -1414,7 +1564,14 @@ impl Server {
                     watch = WatchMode::Idle;
                 }
             }
-            let sent = reply.is_none_or(|reply| out_tx.send(reply).is_ok()) && self.flush_notifications(out_tx);
+            // The message goes on counting as at work with its reply, to the writer's flush.
+            let sent = match reply {
+                Some(reply) => out_tx.send((reply, Some(work))).is_ok(),
+                None => {
+                    drop(work);
+                    true
+                }
+            } && self.flush_notifications(out_tx);
             in_flight.fetch_sub(1, Ordering::SeqCst);
             if !sent {
                 break;
@@ -1434,7 +1591,7 @@ impl Server {
         self.inner.tools().backend.side_channel().map(|r| r.addr().to_string())
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn sync_watch(&mut self, watch: &mut WatchMode, event_tx: &mpsc::Sender<ServeEvent>, out_tx: &mpsc::Sender<String>) -> bool {
+    fn sync_watch(&mut self, watch: &mut WatchMode, event_tx: &mpsc::Sender<ServeEvent>, out_tx: &mpsc::Sender<Outgoing>) -> bool {
         let want = {
             let agent = self.inner.tools();
             !agent.backend.in_process() && agent.notifications_active()
@@ -1486,11 +1643,11 @@ impl Server {
         &mut self,
         rx: &mpsc::Receiver<ServeEvent>,
         event_tx: &mpsc::Sender<ServeEvent>,
-        out_tx: &mpsc::Sender<String>,
+        out_tx: &mpsc::Sender<Outgoing>,
         watch: &mut WatchMode,
         use_poll_timeout: &mut bool,
         reader_closed: &mut bool,
-    ) -> Option<(Incoming, Vec<Value>)> {
+    ) -> Option<(Incoming, Vec<Value>, Work)> {
         loop {
             let item = if *use_poll_timeout {
                 match rx.recv_timeout(self.poll_interval) {
@@ -1511,7 +1668,7 @@ impl Server {
                 }
             };
             match item {
-                ServeEvent::Message(incoming, ids) => return Some((incoming, ids)),
+                ServeEvent::Message(incoming, ids, work) => return Some((incoming, ids, work)),
                 ServeEvent::ReaderClosed => {
                     *reader_closed = true;
                     return None;
@@ -1530,7 +1687,7 @@ impl Server {
         &mut self,
         watch: &mut WatchMode,
         event_tx: &mpsc::Sender<ServeEvent>,
-        out_tx: &mpsc::Sender<String>,
+        out_tx: &mpsc::Sender<Outgoing>,
         use_poll_timeout: &mut bool,
     ) {
         let backoff = FAILED_POLL_BACKOFF.min(self.poll_interval.saturating_mul(10));
@@ -1546,7 +1703,13 @@ impl Server {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn handle_external_change(&mut self, ev: ChangeEvent, watch: &mut WatchMode, out_tx: &mpsc::Sender<String>, use_poll_timeout: &mut bool) -> bool {
+    fn handle_external_change(
+        &mut self,
+        ev: ChangeEvent,
+        watch: &mut WatchMode,
+        out_tx: &mpsc::Sender<Outgoing>,
+        use_poll_timeout: &mut bool,
+    ) -> bool {
         match ev {
             ChangeEvent::Changed(state) => {
                 if self.inner.tools().notifications_active() {
@@ -1584,9 +1747,9 @@ impl Server {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn flush_notifications(&mut self, out_tx: &mpsc::Sender<String>) -> bool {
+    fn flush_notifications(&mut self, out_tx: &mpsc::Sender<Outgoing>) -> bool {
         for note in self.inner.take_notifications() {
-            if out_tx.send(note.to_string()).is_err() {
+            if out_tx.send((note.to_string(), None)).is_err() {
                 return false;
             }
         }
