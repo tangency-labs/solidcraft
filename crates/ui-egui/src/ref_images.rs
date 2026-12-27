@@ -29,6 +29,9 @@ struct Cached {
     /// otherwise (another open document's, or one saved before orientations were).
     orientation: u8,
     decoded: Option<Decoded>,
+    /// Decode error waiting to be reported once to the user via [`report_decode_errors`].
+    error: Option<String>,
+    reported: bool,
 }
 
 thread_local! {
@@ -81,8 +84,10 @@ fn bounded_decoder<'a>(bytes: &'a [u8], allowed: &[image::ImageFormat]) -> Resul
     if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || u64::from(w).saturating_mul(u64::from(h)) > MAX_IMAGE_PIXELS {
         return Err(format!("image dimensions {w}x{h} exceed the decode limit"));
     }
-    if decoder.total_bytes() > MAX_IMAGE_ALLOC {
-        return Err(format!("decoded image size {} bytes exceeds the decode limit", decoder.total_bytes()));
+    let extra_rgba = if decoder.color_type() == image::ColorType::Rgba8 { 0 } else { u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) };
+    let working_bytes = decoder.total_bytes().saturating_add(extra_rgba);
+    if working_bytes > MAX_IMAGE_ALLOC {
+        return Err(format!("decoded image working set {working_bytes} bytes exceeds the decode limit"));
     }
     Ok(decoder)
 }
@@ -100,8 +105,13 @@ pub(crate) fn decode_bounded_upright(bytes: &[u8], allowed: &[image::ImageFormat
 
 // Codec features are unified across crates. Enabling bounded HDR preparation must
 // not route HDR through this synchronous whole-image canvas decoder.
+pub(crate) fn decode_reference_checked(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    decode_bounded(bytes, &[image::ImageFormat::Png, image::ImageFormat::Jpeg])
+}
+
+#[cfg(test)]
 fn decode_reference(bytes: &[u8]) -> Option<image::DynamicImage> {
-    decode_bounded(bytes, &[image::ImageFormat::Png, image::ImageFormat::Jpeg]).ok()
+    decode_reference_checked(bytes).ok()
 }
 
 /// `c`'s picture decoded and turned by its orientation (#19112), at most `MAX_SIDE` on a side.
@@ -114,19 +124,46 @@ fn pixels(c: &Canvas) -> Option<Decoded> {
         {
             return cached.decoded.clone();
         }
-        let d = decode_reference(c.bytes()).map(|mut i| {
-            solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
-            let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
-            let rgba = i.to_rgba8();
-            let v = VERSION.with(|v| {
-                v.set(v.get() + 1);
-                v.get()
-            });
-            (v, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))
-        });
-        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, decoded: d.clone() });
+        let (d, error) = match decode_reference_checked(c.bytes()) {
+            Ok(mut i) => {
+                solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
+                let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
+                let rgba = i.to_rgba8();
+                let v = VERSION.with(|v| {
+                    v.set(v.get() + 1);
+                    v.get()
+                });
+                (Some((v, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))), None)
+            }
+            Err(e) => {
+                let label = if c.name.trim().is_empty() { format!("Canvas {}", c.id) } else { format!("Canvas '{}'", c.name) };
+                (None, Some(format!("{label}: {e}")))
+            }
+        };
+        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, decoded: d.clone(), error, reported: false });
         d
     })
+}
+
+/// Push any newly cached canvas decode failures to the user-visible message log once each.
+pub(crate) fn report_decode_errors(app: &mut SolveApp) {
+    let errors: Vec<String> = PIXELS.with(|m| {
+        let mut m = m.borrow_mut();
+        m.values_mut()
+            .filter_map(|cached| {
+                if cached.reported {
+                    return None;
+                }
+                let err = cached.error.clone()?;
+                cached.reported = true;
+                Some(err)
+            })
+            .collect()
+    });
+    let now = crate::now_ms();
+    for err in errors {
+        app.messages.push(&err, true, now);
+    }
 }
 
 fn forget_removed(app: &SolveApp) {
@@ -978,26 +1015,50 @@ mod codec_tests {
             }
             !crc
         };
-        let png_with_dims = |w: u32, h: u32| -> Vec<u8> {
+        let png_with_header = |w: u32, h: u32, bit_depth: u8, color_type: u8| -> Vec<u8> {
             let mut out = png.clone();
             out[16..20].copy_from_slice(&w.to_be_bytes());
             out[20..24].copy_from_slice(&h.to_be_bytes());
+            out[24] = bit_depth;
+            out[25] = color_type;
             let crc = crc32(&out[12..29]);
             out[29..33].copy_from_slice(&crc.to_be_bytes());
             out
         };
-        let bomb_dim = png_with_dims(20_000, 20_000);
-        let bomb_pixels = png_with_dims(10_000, 10_000);
+        let bomb_dim = png_with_header(20_000, 20_000, 8, 6);
+        let bomb_pixels = png_with_header(10_000, 10_000, 8, 6);
+        // Allowed 40 MP 16-bit RGB PNG: raw decode is 240 MB (< 256 MiB), but RGBA8 conversion adds 160 MB.
+        let bomb_rgba_working_set = png_with_header(8_000, 5_000, 16, 2);
 
-        // Oversized header bombs hit the dimension/pixel limits (not CRC errors), and HDR hits format allowlist.
-        for (bad, must_contain) in [(&bomb_dim[..], "limit"), (&bomb_pixels[..], "exceed the decode limit"), (&hdr[..], "unsupported image format")] {
-            assert!(super::decode_reference(bad).is_none());
-            assert!(crate::review_pins::decode_review_thumb(bad).is_none());
+        // Oversized header bombs hit the dimension/pixel/working-set limits (not CRC errors), and HDR hits format allowlist.
+        for (bad, must_contain) in [
+            (&bomb_dim[..], "limit"),
+            (&bomb_pixels[..], "exceed the decode limit"),
+            (&bomb_rgba_working_set[..], "exceeds the decode limit"),
+            (&hdr[..], "unsupported image format"),
+        ] {
+            let ref_err = super::decode_reference_checked(bad).unwrap_err();
+            let thumb_err = crate::review_pins::decode_review_thumb_checked(bad).unwrap_err();
             let mips_err = crate::plugin_shaders::mips(bad, 64).unwrap_err();
             let bg_err = crate::gpu::decode_background(bad, 64).unwrap_err();
-            assert!(mips_err.to_ascii_lowercase().contains(must_contain) && !mips_err.contains("CRC"), "{mips_err}");
-            assert!(bg_err.to_ascii_lowercase().contains(must_contain) && !bg_err.contains("CRC"), "{bg_err}");
+            for err in [ref_err, thumb_err, mips_err, bg_err] {
+                assert!(err.to_ascii_lowercase().contains(must_contain) && !err.contains("CRC"), "{err}");
+            }
         }
+
+        // Canvas decode failures are reported once to app.messages instead of being hidden silently.
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("canvas.insert", serde_json::json!({"path": crate::scenario::image_file(&png)})).unwrap();
+        let mut oversized = h.app.session.doc.canvases[0].clone();
+        oversized.name = "BigRef".into();
+        oversized.data = bomb_pixels.clone().into();
+        h.app.messages.clear();
+        assert!(super::pixels(&oversized).is_none());
+        super::report_decode_errors(&mut h.app);
+        super::report_decode_errors(&mut h.app);
+        let reported: Vec<_> = h.app.messages.iter().filter(|m| m.error && m.text.contains("BigRef")).collect();
+        assert_eq!(reported.len(), 1, "decode error must be surfaced once: {reported:?}");
+        assert!(reported[0].text.contains("exceed the decode limit"), "{reported:?}");
 
         // Valid 2x2 PNG succeeds on all 4 decoders.
         assert_eq!(super::decode_reference(&png).unwrap().width(), 2);
