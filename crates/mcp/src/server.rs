@@ -163,7 +163,7 @@ const TAB_TURNING_COMMANDS: &[&str] = &[
 
 /// Whether command `id` (resolved as the engine resolves it) with `params` turns the app to another
 /// design tab: one of [`TAB_TURNING_COMMANDS`], or `document.close` told which tab to show next.
-fn turns_tab_command(id: Option<&str>, params: Option<&Value>) -> bool {
+pub(crate) fn turns_tab_command(id: Option<&str>, params: Option<&Value>) -> bool {
     let Some(id) = id.and_then(solidcraft_engine::normalize_command_id) else {
         return false;
     };
@@ -216,7 +216,7 @@ fn with_own_document(name: &str, args: &Value, own: Option<&str>) -> Option<Valu
 }
 
 /// The start of the app's error when no open tab matches a call's `document`.
-const NO_TAB_MATCHES: &str = "no open design matches `document`";
+pub(crate) const NO_TAB_MATCHES: &str = "no open design matches `document`";
 
 /// Tell a call that named no `document` why it was refused, when `own_args` gave it this client's
 /// own tab and the app found that tab closed.

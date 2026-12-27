@@ -1346,7 +1346,47 @@ pub fn call_tool_with(b: &mut dyn Backend, name: &str, args: &Value, opts: Optio
 /// [`Backend`] wrapper injecting a `document` tab selector into design/view control requests.
 struct DocumentScopedBackend<'a> {
     inner: &'a mut dyn Backend,
-    document: Value,
+    /// The tab each request names. `None` once a [kept](Self::keeping) call turned to another tab:
+    /// what follows acts on that one.
+    document: Option<Value>,
+    /// The client named no tab: the call keeps to the design it began on, but its own commands may
+    /// still turn to another.
+    kept: bool,
+}
+
+impl<'a> DocumentScopedBackend<'a> {
+    /// Keep a call of several requests to `design`, which the app showed when it began
+    /// ([`shown_design`]): a person who turns to another tab meanwhile does not send the later
+    /// steps, or the way back, to the design shown there (#42039).
+    fn keeping(inner: &'a mut dyn Backend, design: String) -> Self {
+        DocumentScopedBackend { inner, document: Some(Value::String(design)), kept: true }
+    }
+
+    /// Give up the tab when command `id` turns to another one itself.
+    fn turn_with(&mut self, id: &str, params: Option<&Value>) {
+        if self.kept && (crate::server::turns_tab_command(Some(id), params) || command_turns_tab(id, params)) {
+            self.document = None;
+        }
+    }
+
+    fn name_document(&self, params: &mut Value) {
+        if let (Some(o), Some(document)) = (params.as_object_mut(), &self.document) {
+            o.entry("document").or_insert_with(|| document.clone());
+        }
+    }
+}
+
+/// The design the app shows, for a call that takes several requests and named no `document`
+/// ([`DocumentScopedBackend::keeping`]). `None` keeps the call as it is: the commands run in this
+/// process, the app does not list its designs, or two tabs hold designs of the same id.
+fn shown_design(b: &mut dyn Backend, args: &Map<String, Value>) -> Option<String> {
+    if b.in_process() || args.get("document").is_some_and(|d| !d.is_null()) {
+        return None;
+    }
+    let list = exec(b, "document.list", json!({})).ok()?;
+    let shown = list["active_document_id"].as_str()?;
+    let tabs = list["documents"].as_array()?.iter().filter(|d| d["document_id"] == shown).count();
+    (tabs == 1).then(|| shown.to_owned())
 }
 
 impl Backend for DocumentScopedBackend<'_> {
@@ -1365,17 +1405,22 @@ impl Backend for DocumentScopedBackend<'_> {
                 | "ui.view"
                 | "ui.help"
                 | "mcp.options"
-        ) && let Some(o) = params.as_object_mut()
-        {
-            o.entry("document").or_insert_with(|| self.document.clone());
+        ) {
+            if let Some(id) = params.get("command").and_then(Value::as_str) {
+                self.turn_with(id, params.get("params"));
+            }
+            self.name_document(&mut params);
         }
         self.inner.call(method, params)
     }
 
     fn call_batch(&mut self, mut params: Value) -> Result<Value, crate::backend::BatchCallError> {
-        if let Some(o) = params.as_object_mut() {
-            o.entry("document").or_insert_with(|| self.document.clone());
+        for step in params["commands"].as_array().into_iter().flatten() {
+            if let Some(id) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {
+                self.turn_with(id, step.get("params"));
+            }
         }
+        self.name_document(&mut params);
         self.inner.call_batch(params)
     }
 
@@ -1436,8 +1481,12 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.set_cancel_flag(cancel);
     }
 
+    // Asked with the tab named: the inner backend would answer for the design shown (#42039).
     fn design_state(&mut self) -> Option<crate::backend::DesignState> {
-        self.inner.design_state()
+        if self.document.is_none() || self.in_process() {
+            return self.inner.design_state();
+        }
+        crate::backend::DesignState::from_revision_reply(&self.call("document.revision", json!({})).ok()?)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1450,7 +1499,11 @@ impl Backend for DocumentScopedBackend<'_> {
     }
 
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        self.inner.take_internal_checkpoint()
+        if self.document.is_none() || self.in_process() {
+            return self.inner.take_internal_checkpoint();
+        }
+        let taken = exec(self, "edit.checkpoint", json!({"internal": true})).ok()?;
+        taken["checkpoint"].as_u64()
     }
 
     fn save_camera(&mut self) -> Option<Value> {
@@ -1503,8 +1556,16 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
             );
         }
         let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
-        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
+        let mut scoped = DocumentScopedBackend { inner: target, document: Some(doc.clone()), kept: false };
         return with_lost_projection_hint(call_tool_inner(&mut scoped, name, args, a, opts, ctx));
+    }
+    // These take a checkpoint, run more requests and go back; `batch` keeps to its design itself,
+    // as only some of its runs need to.
+    if matches!(name, "run_script" | "check_parameters" | "cross_section" | "finalize_part")
+        && let Some(design) = shown_design(b, a)
+    {
+        let mut kept = DocumentScopedBackend::keeping(b, design);
+        return with_lost_projection_hint(call_tool_inner(&mut kept, name, args, a, opts, ctx));
     }
     with_lost_projection_hint(call_tool_inner(b, name, args, a, opts, ctx))
 }
@@ -3626,9 +3687,11 @@ fn finish_dry_run(
             reply["dry_run"] = json!(true);
             reply["rolled_back"] = json!(false);
             reply["restore_error"] = json!(restore_error);
-            reply["note"] = json!(
-                "THE DESIGN MAY STILL HOLD THE SIMULATED CHANGES: the dry-run checkpoint could not be restored. Inspect the design and undo before saving."
-            );
+            if restore_error != own_steps::CLOSED {
+                reply["note"] = json!(
+                    "THE DESIGN MAY STILL HOLD THE SIMULATED CHANGES: the dry-run checkpoint could not be restored. Inspect the design and undo before saving."
+                );
+            }
             BatchOutcome { reply, is_error: true, expectation: None }
         }
     }
@@ -4010,6 +4073,14 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
+    let mut kept;
+    let b = match dry_run.then(|| shown_design(b, a)).flatten() {
+        Some(design) => {
+            kept = DocumentScopedBackend::keeping(b, design);
+            &mut kept as &mut dyn Backend
+        }
+        None => b,
+    };
     // What the steps leave, for a rollback that takes back no one else's change.
     let mut own = OwnSteps::default();
     let dry_checkpoint = if dry_run {
@@ -4150,7 +4221,18 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
-    // From here the steps go one by one, so someone else can change the design between them.
+    // From here the steps go one by one, so someone else can change the design between them. They
+    // can turn to another tab too (a dry run keeps to its design since its checkpoint). Steps that
+    // turn to one themselves run where they turn to.
+    let turns = steps.iter().filter_map(batch_step_command).any(|(id, params)| command_turns_tab(id, Some(&params)));
+    let mut kept;
+    let b = match (!dry_run && !turns).then(|| shown_design(b, a)).flatten() {
+        Some(design) => {
+            kept = DocumentScopedBackend::keeping(b, design);
+            &mut kept as &mut dyn Backend
+        }
+        None => b,
+    };
     let start = if dry_checkpoint.is_none() && rollback {
         let (start, from) = Undo::begin(b);
         own = from;
@@ -4752,6 +4834,10 @@ fn check_parameters(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) 
                 Err(e) => json!({"error": e}),
             };
             reply["restored"] = json!(false);
+            if restore_error.contains(crate::server::NO_TAB_MATCHES) {
+                reply["restore_error"] = json!(own_steps::CLOSED);
+                return text_result(&reply, true, opts);
+            }
             reply["restore_error"] = json!(restore_error);
             reply["note"] = json!(
                 "THE DESIGN STILL HOLDS THE TRIED VALUES: the checkpoint could not be restored. Set them back with set_parameter (or undo) before saving"

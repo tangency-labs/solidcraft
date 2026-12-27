@@ -22,6 +22,11 @@ const REFUSED: &str = "the design also changed outside these steps while they ra
 const UNSURE: &str = "the app did not confirm that the design went back, and it may have: inspect it before undoing anything or sending \
      the steps again";
 
+/// The design the steps ran in is closed: there is nothing to go back in, and no other design is
+/// touched.
+pub(crate) const CLOSED: &str = "the design these steps ran in was closed before they were done, so there is nothing to go back in; no other \
+     open design was changed";
+
 /// The design as the call's own steps leave it.
 #[derive(Default)]
 pub(crate) struct OwnSteps {
@@ -73,6 +78,7 @@ impl OwnSteps {
         // The app compares once more in the restore itself, so no edit fits in between.
         match crate::tools::restore(b, id, self.left) {
             Ok(_) => Ok(()),
+            Err(e) if e.contains(crate::server::NO_TAB_MATCHES) => Err(CLOSED.to_owned()),
             Err(e) if matches!(b.last_revisions(), Revisions::Said { before: None, .. }) => Err(format!("{UNSURE} ({e})")),
             Err(e) if b.last_revisions() == Revisions::NoReply && !b.in_process() => Err(format!("{UNSURE} ({e})")),
             Err(e) if e.contains("external edit detected") => Err(REFUSED.to_owned()),
@@ -82,7 +88,7 @@ impl OwnSteps {
 }
 
 /// Whether [`OwnSteps::go_back`] gave this error for the reply's `rollback_refused`: somebody else
-/// changed the design, or it is not known whether it went back.
+/// changed the design, it is closed, or it is not known whether it went back.
 pub(crate) fn explained(error: &str) -> bool {
-    error == REFUSED || error.starts_with(UNSURE)
+    error == REFUSED || error == CLOSED || error.starts_with(UNSURE)
 }
