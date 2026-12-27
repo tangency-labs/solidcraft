@@ -7443,6 +7443,101 @@ fn a_body_named_with_the_history_rolled_back_skips_the_names_of_later_bodies() {
     assert!((volume(&reopened, "B") - before).abs() < 1e-6);
 }
 
+/// A body `name` of 15 x 10 x 4 mm, 600 mm3, at `x`: 0.774 g in the default material (1.29 g/cm3),
+/// 4.71 g in Steel (7.85 g/cm3).
+fn small_box(s: &mut Session, name: &str, x: f64) -> Value {
+    let size = json!({"length": 15, "width": 10, "height": 4, "corner": [x, 0, 0], "operation": "new", "body_name": name});
+    run(s, "solid.box", size)
+}
+
+/// The material and the mass `inspect.measure` gives body `name`.
+fn weighed(s: &mut Session, name: &str) -> (String, f64) {
+    let r = run(s, "inspect.measure", json!({}));
+    let body = r["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("no {name}: {r}"));
+    (body["material"].as_str().unwrap().to_string(), body["mass_g"].as_f64().unwrap())
+}
+
+/// Steel, and left out of the mass.
+fn steel_without_mass(s: &mut Session, name: &str) {
+    run(s, "material.assign", json!({"bodies": [name], "material": "Steel"}));
+    run(s, "body.mass", json!({"body": name, "include": false}));
+}
+
+/// A body that a Remove or a Combine took keeps its material and its mass setting, as it comes
+/// back when that feature goes. A new body given its name is numbered instead of starting in that
+/// material without mass (#41597), in a saved design opened again too.
+#[test]
+fn a_new_body_does_not_start_in_the_material_of_a_removed_or_combined_body() {
+    for used_up in [false, true] {
+        let mut s = Session::default();
+        small_box(&mut s, "Base", 0.0);
+        small_box(&mut s, "Spacer", 10.0);
+        steel_without_mass(&mut s, "Spacer");
+        let gone = if used_up {
+            run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Spacer"], "operation": "join"}))
+        } else {
+            run(&mut s, "solid.remove", json!({"bodies": ["Spacer"]}))
+        };
+        assert_eq!(gone["removed_bodies"], json!(["Spacer"]), "{gone}");
+        let mut opened = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
+        opened.refresh();
+        for s in [&mut s, &mut opened] {
+            let made = small_box(s, "Spacer", 60.0);
+            assert_eq!(made["created_bodies"], json!(["Spacer (2)"]), "used up {used_up}: {made}");
+            let (material, mass) = weighed(s, "Spacer (2)");
+            assert!(material == "Default" && (mass - 0.774).abs() < 1e-9, "used up {used_up}: {material}, {mass} g");
+            // The next one of that name goes on counting.
+            assert_eq!(small_box(s, "Spacer", 90.0)["created_bodies"], json!(["Spacer (3)"]));
+            // Without the feature that took it, the first body is back as it was.
+            run(s, "timeline.delete", json!({"feature": gone["feature"]}));
+            assert_eq!(weighed(s, "Spacer"), ("Steel".to_string(), 0.0), "used up {used_up}");
+            assert_eq!(weighed(s, "Spacer (2)").0, "Default", "used up {used_up}");
+        }
+    }
+}
+
+/// The name of a body that is gone is free where the design keeps nothing for it: a script that
+/// uses the name again gets it.
+#[test]
+fn a_new_body_takes_the_name_of_a_removed_body_with_no_settings() {
+    let mut s = Session::default();
+    small_box(&mut s, "Spacer", 0.0);
+    run(&mut s, "solid.remove", json!({"bodies": ["Spacer"]}));
+    assert_eq!(small_box(&mut s, "Spacer", 30.0)["created_bodies"], json!(["Spacer"]));
+    // One whose feature is deleted leaves nothing behind (#32941).
+    steel_without_mass(&mut s, "Spacer");
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.delete", json!({"feature": id}));
+    assert_eq!(small_box(&mut s, "Spacer", 30.0)["created_bodies"], json!(["Spacer"]));
+    assert_eq!(weighed(&mut s, "Spacer").0, "Default");
+}
+
+/// So do a pasted body, and one of an Extrude: both take the next number after a body that is
+/// there, and pass over the number of one that is gone and keeps its material (#41597).
+#[test]
+fn a_numbered_body_passes_over_the_name_of_a_removed_body_with_a_material() {
+    for paste in [true, false] {
+        let mut s = Session::default();
+        let first = small_box(&mut s, "Pad", 0.0)["feature"].clone();
+        small_box(&mut s, "Pad (2)", 30.0);
+        steel_without_mass(&mut s, "Pad (2)");
+        run(&mut s, "solid.remove", json!({"bodies": ["Pad (2)"]}));
+        if paste {
+            run(&mut s, "timeline.copy", json!({"features": [first]}));
+            run(&mut s, "timeline.paste", json!({"translate": [0, 50, 0]}));
+        } else {
+            let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [60, 0], "p1": [75, 10]}));
+            let extrude = json!({"sketch": sketch, "distance": 4, "operation": "new", "body_name": "Pad"});
+            run(&mut s, "solid.extrude", extrude);
+        }
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, ["Pad", "Pad (3)"], "paste {paste}");
+        let (material, mass) = weighed(&mut s, "Pad (3)");
+        assert!(material == "Default" && (mass - 0.774).abs() < 1e-9, "paste {paste}: {material}, {mass} g");
+    }
+}
+
 /// The design the `timeline.compute_all` tests evaluate ahead: a box of length `len` with a boss
 /// joined on it and a hole cut through both.
 fn compute_all_design() -> Session {

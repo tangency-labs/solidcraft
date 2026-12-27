@@ -236,13 +236,34 @@ impl AnchorPaste<'_> {
 /// later features that name it, and the body is renamed.
 pub(in crate::cmd) fn later_body_names(s: &Session) -> std::collections::BTreeSet<String> {
     let later = s.doc.marker.and_then(|marker| s.doc.features.get(marker..)).unwrap_or_default();
-    let mut names: std::collections::BTreeSet<String> = later.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names).cloned()).collect();
-    // A Frame Member keeps the names its lines' bodies are given with the feature's own settings.
-    for f in later {
-        if let FeatureKind::FrameMember { names: given, .. } = &f.kind {
-            names.extend(given.values().filter(|n| !n.is_empty()).cloned());
-        }
+    later.iter().flat_map(stored_body_names).cloned().collect()
+}
+
+/// The names `f` stores for the bodies it makes. A Frame Member keeps the names its lines' bodies
+/// are given with the feature's own settings.
+fn stored_body_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &String> {
+    let members = match &f.kind {
+        FeatureKind::FrameMember { names, .. } => Some(names.values().filter(|n| !n.is_empty())),
+        _ => None,
+    };
+    f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).chain(members.into_iter().flatten())
+}
+
+/// The names a new body can't be given: those of later bodies ([`later_body_names`]) and those of
+/// bodies a Remove or a Combine took that the design still keeps something for (#41597). Such a
+/// body is still made in the history and comes back with its material, its mass setting and the
+/// rest when the history is rolled back, so they stay under its name, and a new body of that name
+/// would start with them. A suppressed feature's names are left out: the alternatives of a
+/// configuration table share them on purpose.
+pub(in crate::cmd) fn taken_body_names(s: &Session) -> std::collections::BTreeSet<String> {
+    let mut names = later_body_names(s);
+    let recorded = s.doc.recorded_body_names();
+    if recorded.is_empty() {
+        return names;
     }
+    let state = s.model.state();
+    let earlier = s.doc.features.iter().take(s.doc.marker.unwrap_or(usize::MAX)).filter(|f| !f.suppressed);
+    names.extend(earlier.flat_map(stored_body_names).filter(|n| recorded.contains(n.as_str()) && state.body(n).is_none()).cloned());
     names
 }
 
@@ -356,7 +377,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut sketches: BTreeMap<u64, u64> = BTreeMap::new();
     let mut bodies: BTreeMap<String, String> = BTreeMap::new();
     let mut used: std::collections::BTreeSet<String> = s.model.state().bodies.iter().map(|body| body.name.clone()).collect();
-    used.extend(later_body_names(s));
+    used.extend(taken_body_names(s));
     let mut notices: Vec<String> = transfers.iter().map(|f| format!("{} is a body transfer and was not pasted", f.name)).collect();
     // The placement the copies are authored in: the one named, the active one (into the active
     // component, as before), else the target's only (or active) placement.

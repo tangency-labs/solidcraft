@@ -86,6 +86,34 @@ impl Document {
         self.browser_order.retain(|key, list| !key.ends_with("/bodies") || !list.is_empty());
     }
 
+    /// The names of the bodies the design records something for that a later body of that name would
+    /// take over: what [`Self::forget_bodies`] drops, but for the body's place in the browser, and
+    /// the component a body was moved to.
+    pub fn recorded_body_names(&self) -> BTreeSet<&str> {
+        use crate::config::Column;
+        let columns = self.configs.columns.iter().filter_map(|column| match column {
+            Column::Material(body) | Column::Appearance(body) => Some(body.as_str()),
+            Column::FaceAppearance(target) => Some(target.body.as_str()),
+            _ => None,
+        });
+        columns
+            .chain(self.body_offsets.keys().map(String::as_str))
+            .chain(self.body_components.keys().map(String::as_str))
+            .chain(self.materials.keys().map(String::as_str))
+            .chain(self.file_materials.keys().map(String::as_str))
+            .chain(self.appearances.bodies.keys().map(String::as_str))
+            .chain(self.appearances.faces.iter().map(|face| face.body.as_str()))
+            .chain(self.identification.bodies.keys().map(String::as_str))
+            .chain(self.collision_shapes.keys().map(String::as_str))
+            .chain(self.edgeless_bodies.iter().map(String::as_str))
+            .chain(self.triangle_edge_bodies.iter().map(String::as_str))
+            .chain(self.massless_bodies.iter().map(String::as_str))
+            .chain(self.body_masses.keys().map(String::as_str))
+            .chain(self.print_faces.keys().map(String::as_str))
+            .chain(self.plastic.assigned.keys().map(String::as_str))
+            .collect()
+    }
+
     fn drop_body_records(&mut self, gone: &BTreeSet<String>) {
         self.materials.retain(|name, _| !gone.contains(name));
         self.file_materials.retain(|name, _| !gone.contains(name));
