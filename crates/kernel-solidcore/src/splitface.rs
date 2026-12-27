@@ -2704,7 +2704,7 @@ mod tests {
                 let at = |z: f64| Vec2::new((3.0 + lean * z) / size, z / size);
                 let side = vec![Seg2::Line { a: at(-0.2), b: at(0.2) }];
                 let upright = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
-                let drawn = crate::revolve_sheet(&upright, &[side], Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, 360.0).unwrap();
+                let drawn = crate::revolve_sheet(&upright, &[side], Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, std::f64::consts::TAU).unwrap();
                 let wall =
                     crate::transform_matrix(&drawn, [[size, 0.0, 0.0, 0.0], [0.0, size, 0.0, 0.0], [0.0, 0.0, size, 0.0], [0.0, 0.0, 0.0, 1.0]])
                         .unwrap();
