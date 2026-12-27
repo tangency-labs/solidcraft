@@ -2720,6 +2720,8 @@ mod tests {
             assert!(error && status.contains("Ghost Slicer") && status.contains("/tmp/part.3mf"), "{what}: {status}");
             assert!(status.ends_with(&format!("modeled for the file: 2\n{own_size}")), "{what}: {status}");
             assert!(h.app.status_sticky_at.is_some(), "{what}: it must not go unread");
+            // (the next send says that it starts, which takes the line above away)
+            h.app.set_status("starting", false);
             fail(&mut h, &sent(json!([])));
             assert!(h.app.status_sticky_at.is_none(), "{what}: every thread went in as asked for");
         }

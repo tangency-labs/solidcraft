@@ -9000,7 +9000,7 @@ Shape { geometry Box { size 2 2 2 } }",
             run(
                 &mut s,
                 "solid.hole",
-                json!({"position": [20, 15, 12], "direction": [0, 0, -1], "diameter": 5, "depth": 30, "thread": "M6", "thread_depth": 20, "modeled": modeled, "name": "Tap"}),
+                json!({"position": [20, 15, 12], "direction": [0, 0, -1], "diameter": 5, "depth": 10, "thread": "M6", "thread_depth": 20, "modeled": modeled, "name": "Tap"}),
             );
             run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2}));
             let path = tmp.path().join(format!("scaled-{modeled}.stl"));
