@@ -1,0 +1,1 @@
+blend: rounds or chamfers of two edges in one line run on across the part above the slot between them, where each ended at the slot's wall and left a fin (#42010)

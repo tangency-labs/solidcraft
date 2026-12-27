@@ -1045,7 +1045,15 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   of E's edge with the wall, Q's own edge with the wall runs on past the rail, Q stands over E at
   that contact and not at the other, and nothing else of the part comes near. A top that falls
   away instead trims the fill without this. Constant radius or equal distances only.
-
+- **Convex blends of two edges in one line with a slot between them.** Each blend ends on the
+  slot's wall carried on, so a blend higher than the slot left the part's old corner standing
+  above it, a fin between the two. Where the two edges carry one prism (one line, the same two
+  planes, one size), the blends' section is cut once more from the middle of the one edge to the
+  middle of the other, after the blends: only the fin is left of the part there
+  (`blend/cut_across_slot.rs`, #42010). An edge nobody picked on the line between them keeps the
+  blends apart, and so do something that stands in the slot (an outside edge in there that bounds
+  neither edge's faces: a rib, a pin), a face of the part the line runs on over (the wall between
+  two windows) and a slot that is open past both contacts midway.
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,
   or a pillar's foot); the odd edge is chamfered with one of the pair. The two chamfers meet in

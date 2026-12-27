@@ -21,6 +21,7 @@ pub mod chamfer_side;
 pub mod consume;
 pub mod contact_crossings;
 pub use solidcore_kernel::blend::definition_check;
+pub mod cut_across_slot;
 pub mod edge_support;
 pub mod exact_round;
 pub mod feature_executive;

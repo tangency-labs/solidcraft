@@ -4,10 +4,13 @@
 //! ([`solidcore::blend::fill_past_flat`]), and [`join`] adds it to the chamfered body. The fill
 //! of a round or chamfer that lacks a piece under a face rising beside its end
 //! ([`solidcore::blend::fill_up_rise`], tangency-labs/solidcraft#41953) is completed the same way.
+//! What blends of two edges in one line leave above a slot between them
+//! ([`solidcore::blend::cut_across_slot`], tangency-labs/solidcraft#42010) is cut off likewise.
 //! This module holds the order of the steps; it computes no geometry of its own.
 
+use solidcore::blend::cut_across_slot::{self as across_slot, CutAcrossSlot};
 use solidcore::blend::fill_past_flat::{self as past_flat, FillPastFlat};
-use solidcore::blend::fill_up_rise::{self as up_rise, FillUpRise};
+use solidcore::blend::fill_up_rise::{self as up_rise, FillUpRise, SectionArc};
 use solidcore::{EdgeId, SolidError, Vec3};
 
 use super::{blend_expect, done, tag_step_end_faces, take_step_end_faces, BlendOptions, Blended};
@@ -17,13 +20,15 @@ use crate::session::with_body;
 use crate::sweep::{extrude, Curve, DraftCorner};
 use crate::{Body, BooleanOp, Error, PointClass, Result};
 
-/// What a blend's fill lacks.
+/// What a blend's fill lacks, or its cut leaves.
 #[derive(Debug, Clone)]
 pub(super) enum Lack {
     /// Past an earlier flat.
     PastFlat(FillPastFlat),
     /// Under a face that rises beside its end.
     UpRise(Box<FillUpRise>),
+    /// Left above a slot between two edges in one line.
+    AcrossSlot(Box<CutAcrossSlot>),
 }
 
 /// Which pieces [`plan`] looks for.
@@ -45,6 +50,7 @@ impl Lack {
         match self {
             Self::PastFlat(f) => (vec![f.on_floor, f.on_flat], f.inside),
             Self::UpRise(f) => (f.on_body.to_vec(), f.inside),
+            Self::AcrossSlot(f) => (f.on_blends.to_vec(), f.open),
         }
     }
 
@@ -53,6 +59,7 @@ impl Lack {
         match self {
             Self::PastFlat(f) => make_tetrahedron(f.corners.map(a3)).map(Some),
             Self::UpRise(f) => under_rise(f),
+            Self::AcrossSlot(f) => section_prism(f.section, f.arc, f.along, f.length).map(Some),
         }
     }
 }
@@ -64,15 +71,31 @@ fn a3(v: Vec3) -> [f64; 3] {
 /// The piece `f` measures: the blend's section along its edge, within the wedge between the
 /// end face's plane and the rising one's.
 fn under_rise(f: &FillUpRise) -> Result<Option<Body>> {
-    let prism = |sides: &[Curve], along: Vec3, length: f64| {
-        extrude(sides, a3(along), length, 0.0, DraftCorner::Curvature, true)
-    };
-    let line = |p: Vec3, q: Vec3| Curve::Line {
+    let blend = section_prism(f.section, f.arc, f.along, f.length)?;
+    let [p, q, r] = f.wedge;
+    let wedge = prism(&[line(p, q), line(q, r), line(r, p)], f.crease, f.width)?;
+    crate::boolean::boolean(blend, wedge, BooleanOp::Intersect)
+}
+
+fn line(p: Vec3, q: Vec3) -> Curve {
+    Curve::Line {
         start: a3(p),
         end: a3(q),
-    };
-    let [corner, one, two] = f.section;
-    let across = match f.arc {
+    }
+}
+
+fn prism(sides: &[Curve], along: Vec3, length: f64) -> Result<Body> {
+    extrude(sides, a3(along), length, 0.0, DraftCorner::Curvature, true)
+}
+
+/// The prism of a blend's section: its corner and contacts, and a round's arc between these.
+fn section_prism(
+    [corner, one, two]: [Vec3; 3],
+    arc: Option<SectionArc>,
+    along: Vec3,
+    length: f64,
+) -> Result<Body> {
+    let across = match arc {
         Some(arc) => Curve::Arc {
             center: a3(arc.centre),
             axis: a3(arc.axis),
@@ -83,11 +106,11 @@ fn under_rise(f: &FillUpRise) -> Result<Option<Body>> {
         },
         None => line(one, two),
     };
-    let section = [line(corner, one), across, line(two, corner)];
-    let blend = prism(&section, f.along, f.length)?;
-    let [p, q, r] = f.wedge;
-    let wedge = prism(&[line(p, q), line(q, r), line(r, p)], f.crease, f.width)?;
-    crate::boolean::boolean(blend, wedge, BooleanOp::Intersect)
+    prism(
+        &[line(corner, one), across, line(two, corner)],
+        along,
+        length,
+    )
 }
 
 /// The fills a blend's chamfers lack, and the copy of its body that the chamfers and the fills
@@ -194,6 +217,13 @@ fn plan_on_copy(
                     .into_iter()
                     .map(|f| Lack::UpRise(Box::new(f)))
                     .collect();
+                let fins = match across_slot::plan(k, b, &picked, each, round) {
+                    Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                        return Err(e);
+                    }
+                    planned => planned.unwrap_or_default(),
+                };
+                fills.extend(fins.into_iter().map(|f| Lack::AcrossSlot(Box::new(f))));
                 if sought == (Sought::Chamfers { mitred: true }) {
                     let flats = past_flat::plan(k, b, &picked, each)?;
                     fills.extend(flats.into_iter().map(Lack::PastFlat));
@@ -294,6 +324,7 @@ fn with_fill(body: &Body, fill: &Lack, options: BlendOptions) -> Result<Option<B
         let on = match fill {
             Lack::PastFlat(f) => past_flat::on_chamfers(b, f)?,
             Lack::UpRise(f) => up_rise::on_blend(k, b, f)?,
+            Lack::AcrossSlot(f) => across_slot::on_blend(k, b, f)?,
         };
         let faces = b.face_list().iter().enumerate();
         Ok(Ok::<_, Error>(
@@ -304,7 +335,11 @@ fn with_fill(body: &Body, fill: &Lack, options: BlendOptions) -> Result<Option<B
         ))
     })??;
     tag_step_end_faces(&piece, &carried_on)?;
-    let joined = boolean_with(body.copy()?, piece, BooleanOp::Union, options.contract)?;
+    let op = match fill {
+        Lack::AcrossSlot(_) => BooleanOp::Subtract,
+        _ => BooleanOp::Union,
+    };
+    let joined = boolean_with(body.copy()?, piece, op, options.contract)?;
     Ok(match joined {
         Some(joined) if joined.solid_count()? == body.solid_count()? => Some(joined),
         _ => None,

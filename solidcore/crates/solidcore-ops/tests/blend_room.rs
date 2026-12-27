@@ -6153,3 +6153,176 @@ fn a_round_of_an_inner_corner_stays_level_where_a_hole_opens_under_the_slope() {
     );
     assert!((added - want).abs() < 1e-6, "{added}, expected {want}");
 }
+
+/// A block 40 deep and 45 high on legs `high` high, each `(from, to)` in x, the block over all of
+/// them: the slots between the legs run through from front to back. The lower front edges of the
+/// legs lie in one line.
+fn block_on_legs(high: f64, legs: &[(f64, f64)]) -> Body {
+    let end = legs.last().unwrap().1;
+    let mut b = make_box([0.0, 0.0, 0.0], [end, 40.0, 45.0]).unwrap();
+    for pair in legs.windows(2) {
+        let (from, to) = (pair[0].1, pair[1].0);
+        let slot = make_box([from, -1.0, -1.0], [to - from, 42.0, 1.0 + high]).unwrap();
+        b = boolean::boolean(b, slot, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    b
+}
+
+/// The lower front edges of two legs in one line, rounded or chamfered together larger than the
+/// slot between the legs is high (#42010): the blend runs on across the block above the slot. It
+/// ended at the slot's walls carried on, with a fin of the block's old corner between them. With
+/// `u = r - high`, a round takes `r^2 (1 - pi / 4)` off square to a leg's edge, and above the slot
+/// `r u - (u sqrt(r^2 - u^2) + r^2 asin(u / r)) / 2` of that; a chamfer `r^2 / 2` and `u^2 / 2`.
+/// Nothing runs on where the blend stays below the slot's ceiling, where one leg is picked, or
+/// where a leg between two picked ones is not.
+#[allow(clippy::disallowed_methods)] // the expected volume, not ops geometry
+#[test]
+fn a_blend_of_two_edges_in_one_line_runs_on_across_the_block_above_a_slot() {
+    all_fixes();
+    let two = |gap: f64| vec![(0.0, 10.0), (10.0 + gap, 20.0 + gap)];
+    let three = vec![(0.0, 10.0), (12.0, 20.0), (23.0, 30.0)];
+    let mut wrong = Vec::new();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        for (high, r, legs, picks, across, turn) in [
+            (5.0, 10.0, two(1.0), vec![0, 1], 1.0, 0.0),
+            (5.0, 10.0, two(1.0), vec![1, 0], 1.0, 0.7),
+            (5.0, 10.0, two(10.0), vec![0, 1], 10.0, 0.0),
+            (5.0, 5.01, two(2.0), vec![0, 1], 2.0, 0.0),
+            (0.1, 10.0, two(0.01), vec![0, 1], 0.01, 0.0),
+            (5.0, 4.0, two(1.0), vec![0, 1], 0.0, 0.0),
+            (5.0, 10.0, two(1.0), vec![0], 0.0, 0.0),
+            (5.0, 10.0, three.clone(), vec![0, 1, 2], 5.0, 0.4),
+            (5.0, 10.0, three.clone(), vec![0, 1], 2.0, 0.0),
+            (5.0, 10.0, three.clone(), vec![0, 2], 0.0, 0.0),
+        ] {
+            let b = block_on_legs(high, &legs);
+            let edges: Vec<usize> = picks
+                .iter()
+                .map(|&i| {
+                    let (from, to) = legs[i];
+                    edge_at(&b, [f64::midpoint(from, to), 0.0, 0.0])
+                })
+                .collect();
+            turned(&b, turn);
+            let u: f64 = r - high;
+            let (whole, above) = if kind == Blend::Round {
+                (
+                    r * r * (1.0 - std::f64::consts::FRAC_PI_4),
+                    r * u - (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r)) / 2.0,
+                )
+            } else {
+                (r * r / 2.0, u * u / 2.0)
+            };
+            let along: f64 = picks.iter().map(|&i| legs[i].1 - legs[i].0).sum();
+            let want = whole * along + above * across;
+            let before = b.volume(1e-11).unwrap();
+            let case =
+                format!("{kind:?} {r}, {high} high, {legs:?}, picked {picks:?}, turned {turn}");
+            if let Err(e) = blend(&b, kind, &edges, &[r], &[], Corners::Filled) {
+                wrong.push(format!("{case}: refused, {e:?}"));
+                continue;
+            }
+            let report = b.check(CheckLevel::All).unwrap();
+            let took = before - b.volume(1e-11).unwrap();
+            let faces = b.to_record().unwrap().0.faces.len();
+            if !report.is_valid() || (took - want).abs() > 1e-6 {
+                wrong.push(format!(
+                    "{case}: took {took}, expected {want}, {faces} faces, valid {}",
+                    report.is_valid()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Two legs with a slot between them, their lower front edges rounded 10 together (#42010). The
+/// round runs on across the block above the slot also where the slot is not through to the back,
+/// and where the legs are each other's mirror image, so their edges point apart or towards each
+/// other. It ends at the slot's walls, as before, where something nobody picked stands in the
+/// slot: a rib or a pin up to its ceiling, or a pin that hangs from it.
+#[allow(clippy::disallowed_methods)] // the expected volume, not ops geometry
+#[test]
+fn a_round_across_a_slot_leaves_what_stands_in_it() {
+    all_fixes();
+    let join = |a: Body, b: Body| boolean::boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let legs = [(0.0, 10.0), (20.0, 30.0)];
+    let blind = {
+        let b = make_box([0.0, 0.0, 0.0], [30.0, 40.0, 45.0]).unwrap();
+        let slot = make_box([10.0, -1.0, -1.0], [10.0, 21.0, 6.0]).unwrap();
+        boolean::boolean(b, slot, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let mirrored = |from: f64, slot: f64| {
+        let half = || {
+            let b = make_box([from, 0.0, 0.0], [15.0, 40.0, 45.0]).unwrap();
+            let slot = make_box([slot, -1.0, -1.0], [5.0, 42.0, 6.0]).unwrap();
+            boolean::boolean(b, slot, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let other = half();
+        other
+            .transform(&[
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [30.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        join(half(), other)
+    };
+    let u: f64 = 5.0;
+    let above = 10.0 * u - (u * (100.0 - u * u).sqrt() + 100.0 * det::asin(u / 10.0)) / 2.0;
+    let whole = 100.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 20.0;
+    let mut wrong = Vec::new();
+    for (case, b, across) in [
+        ("not through to the back", blind, 10.0),
+        ("mirrored from the left", mirrored(0.0, 10.0), 10.0),
+        ("mirrored from the right", mirrored(15.0, 15.0), 10.0),
+        (
+            "a rib set back in it",
+            join(
+                block_on_legs(5.0, &legs),
+                make_box([14.0, 2.0, 0.0], [2.0, 38.0, 5.0]).unwrap(),
+            ),
+            0.0,
+        ),
+        (
+            "a pin through it",
+            join(
+                block_on_legs(5.0, &legs),
+                make_cylinder([15.0, 5.0, 0.0], 1.0, 6.0).unwrap(),
+            ),
+            0.0,
+        ),
+        (
+            "a pin that hangs in it",
+            join(
+                block_on_legs(5.0, &legs),
+                make_cylinder([15.0, 4.0, 2.5], 1.0, 6.0).unwrap(),
+            ),
+            0.0,
+        ),
+    ] {
+        let edges = [edge_at(&b, [5.0, 0.0, 0.0]), edge_at(&b, [25.0, 0.0, 0.0])];
+        let before = b.volume(1e-11).unwrap();
+        if let Err(e) = blend(&b, Blend::Round, &edges, &[10.0], &[], Corners::Filled) {
+            wrong.push(format!("{case}: refused, {e:?}"));
+            continue;
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        let took = before - b.volume(1e-11).unwrap();
+        let want = whole + above * across;
+        if !report.is_valid() || (took - want).abs() > 1e-6 {
+            wrong.push(format!(
+                "{case}: took {took}, expected {want}, valid {}",
+                report.is_valid()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

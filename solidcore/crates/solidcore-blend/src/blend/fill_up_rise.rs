@@ -22,6 +22,7 @@ use crate::math::det;
 use crate::query::api_queries::edge_closest_point;
 use crate::query::api_queries::{closest_on_faces, face_reach_box};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::query::face::p1::linear_face_surface_box;
 use crate::topology::{BrepId, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
@@ -76,9 +77,10 @@ pub struct FillUpRise {
     pub on_blend: Point3,
 }
 
-/// The section of a blend of a concave edge at its corner.
+/// The section of a blend of a straight edge between flat faces, at its corner: what a concave
+/// one fills and a convex one takes off.
 #[derive(Debug, Clone, Copy)]
-struct Section {
+pub(super) struct Section {
     corner: Point3,
     into: [Vec3; 2],
     /// From the corner to each contact.
@@ -89,7 +91,7 @@ struct Section {
 
 impl Section {
     /// The section at `corner` of the round of radius `size` in `w`, or of its equal chamfer.
-    fn of(w: &StraightWedge, corner: Point3, size: f64, round: bool) -> Option<Self> {
+    pub(super) fn of(w: &StraightWedge, corner: Point3, size: f64, round: bool) -> Option<Self> {
         let into = w.into;
         let [i0, i1] = into;
         let cos = i0.dot(i1);
@@ -112,7 +114,7 @@ impl Section {
     }
 
     /// A round's arc from its contact on side 0 to the one on side 1, `by` from the section.
-    fn arc(&self, by: Vec3) -> Option<SectionArc> {
+    pub(super) fn arc(&self, by: Vec3) -> Option<SectionArc> {
         let (radius, centre) = self.ball?;
         let [a, b] = self.into.map(|i| self.corner + i * self.leg - centre);
         let turn = a.cross(b);
@@ -124,6 +126,29 @@ impl Section {
             radius,
             end: det::atan2(sine, a.dot(b)),
         })
+    }
+
+    /// The corner.
+    pub(super) fn corner(&self) -> Point3 {
+        self.corner
+    }
+
+    /// The contacts with the two faces.
+    pub(super) fn contacts(&self) -> [Point3; 2] {
+        self.into.map(|i| self.corner + i * self.leg)
+    }
+
+    /// The middle of the blend's own face in the section.
+    pub(super) fn face_middle(&self) -> Point3 {
+        let [one, two] = self.contacts();
+        let middle = (one + two) * 0.5;
+        match self.ball {
+            Some((r, centre)) => {
+                let out = middle - centre;
+                centre + out * (r / out.length())
+            }
+            None => middle,
+        }
     }
 
     /// How deep the section is at `at` along its leg on side `side`, along its other leg.
@@ -473,8 +498,15 @@ fn stands_clear(
     let mut parts: Vec<(FaceId, [Point3; 4])> = Vec::new();
     for f in b.face_list().to_vec() {
         k.check_cancelled(OP)?;
-        if !own.contains(&f) && face_reach_box(k, b, f)?.min_distance_squared(&bounds) <= tol * tol
-        {
+        if own.contains(&f) {
+            continue;
+        }
+        let mut reach = face_reach_box(k, b, f)?;
+        // a face straight one way can bulge between its edges, out of the box they give
+        if let Some(surface) = linear_face_surface_box(k, b, f)? {
+            reach = reach.union(&surface);
+        }
+        if reach.min_distance_squared(&bounds) <= tol * tol {
             parts.push((f, corners));
         }
     }

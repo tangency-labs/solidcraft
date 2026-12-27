@@ -4226,7 +4226,7 @@ struct Obstacle {
 }
 
 #[derive(Clone, Copy)]
-enum Span {
+pub(super) enum Span {
     /// An uncertain straight edge must still limit a cut.
     Obstacle,
     /// Sharing a cut or proving an edge survived needs the whole curve.
@@ -4235,7 +4235,7 @@ enum Span {
 
 /// An edge on the line in increasing order of distance along it. A rib may
 /// rule the edge out as a [`straight_wedge`] without taking it off the line.
-fn line_span(
+pub(super) fn line_span(
     need: Span,
     k: &Kernel,
     b: &Brep,
@@ -4692,7 +4692,12 @@ impl ProtectedLine {
 
 /// Whether two wedges blended `d` carry one prism: their edges lie on one line (`apart` the
 /// lines' distance), between faces in the same two planes, at one size.
-fn one_prism([a, c]: [&StraightWedge; 2], d: [f64; 2], apart: f64, tolerance: f64) -> bool {
+pub(super) fn one_prism(
+    [a, c]: [&StraightWedge; 2],
+    d: [f64; 2],
+    apart: f64,
+    tolerance: f64,
+) -> bool {
     let same = |u: Vec3, v: Vec3| (u - v).length() <= ONE_PRISM_ANGLE;
     let [m, n] = [a.normals, c.normals];
     apart <= tolerance
