@@ -10262,6 +10262,97 @@ fn a_piece_keeps_its_last_shape_while_its_cutters_give_it_none() {
     assert_eq!(sk.points.iter().map(|p| &p.id).collect::<Vec<_>>(), whole.points.iter().map(|p| &p.id).collect::<Vec<_>>());
 }
 
+/// A driven dimension between the ends of a piece, and a line apart from it that is 5 mm longer than
+/// that by an expression. The line that cuts the piece moves to x = 12, where the piece's other end
+/// is held, so the piece goes back to the shape it had: the dimension measures that, and the line has
+/// its length by it. Moved to x = 100 the sketch doesn't solve, and the dimension is still the
+/// piece's.
+#[test]
+fn a_driven_dimension_measures_a_piece_that_was_put_back() {
+    let mut s = Session::default();
+    let rails = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rails"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-10, -60], [-10, 60]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (_, target) = s_station_projected(&mut s);
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Rails", "curve": "l1"}]}));
+    rail(&mut s, "right", 12.0);
+    run(&mut s, "sketch.trim", json!({"curve": "s1", "at": at_s(-20.0)}));
+    let piece = pieces_of(s.doc.sketch(target).unwrap(), "s1")[0].clone();
+    let r = run(&mut s, "sketch.trim", json!({"curve": piece, "at": at_s(20.0)}));
+    let piece = r["result"]["trimmed"].as_str().unwrap().to_string();
+    let ends = end_ids(s.doc.sketch(target).unwrap(), &piece);
+    run(&mut s, "sketch.dimension", json!({"entities": ends, "driven": true, "name": "gap"}));
+    run(&mut s, "sketch.line", json!({"points": [[50, 50], [80, 50]], "ids": ["aside"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["aside"], "value": "gap + 5 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let far = on_s(-10.0, 0.0).dist(on_s(12.0, 0.0));
+    let mut x = -10.0;
+    for (to, solves) in [(-10.0, true), (12.0, true), (100.0, false)] {
+        run(&mut s, "sketch.edit", json!({"sketch": rails}));
+        run(&mut s, "sketch.move", json!({"entities": ["l1"], "translate": [to - x, 0.0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        x = to;
+        assert_eq!(said(&s).is_empty(), to < 0.0, "{to}: {:?}", said(&s));
+        let sk = evaluated(&s, target);
+        assert_on_s(&sk, &piece, [-10.0, 12.0], 0.0, "as it was");
+        let gap = sk.driven_dimensions()[0].2.unwrap();
+        assert!((gap - far).abs() < 1e-5, "{to}: {gap}, not {far}");
+        if solves {
+            let [a, b] = end_ids(&sk, "aside").map(|id| sk.points[sk.point_index(&id).unwrap()].pos);
+            assert!((a.dist(b) - gap - 5.0).abs() < 1e-5, "{to}: {} for {gap}", a.dist(b));
+        }
+    }
+}
+
+/// A projected spline broken at its top, (0, 10), with the right piece trimmed at a projected line at
+/// x = 20. The line moves to x = 100, where nothing holds the piece's end, so the sketch doesn't
+/// solve and both pieces are as last solved. Then the spline changes on its left half, between
+/// ends of the left piece that are still on it: that piece keeps the shape it was solved with,
+/// as the right one does, until the sketch solves again.
+#[test]
+fn a_piece_that_was_put_back_does_not_follow_until_the_sketch_solves() {
+    let mut s = Session::default();
+    drawn_on_xy(&mut s, "Station", json!([[-30, 0], [-15, 9], [0, 10], [15, 9], [30, 0]]), false);
+    let rails = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rails"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[20, -60], [20, 60]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Rails", "curve": "l1"}]}));
+    run(&mut s, "sketch.break", json!({"curve": "s1", "points": [[0, 10]]}));
+    // The piece that lies on that side of the break, and its points.
+    let side = |sk: &solidcraft_sketch::Sketch, left: bool| {
+        let of = pieces_of(sk, "s1").into_iter().map(|id| (along_piece(sk, &id), id));
+        of.into_iter().find(|(at, _)| (at[16].x < 0.0) == left).unwrap()
+    };
+    let (at, right) = side(s.doc.sketch(target).unwrap(), false);
+    let off = at.iter().find(|p| p.x > 23.0 && p.x < 28.0).unwrap();
+    run(&mut s, "sketch.trim", json!({"curve": right, "at": [off.x, off.y]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let solved = evaluated(&s, target);
+    let shapes = [side(&solved, true), side(&solved, false)];
+    let kept = |s: &Session, what: &str| {
+        assert!(!said(s).is_empty(), "{what}: the sketch does not solve");
+        for (shape, id) in &shapes {
+            let miss = along_piece(&evaluated(s, target), id).iter().zip(shape).map(|(a, b)| a.dist(*b)).fold(0.0, f64::max);
+            assert!(miss < 1e-9, "{what}: {id} moved by {miss}");
+        }
+    };
+    let move_rail = |s: &mut Session, by: f64| {
+        run(s, "sketch.edit", json!({"sketch": rails}));
+        run(s, "sketch.move", json!({"entities": ["l1"], "translate": [by, 0.0]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    move_rail(&mut s, 80.0);
+    kept(&s, "the line moved away");
+    put_inner_point(&mut s, "Station", [-15.0, 20.0]);
+    kept(&s, "then the spline changed");
+    move_rail(&mut s, -80.0);
+    assert_eq!(said(&s), Vec::<String>::new());
+    let top = along_piece(&evaluated(&s, target), &shapes[0].1).iter().map(|p| p.y).fold(0.0, f64::max);
+    assert!(top > 19.0, "the left piece follows again: up to {top}");
+}
+
 /// Deleting each constraint of a piece in turn, and the line that cut it. Without the cutter's
 /// constraint, or the line, the end stays on the spline and drags along it. Without what holds an
 /// end on the spline, the piece is an ordinary spline, which the reply names. An end is never off
@@ -10796,6 +10887,46 @@ fn an_edit_names_the_pieces_that_the_changed_model_released() {
     assert!(r["sketch"].get("released").is_none(), "said once: {r}");
     let sk = s.doc.sketch(target).unwrap();
     assert!(sk.curves[sk.curve_index(&piece).unwrap()].cut_from.is_none());
+}
+
+/// The same piece of an ellipse that is a circle by now. Repair Link reads the changed model
+/// before the new source, here the same rim, and names the piece which that released. So does Update
+/// References, also where it reads the sketch twice, as the edge of a frozen projection is gone.
+#[test]
+fn repair_link_and_update_references_name_the_pieces_that_the_changed_model_released() {
+    for repair in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "60 deg"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": 40, "height": 10, "operation": "new_body"}));
+        let post = json!({"corner": [60, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "Post"});
+        run(&mut s, "solid.box", post);
+        let post = s.doc.features.last().unwrap().id;
+        run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": "X", "angle": "tilt", "name": "Tilted"}));
+        let target = run(&mut s, "sketch.create", json!({"plane": "Tilted", "name": "Target"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"edge": [20, 0, 10], "body": "Body1"}]}));
+        rail(&mut s, "cut", 0.0);
+        let r = run(&mut s, "sketch.trim", json!({"curve": "e1", "at": [20, 10.0 * 0.75_f64.sqrt()]}));
+        let piece = ids(&r["result"]["pieces"])[0].clone();
+        let link = s.doc.sketch(target).unwrap().links[0].id.clone();
+        let r = run(&mut s, "sketch.project", json!({"refs": [{"edge": [65, 0, 0], "body": "Post"}]}));
+        run(&mut s, "sketch.freeze_link", json!({"link": r["links"][0]["link"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "timeline.suppress", json!({"feature": post, "suppressed": true}));
+        run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "0 deg"}));
+        if repair {
+            run(&mut s, "sketch.edit", json!({"sketch": target}));
+            let r = run(&mut s, "sketch.repair_link", json!({"link": link, "ref": {"edge": [20, 0, 10], "body": "Body1"}}));
+            assert_eq!(r["released"], json!([piece]), "{r}");
+        } else {
+            let r = run(&mut s, "sketch.update_references", json!({"sketch": target, "reproject": true}));
+            let links = r["links"].as_array().unwrap();
+            assert!(links.iter().any(|l| l["status"] == "lost"), "the frozen one is gone: {r}");
+            let warned: Vec<&str> = links.iter().filter_map(|l| l["warnings"].as_array()).flatten().filter_map(Value::as_str).collect();
+            assert!(warned.iter().any(|w| w.contains("ordinary splines now") && w.contains(&piece)), "{r}");
+        }
+        let sk = s.doc.sketch(target).unwrap();
+        assert!(sk.curves[sk.curve_index(&piece).unwrap()].cut_from.is_none());
+    }
 }
 
 /// The curves the one Surface Extrude of `s` names, and the area it makes.

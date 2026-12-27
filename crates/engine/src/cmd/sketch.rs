@@ -689,10 +689,7 @@ impl EditSteps {
         // Pieces whose projected curve the model no longer gives go on as ordinary splines.
         let mut released = Vec::new();
         if !links_fresh {
-            let live = |sk: &Sketch, id: &String| sk.curve_index(id).is_some_and(|c| sk.cut_spline_source(c).is_some());
-            let pieces: Vec<String> = sk.cut_splines().into_iter().filter_map(|(c, _)| Some(sk.curves.get(c)?.id.clone())).collect();
-            super::sketch_project::refresh(s, doc, id, &mut sk);
-            released.extend(pieces.into_iter().filter(|piece| !live(&sk, piece)));
+            released.extend(super::sketch_project::refresh_releasing(s, doc, id, &mut sk));
         }
         if strict && let Some(shown) = shown_if_shrunk(s, doc, id, live_driven.as_ref(), &sk) {
             sk = shown;
@@ -817,8 +814,11 @@ impl EditSteps {
         // shape and the ends it had, also where a drag's own steps solved the sketch.
         if (rep.is_some() || met.is_some()) && rep.as_ref().is_none_or(SolveReport::keeps_orientation) {
             let still = sk.refresh_cut_pieces();
-            if let Some((_, found)) = &met {
-                sk.restore_met_pieces(found, &still);
+            if let Some((_, found)) = &met
+                && sk.restore_met_pieces(found, &still)
+                && let Some(wires) = rep.as_mut().and_then(|r| r.wires.as_mut())
+            {
+                *wires = sk.solve_wires_with(None, analysis != Analysis::StatusOnly);
             }
         }
         // What `sketch_store::write` checks too.

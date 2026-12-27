@@ -8,26 +8,29 @@
 use std::borrow::Cow;
 
 use super::{
-    bezier_point, check_knots, insert_knot, insert_to_multiplicity, invalid, segment, subdivide,
-    HPoint, SplineResult,
+    bezier_point, binomial, check_knots, find_span, insert_knot, insert_to_multiplicity, invalid,
+    segment, subdivide, HPoint, SplineResult,
 };
 use cad_geom::det::DetMath;
 use cad_geom::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
 
 /// How near a knot, as a share of the domain, an end of a part is that knot: a rounding of the
-/// place's search. A span this narrow has no shape of its own, and its control points would be
-/// blended with factors that have lost their digits.
+/// place's search. Only where the curve goes no farther than [`KNOT_REACH`] up to there: a span
+/// this narrow can still be a long way.
 const AT_KNOT: f64 = 1e-12;
+/// How far the curve goes at most between an end of a part and the knot it is taken for, as a share
+/// of how far its control points reach. A curve that runs evenly goes a thousandth of that.
+const KNOT_REACH: f64 = 1e-9;
 /// The shortest part, as a share of the domain.
 const SHORTEST: f64 = 1e-9;
-/// Halvings of a span before its places are refined by iteration: a pass of a curve that turns
-/// back over itself inside one span is found where the two passes are farther apart than
-/// 2^-HALVINGS of the span.
-const HALVINGS: usize = 6;
-/// With more pieces than this the halving stops, and they are refined as they are: a point as far
-/// from the whole of a long curve would have 2^HALVINGS of them for every span.
-const MOST_HALVED: usize = 1024;
+/// The share of a span below which a part of it is one place.
+const ONE_PLACE: f64 = 1.0 / (1_u64 << 50) as f64;
+/// Two places this near each other, as a share of a span, are one found from both sides of a joint.
+const SAME_PLACE: f64 = 1e-7;
+/// The most parts looked at for each span, on average. A span is halved at the places where the
+/// distance turns, of which it has fewer than three times its degree, 50 times each at the most.
+const MOST_PARTS: usize = 1 << 14;
 
 /// The domain `[knots[p], knots[n]]` of a clamped B-spline, or why it is not one.
 fn clamped_domain(p: usize, knots: &[f64], n: usize) -> SplineResult<(f64, f64)> {
@@ -408,6 +411,43 @@ pub fn padded(
     Ok((k, c))
 }
 
+/// Whether the curve goes no farther than [`KNOT_REACH`] between the parameters `u` and `v` of one
+/// span. With the control points `P` that shape the span, their weights `w` and the origin at a point
+/// `C` of the curve, its derivative there is `Σ N p (w' (P' − P) + (w' − w) (P − C)) / gap / w(u)`,
+/// over neighbours `P`, `P'` and the knots `gap` apart they are blended over. The `N` add up to one,
+/// `C` is among the `P`, and `w(u)` is at least the least weight.
+fn is_short(p: usize, knots: &[f64], ctrl: &[HPoint], u: f64, v: f64) -> bool {
+    let bound = || {
+        let first = find_span(knots, p, ctrl.len(), u.min(v))?.checked_sub(p)?;
+        let points = ctrl.get(first..=first + p)?;
+        let at: Vec<(Vec3, f64)> = points
+            .iter()
+            .map(|h| (h.w > 0.0).then(|| Some((h.project()?, h.w))).flatten())
+            .collect::<Option<_>>()?;
+        let (start, _) = *at.first()?;
+        let across = 2.0 * at.iter().map(|(q, _)| q.dist(start)).fold(0.0, f64::max);
+        let least = at.iter().map(|(_, w)| *w).fold(f64::INFINITY, f64::min);
+        let mut fastest = 0.0_f64;
+        for (j, pair) in at.windows(2).enumerate() {
+            let [(a, wa), (b, wb)] = pair else {
+                return None;
+            };
+            let gap = knots.get(first + j + p + 1)? - knots.get(first + j + 1)?;
+            fastest = fastest.max((wb * a.dist(*b) + (wb - wa).abs() * across) / gap);
+        }
+        Some(p as f64 * fastest / least * (u - v).abs())
+    };
+    let Some(origin) = ctrl.first().and_then(|h| h.project()) else {
+        return false;
+    };
+    let reach = ctrl
+        .iter()
+        .filter_map(|h| h.project())
+        .map(|q| q.dist(origin))
+        .fold(0.0, f64::max);
+    bound().is_some_and(|far| far <= KNOT_REACH * reach)
+}
+
 /// The part of a clamped curve from the parameter `from` to `to`, on `count` control points and
 /// the domain `[0, 1]`: the curve itself, exact up to rounding, run backwards where `to < from`.
 ///
@@ -424,13 +464,14 @@ pub fn part(
 ) -> SplineResult<(Vec<f64>, Vec<HPoint>)> {
     let (lo, hi) = clamped_domain(p, knots, ctrl.len())?;
     let near = AT_KNOT * (hi - lo);
+    let is_knot = |k: f64, u: f64| k == u || is_short(p, knots, ctrl, k, u);
     let on_knot = |u: f64| {
         let after = knots.partition_point(|k| *k < u);
         [after.checked_sub(1), Some(after)]
             .into_iter()
             .flatten()
             .filter_map(|i| knots.get(i).copied())
-            .filter(|k| (k - u).abs() <= near)
+            .filter(|k| (k - u).abs() <= near && is_knot(*k, u))
             .min_by(|a, b| (a - u).abs().total_cmp(&(b - u).abs()))
             .unwrap_or(u)
     };
@@ -470,52 +511,220 @@ pub fn part(
     Ok((k, c))
 }
 
-/// A Bézier piece's point and derivative at `x ∈ [0, 1]`: de Casteljau stopped at its last two
-/// points, and the quotient rule.
-fn place_and_velocity(ctrl: &[HPoint], x: f64) -> Option<(Vec3, Vec3)> {
-    let degree = ctrl.len().checked_sub(1)?;
-    let mut row = ctrl.to_vec();
-    while row.len() > 2 {
-        row = row
-            .windows(2)
-            .filter_map(|w| {
-                if let [a, b] = w {
-                    Some(*a * (1.0 - x) + *b * x)
-                } else {
-                    None
-                }
-            })
-            .collect();
+/// `h` as seen from `q`: the weighted way there.
+fn seen_from(h: HPoint, q: Vec3) -> HPoint {
+    let way = h.xyz() - q * h.w;
+    HPoint {
+        x: way.x,
+        y: way.y,
+        z: way.z,
+        w: h.w,
     }
-    let [a, b] = row.as_slice() else { return None };
-    let at = *a * (1.0 - x) + *b * x;
-    let slope = (*b - *a) * degree as f64;
-    let point = at.project()?;
-    let velocity = (slope.xyz() - point * slope.w) * (1.0 / at.w);
-    velocity.is_finite().then_some((point, velocity))
+}
+
+/// The Bernstein coefficients of the product of two polynomials given by theirs.
+fn product<T: Copy>(a: &[T], b: &[T], times: impl Fn(T, T) -> f64) -> Vec<f64> {
+    let row = |n: usize| -> Vec<f64> { (0..n).map(|k| binomial(n - 1, k)).collect() };
+    let (ra, rb) = (row(a.len()), row(b.len()));
+    let rows = row((a.len() + b.len()).saturating_sub(1));
+    let mut sums = vec![0.0; rows.len()];
+    for (i, (x, cx)) in a.iter().zip(&ra).enumerate() {
+        for (sum, (y, cy)) in sums.iter_mut().skip(i).zip(b.iter().zip(&rb)) {
+            *sum += cx * cy * times(*x, *y);
+        }
+    }
+    sums.iter().zip(&rows).map(|(sum, c)| sum / c).collect()
+}
+
+/// How the distance to a point goes along a part of a curve, from its start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Run {
+    /// It stays the same, as far as rounding tells.
+    Level,
+    Rises,
+    Falls,
+    /// It falls up to this share of the part and rises from there.
+    Dips(f64),
+    /// It rises and then falls.
+    Peaks,
+    /// It may turn more than once.
+    Unclear,
+}
+
+/// How the distance from the origin goes along the Bézier curve `c`, whose coordinates are off by
+/// `rounding` at most, times their weights.
+///
+/// With `B` the weighted coordinates and `w` the weight, the distance's square is `B·B / w²`, and its
+/// derivative has the sign of `w B·B' − w' B·B`. A polynomial has no more roots between 0 and 1 than
+/// its Bernstein coefficients have changes of sign, and as many less an even number: none tells that
+/// the distance runs one way, and one that it turns once.
+fn run_of(c: &[HPoint], rounding: f64) -> Run {
+    let way: Vec<Vec3> = c.iter().map(|h| h.xyz()).collect();
+    let weight: Vec<f64> = c.iter().map(|h| h.w).collect();
+    let steps = |w: &[HPoint]| {
+        if let [a, b] = w {
+            *b - *a
+        } else {
+            HPoint::ZERO
+        }
+    };
+    let on: Vec<HPoint> = c.windows(2).map(steps).collect();
+    let way_on: Vec<Vec3> = on.iter().map(|h| h.xyz()).collect();
+    let weight_on: Vec<f64> = on.iter().map(|h| h.w).collect();
+    let along = product(&way, &way_on, |a, b| a.dot(b));
+    let slope = if weight_on.iter().all(|w| *w == 0.0) {
+        along
+    } else {
+        let one = product(&weight, &along, |a, b| a * b);
+        let square = product(&way, &way, |a, b| a.dot(b));
+        let other = product(&weight_on, &square, |a, b| a * b);
+        one.iter().zip(&other).map(|(a, b)| a - b).collect()
+    };
+    let most = |v: &[f64]| v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    let longest = |v: &[Vec3]| v.iter().fold(0.0_f64, |m, x| m.max(x.len()));
+    // What `rounding` in the coordinates, and as much in the weights, makes of the coefficients.
+    let (far, step) = (longest(&way), longest(&way_on));
+    let weighted = if weight_on.iter().all(|w| *w == 0.0) {
+        1.0
+    } else {
+        most(&weight)
+    };
+    let off = rounding * (weighted * (12.0 * far + step) + 2.0 * most(&weight_on) * far);
+    let (mut first, mut last, mut turns) = (None::<bool>, None::<bool>, 0_usize);
+    for x in &slope {
+        let rises = if *x > off {
+            true
+        } else if *x < -off {
+            false
+        } else {
+            continue;
+        };
+        if last.is_some_and(|l| l != rises) {
+            turns += 1;
+        }
+        first = first.or(Some(rises));
+        last = Some(rises);
+    }
+    match (first, turns) {
+        (None, _) => Run::Level,
+        (Some(true), 0) => Run::Rises,
+        (Some(false), 0) => Run::Falls,
+        (Some(false), 1) => Run::Dips(turn_of(&slope)),
+        (Some(true), 1) => Run::Peaks,
+        _ => Run::Unclear,
+    }
+}
+
+/// Where the polynomial with these Bernstein coefficients, which has one root between 0 and 1 and is
+/// negative before it, has that root.
+fn turn_of(coefficients: &[f64]) -> f64 {
+    let value = |x: f64| {
+        let mut row = coefficients.to_vec();
+        while row.len() > 1 {
+            row = row
+                .windows(2)
+                .filter_map(|w| {
+                    if let [a, b] = w {
+                        Some(a * (1.0 - x) + b * x)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+        }
+        row.first().copied().unwrap_or(0.0)
+    };
+    let (mut a, mut b) = (0.0, 1.0);
+    loop {
+        let middle = 0.5 * (a + b);
+        if !(a < middle && middle < b) || b - a <= f64::EPSILON * 0.25 {
+            return middle;
+        }
+        let at = value(middle);
+        if at == 0.0 {
+            return middle;
+        }
+        if at > 0.0 {
+            b = middle;
+        } else {
+            a = middle;
+        }
+    }
+}
+
+/// A place on one of several spans in a row, and how far it is from the point it was sought for.
+#[derive(Clone, Copy, Debug)]
+struct Near {
+    span: usize,
+    /// Its share of the span.
+    share: f64,
+    off: f64,
+}
+
+/// The places where the distance to a point is least among those round them, of a curve walked
+/// from its start a part at a time.
+#[derive(Default)]
+struct Dips {
+    found: Vec<Near>,
+    /// Where the walk is, and the least place of the level or falling stretch that leads there:
+    /// `None` where the distance rises to there.
+    reached: Option<((usize, f64), Option<Near>)>,
+}
+
+impl Dips {
+    /// On over the part from `start` to `end`. Where the walk is elsewhere, what lies between is too
+    /// far off to matter.
+    fn walk(&mut self, run: Run, start: Near, end: Near, dip: Option<Near>) {
+        let before = match self.reached.take() {
+            Some((at, least)) if at == (start.span, start.share) => least,
+            elsewhere => {
+                self.found.extend(elsewhere.and_then(|(_, least)| least));
+                Some(start)
+            }
+        };
+        let least = match run {
+            Run::Falls => Some(end),
+            Run::Level | Run::Unclear => {
+                before.map(|known| if end.off < known.off { end } else { known })
+            }
+            Run::Rises | Run::Peaks => {
+                self.found.extend(before);
+                (run == Run::Peaks).then_some(end)
+            }
+            Run::Dips(_) => {
+                self.found.extend(dip);
+                None
+            }
+        };
+        let at = if end.share >= 1.0 {
+            (end.span + 1, 0.0)
+        } else {
+            (end.span, end.share)
+        };
+        self.reached = Some((at, least));
+    }
+
+    fn all(mut self) -> Vec<Near> {
+        self.found.extend(self.reached.and_then(|(_, least)| least));
+        self.found
+    }
 }
 
 /// The least distance from `q` to the box round a piece's control points, which holds the piece
 /// where its weights are positive.
 fn box_distance(ctrl: &[HPoint], q: Vec3) -> Option<f64> {
+    // As seen from `q`, with the rounding of the distances it is compared with.
     let (mut low, mut high) = (
         Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
         Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
     );
     for h in ctrl {
-        let p = (h.w > 0.0).then(|| h.project()).flatten()?;
+        let p = (h.w > 0.0).then(|| seen_from(*h, q).project()).flatten()?;
         low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z));
         high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z));
     }
-    let out = |x: f64, a: f64, b: f64| (a - x).max(x - b).max(0.0);
-    Some(
-        Vec3::new(
-            out(q.x, low.x, high.x),
-            out(q.y, low.y, high.y),
-            out(q.z, low.z, high.z),
-        )
-        .len(),
-    )
+    let out = |a: f64, b: f64| a.max(-b).max(0.0);
+    Some(Vec3::new(out(low.x, high.x), out(low.y, high.y), out(low.z, high.z)).len())
 }
 
 /// The parameters of the places of a clamped curve nearest `q`, as [`CurveSpans::places`] finds them.
@@ -568,12 +777,13 @@ impl CurveSpans {
 
     /// The parameters of the places of the curve nearest `q`, increasing: the nearest one, and
     /// every other place where the curve passes `q` no more than `within` farther off (where it
-    /// crosses itself, or a closed curve's start and end). The spans are halved while a box round
-    /// their control points may hold such a place, so none is missed for a poor start, and each is
-    /// then refined to where the curve runs square to the way to `q`.
+    /// crosses itself, or a closed curve's start and end). A place is where the distance is least
+    /// among those round it; a stretch that is as far all along, such as an arc about `q`, is one.
+    /// The spans that can hold one are halved until the distance turns once at the most in each
+    /// part ([`run_of`]), so none is missed, however many spans pass as near.
     ///
     /// # Errors
-    /// A control point of no positive weight.
+    /// A control point of no positive weight, or places that rounding doesn't let tell apart.
     pub fn places(&self, q: Vec3, within: f64) -> SplineResult<Vec<f64>> {
         let found = self.nearest(q, within, &self.inside(&[self.domain]))?;
         Ok(found.into_iter().map(|(u, _)| u).collect())
@@ -654,90 +864,111 @@ impl CurveSpans {
         within: f64,
         spans: &[([f64; 2], Cow<'_, [HPoint]>)],
     ) -> SplineResult<Vec<(f64, f64)>> {
-        let mut best = f64::INFINITY;
-        // Pieces of the spans: the span, the share of it, the control points.
-        let mut pieces: Vec<(usize, [f64; 2], Cow<'_, [HPoint]>)> = spans
-            .iter()
-            .enumerate()
-            .map(|(i, (_, c))| (i, [0.0, 1.0], Cow::Borrowed(&**c)))
-            .collect();
-        for halving in 0..=HALVINGS {
-            for (.., c) in &pieces {
-                for h in [c.first(), c.last()].into_iter().flatten() {
-                    if let Some(at) = h.project() {
-                        best = best.min(at.dist(q));
-                    }
-                }
-            }
-            let mut near = Vec::new();
-            for (i, x, c) in pieces {
-                let Some(d) = box_distance(&c, q) else {
-                    return invalid("a control point has no positive weight");
-                };
-                if d <= best + within {
-                    near.push((i, x, c));
-                }
-            }
-            // All of them are refined, however many: none is left out for being one too many.
-            if halving == HALVINGS || near.len() > MOST_HALVED {
-                pieces = near;
-                break;
-            }
-            pieces = Vec::new();
-            for (i, [a, b], c) in near {
-                let (left, right) = subdivide(&c, 0.5);
-                let middle = 0.5 * (a + b);
-                pieces.push((i, [a, middle], Cow::Owned(left)));
-                pieces.push((i, [middle, b], Cow::Owned(right)));
-            }
+        let off = |h: Option<&HPoint>| {
+            h.and_then(|h| seen_from(*h, q).project())
+                .map_or(f64::INFINITY, |way| way.len())
+        };
+        let boxes: Option<Vec<f64>> = spans.iter().map(|(_, c)| box_distance(c, q)).collect();
+        let Some(boxes) = boxes else {
+            return invalid("a control point has no positive weight");
+        };
+        let (mut best, mut reach) = (f64::INFINITY, q.len());
+        for (_, c) in spans {
+            best = best.min(off(c.first())).min(off(c.last()));
+            let far = |h: &HPoint| h.project().map_or(0.0, |p| p.len());
+            reach = c.iter().map(far).fold(reach, f64::max);
         }
-        let mut found: Vec<(f64, f64)> = Vec::new();
-        for (i, [a, b], _) in pieces {
-            let Some(([ua, ub], c)) = spans.get(i) else {
+        let mut dips = Dips::default();
+        let mut left = MOST_PARTS.saturating_mul(spans.len());
+        for (span, ((_, c), box_off)) in spans.iter().zip(&boxes).enumerate() {
+            if *box_off > best + within {
                 continue;
-            };
-            let mut x = 0.5 * (a + b);
-            // Gauss-Newton on the whole span: a place next to this piece is that piece's.
-            for _ in 0..60 {
-                let Some((at, v)) = place_and_velocity(c, x) else {
-                    break;
-                };
-                let speed = v.dot(v);
-                if !(speed > 0.0) {
-                    break;
-                }
-                let next = (x + (q - at).dot(v) / speed).clamp(0.0, 1.0);
-                let step = (next - x).abs();
-                x = next;
-                if step <= 1e-16 {
-                    break;
-                }
             }
-            if let Some((at, _)) = place_and_velocity(c, x) {
-                found.push((if x >= 1.0 { *ub } else { ua + (ub - ua) * x }, at.dist(q)));
+            let heaviest = c.iter().map(|h| h.w).fold(0.0, f64::max);
+            // A few roundings for each blend that made a coordinate, and the way from `q`.
+            let rounding = 16.0 * c.len() as f64 * f64::EPSILON * reach * heaviest;
+            let seen: Vec<HPoint> = c.iter().map(|h| seen_from(*h, q)).collect();
+            // The next part is the last of these.
+            let mut parts = vec![([0.0, 1.0], seen)];
+            while let Some(([a, b], c)) = parts.pop() {
+                let Some(rest) = left.checked_sub(1) else {
+                    return invalid(
+                        "the places of the curve nearest the point can't be told apart",
+                    );
+                };
+                left = rest;
+                if !box_distance(&c, Vec3::ZERO).is_some_and(|off| off <= best + within) {
+                    continue;
+                }
+                let near = |share: f64, h: Option<HPoint>| {
+                    let off = h
+                        .and_then(HPoint::project)
+                        .map_or(f64::INFINITY, |way| way.len());
+                    Near { span, share, off }
+                };
+                let (start, end) = (near(a, c.first().copied()), near(b, c.last().copied()));
+                best = best.min(start.off).min(end.off);
+                let run = if b - a <= ONE_PLACE {
+                    Run::Level
+                } else {
+                    run_of(&c, rounding)
+                };
+                if run == Run::Unclear {
+                    let (one, other) = subdivide(&c, 0.5);
+                    let middle = 0.5 * (a + b);
+                    parts.push(([middle, b], other));
+                    parts.push(([a, middle], one));
+                    continue;
+                }
+                let dip = if let Run::Dips(x) = run {
+                    Some(near(a + (b - a) * x, Some(bezier_point(&c, x))))
+                } else {
+                    None
+                };
+                best = dip.map_or(best, |dip| best.min(dip.off));
+                dips.walk(run, start, end, dip);
             }
         }
-        let Some(best) = found.iter().map(|(_, d)| *d).min_by(f64::total_cmp) else {
+        let mut found = dips.all();
+        let Some(nearest) = found.iter().map(|n| n.off).min_by(f64::total_cmp) else {
             return invalid("the curve has no place nearest the point");
         };
-        found.retain(|(_, d)| *d <= best + within);
-        found.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // One place is found from every piece round it, a few roundings apart; of those, the
-        // nearest.
-        let [lo, hi] = self.domain;
-        let same = 1e-7 * (hi - lo);
-        let mut places: Vec<(f64, f64)> = Vec::new();
-        for (u, d) in found {
+        // Every end of a part was looked at: none may be nearer than what was found.
+        if !(nearest <= best + 1e-9 * reach) {
+            return invalid("the place of the curve nearest the point isn't certain");
+        }
+        found.retain(|n| n.off <= nearest + within);
+        // One at a joint may be found from both sides of it, a few roundings apart: the nearer one.
+        let mut places: Vec<Near> = Vec::new();
+        for near in found {
+            let apart = |known: &Near| {
+                if near.span == known.span {
+                    near.share - known.share
+                } else if near.span == known.span + 1 {
+                    1.0 - known.share + near.share
+                } else {
+                    f64::INFINITY
+                }
+            };
             match places.last_mut() {
-                Some(known) if u - known.0 <= same => {
-                    if d < known.1 {
-                        *known = (u, d);
+                Some(known) if apart(known) <= SAME_PLACE => {
+                    if near.off < known.off {
+                        *known = near;
                     }
                 }
-                _ => places.push((u, d)),
+                _ => places.push(near),
             }
         }
-        Ok(places)
+        let parameter = |n: Near| {
+            let ([a, b], _) = spans.get(n.span)?;
+            let u = if n.share >= 1.0 {
+                *b
+            } else {
+                a + (b - a) * n.share
+            };
+            Some((u, n.off))
+        };
+        Ok(places.into_iter().filter_map(parameter).collect())
     }
 }
 
@@ -1148,11 +1379,10 @@ mod tests {
 
     /// A zigzag of degree 1 between (−1, −1) and (1, 2), which passes the origin at a distance,
     /// ends in a line from (−1, −1) to (1, 1) through it. The boxes of all its spans hold the
-    /// origin, so nothing but looking at each tells the last one: with more spans than are halved,
-    /// too.
+    /// origin, so nothing but looking at each tells the last one, however many there are.
     #[test]
     fn the_last_of_many_spans_is_found() {
-        for spans in [256_usize, 257, 258, 2 * MOST_HALVED + 1] {
+        for spans in [256_usize, 257, 258, 2049] {
             let start = |i: usize| (spans - 1 - i) % 2 == 0;
             let mut c: Vec<HPoint> = (0..spans)
                 .map(|i| {
@@ -1174,6 +1404,150 @@ mod tests {
             assert!(
                 matches!(places.as_slice(), [u] if (u - middle).abs() < 1e-9),
                 "{spans}: {places:?}"
+            );
+        }
+    }
+
+    /// Bézier curves of degree `p` one after the other, each over a domain of 1. The next one starts
+    /// where the one before ends.
+    fn in_a_row(p: usize, spans: &[Vec<HPoint>]) -> (Vec<f64>, Vec<HPoint>) {
+        let mut c = vec![spans[0][0]];
+        let mut k = vec![0.0; p + 1];
+        for (i, span) in spans.iter().enumerate() {
+            c.extend(&span[1..]);
+            k.extend(vec![(i + 1) as f64; p]);
+        }
+        k.push(spans.len() as f64);
+        (k, c)
+    }
+
+    /// The cubic of [`both_passes_of_a_crossing_are_found`] run there and back 1025 times: every one
+    /// of its spans crosses the origin at a quarter and at three quarters, and comes to its middle at
+    /// (−1, 0), square to the way to the origin. All 2050 places are found.
+    #[test]
+    fn both_passes_of_every_one_of_many_spans_are_found() {
+        let there = vec![
+            h(3.0, -3.0, 1.0),
+            h(3.0 - 16.0 / 3.0, 13.0 / 3.0, 1.0),
+            h(3.0 - 16.0 / 3.0, -13.0 / 3.0, 1.0),
+            h(3.0, 3.0, 1.0),
+        ];
+        let back: Vec<HPoint> = there.iter().rev().copied().collect();
+        for count in [1, 2, 1025] {
+            let spans: Vec<Vec<HPoint>> = (0..count)
+                .map(|i| if i % 2 == 0 { &there } else { &back }.clone())
+                .collect();
+            let (k, c) = in_a_row(3, &spans);
+            let Ok(places) = nearest_places(3, &k, &c, Vec3::ZERO, 1e-6) else {
+                panic!("found")
+            };
+            assert_eq!(places.len(), 2 * count);
+            for (i, u) in places.iter().enumerate() {
+                assert!((u - (0.25 + 0.5 * i as f64)).abs() < 1e-10, "{i}: {u}");
+            }
+        }
+    }
+
+    /// 1025 spans that each go from the origin to (1, 0) and back: x = 4t (1 − t), which stands still
+    /// at its farthest place, its middle. The origin is the start and the end of each, and those are
+    /// the places, not the middles.
+    #[test]
+    fn a_place_where_the_curve_stands_still_is_not_taken_for_a_nearer_one() {
+        let out_and_back = vec![h(0.0, 0.0, 1.0), h(2.0, 0.0, 1.0), h(0.0, 0.0, 1.0)];
+        for count in [1_u32, 1025] {
+            let (k, c) = in_a_row(2, &vec![out_and_back.clone(); count as usize]);
+            let ends: Vec<f64> = (0..=count).map(f64::from).collect();
+            assert_eq!(nearest_places(2, &k, &c, Vec3::ZERO, 0.0), Ok(ends));
+        }
+    }
+
+    /// Every place of an arc is as far from its centre: a circle in quarters round the origin is one
+    /// place, at its radius. Off the centre the nearest one is on the line through both.
+    #[test]
+    fn a_circle_round_the_point_is_one_place() {
+        let w = 0.5_f64.sqrt();
+        let quarter = |a: [f64; 2], m: [f64; 2], b: [f64; 2]| {
+            vec![h(a[0], a[1], 1.0), h(m[0], m[1], w), h(b[0], b[1], 1.0)]
+        };
+        let (k, c) = in_a_row(
+            2,
+            &[
+                quarter([10.0, 0.0], [10.0, 10.0], [0.0, 10.0]),
+                quarter([0.0, 10.0], [-10.0, 10.0], [-10.0, 0.0]),
+                quarter([-10.0, 0.0], [-10.0, -10.0], [0.0, -10.0]),
+                quarter([0.0, -10.0], [10.0, -10.0], [10.0, 0.0]),
+            ],
+        );
+        let Ok(circle) = CurveSpans::of(2, &k, &c) else {
+            panic!("clamped")
+        };
+        let places = circle.places(Vec3::ZERO, 1e-6);
+        assert!(places.as_ref().is_ok_and(|p| p.len() == 1), "{places:?}");
+        let centre = circle.nearest_of_part(Vec3::ZERO, 0.0, 4.0);
+        assert!(
+            centre.as_ref().is_ok_and(|(_, d)| (d - 10.0).abs() < 1e-12),
+            "{centre:?}"
+        );
+        // Half way round a quarter by symmetry: t = 1/2 of the third.
+        let beside = circle.nearest_of_part(Vec3::new(-1.0, -1.0, 0.0), 0.0, 4.0);
+        assert!(
+            beside.as_ref().is_ok_and(
+                |(u, d)| (u - 2.5).abs() < 1e-10 && (d - (10.0 - 2.0_f64.sqrt())).abs() < 1e-12
+            ),
+            "{beside:?}"
+        );
+    }
+
+    /// No sample of a weighted cubic is nearer to a point than the place found, and one of them is
+    /// nearly as near: for points on a grid round the curve, and for parts of it.
+    #[test]
+    fn no_place_is_nearer_than_the_one_found() {
+        let (k, c) = cubic();
+        let Ok(curve) = CurveSpans::of(3, &k, &c) else {
+            panic!("clamped")
+        };
+        for [from, to] in [[0.0, 1.0], [0.1, 0.62], [0.2, 0.55]] {
+            let samples: Vec<Vec3> = (0..=2000)
+                .map(|i| at(3, &k, &c, from + (to - from) * f64::from(i) / 2000.0))
+                .collect();
+            for (x, y) in (-2..=8).flat_map(|x| (-3..=4).map(move |y| (x, y))) {
+                let q = Vec3::new(5.0 * f64::from(x) + 0.3, 3.0 * f64::from(y) + 0.1, 0.0);
+                let Ok((u, d)) = curve.nearest_of_part(q, from, to) else {
+                    panic!("a place")
+                };
+                assert!((at(3, &k, &c, u).dist(q) - d).abs() < 1e-12);
+                let least = samples.iter().map(|p| p.dist(q)).fold(f64::MAX, f64::min);
+                // The samples are less than 0.5 apart.
+                assert!(
+                    d <= least + 1e-12 && least < d + 0.5,
+                    "{q:?}: {d}, not {least}"
+                );
+            }
+        }
+    }
+
+    /// A line of degree 1 from (−1, 0) to (0, 100) over a span 1e-13 wide, and on to (1, 0). A part
+    /// from 4e-14 on starts at 0.4 of the first leg, (−0.6, 40), though it is no farther from the
+    /// knots than a rounding. On an ordinary curve an end as near a knot is that knot.
+    #[test]
+    fn a_part_is_cut_at_a_knot_only_where_the_curve_is_near_it() {
+        let k = [0.0, 0.0, 1e-13, 1.0, 1.0];
+        let c = [h(-1.0, 0.0, 1.0), h(0.0, 100.0, 1.0), h(1.0, 0.0, 1.0)];
+        for (from, to, end) in [(4e-14, 1.0, 0.0), (1.0, 4e-14, 1.0)] {
+            let Ok((pk, pc)) = part(1, &k, &c, from, to, 3) else {
+                panic!("a part")
+            };
+            let start = at(1, &pk, &pc, end);
+            assert!(
+                start.dist(Vec3::new(-0.6, 40.0, 0.0)) < 1e-9,
+                "{from} to {to}: {start:?}"
+            );
+        }
+        let (k, c) = cubic();
+        for off in [-5e-13, 5e-13] {
+            assert_eq!(
+                part(3, &k, &c, 0.2 + off, 0.9, 6),
+                part(3, &k, &c, 0.2, 0.9, 6)
             );
         }
     }

@@ -352,8 +352,8 @@ pub struct RepairLinkResult {
     pub rebuilt: bool,
     /// The constraints removed with geometry the new source doesn't have.
     pub dropped_constraints: Vec<String>,
-    /// Pieces cut from the projected spline, ellipse or conic that the new source has no place for,
-    /// by id: they are ordinary splines now.
+    /// Pieces cut from a projected spline, ellipse or conic that are ordinary splines now, by id: the
+    /// new source has no place for them, or the changed model had none before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released: Vec<String>,
     /// Its curves' ids now.

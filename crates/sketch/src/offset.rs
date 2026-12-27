@@ -657,6 +657,12 @@ impl Sketch {
     /// ([`Sketch::refresh_cut_pieces`]), which may be sources themselves.
     pub fn refresh_offsets(&mut self) -> Result<(), SketchError> {
         self.refresh_cut_pieces();
+        self.refresh_offsets_of_pieces_as_they_are()
+    }
+
+    /// [`Sketch::refresh_offsets`] with the pieces cut from linked splines as they are: those that were
+    /// put back are of an earlier state of their source.
+    pub(crate) fn refresh_offsets_of_pieces_as_they_are(&mut self) -> Result<(), SketchError> {
         if self.offsets.is_empty() && self.freeform_offsets.is_empty() && self.freeform_chain_offsets.is_empty() {
             return Ok(());
         }

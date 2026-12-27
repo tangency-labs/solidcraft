@@ -28,7 +28,7 @@ use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 use crate::link::LinkSource;
 use crate::model::{ConstraintKind, Curve, CurveKind, Result, Sketch, SketchError};
 use crate::nurbs::Nurbs;
-use crate::solver::{Analysis, DrivingValues, Hold, SolveReport, solve_after_edit_with_analysis, solve_with};
+use crate::solver::{Analysis, DrivingValues, Hold, SolveReport, refresh_driven_dimensions, solve_after_edit_with_analysis, solve_with};
 use crate::source_order::SourceOrder;
 
 /// How far from the source an end the solver holds on it may lie (it takes places about 1e-6 apart
@@ -984,6 +984,17 @@ impl Sketch {
         let one_curve = self.link_curves(id).len() == 1;
         let mut read: BTreeMap<usize, Option<Updated>> = BTreeMap::new();
         let mut pieces = Vec::new();
+        // The pieces of a source share ends, so where the sketch can't take the points that all of them
+        // get, none is changed: one alone would be left with an end that went along with another.
+        let mut room = crate::limits::max_points().saturating_sub(self.points.len());
+        let mut fits = |source: usize, new: &Source| {
+            let want = new.count().saturating_sub(2);
+            let of_source = before.cut_splines().into_iter().filter(|(_, s)| *s == source);
+            let more: usize = of_source.map(|(piece, _)| want.saturating_sub(before.inner_points(piece).len())).sum();
+            let left = room.checked_sub(more);
+            room = left.unwrap_or(room);
+            left.is_some()
+        };
         for (was, source) in before.cut_splines() {
             let (Some(piece), Some(from)) = (before.curves.get(was), before.curves.get(source)) else { continue };
             if from.link.as_deref() != Some(id) {
@@ -1003,7 +1014,8 @@ impl Sketch {
                     Some((.., true)) if !one_curve => None,
                     Some((was, now, reversed)) => old.read_by_points(&new, was, now, reversed),
                     None => old.read_as(&new, before.own_start(from)),
-                }?;
+                }
+                .filter(|_| fits(source, &new))?;
                 Some(Updated { old, new: Some((new, reading)) })
             });
             let placed = match updated {
@@ -1077,24 +1089,30 @@ impl Sketch {
         let Ok(piece) = new.between(a, b) else { return false };
         let Some((p, q)) = self.curves.get(ci).and_then(|c| c.kind.ends()) else { return false };
         // From the source itself, so that two pieces that share an end put it at one place.
-        for (i, place) in [(p, a), (q, b)] {
-            if !self.point_locked(i)
-                && let Some(at) = new.point(place.u)
-                && let Some(point) = self.points.get_mut(i)
-            {
-                point.pos = at;
-            }
-        }
+        let at = |i: usize, place: Place| if self.point_locked(i) { self.point(i) } else { new.point(place.u).or_else(|| self.point(i)) };
+        let Some((p, q)) = at(p, a).zip(at(q, b)) else { return false };
         // As the next refresh computes it, from where the ends are: the place found again for a point
         // differs from the one it was put at in the last bit. An end that stays elsewhere has none.
-        let placed = self.point(p).zip(self.point(q)).and_then(|(p, q)| new.piece(p, q, span).ok());
-        self.put_piece(ci, new, placed.unwrap_or(piece), true)
+        let placed = new.piece(p, q, span).ok();
+        // The ends last: a piece that can't be stored is as it was.
+        if !self.put_piece(ci, new, placed.unwrap_or(piece), true) {
+            return false;
+        }
+        if let Some((a, b)) = self.curves.get(ci).and_then(|c| c.kind.ends()) {
+            for (i, at) in [(a, p), (b, q)] {
+                if let Some(point) = self.points.get_mut(i) {
+                    point.pos = at;
+                }
+            }
+        }
+        true
     }
 
     /// After a solve that failed: every piece as it is in `solved`, ends, inside and all, so that
     /// both are of one state. The source may have another number of points by now, and the piece
     /// with it: it gets as many as it had, which can renumber the sketch's points. Returns whether
-    /// there was a piece to put back.
+    /// there was a piece to put back. What is offset from the pieces and what driven dimensions measure
+    /// is as they are then.
     pub fn restore_cut_pieces(&mut self, solved: &Sketch) -> bool {
         let all: Vec<usize> = self.cut_splines().into_iter().map(|(ci, _)| ci).collect();
         self.restore_pieces(&all, solved)
@@ -1140,7 +1158,14 @@ impl Sketch {
 
     fn restore_pieces(&mut self, pieces: &[usize], solved: &Sketch) -> bool {
         // By index: points are renumbered on the way, curves never.
-        pieces.iter().filter(|ci| self.restore_piece(**ci, solved).is_some()).count() > 0
+        let restored = pieces.iter().filter(|ci| self.restore_piece(**ci, solved).is_some()).count() > 0;
+        if restored {
+            // The pieces aren't computed again: their source may have another shape by now. An offset
+            // that can't be made from the old shape stays as it was.
+            let _ = self.refresh_offsets_of_pieces_as_they_are();
+            refresh_driven_dimensions(self);
+        }
+        restored
     }
 
     /// Piece `ci` as it is in `solved`: `None`, and nothing changed, where it is no piece there.

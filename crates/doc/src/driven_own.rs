@@ -241,20 +241,24 @@ impl Document {
 
     /// After the first solve of `sk` (`report`, with `vals`): when its own dimensions use its own
     /// driven dimensions, refuse a loop, then solve again with what the driven dimensions measure
-    /// until it settles.
+    /// until it settles. `after_solve` finishes the sketch after each of the solves, before anything
+    /// is measured on it; the check for a loop reads it as the solve left it.
     pub(crate) fn settle_own_driven(
         &self,
         vals: &BTreeMap<String, Value>,
         sk: &mut Sketch,
         mut report: SolveReport,
         analysis: Analysis,
+        after_solve: &dyn Fn(&mut Sketch, &mut SolveReport),
     ) -> Result<SolveReport> {
         if sk.driven_dimensions().is_empty() {
+            after_solve(sk, &mut report);
             return Ok(report);
         }
         let refs = reference_map(self);
         let users = own_users(sk, &refs).map_err(DocError::Expr)?;
         if users.is_empty() || !report.keeps_orientation() {
+            after_solve(sk, &mut report);
             return Ok(report);
         }
         // A loop is refused before any solve again, which could not settle it.
@@ -267,6 +271,7 @@ impl Document {
         // may only be waiting for another one to settle, so it is the error only once they have.
         let mut failed: Option<String> = None;
         for pass in 1..=MAX_PASSES {
+            after_solve(sk, &mut report);
             let now: BTreeMap<String, Value> = measured(sk).into_iter().filter(|(n, _)| used.contains(n.as_str())).collect();
             let stale = now.iter().any(|(n, v)| vals.get(n).is_none_or(|w| !close(w.v, v.v)));
             if !stale || !report.ok() || !report.keeps_orientation() {

@@ -544,12 +544,15 @@ fn read_holding(s: &Session, id: u64, sk: &mut Sketch, held: &[String]) -> Resul
     for l in held {
         sk.set_link_frozen(l, false)?;
     }
+    let stored = sk.clone();
     let mut lost = Vec::new();
     let warnings = super::sketch_project::refresh_for_edit(s, &s.doc, id, sk, &mut lost);
     let gone: Vec<solidcraft_doc::LostProjection> = lost.into_iter().filter(|p| held.contains(&p.link)).collect();
     if gone.is_empty() {
         return Ok((warnings, gone));
     }
+    // Read from the start again: what the first reading said of the other links went with it.
+    *sk = stored;
     for p in &gone {
         sk.set_link_frozen(&p.link, true)?;
     }
@@ -873,7 +876,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     let mut others = sk.clone();
     others.links.retain(|l| l.id != link);
     let (src, placement) = super::sketch_project::pick(s, &doc, id, &others, reference, cmd, true, super::sketch_project::PickedIn::Component)?;
-    super::sketch_project::refresh(s, &doc, id, &mut sk);
+    let mut released = super::sketch_project::refresh_releasing(s, &doc, id, &mut sk);
     let mut scratch = sk.clone();
     let what = src.describe();
     let fresh = super::sketch_project::add_link(s, &doc, id, &mut scratch, old.kind, src, placement).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
@@ -912,7 +915,8 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     let sk = sketch_store::read(&s.doc, id)?;
     let curves: Vec<String> = sk.link_curves(&link).iter().filter_map(|c| sk.curves.get(*c)).map(|c| c.id.clone()).collect();
     let points: Vec<String> = sk.link_points(&link).iter().filter_map(|q| sk.points.get(*q)).map(|q| q.id.clone()).collect();
-    let (rebuilt, dropped_constraints, released) = (update.rebuilt, update.dropped, update.released);
+    let (rebuilt, dropped_constraints) = (update.rebuilt, update.dropped);
+    released.extend(update.released);
     reply(RepairLinkResult { link, rebuilt, dropped_constraints, released, curves, points, param_warnings: Vec::new() })
 }
 

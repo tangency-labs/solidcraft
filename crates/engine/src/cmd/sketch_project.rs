@@ -1055,6 +1055,15 @@ pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> 
     refresh_for_edit(s, doc, id, sk, &mut Vec::new())
 }
 
+/// [`refresh`] for a command that replies with the pieces of projected curves that follow nothing any
+/// more since, by id, and not with the warnings: ordinary splines now, so nothing later names them.
+pub(super) fn refresh_releasing(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> Vec<String> {
+    let mut pieces: Vec<String> = sk.cut_splines().into_iter().filter_map(|(c, _)| Some(sk.curves.get(c)?.id.clone())).collect();
+    refresh(s, doc, id, sk);
+    pieces.retain(|piece| !sk.curve_index(piece).is_some_and(|c| sk.cut_spline_source(c).is_some()));
+    pieces
+}
+
 /// [`refresh`], saying in `lost` what [`refresh_detail`] does.
 pub(super) fn refresh_for_edit(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, lost: &mut Vec<solidcraft_doc::LostProjection>) -> Vec<String> {
     let saved = sketch_store::is_annotation(s, id).then(|| sk.clone());

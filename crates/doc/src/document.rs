@@ -12042,11 +12042,12 @@ impl Document {
         analysis: solidcraft_sketch::Analysis,
     ) -> Result<solidcraft_sketch::SolveReport> {
         let report = self.solve_sketch_once(vals, sk, stored, moved_from, analysis)?;
-        let mut report = self.settle_own_driven(vals, sk, report, analysis)?;
-        if let Some(from) = moved_from {
-            restore_unsolved_pieces(sk, from, &mut report);
-        }
-        Ok(report)
+        // After each solve: what the sketch's own dimensions read is measured on the pieces as they stay.
+        self.settle_own_driven(vals, sk, report, analysis, &|sk, report| {
+            if let Some(from) = moved_from {
+                restore_unsolved_pieces(sk, from, report, analysis);
+            }
+        })
     }
 
     /// One solve of [`Self::solve_sketch_with_analysis`], with the values in `vals`.
@@ -12148,8 +12149,8 @@ impl Document {
 /// Leave the pieces cut from linked splines that a solve of `sk` gave no shape as they are in
 /// `from`, the last solved state, with the ends and the shape of one state: all of them after a solve
 /// that failed, and those whose ends it brought together after one that didn't. What is offset from
-/// them follows.
-fn restore_unsolved_pieces(sk: &mut Sketch, from: &Sketch, report: &mut solidcraft_sketch::SolveReport) {
+/// them, held to them in 3D or measured on them follows.
+fn restore_unsolved_pieces(sk: &mut Sketch, from: &Sketch, report: &mut solidcraft_sketch::SolveReport, analysis: solidcraft_sketch::Analysis) {
     let failed = !report.keeps_orientation();
     if (!failed && report.met.is_empty()) || sk.cut_splines().is_empty() {
         return;
@@ -12159,8 +12160,9 @@ fn restore_unsolved_pieces(sk: &mut Sketch, from: &Sketch, report: &mut solidcra
     if !restored {
         return;
     }
-    // An offset that can't be made from the old shape stays as it was.
-    let _ = sk.refresh_offsets();
+    if report.wires.is_some() {
+        report.wires = Some(sk.solve_wires_with(None, analysis != solidcraft_sketch::Analysis::StatusOnly));
+    }
     // The report goes by index, and a piece that has another number of points again renumbers them.
     if report.point_determined.len() == before.len() && !sk.points.iter().map(|p| &p.id).eq(&before) {
         let was: std::collections::BTreeMap<&String, bool> = before.iter().zip(report.point_determined.iter().copied()).collect();

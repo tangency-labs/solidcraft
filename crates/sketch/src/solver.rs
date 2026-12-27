@@ -5993,7 +5993,7 @@ fn solve_inner(
 
 /// Geometry can also be finalized by feasible cursor motion, without another solve.
 /// Both paths must measure reference dimensions from the pose they publish.
-fn refresh_driven_dimensions(sk: &mut Sketch) {
+pub(crate) fn refresh_driven_dimensions(sk: &mut Sketch) {
     let fixed_lay = Layout {
         pvar: vec![None; sk.points.len()],
         rvar: vec![None; sk.curves.len()],
