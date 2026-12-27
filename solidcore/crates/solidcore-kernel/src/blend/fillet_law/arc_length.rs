@@ -1119,14 +1119,12 @@ mod tests {
         assert_eq!(other.proof_pieces_left(), 10);
         other.count_proof_pieces(11);
         assert_eq!(one.proof_pieces_left(), 0);
-        // refused for its proofs alone while none of its laws' rounds is proved
+        // a round of one of its laws left unproved is told
         let past = PastFit::straight();
-        let (one, other) = (law(&past), law(&past));
-        assert!(!past.only_unproved());
-        one.note_proof(false);
-        assert!(past.only_unproved());
-        other.note_proof(true);
-        assert!(!past.only_unproved());
+        let one = law(&past);
+        assert!(!past.unproved());
+        one.note_unproved();
+        assert!(past.unproved());
     }
 
     /// A straight edge as a rational line whose weights are 0.001 and 1: its point is

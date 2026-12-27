@@ -1584,26 +1584,29 @@ fn a_refusal_with_crossings_kept_apart_is_tried_with_one_vertex_for_both() {
     assert_eq!(trying_again(|| run(true, &[2], false, true)), (1, 1));
 }
 
-/// (solidcraft#38863) A straight try that is said not to help is not made again in the same
-/// operation, is made in the next one and in an operation inside it, and outside any operation
-/// nothing is remembered.
+/// (solidcraft#38863) A straight try that is said not to help is not made again along that edge
+/// during one feature: along another edge it is, in the next feature and in one inside it too, and
+/// outside any feature nothing is remembered.
 #[test]
-fn a_straight_try_is_given_up_for_one_operation_only() {
-    no_more_straight_tries();
-    assert!(straight_try_may_help(), "outside an operation");
+fn a_straight_try_is_given_up_along_its_edge_for_one_feature_only() {
+    let (one, other) = ([1.0, 2.0, 3.0], [1.0, 2.0, 3.5]);
+    no_more_straight_tries(&[one]);
+    assert!(straight_try_may_help(&[one]), "outside a feature");
     for _ in 0..2 {
-        settling_crossings(|| {
-            assert!(straight_try_may_help());
-            no_more_straight_tries();
-            assert!(!straight_try_may_help());
-            settling_crossings(|| {
-                assert!(straight_try_may_help(), "an operation of its own");
-                Ok(())
-            })?;
-            assert!(!straight_try_may_help(), "put back after it");
-            Ok(())
-        })
-        .unwrap();
+        let _feature = StraightTries::of_one_feature();
+        assert!(straight_try_may_help(&[one, other]));
+        no_more_straight_tries(&[one]);
+        assert!(!straight_try_may_help(&[one]));
+        assert!(
+            !straight_try_may_help(&[other, one]),
+            "a chain with that edge"
+        );
+        assert!(straight_try_may_help(&[other]) && straight_try_may_help(&[]));
+        {
+            let _inside = StraightTries::of_one_feature();
+            assert!(straight_try_may_help(&[one]), "a feature of its own");
+        }
+        assert!(!straight_try_may_help(&[one]), "put back after it");
     }
-    assert!(straight_try_may_help());
+    assert!(straight_try_may_help(&[one]));
 }

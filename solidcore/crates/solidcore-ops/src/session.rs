@@ -538,40 +538,47 @@ fn settling<T>(
     (first, Some(false))
 }
 
-/// The tries of one operation at a variable round whose law goes on straight past its fit
-/// (`fitted_or_straight_past` in `blend`, tangency-labs/solidcraft#38863): the operation may be
-/// done again ([`settling_crossings`]), and its second time makes that try again only where it can
-/// come out otherwise. Holds the thread's earlier state and puts it back.
-struct StraightTries(Option<bool>);
+/// The edges whose variable round did not build with its law going on straight past its fit
+/// (`fitted_or_straight_past` in `blend`, tangency-labs/solidcraft#38863), remembered while it
+/// lives: one feature asks for the same round up to four times, along the edge's tangent chain and
+/// along the edge alone, first without proofs and then with them. An edge is known by the middle of
+/// its curve. Holds the thread's earlier state and puts it back.
+#[must_use = "the edges are forgotten when the value is dropped"]
+pub struct StraightTries(Option<Vec<[f64; 3]>>);
 
 thread_local! {
-    /// Whether such a try is worth making in the operation under way; `None` outside one.
-    static STRAIGHT_TRIES: Cell<Option<bool>> = const { Cell::new(None) };
+    /// The edges [`StraightTries`] remembers; `None` outside one.
+    static STRAIGHT_TRIES: std::cell::RefCell<Option<Vec<[f64; 3]>>> = const { std::cell::RefCell::new(None) };
 }
 
 impl StraightTries {
-    fn of_one_operation() -> Self {
-        Self(STRAIGHT_TRIES.with(|c| c.replace(Some(true))))
+    /// Remembers them for the feature this thread works on until it is dropped.
+    pub fn of_one_feature() -> Self {
+        Self(STRAIGHT_TRIES.with(|c| c.replace(Some(Vec::new()))))
     }
 }
 
 impl Drop for StraightTries {
     fn drop(&mut self) {
-        STRAIGHT_TRIES.with(|c| c.set(self.0));
+        STRAIGHT_TRIES.with(|c| c.replace(self.0.take()));
     }
 }
 
-/// Whether a straight try is worth making ([`StraightTries`]): not again in one operation once
-/// [`no_more_straight_tries`] was said there.
-pub(crate) fn straight_try_may_help() -> bool {
-    STRAIGHT_TRIES.with(Cell::get).unwrap_or(true)
+/// Whether a straight try is worth making for a round along the edges with the middles `edges`:
+/// not where [`no_more_straight_tries`] was said of one of them ([`StraightTries`]).
+pub(crate) fn straight_try_may_help(edges: &[[f64; 3]]) -> bool {
+    STRAIGHT_TRIES.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_none_or(|given_up| !given_up.iter().any(|e| edges.contains(e)))
+    })
 }
 
-/// No further straight try in the operation under way ([`StraightTries`]).
-pub(crate) fn no_more_straight_tries() {
+/// No further straight try along the edges with the middles `edges` ([`StraightTries`]).
+pub(crate) fn no_more_straight_tries(edges: &[[f64; 3]]) {
     STRAIGHT_TRIES.with(|c| {
-        if c.get().is_some() {
-            c.set(Some(false));
+        if let Some(given_up) = c.borrow_mut().as_mut() {
+            given_up.extend_from_slice(edges);
         }
     });
 }
@@ -585,7 +592,6 @@ pub(crate) fn no_more_straight_tries() {
 /// # Errors
 /// Those of `attempt`.
 pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
-    let _tries = StraightTries::of_one_operation();
     let own = CONTACTS.with(|c| c.borrow().clone());
     let crossings = own.crossings().watched();
     let first = reading_contacts(own.clone().with_crossings(&crossings), &mut attempt);

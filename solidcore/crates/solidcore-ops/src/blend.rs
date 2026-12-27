@@ -14229,6 +14229,12 @@ fn variable_chain(
     };
     fitted_or_straight_past(
         body,
+        &|b| {
+            edges
+                .iter()
+                .map(|&i| b.edge_list().get(i).copied())
+                .collect()
+        },
         |past_fit| {
             or_with_wider_crossings(
                 body,
@@ -14236,7 +14242,7 @@ fn variable_chain(
                 || once(past_fit),
             )
         },
-        &once,
+        once,
     )
 }
 
@@ -14507,6 +14513,10 @@ fn fillet_variable_impl(
     };
     fitted_or_straight_past(
         body,
+        &|b| {
+            let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+            edges.get(edge).map(|&e| vec![e])
+        },
         |past_fit| {
             or_with_wider_crossings(
                 body,
@@ -14514,7 +14524,7 @@ fn fillet_variable_impl(
                 || once(past_fit),
             )
         },
-        &once,
+        once,
     )
 }
 
@@ -14608,6 +14618,18 @@ fn or_with_corners_after_the_trim<T>(
     }
 }
 
+/// The points at the middle of the curves of `edges` of `body`; none where they cannot be read.
+fn edge_middles(body: &Body, edges: &dyn Fn(&Brep) -> Option<Vec<EdgeId>>) -> Vec<[f64; 3]> {
+    let read = read_body("edge_middles", body, |k, b| {
+        let edges = edges(b).unwrap_or_default();
+        edges
+            .into_iter()
+            .map(|e| middle_of(k, b, e).map(|(p, _)| [p.x, p.y, p.z]))
+            .collect()
+    });
+    read.unwrap_or_default()
+}
+
 /// COMPROMISE: `run`, a variable round with all it tries ([`or_with_wider_crossings`]), its laws
 /// going on past their fit along the edge as its last piece's polynomial does. Where that is
 /// refused as the round's surface could not be built or certified and a law ran away there, to no
@@ -14618,15 +14640,15 @@ fn or_with_corners_after_the_trim<T>(
 /// [`law_corners_or_as_before`]: of 500 fillets on such rims (2026-12-26) the 313 that build with
 /// them split build without too, and five more.
 ///
-/// The straight attempt has a limit on its work ([`FilletLaw::with_past_fit`]). Where it failed and
-/// not for the proof of its surfaces alone ([`PastFit::only_unproved`]), it is not made again when
-/// the operation is done a second time ([`crate::session::settling_crossings`]): of 1,000 such
-/// fillets 60 built straight, 11 of them at a later attempt, each after one whose surfaces were all
-/// unproved. Its result passes
-/// the checks every blend's does, and where it does not build the first refusal stands. A
-/// cancellation, a fuel limit or a body changed meanwhile ends it at once.
+/// The straight attempt has a limit on its work ([`FilletLaw::with_past_fit`]). Where it failed with
+/// none of its surfaces left unproved ([`PastFit::unproved`]), it is not made again along the same
+/// edges (`edges`) for the same feature ([`crate::session::StraightTries`]): of 1,000 such fillets
+/// 60 built straight, 11 of them at a later attempt, each after one that left a surface unproved.
+/// Its result passes the checks every blend's does, and where it does not build the first refusal
+/// stands. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
 fn fitted_or_straight_past<T>(
     body: &Body,
+    edges: &dyn Fn(&Brep) -> Option<Vec<EdgeId>>,
     run: impl FnOnce(&PastFit) -> Result<T>,
     again: impl FnOnce(&PastFit) -> Result<T>,
 ) -> Result<T> {
@@ -14636,13 +14658,19 @@ fn fitted_or_straight_past<T>(
     let edits = body.edits_now();
     let refused = match run(&fitted) {
         Err(e @ (Error::BlendFailed { .. } | Error::BlendNotCertified { .. }))
-            if fitted.ran_away() && crate::session::straight_try_may_help() =>
+            if fitted.ran_away() =>
         {
             e
         }
         made => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let at = edge_middles(body, edges);
+    if !crate::session::straight_try_may_help(&at) {
+        crate::session::note_back(note);
+        crate::session::failure_back(failed);
+        return Err(refused);
+    }
     let straight = PastFit::straight();
     let again = crate::body::expecting_unchanged(body, edits, || {
         crate::attempts::run("ops.blend.law_straight_past_its_fit", || {
@@ -14653,8 +14681,8 @@ fn fitted_or_straight_past<T>(
         Ok(made) => Ok(made),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Err(_) => {
-            if !straight.only_unproved() {
-                crate::session::no_more_straight_tries();
+            if !straight.unproved() {
+                crate::session::no_more_straight_tries(&at);
             }
             crate::session::note_back(note);
             crate::session::failure_back(failed);

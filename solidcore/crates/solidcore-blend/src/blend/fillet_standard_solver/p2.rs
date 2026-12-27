@@ -4266,7 +4266,9 @@ impl CircularCrossSectionFsg {
         );
         if let Some(b) = shortly {
             b.law.count_proof_pieces(gn.pieces);
-            b.law.note_proof(first.is_ok());
+            if first.is_err() {
+                b.law.note_unproved();
+            }
         }
         match first {
             Err(ref e) if matches!(e.blend_failure(), Some(BlendFailure::NotCertified { .. })) => {

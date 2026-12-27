@@ -41,6 +41,24 @@ pub fn second_try<R>(on: bool, f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// While it lives, this thread's kernel work is for one feature, asked for as often as its evaluation
+/// does: a try at a variable round that failed and cannot come out the next time is not made again.
+#[must_use = "the scope ends when the value is dropped"]
+pub struct OneFeature {
+    #[cfg(feature = "solidcore")]
+    _tries: solidcraft_kernel_solidcore::rigor::StraightTries,
+}
+
+impl OneFeature {
+    /// The feature this thread works on from now on.
+    pub fn begins() -> Self {
+        Self {
+            #[cfg(feature = "solidcore")]
+            _tries: solidcraft_kernel_solidcore::rigor::StraightTries::of_one_feature(),
+        }
+    }
+}
+
 /// `body` with its blend faces unchecked when this thread is [`Rigor::Fast`] and the body does not
 /// already name any; a certified thread, a mesh, and a body that already names unchecked faces are
 /// unchanged. The stub build builds no faces, so its bodies are unchanged.
