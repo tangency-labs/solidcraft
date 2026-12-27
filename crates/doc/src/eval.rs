@@ -27608,9 +27608,9 @@ fn joined_threads(st: &mut ModelState, sources: &[String], outputs: &[String]) -
         // radius, halfway along it, decides.
         let middle = t.axis_point + t.axis * ((t.start + t.end) * 0.5);
         let radius = if t.radius > 0.0 { t.radius } else { t.major_diameter * 0.5 };
-        let x = t.axis.any_perp();
-        let y = t.axis.cross(x);
-        let around = [0.0, std::f64::consts::FRAC_PI_3].map(|from| cad_geom::constraint::vec3::circle_points(middle, x, y, radius, from));
+        let across = Plane::from_normal(middle, *t.axis).ok_or_else(|| DocError::Invalid("a joined thread has no axis".into()))?;
+        let around =
+            [0.0, std::f64::consts::FRAC_PI_3].map(|from| cad_geom::constraint::values::circle_points(middle, across.x, across.y, radius, from));
         let mut closest: Option<(f64, &String)> = None;
         for name in outputs {
             let Some(body) = st.bodies.iter().find(|b| b.name == *name) else { continue };
