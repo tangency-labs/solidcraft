@@ -12200,7 +12200,7 @@ mod tests {
     /// (10, 0) is still one of the sheet's. Taken back, the arc is 100 · 270° again.
     #[test]
     fn extend_up_to_a_point_or_a_corner_never_cuts_the_sheet_as_it_was() {
-        let end = [10.0 * 280f64.to_radians().cos(), 10.0 * 280f64.to_radians().sin()];
+        let end = [10.0 * 280f64.to_radians().det_cos(), 10.0 * 280f64.to_radians().det_sin()];
         for (form, up_to) in [("point", json!({"point": [end[0], end[1], 5]})), ("vertex", json!({"body": "Wall", "vertex": [end[0], end[1], 10]}))] {
             let mut s = Session::default();
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
