@@ -706,9 +706,24 @@ struct Faces {
     owner: Vec<i64>,
 }
 
-/// `faces` with the rows of facets read as what they lie along: the whole of it first, then without its last step, and so
-/// on back to `faces` themselves, where a step changed something.
-fn ruled(mesh: &Mesh, mut faces: Faces) -> Vec<Faces> {
+/// `faces` with the rows of facets read as what they lie along (row_readings), the likeliest reading first. One row of
+/// facets painted as several cones and cylinders side by side is one face round the axis of the flat end; the readings of
+/// `faces` without that come between its own, so that where the kernel's check refuses one, the next is as far read.
+fn ruled(mesh: &Mesh, faces: Faces) -> Vec<Faces> {
+    let mut whole = faces.clone();
+    if super::refine::parted_rows(mesh, &mut whole.groups, &mut whole.owner) == 0 {
+        return row_readings(mesh, faces);
+    }
+    leave_supergroups(&mut whole.groups, &mut whole.supergroups);
+    drop_empty(&mut whole.groups, &mut whole.supergroups, &mut whole.owner);
+    let mut choices: Vec<(usize, Faces)> = [whole, faces].into_iter().flat_map(|f| row_readings(mesh, f).into_iter().enumerate()).collect();
+    choices.sort_by_key(|(steps_undone, _)| *steps_undone);
+    choices.into_iter().map(|(_, f)| f).collect()
+}
+
+/// `faces` with its bands and single rows read as what they lie along: the whole of it first, then without its last step,
+/// and so on back to `faces` themselves, where a step changed something.
+fn row_readings(mesh: &Mesh, mut faces: Faces) -> Vec<Faces> {
     let mut choices = Vec::new();
     // two rows of vertices round one axis lie on a sphere too: a band whose facets cut across that sphere is the
     // cylinder or cone they lie along, and so are groups on one sphere, or on a ring without a hole, that together are
