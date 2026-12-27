@@ -2310,7 +2310,17 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             let hint = f.unnamed(&app.session.doc);
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
-            if !f.as_built {
+            if !f.as_built && f.has_plane_row() {
+                // Symmetric Joint: joint.symmetric takes the two faces, the plane, the name,
+                // Capture Position and the faces' tilt (Angle). The alignment, Position offset,
+                // Flip and Between-Two-Faces controls of the ordinary dialog are not forwarded,
+                // so they stay hidden rather than accepting values the command discards.
+                enter |= host.show([Field::expr("angle", "Angle", &mut f.angle, "")]);
+                host.show([Field::section("joint_options", "Options", true, vec![
+                    Field::toggle("capture_position", "joint.capture_position", &mut f.capture_position),
+                    Field::toggle("hover", "dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
+                ])]);
+            } else if !f.as_built {
                 let base = f.alignment_base();
                 let selected = f
                     .alignment_order
@@ -2364,7 +2374,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 }
             }
             let kind = f.joint_kind();
-            if kind != JointKind::Rigid {
+            if kind != JointKind::Rigid && !f.has_plane_row() {
                 let mut toggle_animation = false;
                 let label = if f.animate { tr!("ui.joint_stop") } else { tr!("ui.joint_play") };
                 host.show([Field::action("animate", label, true, &mut toggle_animation)
@@ -4366,6 +4376,9 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                 }
                 if f.capture_position {
                     p["capture"] = json!(true);
+                }
+                if !f.angle.trim().is_empty() {
+                    p["angle"] = json!(f.angle.trim());
                 }
                 return Ok(cmd("joint.symmetric", p));
             }
