@@ -4934,6 +4934,28 @@ mod tests {
         assert!(e.to_string().contains("more than one face"), "{e}");
     }
 
+    /// The same up to that sheet scaled down with the square: 600 · size². A flat face of a scaled body
+    /// has axes as long as the scale, and as a tool it reached that much too short: its slanting side
+    /// was taken for one that passes the square by.
+    #[test]
+    fn a_face_of_a_scaled_body_whose_surface_cuts_the_sheet_is_left_out() {
+        let chain =
+            vec![Seg2::Line { a: Vec2::new(34.0, 4.0), b: Vec2::new(30.0, 5.0) }, Seg2::Line { a: Vec2::new(30.0, 5.0), b: Vec2::new(30.0, 11.0) }];
+        let bent = crate::extrude_sheet(&Plane::XY, &[chain], -2.0, 2.0).unwrap();
+        for size in [0.01, 0.1, 10.0] {
+            let scaled = |b: &Body| {
+                let m = [[size, 0.0, 0.0, 0.0], [0.0, size, 0.0, 0.0], [0.0, 0.0, size, 0.0], [0.0, 0.0, 0.0, 1.0]];
+                crate::transform_matrix(b, m).unwrap()
+            };
+            let (s, bent) = (scaled(&square20()), scaled(&bent));
+            let at = [Vec3::new(20.0 * size, 10.0 * size, 0.0)];
+            for opts in [with(ExtendMode::Natural, ExtendLimit::UpToBody(&bent), true), law(0.0, ExtendLimit::UpToBody(&bent))] {
+                let got = area(&extend_surface(&s, &at, &opts).unwrap());
+                assert!(rel(got, 600.0 * size * size) < 1e-6, "{size} {:?}: {got}", opts.mode);
+            }
+        }
+    }
+
     /// Growing the target (#31077): a wall sheet at x = 30 over y 5…11, z −2…2 (24), in front of
     /// the square's edge x = 20. The sheet stops on its plane, 600; the wall grows past its edges
     /// y = 5 (by 5) and y = 11 (by 9) so the sheet's far edge, x = 30 from y = 0 to 20, lies on

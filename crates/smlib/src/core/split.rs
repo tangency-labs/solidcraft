@@ -5,6 +5,8 @@
 //! `_cylinder`, `_cone`, `_sphere`, `_torus`, `_nurbs`) for the surface/surface intersection are
 //! solidcore-ops' patches ([`super::ssi`]).
 
+use solidcore::surface::from_parameters::axis_scale;
+
 use super::Body;
 use super::call::ops_as;
 use crate::ssi::Spec;
@@ -14,10 +16,18 @@ use crate::{Error, Result};
 pub(crate) const MAX_FACES: usize = 100_000;
 pub(crate) const MAX_TOOLS: usize = 4096;
 
+/// `range`, lengths along `axis` made unit, in the parameters of a record plane with that axis.
+fn in_axis_lengths(range: [f64; 2], [x, y, z]: [f64; 3]) -> [f64; 2] {
+    let scale = axis_scale(solidcore::Vec3::new(x, y, z));
+    range.map(|r| r / scale)
+}
+
 /// `spec` as solidcore-ops' split tool: the record surface its numbers describe and the box of
 /// its parameters (radians for angles), which the kernel's `from_parameters` makes into the
 /// surface `smlib_ssi.cpp`'s constructors make ([`super::ssi::surface`]); a revolution's frame made unit and
-/// square from the given axes. [`Error::Argument`] for axes that make no frame. A cone's box is its whole turn; a
+/// square from the given axes. A plane keeps its axes as given; its ranges are lengths along them made
+/// unit, and the record's parameters count each axis as long as it is (a body scaled down has short
+/// ones), so they are divided by the kernel's scale of the axis (1 for a unit one). [`Error::Argument`] for axes that make no frame. A cone's box is its whole turn; a
 /// NURBS net's is its knot range, rows of `nv` points, weighted as homogeneous points.
 fn ops_tool(spec: &Spec) -> Result<solidcore_ops::split::Tool> {
     use solidcore_record::brep::{Frame, Surface as R};
@@ -30,7 +40,9 @@ fn ops_tool(spec: &Spec) -> Result<solidcore_ops::split::Tool> {
     };
     let rad = |d: [f64; 2]| [d[0].to_radians(), d[1].to_radians()];
     let (surface, domain) = match spec {
-        Spec::Plane { origin, xaxis, yaxis, u, v } => (R::Plane { origin: *origin, u_axis: *xaxis, v_axis: *yaxis }, [*u, *v]),
+        Spec::Plane { origin, xaxis, yaxis, u, v } => {
+            (R::Plane { origin: *origin, u_axis: *xaxis, v_axis: *yaxis }, [in_axis_lengths(*u, *xaxis), in_axis_lengths(*v, *yaxis)])
+        }
         Spec::Cylinder { origin, xaxis, yaxis, radius, angle_deg, height } => {
             (R::Cylinder { frame: frame(*origin, *xaxis, *yaxis)?, radius: *radius }, [rad(*angle_deg), *height])
         }
