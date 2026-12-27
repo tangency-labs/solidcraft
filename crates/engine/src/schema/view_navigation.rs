@@ -213,7 +213,7 @@ pub struct StandardViewParams {
     pub camera: Option<CameraParam>,
 }
 
-/// Look along a straight model edge or normal to a planar edge, planar face, plane or
+/// Look along a straight model edge or normal to a planar edge, face at a picked point, plane or
 /// finished sketch curve or profile. Uses the first supported selection. Targets the
 /// pick on model geometry, the centre for circular edges and arcs, the origin for
 /// planes and the centroid for profiles. Repeat to flip sides. Keeps the camera's

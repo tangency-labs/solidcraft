@@ -386,6 +386,8 @@ impl PickMode {
     }
 }
 
+type FaceSpotKey = (String, usize, [u64; 3]);
+
 /// Something selected in the model. It reads through [`Sel`]'s own `Deserialize`, which takes a
 /// sketch point's `sketch` (`remote = "Self"` keeps the derived reading and writing for it).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -534,6 +536,12 @@ impl Sel {
             Sel::CutFace { body, .. } => Some(body),
             _ => None,
         }
+    }
+
+    fn face_spot_key(&self) -> Option<FaceSpotKey> {
+        let Sel::Face { body, index, point } = self else { return None };
+        let bits = [point.x, point.y, point.z].map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+        Some((body.clone(), *index, bits))
     }
 
     /// The sketch and the point's own id a sketch point id `<sketch id>:<point id>` names.
@@ -1666,17 +1674,25 @@ impl ComputedCommands {
     /// compute them again.
     pub fn keep_live_selection(&mut self, session: &Session) {
         let (source, computed) = (&mut self.source, &mut self.computed);
-        if computed.selection_all_bodies != source.selection_all_bodies || computed.selection != computed.surviving_picks(&source.selection) {
+        if computed.selection_all_bodies != source.selection_all_bodies
+            || computed.face_spots != source.face_spots
+            || computed.selection != computed.surviving_picks(&source.selection)
+        {
             return;
         }
         computed.selection = computed.surviving_picks(&session.selection);
+        computed.face_spots.clone_from(&session.face_spots);
+        source.face_spots.clone_from(&session.face_spots);
         computed.selection_all_bodies = session.selection_all_bodies;
         source.selection.clone_from(&session.selection);
         source.selection_all_bodies = session.selection_all_bodies;
     }
 
     fn selection_is_current(&self, session: &Session) -> bool {
-        if session.selection == self.source.selection && session.selection_all_bodies == self.source.selection_all_bodies {
+        if session.selection == self.source.selection
+            && session.face_spots == self.source.face_spots
+            && session.selection_all_bodies == self.source.selection_all_bodies
+        {
             return true;
         }
         // A Model transaction keeps its captured picks when focus moves to the retained
@@ -1845,6 +1861,8 @@ pub struct Session {
     /// Sketch temporarily shown while editing a feature that consumes it. View state only.
     pub feature_edit_sketch: Option<u64>,
     pub selection: Vec<Sel>,
+    /// Representative points supplied for whole faces, not surface hits. View state only.
+    pub(crate) face_spots: std::collections::HashSet<FaceSpotKey>,
     /// Every shown body of the design is selected: "select all" in the body scope is a *scope*
     /// rather than a list of 56,100 names. [`Session::selected_items`] resolves it where an
     /// operation needs the bodies; code that only asks whether anything is selected reads
@@ -3217,6 +3235,7 @@ impl Session {
             feature_edit_sketch: None,
             selection: Vec::new(),
             selection_all_bodies: false,
+            face_spots: Default::default(),
             path: None,
             source_path: None,
             ids: solidcraft_doc::ids::IdSource::from_entropy(),
@@ -4100,8 +4119,28 @@ impl Session {
 
     /// Clear the selection: the named items and the whole-body scope.
     pub fn clear_selection(&mut self) {
+        self.face_spots.clear();
         self.selection.clear();
         self.selection_all_bodies = false;
+    }
+
+    /// Mark representatives from a window or from other pieces of a picked surface.
+    pub fn mark_face_spots(&mut self, items: &[Sel]) {
+        self.face_spots.extend(items.iter().filter_map(Sel::face_spot_key));
+    }
+
+    pub(crate) fn is_face_spot(&self, item: &Sel) -> bool {
+        !self.face_spots.is_empty() && item.face_spot_key().is_some_and(|key| self.face_spots.contains(&key))
+    }
+
+    /// Keep a face-only pick face-only when restoring a selection through select.set.
+    pub fn selection_input(&self, item: &Sel) -> serde_json::Value {
+        if let Sel::Face { body, index, .. } = item
+            && self.is_face_spot(item)
+        {
+            return serde_json::json!({"type":"face","body":body,"index":index});
+        }
+        serde_json::json!(item)
     }
 
     /// `picks` without those naming a feature, placement, joint origin or body this design no
@@ -7606,6 +7645,7 @@ impl Session {
             feature_edit_sketch: self.feature_edit_sketch,
             selection: self.selection.clone(),
             selection_all_bodies: self.selection_all_bodies,
+            face_spots: self.face_spots.clone(),
             path: None,
             source_path: self.path.clone().or_else(|| self.source_path.clone()),
             ids: self.ids.clone(),
@@ -7911,6 +7951,7 @@ impl Session {
             feature_edit_sketch: None,
             selection: Vec::new(),
             selection_all_bodies: false,
+            face_spots: Default::default(),
             path: self.path.clone(),
             source_path: self.path.clone().or_else(|| self.source_path.clone()),
             ids: self.ids.clone(),
@@ -8196,11 +8237,13 @@ impl Session {
                 let undo = std::mem::take(&mut computed.undo);
                 let redo = std::mem::take(&mut computed.redo);
                 let selection = computed.selection.clone();
+                let spots = computed.face_spots.clone();
                 let all_bodies = computed.selection_all_bodies;
                 let reply = computed.execute("timeline.roll_to", &params)?;
                 computed.undo = undo;
                 computed.redo = redo;
                 computed.selection = selection;
+                computed.face_spots = spots;
                 computed.selection_all_bodies = all_bodies;
                 reply
             };
@@ -8440,6 +8483,7 @@ impl Session {
         let undo = std::mem::take(&mut self.undo);
         let redo = std::mem::take(&mut self.redo);
         let selection = std::mem::take(&mut self.selection);
+        let spots = std::mem::take(&mut self.face_spots);
         let all_bodies = self.selection_all_bodies;
         let redo_watch = self.redo_watch.clone();
         let ids = self.ids.clone();
@@ -8454,6 +8498,7 @@ impl Session {
         self.redo_watch = redo_watch;
         self.ids = ids;
         self.selection = selection;
+        self.face_spots = spots;
         self.selection_all_bodies = all_bodies;
         Ok(())
     }
@@ -8945,6 +8990,7 @@ impl Session {
         drawing_scene::forget_closed(self);
         if self.model_focus == computed.model_focus {
             self.selection = computed.selection;
+            self.face_spots = computed.face_spots;
             self.selection_all_bodies = computed.selection_all_bodies;
         }
         // An origin deleted on the worker may have been hidden in the live view meanwhile.

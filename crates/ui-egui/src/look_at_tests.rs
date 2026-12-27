@@ -130,6 +130,55 @@ fn look_at_edge_menu_and_ctrl_8_share_the_camera_and_flip() {
 }
 
 #[test]
+fn wall_hit_uses_the_near_crossing_of_the_selected_face() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.cylinder", json!({"body_name":"Round","radius":5,"height":10})).unwrap();
+    h.settle();
+    h.app.cam.yaw = 0.;
+    h.app.cam.pitch = 0.;
+    h.app.cam.fov = 0.;
+    h.app.cam.distance = 30.;
+    h.app.cam.target = Vec3::new(0., 0., 5.);
+    h.app.run("select.set", json!({"items":[{"type":"face","body":"Round","point":[3,-4,5]}]})).unwrap();
+    let mut hit = h.app.session.selection[0].clone();
+    let solidcraft_engine::Sel::Face { point, .. } = &mut hit else { panic!() };
+    *point = Vec3::new(3., -3.99, 5.);
+    crate::viewport::refine_face_hit(&h.app, &mut hit);
+    let solidcraft_engine::Sel::Face { point, .. } = hit else { panic!() };
+    assert!(point.dist(Vec3::new(3., -4., 5.)) < 1e-5);
+}
+
+#[test]
+fn look_at_wall_menu_and_ctrl_8_share_the_pick_and_flip() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.navigation.look_at_anim = false;
+    h.app.run("solid.cylinder", json!({"body_name":"Round","radius":5,"height":10})).unwrap();
+    h.settle();
+    h.app.run("select.set", json!({"items":[{"type":"face","body":"Round","point":[3,4,5]}]})).unwrap();
+    let selection = h.app.session.selection.clone();
+    for (preset, command) in [("fusion", "ui.lookAt"), ("solidworks", "view.normal_to")] {
+        h.app.preferences.navigation.nav = preset.into();
+        h.app.cam.yaw = 0.;
+        h.app.cam.pitch = 0.;
+        h.app.cam.fov = 0.6;
+        let before = h.app.cam;
+        let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+        let look = items.iter().find(|i| i.id == command && i.enabled).unwrap();
+        crate::context_menu::run_item(&mut h.app, look, egui::Pos2::ZERO);
+        h.frames(90);
+        let normal = Vec3::new(0.6, 0.8, 0.);
+        assert!(h.app.cam.back().dist(normal) < 2e-6);
+        h.step(&json!({"key":"8","cmd":true})).unwrap();
+        h.frames(90);
+        assert!(h.app.cam.back().dist(-normal) < 2e-6);
+        assert_eq!((h.app.cam.distance, h.app.cam.fov), (before.distance, before.fov));
+        assert_eq!(h.app.session.selection, selection);
+    }
+}
+
+#[test]
 fn look_at_mixed_face_and_edge_menu_accepts_the_rim_of_a_curved_wall() {
     let mut h = Harness::new();
     h.app.home.open = false;

@@ -3762,7 +3762,7 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     if items.len() > MAX_SELECTION {
         return Err(bad("select.set", "too many items"));
     }
-    let mut sel: Vec<Sel> = Vec::new();
+    let mut sel = Vec::new();
     // The world's body names, read at the first item that names a body and then looked up, not
     // searched, per item (searching cost items × bodies). Nothing changes the session in the loop.
     let world: std::cell::OnceCell<Arc<solidcraft_doc::ModelState>> = std::cell::OnceCell::new();
@@ -3771,6 +3771,7 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     let add = bool_(p, "add").unwrap_or(false);
     let mut cuts = Vec::new();
     for it in items {
+        let no_point = it.get("point").is_none();
         let one = selection_item(s, it)?;
         match &one {
             Sel::Occurrence { path } => {
@@ -3816,20 +3817,20 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
             let object = solidcraft_doc::ids::encode(*object);
             return Err(bad("select.set", format!("the drawing open has no selectable object {object}")));
         }
-        sel.push(one);
+        sel.push((one, no_point));
     }
     if add {
         if s.all_bodies_selected() {
             // Adding shown bodies to a whole-body selection changes nothing: the scope stays,
             // without listing its bodies. Anything else is added to the bodies it covers.
-            if sel.iter().all(|x| matches!(x, Sel::Body { name } if s.body_visible(name))) {
+            if sel.iter().all(|(x, _)| matches!(x, Sel::Body { name } if s.body_visible(name))) {
                 s.refresh_display();
                 return reply("select.set", SelectSetResult { selected: s.selected_count()?, param_warnings: Vec::new() });
             }
             s.selection = s.selected_items()?;
         }
     } else {
-        s.selection.clear();
+        s.clear_selection();
     }
     // Named items replace the whole-body scope (only once every item checked out, so a refused
     // select leaves the selection as it was).
@@ -3840,11 +3841,21 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     for (at, x) in s.selection.iter().enumerate() {
         listed.entry(sel_hash(x)).or_default().push(at);
     }
-    for x in sel {
+    for (x, no_point) in sel {
         let same_hash = listed.entry(sel_hash(&x)).or_default();
         #[cfg(test)]
         select_set_probes::count(|c| c.items_compared += same_hash.len() as u64);
-        if !same_hash.iter().any(|&at| s.selection.get(at) == Some(&x)) {
+        let duplicate = same_hash.iter().any(|&at| s.selection.get(at) == Some(&x));
+        if no_point && !duplicate {
+            s.mark_face_spots(std::slice::from_ref(&x));
+        } else if !no_point
+            && !s.face_spots.is_empty()
+            && let Some(key) = x.face_spot_key()
+        {
+            // An explicit hit can be exactly the representative point.
+            s.face_spots.remove(&key);
+        }
+        if !duplicate {
             same_hash.push(s.selection.len());
             s.selection.push(x);
         }
@@ -4182,6 +4193,8 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
     if all.len() > MAX_SELECTION {
         return Err(bad("select.all", "too many items"));
     }
+    s.clear_selection();
+    s.mark_face_spots(&all);
     s.selection = all;
     s.selection_all_bodies = whole_bodies;
     s.refresh_display();
@@ -4319,8 +4332,9 @@ fn select_invert(s: &mut Session, _p: &Value) -> Result<Value> {
     if sel.len() > MAX {
         return Err(bad("select.invert", "too many items"));
     }
+    s.clear_selection();
+    s.mark_face_spots(&sel);
     s.selection = sel;
-    s.selection_all_bodies = false;
     s.refresh_display();
     reply("select.invert", SelectSetResult { selected: s.selection.len(), param_warnings: Vec::new() })
 }

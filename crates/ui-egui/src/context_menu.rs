@@ -4098,6 +4098,9 @@ fn select_under(app: &mut SolveApp, at: Pos2, before: Vec<Sel>, sel: Sel) {
             .filter(|((uid, _, _), _)| *uid == app.session.uid)
             .map(|(key, path)| (key.clone(), path.clone()))
             .collect();
+        let before = before.iter().map(|item| app.session.selection_input(item)).collect();
+        let mut sel = sel;
+        crate::viewport::refine_face_hit(app, &mut sel);
         let _ = app.run("select.set", json!({ "items": [sel] }));
         app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths });
     }
@@ -4105,7 +4108,7 @@ fn select_under(app: &mut SolveApp, at: Pos2, before: Vec<Sel>, sel: Sel) {
 
 struct MenuSelection {
     at: Pos2,
-    before: Vec<Sel>,
+    before: Vec<Value>,
     made: Vec<Sel>,
     ink_paths: crate::brush_3d::InkPickPaths,
 }

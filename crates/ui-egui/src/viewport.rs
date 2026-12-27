@@ -16251,6 +16251,34 @@ fn pick_joint_glyph(app: &mut SolveApp, id: u64, add: bool, allow_toggle: bool) 
     }
 }
 
+/// Resolve a displayed chord hit on the picked face only, once on selection.
+pub(crate) fn refine_face_hit(app: &SolveApp, item: &mut Sel) {
+    let Sel::Face { body, index, point } = item else { return };
+    let Some(rect) = app.viewport.rect else { return };
+    let Ok(state) = app.session.world_state() else { return };
+    let Some(b) = state.body(body) else { return };
+    let shape = &b.body;
+    if shape.is_mesh() || !point.is_finite() || *index >= shape.face_count() || shape.planar_face(*index).is_some() {
+        return;
+    }
+    // Keep an exact hit. A singularity must not turn into a nearby regular pick.
+    if !matches!(shape.face_normal_at(*index, *point), Ok(None)) {
+        return;
+    }
+    let proj = projection(app, rect);
+    let Some(pos) = proj.to_screen(*point) else { return };
+    let (o, d) = proj.ray(pos);
+    let Ok(hits) = shape.face_hits_by_ray(o.into(), d.into()) else { return };
+    // A ray can meet the same face twice, including in a through selection.
+    let mut candidates = hits.iter().filter(|h| h.face == *index).map(|h| Vec3::from(h.point));
+    let Some(hit) = candidates.clone().min_by(|a, b| a.dist(*point).total_cmp(&b.dist(*point))) else { return };
+    let distance = hit.dist(*point);
+    let tol = shape.tolerance();
+    if !candidates.any(|p| p.dist(hit) > tol && (p.dist(*point) - distance).abs() <= tol) {
+        *point = hit;
+    }
+}
+
 /// A click without a command: select the candidate (replacing the selection, or adding /
 /// toggling with modifiers); a click on nothing clears.
 ///
@@ -16265,7 +16293,8 @@ pub(crate) fn select(app: &mut SolveApp, sel: Option<Sel>, add: bool, toggle: bo
         app.tree.picked_components.clear();
     }
     match sel {
-        Some(x) => {
+        Some(mut x) => {
+            refine_face_hit(app, &mut x);
             let items = crate::sketch_group_tree::whole_groups(&app.session, picked_selection(&app.session, &x));
             // Toggle-removal: all picked items are already selected and toggle is allowed. After
             // Select All, a Ctrl+click on a body leaves every other shown body selected, so the
@@ -16276,10 +16305,19 @@ pub(crate) fn select(app: &mut SolveApp, sel: Option<Sel>, add: bool, toggle: bo
                 std::borrow::Cow::Borrowed(&app.session.selection)
             };
             if add && toggle && items.iter().all(|x| current.iter().any(|y| crate::selection::same_item(x, y))) {
-                let rest: Vec<Sel> = current.iter().filter(|y| !items.iter().any(|x| crate::selection::same_item(x, y))).cloned().collect();
+                let rest: Vec<_> = current
+                    .iter()
+                    .filter(|y| !items.iter().any(|x| crate::selection::same_item(x, y)))
+                    .map(|item| app.session.selection_input(item))
+                    .collect();
                 let _ = app.run("select.set", json!({ "items": rest }));
             } else {
-                let _ = app.run("select.set", json!({"items": items, "add": add}));
+                if app.run("select.set", json!({"items": items, "add": add})).is_ok()
+                    && matches!(x, Sel::Face { .. })
+                    && let Some((_, others)) = items.split_first()
+                {
+                    app.session.mark_face_spots(others);
+                }
                 crate::browser::reveal_pick(app);
             }
         }
@@ -16806,6 +16844,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     }
     let items = serde_json::to_value(&out).unwrap_or_default();
     if app.run("select.set", json!({"items": items, "add": add})).is_ok() {
+        app.session.mark_face_spots(&out);
         for (sketch, id, path) in ink_paths {
             crate::brush_3d::remember_ink_placement(app, sketch, &id, path);
         }
@@ -18404,10 +18443,15 @@ pub fn show_hidden_under_cursor(app: &mut SolveApp) {
 }
 
 pub fn look_at_selection(app: &mut SolveApp) {
-    if solidcraft_engine::find_command("view.normal_to").is_some_and(|command| command.info(&app.session).disabled_reason.is_none()) {
-        app.start("view.normal_to");
+    let Some(command) = solidcraft_engine::find_command("view.normal_to") else { return };
+    if let Some(reason) = command.info(&app.session).disabled_reason {
+        if app.session.active_sketch.is_none() && app.session.selection.iter().any(|item| matches!(item, Sel::Face { .. })) {
+            app.set_status(reason, true);
+        } else {
+            crate::dialogs::look_at_sketch_again(app);
+        }
     } else {
-        crate::dialogs::look_at_sketch_again(app);
+        app.start("view.normal_to");
     }
 }
 
