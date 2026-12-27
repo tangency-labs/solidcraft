@@ -175,6 +175,215 @@ fn sheets_extended_by_0_75_0_are_rebuilt_and_edited_as_it_did() {
     all_are(&mut s, "with a new one beside them", &[cone, loft, pair]);
 }
 
+/// The part of the cone of [`cone_moved_10`] from y = -`d` back to the quarter's other side at x = 0,
+/// between its rims: an extension of a side up to that plane, its rims on their circles. At radius r
+/// it takes the angle pi / 2 - asin(d / r), so its area is sqrt(17) times the integral of r times
+/// that over r from 15 to 25: `d` 2 gives 1212.702351, 4 gives 1129.189535.
+fn cone_up_to(d: f64) -> f64 {
+    use cad_geom::det::DetMath;
+    let under = |r: f64| r * r / 2.0 * (d / r).det_asin() + d / 2.0 * (r * r - d * d).sqrt();
+    17f64.sqrt() * (std::f64::consts::PI * 100.0 - under(25.0) + under(15.0))
+}
+
+/// That cone's quarter carried down its rulings to the floor z = -3, where its radius is R = 25.75,
+/// and joined to the part of the floor inside it by a round of radius `size`, or a bevel that far
+/// from the corner on each. The floor is cut along the circle, over x > -5 and y < 5: a quarter disc,
+/// two strips 5 wide under the circle and a square of 5. The wall leans in, at the angle whose cosine
+/// is c = 10 / sqrt(1700) to the floor. A round touches both s = size / tan(half that angle) from the
+/// corner; what replaces the two bands s wide is the quarter torus of its arc, or a cone's band.
+fn cone_on_a_floor(size: f64, round: bool) -> f64 {
+    use cad_geom::det::DetMath;
+    let pi = std::f64::consts::PI;
+    let (r, c) = (25.75f64, 10.0 / 1700f64.sqrt());
+    let under = (r * r * (5.0 / r).det_asin() + 5.0 * (r * r - 25.0).sqrt()) / 2.0;
+    let sharp = pi / 4.0 * 17f64.sqrt() * (r * r - 225.0) + pi / 4.0 * r * r + 2.0 * under + 25.0;
+    let s = if round { size * ((1.0 + c) / (1.0 - c)).sqrt() } else { size };
+    let bands = pi / 4.0 * (r * r - (r - s) * (r - s)) + pi / 2.0 * s * (r - s * c / 2.0);
+    let between = if round {
+        let turn = pi / 2.0 + c.det_asin();
+        pi / 2.0 * size * ((r - s) * turn + size * (1.0 + c))
+    } else {
+        pi / 4.0 * 2.0 * s * ((1.0 - c) / 2.0).sqrt() * (2.0 * r - s - s * c)
+    };
+    sharp - bands + between
+}
+
+/// The areas and edges of `surface-extend-kinds-0.75.0.sc` as 0.75.0 measured them.
+const KINDS: [(&str, f64, u64); 7] = [
+    ("Torus", 1992.885816062895, 6),
+    ("Cone up", 1212.0955484261087, 6),
+    ("Cone cut", 1129.118460342921, 6),
+    ("Wall cut", 2374.4338868962186, 5),
+    ("Cone round", 2159.4772870251554, 13),
+    ("Cone bevel", 2157.0852521825545, 13),
+    ("Mid", 6420.364804760236, 9),
+];
+
+/// `surface-extend-kinds-0.75.0.sc`, saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`), one of
+/// each feature that extends a sheet: `Torus`, a quarter turn of the tube of radius 10 about (20, 0),
+/// 227.5 degrees round it, a side extended 12; `Cone up`, the cone of [`cone_moved_10`] with its side
+/// cut to an arc, extended up to y = -2; `Cone cut`, one trimmed with the wall y = -4 it stops short
+/// of; `Cone round` and `Cone bevel`, one rounded and one bevelled to a floor 3 below it; and `Mid`,
+/// the midsurface of a tube on a plate. Rebuilt, edited and undone each is what 0.75.0 makes of the
+/// same edit. It tried `Cone up` 17.5 long first, which folds, and went on with a shorter length: an
+/// extension that built the longer one would give another sheet.
+#[test]
+fn every_kind_that_extends_stays_what_0_75_0_made_of_it() {
+    let mut s = opened("surface-extend-kinds-0.75.0.sc");
+    all_are(&mut s, "as saved", &KINDS);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.recomputed > 0, "the saved extensions are another build's: evaluated again");
+    assert!(said.is_empty(), "{said}");
+    all_are(&mut s, "rebuilt", &KINDS);
+    let up_to = json!({"plane": {"plane": {"origin": [0, -4, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "type": "custom"}});
+    let edits = [
+        ("Grow torus", json!({"distance": 4}), ("Torus", 1693.1177390589562, 6)),
+        ("Grow torus", json!({"edges": [[0, -30, 0]]}), ("Torus", 1992.8858160503044, 6)),
+        ("Up", json!({"up_to": up_to}), ("Cone up", 1128.9396680162786, 6)),
+        ("Cut", json!({"stitch": true}), ("Cone cut", 3503.552349059818, 12)),
+        ("Cut", json!({"keep_with": [[10, -4, 20]]}), KINDS[2]),
+        ("Round", json!({"radius": 1}), ("Cone round", 2189.943849694646, 13)),
+        ("Bevel", json!({"distance": 1}), ("Cone bevel", 2188.872644656626, 13)),
+        ("Post", json!({"height": 30}), ("Mid", 5572.134788290992, 9)),
+    ];
+    for (feature, set, want) in edits {
+        let what = format!("{feature} {set}");
+        run(&mut s, "timeline.edit", json!({"feature": feature, "set": set}));
+        all_are(&mut s, &what, &[want]);
+        run(&mut s, "edit.undo", json!({}));
+        all_are(&mut s, &format!("{what} undone"), &KINDS);
+    }
+}
+
+/// The cone of [`cone_moved_10`] as `Cone`, its side at y = 0 cut to an arc 16 in at half its height.
+fn notched_cone() -> Session {
+    let mut s = Session::default();
+    let sheet = |s: &mut Session, name: &str, x: [i32; 3], y: [i32; 3], command: &str, curve: Value| {
+        run(s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, 0], "x_dir": x, "y_dir": y}}));
+        run(s, command, curve);
+        run(s, "sketch.finish", json!({}));
+    };
+    sheet(&mut s, "C", [1, 0, 0], [0, 0, 1], "sketch.line", json!({"points": [[25, 0], [15, 40]]}));
+    run(&mut s, "surface.revolve", json!({"sketch": "C", "curves": ["l1"], "axis": "Z", "angle": 90, "body_name": "Cone"}));
+    sheet(&mut s, "N", [0, 1, 0], [0, 0, 1], "sketch.arc.three_point", json!({"start": [-4, -5], "through": [-16, 20], "end": [-4, 45]}));
+    run(&mut s, "surface.extrude", json!({"sketch": "N", "curves": ["a1"], "distance": 30, "body_name": "Knife"}));
+    run(&mut s, "surface.trim", json!({"body": "Cone", "tool": {"body": "Knife"}, "keep": [0, -20, 20]}));
+    s
+}
+
+/// The sheets of [`every_kind_that_extends_stays_what_0_75_0_made_of_it`] made new: the rims beside a
+/// moved side stay on their circles, whichever feature extends it. (Where a side runs along a cone's
+/// or a cylinder's rulings, as to the floor and in the midsurface, both ways are one.) The torus's area
+/// was worked out apart from the kernel, by Runge-Kutta steps: the moved side's points 12 along the
+/// geodesics square to it, its ends run on along their own geodesics to the sheet's two circles.
+#[test]
+fn every_kind_that_extends_follows_the_sheet_s_lines_when_new() {
+    let is = |s: &mut Session, name: &str, want: f64, edges: Option<u64>| {
+        let (area, has, _) = shown(s, name);
+        assert!(rel(area, want) < 2e-6 && edges.is_none_or(|e| e == has), "{name}: {area} with {has} edges, not {want} with {edges:?}");
+    };
+    for d in [2.0, 4.0] {
+        let mut s = notched_cone();
+        let plane = json!({"origin": [0, -d, 0], "normal": [0, 1, 0]});
+        run(&mut s, "surface.extend", json!({"body": "Cone", "edges": [[12, -16, 20]], "mode": "natural", "up_to": plane}));
+        is(&mut s, "Cone", cone_up_to(d), Some(4));
+    }
+    let mut s = notched_cone();
+    run(&mut s, "sketch.create", json!({"name": "W", "plane": {"origin": [0, -4, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -10], [40, -10], [40, 50], [-20, 50]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "W", "body_name": "Wall"}));
+    run(
+        &mut s,
+        "surface.trim",
+        json!({"body": "Cone", "with": "Wall", "keep": [0, -20, 20], "keep_with": [10, -4, 45], "extend": true, "stitch": false}),
+    );
+    is(&mut s, "Cone", cone_up_to(4.0), Some(4));
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "T", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    // 113.75 degrees either way round the tube
+    let (x, z) = (15.97253310141263, 9.153114791194472);
+    run(&mut s, "sketch.arc.three_point", json!({"start": [x, -z], "through": [30, 0], "end": [x, z]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "T", "curves": ["a1"], "axis": "Z", "angle": 90, "body_name": "Torus"}));
+    run(&mut s, "surface.extend", json!({"body": "Torus", "edges": [[30, 0, 0]], "mode": "natural", "distance": 12}));
+    is(&mut s, "Torus", 2029.68332, Some(4));
+
+    for (command, size, round) in [("surface.fillet", json!({"radius": 2}), true), ("surface.chamfer", json!({"distance": 2}), false)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "C", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[25, 0], [15, 40]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "C", "curves": ["l1"], "axis": "Z", "angle": 90, "body_name": "Cone"}));
+        run(&mut s, "sketch.create", json!({"name": "F", "plane": {"origin": [0, 0, -3], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, -40], [40, -40], [40, 5], [-5, 5]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "F", "body_name": "Floor"}));
+        let on = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let mut params = json!({"a": {"body": "Cone", "point": [on, -on, 20]}, "b": {"body": "Floor", "point": [10, -10, -3]}, "extend": true});
+        params.as_object_mut().unwrap().extend(size.as_object().unwrap().clone());
+        run(&mut s, command, params);
+        is(&mut s, "Cone", cone_on_a_floor(2.0, round), None);
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 4, "body_name": "Part"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 2], "diameter": 30, "height": 40, "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "diameter": 24, "height": 50, "operation": "cut"}));
+    run(&mut s, "surface.midsurface", json!({"body": "Part", "body_name": "Mid"}));
+    // the tube's middle cylinder, radius 13.5, from the plate's middle z = 2 to 42, and the plate round it
+    is(&mut s, "Mid", 3600.0 + std::f64::consts::PI * (27.0 * 40.0 - 13.5 * 13.5), None);
+}
+
+/// `surface-extend-ellipse-top-0.75.0.sc`, saved by SolidCraft 0.75.0 (`solidcraft-cli run --save
+/// --allow-errors`): a quarter of the ellipse of radii 10 and 6, extruded 20 and cut at z = 14 + 0.3x,
+/// its top extended by the parameter `up_by`. At 10 0.75.0 built it, at 20, as saved, it refused it.
+/// What it built stays; the refused one has no result to keep and is built as a new one is: the top's
+/// parallel curve 20 up the unrolled sheet, its ends run on straight, 462.420645 by quadrature.
+#[test]
+fn an_extension_0_75_0_refused_is_built_and_one_it_built_stays() {
+    let mut s = opened("surface-extend-ellipse-top-0.75.0.sc");
+    all_are(&mut s, "as saved", &[("El", 201.1046257851091, 4)]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("El came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    let (area, edges, _) = shown(&mut s, "El");
+    assert!(rel(area, 462.420645) < 1e-6 && edges == 4, "{area} with {edges} edges");
+    for (up_by, was) in [("10", 332.1681012088852), ("12", 358.28097552517374)] {
+        run(&mut s, "parameters.change", json!({"name": "up_by", "expression": up_by}));
+        all_are(&mut s, up_by, &[("El", was, 4)]);
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// A mirror and a pattern of an extended sheet copy it as it was built, a saved one's and a new one's,
+/// and follow an edit of it. (Of the extension itself neither can be made.)
+#[test]
+fn copies_of_an_extended_sheet_are_as_their_source() {
+    let mut s = opened("surface-extend-along-lines-0.75.0.sc");
+    s.settle_recheck(true);
+    run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[25, 0], [15, 40]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["l1"], "axis": "Z", "angle": 90, "body_name": "New"}));
+    run(&mut s, "surface.extend", json!({"body": "New", "edges": [[20, 0, 20]], "mode": "natural", "distance": 10}));
+    run(&mut s, "solid.mirror", json!({"plane": "YZ", "bodies": ["Cone", "New"]}));
+    let copies = |s: &mut Session, what: &str, old: f64| {
+        for (name, area, edges) in [("Cone (2)", old, 6), ("New (2)", cone_moved_10(), 4)] {
+            let (got, has, _) = shown(s, name);
+            assert!(rel(got, area) < 1e-6 && has == edges, "{what}: {name} is {got} with {has} edges, not {area} with {edges}");
+        }
+    };
+    copies(&mut s, "mirrored", 1707.622389386878);
+    run(&mut s, "timeline.edit", json!({"feature": "Grow cone", "set": {"distance": 6}}));
+    copies(&mut s, "mirrored, its source edited", 1542.6981689921547);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.pattern.circular", json!({"bodies": ["Cone", "New"], "axis": "Z", "count": 2, "angle": 180}));
+    copies(&mut s, "patterned", 1707.622389386878);
+}
+
 /// `Sheet`, lofted through the splines through the points given on the planes `(origin, y direction)`.
 fn splines_lofted(sections: &[([f64; 3], [f64; 3], Value)]) -> Session {
     let mut s = Session::default();
