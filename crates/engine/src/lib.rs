@@ -2371,6 +2371,47 @@ struct DesignFile {
     opened_import: Option<Arc<Document>>,
 }
 
+/// The design that is open and what is open in it, before a restore that may bring another one.
+struct BeforeRestore {
+    file: DesignFile,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    checkpoints: Vec<Checkpoint>,
+    form: Option<Box<forms_prototype::Form>>,
+    mode: Option<cmd::mode::Entry>,
+    model: Model,
+    revision: u64,
+}
+
+impl BeforeRestore {
+    fn of(s: &Session) -> BeforeRestore {
+        BeforeRestore {
+            file: DesignFile::of(s),
+            undo: s.undo.clone(),
+            redo: s.redo.clone(),
+            checkpoints: s.checkpoints.clone(),
+            form: s.forms_prototype.clone(),
+            mode: s.mode.clone(),
+            model: s.model.clone(),
+            revision: s.revision,
+        }
+    }
+
+    fn put_back(self, s: &mut Session) {
+        self.file.put_back(s);
+        s.undo = self.undo;
+        s.redo = self.redo;
+        s.checkpoints = self.checkpoints;
+        s.forms_prototype = self.form;
+        s.mode = self.mode;
+        // As evaluated: a refresh that is cancelled too would leave features out.
+        s.model = self.model;
+        if s.revision != self.revision {
+            s.invalidate_view(s.revision);
+        }
+    }
+}
+
 impl DesignFile {
     fn of(s: &Session) -> DesignFile {
         DesignFile {
@@ -6820,8 +6861,7 @@ impl Session {
         let identity_before = self.document_id.clone();
         // Going back to a checkpoint can bring another design, with its file and history. Cancelled,
         // it leaves the design that was open with its own, and the checkpoint to go back to again.
-        let restore_before =
-            (spec.id == "edit.restore_checkpoint").then(|| (DesignFile::of(self), self.undo.clone(), self.redo.clone(), self.checkpoints.clone()));
+        let restore_before = (spec.id == "edit.restore_checkpoint").then(|| BeforeRestore::of(self));
         let section_before = self.section_state();
         // Where new geometry goes: not in the design, but a replay needs it (component.activate).
         let active_before = (self.active_component, self.active_occurrence_path.clone());
@@ -7259,11 +7299,8 @@ impl Session {
                 self.plugin_state.linked_files = linked_files_before;
                 self.design_revision = design_before;
                 self.document_id = identity_before;
-                if let Some((file, undo, redo, checkpoints)) = restore_before {
-                    file.put_back(self);
-                    self.undo = undo;
-                    self.redo = redo;
-                    self.checkpoints = checkpoints;
+                if let Some(open) = restore_before {
+                    open.put_back(self);
                 }
                 self.redo_watch = redo_watch_before;
                 self.open_drawing = open_drawing;

@@ -7251,6 +7251,41 @@ fn a_cancelled_way_back_leaves_the_open_design_its_file() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// So does its open Form or mode, and it gets none of the other design's.
+#[test]
+fn a_cancelled_way_back_leaves_the_open_design_its_form_and_mode() {
+    let boxed =
+        |s: &mut Session, name: &str| run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new", "body_name": name}));
+    let mut wrong = Vec::new();
+    for (opens, in_b) in [("form.prototype.create", true), ("form.prototype.create", false), ("assemble.begin", true), ("assemble.begin", false)] {
+        let mut s = Session::default();
+        boxed(&mut s, "A");
+        if !in_b {
+            run(&mut s, opens, json!({}));
+        }
+        let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        run(&mut s, "file.new", json!({}));
+        boxed(&mut s, "B");
+        if in_b {
+            run(&mut s, opens, json!({}));
+        }
+        let open = |s: &Session| (s.form_replay_revision(), s.mode.as_ref().map(|m| m.document_id.clone()), s.model.state().bodies.len());
+        let before = open(&s);
+        assert_eq!(before.0.is_some() || before.1.is_some(), in_b, "{opens}");
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let back = json!({"checkpoint": checkpoint});
+        let r = solidcraft_doc::progress::watch(progress, || s.execute("edit.restore_checkpoint", &back));
+        assert!(matches!(r, Err(EngineError::Cancelled(_))), "{r:?}");
+        if open(&s) != before {
+            wrong.push(format!("{opens}, open in B: {in_b}: {:?} instead of {before:?}", open(&s)));
+        }
+        run(&mut s, "edit.restore_checkpoint", back);
+        assert_eq!(s.form_replay_revision().is_some() || s.mode.is_some(), !in_b, "{opens}: A as it was at the checkpoint");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
     // A sheet lofted straight between two curves, its left side the line from (0, 0, 0) to
