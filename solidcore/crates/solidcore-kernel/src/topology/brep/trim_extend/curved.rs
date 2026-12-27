@@ -89,7 +89,9 @@ use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::certificate::runs_along;
 use crate::primitive::primitive_creation::p3::bspline_with_nurb;
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
-use crate::surface::extend::{Continuity, ExtendRefusal, ExtendedSides, NotExact, SideExtension};
+use crate::surface::extend::{
+    round_the_axis, Continuity, ExtendRefusal, ExtendedSides, NotExact, SideExtension,
+};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
@@ -784,19 +786,26 @@ fn grown(
             }) if reach > 0.0 && reach < distance => {}
             Err(e) => return Err(e),
         }
-        // a blend's spine before its section, as [`Surface::extended_sides`] has it
-        let spine_v =
-            matches!(base_of(s).kind(), SurfaceKind::ProceduralBlend(b) if b.definition_map().2);
-        let turns = if spine_v {
-            [across_v, across_u]
-        } else {
-            [across_u, across_v]
-        };
+        let turns = in_order(s, across_u, across_v);
         if let Some(on) = native_failure(each_as_far(k, s, &turns, how, distance))? {
             return Ok(on);
         }
     }
     kept_kind(k, s, as_far(k, s, None, sides, how, distance)?)
+}
+
+/// The sides of `s` across u and those across v in the order [`Surface::extended_sides`] continues
+/// them: a blend's spine before its section, and the sides round an axis before those along the
+/// tube. Run on straight along its tube first, a torus is none any more, and its sides round the
+/// axis would not turn on.
+fn in_order(s: &Surface, across_u: Vec<BoxSide>, across_v: Vec<BoxSide>) -> [Vec<BoxSide>; 2] {
+    let base = base_of(s);
+    let spine_v = matches!(base.kind(), SurfaceKind::ProceduralBlend(b) if b.definition_map().2);
+    if spine_v || round_the_axis(base, BoxSide::VMin) == Some(true) {
+        [across_v, across_u]
+    } else {
+        [across_u, across_v]
+    }
 }
 
 /// `s` continued past the sides of each of `turns` in turn, each as far as it can ([`as_far`]). The
@@ -2940,6 +2949,61 @@ mod tests {
             (dom.max().y, 1.5),
         ] {
             assert!((is - want).abs() < 1e-6, "{dom:?}");
+        }
+    }
+
+    /// A torus of radii 6 and 0.2, a quarter turn of each, as it is and with its u and v swapped (a
+    /// face turned over): its sides round the axis come first. Asked for a straight run-off by 0.8
+    /// it then turns on round its axis on the torus, at the middle of its tube, and runs on past
+    /// both ends of the tube.
+    #[test]
+    fn a_torus_turns_on_round_its_axis_before_it_runs_on_along_its_tube() {
+        use crate::surface::torus::{Torus, TorusOptions};
+        let k = Kernel::default();
+        let pl = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let quarter = Extent2d::from_bounds(0.0, 90.0, 90.0, 180.0);
+        let across_u = vec![BoxSide::UMin, BoxSide::UMax];
+        let across_v = vec![BoxSide::VMin, BoxSide::VMax];
+        for swapped in [false, true] {
+            let options = TorusOptions::default();
+            let torus = Torus::create_canonical(&k, &pl, 6.0, 0.2, options, Some(&quarter));
+            let mut s = Surface::from(torus.unwrap());
+            if swapped {
+                s.swap_uv(&k).unwrap();
+            }
+            let turns = in_order(&s, across_u.clone(), across_v.clone());
+            let round = if swapped { &across_v } else { &across_u };
+            assert_eq!(&turns[0], round, "swapped: {swapped}");
+
+            let on = each_as_far(&k, &s, &turns, Continuity::Ruled, 0.8).unwrap();
+            // the box's extents round the axis and along the tube
+            let sides = |s: &Surface| {
+                let d = s.natural_uv_domain_with_nurb(&k).unwrap();
+                if swapped {
+                    (d.v_interval(), d.u_interval())
+                } else {
+                    (d.u_interval(), d.v_interval())
+                }
+            };
+            let ((turn, tube), (turned, run)) = (sides(&s), sides(&on));
+            assert!(
+                turned.min() < turn.min() && turned.max() > turn.max(),
+                "swapped: {swapped}: {turned:?}"
+            );
+            assert!(
+                run.min() < tube.min() && run.max() > tube.max(),
+                "swapped: {swapped}: {run:?}"
+            );
+            for t in [turned.min(), turned.max()] {
+                let uv = if swapped {
+                    Point2::new(tube.mid(), t)
+                } else {
+                    Point2::new(t, tube.mid())
+                };
+                let p = on.evaluate_point(&k, uv).unwrap();
+                let off = det::hypot(det::hypot(p.x, p.y) - 6.0, p.z) - 0.2;
+                assert!(off.abs() < 1e-9, "swapped: {swapped}: {off} off the torus");
+            }
         }
     }
 
