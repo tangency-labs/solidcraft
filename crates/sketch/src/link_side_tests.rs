@@ -782,22 +782,19 @@ fn an_upright_line_held_from_a_linked_edge_keeps_its_side_when_another_edge_move
     }
 }
 
-/// A level line from one linked point to straight below another, and a circle centred on that other
-/// one that touches the line. Where the second point goes past the first and below it, the line has
-/// to come back end for end with the circle on its other side: the only solution, with nothing to
-/// report.
-#[test]
-fn a_circle_the_links_take_across_a_level_line_is_not_reported() {
+/// Added to `sk`: a level line from one linked point at (200, 0) to straight below another, at
+/// (240, 20), and a circle centred on that other one that touches the line. The second link, the
+/// line's far end and the circle.
+fn circle_on_a_level_line(sk: &mut Sketch) -> (String, usize, usize) {
     let v = Vec2::new;
-    let point = |at: Vec2| vec![LinkGeom::Point(at)];
-    let mut sk = Sketch::new();
-    let mut link =
-        |name: &str, at: Vec2| sk.add_link(LinkKind::Project, LinkSource::SketchPoint { sketch: 1, point: name.into() }, &point(at)).unwrap();
-    let (start, end) = (link("start", v(0.0, 0.0)), link("end", v(40.0, 20.0)));
+    let mut link = |name: &str, at: Vec2| {
+        sk.add_link(LinkKind::Project, LinkSource::SketchPoint { sketch: 1, point: name.into() }, &[LinkGeom::Point(at)]).unwrap()
+    };
+    let (start, end) = (link("start", v(200.0, 0.0)), link("end", v(240.0, 20.0)));
     let (a0, b0) = (sk.link_points(&start)[0], sk.link_points(&end)[0]);
-    let l = sk.add_line(v(0.0, 0.0), v(40.0, 0.0), None, None, None).unwrap();
+    let l = sk.add_line(v(200.0, 0.0), v(240.0, 0.0), None, None, None).unwrap();
     let (a, b) = sk.curves[l].kind.ends().unwrap();
-    let round = sk.add_circle(v(40.0, 20.0), 20.0, None, None).unwrap();
+    let round = sk.add_circle(v(240.0, 20.0), 20.0, None, None).unwrap();
     let CurveKind::Circle { c: centre, .. } = sk.curves[round].kind else { panic!("a circle") };
     for kind in [
         ConstraintKind::Coincident { p: a, q: a0 },
@@ -808,9 +805,37 @@ fn a_circle_the_links_take_across_a_level_line_is_not_reported() {
     ] {
         sk.add_constraint(kind, None).unwrap();
     }
-    assert!(solve(&mut sk).ok());
-    let (sk, report, _) = evaluate(&sk, |sk| assert!(!sk.update_link(&end, &point(v(-30.0, -20.0))).unwrap()));
-    assert!(report.keeps_orientation() && report.failing.is_empty(), "{:?} {:?}", report.failing, report.folded);
-    let CurveKind::Circle { r, .. } = sk.curves[round].kind else { panic!("a circle") };
-    assert!(sk.points[b].pos.dist(v(-30.0, 0.0)) < 1e-6 && (r - 20.0).abs() < 1e-6, "{:?} {r}", sk.points[b].pos);
+    assert!(solve(sk).ok());
+    (end, b, round)
+}
+
+/// Where the second point goes past the first and below it, the line of [`circle_on_a_level_line`] has
+/// to come back end for end with the circle on its other side: the only solution, with nothing to
+/// report. Also where another part of the sketch needs the walk to keep its own side.
+#[test]
+fn a_circle_the_links_take_across_a_level_line_is_not_reported() {
+    let crossed = [LinkGeom::Point(Vec2::new(170.0, -20.0))];
+    let placed = |sk: &Sketch, b: usize, round: usize| {
+        let CurveKind::Circle { r, .. } = sk.curves[round].kind else { panic!("a circle") };
+        assert!(sk.points[b].pos.dist(Vec2::new(170.0, 0.0)) < 1e-6 && (r - 20.0).abs() < 1e-6, "{:?} {r}", sk.points[b].pos);
+    };
+    let clean = |report: &SolveReport| assert!(report.keeps_orientation() && report.failing.is_empty(), "{:?} {:?}", report.failing, report.folded);
+
+    let mut stored = Sketch::new();
+    let (end, b, round) = circle_on_a_level_line(&mut stored);
+    let (sk, report, _) = evaluate(&stored, |sk| assert!(!sk.update_link(&end, &crossed).unwrap()));
+    clean(&report);
+    placed(&sk, b, round);
+
+    let (mut stored, bend, tangent) = tangent_on_circle(0.0);
+    let (end, b, round) = circle_on_a_level_line(&mut stored);
+    let (sk, report, walked) = evaluate(&stored, |sk| {
+        assert!(!sk.update_link(&bend, &[LinkGeom::Circle(Vec2::new(0.0, 100.0), 3.0)]).unwrap());
+        assert!(!sk.update_link(&end, &crossed).unwrap());
+    });
+    assert_eq!(walked, Some(true), "{:?} {:?}", report.failing, report.folded);
+    clean(&report);
+    placed(&sk, b, round);
+    let (t, _) = sk.curves[tangent].kind.ends().unwrap();
+    assert!((sk.points[t].pos.y - 103.0).abs() < 1e-6, "{:?}", sk.points[t].pos);
 }

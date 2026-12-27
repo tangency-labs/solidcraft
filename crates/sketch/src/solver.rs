@@ -3389,6 +3389,8 @@ enum Turned {
     /// the sides of level and upright lines ([`level_sides`]).
     Senses,
     Both,
+    /// Both without the sides of level and upright lines.
+    ButAxes,
 }
 
 /// [`flips_from_stored`] of the orientations `which` names; a sense is no reference for a line
@@ -3408,12 +3410,13 @@ fn flips(solved: &Sketch, stored: &Sketch, which: Turned, reach: f64) -> Vec<Str
     let before = State { sk: stored, lay: &lay_before, x: &x_before };
     let now = State { sk: solved, lay: &lay_now, x: &x_now };
     let (blocks, _) = build_blocks(stored, &lay_before, &points_on_curves(stored));
-    let mut checked = Vec::new();
-    if which != Turned::Senses {
-        checked = orients(&before, &blocks);
+    let mut checked = orients(&before, &blocks);
+    let across = if matches!(which, Turned::Senses | Turned::Both) { level_sides(&before, &now, &blocks, &checked, reach) } else { Vec::new() };
+    if which == Turned::Senses {
+        checked.clear();
     }
+    checked.extend(across);
     if which != Turned::Sides {
-        checked.extend(level_sides(&before, &now, &blocks, reach));
         checked.extend(senses(&before, &now, &blocks, reach));
     }
     let mut out: Vec<String> = Vec::new();
@@ -3455,7 +3458,20 @@ const THROUGH_ZERO: f64 = 4.0;
 /// its new values applied (what [`solve_after_edit`] takes), `old` the values `stored` is
 /// solved for. `None` (and `sk` left as it was) when nothing moved, the point lists differ (a
 /// link was rebuilt), or the walk does not reach the end.
+///
+/// A walk that keeps the sides of level and upright lines too ([`level_sides`]) can end where the links
+/// take a point across such a line. Unless `sk`, as the jump left it, is solved and turned nothing
+/// else, it is walked again without them.
 pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValues, analysis: Analysis) -> Option<SolveReport> {
+    if let Some(report) = walk_links(sk, stored, old, analysis, Turned::Both) {
+        return Some(report);
+    }
+    let jumped = solved_for(sk, &sk.driving_values()) && flips(sk, stored, Turned::ButAxes, 0.0).is_empty();
+    if jumped { None } else { walk_links(sk, stored, old, analysis, Turned::ButAxes) }
+}
+
+/// One walk of [`solve_after_link_move`], each step keeping what `keep` names.
+fn walk_links(sk: &mut Sketch, stored: &Sketch, old: &DrivingValues, analysis: Analysis, keep: Turned) -> Option<SolveReport> {
     let aligned = sk.points.len() == stored.points.len() && sk.points.iter().zip(&stored.points).all(|(p, q)| p.id == q.id);
     if !aligned || sk.curves.len() != stored.curves.len() {
         return None;
@@ -3561,7 +3577,7 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         // across zero length may come out end for end.
         let reach = if h == 1 { THROUGH_ZERO * span * (next - t) as f64 / LINK_STEPS as f64 } else { 0.0 };
         if solve_after_edit_with_analysis(&mut step, &values, before.as_deref(), Analysis::StatusOnly).keeps_orientation()
-            && flips(&step, &last, Turned::Both, reach).is_empty()
+            && flips(&step, &last, keep, reach).is_empty()
         {
             prev = Some((t, std::mem::replace(&mut solved, walked(&step))));
             t = next;
@@ -4577,12 +4593,12 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
     out
 }
 
-/// The sides [`orients`] reads along a line that `sub` holds level or upright, read along the axis
+/// The `sides` that [`orients`] reads along a line that `sub` holds level or upright, read along the axis
 /// across it instead: above or below, left or right. A line that comes back end for end on the other
 /// side of its point keeps the side read along it (#42192). Where the links leave no other solution
 /// that is no fault, so, as a sense does, it only asks for the walk; and as there, a line no longer
 /// than `reach` in either state has none.
-fn level_sides(before: &State, now: &State, sub: &[(Block, Vec<usize>)], reach: f64) -> Vec<(Orient, Vec<usize>)> {
+fn level_sides(before: &State, now: &State, sub: &[(Block, Vec<usize>)], sides: &[(Orient, Vec<usize>)], reach: f64) -> Vec<(Orient, Vec<usize>)> {
     let ends = |l: usize| match before.sk.curves.get(l).map(|c| &c.kind) {
         Some(CurveKind::Line { a, b }) => Some((*a, *b)),
         _ => None,
@@ -4609,14 +4625,14 @@ fn level_sides(before: &State, now: &State, sub: &[(Block, Vec<usize>)], reach: 
         let (a, b) = s.line(l);
         a.dist(b)
     };
-    let across = |(o, cs): (Orient, Vec<usize>)| {
-        let Orient::OfLine(p, l, size) = o else { return None };
+    let across = |(o, cs): &(Orient, Vec<usize>)| {
+        let Orient::OfLine(p, l, size) = *o else { return None };
         let (a, b) = ends(l)?;
         let level = *held.get(&(a.min(b), a.max(b)))?;
         let short = length(before, l).min(length(now, l)) <= reach;
-        (!short).then_some((if level { Orient::SideY(a, p, size) } else { Orient::SideX(a, p, size) }, cs))
+        (!short).then_some((if level { Orient::SideY(a, p, size) } else { Orient::SideX(a, p, size) }, cs.clone()))
     };
-    orients(before, sub).into_iter().filter_map(across).collect()
+    sides.iter().filter_map(across).collect()
 }
 
 /// The senses of the lines the driving constraints of `sub` hold parallel or square to each other
