@@ -43,7 +43,9 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_solver::edge_section::edge_section;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps};
 use crate::blend::fillet_standard_solver::p1::VariableRadiusFs;
-use crate::blend::fillet_tangent_rollover::{contact_beside_rolled_rail, planar_section};
+use crate::blend::fillet_tangent_rollover::{
+    contact_beside_rolled_rail, planar_section, planar_section_of_stretch,
+};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerShape, CornerStep};
 use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
@@ -616,7 +618,10 @@ pub(crate) fn rolled_rail_turns_back(
 ///   through the section's contact on S, in closed form ([`planar_section`]), and it crosses E's
 ///   line at R. Where the other rail rolled onto the face beyond its own, a plane or a cylinder
 ///   along the edge, the contact is that of the ball on S and that face
-///   ([`contact_beside_rolled_rail`]): the ball between the two planes is not the round's;
+///   ([`contact_beside_rolled_rail`]): the ball between the two planes is not the round's.
+///   An edge that is a straight stretch of a longer curve ([`planar_section_of_stretch`]: the
+///   foot of a bent wall) counts too, where W is farther from R than a loop's gap closes
+///   ([`LOOP_GAP_ZONES`]): nearer, the corner's end at W is closed without the cap edge;
 /// - R lies past W along E, by more than the body's tolerance;
 /// - at W, an open edge N with a tangent there, between P and a face other than S, leaves W,
 ///   and every such N leaves it more than 45 degrees from running on along E's arriving
@@ -732,8 +737,14 @@ pub(crate) fn rail_passes_side_edge_end(
         None => return Ok(None),
     };
     // the rail in closed form, and E's line
-    let Some(section) = planar_section(k, target, filleted, faces, offsets)? else {
-        return Ok(None);
+    let whole = planar_section(k, target, filleted, faces, offsets)?;
+    let of_stretch = whole.is_none();
+    let section = match whole {
+        Some(section) => section,
+        None => match planar_section_of_stretch(k, target, filleted, faces, offsets)? {
+            Some(section) => section,
+            None => return Ok(None),
+        },
     };
     let other = 1 - rail;
     let rolled_onto = match solver.rolled_edges.get(other) {
@@ -783,6 +794,16 @@ pub(crate) fn rail_passes_side_edge_end(
     }
     let past = l - (w - origin).dot(u);
     if past.is_nan() || past <= tol {
+        return Ok(None);
+    }
+    // the longest gap a loop closes, with the rounding of `past` (differences and products of
+    // the points' coordinates): a rail that far past W to rounding takes the corner's end at W
+    let size = [origin, w, r]
+        .iter()
+        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+        .fold(0.0_f64, f64::max);
+    let closes = LOOP_GAP_ZONES * tol + crate::nurbs::math::gamma(16) * size;
+    if of_stretch && past <= closes {
         return Ok(None);
     }
     // a cylindrical P holds E's line from W to R: every point of the segment on it
@@ -842,13 +863,6 @@ pub(crate) fn rail_passes_side_edge_end(
             ..crate::query::face::p2::PointClassifyOptions::default()
         },
     )?;
-    // the longest gap a loop closes, with the rounding of `past` (differences and products of
-    // the points' coordinates): a rail that far past W to rounding takes the corner's end at W
-    let size = [origin, w, r]
-        .iter()
-        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
-        .fold(0.0_f64, f64::max);
-    let closes = LOOP_GAP_ZONES * tol + crate::nurbs::math::gamma(16) * size;
     // the edge of S that R is on within its tolerance, if any: which side of it R is on is
     // decided below, not by the tolerance
     let passing = match (class.point_class(), class.object()) {
@@ -1708,7 +1722,10 @@ fn split_rolled_cap(
 /// its wall). S is where the round's surface meets that line: the ball's section through
 /// it, solved along the filleted edge ([`edge_section`]), with S on the section's arc between
 /// its contacts. Constant radius only; `None` wherever the geometry is not this one (the
-/// caller's picks then decide, as before).
+/// caller's picks then decide, as before). A concave round (#41234) ends the same way where N
+/// continued runs along the filleted edge, so the round crosses it within the edge's run: both
+/// end faces run on under the material it adds. Where N leaves in the vertex's normal section
+/// or away from the edge, its End keeps its one face (#3330).
 ///
 /// # Errors
 /// Those of the topology walks, the evaluations and the section solves.
@@ -1745,13 +1762,10 @@ fn notch_split(
     ) else {
         return Ok(None);
     };
-    // a concave round's End there keeps its cap on one face, extended: the material it adds
-    // under an overhang ends on that face, a valid closed solid (#3330). A concave chamfer
-    // (#41791) splits across the notch where N continued advances into the filleted edge's run.
-    let concave = crate::blend::fillet_solver::p5::is_concave_edge(k, target, ef)?;
-    if f0 == f1 || (concave && !linear) {
+    if f0 == f1 {
         return Ok(None);
     }
+    let concave = crate::blend::fillet_solver::p5::is_concave_edge(k, target, ef)?;
     // N: the one other edge at the vertex between F0 and F1
     let mut notch = None;
     for x in crate::topology::vertex::edges(target, vertex, None)? {
@@ -1790,9 +1804,11 @@ fn notch_split(
     let Ok(out) = (at - target.vertex(far)?.point).unitize() else {
         return Ok(None);
     };
-    // A concave chamfer splits at the notch only where N continued advances into the filleted
-    // edge's run (not under an overhang leaving away from the edge, #3330, #41791).
+    // A concave blend's End, a round's or a chamfer's (#41791), keeps its cap on one face,
+    // extended, unless N continued advances into the filleted edge's run: under an overhang it
+    // does not (#3330)
     let into = if concave {
+        // (of length 1: the crossing's station is measured along it below)
         let Some(into) = tangent_leaving(k, target, ef, vertex)?.and_then(|t| t.unitize().ok())
         else {
             return Ok(None);
@@ -2498,13 +2514,10 @@ impl FilletCorner {
             extend_edge,
             turned_back,
         )?;
-        let linear = solver.base().fillet_surface_generator().map(
-            crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type,
-        ) == Some(crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType::Linear);
         // Not upstream (#34108): the End's side edges on two faces meeting at the vertex along
         // a notch edge: the rib is split where it crosses the notch's line, its cap along it.
-        // A concave chamfer's one-face cap builds there too, leaving a notch over the other
-        // foot chamfer (#41791), so it is split at once, not only on the second try.
+        // A concave End's one-face cap builds there too, over a notch in the other side's wall
+        // (#41234, #41791), so it is split at once, not only on the second try.
         let split_end = seam.is_none()
             && mixed
             && end_face.is_none()
@@ -2514,11 +2527,10 @@ impl FilletCorner {
             && !seam_side.contains(&true)
             && !same.contains(&true)
             && turned_back.iter().all(Option::is_none)
-            && (self.split_at_notch
-                || (linear && {
-                    let edge = edge_of(target, filleted)?;
-                    crate::blend::fillet_solver::p5::is_concave_edge(k, target, edge)?
-                }));
+            && (self.split_at_notch || {
+                let edge = edge_of(target, filleted)?;
+                crate::blend::fillet_solver::p5::is_concave_edge(k, target, edge)?
+            });
         let seam = match seam {
             Some(se) => Some(se),
             None if split_end => {
@@ -2546,6 +2558,9 @@ impl FilletCorner {
         // beyond the seam at the vertex (`square_end_past_seam`) ends on the plane through the
         // vertex and the rail ends. Only a chamfer (a linear section) between planes E and W:
         // a round, or a chamfer between curved faces, keeps the End it had.
+        let linear = solver.base().fillet_surface_generator().map(
+            crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type,
+        ) == Some(crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType::Linear);
         let planar = |f: FaceId| -> Result<bool> {
             Ok(target
                 .face(f)?
