@@ -5303,6 +5303,31 @@ fn note_turns_ended(refused: Option<TurnRefused>) {
             note,
             failed,
         })),
+        // the same refusal with its reason, which stays
+        Some(TurnRefused {
+            refusal:
+                Error::NoRoomBecause {
+                    kind,
+                    why,
+                    said,
+                    at,
+                    face,
+                },
+            later,
+            note,
+            failed,
+        }) => TurnsEnded::ForWantOfRoom(Box::new(TurnRefused {
+            refusal: Error::NoRoomBecause {
+                kind,
+                why,
+                said,
+                at,
+                face: if later { None } else { face },
+            },
+            later,
+            note,
+            failed,
+        })),
         Some(
             turn @ TurnRefused {
                 refusal: Error::NoRoom,
@@ -7348,10 +7373,10 @@ fn blend_routes(
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
                 && (refused.is_generic_kernel_failure()
+                    || refused.is_no_room()
                     || matches!(
                         refused,
-                        Error::NoRoom
-                            | Error::TooLarge { .. }
+                        Error::TooLarge { .. }
                             | Error::BlendFailed { .. }
                             | Error::FaceClosesToPoint { .. }
                             | Error::BlendNotCertified { .. }
