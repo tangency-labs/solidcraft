@@ -307,6 +307,7 @@ pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
 pub use eval::curve_pick_error;
+pub use eval::deleted_face_at_point;
 pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;
 pub use eval::edge_names_for;
@@ -393,9 +394,9 @@ pub use eval::{LooseLettersText, loose_letters_parts};
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 #[doc(hidden)]
-pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
+pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
-pub use eval::{installation_now, solved_shape};
+pub use eval::{installation_now, part_frame, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use eval::{sheet_walls, sheet_walls_in_use};
