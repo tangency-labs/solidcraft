@@ -227,6 +227,10 @@ impl core::fmt::Display for EntityRef {
     }
 }
 
+/// The reason of an [`SolidError::InvalidInput`] that reports a failed allocation, and the
+/// words an application shows for any error that began with one ([`SolidError::is_out_of_memory`]).
+pub const OUT_OF_MEMORY: &str = "there is not enough memory to finish this: free some memory or simplify the model, then try again";
+
 /// Errors returned by solidcore operations.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
@@ -1928,6 +1932,23 @@ impl SolidError {
             e = cause;
         }
         e
+    }
+
+    /// Whether the failure began with memory that could not be had (its
+    /// [`SolidError::root_cause`]): a store that could not grow ([`OUT_OF_MEMORY`]), or a typed
+    /// allocation failure of the topology or B-spline routines.
+    #[must_use]
+    pub fn is_out_of_memory(&self) -> bool {
+        let root = self.root_cause();
+        matches!(root, Self::InvalidInput { reason, .. } if *reason == OUT_OF_MEMORY)
+            || matches!(
+                root.topology_failure(),
+                Some(
+                    topology::TopologyFailure::AllocationFailed
+                        | topology::TopologyFailure::OutOfMemory(_)
+                )
+            )
+            || matches!(root.nurbs_failure(), Some(nurbs::NurbsFailure::Memory))
     }
 
     /// [`SolidError::Failed`] for a stage whose failure upstream reports as a generic

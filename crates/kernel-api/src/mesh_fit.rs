@@ -131,6 +131,9 @@ pub enum MeshFitError {
     /// The work was cancelled.
     #[error("{0}")]
     Cancelled(Cow<'static, str>),
+    /// The kernel could not get the memory for the solid of the mesh.
+    #[error("Not enough memory to convert this mesh. Reduce the mesh further, close other designs or, in a browser, use the desktop app.")]
+    OutOfMemory,
     /// The mesh was refused, or the kernel failed while fitting or repairing it.
     #[error("{0}")]
     Failed(Cow<'static, str>),

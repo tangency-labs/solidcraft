@@ -261,6 +261,21 @@ fn not_one_foot_travels_by_its_type() {
     assert_ne!(other, Error::NotOneFoot { found: 3 }, "a deliberate refusal is not the classification's");
 }
 
+/// Out of memory in a call that solidcore-ops runs reads without the call's or the kernel routine's
+/// name, though the kernel's own statement of it has both (#39650); another refusal keeps them.
+#[test]
+fn a_call_out_of_memory_says_so_in_plain_words() {
+    let refused = |reason| {
+        let e = solidcore_ops::Error::Refused { operation: "topology::Arena::insert", reason };
+        super::call::error("smlib_boolean", e, Some(format!("topology::Arena::insert: invalid input: {reason}"))).to_string()
+    };
+    assert_eq!(
+        refused(solidcore_ops::error::OUT_OF_MEMORY),
+        "there is not enough memory to finish this: free some memory or simplify the model, then try again"
+    );
+    assert_eq!(refused("arena is full"), "solidcore: smlib_boolean: topology::Arena::insert: invalid input: arena is full");
+}
+
 /// Two 10 mm cubes touching along one edge, joined: a closed body whose two solids meet along
 /// that edge (four edgeuses round it), 2000 mm³.
 #[test]

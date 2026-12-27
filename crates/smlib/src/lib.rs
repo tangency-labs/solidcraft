@@ -381,6 +381,7 @@ impl std::fmt::Display for Error {
             Error::Record(u) => write!(f, "{u}"),
             Error::Solidcore(e) => write!(f, "solidcore: {e}"),
             Error::Refused(e) => write!(f, "{e}"),
+            Error::Rejected { reason, .. } if *reason == solidcore::error::OUT_OF_MEMORY => f.write_str(reason),
             Error::Rejected { operation, reason } => write!(f, "SMLib rejected the input: {reason} ({operation})"),
             // (#26460) a refusal with no kernel detail is said alone, with no separator after it
             Error::RefusedWithDiagnostic { refusal, diagnostic } if diagnostic.is_empty() => write!(f, "{refusal}"),
