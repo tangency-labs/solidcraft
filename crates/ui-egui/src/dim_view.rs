@@ -240,7 +240,7 @@ enum Reference {
     Named(String),
     /// A driven dimension of the sketch being edited that has no name yet (its constraint id):
     /// a prompt asks for one, the dimension gets it (`sketch.toggle_driven`), then it goes in.
-    /// With Name driven dimensions automatically on it gets the next free `dN`, with no prompt.
+    /// With the Dimension tool's Auto-name driven dimensions on, it gets one unasked.
     Unnamed(String),
 }
 
@@ -459,14 +459,6 @@ pub(crate) fn ellipse_as_before(half_axes: bool, params: &mut serde_json::Value)
     }
 }
 
-/// With Name driven dimensions automatically on, a dimension the command leaves driven gets a
-/// read-only name (`auto_name` of `sketch.dimension` and `sketch.toggle_driven`).
-pub(crate) fn name_if_driven(app: &SolveApp, params: &mut serde_json::Value) {
-    if app.preferences.driven_dimension_auto_names {
-        params["auto_name"] = json!(true);
-    }
-}
-
 /// How a dimension is drawn: with Draw ellipses with their axes off, a radius on an ellipse
 /// is drawn as a radius, as before, instead of to its minor axis end. `text` is the stored text
 /// position: an angle's arc goes in the sector of its value that the text sits in.
@@ -542,7 +534,9 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         previous_axis(draft.sketch, &draft.entities, &mut params);
         ellipse_as_before(draft.half_axes, &mut params);
         with_far(&draft.far, &mut params);
-        name_if_driven(app, &mut params);
+        if let Some(name) = name_prompt::automatic(app, draft.kind(&param).as_ref()) {
+            params["name"] = json!(name);
+        }
         AXIS.with(|axis| *axis.borrow_mut() = None);
         PICKED_AT.with(|picked| picked.borrow_mut().clear());
         let on_text = draft.entities.iter().any(|entity| is_text_entity(app, draft.sketch, entity));
@@ -3192,10 +3186,10 @@ fn flush_pending(app: &mut SolveApp, ctx: &egui::Context, edit: &mut Edit) {
     let Some(Pending { reference, selection, pos, .. }) = edit.pending.take() else { return };
     let name = match reference {
         Reference::Named(name) => name,
-        Reference::Unnamed(constraint) if app.preferences.driven_dimension_auto_names => {
-            return name_prompt::name_at_once(app, ctx, edit, &constraint, selection);
-        }
         Reference::Unnamed(constraint) => {
+            if name_prompt::name_at_once(app, ctx, edit, &constraint, selection) {
+                return;
+            }
             edit.naming = Some(name_prompt::Naming::new(app, constraint, selection, pos));
             return;
         }

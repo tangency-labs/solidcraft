@@ -11,7 +11,6 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<SketchDimensionParams>(),
         &[
-            "auto_name",
             "driven",
             "entities",
             "far",

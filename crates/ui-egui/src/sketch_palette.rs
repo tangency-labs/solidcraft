@@ -702,6 +702,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // without the Dimension tool, so it never moves and can be set before the tool starts.
     let dim_auto = crate::dim_view::auto_place();
     let mut dim_auto_clicked = false;
+    // The Dimension tool's readable names for driven dimensions (#37434): a mode of that tool, so
+    // it is here and not in Preferences; kept for the next time the tool runs.
+    let dimension_tool = app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension);
+    let (driven_names, driven_prefix) = (app.preferences.driven_dimension_auto_names, app.preferences.driven_dimension_name_prefix);
+    let (mut driven_names_clicked, mut driven_prefix_clicked) = (false, false);
+    let mut naming_rows = None;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
@@ -883,6 +889,33 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
         }
+        if dimension_tool {
+            let top = ui.next_widget_position().y;
+            crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
+                driven_names_clicked = crate::ui_kit::checkbox_row_with_help(
+                    ui,
+                    "driven_dimension_auto_names",
+                    tr!("ui.palette_driven_auto_names"),
+                    driven_names,
+                    tr!("ui.palette_driven_auto_names_tip"),
+                );
+                if driven_names {
+                    driven_prefix_clicked = crate::ui_kit::checkbox_row_with_help(
+                        ui,
+                        "driven_dimension_name_prefix",
+                        tr!("ui.palette_driven_name_prefix"),
+                        driven_prefix,
+                        tr!("ui.palette_driven_name_prefix_tip"),
+                    );
+                }
+            });
+            section_alias("sketch_palette:feature_fold", "Feature Options");
+            // A click on them leaves a value being typed open, as the orientation row does; only
+            // their visible part, as the palette scrolls.
+            let rows = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
+            naming_rows = Some(rows.intersect(ui.clip_rect()));
+            ui.add_space(t.space_6);
+        }
         crate::ui_kit::row(ui, "Line Type", |ui| {
             // Normal, Construction, Centerline and the Infinite line, as icons. With a
             // selection a click converts it; without, it picks the mode new curves use.
@@ -992,7 +1025,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // between them (Construction mode), where a value being typed must not stay open.
         crate::dim_view::set_palette_orientation_rects(
             dim_controls.filter(|r| r.is_positive()),
-            [auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
+            [auto_row, naming_rows, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
         );
     };
     let mut draw_footer = |ui: &mut egui::Ui| {
@@ -1145,6 +1178,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if dim_auto_clicked {
         crate::dim_view::set_auto_place(!dim_auto);
+        crate::dim_view::restore_edit_focus(&ctx);
+    }
+    if driven_names_clicked || driven_prefix_clicked {
+        app.preferences.driven_dimension_auto_names ^= driven_names_clicked;
+        app.preferences.driven_dimension_name_prefix ^= driven_prefix_clicked;
         crate::dim_view::restore_edit_focus(&ctx);
     }
     if let Some(choice) = chosen_dim_orientation {

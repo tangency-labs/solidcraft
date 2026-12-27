@@ -1368,7 +1368,6 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
     kind.set_value(cur);
     let driven = p.get("driven").and_then(Value::as_bool).unwrap_or(false);
     let driven_name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
-    let auto_name = super::sketch_driven_name::asked(s, p, cmd);
     let value = crate::params::expr(p, "value");
     if let Some(e) = &value {
         super::features::typed(e.as_str()).map_err(|why| bad(cmd, format!("value: {why}")))?;
@@ -1390,7 +1389,21 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
     let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let ((cid, param), info) = edit(s, p, cmd, true, |sk, doc| {
         if driven {
-            let dname = super::sketch_driven_name::for_new(doc, cmd, driven_name.as_deref(), auto_name)?;
+            let dname = if let Some(n) = driven_name.as_deref() {
+                if let Some(why) = doc.flat_parameter_name_problem(n) {
+                    return Err(bad(cmd, format!("name: {why}")));
+                }
+                if doc.param(n).is_some()
+                    || doc.text_param(n).is_some()
+                    || doc.is_driven_param(n)
+                    || doc.features.iter().any(|f| f.param_names.iter().any(|x| x == n))
+                {
+                    return Err(bad(cmd, format!("name: there is already a parameter `{n}`")));
+                }
+                Some(n.to_string())
+            } else {
+                None
+            };
             let cid = sk.add_wire_dimension(kind, None, true).map_err(|e| bad(cmd, e.to_string()))?;
             if let Some(c) = sk.wire_constraints.iter_mut().find(|c| c.id == cid) {
                 c.driven_param = dname.clone();
@@ -1573,12 +1586,10 @@ pub(super) fn toggle_driven_3d(
                 {
                     return Err(bad(cmd, format!("name: there is already a parameter `{dname}`")));
                 }
-                slot.driven_param = Some(dname.to_string());
                 if reusing_own {
                     doc.params.retain(|p| p.name != dname);
-                    // As for a planar dimension: the sketch's other dimensions may use the name.
-                    sketch_store::write(doc, id, sk.clone())?;
                 }
+                slot.driven_param = Some(dname.to_string());
                 return Ok(Some(dname.to_string()));
             }
             slot.driven_param = None;

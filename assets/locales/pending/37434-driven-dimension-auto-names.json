@@ -1,34 +1,50 @@
 {
   "en": {
-    "prefs.sketch.driven_auto_names": "Name driven dimensions automatically",
-    "prefs.sketch.driven_auto_names_note": "A new driven (reference) dimension gets the next free name (d1, d2, d3) as a read-only parameter, and clicking one while you type a value inserts its name. Off: it has no name until you give it one."
+    "ui.palette_driven_auto_names": "Auto-name driven dimensions",
+    "ui.palette_driven_auto_names_tip": "A driven (reference) dimension placed with this tool gets a readable name, such as sketch1_length, as a read-only parameter. Clicking one without a name while you type a value names it and inserts the name. Off: a driven dimension has no name until you give it one.",
+    "ui.palette_driven_name_prefix": "Start names with sketch_",
+    "ui.palette_driven_name_prefix_tip": "A name made in a sketch you renamed, such as base_plate_length, becomes sketch_base_plate_length. A name that already starts with “sketch” stays as it is."
   },
   "ar": {
-    "prefs.sketch.driven_auto_names": "تسمية الأبعاد المُشتقة تلقائيًا",
-    "prefs.sketch.driven_auto_names_note": "يحصل كل بُعد مُشتق (مرجعي) جديد على الاسم المتاح التالي (d1 وd2 وd3) كمعامل للقراءة فقط، ويؤدي النقر عليه أثناء كتابة قيمة إلى إدراج اسمه. عند الإيقاف: يبقى بلا اسم حتى تسميه."
+    "ui.palette_driven_auto_names": "تسمية الأبعاد المُشتقة تلقائيًا",
+    "ui.palette_driven_auto_names_tip": "يحصل البُعد المُشتق (المرجعي) الذي يوضع بهذه الأداة على اسم مقروء، مثل sketch1_length، كمعامل للقراءة فقط. والنقر على بُعد بلا اسم أثناء كتابة قيمة يسميه ويُدرج اسمه. عند الإيقاف: يبقى البُعد المُشتق بلا اسم حتى تسميه.",
+    "ui.palette_driven_name_prefix": "بدء الأسماء بـ sketch_",
+    "ui.palette_driven_name_prefix_tip": "الاسم المُنشأ في رسم غيّرت اسمه، مثل base_plate_length، يصبح sketch_base_plate_length. ويبقى الاسم الذي يبدأ بـ «sketch» كما هو."
   },
   "de": {
-    "prefs.sketch.driven_auto_names": "Abhängige Maße automatisch benennen",
-    "prefs.sketch.driven_auto_names_note": "Ein neues abhängiges Maß (Referenzmaß) erhält den nächsten freien Namen (d1, d2, d3) als schreibgeschützten Parameter, und ein Klick darauf beim Eingeben eines Werts fügt seinen Namen ein. Aus: Es hat keinen Namen, bis Sie ihm einen geben."
+    "ui.palette_driven_auto_names": "Abhängige Maße autom. benennen",
+    "ui.palette_driven_auto_names_tip": "Ein mit diesem Werkzeug platziertes abhängiges Maß (Referenzmaß) erhält einen lesbaren Namen wie sketch1_length als schreibgeschützten Parameter. Ein Klick auf eines ohne Namen beim Eingeben eines Werts benennt es und fügt den Namen ein. Aus: Ein abhängiges Maß hat keinen Namen, bis Sie ihm einen geben.",
+    "ui.palette_driven_name_prefix": "Namen mit sketch_ beginnen",
+    "ui.palette_driven_name_prefix_tip": "Ein Name aus einer umbenannten Skizze wie base_plate_length wird zu sketch_base_plate_length. Ein Name, der schon mit „sketch“ beginnt, bleibt, wie er ist."
   },
   "he": {
-    "prefs.sketch.driven_auto_names": "מתן שמות למידות מונעות באופן אוטומטי",
-    "prefs.sketch.driven_auto_names_note": "מידה מונעת (מידת ייחוס) חדשה מקבלת את השם הפנוי הבא (d1, d2, d3) כפרמטר לקריאה בלבד, ולחיצה עליה בזמן הקלדת ערך מוסיפה את שמה. כבוי: אין לה שם עד שנותנים לה אחד."
+    "ui.palette_driven_auto_names": "שמות אוטומטיים למידות מונעות",
+    "ui.palette_driven_auto_names_tip": "מידה מונעת (מידת ייחוס) שמוצבת בכלי הזה מקבלת שם קריא, כמו sketch1_length, כפרמטר לקריאה בלבד. לחיצה על מידה ללא שם בזמן הקלדת ערך נותנת לה שם ומוסיפה אותו. כבוי: למידה מונעת אין שם עד שנותנים לה אחד.",
+    "ui.palette_driven_name_prefix": "התחלת שמות ב-sketch_",
+    "ui.palette_driven_name_prefix_tip": "שם שנוצר בסקיצה ששיניתם את שמה, כמו base_plate_length, הופך ל-sketch_base_plate_length. שם שכבר מתחיל ב-“sketch” נשאר כפי שהוא."
   },
   "ja": {
-    "prefs.sketch.driven_auto_names": "従動寸法に自動で名前を付ける",
-    "prefs.sketch.driven_auto_names_note": "新しい従動寸法（参照寸法）に、次に空いている名前（d1、d2、d3）を読み取り専用パラメータとして付けます。値の入力中にその寸法をクリックすると、名前が挿入されます。オフ: 名前を付けるまで名前はありません。"
+    "ui.palette_driven_auto_names": "従動寸法に自動で名前を付ける",
+    "ui.palette_driven_auto_names_tip": "このツールで配置した従動寸法（参照寸法）に、sketch1_length のような読みやすい名前を読み取り専用パラメータとして付けます。値の入力中に名前のない従動寸法をクリックすると、名前が付いて挿入されます。オフ: 名前を付けるまで名前はありません。",
+    "ui.palette_driven_name_prefix": "名前を sketch_ で始める",
+    "ui.palette_driven_name_prefix_tip": "名前を変更したスケッチで作られる base_plate_length のような名前は、sketch_base_plate_length になります。すでに「sketch」で始まる名前はそのままです。"
   },
   "ko": {
-    "prefs.sketch.driven_auto_names": "종속 치수에 자동으로 이름 지정",
-    "prefs.sketch.driven_auto_names_note": "새 종속(참조) 치수에 사용 가능한 다음 이름(d1, d2, d3)을 읽기 전용 매개변수로 지정하고, 값을 입력하는 동안 클릭하면 그 이름을 삽입합니다. 끄면: 이름을 지정할 때까지 이름이 없습니다."
+    "ui.palette_driven_auto_names": "종속 치수에 자동으로 이름 지정",
+    "ui.palette_driven_auto_names_tip": "이 도구로 배치한 종속(참조) 치수에 sketch1_length처럼 읽기 쉬운 이름을 읽기 전용 매개변수로 지정합니다. 값을 입력하는 동안 이름 없는 종속 치수를 클릭하면 이름을 지정하고 삽입합니다. 끄면: 이름을 지정할 때까지 이름이 없습니다.",
+    "ui.palette_driven_name_prefix": "이름을 sketch_로 시작",
+    "ui.palette_driven_name_prefix_tip": "이름을 바꾼 스케치에서 만든 base_plate_length 같은 이름은 sketch_base_plate_length가 됩니다. 이미 “sketch”로 시작하는 이름은 그대로 둡니다."
   },
   "vi": {
-    "prefs.sketch.driven_auto_names": "Tự động đặt tên kích thước tham chiếu",
-    "prefs.sketch.driven_auto_names_note": "Kích thước tham chiếu mới nhận tên trống tiếp theo (d1, d2, d3) làm tham số chỉ đọc, và nhấp vào nó khi đang nhập giá trị sẽ chèn tên của nó. Tắt: nó không có tên cho đến khi bạn đặt."
+    "ui.palette_driven_auto_names": "Tự động đặt tên kích thước",
+    "ui.palette_driven_auto_names_tip": "Kích thước tham chiếu đặt bằng công cụ này nhận một tên dễ đọc, như sketch1_length, làm tham số chỉ đọc. Nhấp vào kích thước chưa có tên khi đang nhập giá trị sẽ đặt tên và chèn tên đó. Tắt: kích thước tham chiếu không có tên cho đến khi bạn đặt.",
+    "ui.palette_driven_name_prefix": "Bắt đầu tên bằng sketch_",
+    "ui.palette_driven_name_prefix_tip": "Tên tạo trong phác thảo bạn đã đổi tên, như base_plate_length, trở thành sketch_base_plate_length. Tên đã bắt đầu bằng “sketch” giữ nguyên."
   },
   "zh": {
-    "prefs.sketch.driven_auto_names": "自动命名被驱动尺寸",
-    "prefs.sketch.driven_auto_names_note": "新的被驱动（参考）尺寸会获得下一个可用名称（d1、d2、d3），作为只读参数；输入数值时单击该尺寸会插入其名称。关闭：在您命名之前，它没有名称。"
+    "ui.palette_driven_auto_names": "自动命名被驱动尺寸",
+    "ui.palette_driven_auto_names_tip": "用此工具放置的被驱动（参考）尺寸会获得易读的名称（如 sketch1_length），作为只读参数。输入数值时单击没有名称的被驱动尺寸，会为其命名并插入该名称。关闭：在您命名之前，被驱动尺寸没有名称。",
+    "ui.palette_driven_name_prefix": "名称以 sketch_ 开头",
+    "ui.palette_driven_name_prefix_tip": "在您重命名过的草图中生成的名称（如 base_plate_length）会变为 sketch_base_plate_length。已以“sketch”开头的名称保持不变。"
   }
 }

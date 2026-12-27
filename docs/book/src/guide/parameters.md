@@ -249,22 +249,16 @@ editing, asks for a name first, suggesting one from the sketch and what the dime
 (`sketch1_length`, for example). Press Enter or OK to give the dimension that name and insert
 it, or Esc to go back to the value without it.
 
-To have driven dimensions named for you, turn on **Name driven dimensions automatically** in
-Preferences > Sketch. It is off by default. Each new driven dimension then gets the next name after
-the highest in the series it shares with driving dimensions (`d1`, `d2`, `d3`), and clicking a driven dimension while
-you type a value inserts its name without asking. That names an older dimension too, when you click
-it; nothing else in a design is renamed. A driving dimension you make driven keeps its name, so what
-uses it follows the measured value. Where that can't work (something earlier than the sketch uses
-the name, for example, or a configuration sets it), the old parameter stays as it is and the
-dimension gets a new name. You can rename any of them at any time.
+To skip the prompt, turn on **Auto-name driven dimensions** in the Sketch panel while the
+Dimension tool runs. It is off by default and stays as you set it. Each driven dimension the tool
+places then gets the name the prompt would suggest, and clicking an unnamed one while you type a
+value names it and inserts the name. Nothing else in a design is renamed, and you can rename any of
+them at any time. A name that an expression still uses, though its dimension is deleted, is not given
+to another dimension.
 
-Commands and scripts don't read this preference. They ask for a name with `auto_name: true` on
-`sketch.dimension`, `sketch.toggle_driven`, `sketch.draw.dimensioned` or `sketch.paste`.
-
-A copied sketch or component gives its driven dimensions names of their own, whatever the
-preference says: a copy of `d3` gets the next number, and a copy of `width` becomes `width_2`. What
-is copied along with it uses the new name. A driven dimension pasted inside a sketch gets a name
-only with the preference on.
+**Start names with sketch_** appears below it while it is on. It is for sketches you renamed: in a
+sketch named `Base plate`, `base_plate_length` becomes `sketch_base_plate_length`. A name that
+already starts with `sketch`, such as `sketch1_length`, stays as it is.
 
 ## Checking a design across a parameter's range
 

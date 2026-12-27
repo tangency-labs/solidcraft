@@ -43,11 +43,6 @@ macro_rules! sketch_preferences {
             /// in a face's menu still shows them. The Selection mode menu's
             /// `select.dimensions_on_click` row switches it.
             dimensions_on_face_click: bool = false, PAGE_SKETCH;
-            /// A driven (reference) dimension gets the next free `dN` as its read-only parameter name when
-            /// it is made (`auto_name` of `sketch.dimension`, `sketch.toggle_driven` and
-            /// `sketch.draw.dimensioned`), and a click on one without a name while a value is typed names
-            /// it without asking (#37434). Off (the default): it has no name until it is given one.
-            driven_dimension_auto_names: bool = false, PAGE_SKETCH;
             /// The Ellipse tool draws the major and minor axes as construction lines with the ellipse, so
             /// its half-axes and axes can be dimensioned. Off: the ellipse alone, and D on it gives its
             /// minor radius, labelled R, as before.

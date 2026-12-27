@@ -1514,21 +1514,3 @@ fn copying_a_face_points_to_offset_surface() {
         assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains(&message)), "{items}: {:?}", h.app.status);
     }
 }
-
-/// #37434: with "Name driven dimensions automatically" on, a driven dimension pasted in a sketch
-/// is named as a new one is; off, it has no name.
-#[test]
-fn a_pasted_driven_dimension_is_named_when_the_preference_says_so() {
-    for on in [false, true] {
-        let mut h = Harness::new();
-        h.app.preferences.driven_dimension_auto_names = on;
-        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
-        h.app.run("sketch.line", json!({"points": [[0, 0], [20, 0]], "infer": false})).unwrap();
-        h.app.run("sketch.dimension", json!({"entities": ["l1"], "driven": true, "name": "d1"})).unwrap();
-        h.app.run("sketch.copy", json!({"entities": ["l1"]})).unwrap();
-        assert!(super::paste_sketch(&mut h.app, None, super::SketchPaste::Key), "{:?}", h.app.status);
-        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-        let names: Vec<_> = sk.constraints.iter().filter(|c| c.driven).map(|c| c.driven_param.as_deref()).collect();
-        assert_eq!(names, [Some("d1"), on.then_some("d2")], "on: {on}");
-    }
-}

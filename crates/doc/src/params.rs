@@ -309,37 +309,6 @@ impl Document {
         Ok(())
     }
 
-    /// The model parameter of driving dimension `constraint_id` of sketch `sketch_id`, when nothing
-    /// but that dimension needs it to be a parameter that can be set: turned driven, the dimension
-    /// can keep the name for what it measures. `None` when another dimension shares it, when a
-    /// configuration column, a rule or a motion study names it, and when a text reads it (the words
-    /// of a text are not part of [`Self::check_driven_timeline`]). Whether the expressions that use
-    /// it may read a driven dimension there is that check's to say, once the dimension is driven.
-    pub fn own_dimension_param(&self, sketch_id: u64, constraint_id: &str) -> Option<String> {
-        let own = self.sketch(sketch_id).ok()?.dimension_param_ids().into_iter().find(|(id, _)| *id == constraint_id);
-        let name = own.map(|(_, param)| param.to_string())?;
-        if !self.param(&name)?.model {
-            return None;
-        }
-        let sketches = || {
-            self.features.iter().filter_map(|f| match &f.kind {
-                FeatureKind::Sketch { sketch, .. } => Some(sketch),
-                _ => None,
-            })
-        };
-        let shared = sketches().flat_map(|sk| sk.dimension_params()).filter(|p| **p == name).count() > 1;
-        let set = self.configs.columns.iter().any(|c| matches!(c, crate::config::Column::Param(n) if *n == name))
-            || self.configs.rules.iter().any(|rule| rule.parameter_references().contains(&name))
-            || self.assembly.studies.iter().any(|study| study.params.iter().any(|key| key.name == name));
-        let refs = crate::driven_own::reference_map(self);
-        let built = self.text_params.iter().filter(|p| p.built).map(|p| p.text.as_str());
-        let read_by_text = sketches().flat_map(|sk| sk.text_word_exprs()).map(String::as_str).chain(built).any(|words| {
-            let names = crate::text_params::references(words);
-            crate::driven_own::reached(&refs, names.iter().map(String::as_str)).contains(&name)
-        });
-        (!shared && !set && !read_by_text).then_some(name)
-    }
-
     /// Check that no feature or sketch references a driven dimension defined by itself or a later
     /// sketch in the timeline (directly or through other parameters) (#14426).
     pub fn check_driven_timeline(&self) -> Result<()> {
@@ -581,33 +550,12 @@ impl Document {
         self.free_d_names().next().unwrap_or_else(|| "d1".into())
     }
 
-    /// The name a driven dimension named automatically takes: `dN`, one past the highest number
-    /// there is or that an expression still refers to, so it never fills the gap a deleted one left.
-    pub fn next_driven_name(&self) -> String {
-        self.new_d_names().next_driven()
-    }
-
-    /// The numbers of the `dN` names there are, and of those an expression still refers to though
-    /// what had the name is deleted: a new dimension that took one would silently give its value to
-    /// whatever still uses the name (#37434).
-    fn d_numbers(&self) -> std::collections::HashSet<u64> {
-        let referenced = self.referenced_names();
-        numbers_after("d", self.taken_names().chain(self.driven_names()).chain(referenced.iter().map(String::as_str)))
-    }
-
     /// Available model parameter names in order, including when an edit adds several inputs.
     pub fn free_d_names(&self) -> impl Iterator<Item = String> + use<> {
         // Their numbers, so trying d1, d2 … writes no names: a design with thousands of named
         // inputs wrote that many for every new one.
-        let taken = self.d_numbers();
+        let taken = numbers_after("d", self.taken_names().chain(self.driven_names()));
         (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
-    }
-
-    /// The names of [`Self::free_d_names`] for a loop that makes one parameter after another.
-    pub fn new_d_names(&self) -> NewDNames {
-        let taken = self.d_numbers();
-        let highest = taken.iter().max().copied().unwrap_or(0);
-        NewDNames { taken, next: 1, highest }
     }
 
     /// The names of the sketches' named driven dimensions (read-only parameters).
@@ -3452,56 +3400,6 @@ pub(crate) fn numbers_after<'a>(base: &str, names: impl Iterator<Item = &'a str>
         .filter(|digits| !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()))
         .filter_map(|digits| digits.parse().ok())
         .collect()
-}
-
-/// The `dN` names a loop gives the parameters it makes ([`Document::new_model_param_from`]): the
-/// numbers taken when it started, and those it takes and its expressions refer to on the way.
-/// It names the driven dimensions of the loop too, so none shares a number with a driving one.
-pub struct NewDNames {
-    taken: std::collections::HashSet<u64>,
-    next: u64,
-    highest: u64,
-}
-
-impl NewDNames {
-    /// The next name, for a parameter with the expression `expr`.
-    pub(crate) fn take(&mut self, expr: &str) -> String {
-        while !self.taken.insert(self.next) {
-            self.next = self.next.checked_add(1).unwrap_or(1);
-        }
-        let n = self.next;
-        self.highest = self.highest.max(n);
-        for name in expr::references(expr) {
-            self.keep(&name);
-        }
-        format!("d{n}")
-    }
-
-    /// The name of a driven dimension, as [`Document::next_driven_name`] gives it: one past the
-    /// highest number.
-    pub fn next_driven(&mut self) -> String {
-        let n = match self.highest.checked_add(1) {
-            Some(n) => n,
-            // No number is left past the highest there can be: a gap serves.
-            None => (1..u64::MAX).find(|n| !self.taken.contains(n)).unwrap_or(1),
-        };
-        self.taken.insert(n);
-        self.highest = self.highest.max(n);
-        format!("d{n}")
-    }
-
-    /// `name` is in use from here on, when it is a `dN` name.
-    pub fn keep(&mut self, name: &str) {
-        for n in numbers_after("d", std::iter::once(name)) {
-            self.taken.insert(n);
-            self.highest = self.highest.max(n);
-        }
-    }
-
-    /// Whether `name` has the form `dN`: one the design gave, and not a person.
-    pub fn is_one(name: &str) -> bool {
-        !numbers_after("d", std::iter::once(name)).is_empty()
-    }
 }
 
 #[cfg(test)]

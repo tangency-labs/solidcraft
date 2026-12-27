@@ -185,12 +185,6 @@ pub struct SketchDimensionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub name: Option<String>,
-    /// Without `name`, give a dimension placed driven (as asked, or by `if_redundant`) the next
-    /// free `dN` as its read-only parameter name. Ignored for a driving dimension, in a sheet
-    /// sketch and on an annotation plane. Default: false.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "bool")]
-    pub auto_name: Option<bool>,
     /// When this is the sketch's first length dimension and nothing in the sketch fixes a size
     /// (no other driving length dimension, nothing fixed or projected), scale the whole sketch
     /// to the value instead of distorting it (the reply's `scaled` is the factor). A free
@@ -283,7 +277,6 @@ impl SketchDimensionParams {
         let text_offset = typed::<Point2>(o, "text_offset")?;
         let driven = flag(o, "driven", None)?;
         let name = text(o, "name")?;
-        let auto_name = flag(o, "auto_name", None)?;
         let previous_axis = text(o, "previous_axis")?;
         let half_axes = flag(o, "half_axes", Some("`half_axes` must be true or false"))?;
         let far = given(o, "far").map(FarEntities::read).transpose()?;
@@ -310,7 +303,6 @@ impl SketchDimensionParams {
             text_offset,
             driven,
             name,
-            auto_name,
             scale_sketch,
             scale_about_origin,
             previous_axis,
@@ -336,8 +328,7 @@ pub struct DimensionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<String>,
     /// The parameter that holds the dimension's value (`d1`, or the name a `name = expression`
-    /// value defined), or a driven dimension's read-only name; null for a driven dimension
-    /// without one.
+    /// value defined); null for a driven dimension, which has none.
     pub param: Option<String>,
     /// `true` for a driven (reference) dimension, as asked or placed instead of a redundant one.
     /// Absent for a driving one.

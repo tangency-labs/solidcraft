@@ -80,7 +80,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&TOGGLE_DRIVEN_CONTRACT)
         .output(output_schema_for::<ToggleDrivenResult>)
-        .params(concat!("constraint: dimension id, driven?: bool (default toggles), name?: a read-only parameter that holds the value while the dimension is driven; a driving dimension gets a parameter with its current value, named as its read-only parameter was when it had one", sketch_target_doc!(), ", auto_name?: bool (default false; the Sketch preference sends it): without `name`, a dimension left driven gets a read-only parameter all the same: the one it has; else, turned from driving, the name of its own parameter, so what uses it follows the measured value; else, or where another dimension, a configuration, a motion study, a text or something before the sketch needs that parameter as it is, the next free dN; ignored on an annotation plane. A blank `name` is ignored. Any other `name` is refused in a sheet sketch, and ignored when the dimension is driving after the call. Otherwise `name` is refused when it is not a valid parameter name or another parameter has it. When a dimension that stays driven already has a read-only parameter, `name` renames that parameter. Making a dimension driving (driven: false, or a toggle of a driven one) works only in the sketch being edited, because its check reads that sketch → constraint, driven, param? (the read-only parameter's name, when the call gives `name` or `auto_name` and the dimension is driven after it), sketch")),
+        .params(concat!("constraint: dimension id, driven?: bool (default toggles), name?: a read-only parameter that holds the value while the dimension is driven; a driving dimension gets a parameter with its current value, named as its read-only parameter was when it had one", sketch_target_doc!(), ". A blank `name` is ignored. Any other `name` is refused in a sheet sketch, and ignored when the dimension is driving after the call. Otherwise `name` is refused when it is not a valid parameter name or another parameter has it. When a dimension that stays driven already has a read-only parameter, `name` renames that parameter. Making a dimension driving (driven: false, or a toggle of a driven one) works only in the sketch being edited, because its check reads that sketch → constraint, driven, param? (the read-only parameter's name, when the call gives `name` and the dimension is driven after it), sketch")),
     CommandSpec::new("sketch.toggle_diameter", "Toggle Radius / Diameter", crate::checked!("sketch.toggle_diameter", toggle_diameter))
         .icon("dimension")
         .enabled(in_sketch)
@@ -505,50 +505,18 @@ fn smart_constrain(s: &mut Session, p: &Value) -> Result<Value> {
 fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.toggle_driven";
     let cid = str_(p, "constraint").ok_or_else(|| bad(cmd, "`constraint` must be a dimension id"))?.to_string();
-    let given = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
-    if given.is_some() || !super::sketch_driven_name::asked(s, p, cmd) {
-        return toggle_driven_as(s, p, &cid, given);
-    }
-    let id = sketch_store::target(s, p, cmd)?;
-    let mut names = super::sketch_driven_name::for_toggle(&s.doc, id, &cid, crate::params::bool_(p, "driven"));
-    let last = names.pop();
-    // Its own parameter's name only where every use of it may read a driven dimension: one before
-    // the sketch, or one that would depend on itself, keeps the parameter as it is, and the
-    // dimension takes a new name.
-    for name in names {
-        let start = s.doc.clone();
-        let comment = start.param(&name).map(|p| p.comment.clone()).unwrap_or_default();
-        let known = start.param_values().1;
-        if let Ok(reply) = toggle_driven_as(s, p, &cid, Some(name.clone()))
-            && s.doc.check_driven_timeline().is_ok()
-            && s.doc.param_values().1.keys().all(|failing| known.contains_key(failing))
-        {
-            if !comment.is_empty() {
-                s.doc_mut().set_param_comment(&name, &comment)?;
-            }
-            return Ok(reply);
-        }
-        s.doc = start;
-        s.refresh();
-    }
-    toggle_driven_as(s, p, &cid, last)
-}
-
-/// [`toggle_driven`] with the read-only parameter's name chosen (`None`: it gets none).
-fn toggle_driven_as(s: &mut Session, p: &Value, cid: &str, driven_name: Option<String>) -> Result<Value> {
-    let cmd = "sketch.toggle_driven";
     let want = crate::params::bool_(p, "driven");
+    let driven_name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     if s.sheet_sketching() && driven_name.is_some() {
         return Err(bad(cmd, "a sheet sketch dimension cannot define a parameter"));
     }
-    if let Some(reply) = super::sketch_3d::toggle_driven_3d(s, p, cmd, cid, want, driven_name.as_deref())? {
+    if let Some(reply) = super::sketch_3d::toggle_driven_3d(s, p, cmd, &cid, want, driven_name.as_deref())? {
         return Ok(reply);
     }
     let mut before = None;
-    let id = sketch_store::target(s, p, cmd)?;
     let ((driven, param_out), info) = edit(s, p, cmd, true, |sk, doc| {
         let c = sk.constraints.iter().find(|c| c.id == cid).cloned().ok_or_else(|| bad(cmd, format!("no constraint `{cid}`")))?;
-        super::sketch_group::refuse_held(sk, cid, cmd)?;
+        super::sketch_group::refuse_held(sk, &cid, cmd)?;
         let v = c.kind.value().ok_or_else(|| bad(cmd, format!("`{cid}` is not a dimension")))?;
         let driven = want.unwrap_or(!c.driven);
         if driven == c.driven {
@@ -601,13 +569,10 @@ fn toggle_driven_as(s: &mut Session, p: &Value, cid: &str, driven_name: Option<S
                 {
                     return Err(bad(cmd, format!("name: there is already a parameter `{dname}`")));
                 }
-                slot.driven_param = Some(dname.clone());
                 if reusing_own {
                     doc.params.retain(|p| p.name != *dname);
-                    // The sketch's other dimensions may use the name: this edit's solve reads it as
-                    // what the dimension measures.
-                    sketch_store::write(doc, id, sk.clone())?;
                 }
+                slot.driven_param = Some(dname.clone());
                 return Ok((true, Some(dname.clone())));
             }
             slot.driven_param = None;
@@ -638,12 +603,12 @@ fn toggle_driven_as(s: &mut Session, p: &Value, cid: &str, driven_name: Option<S
         sk.refresh_offsets()?;
         before = Some(dof_now(&sk));
         // It holds (its parameter takes the value it measures), so it can only be redundant.
-        if let Some(by) = redundancy(s, p, cmd, before, &info, Some(0.0), cid)? {
+        if let Some(by) = redundancy(s, p, cmd, before, &info, Some(0.0), &cid)? {
             return Err(bad(cmd, format!("that dimension is already determined by {}; it stays driven", listed(&by))));
         }
     }
     s.doc_mut().prune_model_params();
-    reply(cmd, ToggleDrivenResult { constraint: cid.to_string(), driven, param: param_out, sketch: info, created: None, param_warnings: Vec::new() })
+    reply(cmd, ToggleDrivenResult { constraint: cid, driven, param: param_out, sketch: info, created: None, param_warnings: Vec::new() })
 }
 
 /// What a radius / diameter toggle acts on.

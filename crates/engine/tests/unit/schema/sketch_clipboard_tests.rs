@@ -25,7 +25,7 @@ fn drawing(s: &mut Session) -> (String, String) {
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CopyParams>(), &["entities", "sketch"]);
     assert_keys(input_schema_for::<CutParams>(), &["entities", "sketch"]);
-    assert_keys(input_schema_for::<PasteParams>(), &["at", "auto_name", "sketch", "translate"]);
+    assert_keys(input_schema_for::<PasteParams>(), &["at", "sketch", "translate"]);
 }
 
 /// A call that fails today gets the same message in strict. These commands run only while a
