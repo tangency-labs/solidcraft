@@ -7596,6 +7596,7 @@ dependencies = [
  "pollster 0.4.0",
  "proc-macro2",
  "quote",
+ "same-file",
  "semver",
  "serde",
  "serde_json",
