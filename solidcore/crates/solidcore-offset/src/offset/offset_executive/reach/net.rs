@@ -1868,6 +1868,44 @@ impl Net {
         normal: Vec3,
         p: Vec3,
     ) -> Result<Option<f64>> {
+        let met = self.row_meeting(side, origin, normal, p)?;
+        Ok(met.map(|x| length_bound(sub(x, point(p)))))
+    }
+
+    /// [`Net::row_meets`] for a row that touches the plane `flat` ([`Net::tangent_rows_on`]):
+    /// `None` too where the crossing is not proved to lie within `tolerance` of `flat`. The row
+    /// is on that plane between its ends alone; continued past one, it can leave it before it
+    /// crosses the other plane, and the three then meet nowhere near (#35649 review).
+    ///
+    /// Pinned by `a_continued_row_that_leaves_its_plane_makes_no_corner`.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    pub(super) fn row_meets_on(
+        &self,
+        side: usize,
+        (origin, normal): (Vec3, Vec3),
+        (flat, tolerance): (super::Tangent, f64),
+        p: Vec3,
+    ) -> Result<Option<f64>> {
+        let Some(x) = self.row_meeting(side, origin, normal, p)? else {
+            return Ok(None);
+        };
+        let n = point(flat.raw);
+        // `|n . (x - o)| <= tolerance |n|`, squared, with a margin for the rounding on the right
+        let off = dot(n, sub(x, point(flat.point))).mag();
+        let least = n.iter().map(|c| c.mig() * c.mig()).sum::<f64>();
+        let on = off * off <= tolerance * tolerance * least * (1.0 - 1e-12);
+        Ok(on.then(|| length_bound(sub(x, point(p)))))
+    }
+
+    /// The crossing [`Net::row_meets`] bounds the distance of, enclosed on the surface as built.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    fn row_meeting(&self, side: usize, origin: Vec3, normal: Vec3, p: Vec3) -> Result<Option<I3>> {
         let Some((fixed, along_u, (r0, r1))) = self.row(side) else {
             return Ok(None);
         };
@@ -1938,7 +1976,7 @@ impl Net {
         } else {
             self.jet_as_built(Ivl::from(fixed), t, p)?
         };
-        Ok(built.map(|g| length_bound(sub(g.p, point(p)))))
+        Ok(built.map(|g| g.p))
     }
 
     /// Whether the net's own boundary row of `side` (not its offset, [`Net::offset`]) can pass

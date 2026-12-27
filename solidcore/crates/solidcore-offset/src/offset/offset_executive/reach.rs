@@ -4415,9 +4415,9 @@ fn tangent_plane_offset(
 
 /// Where the planes `a` and `b` meet the offset net `n` at the vertex `p`, for one of the planes
 /// touched by the net along a row through the vertex ([`net::Net::tangent_rows_on`]): where that
-/// row crosses the other plane ([`net::Net::row_meets`]), within the returned distance of `p`. The
-/// planes' line touches the net there, so [`corner_with_net`] proves no meeting (#21312). `None`
-/// where no row is so or its crossing is not proved.
+/// row crosses the other plane while still on the first ([`net::Net::row_meets_on`]), within the
+/// returned distance of `p`. The planes' line touches the net there, so [`corner_with_net`] proves
+/// no meeting (#21312). `None` where no row is so or its crossing is not proved.
 ///
 /// # Errors
 ///
@@ -4433,7 +4433,8 @@ fn tangent_plane_corner(
     for (flat, other) in [(a, b), (b, a)] {
         for side in n.tangent_rows_on(k, flat, sine, tolerance)? {
             if n.base_row_passes(side, p, tolerance)? {
-                if let Some(reach) = n.row_meets(side, other.point, other.raw, p)? {
+                let met = n.row_meets_on(side, (other.point, other.raw), (flat, tolerance), p)?;
+                if let Some(reach) = met {
                     return Ok(reach.is_finite().then_some(reach));
                 }
             }
@@ -11659,6 +11660,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// (#35649 review) A row on a plane between its ends can leave it where it is continued. The
+    /// patch `(u, v, 1e-4 v)`, `v` up to 0.01, moved up by 1 is on `z = 1` to 1e-6 along its row
+    /// `u = 0`. Continued, that row crosses `y = -0.05` 5e-6 below the plane, a corner within the
+    /// tolerance `sqrt(1 + 0.05^2)` from the origin, but `y = -1` 1e-4 below it: no corner.
+    #[test]
+    fn a_continued_row_that_leaves_its_plane_makes_no_corner() {
+        use crate::surface::offset_surface::OffsetSurface;
+        let k = Kernel::default();
+        let row = |u: f64| {
+            [0.0, 0.01]
+                .map(|v| CPoint::new(u, v, 1e-4 * v, 1.0))
+                .to_vec()
+        };
+        let patch = crate::nurbs::srf_basic::Surface::new(
+            vec![row(0.0), row(1.0)],
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.01, 0.01],
+        )
+        .unwrap();
+        let base =
+            Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_gw_nurb(&patch));
+        let plane = |point: Vec3, normal: Vec3| Tangent {
+            point,
+            normal,
+            raw: normal,
+        };
+        let top = plane(Vec3::Z, Vec3::Z);
+        let up = [1.0, -1.0]
+            .map(|d| {
+                let s = Surface::from(OffsetSurface::new(&k, d, base.clone(), true, 0).unwrap());
+                net::Net::of(&k, &s, 1e-5).unwrap().unwrap()
+            })
+            .into_iter()
+            .find(|n| !n.tangent_rows_on(&k, top, 1e-3, 1e-5).unwrap().is_empty())
+            .unwrap();
+        let corner = |y: f64| {
+            let side = plane(Vec3::new(0.0, y, 0.0), -Vec3::Y);
+            tangent_plane_corner(&k, Vec3::ZERO, (top, side), &up, 1e-3, 1e-5).unwrap()
+        };
+        let near = corner(-0.05).unwrap();
+        assert!((near - sqrt(1.0025)).abs() < 1e-5, "{near}");
+        assert_eq!(corner(-1.0), None);
     }
 
     /// (#35649 review) A cancel is answered in the scan of the edge's pieces, whose endpoint
