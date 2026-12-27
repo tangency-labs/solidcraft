@@ -109,17 +109,22 @@ pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
     Ok(Some(apart))
 }
 
-/// Each pair can store the same circular seam differently after a
-/// split. Use any analytic copy for the axis. Facing only needs the
-/// common sweep of the supports, whereas cutting a wall at the step
-/// also requires square trims.
-pub(crate) fn swept_fan(body: &Body, edge: usize) -> bool {
-    use crate::EdgeCurveKind::{Circle, Spline};
-
+/// A planar face revolved about the seam axis can store either of
+/// its circular trims as a rational spline after sewing.
+fn sweep_circle(body: &Body, edge: usize) -> Option<(solidcore_record::Vec3, solidcore_record::Vec3)> {
     match body.edge_curve_kind(edge) {
-        Circle { center, axis, .. } => turns_about(body, center, axis.vec()),
-        Spline => crate::surface_kind::rim_circle(body, edge).is_ok_and(|circle| circle.is_some_and(|c| turns_about(body, c.center, c.axis.vec()))),
-        _ => swept_walls(body, edge),
+        crate::EdgeCurveKind::Circle { center, axis, .. } => Some((center, axis.vec())),
+        crate::EdgeCurveKind::Spline => crate::surface_kind::rim_circle(body, edge).ok()?.map(|c| (c.center, c.axis.vec())),
+        _ => None,
+    }
+}
+
+/// Facing needs the common sweep of the supports. Cutting a wall at
+/// the step also requires square trims.
+pub(crate) fn swept_fan(body: &Body, edge: usize) -> bool {
+    match sweep_circle(body, edge) {
+        Some((center, axis)) => turns_about(body, center, axis),
+        None => swept_walls(body, edge),
     }
 }
 
@@ -142,16 +147,29 @@ fn swept_walls(body: &Body, edge: usize) -> bool {
     let r = body.record();
     let tol = body.tolerance();
     let parallel = |a, b| length(cross(a, b)) <= 1e-12;
-    if let Circle { center, axis, .. } = body.edge_curve_kind(edge) {
-        let along = axis.vec().into();
-        return turns_about(body, center, axis.vec())
-            && r.edges.iter().enumerate().all(|(i, _)| {
+    if let Some((center, axis)) = sweep_circle(body, edge) {
+        // Two planes sharing an arc are coplanar. Their offset has
+        // no mitre to end, so keep the annular wall in one piece.
+        if (0..r.faces.len()).all(|f| body.planar_face(f).is_some()) {
+            return false;
+        }
+        let along = axis.into();
+        return turns_about(body, center, axis)
+            && r.edges.iter().enumerate().all(|(i, edge)| {
+                // A meridian and the axis lie in a common plane, including
+                // when the line is stored as a degree-one spline.
+                let meridian = |p: solidcore_record::Vec3, d: solidcore_record::Vec3| {
+                    distance_along(p.into(), center.into(), cross(along, d.into())).abs() <= tol
+                };
                 if let Some(line) = body.edge_line(i) {
-                    // The line and the axis lie in a common plane.
-                    return distance_along(line.start.into(), center.into(), cross(along, line.direction.into())).abs() <= tol;
+                    return meridian(line.start, line.direction);
                 }
-                matches!(body.edge_curve_kind(i), Circle { center: c, axis: a, .. }
-                if parallel(along, a.vec().into()) && length(cross(along, (c - center).into())) <= tol)
+                if let Some((c, a)) = sweep_circle(body, i) {
+                    return parallel(along, a.into()) && length(cross(along, (c - center).into())) <= tol;
+                }
+                let t = edge.interval[0];
+                solidcore_ops::eval_curve::ExactCurve::read(edge.parameters()).is_ok_and(|curve| curve.is_linear())
+                    && body.edge_curve(i).is_some_and(|c| c.point(t).zip(c.tangent(t)).is_some_and(|(p, d)| meridian(p, d)))
             });
     }
     let Some(line) = body.edge_line(edge) else { return false };

@@ -2124,8 +2124,9 @@ fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank:
     Ok(body.with_checked_history(h, &record::counts(bodies)))
 }
 
-/// Orient independent swept sheets at a single step. Both sides of a
-/// mitre face out of its smaller sector. A free rim follows the positive
+/// Orient independent swept sheets at a single step. On a straight
+/// seam each mitre faces out of its smaller sector. On an arc the
+/// projecting wall sets the sense for all mitres. A free rim follows the positive
 /// turn about the seam toward the step. A flat pair through the step
 /// faces against that turn. Other flat pairs face away from the step.
 fn stepped_fan_facing(body: &Body) -> Option<BTreeSet<usize>> {
@@ -2152,6 +2153,13 @@ fn stepped_fan_facing(body: &Body) -> Option<BTreeSet<usize>> {
     let [(rim, step)] = runs.as_slice() else { return None };
     if !seams.iter().any(|&(i, _)| crate::seam_ends::swept_fan(body, i)) {
         return None;
+    }
+    // On a turn keep the projecting wall facing against the positive
+    // turn towards the step, as for a flat continuation. The other
+    // corners follow the same sense (all inside or all outside).
+    let mut inside = false;
+    if body.edge_line(*rim).is_none() {
+        seams.sort_by_key(|&(i, _)| i != *rim);
     }
     let mut flip = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -2186,7 +2194,10 @@ fn stepped_fan_facing(body: &Body) -> Option<BTreeSet<usize>> {
                 let across = body.edge_inward(i, *g).ok()?;
                 let side = dot(normal, across);
                 if side.abs() > 1e-9 {
-                    side > 0.
+                    if f == step.face && body.edge_line(i).is_none() {
+                        inside = triple_product(axis.into(), along, across) < 0.;
+                    }
+                    (side > 0.) != inside
                 } else {
                     // A flat pair has no smaller sector. Use the step's
                     // inward direction even when it belongs to another
@@ -2196,7 +2207,7 @@ fn stepped_fan_facing(body: &Body) -> Option<BTreeSet<usize>> {
                     if side.abs() > 1e-9 { side > 0. } else { triple_product(axis.into(), toward, normal) > 0. }
                 }
             }
-            [_] if f == step.face => triple_product(axis.into(), along, normal) < 0.,
+            [_] => triple_product(axis.into(), along, normal) < 0.,
             _ => return None,
         };
         if turn {
@@ -9047,6 +9058,348 @@ mod tests {
             let v = measure(&t).unwrap().volume;
             assert!(!t.is_surface() && rel(v, 2500.0) < 1e-9, "{up}: {v}");
         }
+    }
+
+    /// A planar annulus sector and a longer cone. The annulus can
+    /// have spline trims. Integrate the radial moment of the two
+    /// mitred strips over 145° and the cone's strip alone over 35°.
+    #[test]
+    fn thicken_a_cone_past_a_planar_sector() {
+        let turn = |r, z, degrees: f64| {
+            let line = Seg2::Line { a: Vec2::new(83.113, 0.), b: Vec2::new(r, z) };
+            let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+            revolve_sheet(&plane, &[vec![line]], Vec2::ZERO, Vec2::new(0., 1.), 0., degrees.to_radians()).unwrap()
+        };
+        let cone = turn(72.409510348, -5.193642101, 180.);
+        let sector = turn(100.2, 0., 145.);
+        for order in [[&cone, &sector], [&sector, &cone]] {
+            let sewn = stitch(&order, 0.).unwrap();
+            assert!(crate::seam_ends::stepped_wall_parts(&sewn).unwrap().is_some());
+            let mut volumes = [-0.5, 0.5].map(|d| {
+                let wall = thicken(&sewn, d, false).unwrap();
+                assert!(!wall.is_surface() && wall.validity().is_empty());
+                measure(&wall).unwrap().volume
+            });
+            volumes.sort_by(f64::total_cmp);
+            assert!((volumes[0] - 3424.858623).abs() < 1e-5, "{volumes:?}");
+            assert!((volumes[1] - 3444.947423).abs() < 1e-5, "{volumes:?}");
+        }
+    }
+
+    /// The two arcs leave the common vertical line at -53.57° and
+    /// -13.64°. Pair each with the neighbouring line and leave the
+    /// line at 166.57° free. Joining the second arc to that last line
+    /// makes a nearly tangent crease across the unpaired wall.
+    /// Integrate the union of the strips between their intersections
+    /// (arc offsets have radii R ± 0.5), then multiply by the height.
+    #[test]
+    fn thicken_curved_walls_ending_at_the_same_height() {
+        let line = |x, y| Seg2::Line { a: Vec2::ZERO, b: Vec2::new(x, y) };
+        let walls = [
+            Seg2::Arc { center: Vec2::new(75.223349770674, 55.510349992442), radius: 93.487706715934, start: -2.505854460190, sweep: 0.250649733515 },
+            Seg2::Arc {
+                center: Vec2::new(-23.346724781284, -96.186638930516),
+                radius: 98.979488111237,
+                start: 1.332678094886,
+                sweep: -0.234545057407,
+            },
+            line(-1.7849847175, 25.7792878446),
+            line(-22.5163026161, 5.3758326185),
+            line(-12.7598356789, -15.1242183582),
+        ]
+        .map(|s| extrude_sheet(&Plane::XY, &[vec![s]], 0., 23.04683274636).unwrap());
+        for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [2, 1, 0, 4, 3]] {
+            let sewn = stitch(&order.map(|i| &walls[i]), 0.).unwrap();
+            for (d, expected) in [(-0.5, 1315.105985), (0.5, 1319.091724)] {
+                let wall = thicken(&sewn, d, false).unwrap();
+                assert!(!wall.is_surface() && wall.validity().is_empty());
+                let v = measure(&wall).unwrap().volume;
+                assert!((v - expected).abs() < 1e-5, "{order:?} {d}: {v}");
+            }
+        }
+    }
+
+    // In the section, intersect adjacent offsets (concentric arcs have
+    // radii R ± 0.5) and integrate the union of their strips. Multiply
+    // by the common height and add the square-ended strip above it.
+    fn check_fan_sections(walls: &[Body], pairs: &[(usize, usize)], expected: [f64; 2]) {
+        for (axis, angle) in [(Vec3::Z, 0.), (Vec3::Z, std::f64::consts::PI), (Vec3::new(2., -1., 3.), 0.75)] {
+            let moved: Vec<_> = walls
+                .iter()
+                .map(|w| crate::transform(w, if angle == 0. { Vec3::ZERO } else { Vec3::new(3., -2., 7.) }, Vec3::ZERO, axis, angle).unwrap())
+                .collect();
+            let mut order: Vec<_> = moved.iter().collect();
+            for pick in 0..walls.len() {
+                let sewn = stitch(&order, 0.).unwrap();
+                let groups = sheets_of(sewn.record());
+                let sheet: Vec<_> = moved
+                    .iter()
+                    .map(|wall| {
+                        let p = wall.point_inside_face(0).unwrap();
+                        let face = (0..sewn.face_count()).find(|&f| sewn.point_lies_on_face(f, p, 1e-6).unwrap().is_some()).unwrap();
+                        groups[face]
+                    })
+                    .collect();
+                for &(a, b) in pairs {
+                    assert_eq!(sheet[a], sheet[b], "{angle} {pick} {sheet:?}");
+                }
+                assert_eq!(sheet.iter().collect::<BTreeSet<_>>().len(), walls.len() - pairs.len());
+                for (d, want) in [-0.5, 0.5].into_iter().zip(expected) {
+                    let wall = thicken(&sewn, d, false).unwrap();
+                    assert!(!wall.is_surface() && wall.validity().is_empty());
+                    let v = measure(&wall).unwrap().volume;
+                    assert!((v - want).abs() < 0.0005, "{angle} {pick} {d}: {v} vs {want}");
+                }
+                if pick == 0 {
+                    order.reverse();
+                } else {
+                    order.rotate_left(1);
+                }
+            }
+        }
+    }
+
+    fn fan_wall(end: [f64; 2], via: Option<[f64; 2]>, height: f64) -> Body {
+        let section = if let Some(mid) = via {
+            let ([x, y], radius, sweep) = solidcore_ops::sketch_arc::three_point_circle([0., 0.], end, mid).unwrap();
+            Seg2::Arc { center: Vec2::new(x, y), radius, start: (-y).det_atan2(-x), sweep: sweep.copysign(Vec2::from(mid).cross(end.into())) }
+        } else {
+            Seg2::Line { a: Vec2::ZERO, b: end.into() }
+        };
+        extrude_sheet(&Plane::XY, &[vec![section]], 0., height).unwrap()
+    }
+
+    // Intersect the concentric arc offsets and parallel lines in the
+    // section, integrate the union of the strips, then multiply by
+    // height. Above a step only the projecting strip continues.
+    fn check_fan_wall(walls: &[Body], distance: f64, volume: f64) {
+        let sewn = stitch(&walls.iter().collect::<Vec<_>>(), 0.).unwrap();
+        let wall = thicken(&sewn, distance, false).unwrap();
+        assert!(!wall.is_surface() && wall.validity().is_empty());
+        let actual = measure(&wall).unwrap().volume;
+        assert!(rel(actual, volume) < 1e-6, "{actual} vs {volume}");
+    }
+
+    // The first two arcs start 19.21 degrees apart but their
+    // chords diverge by another 22.53 degrees. Their backward
+    // continuations reverse order. Pair each with its other neighbour.
+    #[test]
+    fn thicken_arcs_whose_extensions_reverse_order() {
+        check_fan_wall(
+            &[
+                fan_wall([0.265, 10.84], Some([1.007, 5.399]), 20.144),
+                fan_wall([-8.32, 9.8], Some([-2.335, 6.449]), 20.144),
+                fan_wall([5.841, 27.116], Some([8.149, 12.432]), 20.144),
+                fan_wall([26.509, -11.811], Some([13.564, -5.212]), 20.144),
+            ],
+            -0.5,
+            853.750320,
+        );
+    }
+
+    // The tall fifth sheet is separate from the tight line-arc
+    // corner. The extensions there are 3.4031 and 3.4424 long.
+    #[test]
+    fn thicken_acute_plane_and_cylinder_beside_a_step() {
+        check_fan_wall(
+            &[
+                fan_wall([-8.492, -10.422], Some([-3.494, -5.824]), 12.436),
+                fan_wall([-10.292, 19.764], Some([-8.195, 8.294]), 12.436),
+                fan_wall([-0.935, -28.126], None, 12.436),
+                fan_wall([-0.032, 16.462], None, 12.436),
+                fan_wall([28.164, -8.618], None, 14.753),
+                fan_wall([-4.779, 17.192], None, 12.436),
+            ],
+            0.5,
+            830.812579,
+        );
+    }
+
+    #[test]
+    fn thicken_six_walls_with_converging_arcs() {
+        check_fan_wall(
+            &[
+                fan_wall([-20.63, 9.189], Some([-10.912, 3.255]), 14.842),
+                fan_wall([9.595, 10.98], None, 14.842),
+                fan_wall([-9.177, 7.43], Some([-4.17, 4.232]), 14.842),
+                fan_wall([18.593, 0.915], Some([9.205, 2.323]), 14.842),
+                fan_wall([9.607, -0.623], Some([4.718, -1.633]), 14.842),
+                fan_wall([9.963, -14.933], None, 14.842),
+            ],
+            -0.5,
+            693.906652,
+        );
+    }
+
+    #[test]
+    fn thicken_five_walls_with_converging_arcs() {
+        check_fan_wall(
+            &[
+                fan_wall([-19.329, -9.347], Some([-8.045, -8.022]), 29.35),
+                fan_wall([-15.744, -24.741], Some([-4.497, -14.518]), 29.35),
+                fan_wall([-16.126, 3.588], Some([-7.956, 2.276]), 29.35),
+                fan_wall([19.152, -4.898], Some([9.431, -3.017]), 29.35),
+                fan_wall([-12.583, -7.7], Some([-7.331, -2.152]), 29.35),
+            ],
+            -0.5,
+            1520.707044,
+        );
+        check_fan_wall(
+            &[
+                fan_wall([-8.193, 3.827], None, 28.324),
+                fan_wall([-3.117, -8.582], Some([-0.462, -4.689]), 28.324),
+                fan_wall([-11.494, -16.497], Some([-6.891, -7.451]), 28.324),
+                fan_wall([7.364, -15.663], Some([4.301, -7.54]), 28.324),
+                fan_wall([-20.518, -5.257], None, 28.324),
+            ],
+            -0.5,
+            1092.587172,
+        );
+        check_fan_wall(
+            &[
+                fan_wall([14.7, -10.71], Some([9.326, -2.643]), 31.967),
+                fan_wall([22.742, -14.589], Some([9.435, -10.312]), 31.967),
+                fan_wall([-11.047, -0.915], None, 31.967),
+                fan_wall([7.72, -29.796], Some([3.073, -15.102]), 31.967),
+                fan_wall([-3.075, -30.566], Some([-3.262, -15.11]), 31.967),
+            ],
+            -0.5,
+            1905.703902,
+        );
+    }
+
+    // Compare each face's partners and orientation relative to its
+    // own input. A flat pair can flip without changing its partners.
+    fn check_turned_fan(walls: &[Body; 5], axis: Vec3, angle: f64) {
+        let signature = |walls: &[Body; 5]| {
+            let sewn = stitch(&walls.each_ref(), 0.).unwrap();
+            let groups = sheets_of(sewn.record());
+            let faces = walls.each_ref().map(|wall| {
+                let p = wall.point_inside_face(0).unwrap();
+                let f = (0..sewn.face_count()).find(|&f| sewn.point_lies_on_face(f, p, 1e-6).unwrap().is_some()).unwrap();
+                let normal = sewn.face_normal_at(f, p).unwrap().unwrap();
+                (groups[f], normal.dot(wall.face_normal_at(0, p).unwrap().unwrap()) > 0.)
+            });
+            faces.map(|(group, same)| (faces.iter().position(|&(g, _)| g == group).unwrap(), same))
+        };
+        let turned = walls.each_ref().map(|w| crate::transform(w, Vec3::ZERO, Vec3::ZERO, axis, angle).unwrap());
+        assert_eq!(signature(walls), signature(&turned));
+    }
+
+    #[test]
+    fn stitch_mixed_directions_after_a_half_turn() {
+        let toward = |a: [f64; 2]| extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: a.into(), b: Vec2::ZERO }]], 0., 25.886).unwrap();
+        let walls = [
+            toward([-15.893, -4.561]),
+            fan_wall([22.598, -10.861], Some([10.632, -6.818]), 25.886),
+            fan_wall([27.699, 5.831], Some([13.565, 4.264]), 25.886),
+            toward([8.165, 14.2]),
+            fan_wall([6.495, -14.853], Some([3.616, -7.265]), 25.886),
+        ];
+        check_turned_fan(&walls, Vec3::Z, std::f64::consts::PI);
+    }
+
+    fn revolved_rim([x, y]: [f64; 2], toward: bool) -> Body {
+        let (a, b) = (Vec2::new(103.889, 0.), Vec2::new(103.889 + x, y));
+        let line = if toward { Seg2::Line { a: b, b: a } } else { Seg2::Line { a, b } };
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        revolve_sheet(&plane, &[vec![line]], Vec2::ZERO, Vec2::Y, 0., 103.119_f64.to_radians()).unwrap()
+    }
+
+    #[test]
+    fn stitch_mixed_directions_after_a_quarter_turn() {
+        let walls = [
+            revolved_rim([8.801, 6.15], false),
+            revolved_rim([-16.753, 7.113], false),
+            revolved_rim([3.015, -11.952], true),
+            revolved_rim([-10.171, 1.046], false),
+            revolved_rim([3.302, 13.725], false),
+        ];
+        check_turned_fan(&walls, Vec3::Y, std::f64::consts::FRAC_PI_2);
+    }
+
+    #[test]
+    fn stitch_opposite_rims_keep_their_side_when_tilted() {
+        for step in [30_f64, 45.] {
+            let angles = [0., step, 90., 180. - step, 180.];
+            let walls = std::array::from_fn(|i| {
+                let angle = angles[i].to_radians();
+                let length = 10. + i as f64;
+                revolved_rim([length * angle.det_cos(), length * angle.det_sin()], false)
+            });
+            check_turned_fan(&walls, Vec3::new(1., 2., 3.), 1.26);
+        }
+    }
+
+    #[test]
+    fn thicken_wide_corners_beside_a_step() {
+        let walls = [
+            fan_wall([-7.645, -28.6], Some([-7.948, -13.197]), 10.986),
+            fan_wall([23.28, 6.279], None, 10.986),
+            fan_wall([5.537, 17.888], None, 21.123),
+            fan_wall([-24.619, 7.185], Some([-13.318, 0.137]), 10.986),
+        ];
+        check_fan_sections(&walls, &[(2, 3), (0, 1)], [644.630355, 646.635436]);
+        let walls = [
+            fan_wall([-18.049, -6.884], None, 32.585),
+            fan_wall([25.005, 9.796], None, 21.903),
+            fan_wall([5.076, -27.824], None, 21.903),
+            fan_wall([14.284, 4.886], Some([7.952, 0.073]), 21.903),
+        ];
+        check_fan_sections(&walls, &[(1, 0), (2, 3)], [1090.284547, 1085.152852]);
+        let walls = [
+            fan_wall([-17.466, 9.977], Some([-10.497, 1.9]), 22.208),
+            fan_wall([0.816, 16.955], Some([3.798, 8.314]), 22.208),
+            fan_wall([-5.829, 12.428], None, 22.208),
+            fan_wall([-9.564, -24.992], Some([-9.246, -10.788]), 27.836),
+        ];
+        check_fan_sections(&walls, &[(2, 0), (3, 1)], [987.13596, 1003.244384]);
+    }
+
+    #[test]
+    fn thicken_five_curved_walls_leaves_the_same_rim_free_when_turned() {
+        let walls = [
+            fan_wall([-22.255, 0.0], None, 24.28),
+            fan_wall([-22.126, 7.939], Some([-9.608, 8.025]), 24.28),
+            fan_wall([21.118, 8.86], Some([11.451, 2.305]), 24.28),
+            fan_wall([15.469, 17.971], Some([4.4, 11.856]), 24.28),
+            fan_wall([6.798, -27.469], Some([1.725, -14.149]), 24.28),
+        ];
+        check_fan_sections(&walls, &[(1, 0), (4, 2)], [1522.664639, 1502.082657]);
+        let walls = [
+            fan_wall([-3.368, -19.511], Some([0.131, -10.069]), 20.045),
+            fan_wall([-23.921, 14.467], Some([-14.736, 2.645]), 20.045),
+            fan_wall([20.999, -0.593], Some([10.568, 2.124]), 20.045),
+            fan_wall([9.924, 25.833], Some([3.089, 13.636]), 20.045),
+            fan_wall([11.036, -2.952], Some([5.081, -3.111]), 20.045),
+        ];
+        check_fan_sections(&walls, &[(2, 3), (1, 0)], [1120.85321, 1118.326099]);
+    }
+
+    #[test]
+    fn thicken_a_stepped_fan_with_the_short_rim_free() {
+        let walls = [
+            fan_wall([24.437, 8.217], None, 14.393),
+            fan_wall([2.67, 16.718], None, 11.407),
+            fan_wall([-13.527, -12.84], None, 11.407),
+            fan_wall([-0.854, -13.481], Some([2.415, -6.92]), 11.407),
+            fan_wall([-3.088, -22.678], Some([-1.058, -11.405]), 11.407),
+        ];
+        check_fan_sections(&walls, &[(3, 0), (1, 2)], [600.339675, 595.120304]);
+    }
+
+    // In the meridian section the two alternating matchings have
+    // minimum openings of 31.03° and 34.68°. Take the latter. Volume
+    // is the first radial moment of the strips times the angle swept.
+    // Negative thickness cuts inside the three smaller sectors.
+    #[test]
+    fn thicken_six_revolved_walls_in_any_order() {
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let walls = [[84.021, -13.493], [101.645, 29.407], [68.543, -8.603], [94.534, -22.953], [86.802, 20.353], [116.108, 15.106]].map(|end| {
+            let line = Seg2::Line { a: Vec2::new(93.607, 3.767), b: end.into() };
+            revolve_sheet(&plane, &[vec![line]], Vec2::ZERO, Vec2::Y, 0., 89.432_f64.to_radians()).unwrap()
+        });
+        check_fan_sections(&walls, &[(1, 4), (2, 0), (3, 5)], [10234.971954, 10328.106847]);
     }
 
     /// Sheets 41.3, 23.6, 34.9 and 17.2 long and 50 tall on the Z axis along +X, +Y, −X and −Y

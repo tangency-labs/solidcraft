@@ -6961,7 +6961,7 @@ fn parallel_seam(
     k: &Kernel,
     b: &Brep,
     faces: impl Iterator<Item = FaceId>,
-) -> Result<Option<EdgeId>> {
+) -> Result<Option<(EdgeId, EdgeId)>> {
     for face in faces {
         for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
             if !edge::is_manifold(b, e)? {
@@ -6980,7 +6980,7 @@ fn parallel_seam(
                         .iter()
                         .all(|f| !pair.contains(f))
                     {
-                        return Ok(Some(e));
+                        return Ok(Some((e, other)));
                     }
                 }
             }
@@ -6993,7 +6993,7 @@ fn parallel_seam(
 /// of faces on edges with the same ends. Use the edge tangent and face
 /// normals at the midpoint to locate the smaller sector of a tied pair. A
 /// choice by vertex order alone can face one pair into its corner and
-/// the other out of it. For flat pairs and larger sheets keep the input
+/// the other out of it. For larger sheets keep the input
 /// sense at the first vertex unique to one side of the vote.
 fn keep_reverse_side(
     k: &Kernel,
@@ -7003,7 +7003,7 @@ fn keep_reverse_side(
 ) -> Result<bool> {
     use std::collections::BTreeSet;
 
-    let Some(seam) = parallel_seam(k, b, same.iter().chain(reverse).copied())? else {
+    let Some((seam, other)) = parallel_seam(k, b, same.iter().chain(reverse).copied())? else {
         return Ok(false);
     };
     if let ([a], [_]) = (same, reverse) {
@@ -7018,6 +7018,19 @@ fn keep_reverse_side(
             let curve = edge::curve(b, seam)?.ok_or(null_deref("seam without curve"))?;
             let straight = curve.is_linear(k, b.tolerance(), false)?.linear;
             return Ok((angle > crate::math::PI) == straight);
+        }
+        // A flat pair has no smaller sector. The remaining radial
+        // neighbours lie in one half-plane. Face the strip away
+        // from them so its positive offset clears their walls.
+        let options = eu3::BinormalOptions::default();
+        let normal = eu3::evaluate_binormal(k, b, eu, t, true, &options)?.face_normal;
+        let mid = edge::interval(b, other)?.mid();
+        for rim in edge::edgeuses(b, other, None, None)? {
+            let across = eu3::evaluate_binormal(k, b, rim, mid, true, &options)?.binormal;
+            let side = normal.dot(across);
+            if side.abs() > crate::math::EFF_ZERO_RAD {
+                return Ok(side > 0.0);
+            }
         }
     }
     let vertices = |faces: &[FaceId]| -> Result<BTreeSet<VertexId>> {

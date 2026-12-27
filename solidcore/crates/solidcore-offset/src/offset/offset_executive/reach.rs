@@ -123,6 +123,56 @@ fn signed_reach(
     beta * n_other.dot(outward)
 }
 
+/// Signed curvature in the normal section of a plane or a cylinder
+/// along a generator. Positive when the face normal points out.
+fn section_curvature(
+    b: &Brep,
+    face: Option<FaceId>,
+    at: &eu2::BinormalEval,
+) -> Result<Option<f64>> {
+    let Some(f) = face else { return Ok(None) };
+    let support = crate::topology::face::p2::surface(b, f)?.and_then(AnalyticSupport::of);
+    Ok(match support {
+        Some(AnalyticSupport::Plane { .. }) => Some(0.0),
+        Some(AnalyticSupport::Cylinder { placement, radius })
+            if radius > b.tolerance()
+                && placement.z_axis().cross(at.tangent).length()
+                    <= EFF_ZERO * at.tangent.length() =>
+        {
+            let radial = at.point - placement.origin();
+            Some((1.0 / radius).copysign(radial.dot(at.face_normal)))
+        }
+        _ => None,
+    })
+}
+
+/// The tangent planes can meet short of the actual mitre. In the
+/// section normal to a generator, write x from the seam and let u be
+/// the outward binormal. The offset of curvature k, normal n is
+/// n.x - d + k (|x|² - d²) / 2 = 0. Parametrize the first offset by
+/// x = d n + t (u - h t n) / (1 + h² t²), h = k / (2 (1 + kd)).
+/// Substitution into the other gives a quadratic. Its root continuous
+/// from t = 0 gives the arc length on the original support to extend.
+fn section_reach(d: f64, c: f64, s: f64, k: f64, other: f64) -> Option<f64> {
+    let scale = 1.0 + k * d;
+    if scale <= 0.0 || 1.0 + other * d <= 0.0 {
+        return None;
+    }
+    let h = k / (2.0 * scale);
+    let constant = d * (c - 1.0);
+    let a = (other - k * c) / (2.0 * scale) + constant * h * h;
+    let disc = s * s - 4.0 * a * constant;
+    if disc < 0.0 || s.abs() <= EFF_ZERO {
+        return None;
+    }
+    let t = -2.0 * constant / (s + sqrt(disc).copysign(s));
+    Some(if k == 0.0 {
+        t
+    } else {
+        2.0 * det::atan(h * t) / k
+    })
+}
+
 /// The signed reach past `eu`'s edge at `parameter` (module docs), with `eu`'s outward
 /// binormal there, and whether the edge has a neighbour (zero reach without).
 fn edge_reach(
@@ -158,11 +208,24 @@ fn edge_reach(
     let other = eu3::evaluate_binormal(k, b, radial, parameter, false, &options)?;
     let n_own = own.face_normal.unitize()?;
     let n_other = other.face_normal.unitize()?;
-    let end = End {
-        reach: signed_reach(n_own, n_other, outward, offset, other_offset, tangent_sine),
-        outward,
-    };
-    Ok((end, true))
+    let mut reach = signed_reach(n_own, n_other, outward, offset, other_offset, tangent_sine);
+    // A positive reach extends the face past its rim. For equal
+    // offsets along a generator include the curved section's reach
+    // when it would leave the extended surface.
+    if reach > 0.0 && other_offset != 0.0 {
+        let sections = section_curvature(b, own_face, &own)?.zip(section_curvature(
+            b,
+            eu::face(b, radial)?,
+            &other,
+        )?);
+        let length = sections.and_then(|(a, z)| {
+            section_reach(offset, n_own.dot(n_other), n_other.dot(outward), a, z)
+        });
+        if let Some(arc) = length.filter(|&r| r >= reach + offset.abs()) {
+            reach = arc;
+        }
+    }
+    Ok((End { reach, outward }, true))
 }
 
 /// The distance from a vertex of the foot of its offset corner on the face's tangent plane
@@ -8138,6 +8201,19 @@ mod tests {
         let nearly = Vec3::new(1e-4, 0.0, (1.0 - 1e-8_f64).sqrt());
         assert_eq!(signed_reach(up, nearly, out, 0.5, 0.0, 1e-3), 0.0);
         assert!(signed_reach(up, nearly, out, 0.5, 0.0, 1e-5).abs() > 1e3);
+    }
+
+    /// The circle centred at (5, 0) shrinks to radius 4. Its nearer
+    /// intersection with y = 1 has x = 5 - sqrt(15). With a second
+    /// such circle centred at (0, 5), x = y = (5 - sqrt(7)) / 2.
+    #[test]
+    fn section_reach_follows_the_near_intersection() {
+        let reach = |a, b| section_reach(1.0, 0.0, 1.0, a, b).unwrap();
+        let arc = |y| 5.0 * det::asin(y / 4.0);
+        assert!((reach(0.0, -0.2) - (5.0 - sqrt(15.0))).abs() < 1e-12);
+        assert!((reach(-0.2, 0.0) - arc(1.0)).abs() < 1e-12);
+        assert!((reach(-0.2, -0.2) - arc((5.0 - sqrt(7.0)) / 2.0)).abs() < 1e-12);
+        assert!(section_reach(2.0, 0.0, 1.0, -0.2, -0.2).is_none());
     }
 
     /// The corner's foot: perpendicular edges each reached `1` and `2` past put the corner

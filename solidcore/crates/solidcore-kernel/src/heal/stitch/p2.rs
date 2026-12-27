@@ -513,6 +513,45 @@ struct Member {
     partners: Vec<EdgeId>,
 }
 
+/// A rim in the section normal to the seam. The transverse chord
+/// records how far a curved wall turns away from its initial direction.
+#[derive(Clone, Copy)]
+struct SectionRay {
+    inward: Vec3,
+    chord: Vec3,
+    span: f64,
+}
+
+impl SectionRay {
+    fn bends(self) -> bool {
+        (self.inward - self.chord).length() > crate::math::EFF_ZERO_RAD
+    }
+
+    /// For unit binormals the chord is 2 sin(theta/2). The mitre
+    /// travels two offsets divided by that chord. Opposite directions
+    /// are a flat continuation, with no extra reach.
+    fn opening(self, other: Self) -> f64 {
+        let (a, b) = (self.inward, other.inward);
+        let bisector = (a + b).length();
+        let tol = crate::math::EFF_ZERO_RAD;
+        if bisector <= tol {
+            return 2.0;
+        }
+        let gap = (a - b).length();
+        // When both walls bend into the gap, budget half the angle
+        // for each, up to the bisector. Its chord is 2 sin(theta/4).
+        // Using the gap between the far chords instead would let a
+        // change of trim length close or reopen the same corner.
+        let cross = a.cross(b);
+        let turn = tol * cross.length();
+        if a.cross(self.chord).dot(cross) > turn && other.chord.cross(b).dot(cross) > turn {
+            gap / crate::geom::vector3d::sqrt(2.0 + bisector)
+        } else {
+            gap
+        }
+    }
+}
+
 fn compare_xyz(a: Vec3, b: Vec3) -> core::cmp::Ordering {
     a.x.total_cmp(&b.x)
         .then(a.y.total_cmp(&b.y))
@@ -555,9 +594,16 @@ impl Fan {
         Ok(smooth)
     }
 
-    /// The only rim continuing beyond this stretch and the end it
-    /// continues past. These give independent sheets a local frame.
-    fn projecting_rim(&self, k: &Kernel, b: &Brep) -> Result<Option<(EdgeId, VertexId)>> {
+    /// A single projecting rim fixes the end of the common stretch.
+    /// Otherwise any rim can serve as the angular origin, since the
+    /// score visits every cyclic pairing. Coupled sheets and multiple
+    /// projections still need the general orientation pass.
+    fn radial_start(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        independent: bool,
+    ) -> Result<Option<(EdgeId, Option<VertexId>)>> {
         let mut projection = None;
         for m in &self.members {
             let face = eu1::faceuse_face(b, m.side)?.ok_or_else(|| deref("missing face"))?;
@@ -569,14 +615,52 @@ impl Fan {
                     if next != m.edge
                         && crate::query::edge_turn::turn_at(k, b, m.edge, next, v)?
                             .is_some_and(|turn| turn <= crate::math::EFF_ZERO_RAD)
-                        && projection.replace((m.edge, v)).is_some()
+                        && projection.replace((m.edge, Some(v))).is_some()
                     {
                         return Ok(None);
                     }
                 }
             }
         }
-        Ok(projection)
+        if projection.is_some() || !independent {
+            return Ok(projection);
+        }
+        Ok(self.members.first().map(|m| (m.edge, None)))
+    }
+
+    /// On a straight seam take the transverse chord at the common end.
+    /// On a turn the section rotates with the seam, so use the inward
+    /// direction at the common station and only the length at the end.
+    fn section_ray(b: &Brep, m: &Member, v: VertexId, axis: Option<Vec3>) -> Result<SectionRay> {
+        let inward = m.inward;
+        let face = eu1::faceuse_face(b, m.side)?.ok_or_else(|| deref("missing face"))?;
+        for e in vertex::edges(b, v, Some(face))? {
+            if e == m.edge {
+                continue;
+            }
+            if let Some(w) = edge::other_vertex(b, e, Some(v))? {
+                let delta = vertex::point(b, w)? - vertex::point(b, v)?;
+                let chord = axis.map_or(delta, |a| delta.project_to_plane(a));
+                let span = chord.length();
+                if span > b.tolerance() {
+                    let chord = if axis.is_some() {
+                        chord.unitize()?
+                    } else {
+                        inward
+                    };
+                    return Ok(SectionRay {
+                        inward,
+                        chord,
+                        span,
+                    });
+                }
+            }
+        }
+        Ok(SectionRay {
+            inward,
+            chord: inward,
+            span: 0.0,
+        })
     }
 
     /// Pair consecutive rims on either side of the projecting rim's
@@ -584,20 +668,19 @@ impl Fan {
     /// An interior partner can avoid tight corners in both of them, and
     /// leaves no crossing if both sides contain an even number of rims.
     ///
-    /// For unit binormals the chord is 2 sin(theta/2). The mitre travels
-    /// two offsets divided by that chord. Maximise the shortest chord,
-    /// keeping the nearer neighbour when all mitres fit within two offsets.
-    fn step_partner(start: Vec3, rest: &[Member]) -> usize {
+    /// Maximise the least opening, keeping the nearer neighbour
+    /// when all openings reach sixty degrees.
+    fn step_partner(start: SectionRay, rest: &[SectionRay]) -> usize {
         let gaps = rest
             .iter()
             .zip(rest.iter().skip(1))
-            .map(|(a, b)| (a.inward - b.inward).length());
+            .map(|(&a, &b)| a.opening(b));
         // Before the partner take gaps 0, 2, ... and after it take
         // gaps ..., 3, 1 from the other end. Each gap is read once.
         let mut scores: Vec<_> = rest
             .iter()
             .step_by(2)
-            .map(|m| (start - m.inward).length().min(1.0))
+            .map(|&m| start.opening(m).min(1.0))
             .collect();
         let mut left = 1.0_f64;
         for (score, gap) in scores.iter_mut().skip(1).zip(gaps.clone().step_by(2)) {
@@ -611,11 +694,20 @@ impl Fan {
         }
 
         let tol = crate::math::EFF_ZERO_RAD;
+        // An interior join puts another mitre inside its smaller
+        // sector. Only nest corners when all of them clear the
+        // two-offset reach limit. Otherwise keep the sectors disjoint.
+        let count = scores.len();
+        for (i, score) in scores.iter_mut().enumerate() {
+            if i > 0 && i + 1 < count && *score + tol < 1.0 {
+                *score = -1.0;
+            }
+        }
         let best = scores.iter().copied().fold(0.0, f64::max);
         let mut distance = f64::INFINITY;
         let mut partner = 0;
         for ((i, m), score) in rest.iter().enumerate().step_by(2).zip(scores) {
-            let chord = (start - m.inward).length();
+            let chord = (start.inward - m.inward).length();
             if score + tol >= best && chord + tol < distance {
                 partner = i;
                 distance = chord;
@@ -624,30 +716,109 @@ impl Fan {
         partner
     }
 
-    /// With an odd number of rims leave the projecting rim free. Otherwise
-    /// put its partner first. Pair the remaining rims consecutively.
+    /// Start at each rim in turn. On an odd fan the preceding rim
+    /// stays free. On an even fan this visits the two alternating
+    /// pairings with every possible cyclic origin.
+    ///
+    /// Maximise the least opening. Break ties by the paired
+    /// gaps, bends and transverse spans, compared at the kernel's
+    /// angular and linear resolutions so roundoff cannot choose a rim.
+    fn cyclic_start(rays: &[SectionRay], axis: Vec3, stepped: bool, linear_tol: f64) -> usize {
+        let n = rays.len();
+        let angle = |gap: f64| (gap / crate::math::EFF_ZERO_RAD).round() as i64;
+        let gaps: Vec<_> = rays
+            .iter()
+            .zip(rays.iter().cycle().skip(1))
+            .map(|(&a, &b)| {
+                // The chord alone cannot distinguish a reflex gap.
+                // Its smaller sector contains every other rim, so a
+                // mitre there would span the rest of the fan.
+                let turn = |u: Vec3, v: Vec3| det::atan2(axis.dot(u.cross(v)), u.dot(v));
+                let gap = turn(a.inward, b.inward);
+                let tol = crate::math::EFF_ZERO_RAD;
+                let reflex = gap < -tol && gap > -PI + tol;
+                // Mirror the two chords in the seam tangents. For
+                // circular sections these are the exact directions
+                // to the same stations on the extended sides. Only
+                // count the sector as disjoint if these directions
+                // also keep their radial order.
+                let closes = gap.abs() + turn(a.inward, a.chord) - turn(b.inward, b.chord) < -tol;
+                let opening = a.opening(b);
+                let key = |r: SectionRay| {
+                    (
+                        angle((r.inward - r.chord).length()),
+                        (r.span / linear_tol).round() as i64,
+                    )
+                };
+                let (u, v) = (key(a), key(b));
+                let shape = (angle((a.inward - b.inward).length()), u.min(v), u.max(v));
+                (opening, a.bends() || b.bends(), shape, !reflex && !closes)
+            })
+            .collect();
+        let cycle = |start| gaps.iter().enumerate().cycle().skip(start).take(n);
+        let score = |start| {
+            // The step, when present, is rim zero. Leaving it whole
+            // avoids terminating a mitre partway along it. A pair of
+            // straight sections cannot bend back into that mitre.
+            let whole = stepped && start == 1;
+            let mut least = if stepped { 1.0_f64 } else { 2.0 };
+            let mut partner = 0;
+            let mut disjoint = true;
+            for (i, &(opening, bends, shape, separate)) in
+                cycle(start).take(n.saturating_sub(1)).step_by(2)
+            {
+                disjoint &= separate;
+                if !whole || bends {
+                    least = least.min(opening);
+                }
+                // As in step_partner, once all corners reach sixty
+                // degrees prefer the nearer neighbour at the step.
+                if stepped && (i == 0 || i + 1 == n) {
+                    partner = shape.0;
+                }
+            }
+            (disjoint, angle(least), whole, core::cmp::Reverse(partner))
+        };
+        // Each pair is unordered, as is the set of pairs. Reversing
+        // the walk changes neither, even with mixed boundary senses.
+        let shape = |start| {
+            let mut pairs: Vec<_> = cycle(start)
+                .take(n.saturating_sub(1))
+                .step_by(2)
+                .map(|(_, g)| g.2)
+                .collect();
+            pairs.sort_unstable();
+            pairs
+        };
+        (0..n)
+            .max_by(|&a, &b| {
+                score(a)
+                    .cmp(&score(b))
+                    .then_with(|| shape(a).cmp(&shape(b)))
+            })
+            .unwrap_or(0)
+    }
+
     fn pair_around(
-        self,
+        mut self,
         k: &Kernel,
         b: &Brep,
-        (rim, end): (EdgeId, VertexId),
+        (rim, end): (EdgeId, Option<VertexId>),
         out: &mut Vec<Self>,
     ) -> Result<()> {
         let start = self
             .members
             .iter()
             .find(|m| m.edge == rim)
-            .ok_or_else(|| deref("missing projecting rim"))?
+            .ok_or_else(|| deref("missing fan rim"))?
             .inward;
-        let axis = tangent(&curve_of(b, rim)?.evaluate(
-            k,
-            edge::interval(b, rim)?.mid(),
-            1,
-            true,
-            true,
-        )?)?
-        .unitize()?;
-        let axis = if edge::start_vertex(b, rim)? == Some(end) {
+        let curve = curve_of(b, rim)?;
+        let axis = tangent(&curve.evaluate(k, edge::interval(b, rim)?.mid(), 1, true, true)?)?
+            .unitize()?;
+        // The step fixes the walk. Without a step either direction
+        // gives the same unordered pair keys.
+        let to = end.or(edge::end_vertex(b, rim)?);
+        let axis = if edge::start_vertex(b, rim)? == to {
             -axis
         } else {
             axis
@@ -655,19 +826,47 @@ impl Fan {
         let side = axis.cross(start);
         let angle =
             |m: &Member| det::atan2(m.inward.dot(side), m.inward.dot(start)).rem_euclid(2.0 * PI);
-        let even = self.members.len() & 1 == 0;
-        let (projecting, mut rest): (Vec<_>, Vec<_>) =
-            self.members.into_iter().partition(|m| m.edge == rim);
-        rest.sort_by(|a, b| angle(a).total_cmp(&angle(b)));
-        if even {
-            let partner = Self::step_partner(start, &rest);
-            // Reversing up to the partner keeps consecutive pairs on
-            // both sides and puts the partner next to the projecting rim.
-            rest.get_mut(..=partner)
+        self.members.sort_by(|a, b| {
+            (a.edge != rim)
+                .cmp(&(b.edge != rim))
+                .then_with(|| angle(a).total_cmp(&angle(b)))
+        });
+        let straight = curve.is_linear(k, b.tolerance(), false)?.linear;
+        let v = edge::other_vertex(b, rim, to)?.ok_or_else(|| deref("missing fan vertex"))?;
+        let rays = self
+            .members
+            .iter()
+            .map(|m| Self::section_ray(b, m, v, straight.then_some(axis)))
+            .collect::<Result<Vec<_>>>()?;
+        let first = if end.is_some() && self.members.len() & 1 == 0 {
+            let (first, rest) = rays.split_first().ok_or_else(|| deref("missing fan rim"))?;
+            let partner = if straight {
+                Self::step_partner(*first, rest)
+            } else {
+                // Keep the projecting rim with its nearer radial
+                // neighbour. The other mitres end before the step.
+                let a = rest.first().ok_or_else(|| deref("missing fan neighbour"))?;
+                let z = rest.last().ok_or_else(|| deref("missing fan neighbour"))?;
+                if (a.inward - start).length()
+                    <= (z.inward - start).length() + crate::math::EFF_ZERO_RAD
+                {
+                    0
+                } else {
+                    rest.len().saturating_sub(1)
+                }
+            };
+            // The partner has an even number of rims on either side.
+            self.members
+                .get_mut(1..=partner + 1)
                 .ok_or_else(|| deref("missing fan partner"))?
                 .reverse();
-        }
-        let mut iter = projecting.into_iter().filter(|_| even).chain(rest);
+            0
+        } else {
+            Self::cyclic_start(&rays, axis, end.is_some(), b.tolerance())
+        };
+        let mut members = self.members.into_iter();
+        let head: Vec<_> = members.by_ref().take(first).collect();
+        let mut iter = members.chain(head);
         while let (Some(mut a), Some(mut b)) = (iter.next(), iter.next()) {
             a.partners = vec![b.edge];
             b.partners = vec![a.edge];
@@ -730,13 +929,14 @@ impl Fan {
             out.push(self);
             return Ok(());
         }
-        // Keep established straight-wall pairings and any smooth
-        // continuation. A curved independent fan with one projecting
-        // rim has its own radial order even on a straight seam.
+        // Keep the established planar cross and smooth continuations.
+        // Independent rims ending together have the same freedom on
+        // straight and curved seams.
         let continuation = self.continuation(k, b)?;
         if n >= 4 {
-            if let Some(rim) = self.projecting_rim(k, b)? {
-                if n % 2 == 1 || (continuation.is_none() && self.has_curved_face(k, b)?) {
+            let independent = continuation.is_none() && (n > 4 || self.has_curved_face(k, b)?);
+            if n % 2 == 1 || independent {
+                if let Some(rim) = self.radial_start(k, b, independent)? {
                     return self.pair_around(k, b, rim, out);
                 }
             }

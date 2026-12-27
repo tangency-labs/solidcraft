@@ -7924,6 +7924,38 @@ mod tests {
         assert!((volume - 208.132).abs() < 0.0005, "{volume}");
     }
 
+    /// In the meridian W0/W1 and W2/W3 make angles of 28.414° and
+    /// 115.884°. At -0.5 both mitres grow out of these sectors. Integrate
+    /// the union of the four strips by summing (r1+r2)(r1 z2-r2 z1)/6
+    /// along its boundary, times 145° in radians. Add the same moment
+    /// of W2's square-ended strip alone for the remaining 35°.
+    #[test]
+    fn thicken_stitched_fan_with_a_cone_running_past_the_step() {
+        let mut s = Session::default();
+        let ends = [[97.449376974, 7.756177877], [100.2, 0.], [72.409510348, -5.193642101], [83.113, 19.118]];
+        for (i, end) in ends.into_iter().enumerate() {
+            let sketch = format!("SW{i}");
+            run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}, "name":sketch}));
+            run(&mut s, "sketch.line", json!({"points":[[83.113,0],end]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let angle = if i == 2 { "180 deg" } else { "145 deg" };
+            run(&mut s, "surface.revolve", json!({"sketch":sketch,"curves":["l1"],"axis":"Z","angle":angle,"body_name":format!("W{i}")}));
+        }
+        for order in [["W0", "W1", "W2", "W3"], ["W2", "W3", "W1", "W0"], ["W3", "W2", "W1", "W0"]] {
+            let copy = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            // Probe halfway along each generator, clear of the other
+            // wall at the acute corner, on the 90° meridian.
+            check_stepped_fan_at(copy, &order, [7393.178323, 7059.706845], None, |source, f| {
+                ends.iter()
+                    .find_map(|&[r, z]| {
+                        let p = solidcraft_kernel::api::Vec3::new(0., -0.5 * (83.113 + r), 0.5 * z);
+                        source.point_lies_on_face(f, p, 1e-6).unwrap()
+                    })
+                    .unwrap()
+            });
+        }
+    }
+
     /// Use the radial moment of the mitred strips as above, with W2 and W3
     /// forming one flat strip. Add the last 35 degrees of W2 alone, a sector
     /// of the annulus of radii 84.482 and 96.054, half a millimetre thick.
@@ -8050,6 +8082,22 @@ mod tests {
             ([-4.133, -18.089], None),
         ];
         check_extruded_fan(&walls, 17.646, 20.518, [1130.343569, 1107.551187], Some(1119.551850));
+    }
+
+    /// W3 and W4 start 69.55° apart, but their chords are only 38.09°
+    /// apart. Pair W3 with W2 and W4 with W5. Integrating the mitred
+    /// strips as above gives the common section plus W3 alone at the top.
+    #[test]
+    fn thicken_stepped_fan_with_two_arcs_bending_together() {
+        let walls = [
+            ([-14.549721955, 17.238615856], None),
+            ([-27.582299552, 0.597061385], None),
+            ([-5.761355091, -16.163421540], None),
+            ([14.719057607, -8.663816949], Some([6.635667424, -5.561684842])),
+            ([22.704816026, 3.034695878], Some([11.186480827, 2.758772578])),
+            ([6.689782538, 23.557086362], None),
+        ];
+        check_extruded_fan(&walls, 23.339400733, 32.675161026, [1594.564164, 1603.115537], None);
     }
 
     /// W3/W0 and W1/W2 avoid the nearly tangent W3/W2 corner.
