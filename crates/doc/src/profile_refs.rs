@@ -86,14 +86,20 @@ pub(crate) fn validate_whole(profiles: &[WholeProfileBoundary]) -> Result<()> {
 
 fn whole_profile_indices(ss: &SolvedSketch, profiles: &[WholeProfileBoundary]) -> Result<Vec<usize>> {
     if !profiles.iter().any(|identity| identity.holes.is_empty() && projected_boundary(ss, &identity.outer).is_some()) {
-        return whole_profile_indices_in(&ss.profiles, &ss.name, profiles);
+        let found = whole_profile_indices_in(&ss.profiles, &ss.name, profiles);
+        if !matches!(found, Err(DocError::Unknown(_))) {
+            return found;
+        }
     }
     validate_whole(profiles)?;
     let mut indices = Vec::with_capacity(profiles.len());
     for identity in profiles {
         match projected_boundary(ss, &identity.outer).filter(|_| identity.holes.is_empty()) {
             Some(index) => indices.push(index?),
-            None => indices.extend(whole_profile_indices_in(&ss.profiles, &ss.name, std::slice::from_ref(identity))?),
+            None => match whole_profile_indices_in(&ss.profiles, &ss.name, std::slice::from_ref(identity)) {
+                Err(error @ DocError::Unknown(_)) => indices.push(with_hole_read_in_one(ss, identity).ok_or(error)?),
+                found => indices.extend(found?),
+            },
         }
     }
     Ok(indices)
@@ -103,7 +109,7 @@ fn whole_profile_indices(ss: &SolvedSketch, profiles: &[WholeProfileBoundary]) -
 /// boundaries first; when a non-offset profile's outer boundary no longer exists after a sketch
 /// edit (trimmed, split, or cut by a chord line), falls back via [`fallback_loop`] with a
 /// localized warning note just like [`ProfileSel::Curves`]. Offset outputs and hole-only changes
-/// remain strictly exact.
+/// remain strictly exact, but for a section's hole read in one piece now ([`with_hole_read_in_one`]).
 fn whole_profile_indices_lenient(
     ss: &SolvedSketch,
     profiles: &[WholeProfileBoundary],
@@ -129,6 +135,12 @@ fn whole_profile_indices_lenient(
             && let Some(index) = projected_boundary(ss, &identity.outer)
         {
             let index = index?;
+            if !indices.contains(&index) {
+                indices.push(index);
+            }
+            continue;
+        }
+        if let Some(index) = with_hole_read_in_one(ss, identity) {
             if !indices.contains(&index) {
                 indices.push(index);
             }
@@ -197,6 +209,33 @@ pub(crate) fn whole_profile_indices_in(solved: &[solidcraft_sketch::Profile], na
             Ok(index)
         })
         .collect()
+}
+
+/// The one profile with the outline of `identity` and its holes, all but one of them named as they
+/// were: that one was several curves, of which the sketch has none now, and is the one curve of a
+/// body's section instead. solidcore gave a leaning hole's section as two splines, scx gives the
+/// ellipse, so the hole is the same. `None` where anything else differs, or two profiles fit.
+fn with_hole_read_in_one(ss: &SolvedSketch, identity: &WholeProfileBoundary) -> Option<usize> {
+    use solidcraft_sketch::{LinkKind, LinkSource};
+
+    let section = |id: &String| {
+        let link = ss.sketch.curves.iter().find(|curve| curve.id == *id)?.link.as_deref()?;
+        let link = ss.sketch.links.iter().find(|l| l.id == link)?;
+        (link.kind == LinkKind::Intersect && matches!(link.source, LinkSource::Body { .. }) && !link.lost).then_some(())
+    };
+    let mut fits = ss.profiles.iter().enumerate().filter(|(_, profile)| {
+        let Some(now) = whole_boundary(profile) else { return false };
+        if now.outer != identity.outer || now.holes.len() != identity.holes.len() {
+            return false;
+        }
+        let gone: Vec<_> = identity.holes.iter().filter(|hole| !now.holes.contains(hole)).collect();
+        let new: Vec<_> = now.holes.iter().filter(|hole| !identity.holes.contains(hole)).collect();
+        let ([gone], [new]) = (gone.as_slice(), new.as_slice()) else { return false };
+        let [one] = new.as_slice() else { return false };
+        gone.len() > 1 && !ss.sketch.curves.iter().any(|curve| gone.contains(&curve.id)) && section(one).is_some()
+    });
+    let (index, _) = fits.next()?;
+    fits.next().is_none().then_some(index)
 }
 
 fn same_ids(a: &[String], b: &[String]) -> bool {

@@ -10,7 +10,7 @@ use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 use solidcraft_values::Vec2;
 
-use super::{LCurve, Layout, curve_points, pair_by_radius, point_roles, radii_apart, same_shape};
+use super::{LCurve, Layout, Paired, curve_points, pair_by_radius, point_roles, radii_apart, same_shape};
 use crate::model::{ConstraintKind, CurveKind, Result, Sketch};
 
 /// Positions closer than this, relative to their distance from the origin, are one place.
@@ -406,17 +406,19 @@ pub(super) fn spline_turn(c: &LCurve, pts: &[Vec2]) -> Option<f64> {
 /// `old_curve_idx -> (fresh_curve_idx, direction)` where `direction` is `Some(reversed)` when
 /// traversal direction is witnessed and `None` when a moved open curve's direction is not yet
 /// established (so offsets never silently assume unchanged orientation; #29086).
-/// Pieces of an Intersect section that exact face names pair (`by_face`) are paired by
-/// [`face_curve_identities`] instead.
+/// Pieces of an Intersect section that exact face names pair ([`Paired::Face`]) are paired by
+/// [`face_curve_identities`] instead, and parts made for the held curves are those curves.
 fn named_curve_identities(
     cur: &[LCurve],
     old: &[Vec2],
     lay: &Layout,
     names: &[(usize, usize)],
-    by_face: bool,
+    paired: Paired,
 ) -> BTreeMap<usize, (usize, Option<bool>)> {
-    if by_face {
-        return face_curve_identities(cur, old, lay, names);
+    match paired {
+        Paired::Place => {}
+        Paired::Face => return face_curve_identities(cur, old, lay, names),
+        Paired::Part => return names.iter().map(|&(i, j)| (i, (j, Some(false)))).collect(),
     }
     let old_all = old;
     let ends = |c: &LCurve| match *c {
@@ -550,11 +552,11 @@ impl Sketch {
         curves: &[usize],
         cur: Option<&[LCurve]>,
         named_edges: &[(usize, usize)],
-        by_face: bool,
+        paired: Paired,
         depths: Option<&Depths>,
     ) -> Result<()> {
         let saved = self.clone();
-        let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges, by_face, depths);
+        let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges, paired, depths);
         if rebuilt.is_err() {
             *self = saved;
         }
@@ -569,7 +571,7 @@ impl Sketch {
         curves: &[usize],
         cur: Option<&[LCurve]>,
         named_edges: &[(usize, usize)],
-        by_face: bool,
+        paired: Paired,
         depths: Option<&Depths>,
     ) -> Result<()> {
         let same_loop = |k: usize, j: usize| depths.is_none_or(|(old, new)| old.get(k) == new.get(j));
@@ -588,7 +590,7 @@ impl Sketch {
         let old_curve: BTreeMap<usize, usize> = curves.iter().enumerate().map(|(k, c)| (*c, k)).collect();
         let old_ids: BTreeSet<String> = points.iter().filter_map(|p| self.points.get(*p)).map(|p| p.id.clone()).collect();
         let old_pos: Vec<Vec2> = points.iter().map(|p| self.points.get(*p).map_or(Vec2::ZERO, |q| q.pos)).collect();
-        let mut identities = named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges, by_face);
+        let mut identities = named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges, paired);
         let named_old: BTreeSet<usize> = identities.keys().copied().collect();
         let named_fresh: BTreeSet<usize> = identities.values().map(|(j, _)| *j).collect();
         // What refers to the old entities: the sketch's own curves and its constraints.
@@ -623,7 +625,7 @@ impl Sketch {
                 let mut new_kind = point_kinds(&lay.curves, lay.pts.len(), depths.map(|d| d.1.as_slice()));
                 let held: Vec<usize> = needed.iter().copied().collect();
                 let mut map = match_points(&old_pos, &old_kind, &lay.pts, &new_kind, &held);
-                if by_face {
+                if paired == Paired::Face {
                     face_points(&mut map, cur, lay, &identities);
                 }
                 let needed_geom: BTreeSet<usize> = needed_curves.iter().copied().filter(|k| !named_old.contains(k)).collect();

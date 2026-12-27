@@ -217,6 +217,20 @@ fn a_section_0_73_0_read_exactly_stays_exact() {
     }
 }
 
+/// Decision 201: a plate picked with a hole that 0.73.0 cut as two splines, and scx cuts as the one ellipse
+/// they stand for, is found with that hole when it is computed again, and follows its thickness.
+#[test]
+fn a_region_picked_with_a_hole_of_two_splines_is_found_with_the_ellipse() {
+    let hole = 600.0 - 16.0 * std::f64::consts::PI / 5f64.to_radians().det_cos();
+    let mut s = opened("section-hole-tilted-then-picked-0.73.0.sc");
+    run(&mut s, "timeline.compute_all", json!({}));
+    let plate = s.doc.features.iter().rfind(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Extrude { .. })).expect("the plate").id;
+    run(&mut s, "timeline.edit", json!({"feature": plate, "set": {"extent": {"distance": "3"}}}));
+    let split = curve_ids(&s).iter().filter(|id| ["s1", "s2"].contains(&id.as_str())).count();
+    assert_eq!(split, 0, "read again as one curve: {:?}", curve_ids(&s));
+    plate_is(&mut s, 3.0 * hole, 1.5e-3, "3 thick");
+}
+
 /// An upright rod's circle that a second circle is equal to, or that another sketch projects, the
 /// rod tilted by 5 degrees after that in 0.73.0. The plate of that circle, 20 in radius and 10 thick,
 /// stayed whole there, so neither a constraint nor a projection says that the section is

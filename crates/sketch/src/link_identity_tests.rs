@@ -2978,3 +2978,69 @@ fn a_saved_slotted_edge_keeps_its_arc_ids_beside_a_hole_saved_in_halves() {
     assert_eq!(areas.len(), 2, "{areas:?}");
     assert!((areas[0] - std::f64::consts::PI).abs() < 1e-9 && (areas[1] - (whole - std::f64::consts::PI)).abs() < 1e-9, "{areas:?}");
 }
+
+/// A leaning cylinder's section, saved from solidcore as two splines with an offset made from the
+/// two, is read as one ellipse by scx. Each spline takes its own part of it and keeps its id, so the
+/// offset is made again: also where the ellipse has since grown, moved, turned or runs the other way.
+/// The area inside the offset is the ellipse's, plus its length times 1, plus a circle of radius 1.
+#[test]
+fn an_offset_keeps_a_section_of_two_splines_that_is_read_as_one_ellipse() {
+    let ellipse = |c: Vec2, turn: f64, a: f64, b: f64| LinkGeom::Ellipse { c, major: c + Vec2::new(turn.det_cos(), turn.det_sin()) * a, minor: b };
+    let split = 0.61;
+    let unit = |t: f64| Vec2::new(t.det_cos(), t.det_sin());
+    let held: Vec<LinkGeom> = [(0.0, split), (split, TAU)]
+        .iter()
+        .map(|&(from, to)| {
+            let (pts, nurbs) = crate::curves::arc_nurbs(Vec2::ZERO, unit(from), unit(to));
+            let pts = pts.iter().map(|p| Vec2::new(4.015 * p.x, 4.0 * p.y)).collect();
+            LinkGeom::Spline { pts, control: true, degree: 2, periodic: false, nurbs: Some(nurbs) }
+        })
+        .collect();
+    let backwards: Vec<LinkGeom> = held
+        .iter()
+        .rev()
+        .map(|g| {
+            let LinkGeom::Spline { pts, nurbs: Some(n), .. } = g else { panic!() };
+            let last = *n.knots.last().unwrap();
+            let nurbs = crate::Nurbs { knots: n.knots.iter().rev().map(|k| last - k).collect(), weights: n.weights.iter().rev().copied().collect() };
+            LinkGeom::Spline { pts: pts.iter().rev().copied().collect(), control: true, degree: 2, periodic: false, nurbs: Some(nurbs) }
+        })
+        .collect();
+    let area = |sk: &Sketch, id: &str| -> f64 {
+        let out = sk.exact_segs(sk.curve_index(id).unwrap()).unwrap();
+        let points: Vec<Vec2> = out.iter().flat_map(|s| (0..256).map(|i| s.point_at(f64::from(i) / 256.0))).collect();
+        points.iter().zip(points.iter().cycle().skip(1)).map(|(p, q)| p.x * q.y - p.y * q.x).sum::<f64>().abs() / 2.0
+    };
+    for (saved, outward) in [(held, -1.0), (backwards, 1.0)] {
+        for fresh in [
+            ellipse(Vec2::ZERO, 0.0, 4.015, 4.0),
+            ellipse(Vec2::ZERO, 0.0, 5.02, 5.0),
+            ellipse(Vec2::new(50.0, -20.0), 0.0, 4.015, 4.0),
+            ellipse(Vec2::new(3.0, 1.0), 2.0, 9.0, 4.0),
+        ] {
+            let mut sk = Sketch::new();
+            let link = sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Rod".into() }, &saved).unwrap();
+            let ids: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
+            assert_eq!(sk.section_in_held_parts(&link, std::slice::from_ref(&fresh)), None, "nothing needs the two");
+            let sources: Vec<(usize, bool)> = sk.link_curves(&link).into_iter().map(|c| (c, true)).collect();
+            let made = sk.offset_freeform_chain(&sources, outward).unwrap();
+            sk.record_freeform_chain_offset(&sources, &made, outward).unwrap();
+            sk.update_link_named_pieces(&link, std::slice::from_ref(&fresh), &["F1:side".into()], &[]).unwrap();
+            sk.refresh_offsets().unwrap();
+            assert_eq!(sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect::<Vec<_>>(), ids);
+            let LinkGeom::Ellipse { c, major, minor } = fresh else { panic!() };
+            let a = major.dist(c);
+            let steps = 4096;
+            let turn = TAU / f64::from(steps);
+            let length: f64 = (0..steps).map(|i| f64::from(i) * turn).map(|t| (a * t.det_sin()).det_hypot(minor * t.det_cos())).sum::<f64>() * turn;
+            let want = std::f64::consts::PI * (a * minor + 1.0) + length;
+            assert_eq!(sk.freeform_chain_offsets[0].outputs.len(), 1);
+            let got = area(&sk, &sk.freeform_chain_offsets[0].outputs[0].clone());
+            // An offset is fitted within `OFFSET_TOLERANCE`, all round.
+            let fit = crate::OFFSET_TOLERANCE * (length + TAU);
+            assert!((got - want).abs() < fit, "{got}, not {want}");
+            let still = sk.link_curves(&link).iter().map(|c| sk.curve_link_geom(*c).unwrap()).collect::<Vec<_>>() == saved;
+            assert_eq!(still, c == Vec2::ZERO && a < 5.0, "the section that did not move keeps its curves");
+        }
+    }
+}

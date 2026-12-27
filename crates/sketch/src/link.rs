@@ -1062,6 +1062,22 @@ fn same_shape(a: &LCurve, b: &LCurve) -> bool {
     )
 }
 
+/// How far solidcore's splines of a section lie from the exact ellipse they stand for, at most
+/// (mm): 0.73.0 fitted them within 4e-6 of a leaning rod's.
+const SECTION_FIT: f64 = 1e-5;
+
+/// How the curves of a reading were paired with the ones a link holds, where they were.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Paired {
+    /// By their names or where they are along an edge.
+    Place,
+    /// By the exact names of the faces they lie on ([`LinkKind::Intersect`]).
+    Face,
+    /// Each fresh curve was made to be the held one in its place, and runs its way
+    /// ([`Sketch::section_in_held_parts`]).
+    Part,
+}
+
 /// Whether two readings of a linked point are the same point: within [`same_geometry`]'s tolerance.
 fn near_point(p: Vec2, q: Vec2) -> bool {
     same_place(p, q, SAME_TOL)
@@ -2235,7 +2251,7 @@ impl Sketch {
 
     /// [`Sketch::update_link`], also reporting constraints removed by a rebuild.
     pub fn update_link_detail(&mut self, id: &str, geom: &[LinkGeom]) -> Result<LinkUpdate> {
-        self.update_link_read_checked(id, geom, false, &[], false, None, false).map(|(update, _)| update)
+        self.update_link_read_checked(id, geom, false, &[], Paired::Place, None, false).map(|(update, _)| update)
     }
 
     /// Record which model edge each curve of link `id` stands for: `names[i]` is the persistent
@@ -2287,6 +2303,19 @@ impl Sketch {
 
     /// [`Sketch::update_link_named_pieces`]; with `picked`, [`Sketch::relink`].
     fn update_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
+        // Each part is the part of the curve in its place.
+        let (parts, repeated, same): (Vec<LinkGeom>, Vec<String>, Vec<(usize, usize)>);
+        let held_parts = self.section_in_held_parts(id, geom);
+        let parted = held_parts.is_some();
+        let (geom, names, pieces) = match held_parts {
+            Some(found) => {
+                parts = found;
+                repeated = names.first().map(|name| vec![name.clone(); parts.len()]).unwrap_or_default();
+                same = (0..parts.len()).map(|i| (i, i)).collect();
+                (parts.as_slice(), repeated.as_slice(), same.as_slice())
+            }
+            None => (geom, names, pieces),
+        };
         // An exact Edge link predates per-curve edge names. One curve on each
         // reading covers that link's entire named edge, just as a face's pieces do.
         let edge = self
@@ -2398,12 +2427,13 @@ impl Sketch {
                 }
             }
         }
-        let moved_by_face = by_face.is_some();
-        if let Some(pairs) = by_face {
+        let mut paired = if parted { Paired::Part } else { Paired::Place };
+        if let Some(pairs) = by_face.filter(|_| !parted) {
+            paired = Paired::Face;
             identities = pairs;
         }
         let outline = self.outline_read_in_one(id, geom.len());
-        let (update, read) = self.update_link_read_checked(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked)?;
+        let (update, read) = self.update_link_read_checked(id, &geom, by_name.is_some(), &identities, paired, precomputed_lay, picked)?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
             _ => Vec::new(),
@@ -2439,6 +2469,83 @@ impl Sketch {
         let search = crate::find_profiles_checked(self);
         let whole = |p: &crate::Profile| p.whole_curve_boundaries().is_some_and(|(outer, holes)| outer == held && holes.is_empty());
         (!search.incomplete && search.profiles.iter().any(whole)).then_some(held)
+    }
+
+    /// `fresh`, a new reading of the section link `id`, parted where the link's own curves meet: for a
+    /// section read as one ellipse that the link holds as several splines run end to end round one
+    /// closed outline (solidcore gave a leaning cylinder's section so), one of them the source of an
+    /// offset. The offset names those curves, so each is given its own part of the ellipse, exactly,
+    /// and keeps its id. The parts are laid out by where the curves met about the middle of the
+    /// outline they made, so the ellipse may since have moved, turned or grown. Curves that lie on
+    /// the ellipse still ([`SECTION_FIT`]) stay as they are. `None` for any other link or reading,
+    /// which is taken as it is.
+    fn section_in_held_parts(&self, id: &str, fresh: &[LinkGeom]) -> Option<Vec<LinkGeom>> {
+        let [LinkGeom::Ellipse { c, major, minor }] = fresh else { return None };
+        let link = self.link(id).filter(|l| l.kind == LinkKind::Intersect)?;
+        let held = self.link_curves(&link.id);
+        let sources = self.offset_sources();
+        if held.len() < 2 || !held.iter().any(|i| self.curves.get(*i).is_some_and(|c| sources.contains(&c.id))) {
+            return None;
+        }
+        let drawn: Vec<Vec<Vec2>> = held
+            .iter()
+            .map(|i| match self.curve_link_geom(*i)? {
+                LinkGeom::Spline { pts, control: true, degree, periodic: false, nurbs } => {
+                    Some(crate::curves::spline_polyline_mode(&pts, true, degree, false, nurbs.as_ref())).filter(|p| p.len() > 1)
+                }
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let outline: Vec<Vec2> = drawn.iter().flatten().copied().collect();
+        let mut size = Aabb2::EMPTY;
+        outline.iter().for_each(|p| size.add(*p));
+        let near = size.diagonal() * 1e-6;
+        let meet = |a: &[Vec2], b: &[Vec2]| a.last().zip(b.first()).is_some_and(|(a, b)| a.dist(*b) <= near);
+        if !drawn.iter().zip(drawn.iter().cycle().skip(1)).all(|(a, b)| meet(a, b)) {
+            return None;
+        }
+        // Where the ellipse passes nearest a point: its angle there, and how far off the point is.
+        let (middle, flat) = (size.center(), solidcraft_values::Plane::XY);
+        let world = |p: Vec2| <[f64; 3]>::from(flat.to_world(p));
+        let ellipse = solidcraft_kernel::curves::ellipse_in_plane(world(*c), world(*major), [0.0, 0.0, 1.0], *minor).ok()?;
+        let nearest = |p: Vec2| solidcraft_kernel::curves::closest_point(&ellipse, world(p), SAME_TOL).ok()?.map(|f| (f.at, f.distance));
+        // A section that has not moved keeps the very curves it was saved with, and the offset its shape.
+        if outline.iter().all(|p| nearest(*p).is_some_and(|(_, off)| off <= SECTION_FIT)) {
+            return held.iter().map(|i| self.curve_link_geom(*i)).collect();
+        }
+        // The angles from one of a curve's ends to its middle and to its other end, counter-clockwise.
+        let moved = |p: Vec2| nearest(p + (*c - middle)).map(|(t, _)| t);
+        let spans = drawn
+            .iter()
+            .map(|p| {
+                let [from, mid, to] = [*p.first()?, *p.get(p.len() / 2)?, *p.last()?].map(moved);
+                let from = from?;
+                Some((from, (mid? - from).rem_euclid(TAU), (to? - from).rem_euclid(TAU)))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let ccw = spans.iter().all(|(_, mid, to)| mid < to);
+        if !ccw && spans.iter().any(|(_, mid, to)| mid < to) {
+            return None;
+        }
+        let sweep = |to: f64| if ccw { to } else { TAU - to };
+        // Once round, no more and no less.
+        if (spans.iter().map(|(_, _, to)| sweep(*to)).sum::<f64>() - TAU).abs() >= 1e-6 {
+            return None;
+        }
+        // The ellipse is the image of the unit circle, whose arc from angle 0 has its control points at even
+        // steps round it, each at its own distance from the centre.
+        let part = |&(from, _, to): &(f64, f64, f64)| {
+            let sweep = sweep(to);
+            let (round, nurbs) = crate::curves::arc_nurbs(Vec2::ZERO, Vec2::X, crate::curves::ellipse_point(Vec2::ZERO, Vec2::X, 1.0, sweep));
+            let step = if ccw { sweep } else { -sweep } / (round.len().max(2) - 1) as f64;
+            let pts = round
+                .iter()
+                .enumerate()
+                .map(|(k, p)| *c + (crate::curves::ellipse_point(*c, *major, *minor, from + step * k as f64) - *c) * p.len())
+                .collect();
+            LinkGeom::Spline { pts, control: true, degree: 2, periodic: false, nurbs: Some(nurbs) }
+        };
+        Some(spans.iter().map(part).collect())
     }
 
     /// Link `id` made again from `geom`, a fresh reading of its source, with new points and
@@ -2480,7 +2587,7 @@ impl Sketch {
         if closed && lay.lone.is_empty() && !flat(&lay.curves, &lay.pts) && !loops::valid(&lay.curves, &lay.pts) {
             return Err(SketchError::Invalid("projected face boundaries cross, touch or have ambiguous topology; last geometry retained".into()));
         }
-        self.rebuild_link(id, &lay, &points, &curves, None, &[], false, None)?;
+        self.rebuild_link(id, &lay, &points, &curves, None, &[], Paired::Place, None)?;
         self.set_link_curve_edges(id, geom, names);
         self.set_link_lost(id, false);
         Ok(LinkUpdate { rebuilt: true, dropped: Vec::new() })
@@ -2704,14 +2811,14 @@ impl Sketch {
         geom: &[LinkGeom],
         in_name_order: bool,
         identities: &[(usize, usize)],
-        by_face: bool,
+        paired: Paired,
         precomputed_lay: Option<Layout>,
         picked: bool,
     ) -> Result<(LinkUpdate, Option<Vec<usize>>)> {
         // A closed group's replacement outline and captured frame are one edit, including
         // same-shape updates that keep their IDs and bypass rebuild_link's transaction.
         let saved = self.is_closed_group_text_link(id).then(|| self.clone());
-        let result = self.update_link_read(id, geom, in_name_order, identities, by_face, precomputed_lay, picked);
+        let result = self.update_link_read(id, geom, in_name_order, identities, paired, precomputed_lay, picked);
         let result = result.and_then(|updated| {
             if saved.is_some() && !updated.0.rebuilt && !self.try_recapture_group_text(id) {
                 return Err(SketchError::Invalid("updated text cannot be captured by its group".into()));
@@ -2732,7 +2839,7 @@ impl Sketch {
         geom: &[LinkGeom],
         in_name_order: bool,
         identities: &[(usize, usize)],
-        by_face: bool,
+        paired: Paired,
         precomputed_lay: Option<Layout>,
         picked: bool,
     ) -> Result<(LinkUpdate, Option<Vec<usize>>)> {
@@ -2855,7 +2962,7 @@ impl Sketch {
         };
         // Pieces that exact face names pair with others than the ones in the same place are not
         // the same entities read again: they are taken to their faces' curves by the rebuild.
-        let same = same && !(by_face && one_for_one);
+        let same = same && !(paired == Paired::Face && one_for_one);
         if let Some(l) = self.links.iter_mut().find(|l| l.id == id) {
             l.lost = false;
         }
@@ -3120,7 +3227,7 @@ impl Sketch {
                     && (!(in_name_order && one_for_one) || curve_map.iter().enumerate().all(|(i, &j)| i == j))
                     // Pieces paired by their faces keep their faces: a nearest place that puts a curve on
                     // another face's piece (two faces that swapped by a small move) does not stand.
-                    && (!(by_face && one_for_one) || identities.iter().all(|&(i, j)| curve_map.get(i) == Some(&j)))
+                    && (!(paired == Paired::Face && one_for_one) || identities.iter().all(|&(i, j)| curve_map.get(i) == Some(&j)))
                 {
                     for (pi, li) in points.iter().zip(mapping) {
                         if let (Some(p), Some(q)) = (self.points.get_mut(*pi), lay.pts.get(li)) {
@@ -3275,7 +3382,7 @@ impl Sketch {
             &curves,
             cur,
             if one_for_one { identities } else { &[] },
-            by_face && geometric.is_none(),
+            if geometric.is_none() { paired } else { Paired::Place },
             depths.as_ref(),
         )?;
         // What the rebuild could not move to a matching new entity went: those constraints are
