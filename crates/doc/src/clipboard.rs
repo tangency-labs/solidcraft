@@ -1082,19 +1082,15 @@ impl crate::FeatureKind {
     /// The axis and settings of a Form Revolve.
     pub fn form_revolve(&self) -> Option<&crate::forms::Revolve> {
         let Self::Form { definition, .. } = self else { return None };
-        match definition.pipe.as_deref()?.generator.as_ref()? {
-            crate::forms::Generator::Revolve(revolve) => Some(revolve),
-            crate::forms::Generator::Extrude(_) => None,
-        }
+        let crate::forms::Generator::Revolve(revolve) = definition.pipe.as_deref()?.generator.as_ref()? else { return None };
+        Some(revolve)
     }
 
     /// [`Self::form_revolve`], to change.
     pub fn form_revolve_mut(&mut self) -> Option<&mut crate::forms::Revolve> {
         let Self::Form { definition, .. } = self else { return None };
-        match definition.pipe.as_deref_mut()?.generator.as_mut()? {
-            crate::forms::Generator::Revolve(revolve) => Some(revolve),
-            crate::forms::Generator::Extrude(_) => None,
-        }
+        let crate::forms::Generator::Revolve(revolve) = definition.pipe.as_deref_mut()?.generator.as_mut()? else { return None };
+        Some(revolve)
     }
 
     /// The sketch a revolve or coil turns. `None` for a coil without one, and for a Form Revolve
