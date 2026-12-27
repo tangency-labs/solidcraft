@@ -38,12 +38,16 @@ pub enum FindingKind {
     NothingShown,
     /// A title block's field with no value, or a placed symbol's.
     EmptyField,
+    /// A title block cell whose text is too long for it, even in the smallest letters: it prints smaller than
+    /// those, or cut in a drawing an older release saved.
+    TextTooLong,
     /// A parts list row no balloon points at.
     NotBallooned,
     /// A view outside its sheet's drawing space or over its title block, or another object off the
     /// paper.
     OutsideSheet,
-    /// A view whose boundary shares paper area with another view on its sheet.
+    /// A view whose boundary shares paper area with another view on its sheet, or a dimension, note or
+    /// parts list drawn over a view.
     OverlappingViews,
     /// A feature control frame naming a datum letter no datum feature on the drawing has.
     MissingDatum,
@@ -65,6 +69,7 @@ impl FindingKind {
         FindingKind::OutOfDate,
         FindingKind::NothingShown,
         FindingKind::EmptyField,
+        FindingKind::TextTooLong,
         FindingKind::NotBallooned,
         FindingKind::OutsideSheet,
         FindingKind::OverlappingViews,
@@ -97,6 +102,7 @@ pub enum CheckedKind {
     RevisionTag,
     FeatureFrame,
     DatumFeature,
+    WeldAnnotation,
 }
 
 /// The record a finding names.
