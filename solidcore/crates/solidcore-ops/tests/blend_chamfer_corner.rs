@@ -4181,3 +4181,69 @@ fn chamfers_that_meet_past_narrow_end_faces_leave_the_body_unchanged() {
     assert!(made.is_err(), "{made:?}");
     assert_eq!(body.to_record().unwrap().0, before);
 }
+
+/// An L-shaped block 21 long: a floor 27 wide in front of a wall 5 thick and 11 high (y), with
+/// the blocks `tabs` (each by two corners) joined to it, its inside edge along z through the
+/// origin chamfered by `distance`: the volume added.
+fn block_with_tabs_chamfered(tabs: &[([f64; 3], [f64; 3])], distance: f64) -> Result<f64, Error> {
+    let part = |low: [f64; 3], high: [f64; 3]| {
+        make_box(low, [0, 1, 2].map(|i: usize| high[i] - low[i])).unwrap()
+    };
+    let mut block = part([-27.0, -6.0, 0.0], [5.0, 0.0, 21.0]);
+    for &(low, high) in [([0.0, -6.0, 0.0], [5.0, 11.0, 21.0])].iter().chain(tabs) {
+        block = solidcore_ops::boolean::boolean(
+            block,
+            part(low, high),
+            solidcore_ops::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+    }
+    let before = block.volume(1e-10).unwrap();
+    let (record, _) = block.to_record().unwrap();
+    let edge = edge_at(&block, [0.0, 0.0, 10.5]);
+    let made = blend(
+        &block,
+        Blend::Chamfer,
+        &[edge],
+        &[distance],
+        &[],
+        Corners::Filled,
+    );
+    if let Err(e) = made {
+        assert_eq!(block.to_record().unwrap().0, record);
+        return Err(e);
+    }
+    let report = block.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    Ok(block.volume(1e-10).unwrap() - before)
+}
+
+/// A tab under the wall, flush with it, carries the wall's face on past the end of the inside
+/// edge. A chamfer as wide as the wall is high ends at the edge's ends all the same: it adds the
+/// prism `d^2 / 2 * 21` and leaves the tab as it was (tangency-labs/solidcraft#42144). A chamfer
+/// wider than the wall stays refused.
+#[test]
+fn a_chamfer_as_wide_as_its_wall_ends_beside_a_tab_that_carries_the_wall_on() {
+    all_fixes();
+    let below = |from: f64, to: f64| ([0.0, from, -2.0], [5.0, to, 0.0]);
+    let above = ([0.0, 3.0, 21.0], [5.0, 11.0, 24.0]);
+    for (tabs, distance) in [
+        (vec![below(3.0, 11.0)], 11.0),
+        (vec![below(3.0, 14.0)], 11.0),
+        (vec![below(3.0, 9.0)], 11.0),
+        (vec![below(3.0, 9.0)], 10.9),
+        (vec![below(3.0, 11.0), above], 11.0),
+        // one tab on the wall, one on the floor
+        (vec![above, ([-9.0, -6.0, -2.0], [-4.0, 0.0, 0.0])], 11.0),
+    ] {
+        let added = block_with_tabs_chamfered(&tabs, distance)
+            .unwrap_or_else(|e| panic!("{tabs:?} at {distance}: {e:?}"));
+        let want = distance * distance / 2.0 * 21.0;
+        assert!(
+            (added - want).abs() < 1e-7,
+            "{tabs:?} at {distance}: {added} vs {want}"
+        );
+    }
+    assert!(block_with_tabs_chamfered(&[below(3.0, 11.0)], 11.5).is_err());
+}

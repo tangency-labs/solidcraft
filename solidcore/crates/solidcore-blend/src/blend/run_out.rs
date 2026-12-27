@@ -3763,7 +3763,7 @@ pub fn plan_to_square_ends(
     edges: &[EdgeId],
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
-    let planned = between_square_ends(k, b, edges, each, RunOutKind::Round)?;
+    let planned = between_square_ends(k, b, edges, each, RunOutKind::Round, false)?;
     Ok(planned.and_then(|(plans, missed)| missed.then_some(plans)))
 }
 
@@ -3788,7 +3788,8 @@ pub fn plan_chamfer_through_walls(
     edges: &[EdgeId],
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
-    let Some((mut plans, _)) = between_square_ends(k, b, edges, each, RunOutKind::Chamfer)? else {
+    let Some((mut plans, _)) = between_square_ends(k, b, edges, each, RunOutKind::Chamfer, false)?
+    else {
         return Ok(None);
     };
     for p in &mut plans {
@@ -3801,13 +3802,46 @@ pub fn plan_chamfer_through_walls(
     Ok(Some(plans))
 }
 
+/// The run-outs of equal chamfers (distances `each`) of concave `edges` that end on planes square
+/// to them, for chamfers refused because one of the edge's faces goes on past the edge's end
+/// (a tab under a wall, flush with it, beside a chamfer as wide as the wall): the end faces at the
+/// edge then hold only part of the chamfer's end; `None` where that is not the case.
+///
+/// The chamfer itself is plain there: between its ends' planes it fills the air between its plane
+/// and the edge, and nothing past them, so what goes on past an end stays as it was. A plan is made
+/// only where the edges are as [`plan_to_square_ends`] takes them but concave, where an end that
+/// misses a contact point is open (every face there turned away from the edge, not a wall lower
+/// than the chamfer), and where nothing of the part stands in the air to fill
+/// ([`ends_once_from_the_edge`]).
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_chamfer_fill_to_square_ends(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    let Some((plans, true)) = between_square_ends(k, b, edges, each, RunOutKind::Chamfer, true)?
+    else {
+        return Ok(None);
+    };
+    for p in &plans {
+        if !ends_once_from_the_edge(k, b, p)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(plans))
+}
+
 /// How near the edge [`plan_chamfer_through_walls`] looks for the material its chamfer takes, of the
 /// way [`RunOut::inside`] otherwise lies in: within any wall a hundredth of the chamfer thick.
 const NEAR_EDGE: f64 = 0.02;
 
-/// The prisms of blends of `kind` and sizes `each` on convex `edges`, each from one end of its
-/// edge to the other, and whether at some end the faces there miss a contact point of the blend:
-/// [`plan_to_square_ends`]'s conditions but that one. `None` where one of them does not hold.
+/// The prisms of blends of `kind` and sizes `each` on `edges`, all convex or all `concave`, each
+/// from one end of its edge to the other, and whether at some end the faces there miss a contact
+/// point of the blend: [`plan_to_square_ends`]'s conditions but that one. `None` where one of them
+/// does not hold.
 ///
 /// # Errors
 /// The kernel's errors from the wedges, the topology walks and the bounding box.
@@ -3817,6 +3851,7 @@ fn between_square_ends(
     edges: &[EdgeId],
     each: &[f64],
     kind: RunOutKind,
+    concave: bool,
 ) -> Result<Option<(Vec<RunOut>, bool)>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
@@ -3836,7 +3871,7 @@ fn between_square_ends(
         let Some(w) = flat_wedge(k, b, e, tolerance)? else {
             return Ok(None);
         };
-        if w.concave {
+        if w.concave != concave {
             return Ok(None);
         }
         let Some(mut p) = one(&w, kind, r, size, tolerance) else {
@@ -3873,7 +3908,8 @@ fn between_square_ends(
 /// over the blend's `reach`, and then whether at either end such faces miss a contact point,
 /// `reach` in from the edge along one of its faces. `None` where a face there is not so, or where
 /// such a point lies off those faces by less than `zone`: the face's side then runs a hair from
-/// the round's, and the strip between them is too thin to hold.
+/// the round's, and the strip between them is too thin to hold. `None` too where a face that turns
+/// towards a concave edge, a wall across its end, misses such a point: the blend goes on past it.
 ///
 /// # Errors
 /// The kernel's errors from the topology walk.
@@ -3885,12 +3921,16 @@ fn ends_square(
     [tolerance, zone]: [f64; 2],
 ) -> Result<Option<bool>> {
     let mut missed = false;
-    for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
+    let ways_out = [w.along * -1.0, w.along];
+    for ((v, at), way_out) in w.vertices.into_iter().zip([w.start, w.end]).zip(ways_out) {
         let mut ends = vertex::faces(b, v)?;
         ends.retain(|f| !w.faces.contains(f));
+        let mut walled = false;
         for &f in &ends {
             match plane_normal(k, b, f, tolerance)? {
-                Some(n) if n.cross(w.along).length() * reach <= tolerance => {}
+                Some(n) if n.cross(w.along).length() * reach <= tolerance => {
+                    walled |= w.concave && n.dot(way_out) < 0.0;
+                }
                 _ => return Ok(None),
             }
         }
@@ -3901,7 +3941,7 @@ fn ends_square(
                 held = held || point_on_face(k, b, f, contact, tolerance)?.is_some();
                 near = near || point_on_face(k, b, f, contact, zone)?.is_some();
             }
-            if near && !held {
+            if (near || walled) && !held {
                 return Ok(None);
             }
             missed |= !held;

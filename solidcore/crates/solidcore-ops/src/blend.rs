@@ -12001,9 +12001,10 @@ fn blend_running_out(
     which: RunOutPlan,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{
-        plan, plan_chamfer_cut, plan_chamfer_through_walls, plan_past_narrow_ends,
-        plan_past_narrow_side, plan_past_overlapping_strips, plan_past_swallowed_chain,
-        plan_past_swallowed_strip, plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
+        plan, plan_chamfer_cut, plan_chamfer_fill_to_square_ends, plan_chamfer_through_walls,
+        plan_past_narrow_ends, plan_past_narrow_side, plan_past_overlapping_strips,
+        plan_past_swallowed_chain, plan_past_swallowed_strip, plan_past_swallowed_strips,
+        plan_to_square_ends, RunOutKind,
     };
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
@@ -12058,6 +12059,10 @@ fn blend_running_out(
             },
             RunOutPlan::ChamferThroughWalls => match kind {
                 RunOutKind::Chamfer => plan_chamfer_through_walls(k, b, &picked, each)?,
+                RunOutKind::Round => None,
+            },
+            RunOutPlan::ChamferFill => match kind {
+                RunOutKind::Chamfer => plan_chamfer_fill_to_square_ends(k, b, &picked, each)?,
                 RunOutKind::Round => None,
             },
             RunOutPlan::PastNarrowSide { keep_edges, rims } => {
@@ -12135,6 +12140,9 @@ fn blend_running_out(
         let mut prism = Prism::of(p);
         let within = if clipped_piece.is_some() {
             clipped_piece
+        } else if which == RunOutPlan::ChamferFill {
+            // the plan shows both faces behind the whole of it, and nothing of the part in it
+            Some(prism.body(p)?)
         } else if p.concave {
             backed_fill(source, &prism, p)?
         } else {
@@ -12825,6 +12833,10 @@ enum RunOutPlan {
     /// the open air behind it, cut between the planes square to their edges' ends
     /// ([`solidcore::blend::run_out::plan_chamfer_through_walls`]).
     ChamferThroughWalls,
+    /// After [`RunOutPlan::ChamferCut`]: equal chamfers of concave edges that end at the planes
+    /// square to their edges' ends, where a face goes on past an end
+    /// ([`solidcore::blend::run_out::plan_chamfer_fill_to_square_ends`]).
+    ChamferFill,
 }
 
 /// A run-out's section carried along its edge's line, as the record's planar region.
@@ -13956,6 +13968,9 @@ fn chamfer_sides_tried(
 /// ([`RunOutPlan::ChamferThroughWalls`]), unless the caller keeps hollows closed
 /// ([`with_voids_kept`]).
 ///
+/// A chamfer in an inside corner takes no half-space: it is filled between its edge's ends
+/// ([`RunOutPlan::ChamferFill`]).
+///
 /// # Errors
 /// `refused`, with what was noted of it, where the cut is not made; a cancel, a spent budget or a
 /// change of the body meanwhile as it comes.
@@ -13987,36 +14002,42 @@ fn cut_where_refused(
         }
     ) && !past_voids::voids_kept();
     // no part whose chamfer breaks through a wall is convex round it, as the plane's cut asks
-    let (name, which) = if through_a_wall {
-        (
+    let ways = if through_a_wall {
+        vec![(
             "ops.blend.chamfer_through_walls",
             RunOutPlan::ChamferThroughWalls,
-        )
+        )]
     } else {
-        ("ops.blend.chamfer_cut", RunOutPlan::ChamferCut { meeting })
+        vec![
+            ("ops.blend.chamfer_cut", RunOutPlan::ChamferCut { meeting }),
+            ("ops.blend.chamfer_fill", RunOutPlan::ChamferFill),
+        ]
     };
     let note = crate::session::note();
     let code = crate::session::code_now();
-    match crate::attempts::run_opt(name, || {
-        blend_running_out(
-            body,
-            order,
-            Blend::Chamfer,
-            edges,
-            each,
-            contract,
-            judge,
-            which,
-        )
-    }) {
-        Ok(Some(made)) => Ok(made),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Ok(None) | Err(_) => {
-            crate::session::note_back(note);
-            crate::session::code_back(code);
-            Err(refused)
+    for (name, which) in ways {
+        match crate::attempts::run_opt(name, || {
+            blend_running_out(
+                body,
+                order,
+                Blend::Chamfer,
+                edges,
+                each,
+                contract,
+                judge,
+                which,
+            )
+        }) {
+            Ok(Some(made)) => return Ok(made),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            Ok(None) | Err(_) => {}
         }
     }
+    crate::session::note_back(note);
+    crate::session::code_back(code);
+    Err(refused)
 }
 
 /// [`chamfer_sides_impl`] as the executives build it, built once more as [`or_with_swept_walls`]
