@@ -1,0 +1,1 @@
+blend: a round that rolls onto the rounded foot of a boss partway along its edge is no longer cut where it only touches that foot, which refused it at scattered sizes (#36528)
