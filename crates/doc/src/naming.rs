@@ -1945,32 +1945,32 @@ fn roomiest(m: &Mesh, only: Option<usize>) -> Vec<Option<(f64, Vec3)>> {
     best
 }
 
-/// A point inside the exact trimmed face. Its display triangulation may be absent or coarse;
-/// neither determines whether the face exists. Mesh bodies retain their facet's roomiest triangle.
+/// Keep the established roomiest-triangle point where a face has display triangles: saved
+/// picks and named-face lookup use it, including on long, narrow swept faces. Move it onto an
+/// analytic surface only while it stays well inside that triangle. A B-rep face without a
+/// usable triangle still exists and gets the kernel's trim-aware interior point instead.
 fn spot(b: &ModelBody, index: usize, roomiest: Option<(f64, Vec3)>) -> Option<FaceSpot> {
+    let surface = solidcraft_kernel::face_surface(&b.body, index);
+    if let Some((radius, centre)) = roomiest {
+        let point = surface.and_then(|s| s.nearest(centre)).filter(|q| q.dist(centre) <= radius * 0.5).unwrap_or(centre);
+        return Some(FaceSpot { point, surface });
+    }
     if !b.body.is_mesh() {
         let point = b.body.point_inside_face(index).ok().filter(|p| p.is_finite())?;
-        return Some(FaceSpot { point, surface: solidcraft_kernel::face_surface(&b.body, index) });
+        return Some(FaceSpot { point, surface });
     }
-    let (radius, centre) = roomiest?;
-    let surface = solidcraft_kernel::face_surface(&b.body, index);
-    let point = surface.and_then(|s| s.nearest(centre)).filter(|q| q.dist(centre) <= radius * 0.5).unwrap_or(centre);
-    Some(FaceSpot { point, surface })
+    None
 }
 
 /// [`face_spot`] of every face of a body, in canonical order.
 pub fn face_spots(b: &ModelBody) -> Vec<Option<FaceSpot>> {
-    if !b.body.is_mesh() {
-        return (0..b.body.face_count()).map(|i| spot(b, i, None)).collect();
-    }
-    roomiest(&b.mesh(), None).into_iter().enumerate().map(|(i, best)| spot(b, i, best)).collect()
+    let best = roomiest(&b.mesh(), None);
+    let count = if b.body.is_mesh() { best.len() } else { b.body.face_count() };
+    (0..count).map(|i| spot(b, i, best.get(i).copied().flatten())).collect()
 }
 
-/// Where face `index` of `b` is (`None`: the kernel cannot find an interior point).
+/// Where face `index` of `b` is (`None`: no usable triangle or kernel interior point).
 pub fn face_spot(b: &ModelBody, index: usize) -> Option<FaceSpot> {
-    if !b.body.is_mesh() {
-        return spot(b, index, None);
-    }
     spot(b, index, roomiest(&b.mesh(), Some(index)).get(index).copied().flatten())
 }
 
@@ -2029,7 +2029,7 @@ pub fn named_face_picks<'a>(st: &ModelState, body: Option<&str>, requested: &[&'
 pub fn named_face_point(st: &ModelState, body: Option<&str>, name: &str) -> Result<Vec3, String> {
     let hit = locate_one(st, body, name)?;
     let b = st.bodies.get(hit.body).ok_or_else(|| format!("no face is named `{name}`"))?;
-    // The spot starts on a display triangle. Project it onto the known face before exact
+    // A spot with display triangles starts on one. Project it onto the known face before exact
     // face-name capture; a non-analytic curved face has no analytic projection in `spot`.
     // When the exact projection finds nothing, the spot itself is returned, as it always was.
     let spot = face_spot(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))?;

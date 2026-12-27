@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::Session;
+use cad_geom::vec_geom::Vec3Geom;
 use serde_json::json;
 
 fn run(s: &mut Session, c: &str, p: Value) -> Value {
@@ -539,6 +540,16 @@ fn a_hidden_body_does_not_take_a_pick() {
 /// lens's own, but its wall does not hold the point. The lens is the one rebuilt.
 #[test]
 fn a_point_on_a_curved_face_picks_its_body_not_a_nearer_mesh() {
+    // This premise measures display sag; face queries deliberately use the exact surface.
+    let mesh_gap = |body: &solidcraft_doc::ModelBody, point: Vec3| {
+        let mesh = body.mesh();
+        mesh.triangles
+            .iter()
+            .filter_map(|triangle| mesh.tri(triangle))
+            .map(|[a, b, c]| cad_geom::simplify::closest_on_triangle(point, a, b, c).dist(point))
+            .min_by(f64::total_cmp)
+            .unwrap()
+    };
     let mut s = Session::default();
     lens(&mut s);
     // a point on the wall between the fit points (60, 0) and (70, 8), where the mesh cuts the
@@ -552,7 +563,7 @@ fn a_point_on_a_curved_face_picks_its_body_not_a_nearer_mesh() {
         let on = Vec3::new(c.to[0], c.to[1], c.to[2]);
         let n = [q[0] - c.to[0], q[1] - c.to[1], q[2] - c.to[2]];
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-        let (sag, _) = solidcraft_doc::appearance::nearest_face(b, on).unwrap();
+        let sag = mesh_gap(b, on);
         (on, [n[0] / len, n[1] / len, n[2] / len], sag)
     };
     assert!(sag > 1e-5, "the point lies off the wall's display triangles: {sag}");
@@ -561,7 +572,7 @@ fn a_point_on_a_curved_face_picks_its_body_not_a_nearer_mesh() {
     run(&mut s, "solid.move", json!({"bodies": ["Shadow"], "translate": [out[0] * shift, out[1] * shift, out[2] * shift]}));
     {
         let world = s.world_state().unwrap();
-        let mesh = |name: &str| solidcraft_doc::appearance::nearest_face(world.body(name).unwrap(), on).unwrap().0;
+        let mesh = |name: &str| mesh_gap(world.body(name).unwrap(), on);
         assert!(mesh("Shadow") < mesh("Lens"), "the copy's mesh is the nearer: {} against {}", mesh("Shadow"), mesh("Lens"));
     }
     let r = run(

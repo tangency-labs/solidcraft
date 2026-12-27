@@ -94,11 +94,11 @@ fn net(shape: NetShape) -> RebuiltNet {
 
 /// The body with a face at `at` among `bodies`, decided on their exact faces, never their
 /// display meshes: a body with a face that holds the point (at the body's tolerance,
-/// [`solidcraft_doc::appearance::faces_within`]) first, the nearest by mesh among several such;
+/// [`solidcraft_doc::appearance::faces_within`]) first, the nearest exactly among several such;
 /// else the body whose exact faces come nearest it within its pick tolerance. A point on a
 /// curved face lies off that face's display triangles, so another body's mesh can be nearer it.
-/// The meshes only narrow the bodies looked at, to those within twice their pick tolerance (more
-/// than any mesh lies off its faces).
+/// The initial nearest-face query narrows the bodies looked at to those within twice their
+/// pick tolerance, on their exact surfaces and trims.
 pub(crate) fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::ModelBody>, at: Vec3) -> Option<&'a solidcraft_doc::ModelBody> {
     use solidcraft_doc::appearance::{faces_within, nearest_face, pick_tolerance};
     let near: Vec<(f64, &solidcraft_doc::ModelBody)> = bodies

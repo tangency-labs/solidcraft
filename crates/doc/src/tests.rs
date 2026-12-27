@@ -20,14 +20,34 @@ fn face_points_and_saved_picks_do_not_need_display_triangles() {
         let without_triangles = original.clone().with_reference_mesh_for_test(Default::default());
         let before = crate::naming::face_spots(&original);
         let after = crate::naming::face_spots(&without_triangles);
+        assert_eq!(before.len(), original.body.face_count());
         assert_eq!(after.len(), original.body.face_count());
         for (face, (before, after)) in before.iter().zip(&after).enumerate() {
-            let before = before.as_ref().expect("an exact interior point");
+            let before = before.as_ref().expect("the established triangle point");
             let after = after.as_ref().expect("an interior point without display triangles");
-            assert_eq!(before.point, after.point);
+            // Keep existing saved picks where triangles exist. The fallback need not choose
+            // that same point: it must lie inside and pick the same exact trimmed face.
+            assert_eq!(crate::naming::face_spot(&original, face).unwrap().point, before.point);
+            assert_eq!(after.point, original.body.point_inside_face(face).unwrap());
             assert_eq!(crate::naming::face_spot(&without_triangles, face).unwrap().point, after.point);
             assert!(original.body.point_lies_on_face(face, after.point, 1e-8).unwrap().is_some());
+            assert_eq!(crate::appearance::face_index_at(&without_triangles, after.point), Some(face));
             assert_eq!(crate::appearance::face_index_at(&without_triangles, before.point), Some(face));
+        }
+        // Losing just one face's triangles must neither move the other faces' saved points
+        // nor truncate the canonical face list when its last face has no triangles.
+        for missing in [0, original.body.face_count() - 1] {
+            let mut mesh = (*original.mesh()).clone();
+            let kept = mesh.triangles.into_iter().zip(mesh.tri_face).filter(|(_, face)| *face as usize != missing);
+            (mesh.triangles, mesh.tri_face) = kept.unzip();
+            let partial = original.clone().with_reference_mesh_for_test(mesh);
+            let spots = crate::naming::face_spots(&partial);
+            assert_eq!(spots.len(), before.len());
+            for (face, spot) in spots.iter().enumerate() {
+                let expected = if face == missing { after[face].unwrap().point } else { before[face].unwrap().point };
+                assert_eq!(spot.unwrap().point, expected);
+                assert_eq!(crate::naming::face_spot(&partial, face).unwrap().point, expected);
+            }
         }
         // Removing the triangles changes neither the representation nor any geometric quantity.
         assert_eq!(measure(&without_triangles.body).unwrap().volume, measure(&original.body).unwrap().volume);
