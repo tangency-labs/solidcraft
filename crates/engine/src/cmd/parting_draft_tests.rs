@@ -1405,7 +1405,11 @@ fn pad_with_a_flush_column() -> Session {
     run(&mut s, "sketch.slot.overall", json!({"p0": [-22.225, 0], "p1": [22.225, 0], "width": 12.7}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 9.525, "operation": "new", "body_name": "Casting"}));
-    run(&mut s, "solid.cylinder", json!({"radius": 6.35, "height": 20, "base": [0, 0, 9.525], "axis": "Z", "operation": "join", "targets": ["Casting"]}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 6.35, "height": 20, "base": [0, 0, 9.525], "axis": "Z", "operation": "join", "targets": ["Casting"]}),
+    );
     s
 }
 

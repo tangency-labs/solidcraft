@@ -1987,15 +1987,16 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         }));
     }
     // A Parting Draft, new or edited, says which features made holes or inside rounds it left as
-    // drawn through their axis: they may need a core, and the dialog says so.
+    // drawn through their axis: they may need a core, and the dialog says so. And the ledges it
+    // leaves under a feature left as it is, flush with walls it drafts (Bill's Q2, 12-26).
     if b.report.is_none()
         && let Some((_, r)) = cmds.iter().zip(&p.replies).find(|((c, q), _)| {
             c == "solid.parting_draft" || c == "timeline.redefine" && q.get("command").and_then(Value::as_str) == Some("solid.parting_draft")
         })
         && let Some(id) = r.get("feature").and_then(Value::as_u64)
-        && let Some(cores) = result(id).and_then(|st| st.parting_draft_report(id)).map(|r| r.may_need_core.clone()).filter(|c| !c.is_empty())
+        && let Some(said) = result(id).and_then(|st| st.parting_draft_report(id)).filter(|r| !r.may_need_core.is_empty() || !r.ledges.is_empty())
     {
-        b.report = Some(serde_json::json!({ "may_need_core": cores }));
+        b.report = Some(serde_json::json!({ "may_need_core": said.may_need_core, "ledges": said.ledges }));
     }
     b.evaluated = evaluated;
     b.plates = plates(&p.after, b.report.as_ref());

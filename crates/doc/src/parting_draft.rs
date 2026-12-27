@@ -1879,7 +1879,12 @@ pub(crate) fn evaluate(
         }
         .into_iter()
         .filter_map(|l| {
-            Some(SideLedge { undrafted: to_input(l.undrafted)?, walls: l.walls.iter().filter_map(|&w| to_input(w)).collect(), area: l.area, at: l.at })
+            Some(SideLedge {
+                undrafted: to_input(l.undrafted)?,
+                walls: l.walls.iter().filter_map(|&w| to_input(w)).collect(),
+                area: l.area,
+                at: l.at,
+            })
         })
         .collect();
         Ok(Side { drafted: Traced::step(drafted, &[&cut]), cut, did_draft: true, ledges })

@@ -39776,7 +39776,20 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::PartingDraft { plane, angle, angle2, method, split, normal, body, exclude } => {
-            crate::parting_draft::evaluate(doc, vals, st, f, plane, angle, angle2.as_deref(), *method, *split, normal.0, body, &crate::plain(exclude))?;
+            crate::parting_draft::evaluate(
+                doc,
+                vals,
+                st,
+                f,
+                plane,
+                angle,
+                angle2.as_deref(),
+                *method,
+                *split,
+                normal.0,
+                body,
+                &crate::plain(exclude),
+            )?;
             // the ledges it leaves under a face it left as it is, built for now (Bill's Q2, 12-26)
             if let Some(said) = st.parting_draft_report(f.id).and_then(crate::parting_draft::ledge_warning) {
                 append_warning(warning, said);
