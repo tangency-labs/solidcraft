@@ -2188,9 +2188,10 @@ mod tests {
     /// crossing turns about on each of them where they cross, and the march along one goes over that
     /// point as over any other where it is told to. By default it takes it for a step onto the branch
     /// beside it, comes to it in ever smaller steps and leaves it in as small ones, 47 points for 22,
-    /// and that is noted for a second try. solidcraft#38652: with `z = x y + 2e-5` the two branches pass each other 0.013 apart, and a step across is one: the march turns
-    /// with its own, towards positive `y`. With 5e-8, a twentieth of the tolerance, too: the solve
-    /// takes the point between them for a contact, and the surfaces do not meet there.
+    /// and that is noted for a second try. solidcraft#38652: with `z = x y + 2e-5` the two branches
+    /// pass each other 0.013 apart, and a step across is one: the march turns with its own, towards
+    /// positive `y`. With 5e-8, a twentieth of the tolerance, too: the solve takes the point between
+    /// them for a contact, and the surfaces do not meet there.
     #[test]
     fn a_march_goes_over_a_meeting_of_branches_and_not_across_a_neck() {
         let over = marched_along_a_saddle(0.0, &Meetings::stepped_over());
