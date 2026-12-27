@@ -3362,6 +3362,218 @@ pub fn curve_uv_gap_bound(
     Ok(gap.and_then(|g| plus_net_offset(g, off)))
 }
 
+/// A proved bound on how far `curve` and `other`, which run side by side from end to end (the
+/// `same_way`, or opposite ways), stray from each other.
+///
+/// It is the bound [`certified_gap`] encloses of `|C(t) − O(v(t))|`, with `other` (`O`) taken as a
+/// net that does not change across: `v` runs from one end of `other` to the other through its
+/// points nearest to points of `curve` ([`parameters_alongside`]). `v` is continuous and stays on
+/// `other`, so it passes every parameter of it: every point of either curve lies within the bound
+/// of the other curve. The nearest points decide only how tight the bound is. A piece within
+/// `enough` closes as it stands, so a bound at most `enough` can be loose up to it.
+///
+/// `None` where the gap is not enclosed: an `enough` not finite and positive, a weight not
+/// positive, a nearest point not found, or a piece the bisection cannot bound.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+pub fn curves_alongside_gap_bound(
+    k: &Kernel,
+    curve: &BSplineCurve,
+    other: &BSplineCurve,
+    same_way: bool,
+    enough: f64,
+) -> Result<Option<f64>> {
+    let (Some(cn), Some(on)) = (
+        polynomial_pieces::stored_nurbs(curve),
+        polynomial_pieces::stored_nurbs(other),
+    ) else {
+        return Ok(None);
+    };
+    let domain = |n: &NurbsCurve| match (n.u.get(n.p), n.u.get(n.n)) {
+        (Some(&a), Some(&b)) if a.is_finite() && b.is_finite() && a < b => Some([a, b]),
+        _ => None,
+    };
+    let (Some(span), Some([first, last])) = (domain(&cn), domain(&on)) else {
+        return Ok(None);
+    };
+    if !(enough.is_finite() && enough > 0.0) {
+        return Ok(None);
+    }
+    let ends = if same_way {
+        [first, last]
+    } else {
+        [last, first]
+    };
+    let Some(uv) = parameters_alongside(k, (curve, &cn, span), (other, &on), ends)? else {
+        return Ok(None);
+    };
+    // `other` as a net of two equal rows: its point at any `u`
+    let mut pw = on.pw.clone();
+    pw.extend_from_slice(&on.pw);
+    let net = Nurbs {
+        p: 1,
+        q: on.p,
+        nu: 2,
+        nv: on.n,
+        u: vec![0.0, 0.0, 1.0, 1.0],
+        v: on.u.clone(),
+        pw,
+    };
+    let far_from_origin = is_far_from_origin(&net);
+    let net = NetSurface {
+        net,
+        ends: EndContinuation::default(),
+        offset: None,
+        far_from_origin,
+        memo: Box::default(),
+        def: None,
+    };
+    certified_gap_within(
+        k,
+        curve,
+        &uv,
+        &net,
+        span,
+        FIRST_PIECES,
+        ALONGSIDE_FLOOR * enough,
+        enough,
+        None,
+    )
+}
+
+/// The fraction of what is asked below which [`curves_alongside_gap_bound`] stops tightening.
+const ALONGSIDE_FLOOR: f64 = 1.0e-2;
+
+/// The parts each span of the curve is cut into for [`parameters_alongside`]: the cubic between
+/// two stations leaves the nearest points by the fourth power of their distance.
+const ALONGSIDE_PARTS: u32 = 4;
+
+/// The two stations of [`parameters_alongside`] nearer than this fraction of the curve's interval
+/// are one.
+const ALONGSIDE_NEAR: f64 = 1.0e-9;
+
+/// The parameters of `other` beside `curve` (over its interval `[a, b]`), as a B-spline of
+/// parameters `(1/2, v, 0)` on `curve`'s own: from `from` at its start to `to` at its end, never
+/// outside them, through the nearest points at the ends and [`ALONGSIDE_PARTS`] parts of each of
+/// `curve`'s spans, and through each knot of `other` between, at the point of `curve` nearest to
+/// it. Between two of them it is a cubic that runs at the nearest points' own rates at both ends,
+/// each read on its own side: at a knot of either curve the rate or its change may jump.
+///
+/// `None` where a nearest point is not found or `other` stands still at one.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn parameters_alongside(
+    k: &Kernel,
+    (curve, cn, [a, b]): (&BSplineCurve, &NurbsCurve, [f64; 2]),
+    (other, on): (&BSplineCurve, &NurbsCurve),
+    [from, to]: [f64; 2],
+) -> Result<Option<BSplineCurve>> {
+    use crate::curve::proximity::foot_on;
+    use crate::error::ignored;
+    use crate::geom::extent1d::Extent1d;
+    use crate::nurbs::math::{CPoint, NOW};
+
+    let (lo, hi) = (from.min(to), from.max(to));
+    let forward = to > from;
+    let near = ALONGSIDE_NEAR * (b - a);
+    let (along, beside) = (
+        Curve::from(curve.clone_exact()),
+        Curve::from(other.clone_exact()),
+    );
+    let (whole, between) = (Extent1d::from_min_max(a, b), Extent1d::from_min_max(lo, hi));
+    // each station with `other`'s parameter there, where it is known
+    let mut stations: Vec<(f64, Option<f64>)> = vec![(a, Some(from)), (b, Some(to))];
+    for knot in repeated_knots(on, lo, hi, 1) {
+        k.check_cancelled(OP)?;
+        let Some(p) = ignored(other.evaluate_point(knot))? else {
+            return Ok(None);
+        };
+        if let Some((t, _)) = foot_on(k, &along, &whole, p)? {
+            if t - a > 2.0 * near && b - t > 2.0 * near {
+                stations.push((t, Some(knot)));
+            }
+        }
+    }
+    let mut joints = vec![a];
+    joints.extend(repeated_knots(cn, a, b, 1));
+    joints.push(b);
+    for w in joints.windows(2) {
+        let &[x, y] = w else { continue };
+        for i in 0..ALONGSIDE_PARTS {
+            let t = x + (y - x) * f64::from(i) / f64::from(ALONGSIDE_PARTS);
+            if t > a {
+                stations.push((t, None));
+            }
+        }
+    }
+    stations.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut kept: Vec<(f64, Option<f64>)> = Vec::new();
+    for s in stations {
+        match kept.last_mut() {
+            Some(last) if s.0 - last.0 <= near => {
+                if last.1.is_none() {
+                    *last = s;
+                }
+            }
+            _ => kept.push(s),
+        }
+    }
+    let mut beside_at: Vec<(f64, f64)> = Vec::new();
+    for (t, known) in kept {
+        k.check_cancelled(OP)?;
+        let v = if let Some(v) = known {
+            v
+        } else {
+            let Some(p) = ignored(curve.evaluate_point(t))? else {
+                return Ok(None);
+            };
+            let Some((v, _)) = foot_on(k, &beside, &between, p)? else {
+                return Ok(None);
+            };
+            v
+        };
+        beside_at.push((t, v));
+    }
+    // how fast the nearest point runs along `other`, before a station or after it
+    let rate = |t: f64, v: f64, before: bool| -> Result<Option<f64>> {
+        let c = ignored(curve.evaluate(t, 1, before, true))?;
+        let o = ignored(other.evaluate(v, 1, before == forward, true))?;
+        let first = |d: Option<Vec<crate::math::Vec3>>| d.and_then(|d| d.get(1).copied());
+        let (Some(c), Some(o)) = (first(c), first(o)) else {
+            return Ok(None);
+        };
+        let r = c.dot(o) / o.dot(o);
+        Ok(r.is_finite().then_some(r))
+    };
+    let point = |v: f64| CPoint {
+        x: 0.5,
+        y: v.max(lo).min(hi),
+        z: 0.0,
+        w: NOW,
+    };
+    let mut knots = vec![a; 4];
+    let mut points = vec![point(from)];
+    for w in beside_at.windows(2) {
+        let &[(t0, v0), (t1, v1)] = w else { continue };
+        let (Some(r0), Some(r1)) = (rate(t0, v0, false)?, rate(t1, v1, true)?) else {
+            return Ok(None);
+        };
+        let third = (t1 - t0) / 3.0;
+        points.extend([point(v0 + third * r0), point(v1 - third * r1), point(v1)]);
+        knots.extend([t1; 3]);
+    }
+    knots.push(b);
+    let (n, m) = (
+        points.len().saturating_sub(1),
+        knots.len().saturating_sub(1),
+    );
+    ignored(BSplineCurve::from_data(3, n, m, 3, &points, &knots))
+}
+
 /// A proved lower bound on `|C(t) − S(W(t))|` at the one parameter `t`, for the curves and
 /// surface of [`curve_uv_gap_bound`]: the same enclosures of `C(t)`, `W(t)` and the net's
 /// point over the box `W(t)` encloses, every rounding included, and the norm's lower end,
@@ -13281,6 +13493,58 @@ mod tests {
             // and of the order of the point's rounding, not far beyond it
             assert!(slack < 1e-6, "{slack:e}");
         }
+    }
+
+    /// Two curves side by side from end to end: a line 10 long and one `3e-4` beside it, either
+    /// way, within `3e-4` of each other; a quarter circle of radius 10 and one of `10 + 1e-4`,
+    /// within `1e-4`; a line and one that stops 1 short of its end, no less than 1; and a line and
+    /// one with a bump of `1e-3` from 10.3 to 10.5, wherever it is, no less than `1e-3`. No bound
+    /// for nothing asked.
+    #[test]
+    fn curves_side_by_side_are_within_their_distance() {
+        let k = Kernel::default();
+        let straight = |points: &[[f64; 2]]| {
+            let net: Vec<CPoint> = points
+                .iter()
+                .map(|p| CPoint::new(p[0], p[1], 0.0, NOW))
+                .collect();
+            let mut knots = vec![points[0][0]];
+            knots.extend(points.iter().map(|p| p[0]));
+            knots.push(points[points.len() - 1][0]);
+            BSplineCurve::from_nurb(NurbCurve::new(net, 1, knots).unwrap(), 3, false)
+        };
+        let gap = |a: &BSplineCurve, b: &BSplineCurve, same_way: bool| {
+            curves_alongside_gap_bound(&k, a, b, same_way, 1e-7)
+                .unwrap()
+                .unwrap()
+        };
+        let line = straight(&[[0.0, 0.0], [10.0, 0.0]]);
+        let beside = straight(&[[0.0, 3e-4], [10.0, 3e-4]]);
+        let g = gap(&line, &beside, true);
+        assert!((3e-4 - 1e-12..3.01e-4).contains(&g), "{g:e}");
+        // (from its other end it is 10 off)
+        assert!(gap(&line, &beside, false) >= 10.0);
+        let arc = |r: f64| {
+            crate::primitive::api_curves::create_arc(Point3::new(0.0, 0.0, 0.0), r, 0.0, 90.0)
+                .unwrap()
+        };
+        let g = gap(&arc(10.0), &arc(10.0 + 1e-4), true);
+        assert!((1e-4 - 1e-12..1.01e-4).contains(&g), "{g:e}");
+        let short = straight(&[[0.0, 0.0], [9.0, 0.0]]);
+        assert!(gap(&line, &short, true) >= 1.0 - 1e-12);
+        let long = straight(&[[0.0, 0.0], [20.0, 0.0]]);
+        let bump = straight(&[
+            [0.0, 0.0],
+            [10.3, 0.0],
+            [10.4, 1e-3],
+            [10.5, 0.0],
+            [20.0, 0.0],
+        ]);
+        for g in [gap(&bump, &long, true), gap(&long, &bump, true)] {
+            assert!((1e-3 - 1e-12..1.1e-3).contains(&g), "{g:e}");
+        }
+        let none = curves_alongside_gap_bound(&k, &line, &beside, true, 0.0).unwrap();
+        assert_eq!(none, None);
     }
 
     /// [`curve_uv_gap_lower_bound`] of a line `lift` above the bilinear plane patch z = 0 (x,

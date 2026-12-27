@@ -834,7 +834,7 @@ impl Shoot<'_> {
                     return Some(x);
                 }
                 let turned = x - ((x - lo) / period).floor() * period;
-                return (turned <= hi + EFF_ZERO_DEG).then(|| turned.clamp(lo, hi));
+                return (turned <= hi + EFF_ZERO_DEG).then(|| turned.max(lo).min(hi));
             }
             side.contains_value(x, EFF_ZERO_DEG).then_some(x)
         };
