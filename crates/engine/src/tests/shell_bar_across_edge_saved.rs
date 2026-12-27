@@ -93,3 +93,32 @@ fn a_boss_over_either_edge_of_a_pocket_is_shelled_hollow() {
         assert!((got - right).abs() < 1e-5, "boss at y = {y}: {got}, want {right}");
     }
 }
+
+/// Beside a boss over the pocket's edge, one that only touches the pocket's wall along a line. The
+/// join keeps the touching one as a body of its own, so the shell of `B` hollows the first boss and
+/// leaves the other body as it was.
+///
+/// `B` by hand: the block less its pocket is 45600; the boss of radius 2.5 from z = 19 to 27, its
+/// axis 2 inside the pocket, adds π·2.5²·8 less the 1 mm high segment it shares with the block,
+/// 2.5² · acos(0.8) - 2 · 1.5. The hollows are 57 · 38.5 · 17 - 23 · 13 · 12 and the boss's, π·1²·5.
+#[test]
+fn a_boss_that_only_touches_the_wall_is_a_body_of_its_own_beside_a_shelled_one() {
+    let pi = std::f64::consts::PI;
+    let segment = 6.25 * 0.8_f64.acos() - 3.0;
+    let right = 45_600.0 + pi * 50.0 - segment - (57.0 * 38.5 * 17.0 - 23.0 * 13.0 * 12.0) - pi * 5.0;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "B"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 15, 8], "length": 20, "width": 10, "height": 22, "operation": "cut", "targets": ["B"]}));
+    for at in [[24.0, 23.0, 19.0], [36.0, 22.5, 19.0]] {
+        run(&mut s, "solid.cylinder", json!({"base": at, "axis": [0, 0, 1], "radius": 2.5, "height": 8, "operation": "join", "targets": ["B"]}));
+    }
+    run(&mut s, "solid.shell", json!({"body": "B", "faces": [[30, 0, 10]], "thickness": 1.5}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 2, "{measured}");
+    for (body, name, want) in [(&bodies[0], "B", right), (&bodies[1], "B (1)", pi * 50.0)] {
+        assert_eq!(body["name"], name);
+        let got = body["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-5, "{name}: {got}, want {want}");
+    }
+}

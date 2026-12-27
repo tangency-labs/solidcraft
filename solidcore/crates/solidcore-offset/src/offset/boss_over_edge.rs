@@ -353,8 +353,9 @@ fn bosses(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Vec<(Boss,
     Ok(pairs.filter_map(|(boss, h)| Some((boss, h?))).collect())
 }
 
-/// Whether every face of `b` is reached from the first across edges. A boss that only touches
-/// the body along a line (solidcraft#42176) is a piece of its own, which the shell leaves solid.
+/// Whether every face of `b` is reached from the first across edges. A boss that only touches the
+/// body along a line and is still part of this `Brep` is a piece of its own, and no step here is
+/// shown to hollow it.
 fn one_piece(b: &Brep) -> Result<bool> {
     let mut seen: BTreeSet<FaceId> = b.faces().ids().take(1).collect();
     let mut rest: Vec<FaceId> = seen.iter().copied().collect();

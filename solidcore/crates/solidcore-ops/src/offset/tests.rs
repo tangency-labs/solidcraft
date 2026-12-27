@@ -16895,7 +16895,7 @@ fn shell_cuts_out_a_very_low_hollow_of_a_boss_over_an_edge() {
     assert!((volume(&b) - want).abs() < 1e-5, "{} vs {want}", volume(&b));
 }
 
-/// Beside a boss that only touches the pocket's wall along a line (#42176) the shell of the other
+/// Beside a boss that only touches the pocket's wall along a line the shell of the other
 /// one stays refused: it would leave the touching one solid without a word.
 #[test]
 fn shell_does_not_leave_a_touching_boss_solid_beside_one_over_an_edge() {
