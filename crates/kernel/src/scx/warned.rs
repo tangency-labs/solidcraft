@@ -180,6 +180,10 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
             };
             format!("the {what} left nothing of {}{more}: the body closes without it near {}", face(on, w.entity, sites), at(p, sites))
         }
+        WarningKind::EndWentWithBlend { blend } => {
+            let end = face(on, w.entity, sites);
+            format!("the {what} took {end} away too: it is the flat end of {}, and has no place without it", numbered(on, blend, sites))
+        }
         WarningKind::EndedShort { at: p, reached, asked, what: part, .. } => {
             let part = match part {
                 Ended::Arm => "a part of the result",

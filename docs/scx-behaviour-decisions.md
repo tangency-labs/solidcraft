@@ -1681,13 +1681,10 @@ Each entry says:
 - **Decided:** this port, 2026-12-26 (parity).
 - **Tests:** engine `cone_section_region_saved`.
 
-### 197. Offset Face refuses to leave a rounded corner behind under a boss's foot round, for now
-- **The case:** a plate's side moves in, and the rounded corner beside it ends on the round at a boss's foot, which runs over the side and the corner.
-- **The trouble:** scx leaves the corner where it was and lets the moved side cut it, without a word: 21946.779 mm³ where 21886.396 is right (scx PF10346). Rounds that large at a boss's foot were refused before scx b6eba297e0, so nobody met it.
-- **Now:** where such a corner round is still in its old place after the move, the move is refused with a message, as SolidCraft 0.74.0 refuses it.
-- **Until:** scx refuses it or makes it right; then this goes.
-- **Decided:** this port, 2026-12-27, at the kernel coordinator's suggestion.
-- **Tests:** engine `a_side_that_would_leave_its_corner_behind_is_refused`.
+### 197. (Withdrawn) Offset Face refused to leave a rounded corner behind under a boss's foot round
+- **Was:** scx b6eba297e0 left the corner where it was and let the moved side cut it, without a word: 21946.779 mm³ where 21886.396 is right (scx PF10346), so round 46 refused the move itself.
+- **Withdrawn:** 2026-12-27, with scx a06090b3ed (PF10346, PF10364), which moves the corner along.
+- **Tests:** engine `a_side_that_would_leave_its_corner_behind_is_refused` and its neighbours in `offset_side_beside_foot_round.rs`.
 
 ### 198. A wall fitted less closely than usual says so
 - **The case:** the inner wall of a very long or large curved pipe's shell can only be fitted to a ten-thousandth of its thickness, not to the model's tolerance (scx PF10227).
