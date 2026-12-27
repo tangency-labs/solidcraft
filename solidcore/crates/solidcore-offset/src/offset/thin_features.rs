@@ -59,6 +59,7 @@ use crate::error::offset::OffsetFailure;
 use crate::error::{Reason, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::offset::boss_over_edge::shell_hollowing_bosses;
 use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
 use crate::offset::offset_executive::p2::{
     inset_face_collapses, inset_face_folds, shell_brep_simple, ShellOptions,
@@ -75,7 +76,7 @@ use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, FaceId};
 pub use crate::offset::wall_room::ThickWall;
 
 /// The most features one shell takes off.
-const MAX_FEATURES: usize = 16;
+pub(super) const MAX_FEATURES: usize = 16;
 
 /// The most directions [`thin_on_a_planar_foot`] tries a slab in.
 const MAX_DIRECTIONS: usize = 64;
@@ -402,12 +403,12 @@ pub(super) fn boss_cylinder(
 }
 
 /// A set of faces reached across a feature's own edges ([`feature_from`]).
-struct Reached {
+pub(super) struct Reached {
     /// The faces, in id order.
-    faces: Vec<FaceId>,
+    pub(super) faces: Vec<FaceId>,
     /// Whether an edge the walk did not cross is tangent: the set runs on smoothly into a
     /// face beside it (a round), instead of standing on it at a crease.
-    tangent_rim: bool,
+    pub(super) tangent_rim: bool,
 }
 
 /// Whether one of `faces` lies on a plane.
@@ -425,7 +426,7 @@ fn on_a_plane(b: &Brep, faces: &[FaceId]) -> Result<bool> {
 /// `None` when that is every face of `b` (no feature: the seed's neighbours are the whole
 /// body). The face a feature stands on is a plane ([`take_off`] caps its footprint with
 /// one), and the edges between them are concave, so the walk never crosses into it.
-fn feature_from(k: &Kernel, b: &mut Brep, seed: FaceId) -> Result<Option<Reached>> {
+pub(super) fn feature_from(k: &Kernel, b: &mut Brep, seed: FaceId) -> Result<Option<Reached>> {
     let all = b.faces().ids().count();
     let mut found: BTreeSet<FaceId> = BTreeSet::from([seed]);
     let mut tangent_rim = false;
@@ -767,7 +768,12 @@ fn caps(b: &Brep, base: &Brep, faces: &[FaceId]) -> Vec<FaceId> {
 /// # Errors
 ///
 /// A cancellation, or an unported step, of the removal.
-fn remove_cap_rims(k: &mut Kernel, b: &Brep, base: &mut Brep, faces: &[FaceId]) -> Result<()> {
+pub(super) fn remove_cap_rims(
+    k: &mut Kernel,
+    b: &Brep,
+    base: &mut Brep,
+    faces: &[FaceId],
+) -> Result<()> {
     let caps = caps(b, base, faces);
     let supports: Vec<FaceId> = base.faces().ids().filter(|f| !caps.contains(f)).collect();
     if caps.is_empty() {
@@ -786,7 +792,7 @@ fn remove_cap_rims(k: &mut Kernel, b: &Brep, base: &mut Brep, faces: &[FaceId]) 
 /// Whether the feature `faces` of `b` has no part in the opening of a shell that leaves `open`
 /// open: none of its faces is open, and none of them shares an edge with an open face (module
 /// docs).
-fn clear_of(b: &Brep, faces: &[FaceId], open: &[FaceId]) -> Result<bool> {
+pub(super) fn clear_of(b: &Brep, faces: &[FaceId], open: &[FaceId]) -> Result<bool> {
     if open.is_empty() {
         return Ok(true);
     }
@@ -990,6 +996,12 @@ pub fn shell_brep_with_walls(
         Err(e) => e,
         Ok(made) => return Ok((made, Vec::new())),
     };
+    // (solidcraft#42125) a boss over an edge whose hollow is a void of its own
+    if inward && !refused.is_unported_or_cancelled() {
+        if let Some(made) = shell_hollowing_bosses(k, b, options, open)? {
+            return Ok((made, Vec::new()));
+        }
+    }
     // (solidcraft#18284) a refusal where two crossing bosses' insets miss each other names
     // that cause and the wall the shell must stay under, in place of what the unmated edge
     // left (a body that is not a manifold solid, or an unbridged gap); the shell is refused
