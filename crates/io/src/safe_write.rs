@@ -6,7 +6,7 @@
 //! rename can replace it: a file saved with a backup is backed up first and then written in place
 //! ([`replace_in_place`]), and any other write is refused.
 
-use crate::design_lock::FileStamp;
+use crate::design_lock::{FileStamp, changed_since};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -278,11 +278,17 @@ fn set_path_permissions(p: &Path, perms: &fs::Permissions) -> std::io::Result<()
 // or deleting/truncating its existing target. ACL/read-only/other permanent
 // refusals still fail. No file lock is broken and no security setting is changed.
 fn replace_synced(source: &Path, destination: &Path) -> std::io::Result<()> {
+    replace_expected(source, destination, None)
+}
+
+/// [`replace_synced`], for a destination that must still be the file stamped `expected`. Asked
+/// before each attempt: the program Windows waits for may be the one writing the file.
+fn replace_expected(source: &Path, destination: &Path, expected: Option<&FileStamp>) -> std::io::Result<()> {
     // A read-only target is refused for good: fail at once rather than wait for it.
     let read_only = fs::metadata(destination).is_ok_and(|m| m.permissions().readonly());
     let windows = cfg!(windows);
-    rename_with_retry(|| fs::rename(source, destination), windows && !read_only, std::thread::sleep)
-        .map_err(|error| explain_refusal(error, windows, read_only))
+    let rename = || check_expected(destination, expected).and_then(|()| fs::rename(source, destination));
+    rename_with_retry(rename, windows && !read_only, std::thread::sleep).map_err(|error| explain_refusal(error, windows, read_only))
 }
 
 /// The waits between attempts at a rename Windows refuses: doubling from 1 ms, then 250 ms at a
@@ -342,7 +348,7 @@ fn rename_with_retry(
 /// modification time (the previous save's, where a copy has the time of this save), its owner
 /// and its permissions (a copy is given the same permissions), and until the target is replaced
 /// the two names share one file.
-fn link_backup(path: &Path) -> std::io::Result<bool> {
+fn link_backup(path: &Path, expected: Option<&FileStamp>) -> std::io::Result<bool> {
     #[cfg(test)]
     if tests::LINKS_REFUSED.with(std::cell::Cell::get) {
         return Ok(false);
@@ -355,7 +361,7 @@ fn link_backup(path: &Path) -> std::io::Result<bool> {
     if fs::hard_link(path, &bak_tmp).is_err() {
         return Ok(false);
     }
-    if let Err(e) = replace_synced(&bak_tmp, &backup_path(path)) {
+    if let Err(e) = check_expected(path, expected).and_then(|()| replace_synced(&bak_tmp, &backup_path(path))) {
         // Only the second name this call just made: the old file keeps its own.
         let _ = fs::remove_file(&bak_tmp);
         return Err(e);
@@ -526,7 +532,7 @@ const TORN: [u8; 8] = [0; 8];
 /// of the two whole; a write that fails puts the old content back. The file is opened first, so a
 /// save it refuses leaves the backup as it was, and no temporary file is made, as that might not go
 /// again either.
-fn replace_in_place(path: &Path, bytes: &[u8], stop: Option<Step>) -> std::io::Result<fs::File> {
+fn replace_in_place(path: &Path, bytes: &[u8], stop: Option<Step>, expected: Option<&FileStamp>) -> std::io::Result<fs::File> {
     // A program that shares neither writing nor deleting: say so, as for a refused rename.
     let held = |e: std::io::Error| if e.raw_os_error() == Some(32) { explain_refusal(e, true, false) } else { e };
     let mut opened = None;
@@ -535,6 +541,7 @@ fn replace_in_place(path: &Path, bytes: &[u8], stop: Option<Step>) -> std::io::R
     let Some(mut f) = opened else { return Err(std::io::ErrorKind::NotFound.into()) };
     let mut old = Vec::new();
     f.read_to_end(&mut old)?;
+    check_expected(path, expected)?;
     // The last moment Cancel stops it: nothing has changed yet.
     begin_commit()?;
     // A torn file never replaces the backup: that holds the last whole version.
@@ -592,8 +599,18 @@ fn overwrite(f: &mut fs::File, bytes: &[u8], report: bool) -> std::io::Result<()
     flush(f)
 }
 
-fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, written: impl FnOnce(&fs::File)) -> std::io::Result<()> {
+/// `expected`: the version the save may replace (`None`: any). It is checked before the backup is
+/// replaced, so a refused save leaves that as it was too, and again right before the file is.
+fn write_steps(
+    path: &Path,
+    bytes: &[u8],
+    backup: bool,
+    stop: Option<Step>,
+    expected: Option<&FileStamp>,
+    written: impl FnOnce(&fs::File),
+) -> std::io::Result<()> {
     if is_document_portal(path) {
+        check_expected(path, expected)?;
         return write_in_place(path, bytes, true).map(|file| written(&file));
     }
     let permissions = fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions());
@@ -607,7 +624,7 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
         if !backup {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, NOT_REPLACEABLE));
         }
-        return replace_in_place(path, bytes, stop).map(|file| written(&file));
+        return replace_in_place(path, bytes, stop, expected).map(|file| written(&file));
     }
     let tmp = temp_beside(path, "new");
     if let Err(e) =
@@ -626,7 +643,7 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
         let _ = fs::remove_file(&tmp);
         return Err(cancelled_error());
     }
-    let linked = if backup && path.is_file() { link_backup(path) } else { Ok(false) };
+    let linked = if backup && path.is_file() { link_backup(path, expected) } else { Ok(false) };
     let linked = match linked {
         Ok(linked) => linked,
         Err(e) => {
@@ -644,6 +661,7 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
             .map(drop)
             .and_then(|_| keep_permissions(&permissions, &bak_tmp))
             .and_then(|_| if cancelled() { Err(cancelled_error()) } else { Ok(()) })
+            .and_then(|_| check_expected(path, expected))
             .and_then(|_| replace_synced(&bak_tmp, &backup_path(path)));
         if let Err(e) = r {
             let _ = fs::remove_file(&bak_tmp);
@@ -660,7 +678,7 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
         let _ = fs::remove_file(&tmp);
         return Err(cancelled_error());
     }
-    if let Err(e) = replace_synced(&tmp, path) {
+    if let Err(e) = replace_expected(&tmp, path, expected) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -703,6 +721,25 @@ pub fn is_write_denied(error: &std::io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<WriteDenied>())
 }
 
+/// The file a design's save was about to replace is not the version the save expected. It travels
+/// inside an `io::Error`, as [`WriteDenied`] does.
+#[derive(Debug, thiserror::Error)]
+#[error("the file was changed by another program or computer while it was being saved")]
+struct ChangedOnDisk;
+
+/// Whether `error` is a save refused because the file is no longer the version it expected.
+pub fn is_changed_on_disk(error: &std::io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<ChangedOnDisk>())
+}
+
+/// Refuse to go on when `path` is no longer the file stamped `expected` (`None`: any file will do).
+fn check_expected(path: &Path, expected: Option<&FileStamp>) -> std::io::Result<()> {
+    match expected {
+        Some(known) if changed_since(&path.to_string_lossy(), known) => Err(std::io::Error::other(ChangedOnDisk)),
+        _ => Ok(()),
+    }
+}
+
 /// The bare "Permission denied (os error 13)" of a refused save becomes a [`WriteDenied`] naming
 /// the file. A refusal already explained (the Windows one) and any other error stay as they are.
 fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
@@ -719,7 +756,7 @@ fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
 /// crash reports) write through this without a [`crate::vfs::PathScope`]; a command writing a
 /// path it was given calls [`crate::vfs::check`] first, which judges where the link leads.
 pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<()> {
-    write_atomic_with(path, bytes, backup, |_| {})
+    write_atomic_with(path, bytes, backup, None, |_| {})
 }
 
 /// Whether `path` is a file marked read-only on disk: no write permission for anyone on Unix, the
@@ -730,13 +767,17 @@ pub fn is_read_only_on_disk(path: &Path) -> bool {
 
 /// Save a design with its backup. Capture the stamp of the file just written, before another
 /// writer can replace the destination. A browser design has no disk stamp.
-pub fn write_design_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<Option<FileStamp>> {
+///
+/// `expected`: the version of the file this save may replace. If something else wrote the file
+/// since, even while `bytes` were being made or written, nothing is replaced and the error is one
+/// [`is_changed_on_disk`] knows. `None` replaces whatever is there.
+pub fn write_design_atomic(path: &Path, bytes: &[u8], expected: Option<&FileStamp>) -> std::io::Result<Option<FileStamp>> {
     let mut stamp = None;
-    write_atomic_with(path, bytes, true, |file| stamp = FileStamp::from_file(file))?;
+    write_atomic_with(path, bytes, true, expected, |file| stamp = FileStamp::from_file(file))?;
     Ok(stamp.map(|s| s.with_bytes(bytes)))
 }
 
-fn write_atomic_with(path: &Path, bytes: &[u8], backup: bool, written: impl FnOnce(&fs::File)) -> std::io::Result<()> {
+fn write_atomic_with(path: &Path, bytes: &[u8], backup: bool, expected: Option<&FileStamp>, written: impl FnOnce(&fs::File)) -> std::io::Result<()> {
     // In the browser the host stores files (one write is already atomic there).
     if cfg!(target_arch = "wasm32") {
         let _ = backup;
@@ -745,7 +786,7 @@ fn write_atomic_with(path: &Path, bytes: &[u8], backup: bool, written: impl FnOn
     // A folder the active scope may only read is never written, by any writer (a plugin's
     // read-only grant); the caller's own check judges every other path.
     crate::vfs::check_not_read_only(&path.to_string_lossy())?;
-    atomic_write_path(path).and_then(|target| write_steps(&target, bytes, backup, None, written)).map_err(|e| explain_denied(e, path))
+    atomic_write_path(path).and_then(|target| write_steps(&target, bytes, backup, None, expected, written)).map_err(|e| explain_denied(e, path))
 }
 
 /// Write validated relative files into a folder. Every file is written through the atomic
@@ -1434,7 +1475,7 @@ mod tests {
             write_atomic(&p, b"two", true).unwrap();
             assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"two".to_vec(), b"one".to_vec()), "refused {refused}");
             for stop in [Step::TempWritten, Step::BackupWritten] {
-                write_steps(&p, b"three", true, Some(stop), |_| {}).unwrap();
+                write_steps(&p, b"three", true, Some(stop), None, |_| {}).unwrap();
                 assert_eq!(fs::read(&p).unwrap(), b"two", "{stop:?}, refused {refused}");
                 let bak = fs::read(backup_path(&p)).unwrap();
                 let want: &[u8] = if stop == Step::TempWritten { b"one" } else { b"two" };
@@ -1924,6 +1965,39 @@ mod tests {
         LINKS_REFUSED.with(|r| r.set(false));
     }
 
+    /// A design's file written by another program since `expected` was taken is not replaced, nor is
+    /// its backup, whichever way the backup is made and where the file is written in place.
+    #[test]
+    fn a_design_save_replaces_only_the_version_it_expects() {
+        for (links_refused, portal, delete_refused) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+            let d = fresh_dir("expected");
+            let path = d.join("a.sc");
+            write_design_atomic(&path, b"one", None).unwrap();
+            let known = write_design_atomic(&path, b"two", None).unwrap().unwrap();
+            fs::write(&path, b"theirs").unwrap();
+            LINKS_REFUSED.with(|r| r.set(links_refused));
+            SIMULATE_PORTAL.with(|p| p.set(portal));
+            DELETE_REFUSED.with(|r| r.set(delete_refused));
+            let refused = write_design_atomic(&path, b"mine", Some(&known));
+            let kept = (fs::read(&path).unwrap(), fs::read(backup_path(&path)).unwrap());
+            fs::remove_file(&path).unwrap();
+            let gone = write_design_atomic(&path, b"mine", Some(&known));
+            LINKS_REFUSED.with(|r| r.set(false));
+            SIMULATE_PORTAL.with(|p| p.set(false));
+            DELETE_REFUSED.with(|r| r.set(false));
+            assert!(is_changed_on_disk(&refused.unwrap_err()));
+            assert_eq!(
+                kept,
+                (b"theirs".to_vec(), b"one".to_vec()),
+                "links refused {links_refused}, portal {portal}, delete refused {delete_refused}"
+            );
+            gone.expect("a file that is gone is written again");
+            assert_eq!(fs::read(&path).unwrap(), b"mine");
+            assert!(stale_temps(&path).is_empty(), "no temporary file is left");
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
     /// A network share (SMB on macOS) refuses the drive flush `sync_all` asks for with "Operation
     /// not supported" (os error 45). The file is then flushed the plain way and the save goes on;
     /// any other failure still fails the save.
@@ -2039,7 +2113,7 @@ mod tests {
         let p = d.join("a.solidcraft");
         write_atomic(&p, b"old", true).unwrap();
         for stop in [Step::TempWritten, Step::BackupWritten, Step::Replaced] {
-            write_steps(&p, b"new content", true, Some(stop), |_| {}).unwrap();
+            write_steps(&p, b"new content", true, Some(stop), None, |_| {}).unwrap();
             let now = fs::read(&p).unwrap();
             assert!(now == b"old" || now == b"new content", "{stop:?}: {now:?}");
             if stop < Step::Replaced {
@@ -2373,13 +2447,13 @@ mod tests {
             // The first save finds no file, and makes it as everywhere.
             write_atomic(&p, b"one", true).unwrap();
             for (before, now) in [("one", "two, longer"), ("two, longer", "3"), ("3", "four")] {
-                let stamp = write_design_atomic(&p, now.as_bytes()).unwrap().unwrap();
+                let stamp = write_design_atomic(&p, now.as_bytes(), None).unwrap().unwrap();
                 assert_eq!(fs::read(&p).unwrap(), now.as_bytes());
                 assert_eq!(fs::read(backup_path(&p)).unwrap(), before.as_bytes(), "the backup of {now}");
                 assert!(!crate::design_lock::changed_since(&p.to_string_lossy(), &stamp), "{now}: the stamp is the saved file's");
             }
             // Stopped after the backup: both hold the last version, whole.
-            write_steps(&p, b"five", true, Some(Step::BackupWritten), |_| {}).unwrap();
+            write_steps(&p, b"five", true, Some(Step::BackupWritten), None, |_| {}).unwrap();
             assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"four".to_vec(), b"four".to_vec()));
         });
         assert!(stale_temps(&p).is_empty());
@@ -2841,7 +2915,7 @@ mod rename_retry_tests {
         let denied = |r: std::io::Result<()>| matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && e.to_string().contains("needs write access to"));
         crate::vfs::scoped(Some(scope), || {
             assert!(denied(write_atomic(&ro.join("kept.sc"), b"lost", true)), "replace");
-            assert!(denied(write_design_atomic(&ro.join("new.sc"), b"x").map(drop)), "save a design");
+            assert!(denied(write_design_atomic(&ro.join("new.sc"), b"x", None).map(drop)), "save a design");
             assert!(denied(create_atomic(&ro.join("created.sc"), b"x")), "create");
             assert!(denied(write_atomic_no_follow(&ro.join("beside.json"), b"x")), "small file beside");
             assert!(denied(move_no_replace(&rw.join("missing"), &ro.join("moved.sc"))), "move in");
