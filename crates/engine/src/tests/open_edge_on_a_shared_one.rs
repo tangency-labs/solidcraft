@@ -61,8 +61,7 @@ fn sheet_area(s: &mut Session, body: &str, order: &str) -> f64 {
 }
 
 /// A side of a T-spline sheet can start on a wall's open edge. Picked where that edge lies on the
-/// one two other walls share, it takes the first of the two in the body, as in 0.73.0, and that edge can
-/// be given another order at the point it was picked at.
+/// one two other walls share, it takes the first of the two in the body, as in 0.73.0.
 #[test]
 fn a_tspline_side_takes_the_first_edge_on_the_line() {
     for last in [["A", "D"], ["D", "A"]] {
@@ -72,9 +71,20 @@ fn a_tspline_side_takes_the_first_edge_on_the_line() {
             let area = sheet_area(&mut s, last[0], order);
             sheet(&mut s, [0, 0, 10], order);
             is(&mut s, "Body1", "area_mm2", area, &format!("stitched {last:?}, {order}"));
-            run(&mut s, "surface.tspline.edge_order", json!({"feature": "Sheet", "side": "t0", "edge": [0, 0, 10], "order": "g0"}));
-            is(&mut s, "Body1", "area_mm2", 499.258_603_140_6, &format!("stitched {last:?}, {order}, its edge at Touch"));
         }
+    }
+}
+
+/// The edge a side took on the line can be given another order at the point it was picked at: set
+/// from Tangent to Touch, the sheet has the area of one that only touches, as in 0.73.0.
+#[test]
+fn an_edge_on_the_line_gets_an_order_of_its_own_where_it_was_picked() {
+    for last in [["A", "D"], ["D", "A"]] {
+        let mut s = Session::default();
+        star(&mut s, last);
+        sheet(&mut s, [0, 0, 10], "g1");
+        run(&mut s, "surface.tspline.edge_order", json!({"feature": "Sheet", "side": "t0", "edge": [0, 0, 10], "order": "g0"}));
+        is(&mut s, "Body1", "area_mm2", 499.258_603_140_6, &format!("stitched {last:?}"));
     }
 }
 
