@@ -779,12 +779,11 @@ pub(super) fn find(
         let joined = find_as(k, si, curves, &mut DropPointCaches::default(), true);
         pieces.join(match (&found, joined) {
             (_, Err(e)) if e.is_cancelled() => return Err(e),
-            // (this only asks, and what the mode found stands)
-            (_, Err(_)) => false,
+            // (this only asks: after a failure what the mode found stands)
+            (_, Err(_)) | (Found::Nothing | Found::Lost(_), Ok(Found::Nothing)) => false,
             (Found::Arc(a, _), Ok(Found::Arc(b, _))) => {
                 a.len() != b.len() || a.iter().zip(&b).any(|(a, b)| a.crv_pos() != b.crv_pos())
             }
-            (Found::Nothing | Found::Lost(_), Ok(Found::Nothing)) => false,
             _ => true,
         });
     }
@@ -1159,6 +1158,7 @@ fn arc_traced(
 }
 
 /// What lies by an end of a trace.
+#[allow(clippy::large_enum_variant)] // one made per end of a trace, never stored
 enum NearTip {
     /// No tip the end can be moved to.
     Nothing,
