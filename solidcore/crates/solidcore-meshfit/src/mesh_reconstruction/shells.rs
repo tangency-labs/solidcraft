@@ -242,7 +242,7 @@ fn loses_a_shell(positions: &[Vec3], folded: &[[u32; 3]]) -> bool {
         positions: positions.to_vec(),
         triangles: same.kept,
     };
-    let Some(shells) = shells_of(&mesh, Across::Nothing) else {
+    let Some(shells) = shells_of(&mesh, Across::Nothing, Rounding::Single) else {
         return false;
     };
     shells.iter().any(|(shell, closed)| {
@@ -479,12 +479,12 @@ fn flat(mesh: &TriMesh, shell: &[usize]) -> bool {
     let Some(&[from, ..]) = corners.first() else {
         return true;
     };
-    let (mut six, mut twice) = (0., 0.);
+    let (mut six, mut twice) = (0f64, 0f64);
     for facet in &corners {
         let &[a, b, c] = facet;
         let (a, b, c) = (a - from, b - from, c - from);
         six += a.dot(b.cross(c));
-        twice += (b - a).cross(c - a).len() * Rounding::Text.of(facet);
+        twice += (b - a).cross(c - a).length() * Rounding::Text.of(facet);
     }
     let size = mesh_size(&corners.concat());
     six.abs() / 6. <= (twice / 2.).max(1e-9 * size * size * size)
@@ -529,7 +529,7 @@ fn paired(
         let at = |i: u32| mesh.positions.get(i as usize).copied();
         let (start, end) = (at(from)?, at(to)?);
         let along = normalize(end - start)?;
-        let length = (end - start).len();
+        let length = (end - start).length();
         // which way a facet lies from the side, square to it, and how far the rounding of its
         // corners may have turned it: its third corner's, and the side's own carried on to there
         let lies = |facet: usize| {
@@ -539,7 +539,7 @@ fn paired(
             let square = to_it - along * to_it.dot(along);
             let share = to_it.dot(along) / length;
             let moved = rounding.of(&corners_of(mesh, facet)?);
-            let turned = moved * (1. + share.abs() + (1. - share).abs()) / square.len();
+            let turned = moved * (1. + share.abs() + (1. - share).abs()) / square.length();
             let turned = if turned < MOST_TURNED {
                 turned.max(ON_EACH_OTHER)
             } else {
