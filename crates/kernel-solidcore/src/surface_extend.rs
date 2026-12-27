@@ -117,8 +117,9 @@ const FIRST_ROOM: f64 = 1.25;
 const FIRST_REACH: f64 = 0.1;
 /// The same up to a point or a vertex ([`Crossed::Kept`]), whose plane always lies past the edge: the
 /// distance to it says how long the extension must be, whatever the body's size. A tenth of a sheet
-/// 100 high is more than a turn and a half round a radius of 1.
-const FIRST_REACH_KEPT: f64 = 1e-3;
+/// 100 high is more than a turn and a half round a radius of 1. Only as long as the kernel builds a
+/// curvature extension at all, and more than twice the gap [`over_itself`] asks for ([`first_reach`]).
+const FIRST_REACH_KEPT: f64 = 1e-4;
 /// How near the longest length the kernel names before a full turn an extension up to a target counts
 /// as closed on the sheet it grew from ([`up_to`]): as a part of that length, and at the least four
 /// times the tolerance a far edge is told by ([`far_tolerance`]). Nearer than that its far edge is not
@@ -128,7 +129,9 @@ const CLOSING: f64 = 1e-3;
 /// Where along its far edge an extension is asked whether it lies over the sheet it grew from
 /// ([`over_itself`]), as fractions of the edge: its middle, and both ways to just short of its ends,
 /// one of which gets there first where the edge runs aslant. The ends themselves may lie on the
-/// face's other edges by right: a slot's floor grows up along its walls.
+/// face's other edges by right: a slot's floor grows up along its walls. Points of it, not all of it: an
+/// edge that lay on the sheet only between them would be taken as clear of it. On a cylinder or a cone it
+/// is a whole ruling, and lies on the sheet all along or not at all.
 const ALONG_FAR_EDGE: [f64; 5] = [1.0 / 64.0, 0.25, 0.5, 0.75, 63.0 / 64.0];
 
 /// What an extension up to a target makes of the sheet as it was drawn, where the target crosses
@@ -2026,10 +2029,19 @@ fn toward_body(target: &Body) -> Option<Toward> {
     Some(Toward::Box { lo, hi })
 }
 
+/// The shortest first length of an extension of `body` up to a target, in body sizes ([`first_length`]):
+/// with the sheet [`Crossed::Kept`], at the least twice as far as its far edge must be from the sheet.
+fn first_reach(body: &Body, crossed: Crossed) -> f64 {
+    match crossed {
+        Crossed::Cut => FIRST_REACH,
+        Crossed::Kept => FIRST_REACH_KEPT.max(2.0 * on_tolerance(body, body) / body.size().max(1e-6)),
+    }
+}
+
 /// The first length of an extension of `body`'s edges `edges` (of `r`) up to a target at
 /// `toward`, held under `longest`: [`FIRST_ROOM`] times the least length that can reach it from
 /// the edges' middles ([`solidcore_ops::measure::reach_to`]: a path on a surface is never shorter
-/// than the straight distance), at least `shortest` body sizes ([`FIRST_REACH`]); `longest` with nothing to
+/// than the straight distance), at least `shortest` body sizes ([`first_reach`]); `longest` with nothing to
 /// measure to. The search goes on from it either way ([`searched`]): it only saves building an
 /// extension many times longer than the target needs, which a curved surface may not carry
 /// (round past a full turn, past a pole) or SMLib's check refuse (#32273). Only a saving: with
@@ -2084,8 +2096,12 @@ fn was_stopped(_e: &KernelError) -> bool {
 /// length whose far edge lies on the face it grew from ([`over_itself`]) is too long just the same. Its
 /// pieces past the start could not be told from the sheet's own. The search starts from the distance to
 /// the target, not from the body's size ([`FIRST_REACH_KEPT`]), and only a length that did not get there
-/// is lengthened. So an extension is not first built right round past the whole sheet, where its far edge
-/// would lie on nothing; one that ever is, is refused where its pieces are named ([`held_once`]).
+/// is lengthened. So no extension is built right round past the whole sheet, where its far edge would lie
+/// on nothing: round a circle or an ellipse the plane through a point is met within half a turn or never,
+/// the first length is at most a quarter longer than the way there, and one after a miss at most twice it.
+/// Where the plane is never met, or only by the wide end of a cone, or another picked edge lies farther
+/// from it, the kernel ends it: it names a full turn for a natural extension, and measures no curvature
+/// extension that long.
 ///
 /// Nor is a cut that keeps part of the far edge taken at any length ([`far_stands`]): the plane through a
 /// point is never narrower than the extension, so there the extension never ends at it. Where some of the
@@ -2094,7 +2110,7 @@ fn was_stopped(_e: &KernelError) -> bool {
 /// reason (a pole, an apex, a length that can't be measured) might have got there: the kernel's reason is given.
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode, crossed: Crossed) -> Result<Body> {
     let longest = body.size().max(1e-6) * REACH;
-    let shortest = if crossed == Crossed::Kept { FIRST_REACH_KEPT } else { FIRST_REACH };
+    let shortest = first_reach(body, crossed);
     let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_tool(tool), shortest, longest);
     // the cut's first refusal (the target misses the extension), said where no length reaches it
     let mut missed = None;
@@ -2119,7 +2135,7 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
         })?;
         let far = if crossed == Crossed::Kept { far_points(body, &long, &grown)? } else { Vec::new() };
         let on = on_tolerance(body, &long);
-        if over_itself(body, &far, on)? {
+        if over_itself(body, &far, on, length)? {
             return Err(Refusal::TooFar { at: None, distance: length, why: ExtendRefusal::OverATurn, largest: None });
         }
         let cut = match cut_back(body, &long, &grown, tool, crossed) {
@@ -2233,13 +2249,9 @@ fn cut_back(body: &Body, long: &Body, grown: &[usize], tool: &SplitTool, crossed
     for &f in cut.iter().filter(|f| parts.iter().all(|(g, _)| g != *f)) {
         let was = origin.get(f).copied().ok_or_else(|| failed("cut back", format!("face {f} comes from no face")))?;
         let inside = points.get(was).copied().ok_or_else(|| failed("cut back", format!("face {was} has no point inside")))?;
-        if crossed == Crossed::Kept {
-            held_once(&split, &map, f, inside, on_tolerance(body, long))?;
-        }
         want(piece_holding(&split, &map, f, inside, reach)?);
     }
     for &(f, p) in &parts {
-        held_once(&split, &map, f, p, on_tolerance(body, long))?;
         want(piece_holding(&split, &map, f, p, reach)?);
     }
     let kept: Vec<bool> = region.iter().map(|r| wanted.get(*r).copied().unwrap_or(false)).collect();
@@ -2283,32 +2295,33 @@ struct FarPoint {
     face: usize,
     was: usize,
     p: Vec3,
+    /// Whether it is the edge's middle, where the extension's length is measured.
+    middle: bool,
 }
 
 /// Points along the far edges of `long`, `body` with its faces `grown` continued: the free edges of a
-/// grown face neither end of which `body` had, each at [`ALONG_FAR_EDGE`].
+/// grown face neither end of which `body` had, each at [`ALONG_FAR_EDGE`]. A corner `body` had is the one
+/// corner of `long` nearest it, so a far edge that comes to lie on the sheet's own start is still one.
 fn far_points(body: &Body, long: &Body, grown: &[usize]) -> Result<Vec<FarPoint>> {
     let (r, tol) = (long.record(), on_tolerance(body, long));
-    let had = |v: u32| {
-        r.vertices.get(v as usize).is_some_and(|v| {
-            let p = Vec3::new(v.point[0], v.point[1], v.point[2]);
-            body.record().vertices.iter().any(|w| (Vec3::new(w.point[0], w.point[1], w.point[2]) - p).len() <= tol)
-        })
-    };
+    let corners = |b: &brep::Brep| b.vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect::<Vec<_>>();
+    let now = corners(r);
+    let nearest = |w: &Vec3| now.iter().enumerate().map(|(v, p)| (v, (*p - *w).len())).min_by(|a, b| a.1.total_cmp(&b.1));
+    let had: BTreeSet<usize> = corners(body.record()).iter().filter_map(nearest).filter(|(_, d)| *d <= tol).map(|(v, _)| v).collect();
     let mut out = Vec::new();
     for (face, (f, was)) in r.faces.iter().zip(face_origins(long)?).enumerate().filter(|(_, (_, was))| grown.contains(was)) {
         for l in &f.loops {
             let brep::Loop::Edges { edges } = l else { continue };
             for u in edges {
                 let edge = record_edge(r, u.edge as usize)?;
-                if edge.uses.len() != 1 || edge.vertices.iter().any(|v| had(*v)) {
+                if edge.uses.len() != 1 || edge.vertices.iter().any(|v| had.contains(&(*v as usize))) {
                     continue;
                 }
                 let curve = ExactCurve::read(edge.parameters()).map_err(|err| failed("far edge", format!("edge {}'s curve: {err}", u.edge)))?;
                 for fraction in ALONG_FAR_EDGE {
                     let (p, _) =
                         curve.at(edge.interval, fraction).ok_or_else(|| failed("far edge", format!("edge {} has no point there", u.edge)))?;
-                    out.push(FarPoint { face, was, p });
+                    out.push(FarPoint { face, was, p, middle: fraction == 0.5 });
                 }
             }
         }
@@ -2316,11 +2329,16 @@ fn far_points(body: &Body, long: &Body, grown: &[usize]) -> Result<Vec<FarPoint>
     Ok(out)
 }
 
-/// Whether an extension of `body` with the far points `far` has run round onto the sheet it grew from:
-/// one of them lies within `tol` of the face it comes from, as that was. Only that face counts:
-/// another sheet or another face it runs over may be the very one it goes up to.
-fn over_itself(body: &Body, far: &[FarPoint], tol: f64) -> Result<bool> {
+/// Whether an extension of `body`, `length` long, with the far points `far` has run round onto the sheet
+/// it grew from, or as good as closed on it: one of them lies within `tol` of the face it comes from, as
+/// that was, or its middle within the gap a natural extension must leave ([`CLOSING`]): nearer than that
+/// the kernel can't always cut it. The gap is asked at the middle only, as near the tip of a cone a far
+/// edge is no farther from the edge it grew from. Only that face counts: another sheet or another face it
+/// runs over may be the very one it goes up to.
+fn over_itself(body: &Body, far: &[FarPoint], tol: f64, length: f64) -> Result<bool> {
+    let gap = tol.max(4.0 * far_tolerance(body.size(), length));
     for q in far {
+        let tol = if q.middle { gap } else { tol };
         if body.faces_within(q.p, tol)?.iter().any(|(g, _)| *g == q.was) {
             return Ok(true);
         }
@@ -2395,17 +2413,6 @@ fn piece_holding(split: &Body, map: &[usize], f: usize, p: Vec3, reach: f64) -> 
     near.min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(piece, _)| piece)
         .ok_or_else(|| failed("cut back", format!("no piece of face {f} holds a point inside it as it was")))
-}
-
-/// Refuses to name a piece of face `f` by `p`, a point inside that face as it was, where two of its
-/// pieces hold it within `tol`: the extension runs over the sheet there, and nothing tells the sheet
-/// from what was added to it.
-fn held_once(split: &Body, map: &[usize], f: usize, p: Vec3, tol: f64) -> Result<()> {
-    let holding = split.faces_within(p, tol)?.into_iter().filter(|(piece, _)| map.get(*piece) == Some(&f)).count();
-    if holding > 1 {
-        return Err(failed("cut back", format!("the extension of face {f} runs over that face as it was")));
-    }
-    Ok(())
 }
 
 /// Of the faces `cut` of an extension of `body` (`origin` naming the face of `body` each is), those

@@ -594,6 +594,21 @@ mod tests {
         }
     }
 
+    /// That C with a long lip that ends 0.0001 or 0.0003 past the plane x = 25, about as near as the points of
+    /// a face are told apart. The sliver past the plane is the sheet's own and stays: 20 x (25 + 10 + 25.0001) =
+    /// 1200.002, and 1200.006.
+    #[test]
+    fn a_lip_that_ends_level_with_the_point_stays_whole() {
+        for past in [1e-4, 3e-4] {
+            let c = walls(&[&[(20.0, 0.0), (0.0, 0.0), (0.0, 10.0), (25.0 + past, 10.0)]]);
+            for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+                let out = up_to(&c, &[Vec3::new(20.0, 0.0, 10.0)], Vec3::new(25.0, 0.0, 10.0), mode, 0.0);
+                let out = out.unwrap_or_else(|e| panic!("{past}, {mode:?}: {e}"));
+                assert!(rel(area(&out), 1200.0 + 20.0 * past) < 1e-9, "{past}, {mode:?}: {}", area(&out));
+            }
+        }
+    }
+
     /// That C with a long lip of 40, and in the same body a sheet facing the short lip, in its plane,
     /// from x = 22 to `end`. The lip goes up to x = 22, where the facing sheet starts: 20 x (22 + 10 + 40) =
     /// 1440 and the facing sheet, whole. What is cut off the lip lay on the facing sheet, wholly
@@ -786,6 +801,31 @@ mod tests {
         for mode in [ExtendMode::Natural, ExtendMode::Curvature] {
             let out = up_to(&round(350.0), &[on_round(350.0, 5.0)], on_round(365.0, 5.0), mode, 0.0);
             refused(out, "a full turn", &format!("350 + 15, {mode:?}"));
+        }
+    }
+
+    /// 350° up to its own start edge, 10° further, or 0.0005° and 0.001° past it (0.00009 and 0.00017): a
+    /// far edge that lies on the start is on the sheet, though its corners are where the sheet's own are.
+    #[test]
+    fn an_extension_up_to_the_sheets_own_start_is_refused() {
+        for to in [360.0, 360.0005, 360.001] {
+            for mode in [ExtendMode::Natural, ExtendMode::Curvature] {
+                let out = up_to(&round(350.0), &[on_round(350.0, 5.0)], on_round(to, 5.0), mode, 0.0);
+                refused(out, "a full turn", &format!("350 to {to}, {mode:?}"));
+            }
+        }
+    }
+
+    /// A quarter round a radius of 1, 10000 high, up to 5° further: 10000 x 95° in radians. The first length
+    /// is a ten-thousandth of the sheet's size, 57° here; a thousandth is more than the kernel builds.
+    #[test]
+    fn a_very_tall_narrow_sheet_is_extended() {
+        let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 1.0, start: 0.0, sweep: 90f64.to_radians() };
+        let s = crate::extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 10_000.0).unwrap();
+        let on = |deg: f64| Vec3::new(deg.to_radians().det_cos(), deg.to_radians().det_sin(), 5000.0);
+        for mode in [ExtendMode::Natural, ExtendMode::Curvature] {
+            let out = up_to(&s, &[on(90.0)], on(95.0), mode, 0.0).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            assert!(rel(area(&out), 10_000.0 * 95f64.to_radians()) < 1e-6, "{mode:?}: {}", area(&out));
         }
     }
 
