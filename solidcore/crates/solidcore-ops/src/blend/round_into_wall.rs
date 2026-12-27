@@ -64,6 +64,8 @@
 //! solid (the part within a box round its foot, less the ball) is cut from the part, and carried
 //! on by moving its faces on the sphere into the ball ([`crate::offset::offset_faces`]).
 
+use solidcore::blend::blend_refusal::chain_continuation;
+use solidcore::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
 use solidcore::blend::round_into_wall::{
     any_on_an_edge, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
     plan_on_spheres, run_no_further, sphere_faces, turns, SphereWall, WallColumn, WallPiece,
@@ -238,7 +240,7 @@ fn blend_through(
     steps: Steps<'_>,
     columns: Option<&[WallColumn]>,
 ) -> Result<Through> {
-    let find = || find_again(on, snapshot, set, tolerance, steps.ends, columns);
+    let find = || find_again(on, snapshot, set, tolerance, steps, columns);
     let Some(mut found) = find()? else {
         return Ok(Through::Refused);
     };
@@ -311,18 +313,22 @@ fn blend_through(
         found = again;
     }
     let every: Vec<usize> = found.at.iter().chain(&found.missed).copied().collect();
-    if let (Some(ends), Some(columns)) = (steps.ends, columns) {
-        let stops = with_body("blend_into_walls", on, |_, b| {
-            let native = b.edge_list();
-            let every: Vec<EdgeId> = every
-                .iter()
-                .filter_map(|&i| native.get(i).copied())
-                .collect();
-            Ok(Ok::<_, Error>(run_no_further(b, &every, columns, ends)?))
-        })??;
-        if !stops {
-            return Ok(Through::Refused);
-        }
+    let stops = with_body("blend_into_walls", on, |k, b| {
+        let native = b.edge_list();
+        let every: Vec<EdgeId> = every
+            .iter()
+            .filter_map(|&i| native.get(i).copied())
+            .collect();
+        let stops = match (steps.ends, columns) {
+            (Some(ends), Some(columns)) => run_no_further(b, &every, columns, ends)?,
+            _ => true,
+        };
+        let runs_on =
+            steps.square_only && chain_continuation(k, b, &every, BAND_CHAIN_TANGENCY)?.is_some();
+        Ok(Ok::<_, Error>(stops && !runs_on))
+    })??;
+    if !stops {
+        return Ok(Through::Refused);
     }
     match blend_edges(on, &every, blend, steps)? {
         Through::Made if sharp(on)? => Ok(Through::Refused),
@@ -337,7 +343,7 @@ fn find_again(
     snapshot: &Body,
     set: &Set,
     tolerance: f64,
-    ends: Option<&[Vec3]>,
+    steps: Steps<'_>,
     columns: Option<&[WallColumn]>,
 ) -> Result<Option<Found>> {
     let samples = with_body("blend_into_walls", on, |k, b| {
@@ -378,10 +384,13 @@ fn find_again(
         // (an open run of square walls) an edge found that runs on past the picked edges'
         // ends, but not within the columns, is joined to an edge not picked where the walls
         // between them were taken away (the next window's), whose blend would stay
-        let stops = match (ends, columns) {
+        let stops = match (steps.ends, columns) {
             (Some(ends), Some(columns)) => run_no_further(b, &found, columns, ends)?,
             _ => true,
         };
+        let runs_on =
+            steps.square_only && chain_continuation(k, b, &found, BAND_CHAIN_TANGENCY)?.is_some();
+        let stops = stops && !runs_on;
         let missed = pieces
             .iter()
             .enumerate()
@@ -461,8 +470,10 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
 /// walls square to the face on feet that close into loops stands. `split`: the End split along
 /// a notch's line the blends are built with ([`SplitEnds`]). `square_runs`: the last answer to
 /// the refusal, with the open runs of walls all square to the face planned too; `None` where
-/// none is planned (the build without them was tried first). `pieces`: which edges are blended
-/// where the cut parts a picked one ([`Pieces`]).
+/// none is planned (the build without them was tried first). `square_only`: with those runs
+/// alone, for a blend refused beside such a wall and not as running into one: the part's other
+/// walls, on which it may end, stay. `pieces`: which
+/// edges are blended where the cut parts a picked one ([`Pieces`]).
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -477,6 +488,7 @@ pub(super) fn blend_into_walls(
     no_room: bool,
     split: SplitEnds,
     square_runs: bool,
+    square_only: bool,
     pieces: Pieces<'_>,
 ) -> Result<Option<IntoWalls>> {
     let Some(&size) = each.first() else {
@@ -509,7 +521,10 @@ pub(super) fn blend_into_walls(
                 return Ok(Ok(None));
             }
         }
-        let columns = plan(k, b, &picked, size, square_runs)?;
+        let mut columns = plan(k, b, &picked, size, square_runs)?;
+        if square_only {
+            columns.retain(|c| !c.half_spaces.is_empty() && !c.leans());
+        }
         // walls on a sphere: a round's only, and not where there was no room on a flat face. Not
         // in the last answer either: the call before it tried them
         let spheres = if kind == Blend::Round && !no_room && !square_runs {
@@ -607,6 +622,7 @@ pub(super) fn blend_into_walls(
         size,
         options,
         split,
+        square_only,
         pieces,
     };
     // (#36232) with walls on a sphere alone the flat faces' columns are not tried
@@ -811,6 +827,11 @@ struct Steps<'a> {
     options: BlendOptions,
     /// The End split along a notch's line ([`SplitEnds`]).
     split: SplitEnds,
+    /// With the open runs of square walls alone ([`blend_into_walls`]): the blend must end by
+    /// itself without the walls. Not built where its edge runs on smoothly there (it would be
+    /// capped square to the edge, not on the walls) or it cuts the material under them. No foot
+    /// is left open on a cylinder then, so one blend holds every picked edge ([`turns`]).
+    square_only: bool,
     /// Which edges are blended where the cut parts a picked one.
     pieces: Pieces<'a>,
 }
@@ -894,7 +915,7 @@ fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body,
 /// the edges at `second` on that. `None` where a sweep or a boolean gives nothing, a wall on a
 /// sphere is not carried on, the edges are not found again, a blend is refused, or an edge of
 /// a first blend runs on past [`Steps::ends`], the picked edges' end points
-/// ([`run_no_further`]; not asked where `None`).
+/// ([`run_no_further`]; not asked where `None`), or where [`Steps::square_only`] says.
 ///
 /// # Errors
 /// Those of the sweeps, the booleans and the blends, and the check of the body built
@@ -908,7 +929,10 @@ fn build(
     steps: Steps<'_>,
 ) -> Result<Option<Built>> {
     let Steps {
-        expect, options, ..
+        expect,
+        options,
+        square_only,
+        ..
     } = steps;
     #[cfg(test)]
     if FAIL_OPEN_RUNS.with(std::cell::Cell::get) && columns.iter().any(WallColumn::open) {
@@ -923,6 +947,8 @@ fn build(
     // what the part has within each column above the face
     let mut without = snapshot.copy()?;
     let mut back = Vec::new();
+    // the material under the walls, which the blend must leave whole (`square_only`)
+    let mut whole = Vec::new();
     // (T-7242) the pieces of the leaning walls' columns, joined to one another as they come
     // (small bodies) and joined to the part once at the end: one boolean with the whole part
     // in place of one per piece
@@ -1022,6 +1048,9 @@ fn build(
         }
         if let Some(over) = crate::boolean::boolean(snapshot.copy()?, above, BooleanOp::Intersect)?
         {
+            if square_only {
+                whole.push(over.copy()?);
+            }
             if column.half_spaces.is_empty() {
                 back.push(over);
             } else {
@@ -1088,6 +1117,11 @@ fn build(
                 return Ok(Some(Built::TooLarge { at, why }));
             }
             Through::TooLarge { .. } | Through::Refused => return Ok(None),
+        }
+    }
+    for under in whole {
+        if crate::boolean::boolean(under, without.copy()?, BooleanOp::Subtract)?.is_some() {
+            return Ok(None);
         }
     }
     // the part's material within each column given back
