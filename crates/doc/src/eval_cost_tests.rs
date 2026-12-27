@@ -23333,7 +23333,8 @@ fn features_made_together_late_in_a_timeline_name_as_in_turn() {
     for f in drilled_plate(12, |_, kind| kind).features {
         doc.add_feature(f.kind, None).unwrap();
     }
-    let plate = doc.features[first].body_names[0].clone();
+    let plate = "Plate".to_owned();
+    doc.features[first].body_names = vec![plate.clone()];
     for f in &mut doc.features[first + 1..] {
         f.participants = vec![plate.clone()];
     }

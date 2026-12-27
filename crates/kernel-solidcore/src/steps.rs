@@ -626,8 +626,8 @@ mod tests {
         for (k, (tool, op)) in tools.iter().enumerate() {
             let next = crate::boolean(&body, tool, *op).unwrap().unwrap();
             assert_eq!(left[k].size().to_bits(), next.size().to_bits(), "step {k}");
-            assert_eq!(left[k].face_sources(), next.face_sources());
             assert!(left[k].retained_bytes() > 0 && (k + 1 == tools.len() || unread(&left[k])), "nothing above reads it");
+            assert_eq!(left[k].face_sources(), next.face_sources());
             assert!(ahead.step_history(k).as_deref() == next.history(), "step {k}");
             assert!(left[k].record() == next.record(), "step {k}");
             assert_eq!(ahead.history(k + 1).unwrap().operands, k + 2);
