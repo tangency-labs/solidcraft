@@ -630,13 +630,12 @@ pub fn outline_supports(
         return outline_in_section(k, target, filleted, faces, offsets, tangency_tol_rad);
     }
     // cut by a curved face the round is not built on the outline: past a rim it stays there.
-    // Read only to be told, so what cannot be read changes nothing
-    Ok(
-        match outline_in_section(k, target, filleted, faces, offsets, tangency_tol_rad) {
-            Ok(RoundEnd::OnOutline(_) | RoundEnd::PastRim) => RoundEnd::PastRim,
-            Ok(RoundEnd::WithinRims) | Err(_) => RoundEnd::WithinRims,
-        },
-    )
+    // Read only to be told, so what cannot be read changes nothing; a stop is passed on
+    match outline_in_section(k, target, filleted, faces, offsets, tangency_tol_rad) {
+        Ok(RoundEnd::OnOutline(_) | RoundEnd::PastRim) => Ok(RoundEnd::PastRim),
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(RoundEnd::WithinRims) | Err(_) => Ok(RoundEnd::WithinRims),
+    }
 }
 
 /// Whether the round's ends are cut by planes, as the cliff overflow's are (WR-631): every
