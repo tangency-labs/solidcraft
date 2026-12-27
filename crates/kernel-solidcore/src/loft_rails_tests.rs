@@ -1588,7 +1588,7 @@ fn flat_space_region_is_a_loft_section_in_its_own_plane() {
         joins.extend(these);
         sections.push((plane, region));
     }
-    let b = loft_regions_shaped(&sections, &joins, &LoftShape::default()).unwrap();
+    let (b, _) = loft_regions_shaped(&sections, &joins, &LoftShape::default()).unwrap();
     let m = measure(&b).unwrap();
     let want = 30.0 * (400.0 - 25.0 * PI);
     assert!(close(m.volume, want, 1e-6), "volume {} vs {want}", m.volume);

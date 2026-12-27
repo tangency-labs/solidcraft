@@ -14265,7 +14265,8 @@ fn a_closed_loft_through_level_squares_is_a_ring_that_can_be_cut() {
 /// axis, with a groove 15 deep, open outwards, its floor 10, 0.5, 0.5 and 0.5 mm wide at the four
 /// sections: the smooth curve through those widths falls to −0.556 on both sides of the third section
 /// (solidcore-ops' test of the same ring derives it). And one level square at three heights, whose
-/// wall comes back down on itself.
+/// wall comes back down on itself. The ring made again says so in the feature's warning, as a solid
+/// and as a surface; the ring of level squares, which keeps its curvature, says nothing.
 #[test]
 fn a_closed_loft_whose_walls_cross_is_made_again_or_refused_in_the_open_lofts_words() {
     let mut s = Session::default();
@@ -14287,7 +14288,17 @@ fn a_closed_loft_whose_walls_cross_is_made_again_or_refused_in_the_open_lofts_wo
         assert!(e.contains("loft walls cross between sections: widen the narrow section"), "closed {closed}: {e}");
         assert_eq!(s.doc.features.len(), features, "closed {closed}: nothing added");
     }
+    let warned = |s: &Session| s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    run(&mut s, "surface.loft", json!({"sections": groove, "closed": true}));
+    assert!(warned(&s).contains("smooth to the tangent at every section"), "{}", warned(&s));
     run(&mut s, "solid.loft", json!({"sections": groove, "closed": true, "body_name": "Open"}));
+    assert!(warned(&s).contains("smooth to the tangent at every section"), "{}", warned(&s));
+    for k in 0..4 {
+        upright_outline(&mut s, &format!("E{k}"), 50.0, 90.0 * f64::from(k), &[[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]]);
+    }
+    let even: Vec<_> = (0..4).map(|k| json!({"sketch": format!("E{k}")})).collect();
+    run(&mut s, "solid.loft", json!({"sections": even, "closed": true, "operation": "new_body"}));
+    assert_eq!(warned(&s), "");
     let st = s.model.state();
     let body = &st.body("Open").unwrap().body;
     assert!(body.validity().is_empty(), "{:?}", body.validity());

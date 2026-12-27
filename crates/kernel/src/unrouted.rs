@@ -36,7 +36,7 @@ pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64;
 
 /// [`solidcraft_kernel_solidcore::loft_regions_shaped`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
-pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
+pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<(Body, Option<crate::LoftNote>)> {
     let _ = which(OpKind::Loft);
     solidcraft_kernel_solidcore::loft_regions_shaped(sections, joins, shape)
 }
@@ -64,7 +64,7 @@ pub fn loft_sheet_shaped(
     fit: crate::RailFit,
     faced: bool,
     shape: &LoftShape,
-) -> Result<Body> {
+) -> Result<(Body, Option<crate::LoftNote>)> {
     let _ = which(OpKind::Loft);
     solidcraft_kernel_solidcore::loft_sheet_shaped(sections, joins, rails, fit, faced, shape)
 }

@@ -2001,11 +2001,12 @@ pub fn loft_end_frames(_sections: &[(Plane, Loop2)], _joins: &[bool], _shape: &L
 }
 
 /// `loft_regions_joined` with its shape control (#16528), as `loft_with_rails_shaped` takes
-/// it: connectors on sections with holes are refused.
+/// it: connectors on sections with holes are refused. With it, what the user should know of a
+/// closed loft's walls.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_regions_shaped(_sections: &[(Plane, Region2)], _joins: &[bool], _shape: &LoftShape) -> Result<Body> {
+pub fn loft_regions_shaped(_sections: &[(Plane, Region2)], _joins: &[bool], _shape: &LoftShape) -> Result<(Body, Option<crate::LoftNote>)> {
     refused("loft regions shaped")
 }
 
@@ -2086,7 +2087,7 @@ pub fn loft_sheet_shaped(
     _fit: RailFit,
     _faced: bool,
     _shape: &LoftShape,
-) -> Result<Body> {
+) -> Result<(Body, Option<crate::LoftNote>)> {
     refused("loft sheet shaped")
 }
 

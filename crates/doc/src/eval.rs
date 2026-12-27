@@ -26821,7 +26821,11 @@ fn feature_tools_with_constructor(
                     ..loft_shape::kernel_shape(connectors, leave, &shaped)?
                 };
                 if rails.is_empty() {
-                    kernel::loft_regions_shaped(&secs, &joins, &shape)?
+                    let (body, note) = kernel::loft_regions_shaped(&secs, &joins, &shape)?;
+                    if let Some(note) = note {
+                        append_warning(warning, note.words().into());
+                    }
+                    body
                 } else {
                     if crate::LoftEndLeave::any_set(leave) {
                         return Err(DocError::Invalid(

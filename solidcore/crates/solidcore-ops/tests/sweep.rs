@@ -10018,6 +10018,61 @@ fn a_closed_loft_that_folds_however_it_is_made_is_refused() {
     }
 }
 
+/// #34056: a closed surface loft through sections drawn across themselves is built as they are, as
+/// the open one is: the limaçon `r = 1 + 2 cos t`, a cubic spline of one piece, whose inner loop its
+/// own outline winds round twice, at 0, 90, 180 and 270 degrees round an axis. No spacing of the
+/// sections can change that, so the check on the walls must not take it for theirs. Nothing is made
+/// again and nothing is said of it.
+#[test]
+fn a_closed_surface_loft_through_sections_that_cross_themselves_builds() {
+    let sides = 24_usize;
+    let mut knots = vec![0.0; 3];
+    knots.extend((0..=sides - 2).map(|i| i as f64));
+    knots.extend([(sides - 2) as f64; 3]);
+    for (scale, leant) in [(1.0, false), (1.0, true), (0.05, false)] {
+        let sections: Vec<Vec<Curve>> = (0..4)
+            .map(|k| {
+                let turn = 90.0 * f64::from(k);
+                let (c, s) = (det::cos(turn.to_radians()), det::sin(turn.to_radians()));
+                // (`sides + 1` control points, the last the first)
+                let points = (0..=sides)
+                    .map(|i| {
+                        let t = TAU * (i % sides) as f64 / sides as f64;
+                        let r = 5.0 * (1.0 + 2.0 * det::cos(t));
+                        let out = 50.0 + r * det::cos(t);
+                        let [x, y, z] = [out * c, out * s, r * det::sin(t)].map(|x| scale * x);
+                        let [x, y, z] = ring_place(leant, true, [x, y, z]);
+                        [x, y, z, 1.0]
+                    })
+                    .collect();
+                vec![Curve::Nurbs {
+                    degree: 3,
+                    points,
+                    knots: knots.clone(),
+                }]
+            })
+            .collect();
+        let what = format!("x{scale}, leant {leant}");
+        let ends = [LoftEnd::Closed; 2];
+        let ((sheet, _), found) =
+            solidcore_ops::sweep::loft_sheet_with_ends_noted(&sections, ends, false)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(
+            found,
+            solidcore_ops::sweep::LoftWallsFound::Nothing,
+            "{what}"
+        );
+        assert!(
+            solidcore_ops::stitch::open_edges(&sheet)
+                .unwrap()
+                .is_empty(),
+            "{what}: a free edge"
+        );
+        let report = sheet.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+    }
+}
+
 /// #34056: a groove that narrows and widens again round a closed loft, 10 and 0.5 wide in turn at
 /// its floor, stays open and builds. The block of the last test with the groove outward: its width
 /// is `5.25 + 4.75 f(u)` with `f` the periodic cubic spline through `1, −1, 1, −1` on uniform

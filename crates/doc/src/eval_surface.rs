@@ -1657,7 +1657,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 };
                 // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
                 // off, each wall along its skinned surface's normal, as designs saved before it.
-                kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
+                let (body, note) = kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?;
+                if let Some(note) = note {
+                    append_warning(warning, note.words().into());
+                }
+                body
             };
             let body = planar_loft_kept_between(body, keep_between, &secs)?;
             // Each wall named by the section curves it runs between, as a loft's sides are.

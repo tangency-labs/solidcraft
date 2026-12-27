@@ -1147,8 +1147,9 @@ pub struct SurfaceLoftParams {
     #[serde(default)]
     pub sampled_sections: Option<bool>,
     /// True closes the loft back onto its first section, smooth through every section and the
-    /// first again, with no ends: a solid loft through closed sections is a ring. Needs three
-    /// sections or more. Use it without rails, a centerline, an apex, connectors, an end angle or
+    /// first again, with no ends: a solid loft through closed sections is a ring. Where the walls
+    /// would run through each other between very different sections they are smooth to the tangent
+    /// only, and the feature's warning says so. Needs three sections or more. Use it without rails, a centerline, an apex, connectors, an end angle or
     /// strength, or ends above g0. Default: false.
     #[serde(default)]
     pub closed: Option<bool>,
@@ -1393,8 +1394,9 @@ pub struct SolidLoftParams {
     #[schemars(schema_with = "loft_continuity_schema")]
     pub continuity: Option<Value>,
     /// True closes the loft back onto its first section, smooth through every section and the
-    /// first again, with no ends: a solid loft through closed sections is a ring. Needs three
-    /// sections or more. Use it without rails, a centerline, an apex, connectors, an end angle or
+    /// first again, with no ends: a solid loft through closed sections is a ring. Where the walls
+    /// would run through each other between very different sections they are smooth to the tangent
+    /// only, and the feature's warning says so. Needs three sections or more. Use it without rails, a centerline, an apex, connectors, an end angle or
     /// strength, or ends above g0. Default: false.
     #[serde(default)]
     pub closed: Option<bool>,

@@ -440,6 +440,36 @@ pub struct LoftShown {
     pub points: Vec<LoftPoint>,
 }
 
+/// What the user should know of a closed loft's walls ([`LoftShape::closed`]): how solidcore's check
+/// that they do not run through themselves came out, where it was not simply passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoftNote {
+    /// They would have, and were made again: tangent at the sections, not curvature-continuous.
+    MadeAgain,
+    /// They seem to, but have too many corners and sections to be sure.
+    Unconfirmed,
+    /// They have too many corners and sections to be looked at.
+    Unchecked,
+}
+
+impl LoftNote {
+    /// The note as a feature's warning says it.
+    #[must_use]
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::MadeAgain => {
+                "the closed loft's walls would run through each other between sections this different, so they are smooth to the tangent at every section, not in curvature: add a section between them to change that"
+            }
+            Self::Unconfirmed => {
+                "the closed loft's walls seem to run through each other between two sections, but it has too many corners and sections to be sure: look at it there, or give it sections with fewer corners"
+            }
+            Self::Unchecked => {
+                "the closed loft has too many corners and sections to check that its walls do not run through each other: look at it between its sections"
+            }
+        }
+    }
+}
+
 /// One station of a bridge or patch boundary: where the bridge starts, the direction it leaves in, and what the
 /// support surface does there along that direction.
 #[derive(Clone, Copy, Debug)]

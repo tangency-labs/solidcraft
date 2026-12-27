@@ -12,7 +12,7 @@
 //! to the plane, `g2` with no bend across the section, `g3` with no change of that bend
 //! (solidcore's square ends, `solidcore_ops::sweep::LoftEnd::Square`).
 
-use solidcore_ops::sweep::{LoftEnd as OpsEnd, LoftLeave as OpsLeave, LoftPointRefusal, LoftSectionPoint, LoftShownConnector};
+use solidcore_ops::sweep::{LoftEnd as OpsEnd, LoftLeave as OpsLeave, LoftPointRefusal, LoftSectionPoint, LoftShownConnector, LoftWallsFound};
 
 use crate::continuity_order::{Construction, Continuity};
 
@@ -20,7 +20,17 @@ use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 
 use crate::{KernelError, Result};
 
-pub use solidcraft_kernel_api::op_values::{LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown};
+pub use solidcraft_kernel_api::op_values::{LoftEndFrame, LoftLeave, LoftNote, LoftPoint, LoftShape, LoftShown};
+
+/// What solidcore found of a closed loft's walls, as the app says it; `None` for nothing to say.
+pub(crate) fn note(found: LoftWallsFound) -> Option<LoftNote> {
+    match found {
+        LoftWallsFound::Nothing => None,
+        LoftWallsFound::MadeAgain => Some(LoftNote::MadeAgain),
+        LoftWallsFound::Unconfirmed => Some(LoftNote::Unconfirmed),
+        LoftWallsFound::Unchecked => Some(LoftNote::Unchecked),
+    }
+}
 
 /// An end as solidcore takes it: the angle in radians. The one place degrees become radians.
 fn leave_ops(leave: LoftLeave) -> OpsLeave {
