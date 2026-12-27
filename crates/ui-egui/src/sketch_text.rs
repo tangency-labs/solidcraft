@@ -464,7 +464,7 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
             app.dialog = Some(dialog(tx));
             app.tool = None;
         }
-        _ => app.set_status("Choose an outline belonging to sketch text", true),
+        _ => app.set_status(tr!(app, "sketch.text_choose_outline"), true),
     }
 }
 
@@ -512,7 +512,7 @@ pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
         _ => {
             let forget = placed.is_err();
             let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": forget}));
-            app.set_status(placed.err().unwrap_or_else(|| "the text could not be placed".into()), true);
+            app.set_status(placed.err().unwrap_or_else(|| tr!(app, "sketch.text_not_placed").into()), true);
             // Still waiting for a click that places it.
             app.dialog = open;
         }

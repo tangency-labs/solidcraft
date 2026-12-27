@@ -4691,7 +4691,8 @@ impl SolveApp {
                 if let Ok(reply) = self.run(id, params) {
                     let _ = self.session.execute("select.clear", &json!({}));
                     // What the command had to say comes first, as in the tool (#30210).
-                    self.set_status(tools::result_note(&reply).unwrap_or("Constraint applied"), false);
+                    let applied = tr!(self, "sketch.constraint_applied");
+                    self.set_status(tools::result_note(&reply).unwrap_or(applied), false);
                 }
                 return;
             }
@@ -4700,7 +4701,7 @@ impl SolveApp {
             {
                 if self.run(id, json!({"refs":refs})).is_ok() {
                     let _ = self.session.execute("select.clear", &json!({}));
-                    self.set_status("Projection applied", false);
+                    self.set_status(tr!(self, "sketch.projection_applied"), false);
                 }
                 return;
             }
@@ -4729,7 +4730,7 @@ impl SolveApp {
                 let params = if curve_first { json!({ "a": curve, "b": axis }) } else { json!({ "a": axis, "b": curve }) };
                 if self.run(id, params).is_ok() {
                     let _ = self.session.execute("select.clear", &json!({}));
-                    self.set_status("Constraint applied", false);
+                    self.set_status(tr!(self, "sketch.constraint_applied"), false);
                 }
                 return;
             }

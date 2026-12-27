@@ -990,7 +990,7 @@ fn open_with(app: &mut SolveApp, proj: &Proj, at: Pos2, held: Held) -> bool {
     let (rows, total) = rows_capped(app, proj, at, app.preferences.select_other_hidden);
     close(app);
     if rows.is_empty() {
-        app.set_status("Nothing to select here", false);
+        app.set_status(tr!(app, "select_other.nothing"), false);
         return false;
     }
     app.viewport.select_other.popup = Some(Popup {

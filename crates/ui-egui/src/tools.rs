@@ -1068,8 +1068,8 @@ pub(crate) fn draw(app: &mut SolveApp, t: &Tool, mut params: Value) -> Result<Va
         let defined: Vec<_> = result["defined"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|name| format!("`{name}`")).collect();
         match defined.as_slice() {
             [] => {}
-            [name] => app.set_status(format!("Parameter {name} defined"), false),
-            names => app.set_status(format!("Parameters {} defined", names.join(", ")), false),
+            [name] => app.set_localized_status(tr!(app, "sketch.parameter_defined", name = name), false),
+            names => app.set_localized_status(tr!(app, "sketch.parameters_defined", names = &names.join(", ")), false),
         }
         Ok(result)
     }
@@ -1730,7 +1730,7 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
                 })
             };
             let Some(params) = params else {
-                app.set_status("Symmetry: pick two points or two curves and the line between them", true);
+                app.set_status(tr!(app, "sketch.symmetry_pick"), true);
                 return false;
             };
             params
