@@ -66,6 +66,18 @@ pub fn pending_icon(id: &str) -> Option<&'static str> {
     if COMMANDS.iter().any(|command| command.id == id) { icon(id) } else { None }
 }
 
+/// A planned entry whose tool works: the ribbon opens it, and a script is told the command `$command`
+/// that does its job. `$issue` is the open issue for the rest of it.
+macro_rules! ribbon_tool {
+    ($id:literal, $label:literal, $issue:literal, $command:literal) => {
+        CommandSpec::new($id, $label, |_, _| {
+            Err(crate::EngineError::Other(concat!($label, " is a tool of the Drawing ribbon: use ", $command).into()))
+        })
+        .enabled(|_| Err(concat!("a tool of the Drawing ribbon: use ", $command).into()))
+        .planned($issue)
+    };
+}
+
 pub static COMMANDS: &[CommandSpec] = &[
     planned!("drawing.view.base.planned", "Base View", "4816").at("DRAWING LAYOUT", "VIEWS").icon("drawing_base_view"),
     planned!("drawing.view.projected.planned", "Projected View", "4816").icon("drawing_projected_view"),
@@ -79,7 +91,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     planned!("drawing.hole_callout.planned", "Hole Callout", "4896").at("DRAWING ANNOTATE", "MEASURE").icon("drawing_hole_callout"),
     planned!("drawing.note", "Drawing Note", "4896").at("DRAWING ANNOTATE", "NOTES").icon("drawing_note"),
     planned!("drawing.leader", "Leader Note", "4896").at("DRAWING ANNOTATE", "NOTES").icon("drawing_leader"),
-    planned!("drawing.datum", "Datum Feature", "26059").at("DRAWING ANNOTATE", "GD&T").icon("drawing_datum"),
+    ribbon_tool!("drawing.datum", "Datum Feature", "7257", "drawing.gdt.datum.add").at("DRAWING ANNOTATE", "GD&T").icon("drawing_datum"),
     planned!("drawing.centre_mark", "Center Mark", "4896").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_centre_mark"),
     planned!("drawing.centre_line", "Center Line", "19942").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_centre_line"),
     planned!("drawing.annotations.align", "Align Annotations", "4896").at("DRAWING ANNOTATE", "ARRANGE").icon("drawing_align_annotations"),
@@ -100,7 +112,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     planned!("drawing.dimension.chain", "Chain", "4896").at("DRAWING ANNOTATE", "MEASURE").icon("drawing_dimension_chain"),
     planned!("drawing.dimension.suggest", "Suggest", "4896").at("DRAWING ANNOTATE", "MEASURE").icon("drawing_dimension_suggest"),
     planned!("drawing.note.chamfer", "Chamfer Note", "13028").at("DRAWING ANNOTATE", "NOTES").icon("drawing_chamfer_note"),
-    planned!("drawing.gdt", "Feature Control Frame", "26059").at("DRAWING ANNOTATE", "GD&T").icon("drawing_gdt"),
+    ribbon_tool!("drawing.gdt", "Feature Control Frame", "7257", "drawing.gdt.frame.add").at("DRAWING ANNOTATE", "GD&T").icon("drawing_gdt"),
     planned!("drawing.surface_texture", "Surface Texture", "7258").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_surface_texture"),
     planned!("drawing.weld", "Weld", "7259").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_weld"),
     planned!("drawing.dimension.tidy", "Tidy", "4896").at("DRAWING ANNOTATE", "ARRANGE").icon("drawing_dimension_tidy"),
@@ -126,5 +138,17 @@ mod tests {
             assert!((command.run)(&mut session, &serde_json::json!({})).is_err(), "{}", command.id);
         }
         assert_eq!(serde_json::to_value(&session.doc).unwrap(), before);
+    }
+
+    /// #35508: the ribbon's GD&T tools were built, and still said "not supported yet": a script
+    /// that calls one is told the command to call instead.
+    #[test]
+    fn the_gdt_tools_name_the_commands_that_do_their_job() {
+        let session = crate::Session::new(Default::default());
+        for (tool, command) in [("drawing.gdt", "drawing.gdt.frame.add"), ("drawing.datum", "drawing.gdt.datum.add")] {
+            let why = crate::find_command(tool).unwrap().info(&session).disabled_reason.unwrap();
+            assert!(why.ends_with(command) && !why.contains("not supported"), "{tool}: {why}");
+            assert!(crate::find_command(command).unwrap().planned.is_none(), "{command}");
+        }
     }
 }

@@ -1568,7 +1568,7 @@ fn finish_proved_or_keep(
 ///
 /// # Errors
 /// The kernel's other errors from the check, a cancellation among them.
-fn level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<BrepCheck>> {
+pub(crate) fn level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<BrepCheck>> {
     if b.naming() == NamingScheme::Unknown {
         return Ok(None);
     }
@@ -1674,7 +1674,7 @@ fn judged_apart(
         std::thread::Builder::new()
             .spawn_scoped(s, move || {
                 let run = || {
-                    crate::session::with_thread_fixes(fixes, || {
+                    crate::session::with_thread_fixes(Some(fixes), || {
                         crate::session::certifying(certify, || {
                             crate::fuel::within(fuel, || (judge.0)(copy))
                         })
