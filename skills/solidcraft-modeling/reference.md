@@ -228,11 +228,13 @@ origin); otherwise the design origin is used. A tag changes no geometry. Several
 tags can describe different tools in one design. Placement always cuts Remove before
 joining Add. Tag edits are validated like creation.
 
-`solid.amalgamate {path, configuration?, tag?, seeds, remove_from?, add_to?, turns?, flip?, name?}`
+`solid.amalgamate {path, configuration?, parameters?, tag?, seeds, remove_from?, add_to?, turns?, flip?, name?}`
 embeds the tool's exact Remove and Add bodies at persistent seed frames. Each role
 present requires targets; Remove always runs before Add. Saved joint origins take a
-name or id as the whole seed and remain linked to that origin. Inline sketch frames
-and joint origins on named geometry work anywhere in the design; bare points do not.
+name or id as the whole seed and remain linked to that origin. Sketch points, circle
+centres (including circular arcs), and inline joint origins between two faces work
+anywhere in the design. Direct face centres, ordinary edges, ellipse centres and bare
+points are refused.
 The tool file is read when creating or redefining the feature, never by an ordinary
 rebuild. New roles and Pattern/Mirror of the feature are refused for now.
 Sheet metal targets are refused before placement to keep their flat patterns intact;
