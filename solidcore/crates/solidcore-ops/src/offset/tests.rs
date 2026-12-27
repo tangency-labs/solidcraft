@@ -19293,7 +19293,8 @@ fn a_slab_with_a_turned_pad_overhanging_its_edge_shells_split_or_not() {
 ///
 /// The arc and the two old edges beside it lie on one curve, the grown round's meeting with
 /// the inset cylinder, and end where it reaches the inset front side. An arc trimmed at a
-/// wrong end makes the three lengths miss the curve's.
+/// wrong end makes the three lengths miss the curve's. The part is its own mirror image about
+/// x = 25, so the edges on both sides of the arc are as long as each other.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_shell_crosses_the_flat_underside_that_disappears_beneath_a_round() {
@@ -19378,18 +19379,26 @@ fn a_shell_crosses_the_flat_underside_that_disappears_beneath_a_round() {
                     inset * (1.0 + (s * slope).powi(2)).sqrt()
                 });
             let made = part.own_order();
-            let on_curve: Vec<f64> = (0..47)
+            let mut on_curve: Vec<(f64, f64)> = (0..47)
                 .filter(|&e| {
                     let [x, y, z] = part.edge_middle(&made, e).unwrap();
                     y < wall - 1e-6
                         && ((x - 25.0).hypot(y - 10.0) - inset).abs() < 1e-6
                         && ((y + radius).hypot(z - 10.0 + radius) - grown).abs() < 1e-6
                 })
-                .map(|e| part.edge_length(&made, e, 1e-10).unwrap())
+                .map(|e| {
+                    let [x, ..] = part.edge_middle(&made, e).unwrap();
+                    (x, part.edge_length(&made, e, 1e-10).unwrap())
+                })
                 .collect();
-            assert_eq!(on_curve.len(), 3, "{case}: {on_curve:?}");
-            let got: f64 = on_curve.iter().sum();
+            on_curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let [(_, left), (_, arc), (_, right)] = on_curve[..] else {
+                panic!("{case}: {on_curve:?}");
+            };
+            let got = left + arc + right;
             assert!(rel(got, length) < 1e-7, "{case}: {got} vs {length}");
+            // each corner stands within its own tolerance, 5e-5
+            assert!((left - right).abs() < 1e-4, "{case}: {on_curve:?}");
         }
 
         let result = part.lock();

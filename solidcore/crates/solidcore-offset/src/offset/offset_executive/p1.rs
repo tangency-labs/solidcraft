@@ -9411,8 +9411,8 @@ mod tests {
     /// `keep_source_tolerances` returns which ends stand for each other
     /// (tangency-labs/solidcore#3411), whichever way the matched uses run. On a box's edge
     /// matched whole, start with start and end with end, or crossed where the match is the
-    /// edge's mate. On a piece of the edge, the split end stands for neither. An end is ruled
-    /// out at a corner only where it stands for the other one alone.
+    /// edge's mate. On a piece of the edge, the split end stands for neither, and is where the
+    /// offset ends only at the corner the piece does not reach.
     #[test]
     fn matched_ends_stand_for_each_other_either_way() {
         let mut k = Kernel::default();
@@ -9446,8 +9446,8 @@ mod tests {
             let made =
                 keep_source_tolerances(&k, &original, u, e, &mut result, matched, e, 1e-6).unwrap();
             assert_eq!(made, MatchedEnds(ends));
-            assert_eq!(made.may_stand_for(true), at_start);
-            assert_eq!(made.may_stand_for(false), at_end);
+            assert_eq!(made.at(true), at_start);
+            assert_eq!(made.at(false), at_end);
         }
         let (mut result, pieces, split) = split_copy(&mut k, &original, e, u, 1e-5);
         for (piece, use_on) in pieces {
@@ -9467,12 +9467,9 @@ mod tests {
                     [kept, [false; 2]]
                 })
             );
-            // the piece's own end is ruled out at the far corner, the split end nowhere
-            assert_eq!(made.may_stand_for(holds_start), [true; 2]);
-            assert_eq!(
-                made.may_stand_for(!holds_start),
-                [split_first, !split_first]
-            );
+            let own = [!split_first, split_first];
+            assert_eq!(made.at(holds_start), own);
+            assert_eq!(made.at(!holds_start), [split_first, !split_first]);
         }
     }
 

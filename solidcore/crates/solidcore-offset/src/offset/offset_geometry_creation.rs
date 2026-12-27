@@ -873,17 +873,18 @@ fn tangent_gap_samples<B>(
 pub struct MatchedEnds(pub(crate) [[bool; 2]; 2]);
 
 impl MatchedEnds {
-    /// Whether each end of the offset use, its start and then its end, may be where the offset
-    /// meets the original's start (`at_start`) or end: not where it stands for the other end
-    /// alone. An end that stands for neither may be: the offset ends there now.
-    pub(crate) fn may_stand_for(self, at_start: bool) -> [bool; 2] {
-        self.0.map(|[start, end]| {
-            if at_start {
-                start || !end
-            } else {
-                end || !start
-            }
-        })
+    /// Whether each end of the offset use, its start and then its end, is where the offset meets
+    /// the original's start (`at_start`) or end: an end that stands for it. Where none does, an
+    /// end that stands for neither of the original's: the offset ends there now.
+    pub(crate) fn at(self, at_start: bool) -> [bool; 2] {
+        let there = self
+            .0
+            .map(|[start, end]| if at_start { start } else { end });
+        if there == [false; 2] {
+            self.0.map(|ends| ends == [false; 2])
+        } else {
+            there
+        }
     }
 }
 
@@ -4290,8 +4291,8 @@ fn start_of<O: ClassObject + SolutionObject>(brep: &impl OffsetBrep<O>, eu: O) -
 
 /// Not upstream (tangency-labs/solidcore#3411): whether the offset of original edge use `eu`
 /// may meet `corner`, a vertex of `eu`'s edge, at its start and at its end
-/// ([`MatchedEnds::may_stand_for`]). Both, where that is not known: the uses were not matched,
-/// or `eu` has `corner` at both its ends or at neither.
+/// ([`MatchedEnds::at`]). Both, where that is not known: the uses were not matched, or `eu` has
+/// `corner` at both its ends or at neither.
 pub(crate) fn ends_at_corner<O: ClassObject + SolutionObject>(
     brep: &impl OffsetBrep<O>,
     executive: &impl OffsetExecutive<O>,
@@ -4309,7 +4310,7 @@ pub(crate) fn ends_at_corner<O: ClassObject + SolutionObject>(
     Ok(if at_start == at_end {
         [true; 2]
     } else {
-        ends.may_stand_for(at_start)
+        ends.at(at_start)
     })
 }
 
@@ -7403,7 +7404,7 @@ impl OffsetGeometryCreation {
                         .edgeuse_edge(tan_eu)?
                         .ok_or(dangling("edge use without edge"))?;
                     for eu in brep.edge_edgeuses(tan_edge)? {
-                        if brep.edgeuse_vertex(eu)? != Some(base_vertex) {
+                        if brep.edgeuse_vertex(eu)? != corner {
                             continue;
                         }
                         let Some(off_eu) = executive.offset_edgeuse(eu) else {
@@ -7412,8 +7413,11 @@ impl OffsetGeometryCreation {
                         // where its offset's curve starts, or ends where the offset use runs
                         // the other way (its vertex may have been moved to the ends of the
                         // lens's own offset edges, which go)
-                        let [starts, _] = ends_at_corner(brep, executive, eu, corner)?;
-                        let at = if starts { 0.0 } else { 1.0 };
+                        let at = match ends_at_corner(brep, executive, eu, corner)? {
+                            [true, _] => 0.0,
+                            [false, true] => 1.0,
+                            [false, false] => continue,
+                        };
                         let point =
                             edgeuse_normalized_evaluate(k, brep, off_eu, at, false, false, true)?;
                         let sols2 = Self::point_solve(
@@ -7459,8 +7463,14 @@ impl OffsetGeometryCreation {
                         // the neighbour's far corner is no end here, though it may lie on
                         // the curve: mating the edge at one end of a face whose offset is
                         // empty moves the corner it shares with this neighbour, and the far
-                        // corner is then the one left on the curve
-                        let [starts, ends_there] = ends_at_corner(brep, executive, eu, corner)?;
+                        // corner is then the one left on the curve. Beside an edge whose new
+                        // surfaces cross, an end off the curve is a refusal (below), so both
+                        // stay candidates.
+                        let [starts, ends_there] = if crossing {
+                            [true; 2]
+                        } else {
+                            ends_at_corner(brep, executive, eu, corner)?
+                        };
                         let v = brep
                             .edgeuse_vertex(off_eu)?
                             .ok_or(dangling("edge use without vertex"))?;
