@@ -10997,8 +10997,8 @@ fn capture_views_forwards_opt_in_labels_and_visibility_overrides() {
     // surfacing of labelled/unlabelled/hidden, null-control omission, and camera restoration.
     let render_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let render_calls_srv = render_calls.clone();
-    let camera_restored = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let camera_restored_srv = camera_restored.clone();
+    let camera_restores = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let camera_restores_srv = camera_restores.clone();
     let initial_cam = json!({"eye": [40.0, -30.0, 25.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0], "fov": 0.56});
     let cam_for_srv = initial_cam.clone();
 
@@ -11010,7 +11010,7 @@ fn capture_views_forwards_opt_in_labels_and_visibility_overrides() {
         }
         if method == "ui.camera" {
             if params.as_object().is_some_and(|m| !m.is_empty()) {
-                camera_restored_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                camera_restores_srv.lock().unwrap().push(params.clone());
             }
             return json!({"ok": true, "result": cam_for_srv});
         }
@@ -11068,14 +11068,22 @@ fn capture_views_forwards_opt_in_labels_and_visibility_overrides() {
 
     let calls = render_calls.lock().unwrap();
     assert_eq!(calls.len(), 3);
-    assert!(calls[0].get("labels").is_none() && calls[0].get("hide").is_none());
+    assert!(
+        calls[0].get("labels").is_none() && calls[0].get("hide").is_none() && calls[0].get("isolate").is_none() && calls[0].get("opacity").is_none()
+    );
     for c in &calls[1..] {
         assert_eq!(c["labels"], json!("bodies"), "{c}");
         assert_eq!(c["isolate"], json!(["BoxA"]), "{c}");
         assert_eq!(c["hide"], json!(["BoxB"]), "{c}");
         assert_eq!(c["opacity"], json!([{"percent": 25, "bodies": ["BoxA"]}]), "{c}");
     }
-    assert!(camera_restored.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    let restores = camera_restores.lock().unwrap();
+    assert_eq!(restores.len(), 2, "{restores:?}");
+    for r in restores.iter() {
+        for key in ["eye", "target", "up", "fov"] {
+            assert_eq!(r[key], initial_cam[key], "{r}");
+        }
+    }
 }
 
 #[test]
