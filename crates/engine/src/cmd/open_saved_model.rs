@@ -3597,6 +3597,7 @@ mod tests {
         let original = model.final_state().unwrap();
         let bodies = super::differing(&original, &s.model, &s.doc).into_iter().map(|(b, why, _)| (b.name.clone(), why.unwrap_or_default())).collect();
         let early = super::Early {
+            now_built: super::NowBuilt::default(),
             saved: Arc::new(model),
             opened: s.doc.clone(),
             model: s.model.clone(),
@@ -3611,7 +3612,7 @@ mod tests {
             if edits_a {
                 combine(&mut s, "Notch", &a, "Z", "cut", false);
             }
-            let said = super::keep_edited(&mut s, &early).0.join(" ");
+            let said = super::keep_edited(&mut s, &early, &super::NowBuilt::default()).said.join(" ");
             let expected = if edits_a { of(&[(&a, 991.0)]) } else { of(&[(&a, 992.0), ("Z", 1.0)]) };
             assert_eq!(sizes(&s), expected, "{said}");
             assert!(said.contains("not kept as saved: B"), "{said}");
