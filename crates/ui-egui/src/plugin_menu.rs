@@ -3406,6 +3406,57 @@ pub(crate) fn take_folder_consent(app: &mut SolveApp, serial: u64) -> Option<sol
     app.plugin_menu.folder_consents.remove(&serial)
 }
 
+/// The plugin a run belongs to: its dialog's, or the one its own call names by path or id and by
+/// approval. Never found by name, which two plugins can share.
+fn run_plugin<'a>(app: &'a SolveApp, dialog: Option<u64>, request: &Value) -> Option<&'a Listed> {
+    let State { listed, dialogs, .. } = &app.plugin_menu;
+    if let Some(id) = dialog {
+        return dialogs.iter().find(|dialog| dialog.id == id).map(|dialog| &dialog.plugin);
+    }
+    let (path, approval) = (request["params"]["path"].as_str(), request["params"]["approval"].as_str());
+    let id = request["command"].as_str()?.split_once('.')?.0;
+    listed
+        .iter()
+        .find(|plugin| path.map_or(plugin.id == id, |path| plugin.path == path) && approval.is_none_or(|approval| plugin.approval == approval))
+}
+
+/// The optional folder `plugin`'s run was refused for (`refusal`: the reply's `plugin_error`), when
+/// the window can ask for it now. A refusal of another plugin that this one ran is not its own.
+fn folder_to_ask(app: &SolveApp, plugin: &Listed, refusal: &Value) -> Option<craft_plugin::FilePermission> {
+    if refusal["kind"] != "permission_denied"
+        || refusal["plugin"] != plugin.name.as_str()
+        || app.services.pick_folder.is_none()
+        || app.file_picker_busy()
+        || app.plugin_menu.folder_ask.is_some()
+    {
+        return None;
+    }
+    let (access, name) = refusal["permission"].as_str()?.split_once(':')?;
+    let folder = plugin.folder_requests.iter().find(|folder| {
+        let asked = match access {
+            "files.read" => folder.read,
+            "files.write" => folder.write,
+            _ => false,
+        };
+        folder.optional && folder.name == name && asked
+    })?;
+    let granted = app.session.plugin_state.grants.get(&plugin.id).is_some_and(|grants| grants.folders.iter().any(|grant| grant.name == name));
+    (!granted).then(|| folder.clone())
+}
+
+/// Whether the refused run with this serial is answered with the window that asks for its folder:
+/// nothing is reported as failed until the user has answered.
+pub(crate) fn asks_for_folder(app: &SolveApp, serial: u64, refusal: &Value) -> bool {
+    let session = app.session.uid;
+    let State { dialogs, panel_runs, .. } = &app.plugin_menu;
+    let dialog = dialogs
+        .iter()
+        .find(|dialog| dialog.session == session && dialog.running.as_ref().is_some_and(|run| run.serial == serial && !run.retried))
+        .map(|dialog| &dialog.plugin);
+    let panel = || panel_runs.iter().find(|run| run.serial == serial && run.session == session && !run.retried);
+    dialog.or_else(|| run_plugin(app, None, &panel()?.request)).is_some_and(|plugin| folder_to_ask(app, plugin, refusal).is_some())
+}
+
 /// Ask for the optional folder a run was refused for. `false`: the refusal stands, and is shown as
 /// any other run's is.
 fn defer_folder(
@@ -3416,26 +3467,8 @@ fn defer_folder(
     request: Value,
     consent: Option<solidcraft_engine::plugin::folders::DialogFolders>,
 ) -> bool {
-    let error = &reply["plugin_error"];
-    if error["kind"] != "permission_denied" || app.services.pick_folder.is_none() || app.file_picker_busy() || app.plugin_menu.folder_ask.is_some() {
-        return false;
-    }
-    let Some(permission) = error["permission"].as_str() else { return false };
-    let Some(name) = permission.strip_prefix("files.read:").or_else(|| permission.strip_prefix("files.write:")) else { return false };
-    let Some(plugin) = app.plugin_menu.listed.iter().find(|plugin| Some(plugin.id.as_str()) == error["plugin"].as_str()).cloned() else {
-        return false;
-    };
-    let Some(folder) = plugin
-        .folder_requests
-        .iter()
-        .find(|folder| folder.optional && folder.name == name && if permission.starts_with("files.write:") { folder.write } else { folder.read })
-        .cloned()
-    else {
-        return false;
-    };
-    if app.session.plugin_state.grants.get(&plugin.id).is_some_and(|grants| grants.folders.iter().any(|grant| grant.name == name)) {
-        return false;
-    }
+    let Some(plugin) = run_plugin(app, dialog, &request).cloned() else { return false };
+    let Some(folder) = folder_to_ask(app, &plugin, &reply["plugin_error"]) else { return false };
     let session = app.session.uid;
     let generation = generation.unwrap_or_default();
     if let Some(id) = dialog {
@@ -3454,7 +3487,10 @@ fn show_folder_ask(app: &mut SolveApp, ctx: &egui::Context) {
         }
         return;
     }
-    let plugin = ask.plugin.name.as_str();
+    // Two plugins can share a name: the id then says which one asks.
+    let shared = app.plugin_menu.listed.iter().any(|other| other.name == ask.plugin.name && other.id != ask.plugin.id);
+    let plugin = if shared { std::format!("{} ({})", ask.plugin.name, ask.plugin.id) } else { ask.plugin.name.clone() };
+    let plugin = plugin.as_str();
     let title = tr!("ui.plugin_folder_ask_title", plugin = plugin);
     let access = solidcraft_ui_text::tr_by_id(match (ask.folder.read, ask.folder.write) {
         (true, true) => "prefs.plugin_folder_read_write",
@@ -3485,7 +3521,7 @@ fn show_folder_ask(app: &mut SolveApp, ctx: &egui::Context) {
 fn answer_folder_ask(app: &mut SolveApp, ask: FolderAsk, choose: bool) {
     let FolderAsk { plugin, folder, generation, session, dialog, request, consent, refused } = ask;
     if !choose {
-        deferred_failure(app, dialog, &refused);
+        refusal_stands(app, dialog, request, &refused);
         return;
     }
     app.pick_folder("", move |app, path| {
@@ -3496,7 +3532,7 @@ fn answer_folder_ask(app: &mut SolveApp, ask: FolderAsk, choose: bool) {
             return;
         }
         let Some(path) = path else {
-            deferred_failure(app, dialog, &refused);
+            refusal_stands(app, dialog, request, &refused);
             return;
         };
         let params = crate::plugins::folder_grant_params(app, &plugin, &folder, Some(path));
@@ -3504,6 +3540,16 @@ fn answer_folder_ask(app: &mut SolveApp, ask: FolderAsk, choose: bool) {
         app.control_held.push_back(approval);
         app.plugin_menu.deferred.push(DeferredFolder { generation, reply, session, dialog, request, consent });
     });
+}
+
+/// The user chose no folder: the run failed after all, and is reported and kept as any failed run.
+fn refusal_stands(app: &mut SolveApp, dialog: Option<u64>, mut request: Value, refused: &Value) {
+    // A panel's call names its entry by command; the record goes by the package's path. A call
+    // that no longer resolves has no plugin left to keep it for.
+    if crate::plugins::normalize_request(&app.session, "engine.execute", &mut request).is_ok() {
+        crate::plugin_run_failures::note(&mut app.session, &request, refused);
+    }
+    deferred_failure(app, dialog, refused);
 }
 
 fn deferred_failure(app: &mut SolveApp, id: Option<u64>, reply: &Value) {

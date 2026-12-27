@@ -2423,7 +2423,10 @@ impl SolveApp {
                 self.apply_plugin_view(&reply, None);
                 Ok(reply)
             });
-            let result = self.command_completed("plugin.run", result);
+            // A run refused for a folder the window now asks for has not failed yet.
+            let asks =
+                result.is_err() && plugin_refusal.as_ref().is_some_and(|refusal| crate::plugin_menu::asks_for_folder(self, job.req.serial, refusal));
+            let result = if asks { result } else { self.command_completed("plugin.run", result) };
             let mut reply = match result {
                 Ok(result) => json!({"ok":true,"result":result}),
                 Err(error) => {
@@ -2444,7 +2447,9 @@ impl SolveApp {
             if let Some(level) = level {
                 reply["param_check"] = json!(level.name());
             }
-            crate::plugin_run_failures::note(&mut self.session, &job.req.params, &reply);
+            if !asks {
+                crate::plugin_run_failures::note(&mut self.session, &job.req.params, &reply);
+            }
             if reply["ok"] == true {
                 crate::plugin_menu::run_landed(self, job.req.serial, revision_before);
             }
