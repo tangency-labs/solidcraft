@@ -1327,6 +1327,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
+        rounds_named_before: _,
+        renamed_faces: _,
         pieces_never_asked: _,
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
@@ -1385,6 +1387,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Read only where mass is worked out: no feature's geometry depends on it.
         massless_bodies: _,
         user_materials,
+        material_contacts: _,
         appearances,
         identification,
         body_components,
