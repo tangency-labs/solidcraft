@@ -16694,22 +16694,29 @@ fn shell_bar_across_edge_thinner_than_two_walls() {
 
 /// A 60 x 40 x 20 block with a 20 x 10 pocket `deep` into its top, joined with a boss of radius `r`
 /// that stands over the pocket's edge y = 25: its axis at (30, 25 - `back`), from z = 19 up by
-/// `h`. Shelled `t` inward open at y = 0, against its volume by hand.
+/// `h`. Shelled `t` inward open at y = 0, against its volume by hand. Then the same with the boss
+/// over the pocket's other edge, y = 15, which gives the same volumes.
 ///
 /// The body is the block less its pocket, the boss above z = 20, and the part of its lowest
 /// millimetre that hangs in the pocket, the circle less its segment past y = 25. The hollow is
 /// the block's, less the pocket grown by a wall, and the boss's own: a cylinder a wall smaller,
 /// none where the boss is two walls high or one wall in radius. The two do not meet: the block's
 /// starts at y = 25 + `t` and ends at z = 20 - `t`.
-#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn check_boss_over_a_pocket(r: f64, back: f64, t: f64, h: f64, deep: f64) {
-    let what = format!("r {r}, back {back}, wall {t}, height {h}, pocket {deep}");
+    check_boss_over_a_pocket_at(25.0 - back, r, back, t, h, deep);
+    check_boss_over_a_pocket_at(15.0 + back, r, back, t, h, deep);
+}
+
+/// [`check_boss_over_a_pocket`] with the boss's axis at (30, `y`).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn check_boss_over_a_pocket_at(y: f64, r: f64, back: f64, t: f64, h: f64, deep: f64) {
+    let what = format!("at {y}, r {r}, back {back}, wall {t}, height {h}, pocket {deep}");
     let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
     let pocket = make_box([20.0, 15.0, 20.0 - deep], [20.0, 10.0, deep + 10.0]).unwrap();
     let cut = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
         .unwrap()
         .unwrap();
-    let boss = turned_cylinder([30.0, 25.0 - back, 19.0], r, h);
+    let boss = turned_cylinder([30.0, y, 19.0], r, h);
     let joined = crate::boolean::union_copies(&cut, &boss).unwrap().unwrap();
     let (b, o) = Body::from_record(&joined.to_record().unwrap().0, true).unwrap();
     let past = r * r * det::acos(back / r) - back * (r * r - back * back).sqrt();
@@ -16737,6 +16744,7 @@ fn shell_hollows_a_boss_over_a_pockets_edge() {
     check_boss_over_a_pocket(2.5, 0.0, 1.5, 8.0, 6.0);
     check_boss_over_a_pocket(3.0, 1.0, 1.5, 8.0, 6.0);
     check_boss_over_a_pocket(4.0, 1.0, 2.0, 8.0, 12.0);
+    check_boss_over_a_pocket(1.9, 0.42, 1.2, 6.0, 12.0);
 }
 
 /// The same with a boss the walls fill: two walls high, or a wall in radius.
