@@ -23985,4 +23985,50 @@ fn a_sliver_of_a_face_beside_a_round_wall_is_pressed_past_its_rim() {
         27.5,
     );
     joined(half, pressing(5e-5, 1.0, 20.0, 30.0), "from the rim's end");
+
+    // Pulled to 1 below the rim at 20, exactly to it, and 1 past it. At the rim the second
+    // contact ends on the tool's top edge and on the part's rim at once, and the faces beside
+    // the two read that point a hair apart (tangency-labs/solidcraft#41702).
+    for (r, gap, width) in [(10.0_f64, 7e-6, 2.0), (10.0, 9e-6, 1.0), (15.0, 5e-6, 1.0)] {
+        let (side, base) = (-r + gap, 15.0);
+        let (corner, turn) = (-det::sqrt(r * r - width * width), det::asin(width / r));
+        let bow = |start: f64, sweep: f64| Seg2::Arc {
+            center: Vec2::new(0.0, 0.0),
+            radius: r,
+            start,
+            sweep,
+        };
+        // (which edge comes first, and which way round, moves the last digits)
+        let outlines = [
+            vec![
+                bow(PI, -turn),
+                line([corner, width], [side, width]),
+                line([side, width], [-r, 0.0]),
+            ],
+            vec![
+                line([side, width], [corner, width]),
+                bow(PI - turn, turn),
+                line([-r, 0.0], [side, width]),
+            ],
+        ];
+        for (outline, pull) in outlines
+            .iter()
+            .flat_map(|o| [4.0, 5.0, 6.0].map(|pull| (o, pull)))
+        {
+            let round = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], r, 20.0).unwrap();
+            let step = make_box([side, -3.0, 0.0], [-side, 3.0 + width, base]).unwrap();
+            let part = boolean(round, step, BooleanOp::Union).unwrap().unwrap();
+            let level = Plane {
+                origin: solidcore_record::Vec3::new(0.0, 0.0, base),
+                ..Plane::XY
+            };
+            let profile: Vec<Curve> = outline
+                .iter()
+                .map(|s| Curve::from_seg2(s, &level).unwrap())
+                .collect();
+            let up = [0.0, 0.0, 1.0];
+            let tool = extrude(&profile, up, pull, 0.0, DraftCorner::default(), true).unwrap();
+            joined(part, tool, &format!("r {r}, gap {gap:e}, pulled {pull}"));
+        }
+    }
 }

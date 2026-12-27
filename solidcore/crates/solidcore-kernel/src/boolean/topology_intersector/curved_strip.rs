@@ -121,7 +121,9 @@
 //! - Other curves' runs along A's edges (A's neighbours on B's) are split where they pass
 //!   C's end, by the same reading within the tolerance. Such a split has the same objects on
 //!   both its sides ([`splits_a_run`]), so it is no event of its own: it does not refuse the
-//!   strip, and goes with C.
+//!   strip, and goes with C. So does every other such split within the tolerance of an end of
+//!   C ([`Strip::splits_beside_ends`]): where C ends on A's edge and B's rim at once, a pair
+//!   may read that end a hair past N's piece, or on the edge beside N.
 //!
 //! Nothing is made on the B-rep while deciding: the trims used must already exist (the
 //! curve's classification against A makes them), so a refused candidate leaves the
@@ -533,6 +535,9 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
                 k.check_cancelled(OP)?;
                 let mut splits = Vec::new();
                 if self.planar_strip_beside(k, brep, b, fa, pa, wall, cand, &mut splits)? {
+                    if wall.is_round() {
+                        self.splits_beside_ends(k, brep, &mut splits)?;
+                    }
                     return Ok(Some(splits));
                 }
             }
@@ -565,6 +570,42 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             }
         }
         Ok(None)
+    }
+
+    /// Adds to `splits` every place within the tolerance of one of the curve's ends where
+    /// another curve only splits a run along an edge ([`splits_a_run`]). The curve's end is
+    /// one point of the intersection, but each pair reads it on its own: one may put it a
+    /// hair past the certified piece of N, or on the edge beside N, where
+    /// [`Strip::other_event_on`] does not meet it. A split left there would be a vertex on
+    /// one body's edge with none on the other's.
+    fn splits_beside_ends(
+        &self,
+        k: &Kernel,
+        brep: &impl IntersectorBrepP2<O>,
+        splits: &mut Vec<[usize; 3]>,
+    ) -> Result<()> {
+        let ends = [
+            self.curve.evaluate_point(k, self.interval.interval.min())?,
+            self.curve.evaluate_point(k, self.interval.interval.max())?,
+        ];
+        for (pi, (_, _, _, fi, _)) in self.all.iter().enumerate() {
+            for (ci, (c1, c2)) in fi.cc1.iter().zip(&fi.cc2).enumerate() {
+                k.check_cancelled(OP)?;
+                let Some(curve) = c1.curve().and_then(|h| ClassGeometry::curve(brep, h)) else {
+                    continue;
+                };
+                for ll in 0..c1.size().min(c2.size()) {
+                    if [pi, ci] == self.own[..2] || !splits_a_run(c1, c2, ll)? {
+                        continue;
+                    }
+                    let at = curve.evaluate_point(k, c1.at(ll)?.interval.max())?;
+                    if ends.iter().any(|&p| points_meet(at, p, self.tol)) {
+                        splits.push([pi, ci, ll]);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The edges E of A the strip may lie beside: the curve's end X is an end of E (a
