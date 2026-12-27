@@ -4386,3 +4386,31 @@ fn a_fillet_over_two_bodies_keeps_both_far_edges_and_reports_both_widths() {
     let widths: Vec<_> = warning.split("; ").map(|note| note.split_once(" mm wide face").unwrap().0.split_whitespace().last().unwrap()).collect();
     assert_eq!(widths, ["0.02", "0.004"]);
 }
+
+/// `fillet-over-two-blocks-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): two
+/// blocks 40 x 30 x 10, a top edge of each filleted 15 in one Fillet with Keep Edges. 0.73.0 kept the
+/// far edge of the first and rolled past that of the second. Opened, both are shown as saved and the
+/// second is said to come out differently; Undo shows it like the first: the round's centre is 5
+/// below the bottom and √200 in from the side, so it takes 15√200 − (5√200 + 225 asin(√200 / 15)) / 2
+/// off the section.
+#[test]
+fn a_fillet_over_two_blocks_that_0_73_0_kept_on_one_is_said_and_kept_on_both_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-over-two-blocks-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volumes = |s: &mut Session| -> Vec<f64> {
+        run(s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect()
+    };
+    let h = 200.0_f64.sqrt();
+    let kept = 12_000.0 - 40.0 * (15.0 * h - (5.0 * h + 225.0 * (h / 15.0).det_asin()) / 2.0);
+    let near = |got: &[f64], want: [f64; 2]| {
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-3), "{got:?} vs {want:?}");
+    };
+    near(&volumes(&mut s), [kept, 10_125.1038]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && !said.contains("A came out differently"), "{said}");
+    near(&volumes(&mut s), [kept, 10_125.1038]);
+    run(&mut s, "edit.undo", json!({}));
+    near(&volumes(&mut s), [kept; 2]);
+}

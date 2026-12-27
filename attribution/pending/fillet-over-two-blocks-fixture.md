@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/fillet-over-two-blocks-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: two generated blocks, saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |
