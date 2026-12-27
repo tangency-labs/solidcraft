@@ -89,6 +89,19 @@
 //! and the ball's seam turned (solidcraft#32241). A plain split point on any other picked rim is
 //! left: a rod's end rounded by its length has the rod's foot just within the cross-section.
 //!
+//! **A chamfer that does not hold its setback across a seam.** Where a chamfer held at every
+//! station is refused as it stands, it is built once more with the seams cleared
+//! ([`with_seams_cleared`]) before anything else takes its place (solidcraft#38020). Then two
+//! picked pieces that a cylinder's or cone's seam alone splits are joined whatever their length,
+//! and a face whose seam lies where a chamfer's end can run over it is turned too
+//! ([`seams_under_end`]): a hole's rim on a slanted flat face, picked up to the face's edge, with
+//! the hole's seam on the rim of the face past it. How far the end runs there is not asked: past
+//! a slanted face's edge it runs on along the hole's wall until it leaves the face beside, many
+//! times its setback, and the refusal has told already that the chamfer does not hold with the
+//! seam where it is. A chamfer that builds as it stands is not touched, and one with no such
+//! seam is not built a second time ([`watching_seams_to_clear`]): the proof of its surface,
+//! which can take seconds, would only be refused again (solidcraft#41144).
+//!
 //! **A piece that is not picked.** Where a picked edge ends at a seam split's vertex and its
 //! curve runs on into a piece that is not picked ([`across_seam_split`]), the split is joined
 //! whatever the pieces' length: the two are one edge that the seam alone splits, no blend ends
@@ -660,6 +673,7 @@ fn pieces(
         ));
     }
     let reach_of = |i: usize| reach.get(if reach.len() == 1 { 0 } else { i }).copied();
+    let cleared = seams_cleared();
     // every edge's size: the name reach is one edge's size further down
     let reaches = reach;
     let tol_deg = k.tolerances.ang_tol_deg;
@@ -693,6 +707,19 @@ fn pieces(
         let (start, end) = edge::start_end_vertices(b, e)?;
         for at in [start, end].into_iter().flatten() {
             if let Some(r) = reach_of(i) {
+                if watching_seams() {
+                    // one it can't read is not known to be none: the blend is run cleared
+                    if seams_under_end(k, b, e, at, edges).map_or(true, |found| !found.is_empty()) {
+                        note_seam_to_clear();
+                    }
+                }
+                if cleared {
+                    for f in seams_under_end(k, b, e, at, edges)? {
+                        if !out.faces.contains(&f) {
+                            out.faces.push(f);
+                        }
+                    }
+                }
                 let (splits, points) = splits_beside(k, b, e, at, edges, r)?;
                 for v in points {
                     if !out.points.iter().any(|&(p, _)| p == v) {
@@ -831,14 +858,20 @@ fn pieces(
             // beside it comes back over the cross-section there
             let seam_faces = seam_faces_at(k, b, at, e, n)?;
             let mut ball = split.is_none() && seam_faces.is_empty();
+            let mut cones = !seam_faces.is_empty();
             for &f in &seam_faces {
                 let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
                 ball |= matches!(kind, Some(SurfaceKind::Sphere(_)));
+                cones &= matches!(kind, Some(SurfaceKind::Cone(_)));
+            }
+            if !ball && split.is_none() && cones {
+                note_seam_to_clear();
             }
             let short = if ball {
                 section_cut(k, b, e, at, edges, reach)?
             } else {
-                within_corner_reach(k, b, e, at, edges, reach)?
+                (cleared && split.is_none() && cones)
+                    || within_corner_reach(k, b, e, at, edges, reach)?
                     || within_corner_reach(k, b, n, at, edges, reach)?
                     || (length == PieceLength::AnyConcave
                         && is_concave_edge(k, b, e)?
@@ -887,6 +920,52 @@ fn pieces(
     let through = &out.through;
     out.faces.retain(|f| !through.iter().any(|(g, _)| g == f));
     Ok(out)
+}
+
+/// The cylinders and cones of chain edge `e` whose seam a chamfer's end at `e`'s end `at` can run
+/// over: `at` is an end of the chain `edges`, and a side edge there lies on the face and ends
+/// where the face's seam (both its sides on the face) begins.
+///
+/// # Errors
+/// Those of the topology walks and the seam test.
+fn seams_under_end(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    at: VertexId,
+    edges: &[EdgeId],
+) -> Result<Vec<FaceId>> {
+    let mut found = Vec::new();
+    let through = vertex::edges(b, at, None)?;
+    if edge::is_closed(b, e)? || through.iter().any(|&x| x != e && edges.contains(&x)) {
+        return Ok(found);
+    }
+    let on_e = edge::faces(b, e, None)?;
+    for side in through {
+        if side == e {
+            continue;
+        }
+        let Some(far) = far_end(b, side, at)? else {
+            continue;
+        };
+        let on_side = edge::faces(b, side, None)?;
+        for x in vertex::edges(b, far, None)? {
+            let [f] = *edge::faces(b, x, None)?.as_slice() else {
+                continue;
+            };
+            let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
+            if x != side
+                && !found.contains(&f)
+                && on_e.contains(&f)
+                && on_side.contains(&f)
+                && matches!(kind, Some(SurfaceKind::Cone(_)))
+                && edge::is_seam(k, b, x)?
+            {
+                found.push(f);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Whether the chain `edges` at each end of seam split `split` are asked at one size (`reach`:
@@ -1783,6 +1862,71 @@ pub fn with_swept_walls<T>(f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(SWEPT_WALLS.with(|c| c.replace(true)));
     f()
+}
+
+/// What is done with the seams a chamfer that was refused is built once more without
+/// ([`with_seams_cleared`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClearSeams {
+    /// Left where they are.
+    Off,
+    /// Left where they are ([`watching_seams_to_clear`]); `true` once one was seen.
+    Watching(bool),
+    /// Taken off the chain.
+    Cleared,
+}
+
+std::thread_local! {
+    static CLEAR_SEAMS: std::cell::Cell<ClearSeams> = const { std::cell::Cell::new(ClearSeams::Off) };
+}
+
+/// Whether [`with_seams_cleared`] is running on this thread.
+fn seams_cleared() -> bool {
+    CLEAR_SEAMS.with(std::cell::Cell::get) == ClearSeams::Cleared
+}
+
+/// Whether [`watching_seams_to_clear`] is running on this thread and has seen none yet.
+fn watching_seams() -> bool {
+    CLEAR_SEAMS.with(std::cell::Cell::get) == ClearSeams::Watching(false)
+}
+
+/// Notes for [`watching_seams_to_clear`] a seam that [`with_seams_cleared`] would clear.
+fn note_seam_to_clear() {
+    if watching_seams() {
+        CLEAR_SEAMS.with(|c| c.set(ClearSeams::Watching(true)));
+    }
+}
+
+/// `f` with [`CLEAR_SEAMS`] at `state`, and whether a seam was noted meanwhile. What `f` noted
+/// is noted for a watch this runs within too.
+fn clearing_seams<T>(state: ClearSeams, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(ClearSeams);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            let noted = CLEAR_SEAMS.with(|c| c.replace(before)) == ClearSeams::Watching(true);
+            if noted {
+                note_seam_to_clear();
+            }
+        }
+    }
+    let _restore = Restore(CLEAR_SEAMS.with(|c| c.replace(state)));
+    let made = f();
+    let noted = CLEAR_SEAMS.with(std::cell::Cell::get) == ClearSeams::Watching(true);
+    (made, noted)
+}
+
+/// `f`, with the chains it blends on this thread taken off a cylinder's or cone's seam that
+/// splits them or lies under their ends, however long the pieces (module docs, "A chamfer that
+/// does not hold its setback across a seam").
+pub fn with_seams_cleared<T>(f: impl FnOnce() -> T) -> T {
+    clearing_seams(ClearSeams::Cleared, f).0
+}
+
+/// `f`, and whether the chains it blends on this thread have a seam [`with_seams_cleared`] would
+/// take them off. Where they have none, `f` run again so does the same work to the same end.
+pub fn watching_seams_to_clear<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    clearing_seams(ClearSeams::Watching(false), f)
 }
 
 /// What a chain is asked of a seam that lies inside its blend's band ([`seam_inside_band`]).

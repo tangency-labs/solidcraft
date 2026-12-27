@@ -201,6 +201,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 pub use crate::nurbs::curve_enclosure::{
     curve_derivs_over, curve_derivs_over_about, curve_derivs_over_centred, NurbsCurve,
 };
+use crate::surface::procedural_blend::chamfer::{HeldAngle, StationSize};
 use crate::surface::surface::Surface;
 
 const OP: &str = "blend::fillet_section::certificate";
@@ -432,9 +433,21 @@ pub enum GnLaw<'a> {
     /// The setbacks along faces 0 and 1 (equal, or two that differ: T-7073) measured at the
     /// wedge of the two current feet.
     EqualSetback([f64; 2]),
+    /// A distance along one face and the angle to it, measured at the wedge of the two current
+    /// feet.
+    HeldAngle(HeldAngle),
     /// A constant ball on supports of one height profile: the stations close on the
     /// profiles' parameters ([`super::shared_profile`]).
     SharedProfile(SharedProfile),
+}
+
+impl From<StationSize> for GnLaw<'_> {
+    fn from(size: StationSize) -> Self {
+        match size {
+            StationSize::Setbacks(d) => Self::EqualSetback(d),
+            StationSize::Angle(held) => Self::HeldAngle(held),
+        }
+    }
 }
 
 impl<'a> GnLaw<'a> {
@@ -456,6 +469,7 @@ impl<'a> GnLaw<'a> {
         match *self {
             Self::Curve { .. } => None,
             Self::EqualSetback(setbacks) => Some(StationRule::EqualSetback(setbacks)),
+            Self::HeldAngle(held) => Some(StationRule::HeldAngle(held)),
             Self::SharedProfile(shared) => Some(StationRule::SharedProfile(shared)),
         }
     }
@@ -4656,8 +4670,14 @@ pub struct SpanReuse<'a> {
     /// bound over the target as the span's bound leaves this off.
     pub over_is_halved: bool,
     /// In: how many levels past [`SPAN_MAX_LEVEL`] may be tried. They stop where the span's
-    /// least values are over the target: no level certifies it.
+    /// least values are over the target: no level certifies it. Not used with [`Self::finest`].
     pub deeper: u32,
+    /// In: the finest level tried, whatever [`Self::deeper`] says; `None`: [`SPAN_MAX_LEVEL`] and
+    /// the levels `deeper` adds.
+    pub finest: Option<u32>,
+    /// Out: the pieces enclosed, those taken from an inherited level not counted: the
+    /// certificate's work, the same on every machine.
+    pub pieces: usize,
     /// In: where this same span, to this same target ([`SpanReuse::to_target`]), ran out of
     /// levels before ([`SpanReuse::ran_out`]). The levels go on from the one after
     /// [`SPAN_MAX_LEVEL`]; the ones up to it would only give that bound again.
@@ -4985,7 +5005,11 @@ pub fn gn_certify_span_reusing(
     // feet's Taylor models are taken only while it is at most the target (#14405)
     let mut lb = 0.0_f64;
     // a halved span's pieces over this half: its level one coarser than theirs
-    let mut start = reuse.start.min(SPAN_MAX_LEVEL);
+    let finest = match reuse.finest {
+        Some(f) => f.min(SPAN_MAX_LEVEL),
+        None => SPAN_MAX_LEVEL.saturating_add(reuse.deeper),
+    };
+    let mut start = reuse.start.min(finest).min(SPAN_MAX_LEVEL);
     // to a target, a level is looked at first where the one before it failed
     // ([`level_over_at`]); not where the thumbweight varies, whose range is met over every level
     // proved, nor on a blend by its definition, whose faces keep what the levels solve
@@ -5088,7 +5112,7 @@ pub fn gn_certify_span_reusing(
     let mut open = true;
     // the last level whose end stations were all solved, and those stations
     let mut solved_ends: Option<(u32, Vec<GnStation>)> = None;
-    for level in start..=SPAN_MAX_LEVEL.saturating_add(reuse.deeper) {
+    for level in start..=finest {
         k.check_cancelled(OP_CERTIFY_SPAN)?;
         if level > SPAN_MAX_LEVEL && lb > target {
             open = false;
@@ -5166,6 +5190,7 @@ pub fn gn_certify_span_reusing(
                 break;
             }
             k.check_cancelled(OP_CERTIFY_SPAN)?;
+            reuse.pieces += 1;
             // the piece's enclosures ([`gn_fourth_over_series`]'s); the middle's also where
             // the piece's is not proved, for its feet's Taylor models (#14405)
             let always = tm_faces && gate(&acc, &ctx, lb) <= target;
