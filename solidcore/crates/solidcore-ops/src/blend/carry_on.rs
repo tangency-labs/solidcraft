@@ -9,7 +9,7 @@
 //! itself; this module holds the order of the steps and what each keeps. It computes no
 //! geometry of its own.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use cad_geom::Aabb3;
 use solidcore::blend::carried_face::BehindOther;
@@ -412,7 +412,7 @@ pub fn blend_over_holes<O: CarryOnOps>(
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<OverHoles<O::Body>, StepFailure<O::Error>> {
-    let faces = found
+    let mut faces = found
         .iter()
         .map(|c| ops.raised(c).map(|r| (c, r)))
         .collect::<Result<Vec<_>, _>>()
@@ -425,7 +425,23 @@ pub fn blend_over_holes<O: CarryOnOps>(
         .filter(|(_, r)| !r.ledge)
         .map(|&(c, _)| *c)
         .collect();
-    match over_holes(ops, body, &faces, size, &blend) {
+    let blended = Cell::new(false);
+    let blend_seen = |b: &O::Body| {
+        let made = blend(b);
+        blended.set(made.is_ok());
+        made
+    };
+    let mut made = over_holes(ops, body, &faces, size, blend_seen);
+    // the blend is there, but not what it adds less the holes: once more with other lids
+    if made.is_err() && blended.get() && faces.iter().any(|(_, r)| !r.lids_again.is_empty()) {
+        for (_, r) in &mut faces {
+            if !r.lids_again.is_empty() {
+                r.lids = std::mem::take(&mut r.lids_again);
+            }
+        }
+        made = over_holes(ops, body, &faces, size, &blend).or(made);
+    }
+    match made {
         out @ Ok(OverHoles::No | OverHoles::Built(_)) => out,
         // over a hole that leans, past what covers it in part: made with the hole open, the blend is
         // open over all of the hole

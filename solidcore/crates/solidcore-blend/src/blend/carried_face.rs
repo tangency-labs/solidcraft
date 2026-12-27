@@ -609,6 +609,9 @@ pub struct Raised {
     /// The mouths of every hole in the face, each a little wider than it is ([`WIDER`]), in
     /// that frame: a thin solid of this outline under the face closes the hole.
     pub lids: Vec<Region2>,
+    /// `lids` again, those over a leaning hole that something covers in part wider still: where the
+    /// blend can't be taken off the body closed with the first ones. Empty where there is no such hole.
+    pub lids_again: Vec<Region2>,
     /// How far along the face's normal the lids go, up to the face: [`LID`] of the round's contact
     /// distance deep.
     pub lid_depth: [f64; 2],
@@ -971,7 +974,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     } else {
         (holes_at(shallow)?, holes_at(0.5 * shallow)?)
     };
-    let mut leaning_lids: BTreeMap<usize, Vec<Region2>> = BTreeMap::new();
+    let mut leaning_lids: BTreeMap<usize, [Vec<Region2>; 2]> = BTreeMap::new();
     for (at, beside) in mouths.iter().enumerate() {
         let Mouth {
             piece,
@@ -1005,10 +1008,13 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                         // its rim is not quite the arcs of the lid read above, whose sides would lie
                         // almost on the hole's walls
                         let mut lids = vec![leaning.lid(LID_WIDER * LID * contact)];
+                        let mut again = vec![leaning.lid(2.5 * LID_WIDER * LID * contact)];
                         for bore in &bores {
-                            lids.push(left_turning(widened(&bore.outer, FOOT_SAMPLES))?);
+                            let lid = left_turning(widened(&bore.outer, FOOT_SAMPLES))?;
+                            lids.push(lid.clone());
+                            again.push(lid);
                         }
-                        leaning_lids.insert(at, lids);
+                        leaning_lids.insert(at, [lids, again]);
                         out.open.extend(bores);
                         out.open_aside.push((leaning.plane, leaning.outline));
                         out.aside_feet.extend(feet);
@@ -1071,7 +1077,10 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         let read = std::mem::take(&mut out.lids);
         out.covered.clear();
         for (at, (lid, m)) in read.into_iter().zip(&mouths).enumerate() {
-            let lids = leaning_lids.remove(&at).unwrap_or_else(|| vec![lid]);
+            let [lids, again] = leaning_lids
+                .remove(&at)
+                .unwrap_or_else(|| [vec![lid.clone()], vec![lid]]);
+            out.lids_again.extend(again);
             if m.falls.len() < m.rim.len() {
                 out.covered.extend(lids.iter().cloned());
             }
