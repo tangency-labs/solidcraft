@@ -756,19 +756,16 @@ pub fn copy_brep(
         copy_map,
         reverse_map,
         add_analytics,
-        None,
+        false,
     )
 }
 
-/// The objects of a B-rep that hold attribute lists.
-type ListedObjects = std::collections::BTreeSet<EntityRef>;
-
-/// [`copy_brep`]. Not upstream: with `listed`, the objects of `src` that hold attribute
-/// lists in `env`, only those are notified of their copies, and `env` is given no record of
-/// the others. The copy is the same: its geometry and topology read no record, and a copy
-/// passes on only what a record or a list holds. For an `env` that is dropped after the copy,
-/// whose records are all default ones and which has no context to call back
-/// ([`brep_copy_into`]); its naming gives distinct objects distinct keys.
+/// [`copy_brep`]. Not upstream: with `listed_only`, only the objects of `src` that hold an
+/// attribute list in `env` when their turn comes are notified of their copies, and `env` is
+/// given no record of the others. The copy is the same: its geometry and topology read no
+/// record, and a copy passes on only what a record or a list holds. For an `env` that is
+/// dropped after the copy, whose records are all default ones and which has no context to
+/// call back ([`brep_copy_into`]); its naming gives distinct objects distinct keys.
 #[allow(clippy::too_many_arguments)]
 fn copy_brep_listed(
     k: &mut Kernel,
@@ -778,7 +775,7 @@ fn copy_brep_listed(
     copy_map: Option<&mut CopyBrepMap<EntityRef>>,
     reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
     add_analytics: bool,
-    listed: Option<&ListedObjects>,
+    listed_only: bool,
 ) -> Result<Brep> {
     // (not upstream) a source whose read raised tolerances to cover its kept trims passes
     // that record to the copy: the copy's entities come from the source-to-copy map, a
@@ -824,7 +821,7 @@ fn copy_brep_listed(
             reverse_map.as_deref_mut(),
             add_analytics,
             None,
-            listed,
+            listed_only,
         )?;
 
         // inform the public about the construction and the copy
@@ -839,7 +836,7 @@ fn copy_brep_listed(
             ],
         ))
     };
-    if listed.is_some() {
+    if listed_only {
         // (the copy's own tag is there from its first edit on, as `with_caller_identities` has it)
         b.progress_tag();
         for x in [&b, src] {
@@ -2032,13 +2029,14 @@ fn brep_copy_into(
             key: ObjectKey(r.key.0 + PRIVATE_SOURCE),
         }
     };
-    let listed: ListedObjects = brep
-        .attribute_store()
+    p2::seed_brep_attributes(env.attributes, brep.attribute_store().clone(), &source)?;
+    // the lists lent to the copy, taken back exactly after it
+    let lent: Vec<(ObjectKey, Vec<AttributeHandle>)> = env
+        .attributes
         .attributed_objects()
         .into_iter()
-        .filter_map(entity_of_notify_key)
+        .map(|key| (key, env.attributes.attributes(key)))
         .collect();
-    p2::seed_brep_attributes(env.attributes, brep.attribute_store().clone(), &source)?;
     let mut copy = copy_brep_listed(
         k,
         &mut env,
@@ -2047,14 +2045,17 @@ fn brep_copy_into(
         copy_map,
         reverse_map,
         false,
-        Some(&listed),
+        true,
     )?;
-    // the lists lent to the copy are taken back
-    for &e in &listed {
-        let key = source(e).key;
-        for h in state.attributes.attributes(key) {
+    for (key, handles) in lent {
+        for h in handles {
             state.attributes.remove_attribute(key, h, false)?;
         }
+    }
+    // where no object of the copy has a list, the copy has no store: an attribute of `brep`
+    // that no object lists stays `brep`'s
+    if state.attributes.attributed_objects().is_empty() {
+        state.attributes = crate::geom::attribute::AttributeStore::default();
     }
     // (a list of the B-rep itself is not carried: it is none of the live objects)
     p2::restore_decoded_attributes(&mut copy, state.attributes, &|key| {
@@ -2409,7 +2410,7 @@ fn merge_brep_lending(
             reverse_map,
             add_analytics,
             outside,
-            None,
+            false,
         );
     }
     let shifted = |e: EntityRef| {
@@ -2465,7 +2466,7 @@ fn merge_brep_lending(
         reverse_map,
         add_analytics,
         outside,
-        None,
+        false,
     );
     for (key, handles) in lent {
         for h in handles {
@@ -2511,7 +2512,7 @@ fn merge_brep_in(
     mut reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
     add_analytics: bool,
     outside: Option<RegionId>,
-    listed: Option<&ListedObjects>,
+    listed_only: bool,
 ) -> Result<()> {
     let source_key = source.key_of;
     let mut map = p1::ObjectMap::new();
@@ -3174,7 +3175,9 @@ fn merge_brep_in(
     // (SM_NO_GET_BREP(..) is ((SmObject*)(0)) in the pinned SmTypes.h)
     let mut copy_notify = |env: &mut NotifyEnv<'_>, from: EntityRef, to: Option<EntityRef>| {
         // (not upstream) for a copy that keeps no records, only an attribute list is passed on
-        if listed.is_some_and(|x| !x.contains(&from)) {
+        // (asked now, not before the copy: an application attribute's `copy` may have given
+        // `from` its first one)
+        if listed_only && !env.attributes.is_attributed(source_key(from).key) {
             return Ok(());
         }
         let to = to.map(|t| (env.key_of)(t));
@@ -8269,6 +8272,95 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Marks, when its shell is copied, the region of the shell.
+    #[derive(Debug, Clone, PartialEq)]
+    struct MarksRegion {
+        /// From the shell's key to its region's.
+        region: u64,
+    }
+
+    impl crate::geom::attribute::AttributeHandlers for MarksRegion {
+        fn copy(
+            &self,
+            _: &crate::geom::attribute::AttributeView<'_>,
+            from: ObjectKey,
+            _: ObjectKey,
+        ) -> Result<Vec<crate::geom::attribute::Placement>> {
+            use crate::geom::attribute::{ids, Attribute, Behavior, Placement};
+            Ok(vec![Placement::Add {
+                on: ObjectKey(from.0 - self.region),
+                attribute: Attribute::long(ids::USER_2, 7, Behavior::Copy),
+            }])
+        }
+    }
+
+    /// A shell's own `copy` handler may give the shell's region its first attribute while the
+    /// body is copied. The region is copied after its shells, so [`brep_copy`] passes that
+    /// attribute on, as [`api_brep_copy`] does.
+    #[test]
+    fn an_attribute_added_while_copying_is_copied() {
+        use crate::geom::attribute::{ids, Attribute, Behavior};
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::loopuse::notify_ref;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 4.0, 2.0, 5.0).unwrap();
+        let shell = b
+            .shells()
+            .ids()
+            .find(|&s| b.shell(s).unwrap().region != b.infinite_region())
+            .unwrap();
+        let region = b.shell(shell).unwrap().region.unwrap();
+        let key = |e| notify_ref(e).key.0;
+        let marks = MarksRegion {
+            region: key(EntityRef::Shell(shell)) - key(EntityRef::Region(region)),
+        };
+        b.add_attribute(
+            EntityRef::Shell(shell),
+            Attribute::application(ids::USER_1, Behavior::Copy, marks),
+        )
+        .unwrap();
+        let copy = brep_copy(&mut k, &b).unwrap();
+        let marked = |b: &Brep| {
+            let store = b.attribute_store();
+            b.regions()
+                .ids()
+                .filter(|&r| {
+                    let region = notify_ref(EntityRef::Region(r)).key;
+                    store.find_attribute(region, ids::USER_2).is_some()
+                })
+                .count()
+        };
+        assert_eq!((marked(&b), marked(&copy)), (0, 1));
+        let mut state = p2::ArenaNotifyState::default();
+        let mut env = state.env(None);
+        let recorded = api_brep_copy(&mut k, &mut env, Some(&b), &notify_ref).unwrap();
+        assert_eq!(
+            format!("{:?}", copy.attribute_store()),
+            format!("{:?}", recorded.attribute_store())
+        );
+    }
+
+    /// An attribute that outlived the face it was on is no attribute of a copy.
+    #[test]
+    fn an_attribute_on_no_object_is_not_copied() {
+        use crate::geom::attribute::{ids, Attribute, AttributeStore, Behavior};
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 4.0, 2.0, 5.0).unwrap();
+        let mut store = AttributeStore::default();
+        store
+            .insert(Attribute::long(ids::USER_1, 1, Behavior::Copy))
+            .unwrap();
+        b.set_attributes(store);
+        let copy = brep_copy(&mut k, &b).unwrap();
+        assert_eq!(
+            format!("{:?}", copy.attribute_store()),
+            format!("{:?}", AttributeStore::default())
+        );
     }
 
     /// [`brep_copy`] keeps no records of the objects it copies: the copy is the one
