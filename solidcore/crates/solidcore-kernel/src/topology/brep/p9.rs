@@ -2624,18 +2624,20 @@ fn loop_pieces(
     first: EdgeuseId,
     second: EdgeuseId,
 ) -> Result<Option<[Vec<EdgeuseId>; 2]>> {
-    let mut uses = crate::topology::loopuse::edgeuses(b, lu, None, None)?;
+    let uses = crate::topology::loopuse::edgeuses(b, lu, None, None)?;
     let Some(i) = uses.iter().position(|&x| x == first) else {
         return Ok(None);
     };
-    uses.rotate_left(i);
-    Ok(match uses.iter().position(|&x| x == second) {
-        Some(j) if j > 0 => {
-            let rest = uses.split_off(j);
-            Some([uses, rest])
+    // round the loop once from `first`: up to `second`, then from it on
+    let (mut out, mut back) = (Vec::new(), Vec::new());
+    for &eu in uses.iter().skip(i).chain(uses.iter().take(i)) {
+        if eu == second || !back.is_empty() {
+            back.push(eu);
+        } else {
+            out.push(eu);
         }
-        _ => None,
-    })
+    }
+    Ok((!out.is_empty() && !back.is_empty()).then_some([out, back]))
 }
 
 /// Whether an edge has a use in `one` and another in `two`: the face lies on both its sides, and
