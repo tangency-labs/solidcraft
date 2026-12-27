@@ -66,6 +66,8 @@ pub(crate) mod align;
 mod drag;
 #[path = "component_foreign.rs"]
 mod foreign;
+#[path = "component_inertia_about.rs"]
+pub(crate) mod inertia_about;
 #[path = "component_matrix.rs"]
 pub(super) mod matrix;
 #[path = "component_mirror.rs"]
@@ -77,7 +79,7 @@ pub(super) mod placing;
 #[path = "component_properties.rs"]
 pub(super) mod properties;
 #[path = "component_reparent.rs"]
-mod reparent;
+pub(super) mod reparent;
 #[path = "component_reparent_items.rs"]
 mod reparent_items;
 #[path = "component_sketches_to_parts.rs"]
@@ -185,7 +187,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure").noundo()
         .contract(&PROPERTIES_CONTRACT)
         .output(output_schema_for::<PropertiesResult>)
-        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] (mm). Measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, integrated on its exact surfaces; a mesh body's from its triangles) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's inertia is unknown (a mesh body whose mesh does not close, or a failed exact integration, named in warnings), total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about {point, inertia_g_mm2}. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
+        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] | {point} | {axis} (what to give the moment of inertia about too: a point in mm; point: {vertex: [x, y, z]} or a construction point's name; axis: {edge: [x, y, z]} (straight or circular), {face: [x, y, z]} (cylinder, cone or torus), X, Y, Z, a construction axis's name, {sketch, curve} (a sketch line) or {origin?, dir}. A pick is a point on it in world mm, and body beside it, the body's name as the view shows it such as `Block (Block:2)`, says which placement of a part is meant; one that finds nothing, or an edge with no axis, is refused with the reason); measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, integrated on its exact surfaces; a mesh body's from its triangles) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's inertia is unknown (a mesh body whose mesh does not close, or a failed exact integration, named in warnings), total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about: {point, inertia_g_mm2} (the tensor about the point, world axes) or {axis: {origin, direction}, moment_g_mm2, radius_of_gyration_mm} (one moment about the line, the same either way along it); while total.inertia_g_mm2 is null, its inertia_g_mm2, or its moment_g_mm2 and radius_of_gyration_mm, are null too. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
     CommandSpec::new("body.collision", "Collision Shape", crate::checked!("body.collision", properties::body_collision))
         .icon("body")
         .contract(&properties::BODY_COLLISION_CONTRACT)
@@ -215,7 +217,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure").noundo()
         .contract(&OCCURRENCE_PROPERTIES_CONTRACT)
         .output(output_schema_for::<OccurrencePropertiesResult>)
-        .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] (mm); with?: [[occurrence ids]…] (other placements measured together with this one, each a path from the top: bodies and total cover them all and placements has a row for each, with its mass, volume and area). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; bodies the kernel cannot measure are left out and named in unmeasured_bodies and warnings; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
+        .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] | {point} | {axis} (a point in mm, or a point or axis picked or named, as in component.properties); with?: [[occurrence ids]…] (other placements measured together with this one, each a path from the top: bodies and total cover them all and placements has a row for each, with its mass, volume and area). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; bodies the kernel cannot measure are left out and named in unmeasured_bodies and warnings; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
     CommandSpec::new("component.rename", "Rename Component", crate::checked!("component.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -229,7 +231,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
         .params(
-            "component: deletes it, its subcomponents, their placements and features, the joints and motion records on those \
+            "component: id or name, or components: [ids or names] (deleted together: the design is computed once, not once for \
+             each); deletes it, its subcomponents, their placements and features, the joints and motion records on those \
              placements, and the components' images and decals; a part that a component outside it still places stays. Timeline \
              folders it empties go too, and the design becomes active when the active component went. Refused for the design \
              itself, for a component a linked design keeps, and for one that supplies a body transfer recorded outside it → \
@@ -347,7 +350,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ALIGN_CONTRACT)
         .output(output_schema_for::<OccurrenceAlignResult>)
         .params(
-            "occurrence?, occurrences?, path?, paths?: placements to move together; from | from_face | from_plane; to | to_face | to_plane; \
+            "occurrence?, occurrences?, path?, paths?: placements to move together; from | from_face | from_plane; to | to_face | to_plane; or from_frame and to_frame (joint origins) with match_axes: [tx, ty, tz, rx, ry, rz] (six booleans for movement and rotation in source axes), angle?: extra turn in degrees; \
              flip?: bool; coaxial?: bool (two circle_center sides: onto the target's axis, keeping the place along it); capture?: bool (default true); move_grounded?: bool (default false). Moves only the chosen occurrence placements in \
              world coordinates without changing shared component geometry; a placement inside a component placed more than once moves in \
              every placement of it, and the reply's `shared` lists those paths; when joints hold a placement to something fixed and put \
@@ -934,16 +937,24 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     reply(RenameResult { component: id, name: name.to_string(), param_warnings: Vec::new() })
 }
 
-/// `component.delete`: removes a component with its subcomponents, occurrences and features.
-/// The design becomes the active component when the active one was among them.
+/// `component.delete`: removes a component, or each of a list, with its subcomponents, occurrences
+/// and features. The design becomes the active component when the active one was among them.
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
-    let id = component(s, p, "component", cmd)?;
+    // A list is resolved whole against the design as it is, before anything goes.
+    let ids = match (p.get("component"), p.get("components")) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `component` or `components`, not both")),
+        (None, Some(Value::Array(list))) if !list.is_empty() && list.len() <= 10_000 => {
+            list.iter().map(|c| component(s, &json!({"component": c}), "component", cmd)).collect::<Result<Vec<_>>>()?
+        }
+        (None, Some(_)) => return Err(bad(cmd, "`components` must be a list of component ids or names")),
+        (_, None) => vec![component(s, p, "component", cmd)?],
+    };
     // What built before and fails now is named in the reply, as `timeline.delete` names it: a plane
     // made on the component's origin, and what was built on that plane, are left failing.
     let worked = super::working_features(s);
     let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
-    let mut deleted = delete_components(s, &[id], cmd)?;
+    let mut deleted = delete_components(s, &ids, cmd)?;
     s.refresh();
     let failing = match &rolled_back {
         Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
@@ -1022,19 +1033,21 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         if removed.features.contains(feat) {
             d.materials.remove(body);
             d.appearances.bodies.remove(body);
+            d.identification.bodies.remove(body);
             d.appearances.faces.retain(|face| face.body != *body);
         }
     }
     for (feature, made, skipped) in imported {
-        // A body an outside Import keeps building only drops its material and appearances when it
-        // is one of the skipped (deleted) parts; a surviving feature's body keeps what it was
-        // assigned.
+        // A body an outside Import keeps building only drops its material, appearances and
+        // identification colour when it is one of the skipped (deleted) parts; a surviving
+        // feature's body keeps what it was assigned.
         if let Some(f) = d.feature(feature) {
             let slots = f.body_name_slots(made.len());
             for (slot, name) in slots.iter().zip(&made) {
                 if skipped.contains(&(*slot as u64)) {
                     d.materials.remove(name);
                     d.appearances.bodies.remove(name);
+                    d.identification.bodies.remove(name);
                     d.appearances.faces.retain(|face| face.body != *name);
                 }
             }
@@ -1374,13 +1387,15 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc_mut().add_occurrence(comp, parent, m)?;
     // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
     super::component_link::copied_occurrence(s, src.id, id)?;
+    let from = source_path.unwrap_or_else(|| [s.doc.first_path(src.parent), vec![src.id]].concat());
+    let to = [s.doc.first_path(parent), vec![id]].concat();
+    // The parts and folders hidden inside the source placement are hidden in the copy (#37526).
+    s.hide_copied_placements((&from, &to), true, Some);
     // What marks the source placement's bodies (hidden, locked, see-through), marks the copy's
     // (#25107). Naming every placed body is only worth it when something is marked; otherwise
     // every copy paid for the whole design.
     let marks = crate::occurrences::BodyMarks::of(&s.visibility);
     if !marks.is_empty() {
-        let from = source_path.unwrap_or_else(|| [s.doc.first_path(src.parent), vec![src.id]].concat());
-        let to = [s.doc.first_path(parent), vec![id]].concat();
         let before = s.placed_body_names();
         s.mark_copied_bodies(&before, &marks, (&from, &to), |b| Some(b.to_string()), Some);
     }
@@ -2619,6 +2634,9 @@ fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let c = s.doc_mut().components.iter_mut().find(|c| c.id == id).ok_or_else(|| bad(cmd, "choose a component below the design root"))?;
     c.identification_color = color;
+    if color.is_none() {
+        s.doc_mut().identification.assemblies.remove(&id);
+    }
     reply(SetColorResult { component: id, color: s.doc.component_identification_color(id), own: color.is_some(), param_warnings: Vec::new() })
 }
 

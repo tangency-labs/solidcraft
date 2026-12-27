@@ -1026,6 +1026,47 @@ fn automatic_explode_centres_follow_reassigned_bodies() {
 }
 
 #[test]
+fn a_motion_export_says_which_samples_a_contact_or_a_limit_holds_short() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
+    // Nothing in the way: nothing to say.
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 5}));
+    assert!(e["warnings"].is_null(), "{e}");
+    // B meets A where the joint's value is 0: the samples at steps 75 and 100 stand there. The
+    // CSV file holds only poses, so the reply has to say it.
+    run(&mut s, "contact.create", json!({"occurrences": ["A", "B"]}));
+    let csv = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-motion-held-{}.csv", std::process::id()));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 5, "path": csv.to_string_lossy()}));
+    let _ = std::fs::remove_file(&csv);
+    let warnings = e["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "{e}");
+    let text = warnings[0].as_str().unwrap_or_default();
+    assert!(text.starts_with("2 of 5 samples stop short of the study's keys, the first at step 75: "), "{text}");
+    assert!(text.ends_with(" touch"), "{text}");
+    // A limit set after the study holds the value too: the export names the key.
+    run(&mut s, "contact.disable_all", json!({}));
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": 2, "max": 20}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 5}));
+    let warnings = e["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "{e}");
+    let text = warnings[0].as_str().unwrap_or_default();
+    assert!(text.starts_with("2 of 5 samples ask for a value beyond the limits of joint `Rail`"), "{text}");
+    assert!(text.contains("the first at step 75: ") && text.ends_with("; it is held at the limit"), "{text}");
+    // A parameter key lowers the value partway, after it was held: the earlier samples still count.
+    run(&mut s, "parameters.add", json!({"name": "far", "expression": "30 mm"}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({"study": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [50, "far"], [100, 10]]}],
+            "params": [{"step": 60, "name": "far", "value": "10 mm"}]}),
+    );
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 5}));
+    let text = e["warnings"][0].as_str().unwrap_or_default();
+    assert!(text.starts_with("1 of 5 samples ask for a value beyond the limits of joint `Rail`"), "{e}");
+    assert!(text.contains("the first at step 50: 30 mm"), "{e}");
+}
+
+#[test]
 fn motion_study_plays_and_exports() {
     let mut s = rail();
     let r = run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
@@ -2170,6 +2211,32 @@ fn an_animation_has_the_frames_and_the_size_asked_for() {
     crate::capture::install_test_renderer();
     let r = run(&mut s, "motion.export_animation", json!({"study": "Push", "path": gif.to_string_lossy(), "samples": 2, "width": 16, "height": 16}));
     assert_eq!(r["frames"], 2, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A study whose joint can move nothing gives frames that are all one picture: the reply names the
+/// joint and why, as `motion.play` and `motion.export` do.
+#[test]
+fn export_animation_names_the_joints_that_move_nothing() {
+    let mut s = rail();
+    let dir = out_dir("unmoved");
+    let gif = dir.join("push.gif");
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 4, "keys": [{"joint": "Rail", "points": [[0, 10], [4, 30]]}]}));
+    let p = json!({"study": "Push", "path": gif.to_string_lossy(), "width": 32, "height": 32});
+    let moving = super::animation::export_with(&s, &p, Some(&cpu)).unwrap();
+    assert!(moving.get("unmoved").is_none(), "a joint that moves is not listed: {moving}");
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": true}));
+    let r = super::animation::export_with(&s, &p, Some(&cpu)).unwrap();
+    assert_eq!(r["unmoved"][0]["name"], "Rail", "{r}");
+    assert_eq!(r["unmoved"][0]["reason"], "Rail is suppressed", "{r}");
+    // A joint a later configuration unsuppresses moves in those frames: it is not listed.
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": false}));
+    run(&mut s, "config.column", json!({"joint": "Rail"}));
+    run(&mut s, "config.row", json!({"name": "Off", "values": {"suppress_joint:Rail": true}}));
+    run(&mut s, "config.row", json!({"name": "On", "values": {"suppress_joint:Rail": false}}));
+    run(&mut s, "motion.study", json!({"study": "Push", "configs": [{"step": 0, "config": "Off"}, {"step": 2, "config": "On"}]}));
+    let r = super::animation::export_with(&s, &p, Some(&cpu)).unwrap();
+    assert!(r.get("unmoved").is_none(), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5566,6 +5633,85 @@ fn shown_routes_draw_the_rounded_centreline_of_the_pose() {
     assert_eq!(s.shown_routes()[0].0, "Route1");
 }
 
+/// The Cable routes folder's eyes: a route hidden by its own eye or by the folder's is not
+/// drawn, while its Cable body stays; each is an undo step, saved with the design, and a deleted
+/// route leaves no hide behind.
+#[test]
+fn a_hidden_route_draws_no_centreline_and_keeps_its_cable_body() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "First", "od": 2, "anchors": [{"occurrence": "A", "point": [0, 0, 0]}, {"occurrence": "B", "point": [0, 20, 0]}]}),
+    );
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Second", "anchors": [{"occurrence": "A", "point": [5, 0, 0]}, {"occurrence": "B", "point": [5, 20, 0]}]}),
+    );
+    run(&mut s, "route.body", json!({"route": "First", "body_name": "Cable"}));
+    let names = |s: &Session| s.shown_routes().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    assert_eq!(names(&s), ["First", "Second"]);
+    let hid = run(&mut s, "browser.visibility", json!({"routes": ["First"], "visible": false}));
+    assert_eq!(hid["changed"], 1, "{hid}");
+    assert_eq!(names(&s), ["Second"], "the hidden route's centreline is not drawn");
+    assert!(s.model.state().body("Cable").is_some(), "its Cable body stays");
+    // Saved with the design, and hidden again when it is opened.
+    let first = s.doc.cable_routes[0].id;
+    assert_eq!(s.visibility.hidden_routes, [first]);
+    let dir = std::env::temp_dir().join(format!("sc-hidden-routes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("design.json").to_string_lossy().to_string();
+    run(&mut s, "file.save", json!({"path": path}));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["visibility"]["hidden_routes"], json!([first]), "{}", saved["visibility"]);
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path}));
+    assert_eq!(names(&reopened), ["Second"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    // An undo step of its own.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s), ["First", "Second"]);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(names(&s), ["Second"]);
+    // The folder's eye hides them all and keeps each route's own eye.
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/routes"], "visible": false}));
+    assert!(names(&s).is_empty());
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/routes"], "visible": true}));
+    assert_eq!(names(&s), ["Second"], "the folder shown again, the hidden route stays hidden");
+    // Showing the whole kind shows every route.
+    run(&mut s, "browser.visibility", json!({"folder": "routes", "visible": true}));
+    assert_eq!(names(&s), ["First", "Second"]);
+    // A deleted route takes its hide with it.
+    run(&mut s, "browser.visibility", json!({"routes": ["Second"], "visible": false}));
+    run(&mut s, "route.delete", json!({"route": "Second"}));
+    assert!(s.visibility.hidden_routes.is_empty(), "{:?}", s.visibility.hidden_routes);
+    let e = s.execute("browser.visibility", &json!({"routes": ["Nope"], "visible": false})).unwrap_err().to_string();
+    assert!(e.contains("no route `Nope`"), "{e}");
+    // A folder or items given as null is no other target.
+    run(&mut s, "browser.visibility", json!({"routes": ["First"], "folder": null, "items": null, "visible": false}));
+    assert!(names(&s).is_empty());
+    let e = s.execute("browser.visibility", &json!({"routes": ["First"], "folder": "routes", "visible": true})).unwrap_err().to_string();
+    assert!(e.contains("not several"), "{e}");
+    // A route hidden meanwhile stays hidden when a computation's steps are undone, and undoing
+    // its second step keeps what its first hid.
+    run(&mut s, "browser.visibility", json!({"routes": ["First"], "visible": true}));
+    for (name, x) in [("Third", 10), ("Fourth", 15)] {
+        let anchors = json!([{"occurrence": "A", "point": [x, 0, 0]}, {"occurrence": "B", "point": [x, 20, 0]}]);
+        run(&mut s, "route.create", json!({"name": name, "anchors": anchors}));
+    }
+    let mut computed = s.scratch();
+    run(&mut computed, "browser.visibility", json!({"routes": ["First"], "visible": false}));
+    run(&mut computed, "browser.visibility", json!({"routes": ["Third"], "visible": false}));
+    run(&mut s, "browser.visibility", json!({"routes": ["Fourth"], "visible": false}));
+    s.accept_computed(computed).unwrap();
+    assert!(names(&s).is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s), ["Third"], "undoing the second step keeps the first and the hide meanwhile");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s), ["First", "Third"], "undoing the first step keeps the hide meanwhile");
+}
+
 /// A grounded base and a lid on a hinge along x through the origin, opening 0…120°: a cable
 /// crossing the hinge between a tie on the lid and a tie on the base (part of #3719).
 fn lid() -> Session {
@@ -7148,6 +7294,54 @@ fn a_joint_drive_rebuilds_only_the_cables_it_moves() {
     assert!((still_at(&s) - lying).len() < 1e-9);
 }
 
+/// A slack cable whose anchors are all on the lid, with no direction to keep: the side it
+/// bows to is the solve's to pick, and it picks it in the lid's frame, so the cable turns with
+/// the lid as one piece at every angle (and is moved, not laid again, where it sat before).
+#[test]
+fn a_cable_on_one_part_turns_with_it_as_one_piece() {
+    let mut s = lid();
+    let riding = json!([
+        {"occurrence": "Lid", "point": [-30, 10, 14]},
+        {"occurrence": "Lid", "point": [0, 10, 14]},
+        {"occurrence": "Lid", "point": [20, 30, 14]}
+    ]);
+    let made = run(&mut s, "route.create", json!({"name": "Riding", "anchors": riding, "cut_length": 75, "od": 3}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Riding cable"}));
+    let at = |s: &Session, name: &str| crate::kernel::measure(&s.model.state().body(name).unwrap().body).unwrap();
+    let cable0 = at(&s, "Riding cable");
+    for angle in [90.0_f64, 37.0, 120.0, 0.0] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": angle}));
+        let cable = at(&s, "Riding cable");
+        // The hinge turns the lid about X through the origin, by its angle.
+        let (sin, cos) = angle.to_radians().det_sin_cos();
+        let c = cable0.centroid;
+        let turned = Vec3::new(c.x, c.y * cos - c.z * sin, c.y * sin + c.z * cos);
+        assert!((cable.centroid - turned).len() < 1e-6, "at {angle}°: {:?}, turned {turned:?}", cable.centroid);
+        assert!((cable.volume - cable0.volume).abs() < 1e-6 * cable0.volume, "at {angle}°");
+    }
+}
+
+/// A cable of set lengths saved before it was solved in its first anchor's part's frame can bow
+/// to its other side now, so its Cable feature's fingerprint is salted: a design saved with the
+/// old one lays the cable again on open, and one saved with the new one keeps it.
+#[test]
+fn a_cable_of_set_lengths_saved_before_the_part_frame_solve_is_laid_again_on_open() {
+    let mut s = lid();
+    let riding = json!([
+        {"occurrence": "Lid", "point": [-30, 10, 14]},
+        {"occurrence": "Lid", "point": [0, 10, 14]},
+        {"occurrence": "Lid", "point": [20, 30, 14]}
+    ]);
+    let made = run(&mut s, "route.create", json!({"name": "Riding", "anchors": riding, "cut_length": 75, "od": 3}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Riding cable"}));
+    let mut saved = s.model.saved(&s.doc).unwrap();
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_ok(), "a cable saved with the salt is kept");
+    let record = saved.records["features"].as_array_mut().unwrap().last_mut().unwrap();
+    let now = u64::from_str_radix(record["fingerprint"].as_str().unwrap(), 16).unwrap();
+    record["fingerprint"] = json!(format!("{:016x}", now ^ solidcraft_doc::cable_part_frame_salt()));
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_err(), "a cable saved under the old fingerprint is laid again");
+}
+
 #[test]
 fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     let mut s = lid();
@@ -7450,9 +7644,28 @@ fn a_cable_body_rounds_a_sharp_routes_corners_at_its_corner_radius() {
     let (volume, _) = cable_measure(&s);
     let want = tube(15.0 * std::f64::consts::PI);
     assert!((volume - want).abs() < 1e-3 * want, "volume {volume} against {want}");
+    // Another route along the same anchors takes the same body, moved, and its warning names it,
+    // not the route whose body it took.
+    let twin = run(&mut s, "route.create", json!({"name": "Twin", "anchors": anchors, "od": 3}));
+    let body = run(&mut s, "route.body", json!({"route": twin["route"], "body_name": "Twin cable", "corner_radius": 40}));
+    let warning = body["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("`Twin`") && !warning.contains("Sharp") && warning.contains("anchor 2 at 30.00 mm"), "{body}");
     // Not a radius, and not for a route whose body is its cable's solved shape.
     let e = s.execute("route.body", &json!({"route": made["route"], "corner_radius": 0})).unwrap_err().to_string();
     assert!(e.contains("corner_radius"), "{e}");
+    // A radius past what a design file holds (1e9) was taken, and the design then saved but did not
+    // open again: "damaged design: the number 10000000000 is out of range".
+    let saved = s.doc.to_json();
+    for (radius, said) in [(json!(1e10), "1e10"), (json!(1e300), "1e300")] {
+        let e = s.execute("route.body", &json!({"route": made["route"], "body_name": "Round", "corner_radius": radius})).unwrap_err().to_string();
+        assert!(e.contains("`corner_radius`") && e.contains(said) && e.contains("1e9"), "{e}");
+        assert_eq!(s.doc.to_json(), saved, "{said}: the refused body changed the design");
+    }
+    // The limit itself is a number a file holds (the corner is rounded at the 30 mm that fits).
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Round", "corner_radius": 1e9}));
+    assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "a radius at the limit opens again");
+    let feature = s.doc.features.last().map(|f| f.id.to_string()).unwrap();
+    run(&mut s, "timeline.delete", json!({"feature": feature}));
     run(&mut s, "route.edit", json!({"route": made["route"], "lengths": [31, 31]}));
     let e = s.execute("route.body", &json!({"route": made["route"], "corner_radius": 8})).unwrap_err().to_string();
     assert!(e.contains("lengths"), "{e}");

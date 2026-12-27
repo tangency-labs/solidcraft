@@ -149,6 +149,11 @@ fn route_index(s: &Session, key: &Value, cmd: &str) -> Result<usize> {
     .ok_or_else(|| bad(cmd, format!("no route `{key}`")))
 }
 
+/// The id of the saved route `key` names (an id or a name), as `route_index` finds it.
+pub(crate) fn route_id(s: &Session, key: &Value, cmd: &str) -> Result<u64> {
+    route_index(s, key, cmd).map(|i| s.doc.cable_routes[i].id)
+}
+
 /// A saved anchor needs one exact placement. An occurrence reference selects that leaf
 /// under every placement of its parent. A component reference selects every placement of
 /// the component itself, not the first occurrence as in an ad-hoc check.
@@ -402,12 +407,17 @@ impl Session {
     /// The saved routes the view draws, at the pose the world shows: each healthy route's
     /// centreline — its marked corners' arcs where they construct and fit at that pose,
     /// else its anchors' own polyline — while a route with invalid bend inputs or a broken
-    /// anchor is left out until it is repaired. The anchors ride the placements the view
-    /// shows, as component origins do.
+    /// anchor is left out until it is repaired, and so is a route the browser hides (its own
+    /// eye, or the Cable routes folder's). The anchors ride the placements the view shows, as
+    /// component origins do.
     pub fn shown_routes(&self) -> Vec<(String, Vec<Vec3>)> {
         const STEPS: usize = 16;
         let mut out = Vec::with_capacity(self.doc.cable_routes.len());
-        for route in &self.doc.cable_routes {
+        // The routes folder's eye hides them all, a route's own eye that route (#3719).
+        if self.folder_hidden("c0/routes") {
+            return out;
+        }
+        for route in self.doc.cable_routes.iter().filter(|r| !self.visibility.hidden_routes.contains(&r.id)) {
             let Ok(bends) = Bends::saved(&route.anchors, None, &route.name, "route.show") else { continue };
             // Every anchor resolves, or the route draws nothing: a partial line would stand
             // for a part of the route the design no longer has.
@@ -710,6 +720,7 @@ pub(super) fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let index = route_index(s, &key, cmd)?;
     let id = s.doc.cable_routes[index].id;
     s.doc_mut().cable_routes.remove(index);
+    s.visibility.hidden_routes.retain(|h| *h != id);
     super::typed_reply(cmd, RouteDeleted { route: id, param_warnings: Vec::new() })
 }
 
@@ -727,8 +738,14 @@ pub(super) fn body(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("route `{}` has no outside diameter: give it one with route.edit od", route.name)));
     }
     if let Some(r) = params.corner_radius {
-        if !(r.is_finite() && r > 0.0) {
-            return Err(bad(cmd, "`corner_radius` must be a radius above 0 mm"));
+        if !(r.is_finite() && r > 0.0 && r <= solidcraft_doc::format::MAX_REAL) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`corner_radius` must be a radius above 0 mm and at most {:e} (what a design file holds), not {r:e}",
+                    solidcraft_doc::format::MAX_REAL
+                ),
+            ));
         }
         if route.lengths.is_some() {
             return Err(bad(

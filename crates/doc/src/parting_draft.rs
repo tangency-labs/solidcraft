@@ -32,10 +32,9 @@
 //!
 //! Methods:
 //! - Shrink: each side's walls keep their size at the parting line (neutral plane there).
-//! - Enlarge: both sides grow to one outline at the parting line, the taller side's height `H`
-//!   times tan(angle). Each side's neutral plane is `H` from the parting plane on its side: the
-//!   taller side's far end, and for the shorter side a plane beyond its end. The taller side's
-//!   far end keeps its size; the shorter side's end comes out oversize. There is never a step.
+//! - Enlarge: both sides grow to one outline at the parting line. The larger value of
+//!   height × tan(angle) sets the growth for both sides. With equal angles the taller side
+//!   sets it. Otherwise a steeper angle on the shorter side can set it.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
@@ -571,7 +570,13 @@ fn rounds_as_rounds(names: &[String], refused: &[(usize, Why)]) -> Vec<(usize, W
 /// body's face order. Rounds that can't follow carry what [`rounds_advice`] says of them, and
 /// faces of a later Fillet's rounds that can't be checked name the Fillet to move before, as the
 /// words do ([`advice`]); no other group names a feature.
-fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle: f64, mb_facts: &[FaceFacts]) -> DocError {
+fn refusal_details(
+    doc: &Document,
+    mb: &ModelBody,
+    refused: &[(usize, Why)],
+    angle: f64,
+    mb_facts: &[FaceFacts],
+) -> (String, Vec<crate::RefusedGroup>) {
     let names = crate::naming::face_names(mb);
     let refused = rounds_as_rounds(&names, refused);
     let refused = refused.as_slice();
@@ -622,7 +627,11 @@ fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle
         groups.push(group);
     }
     let message = refusal_message(doc, mb, refused, angle, mb_facts);
-    let faces = crate::RefusedFaces { body: mb.name.clone(), head: refused_head(&groups, angle), groups };
+    (message, groups)
+}
+
+fn refusal_error(mb: &ModelBody, message: String, head: crate::RefusedHead, groups: Vec<crate::RefusedGroup>) -> DocError {
+    let faces = crate::RefusedFaces { body: mb.name.clone(), head, groups };
     DocError::RefusedFaces { message, faces: Box::new(faces), code: None }
 }
 
@@ -1133,7 +1142,7 @@ fn refusal(e: kernel::KernelError, method: PartingMethod, which: &str, kept: &st
             "can't draft {which} with Enlarge: the kernel can't close the drafted walls around the faces kept beside them. Try Shrink"
         )),
         // The kernel says only that a moved face's loops cross. With Enlarge that is most often
-        // a short feature's walls, grown by the whole body's height × tan(angle), meeting a taller
+        // a short feature's walls, grown by the larger of the two height × tan(angle) values, meeting a taller
         // wall beside it (a gearbox cover: a 5 mm boss 0.7 mm from the housing); it is also a
         // round meeting a gusset at a steeper angle. "Would run into each other" fits both, and a
         // smaller angle is offered as it builds the gusset.
@@ -1154,16 +1163,23 @@ pub(crate) fn evaluate(
     f: &Feature,
     plane: &PlaneRef,
     angle: &str,
+    angle2: Option<&str>,
     method: PartingMethod,
     split: bool,
     normal: Vec3,
     body: &Option<BodyName>,
     exclude: &[Vec3],
 ) -> Result<()> {
-    let a = crate::eval::val(vals, angle, Kind::Angle)?;
-    if !(a > 0.0 && a < 45f64.to_radians()) {
-        return Err(DocError::Invalid("the draft angle must be more than 0 deg and less than 45 deg".into()));
-    }
+    let read_angle = |expr: &str, name: &str| {
+        let a = crate::eval::val(vals, expr, Kind::Angle)?;
+        if !(a > 0.0 && a < std::f64::consts::FRAC_PI_4) {
+            return Err(DocError::Invalid(format!("the {name} must be more than 0 deg and less than 45 deg")));
+        }
+        Ok(a)
+    };
+    let pos_angle = read_angle(angle, "draft angle")?;
+    let neg_angle = angle2.map(|expr| read_angle(expr, "opposite draft angle")).transpose()?.unwrap_or(pos_angle);
+    let angle_on = |side: f64| if side > 0.0 { pos_angle } else { neg_angle };
     // A construction plane of another (moved) component is where that component shows it, as
     // Split takes it.
     let framed = crate::eval::construction_planes_in_frame(doc, st, f.component, plane)?;
@@ -1232,18 +1248,20 @@ pub(crate) fn evaluate(
     if lo > stands_within(&mb.body) || hi < -stands_within(&mb.body) {
         return Err(DocError::Invalid("the parting plane doesn't reach the body: pick a plane through it, or on one of its faces".into()));
     }
-    let taller = hi.max(-lo);
+    let [pos_distance, neg_distance] = match method {
+        PartingMethod::Shrink => [0.0; 2],
+        PartingMethod::Enlarge => cad_geom::extrude::draft_neutral_distances([hi.max(0.0), (-lo).max(0.0)], [pos_angle, neg_angle])
+            .ok_or_else(|| DocError::Invalid("cannot place the neutral planes for these draft angles with Enlarge".into()))?,
+    };
     // Each side's neutral plane, facing away from the parting plane on that side.
     let neutral = |side: f64| {
-        let d = match method {
-            PartingMethod::Shrink => 0.0,
-            PartingMethod::Enlarge => taller,
-        };
+        let d = if side > 0.0 { pos_distance } else { neg_distance };
         facing(&Plane { origin: pl.origin + n * (side * d), ..pl }, side)
     };
     // How solidcore's sorting treats each face of one side `body` (pulled along `side` × `n`),
     // `kept` its faces kept as drawn.
     let side_of = |body: &kernel::Body, side: f64, kept: &BTreeSet<usize>| -> Result<Sorted> {
+        let a = angle_on(side);
         let facts = kernel::pull_side_facts(body, &pull(side))?;
         let proved = freeform_proofs(body, &facts, &pull(side), a, kept)?;
         Ok(sort_side_with(&facts, a, kept, &proved))
@@ -1256,6 +1274,7 @@ pub(crate) fn evaluate(
         if walls.is_empty() {
             return Ok(Side { drafted: cut.clone(), cut, did_draft: false });
         }
+        let a = angle_on(side);
         let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| {
             // Enlarge's walls running into each other: listed, with the face whose moved
             // outline crossed where the kernel names one (of `cut`: the body's own face for a
@@ -1312,7 +1331,8 @@ pub(crate) fn evaluate(
     if let Some(side) = flat {
         let sorted = side_of(&input.body, side, &kept_input)?;
         if !sorted.refused.is_empty() {
-            return Err(refusal_error(doc, &mb, &sorted.refused, a, &mb_facts));
+            let (message, groups) = refusal_details(doc, &mb, &sorted.refused, angle_on(side), &mb_facts);
+            return Err(refusal_error(&mb, message, refused_head(&groups, angle_on(side)), groups));
         }
         let done: BTreeMap<usize, Done> = sorted.done.iter().copied().enumerate().collect();
         let faces = report(doc, &mb, &done, &mb_facts);
@@ -1332,17 +1352,42 @@ pub(crate) fn evaluate(
     // Each side's refusals, as faces of the body before the feature (a face the plane cuts is
     // named once, the worse of its two sides).
     let (pos_sorted, neg_sorted) = (side_of(&pos_cut.body, 1.0, &kept_on(&pos_cut))?, side_of(&neg_cut.body, -1.0, &kept_on(&neg_cut))?);
-    let mut refused: BTreeMap<usize, Why> = BTreeMap::new();
-    for (piece, sorted) in [(&pos_cut, &pos_sorted), (&neg_cut, &neg_sorted)] {
+    // Keep the worse refusal for each original face. For the same reason on both halves,
+    // the larger angle is the requirement the face must meet.
+    let mut refused = BTreeMap::<usize, (Why, f64)>::new();
+    for (piece, sorted, angle) in [(&pos_cut, &pos_sorted, pos_angle), (&neg_cut, &neg_sorted, neg_angle)] {
         for &(k, why) in &sorted.refused {
             let face = from_face(piece.body.history(), k, 0).unwrap_or(k);
-            let worst = refused.get(&face).map_or(why, |&w| w.min(why));
-            refused.insert(face, worst);
+            let current = refused.entry(face).or_insert((why, angle));
+            if why < current.0 || (why == current.0 && angle > current.1) {
+                *current = (why, angle);
+            }
         }
     }
     if !refused.is_empty() {
-        let refused: Vec<(usize, Why)> = refused.into_iter().collect();
-        return Err(refusal_error(doc, &mb, &refused, a, &mb_facts));
+        let mut messages = Vec::new();
+        let mut groups = Vec::new();
+        let mut positive_groups = 0;
+        for (angle, side) in [(pos_angle, "pos"), (neg_angle, "neg")] {
+            let faces: Vec<_> = refused.iter().filter_map(|(&face, &(why, a))| (a == angle).then_some((face, why))).collect();
+            if faces.is_empty() {
+                continue;
+            }
+            let (message, side_groups) = refusal_details(doc, &mb, &faces, angle, &mb_facts);
+            if pos_angle == neg_angle {
+                return Err(refusal_error(&mb, message, refused_head(&side_groups, angle), side_groups));
+            }
+            messages.push(format!("{side} side: {message}"));
+            if angle == pos_angle {
+                positive_groups = side_groups.len();
+            }
+            groups.extend(side_groups);
+        }
+        let mut head = refused_head(&groups, if positive_groups == 0 { neg_angle } else { pos_angle });
+        if positive_groups > 0 && positive_groups < groups.len() && head != crate::RefusedHead::Keep {
+            head = crate::RefusedHead::Parting { positive_groups, positive: pos_angle.to_degrees(), negative: neg_angle.to_degrees() };
+        }
+        return Err(refusal_error(&mb, messages.join("; "), head, groups));
     }
     // What is done with each face, as faces of the body before the feature (the faces the cut
     // made, in the parting plane, are left out: they are no face of that body).
@@ -1608,7 +1653,7 @@ mod tests {
         use kernel::OffsetCause as Cause;
         let refused = |cause: Option<Cause>| kernel::KernelError::Wrapper {
             call: "SMLib draft: operation".into(),
-            error: kernel::api::CallError { words: "refused".into(), status: None, offset: cause, face: None },
+            error: kernel::api::CallError { words: "refused".into(), operation_failed: false, offset: cause, face: None },
             note: String::new(),
         };
         let says = |cause, method, kept: &str| match refusal(refused(Some(cause)), method, "Part", kept, 3f64.to_radians()) {

@@ -1034,6 +1034,31 @@ pub fn directions_aligned(a: [f64; 3], b: [f64; 3], min_cos: f64, unsigned: bool
     solidcore::query::edge_turn::directions_aligned(Vec3::from(a), Vec3::from(b), min_cos, unsigned)
 }
 
+/// The cosine of the angle between two unit directions (`query::edge_turn::cosine_between`).
+#[must_use]
+pub fn cosine_between(a: [f64; 3], b: [f64; 3]) -> f64 {
+    solidcore::query::edge_turn::cosine_between(Vec3::from(a), Vec3::from(b))
+}
+
+/// How far `to` lies from `from` along the unit direction `dir`, either way
+/// (`query::edge_turn::distance_along`).
+#[must_use]
+pub fn distance_along(from: [f64; 3], dir: [f64; 3], to: [f64; 3]) -> f64 {
+    solidcore::query::edge_turn::distance_along(Vec3::from(from), Vec3::from(dir), Vec3::from(to))
+}
+
+/// How far point `p` lies from the line where two planes meet, each given by a point and a unit
+/// normal; `None` for parallel planes (`query::edge_turn::distance_to_meeting_line`).
+#[must_use]
+pub fn distance_to_meeting_line(
+    p: [f64; 3],
+    one: ([f64; 3], [f64; 3]),
+    two: ([f64; 3], [f64; 3]),
+) -> Option<f64> {
+    let plane = |(on, normal): ([f64; 3], [f64; 3])| (Vec3::from(on), Vec3::from(normal));
+    solidcore::query::edge_turn::distance_to_meeting_line(Vec3::from(p), plane(one), plane(two))
+}
+
 /// How far two stretches of one line overlap: each of `a` and `b` is an axis (origin, direction)
 /// and a span along it from its origin; 0 unless the axes are one line within `dist_tol` and
 /// `turn_tol` (`query::edge_turn::coaxial_overlap`).
@@ -3380,10 +3405,10 @@ impl Body {
     /// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between `direction`
     /// and record face `face`'s outward normal at every point of the face
     /// ([`solidcore::query::face_normal_angle::normal_angle_interval`]: plane, cylinder, cone,
-    /// sphere, ring torus and ball patch over a ball that holds the face; B-spline nets and
-    /// extrusions of B-spline generators over the face's proved UV box). An upper end below a
-    /// quarter turn makes the face's projection along `direction` a local diffeomorphism, not
-    /// a one-to-one one (the kernel's docs). `None` where nothing is proved (another surface
+    /// sphere, ring torus and ball patch over a ball that holds the face; B-spline nets,
+    /// surfaces of revolution and extrusions of B-spline generators over the face's proved UV
+    /// box). An upper end below a quarter turn makes the face's projection along `direction` a
+    /// local diffeomorphism, not a one-to-one one (the kernel's docs). `None` where nothing is proved (another surface
     /// kind, a fitted net, a pole, a cone a quarter turn or wider, ...), or for a `direction`
     /// of no length.
     ///

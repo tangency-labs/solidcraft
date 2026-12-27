@@ -43,7 +43,8 @@ Before the first build call, write a table: what must be true, the command that 
 **Holes and free space on bought parts**
 - An imported STEP part is exact geometry: read it with commands, not by parsing the file. `inspect.holes {"body":...}` lists each hole with `center`, `axis`, `diameter` and `depth`; `inspect.hole_stacks {}` finds holes that line up through several parts, such as a board stack's mounting holes.
 - Insert a bought part with `file.insert_step {"path":...}`. It keeps a link to the STEP file by default, but a new design still saves a copy of the linked bodies. Save it once with `file.save {"linked_bodies": false}` to keep only the link (see "Kept in a repo" in SKILL.md, which lists when the bodies are kept all the same). `component.insert_design` is for SolidCraft designs and files an importer plugin reads; it does not read STEP files.
-- Free space: `view.pick {"rays":[{"origin":[x,y,z],"dir":[dx,dy,dz]}]}` answers where each ray first meets a body, with its `point`, `normal`, `face` and `depth` (the distance), on the exact faces and with no app needed. `all: true` lists every body the ray passes, nearest first. A few rays give a bay's floor height and wall positions without a mesh export. Rays meet only shown bodies (`bodies` narrows them to some of the shown ones): show a hidden part first for a ray to hit it.
+- Free space: `view.pick {"rays":[{"origin":[x,y,z],"dir":[dx,dy,dz]}]}` answers where each ray first meets a body, with its `point`, `normal`, `face` and `depth` (the distance), on the exact faces and with no app needed. `all: true` lists every body the ray passes, nearest first. A few rays give a bay's floor height and wall positions without a mesh export. Rays meet only shown bodies (`bodies` narrows them to some of the shown ones): show a hidden part first for a ray to hit it. A ray that misses a body does not prove the body is hidden: read `visible` instead (next line).
+- Hidden bodies: `inspect_design {"measure":false,"sketches":false,"timeline":false}` gives each body's `visible`, one entry per placed copy. It is `false` whether the body itself, a placement above it, its Browser folder or an Isolate hides it.
 
 **Cables and wires**
 - Save a run as a route: `route.create {"anchors":[{"occurrence":..., "point":[x,y,z]}, ...], "od":...}`. Each anchor is kept on its part, so the route follows the part when it moves; `route.list` names any anchor whose part was deleted or replaced.
@@ -52,12 +53,12 @@ Before the first build call, write a table: what must be true, the command that 
 - A flat cable (a ribbon, such as a flat flexible cable): `route.create {"section":{"kind":"ribbon","width":...,"thickness":...}, "anchors":[{..., "normal":[x,y,z]}, ...]}` instead of `od`. An anchor's `normal` is the way the ribbon's face looks there; a rounded corner without one lies flat round its bend. Between the anchors that hold its face it twists evenly. `route.check` then answers `ribbon`: each corner's `edgewise_deg` (0 bends it over its face; above 1° it is `edgewise`, a bend in its own plane that creases it) and each twist's `deg_per_mm`. `route.body` sweeps its rectangle. A ribbon of set `lengths` is not solved yet.
 
 **Mass and stability**
-- `assembly.mass_properties {}`: mass, centre of mass and inertia per occurrence and per rigid group.
+- `assembly.mass_properties {}`: mass, centre of mass and inertia per occurrence and per rigid group. Hidden bodies count, here and in `measure`: to leave them out, add up the `mass_g` that `measure` gives for the bodies whose `visible` in `inspect_design` is `true` (a body has the same `name` in both replies).
 - `assembly.stability {"contacts":[{"point":[x,y,z]}, ...], "study":..., "payload":{"mass_kg":..., "point":[x,y,z]}}`: `stable`, `margin_mm` (negative outside the support polygon) and, with a study, the margin at every sample.
 
 **Manufacturability**
 - `inspect.machinability {"bodies":[...], "machine":"3plus2", "min_internal_radius_mm":3, "tool_diameters_mm":[6,10]}`: `summary.errors`, `summary.machinable_in_setups`, and each `issues` entry with its `location`. Only planes and cylinders are judged for undercuts: read `unjudged_faces` (cone, sphere, torus and spline faces) and `warnings` before trusting `machinable_in_setups`.
-- `inspect.thickness {"min":"2 mm"}`: `thinnest` (`body`, `thickness`, `point`) of all the bodies measured; `left_out` and `measuring` name bodies it has no number for yet.
+- `inspect.thickness {"min":"2 mm"}`: `thinnest` (`body`, `thickness`, `point`) of all the bodies measured; `left_out` and `measuring` name bodies it has no number for yet. `complete: false` means some points or bodies were not checked (`incomplete` says which), so `below_min: 0` is no pass: check a piece of the body at a time when the check ran out of work, and give `edge_margin` (such as 0.5 mm) when the points are on sharp edges.
 - `inspect.minimum_radius {"faces":[[x,y,z]]}`: `min_radius` and `at`; with no picks, every face of every shown body; a pick finds only shown bodies.
 - `inspect.overhang.report {"angle":45}` for 3D printing; `body.print_faces` before an STL or 3MF export.
 - `inspect.draft {"pull":[0,0,1],"angle":1}` shades the view only and answers no numbers: use it to look, and check moulded faces' draft from the feature's own angle.
@@ -93,7 +94,7 @@ Base grounded; J1 revolute about Z (±170°), J2 shoulder and J3 elbow revolute 
 | Out of reach is refused | `joint.reach` to a point 560 mm from the shoulder (past 300 + 250) | `reached: false` |
 | No self-collision | a study through each joint's range, then `motion.interference {"study":...}` | `clear: true` |
 | Machinable | `inspect.machinability {"bodies":["UpperArm","Forearm"],"machine":"3plus2","tool_diameters_mm":[6,10]}` | `summary.errors` 0, `machinable_in_setups` true |
-| Walls | `inspect.thickness {"min":"3 mm"}` | `thinnest.thickness` at least 3 |
+| Walls | `inspect.thickness {"min":"3 mm"}` | `complete` is true and `thinnest.thickness` at least 3 |
 | Bearing bores | `inspect.holes {"body":"UpperArm"}` | diameters and centres from your plan |
 | Doesn't tip | `assembly.stability` with the base's feet as `contacts`, the study, `"payload": {"mass_kg":2, ...}` | `stable` at every sample, `margin_mm` above your margin |
 
