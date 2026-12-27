@@ -96,9 +96,11 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Some(read) => read,
         None => read(&RecordedFormat::current())?.ok_or_else(|| bad(cmd, "invalid feature"))?,
     };
-    let (Recorded { mut feature, params, dropped }, step_raw) = read;
+    let (Recorded { mut feature, params, dropped, inputs }, step_raw) = read;
     capture_pick_names(s, &step_raw, &mut feature);
     let id = s.doc_mut().insert_feature(feature, params)?;
+    // In its place, where the step's parameters are the design's.
+    let dropped = dropped.or_else(|| solidcraft_doc::settle_recorded_units(s.doc_mut(), id, inputs?));
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let r = s.model.result(id);
@@ -267,6 +269,8 @@ struct Recorded {
     params: Vec<Param>,
     /// What to say of the feature's sizes that were dropped.
     dropped: Option<String>,
+    /// What those it kept were read with when they were saved, where the step says so.
+    inputs: Option<solidcraft_doc::SavedInputs>,
 }
 
 /// The step's `format` and `format_pending`, read by the design reader's own
@@ -354,8 +358,9 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
         })
         .collect();
     let params = if format.upgrades { std::mem::take(&mut d.params) } else { params.to_vec() };
+    let inputs = saved_with.as_ref().and_then(|with| with.inputs.clone());
     let dropped = saved_with.and_then(|saved_with| solidcraft_doc::settle_recorded(&mut f, saved_with));
-    Ok(Some(Recorded { feature: f, params, dropped }))
+    Ok(Some(Recorded { feature: f, params, dropped, inputs }))
 }
 
 fn has_edge_picks(kind: &FeatureKind) -> bool {

@@ -1158,6 +1158,38 @@ mod tests {
         }
     }
 
+    /// Three faces in a row on one plane, 10 × 10 each, by 2, 4 and -3: they are not all moved to one
+    /// side, so they come apart, said, also the first two, which alone meet smoothly at different
+    /// distances and are refused. Two more faces beside them, joined to none of the three, are judged
+    /// on their own: refused by 2 and 4, and sewn as they were by 2 and 2.
+    #[test]
+    fn a_smooth_pair_in_a_component_moved_to_both_sides_is_moved_apart() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let row = |from: f64, faces: usize| {
+            let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+            let at = |i: usize| Vec2::new(from + 10.0 * i as f64, 0.0);
+            let segs = (0..faces).map(|i| Seg2::Line { a: at(i), b: at(i + 1) }).collect::<Vec<_>>();
+            crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap()
+        };
+        let three = row(0.0, 3);
+        assert_eq!((three.face_count(), edges(&three)), (3, 10));
+        let faces = [5.0, 15.0, 25.0].map(|x| face_at(&three, Vec3::new(x, 0.0, 5.0)));
+        let e = offset_surface_each(&three, &faces[..2], &[2.0, 4.0], 0.01, OffsetCorners::Extended).unwrap_err().to_string();
+        assert!(e.contains("meet smoothly"), "{e}");
+        for distances in [[2.0, 4.0, -3.0], [2.0, 4.0, 0.0]] {
+            let (out, notes) = offset_surface_each(&three, &faces, &distances, 0.01, OffsetCorners::Extended).unwrap();
+            assert!(rel(measure(&out).unwrap().area, 300.0) < 1e-9 && (out.face_count(), edges(&out)) == (3, 12), "{distances:?}");
+            let [note] = notes.as_slice() else { panic!("{distances:?}: one note: {notes:?}") };
+            assert_eq!((note.faces.len(), note.defect.as_str()), (3, OffsetKeptApart::SIDES_DIFFER), "{note}");
+        }
+        let both = crate::stitch(&[&three, &row(100.0, 2)], 1e-6).unwrap();
+        let faces = [5.0, 15.0, 25.0, 105.0, 115.0].map(|x| face_at(&both, Vec3::new(x, 0.0, 5.0)));
+        let e = offset_surface_each(&both, &faces, &[2.0, 4.0, -3.0, 2.0, 4.0], 0.01, OffsetCorners::Extended).unwrap_err().to_string();
+        assert!(e.contains(&format!("faces {} and {} meet smoothly", faces[3].min(faces[4]), faces[3].max(faces[4]))), "{e}");
+        let (out, notes) = offset_surface_each(&both, &faces, &[2.0, 4.0, -3.0, 2.0, 2.0], 0.01, OffsetCorners::Extended).unwrap();
+        assert_eq!((notes.len(), out.face_count(), edges(&out)), (1, 5, 12 + 7), "{notes:?}");
+    }
+
     /// Faces of one sheet whose distances do not all move them to one side (one at 0 beside one
     /// moved, or one out and one in) are moved apart, as corners "apart" moves them, with a note
     /// naming them: the face at 0 is the face itself.

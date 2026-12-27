@@ -425,6 +425,7 @@ pub use pick_distances::SavedInputs;
 pub use pick_distances::SavedWith;
 pub use pick_distances::in_file;
 pub use pick_distances::settle_recorded;
+pub use pick_distances::settle_recorded_units;
 pub use points::Dir;
 pub use points::FacePick;
 pub use points::Position;

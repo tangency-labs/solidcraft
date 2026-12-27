@@ -3143,7 +3143,6 @@ pub fn offset_faces_joined_each(body: &Body, picked: &[usize], distances: &[f64]
     }
     let at: BTreeMap<usize, f64> = picked.iter().copied().zip(distances.iter().copied()).collect();
     let distance_of = |face: usize| at.get(&face).copied().unwrap_or(0.0);
-    imp::smooth_at_different_distances(body, &at)?;
     // the picked faces in components joined by the edges they share; where they cannot be
     // grouped, all of them moved apart, said
     let components = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.shells()).map(|shells| {
@@ -3153,15 +3152,19 @@ pub fn offset_faces_joined_each(body: &Body, picked: &[usize], distances: &[f64]
         Ok(components) => components,
         Err(e) => return apart_after(e, body, picked, distances, tolerance),
     };
+    // one side of every face, or moved apart, said
+    let sides_differ = |own: &[f64]| own.iter().any(|d| *d == 0.0 || own.first().is_some_and(|first| (*d > 0.0) != (*first > 0.0)));
+    let own_of = |faces: &[usize]| faces.iter().map(|f| distance_of(*f)).collect::<Vec<f64>>();
+    let to_join = components.iter().filter(|faces| !sides_differ(&own_of(faces))).flatten();
+    imp::smooth_at_different_distances(body, &to_join.map(|f| (*f, distance_of(*f))).collect())?;
     let mut made: Vec<Body> = Vec::with_capacity(components.len());
     let mut smooth: Vec<usize> = Vec::new();
     let mut kept_apart: Vec<OffsetKeptApart> = Vec::new();
     for faces in &components {
-        let own: Vec<f64> = faces.iter().map(|f| distance_of(*f)).collect();
+        let own = own_of(faces);
         let joined = match own.as_slice() {
             [_] => Ok(imp::Joined::Smooth),
-            // one side of every face, or moved apart, said
-            [first, ..] if own.iter().any(|d| *d == 0.0 || (*d > 0.0) != (*first > 0.0)) => Ok(imp::Joined::Apart(imp::sides_differ())),
+            _ if sides_differ(&own) => Ok(imp::Joined::Apart(imp::sides_differ())),
             _ => imp::offset_sheet_joined(body, faces, &own),
         };
         // the joined sheet as a body with its history over `body`
@@ -6106,8 +6109,8 @@ mod imp {
     /// are given different distances and meet smoothly there (tangency-labs/solidcraft#34044): their offsets
     /// are parallel along the edge, as far apart as the distances differ, and no corner joins
     /// them. Smooth is as the joined construction classifies the pair (`SmBrep::turns_sharply`
-    /// on the two faces alone); pairs at one distance are not looked at, nor are pairs not moved to
-    /// one side, whose component is moved apart, said ([`sides_differ`]).
+    /// on the two faces alone); pairs at one distance are not looked at. A component not moved to one
+    /// side is moved apart, said ([`sides_differ`]), so its faces are not given here.
     pub(super) fn smooth_at_different_distances(body: &Body, at: &BTreeMap<usize, f64>) -> Result<()> {
         let (r, unchecked) = (body.record(), body.unchecked_faces());
         let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -6116,8 +6119,7 @@ mod imp {
             let [x, y] = e.uses.as_slice() else { continue };
             let (a, b) = (x.face.min(y.face) as usize, x.face.max(y.face) as usize);
             let (Some(&da), Some(&db)) = (at.get(&a), at.get(&b)) else { continue };
-            let one_side = (da > 0.0 && db > 0.0) || (da < 0.0 && db < 0.0);
-            if a == b || da == db || !one_side || !seen.insert((a, b)) {
+            if a == b || da == db || !seen.insert((a, b)) {
                 continue;
             }
             // the two faces alone, copying only their own edges and vertices (#35565 review)

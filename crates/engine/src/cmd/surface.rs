@@ -10959,7 +10959,9 @@ mod tests {
     /// `offset_surface_takes_a_distance_per_face` (460), onto the same L: as `timeline.inspect` has it,
     /// and as the design's file has it, with what the distances were saved with, it builds the same
     /// with nothing said. One whose distance an older build made 7 builds as that build showed, both
-    /// faces by 7 (10 · (40 + 14) = 540), and the reply says which distances are dropped.
+    /// faces by 7 (10 · (40 + 14) = 540), and the reply says which distances are dropped. So are those
+    /// saved in inches, the second `1/4`, in a design in mm, where that would be 0.25 mm: both by 2,
+    /// 440. A design in inches takes them, the second face by 6.35: 10 · (40 + 8.35) = 483.5.
     #[cfg(feature = "solidcore")]
     #[test]
     fn offset_distances_are_kept_or_said_to_be_dropped_by_timeline_add() {
@@ -10983,9 +10985,19 @@ mod tests {
         assert!(as_saved.get("distances_saved_with").is_some(), "{as_saved}");
         let mut changed = as_saved.clone();
         changed["distance"] = json!("7");
-        for (feature, want, dropped) in [(inspected, 460.0, false), (as_saved, 460.0, false), (changed, 540.0, true)] {
+        let mut inches = as_saved.clone();
+        inches["face_distances"][1] = json!("1/4");
+        inches["distances_saved_with"]["inputs"]["units"] = json!("in");
+        for (feature, units, want, dropped) in [
+            (inspected, "mm", 460.0, None),
+            (as_saved, "mm", 460.0, None),
+            (changed, "mm", 540.0, Some("the sizes it had (2 mm, 4 mm) are dropped")),
+            (inches.clone(), "in", 483.5, None),
+            (inches, "mm", 440.0, Some("saved with `in` as the design's units")),
+        ] {
             let mut t = Session::default();
             l(&mut t);
+            run(&mut t, "document.units", json!({ "units": units }));
             let reply = run(&mut t, "timeline.add", json!({ "feature": feature }));
             assert!(reply["error"].is_null(), "{reply}");
             let id = reply["feature"].as_u64().unwrap();
@@ -10993,9 +11005,8 @@ mod tests {
                 t.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum();
             assert!((built - want).abs() < 1e-9, "{built} for {want}");
             let said = reply["warning"].as_str().unwrap_or_default();
-            assert_eq!(said.contains("the sizes it had (2 mm, 4 mm) are dropped"), dropped, "{reply}");
-            assert_eq!(said.is_empty(), !dropped, "{reply}");
-            assert_eq!(in_file(&t).get("face_distances").is_none(), dropped);
+            assert!(dropped.map_or(said.is_empty(), |why| said.contains(why) && said.contains("are dropped")), "{reply}");
+            assert_eq!(in_file(&t).get("face_distances").is_none(), dropped.is_some());
         }
     }
 
