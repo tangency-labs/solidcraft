@@ -277,9 +277,16 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 let _ = app.run("browser.visibility", json!({ "items": keys, "visible": show }));
             }
         }
+        "ui.lookAtSection" => {
+            if let Some(section) = p.get("section") {
+                crate::section_look_at::look_at(app, section);
+            }
+        }
         "ui.lookAt" => {
             let st = crate::open_meshing::session_world(&app.session);
-            if let Some(ss) = id_of(p, "sketch").and_then(|id| st.sketch(id)) {
+            if let Some(section) = p.get("section") {
+                crate::section_look_at::look_at(app, section);
+            } else if let Some(ss) = id_of(p, "sketch").and_then(|id| st.sketch(id)) {
                 let to = crate::dialogs::onto_sketch(app.cam.looking_from(ss.plane.normal()), ss);
                 app.animate_to(to);
             } else if let Some(plane) = p.get("plane").and_then(Value::as_str).and_then(|name| crate::dialogs::plane_by_name(&app.session, name)) {
