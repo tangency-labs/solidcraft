@@ -924,11 +924,17 @@ fn a_modelled_m12_rod_with_a_hole_in_its_end_shell_keeps_the_cores_cavity() {
     let wall = 1.225;
     let core = 6.0 - 5.0 * 3.0_f64.sqrt() / 16.0 * 1.75 - wall;
     let grown = std::f64::consts::PI * (1.5 + wall) * (1.5 + wall);
-    // closed, the cavity ends a wall short of both caps; an opened cap, the bottom or the top
-    // with the hole in it, lets it run out there
-    let cases =
-        [(json!([]), 14.0 - 2.0 * wall, 4.0, 2), (json!([[0, 0, 0]]), 14.0 - wall, 4.0, 1), (json!([[0, 3, 14]]), 14.0 - wall, 4.0 + wall, 1)];
-    for (faces, height, hole, shells) in cases {
+    // Closed, the cavity ends a wall short of both caps. An opened cap, the bottom or the top
+    // with the hole in it, lets it run out there. With the top open the cavity runs round the
+    // hole's wall up to the opening, so that wall stands free: a second body, as it is for a
+    // plain cylinder with this hole. Each case: the cavity's length, the grown hole's, the
+    // bodies and the shells of each.
+    let cases = [
+        (json!([]), 14.0 - 2.0 * wall, 4.0, 1, 2),
+        (json!([[0, 0, 0]]), 14.0 - wall, 4.0, 1, 1),
+        (json!([[0, 3, 14]]), 14.0 - wall, 4.0 + wall, 2, 1),
+    ];
+    for (faces, height, hole, bodies, shells) in cases {
         let mut s = crate::session();
         run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 14, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}));
         run(&mut s, "solid.thread", json!({"face": [0, -6, 7], "designation": "M12x1.75", "modeled": true}));
@@ -936,10 +942,11 @@ fn a_modelled_m12_rod_with_a_hole_in_its_end_shell_keeps_the_cores_cavity() {
         let solid = volume(&s);
         run(&mut s, "solid.shell", json!({"faces": faces, "thickness": wall, "body": "Part"}));
         let st = s.model.state();
-        assert_eq!(st.bodies.len(), 1);
-        let body = &st.bodies[0].body;
-        assert_eq!(body.shell_count(), shells, "open faces {faces}");
-        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        assert_eq!(st.bodies.len(), bodies, "open faces {faces}");
+        for part in &st.bodies {
+            assert_eq!(part.body.shell_count(), shells, "open faces {faces}");
+            assert!(part.body.validity().is_empty(), "{:?}", part.body.validity());
+        }
         let removed = solid - volume(&s);
         let want = std::f64::consts::PI * core * core * height - grown * hole;
         assert!((removed - want).abs() < 1e-6 * solid, "open faces {faces}: removed {removed}, want {want}");
