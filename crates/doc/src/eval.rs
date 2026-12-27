@@ -6828,6 +6828,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         plate_face_history,
         sheet_walls,
         closed_surface_models,
+        rules,
         kind,
     } = a;
     let (
@@ -6871,6 +6872,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *plate_face_history == b.plate_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
+        && *rules == b.rules
         && file == file_b
         && components == components_b
         && skip == skip_b
@@ -39839,6 +39841,9 @@ fn eval_feature(
     };
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     let _old = crate::old_cap_names::reading(&f.old_cap_names);
+    // Inside the feature's own evaluation, so that one built ahead on another thread, or a step built
+    // again for a copy, has its own.
+    let _rules = kernel::result_rules::hold(crate::saved_rules::built_by(doc, f));
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
     // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.
