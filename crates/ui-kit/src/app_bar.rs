@@ -7,7 +7,7 @@
 //! are published in the widget registry under the names the app gives ([`Handles`]).
 
 use crate::BackingTooltipExt as _;
-use egui::{Align2, FontId, Painter, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Align2, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use solidcraft_theme::Tokens;
 
 /// Cubic ease-out from an origin to its target, with elapsed time `dt`. Invalid timing snaps;
@@ -498,6 +498,8 @@ pub struct BarButton<'a> {
     pub narrow: bool,
     /// Yields before primary actions when space is scarce.
     pub wide_only: bool,
+    /// A chevron beside the icon opens a menu anchored on the control.
+    pub menu: bool,
 }
 
 /// Report a bug: its label, its hover text when labelled, and whether it is always the icon.
@@ -890,6 +892,10 @@ pub enum BarAction {
     Button {
         id: String,
     },
+    /// The menu chevron on a split file action (Undo, Redo).
+    ButtonMenu {
+        id: String,
+    },
     /// Help, its menu anchored at `x`.
     Help {
         x: f32,
@@ -1003,26 +1009,83 @@ fn pill(ui: &mut egui::Ui, bar: Rect, rect: Rect, p: &Pill, h: &Handles, actions
     }
 }
 
+const ACTION_MENU_HALF: f32 = 14.0;
+
+/// Whether the main icon or the menu chevron was pressed on an action button.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ActionPress {
+    #[default]
+    None,
+    Main,
+    Menu,
+}
+
 /// An icon button of the bar, dimmed and deaf to clicks when disabled (its tip still shows).
-/// Returns whether it was clicked.
-fn icon_button(ui: &mut egui::Ui, bar: Rect, at: f32, b: &BarButton, _compact: bool, handles: &Handles) -> bool {
-    let width = ITEM_HEIGHT;
-    let br = Rect::from_center_size(pos2(at, bar.center().y), vec2(width, ITEM_HEIGHT));
-    let resp = ui.interact(br, ui.scope_id().with(("ab", b.id)), if b.id == "overflow" { Sense::click() } else { Sense::click_and_drag() });
+fn action_button(
+    ui: &mut egui::Ui,
+    bar: Rect,
+    slot: application::Span,
+    b: &BarButton,
+    handles: &Handles,
+) -> ActionPress {
+    let t = Tokens::get();
+    let whole = Rect::from_center_size(pos2(slot.centre(), bar.center().y), vec2(slot.right - slot.left, ITEM_HEIGHT));
+    let (icon_rect, menu_rect) = if b.menu {
+        let icon_rect = Rect::from_min_size(whole.min, vec2(whole.width() - ACTION_MENU_HALF, whole.height()));
+        let menu_rect = Rect::from_min_max(pos2(icon_rect.right(), whole.top()), whole.right_bottom());
+        (icon_rect, Some(menu_rect))
+    } else {
+        (whole, None)
+    };
+    let main_id = ui.scope_id().with(("ab", b.id));
+    let resp = ui.interact(icon_rect, main_id, if b.id == "overflow" { Sense::click() } else { Sense::click_and_drag() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, b.enabled, b.tip));
     for prefix in handles.button {
-        solidcraft_ui_registry::publish_target(&handle(prefix, b.id), br);
+        solidcraft_ui_registry::publish_target(&handle(prefix, b.id), icon_rect);
     }
     paint_item(
         ui,
-        br,
+        icon_rect,
         Control::Icon { icon: b.icon, size: 18.0, enabled: b.enabled },
         &resp,
         item_opacity(ui.ctx(), b.id),
         if b.id == "overflow" { "more" } else { b.id },
     );
-    let clicked = resp.backing_on_hover_text(b.tip).clicked();
-    b.enabled && clicked
+    let mut press = if b.enabled && resp.backing_on_hover_text(b.tip).clicked() {
+        ActionPress::Main
+    } else {
+        ActionPress::None
+    };
+    if let Some(menu_rect) = menu_rect {
+        let menu_id = main_id.with("menu");
+        let menu_open = crate::Menu::is_open(ui.ctx(), menu_id.with("shared_menu"));
+        let menu_resp = ui.interact(menu_rect, menu_id, Sense::click());
+        let menu_tip = solidcraft_ui_text::tr_by_id(match b.id {
+            "undo" => "ui.undo_history_menu",
+            "redo" => "ui.redo_history_menu",
+            _ => "ui.more",
+        });
+        menu_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, b.enabled, menu_tip.as_str()));
+        for prefix in handles.button {
+            solidcraft_ui_registry::publish_target(&handle(prefix, &format!("{}:menu", b.id)), menu_rect);
+        }
+        let ar_radius = CornerRadius { nw: 0, ne: t.radius_sm, sw: 0, se: t.radius_sm };
+        let menu_hot = menu_resp.hovered() || menu_open;
+        if menu_hot {
+            ui.painter().rect_filled(menu_rect, ar_radius, t.hover);
+        }
+        if menu_hot || resp.hovered() {
+            ui.painter().line_segment(
+                [pos2(icon_rect.right(), whole.top() + 1.0), pos2(icon_rect.right(), whole.bottom() - 1.0)],
+                Stroke::new(1.0, t.border),
+            );
+        }
+        crate::ribbon::dropdown_arrow(ui.painter(), menu_rect.center(), if b.enabled { t.app_bar_text } else { t.text_dim });
+        if b.enabled && menu_resp.backing_on_hover_text(menu_tip).clicked() {
+            press = ActionPress::Menu;
+        }
+    }
+    press
 }
 
 /// Draws the app mark and optional title at the leading edge of a window's bar.
@@ -1067,7 +1130,11 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         name: ui.painter().layout_no_wrap(data.name.to_string(), crate::type_face::semibold(t.font_heading), t.app_bar_text).size().x,
         file: ui.painter().layout_no_wrap(data.file.to_string(), FontId::proportional(t.font_button), t.app_bar_text).size().x + 16.0,
         leading: data.leading.map(|size| size.x),
-        actions: data.actions.iter().map(|b| b.wide_only).collect(),
+        actions: data
+            .actions
+            .iter()
+            .map(|b| application::ActionMeasure { wide_only: b.wide_only, menu: b.menu })
+            .collect(),
         quick: data.quick,
         report: label_width,
         report_icon_only: data.report.icon_only,
@@ -1152,11 +1219,13 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         actions.push(BarAction::File { rect: file });
     }
     // The file actions, then the app's quick-access buttons.
-    for (b, at) in data.actions.iter().zip(&geometry.actions) {
-        if let Some(at) = at
-            && icon_button(ui, r, r.left() + at, b, compact, h)
-        {
-            actions.push(BarAction::Button { id: b.id.to_string() });
+    for (b, slot) in data.actions.iter().zip(&geometry.actions) {
+        if let Some(slot) = slot {
+            match action_button(ui, r, *slot, b, h) {
+                ActionPress::Main => actions.push(BarAction::Button { id: b.id.to_string() }),
+                ActionPress::Menu => actions.push(BarAction::ButtonMenu { id: b.id.to_string() }),
+                ActionPress::None => {}
+            }
         }
     }
     let quick = geometry.quick.map(|(at, step)| (r.left() + at, step));
@@ -1169,8 +1238,11 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         solidcraft_ui_registry::publish_target(h.search, search);
     }
     let help = r.left() + geometry.help;
-    if visible("help") && icon_button(ui, r, help, &data.help, compact, h) {
-        actions.push(BarAction::Help { x: help });
+    if visible("help") {
+        let help_slot = application::Span::new(help - ITEM_HEIGHT / 2.0, ITEM_HEIGHT);
+        if matches!(action_button(ui, r, help_slot, &data.help, h), ActionPress::Main) {
+            actions.push(BarAction::Help { x: help });
+        }
     }
     // An offer (a newer release) sits before the right cluster, in the space up to the file
     // actions; labelled where Report a bug is (an icon-only one leaves it to fit by room).
@@ -1244,12 +1316,13 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         placed.overflow_button.map(|(x, w)| Rect::from_center_size(pos2(r.left() + x + w / 2.0, r.center().y), vec2(w, ITEM_HEIGHT)));
     if let Some(button) = overflow_button {
         let more = solidcraft_ui_text::tr_by_id("ui.app_bar_more");
-        let b = BarButton { id: "overflow", icon: "chevron", tip: more, enabled: true, narrow: false, wide_only: false };
+        let b = BarButton { id: "overflow", icon: "chevron", tip: more, enabled: true, narrow: false, wide_only: false, menu: false };
         // Stable names independent of a host's handle prefixes.
         for handle in ["titlebar:overflow", "appbar:overflow"] {
             solidcraft_ui_registry::publish_target(handle, button);
         }
-        if icon_button(ui, r, button.center().x, &b, false, h) {
+        let slot = application::Span::new(button.left(), button.width());
+        if matches!(action_button(ui, r, slot, &b, h), ActionPress::Main) {
             let pass = ui.ctx().cumulative_pass_nr();
             ui.ctx().data_mut(|d| {
                 let id = egui::Id::unique("sc_appbar_overflow_open");
@@ -1299,10 +1372,13 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
             edit_item(id.into(), br, false);
         }
     }
-    for (b, at) in data.actions.iter().zip(&geometry.actions) {
-        if let Some(at) = at {
-            let width = ITEM_HEIGHT;
-            edit_item(b.id.into(), Rect::from_center_size(pos2(r.left() + at, r.center().y), vec2(width, ITEM_HEIGHT)), false);
+    for (b, slot) in data.actions.iter().zip(&geometry.actions) {
+        if let Some(slot) = slot {
+            edit_item(
+                b.id.into(),
+                Rect::from_center_size(pos2(slot.centre(), r.center().y), vec2(slot.right - slot.left, ITEM_HEIGHT)),
+                false,
+            );
         }
     }
     for &(i, at) in &geometry.quick_slots {

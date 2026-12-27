@@ -995,3 +995,42 @@ fn right_shells_beside_slots_at_small_angles_are_not_refused() {
         assert!((got - want).abs() < 1e-3, "{part}: {got}, not {want}");
     }
 }
+
+/// `edit.undo_list` lists the undo history newest first with each step's label, and `edit.undo`
+/// with `steps` takes back that many steps at once (#42262, #34427).
+#[test]
+fn undo_lists_the_history_and_takes_back_several_steps_at_once() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Part"}));
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 10], "radius": 3, "operation": "cut", "targets": ["Part"]}));
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 1}));
+
+    let list = s.execute("edit.undo_list", &json!({})).unwrap();
+    assert_eq!(
+        list,
+        json!({
+            "steps": [
+                {"label": "Shell", "steps": 1},
+                {"label": "Sphere", "steps": 1},
+                {"label": "Box", "steps": 1},
+            ],
+            "position": 3,
+        })
+    );
+
+    let undone = s.execute("edit.undo", &json!({"steps": 2})).unwrap();
+    assert_eq!(undone, json!({"undone": "Sphere", "undone_steps": 2}));
+    let list = s.execute("edit.undo_list", &json!({})).unwrap();
+    assert_eq!(list, json!({"steps": [{"label": "Box", "steps": 1}], "position": 1}));
+
+    let undone = s.execute("edit.undo", &json!({"steps": 5})).unwrap();
+    assert_eq!(undone, json!({"undone": "Box"}));
+    let list = s.execute("edit.undo_list", &json!({})).unwrap();
+    assert_eq!(list, json!({"steps": [], "position": 0}));
+    assert!(s.execute("edit.undo", &json!({})).is_err(), "nothing left to undo");
+
+    run(&mut s, "solid.box", json!({"corner": [5, 5, 0], "length": 10, "width": 10, "height": 10, "operation": "cut", "targets": ["Part"]}));
+    let undone = s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(undone, json!({"undone": "Box"}));
+    assert!(s.execute("edit.undo", &json!({"steps": 0})).is_err(), "`steps` must be at least 1");
+}

@@ -33,7 +33,7 @@ for action in out.actions { /* BarAction::Home, File { rect }, Button { id }, â€
     demo: |ui, d| {
         let width = ui.available_width();
         let (bar, _) = ui.allocate_exact_size(vec2(width, app_bar::HEIGHT), egui::Sense::hover());
-        let button = |id, icon, tip| app_bar::BarButton { id, icon, tip, enabled: true, narrow: true, wide_only: false };
+        let button = |id, icon, tip| app_bar::BarButton { id, icon, tip, enabled: true, narrow: true, wide_only: false, menu: false };
         let data = app_bar::AppBar {
             items: None,
             quick_ids: &[],

@@ -329,6 +329,13 @@ pub mod application {
     pub const SQUARE_ICON: f32 = 18.0;
     pub const PILL_MIN: f32 = CONTENT_PADDING * 2.0 + PILL_ICON * 2.0 + GAP;
     const TABS_MIN: f32 = 124.0;
+    /// Per action button: overflow priority and whether a chevron lists more choices.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct ActionMeasure {
+        pub wide_only: bool,
+        pub menu: bool,
+    }
+
     /// Measurements only; no egui state or registry access enters the engine.
     #[derive(Clone)]
     pub struct Measurements {
@@ -336,8 +343,8 @@ pub mod application {
         pub name: f32,
         pub file: f32,
         pub leading: Option<f32>,
-        /// Whether each action yields before the primary actions, in source order.
-        pub actions: Vec<bool>,
+        /// Each file action in source order.
+        pub actions: Vec<ActionMeasure>,
         pub quick: usize,
         pub report: f32,
         pub report_icon_only: bool,
@@ -397,7 +404,7 @@ pub mod application {
         pub leading: Option<Span>,
         pub home: Span,
         pub file: Span,
-        pub actions: Vec<Option<f32>>,
+        pub actions: Vec<Option<Span>>,
         pub quick: Option<(f32, f32)>,
         /// Index into the host's quick list and its independently placed centre.
         pub quick_slots: Vec<(usize, f32)>,
@@ -430,8 +437,9 @@ pub mod application {
         }
         slots.push(Item::new("home", Zone::Start, &[ICON_WIDTH], 85));
         slots.push(Item::new("file", Zone::Start, &[clean(m.file).max(ICON_WIDTH)], 255).never_overflow());
-        for (i, wide) in m.actions.iter().take(action_count).enumerate() {
-            slots.push(Item::new(&format!("action:{i}"), Zone::Start, &[ICON_WIDTH], if *wide { 80 } else { 90 }));
+        for (i, slot) in m.actions.iter().take(action_count).enumerate() {
+            let width = if slot.menu { ICON_WIDTH + 14.0 } else { ICON_WIDTH };
+            slots.push(Item::new(&format!("action:{i}"), Zone::Start, &[width], if slot.wide_only { 80 } else { 90 }));
         }
         for i in 0..quick_count {
             slots.push(Item::new(&format!("quick:{i}"), Zone::Start, &[ICON_WIDTH], 70_u8.saturating_sub(i as u8)));
@@ -596,7 +604,7 @@ pub mod application {
             leading: span("leading"),
             home: span("home").unwrap_or_default(),
             file: span("file").unwrap_or_default(),
-            actions: (0..policy.action_count).map(|i| at(&format!("action:{i}")).map(|p| p.x + p.width / 2.0)).collect(),
+            actions: (0..policy.action_count).map(|i| span(&format!("action:{i}"))).collect(),
             quick,
             quick_count: quick_slots.len(),
             quick_slots,
@@ -635,7 +643,7 @@ pub mod default_bar {
             name: 72.0,
             file: 40.0,
             leading: None,
-            actions: vec![false, true, true],
+            actions: vec![ActionMeasure { wide_only: false, menu: false }, ActionMeasure { wide_only: true, menu: true }, ActionMeasure { wide_only: true, menu: true }],
             quick: 0,
             report: 80.0,
             report_icon_only: false,

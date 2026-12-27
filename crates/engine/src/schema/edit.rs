@@ -103,10 +103,41 @@ pub struct TimelinePlayResult {
     pub action: PlaybackAction,
 }
 
-/// `edit.undo` takes no parameters: it takes back the last step of the undo history.
+/// What `edit.undo` takes: how many steps of the undo history to take back.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct UndoParams {}
+pub struct UndoParams {
+    /// How many steps to take back at once (1 by default: the latest one). More than the history
+    /// holds takes back everything there is; 0 is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub steps: Option<usize>,
+}
+
+/// `edit.undo_list` takes no parameters: it lists the undo history.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct UndoListParams {}
+
+/// One step of `edit.undo_list`'s reply: a step of the undo history.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UndoStep {
+    /// The name of the step, as the undo history labels it.
+    pub label: String,
+    /// How many commands this one step takes back when undone.
+    pub steps: usize,
+}
+
+/// What `edit.undo_list` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UndoListResult {
+    /// Steps of the part that `edit.undo` uses (the open drawing, else the model), newest first.
+    pub steps: Vec<UndoStep>,
+    /// How many steps deep from the newest the design is (equals `steps.len()`).
+    pub position: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 
 /// What `edit.undo` returns. With nothing to undo it is refused.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -123,10 +154,37 @@ pub struct UndoResult {
     pub param_warnings: Vec<String>,
 }
 
-/// `edit.redo` takes no parameters: it does again the last step undone.
+/// What `edit.redo` takes: how many steps of the redo history to do again.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct RedoParams {}
+pub struct RedoParams {
+    /// How many steps to redo at once (1 by default: the latest one). More than the history holds
+    /// redoes everything there is; 0 is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub steps: Option<usize>,
+}
+
+/// `edit.redo_list` takes no parameters: it lists the redo history.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RedoListParams {}
+
+/// One step of `edit.redo_list`'s reply.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RedoStep {
+    pub label: String,
+    pub steps: usize,
+}
+
+/// What `edit.redo_list` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RedoListResult {
+    pub steps: Vec<RedoStep>,
+    pub position: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 
 /// What `edit.redo` returns. With nothing to redo it is refused.
 #[derive(Debug, Serialize, JsonSchema)]

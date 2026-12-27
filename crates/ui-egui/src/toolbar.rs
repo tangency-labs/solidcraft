@@ -306,7 +306,7 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             let redo_tip = model_history_tip(app, &app.session.redo, redo_tip, shown);
             let quick_ids: Vec<_> =
                 app.toolbar_custom.quick_access.iter().filter(|id| solidcraft_engine::find_command(id).is_some()).map(String::as_str).collect();
-            let action = |id, icon, tip, enabled, wide_only| app_bar::BarButton { id, icon, tip, enabled, narrow: true, wide_only };
+            let action = |id, icon, tip, enabled, wide_only, menu| app_bar::BarButton { id, icon, tip, enabled, narrow: true, wide_only, menu };
             let palette_shortcut = crate::keymap::display_for(app, "ui.palette");
             // Narrow windows retain Save; Undo and Redo remain available from their shortcuts and menus.
             let bar = app_bar::AppBar {
@@ -315,17 +315,17 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                 mark: &|painter, at| solidcraft_look::glyphs::brand_mark(painter, at),
                 name: "SolidCraft",
                 leading: crate::parts_library::available(app).then_some(vec2(app_bar::ITEM_HEIGHT, app_bar::ITEM_HEIGHT)),
-                home: app_bar::BarButton { id: "home", icon: "home", tip: tr!(app, "ui.start_page"), enabled: idle, narrow: false, wide_only: false },
+                home: app_bar::BarButton { id: "home", icon: "home", tip: tr!(app, "ui.start_page"), enabled: idle, narrow: false, wide_only: false, menu: false },
                 file: tr!(app, "ui.file"),
                 file_open,
                 actions: vec![
-                    action("save", "save", &save_tip, shown, false),
-                    action("undo", "undo", &undo_tip, shown, true),
-                    action("redo", "redo", &redo_tip, shown, true),
+                    action("save", "save", &save_tip, shown, false, false),
+                    action("undo", "undo", &undo_tip, shown, true, true),
+                    action("redo", "redo", &redo_tip, shown, true, true),
                 ],
                 quick: quick_ids.len(),
-                help: app_bar::BarButton { id: "help", icon: "help", tip: tr!(app, "ui.help"), enabled: true, narrow: false, wide_only: false },
-                settings: app_bar::BarButton { id: "settings", icon: "settings", tip: &prefs_tip, enabled: true, narrow: false, wide_only: false },
+                help: app_bar::BarButton { id: "help", icon: "help", tip: tr!(app, "ui.help"), enabled: true, narrow: false, wide_only: false, menu: false },
+                settings: app_bar::BarButton { id: "settings", icon: "settings", tip: &prefs_tip, enabled: true, narrow: false, wide_only: false, menu: false },
                 report: app_bar::Report {
                     label: tr!("ui.report_a_bug"),
                     tip: if crate::issue_report::ticket::enabled(app) {
@@ -409,6 +409,14 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                         "settings" => crate::prefs::open_at(app, 0),
                         _ => {}
                     },
+                    app_bar::BarAction::ButtonMenu { id } => {
+                        let key = if id == "undo" { "sc_undo_history_menu" } else { "sc_redo_history_menu" };
+                        ui.ctx().data_mut(|d| {
+                            let open = d.get_temp::<bool>(egui::Id::unique(key)).unwrap_or(false);
+                            d.insert_temp(egui::Id::unique(key), !open);
+                            d.insert_temp(egui::Id::unique(&format!("{key}_opened")), ui.ctx().cumulative_pass_nr());
+                        });
+                    }
                     app_bar::BarAction::Help { x } => {
                         app.help.menu = !app.help.menu;
                         ui.ctx().data_mut(|d| {
@@ -480,6 +488,7 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     });
     file_menu(app, ui.ctx());
+    undo_redo_history_menus(app, ui.ctx());
     crate::plugin_menu::menu(app, &ui.ctx().clone());
     let help_x = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::unique("sc_help_anchor")).unwrap_or(300.0));
     crate::help::show(app, &ui.ctx().clone(), pos2(help_x - 14.0, APP_BAR_HEIGHT));
@@ -770,6 +779,76 @@ fn file_menu(app: &mut SolveApp, ctx: &egui::Context) {
     if out.close {
         ctx.data_mut(|d| d.insert_temp(id, false));
     }
+}
+
+/// Menus beside Undo and Redo list recent history steps; choosing one jumps there (#42262).
+fn undo_redo_history_menus(app: &mut SolveApp, ctx: &egui::Context) {
+    for (undo, open_key, area_key, handle) in [
+        (true, "sc_undo_history_menu", "sc_undo_history_area", "appbar:undo:menu"),
+        (false, "sc_redo_history_menu", "sc_redo_history_area", "appbar:redo:menu"),
+    ] {
+        let id = egui::Id::unique(open_key);
+        if !ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
+            continue;
+        }
+        if !design_shown(app) {
+            ctx.data_mut(|d| d.insert_temp(id, false));
+            continue;
+        }
+        let rows = history_menu_rows(app, undo);
+        if rows.is_empty() {
+            ctx.data_mut(|d| d.insert_temp(id, false));
+            continue;
+        }
+        let anchor = solidcraft_ui_registry::rect_of(handle)
+            .filter(|rect| rect.is_finite() && rect.is_positive())
+            .map(crate::ui_kit::MenuAnchor::Rect)
+            .unwrap_or_else(|| crate::ui_kit::MenuAnchor::Point(pos2(120.0, APP_BAR_HEIGHT)));
+        let opened = egui::Id::unique(&format!("{open_key}_opened"));
+        let just_opened = ctx.data(|d| d.get_temp::<u64>(opened)) == Some(ctx.cumulative_pass_nr());
+        let out = crate::ui_kit::Menu::popup(ctx, egui::Id::unique(area_key), anchor, &rows, just_opened);
+        if let Some(chosen) = out.picked
+            && let Some(index) = chosen.id.strip_prefix("history:").and_then(|n| n.parse::<usize>().ok())
+        {
+            jump_history(app, undo, index + 1);
+        }
+        if out.close {
+            ctx.data_mut(|d| d.insert_temp(id, false));
+        }
+    }
+}
+
+fn history_menu_rows(app: &SolveApp, undo: bool) -> Vec<crate::ui_kit::Item> {
+    use crate::ui_kit::Item;
+    if app.session.forms_prototype.is_some() {
+        return Vec::new();
+    }
+    let part = app.session.history_part();
+    let action = if undo { FileAction::Undo } else { FileAction::Redo };
+    if !action.enabled(app) {
+        return Vec::new();
+    }
+    let steps = if undo { &app.session.undo } else { &app.session.redo };
+    steps
+        .iter()
+        .rev()
+        .filter(|step| step.part == part)
+        .take(32)
+        .enumerate()
+        .filter_map(|(index, step)| {
+            let label = step.label.trim();
+            if label.is_empty() {
+                return None;
+            }
+            Some(Item::action(format!("history:{index}"), app.tr_label(label), if undo { "undo" } else { "redo" }))
+        })
+        .collect()
+}
+
+fn jump_history(app: &mut SolveApp, undo: bool, steps: usize) {
+    let id = if undo { "edit.undo" } else { "edit.redo" };
+    let params = json!({ "steps": steps });
+    drop(if app.deferred.is_some() { app.run_heavy(id, params) } else { app.run(id, params) });
 }
 
 /// The File menu's rows, each named by what it runs ([`run_file_row`]).
@@ -4302,7 +4381,11 @@ fn header_geometry(width: f32, captions: f32, label: f32, version: f32, layout: 
         name: 50.0,
         file: 40.0,
         leading: None,
-        actions: vec![false, true, true],
+        actions: vec![
+            ui_kit::app_bar_layout::application::ActionMeasure { wide_only: false, menu: false },
+            ui_kit::app_bar_layout::application::ActionMeasure { wide_only: true, menu: true },
+            ui_kit::app_bar_layout::application::ActionMeasure { wide_only: true, menu: true },
+        ],
         quick: 0,
         report: label,
         report_icon_only: layout.report == ReportButton::Icon,
@@ -4497,6 +4580,21 @@ mod header_report_tests {
             h.step(&json!({"click":{"handle":"titlebar:assistant"}})).unwrap();
             assert!(!h.app.agent_chat.open);
         }
+    }
+
+    #[test]
+    fn undo_history_menu_jumps_back_several_steps_at_once() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius": 1, "height": 2, "operation": "new"})).unwrap();
+        let depth = h.app.session.undo.len();
+        h.step(&json!({"click":{"handle":"appbar:undo:menu"}})).unwrap();
+        h.frames(5);
+        assert!(crate::ui_kit::Menu::any_open(&h.ctx), "the undo history menu opens");
+        let box_label = h.app.tr_label("Box");
+        h.step(&json!({"widget": box_label})).unwrap();
+        assert_eq!(h.app.session.undo.len(), depth - 2, "choosing the oldest listed step takes both commands back");
     }
 
     #[test]
