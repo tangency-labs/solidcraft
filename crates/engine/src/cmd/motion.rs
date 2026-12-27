@@ -885,6 +885,10 @@ fn drive_with_contact_within(
             cams.extend(behind);
             sol = place(s, t, &cams);
         }
+        // Of the design where these tables fit, so parts moved back later count as moved.
+        if !cams.is_empty() {
+            s.cam_tables_recorded();
+        }
         sol
     };
     // With contact sets enabled, place at t = 0 before building contact geometry. Otherwise skip
