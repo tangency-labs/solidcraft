@@ -1188,6 +1188,14 @@ is closed along the edge's line to the piece whose loop lies in the material (#3
 the boss's far side is still refused. Test: `blend_room.rs`
 `a_round_reaching_over_a_boss_across_the_front_edge_builds`.
 
+Where the end face E of a convex blend's open end meets another face in a valley under the blend, E
+continued lies in the body past the valley, under that face. The blend is then built on past every
+face its section reaches there and trimmed at its crease with each, as past a ridge, where E
+continued lies outside the body. A face the edge's direction runs along (within half a
+degree), or enters the body through, is a wall that stands on the end: E cuts the blend under it.
+Tests: `blend_room.rs` `an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it`,
+`an_upright_edge_s_round_stops_under_an_upright_step_and_runs_up_a_drafted_one`.
+
 For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
 contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.
 The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
