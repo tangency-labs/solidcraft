@@ -362,9 +362,11 @@ fn offset_hatch_origin(polygons: &[Region2], angle: f64, spacing_mm: f64) -> Vec
     Vec2::new(x, y)
 }
 
-/// `region` with each non-circular loop followed to within [`FLATTEN_MM`] by straight sides,
-/// while preserving exact full-circle holes in their canonical single-turn encoding so the
-/// kernel clips them analytically without polygonalization.
+/// `region` with each curved loop followed to within [`FLATTEN_MM`] by straight sides.
+/// When `region.outer` is already purely polygonal (no flattening sag), canonical full-circle
+/// holes are preserved as exact single-turn circles so the kernel clips them analytically.
+/// When `region.outer` itself must be flattened, holes are flattened consistently so chord
+/// sag on a curved outer boundary cannot intersect an unflattened circular hole.
 pub(crate) fn polygonal(region: &Region2) -> Region2 {
     let ring = |l: &Loop2| {
         let mut points: Vec<Vec2> = l.polyline(FLATTEN_MM).into_vec();
@@ -374,8 +376,9 @@ pub(crate) fn polygonal(region: &Region2) -> Region2 {
         }
         Loop2::polygon(&points)
     };
+    let outer_is_polygonal = region.outer.segs.iter().all(|seg| matches!(seg, Seg2::Line { .. }));
     let hole = |l: &Loop2| {
-        if let Some((center, radius)) = full_circle(l) { Loop2::circle(center, radius).reversed() } else { ring(l) }
+        if outer_is_polygonal && let Some((center, radius)) = full_circle(l) { Loop2::circle(center, radius).reversed() } else { ring(l) }
     };
     Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(hole).collect() }
 }
@@ -1148,5 +1151,25 @@ mod tests {
         let opted_in = hatches(&set, &cut, &frame, LineGroup::DEFAULT);
         assert_eq!(opted_in, serial);
         assert!(opted_in.bodies.iter().all(|b| !b.filled && !b.strokes.is_empty()));
+    }
+
+    #[test]
+    fn thin_eccentric_annulus_keeps_consistent_boundary_flattening() {
+        // Outer circle R=10 at (0,0) and inner circle R=9.98 at (0.005,0): wall thickness
+        // is 0.015 mm (< FLATTEN_MM = 0.05 mm). Flattening both boundaries consistently keeps
+        // the aligned polygons disjoint, whereas flattening only the outer circle would cross
+        // the unflattened inner circle.
+        let eccentric = Region2 { outer: Loop2::circle(Vec2::ZERO, 10.0), holes: vec![Loop2::circle(Vec2::new(0.005, 0.0), 9.98).reversed()] };
+        let strokes = thin_face_lines(std::slice::from_ref(&eccentric), FRAC_PI_4, 2.5, EPS)
+            .expect("aligned-seam eccentric annulus must hatch without chord-circle crossing");
+        assert!(!strokes.is_empty());
+
+        // When the outer loop is already polygonal, canonical circular holes stay analytic.
+        let plate_with_hole = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, 40.0), Vec2::new(0.0, 40.0)]),
+            holes: vec![Loop2::circle(Vec2::new(20.0, 20.0), 3.0).reversed()],
+        };
+        let converted = polygonal(&plate_with_hole);
+        assert!(matches!(converted.holes.first().and_then(|h| h.segs.first()), Some(Seg2::Arc { .. })));
     }
 }
