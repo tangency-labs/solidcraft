@@ -14,7 +14,7 @@ use solidcraft_ui_text::format;
 /// Messages kept (the oldest go first).
 pub const KEEP: usize = 200;
 /// The longest message kept, in characters (a longer one is cut, saying so).
-const MAX_CHARS: usize = 4000;
+pub(crate) const MAX_CHARS: usize = 4000;
 
 /// One status message.
 #[derive(Clone, Debug, PartialEq)]

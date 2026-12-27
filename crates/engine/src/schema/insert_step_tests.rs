@@ -550,3 +550,133 @@ fn surface_bodies_are_listed_only_when_a_body_fell_back_to_surfaces() {
     let solids = run(json!({"path": frame, "split_to_files": true, "split_folder": parts.to_string_lossy(), "overwrite": true}));
     assert!(solids.get("surface_bodies").is_none(), "{solids}");
 }
+
+/// The STEP file at `path` again as `name`, with `entities` in its DATA section, `VERSION_OF_<name>`
+/// in them the version of the product called so, and `after` behind its end.
+fn stating(path: &str, name: &str, entities: &str, after: &str) -> String {
+    let text = std::fs::read_to_string(path).unwrap();
+    let id = |line: &str| line.split('=').next().unwrap_or_default().trim().to_string();
+    let mut entities = entities.to_string();
+    for product in text.lines().filter(|line| line.contains("=PRODUCT(")) {
+        let called = product.split('\'').nth(3).unwrap_or_default();
+        let version =
+            text.lines().find(|line| line.contains("=PRODUCT_DEFINITION_FORMATION(") && line.contains(&format!(",{})", id(product)))).unwrap();
+        entities = entities.replace(&format!("VERSION_OF_{called}"), &id(version));
+    }
+    assert!(!entities.contains("VERSION_OF_"), "{entities}");
+    let (head, tail) = text.rsplit_once("ENDSEC;").unwrap();
+    let to = Path::new(path).with_file_name(name);
+    std::fs::write(&to, format!("{head}{entities}ENDSEC;{tail}{after}")).unwrap();
+    to.to_string_lossy().to_string()
+}
+
+/// #40825: `handling` quotes the security class of one of two parts, with the part and its two
+/// placements, and says that the file is signed: the same from `file.insert_step`, for one body and
+/// split to files too, and from `doc.open`, also when the import is reused. It is no warning. A long
+/// text is whole in its own field and cut in the line.
+#[test]
+fn handling_quotes_what_the_file_states() {
+    let dir = folder("handling");
+    let frame = frame_file(&dir);
+    let long = "export controlled ".repeat(600);
+    let marks = format!(
+        "#90001=SECURITY_CLASSIFICATION_LEVEL('confidential');\n#90002=SECURITY_CLASSIFICATION('Rule 7','{long}',#90001);\n\
+         #90003=APPLIED_SECURITY_CLASSIFICATION_ASSIGNMENT(#90002,(VERSION_OF_Post));\n"
+    );
+    let marked = stating(&frame, "marked.step", &marks, "SIGNATURE;\nAAAA\nENDSEC;\n");
+    let cut: String = long.chars().take(100).collect();
+    let expected = json!([
+        {
+            "kind": "security_class",
+            "text": format!("security class \"confidential\", name \"Rule 7\", purpose \"{cut}…\", for Post (2 placements)"),
+            "level": "confidential",
+            "name": "Rule 7",
+            "purpose": long.trim(),
+            "targets": [{"kind": "part", "name": "Post", "placements": 2}],
+        },
+        {"kind": "signature", "text": "1 signature, not checked", "count": 1},
+    ]);
+
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let plain = s.execute("file.insert_step", &json!({"path": frame})).unwrap();
+    matches(&plain);
+    assert!(plain.get("handling").is_none() && plain.get("skipped_sections").is_none(), "{plain}");
+    let read = s.execute("file.insert_step", &json!({"path": marked})).unwrap();
+    matches(&read);
+    assert_eq!(read["handling"], expected, "{read}");
+    assert!(read.get("skipped_sections").is_none(), "a signature is in `handling`: {read}");
+    assert_eq!(read["warnings"], plain["warnings"], "it is no warning");
+    let one = s.execute("file.insert_step", &json!({"path": marked, "body_index": 0})).unwrap();
+    assert_eq!(one["handling"], expected, "the file's rules hold for one of its bodies: {one}");
+    let parts = dir.join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    let split = json!({"path": marked, "split_to_files": true, "split_folder": parts.to_string_lossy()});
+    let split = s.execute("file.insert_step", &split).unwrap();
+    matches(&split);
+    assert_eq!(split["handling"], expected, "{split}");
+    for _ in 0..2 {
+        let opened = Session::default().execute("doc.open", &json!({"path": marked})).unwrap();
+        assert_eq!(opened["handling"], expected, "{opened}");
+    }
+}
+
+/// The class without a name and a purpose is marked as such. A class on nothing, on more things
+/// than a line names, and on a document say so, and the sections passed over are counted.
+#[test]
+fn handling_tells_bare_classes_and_names_what_a_class_is_on() {
+    let dir = folder("handling-bare");
+    let frame = frame_file(&dir);
+    let marks = "#90001=SECURITY_CLASSIFICATION_LEVEL('unclassified');\n#90002=SECURITY_CLASSIFICATION('',' ',#90001);\n\
+                 #90003=CC_DESIGN_SECURITY_CLASSIFICATION(#90002,(VERSION_OF_Frame));\n\
+                 #90004=SECURITY_CLASSIFICATION('','drawings\n  only',$);\n\
+                 #90005=SECURITY_CLASSIFICATION('Rule 7','',#90001);\n#90006=DOCUMENT('D-7','','',$);\n\
+                 #90007=APPLIED_SECURITY_CLASSIFICATION_ASSIGNMENT(#90005,(#90006,VERSION_OF_Post,VERSION_OF_Plate,VERSION_OF_Frame));\n";
+    let marked = stating(&frame, "marked.step", marks, "");
+    let text = std::fs::read_to_string(&marked).unwrap().replacen("DATA;", "ANCHOR;\n<a>=#1;\nENDSEC;\nDATA;", 1);
+    std::fs::write(&marked, text).unwrap();
+    let read = Session::default().execute("file.insert_step", &json!({"path": marked})).unwrap();
+    matches(&read);
+    let rules = read["handling"].as_array().unwrap();
+    let lines: Vec<_> = rules.iter().map(|rule| (rule["text"].as_str().unwrap(), rule["bare"] == true)).collect();
+    assert_eq!(
+        lines,
+        [
+            ("security class, purpose \"drawings only\", for no part the file names", false),
+            ("security class \"unclassified\", name \"Rule 7\", for D-7, Post (2 placements), Plate and 1 more", false),
+            ("security class \"unclassified\", for Frame", true),
+        ]
+    );
+    assert_eq!(rules[1]["targets"][0], json!({"kind": "document", "name": "D-7"}));
+    assert_eq!(read["skipped_sections"], json!({"anchor": 1, "reference": 0}));
+}
+
+/// The reply says what it leaves out: a class past the first 100, and the end of a text that is
+/// longer than what is kept of a file's texts. Neither is a warning.
+#[test]
+fn handling_says_what_it_leaves_out() {
+    let dir = folder("handling-limits");
+    let frame = frame_file(&dir);
+    let mut marks = String::from("#90001=SECURITY_CLASSIFICATION_LEVEL('secret');\n");
+    for k in 0..101 {
+        let purpose = if k == 0 { "x".repeat(1_100_000) } else { "drawings only".into() };
+        marks += &format!("#{}=SECURITY_CLASSIFICATION('Rule {k}','{purpose}',#90001);\n", 90_010 + k);
+    }
+    let marked = stating(&frame, "marked.step", &marks, "");
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let plain = s.execute("file.insert_step", &json!({"path": frame})).unwrap();
+    let read = s.execute("file.insert_step", &json!({"path": marked})).unwrap();
+    matches(&read);
+    assert_eq!(read["warnings"], plain["warnings"]);
+    let rules = read["handling"].as_array().unwrap();
+    assert_eq!(rules.len(), 101);
+    assert_eq!((&rules[0]["purpose"], &rules[0]["shortened"]), (&json!(format!("{}…", "x".repeat(100))), &json!(true)));
+    let whole = json!({
+        "kind": "security_class",
+        "text": "security class \"secret\", name \"Rule 99\", purpose \"drawings only\", for no part the file names",
+        "level": "secret",
+        "name": "Rule 99",
+        "purpose": "drawings only",
+    });
+    assert_eq!(rules[99], whole);
+    assert_eq!(rules[100], json!({"kind": "more_security_classes", "text": "1 more security class, not listed", "count": 1}));
+}
