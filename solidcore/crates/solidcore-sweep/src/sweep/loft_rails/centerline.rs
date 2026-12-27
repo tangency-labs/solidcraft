@@ -65,7 +65,7 @@ use crate::math::{det, Point2, Point3, Vec3};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::prism::profile::Loop2;
 use crate::sweep::api_surfaces::SkinPrimitive;
-use crate::sweep::skin_ends::SkinStarts;
+use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::stations::{
     apply, fractions, stations, transpose_rotation, Laws, Path, Station, Stop,
 };
@@ -445,6 +445,7 @@ pub fn loft_centerline(
         &refs,
         3,
         cap,
+        [SkinEnd::Free; 2],
         SkinStarts {
             homogeneous_spacing,
             ..SkinStarts::default()

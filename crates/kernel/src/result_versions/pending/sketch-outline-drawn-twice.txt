@@ -1,0 +1,1 @@
+sketch: a free-form outline drawn twice up to 0.005 mm apart is one area, without the crumbs between the two drawings (#38512)
