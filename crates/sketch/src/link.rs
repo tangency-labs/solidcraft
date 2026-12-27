@@ -539,6 +539,12 @@ pub struct Link {
     /// How the link's section is read.
     #[serde(default, skip_serializing_if = "SectionReading::is_exact")]
     pub section: SectionReading,
+    /// A projection of a closed control-point spline made after closed control-point projections
+    /// kept their closed mode (#41738). Absent (`false`) on links saved before this change, which
+    /// keep the older open reading (including edge-on) so saved curves and downstream features
+    /// built from them continue to follow edits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed_control_spline: bool,
     /// For a numbered edge link: a digest of the sketch planes that placed its source when the
     /// link was last read, set only when nothing in the history turns a body. While the design
     /// still gives the same digest, the direction the link holds tells which edge its number
@@ -613,6 +619,7 @@ impl Link {
             omit_edges: Vec::new(),
             scan_fit: false,
             section: SectionReading::Exact,
+            closed_control_spline: false,
             read_planes: None,
         }
     }

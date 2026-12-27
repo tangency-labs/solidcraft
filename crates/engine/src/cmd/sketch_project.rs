@@ -1364,6 +1364,7 @@ fn add_link_unless_present(
             l.edge_name = new.edge_name;
             l.placement = Some(LinkPlacement { seen: Some(new.seen), ..placement });
             l.scan_fit = r.scan_fit;
+            l.closed_control_spline = r.closed_control_spline;
         }
         return Ok(Added::Link(link, r.cut_at_edge));
     }
@@ -1441,6 +1442,7 @@ fn add_link_unless_present(
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
         l.scan_fit = r.scan_fit;
+        l.closed_control_spline = r.closed_control_spline;
         l.read_planes = read_planes;
     }
     Ok(Added::Link(link, cut_at_edge))

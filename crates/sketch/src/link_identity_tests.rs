@@ -835,6 +835,7 @@ fn edge_on_face_saved_as_a_line_pair_keeps_the_line_an_offset_follows() {
         omit_edges: Vec::new(),
         scan_fit: false,
         section: crate::SectionReading::Exact,
+        closed_control_spline: false,
         read_planes: None,
     });
     let ids: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();

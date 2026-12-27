@@ -9943,6 +9943,7 @@ fn projected_closed_control_point_spline_stays_closed_and_extrudes() {
     let st = s.model.state();
     let sk = &st.sketch(target).unwrap().sketch;
     assert_eq!(sk.curves.len(), 1);
+    assert!(sk.links[0].closed_control_spline, "new projection of closed control spline must save closed_control_spline");
     assert!(matches!(sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, degree: 3, periodic: true, .. }));
     let projected_id = sk.curves[0].id.clone();
     let v = run(&mut s, "inspect.measure", json!({"bodies": ["Direct", "Projected"]}));
@@ -9967,4 +9968,120 @@ fn projected_closed_control_point_spline_stays_closed_and_extrudes() {
     let proj_vol2 = bodies2.iter().find(|b| b["name"] == "Projected").unwrap()["volume_mm3"].as_f64().unwrap();
     assert!(direct_vol2 > direct_vol, "widening control point increases volume: {direct_vol} -> {direct_vol2}");
     assert!((proj_vol2 - direct_vol2).abs() < 1e-6 * direct_vol2, "updated projected volume {proj_vol2} != direct {direct_vol2}");
+}
+
+/// #41738: a design saved before `closed_control_spline` (0.75.0) holds a projected closed
+/// control-point spline as an open curve (and its old edge-on line on XZ). Opening it here must
+/// keep both the sketch and the extruded body unchanged with no message, and the body must keep
+/// following edits to the source spline.
+#[test]
+fn a_saved_0_75_projected_closed_control_spline_keeps_its_open_reading_and_follows_edits() {
+    let mut s = Session::default();
+    let source = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}))["sketch"].as_u64().unwrap();
+    let curve =
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[20, 0], [14, 9], [-3, 12], [-20, 0], [-14, -9], [3, -12]], "periodic": true}))
+            ["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Parallel projection on XY + 10 mm, then downgrade the link to the 0.75.0 reading (no flag).
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T", "offset": 10}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "S", "curve": curve}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    {
+        let before = s.model.state_before(target);
+        let plane = cad_values::Plane { origin: cad_values::Vec3::new(0., 0., 10.), ..cad_values::Plane::XY };
+        let doc_snap = s.doc.clone();
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut s.doc_mut().feature_mut(target).unwrap().kind else {
+            panic!("expected sketch");
+        };
+        assert!(sketch.links[0].closed_control_spline);
+        sketch.links[0].closed_control_spline = false;
+        solidcraft_doc::project::refresh_links(&doc_snap, &std::collections::BTreeMap::new(), &before, &plane, sketch).unwrap();
+        assert!(matches!(sketch.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: false, .. }));
+    }
+    run(&mut s, "timeline.compute_all", json!({}));
+
+    // Close the open curve with a line from its last point to its first and extrude 5 mm.
+    run(&mut s, "sketch.edit", json!({"sketch": target}));
+    let proj_curve = s.model.state().sketch(target).unwrap().sketch.curves[0].id.clone();
+    run(&mut s, "sketch.line", json!({"points": [format!("{proj_curve}.end"), format!("{proj_curve}.start")]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": 5, "body_name": "Pad"}));
+
+    // Edge-on projection on XZ, also downgraded to the 0.75.0 reading.
+    let edge_on = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "EdgeOn"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "S", "curve": curve}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    {
+        let before = s.model.state_before(edge_on);
+        let plane = cad_values::Plane::XZ;
+        let doc_snap = s.doc.clone();
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut s.doc_mut().feature_mut(edge_on).unwrap().kind else {
+            panic!("expected sketch");
+        };
+        assert!(sketch.links[0].closed_control_spline);
+        sketch.links[0].closed_control_spline = false;
+        solidcraft_doc::project::refresh_links(&doc_snap, &std::collections::BTreeMap::new(), &before, &plane, sketch).unwrap();
+    }
+    run(&mut s, "timeline.compute_all", json!({}));
+
+    let pad_volume = |s: &mut Session| {
+        let v = run(s, "inspect.measure", json!({"bodies": ["Pad"]}));
+        v["bodies"][0]["volume_mm3"].as_f64().unwrap()
+    };
+    let edge_on_x_range = |s: &Session| {
+        let st = s.model.state();
+        let sk = &st.sketch(edge_on).unwrap().sketch;
+        let ci = sk.link_curves(&sk.links[0].id)[0];
+        let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[ci].kind else {
+            panic!("expected line on XZ, got {:?}", sk.curves[ci].kind);
+        };
+        let (ax, bx) = (sk.point(a).unwrap().x, sk.point(b).unwrap().x);
+        (ax.min(bx), ax.max(bx))
+    };
+
+    let saved_vol = pad_volume(&mut s);
+    assert!((saved_vol - 2616.016).abs() < 0.05, "0.75.0 extruded volume {saved_vol}");
+    let (lo, hi) = edge_on_x_range(&s);
+    assert!((lo - (-15.946)).abs() < 0.01 && (hi - 20.0).abs() < 0.01, "0.75.0 XZ line range {lo}..{hi}");
+    assert!(!s.doc.to_json().contains("closed_control_spline"), "0.75.0-style saved design must omit closed_control_spline");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("closed-control-spline-0.75.0.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty(), "reopening 0.75.0 design must produce no message: {said:?}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+    let opened_st = opened.model.state();
+    let opened_sk = &opened_st.sketch(target).unwrap().sketch;
+    assert!(matches!(opened_sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: false, .. }));
+    drop(opened_st);
+    assert!((pad_volume(&mut opened) - saved_vol).abs() < 1e-3, "reopened body volume changed");
+    let (lo2, hi2) = edge_on_x_range(&opened);
+    assert!((lo2 - lo).abs() < 1e-6 && (hi2 - hi).abs() < 1e-6, "reopened XZ line changed: {lo2}..{hi2} vs {lo}..{hi}");
+
+    // Moving a source control point must still update the body and the edge-on line.
+    run(&mut opened, "sketch.edit", json!({"sketch": source}));
+    let first_pt = opened.model.state().sketch(source).unwrap().sketch.points[1].id.clone();
+    run(&mut opened, "sketch.move_point", json!({"point": first_pt, "to": [24, 0]}));
+    run(&mut opened, "sketch.finish", json!({}));
+    let moved_vol = pad_volume(&mut opened);
+    assert!(moved_vol > saved_vol + 50.0, "body must follow source edit: {saved_vol} -> {moved_vol}");
+    let (_, hi3) = edge_on_x_range(&opened);
+    assert!((hi3 - 24.0).abs() < 0.01, "XZ line must follow source edit: hi = {hi3}");
+
+    // Projecting the curve again in the reopened design produces the new closed projection.
+    let fresh = run(&mut opened, "sketch.create", json!({"plane": "XY", "name": "Fresh", "offset": 20}))["sketch"].as_u64().unwrap();
+    run(&mut opened, "sketch.project", json!({"refs": [{"sketch": "S", "curve": curve}]}));
+    run(&mut opened, "sketch.finish", json!({}));
+    let fresh_st = opened.model.state();
+    let fresh_sk = &fresh_st.sketch(fresh).unwrap().sketch;
+    assert!(fresh_sk.links[0].closed_control_spline);
+    assert!(matches!(fresh_sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: true, .. }));
 }
