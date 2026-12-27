@@ -519,7 +519,9 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
             answers(done.as_ref().err().map(|refusal| &refusal.0), drawings.get() > 1)
         };
-        solidcore_ops::session::settling_node_ends(draw, stands)
+        // Closing the narrow gaps in the offset faces' loops is a whole shell more, so it comes after
+        // that (#37182).
+        solidcore_ops::session::settling_narrow_gaps(|| solidcore_ops::session::settling_node_ends(draw, stands), stands)
     };
     // (#34749) A wall whose edges the stitch left wider than the B-rep allows (SMLib's tests #59
     // and #82), or whose offset walls do not close into a solid (copies parted too far for the
