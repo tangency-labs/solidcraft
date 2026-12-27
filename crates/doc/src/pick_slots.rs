@@ -7,6 +7,7 @@
 //! makes no body stays empty (`ModelState::pattern_left_out`).
 
 use crate::{Feature, FeatureKind, ModelState, Operation, ProfileSel, Result, SolvedSketch, Touching};
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Body;
 
 /// The name slot of each body a feature makes, in the order it makes them, and the slots of the
