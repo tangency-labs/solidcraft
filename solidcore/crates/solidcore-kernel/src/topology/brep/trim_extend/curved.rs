@@ -1933,10 +1933,14 @@ fn on_neighbour(
     }
     // the continuation, if the surface goes on past the moved edge's end; one the integration
     // does not settle is a failure to say, not a surface that ends, unless the neighbour runs
-    // through the end itself
-    let on = match geodesic(k, s, dom, lines, tip.end, tip.away, reach, tol) {
-        Err(e @ SolidError::NotConverged { .. }) if !at_end => return Err(e),
-        found => native_failure(found)?,
+    // through the end itself. A moved edge that runs on itself has its continuation in its own
+    // curve, as far as the surface goes: its meetings are those on that curve below
+    let on = match tip.away {
+        Some(away) => match geodesic(k, s, dom, lines, tip.end, away, reach, tol) {
+            Err(e @ SolidError::NotConverged { .. }) if !at_end => return Err(e),
+            found => native_failure(found)?,
+        },
+        None => None,
     };
     for (p, t, on_neighbour) in crossings(k, &u.curve, tip.moved, c.at, tol)? {
         met.push((p, on_neighbour, Some(t), 0.0));
