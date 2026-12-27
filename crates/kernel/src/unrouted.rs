@@ -77,9 +77,10 @@ pub fn loft_sheet_space_with_rails_joined(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit, homogeneous_spacing)
+    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit, homogeneous_spacing, steady)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_space_connected`], marking the Loft operation's family used.
@@ -89,9 +90,10 @@ pub fn loft_sheet_space_connected(
     connectors: &[Vec<SpaceLoftPoint>],
     faced: bool,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_space_connected(sections, joins, connectors, faced, homogeneous_spacing)
+    solidcraft_kernel_solidcore::loft_sheet_space_connected(sections, joins, connectors, faced, homogeneous_spacing, steady)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides`], marking the Loft operation's family used.
@@ -102,9 +104,16 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing)
+    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing, steady)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_sheet_relimited`], marking the Loft operation's family used.
+pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_relimited(body, sections, keep)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_square_ends`], marking the Loft operation's family used.
@@ -117,9 +126,10 @@ pub fn loft_sheet_square_ends(
     crown: [f64; 2],
     homogeneous_spacing: bool,
     control_point_ends: bool,
+    steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_square_ends(sections, joins, faced, continuity, crown, homogeneous_spacing, control_point_ends)
+    solidcraft_kernel_solidcore::loft_sheet_square_ends(sections, joins, faced, continuity, crown, homogeneous_spacing, control_point_ends, steady)
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_join`], marking the Loft operation's family used.
@@ -147,6 +157,12 @@ pub fn crown_loop_sheet(sheet: &Body, crown: f64, orders: &[Continuity]) -> Resu
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
     let _ = which(OpKind::Loft);
     solidcraft_kernel_solidcore::boundary_surface(u, v)
+}
+
+/// [`solidcraft_kernel_solidcore::boundary_surface_noted`], marking the Loft operation's family used.
+pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::boundary_surface_noted(u, v)
 }
 
 /// [`solidcraft_kernel_solidcore::patch_region`], marking the Loft operation's family used.
@@ -445,6 +461,16 @@ pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[
 pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, History)> {
     let _ = which(OpKind::Thicken);
     solidcraft_kernel_solidcore::thicken_opposite_sides(body, thickness)
+}
+
+/// [`solidcraft_kernel_solidcore::thicken_tapered`], marking the Thicken operation's family used:
+/// a sheet thickened `from_thickness` at `from` changing at a constant rate to `to_thickness` at
+/// `to` (tangency-labs/solidcraft#34045). The Boolean operation's too: the slab is cut back by one, so
+/// a change to what a boolean makes must rebuild a saved tapered Thicken as well.
+pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64, symmetric: bool) -> Result<Body> {
+    let _ = which(OpKind::Thicken);
+    let _ = which(OpKind::Boolean);
+    solidcraft_kernel_solidcore::thicken_tapered(body, from, from_thickness, to, to_thickness, symmetric)
 }
 
 /// [`solidcraft_kernel_solidcore::draft_corners`], marking the Draft operation's family used.

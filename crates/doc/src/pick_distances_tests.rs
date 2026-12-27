@@ -1,19 +1,24 @@
-//! A feature's distances of its picks' own, through a build that can't read them.
+//! A feature's thickness that varies, through a build that can't read it.
 
 use serde_json::{Value, json};
 
 use crate::format::{FORMAT, format_string};
-use crate::{Document, FeatureKind};
+use crate::{Document, Feature, FeatureKind};
 
-/// A Surface Extend of two edges: x = 20 by 5 and y = 20 from 10 at (0, 20) to 12.
-fn each() -> Document {
+/// A Thicken of `Sheet` (made by a feature of its own, beside `Other`), 5 thick at (0, 0) and 10
+/// at (20, 0).
+fn varying() -> Document {
     let mut d = Document::new("Sheets");
+    for name in ["Sheet", "Other"] {
+        let id = d.add_feature(serde_json::from_value(json!({"type": "patch"})).unwrap(), Some(name)).unwrap();
+        d.feature_mut(id).unwrap().body_names = vec![name.into()];
+    }
     let kind: FeatureKind = serde_json::from_value(json!({
-        "type": "surface_extend", "body": "Sheet", "edges": [[20, 10, 0], [10, 20, 0]], "distance": "5",
-        "edge_distances": ["10"], "varying": [{"edge": 1, "places": {"at": [0, 20, 0], "then": [{"at": [20, 20, 0], "size": "12"}]}}], "picks_on_bodies": true
+        "type": "thicken", "bodies": ["Sheet"], "thickness": "5", "operation": "new_body",
+        "varying": {"at": [0, 0, 0], "then": [{"at": [20, 0, 0], "size": "10"}]}
     }))
     .unwrap();
-    d.add_feature(kind, Some("Each")).unwrap();
+    d.add_feature(kind, Some("Slab")).unwrap();
     d
 }
 
@@ -21,215 +26,205 @@ fn saved(d: &Document) -> Value {
     serde_json::from_str(&d.to_json()).unwrap()
 }
 
-/// `each` saved, its feature then changed by `edit`, as an older build changes what it reads and
-/// writes the rest back as it came; and opened again.
+/// `varying` saved, its features then changed by `edit`, as an older build changes what it reads
+/// and writes the rest back as it came; and opened again.
 fn through_an_older_build(edit: impl Fn(&mut Value)) -> Document {
-    let mut file = saved(&each());
-    edit(&mut file["features"][0]);
+    let mut file = saved(&varying());
+    edit(&mut file["features"]);
     Document::from_json(&file.to_string()).unwrap()
 }
 
-/// The file says what the distances go with, an open design doesn't, and a file nothing changed
-/// opens as it was with nothing said. A feature with one distance says nothing.
+fn varies(d: &Document) -> bool {
+    matches!(&d.features[2].kind, FeatureKind::Thicken { varying: Some(_), .. })
+}
+
+/// The file says what the varying thickness goes with, its sheet by the feature that made it; an
+/// open design doesn't, and a file nothing changed opens as it was with nothing said. A Thicken
+/// with one thickness says nothing.
 #[test]
-fn distances_of_picks_are_saved_with_what_they_go_with() {
-    let d = each();
+fn a_varying_thickness_is_saved_with_what_it_goes_with() {
+    let d = varying();
     let file = saved(&d);
-    let note = json!({"distance": "5", "picks": [[20.0, 10.0, 0.0], [10.0, 20.0, 0.0]]});
-    assert_eq!(file["features"][0]["distances_saved_with"], note);
+    let sheet = d.features[0].id;
+    assert_eq!(file["features"][2]["distances_saved_with"], json!({"distance": "5", "settings": {"bodies": [[sheet, 0]]}}));
     let opened = through_an_older_build(|_| {});
-    assert_eq!(opened.features[0].kind, d.features[0].kind);
-    assert!(matches!(&opened.features[0].kind, FeatureKind::SurfaceExtend { distances_saved_with: None, .. }));
+    assert_eq!(opened.features[2].kind, d.features[2].kind);
+    assert!(matches!(&opened.features[2].kind, FeatureKind::Thicken { distances_saved_with: None, .. }));
     assert!(opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
     assert_eq!(saved(&opened), file);
 
-    let mut one = each();
-    if let FeatureKind::SurfaceExtend { edge_distances, varying, .. } = &mut one.features[0].kind {
-        edge_distances.clear();
-        varying.clear();
+    let mut one = varying();
+    if let FeatureKind::Thicken { varying, .. } = &mut one.features[2].kind {
+        *varying = None;
     }
-    assert!(saved(&one)["features"][0].get("distances_saved_with").is_none());
+    assert!(saved(&one)["features"][2].get("distances_saved_with").is_none());
 }
 
-/// What an older build changes of the one distance, the picks or a setting they are built by makes
-/// the distances it wrote back a gone feature's: they are dropped, with a warning that names them,
-/// and every edge moves by the one distance, as that build showed. The design then saves as one
-/// that never had them.
+/// What an older build changes of the thickness, the sheets or the sheet's part (whose frame the
+/// places are in) makes the varying thickness it wrote back a gone feature's: it is dropped, with a
+/// warning that names it, and the slab is as thick everywhere as that build showed. The design then
+/// saves as one that never varied, also in the file of a format newer than this build's, whose
+/// unread fields go back.
 #[test]
-fn distances_an_older_build_edited_around_are_dropped_with_a_warning() {
-    let edits: [(&str, fn(&mut Value)); 8] = [
-        ("the distance", |f| f["distance"] = json!("7")),
-        ("the order of the picks", |f| f["edges"] = json!([[10, 20, 0], [20, 10, 0]])),
-        ("a pick taken away", |f| f["edges"] = json!([[20, 10, 0]])),
-        ("a pick at another point", |f| f["edges"] = json!([[20, 10, 0], [10, 0, 0]])),
-        ("up to a plane instead", |f| f["up_to"] = json!({"plane": {"type": "origin", "name": "XY"}})),
-        ("tangent instead of natural", |f| f["mode"] = json!("tangent")),
-        ("an Angle strip instead", |f| {
-            f["mode"] = json!("law");
-            f["angle"] = json!("30");
-        }),
-        ("its neighbours left as they are", |f| f["neighbours"] = json!(false)),
-    ];
-    for (what, edit) in edits {
-        let opened = through_an_older_build(edit);
-        let FeatureKind::SurfaceExtend { edge_distances, varying, distances_saved_with, .. } = &opened.features[0].kind else { panic!("{what}") };
-        assert!(edge_distances.is_empty() && varying.is_empty() && distances_saved_with.is_none(), "{what}");
-        let [said] = opened.load_warnings.as_slice() else { panic!("{what}: {:?}", opened.load_warnings) };
-        assert!(said.starts_with("Each: changed in an older SolidCraft") && said.contains("(5 mm, 10 mm to 12 mm)"), "{what}: {said}");
-        let again = Document::from_json(&opened.to_json()).unwrap();
-        assert!(again.load_warnings.is_empty(), "{what}: {:?}", again.load_warnings);
-        assert!(saved(&opened)["features"][0].get("distances_saved_with").is_none(), "{what}");
-    }
-}
-
-/// What changes neither keeps them: the distance written as the length it is (as a window gives a
-/// stored `5` back), a pick that went through a placement and back (off by 1e-9 mm), a field that
-/// isn't theirs, and a file that doesn't say what they go with.
-#[test]
-fn distances_an_older_build_left_alone_are_kept() {
+fn a_varying_thickness_an_older_build_edited_around_is_dropped_with_a_warning() {
     let edits: [(&str, fn(&mut Value)); 4] = [
-        ("5 mm", |f| f["distance"] = json!("5 mm")),
-        ("rounding", |f| f["edges"][0] = json!([20.000000001, 10, 0])),
-        ("another field", |f| f["stays_surface"] = json!(true)),
+        ("the thickness", |f| f[2]["thickness"] = json!("7")),
+        ("another sheet", |f| f[2]["bodies"] = json!(["Other"])),
+        ("a sheet more", |f| f[2]["bodies"] = json!(["Sheet", "Other"])),
+        ("the sheet in another part", |f| f[0]["component"] = json!(1)),
+    ];
+    for (what, edit) in edits {
+        for newer in [false, true] {
+            let mut file = saved(&varying());
+            file["components"] = json!([{"id": 1, "name": "Part"}]);
+            edit(&mut file["features"]);
+            if newer {
+                file["format"] = json!(format_string(FORMAT + 2));
+                file["features"][2]["glow"] = json!(3);
+            }
+            let opened = Document::from_json(&file.to_string()).unwrap();
+            assert!(!varies(&opened), "{what}");
+            let [said] = opened.load_warnings.as_slice() else { panic!("{what}: {:?}", opened.load_warnings) };
+            assert!(said.starts_with("Slab: changed in an older SolidCraft") && said.contains("(5 mm, 10 mm)"), "{what}: {said}");
+            let back = saved(&opened);
+            let back = back["features"][2].as_object().unwrap();
+            assert!(["varying", "distances_saved_with"].iter().all(|k| !back.contains_key(*k)), "{what}: {back:?}");
+            assert_eq!(back.get("glow"), newer.then(|| json!(3)).as_ref(), "{what}");
+        }
+    }
+}
+
+/// What changes neither keeps it: the thickness written as the length it is (as a window gives a
+/// stored `5` back), its sheet given another name, half the thickness each way (which a varying one
+/// is built with too), the feature alone in another part (its places are on the sheet), and a file
+/// that doesn't say what it goes with.
+#[test]
+fn a_varying_thickness_an_older_build_left_alone_is_kept() {
+    let edits: [(&str, fn(&mut Value)); 5] = [
+        ("5 mm", |f| f[2]["thickness"] = json!("5 mm")),
+        ("a new name", |f| {
+            f[0]["body_names"] = json!(["Top"]);
+            f[2]["bodies"] = json!(["Top"]);
+        }),
+        ("symmetric", |f| f[2]["symmetric"] = json!(true)),
+        ("the feature in another part", |f| f[2]["component"] = json!(1)),
         ("no note", |f| {
-            f.as_object_mut().unwrap().remove("distances_saved_with");
-            f["distance"] = json!("7");
+            f[2].as_object_mut().unwrap().remove("distances_saved_with");
+            f[2]["thickness"] = json!("7");
         }),
     ];
     for (what, edit) in edits {
-        let opened = through_an_older_build(edit);
-        let FeatureKind::SurfaceExtend { edge_distances, varying, .. } = &opened.features[0].kind else { panic!("{what}") };
-        assert_eq!((edge_distances.len(), varying.len()), (1, 1), "{what}");
-        assert!(opened.load_warnings.is_empty(), "{what}: {:?}", opened.load_warnings);
-    }
-}
-
-/// Distances of a feature whose settings aren't the default ones say which they go with: an Angle
-/// extension that leaves its neighbours keeps them through a change of its angle, which goes with
-/// any distances, and loses them where it is made natural.
-#[test]
-fn distances_go_with_the_settings_they_were_saved_in() {
-    let mut d = each();
-    if let FeatureKind::SurfaceExtend { mode, angle, neighbours, varying, .. } = &mut d.features[0].kind {
-        *mode = crate::ExtendMode::Law;
-        *angle = Some("30".into());
-        *neighbours = false;
-        varying.clear();
-    }
-    let file = saved(&d);
-    let settings = &file["features"][0]["distances_saved_with"]["settings"];
-    assert_eq!(settings, &json!({"mode": "law", "neighbours": false}));
-    let through = |edit: fn(&mut Value)| {
-        let mut file = file.clone();
-        edit(&mut file["features"][0]);
+        let mut file = saved(&varying());
+        file["components"] = json!([{"id": 1, "name": "Part"}]);
+        edit(&mut file["features"]);
         let opened = Document::from_json(&file.to_string()).unwrap();
-        let FeatureKind::SurfaceExtend { edge_distances, .. } = &opened.features[0].kind else { panic!("an extension") };
-        (edge_distances.len(), opened.load_warnings.len())
-    };
-    assert_eq!(through(|_| {}), (1, 0));
-    assert_eq!(through(|f| f["angle"] = json!("45")), (1, 0));
-    let natural = through(|f| {
-        f.as_object_mut().unwrap().remove("mode");
-    });
-    assert_eq!(natural, (0, 1));
+        assert!(varies(&opened) && opened.load_warnings.is_empty(), "{what}: {:?}", opened.load_warnings);
+    }
 }
 
-/// Of a long list the warning names the first eight and says how many more there are: 20,000
-/// edges, edge i from 5 to i + 1 (5 all along for the fifth), listed from the last, with a second one for edge 0 that is not
-/// its first.
+/// A Thicken of the sheets a feature makes names the sheet its places are on, and the file says which
+/// that is by its maker, with the part it is in. An older build that moves that sheet to another part
+/// changes the frame the places are in, and they are dropped with their sizes and the name.
 #[test]
-fn a_long_list_of_dropped_distances_is_named_by_its_first_few() {
-    const EDGES: usize = 20_000;
-    let mut d = each();
-    if let FeatureKind::SurfaceExtend { edges, edge_distances, varying, .. } = &mut d.features[0].kind {
-        let vary = |edge: usize, end: usize| crate::VaryingDistance {
-            edge,
-            places: crate::SizePlaces { at: edges[0], then: vec![crate::SizePlace { at: edges[0], size: end.to_string().into() }] },
-        };
-        *varying = (0..EDGES).rev().map(|i| vary(i, i + 1)).chain([vary(0, 99)]).collect();
-        *edges = vec![edges[0]; EDGES];
-        edge_distances.clear();
+fn a_varying_thickness_on_a_features_sheet_is_saved_with_that_sheet() {
+    let mut d = varying();
+    d.features[1].component = 1;
+    let other = d.features[1].id;
+    if let FeatureKind::Thicken { bodies, body_features, places_on, .. } = &mut d.features[2].kind {
+        bodies.clear();
+        *body_features = vec![crate::FeatureId(other)];
+        *places_on = Some("Other".into());
     }
     let mut file = saved(&d);
-    file["features"][0]["distance"] = json!("7");
+    file["components"] = json!([{"id": 1, "name": "Part"}]);
+    let settings = json!({"body_features": [other], "places_on": [other, 0, 1]});
+    assert_eq!(file["features"][2]["distances_saved_with"]["settings"], settings);
+    assert_eq!(file["features"][2]["places_on"], json!("Other"));
     let opened = Document::from_json(&file.to_string()).unwrap();
-    let [said] = opened.load_warnings.as_slice() else { panic!("{:?}", opened.load_warnings) };
-    let named: Vec<String> = (1..=8).map(|end| if end == 5 { "5 mm".into() } else { format!("5 mm to {end} mm") }).collect();
-    assert!(said.contains(&format!("({} and 19992 more)", named.join(", "))), "{said}");
+    assert_eq!((&opened.features[2].kind, opened.load_warnings.len()), (&d.features[2].kind, 0));
+    file["features"][1]["component"] = json!(0);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(!varies(&opened) && opened.load_warnings.len() == 1, "{:?}", opened.load_warnings);
+    assert!(saved(&opened)["features"][2].get("places_on").is_none());
 }
 
-/// In a file of a format newer than this build's too: dropped, they are not kept as something this
-/// build can't read, which would put them back into the file.
+/// Both places move with one sheet, the first of `bodies` or the one named for them, whatever the
+/// feature or another sheet moves by; a Thicken with one thickness keeps nothing on a sheet.
 #[test]
-fn dropped_distances_do_not_come_back_with_a_newer_builds_file() {
-    let mut file = saved(&each());
-    file["format"] = json!(format_string(FORMAT + 2));
-    file["features"][0]["distance"] = json!("7");
-    file["features"][0]["glow"] = json!(3);
-    let opened = Document::from_json(&file.to_string()).unwrap();
-    assert_eq!(opened.load_warnings.len(), 1, "{:?}", opened.load_warnings);
-    let unread = &opened.newer_file.as_ref().unwrap().not_understood;
-    assert_eq!(unread, &["field `features[Each].glow`"]);
-    let back = saved(&opened);
-    let back = back["features"][0].as_object().unwrap();
-    assert_eq!(back["glow"], json!(3));
-    assert!(["edge_distances", "varying", "distances_saved_with"].iter().all(|k| !back.contains_key(*k)), "{back:?}");
-}
-
-/// A Surface Extend given on its own (`timeline.add`), as its file has it, keeps its distances in
-/// any design; one an older build made 7, or gave other picks, loses them and says which.
-#[test]
-fn distances_given_on_their_own_are_kept_or_said_to_be_dropped() {
-    let edits: [(&str, fn(&mut Value), bool); 3] = [
-        ("as saved", |_| {}, true),
-        ("the distance", |f| f["distance"] = json!("7"), false),
-        ("a pick taken away", |f| f["edges"] = json!([[20, 10, 0]]), false),
-    ];
-    for (what, edit, kept) in edits {
-        let mut f = saved(&each())["features"][0].clone();
-        edit(&mut f);
-        let saved_with = serde_json::from_value(f.as_object_mut().unwrap().remove("distances_saved_with").unwrap()).unwrap();
-        let mut feature: crate::Feature = serde_json::from_value(f).unwrap();
-        let said = crate::settle_recorded(&mut feature, saved_with);
-        assert_eq!(said.is_none(), kept, "{what}: {said:?}");
-        assert!(said.is_none_or(|said| said.contains("(5 mm, 10 mm to 12 mm) are dropped")), "{what}");
-        let FeatureKind::SurfaceExtend { edge_distances, varying, distances_saved_with, .. } = &feature.kind else { panic!("{what}") };
-        assert_eq!((edge_distances.is_empty(), varying.is_empty(), distances_saved_with.is_none()), (!kept, !kept, true), "{what}");
+fn the_places_move_with_the_sheet_they_are_on() {
+    let shift = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+    let moved = |sheet: &str| match sheet {
+        "Sheet" => Some(shift(7.0)),
+        "Other" => Some(shift(100.0)),
+        _ => None,
+    };
+    for (on, sheet, want) in [(None, "Sheet", [7.0, 27.0]), (Some("Other"), "Other", [100.0, 120.0]), (Some("Still"), "Still", [0.0, 20.0])] {
+        let mut d = varying();
+        let kind = &mut d.features[2].kind;
+        if let FeatureKind::Thicken { bodies, places_on, .. } = kind {
+            bodies.push("Other".into());
+            *places_on = on.map(Into::into);
+        }
+        assert!(kind.keeps_picks_on_bodies());
+        assert_eq!(kind.bodies_picked_on(), [sheet]);
+        kind.transform_geometry_with_bodies(&shift(1000.0), &moved);
+        let FeatureKind::Thicken { varying: Some(places), .. } = kind else { panic!("varies") };
+        assert_eq!(places.points().iter().map(|p| p.x).collect::<Vec<_>>(), want, "{on:?}");
     }
+    let mut d = varying();
+    super::take(&mut d.features[2].kind, true);
+    assert!(!d.features[2].kind.keeps_picks_on_bodies() && d.features[2].kind.bodies_picked_on().is_empty());
 }
 
-/// A distance given at both ends of its edge and the same at each is named once.
+/// A Thicken given on its own, as its file has it (`timeline.add`), loses its varying thickness
+/// and says which sizes: the ids that tell its sheet count from 1 in every design, so one that
+/// matches here may be of another design. Its own thickness stays, also one an older build
+/// changed. One with one thickness has nothing to lose.
 #[test]
-fn one_distance_at_both_ends_is_named_once() {
-    let dropped = through_an_older_build(|f| {
-        f["varying"][0]["places"]["then"][0]["size"] = json!("10");
-        f["distance"] = json!("7");
-    });
-    let [said] = dropped.load_warnings.as_slice() else { panic!("{:?}", dropped.load_warnings) };
-    assert!(said.contains("(5 mm, 10 mm)"), "{said}");
+fn a_varying_thickness_given_on_its_own_is_dropped_with_a_warning() {
+    let file = saved(&varying());
+    let settled = |thickness: &str, varies: bool| {
+        let mut f = file["features"][2].clone();
+        f["thickness"] = json!(thickness);
+        let fields = f.as_object_mut().unwrap();
+        if !varies {
+            fields.remove("varying");
+        }
+        let saved_with = serde_json::from_value(fields.remove("distances_saved_with").unwrap()).unwrap();
+        let mut feature: Feature = serde_json::from_value(f).unwrap();
+        let said = crate::settle_recorded(&mut feature, saved_with);
+        let FeatureKind::Thicken { thickness: left, varying: None, distances_saved_with: None, .. } = &feature.kind else {
+            panic!("one thickness: {:?}", feature.kind)
+        };
+        assert_eq!(left.as_str(), thickness);
+        said
+    };
+    for (thickness, everywhere) in [("5", "it is 5 mm thick everywhere"), ("7", "it is 7 mm thick everywhere")] {
+        let said = settled(thickness, true).unwrap();
+        assert!(said.starts_with("the sizes it had (5 mm, 10 mm) are dropped") && said.contains(everywhere), "{said}");
+    }
+    assert_eq!(settled("5", false), None);
 }
 
-/// Distances of a Surface Extend that only a newer build can read, and what they go with, go back
+/// Distances of another feature that only a newer build can read, and what they go with, go back
 /// into the file as they came, whatever this build changes of the feature: that build then sees
 /// that they are not the feature's any more. Nothing was dropped here, and nothing says so.
 #[test]
 fn a_note_on_distances_this_build_cannot_read_goes_back_with_them() {
-    let mut one = each();
-    if let FeatureKind::SurfaceExtend { edge_distances, varying, .. } = &mut one.features[0].kind {
-        edge_distances.clear();
-        varying.clear();
-    }
-    let mut file = saved(&one);
+    let mut d = Document::new("Shells");
+    let kind = json!({"type": "surface_offset", "body": "L", "faces": [[10, 0, 5], [20, 10, 5]], "distance": "5"});
+    d.add_feature(serde_json::from_value(kind).unwrap(), Some("Each")).unwrap();
+    let mut file = saved(&d);
     file["format"] = json!(format_string(FORMAT + 2));
-    let sloped = json!([{"slope": "4"}]);
-    let note = json!({"distance": "5", "picks": [[20.0, 10.0, 0.0], [10.0, 20.0, 0.0]]});
-    file["features"][0]["sloped"] = sloped.clone();
+    let own = json!([{"of": 1, "size": "10"}]);
+    let note = json!({"distance": "5", "picks": [[10.0, 0.0, 5.0], [20.0, 10.0, 5.0]]});
+    file["features"][0]["own"] = own.clone();
     file["features"][0]["distances_saved_with"] = note.clone();
     let mut opened = Document::from_json(&file.to_string()).unwrap();
     assert!(opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
-    if let FeatureKind::SurfaceExtend { distance, .. } = &mut opened.features[0].kind {
+    if let FeatureKind::SurfaceOffset { distance, .. } = &mut opened.features[0].kind {
         *distance = "7".into();
     }
     let back = &saved(&opened)["features"][0];
-    assert_eq!((&back["distance"], &back["sloped"], &back["distances_saved_with"]), (&json!("7"), &sloped, &note));
+    assert_eq!((&back["distance"], &back["own"], &back["distances_saved_with"]), (&json!("7"), &own, &note));
 }
