@@ -863,6 +863,7 @@ impl Writer {
         let mut r = json!({
             "bodies": runs(&bodies), "sketches": runs(&sketches), "body_counter": st.body_counter,
             "reserved_body_names": st.reserved_body_names.iter().collect::<Vec<_>>(),
+            "merged_mirror_pieces": st.merged_mirror_pieces,
             "surface_sheets": surface_sheets, "construct": serde_json::to_value(&st.construct).ok()?,
             "threads": runs(&threads),
             "frame_members": members,
@@ -1596,6 +1597,16 @@ impl SavedModel {
                 named_faces.insert(*feature, points.clone());
             }
             let mut st = ModelState {
+                merged_mirror_pieces: match s.get("merged_mirror_pieces") {
+                    Some(v) => {
+                        let map: BTreeMap<String, String> = decode(v).map_err(invalid)?;
+                        if map.len() > MAX_ITEMS {
+                            return Err(bad("saved model: merged mirror pieces"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 first_box_pick: false,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
@@ -2597,7 +2608,7 @@ impl Model {
             && doc.marker.is_none_or(|m| m >= doc.features.len())
             && !has_capture_position
             && !doc.has_driven_params()
-            && !has_unsettled_fold(doc)
+            && !has_unsettled_sheet_feature(doc)
             && skipped_matches_doc
             && final_state_kept(&results)
             && doc_fingerprint_matches(records, doc, &vals, &import_digests, ctx, &results);
@@ -2813,10 +2824,12 @@ fn final_state_kept(results: &[FeatureResult]) -> bool {
     results.get(last_active..).is_some_and(|tail| tail.iter().all(|r| !r.unkept))
 }
 
-/// Whether `doc` holds any legacy sheet fold/jog whose staying side must still be settled from
-/// `model.state_before(f.id)` on open ([`Document::with_fold_sides`]).
-fn has_unsettled_fold(doc: &Document) -> bool {
-    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. }))
+/// Whether `doc` holds any legacy sheet feature to settle from `model.state_before(f.id)` on open:
+/// a fold's or a jog's staying side ([`Document::with_fold_sides`]), or the sheet a feature that
+/// names no body took ([`Document::with_sheet_bodies`]).
+fn has_unsettled_sheet_feature(doc: &Document) -> bool {
+    let no_side = |k: &FeatureKind| matches!(k, FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. });
+    doc.features.iter().any(|f| f.sheet_by_order || no_side(&f.kind))
 }
 
 /// A failing sketch's lost projections as its record keeps them.
@@ -2892,6 +2905,7 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::SurfaceConvertToNurbs { .. }
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),
