@@ -1,0 +1,1 @@
+offset: a face moved beside a chamfer that is held at every station follows the sampled chamfer where certifying is off (#41567)
