@@ -740,9 +740,15 @@ fn one_hole(
     let dmin = narrowest.d;
     let [(end_lo, _, _), (end_hi, _, _)] = laid.ends();
     // The way in: the open end of a blind hole; of a through one, the end with the counterbore or
-    // countersink, the first end otherwise.
+    // countersink; with one at both ends or neither, the end a Hole feature drilled it from, and
+    // the first end of a hole made another way.
     let dressed = |end: Vec3, into: Vec3, r: f64| r * 2.0 > dmin * (1.0 + WIDER) + 1e-6 || countersink_at(b, faces, end, into, r, false).is_some();
-    let from_hi = if through { dressed(end_hi, -axis, r_hi) && !dressed(end_lo, axis, r_lo) } else { closed_lo };
+    let from_hi = if through {
+        let [lo, hi] = [dressed(end_lo, axis, r_lo), dressed(end_hi, -axis, r_hi)];
+        if lo == hi { wall.and_then(|face| drilled_from(doc, b, face, sources)).is_some_and(|out| cosine(axis, out) > 0.0) } else { hi }
+    } else {
+        closed_lo
+    };
     let (entry, into, entry_r) = if from_hi { (end_hi, -axis, r_hi) } else { (end_lo, axis, r_lo) };
     let run = |s: &Segment| if from_hi { [hi - s.hi, hi - s.lo] } else { [s.lo - lo, s.hi - lo] };
     let wider = |s: &&Segment| s.d > dmin * (1.0 + WIDER) + 1e-6;
@@ -1008,6 +1014,22 @@ fn source_of(doc: &Document, b: &ModelBody, face: usize, sources: &mut Sources) 
         _ => None,
     };
     Some((SourceFeature { id, name: feature.name.clone() }, thread))
+}
+
+/// The way out of the material at the end a Hole feature drilled the bore with the wall `face`
+/// from; `None` for a wall no Hole feature drilled. The feature's tools stand on a plane facing
+/// out of the material, so the bore's cylinder runs that way, and it is carried with the body
+/// through moves, mirrors and patterns: the saved direction is the one before them (#41973).
+fn drilled_from(doc: &Document, b: &ModelBody, face: usize, sources: &mut Sources) -> Option<Vec3> {
+    let names = sources.names.get_or_insert_with(|| solidcraft_doc::naming::face_names(b));
+    let name = FaceName::parse(names.get(face)?).ok()?;
+    if !name.is_hole_bore() || !matches!(doc.feature(name.made_by()?.0)?.kind, FeatureKind::Hole { .. }) {
+        return None;
+    }
+    match solidcraft_kernel::face_surface(&b.body, face)? {
+        FaceSurface::Cylinder { axis, .. } => Some(axis.vec()),
+        _ => None,
+    }
 }
 
 /// Fallback thread lookup from the evaluated world state's internal thread records (linked bodies,
