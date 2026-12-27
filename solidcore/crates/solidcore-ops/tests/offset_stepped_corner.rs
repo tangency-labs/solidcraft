@@ -122,3 +122,58 @@ fn a_wall_of_a_pocket_with_a_folded_floor_moves() {
     offset_faces(&b, &order, &[wall.expect("a wall")], -1.5).unwrap();
     is_right(&b, left(1.5));
 }
+
+/// An L-shaped bracket 54 long, its foot 40 by 5 and its plate 5 thick, the plate's top moved up,
+/// and a triangle cut off its foot (tangency-labs/solidcraft#41710). The cut's wall runs from the
+/// foot's front corner through the corner where the foot's top, the plate's front and the end
+/// meet, so the cut's upright edge there runs on in the plane of the plate's front. Where that
+/// plane's extension stopped was taken for the edge's end, and at some heights each move of the
+/// bottom or the foot's top was refused.
+///
+/// The bottom is `54 * 5 + 54 * 35 / 2 = 1215` large, the foot's top `54 * 35 / 2 = 945` and the
+/// plate's top 270. All neighbours are upright, so a move adds its area times the distance.
+#[test]
+fn a_bracket_cut_through_its_corner_edge_moves_its_foot() {
+    let side = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(0.0, 1.0, 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    for (high, up) in [
+        (48.0, 5.0),
+        (54.0, 5.0),
+        (60.0, 0.0),
+        (66.0, 7.0),
+        (68.0, 7.0),
+    ] {
+        let section = [
+            [0.0, 0.0],
+            [40.0, 0.0],
+            [40.0, high],
+            [35.0, high],
+            [35.0, 5.0],
+            [0.0, 5.0],
+        ];
+        let bracket = prism(&side, &section, 0.0, 54.0);
+        let moved = |b: &Body, at: [f64; 3], d: f64| {
+            let order = b.to_record().unwrap().1;
+            let face = b.face_at(&order, at, 1e-3).unwrap().expect("a face");
+            offset_faces(b, &order, &[face], d)
+        };
+        if up > 0.0 {
+            moved(&bracket, [27.0, 37.5, high], up).unwrap();
+        }
+        let triangle = [[0.0, 0.0], [0.0, -10.0], [54.0, -10.0], [54.0, 35.0]];
+        let cut = prism(&Plane::XY, &triangle, -12.0, 5.0);
+        let b = combine(bracket, cut, BooleanOp::Subtract);
+        let was = 1215.0 * 5.0 + 270.0 * (high + up - 5.0);
+        is_right(&b, was);
+        for (at, area) in [([5.0, 37.5, 0.0], 1215.0), ([5.0, 20.0, 5.0], 945.0)] {
+            for d in [-3.0, -0.06, 1.0, 12.0] {
+                let b = b.copy().unwrap();
+                moved(&b, at, d).unwrap_or_else(|e| panic!("{high} {up}, {at:?} by {d}: {e:?}"));
+                is_right(&b, was + area * d);
+            }
+        }
+    }
+}
