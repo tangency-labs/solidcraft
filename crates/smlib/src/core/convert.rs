@@ -42,6 +42,7 @@ use solidcore::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, Can
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::{CPoint, NOW, NOZ};
 use solidcore::nurbs::srf_basic::Surface as NurbSurface;
+use solidcore::offset::offset_executive::written_net;
 use solidcore::query::brep::{BoundingBoxOptions, calculate_bounding_box};
 use solidcore::surface::ball_patch::BallPatch;
 use solidcore::surface::cone::Cone;
@@ -60,7 +61,6 @@ use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId, ShellId, VertexId, edge, shell, vertex};
 use solidcore::{EntityRef, Kernel, Point2, Point3, SolidError, Vec3};
 use solidcore_ops::face_surface::AnalyticSupport;
-use solidcore_ops::offset::written_net;
 use solidcore_ops::pcurve::drop_unsupported_knots;
 
 use crate::flat::*;
@@ -753,7 +753,7 @@ fn write_edge_curve(k: &Kernel, o: &mut Out, ids: &EdgeIds, e: &EdgeExport, c: O
 
 /// `SmFace::GetTolerance`: the face's own zone tolerance.
 fn face_tolerance(b: &Brep, f: FaceId) -> Result<f64> {
-    written_net::face_tolerance(b, f).map_err(called)
+    solidcore::topology::face::p2::tolerance(b, f).map_err(sc("SmFace::GetTolerance"))
 }
 
 /// `ZoneTolWithFaces`: `own` or, where larger, the B-rep's tolerance or that of a face round it.

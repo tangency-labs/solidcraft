@@ -1347,7 +1347,7 @@ fn a_regular_tetrahedron_grown_keeps_tight_edges_at_its_corner_balls() {
 /// within 3e-4 (a ten-thousandth of the distance) over a wall of 25 000: 7.5 at most.
 #[test]
 fn a_loft_through_three_ellipses_grown_sharp_cuts_a_block() {
-    let record = serde_json::from_str(include_str!("../tests/fixtures/issue_35613_loft_through_three_ellipses.record.json")).unwrap();
+    let record = serde_json::from_str(include_str!("../tests/fixtures/loft-through-three-ellipses.record.json")).unwrap();
     let loft = Body::from_record(record).unwrap();
     let tool = offset_tool(&loft, None, 3.0, None).unwrap_or_else(|e| panic!("the grown loft: {e}"));
     let chk = tool.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();

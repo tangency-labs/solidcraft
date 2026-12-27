@@ -6612,6 +6612,7 @@ dependencies = [
 name = "solidcore-offset"
 version = "1.0.1"
 dependencies = [
+ "cad-values",
  "solidcore-blend",
  "solidcore-kernel",
  "solidcore-sweep",

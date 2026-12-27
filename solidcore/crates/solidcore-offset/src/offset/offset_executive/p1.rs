@@ -5822,15 +5822,18 @@ pub fn seamed_implicit_offset_faces(brep: &Brep) -> Result<Vec<FaceId>> {
 /// here, so that the seam edge is the seam of the surface the body is written with. The net must
 /// be the one that writer writes for the face, within the tolerance the face already states:
 /// the face's tolerance is not raised and nothing is shrunk, so the faces not in `nets` are
-/// written as before. An edge or a vertex is raised only to the gap measured for a trim made
-/// new here (a use whose trim is not kept, and the seam edge on its new curve).
+/// written as before. An edge is raised only to the gap measured for a trim made new here (a
+/// use whose trim is not kept, and the seam edge on its new curve).
 ///
-/// A trim kept across the swap raises nothing, unlike in
+/// A trim kept across the swap raises no edge, unlike in
 /// [`OffsetExecutive::replace_implicit_offsets`], whose net is new to the body's record: here
 /// the writer wrote this same net with this same trim under the edge's same tolerance before
 /// the net was in the body, so the kept trim's gap on the net is the one the written body
-/// already had, and a raise would change bodies that were written so. `notifications` must be
-/// keyed by `brep`'s identities.
+/// already had, and a raise would change bodies that were written so. A vertex is another
+/// matter: the trims' creation measures every use of the face, kept or new, where it starts
+/// against its vertex, and raises a vertex that states less than twice that gap to cover it
+/// (`CreateUVTrimCurves`, [`crate::topology::face::p3::create_uv_trim_curves_notified`]).
+/// `notifications` must be keyed by `brep`'s identities.
 ///
 /// # Errors
 ///
@@ -5862,13 +5865,18 @@ pub fn seamed_faces_onto_nets(
 /// (`SmBrep::ReplaceSurface`, the old surface to the deleted list), its uses' UV trims kept where
 /// they are trims on the net too ([`keeps_trim_on_net`]; `kept_on` is called with the edge of
 /// each use whose trim is kept, before the other uses get theirs), the uses without one given a
-/// new drop, and the face notified again (`POST_EDIT`). A use's trim may lie in its mate's slot
-/// (one side of a spheroid's seam): `ReplaceSurface` empties that slot too, so the trim is read
-/// as the use reads it and put back into the slot it lay in ([`held_uv_trims`]), never into
-/// the use's own. Read from the uses' own slots alone it was lost, and the drop made in its
-/// place on the net was a fit of 301 points beside the box's side where an exact iso line of
-/// two points stood. The swap of
-/// [`OffsetExecutive::replace_implicit_offsets`] and of [`seamed_faces_onto_nets`].
+/// new drop, and the face notified again (`POST_EDIT`). The swap of
+/// [`OffsetExecutive::replace_implicit_offsets`] (a shell's, a thicken's and a moved face's
+/// nets) and of [`seamed_faces_onto_nets`].
+///
+/// A pair of uses holds its one trim in the slot of the use that runs with the edge
+/// (`SetUVTrimCurve`, [`eu::set_uv_trim_curve`]), so every use of the face that runs against
+/// its edge has its trim in its mate's slot. `ReplaceSurface` empties that slot too. Each trim
+/// is therefore read as its use reads it and put back into the slot it lay in
+/// ([`held_uv_trims`]), never into the use's own. Read from the uses' own slots alone, the
+/// trims of the uses running against their edges were lost on every face swapped here and
+/// dropped onto the net again (on a grown spheroid's seam a fit of 301 points beside the box's
+/// side, where an exact iso line of two points stood).
 ///
 /// # Errors
 ///
@@ -6543,9 +6551,10 @@ fn without_sliver_ends(
 }
 
 /// The UV trims the uses of face `f`'s loops read, each with the use whose slot holds it: the
-/// use's own, or its mate's where the use holds none (`GetUVTrimCurve`,
-/// [`eu::uv_trim_curve`]: a pair shares the curve one of its two uses holds). Each slot comes
-/// once: the walk takes the upward face use's uses, and a use's mate is in the mate face use.
+/// use's own where it runs with its edge, its mate's where it runs against it (`GetUVTrimCurve`,
+/// [`eu::uv_trim_curve`]; `SetUVTrimCurve` stores a pair's one curve at the use that runs with
+/// the edge). Each slot comes once: the walk takes the upward face use's uses, and a use's mate
+/// is in the mate face use.
 fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
     let mut held = Vec::new();
     for u in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
@@ -8056,6 +8065,133 @@ mod tests {
                 surface_type: crate::surface::surface::p2::OFFSET_SURFACE_TYPE
             })
         );
+    }
+
+    /// A face given its net keeps the UV trim of a use that runs against its edge, which lies in
+    /// the mate's slot (`SetUVTrimCurve` stores a pair's one curve at the use running with the
+    /// edge): after the swap the mate's slot holds that same curve and the use's own stays
+    /// empty. A box's face is put on the offset by 0.25 of the bilinear patch 0.25 under it,
+    /// its corners at the patch's, and each edge's trim is the box side between its corners as
+    /// a line raised to degree 2, three control points on one `u` or one `v`: a trim dropped
+    /// onto the net again is never that curve. Read from the face's own slots alone, the mate's
+    /// trim was lost and dropped again.
+    #[test]
+    fn a_face_given_its_net_keeps_the_trim_in_a_mates_slot() {
+        use crate::primitive::api_primitives::create_box;
+        use crate::surface::offset_surface::OffsetSurface;
+        let mut kernel = Kernel::default();
+        let mut body = create_box(&mut kernel, Vec3::ZERO, 2.0, 3.0, 4.0).unwrap();
+        // the first face with a use that runs against its edge, and its uses in loop order
+        let loop_of = |body: &Brep, f: FaceId| {
+            let faceuse = face::upward_faceuse(body, f).unwrap().unwrap();
+            let boundary = eu::faceuse_loopuses(body, faceuse, false, None).unwrap()[0];
+            eu::loopuse_edgeuses(body, boundary).unwrap()
+        };
+        let against =
+            |body: &Brep, u: EdgeuseId| body.edgeuse(u).unwrap().orientation != OrientType::Same;
+        let f = body
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| loop_of(&body, f).iter().any(|&u| against(&body, u)))
+            .unwrap();
+        let uses = loop_of(&body, f);
+        assert_eq!(uses.len(), 4);
+        let corner = |u: EdgeuseId| {
+            let vu = eu::vertexuse(&body, u).unwrap().unwrap();
+            let v = crate::topology::vertexuse::vertex(&body, vu)
+                .unwrap()
+                .unwrap();
+            body.vertex(v).unwrap().point
+        };
+        let p: Vec<Vec3> = uses.iter().map(|&u| corner(u)).collect();
+        // the patch's normal is its `u` direction crossed with its `v` direction; a box's face
+        // is a rectangle, so that is the cross product of two sides over their lengths
+        let (du, dv) = (p[1] - p[0], p[3] - p[0]);
+        let down = du.cross(dv) * (0.25 / (du.length() * dv.length()));
+        let patch = BSplineSurface::create_bilinear_surface(
+            p[0] - down,
+            p[1] - down,
+            p[3] - down,
+            p[2] - down,
+        )
+        .unwrap();
+        let offset = OffsetSurface::new(&kernel, 0.25, patch.into(), true, 0).unwrap();
+        {
+            let face = body.face_mut(f).unwrap();
+            face.surface = Some(Surface::from(offset));
+            face.uv_domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        }
+        // each use's trim in the slot of the use that runs with the edge, along the edge
+        let uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let mut slots = Vec::new();
+        for (i, &u) in uses.iter().enumerate() {
+            let mate = eu::mate(&body, u).unwrap().unwrap();
+            let (from, to) = (uv[i], uv[(i + 1) % 4]);
+            let (slot, empty, start, end) = if against(&body, u) {
+                (mate, u, to, from)
+            } else {
+                (u, mate, from, to)
+            };
+            let e = eu::edge(&body, u).unwrap().unwrap();
+            let mut trim = BSplineCurve::create_line_segment(
+                2,
+                Vec3::new(start.0, start.1, 0.0),
+                Vec3::new(end.0, end.1, 0.0),
+            )
+            .unwrap();
+            trim.edit_parameterization(&body.edge(e).unwrap().interval)
+                .unwrap();
+            trim.degree_elevate(2).unwrap();
+            body.edgeuse_mut(slot).unwrap().uv_trim_curve = Some(Curve::from(trim));
+            body.edgeuse_mut(empty).unwrap().uv_trim_curve = None;
+            slots.push((u, slot, empty));
+        }
+        let points = |body: &Brep, slot: EdgeuseId| -> Option<Vec<[u64; 2]>> {
+            match body.edgeuse(slot).unwrap().uv_trim_curve.as_ref()?.kind() {
+                CurveKind::BSpline(b) => Some(
+                    b.nurb_ref()
+                        .unwrap()
+                        .cpts()
+                        .iter()
+                        .map(|c| [c.x.to_bits(), c.y.to_bits()])
+                        .collect(),
+                ),
+                _ => None,
+            }
+        };
+        let before: Vec<_> = slots
+            .iter()
+            .map(|&(_, slot, _)| points(&body, slot).unwrap())
+            .collect();
+        assert!(before.iter().all(|trim| trim.len() == 3));
+        let (mut records, mut attributes) =
+            (topology::NotifyRecords::new(), AttributeStore::default());
+        OffsetExecutive::replace_implicit_offsets(
+            &mut kernel,
+            &mut body,
+            1.0e-6,
+            &mut NotificationStores {
+                records: &mut records,
+                attributes: &mut attributes,
+                key_of: &loopuse::notify_ref,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            body.face(f).unwrap().surface.as_ref().unwrap().kind(),
+            SurfaceKind::BSpline(_)
+        ));
+        let mut in_mates_slot = 0;
+        for (&(u, slot, empty), before) in slots.iter().zip(&before) {
+            assert_eq!(points(&body, slot).as_ref(), Some(before), "use {u:?}");
+            assert!(
+                body.edgeuse(empty).unwrap().uv_trim_curve.is_none(),
+                "use {u:?}"
+            );
+            in_mates_slot += usize::from(slot != u);
+        }
+        assert!(in_mates_slot > 0);
     }
 
     /// The class, the status the goldens read and whether it is a defect, of `r`'s error.

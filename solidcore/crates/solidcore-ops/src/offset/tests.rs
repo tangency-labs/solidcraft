@@ -12341,7 +12341,8 @@ fn a_grown_closed_lofts_wall_is_its_written_net() {
     use super::written_net;
     use solidcore::offset::offset_executive::p1::seamed_implicit_offset_faces;
     use solidcore::offset::offset_executive::p2::OffsetOptions;
-    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::surface::surface::{Surface, SurfaceKind};
+    type Net = (Vec<u64>, Vec<u64>, Vec<[u64; 4]>);
     session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
         .unwrap();
     let loft = || {
@@ -12373,7 +12374,6 @@ fn a_grown_closed_lofts_wall_is_its_written_net() {
             0,
         )
     };
-    type Net = (Vec<u64>, Vec<u64>, Vec<[u64; 4]>);
     let bits = |nurb: &solidcore::nurbs::srf_basic::Surface| -> Net {
         let knots = |k: &[f64]| k.iter().map(|x| x.to_bits()).collect();
         let points = nurb
@@ -12422,8 +12422,8 @@ fn a_grown_closed_lofts_wall_is_its_written_net() {
     let held = session::with_body("the grown solid's wall", &grown, |_, b| {
         let mut walls = Vec::new();
         for &f in b.face_list() {
-            if let Some(SurfaceKind::BSpline(wall)) = b.face(f)?.surface.as_ref().map(|s| s.kind())
-            {
+            let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
+            if let Some(SurfaceKind::BSpline(wall)) = kind {
                 assert!(b
                     .face(f)?
                     .surface

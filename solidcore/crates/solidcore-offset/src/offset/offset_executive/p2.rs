@@ -5968,6 +5968,24 @@ pub fn offset_brep_simple(
     result
 }
 
+/// (not upstream) [`seamed_faces_onto_nets`](super::p1::seamed_faces_onto_nets) with notification
+/// identities of its own, preserving `brep`'s own attributes: for a caller that keeps no
+/// notification stores.
+///
+/// # Errors
+///
+/// Those of [`seamed_faces_onto_nets`](super::p1::seamed_faces_onto_nets) and of carrying the
+/// attributes.
+pub fn seamed_faces_onto_nets_simple(
+    kernel: &mut Kernel,
+    brep: &mut Brep,
+    nets: Vec<(FaceId, crate::surface::surface::Surface)>,
+) -> Result<()> {
+    crate::offset::construction::extract::with_simple_notification_stores(brep, |brep, stores| {
+        super::p1::seamed_faces_onto_nets(kernel, brep, nets, stores)
+    })
+}
+
 /// (not upstream) [`local_operation`](crate::topology::brep::local_operation::local_operation)
 /// with notification identities of its own, as [`offset_brep_simple`]: for a caller that
 /// keeps no notification stores (`SmBrep::LocalOperation` on a B-rep of the caller's).

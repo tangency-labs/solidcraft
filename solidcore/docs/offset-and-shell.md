@@ -152,27 +152,40 @@ so it moves onto the seam first, when certified bounds keep it within τ_v / 2 o
 of the rim curve's ends and of the cap plane, and the new seam within the edge's tolerance of the
 old one (`closed_rims_on_seam`, #17608).
 
+The face's UV trims are kept across the swap where they are trims on the net too
+(`net_onto_face`, `p1.rs`). A pair of edge uses holds its one trim at the use that runs with the
+edge, so a use of the face that runs against its edge has its trim in its mate's slot, and the
+swap empties that slot as well. Each trim is read as its use reads it and put back into the slot
+it lay in (`held_uv_trims`). This holds for every face given its net: a shell's, a thicken's, a
+moved face's and a grown solid's below. Read from the face's own slots alone, the trims of the
+uses running against their edges were dropped onto the net again (on a grown spheroid's seam a
+fit of 301 points where an exact iso line of two points stood).
+
 A solid grown or shrunk as a whole (`offset_solid`, `solidcore-ops/src/offset.rs`) keeps its
-implicit offsets. A body has two writers. SolidCraft's writer of its flat arrays (`flat_from_brep`,
-`crates/smlib/src/core/convert.rs`, the way a body leaves every operation there) writes each
-implicit offset as a net, the certified one within half the tolerance stated for the face, or a
-fit where that net has a joint not proved smooth (`written_face_surface`,
-`solidcore-ops/src/offset/written_net.rs`), and the body read back holds that net. A seam edge
-of such a face lay on the implicit offset's seam, beside the written net's (2.4e-7 on a loft
-through three ellipses grown by 3), and the body read back was refused by the seam test. So
-where a face that stayed implicit has a seam edge, `offset_solid` puts that same net in the
-body, plain, without the offset as its definition, and the seam edge on the net's seam as above
-(`seamed_faces_onto_nets`, `p1.rs`). The net is the one that writer would have written, made by
-the same function at the same tolerances, so the flat arrays hold the same surface as before;
+implicit offsets. A body has two writers. SolidCraft's writer of its flat arrays
+(`flat_from_brep`, `crates/smlib/src/core/convert.rs`, the way a body leaves every operation
+there) writes each implicit offset as a net, the certified one within half the tolerance stated
+for the face, or a fit where that net has a joint not proved smooth (`written_face_surface`,
+`solidcore-offset/src/offset/offset_executive/written_net.rs`), and the body read back holds that
+net. A seam edge of such a face lay on the implicit offset's seam, beside the written net's
+(2.4e-7 on a loft through three ellipses grown by 3), and the body read back was refused by the
+seam test. So where a face that stayed implicit has a seam edge, `offset_solid` puts that same net
+in the body, plain, without the offset as its definition, and the seam edge on the net's seam as
+above (`seamed_faces_onto_nets`, `p1.rs`). The definition is dropped because the flat arrays carry
+none: the body read back holds the plain net, and a face that `Body::to_record` writes with a
+definition is refused by Edit Face, which takes plain nets only. The net is the one that writer would have written, made
+by the same function at the same tolerances, so the flat arrays hold the same surface as before;
 `Body::to_record`, the kernel's own writer, which wrote such a face as a net with the offset as
-its definition, now writes it as the plain net the body holds. What changes on such a face is
-what the swap and the seam bring: the seam edge's curve, a rim vertex moved onto the seam, the
-face's domain (the net's own), the UV trims made again on the net, and the tolerance of an edge
-or a vertex whose new trim or curve needs it, raised to the gap measured there. A trim kept
-across the swap raises nothing: the net was written with that trim under the same tolerance
-before. The face's and the body's tolerances stay, and nothing is shrunk. A net that cannot be
-made within the face's tolerance fails the offset, where it failed the writing of the flat
-arrays before. A face with no seam edge stays implicit and is written as before.
+its definition, now writes it as the plain net the body holds. What changes on such a face is what
+the swap and the seam bring: the seam edge's curve, a rim vertex moved onto the seam, the face's
+domain (the net's own), the UV trims made again on the net, and the tolerance of an edge whose new
+trim or curve needs it, raised to the gap measured there. A trim kept across the swap raises no
+edge: the net was written with that trim under the same tolerance before. A vertex of the face is
+raised where it states less than twice the gap measured between it and the start of a use there,
+kept or new (`CreateUVTrimCurves`, `face/p3.rs`). The face's and the body's tolerances stay, and
+nothing is shrunk. A net that cannot be made within the face's tolerance fails the offset, where
+it failed the writing of the flat arrays before. A face with no seam edge stays implicit and is
+written as before.
 
 ## 4. Folds, collapses and the largest wall
 
@@ -1406,8 +1419,10 @@ its chart. The outer operand of the difference keeps its own chart in either cas
 Ops (`solidcore-ops/src/offset.rs`) calls this as `SmApiShellBrepFull` with convex edges extended,
 results merged, the offset solid made and the sheet's side walls merged. `thicken` with
 `symmetric` first offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t.
-`offset_sheet` is `offset_brep_simple` alone. `offset_solid` is `offset_brep_simple` on a solid,
-then the written nets of §3.2 for the faces with a seam whose offset stayed implicit. A result is
+`offset_sheet` is `offset_brep_simple` alone. `offset_solid` takes the first of its routes that
+applies (a torus grown past its hole, pinched rims, the offset by a shell, else
+`offset_brep_simple`; a sharp inset that is refused is tried with its necks cut out), then puts
+the written nets of §3.2 in for the faces with a seam whose offset stayed implicit. A result is
 put in place only once it meets the expectation (`finish`, a closed solid for a thicken).
 
 **The body tolerance is the input's.** The executive's approximation tolerance is the input's

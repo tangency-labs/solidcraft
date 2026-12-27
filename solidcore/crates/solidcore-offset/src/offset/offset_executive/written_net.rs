@@ -1,21 +1,23 @@
-//! The B-spline a body's record holds for a face whose surface has no B-spline form (an implicit
-//! offset), and the tolerances it is made to. SolidCraft's writer of the flat arrays
-//! (`flat_from_brep` in its `smlib` crate, the way every body leaves an operation there) calls
-//! it for every such face; [`super::offset_solid`] calls it for the faces with a seam edge, so
-//! that the body holds the net those arrays are written with and the seam edge is that net's
+//! The B-spline a body's flat arrays hold for a face whose surface has no B-spline form (an
+//! implicit offset), and the tolerances it is made to. SolidCraft's writer of the flat arrays
+//! (`flat_from_brep` in its `smlib` crate, the way every body leaves an operation there) calls it
+//! for every such face; `offset_solid` of `solidcore-ops` calls it for the faces with a seam edge,
+//! so that the body holds the net those arrays are written with and the seam edge is that net's
 //! seam. The two call one function, so they cannot differ. `Body::to_record`, the kernel's own
 //! writer, never makes this choice: it writes such a face of a grown solid as the plain net the
 //! body now holds, without the definition.
 
-use solidcore::geom::tol::approx_tol3d;
-use solidcore::surface::surface::{Surface, SurfaceKind};
-use solidcore::topology::brep::p1 as bl;
-use solidcore::topology::brep::p3::with_nurb;
-use solidcore::topology::{edge, vertex, Brep, FaceId};
-use solidcore::{Kernel, SolidError};
-use solidcore_record::brep::approximation_tolerance;
+use cad_values::brep::approximation_tolerance;
 
-use super::{certified_offset_net, offset_joints_meet};
+use super::p1::certified_offset_surface_with_joints;
+use crate::geom::tol::approx_tol3d;
+use crate::kernel::Kernel;
+use crate::offset::construction::sheets::c0_joints_meet;
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p1 as bl;
+use crate::topology::brep::p3::with_nurb;
+use crate::topology::{edge, vertex, Brep, FaceId};
+use crate::SolidError;
 
 /// A kernel error with the upstream call it came from, as the flat arrays' writer names it in
 /// its own error.
@@ -30,7 +32,7 @@ fn called(call: &'static str) -> impl Fn(SolidError) -> (&'static str, SolidErro
 /// # Errors
 /// The kernel's, of reading the face.
 pub fn face_tolerance(b: &Brep, f: FaceId) -> Called<f64> {
-    solidcore::topology::face::p2::tolerance(b, f).map_err(called("SmFace::GetTolerance"))
+    crate::topology::face::p2::tolerance(b, f).map_err(called("SmFace::GetTolerance"))
 }
 
 /// `GetMaxZoneTol3d`: the largest of the B-rep's, its faces', edges' and vertices' tolerances.
@@ -56,8 +58,8 @@ pub fn max_zone_tol(b: &Brep) -> Called<f64> {
     Ok(max)
 }
 
-/// The tolerance the record of `b` states for the body (its `TOLERANCE`): twice the B-rep's own
-/// tolerance, or twice `zone`, its [`max_zone_tol`], where the B-rep's own is not a positive
+/// The tolerance the flat arrays of `b` state for the body (their `TOLERANCE`): twice the B-rep's
+/// own tolerance, or twice `zone`, its [`max_zone_tol`], where the B-rep's own is not a positive
 /// number below that.
 pub fn record_tolerance(b: &Brep, zone: f64) -> f64 {
     let brep_tol = b.tolerance();
@@ -68,8 +70,8 @@ pub fn record_tolerance(b: &Brep, zone: f64) -> f64 {
     }
 }
 
-/// The B-spline the record of `b` holds for `surface`, the surface of its face `f` with no
-/// B-spline form: [`approximate_face_surface`] within half the tolerance the record states for
+/// The B-spline the flat arrays of `b` hold for `surface`, the surface of its face `f` with no
+/// B-spline form: [`approximate_face_surface`] within half the tolerance the arrays state for
 /// the face ([`approximation_tolerance`] of the face's own and `record`, the body's
 /// [`record_tolerance`]), never the body's largest (#21926). `None` where the fit gives no
 /// surface.
@@ -89,7 +91,7 @@ pub fn written_face_surface(
 
 /// The B-spline written for a face surface with no B-spline form, within `tol` of it (#21926).
 /// An implicit offset surface gets the kernel's certified net of it, proved within `tol` at
-/// every parameter ([`certified_offset_net`], the net a shell or a thicken
+/// every parameter ([`certified_offset_surface_with_joints`], the net a shell or a thicken
 /// puts in an offset face's place). Where no certificate is made (an offset of an offset, a base
 /// with no B-spline form, a pole) and for every other kind, `SmSurface::ApproximateSurface`
 /// fits it to `tol`, splitting its spans up to 5 times and checking it at sampled points only;
@@ -124,7 +126,13 @@ fn approximate_face_surface(
     zone: f64,
 ) -> Called<Option<Surface>> {
     let part = called("SmSurface::GetOrCreateGwNurbPointer");
-    let unproved = match certified_offset_net(k, surface, tol) {
+    let certified = match surface.kind() {
+        SurfaceKind::OffsetSurface(offset) => {
+            certified_offset_surface_with_joints(k, offset, tol).map(Some)
+        }
+        _ => Ok(None),
+    };
+    let unproved = match certified {
         Ok(Some((net, bound, circle_joints))) if bound <= tol => {
             if circle_joints
                 || !has_interior_c0_knot(k, &net).map_err(&part)?
@@ -158,7 +166,7 @@ fn approximate_face_surface(
 /// refitted, as before: even where its two sides are proved to meet tangentially, a written
 /// net across such a joint left a later Thicken of the sheet (an emboss on a revolved dome)
 /// unable to prove its offset regular, where the refitted face builds.
-fn base_is_tangent_continuous(k: &Kernel, surface: &Surface) -> solidcore::Result<bool> {
+fn base_is_tangent_continuous(k: &Kernel, surface: &Surface) -> crate::Result<bool> {
     let SurfaceKind::OffsetSurface(offset) = surface.kind() else {
         return Ok(false);
     };
@@ -172,7 +180,7 @@ fn base_is_tangent_continuous(k: &Kernel, surface: &Surface) -> solidcore::Resul
 }
 
 /// Whether the certified `net` written for the implicit offset `surface` is itself proved
-/// tangent continuous at its `C0` knots (not upstream; `offset_joints_meet` at the offset's own
+/// tangent continuous at its `C0` knots (not upstream; [`c0_joints_meet`] at the offset's own
 /// distance and `tol`): the gate that a later offset of the written face (a Thicken of the
 /// sheet, #22180, or an Offset of it again) meets the same joints as one surface, not a crease.
 /// `tol` is the face's tolerance as the record states it, the zone a later operation reads the
@@ -184,7 +192,7 @@ fn net_is_tangent_continuous(
     surface: &Surface,
     net: &Surface,
     tol: f64,
-) -> solidcore::Result<bool> {
+) -> crate::Result<bool> {
     let SurfaceKind::OffsetSurface(offset) = surface.kind() else {
         return Ok(false);
     };
@@ -192,12 +200,12 @@ fn net_is_tangent_continuous(
     let Some(nurb) = part.as_ref().and_then(|part| part.gw_nurb()) else {
         return Ok(false);
     };
-    Ok(offset_joints_meet(nurb, offset.offset_distance(), tol).unwrap_or(false))
+    Ok(c0_joints_meet(nurb, offset.offset_distance(), tol).unwrap_or(false))
 }
 
 /// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
 /// direction, where it is only `C0` in its parameter. A surface with no NURB has none.
-fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> solidcore::Result<bool> {
+fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> crate::Result<bool> {
     let part = with_nurb(k, net)?;
     let Some(nurb) = part.as_ref().and_then(|part| part.gw_nurb()) else {
         return Ok(false);

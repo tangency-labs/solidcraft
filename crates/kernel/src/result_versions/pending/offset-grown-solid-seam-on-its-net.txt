@@ -1,1 +1,1 @@
-offset: the seam edge of a closed loft or sweep grown or shrunk as a whole lies on the seam of the wall's saved surface, so a cut with it builds; the edge and its ends move by up to the fit (#35613)
+offset: the seam edge of a closed loft or sweep grown or shrunk as a whole lies on the seam of the wall's saved surface, so a cut with it builds; the edge and its ends move by up to the fit; a face that a shell, a thicken or a face move puts on its fitted surface keeps the trims of its edges that run against its outline, which were made again before (#35613)

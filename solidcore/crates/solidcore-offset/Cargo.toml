@@ -14,6 +14,8 @@ profile = ["solidcore-kernel/profile", "solidcore-sweep/profile", "solidcore-ble
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
 solidcore-sweep = { version = "1.0.1", path = "../solidcore-sweep" }
 solidcore-blend = { version = "1.0.1", path = "../solidcore-blend" }
+# The tolerance a record states for a face's fitted net (`brep::approximation_tolerance`).
+cad-values = { version = "0.1.0", path = "../cad-values" }
 
 [dev-dependencies]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel", features = ["test-support"] }

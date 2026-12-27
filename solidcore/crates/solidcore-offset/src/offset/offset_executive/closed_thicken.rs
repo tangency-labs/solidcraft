@@ -20,16 +20,15 @@ use crate::kernel::Kernel;
 use crate::mass::enclosure::{volume_sign, VolumeSign};
 use crate::offset::offset_geometry_creation::make_edges_on_analytics_exact;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid};
-use crate::surface::surface::Surface;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::brep::validation::validate_and_update_tolerances;
 use crate::topology::edge::NotificationStores;
 use crate::topology::shell::{region_post_insert_shell, region_remove_shell};
-use crate::topology::{Brep, BrepId, FaceId, RegionId, ShellId};
+use crate::topology::{Brep, BrepId, RegionId, ShellId};
 
 use super::attributes;
-use super::p1::{seamed_faces_onto_nets, OffsetExecutive};
+use super::p1::OffsetExecutive;
 use super::p2::{offset_brep_simple, OffsetOptions};
 
 const OP: &str = "offset::closed_thicken";
@@ -97,14 +96,9 @@ pub fn orient_closed_sheet_outward(k: &mut Kernel, b: &Brep) -> Result<Option<(B
     }
 }
 
-/// `run` on `brep` with notification stores of its own, for a caller that keeps none: `brep`'s
-/// attributes are seeded into them and written back after `run` succeeds, and its key is
-/// restored.
-fn with_own_stores(
-    k: &mut Kernel,
-    brep: &mut Brep,
-    run: impl FnOnce(&mut Kernel, &mut Brep, &mut NotificationStores<'_>) -> Result<()>,
-) -> Result<()> {
+/// Replaces any implicit offset surfaces on `brep` with certified B-spline nets, preserving
+/// `brep`'s own attributes.
+fn replace_implicit_offsets_simple(k: &mut Kernel, brep: &mut Brep, tolerance: f64) -> Result<()> {
     let saved_key = brep.key();
     brep.set_key(attributes::result_key(EntityRef::Brep(BrepId::from_index(0))).key);
     let mut records = attributes::simple_records(brep);
@@ -116,7 +110,7 @@ fn with_own_stores(
             attributes: &mut store,
             key_of: &attributes::result_key,
         };
-        run(k, brep, &mut stores)
+        OffsetExecutive::replace_implicit_offsets(k, brep, tolerance, &mut stores)
     };
     if result.is_ok() {
         attributes::write_back_attributes(brep, &attributes::result_key, &store)?;
@@ -127,33 +121,28 @@ fn with_own_stores(
     result
 }
 
-/// Replaces any implicit offset surfaces on `brep` with certified B-spline nets, preserving
-/// `brep`'s own attributes.
-fn replace_implicit_offsets_simple(k: &mut Kernel, brep: &mut Brep, tolerance: f64) -> Result<()> {
-    with_own_stores(k, brep, |k, brep, stores| {
-        OffsetExecutive::replace_implicit_offsets(k, brep, tolerance, stores)
-    })
-}
-
-/// (not upstream) [`seamed_faces_onto_nets`] with notification identities of its own, preserving
-/// `brep`'s own attributes: for a caller that keeps no notification stores.
-///
-/// # Errors
-///
-/// Those of [`seamed_faces_onto_nets`] and of carrying the attributes.
-pub fn seamed_faces_onto_nets_simple(
-    k: &mut Kernel,
-    brep: &mut Brep,
-    nets: Vec<(FaceId, Surface)>,
-) -> Result<()> {
-    with_own_stores(k, brep, |k, brep, stores| {
-        seamed_faces_onto_nets(k, brep, nets, stores)
-    })
-}
-
 /// Makes edges lying on analytic surfaces exact on `brep`, preserving its attributes.
 fn make_edges_exact_simple(k: &mut Kernel, brep: &mut Brep) -> Result<()> {
-    with_own_stores(k, brep, make_edges_on_analytics_exact)
+    let saved_key = brep.key();
+    brep.set_key(attributes::result_key(EntityRef::Brep(BrepId::from_index(0))).key);
+    let mut records = attributes::simple_records(brep);
+    let mut store = AttributeStore::default();
+    attributes::seed_attributes(brep, &attributes::result_key, &mut store)?;
+    let result = {
+        let mut stores = NotificationStores {
+            records: &mut records,
+            attributes: &mut store,
+            key_of: &attributes::result_key,
+        };
+        make_edges_on_analytics_exact(k, brep, &mut stores)
+    };
+    if result.is_ok() {
+        attributes::write_back_attributes(brep, &attributes::result_key, &store)?;
+        attributes::record_result_owners(brep, &attributes::result_key)?;
+        brep.refresh_cached_topology();
+    }
+    brep.set_key(saved_key);
+    result
 }
 
 /// Symmetrically thickens an outward-facing closed single-shell body `work` by `half` (`> 0`)

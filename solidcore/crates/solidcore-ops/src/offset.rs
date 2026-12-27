@@ -42,17 +42,18 @@ use solidcore::offset::offset_executive::by_shell::{
     offset_by_shell, offset_faces_by_shell, shell_by_shell,
 };
 use solidcore::offset::offset_executive::closed_thicken::{
-    orient_closed_sheet_outward, seamed_faces_onto_nets_simple, thicken_closed_symmetric,
+    orient_closed_sheet_outward, thicken_closed_symmetric,
 };
 use solidcore::offset::offset_executive::p1::{
     certified_offset_surface_with_joints, seamed_implicit_offset_faces,
 };
 use solidcore::offset::offset_executive::p2::{
     cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
-    shell_brep_simple, OffsetOptions, ShellOptions,
+    seamed_faces_onto_nets_simple, shell_brep_simple, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
+use solidcore::offset::offset_executive::written_net;
 use solidcore::offset::offset_faces::{
     outward_move, slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
 };
@@ -2330,7 +2331,10 @@ fn seams_onto_written_nets(k: &mut Kernel, made: &mut Brep) -> solidcore::Result
             )
             .into_error()
         })?;
-        // (the flat arrays hold the net alone, not the offset it was certified against)
+        // The flat arrays hold the net alone, so the body read back from them has no
+        // definition on this face. Kept here, `Body::to_record` would write the face with the
+        // offset as its definition, which is no plain net to Edit Face
+        // (`surface_cvs::untrimmed_face` refuses it).
         net.clear_definition();
         nets.push((f, net));
     }
@@ -2683,7 +2687,6 @@ pub fn draft_with(
 
 mod run_out;
 mod surface;
-pub mod written_net;
 pub use surface::offset_surface;
 
 #[cfg(test)]
