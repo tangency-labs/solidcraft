@@ -1756,23 +1756,29 @@ fn a_reduced_foot_round_saved_by_0_70_0_builds_at_another_radius_and_height() {
 /// `slot-end-round-reduce-0.74.0.sc`, saved by SolidCraft 0.74.0 (`solidcraft-cli run --save`): the
 /// leaning slot of [`leaning_slot_round_reports_its_curvature_limit_through_commands`], its end arc
 /// asked for 0.65 with fit reduce, which gave 0.635. No ball wider than the end wall's tip radius,
-/// 4.5 * 40^2 / (40^2 + 98.67^2) = 0.635158, fits. This version builds nearer to it (#40839), so a
-/// new round is reduced to 0.6351. The saved one keeps its size and volume.
+/// 4.5 * 40^2 / (40^2 + 98.67^2) = 0.635158, fits. This version builds 0.635 too (#40839), so the
+/// saved round keeps its size, comes back to it, and is no larger than the tip allows when it is
+/// made new. The volume is the exact one, integrated from the ball's path between the top and the
+/// wall apart from the kernel. It is held to 1e-6 of itself: at the accuracy the app measures at,
+/// the volume comes out 0.0016 mm³ low; asked for finer, it is the exact one to 1e-8.
 #[test]
-fn a_reduced_slot_end_round_saved_by_0_74_0_keeps_its_size_though_a_new_one_is_larger() {
-    let tip = 4.5 * 1600.0 / (1600.0 + 98.67 * 98.67);
+fn a_reduced_slot_end_round_saved_by_0_74_0_keeps_its_size() {
+    let (tip, exact) = (4.5 * 1600.0 / (1600.0 + 98.67 * 98.67), 9738.30735126);
     let (mut s, said) = opened_as_saved("slot-end-round-reduce-0.74.0.sc");
     assert!(!said.contains("differently"), "{said}");
-    let saved = volume(&mut s);
-    assert!((saved - 9738.30735114765).abs() < 1e-6, "{saved}");
-    assert_eq!(radii(&s, "End round"), Some(vec![0.635]));
-    assert!(warning(&s, "End round").contains("as it was saved"), "{}", warning(&s, "End round"));
+    let as_saved = |s: &mut Session, when: &str| {
+        let warned = warning(s, "End round");
+        assert_eq!(radii(s, "End round"), Some(vec![0.635]), "{when}: {warned}");
+        assert!(warned.contains("as it was saved"), "{when}: {warned}");
+        assert!(rel(volume(s), exact) < 1e-6, "{when}: {} vs {exact}", volume(s));
+    };
+    as_saved(&mut s, "opened");
+    let mut again = read_again(&s);
+    as_saved(&mut again, "saved and read again");
 
-    run(&mut s, "timeline.edit", json!({"feature": "End round", "set": {"radius": "0.3"}}));
-    run(&mut s, "timeline.edit", json!({"feature": "End round", "set": {"radius": "0.65"}}));
+    run(&mut s, "timeline.edit", json!({"feature": "End round", "set": {"radius": "0.7"}}));
     let new = radii(&s, "End round").unwrap_or_default();
-    assert!(matches!(new[..], [r] if r > 0.635 && r < tip), "{new:?}, no more than {tip}");
-    assert!(volume(&mut s) < saved, "a larger round takes more off: {} vs {saved}", volume(&mut s));
+    assert!(matches!(new[..], [r] if r >= 0.635 && r < tip), "{new:?}, no more than {tip}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
