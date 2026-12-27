@@ -100,6 +100,9 @@ pub struct CarriedFace {
     /// where that face is a plane square to this one ([`SQUARE`]) or hanging over it: what lies in
     /// front of both planes is then all on this face's side of the line.
     pub fills_past: bool,
+    /// Whether the slab lies along the line of the edge's two planes, not along the edge's chord
+    /// ([`planes_line`]): the same face once more, for where the first way is refused.
+    pub on_planes: bool,
 }
 
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
@@ -465,6 +468,11 @@ fn turns_back(
 /// tangent of half the angle between the two faces' normals from it, and no blend is taken
 /// to touch the face further off than the larger of the two.
 ///
+/// Each slab lies along the line between the edge's two ends. Where that line leaves the planes of
+/// the faces beside it, the same faces follow once more, their slabs along the planes' own line
+/// ([`planes_line`], [`CarriedFace::on_planes`]): of a slab that leans a hair and one that doesn't,
+/// either may be the one that joins the body cleanly.
+///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a radius that is not finite and positive; the
 /// evaluators' and the topology queries' errors.
@@ -516,15 +524,18 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
     let t = b.edge(e)?.interval.evaluate(0.5);
     let sides = [outward(k, b, u0, t)?, outward(k, b, u1, t)?];
     let own = [sides[0].0, sides[1].0];
-    let (origin, along, length) = if sides.iter().any(|(_, n)| n.dot(along).abs() > SQUARE) {
-        planes_line(b, ends, sides, along)?.unwrap_or((origin, along, length))
-    } else {
-        (origin, along, length)
-    };
+    let mut lines = vec![(false, origin, along, length)];
+    if sides.iter().any(|(_, n)| n.dot(along).abs() > SQUARE) {
+        let on = planes_line(b, ends, sides, along)?;
+        lines.extend(on.map(|(origin, along, length)| (true, origin, along, length)));
+    }
     let reach = 4.0 * (size + radius);
     let mut out = Vec::new();
     let [first, second] = sides;
-    for ((face, normal), (other_face, other)) in [(first, second), (second, first)] {
+    let ways = lines
+        .into_iter()
+        .flat_map(|line| [(line, first, second), (line, second, first)]);
+    for ((on_planes, origin, along, length), (face, normal), (other_face, other)) in ways {
         let across = normal.cross(along);
         let other_side = if other.dot(across) < 0.0 { 1.0 } else { -1.0 };
         if plane_normal(k, b, face, tol)?.is_none() || normal.dot(along).abs() > SQUARE {
@@ -579,6 +590,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             other_turns,
             // (the plane holds the edge to its tolerance, however its ends were merged with others)
             fills_past: !plane || other.dot(normal) > SQUARE,
+            on_planes,
         });
     }
     Ok(out)
@@ -1971,6 +1983,7 @@ mod tests {
             other: None,
             other_turns: None,
             fills_past: false,
+            on_planes: false,
         };
         let whole = [(0.0, 0.0), (32.0, 0.0), (32.0, 6.0), (0.0, 6.0)];
         let notched = [

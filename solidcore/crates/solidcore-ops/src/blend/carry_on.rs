@@ -432,8 +432,10 @@ pub fn blend_over_holes<O: CarryOnOps>(
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<OverHoles<O::Body>, StepFailure<O::Error>> {
+    // each face once: its holes are closed together
     let faces = found
         .iter()
+        .filter(|c| !c.on_planes)
         .map(|c| ops.raised(c).map(|r| (c, r)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(failed("reading the holes in the flat faces"))?;

@@ -10859,6 +10859,9 @@ pub struct CarriedFace {
     /// Whether a blend of the edge may add material past the edge's line, over the other face: not
     /// beside a flat face square to this one or hanging over it.
     pub fills_past: bool,
+    /// Whether the slab lies along the line of the edge's two planes, not along the edge's chord:
+    /// the same face once more, for where the first way is refused.
+    pub on_planes: bool,
 }
 
 impl CarriedFace {
@@ -11003,6 +11006,7 @@ fn carried_face_indices(
             other: c.other,
             other_turns: c.other_turns,
             fills_past: c.fills_past,
+            on_planes: c.on_planes,
         });
     }
     Ok(Ok(out))
@@ -11077,6 +11081,7 @@ pub fn raised_ordered(
             other: None,
             other_turns: None,
             fills_past: true,
+            on_planes: c.on_planes,
         };
         let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
         let faces: Option<Vec<usize>> = raised
