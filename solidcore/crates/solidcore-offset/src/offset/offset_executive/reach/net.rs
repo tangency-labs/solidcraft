@@ -1756,7 +1756,8 @@ impl Net {
     }
 
     /// The parameter, along the row of `side` and within its range, of its point near `p`:
-    /// Gauss–Newton from the grid point nearest `p` (a choice only, nothing is proved of it).
+    /// Gauss–Newton from the grid point nearest `p` (a choice only, nothing is proved of it, so
+    /// it is made in plain floating point wherever [`Net::at_fast`] evaluates the net).
     ///
     /// # Errors
     ///
@@ -1766,10 +1767,10 @@ impl Net {
             return Ok(None);
         };
         let at = |t: f64| -> Result<Option<(Vec3, Vec3, Vec3)>> {
-            if along_u {
-                self.at(t, fixed)
-            } else {
-                self.at(fixed, t)
+            let (u, v) = if along_u { (t, fixed) } else { (fixed, t) };
+            match self.at_fast(u, v) {
+                Some(hit) => Ok(Some(hit)),
+                None => self.at(u, v),
             }
         };
         let mut best: Option<(f64, f64)> = None;
@@ -1940,14 +1941,59 @@ impl Net {
         Ok(built.map(|g| length_bound(sub(g.p, point(p)))))
     }
 
+    /// Whether the net's own boundary row of `side` (not its offset, [`Net::offset`]) can pass
+    /// `p` within `tolerance`, read from its control points alone. Each knot span of the row
+    /// lies in the box of its `degree + 1` control points while their weights are positive, so
+    /// a row whose every such box is further than `tolerance` from `p` along some axis is
+    /// further than that itself, and [`Net::row_near`] could prove nothing else. `true` where
+    /// that is not shown.
+    ///
+    /// Asked for every piece of an edge and every side: without it each far row was searched
+    /// for its nearest point and enclosed there again (#35649: over 90 % of a shell's time).
+    fn base_row_may_pass(&self, side: usize, p: Vec3, tolerance: f64) -> bool {
+        let Some((degree, _, row)) = self.row_polygon(side) else {
+            return true;
+        };
+        let points: Option<Vec<[f64; 3]>> = row
+            .into_iter()
+            .map(|[x, y, z, w]| (w > 0.0).then_some([x / w, y / w, z / w]))
+            .collect();
+        let Some(points) = points.filter(|points| points.len() > degree) else {
+            return true;
+        };
+        let to = [p.x, p.y, p.z];
+        let apart = |piece: &[[f64; 3]]| {
+            let first = piece.first().copied().unwrap_or(to);
+            let (low, high) = piece.iter().fold((first, first), |(low, high), point| {
+                let least =
+                    |[a, b, c]: [f64; 3], [x, y, z]: [f64; 3]| [a.min(x), b.min(y), c.min(z)];
+                let most =
+                    |[a, b, c]: [f64; 3], [x, y, z]: [f64; 3]| [a.max(x), b.max(y), c.max(z)];
+                (least(low, *point), most(high, *point))
+            });
+            low.iter().zip(&high).zip(&to).any(|((low, high), at)| {
+                // far above the rounding of the few operations here
+                let rounding = 1e-12 * low.abs().max(high.abs()).max(at.abs());
+                (low - at).max(at - high) - rounding > tolerance
+            })
+        };
+        !points.windows(degree + 1).all(apart)
+    }
+
     /// The sides (`BoxSide::ALL` order) whose boundary row on the net itself (not its offset,
     /// [`Net::offset`]) passes the point `p` of the B-rep within `tolerance`
-    /// ([`Net::row_near`]).
+    /// ([`Net::row_near`]). A side [`Net::base_row_may_pass`] rules out is not searched.
     ///
     /// # Errors
     ///
     /// A cancel.
     fn base_rows_at(&self, p: Vec3, tolerance: f64) -> Result<Vec<usize>> {
+        let sides: Vec<usize> = (0..BoxSide::ALL.len())
+            .filter(|&side| self.base_row_may_pass(side, p, tolerance))
+            .collect();
+        if sides.is_empty() {
+            return Ok(sides);
+        }
         let base;
         let net = if self.offset.is_some() {
             base = Self {
@@ -1959,7 +2005,7 @@ impl Net {
             self
         };
         let mut out = Vec::new();
-        for side in 0..BoxSide::ALL.len() {
+        for side in sides {
             if net.row_near(side, p)?.is_some_and(|d| d <= tolerance) {
                 out.push(side);
             }
@@ -3827,6 +3873,9 @@ impl Net {
     ///
     /// A cancel.
     pub(super) fn base_row_passes(&self, side: usize, p: Vec3, tolerance: f64) -> Result<bool> {
+        if !self.base_row_may_pass(side, p, tolerance) {
+            return Ok(false);
+        }
         let base = Self {
             offset: None,
             ..self.clone()
@@ -4830,6 +4879,51 @@ mod tests {
         // no sweep, nothing to add to `Net::of`
         let plain = strip(0.0, 1.0);
         assert!(Net::of_kept_sweep(&k, &plain, 1e-4).unwrap().is_none());
+    }
+
+    /// A side is passed over from its control points only where searching its row finds it too
+    /// far as well: a saddle and a quarter cylinder (curved rows, weights not 1), 2000 points
+    /// on their rows, beside them and far off, at three tolerances. Every point on a row is
+    /// kept, and of the points far off none is searched for.
+    #[test]
+    fn a_side_is_passed_over_only_where_its_row_is_too_far() {
+        let k = Kernel::default();
+        let mut passed_over = 0;
+        for surface in [saddle(), quarter_cylinder(), strip(-1.0, 0.0)] {
+            let n = net(&k, &surface);
+            for i in 0..2000_u32 {
+                let (step, side) = (f64::from(i), i as usize % 4);
+                let (fixed, along_u, (lo, hi)) = n.row(side).unwrap();
+                let t = lo + (hi - lo) * (step * 0.618_034).fract();
+                let (u, v) = if along_u { (t, fixed) } else { (fixed, t) };
+                let (on, _, _) = n.at(u, v).unwrap().unwrap();
+                for tolerance in [1e-6, 1e-3, 0.1] {
+                    assert!(
+                        n.base_row_may_pass(side, on, tolerance),
+                        "side {side} at {t}"
+                    );
+                }
+                let off = Vec3::new(
+                    (step * 0.7548).fract() - 0.5,
+                    (step * 0.5698).fract() - 0.5,
+                    (step * 0.3247).fract() - 0.5,
+                );
+                for scale in [1e-3, 1.0, 1e3] {
+                    let p = on + off * scale;
+                    for tolerance in [1e-6, 1e-3, 0.1] {
+                        if !n.base_row_may_pass(side, p, tolerance) {
+                            passed_over += 1;
+                            let near = n.row_near(side, p).unwrap().unwrap();
+                            assert!(near > tolerance, "side {side}: {near} within {tolerance}");
+                        }
+                    }
+                }
+            }
+            for side in 0..4 {
+                assert!(!n.base_row_may_pass(side, Vec3::new(1e3, 1e3, 1e3), 0.1));
+            }
+        }
+        assert!(passed_over > 10_000, "{passed_over}");
     }
 
     #[test]
