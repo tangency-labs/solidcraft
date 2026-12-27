@@ -122,9 +122,9 @@ crates/geom/src/catmull_rom.rs:SPAN_SAMPLES seeded 2026-12-18 (c13)
 crates/geom/src/catmull_rom.rs:beziers seeded 2026-12-18 (c13)
 crates/geom/src/catmull_rom.rs:is_closed seeded 2026-12-18 (c13)
 crates/geom/src/catmull_rom.rs:samples seeded 2026-12-18 (c13)
-crates/geom/src/cell.rs:CellAlign app-only, no scx row: main's own (#22084), which side the words in a table's cells start at, no geometry (scx not asked)
-crates/geom/src/cell.rs:CellAlign::is_left app-only, no scx row: main's own (#22084), which side the words in a table's cells start at, no geometry (scx not asked)
-crates/geom/src/cell.rs:CellAlign::on_paper app-only, no scx row: main's own (#22084), which side the words in a table's cells start at, no geometry (scx not asked)
+crates/geom/src/cell.rs:CellAlign app-only, no scx row: main's own (#22084), which side the words in a table's cells start at, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/cell.rs:CellAlign::is_left app-only, no scx row: main's own (#22084), which side the words in a table's cells start at, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/cell.rs:CellAlign::on_paper app-only, no scx row: main's own (#22084), which side the words in a table's cells start at, no geometry (scx ruling, 2026-12-27)
 crates/geom/src/cell.rs:Content seeded 2026-12-18 (c13)
 crates/geom/src/cell.rs:Content::validate seeded 2026-12-18 (c13)
 crates/geom/src/cell.rs:DESCENDER_OF_CAP seeded 2026-12-18 (c13)
@@ -137,15 +137,15 @@ crates/geom/src/cell.rs:MAX_PARTS seeded 2026-12-18 (c13)
 crates/geom/src/cell.rs:MAX_TEXT_BYTES seeded 2026-12-18 (c13)
 crates/geom/src/cell.rs:MISSING seeded 2026-12-18 (c13)
 crates/geom/src/cell.rs:PADDING_MM seeded 2026-12-18 (c13)
-crates/geom/src/cell.rs:PaperText app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx not asked)
-crates/geom/src/cell.rs:PaperText::built_in app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx not asked)
-crates/geom/src/cell.rs:PaperText::built_in_or app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx not asked)
-crates/geom/src/cell.rs:PaperText::check app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx not asked)
-crates/geom/src/cell.rs:PaperText::message app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx not asked)
-crates/geom/src/cell.rs:PaperText::otherwise app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx not asked)
-crates/geom/src/cell.rs:PaperText::saved_bytes app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx not asked)
-crates/geom/src/cell.rs:PaperText::typed app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx not asked)
-crates/geom/src/cell.rs:PaperText::typed_text app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx not asked)
+crates/geom/src/cell.rs:PaperText app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/cell.rs:PaperText::built_in app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/cell.rs:PaperText::built_in_or app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/cell.rs:PaperText::check app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/cell.rs:PaperText::message app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/cell.rs:PaperText::otherwise app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/cell.rs:PaperText::saved_bytes app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/cell.rs:PaperText::typed app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/cell.rs:PaperText::typed_text app-only, no scx row: main's own (#19884), a drawing's built-in or typed words, no geometry (scx ruling, 2026-12-27)
 crates/geom/src/cell.rs:Part seeded 2026-12-18 (c13)
 crates/geom/src/cell.rs:Projection seeded 2026-12-18 (c13)
 crates/geom/src/cell.rs:Source seeded 2026-12-18 (c13)
@@ -154,7 +154,7 @@ crates/geom/src/cell.rs:check_label seeded 2026-12-18 (c13)
 crates/geom/src/cell.rs:check_text seeded 2026-12-18 (c13)
 crates/geom/src/cell.rs:label_at seeded 2026-12-18 (c13)
 crates/geom/src/cell.rs:place_lines seeded 2026-12-18 (c13)
-crates/geom/src/cell.rs:right_to_left app-only, no scx row: main's own (#22084), whether a text is written from right to left, no geometry (scx not asked)
+crates/geom/src/cell.rs:right_to_left app-only, no scx row: main's own (#22084), whether a text is written from right to left, no geometry (scx ruling, 2026-12-27)
 crates/geom/src/cell.rs:value_box seeded 2026-12-18 (c13)
 crates/geom/src/compare.rs:CompareOptions seeded 2026-12-18 (c13)
 crates/geom/src/compare.rs:Comparison seeded 2026-12-18 (c13)
@@ -172,23 +172,23 @@ crates/geom/src/compare.rs:TriangleTree::new seeded 2026-12-18 (c13)
 crates/geom/src/compare.rs:compare seeded 2026-12-18 (c13)
 crates/geom/src/compare.rs:compare_until scx has no equivalent: PF6011
 crates/geom/src/compare.rs:serial seeded 2026-12-18 (c13)
-crates/geom/src/date.rs:DateFormat app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:DateFormat::ALL app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:DateFormat::is_iso app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:DateFormat::meant app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:DateFormat::pattern app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:DateFormat::read app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:DateFormat::show app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:DateFormat::stands_by app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:DateFormat::typed app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:DateFormat::written app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:Day app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:Day::new app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:Unread app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:region_day app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:region_text app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:shown app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
-crates/geom/src/date.rs:stored app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx not asked)
+crates/geom/src/date.rs:DateFormat app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:DateFormat::ALL app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:DateFormat::is_iso app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:DateFormat::meant app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:DateFormat::pattern app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:DateFormat::read app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:DateFormat::show app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:DateFormat::stands_by app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:DateFormat::typed app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:DateFormat::written app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:Day app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:Day::new app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:Unread app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:region_day app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:region_text app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:shown app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/date.rs:stored app-only, no scx row: main's own (#22084), how a drawing writes and reads a date, no geometry (scx ruling, 2026-12-27)
 crates/geom/src/dimension_gap.rs:clear_runs seeded 2026-12-18 (c13)
 crates/geom/src/drawing_arrange.rs:Axis seeded 2026-12-18 (c13)
 crates/geom/src/drawing_arrange.rs:Invalid seeded 2026-12-18 (c13)
@@ -326,7 +326,7 @@ crates/geom/src/drawing_view.rs:Scale::doubled scx has no equivalent: PF5674
 crates/geom/src/drawing_view.rs:Scale::factor seeded 2026-12-18 (c13)
 crates/geom/src/drawing_view.rs:Scale::fit seeded 2026-12-18 (c13)
 crates/geom/src/drawing_view.rs:Scale::new seeded 2026-12-18 (c13)
-crates/geom/src/drawing_view.rs:Scale::typed app-only, no scx row: main's own (#22084), a drawing scale read as typed, with a decimal comma, no geometry (scx not asked)
+crates/geom/src/drawing_view.rs:Scale::typed app-only, no scx row: main's own (#22084), a drawing scale read as typed, with a decimal comma, no geometry (scx ruling, 2026-12-27)
 crates/geom/src/drawing_view.rs:ViewFrame seeded 2026-12-18 (c13)
 crates/geom/src/drawing_view.rs:ViewFrame::aligned seeded 2026-12-18 (c13)
 crates/geom/src/drawing_view.rs:ViewFrame::basis seeded 2026-12-18 (c13)
@@ -772,10 +772,10 @@ crates/geom/src/table.rs:RowKind seeded 2026-12-18 (c13)
 crates/geom/src/table.rs:RowLayout seeded 2026-12-18 (c13)
 crates/geom/src/table.rs:Table seeded 2026-12-18 (c13)
 crates/geom/src/table.rs:Table::layout seeded 2026-12-18 (c13)
-crates/geom/src/table.rs:Table::layout_in app-only, no scx row: main's own (#22084), how a drawing's table lays its headings and rows out on paper, no geometry (scx not asked)
-crates/geom/src/table.rs:Table::rows_shown app-only, no scx row: main's own (#22084), how a drawing's table lays its headings and rows out on paper, no geometry (scx not asked)
+crates/geom/src/table.rs:Table::layout_in app-only, no scx row: main's own (#22084), how a drawing's table lays its headings and rows out on paper, no geometry (scx ruling, 2026-12-27)
+crates/geom/src/table.rs:Table::rows_shown app-only, no scx row: main's own (#22084), how a drawing's table lays its headings and rows out on paper, no geometry (scx ruling, 2026-12-27)
 crates/geom/src/table.rs:Table::validate seeded 2026-12-18 (c13)
-crates/geom/src/table.rs:Table::with_room_for_headings app-only, no scx row: main's own (#22084), how a drawing's table lays its headings and rows out on paper, no geometry (scx not asked)
+crates/geom/src/table.rs:Table::with_room_for_headings app-only, no scx row: main's own (#22084), how a drawing's table lays its headings and rows out on paper, no geometry (scx ruling, 2026-12-27)
 crates/geom/src/table.rs:TableLayout seeded 2026-12-18 (c13)
 crates/geom/src/table.rs:TableLayout::paper seeded 2026-12-18 (c13)
 crates/geom/src/table.rs:TextFilter seeded 2026-12-18 (c13)
@@ -797,7 +797,7 @@ crates/geom/src/title_block.rs:TitleBlockLayout seeded 2026-12-18 (c13)
 crates/geom/src/title_block.rs:TitleBlockLayout::paper seeded 2026-12-18 (c13)
 crates/geom/src/title_block.rs:compact_block seeded 2026-12-18 (c13)
 crates/geom/src/title_block.rs:default_block seeded 2026-12-18 (c13)
-crates/geom/src/title_block.rs:iso_7200_block app-only, no scx row: main's own (#22084), the built-in title block's cells, no geometry (scx not asked)
+crates/geom/src/title_block.rs:iso_7200_block app-only, no scx row: main's own (#22084), the built-in title block's cells, no geometry (scx ruling, 2026-12-27)
 crates/geom/src/tspline/cage.rs:CageSquare scx has no equivalent: PF6092
 crates/geom/src/tspline/cage.rs:TSpline::as_one_tensor scx has no equivalent: PF6092
 crates/geom/src/tspline/cage.rs:TSpline::cage_lines scx has no equivalent: PF6092
@@ -972,17 +972,33 @@ crates/math/src/chord_step.rs:MAX_REACH_STEPS seeded 2026-12-18 (c13)
 crates/math/src/chord_step.rs:PROBES_PER_STEP seeded 2026-12-18 (c13)
 crates/math/src/chord_step.rs:chord_copies seeded 2026-12-18 (c13)
 crates/math/src/chord_step.rs:next_station seeded 2026-12-18 (c13)
+crates/math/src/circle_points.rs:GappedCross app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
+crates/math/src/circle_points.rs:HoleGrid app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
+crates/math/src/circle_points.rs:HoleGrid::lines app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
+crates/math/src/circle_points.rs:MAX_GRID_POINTS app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
 crates/math/src/circle_points.rs:along scx has no equivalent: PF5787
+crates/math/src/circle_points.rs:arc_cover app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
 crates/math/src/circle_points.rs:centre_cross_ends app-only, no scx row: #35593 is app-only (scx ruling, 2026-12-25): a drawing's centre cross
+crates/math/src/circle_points.rs:common_depth app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
+crates/math/src/circle_points.rs:cross_turn app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
 crates/math/src/circle_points.rs:first_off_circle seeded 2026-12-18 (c13)
+crates/math/src/circle_points.rs:gapped_cross app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
+crates/math/src/circle_points.rs:hole_grid app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
 crates/math/src/circle_points.rs:line_ends scx has no equivalent: PF5787
 crates/math/src/circle_points.rs:moved_along scx has no equivalent: PF5787
 crates/math/src/circle_points.rs:moved_along_3d scx has no equivalent: PF5787
 crates/math/src/circle_points.rs:off_line seeded 2026-12-18 (c13)
 crates/math/src/circle_points.rs:on_line app-only, no scx row: #35017 is app-only (scx ruling, 2026-12-26): which drawn line a click means
+crates/math/src/circle_points.rs:opens_towards app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
 crates/math/src/circle_points.rs:projected_arc_radii app-only, no scx row: #35593 is app-only (scx ruling, 2026-12-25): the radii a drawing's centre cross takes from an arc seen at an angle
 crates/math/src/circle_points.rs:radial_through seeded 2026-12-18 (c13)
+crates/math/src/circle_points.rs:ray_out app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
+crates/math/src/circle_points.rs:run_apart app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
+crates/math/src/circle_points.rs:same_ray app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
 crates/math/src/circle_points.rs:spread_three seeded 2026-12-18 (c13)
+crates/math/src/circle_points.rs:turned_about app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
+crates/math/src/circle_points.rs:turned_plane app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
+crates/math/src/circle_points.rs:way_to app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): a drawing's centre marks and their lines on paper
 crates/math/src/close_points.rs:around scx has no equivalent: PF10165
 crates/math/src/close_points.rs:cell scx has no equivalent: PF10165
 crates/math/src/close_points.rs:groups_within scx has no equivalent: PF10165
@@ -1001,6 +1017,7 @@ crates/math/src/cylinder.rs:hull_round_axis seeded 2026-12-18 (c13)
 crates/math/src/cylinder.rs:inward_normal app-only, no scx row: #33071 is app-only (scx ruling); no row (t1, round 35)
 crates/math/src/cylinder.rs:on_turn_about scx has no equivalent: PF7808
 crates/math/src/cylinder.rs:plane_is_transverse app-only, no scx row: #34035 is app-only (scx ruling, 2026-12-25): Emboss refuses a sketch plane across a cylinder's axis
+crates/math/src/cylinder.rs:plane_square_through_wall app-only, no scx row: #37798 is app-only (scx ruling, 2026-12-27): the plane a hole is drawn on through a round wall, as #34035
 crates/math/src/cylinder.rs:quarter_radials seeded 2026-12-18 (c13)
 crates/math/src/cylinder.rs:region_half_width seeded 2026-12-18 (c13)
 crates/math/src/cylinder.rs:ring_pad seeded 2026-12-18 (c13)
@@ -1116,6 +1133,7 @@ crates/math/src/interval.rs:round_down seeded 2026-12-18 (c13)
 crates/math/src/interval.rs:round_up seeded 2026-12-18 (c13)
 crates/math/src/label_place.rs:arrowhead_sides app-only, no scx row: #29997 is app-only (scx ruling, 2026-12-23): where a label goes among drawn things
 crates/math/src/label_place.rs:direction app-only, no scx row: #29997 is app-only (scx ruling, 2026-12-23): where a label goes among drawn things
+crates/math/src/label_place.rs:filling_height app-only, no scx row: #19884 is app-only (scx ruling, 2026-12-27): the height of a label's words that fills its place
 crates/math/src/label_place.rs:from_frame app-only, no scx row: #29997 is app-only (scx ruling, 2026-12-23): where a label goes among drawn things
 crates/math/src/label_place.rs:in_row app-only, no scx row: #29997 is app-only (scx ruling, 2026-12-23): where a label goes among drawn things
 crates/math/src/label_place.rs:in_sector_middle app-only, no scx row: #29997 is app-only (scx ruling, 2026-12-23): where a label goes among drawn things
@@ -1134,11 +1152,18 @@ crates/math/src/lib.rs:EPS seeded 2026-12-18 (c13)
 crates/math/src/lib.rs:Refused seeded 2026-12-18 (c13)
 crates/math/src/lib.rs:prelude seeded 2026-12-18 (c13)
 crates/math/src/lib.rs:vec_geom seeded 2026-12-18 (c13)
+crates/math/src/line_pair.rs:NoCentre scx has no equivalent: PF10580
+crates/math/src/line_pair.rs:NoFoot scx has no equivalent: PF10580
+crates/math/src/line_pair.rs:centre_between scx has no equivalent: PF10580
+crates/math/src/line_pair.rs:crossing scx has no equivalent: PF10580
+crates/math/src/line_pair.rs:foot scx has no equivalent: PF10580
+crates/math/src/line_pair.rs:parallel_foot scx has no equivalent: PF10580
 crates/math/src/loop_close.rs:ChainsRefused scx has no equivalent: PF6011
 crates/math/src/loop_close.rs:ClosedChains scx has no equivalent: PF6011
 crates/math/src/loop_close.rs:OpenChain scx has no equivalent: PF6011
 crates/math/src/loop_close.rs:OrientRefused scx has no equivalent: PF6011
 crates/math/src/loop_close.rs:close_chains scx has no equivalent: PF6011
+crates/math/src/loop_close.rs:on_turn_near scx has no equivalent: PF10580
 crates/math/src/loop_close.rs:orient_open_chain scx has no equivalent: PF6011
 crates/math/src/loop_close.rs:unhook_ends app-only, no scx row: #36867 is app-only (scx ruling, 2026-12-26): the ends of an unfolded cut's outline
 crates/math/src/loop_close.rs:without_runs_along scx has no equivalent: PF10165
@@ -1165,9 +1190,12 @@ crates/math/src/loop_lines.rs:same_way seeded 2026-12-18 (c13)
 crates/math/src/loop_lines.rs:shared_sides scx has no equivalent: PF7808
 crates/math/src/loop_lines.rs:straight_runs seeded 2026-12-18 (c13)
 crates/math/src/mass.rs:MeshMassProperties seeded 2026-12-18 (c13)
+crates/math/src/mass.rs:area_and_signed_volume6 scx has no equivalent: PF10448
 crates/math/src/mass.rs:closed_mesh_mass_properties seeded 2026-12-18 (c13)
 crates/math/src/mass.rs:closed_surface_volume seeded 2026-12-18 (c13)
 crates/math/src/mass.rs:faceted_area_properties scx has no equivalent: PF7491
+crates/math/src/mass.rs:moment_about_line scx has no equivalent: PF10448
+crates/math/src/mass.rs:radius_of_gyration scx has no equivalent: PF10448
 crates/math/src/narrow_bump.rs:Along scx has no equivalent: PF7808
 crates/math/src/narrow_bump.rs:FlatSide scx has no equivalent: PF7808
 crates/math/src/narrow_bump.rs:FlatSide::holds scx has no equivalent: PF7808
@@ -1175,6 +1203,7 @@ crates/math/src/narrow_bump.rs:FlatSide::left_by scx has no equivalent: PF7808
 crates/math/src/narrow_bump.rs:narrow_bump scx has no equivalent: PF7808
 crates/math/src/offset_ends.rs:BISECTIONS scx has no equivalent: PF7491
 crates/math/src/offset_ends.rs:cut_back_free_ends scx has no equivalent: PF7491
+crates/math/src/parted.rs:parted scx has no equivalent: PF10580
 crates/math/src/path.rs:DashPhase seeded 2026-12-18 (c13)
 crates/math/src/path.rs:DashPhase::advance seeded 2026-12-18 (c13)
 crates/math/src/path.rs:DashPhase::end seeded 2026-12-18 (c13)
@@ -1278,6 +1307,11 @@ crates/math/src/round_step.rs:RoundStep scx has no equivalent: PF10007
 crates/math/src/round_step.rs:RoundStep::most scx has no equivalent: PF10007
 crates/math/src/round_step.rs:coarsest_step scx has no equivalent: PF10007
 crates/math/src/round_step.rs:finest_circles scx has no equivalent: PF10007
+crates/math/src/runs_along.rs:boxes_that_meet scx has no equivalent: PF10581
+crates/math/src/runs_along.rs:runs_along scx has no equivalent: PF10581
+crates/math/src/runs_along.rs:share_a_stretch scx has no equivalent: PF10581
+crates/math/src/runs_along.rs:sides_beside scx has no equivalent: PF10581
+crates/math/src/runs_along.rs:stays_near scx has no equivalent: PF10581
 crates/math/src/sheet_crossing.rs:bend_end_overruns app-only, no scx row: #36749 is app-only (scx ruling, 2026-12-26): how far a hem runs past a bend
 crates/math/src/sheet_tear.rs:bend_end_alongside app-only, no scx row: #37042 is app-only (scx ruling, 2026-12-26): where a Tear corner's rip meets a bend
 crates/math/src/sheet_tear.rs:plane_along_at app-only, no scx row: #37042 is app-only (scx ruling, 2026-12-26): where a Tear corner's rip meets a bend
@@ -1403,6 +1437,7 @@ crates/math/src/vec.rs:UNIT_ZERO_SQ seeded 2026-12-18 (c13)
 crates/math/src/vec.rs:Vec2Geom seeded 2026-12-18 (c13)
 crates/math/src/vec.rs:Vec3Geom seeded 2026-12-18 (c13)
 crates/math/src/vec.rs:end_directions seeded 2026-12-18 (c13)
+crates/math/src/vec.rs:label_beyond app-only, no scx row: #32487 is app-only (scx ruling, 2026-12-27): where a label stands past a line's end
 crates/math/src/vec.rs:line_point_distance seeded 2026-12-18 (c13)
 crates/math/src/vec.rs:moved_distance scx has no equivalent: PF7808
 crates/math/src/vec.rs:nearest_on_polylines seeded 2026-12-18 (c13)
