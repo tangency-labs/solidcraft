@@ -385,28 +385,22 @@ impl<'a> CheckedPath<'a> {
         budget: &mut usize,
     ) -> Result<(bool, bool)> {
         let interval = self.interval;
-        // a NURBS curve on a plane or cone in the surface's own axes first, with segments of
-        // its own: where that proves nothing, the check below has every segment it had
-        if let Some(local) = self.nurbs.as_ref().and_then(|cn| Local::of(cn, s)) {
-            let mut left = *budget;
-            if local.on(k, interval, tol, &mut left)? {
-                *budget = left;
-                return Ok((true, false));
-            }
-        }
         if let Some(a) = Analytic::of(s) {
-            let proved = match (&self.nurbs, self.segment) {
-                (Some(cn), _) => on_analytic(k, &Path::Nurbs(cn), &a, interval, tol, budget)?,
-                (None, Some(seg)) => on_analytic(
-                    k,
-                    &Path::Segment(seg),
-                    &a,
-                    Extent1d::from_min_max(0.0, 1.0),
-                    tol,
-                    budget,
-                )?,
-                (None, None) => false,
+            let (path, over) = match (&self.nurbs, self.segment) {
+                (Some(cn), _) => (Path::Nurbs(cn), interval),
+                (None, Some(ends)) => (Path::Segment(ends), Extent1d::from_min_max(0.0, 1.0)),
+                (None, None) => return Ok((false, false)),
             };
+            // in the surface's own axes first, with segments of its own: where that proves
+            // nothing, the check in world coordinates has every segment it had
+            if let Some(local) = Local::of(&path, s) {
+                let mut left = *budget;
+                if local.on(k, over, tol, &mut left)? {
+                    *budget = left;
+                    return Ok((true, false));
+                }
+            }
+            let proved = on_analytic(k, &path, &a, over, tol, budget)?;
             return Ok((proved, false));
         }
         match (&self.nurbs, &self.segment_curve, Checked::of(k, s)) {
@@ -1633,6 +1627,65 @@ mod tests {
                         assert!(on(8.0 + 0.9 * tol, &wall).0, "{row}");
                         assert!(!on(8.0 + 1.1 * tol, &wall).0, "{row}");
                     }
+                }
+            }
+        }
+
+        /// A long straight edge just inside the border of a flat face is proved on it however
+        /// the face leans, in few segments, and a ruling is proved on a leaning cylinder
+        /// (solidcraft#41894). The faces reach 0.004 past the edge, as the walls the offset
+        /// builds at open edges do. The leans are the issue's; at 45 degrees the check in world
+        /// coordinates ran out of segments past 262.8. The distance is held: a line 0.9 of
+        /// it off the face, or past its border, is proved, one 1.1 of it is not.
+        #[test]
+        fn a_long_line_beside_a_border_is_proved_however_its_face_leans() {
+            let k = Kernel::default();
+            let (tol, gap) = (1e-5, 0.004);
+            let turned = |axis: Vec3, deg: f64, v: Vec3| {
+                let a = axis * (1.0 / axis.length());
+                let (s, c) = (det::sin(deg.to_radians()), det::cos(deg.to_radians()));
+                v * c + a.cross(v) * s + a * (a.dot(v) * (1.0 - c))
+            };
+            for (axis, deg) in [
+                (X, 0.0),
+                (X, 45.0),
+                (X, 30.0),
+                (Y, 20.0),
+                (Vec3::new(1.0, 2.0, 3.0), 37.0),
+                (X, 5.0),
+            ] {
+                // the face stands on the sketch's x axis and runs along its normal
+                let [x, n, y] = [X, Y, Z].map(|v| turned(axis, deg, v));
+                for (at, long) in [(0.0, 250.0), (0.0, 3000.0), (5000.0, 3000.0)] {
+                    let o = Point3::new(at, -at, 0.3 * at);
+                    let dom = Extent2d::from_bounds(-gap, -gap, 100.0 + gap, long + gap);
+                    let face = Surface::from(Plane::new(o, x, y, Vec2::new(1.0, 1.0), &dom));
+                    let drum = Surface::from(
+                        Cone::new_unbounded(&k, o, x, n, 8.0, 0.0, false, false).expect("cone"),
+                    );
+                    let on = |s: &Surface, across: f64, off: f64| {
+                        let foot = o + x * across + n * off;
+                        let (l, ivl) = line(foot, foot + y * long);
+                        let path = CheckedPath::of(&l, ivl).expect("path");
+                        let mut budget = MAX_SEGMENTS;
+                        let (proved, _) = path
+                            .on(&k, s, tol, Solve::Seeded, &mut budget)
+                            .expect("check");
+                        (proved, MAX_SEGMENTS - budget)
+                    };
+                    let row = format!("{deg} degrees about {axis:?}, {at} out, {long} long");
+                    for across in [0.0, 100.0] {
+                        let (proved, used) = on(&face, across, 0.0);
+                        assert!(proved && used <= 64, "{row}: {proved} in {used}");
+                    }
+                    assert!(on(&drum, 8.0, 0.0).0, "{row}");
+                    let border = 100.0 + gap;
+                    assert!(on(&face, 100.0, 0.9 * tol).0, "{row}");
+                    assert!(!on(&face, 100.0, 1.1 * tol).0, "{row}");
+                    assert!(on(&face, border + 0.9 * tol, 0.0).0, "{row}");
+                    assert!(!on(&face, border + 1.1 * tol, 0.0).0, "{row}");
+                    assert!(on(&drum, 8.0 + 0.9 * tol, 0.0).0, "{row}");
+                    assert!(!on(&drum, 8.0 + 1.1 * tol, 0.0).0, "{row}");
                 }
             }
         }
