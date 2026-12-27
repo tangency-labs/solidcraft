@@ -9132,7 +9132,7 @@ mod tests {
         for params in [json!({}), json!({"name": "Plain"}), json!({"new_tab": false}), json!({"new_tab": null, "name": "Plain"})] {
             let reply = a.run("file.new", params.clone()).unwrap();
             assert_eq!(a.docs.count(), 2, "{params}");
-            assert!(reply.get("document_id").is_none(), "no id without a new tab: {reply}");
+            assert_eq!(reply["document_id"], json!(a.session.document_id), "{params}: {reply}");
         }
     }
 

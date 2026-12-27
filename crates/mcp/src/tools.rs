@@ -1352,6 +1352,8 @@ struct DocumentScopedBackend<'a> {
     document: Value,
     /// What the call named.
     named: Value,
+    /// Whether a reply gave the design another id during the call.
+    moved: bool,
 }
 
 /// Whether command `id` with `params` puts another design in the place of the one it runs on, in the
@@ -1368,30 +1370,37 @@ impl DocumentScopedBackend<'_> {
     /// After command `id` was answered with `reply`: what follows names the design by the id it has
     /// now. Going back to a checkpoint made before a revert gives the design its old id again.
     fn follow(&mut self, id: &str, params: Option<&Value>, reply: &Value) {
-        if rereads_design(id, params) {
-            if let Some(design) = reply.get("document_id").and_then(Value::as_str) {
-                self.document = json!(design);
-            }
-        } else if self.document != self.named
-            && solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
+        let restores = solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint");
+        if !restores && !rereads_design(id, params) {
+            return;
+        }
+        if let Some(design) = reply.get("document_id").and_then(Value::as_str) {
+            self.moved |= !restores || self.document != *design;
+            self.document = json!(design);
+        } else if restores
+            && self.document != self.named
+            // An app that doesn't name the design it went back to.
             && self.inner.call("document.revision", json!({"document": self.document})).is_err()
         {
             self.document = self.named.clone();
         }
     }
 
-    /// Say in `result` which id the design has now, when the call left it with another one.
+    /// Say in `result` which id the design has now, when a reply gave it one during the call.
     fn say_design(&self, result: &mut Value, opts: Options) {
-        if self.document == self.named {
+        if !self.moved {
             return;
         }
-        let Some(text) = result.pointer_mut("/content/0/text") else { return };
-        let Some(mut reply) = text.as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { return };
-        if let Some(o) = reply.as_object_mut()
-            && !o.contains_key("document_id")
-        {
-            o.insert("document_id".into(), self.document.clone());
-            *text = json!(opts.json_text(&reply));
+        // A note (an `expect` that did not match) can stand before the reply.
+        let texts = result.get_mut("content").and_then(Value::as_array_mut).into_iter().flatten().filter_map(|c| c.get_mut("text"));
+        for text in texts {
+            let Some(mut reply) = text.as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { continue };
+            let Some(o) = reply.as_object_mut() else { continue };
+            if !o.contains_key("document_id") {
+                o.insert("document_id".into(), self.document.clone());
+                *text = json!(opts.json_text(&reply));
+            }
+            return;
         }
     }
 }
@@ -1430,10 +1439,11 @@ impl Backend for DocumentScopedBackend<'_> {
         }
         let steps = params["commands"].as_array().cloned().unwrap_or_default();
         let reply = self.inner.call_batch(params)?;
-        if reply["rolled_back"] != true {
+        // Taken back, or run on a copy: the design is the one it was.
+        if reply["rolled_back"] != true && reply["discarded"] != true {
             for (step, result) in steps.iter().zip(reply["results"].as_array().into_iter().flatten()) {
                 let params = step.get("params");
-                if let Some(id) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).filter(|id| rereads_design(id, params)) {
+                if let Some(id) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {
                     self.follow(id, params, result);
                 }
             }
@@ -1565,7 +1575,7 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
             );
         }
         let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
-        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone() };
+        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone(), moved: false };
         let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);

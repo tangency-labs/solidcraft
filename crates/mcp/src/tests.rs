@@ -10688,7 +10688,6 @@ fn a_clients_revert_never_reaches_the_design_the_user_turned_to() {
         ("execute", json!({"command": "file.new", "params": {}})),
         ("new_design", json!({"name": "Fresh"})),
         ("batch", json!({"commands": [{"command": "file.new", "params": {}}]})),
-        ("run_script", json!({"source": "file.new({});"})),
     ] {
         let (addr, app) = two_saved_designs(dir.path());
         let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
@@ -10707,6 +10706,43 @@ fn a_clients_revert_never_reaches_the_design_the_user_turned_to() {
         let app = app.lock().unwrap();
         assert_eq!(bodies_of(&app.0[1]), ["B", "B unsaved"], "{name}: {refused}");
         assert_eq!(bodies_of(&app.0[0]), ["A", "A unsaved", "Next"], "{name}");
+    }
+}
+
+/// What gives this client's design its old id back, or leaves a note before the reply, does not make
+/// the client lose its design.
+#[test]
+fn a_client_keeps_its_design_after_a_dry_run_a_failed_expect_or_a_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let step = |command: &str, params: Value| json!({"command": command, "params": params});
+    let revert = step("file.revert_saved", json!({}));
+    let boxed = |name: &str| step("solid.box", json!({"length": 1, "width": 1, "height": 1, "operation": "new", "body_name": name}));
+    for (case, bodies) in [
+        ("dry run", vec!["A", "A unsaved", "Later"]),
+        ("expect", vec!["A", "Later"]),
+        ("restore", vec!["A", "A unsaved", "Later"]),
+        ("named", vec!["A", "Later"]),
+    ] {
+        let (addr, app) = two_saved_designs(dir.path());
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        let a = app.lock().unwrap().0[0].session.document_id.clone();
+        tool(&mut s, "execute", step("document.activate", json!({"document_id": a})));
+        let reply = match case {
+            "dry run" => raw_tool(&mut s, "batch", json!({"commands": [revert], "dry_run": true})),
+            "expect" => raw_tool(&mut s, "execute", json!({"command": "file.revert_saved", "params": {}, "expect": {"bodies": 7}})),
+            "named" => raw_tool(&mut s, "execute", json!({"command": "file.revert_saved", "params": {}, "document": a})),
+            _ => {
+                let checkpoint = tool(&mut s, "execute", step("edit.checkpoint", json!({})))["checkpoint"].clone();
+                tool(&mut s, "execute", revert.clone());
+                raw_tool(&mut s, "execute", step("edit.restore_checkpoint", json!({"checkpoint": checkpoint})))
+            }
+        };
+        app.lock().unwrap().1 = 1;
+        let later = raw_tool(&mut s, "execute", boxed("Later"));
+        assert_ne!(later["result"]["isError"], true, "{case}: {reply} {later}");
+        let app = app.lock().unwrap();
+        assert_eq!(bodies_of(&app.0[1]), ["B", "B unsaved"], "{case}: {reply}");
+        assert_eq!(bodies_of(&app.0[0]), bodies, "{case}: {reply}");
     }
 }
 

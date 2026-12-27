@@ -139,9 +139,13 @@ fn design_state_from_tool_result(result: &Value) -> Option<DesignState> {
 /// The `document_id` a tool's first JSON text block names, if it names one (`file.new` in a new
 /// tab, `document.activate`).
 fn document_id_from_tool_result(result: &Value) -> Option<String> {
-    let text = result.get("content")?.as_array()?.first()?.get("text")?.as_str()?;
-    let parsed: Value = serde_json::from_str(text).ok()?;
-    parsed.get("document_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+    reply_of(result)?.get("document_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+}
+
+/// The reply object in a tool's `result`: a note (an `expect` that did not match) can stand before it.
+fn reply_of(result: &Value) -> Option<Value> {
+    let texts = result.get("content")?.as_array()?.iter().filter_map(|c| c.get("text").and_then(Value::as_str));
+    texts.filter_map(|t| serde_json::from_str::<Value>(t).ok()).find(Value::is_object)
 }
 
 /// The commands that turn the app to another design tab: an opened or imported file, a switch, Edit
@@ -192,19 +196,21 @@ fn turns_tab(name: &str, args: &Value) -> bool {
     }
 }
 
-/// Whether `name`/`args` may put another design in the place of one, which gives it another id
-/// ([`crate::tools::rereads_design`]). What a script runs is not known before.
-fn may_reread(name: &str, args: &Value) -> bool {
+/// Whether `name`/`args` runs an engine command that `is` holds for, by its id and params. What a
+/// script runs is not known before.
+fn runs(name: &str, args: &Value, is: impl Fn(&str, Option<&Value>) -> bool) -> bool {
     match name {
-        "run_script" => true,
-        "new_design" => !turns_tab(name, args),
+        "new_design" => is("file.new", Some(args)),
+        "restore_checkpoint" => is("edit.restore_checkpoint", None),
         "execute" | "call_command" => args
             .get(if name == "execute" { "command" } else { "id" })
             .and_then(Value::as_str)
-            .is_some_and(|id| crate::tools::rereads_design(id, args.get("params"))),
-        "batch" => args.get("commands").and_then(Value::as_array).is_some_and(|steps| {
-            steps.iter().filter_map(crate::tools::batch_step_command).any(|(id, params)| crate::tools::rereads_design(id, Some(&params)))
-        }),
+            .and_then(solidcraft_engine::find_command)
+            .is_some_and(|spec| is(spec.id, args.get("params"))),
+        "batch" => args
+            .get("commands")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| steps.iter().filter_map(crate::tools::batch_step_command).any(|(id, params)| is(id, Some(&params)))),
         _ => false,
     }
 }
@@ -212,10 +218,8 @@ fn may_reread(name: &str, args: &Value) -> bool {
 /// Whether `name`/`args` is a `document.close` that says which tab to show next and not which
 /// design to close: that is this client's own, not the one shown.
 fn closes_own(name: &str, args: &Value) -> bool {
-    let id = args.get(if name == "execute" { "command" } else { "id" }).and_then(Value::as_str);
     matches!(name, "execute" | "call_command")
-        && id.and_then(solidcraft_engine::find_command).is_some_and(|spec| spec.id == "document.close")
-        && args.get("params").and_then(|p| p.get("document_id")).is_none_or(Value::is_null)
+        && runs(name, args, |id, params| id == "document.close" && params.and_then(|p| p.get("document_id")).is_none_or(Value::is_null))
 }
 
 /// `args` with `document` set to this client's own tab `own` (#27584), when the tool takes
@@ -970,6 +974,7 @@ impl Tools for Agent {
         let mut result = vfs::scoped(scope, || call_tool_with_context(backend, name, args, options, &ctx));
         self.backend.set_progress(None);
         self.backend.set_cancel_flag(None);
+        let on_own = self.own_document.as_deref().is_some_and(|own| own_args.is_some() || args["document"] == *own);
         // Asked after the call: the first call may be the one that bridged to the app.
         if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) {
             // The tab a successful reply names (`file.new` in a new tab, `document.activate`).
@@ -980,11 +985,16 @@ impl Tools for Agent {
             // shown, as before.
             let named = name != "batch" && result["isError"] != true && !Self::result_unavailable(&result);
             self.own_document = if named { document_id_from_tool_result(&result) } else { None };
-        } else if own_args.is_some() {
-            // This client's design was read again from its file, which gave it another id.
-            if let Some(design) = document_id_from_tool_result(&result).filter(|_| may_reread(name, args)) {
+        } else if on_own {
+            // This client's design was replaced or taken back, which gave it another id.
+            let rereads = runs(name, args, crate::tools::rereads_design);
+            let restores = name == "run_script" || runs(name, args, |id, _| id == "edit.restore_checkpoint");
+            if let Some(design) = document_id_from_tool_result(&result).filter(|_| rereads || restores) {
                 self.own_document = Some(design);
-            } else if name != "run_script" && may_reread(name, args) && (Self::result_unavailable(&result) || result["isError"] != true) {
+            } else if rereads
+                && (Self::result_unavailable(&result) || result["isError"] != true)
+                && reply_of(&result).is_none_or(|reply| reply["rolled_back"] != true)
+            {
                 // An older app does not say which: later calls act on the tab shown, as before.
                 self.own_document = None;
             }
@@ -1012,7 +1022,9 @@ impl Tools for Agent {
         {
             content.push(json!({"type": "text", "text": note}));
         }
-        let doc_arg = args.get("document").filter(|v| !v.is_null());
+        // This client's design under the id it has now.
+        let own_now = self.own_document.as_ref().filter(|_| on_own).map(|own| json!(own));
+        let doc_arg = if on_own { own_now.as_ref() } else { args.get("document").filter(|v| !v.is_null()) };
         // Reuse `document.revision` results directly before `structure()` wraps `content`.
         if self.notifications_active()
             && !ctx.is_cancelled()
