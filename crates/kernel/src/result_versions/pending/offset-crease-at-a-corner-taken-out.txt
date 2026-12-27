@@ -1,0 +1,1 @@
+offset: a fold in the top or bottom beside an inside corner whose wall moves is cut as in 0.74.0 again; its new rule comes back with every kind of corner measured (#41177 taken out)
