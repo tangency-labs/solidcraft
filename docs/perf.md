@@ -429,10 +429,17 @@ Add `-p <crate>` to build only the crate you're working on. The output goes to `
 the first build compiles the dependencies again. Our own code runs slower than in `dev`, so
 don't take timings with this profile: use `profiling` for that. CI keeps using `ci`.
 
-On an AMD Ryzen 9 9900X (Linux), rebuilding `solidcraft-color` with Cargo after touching one file
-took 0.12 s, three runs. That crate is about 390 lines with no dependencies, and `dev` took the
-same time, so this only shows that a small leaf crate is quick. Larger crates, the whole app and
-Forge aren't measured yet.
+Rebuilds with Cargo on an AMD Ryzen 9 9900X (Linux, 24 threads), three runs each:
+
+| | one file touched | a small function added |
+|---|---:|---:|
+| `solidcraft-color` (390 lines) | 0.11–0.12 s | 0.12 s |
+| `solidcraft-geom` (31,000 lines) | 0.67–0.74 s | 0.77–0.90 s |
+
+`dev` took about the same for the added function (0.12 s and 0.81–0.96 s), so on crates this size
+the incremental build is what makes it quick. The one `rustc` process had up to 17 threads alive,
+but a single thread did nearly all the work. The engine, the interface, the whole app and Forge
+aren't measured yet.
 
 ## The stand-up offer waits beside the window (2026-11-12)
 
