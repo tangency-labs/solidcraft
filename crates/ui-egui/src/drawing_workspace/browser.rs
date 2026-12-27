@@ -576,7 +576,7 @@ fn set_eye(app: &mut SolveApp, eye: &Eye) -> Result<(), String> {
     }
     app.run("drawing.view.edit", serde_json::json!({"view": encode(eye.view), "set": set}))
         .map(|_| ())
-        .map_err(|error| crate::friendly_error("drawing.view.edit", &error))
+        .map_err(|error| super::refusal("drawing.view.edit", &error))
 }
 
 /// View `id` of the open drawing as the browser calls it, for anything that names a view to the

@@ -209,7 +209,7 @@ fn place_axis(app: &mut SolveApp, draft: &mut Draft, view: u64, pick: Picked) {
     };
     let placed = overshoot_mm(&app.session.doc, &draft.overshoot).and_then(|overshoot_mm| {
         let line = json!({"view": ids::encode(view), "a": pick.centre_of(a), "b": pick.centre_of(b), "overshoot_mm": overshoot_mm});
-        app.run(AXIS, line).map_err(|error| crate::friendly_error(AXIS, &error))
+        app.run(AXIS, line).map_err(|error| super::refusal(AXIS, &error))
     });
     match placed {
         Ok(_) => draft.refused = None,
@@ -265,9 +265,10 @@ fn place(
         }
         Step::Between([a, b]) => (BETWEEN, json!({"view": view, "a": a.edge(), "b": b.edge(), "overshoot_mm": overshoot_mm})),
     }));
-    // A refusal names the tool by what it was making, or else by what it was taking off.
+    // A refusal names the tool that refused, or one that doesn't say by what it was making, or
+    // else by what it was taking off.
     let tool = steps.get(made_from).or(steps.first()).map_or(BETWEEN, |(command, _)| *command);
-    let replies = app.run_as_one_with_replies(&steps).map_err(|error| crate::friendly_error(tool, &error))?;
+    let replies = app.run_as_one_with_replies(&steps).map_err(|error| super::refusal(tool, &error))?;
     Ok((replies.iter().skip(made_from).flat_map(removes_of).collect(), overshoot_mm))
 }
 

@@ -207,7 +207,15 @@ fn open_a_drawing(app: &mut SolveApp) {
 /// it (#40129). Every drawing tool's refusal goes through here; an error that doesn't come from a
 /// command, such as a line not found under the pointer, is shown as it is.
 pub(crate) fn say_refused(app: &mut SolveApp, id: &str, error: &str) {
-    app.set_status(crate::friendly_error(id, error), true);
+    app.set_status(refusal(id, error), true);
+}
+
+/// Why command `id` was refused, as [`say_refused`] says it. Of several commands run as one step,
+/// the one that refused names itself in its words: its tool is named, not `id`'s.
+pub(crate) fn refusal(id: &str, error: &str) -> String {
+    let named = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map(|(named, _)| named);
+    let id = named.filter(|named| solidcraft_engine_app::find_command(named).is_some()).unwrap_or(id);
+    crate::friendly_error(id, error)
 }
 
 /// Opens the design's drawing `id` on its first sheet, fitted, in place of the one open: the
@@ -874,7 +882,7 @@ pub(crate) fn hide_body_in_view(app: &mut SolveApp, view: u64, body: solidcraft_
     hidden.push(body);
     app.run("drawing.view.edit", serde_json::json!({"view": solidcraft_engine::doc::ids::encode(view), "set": {"hide_bodies": hidden}}))
         .map(|_| ())
-        .map_err(|error| crate::friendly_error("drawing.view.edit", &error))
+        .map_err(|error| refusal("drawing.view.edit", &error))
 }
 
 /// Edit View on view `view`, its Name field ready to type in (#24734). A detail view's card has no
@@ -1982,10 +1990,54 @@ mod tests {
     use super::*;
     use crate::scenario::Harness;
 
+    /// The lines of `text` (a drawing workspace file, its tests left out) that show a command's
+    /// refusal as the engine wrote it: after each command run, an `Err(x)` within that statement
+    /// that reaches `set_status(x` as it is. `file` names the file in what it answers.
+    fn raw_refusals(file: &str, text: &str) -> Vec<String> {
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        // A condition's `&& let` line is indented past the `if` its body and braces line up with.
+        let indent_of = |line: &str| indent(line).saturating_sub(if line.trim_start().starts_with("&&") { 4 } else { 0 });
+        let lines: Vec<&str> = text.lines().take_while(|line| !line.starts_with("#[cfg(test)]")).collect();
+        let mut raw = Vec::new();
+        for (at, line) in lines.iter().enumerate().filter(|(_, line)| line.contains("app.run(") || line.trim_start().starts_with(".run(")) {
+            let base = indent_of(line);
+            let mut statement = vec![(at, *line)];
+            for (next, text) in lines.iter().enumerate().skip(at + 1) {
+                if text.trim().is_empty() || text.trim() == "{" || indent(text) > base {
+                    statement.push((next, text));
+                    continue;
+                }
+                if indent(text) == base && text.trim_start().starts_with('}') {
+                    statement.push((next, text));
+                }
+                break;
+            }
+            // The command's own `Err(x)`: on the line that runs it, or an arm of the match on it.
+            for (from, (_, text)) in statement.iter().enumerate() {
+                let trimmed = text.trim_start();
+                if !(text.contains("run(") || trimmed.starts_with("Err(")) {
+                    continue;
+                }
+                let Some(name) = text.split("Err(").nth(1).and_then(|rest| rest.split(')').next()).filter(|name| !name.is_empty()) else {
+                    continue;
+                };
+                // What that error reaches: the rest of its line and the lines inside it.
+                let depth = indent_of(text);
+                let reached = statement[from + 1..].iter().take_while(|(_, text)| text.trim() == "{" || indent(text) > depth);
+                for (line, text) in std::iter::once(&statement[from]).chain(reached) {
+                    if text.contains(&format!("set_status({name},")) || text.contains(&format!("set_status({name}.clone(),")) {
+                        raw.push(format!("{file}:{}: {}", line + 1, text.trim()));
+                    }
+                }
+            }
+        }
+        raw.dedup();
+        raw
+    }
+
     /// A drawing tool's refused command goes on the status line through [`say_refused`], with the
     /// tool's name in front and the command's own words ("invalid parameters for `...`") taken off,
-    /// never as the engine wrote it (#40129). Read from the code: after each command run, an
-    /// `Err(x)` within that statement must not reach `set_status(x` as it is.
+    /// never as the engine wrote it (#40129). Read from the code by [`raw_refusals`].
     #[test]
     fn a_refused_drawing_command_is_never_shown_raw() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1993,46 +2045,36 @@ mod tests {
         let mut more: Vec<_> = std::fs::read_dir(src.join("drawing_workspace")).unwrap().map(|entry| entry.unwrap().path()).collect();
         more.sort();
         files.extend(more.into_iter().filter(|path| path.extension().is_some_and(|ext| ext == "rs")));
-        let indent = |line: &str| line.len() - line.trim_start().len();
-        let mut raw = Vec::new();
-        for file in &files {
-            let text = std::fs::read_to_string(file).unwrap();
-            let lines: Vec<&str> = text.lines().take_while(|line| !line.starts_with("#[cfg(test)]")).collect();
-            for (at, line) in lines.iter().enumerate().filter(|(_, line)| line.contains("app.run(") || line.trim_start().starts_with(".run(")) {
-                let base = indent(line);
-                let mut statement = vec![(at, *line)];
-                for (next, text) in lines.iter().enumerate().skip(at + 1) {
-                    if text.trim().is_empty() || text.trim() == "{" || indent(text) > base {
-                        statement.push((next, text));
-                        continue;
-                    }
-                    if indent(text) == base && text.trim_start().starts_with('}') {
-                        statement.push((next, text));
-                    }
-                    break;
-                }
-                // The command's own `Err(x)`: on the line that runs it, or an arm of the match on it.
-                for (from, (_, text)) in statement.iter().enumerate() {
-                    let trimmed = text.trim_start();
-                    if !(text.contains("run(") || trimmed.starts_with("Err(")) {
-                        continue;
-                    }
-                    let Some(name) = text.split("Err(").nth(1).and_then(|rest| rest.split(')').next()).filter(|name| !name.is_empty()) else {
-                        continue;
-                    };
-                    // What that error reaches: the rest of its line and the lines inside it.
-                    let depth = indent(text).saturating_sub(if trimmed.starts_with("&&") { 4 } else { 0 });
-                    let reached = statement[from + 1..].iter().take_while(|(_, text)| text.trim() == "{" || indent(text) > depth);
-                    for (line, text) in std::iter::once(&statement[from]).chain(reached) {
-                        if text.contains(&format!("set_status({name},")) || text.contains(&format!("set_status({name}.clone(),")) {
-                            raw.push(format!("{}:{}: {}", file.display(), line + 1, text.trim()));
-                        }
-                    }
-                }
-            }
-        }
-        raw.dedup();
+        let raw: Vec<String> =
+            files.iter().flat_map(|file| raw_refusals(&file.display().to_string(), &std::fs::read_to_string(file).unwrap())).collect();
         assert!(raw.is_empty(), "refusals shown as the engine wrote them; use say_refused:\n{}", raw.join("\n"));
+    }
+
+    /// Of several commands run as one step, the one that refused is named; a refusal that names no
+    /// command is named by the command given (#40129).
+    #[test]
+    fn a_refusal_names_the_command_that_refused() {
+        let refused = |named: &str| format!("invalid parameters for `{named}`: the row is refused");
+        assert_eq!(refusal("drawing.revision.edit", &refused("drawing.revision.add")), "Add Revision: the row is refused");
+        assert_eq!(refusal("drawing.revision.edit", &refused("drawing.revision.edit")), "Edit Revision: the row is refused");
+        assert_eq!(refusal("drawing.revision.edit", "the row is refused"), "Edit Revision: the row is refused");
+    }
+
+    /// [`raw_refusals`] finds a raw refusal in each form a drawing file handles one: a match arm, a
+    /// one-line `if let`, and a `&& let` in a longer condition, whose body lines up with its `if`.
+    /// An error that doesn't come from the command run (a pick's) is left alone.
+    #[test]
+    fn the_raw_refusal_reader_finds_each_form() {
+        let arm = "fn a(app: &mut SolveApp) {\n    match app.run(\"x\", json!({})) {\n        Ok(_) => {}\n        Err(error) => app.set_status(error, true),\n    }\n}\n";
+        let one_line =
+            "fn a(app: &mut SolveApp) {\n    if let Err(error) = app.run(\"x\", json!({})) {\n        app.set_status(error, true);\n    }\n}\n";
+        let chained = "fn a(app: &mut SolveApp) {\n    if ready\n        && let Err(error) = app.run(\"x\", json!({}))\n    {\n        app.set_status(error, true);\n    }\n}\n";
+        for (form, text) in [("arm", arm), ("one_line", one_line), ("chained", chained)] {
+            assert_eq!(raw_refusals(form, text).len(), 1, "{form}");
+            assert!(raw_refusals(form, &text.replace("app.set_status(error, true)", "say_refused(app, \"x\", &error)")).is_empty(), "{form}");
+        }
+        let pick = "fn a(app: &mut SolveApp) {\n    match pick(app) {\n        Ok(_) => app.run(\"x\", json!({})).is_ok(),\n        Err(error) => app.set_status(error, true),\n    }\n}\n";
+        assert!(raw_refusals("pick", pick).is_empty());
     }
 
     /// A key bound to a command the sheet has runs it on the sheet, as in the model: Design
