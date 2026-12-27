@@ -4308,7 +4308,11 @@ fn quadric_pair_edge_again(
 /// bound from the planes, 41 pieces deep at the crest, nor from the second pass).
 ///
 /// Not marked as crossing: the slabs hold the meeting, they do not prove an angle. `None`
-/// for any other pair, and for an edge still not bounded.
+/// for any other pair, and for an edge still not bounded. The second pass keeps an edge
+/// only where the certificate proves a piece of it on its own, since two quadrics tangent
+/// all along an edge can cross by a rounding; here the pair is two cylinders of one radius
+/// on crossing axes, which touch at two points and nowhere along an edge, so an edge the
+/// slabs and short pieces bound between them is kept.
 ///
 /// # Errors
 ///
@@ -12652,14 +12656,21 @@ mod tests {
     /// (solidcraft#35366: crossing ribs) [`crossing_tops`]' two cylinders are on no radical plane
     /// (their axes are not one direction), and no exact test finds them equal: they meet within two
     /// slabs, about the planes through (0, 22, 31.6626) across x − y and x + y, each less than 1e-6
-    /// thick. The thickness is `s = √E⁺`, and `E⁺` is all but `2 r (|e₁| + |e₂|)`, how far the
-    /// middle point is off the two axes: it is a floating-point point among coordinates of 22 to
-    /// 32, whose last place is 3.6e-15, and is enclosed no more than 8 of those off an axis
-    /// (MEASURED: 2.1e-14 and 2.8e-14). So `s ≤ √(2 · 2.34 · 5.0e-14 + 2.1e-15)` = 4.85e-7 (the
-    /// last term the radii's), on normals of length √2: 3.4e-7 either side of the plane, a
-    /// thirtieth of the 1e-5 a slab is kept within (`s ≤ tolerance |n|` = 1.4e-5). Every common
-    /// point (taken on the first cylinder round its axis, at the two places the second holds it, in
-    /// floating point) is in one of them, and a point 1e-6 aside is in neither.
+    /// thick. The thickness is `s = √E⁺`, `E⁺ = 2 L |e₁ − e₂| + |g₁ − g₂ − (r₁² − r₂²)|`:
+    /// - `L`, how far a common point can be from the middle point, is `r √2` = 3.31 for axes at
+    ///   right angles;
+    /// - `e₁ − e₂` is how far the middle point is off the two axes: it is a floating-point point
+    ///   among coordinates of 22 to 32, whose last place is 3.6e-15, and is enclosed no more
+    ///   than 8 of those off an axis (MEASURED: 2.1e-14 and 2.8e-14), 4.9e-14 together at most;
+    /// - `g₂ = δ₂ · 22²` = 1.07e-13: the second axis is one last place short of unit length
+    ///   (`δ₂ = 1 − a₂·a₂` = 2.2e-16) and its origin is 22 from the middle point; `g₁` is 0;
+    /// - the radii's term is 2.1e-15.
+    ///
+    /// So `s ≤ √(2 · 3.31 · 4.9e-14 + 1.07e-13 + 2.1e-15)` = 6.6e-7, on normals of length √2:
+    /// 4.7e-7 either side of the plane, a twentieth of the 1e-5 a slab is kept within
+    /// (`s ≤ tolerance |n|` = 1.4e-5). Every common point (taken on the first cylinder round its
+    /// axis, at the two places the second holds it, in floating point: within 1e-13 of where the
+    /// second's own polynomial holds it) is in one of them, and a point 1e-6 aside is in neither.
     ///
     /// Not for radii 0.003 apart, axes that pass 1e-6 from each other, parallel or nearly
     /// parallel axes, a cone, a radius or a tolerance that is no size; two unit cylinders on
@@ -12760,10 +12771,9 @@ mod tests {
             assert!(h.lo <= 0.0 && 0.0 <= h.hi && h.hi - h.lo < 1e-30, "{h:?}");
         }
         // a common point is on the plane across x − y and 1 off the other (`n = (1, 1, 0)`),
-        // each to the enclosure of the normal. A part of `√k a ∓ √k a` (`k = 2 − a·a`) comes
-        // of some five operations in a row, each widened by 2.3e-16 of its result
-        // (`round_up`): about 1.2e-15 either way, as the 3° pair's `|n|²` shows (2 − 5.8e-15
-        // to 2 + 5.3e-15, MEASURED). The height sums two parts halved: some 3e-15 wide
+        // each to the enclosure of the normal and of the height's sum: a part of `a ∓ a` is
+        // one operation, widened by 2.3e-16 of its result (`round_up`), and the height sums
+        // two parts halved, each a product and a difference: under 1e-14 wide
         let on_both = Vec3::new(0.5, 0.5, sqrt(0.75));
         let heights: Vec<Ivl> = exact
             .iter()
@@ -12781,6 +12791,76 @@ mod tests {
                 .any(|h| (h.lo + 1.0).abs() < 1e-14 || (h.lo - 1.0).abs() < 1e-14),
             "{heights:?}"
         );
+    }
+
+    /// (solidcraft#35366: crossing ribs) The slabs hold the common points of the polynomials the
+    /// traces solve (`u·u − (a·u)² − r²`, [`quadric::value_and_gradient`]) where a stored axis is
+    /// off unit length and its origin far from the crossing: that polynomial's radius changes by
+    /// `δ z² / 2r` at `z` along the axis from the origin (`δ = 1 − a·a`), which no reading of the
+    /// two as cylinders sees.
+    ///
+    /// Two cylinders r 1 on the y and the x axis with their origins 500 away, the second's axis
+    /// one last place short of 1 (`α = 1 − 2⁻⁵³`, `δ = 2⁻⁵² − 2⁻¹⁰⁶`). Their polynomials are
+    /// `x² + z² − 1` and `δ (x + 500)² + y² + z² − 1`, which are both zero where
+    /// `y² = x² − δ (x + 500)²`: not on the planes y = ±x, but on a curve that passes their
+    /// crossing by, through `(x₀, 0, √(1 − x₀²))` with `x₀ = 500 √δ / (1 − √δ)` = 7.45e-6. That
+    /// point is `α x₀` off both planes (`n∓ = (∓α, 1, 0)`) and has to be in a slab: `s ≥ α x₀`,
+    /// and `s² = E⁺` is `g₂ = δ α² 500²` = 5.55e-11 and the middle point's rounding
+    /// (`2 L |e₁ − e₂|` with `L` = √2, `e₂` the `500 δ` = 1.1e-13 along its axis and a few last
+    /// places of 500, 5.7e-14 each: some 3e-12): `s` under 8e-6, within the 1.41e-5 a slab is
+    /// kept within.
+    ///
+    /// With the origins 2000 away `s ≥ √δ α 2000` = 2.98e-5 is thicker than that: no slabs.
+    #[test]
+    fn two_crossing_cylinders_slabs_hold_the_meeting_of_an_axis_off_unit_length() {
+        let tolerance = 1e-5;
+        let alpha = 0.9999999999999999_f64;
+        let pair = |away: f64| {
+            (
+                cone_of(
+                    Vec3::new(0.0, -away, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    1.0,
+                    0.0,
+                ),
+                cone_of(
+                    Vec3::new(-away, 0.0, 0.0),
+                    Vec3::new(alpha, 0.0, 0.0),
+                    1.0,
+                    0.0,
+                ),
+            )
+        };
+        let (own, other) = pair(500.0);
+        let planes = quadric::Radical::crossing_cylinders(&own, &other, tolerance).unwrap();
+        assert_eq!(planes.len(), 2);
+        // `√δ` is 2⁻²⁶ to its last place
+        let root = sqrt(f64::EPSILON);
+        let x0 = 500.0 * root / (1.0 - root);
+        let common = Vec3::new(x0, 0.0, sqrt(1.0 - x0 * x0));
+        assert!((x0 - 7.45e-6).abs() < 1e-8, "{x0}");
+        // on both polynomials, as the traces take them
+        for q in [&own, &other] {
+            let at = [common.x, common.y, common.z].map(Ivl::from);
+            let (f, _) = quadric::value_and_gradient(q, at).unwrap();
+            assert!(f.mag() < 1e-12, "{f:?}");
+        }
+        let mut held = 0;
+        for plane in &planes {
+            // the slab's thickness, read at the origin (the middle point, to rounding)
+            let h = plane.over(Dv::constant(Vec3::ZERO)).1.v;
+            let s = 0.5 * (h.hi - h.lo);
+            assert!(alpha * x0 <= s && s < 8e-6, "{s}");
+            let h = plane.over(Dv::constant(common)).1.v;
+            held += usize::from(h.lo <= 0.0 && 0.0 <= h.hi);
+            // and the point is that far off the middle plane
+            let off = 0.5 * (h.lo + h.hi);
+            assert!((off.abs() - alpha * x0).abs() < 1e-9, "{off}");
+        }
+        assert!(held >= 1, "{held}");
+
+        let (own, other) = pair(2000.0);
+        assert!(quadric::Radical::crossing_cylinders(&own, &other, tolerance).is_none());
     }
 
     /// (solidcraft#35366: crossing ribs) [`crossing_tops`]' edge had no certified bound: the two

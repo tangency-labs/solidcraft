@@ -460,7 +460,7 @@ impl Radical {
     /// common point of the two cylinders is in one slab or the other. `None` for any other pair,
     /// and where the slabs come out thicker than `tolerance`.
     ///
-    /// For exactly equal radii `r` and axes `a₁`, `a₂` through one point `c`, with
+    /// For exactly equal radii `r` and unit axes `a₁`, `a₂` through one point `c`, with
     /// `v = x − c`: `|v|² − (a₁·v)² = r² = |v|² − (a₂·v)²` gives
     /// `((a₁ − a₂)·v) ((a₁ + a₂)·v) = 0`, the two planes through `c` across `a₁ ∓ a₂`, each
     /// cutting either cylinder in the same ellipse. Two full rounds drafted apart are never
@@ -470,27 +470,35 @@ impl Radical {
     /// [`meet`] cannot follow (where a section holds no meeting it proves nothing, and at the
     /// ellipses' crossing the two gradients are parallel).
     ///
-    /// The slabs, for the polynomials [`Radical::of`] and [`super::along_line`] take
-    /// (`Qᵢ = |Pᵢ (x − oᵢ)|² − rᵢ²`, `Pᵢ v = v − aᵢ (aᵢ·v)`, `|Pᵢ v|² = v·v − kᵢ (aᵢ·v)²`,
-    /// `kᵢ = 2 − aᵢ·aᵢ`): take any point `c` (here the middle of the axis lines' nearest
-    /// points, in floating point: the proof holds for any `c`, a poor one only widens the
-    /// slabs) and `eᵢ = Pᵢ (c − oᵢ)`, how far `c` is off axis `i`. Then
-    /// `Qᵢ = v·v − kᵢ (aᵢ·v)² + 2 (Pᵢ v)·eᵢ + |eᵢ|² − rᵢ²`, and at a common point
-    /// (`Q₁ = Q₂ = 0`)
+    /// The slabs are proved for the polynomial `evaluate` and [`super::along_line`] take for a
+    /// cylinder, `Qᵢ = uᵢ·uᵢ − (aᵢ·uᵢ)² − rᵢ²` with `uᵢ = x − oᵢ`: the one the traces solve. For
+    /// an axis off unit length it is not the projected form `|uᵢ − aᵢ (aᵢ·uᵢ)|² − rᵢ²`: the two
+    /// differ by `δᵢ (aᵢ·uᵢ)²`, `δᵢ = 1 − aᵢ·aᵢ`, which grows with the square of the distance
+    /// along the axis from the stored origin (a radius changed by `δ z² / 2r`).
+    ///
+    /// Take any point `c` (here the middle of the axis lines' nearest points, in floating
+    /// point: the proof holds for any `c`, a poor one only widens the slabs), `dᵢ = c − oᵢ`,
+    /// `eᵢ = dᵢ − aᵢ (aᵢ·dᵢ)` (how far `c` is off axis `i`, and `δᵢ (aᵢ·dᵢ)` along it) and
+    /// `gᵢ = dᵢ·dᵢ − (aᵢ·dᵢ)² = |eᵢ|² + δᵢ (aᵢ·dᵢ)²`. With `v = x − c`, exactly,
+    /// `Qᵢ = v·v − (aᵢ·v)² + 2 v·eᵢ + gᵢ − rᵢ²`, and at a common point (`Q₁ = Q₂ = 0`) the
+    /// difference and the sum of the two are
     ///
     /// ```text
-    /// k₁ (a₁·v)² − k₂ (a₂·v)² = E,
-    /// E = 2 (P₁ v)·e₁ − 2 (P₂ v)·e₂ + |e₁|² − |e₂|² − (r₁² − r₂²).
+    /// (a₁·v)² − (a₂·v)² = E,    E = 2 v·(e₁ − e₂) + g₁ − g₂ − (r₁² − r₂²),
+    /// 2 v·v − (a₁·v)² − (a₂·v)² = r₁² + r₂² − g₁ − g₂ − 2 v·(e₁ + e₂).
     /// ```
     ///
-    /// On cylinder `i`, `|Pᵢ (x − oᵢ)| = rᵢ` and `Pᵢ v = Pᵢ (x − oᵢ) − eᵢ`, so
-    /// `|(Pᵢ v)·eᵢ| ≤ (rᵢ + |eᵢ|) |eᵢ|` and
-    /// `|E| ≤ 2 r₁ |e₁| + 2 r₂ |e₂| + 3 |e₁|² + 3 |e₂|² + |r₁² − r₂²| = E⁺`. The left side
-    /// is `(n₋·v) (n₊·v)` with `n∓ = √k₁ a₁ ∓ √k₂ a₂`, and a product no larger than `E⁺` has a
-    /// factor no larger than `s = √E⁺`: every common point has `|n₋·(x − c)| ≤ s` or
-    /// `|n₊·(x − c)| ≤ s`. `E⁺`, `s` and the normals are enclosed in rounded interval
-    /// arithmetic; the height of each plane over `c` is the interval `[−s, s]`, as a skewed
-    /// plane's is widened by its allowance ([`Radical::widened`]).
+    /// The second keeps every common point near `c`. `(a₁·v)² + (a₂·v)² ≤ λ |v|²` for
+    /// `λ = max(a₁·a₁, a₂·a₂) + |a₁·a₂|` (the largest row sum of the axes' Gram matrix, which
+    /// bounds its largest eigenvalue), so with `μ = 2 − λ` proved positive (axes near parallel
+    /// give none), `μ |v|² ≤ R + 2 ε |v|` for `R ≥ r₁² + r₂² − g₁ − g₂` and `ε ≥ |e₁ + e₂|`:
+    /// `|v| ≤ L = (ε + √(ε² + μ R)) / μ`. Then `|E| ≤ 2 L |e₁ − e₂| + |g₁ − g₂ − (r₁² − r₂²)|
+    /// = E⁺`. The left side of the first is `(n₋·v) (n₊·v)` with `n∓ = a₁ ∓ a₂`, and a product
+    /// no larger than `E⁺` has a factor no larger than `s = √E⁺`: every common point has
+    /// `|n₋·(x − c)| ≤ s` or `|n₊·(x − c)| ≤ s`. `L`, `E⁺`, `s` and the normals are enclosed in
+    /// rounded interval arithmetic, `gᵢ` in its second form (the first cancels two squares of
+    /// the origin's distance); the height of each plane over `c` is the interval `[−s, s]`, as
+    /// a skewed plane's is widened by its allowance ([`Radical::widened`]).
     ///
     /// So the two cylinders meet only where the first meets one of the slabs, and the meeting
     /// in an edge's normal section is among those of the slab's traces with that cylinder:
@@ -502,8 +510,9 @@ impl Radical {
     ///
     /// The slabs are kept only where each is within `tolerance` of its middle plane
     /// (`s ≤ tolerance |n∓|`): cylinders of unequal radii, on axes that pass each other or
-    /// near parallel (`|n₋|` or `|n₊|` small) are not two planes' to that, and
-    /// [`meet`] decides them as before.
+    /// near parallel (`|n₋|` or `|n₊|` small), or with an axis off unit length and its origin
+    /// far from the crossing (`gᵢ` large) are not two planes' to that, and [`meet`] decides
+    /// them as before.
     pub fn crossing_cylinders(a: &Implicit, b: &Implicit, tolerance: f64) -> Option<Vec<Self>> {
         let (
             Implicit::Cone {
@@ -528,27 +537,35 @@ impl Radical {
         }
         let centre = between_lines(oa, aa, ob, ab)?;
         let (va, vb) = (Dv::constant(aa), Dv::constant(ab));
-        let two = Di::constant(2.0);
-        let (ka, kb) = (two - va.dot(va), two - vb.dot(vb));
-        if !(ka.v.is_positive() && kb.v.is_positive()) {
+        // `e = d − a (a·d)` and `g = |e|² + δ (a·d)²` of one cylinder, `d = c − o`
+        let off = |origin: Vec3, axis: Dv, defect: Ivl| {
+            let from = Dv::constant(centre).sub(Dv::constant(origin));
+            let along = from.dot(axis);
+            let across = from.sub(axis.scale(along));
+            let level = across.dot(across).v + defect * along.v.square();
+            (values(across), level)
+        };
+        let (ea, ga) = off(oa, va, norm_defect(aa)?);
+        let (eb, gb) = off(ob, vb, norm_defect(ab)?);
+        let length = |v: I3| (v[0].square() + v[1].square() + v[2].square()).sqrt().hi;
+        let sum = length([ea[0] + eb[0], ea[1] + eb[1], ea[2] + eb[2]]);
+        let difference = length([ea[0] - eb[0], ea[1] - eb[1], ea[2] - eb[2]]);
+        let (ra, rb) = (Ivl::from(ra), Ivl::from(rb));
+        // every common point is within `far` of `c`: `μ |v|² ≤ R + 2 ε |v|`
+        let longest = Ivl::from(va.dot(va).v.hi.max(vb.dot(vb).v.hi));
+        let mu = Ivl::from(2.0) - (longest + Ivl::from(va.dot(vb).v.mag()));
+        let room = (ra.square() + rb.square() - ga - gb).hi.max(0.0);
+        if !(mu.is_positive() && sum.is_finite() && difference.is_finite() && room.is_finite()) {
             return None;
         }
-        // how far `c` (`centre`) is off each axis: from 0 to an upper bound of `|P (c − o)|`
-        let off = |origin: Vec3, axis: Dv| {
-            let from = Dv::constant(centre).sub(Dv::constant(origin));
-            let across = from.sub(axis.scale(from.dot(axis)));
-            let most = across.dot(across).v.hi;
-            (most.is_finite() && most >= 0.0).then(|| Ivl::new(0.0, Ivl::from(most).sqrt().hi))
-        };
-        let (ea, eb) = (off(oa, va)?, off(ob, vb)?);
-        let (ra, rb) = (Ivl::from(ra), Ivl::from(rb));
+        let (eps, room) = (Ivl::from(sum), Ivl::from(room));
+        let far = ((eps + (eps.square() + mu * room).sqrt()) / mu).hi;
+        if !far.is_finite() {
+            return None;
+        }
         let radii = (ra - rb) * (ra + rb);
-        let (twice, thrice) = (Ivl::from(2.0), Ivl::from(3.0));
-        let most = twice * ra * ea
-            + twice * rb * eb
-            + thrice * ea.square()
-            + thrice * eb.square()
-            + Ivl::from(radii.mag());
+        let most = Ivl::from(2.0) * Ivl::from(far) * Ivl::from(difference)
+            + Ivl::from((ga - gb - radii).mag());
         if !(most.hi.is_finite() && most.hi >= 0.0) {
             return None;
         }
@@ -556,7 +573,6 @@ impl Radical {
         if !half.is_finite() {
             return None;
         }
-        let (na, nb) = (va.scale(ka.sqrt()), vb.scale(kb.sqrt()));
         let height = Di {
             v: Ivl::new(-half, half),
             d: Ivl::from(0.0),
@@ -574,7 +590,7 @@ impl Radical {
                 skew: None,
             })
         };
-        Some(vec![plane(na.sub(nb))?, plane(na.add(nb))?])
+        Some(vec![plane(va.sub(vb))?, plane(va.add(vb))?])
     }
 
     /// Whether the two quadrics are proved to cross at an angle wherever they meet on this
