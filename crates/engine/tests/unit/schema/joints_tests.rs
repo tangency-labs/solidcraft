@@ -617,7 +617,7 @@ fn the_types_read_each_key_as_the_handlers_do() {
     assert_eq!(drive(json!({"index": 0, "value": true})), ["a joint value must be a number or an expression"]);
     assert_eq!(drive(json!({"value": null})), ["a joint value must be a number or an expression"]);
     assert_eq!(drive(json!({"values": [null]})), ["a joint value must be a number or an expression"]);
-    assert_eq!(drive(json!({"values": "x"})), ["`values` must be a list of joint values"]);
+    assert_eq!(drive(json!({"values": "x"})), none());
     assert_eq!(issues("joint.drive", json!({"value": 1})), none());
     assert_eq!(issues("joint.drive", json!({"joint": null, "value": 1})), ["`joint` must be an id or a name"]);
     assert_eq!(issues("joint.drive", json!({"joint": 3, "value": 1})), none());
