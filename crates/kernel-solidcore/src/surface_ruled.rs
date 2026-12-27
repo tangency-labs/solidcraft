@@ -32,7 +32,7 @@ use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 
 use crate::body::Body;
 use crate::history::FaceOrigin;
-use crate::surfaces::{Parts, picked_chain, picked_face, sheet_of, spline_curve, spline_surface, uv_line};
+use crate::surfaces::{Parts, nearest_face, picked_rim_chain, sheet_of, spline_curve, spline_surface, uv_line};
 use crate::{KernelError, Result, record};
 
 /// Samples along an edge when classifying its strip.
@@ -250,13 +250,13 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
         RuledMode::Direction(v) => RuledMode::Direction(unit(v, "direction")?),
         m => m,
     };
-    let picked_face = r.face.map(|p| picked_face(body, p)).transpose()?;
+    let picked_face = r.face.map(|p| nearest_face(body, p)).transpose()?;
     if handles.len() > 10_000 || handles.iter().flatten().any(|h| h.len() > 100_000 || h.iter().any(|p| !p.is_finite())) {
         return Err(KernelError::Invalid("a ruled surface's far-curve handles must be finite points, a list per edge".into()));
     }
     let eps = 1e-9 * (1.0 + body.size() + d);
     let rec = body.record();
-    let (chain, closed) = picked_chain(body, at)?;
+    let (chain, closed) = picked_rim_chain(body, at)?;
     let n = chain.len();
     // The faces beside each chain edge: each use's face and whether that face's loop runs the
     // edge the way the chain does.
@@ -1929,7 +1929,7 @@ mod tests {
             let (middle, on_skin) = (at(300.0, radii[1], reach), at(300.0, radii[1], reach / 2.0));
             let edge = [middle];
             // The edge as the skin holds it: one joint, at the middle section.
-            let (chain, _) = picked_chain(&skin, &edge).unwrap();
+            let (chain, _) = picked_rim_chain(&skin, &edge).unwrap();
             let [(e, forward)] = chain.as_slice() else { panic!("one edge: {chain:?}") };
             let own = base_curve(skin.record(), *e, *forward).unwrap();
             assert_eq!(joints(&own), [0.5], "to {reach}: the edge's knots {:?}", own.knots);
