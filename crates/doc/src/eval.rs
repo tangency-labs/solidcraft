@@ -29100,6 +29100,9 @@ fn grown_cut_tools(
                     match validation {
                         kernel::Validation::EachFeature => {
                             if let Err(e) = check_feature_body(&grown) {
+                                if ends_the_offset(&e) {
+                                    return Err(DocError::Kernel(e));
+                                }
                                 return Err(DocError::Invalid(format!(
                                     "the {} mm {style} offset of `{name}` gives an invalid body: {e}",
                                     show_mm(offset),
