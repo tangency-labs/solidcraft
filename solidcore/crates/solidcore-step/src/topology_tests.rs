@@ -6431,8 +6431,8 @@ fn swept_and_offset_surfaces_are_the_files_own() {
 }
 
 /// #33823: a cone whose semi-angle is a rounding error from zero is read as the cylinder it is
-/// within the file's tolerance — the same frame and radius, with STEP's normal — while a cone
-/// whose taper over the face exceeds the tolerance is kept as the cone it is written as.
+/// but for that rounding — the same frame and radius, with STEP's normal — while a cone
+/// whose taper over the face exceeds a rounding is kept as the cone it is written as.
 #[test]
 fn a_cone_rounding_error_from_a_cylinder_reads_as_the_cylinder_it_is() {
     // 3.49e-14 rad (the issue's face): over the 5 mm of height the radial taper is 1.7e-13 mm.
