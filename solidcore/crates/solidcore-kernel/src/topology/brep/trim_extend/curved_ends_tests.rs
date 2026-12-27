@@ -32,7 +32,7 @@ impl On {
     }
 
     /// [`Self::curve`] through one more than `steps` points, for a longer path.
-    fn through(&self, steps: i32, path: impl Fn(f64) -> [f64; 2]) -> Curve {
+    pub(super) fn through(&self, steps: i32, path: impl Fn(f64) -> [f64; 2]) -> Curve {
         let point = |t: f64| {
             let [s, h] = path(t);
             (self.at)(s, h)

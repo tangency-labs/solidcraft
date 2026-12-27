@@ -1269,6 +1269,48 @@ fn a_side_met_at_its_middle_moves_with_the_surface_beside_one_moved_all_along() 
     assert!((a - area_to(top, 0.0)).abs() < 1e-5, "{a}");
 }
 
+/// The half cylinder of radius 20 about z cut at a slant, z = 20 - y / 2: its top goes up the
+/// rulings, by the distance along each, also past the 40 its offset folds at. The strip added is
+/// 20 pi by that distance, and the corners stay on the straight sides, which are the box's own.
+#[test]
+fn a_slanted_top_goes_up_the_rulings() {
+    let mut k = Kernel::default();
+    let half = 10.0 * PI;
+    let on = On {
+        name: "cylinder",
+        surface: cylinder_part(&k, Extent2d::from_bounds(0.0, 0.0, 180.0, 30.0)),
+        at: Box::new(|s, h| {
+            let (sin, cos) = det::sin_cos(0.5 * PI + s / 20.0);
+            Point3::new(20.0 * cos, 20.0 * sin, h)
+        }),
+        strip: Box::new(|d| d),
+    };
+    let top = |s: f64| 20.0 - 10.0 * det::cos(s / 20.0);
+    let outline = vec![
+        on.through(128, |t| [half * (2.0 * t - 1.0), 0.0]),
+        on.line([half, 0.0], [half, 20.0]),
+        on.through(128, |t| {
+            let s = half * (1.0 - 2.0 * t);
+            [s, top(s)]
+        }),
+        on.line([-half, 20.0], [-half, 0.0]),
+    ];
+    let (mut b, f) = on.face(&mut k, outline);
+    let was = area(&k, &mut b, f);
+    for d in [5.0, 30.0, 50.0] {
+        let AtMiddle { mut trim, uniform } = at_middle(&mut k, &on, (&b, f), [0.0, 10.0], d);
+        assert!(!uniform, "{d}");
+        assert_eq!(
+            (trim.brep.edge_list().len(), trim.added.len()),
+            (4, 0),
+            "{d}"
+        );
+        on.assert_corners(&trim.brep, &[[-half, 20.0 + d], [half, 20.0 + d]]);
+        let gain = area(&k, &mut trim.brep, trim.face) - was;
+        assert!((gain - 2.0 * half * d).abs() < 1e-4, "{d}: {gain}");
+    }
+}
+
 /// The torus of [`tube`] over -40 to 50 degrees of its tube, the meridian at 90 degrees round z
 /// moved out all along, then one or both of the circles beside it, which lie on the box's sides, at
 /// the middle: round the tube that is all along them too.
