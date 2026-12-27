@@ -399,8 +399,10 @@ fn extend_offset_candidate(
             }
             Ok((curve.clone(), ivl))
         }
+        // The NURBS interval can be scaled to arc length. Only the STEP interval
+        // measures the sweep in degrees, even for a partial arc longer than 360 mm.
         CurveKind::Ellipse(ell)
-            if ell.is_circle_class() && ivl.length() < 360.0 - EFF_ZERO_SQRT =>
+            if ell.is_circle_class() && ell.step_interval().length() < 360.0 - EFF_ZERO_SQRT =>
         {
             let full = Curve::from(Ellipse::new_circle(
                 k,
@@ -416,6 +418,76 @@ fn extend_offset_candidate(
         }
         _ => Ok((curve.clone(), ivl)),
     }
+}
+
+/// Keep a free circular rail's own knots when its arc already spans the cuts at
+/// both ends. Trimming a replacement circle builds a new parameterisation, which
+/// changes how a subsequent thicken pairs the two rims of a ruled wall.
+///
+/// A plane may cut a long arc twice. Only the crossing nearest this end counts.
+/// Where a neighbour is curved or has collapsed, leave the full support available
+/// to the corner solver.
+fn arc_reaches_neighbours(
+    k: &Kernel,
+    brep: &Brep,
+    plan: &SheetPlan,
+    sheet: &PreparedSheet,
+    ends: (VertexId, VertexId),
+    rail: &edges::OffsetEdgeCurve,
+    tol: f64,
+) -> Result<bool> {
+    use solidcore_kernel::geom::geom_utility::p2::{circle_plane_intersect, CurveIntersection};
+
+    let CurveKind::Ellipse(arc) = rail.curve.kind() else {
+        return Ok(false);
+    };
+    // Only arcs whose parameter length already kept them on the untouched path
+    // before the sweep-angle fix need to preserve their original knots here;
+    // shorter arcs keep their existing rebuild so ruled thicken walls stay
+    // paired identically to before.
+    if !arc.is_circle_class()
+        || arc.step_interval().length() >= 360.0 - EFF_ZERO_SQRT
+        || rail.interval.length() < 360.0 - EFF_ZERO_SQRT
+    {
+        return Ok(false);
+    }
+    let frame = arc.position();
+    for (v, t) in [(ends.0, rail.interval.min()), (ends.1, rail.interval.max())] {
+        let end = rail.curve.evaluate_point(k, t)?;
+        for face in vertex::faces(brep, v)? {
+            if face == sheet.source_face {
+                continue;
+            }
+            let Some((p, n)) = plan
+                .by_face
+                .get(&(face, sheet.side))
+                .and_then(|id| plan.sheets.get(id.0))
+                .and_then(sheets::sheet_plane)
+            else {
+                return Ok(false);
+            };
+            if (end - p).dot(n).abs() <= tol {
+                continue;
+            }
+            let cuts =
+                circle_plane_intersect(tol, arc.radius_x, frame.origin(), frame.z_axis(), p, n)?;
+            let CurveIntersection::Points(points) = cuts else {
+                continue;
+            };
+            let Some(cut) = points
+                .into_iter()
+                .min_by(|a, b| a.distance(end).total_cmp(&b.distance(end)))
+            else {
+                return Ok(false);
+            };
+            let (_, _, gap) =
+                edges::closest_param_on_curve(k, &rail.curve, rail.interval, cut, tol)?;
+            if gap > tol {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// A step wall's rail, `curve` over `ivl`, reaching `reach` past each end so it reaches the
@@ -1113,17 +1185,24 @@ pub(crate) fn assemble_raw_offset_surface(
                     .max(sheet_bot.extension_margin)
                     .max(tol * 100.0)
                     * 4.0;
-                let (rail_a_curve, rail_a_ivl) =
-                    extend_step_rail(k, &off_top.curve, off_top.interval, step_reach, tol)?;
-                let (rail_b_curve, rail_b_ivl) =
-                    extend_step_rail(k, &off_bot.curve, off_bot.interval, step_reach, tol)?;
+                let (vs, ve) = edgeuse_vertices(brep, eu_a)?;
+                let free_rail = |off: edges::OffsetEdgeCurve, sheet: &PreparedSheet| {
+                    if arc_reaches_neighbours(k, brep, &plan, sheet, (vs, ve), &off, tol)? {
+                        Ok((off.curve, off.interval))
+                    } else {
+                        extend_step_rail(k, &off.curve, off.interval, step_reach, tol)
+                    }
+                };
+                let rail_a_tol = off_top.tolerance;
+                let rail_b_tol = off_bot.tolerance;
+                let (rail_a_curve, rail_a_ivl) = free_rail(off_top, &sheet_a)?;
+                let (rail_b_curve, rail_b_ivl) = free_rail(off_bot, &sheet_bot)?;
 
                 let rail_top_id = MitreEdgeId(next_edge_idx);
                 next_edge_idx += 1;
                 let rail_bot_id = MitreEdgeId(next_edge_idx);
                 next_edge_idx += 1;
 
-                let (vs, ve) = edgeuse_vertices(brep, eu_a)?;
                 let cvs = uf_find(&mut spine.ufs, SheetSide::Forward, vs);
                 let cve = uf_find(&mut spine.ufs, SheetSide::Forward, ve);
                 let bot_cvs = uf_find(&mut spine.ufs, SheetSide::Reversed, vs);
@@ -1181,11 +1260,11 @@ pub(crate) fn assemble_raw_offset_surface(
                     rail_a_curve,
                     rail_a_ivl,
                     rail_a_mid,
-                    rail_a_tol: off_top.tolerance,
+                    rail_a_tol,
                     rail_b_curve,
                     rail_b_ivl,
                     rail_b_mid,
-                    rail_b_tol: off_bot.tolerance,
+                    rail_b_tol,
                     va_start_key: top_s_key,
                     va_end_key: top_e_key,
                     vb_start_key: bot_s_key,
@@ -2252,4 +2331,43 @@ pub(crate) fn assemble_raw_offset_surface(
             .map(|((face, side), (kind, operation))| (face, side, kind, operation))
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circular_rails_extend_by_sweep_independent_of_parameter_scale() {
+        let k = Kernel::default();
+        let rail = |sweep, span| {
+            let circle = Ellipse::new_circle(
+                &k,
+                Point3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, sweep),
+                80.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap();
+            let mut arc = Curve::from(circle);
+            let ivl = Extent1d::from_min_max(0.0, span);
+            arc.edit_parameterization(&k, &ivl).unwrap();
+            extend_step_rail(&k, &arc, ivl, 4.0, 1e-6).unwrap()
+        };
+
+        // The crossing with the end plane y = -0.5 is just before the arc's start.
+        let crossing = Point3::new((80.0_f64 * 80.0 - 0.25).sqrt(), -0.5, 0.0);
+        for span in [1.0, 360.0, 120.0 * PI] {
+            let (curve, ivl) = rail(270.0, span);
+            let (_, _, gap) =
+                edges::closest_param_on_curve(&k, &curve, ivl, crossing, 1e-6).unwrap();
+            assert!(gap < 1e-6, "span {span}: gap {gap}");
+        }
+
+        // A full circle already reaches every crossing and keeps its parametrisation.
+        let (_, ivl) = rail(360.0, 42.0);
+        assert_eq!(ivl.length(), 42.0);
+    }
 }

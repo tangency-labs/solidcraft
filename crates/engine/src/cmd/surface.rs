@@ -6052,6 +6052,138 @@ mod tests {
         assert!(!help.contains("fitted face may stray") && !help.contains("other faces are fitted"), "{help}");
     }
 
+    /// The two raised ends of the open ring meet the top along radial mitres (#41742).
+    #[test]
+    fn offset_open_ring_sector_joins_the_top_and_both_ends() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let outer = [-1.4695761589768237e-14, -80.0];
+        let inner = [-3.673940397442059e-15, -20.0];
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [80, 0], "end": outer, "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [outer, inner]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "end": inner, "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 0], [80, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "A"}));
+        run(&mut s, "face.delete", json!({"body": "A", "faces": [[-14.14213562373095, 14.142135623730951, 20]], "heal": false}));
+        let faces = [[-35.355339059, 35.355339059, 40.0], [50.0, 0.0, 20.0], [-0.0, -50.0, 20.0]];
+        run(&mut s, "surface.offset", json!({"body": "A", "faces": faces, "distance": 0.5, "body_name": "B"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+        let state = s.world_state().unwrap();
+        let sheet = &state.body("B").unwrap().body;
+        assert!(sheet.is_surface());
+        assert_eq!((sheet.shell_count(), sheet.face_count()), (1, 3));
+        assert_eq!(format!("{:.2}", area(&s, "B")), "19057.17");
+        assert_eq!(format!("{:.4}", area(&s, "B")), "19057.1685");
+    }
+
+    fn ring_sector(inner: f64, outer: f64, h: f64, degrees: f64, rotation: f64, variant: &str) -> (Session, impl Fn(f64, f64, f64) -> [f64; 3]) {
+        let center = if rotation == 0.0 { [0.0, 0.0] } else { [57.0, -102.0] };
+        let xy = move |r: f64, t: f64| {
+            let (sin, cos) = (rotation + t).to_radians().det_sin_cos();
+            [center[0] + r * cos, center[1] + r * sin]
+        };
+        let at = move |r, t, z| {
+            let [x, y] = xy(r, t);
+            [x, y, z]
+        };
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        for radius in [outer, inner] {
+            let arc = json!({"center": center, "start": xy(radius, 0.0), "end": xy(radius, degrees), "clockwise": false});
+            run(&mut s, "sketch.arc.center_point", arc);
+        }
+        run(&mut s, "sketch.line", json!({"points": [xy(outer, degrees), xy(inner, degrees)]}));
+        run(&mut s, "sketch.line", json!({"points": [xy(inner, 0.0), xy(outer, 0.0)]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": h, "body_name": "A"}));
+        let wall = |r| at(r, degrees * 0.5, h * 0.5);
+        let remove = match variant {
+            "top_and_ends" => vec![at((inner + outer) * 0.5, degrees * 0.5, 0.0), wall(inner), wall(outer)],
+            "both" => vec![wall(inner), wall(outer)],
+            "outer" => vec![wall(outer)],
+            _ => vec![wall(inner)],
+        };
+        run(&mut s, "face.delete", json!({"body": "A", "faces": remove, "heal": false}));
+        (s, at)
+    }
+
+    #[test]
+    fn thicken_open_ring_sector_keeps_the_inward_trim() {
+        for (inner, outer, h, degrees, thickness, expected) in
+            [(150.0, 300.0, 60.0, 250.0, -1.0, 164_962.0088), (20.0, 80.0, 40.0, 240.0, -1.0, 17_246.216), (30.0, 60.0, 30.0, 255.0, -1.2, 9_283.272)]
+        {
+            let (mut s, _) = ring_sector(inner, outer, h, degrees, 0.0, "top_and_ends");
+            run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": thickness, "body_name": "T"}));
+            let state = s.world_state().unwrap();
+            let solid = &state.body("T").unwrap().body;
+            assert!(!solid.is_surface() && solidcraft_kernel::validity(solid).ok(), "{inner}/{outer}/{h} {degrees}° t={thickness}");
+            assert_eq!(solid.shell_count(), 1);
+            assert!(s.model.results.last().unwrap().warning.is_none());
+            let actual = volume(&s, "T");
+            assert!((actual - expected).abs() < 1e-6 * expected, "{inner}/{outer}/{h} {degrees}° t={thickness}: {actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn thicken_open_ring_sector_never_returns_a_short_wall() {
+        for thickness in [-2.0, -0.8] {
+            let (mut s, _) = ring_sector(150.0, 280.0, 50.0, 240.0, 0.0, "top_and_ends");
+            let result = s.execute("surface.thicken", &json!({"bodies": ["A"], "thickness": thickness, "body_name": "T"}));
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("not a closed solid"), "{thickness}: {error}");
+            assert!(s.world_state().unwrap().body("T").is_none());
+        }
+    }
+
+    #[test]
+    fn offset_ring_sectors_with_free_corners() {
+        let angles = [90.0, 180.0, 210.0, 240.0, 270.0, 300.0, 330.0, 350.0];
+        let sweep = angles.into_iter().flat_map(|angle| [0.5, -0.5, 1.0, 2.0, 5.0].map(|d| (20.0, 80.0, 40.0, angle, d, 0.0, "inner")));
+        for (inner, outer, h, degrees, d, rotation, variant) in sweep.chain([
+            (40.0, 80.0, 50.0, 270.0, 1.0, 0.0, "inner"),
+            (40.0, 80.0, 50.0, 270.0, -1.0, 0.0, "inner"),
+            (20.0, 40.0, 25.0, 284.0, 1.0, 0.0, "inner"),
+            (20.0, 60.0, 25.0, 284.0, 1.0, 0.0, "inner"),
+            (20.0, 80.0, 40.0, 284.0, 1.0, 0.0, "inner"),
+            (20.0, 80.0, 40.0, 270.0, 0.5, 37.0, "inner"),
+            (20.0, 80.0, 40.0, 270.0, 0.5, 90.0, "inner"),
+            (20.0, 80.0, 40.0, 270.0, 0.5, 180.0, "inner"),
+            (20.0, 80.0, 40.0, 270.0, 0.5, 0.0, "outer"),
+            (20.0, 80.0, 40.0, 270.0, 0.5, 0.0, "both"),
+            (20.0, 80.0, 40.0, 270.0, 0.5, 0.0, "one"),
+            (20.0, 80.0, 40.0, 270.0, 0.5, 0.0, "bottom"),
+        ]) {
+            let (mut s, at) = ring_sector(inner, outer, h, degrees, rotation, variant);
+            let r = (inner + outer) * 0.5;
+            let z = if variant == "bottom" { 0.0 } else { h };
+            let mut faces = vec![at(r, degrees * 0.5, z), at(r, 0.0, h * 0.5)];
+            if variant != "one" {
+                faces.push(at(r, degrees, h * 0.5));
+            }
+            let case = format!("{inner}/{outer} {degrees} d={d} turn={rotation} {variant}");
+            run(&mut s, "surface.offset", json!({"body": "A", "faces": faces, "distance": d, "body_name": "B"}));
+            let state = s.world_state().unwrap();
+            let body = &state.body("B").unwrap().body;
+            assert!(body.is_surface() && body.face_count() == faces.len(), "{case}");
+            // When the ends meet across the gap at the inner rim, joining would cross the faces.
+            if degrees > 180.0 && d >= inner * (0.5 * degrees).to_radians().det_sin() {
+                assert_eq!(body.shell_count(), 3, "{case}");
+                assert!(s.model.results.last().unwrap().warning.is_some(), "{case}");
+                continue;
+            }
+            assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{case}: {:?}", s.model.results);
+            assert_eq!(body.shell_count(), 1, "{case}");
+            // Integrate the width between the two circular rims from 0 to d, once per picked end.
+            let strip = |x: f64| 0.5 * (d * (x * x - d * d).sqrt() + x * x * (d / x).det_asin());
+            let cap = degrees.to_radians() * 0.5 * (outer * outer - inner * inner);
+            let end = (outer - inner) * (h + d) + strip(outer) - strip(inner);
+            let expected = cap + if variant == "one" { end } else { 2.0 * end };
+            let actual = area(&s, "B");
+            assert!((actual - expected).abs() < 1e-6, "{case}: {actual} vs {expected}");
+        }
+    }
+
     /// #32859: far from the origin, at (100000, -200000, 50000), the skin of a half ball offset
     /// builds and passes the check, as it does at the origin. The issue's script: a half ball of
     /// radius 0.2 offset by 0.03 and stitched with the flat ring between the two is one closed
