@@ -18,7 +18,9 @@ use super::{making, parse, Curve};
 use crate::body::{finish_closed, Body, Expect};
 use crate::error::status;
 use crate::{Error, Result};
-pub use solidcore::sweep::loft_rails::{shared_rail_planes, Tolerance};
+pub use solidcore::sweep::loft_rails::{
+    polyline_contacts, shared_rail_planes, GuideSection, RailContact, RailMatch, Tolerance,
+};
 
 /// How guide rails size a station (the kernel's [`KernelRailFit`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -25,7 +25,7 @@
 //! those of an arc or a spline against it (#12512); a station's control points then go straight
 //! between the sections' and its weights with them, so the weights need not agree either.
 
-use solidcore_ops::sweep::railed::LoftFold;
+use solidcore_ops::sweep::railed::{GuideSection, LoftFold, RailContact, RailMatch, polyline_contacts};
 use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::bspline::{CurveN, HPoint};
 use solidcraft_geom::prelude::*;
@@ -746,15 +746,15 @@ pub(crate) fn section_normals(sections: &[Section], direction: impl Fn(f64) -> O
 }
 
 /// Orient the rail toward the first outline, then check that it meets every section in order.
-/// It meets every section but the last at the first crossing after the section before, and the
-/// last at the first crossing walking back from the end. Thus a rail may run on past either end.
+/// For distinct planes walk forward to each crossing and back to the last. Without a
+/// distinct plane, match contacts on consecutive wires together. Both allow overhangs.
 ///
 /// A closed rail (curves that close into a ring, #17580) has no ends to run past: walking back
 /// from its end would go round the other way, and the loft would follow the ring the long way
 /// from one section to the next. It is opened where it first leaves the first section's plane at
-/// a point of its curves ([`opened`]), and it meets every section, the last too, at the first
-/// crossing after the section before: the ring is followed the way it runs from there (the other
-/// way when that misses a section, as for any rail).
+/// a point of its curves ([`opened`]). For distinct planes take the first crossing after the
+/// previous section, including for the last section. When matching wires directly, both ends
+/// of the opened ring meet the first section. Take the shorter route through the sections.
 fn rail(pts: &[Vec3], sections: &[Section], tol: f64, which: usize, given: &dyn Fn(usize) -> usize) -> Result<Rail> {
     let not_reached = |i: usize| {
         KernelError::Invalid(format!(
@@ -775,6 +775,8 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64, which: usize, given: &dyn 
     };
     let (first, second) = if endpoint_distance(&reversed) < endpoint_distance(&pts) { (&reversed, &pts) } else { (&pts, &reversed) };
     let validate = |points: &[Vec3]| -> Result<Vec<Anchor>> {
+        let mut contacts = Vec::new();
+        let direct = sections.iter().any(|s| s.plane.is_none());
         let mut cursor = (0usize, 0.0f64);
         let mut anchors = Vec::with_capacity(sections.len());
         for (i, section) in sections.iter().enumerate() {
@@ -800,23 +802,30 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64, which: usize, given: &dyn 
                             given(i)
                         )));
                     }
-                    anchors.push(Anchor { g, on, nudge: on - hit, at });
-                }
-                None => {
-                    let (hit, at, g, on) = if i + 1 == sections.len() && !closed {
-                        let back: Vec<Vec3> = points.iter().rev().copied().collect();
-                        let (hit, (k, u), g, on) = rail_curve_hit(&back, &section.curves, (0, 0.0), tol).ok_or_else(|| not_reached(i))?;
-                        let at = (points.len().saturating_sub(2).saturating_sub(k), 1.0 - u);
-                        if at < cursor {
-                            return Err(not_reached(i));
-                        }
-                        (hit, at, g, on)
+                    if direct {
+                        contacts.push(GuideSection::Crossing(RailContact { g, on: on.into(), hit: hit.into(), at }));
                     } else {
-                        rail_curve_hit(points, &section.curves, cursor, tol).ok_or_else(|| not_reached(i))?
-                    };
-                    cursor = at;
-                    anchors.push(Anchor { g, on, nudge: on - hit, at });
+                        anchors.push(Anchor { g, on, nudge: on - hit, at });
+                    }
                 }
+                None => contacts.push(GuideSection::Wire(section.curves.iter().map(loft_curve).collect())),
+            }
+        }
+        if direct {
+            let guide: Vec<_> = points.iter().copied().map(Into::into).collect();
+            let matched = match polyline_contacts(&guide, &contacts, tol).map_err(|e| KernelError::Invalid(format!("guide rail {which}: {e}")))? {
+                RailMatch::Missed(i) => return Err(not_reached(i)),
+                RailMatch::Contacts(matched) => matched,
+            };
+            let mut cursor = (0, 0.0);
+            for (i, contact) in matched.into_iter().enumerate() {
+                let at = contact.at;
+                if at < cursor {
+                    return Err(not_reached(i));
+                }
+                cursor = at;
+                let on = Vec3::from(contact.on);
+                anchors.push(Anchor { g: contact.g, on, nudge: on - Vec3::from(contact.hit), at });
             }
         }
         Ok(anchors)
@@ -872,112 +881,6 @@ pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) ->
         .collect()
 }
 
-/// Where a rail polyline first passes within `tol` of a 3D section's curves at or after `from`:
-/// the refined point on the rail, its `(segment, fraction)` cursor, the section wire parameter
-/// `g`, and the closest point on the section.
-fn rail_curve_hit(rail: &[Vec3], curves: &[CurveN<4>], from: (usize, f64), tol: f64) -> Option<(Vec3, (usize, f64), f64, Vec3)> {
-    const SEC_SAMPLES: usize = 128;
-    let mut aabb = solidcraft_geom::Aabb3::EMPTY;
-    let mut polys: Vec<Vec<Vec3>> = Vec::with_capacity(curves.len());
-    let mut max_step = 0.0f64;
-    for c in curves {
-        for p in points(c).0 {
-            aabb.add(p);
-        }
-        let pts: Vec<Vec3> = (0..=SEC_SAMPLES).filter_map(|j| point_at(c, j as f64 / SEC_SAMPLES as f64)).collect();
-        for w in pts.windows(2) {
-            max_step = max_step.max(w[0].dist(w[1]));
-        }
-        polys.push(pts);
-    }
-    let pad = tol + max_step;
-    let padded = aabb.inflated(pad);
-    let (k0, u0) = from;
-    let mut best: Option<(Vec3, (usize, f64), f64, Vec3, f64)> = None;
-    let ratio = 0.5 * (5f64.sqrt() - 1.0);
-    for k in k0..rail.len().saturating_sub(1) {
-        if k == k0 && u0 >= 1.0 - 1e-12 && k + 1 < rail.len().saturating_sub(1) {
-            continue;
-        }
-        let (a_full, b) = (*rail.get(k)?, *rail.get(k + 1)?);
-        let base = if k == k0 { u0 } else { 0.0 };
-        let a = if k == k0 { a_full.lerp(b, u0) } else { a_full };
-        let mut seg_box = solidcraft_geom::Aabb3::EMPTY;
-        seg_box.add(a);
-        seg_box.add(b);
-        let overlaps = seg_box.max.x >= padded.min.x
-            && seg_box.min.x <= padded.max.x
-            && seg_box.max.y >= padded.min.y
-            && seg_box.min.y <= padded.max.y
-            && seg_box.max.z >= padded.min.z
-            && seg_box.min.z <= padded.max.z;
-        if !overlaps {
-            if best.is_some() {
-                break;
-            }
-            continue;
-        }
-        let mut approx: Option<(f64, f64)> = None;
-        for poly in &polys {
-            for w in poly.windows(2) {
-                let Ok((s, d)) = solidcore_ops::sweep::railed::segment_segment_closest(a.into(), b.into(), w[0].into(), w[1].into()) else {
-                    continue;
-                };
-                if approx.is_none_or(|(_, bd)| d < bd) {
-                    approx = Some((s, d));
-                }
-            }
-        }
-        let Some((s0, d_approx)) = approx else { continue };
-        if d_approx > pad {
-            if best.is_some() {
-                break;
-            }
-            continue;
-        }
-        let seg_len = a.dist(b);
-        let half = if seg_len > 1e-12 { (2.0 * pad / seg_len).clamp(0.05, 1.0) } else { 1.0 };
-        let (mut lo, mut hi) = ((s0 - half).max(0.0), (s0 + half).min(1.0));
-        let eval = |s: f64| nearest_on(curves, a.lerp(b, s));
-        for _ in 0..48 {
-            let (x, y) = (hi - ratio * (hi - lo), lo + ratio * (hi - lo));
-            let dx = eval(x).map_or(f64::INFINITY, |(_, _, d)| d);
-            let dy = eval(y).map_or(f64::INFINITY, |(_, _, d)| d);
-            if dx < dy {
-                hi = y;
-            } else {
-                lo = x;
-            }
-        }
-        let mut s_best = 0.5 * (lo + hi);
-        let mut hit_info = eval(s_best)?;
-        for cand in [0.0, 1.0, s0] {
-            if let Some(info) = eval(cand)
-                && info.2 < hit_info.2
-            {
-                s_best = cand;
-                hit_info = info;
-            }
-        }
-        let (g, on, d) = hit_info;
-        if d <= tol {
-            let hit = a.lerp(b, s_best);
-            let at = (k, base + (1.0 - base) * s_best);
-            if best.as_ref().is_none_or(|prev| d < prev.4) {
-                best = Some((hit, at, g, on, d));
-            } else {
-                break;
-            }
-            if s_best < 1.0 - 1e-6 {
-                break;
-            }
-        } else if best.is_some() {
-            break;
-        }
-    }
-    best.map(|(hit, at, g, on, _)| (hit, at, g, on))
-}
-
 /// The closed rail `ring` (its last point its first) opened where it first leaves `section`'s
 /// plane at a point of its curves (within `tol`): where it crosses the plane, or where a run of
 /// it along the plane (an edge of the section drawn into the rail) ends (the kernel's
@@ -996,8 +899,11 @@ fn opened(ring: &[Vec3], section: Option<&Section>, tol: f64) -> Option<Vec<Vec3
                 .find(|(_, p)| nearest_on(&section.curves, *p).is_some_and(|(_, _, d)| d <= tol))?
         }
         None => {
-            let (hit, (k, _), ..) = rail_curve_hit(ring, &section.curves, (0, 0.0), tol)?;
-            (k, hit)
+            let points: Vec<_> = ring.iter().copied().map(Into::into).collect();
+            let wire = GuideSection::Wire(section.curves.iter().map(loft_curve).collect());
+            let RailMatch::Contacts(hits) = polyline_contacts(&points, &[wire], tol).ok()? else { return None };
+            let contact = *hits.first()?;
+            (contact.at.0, contact.hit.into())
         }
     };
     // From that point on to the end of the ring, which is its start, and on to the point again.

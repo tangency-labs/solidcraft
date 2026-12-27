@@ -11273,6 +11273,84 @@ fn surface_loft_between_coplanar_sketch_arcs_along_two_rails() {
     assert!(rel(area, 400.0) < 1e-8, "{area}");
 }
 
+#[test]
+fn surface_loft_rail_ends_at_the_tip_even_when_it_crosses_another_leg() {
+    for space in [false, true] {
+        for gap in [0.0, 0.001, 0.00001] {
+            for count in 1..=3 {
+                let mut s = Session::default();
+                for (name, x, y) in [("A", 0, 0), ("B", -1, 15)] {
+                    if space {
+                        run(&mut s, "sketch.create3d", json!({"name": name}));
+                        run(&mut s, "sketch.line3d", json!({"points": [[x, y + 10, 0], [x, y, 0], [x + 10, y, 0]]}));
+                    } else {
+                        run(&mut s, "sketch.create", json!({"name": name, "plane": "XY"}));
+                        run(&mut s, "sketch.line", json!({"points": [[x, y + 10], [x, y], [x + 10, y]], "ids": ["w1", "w2"]}));
+                    }
+                    run(&mut s, "sketch.finish", json!({}));
+                }
+                run(&mut s, "sketch.create3d", json!({"name": "R"}));
+                let mut rails = Vec::new();
+                for (x, y) in [(gap, 10), (10.0 + gap, 0), (gap, 0)].into_iter().take(count) {
+                    let line = run(&mut s, "sketch.line3d", json!({"points": [[x, y, 0], [x - 1.0, y + 15, 0]]}));
+                    rails.push(json!({"sketch": "R", "curves": line["curves"]}));
+                }
+                run(&mut s, "sketch.finish", json!({}));
+                let sections = json!([{"sketch": "A", "curves": ["w1", "w2"]}, {"sketch": "B", "curves": ["w1", "w2"]}]);
+                run(&mut s, "surface.loft", json!({"sections": sections, "rails": rails, "body_name": "L"}));
+                // Each leg sweeps a parallelogram, 10 × 1 upright and 10 × 15 across.
+                let area = measure(&mut s)["bodies"][0]["area_mm2"].as_f64().unwrap();
+                assert!((area - 160.0).abs() < 1e-6, "space={space} gap={gap} rails={count} area={area}");
+            }
+        }
+    }
+}
+
+#[test]
+fn surface_loft_symmetric_closed_3d_rails_keep_forward_route() {
+    for (r, expected) in [(2.5_f64, 125.1384), (8.0, 452.8233), (12.5, 816.9818), (18.0, 1409.1873), (30.0, 3319.1411)] {
+        let mut s = Session::default();
+        let mut sections = Vec::new();
+        for (name, z) in [("S0", 0.0), ("S1", 2.0 * r)] {
+            run(&mut s, "sketch.create3d", json!({"name": name}));
+            let c = run(&mut s, "sketch.line3d", json!({"points": [[0.0, 0.0, z], [20.0, 0.0, z]]}))["curves"].clone();
+            run(&mut s, "sketch.finish", json!({}));
+            sections.push(json!({"sketch": name, "curves": c}));
+        }
+        run(&mut s, "sketch.create3d", json!({"name": "R"}));
+        let a0 =
+            run(&mut s, "sketch.arc3d", json!({"start": [0.0, 0.0, 0.0], "through": [0.0, r, r], "end": [0.0, 0.0, 2.0 * r]}))["curves"][0].clone();
+        let a1 =
+            run(&mut s, "sketch.arc3d", json!({"start": [0.0, 0.0, 2.0 * r], "through": [0.0, -r, r], "end": [0.0, 0.0, 0.0]}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.loft", json!({"sections": sections, "rails": [{"sketch": "R", "curves": [a0, a1]}], "body_name": "L"}));
+        let area = measure(&mut s)["bodies"][0]["area_mm2"].as_f64().unwrap();
+        assert!((area - expected).abs() < 1e-3, "r={r} area={area} expected={expected}");
+    }
+
+    for (h, x, expected) in [(21.0_f64, 9.0_f64, 516.5790), (27.0, 15.0, 794.3473), (40.0, 9.0, 933.3260)] {
+        let mut s = Session::default();
+        let mut sections = Vec::new();
+        for (name, z) in [("S0", 0.0), ("S1", h)] {
+            run(&mut s, "sketch.create3d", json!({"name": name}));
+            let c = run(&mut s, "sketch.line3d", json!({"points": [[0.0, 0.0, z], [20.0, 0.0, z]]}))["curves"].clone();
+            run(&mut s, "sketch.finish", json!({}));
+            sections.push(json!({"sketch": name, "curves": c}));
+        }
+        run(&mut s, "sketch.create3d", json!({"name": "R"}));
+        let curves = run(
+            &mut s,
+            "sketch.line3d",
+            json!({"points": [[0.0, 0.0, 0.0], [0.0, x, 7.0], [0.0, 0.0, h], [0.0, -x, 7.0], [0.0, 0.0, 0.0]]}),
+        )["curves"]
+            .clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.loft", json!({"sections": sections, "rails": [{"sketch": "R", "curves": curves}], "body_name": "L"}));
+        let area = measure(&mut s)["bodies"][0]["area_mm2"].as_f64().unwrap();
+        assert!((area - expected).abs() < 1e-3, "h={h} x={x} area={area} expected={expected}");
+    }
+}
+
 /// #38029: a line at z = 0 and the same line moved by -10 in x at z = 4, lofted as a surface along
 /// an arc between their ends. The sheet stays between the two, as before; with its stations turned
 /// about z it reached down to z = -1.13. The line at each height, sized and turned about its middle
