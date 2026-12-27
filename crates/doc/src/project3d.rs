@@ -552,7 +552,14 @@ pub(crate) fn spun_outline(body: &crate::ModelBody, origin: Vec3, dir: Vec3, pla
         // Keep the sketch fitting tolerance, scaled by the body's own size.
         let tolerance = body.body.exact_bounds()?.diagonal().max(1e-9) * 2e-3;
         for points in runs {
-            crate::project::fit_chain(&points, Some(tolerance), &mut out);
+            if let [a, b] = points.as_slice()
+                && !body.body.is_mesh()
+                && a != b
+            {
+                out.push(solidcraft_sketch::LinkGeom::Line(*a, *b));
+            } else {
+                crate::project::fit_chain(&points, Some(tolerance), &mut out);
+            }
         }
     }
     Ok(out)

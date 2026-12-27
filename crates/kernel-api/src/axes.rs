@@ -84,8 +84,8 @@ pub struct AxisSpread {
 /// ([`crate::OpKind::Query`]).
 pub trait SurfaceAxes: Backend {
     /// The body's outer radius at stations along `origin + t * direction`, laid into
-    /// `plane`. Separate runs have an empty axial interval between them. B-rep bodies
-    /// use their exact sections. Mesh bodies use their own facets.
+    /// `plane`. B-rep bodies use trimmed sections and keep shoulders in their own
+    /// two-point runs. Mesh bodies use their own facets.
     fn spun_profile(&self, body: &Self::Form, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Vec<Vec<Vec2>>, Self::Error>;
 
     /// The section of face `face` by `plane` when its surface is one of revolution the record

@@ -380,8 +380,9 @@ pub struct PlanarSection {
 /// ranges of the faces add stations at shoulders. At a shared station only the faces that
 /// continue into the adjoining interval contribute to that interval's endpoint.
 ///
-/// Returns runs of `[height, radius]` separated by empty sections. The body's frame may
-/// change, so the caller supplies a disposable copy.
+/// Returns runs of `[height, radius]` separated by empty sections. A jump in radius at
+/// one height has its own two-point run. The body's frame may change, so the caller
+/// supplies a disposable copy.
 ///
 /// # Errors
 /// A bad axis, or a failure of the transform, bounds, section or distance query.
@@ -413,14 +414,21 @@ pub fn radial_profile(
     }
 
     let mut spans = Vec::new();
+    let mut flats = Vec::new();
     let mut levels = Vec::new();
     for face in brep1::faces(b, None)? {
         k.check_cancelled(OP)?;
         let bounds = crate::query::api_queries::face_bounding_box(k, b, face, true)?;
         let (lo, hi) = (bounds.min().z, bounds.max().z);
-        if lo < hi && lo.is_finite() && hi.is_finite() {
+        if !lo.is_finite() || !hi.is_finite() {
+            continue;
+        }
+        if lo < hi {
             spans.push((face, lo, hi));
             levels.extend([lo, hi]);
+        } else if lo == hi {
+            flats.push((face, lo));
+            levels.push(lo);
         }
     }
     levels.sort_by(f64::total_cmp);
@@ -433,9 +441,10 @@ pub fn radial_profile(
         .collect();
 
     let mut runs = Vec::new();
-    let mut run = Vec::new();
+    let mut run: Vec<[f64; 2]> = Vec::new();
     let bi = Binomials::default();
     for window in levels.windows(2) {
+        k.check_cancelled(OP)?;
         let &[lo, hi] = window else { continue };
         let faces = spans
             .iter()
@@ -466,7 +475,15 @@ pub fn radial_profile(
         {
             k.check_cancelled(OP)?;
             if let Some(radius) = radius_of_section(k, b, z, &opts, &bi)? {
-                run.push([z, radius]);
+                let point = [z, radius];
+                if let Some(&[height, last_radius]) = run.last().filter(|p| p[0] == z) {
+                    if (last_radius - radius).abs() <= tolerance {
+                        continue;
+                    }
+                    runs.push(std::mem::take(&mut run));
+                    runs.push(vec![[height, last_radius], point]);
+                }
+                run.push(point);
             } else if lo < z && z < hi && !run.is_empty() {
                 runs.push(std::mem::take(&mut run));
             }
@@ -474,6 +491,34 @@ pub fn radial_profile(
     }
     if !run.is_empty() {
         runs.push(run);
+    }
+    // A flat flange can extend beyond the end of the longitudinal profile.
+    // Its outer radius is attained on its boundary.
+    for (face, z) in flats {
+        k.check_cancelled(OP)?;
+        let Some(from) = runs
+            .iter()
+            .flatten()
+            .filter(|p| p[0] == z)
+            .map(|p| p[1])
+            .reduce(f64::max)
+        else {
+            continue;
+        };
+        let mut to = from;
+        for id in face4::edges(b, face, None, false, None)? {
+            let Some(curve) = edge::curve(b, id)? else {
+                continue;
+            };
+            let interval = edge::interval(b, id)?;
+            let radius = crate::query::farthest_point::farthest_radius_on_section(
+                k, curve, &interval, face, &bi,
+            )?;
+            to = to.max(radius);
+        }
+        if to - from > tolerance {
+            runs.push(vec![[z, from], [z, to]]);
+        }
     }
     Ok(Some(runs))
 }

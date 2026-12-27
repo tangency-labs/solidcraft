@@ -3064,16 +3064,21 @@ fn spun_profile_stops_without_adding_a_sketch_link() {
 
 #[test]
 fn spun_profile_keeps_a_collar_between_the_regular_stations() {
+    spun_collar(0.6);
+    spun_collar(0.0003);
+}
+
+fn spun_collar(width: f64) {
     use cad_values::Vec2;
     use solidcraft_sketch::Shape;
 
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 240, "body_name": "Shaft"}));
-    run(&mut s, "solid.cylinder", json!({"radius": 12, "height": 0.6, "base": [0, 0, 101.2], "operation": "join", "targets": ["Shaft"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 12, "height": width, "base": [0, 0, 101.2], "operation": "join", "targets": ["Shaft"]}));
     run(&mut s, "sketch.create", json!({"plane": "XZ"}));
     run(&mut s, "sketch.spun_profile", json!({"body": "Shaft", "axis": "Z"}));
 
-    // The collar occupies z = 101.2..101.8, between the 1 mm stations on a 240 mm shaft.
+    // Both collar sizes fit between the 1 mm stations on a 240 mm shaft.
     // At each shoulder the radius changes between 5 mm and 12 mm at one height.
     let st = s.model.state();
     let sketch = st.sketch(s.active_sketch.unwrap()).unwrap();
@@ -3082,11 +3087,36 @@ fn spun_profile_keeps_a_collar_between_the_regular_stations() {
     let curves = sk.link_curves(&link.id);
     assert_eq!(curves.len(), 5, "two shaft lengths, two shoulders and the collar");
     let radial = |p: Vec2| Vec2::new(p.x.abs(), sketch.plane.to_world(p).z);
-    let ends = [Vec2::new(5., 0.), Vec2::new(5., 101.2), Vec2::new(12., 101.2), Vec2::new(12., 101.8), Vec2::new(5., 101.8), Vec2::new(5., 240.)];
+    let end = 101.2 + width;
+    let ends = [Vec2::new(5., 0.), Vec2::new(5., 101.2), Vec2::new(12., 101.2), Vec2::new(12., end), Vec2::new(5., end), Vec2::new(5., 240.)];
     for (curve, pair) in curves.into_iter().zip(ends.windows(2)) {
         let Some(Shape::Line { a, b }) = sk.shape(curve) else { panic!("straight profile piece") };
         assert!(radial(a).dist(pair[0]) < 1e-6 && radial(b).dist(pair[1]) < 1e-6, "{a:?}, {b:?}");
     }
+}
+
+#[test]
+fn spun_profile_keeps_the_flat_flange_of_an_open_sheet() {
+    use solidcraft_sketch::Shape;
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Flange section"}));
+    run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, -10], [12, -10]], "ids": ["wall", "flange"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Flange section", "curves": ["wall", "flange"], "distance": 4, "body_name": "Sheet"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Sheet", "axis": "Z"}));
+
+    let st = s.model.state();
+    let sketch = st.sketch(s.active_sketch.unwrap()).unwrap();
+    let sk = &sketch.sketch;
+    let [link] = sk.links.as_slice() else { panic!("one profile link") };
+    let curves = sk.link_curves(&link.id);
+    assert_eq!(curves.len(), 2, "one vertical run and one flange");
+    let Some(Shape::Line { a, b }) = sk.shape(curves[1]) else { panic!("flat flange") };
+    // At depth 4 the wall's corner is 5 from the axis and the flange reaches sqrt(160).
+    assert!((a.x.abs() - 5.).abs() < 1e-6 && (b.x.abs() - 160f64.sqrt()).abs() < 1e-6, "{a:?}, {b:?}");
+    assert!((sketch.plane.to_world(a).z - 10.).abs() < 1e-6 && (sketch.plane.to_world(b).z - 10.).abs() < 1e-6, "{a:?}, {b:?}");
 }
 
 #[test]
