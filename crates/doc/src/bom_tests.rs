@@ -1022,6 +1022,20 @@ fn set_virtual(doc: &mut Document, component: u64) {
     doc.components.iter_mut().find(|c| c.id == component).unwrap().metadata.0.insert("virtual".into(), json!(true));
 }
 
+/// A new dimension takes no number that only a quantity or a built part number still reads.
+#[test]
+fn a_number_a_quantity_or_a_part_number_reads_is_not_given_away() {
+    let mut doc = Document::default();
+    let (cable, _) = add(&mut doc, "Cable", 0);
+    assert_eq!(doc.next_d_name(), "d1");
+    set(&mut doc, cable, "bom_quantity", "2 * d3");
+    assert_eq!(doc.next_d_name(), "d4");
+    set(&mut doc, cable, crate::metadata::PART_NUMBER_EXPRESSION, "'C-' + number(d5, 0)");
+    assert_eq!(doc.next_d_name(), "d6");
+    doc.metadata.0.insert(crate::metadata::PART_NUMBER_EXPRESSION.into(), json!("'KIT-' + number(d7, 0)"));
+    assert_eq!(doc.new_model_param("1 mm", "mm").unwrap(), "d8");
+}
+
 #[test]
 fn a_quantity_uses_its_parameters_as_any_expression_does() {
     let mut doc = Document::default();

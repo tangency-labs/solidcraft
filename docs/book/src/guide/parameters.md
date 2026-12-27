@@ -243,6 +243,10 @@ diagonal) would depend on itself, and is refused as a circular reference. Points
 expressions, patterns, texts and equation curves of the sketch can't use its own driven
 dimensions.
 
+A copied sketch or component gives its driven dimensions names of their own: a copy of `d3` takes
+the number after the highest, and a copy of `width` becomes `width_2`. What is copied along with
+it uses the new name.
+
 While a dimension's value is typed, clicking a named driven dimension inserts its name, as it
 does for a driving one. Clicking a driven dimension that has no name yet, in the sketch you are
 editing, asks for a name first, suggesting one from the sketch and what the dimension measures

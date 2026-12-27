@@ -545,17 +545,77 @@ impl Document {
             .unwrap_or_else(|| base.to_string())
     }
 
-    /// The next free `dN` name.
+    /// The name a new dimension takes: `dN`, one past the highest number.
     pub fn next_d_name(&self) -> String {
         self.free_d_names().next().unwrap_or_else(|| "d1".into())
     }
 
-    /// Available model parameter names in order, including when an edit adds several inputs.
+    /// The names new dimensions take, in order, and the inputs an edit adds to a feature: past the
+    /// highest number there is, or that an expression still refers to. A gap a deleted dimension
+    /// left is not filled: whatever still uses the deleted name would silently take the new
+    /// dimension's value.
     pub fn free_d_names(&self) -> impl Iterator<Item = String> + use<> {
         // Their numbers, so trying d1, d2 … writes no names: a design with thousands of named
         // inputs wrote that many for every new one.
-        let taken = numbers_after("d", self.taken_names().chain(self.driven_names()));
-        (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
+        let taken = self.d_numbers();
+        // Past the highest number there can be, no name is left there: then the gaps serve.
+        let first = taken.iter().max().and_then(|highest| highest.checked_add(1)).unwrap_or(1);
+        (first..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
+    }
+
+    /// The numbers of the `dN` names there are, and of those an expression still refers to though
+    /// what had the name is deleted.
+    fn d_numbers(&self) -> std::collections::HashSet<u64> {
+        let (referenced, elsewhere) = (self.referenced_names(), self.names_used_elsewhere());
+        let used = referenced.iter().chain(&elsewhere).map(String::as_str);
+        numbers_after("d", self.taken_names().chain(self.driven_names()).chain(used))
+    }
+
+    /// The names [`Self::param_users`] finds a use of where [`Self::referenced_names`] does not
+    /// look: thread sizes, rules, sections, canvases, mirrored placements, typed moves, welds,
+    /// quantities and part numbers. Kept apart from it because that one also decides which
+    /// parameters of deleted dimensions stay in the design ([`Self::prune_model_params`]).
+    fn names_used_elsewhere(&self) -> Vec<String> {
+        let mut used = Vec::new();
+        let attachments = self.saved_sections.iter().flat_map(|s| &s.planes).filter_map(|p| p.attachment.as_ref());
+        used.extend(attachments.flat_map(|a| expr::references(&a.offset)));
+        used.extend(self.features.iter().filter_map(|f| f.kind.thread_size()).flat_map(thread_size_references));
+        // A text parameter's value in a configuration or a motion study, built from parameters.
+        let built = |name: &str, value: &str| self.text_param(name).is_some() && self.builds_text(value);
+        for (index, column) in self.configs.columns.iter().enumerate() {
+            if let crate::config::Column::Param(name) = column {
+                let cells = self.configs.rows.iter().filter_map(|row| row.cells.get(index));
+                used.extend(cells.filter(|value| built(name, value)).flat_map(|value| crate::text_params::references(value)));
+            }
+        }
+        let keys = self.assembly.studies.iter().flat_map(|study| &study.params);
+        used.extend(keys.filter(|key| built(&key.name, &key.value)).flat_map(|key| crate::text_params::references(&key.value)));
+        used.extend(self.components.iter().filter_map(|c| c.metadata.bom_quantity()).flat_map(expr::references));
+        let metadata = std::iter::once(&self.metadata).chain(self.components.iter().map(|c| &c.metadata));
+        used.extend(metadata.filter_map(|m| m.text(crate::metadata::PART_NUMBER_EXPRESSION)).flat_map(crate::text_params::references));
+        for (_, e) in self.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()) {
+            used.extend(expr::references(e));
+        }
+        for rule in &self.sheet.rules {
+            used.extend(rule.fields().into_iter().flat_map(|(field, e, _)| rule_references(field, e)));
+        }
+        for rule in &self.plastic.rules {
+            used.extend(rule.fields().into_iter().flat_map(|(field, e, _)| rule_references(field, e)));
+        }
+        let planes = self.canvases.iter().map(|c| &c.plane).chain(self.assembly.mirrors.iter().map(|m| &m.plane));
+        for plane in planes {
+            plane.walk_exprs(&mut |(_, e, _, _)| used.extend(expr::references(e)));
+        }
+        used.extend(self.welds.iter().flat_map(|w| w.settings.expressions.values()).flat_map(|e| expr::references(e)));
+        used
+    }
+
+    /// The names of [`Self::free_d_names`] for a loop that makes one parameter after another.
+    pub fn new_d_names(&self) -> NewDNames {
+        let taken = self.d_numbers();
+        // Past the highest number there can be, no name is left there: then the gaps serve.
+        let next = taken.iter().max().and_then(|highest| highest.checked_add(1)).unwrap_or(1);
+        NewDNames { taken, next }
     }
 
     /// The names of the sketches' named driven dimensions (read-only parameters).
@@ -570,7 +630,9 @@ impl Document {
             .map(String::as_str)
     }
 
-    /// Give a feature's inputs parameter names (keeping existing names in place).
+    /// Give a feature's inputs the lowest free parameter names (keeping existing names in place).
+    /// Not past the highest number, as a new dimension: a standard part built again, and a design
+    /// saved without the names, must get the names they had.
     pub fn name_feature_inputs(&mut self, id: u64) {
         let Some(idx) = self.feature_index(id) else { return };
         let n = self.features.get(idx).map(|f| f.kind.inputs().len()).unwrap_or(0);
@@ -3400,6 +3462,48 @@ pub(crate) fn numbers_after<'a>(base: &str, names: impl Iterator<Item = &'a str>
         .filter(|digits| !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()))
         .filter_map(|digits| digits.parse().ok())
         .collect()
+}
+
+/// The `dN` names a loop gives the parameters it makes ([`Document::new_model_param_from`]): the
+/// numbers taken when it started, and those it takes and its expressions refer to on the way.
+/// It names the driven dimensions a copy makes too, so none shares a number with a driving one.
+pub struct NewDNames {
+    taken: std::collections::HashSet<u64>,
+    next: u64,
+}
+
+impl NewDNames {
+    /// The next name, for a parameter with the expression `expr`.
+    pub(crate) fn take(&mut self, expr: &str) -> String {
+        let name = self.take_driven();
+        for referenced in expr::references(expr) {
+            self.keep(&referenced);
+        }
+        name
+    }
+
+    /// The next name, for a driven dimension, which has no expression.
+    pub fn take_driven(&mut self) -> String {
+        while !self.taken.insert(self.next) {
+            self.next = self.next.checked_add(1).unwrap_or(1);
+        }
+        format!("d{}", self.next)
+    }
+
+    /// `name` is in use from here on, when it is a `dN` name.
+    pub fn keep(&mut self, name: &str) {
+        for n in numbers_after("d", std::iter::once(name)) {
+            self.taken.insert(n);
+            if n >= self.next {
+                self.next = n.checked_add(1).unwrap_or(1);
+            }
+        }
+    }
+
+    /// Whether `name` has the form `dN`: one the design gave, and not a person.
+    pub fn is_one(name: &str) -> bool {
+        !numbers_after("d", std::iter::once(name)).is_empty()
+    }
 }
 
 #[cfg(test)]

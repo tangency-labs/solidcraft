@@ -3815,3 +3815,31 @@ fn measure_gives_a_3d_splines_length_along_the_curve() {
     let length = r["items"][0]["length_mm"].as_f64().unwrap();
     assert!(length > drawn + 1e-9 && length < drawn * 1.01, "{length} against the drawn {drawn}: {r}");
 }
+
+/// A pasted 3D sketch's driven dimension and the distance a point on a plane turns into, as the
+/// paste shifts it off that plane, get numbers of their own, in the same design and in another.
+#[test]
+fn a_paste_off_a_plane_gives_its_new_distance_a_number_of_its_own() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let on = run(&mut s, "sketch.point3d", json!({"point": [7, 3, 0]}))["point"].as_str().unwrap().to_string();
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.on_plane", json!({"point": on, "plane": "xy"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [line], "driven": true, "name": "d1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.copy", json!({"features": ["Path"]}));
+    let mut other = Session { foreign_copy: s.foreign_copy.clone(), ..Default::default() };
+    for (s, from_design) in [(&mut s, false), (&mut other, true)] {
+        let pasted = run(s, "timeline.paste", json!({"from_design": from_design, "translate": [0, 0, 5]}))["pasted"][0]["id"].as_u64().unwrap();
+        near(solved_fit(s, pasted, &on, 0), Vec3::new(7.0, 3.0, 5.0));
+        let sketch = s.doc.sketch(pasted).unwrap();
+        let (distance, measured) = (sketch.dimension_params(), sketch.driven_dimension_params());
+        assert_eq!((distance.len(), measured.len()), (1, 1), "{distance:?}, {measured:?}");
+        assert_ne!(distance[0], measured[0], "from another design: {from_design}");
+        let drives = s.doc.driven_params().into_iter().filter(|d| d.name == *distance[0]).count();
+        assert_eq!(drives, 0, "{distance:?} is a driving dimension's alone");
+        let value = s.doc.param_values().0.get(distance[0]).copied().unwrap().v;
+        assert!((value - 5.0).abs() < 1e-9, "{value}");
+    }
+}

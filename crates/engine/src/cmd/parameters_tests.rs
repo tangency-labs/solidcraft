@@ -2474,6 +2474,51 @@ fn a_new_features_inputs_do_not_take_a_driven_dimensions_name() {
     assert_eq!(reopened, saved, "the design opens as it was saved");
 }
 
+/// A new dimension, drawn or pasted, is numbered past the highest number in the design: it does not
+/// take the number of a deleted one. A number that is only still used counts too, so what uses it
+/// goes on failing and says so, and does not take another dimension's value.
+#[test]
+fn new_dimensions_are_numbered_past_the_highest_one() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    for (id, y) in [("a", 0), ("b", 10), ("c", 20), ("e", 30)] {
+        run(&mut s, "sketch.line", json!({"points": [[0, y], [30, y]], "ids": [id], "infer": false}));
+    }
+    let dimension = |s: &mut Session, line: &str| {
+        let made = run(s, "sketch.dimension", json!({"entities": [line], "value": 30}));
+        (made["param"].as_str().unwrap().to_string(), made["created"]["dimensions"][0].clone())
+    };
+    let (first, second, third) = (dimension(&mut s, "a"), dimension(&mut s, "b"), dimension(&mut s, "c"));
+    assert_eq!([first.0, second.0, third.0], ["d1", "d2", "d3"]);
+    // The gap in the middle stays, for a new dimension and for a pasted one.
+    run(&mut s, "sketch.delete", json!({"entities": [second.1]}));
+    assert_eq!(dimension(&mut s, "b").0, "d4");
+    run(&mut s, "sketch.copy", json!({"entities": ["a"]}));
+    run(&mut s, "sketch.paste", json!({"at": [60, 0]}));
+    assert!(s.doc.param("d5").is_some() && s.doc.param("d2").is_none(), "{:?}", s.doc.params);
+    // The highest, deleted and used by nothing, comes back: no design says it was there.
+    let highest = dimension(&mut s, "e");
+    assert_eq!(highest.0, "d6");
+    run(&mut s, "sketch.delete", json!({"entities": [highest.1]}));
+    let driven = run(&mut s, "sketch.dimension", json!({"entities": ["e"], "driven": true, "name": "d6"}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Deleted while a post's height reads it, it is not given away.
+    let post = json!({"length": 2, "width": 2, "height": "d6 / 3", "body_name": "Post"});
+    let post = run(&mut s, "solid.box", post)["feature"].as_u64().unwrap();
+    assert!(rel(volume(&mut s), 2.0 * 2.0 * 10.0) < 1e-6);
+    for (at, name) in ["long", "wide", "high"].into_iter().enumerate() {
+        let old = s.doc.feature(post).unwrap().param_names[at].clone();
+        run(&mut s, "parameters.rename", json!({"name": old, "new_name": name}));
+    }
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.delete", json!({"entities": driven["created"]["dimensions"]}));
+    assert_eq!(dimension(&mut s, "e").0, "d7");
+    run(&mut s, "sketch.finish", json!({}));
+    let failed = s.model.results.iter().find(|r| r.id == post).and_then(|r| r.error.clone());
+    assert!(failed.as_ref().is_some_and(|e| e.contains("d6")), "{failed:?}");
+}
+
 /// #14426: self-references, forward-references and attempts to overwrite or delete a read-only
 /// driven dimension parameter are cleanly rejected, and `sketch.toggle_driven` can name a driven
 /// dimension.
@@ -3893,4 +3938,103 @@ fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
             assert!(why.contains("write the digits without a space"), "{cmd} {other}: {why}");
         }
     }
+}
+
+/// A deleted dimension's number is not given away while something other than a feature reads it: a
+/// sheet metal or plastic rule, an image's plane or a weld goes on naming what is missing, and does
+/// not take the next dimension's value.
+#[test]
+fn a_deleted_number_that_a_rule_an_image_or_a_weld_reads_is_not_given_away() {
+    let image = {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(20u32.to_be_bytes());
+        b.extend(10u32.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let weld = json!({"weld_type": "fillet", "all_around": true, "size_by_leg": true, "size": {"z": "d3 / 10"},
+        "picks": {"line": [{"body": "Pin", "index": 1, "edge": [30, 25, 8]}]}});
+    for (command, reads) in [
+        ("sheet.manage_rules", json!({"name": "Steel", "thickness": "1 mm", "gap": "d3 / 10"})),
+        ("plastic.manage_rules", json!({"name": "Housing", "clearance": "d3 / 100"})),
+        ("canvas.insert", json!({"path": image, "plane": "XY", "offset": "d3", "name": "Pic"})),
+        ("weld.create", weld),
+    ] {
+        let mut s = Session::default();
+        if command == "weld.create" {
+            run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 8, "body_name": "Base"}));
+            run(&mut s, "solid.cylinder", json!({"base": [40, 25, 8], "radius": 10, "height": 20, "operation": "new", "body_name": "Pin"}));
+            for (at, old) in s.doc.features.iter().flat_map(|f| f.param_names.clone()).filter(|n| !n.is_empty()).enumerate().collect::<Vec<_>>() {
+                run(&mut s, "parameters.rename", json!({"name": old, "new_name": format!("size_{at}")}));
+            }
+        }
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        for (id, y) in [("a", 0), ("b", 10), ("c", 20)] {
+            run(&mut s, "sketch.line", json!({"points": [[0, y], [40, y]], "ids": [id], "infer": false}));
+        }
+        let made = ["a", "b", "c"].map(|line| run(&mut s, "sketch.dimension", json!({"entities": [line], "value": 40})));
+        assert_eq!(made[2]["param"], "d3", "{command}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, command, reads);
+        assert_eq!(s.doc.param_users("d3").iter().filter(|u| !matches!(u, solidcraft_doc::ParamUser::Dimension { .. })).count(), 1, "{command}");
+
+        run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+        run(&mut s, "sketch.delete", json!({"entities": made[2]["created"]["dimensions"]}));
+        assert!(s.doc.param("d3").is_none(), "{command}: only what a feature reads stays: {:?}", s.doc.params);
+        assert_eq!(run(&mut s, "sketch.dimension", json!({"entities": ["c"], "value": 25}))["param"], "d4", "{command}");
+        assert!(s.doc.param("d3").is_none(), "{command}");
+    }
+}
+
+/// A 30 x 40 mm rectangle held at the origin, in the sketch being edited: `d1` wide, `d2` high.
+/// Its diagonal is 50 mm.
+fn plate_sketch(s: &mut Session) -> u64 {
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]}));
+    run(s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(s, "sketch.dimension", json!({"entities": ["l1"], "value": 30}));
+    run(s, "sketch.dimension", json!({"entities": ["l2"], "value": 40}));
+    s.active_sketch.unwrap()
+}
+
+/// A pasted sketch's driven dimension named `dN` takes the next number, past the pasted driving
+/// ones; one named by a person is numbered after its name. The
+/// extrude pasted with it uses the new name, and one undo takes the paste away.
+#[test]
+fn a_pasted_features_driven_dimensions_are_numbered_past_the_highest() {
+    let mut s = Session::default();
+    plate_sketch(&mut s);
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "d3"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "driven": true, "name": "span"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "d3 / 2", "body_name": "Block"}));
+    let names = |s: &Session| -> Vec<String> {
+        let features = s.doc.features.iter().flat_map(|f| f.param_names.clone());
+        s.doc.params.iter().map(|p| p.name.clone()).chain(s.doc.driven_params().into_iter().map(|d| d.name)).chain(features).collect()
+    };
+    let number = |name: &str| name.strip_prefix('d').and_then(|n| n.parse::<u64>().ok());
+    let (before, steps, old) = (s.doc.to_json(), s.undo.len(), names(&s));
+    run(&mut s, "timeline.copy", json!({"features": ["Sketch1", "Extrude1"]}));
+    let pasted = run(&mut s, "timeline.paste", json!({}))["pasted"].clone();
+    let id = |k: usize| pasted[k]["id"].as_u64().unwrap();
+    let copy = s.doc.sketch(id(0)).unwrap().clone();
+    let driven = copy.driven_dimension_params();
+    assert_eq!(driven[1], "span_2", "{driven:?}");
+    let highest = old.iter().chain(copy.dimension_params()).filter_map(|n| number(n)).max().unwrap();
+    assert_eq!(number(driven[0]), Some(highest + 1), "{driven:?}, {old:?}");
+    let all = names(&s);
+    assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), all.len(), "no two share a name: {all:?}");
+    let distance = s.doc.feature(id(1)).unwrap().param_names[0].clone();
+    assert_eq!(expr_of(&mut s, &distance), format!("{} / 2", driven[0]));
+    // The copy follows its own diagonal: 60 x 40 mm and 72.11 mm across, beside the 30 x 40 one.
+    let width = copy.dimension_params()[0].clone();
+    run(&mut s, "parameters.change", json!({"name": width, "expression": "60 mm"}));
+    let long = (60.0_f64 * 60.0 + 40.0 * 40.0).sqrt();
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert!((row(&list, driven[0])["value"].as_f64().unwrap() - long).abs() < 1e-6, "{list}");
+    assert!((row(&list, &distance)["value"].as_f64().unwrap() - long / 2.0).abs() < 1e-6, "{list}");
+    assert!((row(&list, "d3")["value"].as_f64().unwrap() - 50.0).abs() < 1e-6, "{list}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, steps), "one undo for the change and one for the paste");
 }
