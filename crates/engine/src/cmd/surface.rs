@@ -11845,6 +11845,40 @@ mod tests {
         run(s, op, more);
     }
 
+    /// A tube of radius 10, 20 high, its seam at 0 degrees, trimmed by an upright sheet to `from` to
+    /// `to` degrees, and that side of it extended to the seam: by the arc left, and by it to 6 and 9
+    /// places. It ends there, 200 times the angle, whichever way the rounding falls (30 and 60 degrees
+    /// were refused at the full distance, and built at some rounded ones).
+    #[test]
+    fn extend_ends_a_trimmed_tube_on_its_seam() {
+        let at = |r: f64, a: f64| [r * a.to_radians().det_cos(), r * a.to_radians().det_sin()];
+        for (from, to, side) in [(30.0, 200.0, 30.0), (60.0, 200.0, 60.0), (160.0, 330.0, 330.0), (160.0, 300.0, 300.0_f64)] {
+            let left = 10.0 * side.min(360.0 - side).to_radians();
+            for d in [left, (left * 1e6).round() / 1e6, (left * 1e9).round() / 1e9] {
+                let mut s = Session::default();
+                let circle = ("sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+                drawn_sheet(&mut s, "Tube", json!("XY"), &[circle], "surface.extrude", json!({"distance": 20}));
+                // the sheet over the chord between the two sides, and half as far again past each
+                let (p, q) = (at(10.0, from), at(10.0, to));
+                let on = |t: f64| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+                let chord = ("sketch.line", json!({"points": [on(-0.5), on(1.5)], "closed": false}));
+                drawn_sheet(&mut s, "Cut", json!("XY"), &[chord], "surface.extrude", json!({"distance": 20}));
+                let (keep, other) = (at(10.0, (from + to) / 2.0), on(-0.4));
+                run(
+                    &mut s,
+                    "surface.trim",
+                    json!({"body": "Tube", "with": "Cut", "keep": [keep[0], keep[1], 10], "keep_with": [other[0], other[1], 10]}),
+                );
+                assert!((area(&s, "Tube") - 200.0 * (to - from).to_radians()).abs() < 1e-5, "{}", area(&s, "Tube"));
+                let e = at(10.0, side);
+                run(&mut s, "surface.extend", json!({"body": "Tube", "edges": [[e[0], e[1], 10]], "distance": d}));
+                let want = 200.0 * (to - from).to_radians() + 20.0 * left;
+                let got = area(&s, "Tube");
+                assert!((got - want).abs() < 1e-5, "{from} to {to} degrees by {d}: {got} vs {want}");
+            }
+        }
+    }
+
     /// The tube of radius 10, 20 high, drawn in a plane turned out of all three axes: its rim is one
     /// closed edge, and the loop of its face comes to it and leaves it along the seam. Either rim
     /// pulled back 5 leaves 15 of its height, 2 pi 10 15 = 300 pi, picked across from the seam or

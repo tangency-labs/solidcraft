@@ -22,6 +22,9 @@
 //!   whose carried piece is straight too (a ruling) is lengthened; any other is kept and its
 //!   carried piece added as an edge of its own. Every other edge and every inner loop is kept.
 //!   A grown trim that crosses the face's own outline is refused.
+//! - A corner of the grown trim within the body's tolerance of a seam of the surface is on the
+//!   seam ([`end_on_seams`]): the face ends there, or closes where its other side is there
+//!   already. The face constructor takes an edge on a seam or clear of it, not one a hair off.
 //! - The surface is continued past each side of its parameter box the grown trim's new curves
 //!   cross, as `how` says, by the kernel's one entry for that ([`Surface::extended_sides`]: a
 //!   side the surface closes across or that is a point is left, a cone, sphere or torus is
@@ -46,7 +49,7 @@ use crate::curve::geodesic_offset::{
     geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, GeodesicError, Overrun,
     Side,
 };
-use crate::error::{Result, SolidError};
+use crate::error::{native_failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
@@ -54,8 +57,10 @@ use crate::geom::tol::USE_DEFAULT;
 use crate::intersect::api_intersectors::intersect_curves;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
+use crate::nurbs::b_spline_curve::p2::ControlPointForm;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::query::curve_surface_gap::curve_surface_gap_bound_over_seams;
 use crate::surface::extend::{Continuity, ExtendRefusal, SideExtension};
@@ -961,6 +966,8 @@ fn trimmed(
         tol,
     )?;
     let (a, z) = (c0.t.unwrap_or(t_start), c1.t.unwrap_or(t_end));
+    // each corner found, and the moved edge's own ends, with the corner of the old trim it was
+    let corners = [(c0.point, v0), (c1.point, v1), (m0, v0), (m1, v1)];
     // the corners in the loop's order along the moved edge
     if (z - a) * sense <= 0.0 {
         return Err(unsupported(
@@ -1063,10 +1070,183 @@ fn trimmed(
             false,
         );
     }
+    end_on_seams(k, on, &dom, &mut new_outer, &fresh, &corners, tol)?;
     Ok(Trim {
         outer: new_outer,
         fresh,
     })
+}
+
+/// The new curves `fresh` of the grown loop `outer`, on `on` (over `dom`), put on each seam of it
+/// that they come to at one of the trim's `corners` (each with the corner of the old trim it
+/// was): one within `tol` (the body's tolerance) of the seam is on it. A curve that lies along the
+/// seam between two of them becomes the seam's own piece there, any other that ends at one ends
+/// on the seam.
+///
+/// The geodesics that find a corner are good to a tenth of the tolerance, so an edge moved
+/// exactly to the seam comes out on either side of it; and the points within the tolerance of a
+/// vertex are that vertex to the face constructor. An edge there and yet not on the seam is on
+/// neither side of the surface's box to it, and makes no valid face. Farther off, the curves are
+/// left as they are; so are the face's kept edges, and a corner that was on the seam already and
+/// moved along it (a tube's rim, or a side on the seam).
+fn end_on_seams(
+    k: &Kernel,
+    on: &Surface,
+    dom: &Extent2d,
+    outer: &mut [NewCurve],
+    fresh: &[usize],
+    corners: &[(Point3, Point3)],
+    tol: f64,
+) -> Result<()> {
+    for along in [SurfParamType::U, SurfParamType::V] {
+        if !on.is_periodic(k, dom, along)? {
+            continue;
+        }
+        let side = if along == SurfParamType::U {
+            dom.u_interval()
+        } else {
+            dom.v_interval()
+        };
+        let seam = on
+            .create_iso_parametric_curve(k, along, side.min(), 0.1 * tol, Some(dom), false)?
+            .curve;
+        // the seam's parameter nearest a point within the tolerance of it
+        let foot = |p: Point3| -> Result<Option<f64>> {
+            let d = native_failure(seam.drop_point(
+                k,
+                &seam.natural_interval(),
+                p,
+                None,
+                tol,
+                None,
+                SolverOperation::Minimize,
+            ))?;
+            Ok(d.filter(|d| d.success && d.distance <= tol)
+                .map(|d| d.parameter))
+        };
+        let mut met: Vec<Point3> = Vec::new();
+        for &(c, was) in corners {
+            if foot(c)?.is_some() && foot(was)?.is_none() {
+                met.push(c);
+            }
+        }
+        if met.is_empty() {
+            continue;
+        }
+        // (a corner found on two curves is one point only within the tolerance)
+        let at_corner = |p: Point3| -> bool { met.iter().any(|c| (*c - p).length() <= 2.0 * tol) };
+        for &i in fresh {
+            let Some(c) = outer.get_mut(i) else { continue };
+            let ivl = c.curve.natural_interval();
+            let first = c.curve.evaluate_point(k, ivl.min())?;
+            let last = c.curve.evaluate_point(k, ivl.max())?;
+            if at_corner(first) && at_corner(last) {
+                if let Some((piece, up)) = piece_of_seam(k, &seam, &c.curve, &foot, tol)? {
+                    c.curve = piece;
+                    if !up {
+                        c.orientation = match c.orientation {
+                            OrientType::Same => OrientType::Opposite,
+                            OrientType::Opposite => OrientType::Same,
+                            OrientType::Unknown => OrientType::Unknown,
+                        };
+                    }
+                    continue;
+                }
+            }
+            for (p, last) in [(first, false), (last, true)] {
+                if !at_corner(p) {
+                    continue;
+                }
+                if let Some(t) = foot(p)? {
+                    let q = seam.evaluate_point(k, t)?;
+                    c.curve = ended_at(k, &c.curve, last, q)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The piece of `seam` that `c` runs along, and whether it runs the seam's way: `None` where a
+/// point of `c` ([`SAMPLES`] of its spans) is off the seam (`foot`: the seam's parameter at a point
+/// on it, within `tol`), or `c` runs through the point a closed seam starts at.
+fn piece_of_seam(
+    k: &Kernel,
+    seam: &Curve,
+    c: &Curve,
+    foot: &impl Fn(Point3) -> Result<Option<f64>>,
+    tol: f64,
+) -> Result<Option<(Curve, bool)>> {
+    let ivl = c.natural_interval();
+    let mut at: Vec<f64> = Vec::new();
+    for i in 0..=SAMPLES {
+        let p = c.evaluate_point(k, ivl.evaluate(f64::from(i) / f64::from(SAMPLES)))?;
+        let Some(t) = foot(p)? else {
+            return Ok(None);
+        };
+        at.push(t);
+    }
+    let whole = seam.natural_interval();
+    let start = seam.evaluate_point(k, whole.min())?;
+    let closed = (seam.evaluate_point(k, whole.max())? - start).length() <= tol;
+    // the way it runs, told clear of its ends
+    let (Some(&second), Some(&fore)) = (at.get(1), at.iter().rev().nth(1)) else {
+        return Ok(None);
+    };
+    let up = fore > second;
+    // an end where a closed seam starts and ends is at the one of the two it runs from or to
+    let at_start = |p: Point3| closed && (p - start).length() <= tol;
+    if at_start(c.evaluate_point(k, ivl.min())?) {
+        if let Some(t) = at.first_mut() {
+            *t = if up { whole.min() } else { whole.max() };
+        }
+    }
+    if at_start(c.evaluate_point(k, ivl.max())?) {
+        if let Some(t) = at.last_mut() {
+            *t = if up { whole.max() } else { whole.min() };
+        }
+    }
+    let onward = |a: f64, z: f64| if up { z > a } else { z < a };
+    if !at.windows(2).all(|w| matches!(w, [a, z] if onward(*a, *z))) {
+        return Ok(None);
+    }
+    let (Some(&a), Some(&z)) = (at.first(), at.last()) else {
+        return Ok(None);
+    };
+    let mut piece = seam.copy(k)?;
+    let mut span = Extent1d::from_raw(a.min(z), a.max(z));
+    piece.trim(k, &mut span, TrimMode::Silent)?;
+    Ok(Some((piece, up)))
+}
+
+/// `c` with its first end (or its `last`) at `q`, no farther from it than the tolerance: a line
+/// drawn there, a B-spline's end control point put there. Every new curve is one of the two.
+fn ended_at(k: &Kernel, c: &Curve, last: bool, q: Point3) -> Result<Curve> {
+    match c.kind() {
+        CurveKind::BSpline(b) => {
+            let mut b = b.clone();
+            let index = if last {
+                b.number_control_points()?.saturating_sub(1)
+            } else {
+                0
+            };
+            let weight = b.control_polygon()?.1.get(index).copied();
+            let form = if weight.is_some() {
+                ControlPointForm::EuclideanRational
+            } else {
+                ControlPointForm::NonRational
+            };
+            b.set_control_point(form, index, q, weight.unwrap_or(1.0))?;
+            Ok(Curve::from(b))
+        }
+        CurveKind::Line(_) => {
+            let ivl = c.natural_interval();
+            let other = c.evaluate_point(k, if last { ivl.min() } else { ivl.max() })?;
+            let (a, z) = if last { (other, q) } else { (q, other) };
+            Ok(segment(a, z)?.curve)
+        }
+        _ => c.copy(k),
+    }
 }
 
 #[cfg(test)]
@@ -1958,6 +2138,149 @@ mod tests {
                 assert!(reason.contains("runs along twice"), "{reason}");
             }
             other => panic!("{:?}", other.map(|_| ())),
+        }
+    }
+
+    /// The face on the whole cylinder of radius `10 scale` (its seam at 0 degrees), `20 scale`
+    /// high, from `a0` to `a1` degrees round it.
+    fn part_tube(k: &mut Kernel, scale: f64, a0: f64, a1: f64) -> (Brep, FaceId) {
+        let (r, h) = (10.0 * scale, 20.0 * scale);
+        let pl = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let mut c = Cone::create_canonical(k, &pl, r, r, h, false, false).unwrap();
+        c.adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, 0.0, 360.0, h))
+            .unwrap();
+        let arc = |z: f64| Curve::from(create_arc(Point3::new(0.0, 0.0, z), r, a0, a1).unwrap());
+        let up = |a: f64, z0: f64, z1: f64| line(round(r, a, z0), round(r, a, z1));
+        let curves = vec![
+            (arc(0.0), OrientType::Same),
+            (up(a1, 0.0, h), OrientType::Same),
+            (arc(h), OrientType::Opposite),
+            (up(a0, h, 0.0), OrientType::Same),
+        ];
+        face_on(k, Surface::from(c), curves)
+    }
+
+    /// The point of the cylinder of radius `r` about z at `a` degrees and height `z`.
+    fn round(r: f64, a: f64, z: f64) -> [f64; 3] {
+        [
+            r * det::cos(a.to_radians()),
+            r * det::sin(a.to_radians()),
+            z,
+        ]
+    }
+
+    /// Part tubes ([`part_tube`]) whose side at `a` degrees from the seam, on either hand of it,
+    /// is moved to the seam: `10 scale a` along the wall, and a hair less and more (within the
+    /// tolerance). The side comes to be the seam and the face ends there: `200 scale^2` times the
+    /// angle from the seam to the other side, its two arcs each carried on by one of their own.
+    /// 2.6e-5 before the seam the face is that much smaller; as much past it, it would lie on the
+    /// other side of the seam too: refused.
+    #[test]
+    fn a_side_moved_to_the_seam_ends_there() {
+        let mut k = Kernel::default();
+        // (one angle at 100 times the size: the longer the geodesics, the slower)
+        for (scale, angles) in [
+            (1.0, &[15.0, 30.0, 40.0, 60.0, 90.0][..]),
+            (0.01, &[15.0, 30.0, 40.0, 60.0]),
+            (100.0, &[15.0]),
+        ] {
+            for &a in angles {
+                for (a0, a1, side, turned) in [
+                    (a, 200.0, a, 200.0),
+                    (160.0, 360.0 - a, 360.0 - a, 200.0_f64),
+                ] {
+                    let (b, f) = part_tube(&mut k, scale, a0, a1);
+                    let e = edge_at(&k, &b, round(10.0 * scale, side, 10.0 * scale));
+                    let to_seam = 10.0 * scale * f64::to_radians(a);
+                    let whole = 200.0 * scale * scale * turned.to_radians();
+                    for (off, short) in [
+                        (0.0, 0.0),
+                        (-1e-9, 0.0),
+                        (1e-9, 0.0),
+                        (-5e-7, 0.0),
+                        (5e-7, 0.0),
+                        (-2.6e-5, 2.6e-5),
+                    ] {
+                        let what = format!("{a0} to {a1}, scale {scale}, off by {off}");
+                        let mut out = extend_trim_on_surface(
+                            &mut k,
+                            &b,
+                            f,
+                            e,
+                            to_seam + off,
+                            Continuity::Natural,
+                        )
+                        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                        assert_eq!(out.brep.edge_list().len(), 6, "{what}");
+                        let (got, want) = (area(&k, &mut out), whole - 20.0 * scale * short);
+                        assert!((got - want).abs() < 1e-7 * want, "{what}: {got} vs {want}");
+                    }
+                    match extend_trim_on_surface(
+                        &mut k,
+                        &b,
+                        f,
+                        e,
+                        to_seam + 2.6e-5,
+                        Continuity::Natural,
+                    ) {
+                        Err(
+                            SolidError::Unsupported { .. }
+                            | SolidError::ExtendRefused {
+                                refusal: ExtendRefusal::CrossesOutline,
+                                ..
+                            },
+                        ) => {}
+                        other => panic!("{a0} to {a1}, scale {scale}: {:?}", other.map(|_| ())),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The tube from its seam to 330 degrees, its far side moved the 30 degrees left, and the same
+    /// from 30 degrees back: the two sides are one edge on the seam, and the tube is whole
+    /// (`400 pi`): its two rims each in two arcs, and the seam.
+    #[test]
+    fn a_side_moved_to_the_side_on_the_seam_closes_the_tube() {
+        let mut k = Kernel::default();
+        for (a0, a1, side) in [(0.0, 330.0, 330.0), (30.0, 360.0, 30.0)] {
+            let (b, f) = part_tube(&mut k, 1.0, a0, a1);
+            let e = edge_at(&k, &b, round(10.0, side, 10.0));
+            for off in [0.0, -5e-7, 5e-7] {
+                let d = 10.0 * 30.0_f64.to_radians() + off;
+                let mut out =
+                    extend_trim_on_surface(&mut k, &b, f, e, d, Continuity::Natural).unwrap();
+                assert_eq!(out.brep.edge_list().len(), 5, "{a0} to {a1}, off by {off}");
+                let a = area(&k, &mut out);
+                assert!((a - 400.0 * PI).abs() < 1e-8 * 400.0 * PI, "{a}");
+            }
+        }
+    }
+
+    /// A curve's end put at a point near it: a line, a B-spline and a rational one, each end.
+    #[test]
+    fn an_end_is_put_where_it_belongs() {
+        let k = Kernel::default();
+        let nudge = Vec3::new(3e-7, -2e-7, 1e-7);
+        let quarter = Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 90.0).unwrap());
+        let rational = Curve::from(quarter.bspline_part(&k).unwrap().unwrap().into_owned());
+        for c in [line([0.0, 0.0, 0.0], [0.0, 0.0, 20.0]), rational] {
+            let ivl = c.natural_interval();
+            for last in [false, true] {
+                let ends = |c: &Curve| {
+                    let i = c.natural_interval();
+                    let at = |t: f64| c.evaluate_point(&k, t).unwrap();
+                    (at(i.min()), at(i.max()))
+                };
+                let (a, z) = ends(&c);
+                let q = if last { z } else { a } + nudge;
+                let (a1, z1) = ends(&ended_at(&k, &c, last, q).unwrap());
+                let (moved, kept) = if last { (z1, a1 - a) } else { (a1, z1 - z) };
+                assert!(
+                    (moved - q).length() < 1e-14 && kept.length() < 1e-14,
+                    "{ivl:?}"
+                );
+            }
         }
     }
 
