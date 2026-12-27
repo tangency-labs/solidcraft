@@ -10,7 +10,7 @@ fn walls<const N: usize>(half: f64, end: f64, top: f64, hole: [[f64; 2]; N], con
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "surface.extrude", json!({"sketch": "H", "curves": ["a1"], "distance": 2.0 * half, "body_name": "Floor"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
-    run(&mut s, "sketch.line", json!({"points": hole, "closed": true}));
+    run(&mut s, "sketch.line", json!({"points": &hole[..], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
     let radius = (half * half + (top - end) * (top - end)) / (2.0 * (top - end));
     let on = |x: f64, y: f64| [x, y, top - radius + (radius * radius - x * x).sqrt()];
