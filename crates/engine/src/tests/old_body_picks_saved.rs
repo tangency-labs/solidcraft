@@ -136,6 +136,50 @@ fn a_saved_patch_keeps_its_body_until_its_edges_are_picked_again() {
     }
 }
 
+/// The same patch, saved with the names of `Around`'s edges. Picked again, it is on `Part` and keeps
+/// the names of `Part`'s edges, so it follows `Part` to 15 x 12 mm. The pick on the back edge, at
+/// (15, 10), then lies on the right edge: sent once more, it is still the back edge.
+#[test]
+fn a_saved_patch_picked_again_keeps_its_own_bodys_edges() {
+    let mut s = Session::default();
+    for (name, value) in [("W", "20"), ("D", "10")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 5, "body_name": "Part"}));
+    let around =
+        json!({"corner": [-0.001, -0.001, -0.001], "length": 20.002, "width": 10.002, "height": 5.002, "body_name": "Around", "operation": "new"});
+    run(&mut s, "solid.box", around);
+    let edges = json!([[10, -0.001, 5.001], [20.001, 5, 5.001], [15, 10.001, 5.001], [-0.001, 5, 5.001]]);
+    run(&mut s, "surface.patch", json!({"edges": edges, "body": "Around", "body_name": "Lid", "name": "Close"}));
+    let mut doc = (*s.doc).clone();
+    let step = doc.features.iter_mut().find(|f| f.name == "Close").unwrap();
+    assert!(step.edge_names.len() == 4 && step.edge_names.iter().all(|n| !n.is_empty()), "{:?}", step.edge_names);
+    let solidcraft_doc::FeatureKind::Patch { edges: picks, body, .. } = &mut step.kind else { panic!("a Patch") };
+    *body = None;
+    for (pick, at) in picks.iter_mut().zip([[10.0, 0.0], [20.0, 5.0], [15.0, 10.0], [0.0, 5.0]]) {
+        pick.0 = cad_values::Vec3::new(at[0], at[1], 5.0 + 1e-9);
+    }
+    let picks = json!(picks.iter().map(|p| [p.0.x, p.0.y, p.0.z]).collect::<Vec<_>>());
+    step.exact_box_pick = true;
+    let mut s = Session::opened(doc, None);
+    let got = size(&mut s, "Lid");
+    assert!((got - 20.002 * 10.002).abs() < 1e-3, "as saved: {got}");
+    let again = json!({"feature": "Close", "set": {"edges": picks}});
+    run(&mut s, "timeline.edit", again.clone());
+    let got = size(&mut s, "Lid");
+    assert!((got - 200.0).abs() < 1e-3, "picked again: {got}");
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "15"}));
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "12"}));
+    let got = size(&mut s, "Lid");
+    assert!((got - 180.0).abs() < 1e-3, "with `Part` 15 x 12: {got}");
+    let names = |s: &Session| s.doc.features.iter().find(|f| f.name == "Close").unwrap().edge_names.clone();
+    let before = names(&s);
+    run(&mut s, "timeline.edit", again);
+    assert_eq!(names(&s), before, "sent once more");
+    let got = size(&mut s, "Lid");
+    assert!((got - 180.0).abs() < 1e-3, "sent once more: {got}");
+}
+
 /// Two bodies of two posts 10 mm wide each, `Around` 0.001 mm larger on every side, and an old Offset
 /// Face of 2 mm that raised `Around`'s first post. A pattern made now raises its second post too, by
 /// 2 x 10.002² mm³, and leaves `Part` as it is. A step made since raises `Part`'s, 2 x 10² mm³ each.
