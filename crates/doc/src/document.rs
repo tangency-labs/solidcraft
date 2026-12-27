@@ -10983,14 +10983,38 @@ impl Document {
         kinds
     }
 
+    /// Finish patterned seed edits on a save copy. The reader can only trust listed members,
+    /// so it cannot adopt replacement curves or propagate them to copies on reopening.
+    pub fn with_closed_pattern_seeds(&self) -> Result<std::borrow::Cow<'_, Self>> {
+        let mut saved = std::borrow::Cow::Borrowed(self);
+        for feature in &self.features {
+            if let FeatureKind::Sketch { sketch, .. } = &feature.kind
+                && let Some(open) = sketch.open_group_now()
+                && !sketch.patterns_of_seed_group(&open.id).is_empty()
+            {
+                saved
+                    .to_mut()
+                    .sketch_mut(feature.id)?
+                    .close_group(&open.id)
+                    .map_err(|e| DocError::Invalid(format!("design not saved: cannot close group {}: {e}", open.label())))?;
+            }
+        }
+        Ok(saved)
+    }
+
     /// The design as the text of a `.json` file. The same design always gives the same text, and a
     /// short list of numbers such as a point stays on one line (the layout is in `json_layout.rs`).
     pub fn to_json(&self) -> String {
-        self.to_json_checked().unwrap_or_default()
+        // Diagnostic snapshots can still describe an unfinished edit that cannot be saved.
+        self.with_closed_pattern_seeds().unwrap_or(std::borrow::Cow::Borrowed(self)).json_text().unwrap_or_default()
     }
 
-    /// The same text as `to_json`, reporting serialization failures to a file writer.
+    /// The same text as `to_json`, reporting unfinished edits and serialization failures to a file writer.
     pub fn to_json_checked(&self) -> Result<String> {
+        self.with_closed_pattern_seeds()?.json_text()
+    }
+
+    fn json_text(&self) -> Result<String> {
         let error = |why: serde_json::Error| DocError::Invalid(format!("design not saved: {why}"));
         let opaque_drawings = self.drawings.iter().any(|drawing| drawing.newer_file.is_some());
         let compact = if self.newer_file.is_some() || self.plugin_data.save_error().is_some() || !self.identification.bodies.is_empty() {
@@ -12033,6 +12057,7 @@ impl Document {
         let counts: Vec<_> = sk
             .patterns
             .iter()
+            .filter(|p| !sk.is_closed_group_pattern(&p.id) && !sk.pattern_has_open_seed_group(p))
             .filter_map(|p| p.count_expression.as_ref().map(|e| (p.id.clone(), e)))
             .map(|(id, e)| {
                 let n = crate::eval::val(vals, e, Kind::Unitless)?;
@@ -12049,8 +12074,22 @@ impl Document {
     pub fn apply_pattern_values(&self, vals: &std::collections::BTreeMap<String, expr::Value>, sk: &mut Sketch) -> Result<()> {
         use solidcraft_sketch::SketchPatternKind;
         self.apply_pattern_quantities(vals, sk)?;
-        for index in 0..sk.patterns.len() {
+        let pattern_ids: Vec<String> = sk.patterns.iter().map(|p| p.id.clone()).collect();
+        // Updating a pattern keeps its index unless it prunes dependent patterns.
+        // Only build an index for the remaining IDs when that happens.
+        let mut remapped: Option<std::collections::HashMap<String, usize>> = None;
+        for (original, pat_id) in pattern_ids.into_iter().enumerate() {
+            let index = match &remapped {
+                Some(indices) => {
+                    let Some(&index) = indices.get(&pat_id) else { continue };
+                    index
+                }
+                None => original,
+            };
             let Some(pattern) = sk.patterns.get(index) else { continue };
+            if sk.is_closed_group_pattern(&pattern.id) || sk.pattern_has_open_seed_group(pattern) {
+                continue;
+            }
             let mut kind = pattern.kind.clone();
             for (key, expression) in &pattern.expressions {
                 let unit = match key.as_str() {
@@ -12078,7 +12117,11 @@ impl Document {
             crate::eval::resolve_sketch_pattern_rows(vals, &mut kind, &pattern.expressions)
                 .map_err(|e| DocError::Invalid(format!("pattern {}: {e}", pattern.id)))?;
             if kind != pattern.kind {
+                let before = sk.patterns.len();
                 sk.update_pattern(index, kind)?;
+                if sk.patterns.len() != before {
+                    remapped = Some(sk.patterns.iter().enumerate().map(|(i, p)| (p.id.clone(), i)).collect());
+                }
             }
         }
         Ok(())

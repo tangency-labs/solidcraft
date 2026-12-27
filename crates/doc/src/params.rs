@@ -150,6 +150,7 @@ impl FeatureKind {
             inputs.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()));
             inputs.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values().map(String::as_str)));
             inputs.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions().map(String::as_str)));
+            inputs.extend(sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions().map(String::as_str)));
         }
         inputs
     }
@@ -419,6 +420,12 @@ impl Document {
                         if let Some(err) = first_bad(&refs, feat_idx) {
                             first_error.get_or_insert(err);
                         }
+                    }
+                }
+                for e in sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions()) {
+                    let refs = expr::references(e);
+                    if let Some(err) = first_bad(&refs, feat_idx) {
+                        first_error.get_or_insert(err);
                     }
                 }
                 for (_, e) in sketch.text_exprs() {
@@ -2110,8 +2117,11 @@ fn rename_param_in_sketch_with(sketch: &mut solidcraft_sketch::Sketch, plan: &Pa
             *param = Some(to.to_owned());
         }
     }
-    for e in
-        sketch.patterns.iter_mut().flat_map(|p| p.count_expression.iter_mut().chain(p.expressions.values_mut()).chain(p.kind.row_expressions_mut()))
+    for e in sketch
+        .patterns
+        .iter_mut()
+        .flat_map(|p| p.count_expression.iter_mut().chain(p.expressions.values_mut()).chain(p.kind.row_expressions_mut()))
+        .chain(sketch.groups.iter_mut().flat_map(|g| g.patterns.iter_mut()).flat_map(|gp| gp.expressions_mut()))
     {
         let r = numeric(e);
         check_rewritten_len(old, new, e, &r, "sketch pattern expression")?;
@@ -2412,6 +2422,16 @@ impl Document {
     /// Everything that uses a parameter: other parameters (and feature inputs) whose
     /// expressions refer to it, and the sketch dimensions it drives.
     pub fn param_users(&self, name: &str) -> Vec<ParamUser> {
+        self.collect_param_users(name, true)
+    }
+
+    /// Uses that read the value, excluding configuration columns and motion study keys
+    /// that only assign it. Those targets still count for rename and deletion checks.
+    pub fn param_readers(&self, name: &str) -> Vec<ParamUser> {
+        self.collect_param_users(name, false)
+    }
+
+    fn collect_param_users(&self, name: &str, include_targets: bool) -> Vec<ParamUser> {
         let mut out = Vec::new();
         for section in &self.saved_sections {
             for plane in &section.planes {
@@ -2428,7 +2448,7 @@ impl Document {
         for (index, column) in self.configs.columns.iter().enumerate() {
             if let crate::config::Column::Param(target) = column {
                 let key = self.config_key(column);
-                if target == name {
+                if include_targets && target == name {
                     out.push(ParamUser::Configuration { row: None, column: key.clone() });
                 }
                 // A text column's cell names parameters only when it is built from them.
@@ -2555,7 +2575,7 @@ impl Document {
                     Some(_) => Vec::new(),
                     None => expr::references(&pk.value),
                 };
-                if pk.name == name || references.iter().any(|r| r == name) {
+                if (include_targets && pk.name == name) || references.iter().any(|r| r == name) {
                     out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
                 }
             }
@@ -3135,6 +3155,7 @@ impl Document {
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
             names.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions()).flat_map(|e| expr::references(e)));
+            names.extend(sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions()).flat_map(|e| expr::references(e)));
             names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
             names.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()).flat_map(expr::references));
             names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
@@ -3604,6 +3625,7 @@ pub(crate) mod param_rows_tests {
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
             names.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions()).flat_map(|e| expr::references(e)));
+            names.extend(sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions()).flat_map(|e| expr::references(e)));
             names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
             names.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()).flat_map(expr::references));
             names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
