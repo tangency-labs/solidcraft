@@ -30,6 +30,7 @@ use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
     same_link_target, session_bodies, stored,
 };
+use crate::cmd::open_saved_model::{difference, divided_otherwise};
 use crate::params::{bad, str_};
 use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, MAX_REPLACE, RenamedParameter, ReplaceWithLinkResult};
 use crate::{EngineError, Result, Session};
@@ -100,9 +101,11 @@ impl Solid {
 
     /// Whether two solids are the same: they measure the same, and then their corners, edges and
     /// faces lie in the same places, compared as an opened design's rebuild is with its saved model
-    /// ([`difference`](crate::cmd::open_saved_model::difference)). The order of the faces and how
-    /// they are divided don't matter there. A mesh, and a solid the kernel cannot measure, is
-    /// compared by [`Shape::matches`] alone.
+    /// ([`difference`]). A round face's seam is an edge there, and where it lies follows from how the
+    /// face was made: from the plane of the sketch, the side it was drilled from, a turn of the
+    /// component. The solid has no edge there, so two that differ are compared once more by what
+    /// their faces cover and the edges between different faces ([`divided_otherwise`]). A mesh, and
+    /// a solid the kernel cannot measure, is compared by [`Shape::matches`] alone.
     fn same(&self, other: &Solid) -> bool {
         let by_measure = |s: &Solid| s.body.is_mesh() || matches!(s.shape, Shape::Unmeasured { .. });
         let model = |s: &Solid| ModelBody::new(String::new(), s.body.clone(), 0);
@@ -110,7 +113,8 @@ impl Solid {
             && (by_measure(self)
                 || by_measure(other)
                 || same_record(&self.body, &other.body)
-                || crate::cmd::open_saved_model::difference(&model(self), Some(&model(other))).is_none())
+                || difference(&model(self), Some(&model(other))).is_none()
+                || divided_otherwise(&self.body, &other.body).is_ok())
     }
 }
 
@@ -5226,6 +5230,79 @@ mod tests {
         let step = solidcraft_kernel::step_export_with_face_ids(&[&whole], "SolidCraft").unwrap().text;
         let read = solidcraft_kernel::step_import_shared(&step).unwrap();
         assert_eq!(same(&read.bodies[0].body), (true, true), "through STEP");
+    }
+
+    /// A plate as [`drilled_plate`] makes it, 100 x 60 x 5 with holes of radius 3, its holes cut from
+    /// a sketch on the plane of the plate's bottom turned a quarter turn: each hole's seam is a
+    /// quarter turn away from where a sketch on XY puts it.
+    fn plate_drawn_turned(s: &mut Session, body: &str, holes: &[[f64; 2]], quarter: bool) {
+        run(s, "solid.box", json!({"length": 100, "width": 60, "height": 5, "corner": [0, 0, 0], "body_name": body}));
+        let (x_dir, y_dir) = if quarter { ([0, 1, 0], [-1, 0, 0]) } else { ([1, 0, 0], [0, 1, 0]) };
+        let sketch = format!("{body} holes");
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": x_dir, "y_dir": y_dir}, "name": sketch}));
+        for [x, y] in holes {
+            let center = if quarter { [*y, -*x] } else { [*x, *y] };
+            run(s, "sketch.circle.center", json!({"center": center, "radius": 3}));
+        }
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": sketch, "distance": 5, "operation": "cut", "targets": [body]}));
+    }
+
+    /// Where a round hole's seam lies is no part of the solid: the same holes drawn in a sketch
+    /// turned a quarter turn, or drilled from the other side, are the same, and a hole 2 mm off is
+    /// told apart whatever its seam.
+    #[test]
+    fn the_seam_of_a_hole_is_no_part_of_the_solid() {
+        let holes = [[20.0, 15.0], [80.0, 45.0]];
+        let body = |s: &Session| s.model.state().bodies[0].body.clone();
+        let drawn = |holes: &[[f64; 2]], quarter: bool| {
+            let mut s = Session::default();
+            plate_drawn_turned(&mut s, "Plate", holes, quarter);
+            body(&s)
+        };
+        let from_below = {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+            for [x, y] in holes {
+                let cut = json!({"radius": 3, "height": 15, "base": [x, y, 10], "axis": [0, 0, -1], "operation": "cut", "targets": ["Plate"]});
+                run(&mut s, "solid.cylinder", cut);
+            }
+            body(&s)
+        };
+        let plain = drawn(&holes, false);
+        let model = |b: &solidcraft_kernel::Body| ModelBody::new("Plate".into(), b.clone(), 0);
+        let same = |other: &solidcraft_kernel::Body| (same_solid(&plain, other).unwrap(), same_solid(other, &plain).unwrap());
+        for (what, other) in [("a quarter turn", drawn(&holes, true)), ("from the other side", from_below)] {
+            assert!(difference(&model(&plain), Some(&model(&other))).is_some(), "{what}: its seams lie elsewhere");
+            assert_eq!(same(&other), (true, true), "{what}");
+        }
+        let off = [("2 mm", [[22.0, 15.0], [80.0, 45.0]]), ("evenly", [[30.0, 15.0], [70.0, 45.0]]), ("mirrored", [[80.0, 15.0], [20.0, 45.0]])];
+        for (what, holes) in off {
+            assert_eq!(same(&drawn(&holes, true)), (false, false), "{what}, a quarter turn");
+        }
+    }
+
+    /// A component whose holes were drawn in a turned sketch is a copy of the one they were drawn
+    /// straight in, and becomes a placement of it; with one of them 2 mm off it is not.
+    #[test]
+    fn a_copy_whose_holes_were_drawn_turned_is_found() {
+        let dir = folder("turned-sketch");
+        let mut s = Session::default();
+        let mut part = |name: &str, x: f64, quarter: bool| {
+            let made = run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+            plate_drawn_turned(&mut s, &format!("{name}Body"), &[[x, 15.0], [80.0, 45.0]], quarter);
+            run(&mut s, "component.activate", json!({"component": 0}));
+            made["component"].as_u64().unwrap()
+        };
+        let straight = part("Straight", 20.0, false);
+        part("Turned", 20.0, true);
+        part("Off", 22.0, true);
+        run(&mut s, "component.extract", json!({"component": "Straight", "path": dir.join("straight.sc")}));
+        assert_eq!(copy_names(&mut s, straight), ["Turned"]);
+        refuses_to_replace(&mut s, "Off", straight);
+        let replaced = run(&mut s, "component.replace_with_link", json!({"component": "Turned", "with": straight}));
+        assert_eq!(replaced["replaced"], json!(["Turned"]), "{replaced}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two parts, A grounded and B on a slider joint picked on their faces, in one Unified design.
