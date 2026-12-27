@@ -496,7 +496,7 @@ fn taken_at_the_sizes_asked(d: f64, a: f64) -> f64 {
     // The line runs down from the sphere's tangent there, which falls at `foot`, by `a` more.
     let low = z - (2.0 - rho) * (foot + a).det_tan();
     assert!(low < up, "the line leaves through the cylinder");
-    let ball = PI * (9.0 * (z - up) - (z.powi(3) - up.powi(3)) / 3.0);
+    let ball = PI * (9.0 * (z - up) - (z.det_powi(3) - up.det_powi(3)) / 3.0);
     ball + PI * 4.0 * (up - low) - PI * (z - low) / 3.0 * (rho * rho + 2.0 * rho + 4.0)
 }
 
