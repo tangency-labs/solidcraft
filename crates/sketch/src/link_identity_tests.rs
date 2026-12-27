@@ -4051,10 +4051,12 @@ fn a_piece_keeps_its_end_of_a_source_whose_other_end_moves_past_it() {
             let [start, end] = ends_of(&moved, id);
             (start, end, crate::solver::point_along(&moved, source, share).unwrap())
         };
+        // The shares are those of the exact length. `point_along` measures 64 chords to a span, which
+        // is up to 0.0015 mm off here; the other part of the curve is tens of mm away.
         let (start, stop, want) = at(&first, 0.4);
-        assert!(start.dist(whole[0].0) < 1e-6 && stop.dist(want) < 1e-5, "{start:?} {stop:?}");
+        assert!(start.dist(whole[0].0) < 1e-6 && stop.dist(want) < 2e-3, "{start:?} {stop:?}");
         let (start, stop, want) = at(&end, 0.7);
-        assert!(start.dist(want) < 1e-5 && stop.dist(Vec2::new(to[0], to[1])) < 1e-6, "{start:?} {stop:?}");
+        assert!(start.dist(want) < 2e-3 && stop.dist(Vec2::new(to[0], to[1])) < 1e-6, "{start:?} {stop:?}");
         assert_refreshed(&moved, "one end moved");
         fresh[0][0] += 3.0;
         let update = sk.update_link_detail(&link, &[fit(&fresh)]).unwrap();

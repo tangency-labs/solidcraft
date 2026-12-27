@@ -210,8 +210,9 @@ const ONE_PLACE: f64 = 1e-6;
 /// Where the reversed reading of `old` is the same shape as the other (an S, or an arch and its
 /// mirror image) or nearly, the shape can't set them apart, and it counts as reversed, so what is on
 /// it stays in place. An open curve whose two ends are each where the other was is reversed also
-/// where it was reshaped. One with an end where that end was is reversed only where the shape sets
-/// the reversed reading apart from both others.
+/// where it was reshaped. But neither counts as reversed where `new` is far nearer to the turned or
+/// the mirrored curve than to the reversed one. An open curve with an end where that end was is
+/// reversed only where the shape sets the reversed reading apart from both others.
 /// `start`: where a reversed closed curve has the start it had, if that is known.
 pub fn carried_from_start(
     old: impl Fn(f64) -> Option<Vec3>,
@@ -290,7 +291,16 @@ pub fn carried_from_start(
     }
     let exchanged = !closed && is(a, d) && is(b, c);
     let fits = !differ(reversed) || told(reversed, farther);
-    (exchanged || fits).then_some(back)
+    if !(exchanged || fits) {
+        return None;
+    }
+    // Reshaped past half way, and still nearer to a reading as before than to the reversed one, by
+    // more than half of what the two are apart.
+    let angle = |by: f64| by.det_acos();
+    let nearer =
+        |(by, other): (f64, f64)| differ(other) && angle(reversed) - angle(by) > 0.5 * angle(other);
+    let not_reversed = now.into_iter().zip(apart).any(nearer);
+    Some(if not_reversed { onward } else { back })
 }
 
 /// Which way the planar curve `old` was read again as `new`, both given by the point at a share of

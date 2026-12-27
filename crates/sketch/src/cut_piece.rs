@@ -1005,7 +1005,10 @@ impl Sketch {
                 point.pos = at;
             }
         }
-        self.put_piece(ci, new, piece, true)
+        // As the next refresh computes it, from where the ends are: the place found again for a point
+        // differs from the one it was put at in the last bit. An end that stays elsewhere has none.
+        let placed = self.point(p).zip(self.point(q)).and_then(|(p, q)| new.piece(p, q, span).ok());
+        self.put_piece(ci, new, placed.unwrap_or(piece), true)
     }
 
     /// After a solve that failed: every piece as it is in `solved`, ends, inside and all, so that
