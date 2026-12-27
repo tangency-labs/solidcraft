@@ -296,9 +296,7 @@ fn editing_a_patch_on_a_moved_parts_sheet_keeps_it_on_the_sheet() {
         fill_lies(&h, low, high, &what);
         edit_and_confirm(&mut h, id, &what, |_| {});
         fill_lies(&h, low, high, &what);
-        let FeatureKind::Patch { edges, continuity, shown_pick, .. } = saved(&h, id) else { panic!("{what}") };
-        assert!(shown_pick, "{what}");
-        assert_eq!(continuity.edges.iter().map(|e| e.edge).collect::<Vec<_>>(), [edges[3]], "{what}");
+        assert_eq!(saved(&h, id), made, "{what}");
     }
 }
 
@@ -318,4 +316,42 @@ fn editing_a_patch_made_before_the_part_moved_leaves_it_in_place() {
     fill_lies(&h, [0.0, 0.0], [20.0, 10.0], "no change");
     edit_and_confirm(&mut h, id, "picked anew", |picks| picks.rotate_left(1));
     fill_lies(&h, [100.0, 0.0], [120.0, 10.0], "picked anew");
+}
+
+/// The same for a patch in a component of its own that has moved with the sheet left behind: its
+/// saved points are in that component, and the form sends them where they are shown.
+#[test]
+fn editing_a_patch_in_a_moved_component_leaves_it_in_place() {
+    let mut h = sheet_in_a_part();
+    h.app.run("component.create", json!({"name": "Cover", "grounded": false})).unwrap();
+    let id = h.app.run("surface.patch", fill_at(0.0)).unwrap()["feature"].as_u64().unwrap();
+    let made = saved(&h, id);
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Cover:1", "space": "world", "translate": [100, 0, 0]})).unwrap();
+    edit_and_confirm(&mut h, id, "no change", |_| {});
+    assert_eq!(saved(&h, id), made);
+    // The body is in its component's frame, which has moved.
+    fill_lies(&h, [0.0, 0.0], [20.0, 10.0], "no change");
+}
+
+/// An edge whose own continuity was given at another point of it than the loop's pick, after a
+/// parameter has moved both: OK without a change keeps the patch, on the edges where they are.
+#[test]
+fn editing_a_patch_after_a_parameter_change_keeps_an_edges_own_continuity() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "C", "expression": "3 mm"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "R"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "R", "distance": "C", "body_name": "Walls"})).unwrap();
+    let edges = json!([[10, 0, 3], [20, 5, 3], [10, 10, 3], [0, 5, 3]]);
+    let own = json!({"all": "g0", "edges": [{"edge": [20, 2, 3], "g": "g0"}]});
+    let params = json!({"edges": edges, "body": "Walls", "continuity": own, "body_name": "Fill", "name": "Fill"});
+    let id = h.app.run("surface.patch", params).unwrap()["feature"].as_u64().unwrap();
+    let made = saved(&h, id);
+    h.app.run("parameters.change", json!({"name": "C", "expression": "8 mm"})).unwrap();
+    edit_and_confirm(&mut h, id, "no change", |_| {});
+    assert_eq!(saved(&h, id), made);
+    let bounds = h.app.session.model.state().body("Fill").unwrap().body.exact_bounds().unwrap();
+    assert!((bounds.min.z - 8.0).abs() < 1e-6 && (bounds.max.z - 8.0).abs() < 1e-6, "{bounds:?}");
 }

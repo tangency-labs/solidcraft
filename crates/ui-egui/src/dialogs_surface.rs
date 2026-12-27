@@ -427,15 +427,16 @@ pub struct PatchEdge {
     pub g: Continuity,
 }
 
-/// The picks of a patch whose source has moved since but which stays where that was modelled, as
-/// designs saved before `shown_pick` do: the form shows its edges on the source, and sends the saved
-/// points while the picks are left as they are, or it would leave its place.
+/// The picks of the patch being edited. The form shows its edges where they are now, but sends the
+/// body and points they were saved with while the picks are left as they are: the command then keeps
+/// the edges the patch has, and where it reads them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedPatch {
     /// The edges and the points to pass through, as the form shows them.
     shown: [Vec<Sel>; 2],
-    /// The same as the command takes them for the feature as it was.
+    /// The same as they were saved, placed as the command takes them.
     points: [Vec<Vec3>; 2],
+    body: Option<String>,
 }
 
 /// A Surface Loft section as the edited feature stores it, where its picks alone would not send it
@@ -1868,7 +1869,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 let saved = saved.as_ref().filter(|saved| saved.shown[0] == picks && saved.shown[1] == through);
                 let edge_points = saved.map_or_else(|| picks.edge_points(), |saved| saved.points[0].clone());
                 let edges: Vec<Value> = edge_points.iter().copied().map(pt).collect();
-                let body = picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None });
+                let body = match saved {
+                    Some(saved) => saved.body.clone(),
+                    None => picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None }),
+                };
                 let mut p = json!({"edges": edges, "body": body});
                 // The edges with a continuity of their own go as `{all, edges}`, the rest as one word.
                 let picked = || picks.iter().filter(|x| matches!(x, Sel::Edge { .. }));
@@ -2673,15 +2677,13 @@ pub fn for_feature(
                     _ => lost = true,
                 }
             }
-            // A patch that stays where its source was modelled, with the source shown elsewhere now.
-            let apart = !*shown_pick
-                && edge_picks.iter().zip(edges).any(|(pick, p)| match pick {
-                    Some(Sel::Edge { body, .. }) => solidcraft_engine::doc::apply_point(&body_frame(s, body, frame), p.0).dist(in_world(p)) > 1e-9,
-                    _ => false,
-                });
-            let saved = (apart && sels.len() == edges.len()).then(|| {
+            let saved = (!edges.is_empty() && sels.len() == edges.len()).then(|| {
                 let world = |points: &[solidcraft_engine::doc::Position]| points.iter().map(in_world).collect();
-                Box::new(SavedPatch { shown: [sels.clone(), through.clone()], points: [world(edges), world(points)] })
+                Box::new(SavedPatch {
+                    shown: [sels.clone(), through.clone()],
+                    points: [world(edges), world(points)],
+                    body: body.as_ref().map(|b| b.0.clone()),
+                })
             });
             if lost {
                 let mut moved = continuity.clone();

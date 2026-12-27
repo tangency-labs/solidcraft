@@ -851,6 +851,12 @@ fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
             names.iter().zip(picks).any(on)
         })
     };
+    // Whether the patch's `picks`, given in the world, are the ones it was saved with (`was`), in its
+    // component: `add_feature` takes them there later.
+    let active = if super::component::moves_into_active_frame(s) { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
+    let as_saved = |was: &[Position], picks: &[Position]| {
+        was.len() == picks.len() && was.iter().zip(picks).all(|(was, now)| solidcraft_doc::apply_point(&active, was.0).dist(now.0) < 1e-9)
+    };
     let kept = match (old, &kind) {
         // Its picks are kept on the source already, and stay so where that is moved back too.
         (Some(SurfaceOffset { picks_on_bodies: true, .. }), SurfaceOffset { .. })
@@ -862,9 +868,9 @@ fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
         // A patch goes on following its source whatever the edit picks (#41739). The picks are given
         // where the source is shown; where it is modelled there just now, both read the same.
         (Some(Patch { shown_pick: true, .. }), Patch { .. }) => Some(true),
-        (Some(Patch { body: a, edges: x, shown_pick, .. }), Patch { body: b, edges: y, .. }) if a == b && x == y => Some(*shown_pick),
+        (Some(Patch { body: a, edges: x, shown_pick, .. }), Patch { body: b, edges: y, .. }) if a == b && as_saved(x, y) => Some(*shown_pick),
         // The same loop, with the body it is on named only now (the Patch window always names it).
-        (Some(Patch { body: None, edges: x, shown_pick, .. }), Patch { body: Some(b), edges: y, .. }) if x == y && has_its_edges(b, x) => {
+        (Some(Patch { body: None, edges: x, shown_pick, .. }), Patch { body: Some(b), edges: y, .. }) if as_saved(x, y) && has_its_edges(b, x) => {
             Some(*shown_pick)
         }
         _ => None,

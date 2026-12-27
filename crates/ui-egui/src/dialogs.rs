@@ -14989,15 +14989,7 @@ pub(crate) fn followed_edge_refill(s: &Session, body: Option<&str>, name: &str, 
         };
         naming::locate_edge(b, name, own).ok().map(|hit| (b, hit))
     })?;
-    let mut sel = world_sel(s, &st, source, hit.edge, hit.point, true)?;
-    // Into the body's frame and back rounds: a pick still on its edge is the saved one.
-    if let Sel::Edge { point, .. } = &mut sel
-        && shown
-        && point.dist(saved) < 1e-9
-    {
-        *point = saved;
-    }
-    Some(sel)
+    world_sel(s, &st, source, hit.edge, hit.point, true)
 }
 
 /// A feature's face picks, searched only on the body the feature names (where the command finds
