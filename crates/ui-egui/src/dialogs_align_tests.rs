@@ -1325,6 +1325,66 @@ fn an_aligns_move_is_known_only_when_every_placement_makes_it() {
     }
 }
 
+/// A grounded Base (20 x 20 x 10), an Arm (30 x 30 x 10) joined rigidly to its top by a face of the
+/// Arm's body, and a peg in the root. The Arm is active. Gives where the Arm's body is.
+fn jointed_arm_and_peg() -> (Harness, Aabb3) {
+    let mut h = Harness::new();
+    let mut part = |name: &str, grounded: bool, size: f64, x: f64| {
+        let comp = h.app.run("component.create", json!({"name": name, "grounded": grounded})).unwrap()["component"].as_u64().unwrap();
+        h.app
+            .run("solid.box", json!({"length": size, "width": size, "height": 10, "corner": [x, 0, 0], "body_name": format!("{name} block")}))
+            .unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        (comp, h.app.session.doc.occurrence_of(comp).unwrap().id)
+    };
+    let (_, base) = part("Base", true, 20.0, 0.0);
+    let (arm, arm_occurrence) = part("Arm", false, 30.0, 40.0);
+    h.app.run("solid.box", json!({"length": 8, "width": 8, "height": 6, "corner": [100, 0, 0], "body_name": "Peg"})).unwrap();
+    let (a, b) = (json!({"occurrence": base, "face": [10, 10, 10]}), json!({"occurrence": arm_occurrence, "face": [55, 15, 0]}));
+    h.app.run("joint.create", json!({"type": "rigid", "flip": true, "a": a, "b": b})).unwrap();
+    h.app.run("component.activate", json!({"component": arm})).unwrap();
+    h.app.cam.distance = 200.0;
+    h.settle();
+    let at = crate::open_meshing::session_world(&h.app.session).body("Arm block").unwrap().mesh().bounds();
+    (h, at)
+}
+
+/// A joint puts an aligned part back: the move known is the one the part makes in the end, not the
+/// feature's own.
+#[test]
+fn an_aligns_move_ends_where_a_joint_leaves_the_part() {
+    let (h, _) = jointed_arm_and_peg();
+    let own = solidcraft_engine::doc::rigid(Vec3::new(0.0, 0.0, 40.0), Vec3::ZERO, Vec3::Z, 0.0);
+    let commands = [("solid.align".to_string(), json!({"bodies": ["Arm block"], "from": [0, 0, 0], "to": [0, 0, 40]}))];
+    let p = h.app.session.preview_visible_world(&commands).unwrap();
+    let motion = crate::dialogs_align::world_motion(&h.app.session, &p, &commands).expect("one move");
+    assert!(!crate::dialogs_align::near_pose(&motion, &own), "the joint takes the part back: {motion:?}");
+    let (before, after) = (p.before.body("Arm block").unwrap().mesh(), p.after.body("Arm block").unwrap().mesh());
+    let moved = before.bounds();
+    let lands = [moved.min, moved.max].map(|c| solidcraft_engine::doc::apply_point(&motion, c));
+    let shown = after.bounds();
+    assert!((lands[0] - shown.min).length() < 1e-3 && (lands[1] - shown.max).length() < 1e-3, "{lands:?} is not {shown:?}");
+}
+
+/// The From face of a part that a joint puts back is lit on the part, not where the align alone
+/// would have taken it.
+#[test]
+fn a_jointed_parts_face_stays_lit_on_the_part() {
+    let (mut h, arm) = jointed_arm_and_peg();
+    let middle = arm.center();
+    h.app.start("solid.align");
+    h.frames(2);
+    pick_placed_face(&mut h, 1, Vec3::new(arm.max.x, middle.y, middle.z));
+    pick_placed_face(&mut h, 2, Vec3::new(104.0, 8.0, 3.0));
+    settle_align(&mut h);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].0, "solid.align");
+    let lit = lit_corners(&h);
+    let (from, to): (Vec<&Vec3>, Vec<&Vec3>) = lit.iter().partition(|p| p.x < 90.0);
+    assert!(!from.is_empty() && from.iter().all(|p| (p.x - arm.max.x).abs() < 1e-3), "the Arm's side, where the joint keeps it: {from:?}");
+    assert!(!to.is_empty() && to.iter().all(|p| (p.y - 8.0).abs() < 1e-3), "the peg's side only: {to:?}");
+}
+
 /// Snap points shown on the way to the second pick go to sleep with it, and nothing under the
 /// pointer wakes while it is still, whatever the preview moves there. Moving on wakes points as
 /// before, for another pick; empty space puts them to sleep.

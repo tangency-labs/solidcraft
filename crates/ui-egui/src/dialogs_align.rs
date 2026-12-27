@@ -394,7 +394,8 @@ pub(crate) fn both_picks(app: &SolveApp) -> Option<[Sel; 2]> {
 
 /// The move a previewed `solid.align` (`cmds`, run on `s` into `p`) makes of its bodies in the
 /// world: the feature's own ([`solidcraft_engine::doc::align_motion`]) taken out of the bodies'
-/// frame. `None` for other commands, and when the bodies' placements move in different ways.
+/// frames, before and after joints are solved again. `None` for other commands, and when the parts
+/// that move do so in different ways.
 pub(crate) fn world_motion(s: &Session, p: &solidcraft_engine::Preview, cmds: &[(String, Value)]) -> Option<Mat> {
     use solidcraft_engine::doc::{align_motion, mat_inverse, mat_mul};
     let [(command, params)] = cmds else { return None };
@@ -433,13 +434,33 @@ pub(crate) fn world_motion(s: &Session, p: &solidcraft_engine::Preview, cmds: &[
     if p.replies.first()?.get("changed_bodies")?.as_array()?.len() != bodies.len() {
         return None;
     }
-    let in_world = |frame: &Mat| Some(mat_mul(&mat_mul(frame, &local), &mat_inverse(frame)?));
+    // Joints are solved again after the feature and can put a part back, wholly or partly: where a
+    // body lands is the feature's move in its frame as placed afterwards.
+    let after = p.shown_doc.body_frames_with_source(&p.model.state());
+    let after: std::collections::HashMap<(&str, &[u64]), &Mat> =
+        after.iter().map(|(_, own, _, path, frame)| ((own.as_str(), path.as_slice()), frame)).collect();
     let first = bodies.first()?;
-    let motion = frames.iter().find(|(world, own, ..)| world == first || own == first).map_or(Some(local), |(.., frame)| in_world(frame))?;
-    // Every placement of a component used more than once moves, each in its own frame: turned
-    // otherwise, it moves otherwise, and there is no one move to ease.
-    let mut placed = frames.iter().filter(|(world, own, ..)| bodies.iter().any(|b| b == world || b == own));
-    placed.all(|(.., frame)| in_world(frame).is_some_and(|m| near_pose(&m, &motion))).then_some(motion)
+    let motion = match frames.iter().find(|(world, own, ..)| world == first || own == first) {
+        Some((_, own, _, path, frame)) => {
+            let now = after.get(&(own.as_str(), path.as_slice()))?;
+            mat_mul(&mat_mul(now, &local), &mat_inverse(frame)?)
+        }
+        None => local,
+    };
+    // Every placement of a component used more than once moves, each in its own frame, and a joint
+    // can take other parts along: unless all make this move, there is no one move to ease.
+    for (world, own, _, path, frame) in &frames {
+        let now = *after.get(&(own.as_str(), path.as_slice()))?;
+        let aligned = bodies.iter().any(|b| b == world || b == own);
+        if !aligned && near_pose(now, frame) {
+            continue;
+        }
+        let lands = if aligned { mat_mul(now, &local) } else { *now };
+        if !near_pose(&lands, &mat_mul(&motion, frame)) {
+            return None;
+        }
+    }
+    Some(motion)
 }
 
 /// The part of the way from move `from` to move `to` (both in the world) that Align's eased move
