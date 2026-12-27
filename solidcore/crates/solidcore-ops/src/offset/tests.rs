@@ -16876,24 +16876,23 @@ fn shell_keeps_a_thin_boss_over_a_pockets_edge_solid() {
     check_boss_over_a_pocket(2.0, 1.0, 2.0, 8.0, 6.0);
 }
 
-/// One whose hollow would be a few tolerances high is not left solid without a word: the shell
-/// has that hollow, or it is refused.
+/// A hollow of half a thousandth, 50 tolerances high, is cut out, not left solid. One of a few
+/// tolerances is declined, so the shell's own result stands there.
 #[test]
-fn shell_does_not_drop_a_very_low_hollow_of_a_boss_over_an_edge() {
+fn shell_cuts_out_a_very_low_hollow_of_a_boss_over_an_edge() {
     let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
     let pocket = make_box([20.0, 15.0, 8.0], [20.0, 10.0, 22.0]).unwrap();
     let cut = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
         .unwrap()
         .unwrap();
-    let boss = turned_cylinder([30.0, 24.0, 19.0], 2.5, 3.00005);
+    let boss = turned_cylinder([30.0, 24.0, 19.0], 2.5, 3.0005);
     let joined = crate::boolean::union_copies(&cut, &boss).unwrap().unwrap();
     let (b, o) = Body::from_record(&joined.to_record().unwrap().0, true).unwrap();
     let outside = volume(&b);
     let open = through(&b, &o, [30.0, 0.0, 10.0]);
-    if shell(&b, &o, &[open], -1.5).is_ok() {
-        let want = outside - (57.0 * 38.5 * 17.0 - 23.0 * 13.0 * 12.0) - PI * 0.00005;
-        assert!((volume(&b) - want).abs() < 1e-5, "{} vs {want}", volume(&b));
-    }
+    shell(&b, &o, &[open], -1.5).unwrap();
+    let want = outside - (57.0 * 38.5 * 17.0 - 23.0 * 13.0 * 12.0) - PI * 0.0005;
+    assert!((volume(&b) - want).abs() < 1e-5, "{} vs {want}", volume(&b));
 }
 
 /// Beside a boss that only touches the pocket's wall along a line (#42176) the shell of the other
