@@ -2531,7 +2531,9 @@ impl Ui {
         let mut child_rect = self.placer.available_rect_before_wrap();
         child_rect.min.x += indent;
 
-        let child_ui = self.new_child(UiBuilder::new().id_salt(id_salt).max_rect(child_rect));
+        let mut builder = UiBuilder::new().max_rect(child_rect);
+        builder.id_source = Some(crate::IdSource::Child(id_salt));
+        let child_ui = self.new_child(builder);
         (child_ui, child_rect, indent)
     }
 
@@ -2852,7 +2854,13 @@ impl Ui {
     }
 
     #[inline(never)]
-    fn end_columns(&mut self, columns: &[Self], top_left: Pos2, column_width: f32, total_spacing: f32) {
+    fn end_columns(
+        &mut self,
+        columns: &[Self],
+        top_left: Pos2,
+        column_width: f32,
+        total_spacing: f32,
+    ) {
         let mut max_column_width = column_width;
         let mut max_height = 0.0;
         for column in columns {

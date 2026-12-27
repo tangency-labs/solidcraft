@@ -208,7 +208,7 @@ impl CollapsingState {
                 ui.add_space(clipped_child_height); // animate the spacing!
             }
 
-            let mut child_ui = ui.new_child(builder);
+            let mut child_ui = ui.begin_scope(builder);
             let clipped_child_height = clipped_child_height.at_least(0.0);
             {
                 let mut clip_rect = child_ui.clip_rect();
@@ -220,7 +220,7 @@ impl CollapsingState {
             }
             Some((child_ui, Some(clipped_child_height)))
         } else {
-            Some((ui.new_child(builder), None))
+            Some((ui.begin_scope(builder), None))
         }
     }
 
@@ -243,11 +243,9 @@ impl CollapsingState {
             min_rect.max.y = f32::min(min_rect.max.y, min_rect.top() + clipped_child_height);
             child_ui.force_set_min_rect(min_rect);
 
-            ui.allocate_rect(child_ui.min_rect(), Sense::hover());
-            child_ui.response()
+            ui.end_scope(child_ui)
         } else {
-            ui.allocate_rect(child_ui.min_rect(), Sense::hover());
-            let response = child_ui.response();
+            let response = ui.end_scope(child_ui);
             if response.should_close() {
                 self.state.open = false;
             }
