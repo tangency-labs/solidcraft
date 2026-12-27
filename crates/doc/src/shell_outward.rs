@@ -73,8 +73,8 @@ impl Walls {
     }
 }
 
-/// The faces of `b` but those in `open`, for a body of several solids; `None` for any other body,
-/// whose faces do not lie on each other, and for one whose solids share a wall.
+/// The faces of `b` but those in `open`, for a body with solids that touch; `None` for any other
+/// body, whose faces do not lie on each other, and for one whose solids share a wall.
 ///
 /// # Errors
 /// The kernel's, asked which faces lie on each other.
@@ -97,7 +97,8 @@ pub(crate) fn walls(b: &Body, open: &[usize]) -> std::result::Result<Option<Wall
         }
         walls.on.extend(face.point.map(|p| (i, Vec3::from(p))));
     }
-    Ok(Some(walls))
+    // solids that stay clear of each other are shelled as before: a point names their faces
+    Ok((!walls.touched.is_empty()).then_some(walls))
 }
 
 /// The most a wall between `outer` and the `cavity` inside it can hold, with a millionth of `outer`

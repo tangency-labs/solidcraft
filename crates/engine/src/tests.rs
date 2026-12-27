@@ -13180,6 +13180,36 @@ fn shell_outward_makes_every_wall_of_solids_that_touch() {
     }
 }
 
+/// #41893: the two blocks of [`shell_outward_makes_every_wall_of_solids_that_touch`] with a gap
+/// between them that is as wide as a wall, or as the walls of both: these meet in it.
+#[test]
+fn shell_outward_fills_a_gap_as_wide_as_its_walls() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/touching-blocks.step");
+    let text = std::fs::read_to_string(path).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cubed = |x: f64| x * x * x;
+    for (direction, out, inn) in [("outside", 6.0, 0.0), ("both", 3.0, 3.0)] {
+        for gap in [out, 2.0 * out] {
+            // the block's near end, moved off the cube's side at 100 mm
+            let near = 100.0 + gap;
+            let moved = text.replace("(100.0,25.0,", &format!("({near:?},25.0,")).replace("(100.0,75.0,", &format!("({near:?},75.0,"));
+            let file = dir.path().join("gap.step");
+            std::fs::write(&file, moved).unwrap();
+            let (side, end) = (100.0 + 2.0 * out, 50.0 + 2.0 * out);
+            // the cube grown and what of the block grown is past it, less the two or their insets
+            let grown = cubed(side) + end * end * 100.0;
+            let hollow = cubed(100.0 - 2.0 * inn) + (50.0 - 2.0 * inn) * (50.0 - 2.0 * inn) * (100.0 - gap - 2.0 * inn);
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": file}));
+            run(&mut s, "solid.shell", json!({"body": "Import", "faces": [], "thickness": 6, "direction": direction}));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(m["bodies"][0]["closed"], json!(true), "{direction}, gap {gap}: {m}");
+            let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+            assert!(rel(volume, grown - hollow) < 1e-6, "{direction}, gap {gap}: {volume}, want {}", grown - hollow);
+        }
+    }
+}
+
 /// #41893: `shell-outward-wall-missing-0.74.0.sc`, saved by SolidCraft 0.74.0, holds the Shell of
 /// [`shell_outward_makes_every_wall_of_solids_that_touch`] without the cube's wall round the block. It
 /// opens as saved, then says that the body came out differently and shows it with the wall.
