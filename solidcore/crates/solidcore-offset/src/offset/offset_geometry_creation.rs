@@ -5628,6 +5628,13 @@ impl OffsetGeometryCreation {
                 }
             }
         }
+        // Not upstream (solidcraft#29727): nor is an edge raised past what the B-rep check accepts
+        // for the body (its test #59) on that unmeasured distance. A loose edge, as where the
+        // ends of a variable round meet, keeps its own tolerance; the body was refused for it.
+        let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * brep.brep_tolerance(edge)?;
+        if edge_tol < limit && 2.0 * gap >= limit {
+            gap = 0.5 * edge_tol;
+        }
         brep.edgeuse_set_uv_trim_curve(k, edgeuse, uv_curve, gap, extended)?;
 
         // when given a 3DCurve - Update pEdgeuse Start and End Vertex->Positions = rp3DCurve->Evals
