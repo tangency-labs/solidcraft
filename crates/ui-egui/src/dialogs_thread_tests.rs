@@ -668,7 +668,7 @@ fn ordinary_thread_face_clicks_add_up_and_take_out() {
         if started_empty {
             pick_in_view(&mut h, &first);
         }
-        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [first.clone()]);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, std::slice::from_ref(&first));
         pick_in_view(&mut h, &second);
         let d = h.app.dialog.as_ref().unwrap();
         assert_eq!(d.inputs[0].items, [first.clone(), second.clone()]);
@@ -678,7 +678,7 @@ fn ordinary_thread_face_clicks_add_up_and_take_out() {
         assert!(p.get("single_face_selection").is_none());
         pick_in_view(&mut h, &first);
         let d = h.app.dialog.as_ref().unwrap();
-        assert_eq!(d.inputs[0].items, [second.clone()]);
+        assert_eq!(d.inputs[0].items, std::slice::from_ref(&second));
         assert!(matches!(&d.kind, Kind::Thread { designation, .. } if designation == "M20"));
         crate::dialogs::cancel(&mut h.app);
     }
@@ -735,11 +735,14 @@ fn four_holes_clicked_in_the_open_window_get_one_modelled_thread() {
     assert!(cut >= all.len() + 4, "every hole has its groove: {cut} faces from {}", all.len());
     // Opened again, the Thread has its four faces and still takes a click.
     let id = h.app.session.doc.features.last().unwrap().id;
-    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
     assert_eq!((d.inputs[0].items.len(), d.inputs[0].multi), (4, true));
     let last = d.inputs[0].items[3].clone();
-    d.pick(&h.app.session, last);
-    assert_eq!(d.inputs[0].items.len(), 3);
+    pick_in_view(&mut h, &last);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 3);
+    crate::dialogs::cancel(&mut h.app);
 }
 
 /// Three 8 mm shafts along x (0, 30, 60), the view fitted, and the Thread window open with no
@@ -862,7 +865,7 @@ fn a_large_shafts_automatic_size_gives_way_to_the_next_faces_but_a_typed_one_sta
         for face in held.iter().chain([sel]) {
             pick_in_view(h, face);
         }
-        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [sel.clone()]);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, std::slice::from_ref(&sel));
     };
     h.app.session.selection = vec![big.clone()];
     h.app.start("solid.thread");
