@@ -117,6 +117,15 @@ pub enum Proof {
     /// heals ask it of the same trims again. Its value is `2 polls + verdict`, exact below
     /// `2^52` polls.
     TrimImage = 10,
+    /// Whether a NURBS surface lies on an analytic surface (`surface::implicit::lies_on`), as a
+    /// verdict. Every blend face of a body asks it of its supports and its net whenever the
+    /// body is written to its record or read back from it, so each feature of a design asked it
+    /// again of every round made before it.
+    OnImplicit = 11,
+    /// Whether the revolved arc of a circle-class round reads back as a torus from its NURBS
+    /// form (`surface::procedural_blend::convert`), as a verdict: asked of each such face
+    /// whenever its body is written to its record.
+    TorusForm = 12,
 }
 
 /// The kernel's store of answers (see the module documentation).
