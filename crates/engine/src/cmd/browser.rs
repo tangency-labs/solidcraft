@@ -3316,11 +3316,10 @@ pub(super) fn member_pins(s: &Session, fid: u64) -> Option<BTreeMap<String, Stri
     let result = s.model.result(fid)?;
     // A copy's bodies pair up by position with the members it is built with.
     let lines = if f.body_names.is_empty() {
-        solidcraft_doc::frame::member_line_ids(&result.state, &f.kind)
+        solidcraft_doc::frame::member_line_ids(&result.state, &f.kind).ok()?
     } else {
-        solidcraft_doc::frame::built_line_ids(&s.doc, &result.state, f)
-    }
-    .ok()?;
+        solidcraft_doc::frame::copy_line_ids(&result.state, f).ok()??
+    };
     let made: Vec<String> = result.state.bodies.iter().filter(|b| b.feature == fid).map(|b| b.name.clone()).collect();
     // A piece split off where another tube overlaps it (`L>X`) is no member listed: it is found by its name
     // ([`solidcraft_doc::frame::members_of_bodies`]), and a frame that has one pairs every body by name, never by

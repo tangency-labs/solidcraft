@@ -367,7 +367,7 @@ impl crate::walk::Walk for ProfileSpec {
 }
 
 pub use crate::eval::frame_member::{
-    LaterPieces, SectionView, built_line_ids, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing,
+    LaterPieces, SectionView, copy_line_ids, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing,
     is_member_line, is_member_wire, is_straight_curve, located_point, member_line_ids, member_moves, member_names, member_of_body, member_parts,
     member_segments, member_turns, members_cross, members_of_bodies, overlap_parent, section_view,
 };

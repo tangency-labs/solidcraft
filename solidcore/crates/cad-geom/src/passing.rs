@@ -1,5 +1,5 @@
 //! How two straight members pass each other: whether they meet or pass beside one another, and
-//! whether one line runs on from another's end.
+//! whether they do so where their lines cross.
 
 use crate::vec_geom::Vec3Geom;
 use cad_values::Vec3;
@@ -27,17 +27,16 @@ pub fn covers_side(
     (hi.min(over_hi) - lo.max(over_lo) > tol).then_some(over_lo <= lo + tol && over_hi >= hi - tol)
 }
 
-/// How far the line between `p` and `q` runs on from `end` in the direction `toward`: its length
-/// where one of its ends lies within `tol` of `end` and it runs that way, else `None`.
+/// Whether the line from `p` along `d` lies within the width of its own member, seen in the plane it
+/// shares with `other`: one placed off its line does not cross others where the lines do. The section
+/// is given by its corners, placed anywhere along the member. True for parallel directions.
 #[must_use]
-pub fn runs_on(end: Vec3, toward: Vec3, (p, q): (Vec3, Vec3), tol: f64) -> Option<f64> {
-    /// How far two unit directions taken as one may differ.
-    const SAME_WAY: f64 = 1e-6;
-    let t = toward.normalized()?;
-    let from = |p: Vec3, q: Vec3| {
-        p.dist(end) < tol && (q - p).normalized().is_some_and(|u| u.dist(t) < SAME_WAY)
+pub fn within_width((p, d): (Vec3, Vec3), section: &[Vec3], other: Vec3, tol: f64) -> bool {
+    let Some(w) = d.cross(other).cross(d).normalized() else {
+        return true;
     };
-    (from(p, q) || from(q, p)).then(|| p.dist(q))
+    let at = |q: &Vec3| (*q - p).dot(w);
+    section.iter().any(|q| at(q) <= tol) && section.iter().any(|q| at(q) >= -tol)
 }
 
 #[cfg(test)]
@@ -70,14 +69,15 @@ mod tests {
     }
 
     #[test]
-    fn a_line_runs_on_from_the_end_it_starts_at_whichever_way_it_is_drawn() {
-        let (end, far) = (Vec3::X * 100.0, Vec3::X * 300.0);
-        let on = |p: Vec3, q: Vec3| runs_on(end, Vec3::X * 5.0, (p, q), 1e-3);
-        assert_eq!(on(end, far), Some(200.0));
-        assert_eq!(on(far, end), Some(200.0));
-        assert_eq!(on(end, Vec3::ZERO), None, "back along the member itself");
-        assert_eq!(on(end, end + Vec3::Y * 50.0), None);
-        assert_eq!(on(end + Vec3::X, far), None);
-        assert_eq!(runs_on(end, Vec3::ZERO, (end, far), 1e-3), None);
+    fn a_member_placed_off_its_line_does_not_hold_it() {
+        let holds = |x: f64, other: Vec3| {
+            let section = square(Vec3::new(x, 0.0, 70.0), Vec3::X, Vec3::Z);
+            within_width((Vec3::ZERO, Vec3::Y), &section, other, 1e-6)
+        };
+        assert!(holds(0.0, Vec3::X), "however high it stands");
+        assert!(holds(20.0, Vec3::X), "its side on the line");
+        assert!(!holds(21.0, Vec3::X));
+        assert!(!holds(-21.0, Vec3::new(1.0, 1.0, 0.0)));
+        assert!(holds(21.0, Vec3::Y), "parallel");
     }
 }

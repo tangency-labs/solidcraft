@@ -531,9 +531,9 @@ pub struct Plan {
     pub pieces: Vec<Piece>,
     /// The points where lines cross, whether or not one was cut in two there.
     pub crossings: Vec<Vec3>,
-    /// The lines (indices into `segments`) that pass whole at a crossing, no tube there covering their side: (m, x), m
-    /// giving way to x where their tubes overlap.
-    pub passing: Vec<(usize, usize)>,
+    /// The lines (indices into `segments`) that cross with x's tube not cutting m's there: (m, x, the crossing
+    /// override's gap), m giving way to x wherever their tubes overlap.
+    pub passing: Vec<(usize, usize, Option<f64>)>,
     /// The overrides (indices into `overrides`) that match a crossing: only their Flip counts.
     pub crossing_overrides: Vec<usize>,
     pub ranks: Vec<Rank>,
@@ -565,8 +565,9 @@ type End = (usize, usize, bool);
 ///
 /// Crossings come first, decided on the whole lines: where two or more of one group's lines pass through a point,
 /// the earliest stays whole (the second-earliest when a crossing override with Flip matches) and every other is cut
-/// there by the first before it that covers its whole side (`covers(x, m)`: line x's tube, line m's); one that none
-/// covers stays in one piece, to be notched where they overlap ([`Plan::passing`], #42185). Each line is then one or more [`Piece`]s, the members of everything after; a piece takes its line's place
+/// there by the first before it that covers its whole side (`covers(x, m)`: line x's tube, line m's, where the lines
+/// cross); one that none covers stays in one piece, cut only where the tubes themselves overlap ([`Plan::passing`],
+/// #42185). Each line is then one or more [`Piece`]s, the members of everything after; a piece takes its line's place
 /// in the laying order and counts as long or short by its line's length.
 ///
 /// Then at each point: with a group tube passing through, each group end there fits it and the ends laid earlier
@@ -678,14 +679,10 @@ pub(crate) fn planned(
             for (k, &m) in set.iter().enumerate().skip(1) {
                 let before = set.get(..k).unwrap_or_default();
                 // The first that covers m is itself whole here: one covering that would cover m too.
-                match before.iter().find(|&&x| covers(x, m)) {
-                    Some(&x) => {
-                        if let Some(c) = cuts.get_mut(m) {
-                            c.insert(n, x);
-                        }
-                    }
-                    None => passing.extend(before.iter().map(|&x| (m, x))),
+                if let (Some(&x), Some(c)) = (before.iter().find(|&&x| covers(x, m)), cuts.get_mut(m)) {
+                    c.insert(n, x);
                 }
+                passing.extend(before.iter().filter(|&&x| !covers(x, m)).map(|&x| (m, x, o.map(|o| o.gap))));
             }
         }
         if crossed && let Some(&p) = points.at.get(n) {
@@ -753,7 +750,9 @@ pub(crate) fn planned(
     // End e fits against these pieces (not itself), in laying order, standing off by `gap` and coped as `coped` says;
     // against nothing it is left alone.
     let fit = |e: &End, against: Vec<usize>, (gap, coped): (Option<f64>, Option<bool>), fits: &mut Vec<Fit>| {
-        let mut against: Vec<usize> = against.into_iter().filter(|&k| k != e.1).collect();
+        // One whose tube passes beside e's crossing is no tube e ends at there.
+        let passes = |k: usize| passing.iter().any(|&(m, x, _)| (m, x) == (parent(e.1), parent(k)) || (x, m) == (parent(e.1), parent(k)));
+        let mut against: Vec<usize> = against.into_iter().filter(|&k| k != e.1 && !passes(k)).collect();
         against.sort_by_key(|&k| at(k));
         against.dedup();
         if !against.is_empty() {

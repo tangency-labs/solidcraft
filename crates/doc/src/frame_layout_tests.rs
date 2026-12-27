@@ -497,15 +497,21 @@ fn a_crossing_cuts_only_a_line_whose_side_is_covered() {
     let of = |covers: &dyn Fn(usize, usize) -> bool, o: &[Override]| plan(&segs, &xy(&segs), &in_order(&segs), &|_, _| true, covers, o).unwrap();
     let p = of(&|_, _| false, &[]);
     assert_eq!(piece_ids(&p), ["bottom", "right", "top", "left", "d1", "d2"]);
-    assert_eq!((p.crossings.len(), p.passing.iter().map(|&(m, x)| (id(m), id(x))).collect::<Vec<_>>()), (1, vec![("d2", "d1")]));
+    assert_eq!((p.crossings.len(), p.passing.iter().map(|&(m, x, _)| (id(m), id(x))).collect::<Vec<_>>()), (1, vec![("d2", "d1")]));
     // Flip: the other gives way; its override still matches.
     let p = of(&|_, _| false, &[auto(&["d1", "d2"], true)]);
-    assert_eq!((p.crossing_overrides.as_slice(), p.passing.iter().map(|&(m, x)| (id(m), id(x))).collect::<Vec<_>>()), (&[0][..], vec![("d1", "d2")]));
+    assert_eq!(
+        (p.crossing_overrides.as_slice(), p.passing.iter().map(|&(m, x, _)| (id(m), id(x))).collect::<Vec<_>>()),
+        (&[0][..], vec![("d1", "d2")])
+    );
     // Of three, the first lies clear of the others, which still cut each other.
     let three = [seg("a", (0.0, 300.0), (600.0, 300.0)), seg("b", (300.0, 0.0), (300.0, 500.0)), seg("c", (100.0, 100.0), (450.0, 450.0))];
     let p = plan(&three, &xy(&three), &in_order(&three), &|_, _| true, &|x, m| x != 0 && m != 0, &[]).unwrap();
     assert_eq!(piece_ids(&p), ["a", "b", "c", "c>b"]);
-    assert_eq!(p.passing, [(1, 0)]);
+    assert_eq!(p.passing, [(1, 0, None), (2, 0, None)]);
+    // Nor are the pieces' ends there fitted to it.
+    let whole = piece(&p, "a");
+    assert!(p.fits.iter().all(|f| !f.against.contains(&whole)), "{:?}", p.fits);
 }
 
 #[test]
