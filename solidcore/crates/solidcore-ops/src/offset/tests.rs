@@ -26908,7 +26908,7 @@ fn a_part_turns_spline_top_moves_as_its_share_of_the_full_turn() {
     // the part itself, 2 pi times the integral of r z under the spline, and its top's area, 2 pi times
     // that of r along it, both by quadrature
     const UNMOVED: f64 = 106_421.899_939;
-    const TOP: f64 = 4972.075_6;
+    const TOP: f64 = 4_972.075_6;
     let spline = || crate::sweep::Curve::Nurbs {
         degree: 3,
         points: [
