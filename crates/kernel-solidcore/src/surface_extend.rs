@@ -5332,23 +5332,32 @@ mod tests {
     ///   ([`a_face_whose_surface_cuts_the_sheet_is_left_out`]) is no reason to refuse: 600.
     /// - A sheet wall x = 40 with a fin x = 30 over y 15…22, joined round the outside: the fin ends
     ///   inside the extension, which would run past it on both sides (800 in 0.73.0): refused.
+    ///
+    /// At three sizes, drawn at each, not a body scaled to it: the flat face of a body scaled down
+    /// reaches too short as a tool of a split (0.73.0 too), so there the side is not left out.
     #[test]
     fn a_tangent_or_curvature_extension_never_runs_through_a_body() {
-        let corner = |x: f64, y: f64| Vec2::new(x, y);
         let lines = |points: &[Vec2]| points.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect::<Vec<_>>();
-        let outline = [corner(30.0, 5.0), corner(41.0, 5.0), corner(41.0, 11.0), corner(25.0, 11.0), corner(30.0, 5.0)];
-        let wedge =
-            crate::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs: lines(&outline) }, holes: vec![] }], -2.0, 2.0).unwrap().pop().unwrap();
-        let walled = |y0: f64, y1: f64| joined(&[wedge.clone(), crate::box_solid(Vec3::new(40.0, y0, -2.0), Vec3::new(45.0, y1, 2.0)).unwrap()]);
-        let (narrow, wide) = (walled(2.0, 18.0), walled(-2.0, 22.0));
-        let sheet = |points: &[Vec2]| crate::extrude_sheet(&Plane::XY, &[lines(points)], -2.0, 2.0).unwrap();
-        let bent = sheet(&[corner(34.0, 4.0), corner(30.0, 5.0), corner(30.0, 11.0)]);
-        let fin = sheet(&[corner(30.0, 15.0), corner(30.0, 22.0), corner(40.0, 22.0), corner(40.0, -2.0)]);
         for (size, turned) in [(1.0, false), (0.1, true), (10.0, false)] {
-            let square = placed(&square20(), size, turned);
-            let at = [placed_at(Vec3::new(20.0, 10.0, 0.0), size, turned)];
+            let corner = |x: f64, y: f64| Vec2::new(x * size, y * size);
+            let high = 2.0 * size;
+            let region = |points: &[Vec2]| Region2 { outer: Loop2 { segs: lines(points) }, holes: vec![] };
+            let outline = [corner(30.0, 5.0), corner(41.0, 5.0), corner(41.0, 11.0), corner(25.0, 11.0), corner(30.0, 5.0)];
+            let wedge = crate::extrude(&Plane::XY, &[region(&outline)], -high, high).unwrap().pop().unwrap();
+            let walled = |y0: f64, y1: f64| {
+                let (a, b) = (corner(40.0, y0), corner(45.0, y1));
+                joined(&[wedge.clone(), crate::box_solid(Vec3::new(a.x, a.y, -high), Vec3::new(b.x, b.y, high)).unwrap()])
+            };
+            let sheet = |points: &[Vec2]| crate::extrude_sheet(&Plane::XY, &[lines(points)], -high, high).unwrap();
+            let narrow = walled(2.0, 18.0);
+            let wide = walled(-2.0, 22.0);
+            let bent = sheet(&[corner(34.0, 4.0), corner(30.0, 5.0), corner(30.0, 11.0)]);
+            let fin = sheet(&[corner(30.0, 15.0), corner(30.0, 22.0), corner(40.0, 22.0), corner(40.0, -2.0)]);
+            let edges = [corner(0.0, 0.0), corner(20.0, 0.0), corner(20.0, 20.0), corner(0.0, 20.0), corner(0.0, 0.0)];
+            let square = placed(&patch_region(&Plane::XY, &region(&edges)).unwrap(), 1.0, turned);
+            let at = [placed_at(Vec3::new(20.0 * size, 10.0 * size, 0.0), 1.0, turned)];
             for mode in [ExtendMode::Tangent, ExtendMode::Curvature] {
-                let to = |body: &Body| extend_surface(&square, &at, &with(mode, ExtendLimit::UpToBody(&placed(body, size, turned)), true));
+                let to = |body: &Body| extend_surface(&square, &at, &with(mode, ExtendLimit::UpToBody(&placed(body, 1.0, turned)), true));
                 for (body, why, what) in [(&narrow, "run on through the body", "narrow"), (&fin, "on behind it", "fin")] {
                     let e = to(body).unwrap_err().to_string();
                     assert!(e.contains(why) && e.contains("by a distance, or up to one face"), "{what} {mode:?} {size} {turned}: {e}");
