@@ -19,14 +19,18 @@ use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::gdt::{self, Attention, Controls, DatumFeature, FeatureFrame, check_letters, choices};
 use solidcraft_doc::ids;
 use solidcraft_geom::gdt::{Characteristic, DatumReference, Feature, Standard, Zone, ZoneShape};
+use solidcraft_kernel::api::Vec2;
 
 use super::CommandSpec;
-use super::drawing_dimension::status_words;
+use super::drawing_dimension::{dimension_lines, status_words};
 use super::drawing_view::check_drawn;
+use crate::drawing_scene::gdt::{Laid, datum_on_sheet, frame_on_sheet};
+use crate::drawing_view::{ViewOnSheet, view_on_sheet};
 use crate::params::bad;
+use crate::schema::drawing_dimension::ArrowResult;
 use crate::schema::drawing_gdt::{
     ChangeResult, ChoiceResult, ChoicesParams, ChoicesResult, ControlsParam, DatumAddParams, DatumEditParams, DatumParams, DatumRefParam,
-    DatumResult, FrameAddParams, FrameEditParams, FrameParams, FrameResult, PickKind, StandardParams, StandardResult, standard_word,
+    DatumResult, FrameAddParams, FrameEditParams, FrameParams, FrameResult, GdtLayoutResult, PickKind, StandardParams, StandardResult, standard_word,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -54,25 +58,25 @@ const CHOICES_CONTRACT: TypedContract<ChoicesParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(FRAME_ADD, "Add Feature Control Frame", crate::checked!("drawing.gdt.frame.add", frame_add))
         .icon("new").in_drawing().doc_only().contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<FrameResult>)
-        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); controls; at: [x, y] the frame's lower-left corner, paper mm from the view's centre; characteristic: straightness|flatness|roundness|cylindricity|line_profile|surface_profile|parallelism|perpendicularity|angularity|position|concentricity|symmetry|circular_runout|total_runout; tolerance_mm; diameter?: bool; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] primary to tertiary, letters of the drawing's datum features; dry_run? → the frame, its text and status. The drawing's standard (drawing.gdt.standard) and the pick decide what is allowed (drawing.gdt.choices): an edge or a face is a surface, a size dimension a feature of size; for position or concentricity, a rim (edge) or the wall (face) of a whole round hole or boss is its axis, a feature of size too, saved as controls {axis: {edge|face}}. One undo step."),
+        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); controls; at: [x, y] the frame's lower-left corner, paper mm from the view's centre; characteristic: straightness|flatness|roundness|cylindricity|line_profile|surface_profile|parallelism|perpendicularity|angularity|position|concentricity|symmetry|circular_runout|total_runout; tolerance_mm; diameter?: bool; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] primary to tertiary, letters of the drawing's datum features; dry_run? → what drawing.gdt.frame.inspect answers for it, its layout on the sheet included. The drawing's standard (drawing.gdt.standard) and the pick decide what is allowed (drawing.gdt.choices): an edge or a face is a surface, a size dimension a feature of size; for position or concentricity, a rim (edge) or the wall (face) of a whole round hole or boss is its axis, a feature of size too, saved as controls {axis: {edge|face}}. One undo step."),
     CommandSpec::new(FRAME_EDIT, "Edit Feature Control Frame", crate::checked!("drawing.gdt.frame.edit", frame_edit))
         .icon("edit").in_drawing().doc_only().contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
-        .params("frame: id; set: {controls?, at?, characteristic?, tolerance_mm?, diameter?, material?, projected_height_mm? (0 removes it), datums?}; dry_run? → what changed. The frame after the change keeps the add rules: a changed characteristic reads the pick again (a hole's axis for position or concentricity, else the surface it was picked by). One undo step if changed."),
+        .params("frame: id; set: {controls?, at?, characteristic?, tolerance_mm?, diameter?, material?, projected_height_mm? (0 removes it), datums?}; dry_run? → what changed, and its layout after the change (drawing.gdt.frame.inspect). The frame after the change keeps the add rules: a changed characteristic reads the pick again (a hole's axis for position or concentricity, else the surface it was picked by). One undo step if changed."),
     CommandSpec::new(FRAME_INSPECT, "Inspect Feature Control Frame", crate::checked!("drawing.gdt.frame.inspect", frame_inspect))
         .icon("inspect").in_drawing().noundo().doc_only().contract(&FRAME_CONTRACT).output(output_schema_for::<FrameResult>)
-        .params("frame: id → the saved record, its text, its reference's status and why it needs attention (a datum letter no datum feature has, a grammar the standard or pick refuses, a lost reference)."),
+        .params("frame: id → the saved record, its text, its reference's status and why it needs attention (a datum letter no datum feature has, a grammar the standard or pick refuses, a lost reference), and where its sheet draws it now, layout: {text_box: [4 corners], its box in paper mm from the sheet's lower-left corner: start and end along its foot, then end and start along its top; leaders: [[[x, y], [x, y]]], from what it controls to its box (none on a dimension); arrows: [{tip, points: the unit direction}]}, or layout_why: why it isn't drawn. Read-only."),
     CommandSpec::new(FRAME_REMOVE, "Remove Feature Control Frame", crate::checked!("drawing.gdt.frame.remove", frame_remove))
         .icon("delete").in_drawing().doc_only().contract(&FRAME_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("frame: id → removed. One undo step."),
     CommandSpec::new(DATUM_ADD, "Add Datum Feature", crate::checked!("drawing.gdt.datum.add", datum_add))
         .icon("new").in_drawing().doc_only().contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<DatumResult>)
-        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); controls; at: [x, y] the middle of the box's lower side, paper mm from the view's centre; letters?: one or two capitals without I, O and Q, not already used (default: the next free letter); dry_run? → the datum feature. One undo step."),
+        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); controls; at: [x, y] the middle of the box's lower side, paper mm from the view's centre; letters?: one or two capitals without I, O and Q, not already used (default: the next free letter); dry_run? → what drawing.gdt.datum.inspect answers for it, its layout on the sheet included. One undo step."),
     CommandSpec::new(DATUM_EDIT, "Edit Datum Feature", crate::checked!("drawing.gdt.datum.edit", datum_edit))
         .icon("edit").in_drawing().doc_only().contract(&DATUM_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
-        .params("datum: id; set: {controls?, at?, letters?}; dry_run? → what changed, and needs_attention: the frames that name its old letters, which no datum feature has now. Frames are never changed by it. One undo step if changed."),
+        .params("datum: id; set: {controls?, at?, letters?}; dry_run? → what changed, its layout after the change (drawing.gdt.datum.inspect), and needs_attention: the frames that name its old letters, which no datum feature has now. Frames are never changed by it. One undo step if changed."),
     CommandSpec::new(DATUM_INSPECT, "Inspect Datum Feature", crate::checked!("drawing.gdt.datum.inspect", datum_inspect))
         .icon("inspect").in_drawing().noundo().doc_only().contract(&DATUM_CONTRACT).output(output_schema_for::<DatumResult>)
-        .params("datum: id → the saved record, its reference's status, the frames that name its letters."),
+        .params("datum: id → the saved record, its reference's status, the frames that name its letters, and where its sheet draws it now, layout: {text_box: [4 corners], its box in paper mm from the sheet's lower-left corner: start and end along its foot, then end and start along its top; leaders: [[[x, y], [x, y]]], from what it is on to its box; triangle?: [3 corners], its base's ends either side of its apex; arrows: []}, or layout_why: why it isn't drawn, or has no triangle. Read-only."),
     CommandSpec::new(DATUM_REMOVE, "Remove Datum Feature", crate::checked!("drawing.gdt.datum.remove", datum_remove))
         .icon("delete").in_drawing().doc_only().contract(&DATUM_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("datum: id → removed, and needs_attention: the frames that name its letters, which stay and need attention. One undo step."),
@@ -259,18 +263,37 @@ fn frame_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     check_frame(s, &record, &new, FRAME_EDIT)?;
-    let reply = ChangeResult { id: ids::encode(id), changed: changed.clone(), needs_attention: Vec::new(), dry_run: request.dry_run };
-    if request.dry_run || changed.is_empty() {
-        return json(reply);
-    }
-    s.edit_drawing(FRAME_EDIT, |d| {
+    let put = |d: &mut Drawing| -> Result<()> {
         let index = d.feature_frames.index_of(id).ok_or_else(|| bad(FRAME_EDIT, "the frame no longer exists"))?;
         if let Some(slot) = d.feature_frames.get_mut(index) {
             *slot = Arc::new(new);
         }
         Ok(())
-    })?;
-    json(reply)
+    };
+    let edited = !request.dry_run && !changed.is_empty();
+    let after = edited_drawing(s, &record, edited, FRAME_EDIT, put)?;
+    let frame = after.feature_frame(id).ok_or_else(|| bad(FRAME_EDIT, "the frame no longer exists"))?;
+    let (layout, layout_why) = frame_layout(s, &after, frame);
+    json(ChangeResult { id: ids::encode(id), changed, needs_attention: Vec::new(), layout, layout_why, dry_run: request.dry_run })
+}
+
+/// The open drawing `record` with `put`'s change made: in the session, one undo step, when `keep`,
+/// else on a copy checked as the session's is.
+fn edited_drawing(
+    s: &mut Session,
+    record: &Arc<Drawing>,
+    keep: bool,
+    cmd: &str,
+    put: impl FnOnce(&mut Drawing) -> Result<()>,
+) -> Result<Arc<Drawing>> {
+    if keep {
+        s.edit_drawing(cmd, put)?;
+        return Ok(s.drawing(cmd)?.clone());
+    }
+    let mut copy = (**record).clone();
+    put(&mut copy)?;
+    copy.validate().map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(Arc::new(copy))
 }
 
 fn frame_remove(s: &mut Session, p: &Value) -> Result<Value> {
@@ -280,7 +303,14 @@ fn frame_remove(s: &mut Session, p: &Value) -> Result<Value> {
         d.feature_frames.remove(index);
         Ok(())
     })?;
-    json(ChangeResult { id: ids::encode(id), changed: vec!["removed".into()], needs_attention: Vec::new(), dry_run: false })
+    json(ChangeResult {
+        id: ids::encode(id),
+        changed: vec!["removed".into()],
+        needs_attention: Vec::new(),
+        layout: None,
+        layout_why: None,
+        dry_run: false,
+    })
 }
 
 fn frame_inspect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -315,10 +345,56 @@ pub fn attention(s: &Session, d: &Drawing) -> Vec<(u64, String)> {
     out
 }
 
+/// Where frame `frame` of `d` sits on its sheet now, as the sheet draws it ([`frame_on_sheet`]), or
+/// none and why.
+fn frame_layout(s: &Session, d: &Drawing, frame: &FeatureFrame) -> (Option<GdtLayoutResult>, Option<String>) {
+    let laid = view_on_sheet(s, d, frame.view, false, FRAME_INSPECT)
+        .map_err(str::to_owned)
+        .and_then(|on| frame_on_sheet(s, d, frame, &on).map(|laid| layout_result(&laid, &on)));
+    match laid {
+        Ok(layout) => (Some(layout), None),
+        Err(why) => (None, Some(why)),
+    }
+}
+
+/// [`frame_layout`] for datum feature `datum`. One on a dimension that has no dimension line to put
+/// its triangle on keeps its box, and says why.
+fn datum_layout(s: &Session, d: &Drawing, datum: &DatumFeature) -> (Option<GdtLayoutResult>, Option<String>) {
+    let on = match view_on_sheet(s, d, datum.view, false, DATUM_INSPECT) {
+        Ok(on) => on,
+        Err(why) => return (None, Some(why.to_owned())),
+    };
+    let (lines, why) = match datum.controls.dimension().map(|id| dimension_lines(s, d, id)) {
+        Some(Ok(lines)) => (Some(lines), None),
+        Some(Err(why)) => (None, Some(why.unwrap_or_else(|| "the dimension it is on isn't drawn".to_owned()))),
+        None => (None, None),
+    };
+    match datum_on_sheet(s, d, datum, &on, lines.as_deref()) {
+        Ok(laid) => (Some(layout_result(&laid, &on)), why),
+        Err(why) => (None, Some(why)),
+    }
+}
+
+/// `laid`, from its view's centre, on the sheet its view stands on as `on` says.
+fn layout_result(laid: &Laid, on: &ViewOnSheet) -> GdtLayoutResult {
+    // Each point plus the centre, as the sheet moves the group, so the two are the same numbers.
+    let at = |p: Vec2| {
+        let p = p + on.centre;
+        [p.x, p.y]
+    };
+    GdtLayoutResult {
+        text_box: laid.corners.map(at),
+        leaders: laid.leader.iter().map(|line| line.map(at).to_vec()).collect(),
+        arrows: laid.arrow.iter().map(|(tip, dir)| ArrowResult { tip: at(*tip), points: [dir.x, dir.y], end: None }).collect(),
+        triangle: laid.triangle.map(|corners| corners.map(at)),
+    }
+}
+
 fn frame_reply(s: &Session, d: &Drawing, id: u64) -> Result<FrameResult> {
     let frame = d.feature_frame(id).ok_or_else(|| bad(FRAME_INSPECT, format!("no feature control frame {}", ids::encode(id))))?;
     let standard = d.gdt_standard_in_use();
     let (status, ..) = status_words(s.doc.resolve_controls(&s.model, d, &frame.controls).0);
+    let (layout, layout_why) = frame_layout(s, d, frame);
     Ok(FrameResult {
         frame: ids::encode(id),
         view: ids::encode(frame.view),
@@ -327,6 +403,8 @@ fn frame_reply(s: &Session, d: &Drawing, id: u64) -> Result<FrameResult> {
         text: frame.check(standard).ok().and_then(|()| frame.frame(standard).text().ok()),
         status: status.into(),
         attention: attention(s, d).into_iter().filter(|(of, _)| *of == id).map(|(_, why)| why).collect(),
+        layout,
+        layout_why,
         dry_run: false,
     })
 }
@@ -400,18 +478,18 @@ fn datum_edit(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(_, differs)| *differs)
         .map(|(field, _)| field.to_owned())
         .collect();
-    let reply = ChangeResult { id: ids::encode(id), changed: changed.clone(), needs_attention, dry_run: request.dry_run };
-    if request.dry_run || changed.is_empty() {
-        return json(reply);
-    }
-    s.edit_drawing(DATUM_EDIT, |d| {
+    let put = |d: &mut Drawing| -> Result<()> {
         let index = d.datum_features.index_of(id).ok_or_else(|| bad(DATUM_EDIT, "the datum feature no longer exists"))?;
         if let Some(slot) = d.datum_features.get_mut(index) {
             *slot = Arc::new(new);
         }
         Ok(())
-    })?;
-    json(reply)
+    };
+    let edited = !request.dry_run && !changed.is_empty();
+    let after = edited_drawing(s, &record, edited, DATUM_EDIT, put)?;
+    let datum = after.datum_feature(id).ok_or_else(|| bad(DATUM_EDIT, "the datum feature no longer exists"))?;
+    let (layout, layout_why) = datum_layout(s, &after, datum);
+    json(ChangeResult { id: ids::encode(id), changed, needs_attention, layout, layout_why, dry_run: request.dry_run })
 }
 
 fn datum_remove(s: &mut Session, p: &Value) -> Result<Value> {
@@ -424,7 +502,7 @@ fn datum_remove(s: &mut Session, p: &Value) -> Result<Value> {
         d.datum_features.remove(index);
         Ok(())
     })?;
-    json(ChangeResult { id: ids::encode(id), changed: vec!["removed".into()], needs_attention, dry_run: false })
+    json(ChangeResult { id: ids::encode(id), changed: vec!["removed".into()], needs_attention, layout: None, layout_why: None, dry_run: false })
 }
 
 fn datum_inspect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -435,6 +513,7 @@ fn datum_inspect(s: &mut Session, p: &Value) -> Result<Value> {
 fn datum_reply(s: &Session, d: &Drawing, id: u64) -> Result<DatumResult> {
     let datum = d.datum_feature(id).ok_or_else(|| bad(DATUM_INSPECT, format!("no datum feature {}", ids::encode(id))))?;
     let (status, ..) = status_words(s.doc.resolve_controls(&s.model, d, &datum.controls).0);
+    let (layout, layout_why) = datum_layout(s, d, datum);
     Ok(DatumResult {
         datum: ids::encode(id),
         view: ids::encode(datum.view),
@@ -443,6 +522,8 @@ fn datum_reply(s: &Session, d: &Drawing, id: u64) -> Result<DatumResult> {
         status: status.into(),
         attention: attention(s, d).into_iter().filter(|(of, _)| *of == id).map(|(_, why)| why).collect(),
         frames: d.frames_naming(&datum.letters).into_iter().map(ids::encode).collect(),
+        layout,
+        layout_why,
         dry_run: false,
     })
 }
