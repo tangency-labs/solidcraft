@@ -463,6 +463,49 @@ pub fn continued_cone_covering(
     Ok(continued.surface)
 }
 
+/// The points of conical wall `f` of `body`, continued along its axis, at the height of each of
+/// `points` on that axis. The foot of a point off a cone lies at another height, further towards
+/// the cone's wide end the further off the point is, so a wall continued to hold the feet need not
+/// reach as far as the points do. Empty for any other face (a cylinder's feet lie at the points'
+/// heights), and where one of the heights lies at the cone's apex or past it.
+///
+/// # Errors
+/// Propagates surface, orientation, and evaluation errors.
+pub fn cone_at_heights_of(
+    k: &Kernel,
+    body: &Brep,
+    f: FaceId,
+    points: &[Point3],
+) -> Result<Vec<Point3>> {
+    let Some(ContinuedWall::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+        ..
+    }) = ContinuedWall::of(k, body, f)?
+    else {
+        return Ok(Vec::new());
+    };
+    if tan_angle.abs() <= EFF_ZERO {
+        return Ok(Vec::new());
+    }
+    let surface =
+        face::p2::surface(body, f)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+    let mid = surface.evaluate_point(k, face::p2::uv_domain(body, f)?.evaluate(0.5, 0.5))? - origin;
+    let radial = (mid - axis * mid.dot(axis)).unitize()?;
+    let mut on_wall = Vec::with_capacity(points.len());
+    for &p in points {
+        let s = (p - origin).dot(axis);
+        let here = radius + tan_angle * s;
+        if !(here.is_finite() && here > 0.0) {
+            return Ok(Vec::new());
+        }
+        on_wall.push(origin + axis * s + radial * here);
+    }
+    Ok(on_wall)
+}
+
 /// `sm_DistanceToSurface`: the distance from `point` to face `f`'s surface: to its plane
 /// when planar, else to the surface over its own natural domain (`BIG_DOUBLE` when the
 /// drop fails).
