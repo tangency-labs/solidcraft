@@ -10,11 +10,11 @@
 //! [`wall_flatness`]) takes the plane, and its UV trims are made again from its edges' 3D curves
 //! (`ReplaceSurface` with `bCreateUVTrimCurves`).
 
+use crate::blend::blend_corner::on_face::{bezier_pieces, Hom};
 use crate::blend::fillet_cliff_overflow::{plane_within, PlaneFrame};
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
 use crate::geom::extent2d::Extent2d;
-use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
 use crate::math::{Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::knots::Side;
@@ -407,30 +407,69 @@ fn edges_cross(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether the edge `e` runs along one of the profile curves `sections`, by two points inside it.
-/// (A ruling runs from one profile to the next, so it has no two such points on one curve.)
+/// Whether the edge `e` lies on one of the profile curves `sections` ([`straight_on`]).
 fn on_a_section(k: &Kernel, b: &Brep, e: EdgeId, sections: &[Option<&Curve>]) -> Result<bool> {
     let edge = b.edge(e)?;
     let Some(curve) = edge.curve.as_ref() else {
         return Ok(false);
     };
-    let tol = edge.tolerance.max(b.tolerance());
-    let mut inside = Vec::new();
-    for share in [0.25, 0.625] {
-        inside.push(curve.evaluate_point(k, edge.interval.evaluate(share))?);
+    let ends = [edge.interval.min(), edge.interval.max()];
+    straight_on(k, curve, ends, edge.tolerance.max(b.tolerance()), sections)
+}
+
+/// Whether `curve` between the parameters `ends` is straight within `tol` and the whole of it lies
+/// on one of the curves `sections`, both proved by control points: a rational Bezier piece with positive weights lies
+/// in the hull of its control points, so a piece whose control points all stand within the
+/// tolerance of a line does too. The profile's consecutive pieces along the edge's line join end
+/// to end, so between the first and the last of their ends they pass beside every point of the
+/// line, and the curve is on the profile where its two ends lie between those.
+///
+/// A curved one is not proved on a profile, and answers no. Two profiles in different planes
+/// meet a flat wall in straight lines, so such a wall has only straight ones.
+///
+/// # Errors
+///
+/// A cancellation ([`crate::SolidError::is_cancelled`]), and those of the queries.
+fn straight_on(
+    k: &Kernel,
+    curve: &Curve,
+    ends: [f64; 2],
+    tol: f64,
+    sections: &[Option<&Curve>],
+) -> Result<bool> {
+    let start = curve.evaluate_point(k, ends[0])?;
+    let end = curve.evaluate_point(k, ends[1])?;
+    let Some((length, along)) = (end - start).length_and_unit() else {
+        return Ok(false);
+    };
+    // How far along the edge's line each control point of a piece lies; none if one is off it.
+    let on_line = |piece: &[Hom], tol: f64| -> Option<Vec<f64>> {
+        piece
+            .iter()
+            .map(|h| {
+                let from = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]) - start;
+                (from.cross(along).length() <= tol).then(|| from.dot(along))
+            })
+            .collect()
+    };
+    let Some(own) = bezier_pieces(k, curve)? else {
+        return Ok(false);
+    };
+    if own.iter().any(|piece| on_line(piece, tol).is_none()) {
+        return Ok(false);
     }
     for section in sections.iter().flatten() {
-        let mut on = true;
-        for &p in &inside {
-            let range = section.natural_interval();
-            let op = SolverOperation::Intersect;
-            on = on
-                && section
-                    .drop_point(k, &range, p, None, 2.0 * tol, None, op)?
-                    .success;
-        }
-        if on {
-            return Ok(true);
+        let mut reach: Option<[f64; 2]> = None;
+        for piece in bezier_pieces(k, section)?.unwrap_or_default() {
+            let along = on_line(&piece, 2.0 * tol);
+            let ends = along.and_then(|a| Some([*a.first()?, *a.last()?]));
+            reach = ends.map(|[p, q]| {
+                let [low, high] = reach.unwrap_or([p, p]);
+                [low.min(p).min(q), high.max(p).max(q)]
+            });
+            if reach.is_some_and(|[low, high]| low <= 2.0 * tol && high >= length - 2.0 * tol) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -604,7 +643,7 @@ fn skin_face_folds(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{axes, check_skin_face_unfolded, planar_face_edges_cross};
+    use super::{axes, check_skin_face_unfolded, planar_face_edges_cross, straight_on};
     use crate::blend::fillet_cliff_overflow::PlaneFrame;
     use crate::curve::curve::Curve;
     use crate::kernel::Kernel;
@@ -612,7 +651,10 @@ mod tests {
     use crate::math::det;
     use crate::math::Point3;
     use crate::math::Vec3;
-    use crate::primitive::api_curves::{create_arc, create_line_segment};
+    use crate::nurbs::b_spline_curve::BSplineCurveForm;
+    use crate::primitive::api_curves::{
+        create_arc, create_canonical_curve, create_line_segment, CanonicalCurveParams,
+    };
     use crate::primitive::api_primitives::create_planar_circle;
     use crate::surface::surface::p2::SurfaceKind;
     use crate::sweep::api_surfaces::{create_skin_primitive, SkinPrimitive};
@@ -623,6 +665,60 @@ mod tests {
             create_line_segment(Point3::new(a[0], a[1], a[2]), Point3::new(b[0], b[1], b[2]))
                 .expect("line"),
         )
+    }
+
+    /// The Bezier curve through the plane z = 0 with the control points `points`.
+    fn bezier(points: &[[f64; 2]]) -> Curve {
+        let points: Vec<Point3> = points
+            .iter()
+            .map(|p| Point3::new(p[0], p[1], 0.0))
+            .collect();
+        Curve::from(
+            create_canonical_curve(&CanonicalCurveParams {
+                points: &points,
+                knots: &[0.0, 1.0],
+                knot_multiplicities: &[points.len(); 2],
+                weights: None,
+                degree: points.len() - 1,
+                form: BSplineCurveForm::Unspecified,
+            })
+            .expect("curve"),
+        )
+    }
+
+    /// #41818: an edge lies on a profile by its control points, not by two points of it. The
+    /// parabola y = (x - 1/4)(x - 5/8) meets the line y = 0 at the two shares of its length that
+    /// once stood for all of it; neither lies on the other. A piece of a line does, whichever way
+    /// it runs, also where the profile's own curve is a spline that is straight.
+    #[test]
+    fn an_edge_that_meets_a_profile_twice_is_not_on_it() {
+        let k = Kernel::default();
+        let on = |curve: &Curve, ends: [f64; 2], section: &Curve| {
+            straight_on(&k, curve, ends, 1e-6, &[None, Some(section)]).expect("answer")
+        };
+        let whole = |c: &Curve| [c.natural_interval().min(), c.natural_interval().max()];
+        let axis = line([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let parabola = bezier(&[[0.0, 0.15625], [0.5, -0.28125], [1.0, 0.28125]]);
+        for share in [0.25, 0.625] {
+            let p = parabola.evaluate_point(&k, share).expect("point");
+            assert!((p.x - share).abs() < 1e-15 && p.y.abs() < 1e-15, "{p:?}");
+        }
+        assert!(!on(&axis, whole(&axis), &parabola));
+        assert!(!on(&parabola, whole(&parabola), &axis));
+        // Straight, its points unevenly spaced.
+        let straight = bezier(&[[-1.0, 0.0], [0.0, 0.0], [0.5, 0.0], [3.0, 0.0]]);
+        for long in [&straight, &line([3.0, 0.0, 0.0], [-1.0, 0.0, 0.0])] {
+            assert!(on(&axis, whole(&axis), long));
+            assert!(!on(long, whole(long), &axis));
+        }
+        assert!(on(&straight, whole(&straight), &straight));
+        let ahead = line([0.5, 0.0, 0.0], [1.5, 0.0, 0.0]);
+        assert!(!on(&axis, whole(&axis), &ahead));
+        assert!(!on(
+            &axis,
+            whole(&axis),
+            &line([0.0, 1e-3, 0.0], [1.0, 1e-3, 0.0])
+        ));
     }
 
     /// The square of half side `h` about the Z axis at height `z`, counter-clockwise.
