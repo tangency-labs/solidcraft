@@ -1,1 +1,0 @@
-boolean: a plane or a ball grazing a ball, or a plane grazing a spline bump, is taken as touching only where the small cap between them is proven to stay within the tolerance and clear of the faces' edges, and as crossing otherwise; on the seam of a closed spline skin, and on a rounded edge, it is measured as before (#2412)

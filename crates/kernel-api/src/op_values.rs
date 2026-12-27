@@ -367,6 +367,11 @@ pub struct LoftShape {
     /// points, as before #38055, so a loft made then keeps the shape it had, creased at the arcs'
     /// ends. Off, it leaves by the distances between the circles' points: round about one axis.
     pub control_point_ends: bool,
+    /// Where an open section has fewer curves than another, its longest is cut in half, and of two
+    /// equally long ones always the last. Off, the rounding of their lengths says which, as before
+    /// #38790, so a loft made then keeps its shape, but one moved by a hair can come out as another.
+    /// Closed sections are matched the old way whatever it says.
+    pub steady_halves: bool,
 }
 
 impl Default for LoftShape {
@@ -378,6 +383,7 @@ impl Default for LoftShape {
             draft: [0.0; 2],
             homogeneous_spacing: false,
             control_point_ends: false,
+            steady_halves: false,
         }
     }
 }
@@ -1253,6 +1259,18 @@ pub struct BoundaryCurve<'a, B> {
     pub source: CurveSource<'a, B>,
     pub continuity: crate::Continuity,
     pub strength: f64,
+}
+
+/// What a caller may want to say about a boundary surface that built (`boundary_surface_noted`),
+/// of a curve with G1 or G2, by its label.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BoundaryNote {
+    /// At its full length the tangent across this curve turns the surface back over itself beside
+    /// it, so that Stitch would refuse it: the surface was built with this tangent strength there.
+    Eased { label: String, strength: f64 },
+    /// The surface turns back over itself beside this curve, and Stitch refuses it: no shorter
+    /// tangent tried cured it, or the tangent strength was the user's own.
+    TurnsBack { label: String },
 }
 
 /// The kind of surface a face lies on, as a person modelling would name it.

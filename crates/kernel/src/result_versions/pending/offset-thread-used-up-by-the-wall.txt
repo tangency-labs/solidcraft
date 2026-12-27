@@ -1,1 +1,0 @@
-offset: a shell whose wall uses up a rod's whole modelled thread gets its core's cavity instead of a refusal (#29672)
