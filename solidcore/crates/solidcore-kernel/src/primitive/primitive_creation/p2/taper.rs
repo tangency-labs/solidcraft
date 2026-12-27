@@ -618,13 +618,23 @@ fn taper(
 
             // move end points to close small gaps in the head to toe curve sequence
             let fixed = crvs_fix_gaps(a.kernel(brep)?, chained.curves, 2.0 * zone_tol)?;
-            let fixed_maps: Vec<Option<OffsetMapAttribute>> = fixed
+            let mut fixed_maps: Vec<Option<OffsetMapAttribute>> = fixed
                 .chained
                 .origin
                 .iter()
                 .map(|&i| chain_maps.get_mut(i).and_then(Option::take))
                 .collect();
             trim_curves = fixed.chained.curves;
+            if corner == OffsetCornerType::LinearExtension {
+                merge_collinear_linear_corners(
+                    a.kernel(brep)?,
+                    &mut trim_curves,
+                    &mut fixed_maps,
+                    &fixed.chained.chain_starts,
+                    &state.generators,
+                    2.0 * zone_tol,
+                )?;
+            }
 
             // for every offset curve - find its original partner and build a ruled surface
             for (curve, map) in trim_curves.iter_mut().zip(fixed_maps) {
@@ -776,6 +786,155 @@ fn cap(
     }
     let mut face = None;
     a.planar_face(region, curves, tol, &mut face)
+}
+
+/// If `c` is a straight segment (every control point lies within `tol` of the chord between its
+/// ends), returns `(start, end, unit_dir)`.
+fn straight_segment(c: &BSplineCurve, tol: f64) -> Result<Option<(Point3, Point3, Vec3)>> {
+    let ends = c.ends()?;
+    let Some((len, dir)) = (ends.end - ends.start).length_and_unit() else {
+        return Ok(None);
+    };
+    if len <= tol {
+        return Ok(None);
+    }
+    let Some(nurb) = c.gw_nurb() else {
+        return Ok(None);
+    };
+    for cp in nurb.cpts() {
+        let w = if cp.w == crate::nurbs::math::NOW {
+            1.0
+        } else if cp.w.abs() > crate::math::EFF_ZERO {
+            cp.w
+        } else {
+            return Ok(None);
+        };
+        let p = Vec3::new(cp.x / w, cp.y / w, cp.z / w);
+        let d = p - ends.start;
+        let along = d.dot(dir);
+        if along < -tol || along > len + tol || d.cross(dir).length() > tol {
+            return Ok(None);
+        }
+    }
+    Ok(Some((ends.start, ends.end, dir)))
+}
+
+/// Under [`OffsetCornerType::LinearExtension`], each convex corner of a straight wall gets a
+/// collinear extension segment ruled to a single corner vertex (a degenerate triangular face
+/// coplanar with the wall, #40711). Merge any such collinear corner segment into its adjacent
+/// straight wall's offset segment so the wall is built as one non-degenerate planar trapezoid.
+fn merge_collinear_linear_corners(
+    k: &Kernel,
+    curves: &mut Vec<Curve>,
+    maps: &mut Vec<Option<OffsetMapAttribute>>,
+    chain_starts: &[usize],
+    generators: &[BSplineCurve],
+    tol: f64,
+) -> Result<()> {
+    if curves.len() != maps.len() || curves.len() < 2 {
+        return Ok(());
+    }
+    let mut new_curves = Vec::with_capacity(curves.len());
+    let mut new_maps = Vec::with_capacity(maps.len());
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    if chain_starts.is_empty() {
+        ranges.push((0, curves.len()));
+    } else {
+        for (idx, &start) in chain_starts.iter().enumerate() {
+            let end = chain_starts.get(idx + 1).copied().unwrap_or(curves.len());
+            if start < end && end <= curves.len() {
+                ranges.push((start, end));
+            }
+        }
+    }
+    for (range_start, range_end) in ranges {
+        let mut chain_c: Vec<Curve> = curves.get(range_start..range_end).unwrap_or(&[]).to_vec();
+        let mut chain_m: Vec<Option<OffsetMapAttribute>> =
+            maps.get(range_start..range_end).unwrap_or(&[]).to_vec();
+        let mut changed = true;
+        while changed && chain_c.len() >= 2 {
+            changed = false;
+            let n = chain_c.len();
+            let mut merged_pair: Option<(usize, usize, Curve, Option<OffsetMapAttribute>)> = None;
+            for i in 0..n {
+                let Some(map_i) = chain_m.get(i).copied().flatten() else {
+                    continue;
+                };
+                if map_i.corner_offset {
+                    continue;
+                }
+                let Ok(gen_idx) = usize::try_from(map_i.curve) else {
+                    continue;
+                };
+                let Some(gen_crv) = generators.get(gen_idx) else {
+                    continue;
+                };
+                if straight_segment(gen_crv, tol)?.is_none() {
+                    continue;
+                }
+                let Some(bs_i) = chain_c.get(i).and_then(|c| as_bspline(k, c).ok().flatten())
+                else {
+                    continue;
+                };
+                let Some((s_i, e_i, dir_i)) = straight_segment(&bs_i, tol)? else {
+                    continue;
+                };
+                // Check next segment (i + 1) % n and previous segment (i + n - 1) % n
+                let next = (i + 1) % n;
+                let prev = (i + n - 1) % n;
+                for &(other, is_next) in &[(next, true), (prev, false)] {
+                    let Some(map_o) = chain_m.get(other).copied().flatten() else {
+                        continue;
+                    };
+                    if !map_o.corner_offset
+                        || (map_o.curve != map_i.curve && map_o.other_curve != map_i.curve)
+                    {
+                        continue;
+                    }
+                    let Some(bs_o) = chain_c
+                        .get(other)
+                        .and_then(|c| as_bspline(k, c).ok().flatten())
+                    else {
+                        continue;
+                    };
+                    let Some((s_o, e_o, dir_o)) = straight_segment(&bs_o, tol)? else {
+                        continue;
+                    };
+                    if dir_i.dot(dir_o) < 1.0 - 1.0e-10 {
+                        continue;
+                    }
+                    let (new_start, new_end, gap) = if is_next {
+                        (s_i, e_o, e_i.distance(s_o))
+                    } else {
+                        (s_o, e_i, e_o.distance(s_i))
+                    };
+                    if gap <= tol {
+                        let line = BSplineCurve::create_line_segment(3, new_start, new_end)?;
+                        merged_pair = Some((i, other, Curve::from(line), Some(map_i)));
+                        break;
+                    }
+                }
+                if merged_pair.is_some() {
+                    break;
+                }
+            }
+            if let Some((keep, drop_idx, line, map_i)) = merged_pair {
+                if let (Some(c_slot), Some(m_slot)) = (chain_c.get_mut(keep), chain_m.get_mut(keep))
+                {
+                    *c_slot = line;
+                    *m_slot = map_i;
+                }
+                chain_c.remove(drop_idx);
+                chain_m.remove(drop_idx);
+                changed = true;
+            }
+        }
+        new_curves.extend(chain_c);
+        new_maps.extend(chain_m);
+    }
+    *curves = new_curves;
+    *maps = new_maps;
+    Ok(())
 }
 
 /// Where three or more of the trimmed offset pieces `pieces` end at one point (within
