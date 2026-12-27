@@ -3291,10 +3291,11 @@ fn chamfer_sections_near(
 /// of its top edges take whole.
 ///
 /// The prism runs the part's whole length, so the part must be convex along all of it, not only at
-/// the edge's ends: no concave edge and no curved face touches it ([`convex_within`]). Then the
-/// part is convex about every point of the piece cut, and so the piece, being connected, is convex:
-/// the part's faces and the chamfer's plane alone bound it, and nothing else of the part rests on
-/// it. The part past the plane stays in one piece, as only the chamfer's own face, which is
+/// the edge's ends: no concave edge touches it, and no curved face but the outside of a cylinder,
+/// such as a wall's smooth bend past the edge's end (tangency-labs/solidcraft#41856,
+/// [`convex_within`]). Then the part is convex about every point of the piece cut, and so the
+/// piece, being connected, is convex: the part's faces and the chamfer's plane alone bound it, and
+/// nothing else of the part rests on it. The part past the plane stays in one piece, as only the chamfer's own face, which is
 /// connected, joined the two. A post standing on the band, which the cut would leave loose, or a
 /// step past a groove across the edge's line, whose own edge it would cut, meets the part in a
 /// concave edge there, and the executives' refusal stands.
@@ -4071,8 +4072,14 @@ impl Trough {
 }
 
 /// Whether the part is convex wherever `p`'s prism touches it, by its whole length: every face
-/// that may touch it is flat, and every edge that touches it is a straight one between two faces,
-/// and not concave. Whatever is not shown counts as not convex.
+/// that may touch it is flat or a cylinder's outside ([`bulges_out`]), and every edge that touches
+/// it is one between two such faces, smooth or not concave. Whatever is not shown counts as not
+/// convex.
+///
+/// An edge of a cylinder is read at its middle alone, which decides it along the whole edge: a
+/// plane is tangent to a cylinder only along a ruling, so two such faces meet in a straight
+/// ruling, at one angle, or in a curve along which they are nowhere tangent and stay on the same
+/// side of each other. Two cylinders are read only where they meet along a ruling of both.
 ///
 /// # Errors
 /// The kernel's errors from the topology lookups, the boxes and the edges' curves.
@@ -4081,23 +4088,29 @@ fn convex_within(k: &Kernel, b: &mut Brep, p: &RunOut, tolerance: f64) -> Result
     let Some(trough) = Trough::of(p) else {
         return Ok(false);
     };
+    let mut round = Vec::new();
     for f in b.face_list().to_vec() {
         k.check_cancelled(OP)?;
         if plane_normal(k, b, f, tolerance)?.is_none() {
             let held = face_bounding_box(k, b, f, false)?;
             if trough.may_meet_box(held.min, held.max, tolerance) {
-                return Ok(false);
+                if !bulges_out(k, b, f)? {
+                    return Ok(false);
+                }
+                round.push(f);
             }
         }
     }
     for e in b.edge_list().to_vec() {
         k.check_cancelled(OP)?;
         let faces = edge::faces(b, e, None)?;
-        let mut flat = true;
+        let mut curved = 0_usize;
         for &f in &faces {
-            flat &= plane_normal(k, b, f, tolerance)?.is_some();
+            if plane_normal(k, b, f, tolerance)?.is_none() {
+                curved += 1;
+            }
         }
-        if !flat {
+        if curved > 0 && !faces.iter().any(|f| round.contains(f)) {
             // of a curved face, found clear of the prism above
             continue;
         }
@@ -4108,17 +4121,75 @@ fn convex_within(k: &Kernel, b: &mut Brep, p: &RunOut, tolerance: f64) -> Result
             Some(c) => c.is_linear(k, tolerance, false)?.linear,
             None => false,
         };
-        if !straight {
+        if !straight && curved != 1 {
             return Ok(false);
         }
-        let (start, end) = (vertex::point(b, s)?, vertex::point(b, t)?);
-        if trough.meets_segment(start, end, tolerance)
-            && (faces.len() != 2 || is_concave_edge(k, b, e)?)
+        let touches = if straight {
+            let (start, end) = (vertex::point(b, s)?, vertex::point(b, t)?);
+            trough.meets_segment(start, end, tolerance)
+        } else {
+            let held = edge_bounding_box(k, b, e, false)?;
+            trough.may_meet_box(held.min, held.max, tolerance)
+        };
+        if touches
+            && (faces.len() != 2
+                || !(curved > 0 && meets_smoothly(k, b, e)?) && is_concave_edge(k, b, e)?)
         {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether `f` is a circular cylinder with the material inside it, so that the part is convex at
+/// every point of it.
+///
+/// # Errors
+/// The kernel's errors from the surface and the topology lookups.
+fn bulges_out(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
+    let Some(Implicit::Cone {
+        origin,
+        axis,
+        tan_angle,
+        ..
+    }) = exact_implicit_of(k, b, f)?
+    else {
+        return Ok(false);
+    };
+    let Some(&e) = face_edges(b, f)?.first() else {
+        return Ok(false);
+    };
+    let middle = edge::interval(b, e)?.evaluate(0.5);
+    let Some(at) = edge_midpoint(k, b, e)? else {
+        return Ok(false);
+    };
+    for u in edge::edgeuses(b, e, None, None)? {
+        let (face, normal) = outward(k, b, u, middle)?;
+        if face == f {
+            let from_axis = at - origin;
+            let from_axis = from_axis - axis * from_axis.dot(axis);
+            return Ok(tan_angle == 0.0 && from_axis.dot(normal) > 0.0);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the two faces at `e` go on from each other smoothly at its middle, outward side to
+/// outward side.
+///
+/// # Errors
+/// The kernel's errors from the topology lookups and the evaluations.
+fn meets_smoothly(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    let Some(u0) = edge::blend_edgeuse(k, b, e)? else {
+        return Ok(false);
+    };
+    let Some(u1) = eu1::radial(b, u0)? else {
+        return Ok(false);
+    };
+    let middle = edge::interval(b, e)?.evaluate(0.5);
+    let (_, n0) = outward(k, b, u0, middle)?;
+    let (_, n1) = outward(k, b, u1, middle)?;
+    Ok(n0.dot(n1) > 0.0 && n0.cross(n1).length() <= CORNER)
 }
 
 /// Whether the part's material within `p`'s prism ends only once on every way square out from the
