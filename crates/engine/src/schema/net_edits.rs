@@ -310,7 +310,8 @@ pub struct ConvertedFace {
     pub already: bool,
     /// Always true: the surface is the face's own, written as a B-spline, not a fit of it, so no
     /// point of the face moved. For a face that kept its offset it is the net the face counted as,
-    /// which is within the bound `inspect.face_kernel_info` gave of the offset, not the offset itself.
+    /// not the offset itself: within the bound `inspect.face_kernel_info` gave of it where that
+    /// said `proved: true`, and else (Certify geometry off) only found so at sampled points.
     pub exact: bool,
     /// Whether the face is trimmed on its surface now: a flat face on the rectangle around it (a
     /// hole, five edges, two edges that run on smoothly at a corner), a round one that is part of
