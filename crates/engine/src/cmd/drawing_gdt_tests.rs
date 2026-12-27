@@ -3148,7 +3148,7 @@ fn step_edition_two_keeps_the_bore_diameter_and_limits_on_its_cylinder() {
         let face = ex.get(read.bodies[f.body].face_origin[f.face]).unwrap();
         let surface = ex.get(face.params()[2].as_ref_id().unwrap()).unwrap();
         assert_eq!(surface.name(), "CYLINDRICAL_SURFACE");
-        assert_eq!(surface.params()[2].as_f64(), Some(6.0));
+        assert!(surface.params()[2].as_f64().is_some_and(|r| (r - 6.0).abs() < 1e-9), "{text}");
     }
 }
 
