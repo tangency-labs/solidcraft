@@ -2851,6 +2851,7 @@ mod nut_chamfer_saved;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
+mod offset_crease_at_a_corner_saved;
 mod offset_face_keeps_bends_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
@@ -2861,6 +2862,7 @@ mod offset_over_features;
 mod offset_part_turn_twice;
 mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
+mod old_sections_saved;
 mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;

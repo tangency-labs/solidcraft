@@ -27164,3 +27164,166 @@ fn a_threaded_rod_bored_in_its_end_gets_its_cores_cavity() {
         }
     }
 }
+
+/// What a round of radius `f` adds in the corner between a post of radius `r` and the flat it
+/// stands on: the square corner turned round the axis, less the ball's quarter circle.
+#[allow(clippy::disallowed_methods)] // closed-form volume, not ops geometry
+fn foot_round(r: f64, f: f64) -> f64 {
+    let corner = f * f * (r + 0.5 * f);
+    let quarter = 0.25 * PI * f * f * (r + f - 4.0 * f / (3.0 * PI));
+    2.0 * PI * (corner - quarter)
+}
+
+/// A 60 x 60 x 10 plate with a post of radius 8 standing 20 on its middle, rounded by `f` at its
+/// foot.
+fn post_with_a_round_foot(f: f64) -> Body {
+    let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 10.0]).unwrap();
+    let post = make_cylinder([0.0, 0.0, 10.0], 8.0, 20.0).unwrap();
+    let body = crate::boolean::boolean(plate, post, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let foot = edge_at(&body, [8.0, 0.0, 10.0]);
+    blend(&body, Blend::Round, &[foot], &[f], &[], Corners::Filled).unwrap();
+    body
+}
+
+/// solidcraft#40886: a plate with a post on it, rounded at its foot, every wall moved (what an
+/// outside Shell does), or every wall but the bottom. The round's ball keeps its centre, so its
+/// radius `f` becomes `f - t` in this inside corner. The move was refused whole, though the same
+/// part without the round moved: the ring the foot becomes touches both walls beside it, and
+/// where they meet was not proved.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form volume and face picks, not ops geometry
+fn a_post_rounded_at_its_foot_moves_out_on_every_side() {
+    crate::test_corpus::rig_fixes();
+    for (f, t) in [(3.0, 1.0), (3.0, 0.2), (3.0, 2.5), (1.0, 0.5), (3.0, -1.0)] {
+        for bottom in [false, true] {
+            let case = format!("round {f} moved {t}, bottom {bottom}");
+            let body = post_with_a_round_foot(f);
+            let o = order(&body);
+            let kept = through(&body, &o, [20.0, 20.0, 0.0]);
+            let picked: Vec<usize> = (0..o.faces.len())
+                .filter(|&i| bottom || i != kept)
+                .collect();
+            offset_faces(&body, &o, &picked, t).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let (side, r) = (60.0 + 2.0 * t, 8.0 + t);
+            let high = 10.0 + t + if bottom { t } else { 0.0 };
+            let want = side * side * high + PI * r * r * 20.0 + foot_round(r, f - t);
+            let got = volume(&body);
+            assert!(rel(got, want) < 1e-9, "{case}: {got} not {want}");
+            assert_eq!(body.counts().unwrap(), [9, 17, 11], "{case}");
+            assert!(same_radii(&round_radii(&body), &[f - t]), "{case}");
+            let failures = body.check(crate::CheckLevel::All).unwrap().failures;
+            assert_eq!(failures, 0, "{case}");
+        }
+    }
+}
+
+/// solidcraft#40886: the same post on a round plate of radius 34, turned from one profile with the
+/// round in it. Its foot is a revolved arc, and is known as a round by its two contact lines. Turned
+/// downwards, as the app turns it, the plate's top moved alone was refused too: rolled again, the
+/// round's two ends were 2.9e-11 apart in their distance from its centre, more than an arc is let
+/// have.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form volume, not ops geometry
+fn a_post_turned_with_its_foot_round_moves_out_on_every_side() {
+    use crate::sweep::{revolve, Curve};
+
+    crate::test_corpus::rig_fixes();
+    let line = |[a, z]: [f64; 2], [b, w]: [f64; 2]| Curve::Line {
+        start: [a, 0.0, z],
+        end: [b, 0.0, w],
+    };
+    // (turned about the upward axis, or the downward one)
+    let turned = |up: f64| {
+        let profile = [
+            line([0.0, 0.0], [34.0, 0.0]),
+            line([34.0, 0.0], [34.0, 10.0]),
+            line([34.0, 10.0], [11.0, 10.0]),
+            Curve::Arc {
+                center: [11.0, 0.0, 13.0],
+                axis: [0.0, 1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 3.0,
+                start: 0.5 * PI,
+                end: PI,
+            },
+            line([8.0, 13.0], [8.0, 30.0]),
+            line([8.0, 30.0], [0.0, 30.0]),
+            line([0.0, 30.0], [0.0, 0.0]),
+        ];
+        revolve(&profile, [0.0; 3], [0.0, 0.0, up], 2.0 * PI, true).unwrap()
+    };
+    // (the plate's radius and top, its bottom, the post's radius and top, the round)
+    let part = |[plate, top, bottom, r, high, f]: [f64; 6]| {
+        PI * plate * plate * (top - bottom) + PI * r * r * (high - top) + foot_round(r, f)
+    };
+    for (up, t) in [
+        (1.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.2),
+        (-1.0, 2.5),
+        (-1.0, -1.0),
+    ] {
+        let body = turned(up);
+        let o = order(&body);
+        let every: Vec<usize> = (0..o.faces.len()).collect();
+        offset_faces(&body, &o, &every, t)
+            .unwrap_or_else(|e| panic!("turned {up}, moved {t}: {e}"));
+        let want = part([34.0 + t, 10.0 + t, -t, 8.0 + t, 30.0 + t, 3.0 - t]);
+        let got = volume(&body);
+        assert!(
+            rel(got, want) < 1e-9,
+            "turned {up}, moved {t}: {got} not {want}"
+        );
+        body.check_solid().unwrap();
+    }
+    let body = turned(-1.0);
+    let o = order(&body);
+    let top = through(&body, &o, [20.0, 0.0, 10.0]);
+    offset_faces(&body, &o, &[top], 1.0).unwrap();
+    let want = part([34.0, 11.0, 0.0, 8.0, 30.0, 3.0]);
+    let got = volume(&body);
+    assert!(rel(got, want) < 1e-9, "the plate's top: {got} not {want}");
+    body.check_solid().unwrap();
+}
+
+/// A cylinder of radius `r` from z = `-t` to `60 + t`, with a branch of radius `s` to
+/// x = `40 + t` at z = 30, rounded by `f` where they cross.
+#[allow(clippy::disallowed_methods)] // the crossing's lowest point, not ops geometry
+fn cylinder_with_a_branch(r: f64, s: f64, f: f64, t: f64) -> Body {
+    let trunk = make_cylinder([0.0, 0.0, -t], r, 60.0 + 2.0 * t).unwrap();
+    let branch = make_cylinder([0.0, 0.0, 0.0], s, 40.0 + t).unwrap();
+    let turn = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], 0.5 * PI).unwrap();
+    branch.transform(&turn).unwrap();
+    branch
+        .transform(&crate::affine::translation([0.0, 0.0, 30.0]).unwrap())
+        .unwrap();
+    let body = crate::boolean::boolean(trunk, branch, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let crossing = edge_at(&body, [(r * r - s * s).sqrt(), s, 30.0]);
+    blend(&body, Blend::Round, &[crossing], &[f], &[], Corners::Filled).unwrap();
+    body
+}
+
+/// solidcraft#40886: a round cylinder of radius 20 with a branch of radius 8, rounded by 3 where
+/// they cross, every face moved: the same part drawn that much larger, its round smaller by the
+/// move. It was refused: the round runs in a loop that is no circle, and neither that its moved
+/// surface closes on itself nor where it meets the walls was proved.
+#[test]
+fn a_branch_rounded_where_it_leaves_a_cylinder_moves_out_on_every_side() {
+    crate::test_corpus::rig_fixes();
+    for t in [1.0, 0.5, -1.0] {
+        let body = cylinder_with_a_branch(20.0, 8.0, 3.0, 0.0);
+        let o = order(&body);
+        let every: Vec<usize> = (0..o.faces.len()).collect();
+        offset_faces(&body, &o, &every, t).unwrap_or_else(|e| panic!("moved {t}: {e}"));
+        let drawn = cylinder_with_a_branch(20.0 + t, 8.0 + t, 3.0 - t, t);
+        let (got, want) = (volume(&body), volume(&drawn));
+        assert!(rel(got, want) < 1e-8, "moved {t}: {got} not {want}");
+        assert_eq!(body.counts().unwrap(), drawn.counts().unwrap(), "moved {t}");
+        let failures = body.check(crate::CheckLevel::All).unwrap().failures;
+        assert_eq!(failures, 0, "moved {t}");
+    }
+}
