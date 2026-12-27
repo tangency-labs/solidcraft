@@ -51,6 +51,7 @@ pub mod occurrences;
 pub mod origins;
 mod packed_text;
 pub mod panels;
+pub mod paper_words;
 pub mod params;
 mod pattern_names;
 pub mod pick_pieces;
@@ -1819,6 +1820,12 @@ pub struct Session {
     /// file, whole: saving the design writes each there and leaves it out of the design's own file
     /// (`drawing.open_file`, `drawing.save_file`). Not part of the design: opening another forgets them.
     pub drawing_files: std::collections::BTreeMap<u64, String>,
+    /// While a save runs: whether it saves to the design's own file ([`Session::saves_own_file`]),
+    /// worked out once, so that every part of the save treats the drawing files the same.
+    pub(crate) own_file_save: Option<bool>,
+    /// Whether the last save went to another file than the design's own: what
+    /// [`Session::adopt_save`] goes by.
+    pub(crate) saved_to_another_file: bool,
     /// The extension an unsaved design's first Save offers: `scprt` for New Part, `scasm` for New
     /// Assembly, none (`.sc`) otherwise. Only a label for the file: the design is the same.
     pub save_extension: Option<&'static str>,
@@ -1841,8 +1848,8 @@ pub struct Session {
     pub selection_all_bodies: bool,
     pub path: Option<String>,
     /// The file of the design this session is a scratch copy of ([`Session::scratch`]): the copy's
-    /// own `path` stays `None` so nothing run on it saves over that file. Read by `doc.info` and
-    /// Break Link ([`Session::design_path`]); never saved, never adopted. `None` in a session that is not a copy.
+    /// own `path` stays `None` so nothing run on it saves over that file. Read by `doc.info`, Break Link and a
+    /// drawing's file name field ([`Session::design_path`]); never saved, never adopted. `None` in a session that is not a copy.
     pub(crate) source_path: Option<String>,
     /// Where the drawing commands' object ids come from: one source for the session, kept across
     /// a file change, so a session seeded alike and run alike gives the same ids
@@ -3197,6 +3204,8 @@ impl Session {
             active_sheet_sketch: None,
             open_drawing: None,
             drawing_files: std::collections::BTreeMap::new(),
+            own_file_save: None,
+            saved_to_another_file: false,
             save_extension: None,
             model_focus: false,
             sketch_entry: None,
@@ -4242,30 +4251,54 @@ impl Session {
     }
 
     /// `w` with the active component's sketches shown at the placement being authored.
-    fn authored_sketches(&self, mut w: solidcraft_doc::ModelState) -> Result<solidcraft_doc::ModelState> {
+    fn authored_sketches(&self, w: solidcraft_doc::ModelState) -> Result<solidcraft_doc::ModelState> {
         // Sketch definitions are displayed once, at the placement currently being authored.
-        if self.active_occurrence_path.is_some() && self.active_component != 0 {
-            // Where the world state drew them: the component's first placement placed now.
-            let drawn = self.doc.first_placed_path(self.active_component);
-            let first = self.occurrence_placement(&drawn).map(|p| p.world).unwrap_or(solidcraft_doc::IDENTITY);
-            let inverse = solidcraft_doc::mat_inverse(&first)
-                .ok_or_else(|| EngineError::Other(format!("the placement of component {} cannot be inverted", self.active_component)))?;
-            {
-                let delta = solidcraft_doc::mat_mul(&self.active_component_frame(), &inverse);
-                for sketch in w.sketches.iter_mut().filter(|sk| self.doc.feature(sk.feature).is_some_and(|f| f.component == self.active_component)) {
-                    let sketch = Arc::make_mut(sketch);
-                    let plane = sketch.plane;
-                    sketch.plane = cad_values::Plane::new(
-                        solidcraft_doc::apply_point(&delta, plane.origin),
-                        solidcraft_doc::apply_vector(&delta, plane.x),
-                        solidcraft_doc::apply_vector(&delta, plane.y),
-                    )
-                    .ok_or_else(|| EngineError::Other("a sketch plane cannot be placed at the authored placement".into()))?;
-                    for wire in &mut sketch.sketch.wires {
-                        if wire.space == solidcraft_doc::sketch::WireSpace::Component {
-                            solidcraft_doc::map_wire(wire, &delta);
-                        }
-                    }
+        if self.active_occurrence_path.is_none() || self.active_component == 0 {
+            return Ok(w);
+        }
+        // Where the world state drew them: the component's first placement placed now.
+        let drawn = self.doc.first_placed_path(self.active_component);
+        let first = self.occurrence_placement(&drawn).map(|p| p.world).unwrap_or(solidcraft_doc::IDENTITY);
+        self.sketches_moved(w, &first, &self.active_component_frame())
+    }
+
+    /// [`Session::authored_sketches`] for a `w` placed with `moves` alone, such as
+    /// [`Session::uncaptured_moves`], which leaves out what only the view shows.
+    pub(crate) fn authored_sketches_with(
+        &self,
+        w: solidcraft_doc::ModelState,
+        moves: &std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    ) -> Result<solidcraft_doc::ModelState> {
+        let Some(path) = self.active_occurrence_path.as_ref().filter(|_| self.active_component != 0) else { return Ok(w) };
+        let placed = |path: &[u64]| self.occurrence_placement_with(path, moves).ok().filter(|p| p.component == self.active_component);
+        match (placed(&self.doc.first_placed_path(self.active_component)), placed(path)) {
+            (Some(first), Some(active)) => self.sketches_moved(w, &first.world, &active.world),
+            _ => Ok(w),
+        }
+    }
+
+    /// `w` with the active component's sketches, placed by `first`, placed by `active` instead.
+    fn sketches_moved(
+        &self,
+        mut w: solidcraft_doc::ModelState,
+        first: &solidcraft_doc::Mat,
+        active: &solidcraft_doc::Mat,
+    ) -> Result<solidcraft_doc::ModelState> {
+        let inverse = solidcraft_doc::mat_inverse(first)
+            .ok_or_else(|| EngineError::Other(format!("the placement of component {} cannot be inverted", self.active_component)))?;
+        let delta = solidcraft_doc::mat_mul(active, &inverse);
+        for sketch in w.sketches.iter_mut().filter(|sk| self.doc.feature(sk.feature).is_some_and(|f| f.component == self.active_component)) {
+            let sketch = Arc::make_mut(sketch);
+            let plane = sketch.plane;
+            sketch.plane = cad_values::Plane::new(
+                solidcraft_doc::apply_point(&delta, plane.origin),
+                solidcraft_doc::apply_vector(&delta, plane.x),
+                solidcraft_doc::apply_vector(&delta, plane.y),
+            )
+            .ok_or_else(|| EngineError::Other("a sketch plane cannot be placed at the authored placement".into()))?;
+            for wire in &mut sketch.sketch.wires {
+                if wire.space == solidcraft_doc::sketch::WireSpace::Component {
+                    solidcraft_doc::map_wire(wire, &delta);
                 }
             }
         }
@@ -5302,7 +5335,32 @@ impl Session {
             self.body_name_passes += 1;
         }
         self.pin_body_names_pass();
+        self.note_copied_bodies();
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+    }
+
+    /// Note in the design which bodies each Move with Copy of picked features copied, as its evaluation
+    /// found them ([`solidcraft_doc::Document::copied_bodies`], #41327): the same list its copies take their
+    /// colours by. One that is not built, or whose copies don't pair up with the list, has none.
+    pub(crate) fn note_copied_bodies(&mut self) {
+        if self.model.is_stale() || self.model.is_shown_only() {
+            return;
+        }
+        let mut copied: std::collections::BTreeMap<u64, Vec<String>> = std::collections::BTreeMap::new();
+        for f in self.doc.features.iter().filter(|f| f.copies_by_feature()) {
+            let Some(r) = self.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else { continue };
+            let made = r.state.bodies.iter().filter(|b| b.feature == f.id).count();
+            if let Some(sources) = cmd::copy_sources_of(self, Some(f.id), &f.kind).filter(|sources| sources.len() == made) {
+                copied.insert(f.id, sources);
+            }
+        }
+        if copied == *self.doc.copied_bodies {
+            return;
+        }
+        // No result reads it, so none is evaluated again.
+        let keep = self.model.pinned_prefix(&self.doc, &[]);
+        self.doc_mut().copied_bodies = Arc::new(copied);
+        self.model.refingerprint_shared(&self.doc, keep);
     }
 
     // Only a table that proves mutual exclusion may keep a requested name through overlap.
@@ -5393,6 +5451,12 @@ impl Session {
     /// `pin_dropped_link_names` must re-pin against per-feature sketch results on open.
     pub(crate) fn doc_has_dropped_link_names(doc: &Document) -> bool {
         doc.features.iter().filter_map(feature_sketch).any(has_dropped_link)
+    }
+
+    /// Whether `doc` has a Move with Copy of picked features, whose copies have their materials by the
+    /// bodies there were before it ([`Self::note_copied_bodies`]).
+    pub(crate) fn doc_copies_by_feature(doc: &Document) -> bool {
+        doc.features.iter().any(solidcraft_doc::Feature::copies_by_feature)
     }
 
     /// Whether opening `doc` may need per-feature results for body-name pinning (configuration
@@ -7519,6 +7583,8 @@ impl Session {
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
             drawing_files: self.drawing_files.clone(),
+            own_file_save: None,
+            saved_to_another_file: false,
             save_extension: self.save_extension,
             model_focus: self.model_focus,
             sketch_entry: self.sketch_entry.clone(),
@@ -7822,6 +7888,8 @@ impl Session {
             active_sheet_sketch: None,
             open_drawing: None,
             drawing_files: std::collections::BTreeMap::new(),
+            own_file_save: None,
+            saved_to_another_file: false,
             save_extension: None,
             model_focus: false,
             sketch_entry: None,
@@ -9711,6 +9779,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         pieces_never_asked: _,
         joins_saved_as_one: _,
         weld_touches: _,
+        copied_bodies: _,
         body_name_log: _,
         newer_file: _,
         render,

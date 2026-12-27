@@ -14963,6 +14963,103 @@ mod drafts {
         }
     }
 
+    /// tangency-labs/solidcraft#40939: a hole r 5 through a 40 x 30 x 20 block, its top edge
+    /// chamfered, its wall drafted about the bottom so that it widens going up. Past
+    /// atan(chamfer / 20) the hole's mouth is wider than the chamfer, which is gone: the block
+    /// less the frustum of radii 5 and 5 + 20 tan. And the peg r 5 x 20 with its top edge
+    /// chamfered, drafted narrower than the chamfer's small end: the frustum of radii 5 and
+    /// 5 - 20 tan. Each as drawn, and moved, turned and scaled.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's input angle, not ops computing geometry
+    fn a_hole_and_a_peg_drafted_past_the_chamfer_on_their_rim_lose_it() {
+        use crate::offset::tests::edge_at;
+        use crate::{blend, Blend, Corners};
+        all_fixes();
+        let frustum = |a: f64, b: f64| PI * 20.0 / 3.0 * (a * a + a * b + b * b);
+        let mut wrong = Vec::new();
+        // turned about the x axis by the angle of cosine 0.6 (row vectors)
+        let turn = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.6, 0.8, 0.0],
+            [0.0, -0.8, 0.6, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for (scale, at, turned) in [
+            (1.0, [0.0; 3], false),
+            (1.0, [0.0; 3], true),
+            (1.0, [1500.0, -2300.0, 900.0], false),
+            (40.0, [0.0; 3], false),
+            (0.1, [0.0; 3], false),
+        ] {
+            let pull = if turned { [0.0, -0.8, 0.6] } else { Z };
+            let on = |p: [f64; 3]| [0, 1, 2].map(|i| at[i] + scale * p[i]);
+            let drawn = scale == 1.0 && at == [0.0; 3] && !turned;
+            let sizes: &[(f64, &[f64])] = if drawn {
+                &[(2.0, &[0.1001, 0.176, 0.24]), (1.0, &[0.0501, 0.12])]
+            } else {
+                &[(2.0, &[0.1001])]
+            };
+            for &(size, tans) in sizes {
+                for &tan in tans {
+                    for hole in [true, false] {
+                        let round = make_cylinder(on([20.0, 15.0, 0.0]), 5.0 * scale, 20.0 * scale)
+                            .unwrap();
+                        let b = if hole {
+                            let block =
+                                make_box(on([0.0; 3]), [40.0, 30.0, 20.0].map(|s| s * scale))
+                                    .unwrap();
+                            crate::boolean::boolean(block, round, crate::BooleanOp::Subtract)
+                                .unwrap()
+                                .unwrap()
+                        } else {
+                            round
+                        };
+                        let rim = edge_at(&b, on([15.0, 15.0, 20.0]));
+                        let cut = [size * scale];
+                        blend(&b, Blend::Chamfer, &[rim], &cut, &[], Corners::Filled).unwrap();
+                        let o = order(&b);
+                        let wall = face(&b, &o, |bx| {
+                            let (lo, hi) = (bx.min(), bx.max());
+                            (hi.x - lo.x - 10.0 * scale).abs() < 1e-6 * scale
+                                && hi.z - lo.z > 17.0 * scale
+                        });
+                        if turned {
+                            b.transform(&turn).unwrap();
+                        }
+                        let row = format!(
+                            "{scale} {at:?} turned {turned} chamfer {size} tan {tan} hole {hole}"
+                        );
+                        let angle = det::atan(tan);
+                        if let Err(e) = draft(&b, &o, &[wall], at, pull, pull, angle) {
+                            wrong.push(format!("{row}: {e}"));
+                            continue;
+                        }
+                        let want = if hole {
+                            24000.0 - frustum(5.0, 5.0 + 20.0 * tan)
+                        } else {
+                            frustum(5.0, 5.0 - 20.0 * tan)
+                        } * scale
+                            * scale
+                            * scale;
+                        let report = b.check(crate::CheckLevel::All).unwrap();
+                        let faces = b.counts().unwrap()[0];
+                        if !report.is_valid()
+                            || rel(volume(&b), want) > 1e-8
+                            || faces != if hole { 7 } else { 3 }
+                        {
+                            wrong.push(format!(
+                                "{row}: {} want {want}, {faces} faces {}",
+                                volume(&b),
+                                report.text
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// #18252: the report's other two parts, a Ø20 x 50 cylinder and a 20 x 20 x 50 block about
     /// the Z axis, each with the notch r 1.2 about (0, 10) from z = 40 up through its rim (on
     /// the block, through its +Y top edge: half the disc), and the frustum above, drafted
@@ -17005,6 +17102,44 @@ fn drilled(plate: Body, holes: &[([f64; 2], f64, f64)]) -> Body {
             .unwrap()
             .unwrap()
     })
+}
+
+/// solidcraft#40942: the floor of a blind hole (radius 6, 10 deep) moved out past the hole's mouth
+/// closes the hole's wall at the depth, so the refusal names the wall and 10. It named a quarter of
+/// the block's diagonal, 15 here and 28.7 for the wider block, whatever the hole and the distance.
+/// Up to the mouth the floor moves, and fills the hole there.
+#[test]
+fn a_blind_holes_floor_moved_past_its_mouth_is_refused_naming_the_depth() {
+    all_fixes();
+    for (side, distance) in [(40.0, 10.5), (40.0, 12.0), (40.0, 40.0), (80.0, 12.0)] {
+        let b = drilled(
+            make_box([0.0; 3], [side, side, 20.0]).unwrap(),
+            &[([20.0, 20.0], 6.0, 10.0)],
+        );
+        let o = order(&b);
+        let floor = through(&b, &o, [20.0, 20.0, 10.0]);
+        let wall = through(&b, &o, [26.0, 20.0, 15.0]);
+        match offset_faces(&b, &o, &[floor], distance) {
+            Err(Error::OffsetRefused {
+                face: Some(named),
+                why: crate::OffsetRefusal::FaceCloses { largest },
+            }) => {
+                assert_eq!(named, wall, "{side} {distance}");
+                assert!(
+                    (largest - 10.0).abs() < 1e-9,
+                    "{side} {distance}: {largest}"
+                );
+            }
+            other => panic!("{side} {distance}: {other:?}"),
+        }
+    }
+    let b = drilled(
+        make_box([0.0; 3], [40.0, 40.0, 20.0]).unwrap(),
+        &[([20.0, 20.0], 6.0, 10.0)],
+    );
+    let o = order(&b);
+    offset_faces(&b, &o, &[through(&b, &o, [20.0, 20.0, 10.0])], 10.0).unwrap();
+    assert!(rel(volume(&b), 32000.0) < 1e-12, "{}", volume(&b));
 }
 
 /// solidcraft#32440: a plate 20 thick with a blind hole (floor at z = 5) that breaks into a
@@ -28722,50 +28857,50 @@ fn a_quarter_ring_with_a_rounded_open_end_shells() {
 /// of the arc, coincident only away from their common end) and kept that vertex once the copies
 /// were stitched: the difference took it for a crossing beside the round's tangent edge, and left
 /// the outer round with a domain of a point (round 3, refused by name since #35746, the gate
-/// kept) or needed a merged vertex wider than its neighbours allow (round 2).
+/// kept) or needed a merged vertex wider than its neighbours allow (round 2). Round 2 has the
+/// same vertex at walls of 1.4, 1.5 and 1.6 (1.2 µm from the corner at 1.5); their volumes are
+/// the closed form of `a_ring_with_a_rounded_open_end_shells_to_its_closed_form_volume`
+/// (`crates/engine/src/tests.rs`).
 #[test]
 #[allow(clippy::disallowed_methods)] // a face pick, not ops geometry
-fn the_apps_quarter_ring_with_a_thin_wall_shells_or_is_refused_unchanged() {
+fn the_apps_quarter_ring_shells_where_its_cavitys_merge_split_an_edge() {
     all_fixes();
-    for (label, bytes) in [
-        (
-            "round 3",
-            &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_3_from_the_app.smb")[..],
-        ),
-        (
-            "round 2",
-            &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_2_from_the_app.smb")[..],
-        ),
+    let round_3 =
+        &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_3_from_the_app.smb")[..];
+    let round_2 =
+        &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_2_from_the_app.smb")[..];
+    let mut misses = Vec::new();
+    for (label, bytes, wall, want) in [
+        ("round 3, wall 0.5", round_3, 0.5, 862.106_165_4),
+        ("round 2, wall 0.5", round_2, 0.5, 857.748_671_2),
+        ("round 2, wall 1.4", round_2, 1.4, 2_192.124_626_959),
+        ("round 2, wall 1.5", round_2, 1.5, 2_324.593_219_052),
+        ("round 2, wall 1.6", round_2, 1.6, 2_454.023_594_880),
     ] {
         let b = Body::from_smb(bytes.to_vec(), false).unwrap();
         let o = order(&b);
         let end = face(&b, &o, |bx| {
             bx.min().y.abs() < 1e-9 && bx.max().y.abs() < 1e-9 && bx.min().x > 1.0
         });
-        let shelled = shell_with(&b, &o, &[end], -0.5, Contract::Closed);
-        match (label, shelled) {
-            ("round 3" | "round 2", Ok(())) => {
-                let want = if label == "round 3" {
-                    862.106_165_4
-                } else {
-                    857.748_671_2
-                };
-                assert!(b.is_manifold_solid().unwrap(), "{label}");
-                assert!(
-                    rel(volume(&b), want) < 1e-6,
-                    "{label}: volume {}",
-                    volume(&b)
-                );
-                let (record, _) = b.to_record().unwrap();
-                crate::record_check::validate_built(&record).unwrap();
-                for (i, f) in record.faces.iter().enumerate() {
-                    let [[u0, u1], [v0, v1]] = f.domain;
-                    assert!(u0 < u1 && v0 < v1, "{label}: face {i} {:?}", f.domain);
-                }
-            }
-            (_, r) => panic!("{label}: {r:?}"),
+        // every case is tried before the test fails
+        if let Err(e) = shell_with(&b, &o, &[end], -wall, Contract::Closed) {
+            misses.push(format!("{label}: {e}"));
+            continue;
+        }
+        assert!(b.is_manifold_solid().unwrap(), "{label}");
+        assert!(
+            rel(volume(&b), want) < 1e-6,
+            "{label}: volume {}",
+            volume(&b)
+        );
+        let (record, _) = b.to_record().unwrap();
+        crate::record_check::validate_built(&record).unwrap();
+        for (i, f) in record.faces.iter().enumerate() {
+            let [[u0, u1], [v0, v1]] = f.domain;
+            assert!(u0 < u1 && v0 < v1, "{label}: face {i} {:?}", f.domain);
         }
     }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
 /// A plate 108 x 216, 4.76 thick, its top at z = 0, on a block of the same outline 41.6 deep
