@@ -604,7 +604,15 @@ impl Writer {
                 (None, None) => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
             })
             .collect();
-        self.names.push(json!({"faces": *names.faces, "info": info}));
+        let mut record = json!({"faces": *names.faces, "info": info});
+        // The pieces a split line on a seam parts from a face, by face: beside `info`, whose items
+        // earlier versions read only as long as they knew them; they pass over a key they don't know.
+        let parted: Vec<(usize, &std::collections::BTreeSet<String>)> =
+            names.info.iter().enumerate().filter(|(_, i)| !i.parted.is_empty()).map(|(face, i)| (face, &i.parted)).collect();
+        if !parted.is_empty() {
+            record["parted"] = json!(parted);
+        }
+        self.names.push(record);
         self.names_index.insert(id, self.names.len() - 1);
         self.names.len() - 1
     }
@@ -620,6 +628,9 @@ impl Writer {
         });
         if let Some(depth) = b.names.depth() {
             r["depth"] = json!(depth);
+        }
+        if b.names.chain() != b.names.depth().unwrap_or(1) {
+            r["chain"] = json!(b.names.chain());
         }
         if let Some(source) = &b.source_name {
             r["source_name"] = json!(source);
@@ -852,6 +863,7 @@ impl Writer {
         let mut r = json!({
             "bodies": runs(&bodies), "sketches": runs(&sketches), "body_counter": st.body_counter,
             "reserved_body_names": st.reserved_body_names.iter().collect::<Vec<_>>(),
+            "merged_mirror_pieces": st.merged_mirror_pieces,
             "surface_sheets": surface_sheets, "construct": serde_json::to_value(&st.construct).ok()?,
             "threads": runs(&threads),
             "frame_members": members,
@@ -1281,7 +1293,7 @@ impl SavedModel {
             if info.len() != faces.len() {
                 return Err(bad("saved model: names"));
             }
-            let info = info
+            let mut info: Vec<FaceInfo> = info
                 .into_iter()
                 .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former, edge_former)| FaceInfo {
                     aliases,
@@ -1290,8 +1302,15 @@ impl SavedModel {
                     verified,
                     former,
                     edge_former,
+                    ..FaceInfo::default()
                 })
                 .collect();
+            if let Some(parted) = n.get("parted") {
+                let parted: Vec<(usize, std::collections::BTreeSet<String>)> = decode(parted).map_err(|_| bad("saved model: names"))?;
+                for (face, roles) in parted {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.parted = roles;
+                }
+            }
             names.push(Arc::new(Names::new(faces, info)));
         }
         let sketches: Vec<Arc<SolvedSketch>> = kernel::map_on_threads(list("sketches")?, 16, |s: &Json| -> Result<Arc<SolvedSketch>> {
@@ -1324,10 +1343,15 @@ impl SavedModel {
             b.key = unhex(r.get("key").unwrap_or(&Json::Null))?;
             let depth =
                 r.get("depth").map(|d| d.as_u64().and_then(|d| usize::try_from(d).ok()).ok_or_else(|| bad("saved model: depth"))).transpose()?;
+            let chain =
+                r.get("chain").map(|d| d.as_u64().and_then(|d| usize::try_from(d).ok()).ok_or_else(|| bad("saved model: chain"))).transpose()?;
             b.names = crate::naming::NameCell::saved(
                 names.get(index(r.get("names"), names.len())?).cloned().ok_or_else(|| bad("saved model: names"))?,
                 depth,
             );
+            if let Some(chain) = chain {
+                b.names = b.names.with_chain(chain);
+            }
             b.source_name = r.get("source_name").map(|s| text(Some(s))).transpose()?;
             if let Some(m) = r.get("source_transform") {
                 let m: crate::Mat = decode(m).map_err(|_| bad("saved model: transform"))?;
@@ -1573,6 +1597,16 @@ impl SavedModel {
                 named_faces.insert(*feature, points.clone());
             }
             let mut st = ModelState {
+                merged_mirror_pieces: match s.get("merged_mirror_pieces") {
+                    Some(v) => {
+                        let map: BTreeMap<String, String> = decode(v).map_err(invalid)?;
+                        if map.len() > MAX_ITEMS {
+                            return Err(bad("saved model: merged mirror pieces"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 first_box_pick: false,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
@@ -2871,6 +2905,7 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::SurfaceConvertToNurbs { .. }
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),
@@ -3586,7 +3621,9 @@ mod tests {
         let mut first = Model::new();
         first.evaluate(&plate);
         let body = crate::BodyName(first.state().bodies[0].name.clone());
-        plate.add_feature(FeatureKind::SheetRecognize { body, face: None, skip: Vec::new(), bends: Vec::new(), rule: None }, None).unwrap();
+        plate
+            .add_feature(FeatureKind::SheetRecognize { body, face: None, skip: Vec::new(), bends: Vec::new(), rule: None, keep_radii: false }, None)
+            .unwrap();
 
         for doc in [&opened, &plate] {
             let mut model = Model::new();

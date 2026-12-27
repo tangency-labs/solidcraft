@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use solidcore::boolean::api_brep as kboolean;
-use solidcore::curve::arc::{self, ArcDefinition};
+use solidcore::curve::arc::{self, ArcDefinition, FlatPiece};
 use solidcore::curve::curve::{compute_crvs_normal, Curve as KCurve, CurveKind};
 use solidcore::curve::from_parameters::record_of;
 use solidcore::curve::line::Line;
@@ -49,6 +49,7 @@ use solidcore::primitive::primitive_creation::SweepOptions;
 use solidcore::prism::profile as kp;
 use solidcore::surface::surface::p4::NoObject;
 use solidcore::surface::surface::Surface;
+pub use solidcore::sweep::api_brep::EdgeMatching;
 use solidcore::sweep::api_brep::{
     create_curve_sweep_with_placements, create_rotational_sweep, CheckedLinearSweepProfile,
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
@@ -69,6 +70,16 @@ use solidcore::sweep::segments::{
 };
 use solidcore::sweep::skin_ends::{SkinEnd, SkinStarts};
 use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
+/// What becomes of a loft whose wall runs through itself, and the words such a loft is refused
+/// with.
+pub use solidcore::sweep::skin_through_stack::{LoftWalls, WALLS_CROSS};
+
+/// Whether `e` refuses a loft because its walls run through each other ([`WALLS_CROSS`]).
+#[must_use]
+pub fn is_walls_cross(e: &Error) -> bool {
+    matches!(e, Error::Refused { reason, .. } if *reason == WALLS_CROSS)
+}
+
 use solidcore::topology::brep::p1::ParallelProjectionOptions;
 use solidcore::topology::brep::p3::new_brep;
 use solidcore::topology::brep::p4::stitch_faces;
@@ -78,7 +89,9 @@ use solidcore::topology::brep::p8::{
     create_planar_faces_with_3d_curves, FaceBuildEnv,
 };
 use solidcore::topology::brep::planar_section::{PlanarSectionOptions, SectionOutputs};
-use solidcore::topology::brep::validation::update_tolerances_after_boolean;
+use solidcore::topology::brep::validation::{
+    check_brep, update_tolerances_after_boolean, CheckLevel,
+};
 use solidcore::topology::{Brep, FaceId};
 use solidcore::SolidError;
 use solidcore_convert as convert;
@@ -729,9 +742,73 @@ pub fn join_arcs(run_of: &[Curve], join: Join, tol: f64) -> Result<Curve> {
 /// # Errors
 /// [`Error::Argument`] for a curve list refused; the kernel's error.
 pub fn join_circle_runs(profile: &[Curve], tol: f64) -> Result<Vec<Curve>> {
+    circle_runs_joined(profile, tol, false)
+}
+
+/// [`join_circle_runs`] for the loops round one planar region: arcs stay apart where another
+/// curve of the profile starts or ends at their joint too. Loops that touch there (two holes in
+/// a line) bound the region as one loop, which needs a vertex at that point; an arc drawn through
+/// it, or a circle with its seam elsewhere, leaves two loops of a face touching, and that face
+/// is not valid. A circle touched at one point only is the full circle with its seam there. A line
+/// or arc touched between its ends (a round hole against the side of a slot) is cut there first
+/// ([`arc::cuts_where_touching`]).
+///
+/// # Errors
+/// [`join_circle_runs`]'s.
+pub fn join_circle_runs_of_region(profile: &[Curve], tol: f64) -> Result<Vec<Curve>> {
+    circle_runs_joined(&cut_where_touching(profile, tol), tol, true)
+}
+
+/// `profile` with each line and arc cut where another touches it between its ends. One with a
+/// curve that is no line or arc of its kind (no length, no axis) is as given: reading it reports
+/// that.
+fn cut_where_touching(profile: &[Curve], tol: f64) -> Vec<Curve> {
+    let arcs: Vec<Option<ArcDefinition>> = profile.iter().map(arc_definition).collect();
+    let pieces: Vec<Option<FlatPiece<'_>>> = profile
+        .iter()
+        .zip(&arcs)
+        .map(|(c, arc)| match c {
+            Curve::Line { start, end } => Some(FlatPiece::Line([v3(*start), v3(*end)])),
+            _ => arc.as_ref().map(FlatPiece::Arc),
+        })
+        .collect();
+    let Ok(cuts) = arc::cuts_where_touching(&pieces, tol) else {
+        return profile.to_vec();
+    };
+    let mut out = Vec::with_capacity(profile.len());
+    for (c, cuts) in profile.iter().zip(cuts) {
+        let mut rest = c.clone();
+        for cut in cuts {
+            let mut before = rest.clone();
+            match (&mut before, &mut rest) {
+                (Curve::Line { end, .. }, Curve::Line { start, .. }) => {
+                    *end = [cut.point.x, cut.point.y, cut.point.z];
+                    *start = *end;
+                }
+                (Curve::Arc { end, .. }, Curve::Arc { start, .. }) => {
+                    *end = cut.at;
+                    *start = *end;
+                }
+                _ => continue,
+            }
+            out.push(before);
+        }
+        out.push(rest);
+    }
+    out
+}
+
+/// [`join_circle_runs`], or with `region` [`join_circle_runs_of_region`].
+fn circle_runs_joined(profile: &[Curve], tol: f64, region: bool) -> Result<Vec<Curve>> {
     run("join_circle_runs", |k| {
         let made = parsed!(parse(k, profile));
         let n = made.curves.len();
+        let mut ends = Vec::new();
+        if region {
+            for c in &made.curves {
+                ends.push(c.ends(k)?);
+            }
+        }
         let meets = |i: usize, j: usize| -> solidcore::Result<bool> {
             Ok(match (made.curves.get(i), made.curves.get(j)) {
                 (Some(a), Some(b)) => arc::curves_meet(k, a, b, tol)? == Verdict::Yes,
@@ -748,7 +825,9 @@ pub fn join_circle_runs(profile: &[Curve], tol: f64) -> Result<Vec<Curve>> {
             }
         };
         let joins = |i: usize, j: usize| -> solidcore::Result<bool> {
-            Ok(meets(i, j)? && circle(i, j)?.is_some_and(|c| c.circle == Verdict::Yes))
+            Ok(meets(i, j)?
+                && circle(i, j)?.is_some_and(|c| c.circle == Verdict::Yes)
+                && !(region && arc::others_at_joint(&ends, i, j, tol)))
         };
         // The one arc of the pieces `run` (indices of `profile`), as `join` says; `None` where
         // the kernel's join refuses it.
@@ -835,7 +914,13 @@ pub fn join_circle_runs(profile: &[Curve], tol: f64) -> Result<Vec<Curve>> {
                     if m == 1 {
                         out.extend(given(&run));
                     } else {
-                        match joined(&run, Join::Open)? {
+                        let (from, to) = (at(begin + kk), at(begin + kk + m - 1));
+                        let join = if region && meets(to, from)? {
+                            Join::ClosedAtRunStart
+                        } else {
+                            Join::Open
+                        };
+                        match joined(&run, join)? {
                             Some(c) => out.push(c),
                             None => out.extend(given(&run)),
                         }
@@ -993,6 +1078,35 @@ pub fn extrude(
     {
         return Err(Error::Argument);
     }
+    let build =
+        |matching| extrude_matching(profile, direction, distance, draft, corner, cap, matching);
+    if draft == 0.0 || !cap || corner == DraftCorner::Round {
+        return build(EdgeMatching::Wide);
+    }
+    narrowest_cap_kept(build, |made| match made {
+        Ok(body) => body
+            .check(crate::CheckLevel::All)
+            .is_ok_and(|c| c.is_valid()),
+        Err(e) => matches!(
+            e,
+            Error::Argument
+                | Error::DraftCornerRefused { .. }
+                | Error::Cancelled
+                | Error::Unported(_)
+        ),
+    })
+}
+
+/// [`extrude`] with a draft's walls matched one way ([`EdgeMatching`]).
+fn extrude_matching(
+    profile: &[Curve],
+    direction: [f64; 3],
+    distance: f64,
+    draft: f64,
+    corner: DraftCorner,
+    cap: bool,
+    matching: EdgeMatching,
+) -> Result<Body> {
     making("extrude", |k| {
         let made = parsed!(parse(k, profile));
         let drafted = (draft != 0.0).then(|| Draft {
@@ -1004,7 +1118,7 @@ pub fn extrude(
             },
         });
         let expect = if cap { Expect::SOLID } else { Expect::FACES };
-        match kextrude::extrude(
+        match kextrude::extrude_matching(
             k,
             &made.curves,
             v3(direction),
@@ -1012,6 +1126,7 @@ pub fn extrude(
             drafted,
             cap,
             &DRAFT,
+            matching,
         ) {
             Ok(TaperExtrude::Solid(r)) => finish_closed(k, r, expect),
             Ok(TaperExtrude::Refused(r)) => Ok(Err(refused(r))),
@@ -1021,6 +1136,41 @@ pub fn extrude(
             Err(e) => Ok(Err(status(e))),
         }
     })
+}
+
+/// A drafted solid whose far cap may be about as narrow as the tolerance (#32256), made by
+/// `build` with its walls' edges matched one way or the other. Matched as any faces' are
+/// ([`EdgeMatching::Wide`]), the sides of such a cap are taken for one another: mostly the cap
+/// then closes to an edge or a point within the tolerance, and that solid is the result. Where
+/// it does not stand, it is built once more with the edges matched within the tolerance itself
+/// ([`EdgeMatching::Exact`]), which keeps the cap. Where that does not stand either, or its cap
+/// is a point to everything that reads the solid later ([`has_point_face`]), the first outcome is
+/// the result.
+///
+/// `stands` says whether an outcome is final: a solid valid in the form the caller keeps, or an
+/// error the other matching cannot mend (a refused corner, a cancellation).
+pub fn narrowest_cap_kept<E>(
+    build: impl Fn(EdgeMatching) -> std::result::Result<Body, E>,
+    stands: impl Fn(&std::result::Result<Body, E>) -> bool,
+) -> std::result::Result<Body, E> {
+    let wide = build(EdgeMatching::Wide);
+    if stands(&wide) {
+        return wide;
+    }
+    let exact = build(EdgeMatching::Exact);
+    let whole = exact
+        .as_ref()
+        .is_ok_and(|body| has_point_face(body).is_ok_and(|found| !found));
+    if whole && stands(&exact) {
+        exact
+    } else {
+        wide
+    }
+}
+
+/// [`kextrude::has_point_face`] of `body`.
+fn has_point_face(body: &Body) -> Result<bool> {
+    read_body("point faces", body, kextrude::has_point_face)
 }
 
 /// A refused draft corner: [`Error::DraftCornerRefused`], always, with the corner's point when
@@ -2530,6 +2680,8 @@ pub struct LoftOptions {
     /// where the loft lies does not change its shape
     /// (the kernel's `sweep::skin_ends::SkinStarts`).
     pub homogeneous_spacing: bool,
+    /// What becomes of a loft whose wall runs through itself: made again by default.
+    pub walls: LoftWalls,
 }
 
 impl Default for LoftOptions {
@@ -2537,6 +2689,7 @@ impl Default for LoftOptions {
         Self {
             align_circle_seams: true,
             homogeneous_spacing: false,
+            walls: LoftWalls::MadeAgain,
         }
     }
 }
@@ -2556,7 +2709,8 @@ pub fn loft_with(
         homogeneous_spacing: options.homogeneous_spacing,
         ..SkinStarts::default()
     };
-    skinned_loft(sections, degree, cap, [LoftLeave::default(); 2], starts)
+    let leaves = [LoftLeave::default(); 2];
+    skinned_loft(sections, degree, cap, leaves, starts, options.walls)
 }
 
 /// How a loft leaves its first section and arrives at its last, against the loft with no
@@ -2658,8 +2812,25 @@ pub fn loft_leaving(
     leaves: [LoftLeave; 2],
     homogeneous_spacing: bool,
 ) -> Result<Body> {
+    let walls = LoftWalls::MadeAgain;
+    loft_leaving_with(sections, degree, cap, leaves, homogeneous_spacing, walls)
+}
+
+/// [`loft_leaving`] with `walls` as [`LoftOptions::walls`]. A loft with a leave that is not the
+/// default takes no notice of it.
+///
+/// # Errors
+/// As [`loft_leaving`].
+pub fn loft_leaving_with(
+    sections: &[Vec<Curve>],
+    degree: u32,
+    cap: bool,
+    leaves: [LoftLeave; 2],
+    homogeneous_spacing: bool,
+    walls: LoftWalls,
+) -> Result<Body> {
     let starts = matched(homogeneous_spacing);
-    skinned_loft(sections, degree, cap, leaves, starts)
+    skinned_loft(sections, degree, cap, leaves, starts, walls)
 }
 
 /// The starts of sections matched and started alike, spaced as
@@ -2679,6 +2850,7 @@ fn skinned_loft(
     cap: bool,
     leaves: [LoftLeave; 2],
     starts: SkinStarts,
+    walls: LoftWalls,
 ) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
@@ -2700,12 +2872,34 @@ fn skinned_loft(
             }
         }
         let curves = made.refs();
-        let skin = create_loft_primitive(k, &counts, &curves, degree as usize, cap, ends, starts);
-        match skin {
+        let (skin, remade) = k.with_loft_walls_noted(walls, |k| {
+            create_loft_primitive(k, &counts, &curves, degree as usize, cap, ends, starts)
+        });
+        let stopped = matches!(&skin, Err(e) if e.is_unported_or_cancelled());
+        let done = match skin {
             Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
+        };
+        if remade && !stopped {
+            return checked_remade(k, done?);
         }
+        done
     })
+}
+
+/// A loft whose wall the kernel made again, as the first ran through itself
+/// (tangency-labs/solidcraft#38194). Between sections it can only just join up, the new wall turns on
+/// too sharp a rim or doubles back; the body is then no solid or fails the check, whose words
+/// say nothing of the sections. Such a loft is refused with what to do about them.
+fn checked_remade(k: &mut Kernel, made: Out<Brep>) -> solidcore::Result<Out<Brep>> {
+    if let Ok(mut b) = made {
+        match check_brep(k, &mut b, CheckLevel::Level2) {
+            Ok(c) if c.pointers.is_passed() && c.assert_valid == Some(true) => return Ok(Ok(b)),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(Err(status(SolidError::invalid_input("loft", WALLS_CROSS))))
 }
 
 /// A loft of two sections of lines in equal number (three or more), each one closed loop,

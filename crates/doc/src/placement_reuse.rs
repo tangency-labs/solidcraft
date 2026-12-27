@@ -1305,6 +1305,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::SurfaceConvertToNurbs { .. }
         | FeatureKind::SurfaceSplitAtKnot { .. }
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
@@ -1331,6 +1332,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
+        // Read from the evaluation, never an input.
+        copied_bodies: _,
         body_name_log: _,
         newer_file: _,
         render,
@@ -1384,7 +1387,9 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         triangle_edge_bodies: _,
         // Read only where mass is worked out: no feature's geometry depends on it.
         massless_bodies: _,
+        body_masses: _,
         user_materials,
+        material_contacts: _,
         appearances,
         identification,
         body_components,
