@@ -671,6 +671,68 @@ fn cuts_0_74_0_saved_without_their_shapes_stay_as_they_were() {
     });
 }
 
+/// The saved cuts of `offset-tools-as-reached-0.74.0.sc` given a Surface Offset made now, which keeps its
+/// offset. 0.74.0 had a plain net there and carried it on past its edges, so each cuts both faces,
+/// 15.1759 and 48.8597 (0.74.0's own answers, by the same steps), and none says it is kept as saved:
+/// the offset the Mutual Trim cuts with deleted and made again under its name, from the arch by 2;
+/// the Trim and the Split Face edited to a new offset.
+///
+/// The Trim edited with its tool left as it was still keeps its result. Its tool picked again, on the
+/// same face at another point, it cuts as a new Trim does.
+#[test]
+fn cuts_0_74_0_saved_take_a_new_offset_as_a_new_cut_does() {
+    following_designs(|| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-tools-as-reached-0.74.0.sc");
+        let open = || {
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+            s
+        };
+        let [upper, lower] = two_faces_under_the_cutter();
+        // after the feature `after`, `gone` deleted, the arch offset by 2 as `body`
+        let new_offset = |s: &mut Session, after: &str, gone: Option<&str>, body: &str| {
+            run(s, "timeline.rollback", json!({"feature": after}));
+            if let Some(gone) = gone {
+                run(s, "timeline.delete", json!({"feature": gone}));
+            }
+            run(s, "surface.offset", json!({"body": "Arch", "faces": [[0, 4.5, 10]], "distance": 2, "body_name": body}));
+            run(s, "timeline.rollback", json!({"position": "end"}));
+        };
+        let trim = |s: &mut Session, body: &str, point: [f64; 3], keep: [f64; 3]| {
+            let params = json!({"body": "Trimmed", "tool": {"body": body, "point": point}, "keep": keep});
+            run(s, "timeline.redefine", json!({"feature": "Trim Two Faces", "command": "surface.trim", "params": params}));
+            builds(s);
+            areas(s, "Trimmed")
+        };
+
+        let mut s = open();
+        new_offset(&mut s, "OffsetSurface1", Some("OffsetSurface1"), "Inner");
+        builds(&s);
+        let mutual = areas(&mut s, "Mutual");
+        assert!(are(&mutual, &[upper, lower]), "the offset made again: {mutual:?}");
+        assert!(!says_as_reached(&mut s, "Mutual Trim") && says_as_reached(&mut s, "Trim Two Faces"));
+
+        let (at, keep) = ([0.0, 2.5, 10.0], [0.0, -4.0, 0.0]);
+        let mut s = open();
+        new_offset(&mut s, "SplitFace1", None, "New");
+        let now = trim(&mut s, "New", at, keep);
+        assert!(are(&now, &[upper, lower]), "a new offset as the tool: {now:?}");
+        assert!(!says_as_reached(&mut s, "Trim Two Faces"));
+        let params = json!({"body": "Split", "faces": [[0, -4, 0], [0, 10, 0]], "tool": {"body": "New", "point": at}});
+        run(&mut s, "timeline.redefine", json!({"feature": "Split Two Faces", "command": "solid.split_face", "params": params}));
+        builds(&s);
+        let split: f64 = areas(&mut s, "Split").iter().filter(|a| !are(&[**a], &[310.0 - upper])).sum();
+        assert!(rel(split, 90.0 + upper) < NEAR && areas(&mut s, "Split").len() == 5, "the lower face is cut too: {split}");
+        assert!(!says_as_reached(&mut s, "Split Two Faces"));
+
+        let mut s = open();
+        let now = trim(&mut s, "Arch Thick", at, [1.0, -4.0, 0.0]);
+        assert!(are(&now, &[upper, 90.0]) && says_as_reached(&mut s, "Trim Two Faces"), "the tool left as it was: {now:?}");
+        let now = trim(&mut s, "Arch Thick", [0.0, 2.5, 12.0], keep);
+        assert!(are(&now, &[upper, lower]) && !says_as_reached(&mut s, "Trim Two Faces"), "the tool picked again: {now:?}");
+    });
+}
+
 /// `offset-cuts-two-faces-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`):
 /// [`CUTTER`]'s sheet thickened by 2 ("Thick", whose inner face that release kept as an offset), and
 /// two sheets of [`two_faces_under_the_cutter`]. A Trim by that face kept what is below it of

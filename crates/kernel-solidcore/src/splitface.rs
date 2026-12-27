@@ -684,7 +684,8 @@ thread_local! {
     /// Whether this thread takes a tool face that keeps its offset only as it reaches
     /// ([`offset_tools_as_reached_scope`]).
     static OFFSET_TOOLS_AS_REACHED: Cell<bool> = const { Cell::new(false) };
-    /// How often this thread took one so where a cut needed it continued (a count that only grows).
+    /// How often this thread took one so where a cut needed it continued. It only grows, but for what
+    /// [`OffsetToolsAsReachedScope::forget`] takes back.
     static OFFSET_TOOLS_LEFT: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -703,6 +704,12 @@ impl OffsetToolsAsReachedScope {
     #[must_use]
     pub fn left_one(&self) -> bool {
         OFFSET_TOOLS_LEFT.with(Cell::get) != self.left
+    }
+
+    /// Ends the scope and takes back what it counted, for a build that is dropped: a scope around
+    /// this one says nothing of it.
+    pub fn forget(self) {
+        OFFSET_TOOLS_LEFT.with(|n| n.set(self.left));
     }
 }
 

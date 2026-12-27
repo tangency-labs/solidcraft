@@ -6820,6 +6820,29 @@ impl FeatureKind {
         }
     }
 
+    /// Whether `other` is the same kind of feature and cuts by the same faces: the tool of a Split, a
+    /// Split Face or a Trim, both sheets of a Mutual Trim, of a fillet or a chamfer between two
+    /// surfaces, the object a Surface Extend goes up to, and the To and From picks of an extrude.
+    /// An edit that keeps them keeps [`Feature::offset_tool_as_reached`]; one that picks a tool
+    /// again cuts by it as a new feature does.
+    pub fn cuts_by_the_same_faces(&self, other: &FeatureKind) -> bool {
+        use FeatureKind as K;
+        match (self, other) {
+            (K::Split { tool: a, .. }, K::Split { tool: b, .. }) | (K::SplitFace { tool: a, .. }, K::SplitFace { tool: b, .. }) => a == b,
+            (
+                K::SurfaceTrim { body: a, with: Some(with), with_more, .. },
+                K::SurfaceTrim { body: b, with: Some(other_with), with_more: other_more, .. },
+            ) => a == b && with == other_with && with_more == other_more,
+            (K::SurfaceTrim { with: None, tool: a, .. }, K::SurfaceTrim { with: None, tool: b, .. }) => a == b,
+            (K::SurfaceFillet { a, b, .. }, K::SurfaceFillet { a: c, b: d, .. })
+            | (K::SurfaceChamfer { a, b, .. }, K::SurfaceChamfer { a: c, b: d, .. }) => a == c && b == d,
+            (K::SurfaceExtend { up_to: a, .. }, K::SurfaceExtend { up_to: b, .. }) => a == b,
+            (K::Extrude { extent: a, .. }, K::Extrude { extent: b, .. })
+            | (K::SurfaceExtrude { extent: a, .. }, K::SurfaceExtrude { extent: b, .. }) => a.to == b.to && a.to2 == b.to2 && a.from == b.from,
+            _ => false,
+        }
+    }
+
     /// Short type name, as scripts read it (`inspect`); tooltips show a label in words instead.
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -7750,7 +7773,9 @@ pub struct Feature {
     /// the face is taken only as far as it reaches, as builds before #32919 took it, instead of
     /// continued past its edges like any spline face. Set on the features of designs saved before
     /// then that can use a face so (`format/pending/offset-tools-as-reached.rs`), so they keep the
-    /// result they were saved with; one that fails so is built with the face continued.
+    /// result they were saved with; one that fails so is built with the face continued, and so is one
+    /// that cuts by a new Surface Offset (`keeps_definition`), which those builds never took so. An
+    /// edit that picks the tool again clears it ([`FeatureKind::cuts_by_the_same_faces`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub offset_tool_as_reached: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds

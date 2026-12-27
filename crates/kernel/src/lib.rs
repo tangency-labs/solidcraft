@@ -371,6 +371,9 @@ impl OffsetToolsAsReachedScope {
     pub fn left_one(&self) -> bool {
         false
     }
+
+    /// Ends the scope and takes back what it counted (nothing, in the stub build).
+    pub fn forget(self) {}
 }
 
 /// Every split, trim and extension this thread makes until the returned scope is dropped takes a tool

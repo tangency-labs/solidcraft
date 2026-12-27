@@ -34545,7 +34545,9 @@ fn with_tool_lineage<'s>(
     }
     // The copier's own notes wait while the step runs.
     let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    let offset_tools = kernel::offset_tools_as_reached_scope(false);
     let ran = eval_feature(doc, vals, step, &mut scratch, &mut None, &mut None, &mut None, false, None, None, None, inputs.history, sources);
+    offset_tools.forget();
     JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
     if ran.is_err() {
         return unchanged;
@@ -39492,7 +39494,7 @@ pub const KEEP_EDGES_CHAMFER_CUT_PAST: &str = "Couldn't keep the edge here, so t
 /// What a feature saved before a tool face that keeps its offset was continued past its edges says
 /// where it takes one as it reaches ([`Feature::offset_tool_as_reached`], #32919).
 pub const OFFSET_TOOL_AS_REACHED: &str = "Kept as saved: it uses an offset face only as far as that face reaches. \
-     Delete it and make it again to carry the face on past its edges.";
+     Made again, it carries the face on past its edges, which can change the result.";
 
 /// Whether `f` takes a tool face that keeps its offset only as far as it reaches: it is marked so
 /// ([`Feature::offset_tool_as_reached`]), or is a pattern or mirror that makes a marked feature again.
@@ -39503,6 +39505,52 @@ fn takes_offset_tools_as_reached(doc: &Document, f: &Feature) -> bool {
             FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } => of(features),
             _ => false,
         }
+}
+
+/// Whether `f`, evaluated on `st`, cuts by a body with a face that a Surface Offset keeping its definition
+/// (`keeps_definition`) made. No release before #32919 made one: it had a plain net there, which it
+/// carried on past its edges. So a feature it saved ([`Feature::offset_tool_as_reached`]) has no
+/// result to keep by such a face, given to it by an edit or by an offset made again under the old name.
+///
+/// Asked by what the faces are named after, which follows them through moves, trims, stitches and
+/// copies. A pattern or mirror is asked by the features it makes again.
+fn cuts_by_a_new_offset(doc: &Document, st: &ModelState, f: &Feature) -> bool {
+    let new: Vec<u64> =
+        doc.features.iter().filter(|g| matches!(g.kind, FeatureKind::SurfaceOffset { keeps_definition: true, .. })).map(|g| g.id).collect();
+    if new.is_empty() {
+        return false;
+    }
+    let from_new = |b: &ModelBody| {
+        let names = crate::naming::names(b);
+        new.iter().any(|id| b.feature == *id || names.answers_to(*id))
+    };
+    let named = |name: &str| st.body(name).is_some_and(from_new);
+    let picked = |g: &Feature, extent: &crate::Extent| {
+        let Ok(seen) = state_in_frame_pinned_to(doc, st, g.component, &extent.picked_placements) else { return false };
+        let mut names = g.face_names.iter();
+        [&extent.to, &extent.from, &extent.to2].into_iter().zip(extent.named_picks()).any(|(pick, is_named)| {
+            // (a pick on a construction plane or point is no face, and has no name stored)
+            let (Some(pick), true) = (pick, is_named) else { return false };
+            let name = names.next().map(String::as_str);
+            object_face(&seen, name, pick.0, None).and_then(|(body, _)| seen.bodies.get(body)).is_some_and(from_new)
+        })
+    };
+    let by = |g: &Feature| match &g.kind {
+        FeatureKind::Split { tool: Some(tool), .. }
+        | FeatureKind::SplitFace { tool: Some(tool), .. }
+        | FeatureKind::SurfaceTrim { with: None, tool: Some(tool), .. }
+        | FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Face(tool)), .. } => named(&tool.body),
+        FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(name)), .. } => named(name),
+        // Each cuts the other.
+        FeatureKind::SurfaceTrim { body, with: Some(with), with_more, .. } => named(body) || named(with) || with_more.iter().any(|name| named(name)),
+        FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => named(&a.body) || named(&b.body),
+        FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. } => picked(g, extent),
+        _ => false,
+    };
+    match &f.kind {
+        FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } => replayed_sources(doc, features).into_iter().any(by),
+        _ => by(f),
+    }
 }
 
 /// What a Fillet or Chamfer that left `body` in more pieces says (#36291).
@@ -39785,7 +39833,7 @@ fn eval_feature(
     // reaches, so it keeps the result it was saved with (#32919).
     let as_reached = takes_offset_tools_as_reached(doc, f);
     let before_as_reached = as_reached.then(|| (st.clone(), warning.clone()));
-    let (mut result, left_as_reached) = {
+    let (mut result, keeps) = {
         let offset_tools = kernel::offset_tools_as_reached_scope(as_reached);
         let result = if forced {
             Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
@@ -39806,13 +39854,24 @@ fn eval_feature(
                 sources,
             )
         };
-        (result, offset_tools.left_one())
+        // Where it left a face so: whether that is the result to keep.
+        let keeps = before_as_reached.as_ref().filter(|_| offset_tools.left_one()).map(|(before, _)| match &result {
+            Ok(()) => !cuts_by_a_new_offset(doc, before, f),
+            Err(e) => rebuild_stopped(e),
+        });
+        if keeps == Some(false) {
+            offset_tools.forget();
+        }
+        (result, keeps)
     };
-    if let (true, Some((st0, warning0))) = (left_as_reached, before_as_reached) {
-        if result.is_ok() {
-            append_warning(warning, OFFSET_TOOL_AS_REACHED.to_string());
-        } else if !result.as_ref().is_err_and(rebuild_stopped) {
+    if let (Some(keeps), Some((st0, warning0))) = (keeps, before_as_reached) {
+        if keeps {
+            if result.is_ok() {
+                append_warning(warning, OFFSET_TOOL_AS_REACHED.to_string());
+            }
+        } else {
             // It has no result to keep: it is built as one made now is.
+            let _continued = kernel::offset_tools_as_reached_scope(false);
             (*st, *warning) = (st0, warning0);
             JOINED_TARGETS.with(|n| n.borrow_mut().clear());
             result = eval_feature_kind(

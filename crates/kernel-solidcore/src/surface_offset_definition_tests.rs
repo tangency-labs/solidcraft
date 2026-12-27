@@ -954,6 +954,19 @@ fn a_kept_offset_that_ends_inside_a_block_cuts_as_its_net_does() {
         assert!(!scope.left_one(), "a net is no kept offset");
         let parts = crate::splitface::split_body(&block, &SplitTool::Face { body: &kept, face: 0 });
         assert!(!parts.is_ok_and(|p| p.len() > 1) && scope.left_one());
+
+        let dropped = crate::offset_tools_as_reached_scope(true);
+        assert!(!dropped.left_one(), "a scope counts its own");
+        let _ = crate::splitface::split_body(&block, &SplitTool::Face { body: &kept, face: 0 });
+        assert!(dropped.left_one());
+        dropped.forget();
+        let outer = crate::offset_tools_as_reached_scope(true);
+        {
+            let dropped = crate::offset_tools_as_reached_scope(true);
+            let _ = crate::splitface::split_body(&block, &SplitTool::Face { body: &kept, face: 0 });
+            dropped.forget();
+        }
+        assert!(!outer.left_one(), "what a dropped build left is taken back");
     }
     assert_eq!(cut(&kept), now, "the scope is over");
 }
