@@ -147,7 +147,7 @@ fn a_chamfer_that_built_its_mirror_image_gives_way_to_its_own() {
         (1.0, 1.9, 21_009.535_470),
         (-1.0, 3.513, 20_975.426_463),
     ] {
-        let part = Body::from_smb(bytes.to_vec(), false).unwrap();
+        let part = Body::from_smb(bytes.to_vec(), true).unwrap();
         let edge = edge_at(&part, [side * x, y, z]);
         blend(&part, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled).unwrap();
         assert!(part.check(CheckLevel::All).unwrap().is_valid());
