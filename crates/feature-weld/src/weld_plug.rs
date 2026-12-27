@@ -180,6 +180,8 @@ pub struct Plug {
     /// How far the part below lies from the top part under the hole, when more than the zone
     /// tolerance: the gap is not filled, and the weld tool says so.
     pub gap: Option<f64>,
+    /// The diameter of the hole filled, where it is one straight round hole ([`round_diameter`]).
+    pub diameter: Option<f64>,
 }
 
 fn v3(p: [f64; 3]) -> Vec3 {
@@ -259,6 +261,26 @@ pub fn gap_below(top: &Body, below: &Body, wall: usize) -> Result<Option<f64>> {
     Ok(hits_below(below, hole.at, hole.up, tol)?.first().map(|h| h.distance))
 }
 
+/// The diameter of `hole` of the top part `t`, where it is one straight round hole over the part
+/// below: every face of it lies on one exact cylinder square to the faying surface, where the weld
+/// is sized (AWS A2.4 9.2), and its rim there is that cylinder's circle. `None` for any other hole (a
+/// slot, a countersunk, stepped or slanting one) and one a part stands in.
+fn round_diameter(t: &Body, hole: &Hole, tol: f64) -> Result<Option<f64>> {
+    let Some(first) = hole.faces.first().and_then(|&f| solidcraft_kernel::exact_cylinder_face(t, f)) else { return Ok(None) };
+    let same = |r: f64| (r - first.radius).abs() <= tol;
+    let walls = hole.faces.iter().all(|&f| solidcraft_kernel::exact_cylinder_face(t, f).is_some_and(|c| c.internal && same(c.radius)));
+    let rim = hole.bottom_loop.iter().all(|&e| solidcraft_kernel::edge_circle(t, e).is_some_and(|c| same(c.radius)));
+    // (the rim of a hole drilled a little aslant reads as a circle too: the axis says it)
+    let axis = [first.axis.x, first.axis.y, first.axis.z];
+    let square = [axis, axis.map(|v| -v)].iter().any(|&a| solidcraft_kernel::same_direction(a, hole.up));
+    if hole.standing || !(walls && rim && square) {
+        return Ok(None);
+    }
+    let faces: Vec<(&Body, usize)> = hole.faces.iter().map(|&f| (t, f)).collect();
+    let one_axis = matches!(solidcraft_kernel::common_axis(&faces)?, solidcraft_kernel::CommonAxis::About { .. });
+    Ok(one_axis.then_some(2.0 * first.radius))
+}
+
 /// The weld that fills the hole of the top part whose record face `wall` the user picked (any face
 /// of the hole), down to the part below, in `style`. Both parts are read, never changed.
 ///
@@ -335,7 +357,7 @@ pub fn plug_weld(top: &Body, below: &Body, wall: usize, style: &PlugStyle) -> Re
             solidcraft_kernel::boolean(&fill, &dished, BoolOp::Cut)?.ok_or(PlugRefusal::NotClosed)?
         }
     };
-    Ok(Plug { body, gap: (gap > tol).then_some(gap) })
+    Ok(Plug { body, gap: (gap > tol).then_some(gap), diameter: round_diameter(top, &hole, tol)? })
 }
 
 /// A closed hole of the top part over the part below, for a weld tool to match its picks against

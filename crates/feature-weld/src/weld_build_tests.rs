@@ -6136,6 +6136,118 @@ fn a_plug_weld_on_the_walls_of_two_holes_fills_each() {
     assert!(xs.len() == 2 && (xs[0] + 15.0).abs() < 1e-6 && (xs[1] - 15.0).abs() < 1e-6, "a plug in each hole: {xs:?}");
 }
 
+/// The size the builder of the plug weld `s` gives its symbol.
+fn plug_diameter(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<f64> {
+    super::plug_size(&build_weld(s, parts).unwrap().notices)
+}
+
+/// The size of a plug weld's symbol is the diameter of the hole it fills: 2 x 6 = 12 for `holed`'s
+/// holes, however the hole is picked, wherever the parts stand and whatever the weld's `h` (how far
+/// its face stands out). Two such holes in one weld share it; holes of 12 and 8 have no one size.
+#[test]
+fn a_plug_weld_s_symbol_size_is_the_diameter_of_its_round_hole() {
+    let size = |parts: &[Body; 2], picks: Vec<WeldPick>, h: f64| {
+        let s = saved("plug", &[("h", h)], vec![("hole", picks)], |s| s.face = "convex".into());
+        plug_diameter(&s, &[("top", &parts[0]), ("below", &parts[1])])
+    };
+    let twelve = |got: Option<f64>| got.is_some_and(|d| (d - 12.0).abs() < 1e-9);
+    for there in [false, true] {
+        let parts = placed(holed(&[0.0]), there);
+        let wall = parts[0].face_hits_by_ray(at([0.0, 0.0, 4.0], there), dir([1.0, 0.0, 0.0], there)).unwrap()[0];
+        let over = at([20.0, 20.0, 8.0], there);
+        let plate = face("top", face_at(&parts[0], dir(UP, there), over), over);
+        for (what, pick) in [("the wall", face("top", wall.face, wall.point)), ("the plate's face", plate)] {
+            for h in [1.0, 2.5] {
+                let got = size(&parts, vec![pick.clone()], h);
+                assert!(twelve(got), "{what}, moved {there}, h {h}: {got:?}");
+            }
+        }
+    }
+    let wall = |top: &Body, x: f64| {
+        let hit = top.face_hits_by_ray([x, 0.0, 4.0], [1.0, 0.0, 0.0]).unwrap()[0];
+        face("top", hit.face, hit.point)
+    };
+    let two = holed(&[-15.0, 15.0]);
+    let got = size(&two, vec![wall(&two[0], -15.0), wall(&two[0], 15.0)], 1.0);
+    assert!(twelve(got), "two alike: {got:?}");
+    let [top, below] = holed(&[-15.0]);
+    let small = solidcraft_kernel::cylinder([15.0, 0.0, -1.0].into(), UP.into(), 4.0, 10.0).unwrap();
+    let mixed = [solidcraft_kernel::boolean(&top, &small, BoolOp::Cut).unwrap().unwrap(), below];
+    assert_eq!(size(&mixed, vec![wall(&mixed[0], -15.0), wall(&mixed[0], 15.0)], 1.0), None, "12 and 8");
+    let got = size(&mixed, vec![wall(&mixed[0], 15.0)], 1.0);
+    assert!(got.is_some_and(|d| (d - 8.0).abs() < 1e-9), "the 8 alone: {got:?}");
+}
+
+/// A hole that is not one straight round hole gives a plug weld's symbol no size, though the weld
+/// builds: a square slot, one with round ends, a countersunk and a counterbored hole, one drilled
+/// aslant (by 0.03 degrees too, whose rim reads as a circle) and one that goes on through the next
+/// plate.
+#[test]
+fn a_plug_weld_s_symbol_has_no_size_where_its_hole_is_not_straight_and_round() {
+    let round = |x: f64, z: f64, r: f64, h: f64| solidcraft_kernel::cylinder([x, 0.0, z].into(), UP.into(), r, h).unwrap();
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let plate = || block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]);
+    let square = block([-10.0, -6.0, -1.0], [10.0, 6.0, 9.0]);
+    let ends = cut(&cut(&cut(&plate(), &square), &round(-10.0, -1.0, 6.0, 10.0)), &round(10.0, -1.0, 6.0, 10.0));
+    let straight = cut(&plate(), &round(0.0, -1.0, 6.0, 10.0));
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], 0.0, a[1]], end: [b[0], 0.0, b[1]] };
+    // radius 6 at z 4 up to 11 at z 9: a 90 degree countersink
+    let sink = [l([0.0, 4.0], [6.0, 4.0]), l([6.0, 4.0], [11.0, 9.0]), l([11.0, 9.0], [0.0, 9.0]), l([0.0, 9.0], [0.0, 4.0])];
+    let sink = profiles::revolve_curves(&sink, [0.0; 3], UP, TAU, true, None).unwrap();
+    let slant = solidcraft_kernel::cylinder([-3.0, 0.0, -6.0].into(), [0.3, 0.0, 1.0].into(), 6.0, 24.0).unwrap();
+    let nearly = solidcraft_kernel::cylinder([0.0, 0.0, -6.0].into(), [0.0005, 0.0, 1.0].into(), 6.0, 24.0).unwrap();
+    let base = block([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]);
+    let holes = [
+        ("a square slot", cut(&plate(), &square)),
+        ("a slot with round ends", ends),
+        ("a countersunk hole", cut(&straight, &sink)),
+        ("a counterbored hole", cut(&straight, &round(0.0, 5.0, 10.0, 4.0))),
+        ("a slanting hole", cut(&plate(), &slant)),
+        ("a hole a little aslant", cut(&plate(), &nearly)),
+    ];
+    let along = |top: &Body, z: f64| {
+        let hit = top.face_hits_by_ray([0.0, 0.0, z], [0.0, 1.0, 0.0]).unwrap()[0];
+        face("top", hit.face, hit.point)
+    };
+    for (what, top) in &holes {
+        let parts = [("top", top), ("below", &base)];
+        let s = saved("plug", &[("h", 1.0)], vec![("hole", vec![along(top, 2.0)])], |s| s.face = "flat".into());
+        assert_eq!(built(&s, &parts).len(), 1, "{what} is filled");
+        assert_eq!(plug_diameter(&s, &parts), None, "{what}");
+    }
+    // through the hole of the next plate as well, down to the base
+    let (upper, middle) = (cut(&block([-30.0, -30.0, 8.0], [30.0, 30.0, 14.0]), &round(0.0, 7.0, 6.0, 8.0)), straight);
+    let parts = [("top", &upper), ("middle", &middle), ("below", &base)];
+    let s = saved("plug", &[("h", 1.0)], vec![("hole", vec![along(&upper, 10.0)])], |s| s.face = "flat".into());
+    assert_eq!(built(&s, &parts).len(), 1, "both holes are filled");
+    assert_eq!(plug_diameter(&s, &parts), None, "through two plates");
+}
+
+/// A symbol has one size: a two-sided weld's plug takes its own side's diameter, none where the two
+/// sides' differ, one has none or the other side is not built. Diameters are one size where the
+/// largest and the smallest are within the zone tolerance, whatever their order.
+#[test]
+fn a_plug_weld_s_sides_and_holes_share_one_size_or_have_none() {
+    let hole = |diameter: Option<f64>| WeldNotice::PlugHole { diameter };
+    let gone = WeldNotice::OtherSideNotBuilt { why: "why".into() };
+    for (notices, size) in [
+        (vec![], None),
+        (vec![WeldNotice::PathLength { length: 40.0 }, hole(Some(12.0))], Some(12.0)),
+        (vec![hole(Some(12.0)), hole(Some(12.0))], Some(12.0)),
+        (vec![hole(Some(12.0)), hole(Some(8.0))], None),
+        (vec![hole(Some(12.0)), hole(None)], None),
+        (vec![hole(Some(12.0)), gone], None),
+    ] {
+        assert_eq!(super::plug_size(&notices), size, "{notices:?}");
+    }
+    let tol = profiles::zone_tolerance().unwrap();
+    let [a, b, c] = [12.0, 12.0 + 0.8 * tol, 12.0 + 1.6 * tol];
+    assert!(super::one_size(&[a, b]) && super::one_size(&[b, c]));
+    for all in [[a, b, c], [a, c, b], [b, a, c]] {
+        assert!(!super::one_size(&all), "{all:?}");
+    }
+}
+
 #[test]
 fn a_plate_with_several_holes_takes_the_hole_nearest_the_click() {
     let parts = holed(&[-15.0, 15.0]);
@@ -6498,7 +6610,11 @@ fn a_plug_weld_from_its_wall_alone_takes_the_part_down_its_hole_not_the_part_nea
     let s = saved("plug", &[("h", 1.0)], vec![("hole", vec![face("top", wall.face, wall.point)])], |s| s.face = "flat".into());
     let built = build_weld(&s, &[("top", &top), ("beside", &beside), ("below", &below)]).unwrap();
     assert_eq!(built.bodies.len(), 1);
-    assert!(matches!(built.notices[..], [WeldNotice::PlugGap { gap }] if (gap - 1.5).abs() < 1e-6), "{:?}", built.notices);
+    assert!(
+        matches!(built.notices[..], [WeldNotice::PlugGap { gap }, WeldNotice::PlugHole { diameter: None }] if (gap - 1.5).abs() < 1e-6),
+        "{:?}",
+        built.notices
+    );
 }
 
 /// pg2, 14 Dec: the part below a plug's hole picked 3 mm under it, past the 2 mm faying surfaces

@@ -138,6 +138,12 @@ pub enum WeldNotice {
     PlugGap {
         gap: f64,
     },
+    /// The holes a plug weld fills are straight round holes of the one `diameter`, or not (`None`:
+    /// a slot, say, or holes of two diameters): the size its symbol shows under AWS A2.4
+    /// ([`plug_size`]), so it has no text of its own.
+    PlugHole {
+        diameter: Option<f64>,
+    },
     /// `count` of a spot weld's spots find no sheet under them (none picked below, none within
     /// [`STACK_REACH`]): each is drawn as its mark on the picked sheet and joins nothing, so the
     /// weld does not count as built (`weld.status` says failed, with these words; WW3, 18 Dec).
@@ -9176,8 +9182,7 @@ fn seam_on(
 
 fn plug(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let _span = solidcraft_profile::span("weld", "plug");
-    let hole = picked(s, "hole", parts)?;
-    let area = picked(s, "area", parts)?;
+    let sites = plug_sites(s, parts)?;
     let h = s.size.get("h").copied().unwrap_or(PROPOSED_CROWN);
     let face = match s.face.as_str() {
         "convex" => PlugFace::Convex { height: h, shape: None },
@@ -9185,10 +9190,13 @@ fn plug(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         _ => PlugFace::Flush,
     };
     let style = PlugStyle { face, fill: PlugFill::Full };
-    let one = |(top, below, wall): (usize, usize, usize), built: &mut BuiltWeld| -> Result<()> {
+    let one = |(top, below, wall): (usize, usize, usize), built: &mut BuiltWeld| -> Result<Option<f64>> {
         let p = match plug_weld(parts[top].1, parts[below].1, wall, &style) {
-            // the floor is the next plate's own hole: through the stack (guide PL19)
-            Err(short @ PlugRefusal::FloorShort { .. }) => plug_through(parts, top, below, wall, &style)?.ok_or(short)?,
+            // the floor is the next plate's own hole: through the stack (guide PL19), with no size
+            Err(short @ PlugRefusal::FloorShort { .. }) => {
+                let through = plug_through(parts, top, below, wall, &style)?.ok_or(short)?;
+                crate::weld_plug::Plug { diameter: None, ..through }
+            }
             got => got?,
         };
         // the part below farther under the hole than the faying surfaces may be apart (pg2, 14 Dec)
@@ -9203,9 +9211,23 @@ fn plug(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         {
             built.notices.push(WeldNotice::PlugGap { gap });
         }
-        Ok(())
+        Ok(p.diameter)
     };
     let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
+    let mut diameters = Vec::new();
+    for site in sites {
+        diameters.push(one(site, &mut built)?);
+    }
+    let round: Option<Vec<f64>> = diameters.into_iter().collect();
+    built.notices.push(WeldNotice::PlugHole { diameter: round.filter(|d| one_size(d)).and_then(|d| d.first().copied()) });
+    Ok(built)
+}
+
+/// Each hole a plug weld fills, as its picks name it: the top part, the part below and a face of
+/// the hole ([`plug_site`]).
+fn plug_sites(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Vec<(usize, usize, usize)>> {
+    let hole = picked(s, "hole", parts)?;
+    let area = picked(s, "area", parts)?;
     // several holes picked, each by its own wall or rim: a plug in each (SM27: three walls gave
     // one). A face of the plate or of the part below names a hole only with the others
     let mut sites: Vec<(usize, usize, usize)> = Vec::new();
@@ -9237,10 +9259,7 @@ fn plug(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         }
     }
     if sites.len() > 1 {
-        for site in sites {
-            one(site, &mut built)?;
-        }
-        return Ok(built);
+        return Ok(sites);
     }
     // the hole found from what was clicked; else the picks as they are, for the builder to say
     // what keeps them from naming a hole
@@ -9249,8 +9268,35 @@ fn plug(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         // (a tab standing in its slot is found by plug_holes and filled round: F12 ruling, 19 Dec)
         None => plug_as_picked(s, &hole, &area, parts)?,
     };
-    one(site, &mut built)?;
-    Ok(built)
+    Ok(vec![site])
+}
+
+/// The size a plug weld's symbol shows under AWS A2.4, from what its builder tells (`notices`): the
+/// diameter of the round holes it fills ([`WeldNotice::PlugHole`]). None for a weld with no plug,
+/// where a side's holes have no one diameter, where two sides' differ, and where the other side is
+/// not built. Never the weld's `h`: that is how far its face stands out or dips.
+pub fn plug_size(notices: &[WeldNotice]) -> Option<f64> {
+    let mut size: Option<f64> = None;
+    for notice in notices {
+        match notice {
+            WeldNotice::OtherSideNotBuilt { .. } => return None,
+            WeldNotice::PlugHole { diameter } => {
+                let d = (*diameter)?;
+                if size.is_some_and(|other| !one_size(&[other, d])) {
+                    return None;
+                }
+                size = Some(d);
+            }
+            _ => {}
+        }
+    }
+    size
+}
+
+/// Whether `diameters` are one size: all within the zone tolerance of each other.
+fn one_size(diameters: &[f64]) -> bool {
+    let (least, most) = diameters.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), d| (a.min(*d), b.max(*d)));
+    solidcraft_kernel::profiles::zone_tolerance().is_ok_and(|tol| most - least <= tol)
 }
 
 /// A plug through a stack of plates (guide PL19): where the floor under the hole of `top` whose

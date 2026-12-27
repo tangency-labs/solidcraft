@@ -770,6 +770,30 @@ const EVERY_KIND: [Kind; 21] = [
     Kind::BackingStrip,
 ];
 
+/// AWS A2.4 writes a plug weld's size, the diameter of its hole, to the left of its sign (as Modern
+/// Welding, 12th ed., Fig. 3-39 shows). ISO 2553 symbols, signs with a size of their own and other
+/// kinds are kept, and so is the sign with no diameter.
+#[test]
+fn an_aws_plug_sign_takes_its_hole_s_diameter_on_its_left() {
+    let plug = |size: Option<Size>| WeldSide { kind: Kind::Plug, size, length_mm: None, ..fillet(5.0) };
+    let n = Weld { arrow_side: Some(plug(None)), other_side: Some(fillet(5.0)), all_round: false, field: false, tail: None };
+    let aws = Convention::AwsA2_4_2020;
+    let sized = n.clone().with_plug_size(aws, Some(12.7));
+    assert_eq!(sized.other_side, n.other_side, "a fillet keeps its own size");
+    let one = Weld { other_side: None, ..sized };
+    let d = draw(&one, aws);
+    let size = label(&d, TextRole::Size(Side::Arrow));
+    let sign = lines(&d).iter().filter(|(a, b)| a.y < 0.0 || b.y < 0.0).flat_map(|(a, b)| [a.x, b.x]).fold(f64::INFINITY, f64::min);
+    assert_eq!(size.text, "12.7");
+    assert!(size.baseline.x + size.width_mm < sign, "left of the sign at {sign}: {size:?}");
+    assert_eq!(n.clone().with_plug_size(aws, None), n);
+    for c in [a(IdentificationLine::Below), Convention::Iso2553_2019B] {
+        assert_eq!(n.clone().with_plug_size(c, Some(12.7)), n);
+    }
+    let given = Weld { arrow_side: Some(plug(Some(Size::Nominal(10.0)))), ..n };
+    assert_eq!(given.clone().with_plug_size(aws, Some(12.7)), given);
+}
+
 /// ISO 2553:2019 Table 1 No. 22: a stake weld is a narrow triangle standing on its point on the
 /// reference line; 5.13 and Table 6 No. 5.3: its size d, the width at the faying surface, to its
 /// left. A seam's symbol turns into it, its width replaced by d; a fillet is kept.

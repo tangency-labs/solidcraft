@@ -859,7 +859,8 @@ impl WeldSettings {
             }
         } else {
             // the one size the symbol carries: a spot's or a stud's diameter, a seam's or an edge
-            // weld's width, a surfacing layer's thickness (a plug's hole is the model's)
+            // weld's width, a surfacing layer's thickness (a plug's hole is the
+            // model's: `weld_build::plug_size` tells it as the weld is built)
             let key = match self.weld_type.as_str() {
                 "spot" | "stud" => "d",
                 "seam" | "edge" => "w",

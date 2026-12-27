@@ -57,6 +57,15 @@ modifies the semantic record. No drawing-wide default or silent standard convers
 | `Iso2553_2019B` | Below the single line | Above the single line | Same ISO size and spacing meanings |
 | `AwsA2_4_2020` | Below the single line | Above the single line | Fillet leg without prefix; length or uncounted intermittent `length-pitch` |
 
+A model plug weld's AWS symbol shows the diameter of its hole to the left of the sign, where
+every hole the weld fills is one straight round hole of the same diameter. The diameter is told
+by the build of the weld's bead and is not part of the saved record, so it follows the hole
+when the bead is built again. A saved symbol with a size of its own shows that size; editing
+that weld in the Weld panel replaces its symbol. A weld converted to bodies has no bead and
+shows no diameter. Slots, countersunk, counterbored and slanting holes, and a hole filled
+through several plates, show no size. Depth of filling, countersink angle and pitch are not
+drawn, and the ISO 2553 plug symbol carries no size yet.
+
 ISO A's two reference lines have equal extents. Identical double-sided welds omit the dashed
 line and put the symbols opposite one another on the continuous line. Tail-only ISO A notes
 also omit the dashed line. Asymmetric side meaning follows line identity even when the dashed

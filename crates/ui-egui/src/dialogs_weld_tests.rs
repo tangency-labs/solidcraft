@@ -1225,6 +1225,45 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     assert_eq!(p["symbol_standard"], "aws_a2_4_2020");
 }
 
+/// The panel's symbol shows a plug weld's hole diameter, from the preview it builds, under AWS A2.4
+/// only, and Done sends the symbol without it: the hole's size is read from the parts, never saved.
+#[test]
+fn the_panel_shows_a_plug_s_hole_diameter_and_does_not_send_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for (command, params) in [
+        ("solid.box", json!({"length": 60, "width": 60, "height": 5, "body_name": "Base"})),
+        ("solid.box", json!({"length": 60, "width": 60, "height": 8, "corner": [0, 0, 5], "operation": "new", "body_name": "Plate"})),
+        ("solid.hole", json!({"position": [30, 30, 13], "direction": [0, 0, -1], "diameter": 12, "depth": 8, "targets": ["Plate"]})),
+    ] {
+        h.app.run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let wall = h.app.session.world_state().unwrap().body("Plate").unwrap().body.face_hits_by_ray([30.0, 30.0, 9.0], [1.0, 0.0, 0.0]).unwrap()[0];
+    let pick = json!({"hole": [{"face": wall.point, "body": "Plate", "index": wall.face}]});
+    let weld = json!({"weld_type": "plug", "face": "flat", "picks": pick, "symbol_standard": "aws_a2_4_2020"});
+    let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
+    edit(&mut h.app, id);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        h.frame();
+        let Some(Kind::Weld(state)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the Weld panel is open") };
+        if state.panel.plug_size.is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "the preview tells the hole's diameter");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let Some(Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!() };
+    for (standard, size) in [("iso2553_2019_a", json!(null)), ("aws_a2_4_2020", json!({"kind": "nominal", "mm": 12.0}))] {
+        state.panel.symbol_standard = standard.into();
+        let shown = json!(crate::weld_panel::symbol::shown(&state.panel).unwrap());
+        assert_eq!(shown["arrow_side"]["size"], size, "{standard}");
+    }
+    press_ok(&mut h);
+    let side = h.app.session.doc.welds[0].symbol.as_ref().and_then(|s| s.arrow_side.as_ref()).expect("its symbol is saved");
+    assert_eq!((side.kind, side.size), (solidcraft_feature_weld::symbol_drawing::Kind::Plug, None));
+}
+
 /// W42 (#24180): a design with a weld standard of its own starts the panel on it, whatever the
 /// preference; without one, the preference as before.
 #[test]

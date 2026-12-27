@@ -86,8 +86,8 @@ struct Stand {
 
 thread_local! {
     /// The welds as last worked out, keyed by the design and the model they were worked out on
-    /// (held weakly so that no other takes their place in memory).
-    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
+    /// (held weakly so that no other takes their place in memory) and the plug welds' hole diameters.
+    static WORKED: RefCell<Option<Worked>> = const { RefCell::new(None) };
     /// Each weld's tie as last found, by weld id, with what it was found from.
     static TIES: RefCell<BTreeMap<u64, Tied>> = const { RefCell::new(BTreeMap::new()) };
     /// How many times the kernel was asked for a tie, for tests.
@@ -96,6 +96,9 @@ thread_local! {
     /// Where each symbol was drawn last (screen), what a press picks.
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
 }
+
+/// What [`worked`] keeps: the welds and what they were worked out from.
+type Worked = (Weak<Document>, Weak<ModelState>, BTreeMap<u64, f64>, Arc<Vec<Shown>>);
 
 /// One symbol as it was drawn last (screen).
 #[derive(Clone, Copy)]
@@ -157,7 +160,10 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
     let key = (Arc::downgrade(doc), Arc::downgrade(&state));
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
+    // (beads built off the window thread land with no change of the design or the model)
+    let plugs = app.session.weld_plug_sizes();
+    let same = |(d, s, p, _): &&Worked| d.ptr_eq(&key.0) && s.ptr_eq(&key.1) && *p == plugs;
+    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(same).map(|(.., w)| w.clone())) {
         return hit;
     }
     let shown: Vec<Shown> = doc
@@ -176,6 +182,9 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             } else {
                 symbol
             };
+            // a plug weld's under AWS: sized by the hole its bead fills
+            let convention = convention(record);
+            let symbol = symbol.with_plug_size(convention, plugs.get(&record.id).copied());
             let placement = record.symbol_place.unwrap_or_default();
             let stand = |tie: Tie| Stand { at: tie.resolve(&placement), tie };
             // The tie is found from the parts its picks name, so a change to any other leaves it;
@@ -192,7 +201,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 id: record.id,
                 name,
                 symbol,
-                convention: convention(record),
+                convention,
                 place,
                 weld_type: record.settings.weld_type.clone(),
                 suppressed: record.suppressed,
@@ -206,7 +215,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let live: BTreeSet<u64> = shown.iter().map(|w| w.id).collect();
     TIES.with(|c| c.borrow_mut().retain(|id, _| live.contains(id)));
     let shown = Arc::new(shown);
-    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, shown.clone())));
+    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, plugs, shown.clone())));
     shown
 }
 
@@ -412,7 +421,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     // the weld the open panel edits shows the panel's symbol as it stands, not the saved one
     // (W3: Both redrew the panel's symbol, and this one only after Done)
     let live = match app.dialog.as_ref().map(|d| &d.kind) {
-        Some(crate::dialogs::Kind::Weld(state)) => state.editing.zip(crate::weld_panel::symbol::record(&state.panel).ok()).map(|(id, symbol)| {
+        Some(crate::dialogs::Kind::Weld(state)) => state.editing.zip(crate::weld_panel::symbol::shown(&state.panel).ok()).map(|(id, symbol)| {
             // a colour still being typed shows the saved one
             let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or_else(|_| state.panel.symbol_look.clone());
             (id, symbol, crate::weld_panel::symbol::convention(&state.panel), look)

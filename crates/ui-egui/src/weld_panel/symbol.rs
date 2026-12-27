@@ -144,6 +144,12 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     // a seam read as a stake weld from the parts: its own symbol, sized at the faying surface
     Ok(if state.stake { record.as_stake(state.stake_size) } else { record })
 }
+
+/// The symbol as it is drawn: [`record`], a plug weld's sized by its hole as the parts have it now.
+/// That size is not in the symbol Done saves, so the symbol follows the hole.
+pub(crate) fn shown(state: &WeldPanelState) -> weld::Result<weld::Weld> {
+    Ok(record(state)?.with_plug_size(convention(state), state.plug_size))
+}
 /// A face's saved name.
 pub(crate) fn face_name(face: Face) -> &'static str {
     match face {
@@ -254,7 +260,7 @@ fn lettering(height: f32) -> f64 {
 }
 
 fn prepared(ui: &Ui, state: &WeldPanelState, t: &Tokens, h: f64) -> (Option<weld::Drawing>, bool) {
-    let complete = record(state).and_then(|record| drawing_at(ui, &record, state, t, h));
+    let complete = shown(state).and_then(|record| drawing_at(ui, &record, state, t, h));
     let defined = complete.is_ok();
     (complete.ok().or_else(|| basic(state).and_then(|record| drawing_at(ui, &record, state, t, h).ok())), defined)
 }

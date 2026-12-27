@@ -2370,6 +2370,66 @@ fn weld_plate(h: &mut Harness, base: &str, plate: &str, x: f64) -> u64 {
     h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap()
 }
 
+/// A plug weld's symbol in an AWS design is sized by its hole, on the model and in its Browser row,
+/// and follows the hole when a parameter makes it larger. The saved symbol holds no size, so it
+/// cannot fall behind. A plug weld of an ISO 2553 design has no size, as before.
+#[test]
+fn an_aws_plug_welds_symbol_is_sized_by_its_hole_and_follows_it() {
+    for (standard, sizes) in [("aws_a2_4_2020", ["W1 12 ⊓", "W1 14 ⊓"]), ("iso2553_2019_b", ["W1 ⊓", "W1 ⊓"])] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (command, params) in [
+            ("weld.standard", json!({"standard": standard})),
+            ("parameters.add", json!({"name": "hole_d", "expression": "12 mm", "unit": "mm"})),
+            ("solid.box", json!({"length": 60, "width": 60, "height": 5, "body_name": "Base"})),
+            ("solid.box", json!({"length": 60, "width": 60, "height": 8, "corner": [0, 0, 5], "operation": "new", "body_name": "Plate"})),
+            ("solid.hole", json!({"position": [30, 30, 13], "direction": [0, 0, -1], "diameter": "hole_d", "depth": 8, "targets": ["Plate"]})),
+        ] {
+            h.app.run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        }
+        let wall = h.app.session.model.state().body("Plate").unwrap().body.face_hits_by_ray([30.0, 30.0, 9.0], [1.0, 0.0, 0.0]).unwrap()[0];
+        let pick = json!({"hole": [{"face": wall.point, "body": "Plate", "index": wall.face}]});
+        h.app.run("weld.create", json!({"weld_type": "plug", "face": "flat", "picks": pick, "symbol_standard": standard})).unwrap();
+        let caption = |h: &Harness| crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
+        let saved = h.app.session.doc.welds[0].symbol.clone();
+        assert!(saved.as_ref().is_some_and(|s| s.arrow_side.as_ref().is_some_and(|side| side.size.is_none())), "{saved:?}");
+        assert_eq!(caption(&h), sizes[0], "{standard}");
+        h.app.run("parameters.change", json!({"name": "hole_d", "expression": "14 mm"})).unwrap();
+        // the view builds the bead again on the changed plate
+        crate::open_meshing::shown_world(&h.app);
+        assert_eq!(caption(&h), sizes[1], "{standard}, the hole made larger");
+        assert_eq!(h.app.session.doc.welds[0].symbol, saved, "the saved symbol is as it was");
+    }
+}
+
+/// In a component that was moved, a plug weld's symbol is sized by the hole its bead fills: the 12
+/// mm hole moved to where the 8 mm one was drawn, picked by a click on the plate beside it.
+#[test]
+fn an_aws_plug_welds_symbol_is_sized_by_the_hole_where_its_part_stands() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 120, "width": 60, "height": 5, "body_name": "Base"})).unwrap();
+    let part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    let plate = json!({"length": 60, "width": 60, "height": 8, "corner": [0, 0, 5], "operation": "new", "body_name": "Plate"});
+    h.app.run("solid.box", plate).unwrap();
+    for (x, d) in [(20, 12), (40, 8)] {
+        let hole = json!({"position": [x, 30, 13], "direction": [0, 0, -1], "diameter": d, "depth": 8, "targets": ["Plate"]});
+        h.app.run("solid.hole", hole).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": part["occurrence"], "translate": [20, 0, 0]})).unwrap();
+    let world = h.app.session.world_state().unwrap();
+    let hits = world.body("Plate").unwrap().body.face_hits_by_ray([40.0, 38.0, 30.0], [0.0, 0.0, -1.0]).unwrap();
+    let top = hits.into_iter().find(|hit| (hit.point[2] - 13.0).abs() < 1e-6).unwrap();
+    let pick = json!({"hole": [{"face": top.point, "body": "Plate", "index": top.face}]});
+    let weld = json!({"weld_type": "plug", "face": "flat", "picks": pick, "symbol_standard": "aws_a2_4_2020"});
+    h.app.run("weld.create", weld).unwrap();
+    crate::open_meshing::shown_world(&h.app);
+    let bead = h.app.session.weld_beads()[0].body.exact_bounds().unwrap();
+    assert!((bead.max.x - bead.min.x - 12.0).abs() < 1e-6 && (bead.min.x - 34.0).abs() < 1e-6, "the 12 mm hole is filled: {bead:?}");
+    assert_eq!(crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true), "W1 12 ⊓");
+}
+
 /// Each weld's id and where its symbol stands, as the view works them out now.
 fn places(h: &Harness) -> Vec<(u64, Option<Resolved>)> {
     crate::model_weld_symbols::worked(&h.app).iter().map(|w| (w.id, w.place())).collect()

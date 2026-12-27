@@ -767,11 +767,15 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             Ok(None) => {
                 show_preview(state, Ok(Default::default()));
                 read_closed(state, false);
+                state.panel.plug_size = None;
                 state.panel.no_other_side = None;
                 state.panel.no_way_around = false;
                 state.panel.t_one_face = false;
             }
-            Err(why) => show_preview(state, Err(why)),
+            Err(why) => {
+                state.panel.plug_size = None;
+                show_preview(state, Err(why));
+            }
         }
     }
     // Slow curved beads say so, as any notice, and keep building: nothing stops them.
@@ -834,6 +838,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             let loop_closed = built.beads.as_ref().is_ok_and(|preview| {
                 solidcraft_engine::doc::weld_build::WeldNotice::AllAround.text().is_some_and(|all| preview.notes.contains(&all))
             });
+            state.panel.plug_size = built.beads.as_ref().ok().and_then(|p| solidcraft_engine::doc::weld_build::plug_size(&p.notices));
             show_preview(state, built.beads);
             read_closed(state, built.closed || loop_closed);
             state.panel.stake = built.stake;

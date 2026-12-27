@@ -350,6 +350,9 @@ pub struct WeldPanelState {
     /// A stake weld's width at the faying surface, as read from the parts: the size its symbol
     /// carries (ISO 2553:2019 5.13). None for any other weld, or no width yet.
     pub stake_size: Option<f64>,
+    /// A plug weld's hole diameter, as its preview tells it: the size its symbol shows under AWS
+    /// A2.4. None for any other weld, or a hole that is not one straight round hole.
+    pub plug_size: Option<f64>,
     /// Why the parts give this weld no other side, as read from them (a fillet with no corner
     /// behind its standing part, an edge weld all around): the side is not offered then (W116).
     pub no_other_side: Option<&'static str>,
@@ -523,6 +526,7 @@ impl Default for WeldPanelState {
             closed_run: false,
             stake: false,
             stake_size: None,
+            plug_size: None,
             no_other_side: None,
             no_way_around: false,
             t_one_face: false,

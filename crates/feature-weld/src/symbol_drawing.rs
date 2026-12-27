@@ -329,6 +329,21 @@ impl Weld {
         self
     }
 
+    /// A plug weld's symbol sized by `d`, the diameter of the hole it fills
+    /// ([`crate::weld_build::plug_size`]), to the left of the sign as AWS A2.4 writes it. Kept as it
+    /// is under ISO 2553, for other kinds, where the sign has a size of its own, and with no `d`.
+    #[must_use]
+    pub fn with_plug_size(mut self, convention: Convention, d: Option<f64>) -> Self {
+        if convention == Convention::AwsA2_4_2020 {
+            for side in [&mut self.arrow_side, &mut self.other_side].into_iter().flatten() {
+                if side.kind == Kind::Plug && side.size.is_none() {
+                    side.size = d.map(Size::Nominal);
+                }
+            }
+        }
+        self
+    }
+
     /// Write a groove's root gap and included angles ([the arrow side's, the other side's]; the
     /// other side takes the arrow side's where it has none) on its groove signs, each to a tenth.
     /// A gap or angle that rounds to nothing is left off, as is every sign that is no groove's.
