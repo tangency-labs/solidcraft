@@ -151,7 +151,7 @@ fn changed_face(why: &NetRefused, untrims_whole: bool) -> String {
             format!("it is now a {kind} surface, which has no control net to edit")
         }
         NetRefused::Trimmed => {
-            let now = "it is now trimmed: an upstream feature cut or split it inside its surface, or now keeps a cut that was lost before, or Convert to NURBS put it on a surface larger than the face";
+            let now = "it is now trimmed: an upstream feature cut or split it inside its surface, Convert to NURBS put it on a surface larger than the face, or it now keeps a cut that was lost before";
             if untrims_whole {
                 format!(
                     "{now}. Edit Face takes only a whole face: use Untrim on it with Restore outer boundary, edit the new body that makes, then cut that body again"
