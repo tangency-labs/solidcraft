@@ -113,6 +113,50 @@ pub(crate) fn declines(k: &Kernel) -> bool {
             .is_some_and(crate::kernel::CancelToken::counts_polls)
 }
 
+/// What a look for work to do ahead found, or nothing where the look failed: the caller then
+/// does that work in its own turn, and meets there whatever error it has.
+///
+/// # Errors
+///
+/// A cancellation or a spent work budget.
+pub(crate) fn found_ahead<T: Default>(looked: crate::error::Result<T>) -> crate::error::Result<T> {
+    match looked {
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(T::default()),
+        found => found,
+    }
+}
+
+/// Makes the looks for work to do ahead fail on this thread, to test what follows.
+#[cfg(test)]
+pub(crate) mod failing {
+    use crate::error::{Result, SolidError};
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static WITH: Cell<Option<fn() -> SolidError>> = const { Cell::new(None) };
+        static FAILED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Runs `f` with every look failing with `error`: what `f` gives, and how many looks failed.
+    pub(crate) fn with<R>(error: fn() -> SolidError, f: impl FnOnce() -> R) -> (R, usize) {
+        WITH.set(Some(error));
+        FAILED.set(0);
+        let r = f();
+        WITH.set(None);
+        (r, FAILED.get())
+    }
+
+    /// The error a look on this thread is to fail with, if any.
+    pub(crate) fn look() -> Result<()> {
+        let Some(error) = WITH.get() else {
+            return Ok(());
+        };
+        FAILED.set(FAILED.get() + 1);
+        Err(error())
+    }
+}
+
 /// The kept workers (one fewer than the [`cores`], the caller being the other), started on
 /// the first call that shares items out; `None` when they cannot start (the items are then
 /// worked out one after another). Their threads are marked as [`work_beside`]'s workers, so
