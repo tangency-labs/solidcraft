@@ -433,7 +433,13 @@ no growth is valid whatever the gap.
 
 **Where the code stands.** `Fix_TolSizes` and `validate_and_update_tolerances` take 20-sample gaps, and
 the stitch grows vertices to the glued gap: those are imported data, where the gap is the data's own
-error. In a construction the topology intersector bounds each tolerance update by the entity's current
+error. A record whose pcurves lie off their edges, as a body an earlier version saved can, has
+each edge the record check finds off (it looks at the start, the middle and the end of each use)
+given a bound of its gap proved over the whole edge as its tolerance, with the edge's vertices
+raised to it, or is left as it was where a bound is not proved or a vertex would reach its limit
+(`state_pcurve_gaps`, `solidcore-ops/src/curve_gap.rs`). An edge the check does not find off keeps
+its tolerance, even where its gap between those places is larger.
+In a construction the topology intersector bounds each tolerance update by the entity's current
 (or inherited) tolerance plus the other entity's, `max(current, this_tol) + neighbour_tol` (a current
 tolerance of 1 and a neighbour of 2 give a bound of 3), and refuses a measured gap past it
 (`update_object_tolerance_within` in `geom/tol.rs`);
