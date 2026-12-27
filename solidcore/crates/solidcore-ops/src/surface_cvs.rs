@@ -53,9 +53,11 @@ use crate::sweep::coord_ok;
 use crate::{Error, Result};
 use solidcore::surface::side::BoxSide;
 
+mod convert;
 mod edit;
 mod field;
 pub mod relief;
+pub use convert::{convert_faces, convert_faces_unchecked, ConvertRefusal, FaceConverted};
 pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
     NetShape, EDIT_MAX_SAMPLES,
@@ -592,12 +594,23 @@ pub fn move_cvs(sheet: &Brep, moves: &[((usize, usize), [f64; 3])]) -> Result<Br
 /// kernel refuses; [`Error::Unsupported`] for a face that is not its surface's whole box or has
 /// no exact NURBS form; the kernel's status.
 fn face_sheet(body: &Brep, face: usize) -> Result<Brep> {
-    let Some(rf) = body.faces.get(face) else {
+    if body.faces.get(face).is_none() {
         return Err(Error::Argument);
-    };
+    }
     let (kb, order) = Body::from_record(body, true)?;
-    let f = crate::order::face(&order, face)?;
-    let sheet = read_body("surface_cvs::face_sheet", &kb, |k, b| {
+    face_sheet_of(body, &kb, &order, face)
+}
+
+/// [`face_sheet`] of the record `body` that the kernel holds already as `kb` (its faces by
+/// `order`): the one place a face's editable net is made, for the net edits and for
+/// [`convert_faces`], which puts a planar face on it.
+///
+/// # Errors
+/// As [`face_sheet`].
+fn face_sheet_of(body: &Brep, kb: &Body, order: &crate::Order, face: usize) -> Result<Brep> {
+    let rf = body.faces.get(face).ok_or(Error::Argument)?;
+    let f = crate::order::face(order, face)?;
+    let sheet = read_body("surface_cvs::face_sheet", kb, |k, b| {
         Ok(editable_sheet(k, b, f).map_err(status))
     })??;
     if let Some(s) = sheet {

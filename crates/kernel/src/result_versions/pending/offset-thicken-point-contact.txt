@@ -1,0 +1,1 @@
+offset: Thicken keeps both walls when stitched sheets touch only at a vertex

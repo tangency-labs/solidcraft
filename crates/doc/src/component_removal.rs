@@ -98,6 +98,7 @@ impl Document {
         self.edgeless_bodies.retain(|name| !gone.contains(name));
         self.triangle_edge_bodies.retain(|name| !gone.contains(name));
         self.massless_bodies.retain(|name| !gone.contains(name));
+        self.body_masses.retain(|name, _| !gone.contains(name));
         self.print_faces.retain(|name, _| !gone.contains(name));
         self.plastic.assigned.retain(|name, _| !gone.contains(name));
     }
@@ -321,13 +322,19 @@ impl Document {
         let joints_before: BTreeSet<u64> = self.assembly.joints.iter().map(|j| j.id).collect();
         // Which listings of each pattern's `components` copy from a removed seed, read before any
         // is changed: a component listed twice (#34451) loses only the listing of the one removed.
+        // A seed that is one of the pattern's own copies stands for one that is gone already.
+        let owners = self.pattern_copy_owners();
         let lost_listings: std::collections::HashMap<u64, Vec<bool>> = self
             .features
             .iter()
             .filter_map(|f| match &f.kind {
                 FeatureKind::Pattern { components, seeds, .. } if seeds.iter().any(|s| occurrences.contains(s)) => {
+                    let gone_before = self.pattern_seeds_lost(f, &owners);
                     let lost = (0..components.len())
-                        .map(|l| self.pattern_seed_at(components, seeds, l).is_some_and(|o| occurrences.contains(&o.id) && seeds.contains(&o.id)))
+                        .map(|l| {
+                            gone_before.get(l) != Some(&true)
+                                && self.pattern_seed_at(components, seeds, l).is_some_and(|o| occurrences.contains(&o.id) && seeds.contains(&o.id))
+                        })
                         .collect();
                     Some((f.id, lost))
                 }
@@ -372,9 +379,54 @@ impl Document {
         Ok((deleted, joints_before.difference(&joints_left).copied().collect()))
     }
 
+    /// Before `gone` are removed: a Pattern of components whose copies of a component outlive the
+    /// placement they were copied from names one of those copies in its `seeds`, which says that it
+    /// has nothing to copy ([`Document::pattern_seeds_lost`]), also when the component has another
+    /// placement, which the copies would jump to (#41887). [`Document::remove_pattern_seeds`], called
+    /// first where a placement is deleted, decides which patterns go instead.
+    fn mark_lost_pattern_seeds(&mut self, gone: &BTreeSet<u64>) {
+        let owners = self.pattern_copy_owners();
+        if owners.is_empty() {
+            return;
+        }
+        let placed: std::collections::HashSet<u64> = self.occurrences.iter().map(|o| o.id).filter(|id| !gone.contains(id)).collect();
+        let marked: Vec<(u64, Vec<u64>)> = self
+            .features
+            .iter()
+            .filter_map(|f| {
+                let FeatureKind::Pattern { components, occurrences: copies, seeds, .. } = &f.kind else { return None };
+                let per = copies.len().checked_div(components.len()).filter(|per| *per > 0)?;
+                let gone_before = self.pattern_seeds_lost(f, &owners);
+                let sources: Vec<Option<u64>> = (0..components.len()).map(|l| self.pattern_seed_at(components, seeds, l).map(|o| o.id)).collect();
+                let lost: Vec<bool> =
+                    sources.iter().zip(&gone_before).map(|(source, before)| *before || source.is_some_and(|o| gone.contains(&o))).collect();
+                if !lost.contains(&true) {
+                    return None;
+                }
+                let mut next = Vec::new();
+                for (listing, component) in components.iter().enumerate() {
+                    if lost.get(listing) == Some(&true) {
+                        next.extend(copies.iter().skip(listing.saturating_mul(per)).take(per).find(|id| placed.contains(*id)));
+                        continue;
+                    }
+                    // Named before, or one of two placements of the component: named still.
+                    let twice = components.iter().filter(|c| *c == component).count() > 1;
+                    next.extend(sources.get(listing).copied().flatten().filter(|o| twice || seeds.contains(o)));
+                }
+                (next != *seeds).then_some((f.id, next))
+            })
+            .collect();
+        for (id, next) in marked {
+            if let Some(FeatureKind::Pattern { seeds, .. }) = self.feature_mut(id).map(|f| &mut f.kind) {
+                *seeds = next;
+            }
+        }
+    }
+
     /// Remove these occurrences and every assembly record that refers to them: the joints with
     /// either side on one (with those joints' motion links and motion keys), the joint origins
     /// on them, their places in contact sets and their exploded moves. Returns the joints removed.
+    /// A Pattern of components that copied one of them keeps its copies where they stand.
     pub fn remove_occurrences(&mut self, occurrences: &BTreeSet<u64>) -> BTreeSet<u64> {
         self.remove_occurrences_now(occurrences, true)
     }
@@ -383,6 +435,7 @@ impl Document {
     /// joint that stays. The temporary assembly used to read the current pose leaves that off,
     /// because reading the pose removes inactive occurrences on a copy.
     fn remove_occurrences_now(&mut self, occurrences: &BTreeSet<u64>, keep_followers: bool) -> BTreeSet<u64> {
+        self.mark_lost_pattern_seeds(occurrences);
         let joints: BTreeSet<u64> = self.assembly.joints.iter().filter(|j| j.uses_any_occurrence(occurrences)).map(|j| j.id).collect();
         // A joint that stays keeps the value a link was showing when the joint that drove it goes (#41613).
         if keep_followers {
