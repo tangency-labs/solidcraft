@@ -51,6 +51,7 @@ use solidcore::curve::curve::Curve as KCurve;
 use solidcore::curve::from_parameters::RecordParameters;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::are_same_to_tol;
+use solidcore::kernel::Grazes;
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::{partition_face, sheet_face};
 use solidcore::query::api_queries::face_internal_point;
@@ -69,10 +70,11 @@ use solidcore::topology::{edge, vertex, Brep, EdgeId, FaceId, NamingScheme, Vert
 use solidcore::{EntityRef, SolidError};
 
 use crate::body::{finish, finish_proved, Body, Expect};
+use crate::check::CheckLevel;
 use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
-use crate::session::{read_body, run_on, run_taking, with_body};
+use crate::session::{holding_grazes, read_body, run_on, run_taking, with_body};
 use crate::split::{copies_of, curve_ref, MAX_FACES};
 use crate::sweep::{dropped_on, kernel_curves, tolerance_ok, Curve};
 use crate::{Error, PointClass, Result};
@@ -356,12 +358,22 @@ fn is_sheets_open_or_closed(k: &mut Kernel, b: &Brep) -> solidcore::Result<bool>
 /// Sheet `body` imprinted with the complete bounded cutting `sheet` in a copy: the copy, its
 /// record order, the connected region of each record face (named by the region's lowest
 /// face), and the copy's tolerance. Faces are in one region when they meet at an edge the
-/// imprint did not make; the imprint's common edges delimit the regions. Original face joins
-/// remain traversable unless the cutter meets them. `body` may be a closed sheet
-/// ([`is_sheets_open_or_closed`]). With `closed`, it may also be a closed manifold body that
-/// holds material (a closed sheet a caller keeps as one), whose regions are cut the same way.
-/// `cutter` says what `sheet` must be: one or more sheets, open or closed, or a closed manifold
-/// solid, whose faces cut as a sheet's do. Both operands are unchanged.
+/// imprint did not make: the regions are delimited by the edges it made (those that carry no
+/// tag of `body`'s own edges, [`history::untagged_edges`]) and by its common edges, which may
+/// be edges of `body` the cutter runs along. Original face joins remain traversable unless the
+/// cutter meets them. `body` may be a closed sheet ([`is_sheets_open_or_closed`]). With `closed`,
+/// it may also be a closed manifold body that holds material (a closed sheet a caller keeps as
+/// one), whose regions are cut the same way. `cutter` says what `sheet` must be: one or more
+/// sheets, open or closed, or a closed manifold solid, whose faces cut as a sheet's do. Both
+/// operands are unchanged.
+///
+/// Where the cutter crosses an edge twice so close by that one vertex could hold both crossings,
+/// the cut is made with a vertex for each and with one for both, and the valid one is taken; of
+/// two valid ones that whose widest vertex is narrower, the nearer to the exact crossings
+/// (#39190). Either way can be the poor one: one vertex for both can be too wide for the body's
+/// check, and two so near can grow into one that swallows the piece of the edge between them.
+/// Where neither is valid, the cut with a vertex for each is given as doubtful
+/// ([`SheetRegions::doubtful`]): what a caller keeps of it can still be.
 ///
 /// # Errors
 /// [`Error::Argument`] for the same operand twice, a `body` that is not one or more sheets
@@ -373,7 +385,85 @@ fn sheet_regions(
     sheet: &Body,
     closed: bool,
     cutter: Cutter,
-) -> Result<(Body, Order, Vec<usize>, f64)> {
+) -> Result<SheetRegions> {
+    let grazes = Grazes::default();
+    let apart = holding_grazes(grazes.clone(), || {
+        sheet_regions_once(name, body, sheet, closed, cutter)
+    });
+    if !grazes.kept_apart() || stopped(&apart) {
+        return apart;
+    }
+    let shared = holding_grazes(Grazes::shared(), || {
+        sheet_regions_once(name, body, sheet, closed, cutter)
+    });
+    if stopped(&shared) {
+        return shared;
+    }
+    match (widest_if_valid(&apart)?, widest_if_valid(&shared)?) {
+        (Some(a), Some(s)) if s < a => shared,
+        (None, Some(_)) => shared,
+        (Some(_), _) => apart,
+        (None, None) => {
+            let mut cut = apart?;
+            // (a sheet that fails the check itself says nothing about its cut)
+            cut.doubtful = body.check(CheckLevel::All)?.is_valid();
+            Ok(cut)
+        }
+    }
+}
+
+/// Why a piece of a cut that fails the body's check either way is refused ([`sound`]).
+const GRAZED_EDGE: &str =
+    "the cutting surface only just crosses an edge of the sheet, and the cut \
+     there does not pass the body check: move the surface or the edge a little further apart";
+
+/// Whether a cut was stopped by the caller, not refused.
+fn stopped(regions: &Result<SheetRegions>) -> bool {
+    matches!(regions, Err(Error::Cancelled | Error::OutOfFuel { .. }))
+}
+
+/// The tolerance of the widest vertex of a cut that passes the body's check, `None` for any
+/// other and for a refusal.
+///
+/// # Errors
+/// The check's errors.
+fn widest_if_valid(regions: &Result<SheetRegions>) -> Result<Option<f64>> {
+    let Ok(SheetRegions { cut, .. }) = regions else {
+        return Ok(None);
+    };
+    if !cut.check(CheckLevel::All)?.is_valid() {
+        return Ok(None);
+    }
+    let vertices = cut.to_record()?.0.vertices;
+    Ok(Some(
+        vertices.iter().map(|v| v.tolerance).fold(0.0, f64::max),
+    ))
+}
+
+/// [`sheet_regions`]' cut.
+struct SheetRegions {
+    /// The copy of the sheet, cut.
+    cut: Body,
+    /// Its record order.
+    order: Order,
+    /// The region of each of its record faces.
+    region: Vec<usize>,
+    /// The cut copy's tolerance.
+    tolerance: f64,
+    /// Whether it fails the body's check, which the sheet passes, so that what is kept of it is
+    /// to be checked.
+    doubtful: bool,
+}
+
+/// [`sheet_regions`] made one way, as this thread's calls hold two crossings of an edge that are
+/// nearly one ([`Grazes`]).
+fn sheet_regions_once(
+    name: &'static str,
+    body: &Body,
+    sheet: &Body,
+    closed: bool,
+    cutter: Cutter,
+) -> Result<SheetRegions> {
     fn root(region: &[usize], mut i: usize) -> Result<usize> {
         for _ in 0..=region.len() {
             let next = *region.get(i).ok_or(Error::Exception)?;
@@ -407,13 +497,24 @@ fn sheet_regions(
             brep_copy(k, &b)?
         };
         matched_tolerances(k, &mut a, &mut t)?;
+        if let Err(error) = history::tag_edges(&mut a) {
+            return Ok(Err(error));
+        }
         let intersection = boolean_with_curves(k, a, t, BooleanOperation::Imprint)?;
-        let cut = match finish(k, intersection.outcome.result, Expect::FACES)? {
+        let mut cut = match finish(k, intersection.outcome.result, Expect::FACES)? {
             Ok(cut) => cut,
             Err(error) => return Ok(Err(error)),
         };
+        // The boolean's common edges are those it matched with an edge of `sheet`. Where the
+        // cut grazes an edge of `body`, a cut edge can end at another vertex than its partner
+        // on `sheet` and stay unmatched (#39190): the edges the imprint made are cuts too.
+        let mut cuts = intersection.intersection_edges;
+        cuts.extend(history::untagged_edges(&cut));
+        if let Err(error) = history::clear(&mut cut) {
+            return Ok(Err(error));
+        }
         let tolerance = cut.tolerance();
-        Ok(Ok((cut, intersection.intersection_edges, tolerance)))
+        Ok(Ok((cut, cuts, tolerance)))
     })??;
     let common: HashSet<_> = common.into_iter().collect();
     let cut = Body::new(cut);
@@ -452,7 +553,13 @@ fn sheet_regions(
     if !separated {
         return Err(Error::CurveDoesNotCut);
     }
-    Ok((cut, order, region, tolerance))
+    Ok(SheetRegions {
+        cut,
+        order,
+        region,
+        tolerance,
+        doubtful: false,
+    })
 }
 
 /// A copy of sheet `body` trimmed by the complete bounded cutting `sheet`, retaining the
@@ -466,14 +573,21 @@ fn sheet_regions(
 /// # Errors
 /// [`Error::Argument`] for an empty or excessive pick list, nonfinite coordinates, the same
 /// operand twice, or an operand that is not one or more sheets; [`Error::CurveDoesNotCut`] when the
-/// intersection does not separate the target; [`Error::Unsupported`] for an ambiguous pick;
+/// intersection does not separate the target; [`Error::Unsupported`] for an ambiguous pick,
+/// and for what is kept failing the body's check beside an edge the cutter only just crosses;
 /// the kernel's errors.
 pub fn trim_sheet(body: &Body, sheet: &Body, points: &[[f64; 3]]) -> Result<Body> {
     region_picks_ok(points)?;
-    let (cut, order, region, tolerance) =
-        sheet_regions("trim_sheet", body, sheet, false, Cutter::Sheets)?;
+    let regions = sheet_regions("trim_sheet", body, sheet, false, Cutter::Sheets)?;
+    let SheetRegions {
+        cut,
+        order,
+        region,
+        tolerance,
+        doubtful,
+    } = regions;
     let kept = picked_regions(&cut, &order, &region, tolerance, points)?;
-    regions_kept(cut, &order, &region, &kept)
+    regions_kept(cut, &order, &region, &kept, doubtful)
 }
 
 /// A copy of sheet `body` cut where the boundary of the closed `solid` meets it (its faces as
@@ -509,8 +623,14 @@ pub fn trim_sheet_by_solid(body: &Body, solid: &Body, keep: SolidKeep<'_>) -> Re
     let solid = &solid.copy()?;
     // The operands are checked here, before a point is classified: against a cutter that is no
     // solid a side would mean nothing.
-    let (cut, order, region, tolerance) =
-        sheet_regions("trim_sheet_by_solid", body, solid, true, Cutter::Solid)?;
+    let regions = sheet_regions("trim_sheet_by_solid", body, solid, true, Cutter::Solid)?;
+    let SheetRegions {
+        cut,
+        order,
+        region,
+        tolerance,
+        doubtful,
+    } = regions;
     let kept = match keep {
         SolidKeep::Side(p) => {
             let want = solid.classify_point(p)?;
@@ -531,7 +651,7 @@ pub fn trim_sheet_by_solid(body: &Body, solid: &Body, keep: SolidKeep<'_>) -> Re
         }
         SolidKeep::Regions(points) => picked_regions(&cut, &order, &region, tolerance, points)?,
     };
-    regions_kept(cut, &order, &region, &kept)
+    regions_kept(cut, &order, &region, &kept, doubtful)
 }
 
 /// Points [`trim_sheet`] may pick regions with: at least one, at most [`MAX_REGION_PICKS`],
@@ -648,21 +768,41 @@ fn region_sides(
 }
 
 /// `cut` (its record order `order`, `region` each record face's region) without the faces of
-/// the regions not in `kept`: `cut` itself where every region is kept.
+/// the regions not in `kept`: `cut` itself where every region is kept. What is kept of a
+/// `doubtful` cut is to pass the body's check ([`sound`]).
 ///
 /// # Errors
-/// Those of [`remove_faces`].
-fn regions_kept(cut: Body, order: &Order, region: &[usize], kept: &[usize]) -> Result<Body> {
+/// Those of [`remove_faces`] and [`sound`].
+fn regions_kept(
+    cut: Body,
+    order: &Order,
+    region: &[usize],
+    kept: &[usize],
+    doubtful: bool,
+) -> Result<Body> {
     let dropped: Vec<usize> = region
         .iter()
         .enumerate()
         .filter_map(|(f, r)| (!kept.contains(r)).then_some(f))
         .collect();
-    if dropped.is_empty() {
-        Ok(cut)
+    let kept = if dropped.is_empty() {
+        cut
     } else {
-        remove_faces(&cut, order, &dropped)
+        remove_faces(&cut, order, &dropped)?
+    };
+    sound(kept, doubtful)
+}
+
+/// `piece`, kept of a cut that passes the body's check, or of a `doubtful` one
+/// ([`SheetRegions::doubtful`]), which is to pass that check itself.
+///
+/// # Errors
+/// [`Error::Unsupported`] for a piece of a doubtful cut that does not pass; the check's errors.
+fn sound(piece: Body, doubtful: bool) -> Result<Body> {
+    if doubtful && !piece.check(CheckLevel::All)?.is_valid() {
+        return Err(Error::Unsupported(GRAZED_EDGE));
     }
+    Ok(piece)
 }
 
 /// Sheet `body` split by the complete bounded cutting `sheet` into its connected regions, each
@@ -677,10 +817,17 @@ fn regions_kept(cut: Body, order: &Order, region: &[usize], kept: &[usize]) -> R
 /// # Errors
 /// [`Error::Argument`] for the same operand twice, a `sheet` that is not one or more sheets, or
 /// a `body` that is neither that nor a closed manifold body;
-/// [`Error::CurveDoesNotCut`] when the intersection does not separate the target; the kernel's
-/// errors.
+/// [`Error::CurveDoesNotCut`] when the intersection does not separate the target;
+/// [`Error::Unsupported`] for a region that fails the body's check beside an edge the cutter only
+/// just crosses; the kernel's errors.
 pub fn split_sheet(body: &Body, sheet: &Body) -> Result<Vec<Body>> {
-    let (cut, order, region, _) = sheet_regions("split_sheet", body, sheet, true, Cutter::Sheets)?;
+    let SheetRegions {
+        cut,
+        order,
+        region,
+        doubtful,
+        ..
+    } = sheet_regions("split_sheet", body, sheet, true, Cutter::Sheets)?;
     let mut roots: Vec<usize> = region.clone();
     roots.sort_unstable();
     roots.dedup();
@@ -692,7 +839,7 @@ pub fn split_sheet(body: &Body, sheet: &Body) -> Result<Vec<Body>> {
                 .enumerate()
                 .filter_map(|(f, x)| (x != r).then_some(f))
                 .collect();
-            remove_faces(&cut, &order, &others)
+            sound(remove_faces(&cut, &order, &others)?, doubtful)
         })
         .collect()
 }

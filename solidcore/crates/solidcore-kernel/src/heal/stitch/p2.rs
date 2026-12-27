@@ -71,6 +71,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::topology::brep::p1::{self as bp1, SetRegionVoidType};
 use crate::topology::brep::p6::{every_shell_closed, InfiniteHalf};
+use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, RegionId, ShellId, VertexId};
 use crate::{Result, SolidError};
@@ -153,7 +154,11 @@ fn at<T: Copy>(list: &[T], i: usize) -> Result<T> {
 /// seam, or a sliver whose two sides lie within the tolerance) leaves it in two
 /// directions, and gluing its two edges closes or collapses that face rather than
 /// joining two faces across the line. Where any face there meets it twice, the radial
-/// order says nothing about the pairing, and the gluing is upstream's.
+/// order says nothing about the pairing, and the gluing is upstream's. Faces tangent at the
+/// line are put in order where they have parted ([`Self::parted_ways`]).
+///
+/// Where walls that touch along the line are all cut there, two ways to glue them cross nothing,
+/// and [`Self::other_way_is_right`] tells which one is taken.
 struct RadialGlue {
     /// The point of the first edge where the pair was compared (its mid point).
     point: crate::math::Point3,
@@ -166,8 +171,12 @@ struct RadialGlue {
     fast: bool,
 }
 
+/// The sine up to which [`RadialGlue`] takes two faces as tangent at the line.
+const TANGENT: f64 = 1e-3;
+
 impl RadialGlue {
-    /// Whether gluing `first` to `second` (each with its curve parameter at
+    /// Whether gluing `first` to `second` is the wrong one of two ways
+    /// ([`Self::other_way_is_right`]) or (each edge with its curve parameter at
     /// [`Self::point`]) leaves one of the `others` lamina edges on the same curve
     /// between their faces on each side round the curve. Edges in `others` that are not
     /// coincident with `first` ([`Self::coincident`]) are not on it and are left out;
@@ -203,22 +212,140 @@ impl RadialGlue {
             }
         }
         let axis = self.axis.unitize()?;
-        let start = Self::into_face(k, b, first)?.project_to_plane(axis);
-        let side = axis.cross(start);
-        // the angle round the axis from the first face to a face
-        let angle = |k: &mut Kernel, b: &mut Brep, at: (EdgeId, f64)| -> Result<f64> {
-            let w = Self::into_face(k, b, at)?.project_to_plane(axis);
-            let a = det::atan2(w.dot(side), w.dot(start));
-            Ok(if a < 0.0 { a + 2.0 * PI } else { a })
+        let mut edges = vec![first, second];
+        edges.extend(on_curve);
+        let mut ways = Vec::new();
+        for &at in &edges {
+            ways.push(Self::into_face(k, b, at)?.project_to_plane(axis));
+        }
+        let parted = self.parted_ways(k, b, axis, &edges, &ways)?;
+        if Self::other_way_is_right(axis, &ways, parted.as_deref()) {
+            return Ok(true);
+        }
+        if let Some(parted) = parted {
+            ways = parted;
+        }
+        let Some((&start, others)) = ways.split_first() else {
+            return Ok(false);
         };
-        let to_second = angle(k, b, second)?;
+        let side = axis.cross(start);
+        // the angle round the axis from the first face to each other, the second's first
+        let mut angles = others.iter().map(|w| {
+            let a = det::atan2(w.dot(side), w.dot(start));
+            if a < 0.0 {
+                a + 2.0 * PI
+            } else {
+                a
+            }
+        });
+        let to_second = angles.next().unwrap_or(0.0);
         let (mut inside, mut outside) = (false, false);
-        for at in on_curve {
-            let a = angle(k, b, at)?;
+        for a in angles {
             inside |= a > 0.0 && a < to_second;
             outside |= a > to_second;
         }
         Ok(inside && outside)
+    }
+
+    /// Whether the pair, the first two of `ways` (the directions from the edges into their faces),
+    /// is not to be glued because its faces belong with others there. `parted` are the ways read
+    /// where tangent faces have parted ([`Self::parted_ways`]).
+    ///
+    /// Two round walls that touch along a line, each cut there, leave it in two directions, one of
+    /// each wall in either. Gluing each wall to its own other half crosses nothing, and nor does
+    /// gluing one wall to the other, round the wedge of no angle between them:
+    ///
+    /// - The walls of two holes side by side bend apart. Each goes on as itself: a hole glued to
+    ///   the next one has no wall of its own, and a shell cannot offset the wedge.
+    /// - The walls of a disc and a bore that touches it from inside bend the same way, one inside
+    ///   the other. They are glued to each other, which makes the ring's outline one loop, open
+    ///   there: with each glued to itself its end faces can't be moved.
+    ///
+    /// A flat wall counts as bending apart from a round one.
+    fn other_way_is_right(axis: Vec3, ways: &[Vec3], parted: Option<&[Vec3]>) -> bool {
+        let [first, second, others @ ..] = ways else {
+            return false;
+        };
+        let in_line =
+            |a: &Vec3, c: &Vec3| a.cross(*c).length() <= TANGENT * a.length() * c.length();
+        // how far each face has bent from its direction at the line, to one side of the first's
+        let across = axis.cross(*first);
+        let bent = |i: usize| parted.and_then(|p| p.get(i)).map_or(0.0, |p| p.dot(across));
+        let nested = |i: usize, j: usize| {
+            let (a, c) = (bent(i), bent(j));
+            a * c > 0.0 && a.abs().min(c.abs()) > crate::math::EFF_ZERO_SQRT * a.abs().max(c.abs())
+        };
+        if !in_line(first, second) {
+            return false;
+        }
+        if first.dot(*second) > 0.0 {
+            let goes_on = |w: &Vec3| others.iter().any(|o| w.dot(*o) < 0.0 && in_line(w, o));
+            return !nested(0, 1) && goes_on(first) && goes_on(second);
+        }
+        let has_another_round_it = |i: usize, w: &Vec3| {
+            (2..)
+                .zip(others)
+                .any(|(j, o)| w.dot(*o) > 0.0 && in_line(w, o) && nested(i, j))
+        };
+        has_another_round_it(0, first) && has_another_round_it(1, second)
+    }
+
+    /// The directions from the edges into their faces, read where faces tangent at the edges have
+    /// parted; `None` where none of `ways`, the directions at the edges, are tangent, or no step
+    /// shows the tangent ones apart.
+    ///
+    /// The walls of two round holes that touch leave their common line in one direction, and
+    /// rounding alone puts one before the other there. They bend apart: a step `h` into them they
+    /// are `k h^2 / 2` apart, `k` how much more the one bends than the other, and the points there
+    /// give the order. The step grows from the tolerance until each such pair is further apart
+    /// than the edges may be, and stops where it leaves a face.
+    fn parted_ways(
+        &self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        axis: Vec3,
+        edges: &[(EdgeId, f64)],
+        ways: &[Vec3],
+    ) -> Result<Option<Vec<Vec3>>> {
+        const ROUNDS: u32 = 40;
+        let mut tangent = Vec::new();
+        for (i, a) in ways.iter().enumerate() {
+            for (j, c) in ways.iter().enumerate().skip(i + 1) {
+                if a.dot(*c) > 0.0 && a.cross(*c).length() <= TANGENT * a.length() * c.length() {
+                    tangent.push((i, j));
+                }
+            }
+        }
+        if tangent.is_empty() {
+            return Ok(None);
+        }
+        let mut step = 2.0 * self.tolerance;
+        for _ in 0..ROUNDS {
+            let mut stepped = Vec::new();
+            for &(e, t) in edges {
+                let eu = edge::edgeuses(b, e, None, None)?
+                    .first()
+                    .copied()
+                    .ok_or_else(|| deref("lamina edge without edge use"))?;
+                let from = curve_of(b, e)?.evaluate_point(k, t)?;
+                match evaluate_binormal_step_off(k, b, eu, t, step, &StepOffOptions::default()) {
+                    Ok(at) => stepped.push((at.point - from).project_to_plane(axis)),
+                    Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                    Err(_) => return Ok(None),
+                }
+            }
+            let parted = tangent.iter().all(|&(i, j)| {
+                stepped
+                    .get(i)
+                    .zip(stepped.get(j))
+                    .is_some_and(|(a, c)| (*a - *c).length() > 2.0 * self.tolerance)
+            });
+            if parted {
+                return Ok(Some(stepped));
+            }
+            step *= 2.0;
+        }
+        Ok(None)
     }
 
     /// The parameter of `o`'s curve at [`Self::point`] when `o` is coincident with the
