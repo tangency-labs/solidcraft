@@ -6831,9 +6831,9 @@ fn freeze_offset_profiles(doc: &mut solidcraft_doc::Document, sketch: u64, bound
                         }
                         loops.push(roles.clone());
                     }
-                    *selection = ProfileSel::Curves { loops, sides: Vec::new() };
+                    *selection = ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() };
                 }
-                ProfileSel::Curves { loops, sides } => {
+                ProfileSel::Curves { loops, sides, .. } => {
                     for (k, ids) in loops.iter_mut().enumerate() {
                         work = work.saturating_add(ids.len());
                         if work > 1_000_000 {
@@ -6885,14 +6885,23 @@ fn entities(sk: &Sketch, p: &Value, cmd: &str) -> Result<(Vec<usize>, Vec<usize>
 }
 
 /// `cs` with every curve of each closed group a curve of `cs` or a point of `ps` belongs to: its
-/// members, and its axis with `axes`. Returns those groups' ids. The curves of a group open for
-/// editing its contents move on their own.
-fn with_groups(sk: &Sketch, cs: &mut Vec<usize>, ps: &[usize], axes: bool) -> Vec<String> {
+/// members, its loose points (into `ps`), and its axis with `axes`. Returns those groups' ids.
+/// The curves of a group open for editing its contents move on their own.
+fn with_groups(sk: &Sketch, cs: &mut Vec<usize>, ps: &mut Vec<usize>, axes: bool) -> Vec<String> {
     let mut groups = sk.groups_touching(cs, ps);
     groups.retain(|id| sk.groups.iter().any(|b| b.id == *id && !b.is_open()));
     for c in sk.group_curves(&groups, axes) {
         if !cs.contains(&c) {
             cs.push(c);
+        }
+    }
+    for b in sk.groups.iter().filter(|b| groups.contains(&b.id)) {
+        for pid in &b.loose {
+            if let Some(pi) = sk.point_index(pid)
+                && !ps.contains(&pi)
+            {
+                ps.push(pi);
+            }
         }
     }
     groups
@@ -7234,6 +7243,18 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     pattern::run(s, p, false)
 }
 
+/// Why Move, Transform or Scale cannot take a point the sketch holds: a fixed point stays where
+/// it is; a projected one follows its source, so the refusal names the way out, changing the
+/// source or Break Link (#35219).
+fn held_point_refusal(x: &solidcraft_sketch::SPoint, cmd: &str) -> crate::EngineError {
+    let id = &x.id;
+    if x.link.is_some() {
+        bad(cmd, format!("point `{id}` is projected and follows its source: change the source, or use Break Link on it first"))
+    } else {
+        bad(cmd, format!("point `{id}` is fixed and cannot move"))
+    }
+}
+
 /// Move the points of the entities (in place) through `f`; circle radii scale by `k`.
 fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) -> Vec2, k: f64, cmd: &str) -> Result<()> {
     let mut pts = involved_points(sk, cs, ps);
@@ -7245,11 +7266,8 @@ fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Ve
         Some(_) => !sk.is_closed_group_text_point(q),
         None => x.fixed,
     };
-    if let Some((id, reason)) = pts.iter().find_map(|q| {
-        let x = sk.points.get(*q)?;
-        (held(*q, x) && (f(x.pos) - x.pos).len() > TOL).then(|| (x.id.as_str(), if x.link.is_some() { "projected" } else { "fixed" }))
-    }) {
-        return Err(bad(cmd, format!("point `{id}` is {reason} and cannot move")));
+    if let Some(x) = pts.iter().find_map(|q| sk.points.get(*q).filter(|&x| held(*q, x) && (f(x.pos) - x.pos).len() > TOL)) {
+        return Err(held_point_refusal(x, cmd));
     }
     pts.retain(|q| sk.points.get(*q).is_some_and(|x| !held(*q, x)));
     // A point the origin holds goes where the move takes it: the coincidence that held it
@@ -7528,7 +7546,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         let point_ids = |sk: &Sketch, qs: &[usize]| qs.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.clone())).collect::<Vec<_>>();
         // A pick of a group member moves the whole group once. A copy of a whole group is a new
         // group of its own, with an axis of its own; a copy of part of one is plain geometry.
-        let groups = if copy { whole_groups(sk, &mut cs, &links) } else { with_groups(sk, &mut cs, &ps, true) };
+        let groups = if copy { whole_groups(sk, &mut cs, &links) } else { with_groups(sk, &mut cs, &mut ps, true) };
         if copy {
             let mut seen = std::collections::BTreeSet::new();
             let originals: Vec<usize> = cs.iter().copied().filter(|c| seen.insert(*c)).collect();
@@ -7599,7 +7617,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         }
         with_ellipse_axes(sk, &mut cs);
         let mut groups = groups;
-        groups.extend(with_groups(sk, &mut cs, &ps, true));
+        groups.extend(with_groups(sk, &mut cs, &mut ps, true));
         let mut text_curves = Vec::new();
         for link in links {
             text_curves.extend(super::sketch_create::move_text(sk, &link, t, ang, c)?);
@@ -7608,11 +7626,11 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         ps.extend(riding);
         let held = holding(sk, &involved_points(sk, &cs, &ps), false);
         transform_in_place(sk, &cs, &ps, &f, 1.0, cmd)?;
+        if !sk.sync_group_sources() {
+            return Err(bad(cmd, "group pose or size would be out of range"));
+        }
         // Broken external holds must not make the rectangle's replacement relations look redundant.
         released = release_broken(sk, &held);
-        if !sk.sync_group_texts() {
-            return Err(bad(cmd, "group text pose or size would be out of range"));
-        }
         if rotate_constraints {
             let moved = involved_points(sk, &cs, &ps);
             let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
@@ -7709,9 +7727,9 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         if stretched && !links.is_empty() {
             return Err(bad(cmd, "a different width and height cannot keep a text; scale it evenly with `factor`"));
         }
-        let mut groups = with_groups(sk, &mut cs, &ps, true);
+        let mut groups = with_groups(sk, &mut cs, &mut ps, true);
         with_ellipse_axes(sk, &mut cs);
-        groups.extend(with_groups(sk, &mut cs, &ps, true));
+        groups.extend(with_groups(sk, &mut cs, &mut ps, true));
         let riding = riders(sk, &involved_points(sk, &cs, &ps));
         ps.extend(riding);
         let (mut ellipses, mut centres) = (Vec::new(), Vec::new());
@@ -7732,8 +7750,8 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
         place_stretched_ellipses(sk, axes);
         sk.scale_group_lengths(&groups, k)?;
-        if !sk.sync_group_texts() {
-            return Err(bad(cmd, "group text pose or size would be out of range"));
+        if !sk.sync_group_sources() {
+            return Err(bad(cmd, "group pose or size would be out of range"));
         }
         let moved = [involved_points(sk, &cs, &ps), text_points].concat();
         let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
@@ -7900,8 +7918,7 @@ fn stretched_ellipse_axes(
                 && (x.fixed || x.link.is_some())
                 && x.pos.dist(to) > TOL
             {
-                let reason = if x.link.is_some() { "projected" } else { "fixed" };
-                return Err(bad(cmd, format!("point `{}` is {reason} and cannot move", x.id)));
+                return Err(held_point_refusal(x, cmd));
             }
         }
         out.push((i, minor.len(), at));
@@ -7936,11 +7953,27 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
         .iter()
         .enumerate()
         .filter(|(_, c)| {
+            if c.driven || !c.kind.is_dimension() || c.kind.is_angle() {
+                return false;
+            }
+            if let ConstraintKind::PatternSpacing { pattern, .. } = &c.kind {
+                // `sync_group_sources` already scaled unparameterized carried pattern spacings.
+                if c.param.is_none() && sk.is_closed_group_pattern(pattern) {
+                    return false;
+                }
+                return sk.patterns.iter().find(|p| p.id == *pattern).is_some_and(|pat| {
+                    !pat.instances.is_empty()
+                        && pat.entities.iter().all(|id| {
+                            sk.curve_index(id).is_some_and(|ci| curves.contains(&ci)) || sk.point_index(id).is_some_and(|pi| points.contains(&pi))
+                        })
+                        && pat.instances.iter().all(|inst| {
+                            inst.curves.iter().all(|id| sk.curve_index(id).is_some_and(|ci| curves.contains(&ci)))
+                                && inst.points.iter().all(|(_, q)| sk.point_index(q).is_some_and(|pi| points.contains(&pi)))
+                        })
+                });
+            }
             let pts = sk.constraint_points(&c.kind);
-            !c.driven
-                && c.kind.is_dimension()
-                && !c.kind.is_angle()
-                && !pts.is_empty()
+            !pts.is_empty()
                 && pts.iter().all(|p| points.contains(p))
                 // A circle's centre may move with another curve while its radius stays put.
                 && c.kind.indices().1.iter().all(|i| {
@@ -7983,9 +8016,11 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
 /// among the moved points alone (a rectangle's sides, a line's typed angle) move with them and
 /// are kept, unless `inside`: a stretch can break those too.
 fn holding(sk: &Sketch, moved: &[usize], inside: bool) -> Vec<(String, &'static str)> {
+    let held = sk.all_held_constraint_ids();
     sk.constraints
         .iter()
         .enumerate()
+        .filter(|(_, c)| !held.contains(c.id.as_str()))
         .filter(|(_, c)| {
             let touched = sk.constraint_points(&c.kind);
             touched.iter().any(|q| moved.contains(q)) && (inside || touched.iter().any(|q| !moved.contains(q)))
@@ -8038,9 +8073,9 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         // A text scales from its source, as Transform scales it, instead of its outline points
         // being refused as projected.
         let (links, text_points) = take_texts(sk, &string_list(cmd, p, "entities")?, &mut cs, &mut ps);
-        let mut groups = with_groups(sk, &mut cs, &ps, true);
+        let mut groups = with_groups(sk, &mut cs, &mut ps, true);
         with_ellipse_axes(sk, &mut cs);
-        groups.extend(with_groups(sk, &mut cs, &ps, true));
+        groups.extend(with_groups(sk, &mut cs, &mut ps, true));
         // A constraint tying the selection to a point that stays (a fillet's virtual corner on
         // the curves' extensions, the sketch origin) is let go when the scale moves the selection
         // away from it, else the solve bends the profile back toward it (#16611).
@@ -8052,8 +8087,8 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         }
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
         sk.scale_group_lengths(&groups, k)?;
-        if !sk.sync_group_texts() {
-            return Err(bad(cmd, "group text pose or size would be out of range"));
+        if !sk.sync_group_sources() {
+            return Err(bad(cmd, "group pose or size would be out of range"));
         }
         // The dimensions go with the geometry, else the solve pulls it back to the old sizes (#14411).
         let moved = [involved_points(sk, &cs, &ps), text_points].concat();
