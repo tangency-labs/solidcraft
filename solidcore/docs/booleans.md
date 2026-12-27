@@ -444,6 +444,12 @@ intersected, and makes no curve, edge definition or vertex definition for such a
 (`topology_intersector/coincident_strip.rs`, `crossing_inside_coincident_pair`; test
 `solidcore/tests/wr_614_coincident_strip_crossing.rs`). The rule is for planes only and the default.
 
+A flat wall that leaves a round one at a shared corner edge by a tiny angle s touches it again
+`2 r s` further on, never deeper in it than `r s² / 2`. Within the tolerance that second contact is no
+event either, and it is dropped once the strip between it and the edge is proved to lie within the
+tolerance of the round wall (`Wall::holds`, `topology_intersector/curved_strip.rs`; test
+`a_sliver_of_a_face_beside_a_round_wall_is_pressed_past_its_rim`, #41702).
+
 Two decisions it relies on are made once, before intersecting, for line edges. A vertex of one
 operand within the intersection tolerance of a line edge of the other, off its ends and off its line
 by more than rounding (a near miss), is an event there: the edge is split at the vertex's drop and
