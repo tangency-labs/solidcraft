@@ -1,1 +1,0 @@
-boolean: a part's edge that lies off its face takes the tolerance it needs in the result, whether or not the part was measured before (#38238)

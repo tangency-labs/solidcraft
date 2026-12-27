@@ -63,10 +63,12 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none")),
             Field::hint("wrap_note", tr!("ui.emboss_wrap_note")),
         ],
-        Kind::Draft { angle, tangent } => vec![
-            Field::expr("angle", "Angle", angle, ""),
-            Field::toggle("tangent", "ui.continuity_tangent", tangent).with_help(tr!("ui.draft_tangent_tip")),
-        ],
+        Kind::Draft { angle, tangent } => {
+            // A tangent draft measures the angle from the pull direction, not from the wall.
+            let field = Field::expr("angle", "Angle", angle, "");
+            let field = if *tangent { field } else { field.with_help(tr!("ui.draft.angle_tip")) };
+            vec![field, Field::toggle("tangent", "ui.continuity_tangent", tangent).with_help(tr!("ui.draft_tangent_tip"))]
+        }
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
         Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
         Kind::PathPlane { t, chain, lie_along, .. } => vec![
@@ -81,19 +83,28 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::MeshConvert { tolerance, method, repair } => vec![
+        Kind::MeshConvert { tolerance, method, repair, replace_source } => vec![
             Field::choice("mesh_convert_method", tr!("ui.mesh_convert.method"), method, &super::MESH_CONVERT_METHOD_LABELS)
                 .with_help(tr!("ui.mesh_convert.method_tip")),
             Field::expr("tolerance", "Tolerance", tolerance, ""),
-            Field::section("mesh_convert_options", "Options", true, vec![Field::toggle("repair", "Repair mesh first", repair)]),
+            Field::section(
+                "mesh_convert_options",
+                "Options",
+                true,
+                vec![Field::toggle("repair", "Repair mesh first", repair), Field::toggle("replace_source", "Replace source mesh", replace_source)],
+            ),
         ],
-        Kind::MeshReduce { mode, count, percentage } => {
+        Kind::MeshReduce { mode, count, percentage, replace_source } => {
             let target = if *mode == 0 {
                 Field::expr("percentage", "Retained percentage", percentage, "")
             } else {
                 Field::expr("count", "Triangle count", count, "")
             };
-            vec![Field::segments("target", "Target", mode, &["Retained percentage", "Triangle count"], &[]), target]
+            vec![
+                Field::segments("target", "Target", mode, &["Retained percentage", "Triangle count"], &[]),
+                target,
+                Field::section("mesh_reduce_options", "Options", true, vec![Field::toggle("replace_source", "Replace source mesh", replace_source)]),
+            ]
         }
         Kind::MeshSectionStack { from, to, spacing, extrude } => vec![
             Field::expr("spacing", "Spacing", spacing, ""),
@@ -130,11 +141,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
+        Kind::Midplane { other_bisector } => vec![Field::toggle("other_bisector", "ui.midplane_other_bisector", other_bisector)],
         Kind::OffsetPlane { .. }
         | Kind::TangentPlane { .. }
         | Kind::ReplaceFace
         | Kind::Remove
-        | Kind::Midplane
         | Kind::ChatContext
         | Kind::PluginPick { .. }
         | Kind::Construct { t: None, .. } => Vec::new(),
