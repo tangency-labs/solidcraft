@@ -4610,6 +4610,13 @@ pub struct SurfaceSheet {
     /// feature builds the body from the sheet again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_by: Option<String>,
+    /// A side of it was moved with its body (see [`crate::sheet_surface_sides`]). The sheet follows
+    /// the move, and what is cut later, for its flat pattern; where the end of a bend was moved, the
+    /// body stays as those features leave it, that end one face, until a sheet metal feature builds
+    /// it from the sheet again. What the sheet can't hold only refuses the flat pattern (see
+    /// `altered_by`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub side_moved: bool,
     /// The base feature that keeps the body as it was saved, while this version builds another from
     /// the sheet (#41034). Every later feature works on the body as saved; none reads its change
     /// onto the sheet and builds the body from it. `altered_by` is the same feature until a later
@@ -5151,6 +5158,7 @@ impl SurfaceSheet {
             altered_by: None,
             kept_as_saved: None,
             scaled: None,
+            side_moved: false,
             frames: Vec::new(),
             perforations: Vec::new(),
             perforation_joints: Vec::new(),
@@ -5390,6 +5398,7 @@ impl SurfaceSheet {
             altered_by: None,
             kept_as_saved: None,
             scaled: None,
+            side_moved: false,
             frames: Vec::new(),
             perforations: Vec::new(),
             perforation_joints: Vec::new(),
