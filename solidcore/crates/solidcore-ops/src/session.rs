@@ -334,7 +334,7 @@ pub fn second_try() -> bool {
 /// on its loose edge ([`settling_splits`], tangency-labs/solidcraft#36678): inside every later try
 /// they made a refusal of a ball's cut six times as long. Puts the thread's own state back after
 /// it, also when `f` panics.
-fn trying_again<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn trying_again<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -343,6 +343,12 @@ fn trying_again<R>(f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(TRYING_AGAIN.with(|c| c.replace(true)));
     f()
+}
+
+/// Whether this thread is in a later try of an operation: one of [`trying_again`], or the second
+/// of [`settling_grazes`].
+pub(crate) fn later_try() -> bool {
+    TRYING_AGAIN.with(Cell::get) || grazes().are_shared()
 }
 
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and

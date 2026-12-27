@@ -1570,6 +1570,10 @@ fn a_refusal_with_crossings_kept_apart_is_tried_with_one_vertex_for_both() {
                 ran += 1;
                 let seen = map_parallel(vec![(); 4], |()| Ok(grazes().are_shared())).unwrap();
                 assert_eq!(seen, [ran == 2; 4]);
+                assert!(
+                    ran == 1 || later_try(),
+                    "no other later try inside the second"
+                );
                 if kept {
                     grazes().note_kept_apart();
                 }
