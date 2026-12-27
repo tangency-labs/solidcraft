@@ -27064,6 +27064,7 @@ fn a_flat_moved_out_past_a_hole_all_but_along_a_pocket_s_wall_comes_to_an_end() 
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
 fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
+    type Cuts<'a> = &'a dyn Fn(Body) -> Body;
     all_fixes();
     let cut = |a: Body, b: Body| {
         crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
@@ -27153,7 +27154,7 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         );
         let size = [11.5 - left, 13.0, 60.0];
         let b = cut(b, make_box([left, 6.0, 9.0], size).unwrap());
-        let half = 2.5 * 0.5_f64.sqrt();
+        let half = 2.5 * std::f64::consts::FRAC_1_SQRT_2;
         let low = [x - half, -5.0, 8.0 - half];
         let size = [2.0 * half, 16.0, 2.0 * half];
         let b = cut(b, turned(low, size, [x, 8.0], 45.0));
@@ -27165,7 +27166,6 @@ fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
         let bore = make_cylinder([8.4, 8.5, 5.0], 0.9, 60.0);
         cut(step_that_ends(plate, 8.0, 10.3), bore.unwrap())
     };
-    type Cuts<'a> = &'a dyn Fn(Body) -> Body;
     let cases: [(&str, Cuts<'_>, f64, f64); 9] = [
         ("a step", &step, 30.0, 2.3646),
         ("a keyed groove", &groove, 30.0, 1.1885),
