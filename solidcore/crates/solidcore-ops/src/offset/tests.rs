@@ -16701,6 +16701,7 @@ fn shell_bar_across_edge_thinner_than_two_walls() {
 /// the block's, less the pocket grown by a wall, and the boss's own: a cylinder a wall smaller,
 /// none where the boss is two walls high or one wall in radius. The two do not meet: the block's
 /// starts at y = 25 + `t` and ends at z = 20 - `t`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn check_boss_over_a_pocket(r: f64, back: f64, t: f64, h: f64, deep: f64) {
     let what = format!("r {r}, back {back}, wall {t}, height {h}, pocket {deep}");
     let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
@@ -16749,6 +16750,7 @@ fn shell_keeps_a_thin_boss_over_a_pockets_edge_solid() {
 /// it: with its axis 1 past the pocket's edge, the part of the circle of radius 2 past y = 27, from
 /// z = 18 up to 21. The shell does not build that yet, and it must not leave the boss solid.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn shell_does_not_fill_a_low_boss_the_blocks_hollow_rises_into() {
     let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
     let pocket = make_box([20.0, 15.0, 8.0], [20.0, 10.0, 22.0]).unwrap();
