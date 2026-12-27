@@ -100,6 +100,11 @@ fn quarter(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], z: f64) -> Curve {
     }
 }
 
+/// The quarter ellipse (10 cos t, 6 sin t) at z = 0: a quarter circle stretched, so its weights.
+fn quarter_ellipse() -> Curve {
+    quarter([10.0, 0.0], [10.0, 6.0], [0.0, 6.0], 0.0)
+}
+
 /// The compound arch, 10 high: the quarter circle of radius 5 about the origin from (5, 0) to
 /// (0, 5) running on, tangent, into the quarter circle of radius 3 about (0, 2) to (-3, 2). The
 /// skin splits it at the join: two curved faces, the pieces of one surface.
@@ -419,6 +424,56 @@ fn a_slanted_trim_of_a_cylinder_grows_up_it() {
             Some(Error::NoEffect),
             "{d:e}"
         );
+    }
+}
+
+/// A quarter of an ellipse extruded, its slanted top moved far up it. The wall stands 20 high on
+/// (10 cos t, 6 sin t), t from 0 to 90 degrees, cut at z = 14 + 0.3 x. Unrolled (s the length along
+/// the ellipse, s' = f = sqrt(100 sin^2 t + 36 cos^2 t), 12.763499431699 in all) the top is
+/// z = 14 + 3 cos t, of slope p = -3 sin t / f, which only falls the steeper along s: it bends away
+/// from the side it moves to, so its offset never folds. Moved by d it is the curve
+/// S = s - d p / sqrt(1 + p^2), Z = z + d / sqrt(1 + p^2). At t = 0 it ends on the side x = 10, at
+/// z = 17 + d; at the other end it runs past the side x = 0 and is cut there, at the t where
+/// S = 12.763499431699. The area is the integral of Z dS up to that t. Both by Simpson's rule.
+///
+/// The 20 are why the surface goes as far as it can along each of its directions: it does not run
+/// on round the ellipse by the three times 20 asked of it, and held to the same along its rulings
+/// it ended below z = 37.
+#[test]
+fn a_slanted_top_of_an_elliptic_wall_goes_up_past_what_is_left_round_it() {
+    let wall = extrude(
+        &[quarter_ellipse()],
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap();
+    let cut = planar_faces(&[
+        line([-20.0, -20.0, 8.0], [20.0, -20.0, 20.0]),
+        line([20.0, -20.0, 20.0], [20.0, 20.0, 20.0]),
+        line([20.0, 20.0, 20.0], [-20.0, 20.0, 8.0]),
+        line([-20.0, 20.0, 8.0], [-20.0, -20.0, 8.0]),
+    ])
+    .unwrap();
+    let sheet = trim_sheet(&wall, &cut, &[[10.0 * W, 6.0 * W, 1.0]]).unwrap();
+    let (_, order) = sheet.to_record().unwrap();
+    let top = edge_where(&sheet, |p| p[2] > 13.0);
+    for (d, area, end) in [
+        (14.0, 384.361_829_817_528, 28.604_513_723_647),
+        (20.0, 462.420_645_043_285, 34.845_465_465_663),
+    ] {
+        let natural = Continuation::Natural;
+        let (out, note) = extend_sheet_measured(&sheet, &order, top, d, natural, Measure::AllAlong)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        assert_eq!(note, None, "{d}");
+        assert_eq!(out.counts().unwrap(), [1, 4, 4], "{d}");
+        let a = out.area(1e-9).unwrap();
+        assert!(rel(a, area) < 1e-6, "{d}: {a}");
+        for p in [[10.0, 0.0, 17.0 + d], [0.0, 6.0, end]] {
+            assert!(has_vertex(&out, p), "{d}: {p:?} {:?}", vertices(&out));
+        }
     }
 }
 

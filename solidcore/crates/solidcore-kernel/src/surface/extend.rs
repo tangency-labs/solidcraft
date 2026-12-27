@@ -2743,6 +2743,7 @@ mod uniform;
 mod zone;
 pub use analytic::TorusForm;
 pub use sides::round_the_axis;
+pub(crate) use sides::NotExact;
 pub use sides::{AxisRun, ExtendedSides, SideExtension};
 
 #[cfg(any(test, feature = "test-support"))]

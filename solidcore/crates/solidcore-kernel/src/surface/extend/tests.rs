@@ -4552,7 +4552,14 @@ fn a_torus_extended_with_its_ends_apart_runs_on_for_less_than_half_of_the_open_t
     for s in [torus, Surface::from(offset)] {
         for (asked, along) in [(24.0, 11.560_493_733_203_5), (5.0, 5.0)] {
             let e = s
-                .extended_sides_apart(&kk, &BoxSide::ALL, Continuity::Natural, asked)
+                .extended_sides_apart(
+                    &kk,
+                    None,
+                    &BoxSide::ALL,
+                    Continuity::Natural,
+                    asked,
+                    NotExact::Named,
+                )
                 .unwrap();
             for (side, done) in BoxSide::ALL.iter().zip(e.sides) {
                 let round = side.is_u();
@@ -4593,7 +4600,9 @@ fn a_straight_run_off_with_its_ends_apart_turns_no_farther_round_the_axis() {
         (Continuity::Tangent, 0.75 * PI),
         (Continuity::Ruled, 0.75 * PI),
     ] {
-        let e = c.extended_sides_apart(&kk, &round, how, 3.0).unwrap();
+        let e = c
+            .extended_sides_apart(&kk, None, &round, how, 3.0, NotExact::Named)
+            .unwrap();
         for side in &e.sides[..2] {
             let (SideExtension::Extended(a) | SideExtension::UpToLimit(a)) = side else {
                 panic!("{how:?}: {:?}", e.sides);
@@ -4623,7 +4632,9 @@ fn a_cone_turned_far_with_its_ends_apart_runs_on_across_its_side_as_itself() {
     let c = Surface::from(c);
     let round = [BoxSide::UMin, BoxSide::UMax];
     let how = Continuity::Natural;
-    let far = c.extended_sides_apart(&kk, &round, how, 30.0).unwrap();
+    let far = c
+        .extended_sides_apart(&kk, None, &round, how, 30.0, NotExact::Named)
+        .unwrap();
     let near = c.extended_sides(&kk, &round, how, 10.0).unwrap();
     let own = c.natural_uv_domain_with_nurb(&kk).unwrap();
     let within = near.surface.natural_uv_domain_with_nurb(&kk).unwrap();
@@ -4669,12 +4680,19 @@ fn a_torus_carried_on_before_turns_round_its_axis_as_one_with_its_label() {
     );
     let tube = [BoxSide::VMin, BoxSide::VMax];
     let once = torus
-        .extended_sides_apart(&kk, &tube, Continuity::Natural, 14.0)
+        .extended_sides_apart(&kk, None, &tube, Continuity::Natural, 14.0, NotExact::Named)
         .unwrap()
         .surface;
     let round = [BoxSide::UMin, BoxSide::UMax];
     let e = once
-        .extended_sides_apart(&kk, &round, Continuity::Natural, 42.0)
+        .extended_sides_apart(
+            &kk,
+            None,
+            &round,
+            Continuity::Natural,
+            42.0,
+            NotExact::Named,
+        )
         .unwrap();
     let box_uv = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
     let turn = (0.4999 * 270.0_f64).to_radians();
@@ -4716,7 +4734,14 @@ fn a_torus_with_a_short_tube_runs_on_well_short_of_where_its_parameters_end() {
     for (asked, along) in [(40.0, 27.488_935_718_910_7), (24.0, 24.0)] {
         let sides = [BoxSide::VMin, BoxSide::VMax];
         let e = torus
-            .extended_sides_apart(&kk, &sides, Continuity::Natural, asked)
+            .extended_sides_apart(
+                &kk,
+                None,
+                &sides,
+                Continuity::Natural,
+                asked,
+                NotExact::Named,
+            )
             .unwrap();
         for done in [e.sides[2], e.sides[3]] {
             let (a, capped) = match done {
