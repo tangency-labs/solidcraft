@@ -595,8 +595,9 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let on = on?;
     let c = on[0];
 
-    // each face's surface as its offset evaluates it there: the base, or past the base's
-    // domain its extension
+    // each face's surface as its offset evaluates it there, at the parameters it evaluates at
+    // (a turn off the solver's where it runs past a closed face's seam): the base, or past the
+    // base's domain its extension; for a face the ball rolls on an edge of, the base
     let mut jets: [Option<FaceJet>; 2] = [None, None];
     let mut offsets = [0.0_f64; 2];
     for rail in 0..2 {
