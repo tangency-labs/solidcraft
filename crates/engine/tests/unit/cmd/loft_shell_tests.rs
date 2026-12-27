@@ -126,7 +126,9 @@ fn a_loft_through_a_heptagon_shells_to_the_volumes_of_0_73_0() {
 /// #41868: shells 0.74.0 builds, with these volumes, that are refused where the march goes on over the
 /// points where two curves meet: it does so only in a second try, so they build as they did. At the last
 /// one 0.73.0's volumes for walls of 0.98, 1.0008 and 1.02 mm (478.220_819, 486.561_945 and 494.199_285)
-/// lie on one curve: 401.0 mm³ a millimetre between the first two and 397.8 between the others.
+/// lie on one curve: 401.0 mm³ a millimetre between the first two and 397.8 between the others. The
+/// volumes here are 0.74.0's with "Certify geometry" on, as a test runs: with it off, as in the
+/// numbers above, 0.74.0's last volume is 0.000_025 more.
 #[test]
 fn lofts_that_shell_with_the_march_turned_aside_still_do() {
     let cases = [
@@ -138,7 +140,7 @@ fn lofts_that_shell_with_the_march_turned_aside_still_do() {
             ),
             (387.485, (json!([6.8824, -19.5486]), 126.7052)),
             14.2458,
-            3_979_775.604_793,
+            3_979_775.607_114,
             15,
         ),
         (
@@ -158,7 +160,7 @@ fn lofts_that_shell_with_the_march_turned_aside_still_do() {
             ),
             (239.259, (json!([-14.5533, 1.5096]), 85.5134)),
             9.9427,
-            1_539_682.169_822,
+            1_539_682.167_912,
             19,
         ),
         (
@@ -178,7 +180,7 @@ fn lofts_that_shell_with_the_march_turned_aside_still_do() {
             ),
             (14.689, (json!([-0.7553, -0.8775]), 5.1758)),
             1.0008,
-            486.561_945,
+            486.561_920,
             19,
         ),
     ];
