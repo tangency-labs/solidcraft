@@ -489,6 +489,42 @@ fn a_part_written_from_its_hollow_comes_where_the_hollow_stands() {
     }
 }
 
+/// #38132 review: the first facet of the file decides which part comes first, also where joining the
+/// corners folds that facet away: one narrow facet of the bevelled box, then the far box, then the
+/// rest of the bevelled one.
+#[test]
+fn a_part_whose_first_facet_folds_away_still_comes_first() {
+    let bevelled = bevelled();
+    let mut mesh = boxes(&[([1e6, 0., 0.], [1e6 + 10., 10., 10.], false)]);
+    let n = mesh.positions.len() as u32;
+    mesh.positions.extend(&bevelled.positions);
+    let of_bevelled: Vec<[u32; 3]> = bevelled
+        .triangles
+        .iter()
+        .map(|t| t.map(|i| i + n))
+        .collect();
+    let mut folds = 0;
+    for at in 0..of_bevelled.len() {
+        let mut own = of_bevelled.clone();
+        let first = own.remove(at);
+        let triangles: Vec<[u32; 3]> = std::iter::once(first)
+            .chain(mesh.triangles.iter().copied())
+            .chain(own)
+            .collect();
+        let [a, b, c] = first.map(|i| mesh.positions[i as usize]);
+        let shortest = (a - b).length().min((b - c).length()).min((c - a).length());
+        folds += usize::from(shortest < 0.5);
+        let mesh = rounded_apart(&TriMesh {
+            positions: mesh.positions.clone(),
+            triangles,
+        });
+        let parts = parts_of(&mesh).unwrap();
+        let facets: Vec<usize> = parts.iter().map(|p| p.shells[0].len()).collect();
+        assert_eq!(facets, [16, 12], "facet {at} first");
+    }
+    assert!(folds >= 2, "{folds} of the facets fold away");
+}
+
 /// A hollow that lies in no part, or crosses the outside of the only part it meets, is refused:
 /// guessing would add or take away material.
 #[test]

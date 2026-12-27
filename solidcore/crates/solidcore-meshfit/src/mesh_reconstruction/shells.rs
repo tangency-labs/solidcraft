@@ -69,6 +69,8 @@ pub fn separate_parts(
         triangles,
     };
     let mut mesh = mesh_of(same.kept);
+    // Where each facet of `mesh`, and then each one folded away, stands in the file.
+    let mut order = same.kept_at;
     // The same facets over the corners they have in the file, where `mesh` has others.
     let mut written = None;
     // The shell each facet belongs to that near corners fold away ([`owners`]).
@@ -90,6 +92,8 @@ pub fn separate_parts(
         lost = loses_a_shell(positions, &near.folded)
             || loses_an_island(positions, &near, |p| p.to_array().map(cell));
         mesh.triangles = near.kept;
+        let left = near.kept_at.iter().chain(&near.folded_at);
+        order = left.filter_map(|&i| order.get(i).copied()).collect();
         shells = closed_shells(&mesh);
         if let (Some(shells), false) = (&shells, lost || near.folded.is_empty()) {
             let place = |p: Vec3| p.to_array().map(cell);
@@ -151,10 +155,17 @@ pub fn separate_parts(
             }
         }
     }
-    // Shells stand in the order of their first facets, so a part comes where its first shell does,
-    // also where that is a hollow.
-    let first =
-        |(outside, hollows): &(usize, Vec<usize>)| hollows.iter().fold(*outside, |a, &b| a.min(b));
+    // A part comes where the first of its facets stands in the file, also where that is one of a
+    // hollow or one that joining folded away.
+    let starts: Vec<Option<usize>> = whole
+        .iter()
+        .map(|shell| shell.iter().filter_map(|&i| order.get(i).copied()).min())
+        .collect();
+    let start = |shell: usize| starts.get(shell).copied().flatten();
+    let first = |(outside, hollows): &(usize, Vec<usize>)| {
+        let shells = std::iter::once(*outside).chain(hollows.iter().copied());
+        shells.filter_map(start).min()
+    };
     let mut parts: Vec<(usize, Vec<usize>)> = parts.into_iter().collect();
     parts.sort_by_key(first);
     let mut out = Vec::new();
@@ -170,10 +181,14 @@ pub fn separate_parts(
 struct Joined {
     /// The facets that still have three corners.
     kept: Vec<[u32; 3]>,
+    /// Where each of them stood among the facets given.
+    kept_at: Vec<usize>,
     /// The same facets over the corners they came with.
     written: Vec<[u32; 3]>,
     /// The facets that have not, over the corners they came with.
     folded: Vec<[u32; 3]>,
+    /// Where each of these stood.
+    folded_at: Vec<usize>,
 }
 
 /// Where a corner is to the last digit, 0 and -0 being one.
@@ -210,7 +225,8 @@ fn joined<P: Ord>(
         }
     }
     let (mut kept, mut written, mut folded) = (Vec::new(), Vec::new(), Vec::new());
-    for &own in triangles {
+    let (mut kept_at, mut folded_at) = (Vec::new(), Vec::new());
+    for (i, &own) in triangles.iter().enumerate() {
         let [a, b, c] = own;
         let (&a, &b, &c) = (
             first.get(a as usize)?,
@@ -220,14 +236,18 @@ fn joined<P: Ord>(
         if a != b && b != c && c != a {
             kept.push([a, b, c]);
             written.push(own);
+            kept_at.push(i);
         } else {
             folded.push(own);
+            folded_at.push(i);
         }
     }
     Some(Joined {
         kept,
+        kept_at,
         written,
         folded,
+        folded_at,
     })
 }
 

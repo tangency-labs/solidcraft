@@ -8372,8 +8372,9 @@ pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[Strin
 /// An edit gave the mesh conversion `id`, which makes no bodies now, names for its parts in place of
 /// `before`. A part it had no name for was never made, so its name takes the mesh's material and
 /// appearance now: once it is built, a kept name says it was made before ([`carry_looks_to_built`]).
-/// A new name in place of another takes that one's. A name another body has is left alone: it is
-/// not the part's, which gets another one once it is built.
+/// A new name in place of another takes that one's, and the name given up keeps nothing: a body that
+/// gets it later is not of the mesh. A name another body has is left alone, and nothing is taken from
+/// it: it is not the part's, which gets another one once it is built.
 pub(super) fn carry_looks_to_named_parts(s: &mut Session, id: u64, before: &[String]) {
     let Some(f) = s.doc.feature(id) else { return };
     let FeatureKind::MeshConvert { body, .. } = &f.kind else { return };
@@ -8386,9 +8387,22 @@ pub(super) fn carry_looks_to_named_parts(s: &mut Session, id: u64, before: &[Str
         .iter()
         .enumerate()
         .filter(|(_, name)| !name.is_empty() && !before.contains(name) && !elsewhere(name))
-        .map(|(i, name)| (name.clone(), before.get(i).filter(|old| !old.is_empty()).unwrap_or(&body.0).clone()))
+        .map(|(i, name)| (name.clone(), before.get(i).filter(|old| !old.is_empty() && !elsewhere(old)).unwrap_or(&body.0).clone()))
         .collect();
+    let given_up: Vec<String> =
+        before.iter().filter(|old| !old.is_empty() && **old != body.0 && !f.body_names.contains(old) && !elsewhere(old)).cloned().collect();
     carry_looks(s, &new);
+    let kept = |doc: &solidcraft_doc::Document, name: &String| {
+        doc.materials.contains_key(name) || doc.appearances.bodies.contains_key(name) || doc.identification.bodies.contains_key(name)
+    };
+    if given_up.iter().any(|name| kept(&s.doc, name)) {
+        let doc = s.doc_mut();
+        for name in &given_up {
+            doc.materials.remove(name);
+            doc.appearances.bodies.remove(name);
+            doc.identification.bodies.remove(name);
+        }
+    }
 }
 
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical

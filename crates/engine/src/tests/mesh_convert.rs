@@ -1759,6 +1759,35 @@ fn a_part_named_as_another_body_while_suppressed_leaves_that_body_alone() {
     assert_eq!(s.doc.materials.get("Mesh").map(String::as_str), Some("Steel"));
 }
 
+/// #38132 review: a part of a suppressed conversion takes nothing from another body whose name it was
+/// first given, and a name it gives up keeps nothing for a body renamed to it later.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_renamed_while_suppressed_takes_and_leaves_no_looks() {
+    let mut s = mesh_of_blocks(2);
+    for (name, y) in [("B", 50), ("D", 80)] {
+        run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[0,y,0],"body_name":name,"operation":"new"}));
+    }
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    for (body, material, color, look) in [("Mesh", "Steel", "#ffffff", "white"), ("B", "Aluminum", "#ff0000", "red")] {
+        run(&mut s, "material.assign", json!({"bodies":[body],"material":material}));
+        run(&mut s, "appearance.assign", json!({"bodies":[body],"color":color,"name":look}));
+    }
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    let of = |s: &Session, part: &str| (s.doc.materials.get(part).cloned(), s.doc.appearances.bodies.get(part).map(|l| l.name.clone()));
+    let mesh = of(&s, "Mesh");
+    assert_eq!(mesh, (Some("Steel".to_string()), Some("white".to_string())));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","B"]}}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","C"]}}));
+    assert_eq!(of(&s, "C"), mesh, "the mesh's, not B's");
+    assert_eq!(of(&s, "B"), (Some("Aluminum".to_string()), Some("red".to_string())), "B keeps its own");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["Mesh","E"]}}));
+    assert_eq!(of(&s, "E"), mesh);
+    run(&mut s, "body.rename", json!({"body":"D","name":"C"}));
+    assert_eq!(of(&s, "C"), (None, None), "D was never of the mesh");
+}
+
 /// #38132 review: an edit that gives the parts other names moves nothing between them: each keeps
 /// the material and appearance it had under the name before.
 #[test]

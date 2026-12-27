@@ -220,6 +220,7 @@ fn of_part(e: KernelError, k: usize, count: usize, positions: &[Vec3]) -> Kernel
     match e {
         KernelError::Invalid(why) => KernelError::Invalid(named(why)),
         KernelError::Failed(why) => KernelError::Failed(named(why)),
+        KernelError::Internal(why) => KernelError::Internal(named(why)),
         other => other,
     }
 }
