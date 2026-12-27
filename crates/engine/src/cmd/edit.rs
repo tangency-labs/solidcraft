@@ -2741,7 +2741,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
     // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
     let align = matches!(f.kind, FeatureKind::Align { .. });
-    let align_picks = if align { super::features_more::take_align_picks(&mut set)? } else { [None, None] };
+    let mut align_picks = if align { super::features_more::take_align_picks(&mut set)? } else { [None, None] };
+    super::features_more::keep_saved_align_points(&f.kind, &before, &set, &mut align_picks);
     let repick_align =
         align && (align_picks.iter().any(Option::is_some) || super::features_more::ALIGN_WAY_KEYS.iter().any(|k| set.get(k).is_some()));
     // A Frame Member's corner entry may give a Flip, input only: saved as an order below, as `frame.member` saves it.
