@@ -101,6 +101,7 @@ use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
 use crate::nurbs::knots::KnotVector;
 use crate::nurbs::math::NOW;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::Brep;
 
 const OP: &str = "sweep::section_blend";
 
@@ -1066,7 +1067,7 @@ pub struct FrameOptions {
 /// evaluations.
 pub fn section_frames(
     k: &crate::kernel::Kernel,
-    b: &crate::topology::Brep,
+    b: &Brep,
     chain: &[crate::topology::EdgeId],
     leave: Vec3,
     opts: &FrameOptions,
@@ -1124,7 +1125,7 @@ fn station_length(total: f64, between: [f64; 2], i: usize, last: usize) -> f64 {
 /// or passes over a break.
 pub fn section_frames_in_parts(
     k: &crate::kernel::Kernel,
-    b: &crate::topology::Brep,
+    b: &Brep,
     chain: &[crate::topology::EdgeId],
     leave: Vec3,
     opts: &FrameOptions,
@@ -1182,7 +1183,7 @@ pub fn section_frames_in_parts(
 /// in: the one whose plane at `middle` keeps most of it.
 fn support_face(
     k: &crate::kernel::Kernel,
-    b: &crate::topology::Brep,
+    b: &Brep,
     faces: &[crate::topology::FaceId],
     middle: Point3,
     leave: Vec3,
@@ -1242,7 +1243,7 @@ fn support_face(
 /// Those of the chain's walk and lengths.
 pub fn face_breaks(
     k: &crate::kernel::Kernel,
-    b: &crate::topology::Brep,
+    b: &Brep,
     chain: &[crate::topology::EdgeId],
 ) -> Result<Vec<f64>> {
     let walk = walk_chain(k, b, chain)?;
@@ -1275,7 +1276,7 @@ pub fn face_breaks(
 /// of the lengths, binormals, projections and evaluations.
 pub fn section_frames_outward(
     k: &crate::kernel::Kernel,
-    b: &mut crate::topology::Brep,
+    b: &mut Brep,
     chain: &[crate::topology::EdgeId],
     toward: Vec3,
     stations: usize,
@@ -1457,7 +1458,7 @@ pub fn open_section_turns(k: &crate::kernel::Kernel, ends: &[[Point3; 2]]) -> Re
 /// first use of `e`, reversed.
 fn outward(
     k: &crate::kernel::Kernel,
-    b: &mut crate::topology::Brep,
+    b: &mut Brep,
     e: crate::topology::EdgeId,
     f: crate::topology::FaceId,
     t: f64,
@@ -1544,7 +1545,7 @@ pub struct Walk {
 /// a curve; those of the topology and the evaluation.
 pub fn walk_chain(
     k: &crate::kernel::Kernel,
-    b: &crate::topology::Brep,
+    b: &Brep,
     chain: &[crate::topology::EdgeId],
 ) -> Result<Walk> {
     use crate::topology::{edge, edgeuse::p1 as eu};
