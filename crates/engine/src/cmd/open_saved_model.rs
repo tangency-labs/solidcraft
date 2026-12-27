@@ -1458,7 +1458,9 @@ impl NowBuilt {
         if failed.is_empty() {
             return NowBuilt::default();
         }
-        let differing: Vec<String> = differing(saved_state, &s.model, &s.doc).into_iter().map(|(body, _, _)| body.name.clone()).collect();
+        // No step fails now, so none has used a body up.
+        let differing: Vec<String> =
+            differing(saved_state, (&s.model, &rebuilt), &s.doc, &BTreeSet::new()).0.into_iter().map(|(body, _, _)| body.name.clone()).collect();
         if differing.is_empty() {
             return NowBuilt::default();
         }
