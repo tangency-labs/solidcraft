@@ -36835,10 +36835,10 @@ fn a_round_that_would_lose_a_hole_in_its_band_is_refused() {
 
 /// A boss inside a concave round's band (SCX `concave-band-boss-lost`, solidcraft#33636): a boss
 /// of radius 0.5, height 2 at (20, 12) on the low top of [`stepped_block`], the step's foot
-/// rounded 3 (its band on the low top runs out to y 13). The round made dropped the boss:
-/// refused, naming the boss.
+/// rounded 3 (its band on the low top runs out to y 13). The round used to drop the boss and
+/// was then refused; it now trims on the boss's own wall.
 #[test]
-fn a_concave_round_that_would_lose_a_boss_in_its_band_is_refused() {
+fn a_concave_round_keeps_a_boss_in_its_band() {
     all_fixes();
     let b = solidcore_ops::boolean::boolean(
         stepped_block(),
@@ -36848,13 +36848,163 @@ fn a_concave_round_that_would_lose_a_boss_in_its_band_is_refused() {
     .unwrap()
     .unwrap();
     let foot = edge_at(&b, [5.0, 10.0, 20.0]);
-    refused_for_losing(
-        &b,
-        foot,
-        3.0,
-        blend::BandFeatureKind::Boss,
-        [20.0, 12.0, 20.0],
-    );
+    blend(&b, Blend::Round, &[foot], &[3.0], &[], Corners::Filled).unwrap();
+    // The pin is above the round throughout its footprint. Integrate the fill under its disc
+    // at distance 2 + 0.5 sin(t) from the wall; this overlap is counted only once.
+    let overlap = simpson(-PI / 2.0, PI / 2.0, 4096, |t| {
+        let d = 1.0 - 0.5 * det::sin(t);
+        0.5 * det::cos(t).powi(2) * (3.0 - (9.0 - d * d).sqrt())
+    });
+    let want = 28_000.0 + PI / 2.0 + 40.0 * (1.0 - PI / 4.0) * 9.0 - overlap;
+    assert!((volume(&b) - want).abs() < 1e-5);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// The issue's YZ profile, extruded 40 along X. The wall leans to y = -12 cot(theta) at its
+/// top; a pin of radius 1 at (20, -off) stands `height` above the floor (one mm buried).
+fn wall_with_solid_pin(theta: f64, off: f64, height: f64) -> Body {
+    let top = if theta == PI / 2.0 {
+        0.0
+    } else {
+        -12.0 * det::cos(theta) / det::sin(theta)
+    };
+    let profile = [
+        [0.0, -30.0, -10.0],
+        [0.0, 20.0, -10.0],
+        [0.0, 20.0, 12.0],
+        [0.0, top, 12.0],
+        [0.0, 0.0, 0.0],
+        [0.0, -30.0, 0.0],
+    ];
+    let curves: Vec<_> = profile
+        .iter()
+        .zip(profile.iter().cycle().skip(1))
+        .map(|(&start, &end)| Curve::Line { start, end })
+        .collect();
+    let wall = extrude(
+        &curves,
+        [1.0, 0.0, 0.0],
+        40.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    solidcore_ops::boolean::boolean(
+        wall,
+        make_cylinder([20.0, -off, -1.0], 1.0, height + 1.0).unwrap(),
+        solidcore_ops::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// A radius-4 circle tangent to the floor and wall has centre (d, z) = (q, 4),
+/// q = 4 cot(theta/2). The prism's volume is 40(740 + 72 cot(theta)); the fill is its tangent
+/// triangle less the sector: 40 * 16[cot(theta/2) - (pi-theta)/2]. Over the pin's disc the
+/// remaining height is max(H - 4 + sqrt(16 - (d-q)^2), 0). Substitute d = D + sin(t):
+/// the disc's chord times dd is 2 cos(t)^2 dt. Split at the exact cap/circle intersection,
+/// d = q - sqrt(8H-H^2), so Simpson integrates a smooth function. For these H <= 3 the
+/// square root is >= 1 and the fourth derivative of the integrand is bounded by 13708;
+/// with 4096 intervals Simpson's truncation error is < 8.4e-11 mm^3.
+fn volume_with_solid_pin(theta: f64, off: f64, height: f64) -> f64 {
+    let cot = det::cos(theta / 2.0) / det::sin(theta / 2.0);
+    let q = 4.0 * cot;
+    let crossing = q - (8.0 * height - height * height).sqrt();
+    let first = det::asin((crossing - off).clamp(-1.0, 1.0));
+    let pin = simpson(first, PI / 2.0, 4096, |t| {
+        let u = off + det::sin(t) - q;
+        2.0 * det::cos(t).powi(2) * (height - 4.0 + (16.0 - u * u).sqrt())
+    });
+    40.0 * (740.0 + 72.0 * det::cos(theta) / det::sin(theta))
+        + 640.0 * (cot - (PI - theta) / 2.0)
+        + pin
+}
+
+/// #38756: the pin's own walls and cap bound the round, including a partly covered cap on a
+/// leaning wall. The main case is 29744.93066063192 mm^3. Uniform scaling multiplies volume
+/// by scale^3; a half turn about X puts the same pin under the floor. A radius 0.9 control
+/// clears the footprint. At 2.99 the footprint crosses the rail, so the old merge kept the
+/// pin too; the overlap is integrated only up to the rail at d = r.
+#[test]
+fn concave_rounds_keep_solid_pins_beside_square_and_leaning_walls() {
+    all_fixes();
+    for (degrees, off, height, scale, turned) in [
+        (90.0_f64, 2.0, 3.0, 1.0_f64, false),
+        (90.0, 2.0, 3.0, 2.0, false),
+        (90.0, 2.0, 3.0, 1.0, true),
+        (80.0, 2.0, 3.0, 1.0, false),
+        (90.0, 1.5, 1.0, 1.0, false),
+        (100.0, 2.0, 3.0, 1.0, false),
+        (105.0, 1.5, 1.0, 1.0, false),
+        (80.0, 1.5, 1.0, 1.0, false),
+        (80.0, 1.5, 1.0, 1.0, true),
+    ] {
+        let theta = degrees.to_radians();
+        let b = wall_with_solid_pin(theta, off, height);
+        let sign = if turned { -1.0 } else { 1.0 };
+        b.transform(&[
+            [scale, 0.0, 0.0, 0.0],
+            [0.0, sign * scale, 0.0, 0.0],
+            [0.0, 0.0, sign * scale, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let foot = edge_at(&b, [3.0 * scale, 0.0, 0.0]);
+        let what = format!(
+            "{degrees} degrees, off {off}, height {height}, scale {scale}, turned {turned}"
+        );
+        blend(
+            &b,
+            Blend::Round,
+            &[foot],
+            &[4.0 * scale],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let want = volume_with_solid_pin(theta, off, height) * scale.powi(3);
+        let got = b.volume(1e-10).unwrap();
+        assert!(
+            (got - want).abs() < 1e-5 * scale.powi(3),
+            "{what}: {got} for {want}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        // A point near the pin's far rim is inside its cap; just outside its circle is not.
+        // These lie above the fillet even for the shallow 80-degree case that lost its top.
+        for (x, side) in [
+            (20.0, solidcore_ops::PointClass::Inside),
+            (21.1, solidcore_ops::PointClass::Outside),
+        ] {
+            let p = [
+                x * scale,
+                -sign * (off + 0.9) * scale,
+                sign * (height - 0.05) * scale,
+            ];
+            assert_eq!(b.classify_point(p).unwrap(), side, "{what}: {p:?}");
+        }
+        let (record, _) = b.to_record().unwrap();
+        let read = Body::from_record(&record, true).unwrap().0;
+        assert!(
+            (read.volume(1e-10).unwrap() - want).abs() < 1e-5 * scale.powi(3),
+            "{what}: record round trip"
+        );
+    }
+    for r in [0.9_f64, 2.99] {
+        let b = wall_with_solid_pin(PI / 2.0, 2.0, 3.0);
+        let foot = edge_at(&b, [3.0, 0.0, 0.0]);
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled).unwrap();
+        let last = det::asin((r - 2.0).clamp(-1.0, 1.0));
+        let overlap = simpson(-PI / 2.0, last, 4096, |t| {
+            let u = 2.0 + det::sin(t) - r;
+            2.0 * det::cos(t).powi(2) * (r - (r * r - u * u).sqrt())
+        });
+        let want = 29_600.0 + 40.0 * (1.0 - PI / 4.0) * r * r + 3.0 * PI - overlap;
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-6, "control r {r}: {got} for {want}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    }
 }
 
 /// The part of tangency-labs/solidcraft#38092: a block 30 x 65 x 12 under z 0 with a block
@@ -37259,9 +37409,8 @@ fn a_concave_chamfer_keeps_a_tube_in_its_band() {
 
 /// #37977: a tube beside a plain hole, both in the band: the hole goes on up through the round
 /// (its circle of radius 0.8, 3 from the wall, takes the floor's 5 and the round over it). A tube
-/// whose foot touches the band's edge (its middle 4.5 from the wall) is not built yet, and a boss
-/// with no hole is still refused: never made without it. One with a hole only as deep as the boss
-/// is kept as a tube is (#38840).
+/// whose foot touches the band's edge (its middle 4.5 from the wall) is not built yet. A solid
+/// boss is kept too, as is one with a hole only as deep as the boss (#38840).
 #[test]
 fn a_round_beside_a_tube_keeps_the_holes_and_loses_no_boss() {
     all_fixes();
@@ -37299,7 +37448,12 @@ fn a_round_beside_a_tube_keeps_the_holes_and_loses_no_boss() {
     };
     let b = boss();
     let foot = edge_at(&b, [0.0, 15.0, 0.0]);
-    refused_for_losing(&b, foot, 6.0, blend::BandFeatureKind::Boss, [3.0, 0.0, 0.0]);
+    blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled).unwrap();
+    // Fill the reference tube's bore: radius 0.8, from the floor's bottom at -5 to the
+    // boss's top at 12, which stands above the round throughout that disc.
+    let want = rounded_beside_a_tube(3.0, 12.0, false) + 0.64 * PI * 17.0;
+    assert!((volume(&b) - want).abs() < 1e-4);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
     // the hole as deep as the boss: the tube, with the floor's 5 under its bore still there
     let b = cut(boss(), [3.0, 0.0, 0.0], 13.0);
     let foot = edge_at(&b, [0.0, 15.0, 0.0]);
@@ -37485,13 +37639,13 @@ fn a_hole_in_a_boss_under_a_concave_round_goes_on_up_through_it() {
     }
 }
 
-/// #36692: chord-length and curvature-continuous rounds of the step's foot of [`stepped_block`]
-/// over a boss, or over a blind hole, inside their band are refused as the constant round of the
-/// same width is (the two tests above), naming what would be lost, and leave the body as it was.
-/// Both dropped the boss and filled the hole with no error. The chord is the constant round's of
-/// radius 3 at a square corner, `3 sqrt(2)`; the curvature-continuous round has its rails.
+/// #36692: chord-length and curvature-continuous rounds keep a boss in their band. A concave
+/// round only adds material: keeping the boss is the same set as rounding the bare step and
+/// joining the boss afterwards. A blind hole alone is still refused, with the body unchanged.
+/// The chord is the constant round's of radius 3 at a square corner, `3 sqrt(2)`;
+/// the curvature-continuous round has its rails.
 #[test]
-fn chord_and_curvature_rounds_that_would_lose_a_boss_or_a_hole_are_refused() {
+fn chord_and_curvature_rounds_keep_bosses_and_refuse_lost_holes() {
     all_fixes();
     let at = [20.0, 12.0, 20.0];
     for (kind, size) in [
@@ -37522,6 +37676,25 @@ fn chord_and_curvature_rounds_that_would_lose_a_boss_or_a_hole_are_refused() {
             .unwrap();
             let before = volume(&b);
             let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+            if what == blend::BandFeatureKind::Boss {
+                let reference = stepped_block();
+                let e = edge_at(&reference, [5.0, 10.0, 20.0]);
+                blend(&reference, kind, &[e], &[size], &[], Corners::Filled).unwrap();
+                // The standalone fill's cross-section has the circle's area for each kind.
+                let fill = 40.0 * (1.0 - PI / 4.0) * 9.0;
+                assert!((volume(&reference) - 28_000.0 - fill).abs() < 1e-6);
+                let reference = solidcore_ops::boolean::boolean(
+                    reference,
+                    make_cylinder([20.0, 12.0, 20.0], 0.5, 2.0).unwrap(),
+                    solidcore_ops::BooleanOp::Union,
+                )
+                .unwrap()
+                .unwrap();
+                blend(&b, kind, &[foot], &[size], &[], Corners::Filled).unwrap();
+                assert!((volume(&b) - volume(&reference)).abs() < 1e-5, "{kind:?}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{kind:?}");
+                continue;
+            }
             match blend(&b, kind, &[foot], &[size], &[], Corners::Filled) {
                 Err(Error::BandFeatureLost { kind: k, at: p }) => {
                     assert_eq!(k, what, "{kind:?}");

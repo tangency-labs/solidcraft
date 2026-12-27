@@ -20,6 +20,11 @@
 //! afterwards, the body as it was is joined to the rounded one, which gives the piece back
 //! (solidcraft#38335). The joined body is held to the blend's own result contract.
 //!
+//! Solid bosses in a concave round are kept by the kernel from the first construction: their
+//! own sides and caps trim the round, rather than walls swept down from their footprints as
+//! under a convex round. The cap matters when only the far side of a short pin stands out.
+//! Watching for a loss afterwards cannot construct that boundary (solidcraft#38756).
+//!
 //! A boss with a hole in its top is watched under a round of a concave edge by the hole too, and by
 //! the round over its top: a round that fills the hole, or stays open over the whole boss, is made
 //! once more with every feature kept in the fill ([`with_features_kept_in_fills`]), and covers the
@@ -29,7 +34,8 @@
 //!
 //! Only rounds of one size along each edge (constant radius, chord length, and
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
-//! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
+//! when an island reaches into a band. A solid boss in a concave round takes the kept-feature
+//! construction; other rounds are watched as before.
 
 use std::cell::Cell;
 
@@ -313,8 +319,9 @@ fn pitted(made: &Body, watch: &Watch) -> Result<Option<Watched>> {
 /// when no island reaches into a band, for the caller to blend as before.
 ///
 /// Where one does, each island's probe is classified against the body (a hole's in its void,
-/// a boss's in its material; an island whose probe reads otherwise is not watched), the round
-/// is made as before on a copy (`normal`, given the copy and its order), and the probes are
+/// a boss's in its material; an island whose probe reads otherwise is not watched). A concave
+/// round over a solid boss is constructed with its sides and cap kept. Otherwise the round
+/// is made as before on a copy (`normal`, given the copy and its order). The probes are
 /// classified again. An island whose first probe is read on the other side was lost: the round is
 /// refused ([`Error::BandFeatureLost`]) and the body left as it was. A boss that lost only a
 /// piece, seen by its other probes, gets it back ([`self`]), and is refused the same way where
@@ -406,7 +413,20 @@ pub(super) fn round_over(
     if seen != searched {
         return Err(Error::ChangedMeanwhile);
     }
-    let mut made = normal(&plain, &plain_order)?;
+    // A concave round adds material over a boss. Intersect it with the boss's actual boundary,
+    // including its cap, before merging: carrying the footprint down to the round is the
+    // convex construction and leaves an opening where the pin should stand. Choose the
+    // construction from the input, even when the old merge happened to keep a probe inside.
+    let mut made = if concave
+        && watch
+            .probes
+            .iter()
+            .any(|w| w.kind == BandFeatureKind::Boss && !w.bored)
+    {
+        with_features_kept_in_fills(|| normal(&plain, &plain_order))?
+    } else {
+        normal(&plain, &plain_order)?
+    };
     let refused = |w: &Watched| Error::BandFeatureLost {
         kind: w.kind,
         at: [w.at.x, w.at.y, w.at.z],
