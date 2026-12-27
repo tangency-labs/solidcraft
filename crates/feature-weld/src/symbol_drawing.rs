@@ -217,7 +217,8 @@ pub enum Contour {
 #[serde(deny_unknown_fields)]
 pub struct Intermittent {
     /// Number of elements when specified. An omitted ISO count covers the joint length.
-    /// AWS counted fillet callouts are unsupported. This count never repeats geometry here.
+    /// An AWS fillet callout has no count: it stays in this record and in [`Weld::text`]. Other
+    /// counted AWS callouts are unsupported. This count never repeats geometry here.
     pub count: Option<u16>,
     pub pitch_mm: f64,
 }
@@ -717,13 +718,17 @@ fn callout(side: &WeldSide, convention: Convention, format_number: &impl Fn(f64)
         }
         (None, _) => String::new(),
         (Some(l), None) => number(l)?.0,
-        (Some(l), Some(i)) if aws && i.count.is_none() => {
+        // length-pitch, the pitch centre to centre as stored; a fillet's has no count
+        (Some(l), Some(i)) if aws => {
+            require(
+                i.count.is_none() || side.kind == Kind::Fillet,
+                "counted AWS intermittent callouts are supported for fillets only; use the semantic text",
+            )?;
             let (length, rounded_length) = number(l)?;
             let (pitch, rounded_pitch) = number(i.pitch_mm)?;
             require(rounded_pitch > rounded_length, "formatted pitch must exceed the formatted element length")?;
             format!("{length}-{pitch}")
         }
-        (Some(_), Some(_)) if aws => return Err(Invalid("counted AWS intermittent fillet callouts are not supported; use the semantic text")),
         (Some(l), Some(Intermittent { count: Some(n), pitch_mm })) => format!("{n}×{} ({})", number(l)?.0, number(pitch_mm - l)?.0),
         (Some(l), Some(Intermittent { count: None, pitch_mm })) => format!("{} ({})", number(l)?.0, number(pitch_mm - l)?.0),
     };

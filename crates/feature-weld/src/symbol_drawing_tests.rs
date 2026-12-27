@@ -339,13 +339,47 @@ fn pitch_is_centre_spacing_and_must_leave_a_real_gap() {
     n.arrow_side.as_mut().unwrap().intermittent.as_mut().unwrap().count = Some(3);
     assert_eq!(label(&draw(&n, Convention::Iso2553_2019B), TextRole::Length(Side::Arrow)).text, "3×50 (50)");
     assert!(n.text().unwrap().contains("intermittent count=3, intermittent pitch=100 mm"));
-    assert!(n.draw(Convention::AwsA2_4_2020, Style::default(), number, metric).is_err());
+    assert_eq!(label(&draw(&n, Convention::AwsA2_4_2020), TextRole::Length(Side::Arrow)).text, "50-100", "AWS writes no count");
     n.arrow_side.as_mut().unwrap().intermittent.as_mut().unwrap().count = Some(1);
     assert!(n.validate().is_err());
     n.arrow_side.as_mut().unwrap().intermittent.as_mut().unwrap().count = Some(u16::MAX);
     assert!(n.validate().is_ok());
     n.arrow_side.as_mut().unwrap().length_mm = None;
     assert!(n.validate().is_err());
+}
+
+/// AWS writes a fillet laid in lengths as length-pitch, the pitch centre to centre, with no count
+/// (Modern Welding, 12th ed., Figs. 3-21 and 3-32), so 75 long and 150 apart is 75-150 here: a
+/// counted fillet is drawn as the uncounted one, on one side or both, and the count stays in the
+/// record's text. Other counted kinds are refused, not drawn without their count.
+#[test]
+fn aws_draws_a_counted_fillet_as_length_and_pitch() {
+    let row = |kind, size, count| WeldSide {
+        kind,
+        size,
+        length_mm: Some(75.0),
+        intermittent: Some(Intermittent { count, pitch_mm: 150.0 }),
+        ..fillet(5.0)
+    };
+    for size in [Size::Leg(5.0), Size::UnequalLegs { first_mm: 5.0, second_mm: 8.0 }] {
+        for both in [false, true] {
+            let weld = |count| {
+                let side = row(Kind::Fillet, Some(size), count);
+                Weld { arrow_side: Some(side.clone()), other_side: both.then_some(side), ..note() }
+            };
+            let counted = draw(&weld(Some(3)), Convention::AwsA2_4_2020);
+            let lengths: Vec<_> = counted.text.iter().filter(|t| matches!(t.role, TextRole::Length(_))).map(|t| t.text.as_str()).collect();
+            assert_eq!(lengths, vec!["75-150"; if both { 2 } else { 1 }], "{size:?}");
+            assert_eq!(counted, draw(&weld(None), Convention::AwsA2_4_2020), "{size:?}");
+            assert!(weld(Some(3)).text().unwrap().contains("count=3"), "{size:?}");
+            assert_eq!(label(&draw(&weld(Some(3)), Convention::Iso2553_2019B), TextRole::Length(Side::Arrow)).text, "3×75 (75)");
+        }
+    }
+    for kind in [Kind::SingleVButt, Kind::Edge, Kind::Plug, Kind::Seam, Kind::ResistanceSeam, Kind::Stake] {
+        let weld = Weld { arrow_side: Some(row(kind, None, Some(3))), ..note() };
+        let refused = weld.draw(Convention::AwsA2_4_2020, Style::default(), number, metric);
+        assert!(refused.is_err_and(|e| e.0.contains("fillets only")), "{kind:?}");
+    }
 }
 
 #[test]

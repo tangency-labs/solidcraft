@@ -383,6 +383,33 @@ mod tests {
         let drawn = symbol.draw(Convention::AwsA2_4_2020, Style::default(), round, |t, h| t.len() as f64 * h * 0.6).unwrap();
         assert!(drawn.text.iter().any(|t| t.text == "4.2"), "{:?}", drawn.text.iter().map(|t| &t.text).collect::<Vec<_>>());
     }
+    /// A fillet laid in three lengths of 8, 15 apart from centre to centre, is 8-15 in an AWS
+    /// design: made there, or made in an ISO design that then switches to AWS. The weld keeps its
+    /// count, which AWS does not write.
+    #[test]
+    fn an_aws_design_draws_the_lengths_and_pitch_of_an_intermittent_fillet() {
+        use solidcraft_feature_weld::symbol_drawing::{Convention, Style, TextRole};
+        let (aws, row) = (json!({"standard":"aws_a2_4_2020"}), json!({"count":3,"length_mm":8,"pitch_mm":15}));
+        for made_there in [true, false] {
+            let mut s = Session::default();
+            if made_there {
+                s.execute("weld.standard", &aws).unwrap();
+            }
+            let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"4 mm"},"size_by_leg":true,"spans":row}));
+            s.execute("weld.create", &p).unwrap();
+            if !made_there {
+                s.execute("weld.standard", &aws).unwrap();
+            }
+            let weld = &s.doc.welds[0];
+            assert_eq!(weld.settings.symbol_standard, "aws_a2_4_2020");
+            assert_eq!(weld.settings.spans.as_ref().map(|row| row.count), Some(3), "the weld keeps its count");
+            let symbol = weld.symbol.clone().unwrap();
+            let drawn =
+                symbol.draw(Convention::AwsA2_4_2020, Style::default(), |v| Ok((format!("{v}"), v)), |t, h| t.len() as f64 * h * 0.6).unwrap();
+            let lengths: Vec<_> = drawn.text.iter().filter(|t| matches!(t.role, TextRole::Length(_))).map(|t| t.text.as_str()).collect();
+            assert_eq!(lengths, ["8-15"], "made in the AWS design: {made_there}");
+        }
+    }
     /// W55 (#24180): the design's weld sequence is set, read in order, kept when set again (no
     /// undo step), undone, left by a deleted weld, cleared and saved only when set; an unknown or
     /// repeated weld is refused.

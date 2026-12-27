@@ -55,7 +55,7 @@ modifies the semantic record. No drawing-wide default or silent standard convers
 |---|---|---|---|
 | `Iso2553_2019A` | Continuous line | Dashed identification line, explicitly above or below | Fillet `z` or `a`; paired deep throat `s8 a5`; numeric butt penetration; length or intermittent `n×length (gap)` / `length (gap)` |
 | `Iso2553_2019B` | Below the single line | Above the single line | Same ISO size and spacing meanings |
-| `AwsA2_4_2020` | Below the single line | Above the single line | Fillet leg without prefix; length or uncounted intermittent `length-pitch` |
+| `AwsA2_4_2020` | Below the single line | Above the single line | Fillet leg without prefix; length or intermittent `length-pitch`, a fillet's without its count |
 
 ISO A's two reference lines have equal extents. Identical double-sided welds omit the dashed
 line and put the symbols opposite one another on the continuous line. Tail-only ISO A notes
@@ -65,8 +65,10 @@ line moves below. Fillet vertical strokes stay left; text is never mirrored or t
 ISO spacing in parentheses is the **clear gap**, calculated as stored centre pitch minus
 length. For three 50 mm elements at 100 mm centre pitch the label is `3×50 (50)`; without a
 count it is `50 (50)`, applying along the joint length. The AWS label is `50-100`.
-Counted AWS fillet callouts and AWS throat/deep-throat/butt-penetration callouts explicitly
-reject; they are not silently converted. An unsupported rendering still has semantic text.
+An AWS fillet callout has no count, so a counted fillet is drawn as `50-100` too. The count
+stays in the record and in `text()`. Other counted AWS callouts and AWS throat/deep-throat
+callouts explicitly reject; they are not silently converted. An unsupported rendering still
+has semantic text.
 
 `Drawing` contains `paper::Item` strokes/fills and semantic `Text` runs with measured widths,
 lettering heights and left-aligned baselines. Coordinates are local paper mm, x right/y up.
