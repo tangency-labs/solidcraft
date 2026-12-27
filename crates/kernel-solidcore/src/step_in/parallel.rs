@@ -552,10 +552,10 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>, ah
         }
     }
 
-    // What still fails may be a side narrower than its edges' gaps, which no heal above can take:
+    // What still fails may be a side narrower than twice its edge's gap, which no heal above can take:
     // they grow no tolerance.
-    if latest_check.is_some() {
-        match crate::tolerance_heal::heal_narrow_sides(&current_body) {
+    if let Some(own) = &latest_check {
+        match crate::tolerance_heal::heal_narrow_sides(&current_body, own) {
             Ok(Some((body, narrow))) => {
                 let of = |faces: &[usize]| -> Option<(Vec<u64>, Vec<usize>)> {
                     faces.iter().map(|&f| Some((*current_origin.get(f)?, *current_source.get(f)?))).collect()
@@ -569,7 +569,7 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>, ah
                 current_body = body;
                 current_origin = origin;
                 current_source = mapped_source;
-                latest_check = None;
+                latest_check = narrow.check;
                 any_kept = true;
             }
             Ok(None) => {}
