@@ -47,6 +47,12 @@ mod bench_agent;
 mod bench_assistant;
 mod check;
 mod crashes;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(dead_code)]
+#[path = "../evaluation_source.rs"]
+mod evaluation_source_script;
+#[cfg(test)]
+mod evaluation_source_tests;
 mod fuzz;
 // The kernel rig's cases and the STEP oracle run and trace the kernel's own calls: a build with no
 // kernel (`kernel-stub`) has none to run, and answers both commands with that.
@@ -379,6 +385,9 @@ pub const COMMIT: &str = env!("SOLIDCRAFT_COMMIT");
 pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
 /// The UTC build date, `YYYY-MM-DD` (build_stamp.rs).
 pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
+/// The digest of the source that computes models, `"unknown"` when it could not be hashed
+/// (evaluation_source.rs).
+pub const EVALUATION_SOURCE: &str = env!("SOLIDCRAFT_EVALUATION_SOURCE");
 
 /// A program's arguments as text, or why one can't be: an argument that is not valid Unicode (a
 /// file name in an older encoding on Linux, a lone UTF-16 surrogate on Windows) is refused, where
@@ -399,6 +408,7 @@ pub fn run() -> ExitCode {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(COMMIT);
+    solidcraft_engine::io::set_evaluation_source(EVALUATION_SOURCE);
     let mut args: Vec<String> = match text_arguments(std::env::args_os().skip(1)) {
         Ok(args) => args,
         Err(e) => {

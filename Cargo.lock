@@ -6787,6 +6787,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "signal-hook",
  "solidcraft-design-preview",
  "solidcraft-engine",

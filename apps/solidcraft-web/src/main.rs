@@ -2111,8 +2111,10 @@ mod web {
 fn main() {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
-    // The commit and build date, stamped by this crate's build script, not the library crates'.
+    // The commit, build date and evaluation source, stamped by this crate's build script, not the
+    // library crates'.
     solidcraft_engine::io::set_source_commit(env!("SOLIDCRAFT_COMMIT"));
+    solidcraft_engine::io::set_evaluation_source(env!("SOLIDCRAFT_EVALUATION_SOURCE"));
     solidcraft_ui_egui::help::set_build(env!("SOLIDCRAFT_SHORT_COMMIT"), env!("SOLIDCRAFT_BUILD_DATE"));
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
