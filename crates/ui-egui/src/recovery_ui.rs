@@ -38,6 +38,10 @@ pub struct Autosaves {
     record_writer: Option<RecordWriter>,
     /// The record last written here (no writer thread) failed.
     record_failed: bool,
+    /// Copies of designs no file dialog could save ([`Autosaves::keep_copy`]), by session. Each
+    /// holds its lock while the app runs, and its entry stays for the next launch. One is brought
+    /// up to date before its design closes or is discarded ([`settle_kept_copy`]).
+    kept: Vec<(u64, Autosaver)>,
 }
 
 /// The thread that writes the record of open designs ([`Autosaves::record`]), and removes it when
@@ -150,6 +154,35 @@ impl Autosaves {
 }
 
 impl Autosaves {
+    /// Keep a second copy of `session`, under an entry of its own that closing its tab or Don't
+    /// Save does not discard: for a design that no file dialog can be made to save.
+    pub(crate) fn keep_copy(&mut self, session: &Session) -> EngineResult<()> {
+        if let Some((_, copy)) = self.kept.iter_mut().find(|(uid, _)| *uid == session.uid) {
+            copy.save(session)?;
+            return Ok(());
+        }
+        let mut copy = Autosaver::new(&self.dir, SHARED_CADENCE)?;
+        copy.save(session)?;
+        self.kept.push((session.uid, copy));
+        Ok(())
+    }
+
+    /// `session`'s tab is closing, or its unsaved changes are about to be discarded. A design that
+    /// has been saved to a file of its own needs its copy no more; any other leaves the copy
+    /// holding the design as it is now.
+    fn settle_copy(&mut self, session: &Session) -> EngineResult<()> {
+        let Some(i) = self.kept.iter().position(|(uid, _)| *uid == session.uid) else { return Ok(()) };
+        if has_own_file(session) {
+            self.kept.remove(i).1.discard();
+        } else if session.is_dirty()
+            && let Some((_, copy)) = self.kept.get_mut(i)
+        {
+            // A clean design is not written: that would delete the copy.
+            copy.save(session)?;
+        }
+        Ok(())
+    }
+
     /// Save the active design immediately, including when taking over a recovered entry.
     pub fn save(&mut self, session: &Session) -> EngineResult<bool> {
         save_slot(&self.dir, &mut self.active, session, true, None)
@@ -190,10 +223,59 @@ fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: b
     }
 }
 
+/// Whether File > Save writes `session` with no dialog. A read-only design has a path, but its
+/// changes are not in that file.
+pub(crate) fn has_own_file(session: &Session) -> bool {
+    session.path.is_some() && !session.read_only
+}
+
+/// [`Autosaves::settle_copy`] for the open design `uid`. False, with why in the status bar, when
+/// the copy could not be written: the design must then stay open.
+pub(crate) fn settle_kept_copy(app: &mut SolveApp, uid: u64) -> bool {
+    if !app.autosave.as_ref().is_some_and(|a| a.kept.iter().any(|(kept, _)| *kept == uid)) {
+        return true;
+    }
+    // The copy has the part where a release still computing puts it.
+    if app.session.uid == uid {
+        crate::joint_drag::land(app);
+    } else if let Some(Err(e)) = app.docs.background_slot_mut(uid).map(crate::joint_drag::land_behind) {
+        log::warn!("a dragged part went back: {e}");
+    }
+    let Some(a) = app.autosave.as_mut() else { return true };
+    let Some(session) = app.docs.background().chain([&app.session]).find(|s| s.uid == uid) else { return true };
+    let Err(error) = a.settle_copy(session) else { return true };
+    let message = format!("{} {error}", tr!(app, "file.picker_keep_open"));
+    app.set_status(message, true);
+    false
+}
+
+/// The designs in the copies [`Autosaves::keep_copy`] made, as they would be offered back.
+#[cfg(test)]
+pub(crate) fn kept_copies(app: &SolveApp) -> Vec<solidcraft_engine::doc::Document> {
+    let Some(a) = app.autosave.as_ref() else { return Vec::new() };
+    a.kept.iter().filter_map(|(_, copy)| recovery::load(&a.dir, &copy.id).ok()).map(|(doc, _)| doc).collect()
+}
+
+/// A design saved to a file of its own since [`Autosaves::keep_copy`] needs its copy no more.
+fn drop_saved_copies(app: &mut SolveApp) {
+    let Some(a) = app.autosave.as_mut() else { return };
+    if a.kept.is_empty() {
+        return;
+    }
+    for session in app.docs.background().chain([&app.session]) {
+        if has_own_file(session)
+            && let Some(i) = a.kept.iter().position(|(uid, _)| *uid == session.uid)
+        {
+            a.kept.remove(i).1.discard();
+        }
+    }
+}
+
 /// Autosave every open design on the shared cadence, or a tab after its big operation.
 /// Returns the next cadence delay. In-flight writes wake the window when they finish.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
     let big = std::mem::take(&mut app.big_operation);
+    drop_saved_copies(app);
     let a = app.autosave.as_mut()?;
     let now = Instant::now();
     let elapsed = now.duration_since(a.last_at);
@@ -286,6 +368,7 @@ pub fn start(app: &mut SolveApp, dir: &std::path::Path, interval: std::time::Dur
                 #[cfg(not(target_arch = "wasm32"))]
                 record_writer: None,
                 record_failed: false,
+                kept: Vec::new(),
             });
         }
         Err(e) => app.set_status(format!("autosave is off: {e}"), true),
@@ -302,6 +385,18 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         let name = if session.doc.name.trim().is_empty() { "Untitled" } else { session.doc.name.trim() };
         unkept.push(format!("{name}: {why}"));
     };
+    // A part let go whose move still computes is unsaved work too: the design takes it now.
+    for slot in app.docs.background_mut() {
+        if let Err(e) = crate::joint_drag::land_behind(slot) {
+            lost(&slot.session, e);
+        }
+    }
+    if let Some(released) = app.take_release()
+        && let Err(e) = released.run_on(&mut app.session)
+    {
+        lost(&app.session, e);
+    }
+    drop_saved_copies(app);
     let Some(mut a) = app.autosave.take() else {
         for session in app.docs.background().chain([&app.session]) {
             if session.is_dirty() {

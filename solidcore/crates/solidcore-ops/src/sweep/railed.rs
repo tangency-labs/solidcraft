@@ -366,6 +366,37 @@ pub fn move_rail_station(
     .map_err(refused)
 }
 
+/// The unit normal along which a railed loft's span advances from one section's plane to the
+/// next's, each a point and unit normal of the plane
+/// ([`solidcore::sweep::loft_rails::span_normal`]): `None` where the planes are not parallel or
+/// are one plane within `tol`.
+#[must_use]
+pub fn loft_span_normal(
+    from: ([f64; 3], [f64; 3]),
+    to: ([f64; 3], [f64; 3]),
+    tol: f64,
+) -> Option<[f64; 3]> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let plane = |(p, n): ([f64; 3], [f64; 3])| (v(p), v(n));
+    solidcore::sweep::loft_rails::span_normal(plane(from), plane(to), tol).map(|n| [n.x, n.y, n.z])
+}
+
+pub use solidcore::sweep::loft_rails::Fold as LoftFold;
+
+/// Whether a span's sections and stations (`rows`, in order) go back along `normal` anywhere by
+/// more than `tol`, as far as it is proven ([`solidcore::sweep::loft_rails::folds_back`]).
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words for a curve not valid.
+pub fn loft_stations_fold_back(
+    rows: &[Vec<super::LoftCurve>],
+    normal: [f64; 3],
+    tol: f64,
+) -> Result<LoftFold> {
+    let normal = Vec3::new(normal[0], normal[1], normal[2]);
+    solidcore::sweep::loft_rails::folds_back(rows, normal, tol).map_err(refused)
+}
+
 /// A guide rail through `points` in order: solidcore's [`polyline`] (a degree-1 curve through
 /// them, its knots spaced as the points are in order), as ops' [`Curve::Nurbs`] with unit weights.
 ///

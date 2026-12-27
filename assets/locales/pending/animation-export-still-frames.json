@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.animation_saved_contact": "Saved {path}, but the motion stops short at frame {frame}: {a} would pass through {b}",
+    "ui.animation_saved_loop": "Saved {path}, but the motion stops short at frame {frame}: the loop through {joint} can't close any further",
+    "ui.animation_saved_unmoved": "Saved {path}, but {joint} moves nothing: {reason}"
+  },
+  "de": {
+    "ui.animation_saved_contact": "{path} gespeichert, aber die Bewegung endet vorzeitig bei Bild {frame}: {a} würde {b} durchdringen",
+    "ui.animation_saved_loop": "{path} gespeichert, aber die Bewegung endet vorzeitig bei Bild {frame}: Die Schleife durch {joint} lässt sich nicht weiter schließen",
+    "ui.animation_saved_unmoved": "{path} gespeichert, aber {joint} bewegt nichts: {reason}"
+  },
+  "ar": {
+    "ui.animation_saved_contact": "حُفظ {path}، لكن الحركة تتوقف مبكرًا عند الإطار {frame}: سيخترق {a} ‏{b}",
+    "ui.animation_saved_loop": "حُفظ {path}، لكن الحركة تتوقف مبكرًا عند الإطار {frame}: لا يمكن للحلقة المارة عبر {joint} أن تنغلق أكثر",
+    "ui.animation_saved_unmoved": "حُفظ {path}، لكن {joint} لا يحرّك شيئًا: {reason}"
+  },
+  "he": {
+    "ui.animation_saved_contact": "{path} נשמר, אבל התנועה נעצרת מוקדם בפריים {frame}: ‏{a} היה עובר דרך {b}",
+    "ui.animation_saved_loop": "{path} נשמר, אבל התנועה נעצרת מוקדם בפריים {frame}: הלולאה דרך {joint} אינה יכולה להיסגר יותר",
+    "ui.animation_saved_unmoved": "{path} נשמר, אבל {joint} לא מזיז דבר: {reason}"
+  },
+  "ja": {
+    "ui.animation_saved_contact": "{path} を保存しましたが、フレーム {frame} で動きが途中で止まります: {a} が {b} を通り抜けてしまいます",
+    "ui.animation_saved_loop": "{path} を保存しましたが、フレーム {frame} で動きが途中で止まります: {joint} を通るループはこれ以上閉じられません",
+    "ui.animation_saved_unmoved": "{path} を保存しましたが、{joint} は何も動かしません: {reason}"
+  },
+  "vi": {
+    "ui.animation_saved_contact": "Đã lưu {path}, nhưng chuyển động dừng sớm ở khung hình {frame}: {a} sẽ xuyên qua {b}",
+    "ui.animation_saved_loop": "Đã lưu {path}, nhưng chuyển động dừng sớm ở khung hình {frame}: vòng kín qua {joint} không thể khép thêm",
+    "ui.animation_saved_unmoved": "Đã lưu {path}, nhưng {joint} không làm gì chuyển động: {reason}"
+  },
+  "zh": {
+    "ui.animation_saved_contact": "已保存 {path}，但运动在第 {frame} 帧提前停止：{a} 会穿过 {b}",
+    "ui.animation_saved_loop": "已保存 {path}，但运动在第 {frame} 帧提前停止：经过 {joint} 的闭环无法进一步闭合",
+    "ui.animation_saved_unmoved": "已保存 {path}，但 {joint} 带动不了任何零件：{reason}"
+  },
+  "ko": {
+    "ui.animation_saved_contact": "{path}을(를) 저장했지만 {frame}번 프레임에서 동작이 일찍 멈춥니다: {a}이(가) {b}을(를) 통과하게 됩니다",
+    "ui.animation_saved_loop": "{path}을(를) 저장했지만 {frame}번 프레임에서 동작이 일찍 멈춥니다: {joint}을(를) 지나는 루프를 더 닫을 수 없습니다",
+    "ui.animation_saved_unmoved": "{path}을(를) 저장했지만 {joint}이(가) 아무것도 움직이지 않습니다: {reason}"
+  }
+}
