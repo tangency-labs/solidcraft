@@ -311,16 +311,17 @@ fn shared_end(nb: &Use, before: bool) -> f64 {
 /// cut by the moved edge `moved` (module docs): at the moved edge's end `end` (its parameter
 /// `end_t`) where that lies on the neighbour; else at the moved edge's crossing nearest the
 /// shared vertex along the neighbour; else where `carry` (the moved edge carried on past that
-/// end by a length of `reaches`, made only then) crosses it, nearest the shared vertex: by the
-/// first, and by the next while none meets it and the surface goes on. `None` where none meets it
-/// past the tolerance from its far end: the moved edge passes it.
+/// end, made only then) crosses it, nearest the shared vertex: by the first length of `reaches`,
+/// and by the next while none meets it and the surface goes on; `carried` keeps the piece, with the
+/// length asked, from one neighbour to the next. `None` where none meets it past the
+/// tolerance from its far end: the moved edge passes it.
 fn cut(
     k: &Kernel,
     nb: &Use,
     before: bool,
     moved: &Curve,
     (end, end_t): (Point3, f64),
-    carried: &mut Option<Curve>,
+    carried: &mut Option<(Curve, f64)>,
     carry: impl Fn(f64) -> Result<Curve>,
     reaches: &[f64],
     tol: f64,
@@ -368,18 +369,18 @@ fn cut(
             added: None,
         }));
     }
-    if carried.is_none() {
-        for &reach in reaches {
-            let on = carry(reach)?;
-            let last =
-                stopped(&on, reach, tol) || nearest(&meetings(k, &nb.curve, &on, tol)?).is_some();
-            *carried = Some(on);
-            if last {
+    for &reach in reaches {
+        if let Some((on, had)) = carried.as_ref() {
+            if stopped(on, *had, tol) || nearest(&meetings(k, &nb.curve, on, tol)?).is_some() {
                 break;
             }
+            if *had >= reach {
+                continue;
+            }
         }
+        *carried = Some((carry(reach)?, reach));
     }
-    let Some(on) = carried.as_ref() else {
+    let Some((on, _)) = carried.as_ref() else {
         return Ok(None);
     };
     let found = meetings(k, &nb.curve, on, tol)?;
@@ -556,8 +557,10 @@ fn turns_back(k: &Kernel, u: &Use, w: Point3, step: Vec3, tol: f64) -> Result<bo
 /// a chamfer, a round at the corner, a groove's side) goes. `None` where it
 /// meets none, or passes an edge that itself turns back (a groove's round bottom: a far side,
 /// which the edge can be pulled back up to). `carry` makes the piece the moved edge is carried on
-/// by, of a length of `reaches` ([`cut`]). A corner past a short edge is read by the chord to the
-/// moved edge ([`way_to`]), so past half a turn of a curved face it can be misread.
+/// by, of a length of `reaches` ([`cut`]) of the length walked, the neighbour's with it: no point
+/// of the neighbour lies farther along the surface from the moved edge's end than that and the
+/// distance the end moved. A corner past a short edge is read by the chord to the moved edge
+/// ([`way_to`]), so past half a turn of a curved face it can be misread.
 fn side_met(
     k: &Kernel,
     round: &[Use],
@@ -566,10 +569,11 @@ fn side_met(
     moved: &Curve,
     (end, end_t): (Point3, f64),
     carry: impl Fn(f64) -> Result<Curve>,
-    reaches: &[f64],
+    reaches: impl Fn(f64) -> Vec<f64>,
     tol: f64,
 ) -> Result<Option<Met>> {
-    let mut carried: Option<Curve> = None;
+    let mut carried: Option<(Curve, f64)> = None;
+    let mut walked = 0.0;
     let walk: Vec<(usize, &Use)> = if before {
         round.iter().enumerate().rev().collect()
     } else {
@@ -585,12 +589,13 @@ fn side_met(
         let way = if passed == 0 {
             Some(step)
         } else {
-            way_to(k, moved, carried.as_ref(), w, tol)?
+            way_to(k, moved, carried.as_ref().map(|(c, _)| c), w, tol)?
         };
         let along = way.map_or(0.0, |step| leaving.dot(step));
         if along < -SMOOTH {
             return Ok(Some(Met::Inner(i)));
         }
+        walked += u.curve.length(k, &u.interval, tol)?;
         let found = cut(
             k,
             u,
@@ -599,7 +604,7 @@ fn side_met(
             (end, end_t),
             &mut carried,
             &carry,
-            reaches,
+            &reaches(walked),
             tol,
         )?;
         // a neighbour the picked edge runs on smoothly into is met, or passed, only where it
@@ -617,7 +622,7 @@ fn side_met(
             return Ok(Some(Met::Cut(i, Box::new(c))));
         }
         let far = if before { u.start(k)? } else { u.end(k)? };
-        if let Some(step) = way_to(k, moved, carried.as_ref(), far, tol)? {
+        if let Some(step) = way_to(k, moved, carried.as_ref().map(|(c, _)| c), far, tol)? {
             if turns_back(k, u, far, step, tol)? {
                 return Ok(None);
             }
@@ -778,10 +783,10 @@ fn started_at(k: &Kernel, c: &Curve, at: f64) -> Result<Curve> {
     )?))
 }
 
-/// The lengths a moved edge is carried on by on a curved surface until it meets a neighbour, the
-/// next while it does not: what the surface is continued by, then four times as far each time, up
-/// to `most`. A corner is met near by unless the neighbour runs nearly along the edge, and a
-/// geodesic as long as the outline of a tall face goes round it many times.
+/// The lengths a curve is carried on by on a curved surface until it meets another, the next while
+/// it does not: `least`, then four times as far each time, up to `most`. A corner is met near by
+/// unless the two run nearly along one another, and a geodesic as long as the outline of a tall
+/// face goes round it many times.
 fn reaches(least: f64, most: f64) -> Vec<f64> {
     let mut out = Vec::new();
     let mut reach = least;
@@ -1064,10 +1069,12 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
             geodesic(k, &on, &on_dom, from, along, reach, tol)
         }
     };
-    let long = if plane {
-        vec![size]
-    } else {
-        reaches(GROWTH * distance, size)
+    let long = |walked: f64| {
+        if plane {
+            vec![size]
+        } else {
+            reaches(GROWTH * distance, GROWTH * distance + walked)
+        }
     };
 
     // the loop from the edge after the picked one round to the one before it, and the seam a closed
