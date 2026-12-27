@@ -106,25 +106,28 @@ pub(super) fn surface_assert_valid(
     level: u8,
     key: ObjectKey,
 ) -> Result<bool> {
-    // an evaluation copy (keeping its owner), so the solves can hold the B-rep
-    // mutably through the face services: upstream's solves on the face's surface reach
-    // the face through it (smsurf_GetSurfaceCache, GetFace())
-    let surface = b
-        .face(f)?
-        .surface
-        .as_ref()
-        .ok_or_else(|| {
-            crate::error::Failure::new(
-                "topology::brep::validation::assert_valid",
-                crate::error::topology::TopologyFailure::Defect {
-                    why: "the face has no surface, though the assert calls this only for a face \
+    let surface = b.face(f)?.surface.as_ref().ok_or_else(|| {
+        crate::error::Failure::new(
+            "topology::brep::validation::assert_valid",
+            crate::error::topology::TopologyFailure::Defect {
+                why: "the face has no surface, though the assert calls this only for a face \
                           with one",
-                },
-            )
-            .with_status(crate::error::SM_ERR_NULL_POINTER)
-            .into_error()
-        })?
-        .clone_for_evaluation()?;
+            },
+        )
+        .with_status(crate::error::SM_ERR_NULL_POINTER)
+        .into_error()
+    })?;
+    // Only SmOffsetSurface reads the B-rep face solve context (self-intersection);
+    // borrowing all other surface kinds directly avoids cloning the surface per face.
+    if !matches!(
+        surface.kind(),
+        crate::surface::surface::SurfaceKind::OffsetSurface(_)
+    ) {
+        return surface.assert_valid_with_keys(k, list, level, key, &mut |ordinal| {
+            Ok(ObjectKey(key.0.wrapping_add(ordinal)))
+        });
+    }
+    let surface = surface.clone_for_evaluation()?;
     let mut services = BrepFaceServices::new(&mut *b);
     surface.assert_valid_with_face_context(
         k,
@@ -213,6 +216,11 @@ pub(super) fn assert_test_vertex1_certified(
                 }
                 continue;
             }
+            if let Some(&upper) = net_gaps.certified_vertex_face.get(&vu) {
+                if upper <= tolerance {
+                    continue;
+                }
+            }
             let face = match crate::topology::vertexuse::faceuse(b, vu)? {
                 Some(fu) => b.faceuse(fu)?.face,
                 None => None,
@@ -294,5 +302,57 @@ mod tests {
         assert!(passed, "face gap {gap}");
         assert!((gap - offset).abs() < 1e-12, "face gap {gap}");
         assert_eq!(b.vertex(v).unwrap().tolerance, radius);
+    }
+
+    #[test]
+    fn certified_vertex1_checks_each_vertexuse_own_cached_gap() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let v = b.vertex_list()[0];
+        let vus = vertex::vertexuses(&b, v).unwrap();
+        let vu_bad = vus[0];
+        let f_shared = b
+            .faceuse(vertexuse::faceuse(&b, vu_bad).unwrap().unwrap())
+            .unwrap()
+            .face
+            .unwrap();
+        let vu_good = vus
+            .iter()
+            .copied()
+            .find(|&vu| {
+                vu != vu_bad
+                    && vertexuse::faceuse(&b, vu)
+                        .unwrap()
+                        .and_then(|fu| b.faceuse(fu).unwrap().face)
+                        == Some(f_shared)
+            })
+            .unwrap();
+        // Both vu_bad (visited first) and vu_good lie on (v, f_shared). Certify vu_good
+        // valid, then seed vu_bad with a bad cached face gap: assert_test_vertex1_certified
+        // must inspect vu_bad's own cached gap (never skipping via vu_good's certificate)
+        // and match assert_test_vertex1 bit-for-bit.
+        let mut net_gaps = super::super::NetGapCache::default();
+        let tol = vertex1_tolerance(&k, &b, v).unwrap();
+        assert!(super::super::brep::try_certify_vertex_face_gap(
+            &k,
+            &b,
+            f_shared,
+            v,
+            vu_good,
+            None,
+            tol,
+            &mut net_gaps
+        )
+        .unwrap()
+        .is_some());
+        b.vertexuse_mut(vu_bad).unwrap().vertex_face_gap.vertexuse = Some(vu_bad);
+        b.vertexuse_mut(vu_bad).unwrap().vertex_face_gap.gap_3d = tol * 100.0;
+        let mut b_ref = b.clone_standing_for_self().unwrap();
+        let (cert_ok, cert_gap) =
+            assert_test_vertex1_certified(&mut k, &mut b, v, &mut net_gaps).unwrap();
+        let (ref_ok, ref_gap) = assert_test_vertex1(&mut k, &mut b_ref, v).unwrap();
+        assert!(!cert_ok);
+        assert_eq!(cert_ok, ref_ok);
+        assert_eq!(cert_gap.to_bits(), ref_gap.to_bits());
     }
 }

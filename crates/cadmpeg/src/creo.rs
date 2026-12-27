@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::products::{ProductDefinition, ProductDefinitionKind, Storage};
+use cadmpeg_ir::report::decode::DecodeReport;
 use solidcraft_kernel::{IMPORT_MAX_DEPTH, ImportRecords, StepNode};
 
 use crate::{Format, ImportOptions};
@@ -71,6 +72,8 @@ struct Files {
     rereads: usize,
     /// Why parts were left out for the assemblies above them.
     left_out: BTreeSet<String>,
+    /// How many faces were found in each file's part, by its key.
+    faces: HashMap<String, usize>,
 }
 
 /// A part or assembly read from a file of its own.
@@ -117,6 +120,100 @@ pub(crate) fn key(name: &str) -> String {
 /// open them: [`Externals`] does, and says which it could not.
 pub(crate) const NOT_OPENED: &str = "creo/assembly.components-external";
 
+/// cadmpeg's note that a file's length unit is not one it knows, so it took the lengths as mm.
+const UNIT_ASSUMED: &str = "creo/geometry.length-unit-assumed";
+
+/// cadmpeg's count of the faces it found in a Creo file's part, those it could not read among them.
+const FACES_IN_FILE: &str = "brep_candidate_face_count";
+
+/// How many faces cadmpeg found in a Creo file's part, from its `report` of reading it. The report
+/// gives its counts only when it is written out, so what else it holds is dropped first.
+pub(crate) fn faces_in_file(mut report: DecodeReport) -> Option<usize> {
+    report.losses = Vec::new();
+    report.notes = Vec::new();
+    report.transfer_ledger = Default::default();
+    let written = serde_json::to_value(report).ok()?;
+    usize::try_from(written.get("coverage")?.get(FACES_IN_FILE)?.as_u64()?).ok().filter(|n| *n > 0)
+}
+
+/// How many of the faces of each file's part came in, by the file's key. `sources` says which part
+/// each body is; a part placed more than once counts once, and so does a face read as several.
+fn faces_read(records: &ImportRecords, sources: &[Source]) -> HashMap<String, usize> {
+    let mut seen = HashSet::new();
+    let mut read = HashMap::new();
+    for (body, source) in records.bodies.iter().zip(sources) {
+        if body.brep.is_some() && seen.insert(source) {
+            *read.entry(source.0.clone()).or_default() += body.face_origin.iter().collect::<HashSet<_>>().len();
+        }
+    }
+    read
+}
+
+/// Put what matters most about a Creo import before the hundreds of notes cadmpeg can give: whose
+/// unit was assumed, and each part that came in as an open surface. cadmpeg reads many real parts
+/// in part only, and the faces it did read are then no solid. `file` is the name of the file the
+/// import is of, `sources` the part each body is, and `chain` what reading the files came to.
+///
+/// Each file of an assembly has a unit of its own, so there a note names the file it is about: only
+/// that part may need scaling. An assembly file's unit is that of the places it puts its parts in.
+pub(crate) fn say_first(imported: &mut crate::Imported, file: &str, sources: &[Source], chain: &Chain) {
+    use solidcraft_kernel::{IssueKind, record_note};
+    let own_key = key(file);
+    let assembly = sources.iter().any(|(part, _)| *part != own_key);
+    let read = faces_read(&imported.records, sources);
+    let files = chain.files.borrow();
+    let records = &mut imported.records;
+    let mut first = Vec::new();
+    // The file's own note starts with cadmpeg's code; a file it places has its name before that.
+    let own = imported.warnings.iter().any(|w| w.starts_with(UNIT_ASSUMED)).then_some(file);
+    let placed = records.warnings.iter().filter_map(|w| w.split_once(UNIT_ASSUMED)?.0.strip_suffix(": "));
+    let mut said = HashSet::new();
+    for name in own.into_iter().chain(placed).filter(|name| said.insert(*name)) {
+        first.push(if !assembly {
+            let detail =
+                "the file's length unit was not recognized, so its sizes were taken as millimeters; if it was drawn in inches, scale it by 25.4";
+            record_note(None, "", IssueKind::UnitAssumed, 0, detail)
+        } else if name == file || key(name).ends_with(".asm") {
+            let detail = format!(
+                "{name}: the length unit of this assembly file was not recognized, so the positions of its parts were taken as millimeters; \
+                 the sizes of the parts do not depend on it"
+            );
+            record_note(None, name, IssueKind::PositionUnitAssumed, 0, &detail)
+        } else {
+            let detail = format!(
+                "{name}: the length unit of this part was not recognized, so its sizes were taken as millimeters; \
+                 if it was drawn in inches, scale only this part by 25.4, not the whole import"
+            );
+            record_note(None, name, IssueKind::UnitAssumed, 0, &detail)
+        });
+    }
+    for (item, body) in (1u64..).zip(&records.bodies) {
+        let Some(brep) = body.brep.as_ref().filter(|_| body.is_open()) else { continue };
+        let name = Some(body.name.as_str()).filter(|n| !n.is_empty()).or(body.path.last().map(String::as_str)).unwrap_or("a part");
+        let faces = brep.faces.len();
+        let source = sources.get(item as usize - 1).map(|(part, _)| part);
+        let came = source.and_then(|part| Some((*read.get(part)?, *files.faces.get(part)?)));
+        let file = if assembly { "its file" } else { "the file" };
+        let detail = match came {
+            Some((read, all)) if read < all => {
+                format!("{name}: came in as an open surface, not a solid: only {read} of the {all} faces found in {file} could be read")
+            }
+            Some((_, all)) => {
+                format!("{name}: came in as an open surface, not a solid: all {all} faces found in {file} were read, but they do not close")
+            }
+            None => format!(
+                "{name}: came in as an open surface with {faces} face{}, not a solid; faces of the part may be missing",
+                if faces == 1 { "" } else { "s" }
+            ),
+        };
+        first.push(record_note(Some(item), "", IssueKind::ImportedAsSurfaces, 0, &detail));
+    }
+    if !first.is_empty() {
+        records.warnings.splice(0..0, first);
+        records.invalidate_digest();
+    }
+}
+
 /// The product name of the file called `name`: without its extension, nor a Creo version number
 /// after that (`plate.prt.3` is `plate`).
 pub(crate) fn stem(name: &str) -> Option<String> {
@@ -148,6 +245,11 @@ impl Externals {
     /// This file's own key.
     pub(crate) fn key(&self) -> &str {
         self.chain.above.last().map_or("", String::as_str)
+    }
+
+    /// Say how many faces were found in this file's part.
+    pub(crate) fn set_faces(&self, faces: usize) {
+        self.chain.files.borrow_mut().faces.insert(self.key().to_string(), faces);
     }
 
     /// Say which part each body of this file's records is.

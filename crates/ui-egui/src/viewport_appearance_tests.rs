@@ -79,6 +79,25 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
     solidcraft_theme::set_vision(original_vision);
 }
 
+/// W131: a weld's bead made while a component is active is drawn as solid as that component's parts,
+/// and fades with them once another component is active.
+#[test]
+fn a_weld_s_bead_fades_only_with_the_parts_it_joins() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let a = app.run("component.create", json!({"name": "A"})).unwrap()["component"].as_u64().unwrap();
+    assert_eq!(app.session.active_component, a);
+    crate::dialogs_weld::tests::tee_weld(&mut app, 0);
+    let faded = |app: &SolveApp| {
+        let world = crate::open_meshing::shown_world(app);
+        let bead = world.bodies.iter().find(|b| app.session.weld_of_body(&b.name).is_some()).expect("the weld's bead");
+        super::body_faded(app, bead, &super::active_body_names(app))
+    };
+    assert!(!faded(&app), "its parts are in the active component");
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    app.run("component.create", json!({"name": "B"})).unwrap();
+    assert!(faded(&app), "its parts lie outside B");
+}
+
 /// With a component active, a finished sketch of another component is drawn faded, in the colour
 /// its bodies fade to; the active component's own sketch keeps its colour. With the design itself
 /// active, or with the preference off (the old look), nothing fades (#12896).
@@ -471,6 +490,46 @@ fn an_appearance_edit_resolves_only_the_bodies_it_changes() {
     let _ = build_scene(&app);
     let after = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(after.saturating_sub(before), 1, "only the body whose look changed is resolved again");
+}
+
+/// Component Colors can mark the bore separately from the stock. Editing a mark or hiding
+/// it with one body colour must update the cached palette even when the geometry is unchanged.
+#[test]
+fn feature_colours_follow_the_cut_in_the_view_and_on_hover() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    app.run("appearance.assign", json!({"bodies":["Plate"],"color":"#335577"})).unwrap();
+    let cut = app.run("solid.cylinder", json!({"base":[10,10,-1],"radius":3,"height":12,"operation":"cut"})).unwrap()["feature"].clone();
+    app.run("select.clear", json!({})).unwrap();
+    let state = app.session.world_state().unwrap();
+    let plate = state.body("Plate").unwrap();
+    let wall = doc::appearance::one_face_at(plate, Vec3::new(10.0, 13.0, 5.0)).unwrap();
+    let top = doc::appearance::one_face_at(plate, Vec3::new(3.0, 3.0, 10.0)).unwrap();
+    let colours = |app: &SolveApp| {
+        let scene = build_scene(app);
+        let slots = app.viewport.palette.lock().unwrap().slots("Plate").unwrap();
+        [wall, top].map(|face| scene.palette.get(slots.face(face)).unwrap())
+    };
+    let grey = [120, 120, 120, 255];
+    app.run("appearance.identification_color", json!({"body":"Plate","color":[120,120,120]})).unwrap();
+    assert_eq!(colours(&app), [grey, grey]);
+    app.run("appearance.identification_color", json!({"feature":cut,"color":[200,20,20]})).unwrap();
+    assert_eq!(colours(&app), [[200, 20, 20, 255], grey]);
+    app.run("appearance.identification_color", json!({"feature":cut,"color":[240,80,40]})).unwrap();
+    let orange = [240, 80, 40, 255];
+    assert_eq!(colours(&app), [orange, grey]);
+    app.viewport.hover = Some(super::Hit::Face { body: "Plate".into(), index: wall, point: Vec3::new(10.0, 13.0, 5.0) });
+    let highlight = super::build_highlight(&app);
+    let slot = app.viewport.palette.lock().unwrap().slots("Plate").unwrap().face(wall);
+    assert!(!highlight.hover_faces.is_empty());
+    assert_eq!(highlight.palette.get(slot), Some(orange));
+    app.viewport.hover = None;
+    for (uniform, expected) in [(true, grey), (false, orange)] {
+        app.run("appearance.identification_color", json!({"body":"Plate","color":[120,120,120],"uniform":uniform})).unwrap();
+        assert_eq!(colours(&app), [expected, grey]);
+    }
+    app.run("inspect.colored_components", json!({"enabled":false})).unwrap();
+    assert_eq!(colours(&app), [[51, 85, 119, 255]; 2]);
 }
 
 #[test]
@@ -1131,8 +1190,14 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     let old: crate::prefs::Prefs = serde_json::from_value(json!({"msaa": 4})).unwrap();
     assert!(old.viewport_material_finish, "older preferences get the finish too (a changed default)");
     let up = solidcraft_viewport::UpAxis::Z;
-    let sky = |app: &SolveApp| super::sky_uniform(app.preferences.dark_parts_shading, app.preferences.viewport_material_finish, up);
+    let sky = |app: &SolveApp| {
+        let p = &app.preferences;
+        super::sky_uniform(p.dark_parts_shading, p.viewport_material_finish, p.viewport_look, up)
+    };
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 2.0]);
+    crate::prefs::set(&mut app, &json!({"viewport_look": "classic"})).unwrap();
+    assert_eq!(sky(&app), [0.0, 0.0, 1.0, 10.0], "the classic look");
+    crate::prefs::set(&mut app, &json!({"viewport_look": "studio"})).unwrap();
     crate::prefs::set(&mut app, &json!({"viewport_material_finish": false})).unwrap();
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
 }
@@ -1284,6 +1349,105 @@ fn a_click_on_a_lost_projections_ring_selects_it_for_delete() {
     h.frames(3);
     assert_eq!(h.app.session.model.result(outline).and_then(|r| r.error.clone()), None, "the sketch builds again");
     assert!(super::lost_sources(&h.app).is_empty());
+}
+
+/// A lost projected vertex has a point and no curve. Its red ring took a click only for a
+/// projection with a curve (`LostSource::curve`), so a click on a lost vertex's ring went
+/// through to whatever lay under it and the error's advice to delete it could not be followed
+/// (#34707). The ring now picks the vertex's point, and Delete removes it, so the sketch builds.
+#[test]
+fn a_click_on_a_lost_vertexs_ring_selects_its_point_for_delete() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    // A tall box beside the one projected from keeps the ring in the middle of the fitted view.
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":80,"corner":[60,0,0],"body_name":"Keep"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":40,"body_name":"Old","name":"OldBox"})).unwrap();
+    let outline = h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.project", json!({"refs":[{"vertex":[40,30,40],"body":"Old"}]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-30,40],"radius":3})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("timeline.delete", json!({"features":["OldBox"]})).unwrap();
+    h.frames(3);
+    let error = h.app.session.model.result(outline).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("projected vertex"), "premise: the vertex is lost: {error}");
+    let linked = |h: &crate::scenario::Harness| -> Vec<String> {
+        let sk = h.app.session.doc.sketch(outline).unwrap();
+        let vertex = |l: &str| sk.link(l).is_some_and(|l| matches!(l.source, solidcraft_engine::sketch::LinkSource::Vertex { .. }));
+        sk.points.iter().filter(|p| p.link.as_deref().is_some_and(vertex)).map(|p| p.id.clone()).collect()
+    };
+    let [point] = &linked(&h)[..] else { panic!("one projected point: {:?}", linked(&h)) };
+    let point = point.clone();
+    h.app.edit_sketch(outline);
+    // From the front the ring, 40 above the sketch, is apart on screen from the point in the
+    // sketch's plane under it, so only the ring can take the click.
+    h.call("ui.view", json!({"view":"front"}));
+    h.app.fit_view();
+    h.frames(3);
+    let [source] = &super::lost_sources(&h.app)[..] else { panic!("one lost projection marked") };
+    assert_eq!(source.curve, None, "a vertex projects no curve");
+    let at = source.at;
+    h.step(&json!({"click": {"world": [at.x, at.y, at.z]}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::SketchPoint { id: point.clone() }], "the ring picks the lost vertex's point");
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(4);
+    assert!(linked(&h).is_empty(), "the lost projection is gone: {:?}", linked(&h));
+    h.app.finish_sketch();
+    h.frames(3);
+    assert_eq!(h.app.session.model.result(outline).and_then(|r| r.error.clone()), None, "the sketch builds again");
+    assert!(super::lost_sources(&h.app).is_empty());
+}
+
+/// With Sketch points off in the selection filter, a lost vertex's ring can't be picked, so it
+/// doesn't compete with a construction point beside it: before, the ring, nearer the click, took
+/// the construction point's place among the points and was then dropped by the filter, so the
+/// construction point couldn't be selected (#34707 review).
+#[test]
+fn a_filtered_out_lost_vertex_ring_leaves_a_construction_point_beside_it_to_pick() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":80,"corner":[60,0,0],"body_name":"Keep"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":40,"body_name":"Old","name":"OldBox"})).unwrap();
+    // Half a millimetre beside where the lost vertex was, a few pixels from its ring; made before
+    // the sketch, as editing the sketch shows the model as it was then.
+    h.app.run("construct.point.vertex", json!({"point":{"point":[40.5,30,40]},"name":"Mark"})).unwrap();
+    let outline = h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.project", json!({"refs":[{"vertex":[40,30,40],"body":"Old"}]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-30,40],"radius":3})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("timeline.delete", json!({"features":["OldBox"]})).unwrap();
+    h.frames(3);
+    h.app.edit_sketch(outline);
+    h.call("ui.view", json!({"view":"front"}));
+    h.app.fit_view();
+    h.frames(3);
+    let [source] = &super::lost_sources(&h.app)[..] else { panic!("one lost projection marked") };
+    assert!(source.curve.is_none() && source.point.is_some(), "a lost vertex: {source:?}");
+    let at = source.at;
+    let projection = super::projection(&h.app, h.app.viewport.rect.unwrap());
+    let ring = projection.to_screen(at).unwrap();
+    let mark = projection.to_screen(Vec3::new(at.x + 0.5, at.y, at.z)).unwrap();
+    let apart = ring.distance(mark);
+    assert!(apart > 0.5 && apart < 7.0, "premise: the construction point is within a point's reach of the ring: {apart} px");
+    let click = |h: &mut crate::scenario::Harness| {
+        h.app.session.selection.clear();
+        h.step(&json!({"click": [ring.x, ring.y]})).unwrap();
+        // Long enough apart that two clicks are not a double click.
+        h.frames(30);
+    };
+    click(&mut h);
+    assert!(
+        matches!(&h.app.session.selection[..], [solidcraft_engine::Sel::SketchPoint { .. }]),
+        "premise: the ring, nearer, wins with every filter on: {:?}",
+        h.app.session.selection
+    );
+    h.app.ui.pick_off.push("sketch_points".into());
+    click(&mut h);
+    assert!(
+        matches!(&h.app.session.selection[..], [solidcraft_engine::Sel::ConstructionPoint { name, .. }] if name == "Mark"),
+        "the construction point is picked, not nothing: {:?}",
+        h.app.session.selection
+    );
 }
 
 /// A 40 x 20 x 10 block and, in the same design (no components), `copies` sketches (Outline,

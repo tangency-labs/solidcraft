@@ -39,7 +39,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { thickness, depth, draft, pull, flip, normal, extend, symmetric, .. } => {
+        Kind::Rib { new_body, thickness, depth, draft, pull, flip, normal, extend, symmetric, .. } => {
             let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
             if !*normal {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
@@ -49,6 +49,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),
                 Field::positive("thickness", "Thickness", thickness, ""),
                 Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
+                Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
                 Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle),
                 Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft),
                 Field::section("feature_options", "Options", true, options),
@@ -62,7 +63,12 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none")),
             Field::hint("wrap_note", tr!("ui.emboss_wrap_note")),
         ],
-        Kind::Draft { angle } => vec![Field::expr("angle", "Angle", angle, "")],
+        Kind::Draft { angle, tangent } => {
+            // A tangent draft measures the angle from the pull direction, not from the wall.
+            let field = Field::expr("angle", "Angle", angle, "");
+            let field = if *tangent { field } else { field.with_help(tr!("ui.draft.angle_tip")) };
+            vec![field, Field::toggle("tangent", "ui.continuity_tangent", tangent).with_help(tr!("ui.draft_tangent_tip"))]
+        }
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
         Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
         Kind::PathPlane { t, chain, lie_along, .. } => vec![
@@ -77,19 +83,28 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::MeshConvert { tolerance, method, repair } => vec![
+        Kind::MeshConvert { tolerance, method, repair, replace_source } => vec![
             Field::choice("mesh_convert_method", tr!("ui.mesh_convert.method"), method, &super::MESH_CONVERT_METHOD_LABELS)
                 .with_help(tr!("ui.mesh_convert.method_tip")),
             Field::expr("tolerance", "Tolerance", tolerance, ""),
-            Field::section("mesh_convert_options", "Options", true, vec![Field::toggle("repair", "Repair mesh first", repair)]),
+            Field::section(
+                "mesh_convert_options",
+                "Options",
+                true,
+                vec![Field::toggle("repair", "Repair mesh first", repair), Field::toggle("replace_source", "Replace source mesh", replace_source)],
+            ),
         ],
-        Kind::MeshReduce { mode, count, percentage } => {
+        Kind::MeshReduce { mode, count, percentage, replace_source } => {
             let target = if *mode == 0 {
                 Field::expr("percentage", "Retained percentage", percentage, "")
             } else {
                 Field::expr("count", "Triangle count", count, "")
             };
-            vec![Field::segments("target", "Target", mode, &["Retained percentage", "Triangle count"], &[]), target]
+            vec![
+                Field::segments("target", "Target", mode, &["Retained percentage", "Triangle count"], &[]),
+                target,
+                Field::section("mesh_reduce_options", "Options", true, vec![Field::toggle("replace_source", "Replace source mesh", replace_source)]),
+            ]
         }
         Kind::MeshSectionStack { from, to, spacing, extrude } => vec![
             Field::expr("spacing", "Spacing", spacing, ""),
@@ -126,11 +141,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
+        Kind::Midplane { other_bisector } => vec![Field::toggle("other_bisector", "ui.midplane_other_bisector", other_bisector)],
         Kind::OffsetPlane { .. }
         | Kind::TangentPlane { .. }
         | Kind::ReplaceFace
         | Kind::Remove
-        | Kind::Midplane
         | Kind::ChatContext
         | Kind::PluginPick { .. }
         | Kind::Construct { t: None, .. } => Vec::new(),

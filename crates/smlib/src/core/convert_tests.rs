@@ -649,6 +649,7 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
         ],
         1,
         false,
+        Default::default(),
     )
     .unwrap();
     let fin = super::offset::thicken(&sheet, 1.2, true).unwrap();
@@ -688,6 +689,42 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
     let thickened = largest_edge_tolerance(&fin);
     assert!(largest > 2.0 * 1e-5, "{largest}");
     assert!(thickened >= 1e-5 && thickened <= 1e-5 + thickened_bound, "{thickened} (bound {thickened_bound})");
+}
+
+/// `z = 0.01 x² + 0.0003 x³ - 0.015 y²` over 40 x 30 about the origin as four bicubic patches that
+/// meet smoothly, stitched, then thickened 2 half each way. The skin behind is four implicit
+/// offsets, each of a patch extended past its neighbours. `ApproximateSurface` ends above the
+/// tolerance on such a face, so its certified net is written, though its knots are not proved
+/// smooth. The record is a valid solid. Its faces lie within 1e-5 of the wall's, and the skin
+/// behind has an area below 2000 (1200 in plan, slopes at most 0.76 and 0.45, moved 1 with
+/// curvatures below 0.05: 1200 x 1.34 x 1.05²), so its volume is within 0.02 of the wall's.
+#[test]
+fn a_sheet_of_smooth_patches_thickened_half_each_way_is_written() {
+    // a cubic's control values over `[a, b]`: its blossom at (a, a, a) to (b, b, b)
+    let control = |[a, b]: [f64; 2], square: f64, cube: f64| {
+        [[a, a, a], [a, a, b], [a, b, b], [b, b, b]].map(|[p, q, r]| square * (p * q + p * r + q * r) / 3.0 + cube * p * q * r)
+    };
+    let thirds = |[a, b]: [f64; 2]| [a, a + (b - a) / 3.0, b - (b - a) / 3.0, b];
+    let mut patches = Vec::new();
+    for x in [[-20.0, 0.0], [0.0, 20.0]] {
+        for y in [[-15.0, 0.0], [0.0, 15.0]] {
+            let (f, g) = (control(x, 0.01, 3e-4), control(y, -0.015, 0.0));
+            let points: Vec<Vec<[f64; 3]>> =
+                thirds(x).iter().zip(f).map(|(&px, fx)| thirds(y).iter().zip(g).map(|(&py, gy)| [px, py, fx + gy]).collect()).collect();
+            let (patch, _) = super::sheet_from_net([3, 3], None, &points, None).unwrap().unwrap();
+            patches.push(patch);
+        }
+    }
+    let sheet = solidcore_ops::stitch::sew(&patches.iter().collect::<Vec<_>>(), 1e-4).unwrap().body;
+    assert_eq!(counts(&sheet).unwrap(), [4, 12, 9]);
+    let wall = super::offset::thicken(&sheet, 2.0, true).unwrap();
+    assert_eq!(counts(&wall).unwrap(), [16, 32, 18]);
+    let back = from_arrays(&import::arrays(&record(&to_arrays(&wall).unwrap()), true).unwrap()).unwrap();
+    assert_eq!(counts(&back).unwrap(), [16, 32, 18]);
+    let report = super::check(&back, crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let (written, built) = (volume(&back, 1e-8).unwrap(), volume(&wall, 1e-8).unwrap());
+    assert!((written - built).abs() < 0.02, "{written} against {built}");
 }
 
 /// A rotated cuboid keeps its geometry when each plane origin moves within its plane.
@@ -905,6 +942,100 @@ fn a_chamfered_hole_record_stabilizes_after_one_import() {
             assert!(rel(v, want) < 1e-9, "{name}, round {round}: volume {v} vs {want}");
             rec = next;
         }
+    }
+}
+
+/// The bits of every circle and ellipse of a record: centre, axes and radii, sorted.
+fn conic_bits(rec: &b::Brep) -> Vec<Vec<u64>> {
+    let mut all: Vec<Vec<u64>> = rec
+        .edges
+        .iter()
+        .filter_map(|e| {
+            let (f, radii) = match &e.curve {
+                b::Curve::Circle { frame, radius } => (frame, [*radius; 2]),
+                b::Curve::Ellipse { frame, radii } => (frame, *radii),
+                _ => return None,
+            };
+            Some(f.origin.iter().chain(&f.x_axis).chain(&f.y_axis).chain(&radii).map(|v| v.to_bits()).collect())
+        })
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+/// A plate with bored holes, a boss and a slanted pin (circles and an ellipse), plain, turned and
+/// 1 m out. The circles a boolean made came back from every read with the last digits of their
+/// axes moved, some never settling, so all beside them was checked again after each Join (#29354).
+/// They are written back to the bit from the first read on, and a Join elsewhere leaves them so.
+#[test]
+fn circles_and_ellipses_come_back_to_the_bit_from_every_read() {
+    use crate::Brep;
+    let turned = |b: &Brep, a: f64, at: f64| {
+        let (s, c) = a.det_sin_cos();
+        let (t, d) = (0.6 * a).det_sin_cos();
+        b.transformed(&[[c, -s, 0., 0.], [s * d, c * d, -t, 0.], [s * t, c * t, d, 0.], [at, -at, 0.5 * at, 1.]]).unwrap()
+    };
+    for (angle, at) in [(0.0, 0.0), (0.7, 0.0), (0.7, 1000.0), (2.1, 35.3)] {
+        let mut body = Brep::make_box([0.0; 3], [40.0, 20.0, 4.0]).unwrap();
+        for (x, r) in [(5.0, 1.7), (12.0, 0.9), (19.3, 2.3)] {
+            let hole = Brep::make_cylinder([x, 7.0, -1.0], r, 6.0).unwrap();
+            body = body.boolean(&hole, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let boss = Brep::make_cylinder([27.0, 9.0, 3.0], 2.1, 5.0).unwrap();
+        body = body.boolean(&boss, BooleanOp::Union).unwrap().unwrap();
+        let (s, c) = 0.4_f64.det_sin_cos();
+        let pin = Brep::make_cylinder([0.0, 0.0, -9.0], 1.3, 18.0).unwrap();
+        let pin = pin.transformed(&[[c, 0., s, 0.], [0., 1., 0., 0.], [-s, 0., c, 0.], [34.0, 10.0, 2.0, 1.]]).unwrap();
+        body = turned(&body.boolean(&pin, BooleanOp::Subtract).unwrap().unwrap(), angle, at);
+
+        let (want, volume) = (body.counts().unwrap(), body.volume(1e-9).unwrap());
+        let mut rec = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
+        let fixed = conic_bits(&rec);
+        assert!(rec.edges.iter().any(|e| matches!(e.curve, b::Curve::Ellipse { .. })) && fixed.len() >= 10, "{fixed:?}");
+        // the plate is 45 mm across, so its circles are within that of where it was moved to
+        let far = |c: &Vec<u64>| [at, -at, 0.5 * at].iter().zip(c).all(|(t, v)| (f64::from_bits(*v) - t).abs() < 50.0);
+        assert!(fixed.iter().all(far), "{angle} rad: not {at} out");
+        for round in 1..=4 {
+            let back = Brep::from_record(&rec, true).unwrap();
+            assert_eq!(back.counts().unwrap(), want, "{angle} rad, {at} out, round {round}");
+            assert!(rel(back.volume(1e-9).unwrap(), volume) < 1e-9, "{angle} rad, {at} out, round {round}");
+            rec = back.to_native().unwrap();
+            assert!(conic_bits(&rec) == fixed, "{angle} rad, {at} out, round {round}: a circle or ellipse changed");
+        }
+        // a post on the far corner touches none of them
+        let post = turned(&Brep::make_box([1.0, 15.0, 3.0], [2.0, 2.0, 5.0]).unwrap(), angle, at);
+        let joined = Brep::from_record(&rec, true).unwrap().boolean(&post, BooleanOp::Union).unwrap().unwrap();
+        assert!(conic_bits(&joined.to_native().unwrap()) == fixed, "{angle} rad, {at} out: changed by the Join");
+    }
+}
+
+/// A conic's Y axis from the arrays counts only where it squares with the axis and reference
+/// direction given beside it: any other, or none, gives the frame those two make.
+#[test]
+fn a_conic_y_axis_off_its_frame_is_made_again() {
+    use crate::flat::{EDGE_CIRCLE_REF_DIRECTION, EDGE_CIRCLE_Y_AXIS};
+    let plate = make_box([0.0; 3], [20.0, 20.0, 4.0]).unwrap();
+    let hole = make_cylinder([8.0, 7.0, -1.0], 3.0, 6.0).unwrap();
+    let a = to_arrays(&boolean(&plate, &hole, BooleanOp::Subtract).unwrap().unwrap()).unwrap();
+    let y = a.reals[&EDGE_CIRCLE_Y_AXIS].clone();
+    assert!(!y.is_empty() && y.len() == a.reals[&EDGE_CIRCLE_REF_DIRECTION].len());
+    let want = volume(&from_arrays(&a).unwrap(), 1e-9).unwrap();
+    let reversed: Vec<f64> = y.iter().map(|v| -v).collect();
+    let skewed: Vec<f64> = y.iter().map(|v| v + 1e-6).collect();
+    let along_x = a.reals[&EDGE_CIRCLE_REF_DIRECTION].clone();
+    for (name, other) in [("none", Vec::new()), ("zero", vec![0.0; y.len()]), ("reversed", reversed), ("skewed", skewed), ("x", along_x)] {
+        let mut changed = a.clone();
+        changed.reals.insert(EDGE_CIRCLE_Y_AXIS, other);
+        let back = from_arrays(&changed).unwrap();
+        assert!(rel(volume(&back, 1e-9).unwrap(), want) < 1e-12, "{name}");
+        for (i, (got, was)) in to_arrays(&back).unwrap().reals[&EDGE_CIRCLE_Y_AXIS].iter().zip(&y).enumerate() {
+            assert!((got - was).abs() < 1e-12, "{name}: {i}: {got} against {was}");
+        }
+    }
+    for (name, refused) in [("NaN", vec![f64::NAN; y.len()]), ("short", y[..y.len() - 1].to_vec())] {
+        let mut changed = a.clone();
+        changed.reals.insert(EDGE_CIRCLE_Y_AXIS, refused);
+        assert!(from_arrays(&changed).is_err(), "{name}");
     }
 }
 
