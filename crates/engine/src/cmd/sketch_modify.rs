@@ -973,7 +973,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
-        let released = release_trim_offsets(sk, &mut TrimDoc::Edit(doc, sketch), live_driven.as_ref(), ci, at, cmd)?;
+        let (ci, released) = release_trim_offsets(sk, &mut TrimDoc::Edit(doc, sketch), live_driven.as_ref(), ci, at, cmd)?;
         let watch = connector_watch(sk, doc, sketch);
         let cut = sk.curves.get(ci).map(|c| c.id.clone()).unwrap_or_default();
         let before_ids = curve_ids(sk);
@@ -1146,7 +1146,9 @@ fn round_offset_survives(trial: &Sketch, offset: &solidcraft_sketch::OffsetChain
 /// lines and arcs, mixed or not, or from one line, circle or arc. Trimming a source releases its
 /// offsets when they are all lines or all round; a source in a chain mixing lines with arcs keeps
 /// its offset's association, unless the trim removes the whole curve or breaks a corner round: an
-/// association cannot outlive its source (#26522, #32822).
+/// association cannot outlive its source (#26522, #32822). Gives the curve's position too, found
+/// again by its id: the solve takes away the corner arcs an offset has no room for any more, which
+/// renumbers the curves after them.
 fn release_trim_offsets(
     sk: &mut Sketch,
     doc: &mut TrimDoc<'_>,
@@ -1154,12 +1156,13 @@ fn release_trim_offsets(
     ci: usize,
     at: Vec2,
     cmd: &str,
-) -> Result<Vec<String>> {
-    let Some(curve) = sk.curves.get(ci) else { return Ok(Vec::new()) };
+) -> Result<(usize, Vec<String>)> {
+    let Some(curve) = sk.curves.get(ci) else { return Ok((ci, Vec::new())) };
     if curve.infinite || sk.is_linked_curve(ci) {
-        return Ok(Vec::new());
+        return Ok((ci, Vec::new()));
     }
     let id = curve.id.clone();
+    let found = |sk: &Sketch| sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("`{id}` is a corner its offset has no room for any more")));
     let kind = curve.kind.clone();
     let mut released = Vec::new();
     let mut materialized = false;
@@ -1212,7 +1215,7 @@ fn release_trim_offsets(
     if released_family(&kind).is_none() {
         released.sort();
         released.dedup();
-        return Ok(released);
+        return Ok((found(sk)?, released));
     }
     // Release every topology-aware convex offset referencing this curve (e.g., symmetric or
     // repeated offsets on the same outline) before checking ordinary analytic offsets (#32822).
@@ -1246,6 +1249,7 @@ fn release_trim_offsets(
         trial.offsets.clear();
         trial.freeform_offsets.clear();
         trial.freeform_chain_offsets.clear();
+        let ci = found(sk)?;
         match remove_piece(&mut trial, ci, at, cmd) {
             Ok((TrimOutcome::Deleted { .. }, _)) => (true, None),
             Ok(_) => (false, Some(trial)),
@@ -1300,7 +1304,7 @@ fn release_trim_offsets(
     released.extend(release_offsets(sk, doc.as_ref(), live_driven, affected, &|_| false, cmd)?);
     released.sort();
     released.dedup();
-    Ok(released)
+    Ok((found(sk)?, released))
 }
 
 /// Release the offset associations at `affected` (indices into `sk.offsets`) into ordinary
@@ -1833,7 +1837,7 @@ fn trim_along(
             if sk.offsets.iter().any(|o| o.topology.is_some()) { doc.freeze_target().map(|(d, _)| d.features.clone()) } else { None };
         let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
         let cut = super::sketch_group::refuse_members(sk, &id, cmd).and_then(|()| release_trim_offsets(sk, doc, live_driven, ci, q, cmd)).and_then(
-            |released| {
+            |(ci, released)| {
                 let ci = detach_linked(sk, ci, cmd)?;
                 let follows = sk.curves.get(ci).and_then(|c| c.cut_from.clone());
                 let cut = sk.curves.get(ci).map(|c| c.id.clone()).unwrap_or_default();
