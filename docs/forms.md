@@ -138,6 +138,8 @@ and segments, or **CAD diagnostics** to run a CAD check.
    there the click inserts the loop without one, and Undo takes it back.
 5. Choose **Finish Form** to save the editable feature, or **Cancel Form**
    to discard the editing session. Edit the saved timeline feature to reopen it.
+   When the body check refuses the CAD body, the Form is fitted once more at a
+   fifth of the CAD tolerance, and that body is used if it passes.
 
 The topology section includes Fill Hole, Erase and Fill, Bridge, Collapse,
 Weld, Unweld, Thicken, creases and uniform subdivision. Fill Hole offers
