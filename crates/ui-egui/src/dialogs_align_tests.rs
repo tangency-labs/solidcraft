@@ -1,6 +1,7 @@
 use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::Sel;
+use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::dialogs::{Kind, Vec3, apply_commands, edge_sel};
