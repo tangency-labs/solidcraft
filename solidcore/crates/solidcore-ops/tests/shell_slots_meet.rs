@@ -341,7 +341,7 @@ fn two_short_walls_beside_each_other_are_hollowed() {
 /// The body is 57600 - 4000 - 100 step, the hollow 58 x 38 x 23 - 22 x 22 x 10 less the lower
 /// pocket's, step x (12 x 12 - h h). As it is, turned and small, and turned, large and far away.
 #[test]
-#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+#[allow(clippy::disallowed_methods)] // the volumes by hand, not ops geometry
 fn a_deeper_pockets_corner_that_passes_the_wall_beside_it_is_cut_off_to_its_floor() {
     let half = 50.0_f64.sqrt();
     let x = 29.8 - half;
