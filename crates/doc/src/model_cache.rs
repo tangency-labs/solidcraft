@@ -2692,8 +2692,9 @@ impl Model {
         // (the file keeps each warning as its feature gave it)
         model.settle_cavity_notes();
         model.leave_out_repaired_imports(doc);
-        // Last, with the bodies each feature made filled in above.
+        // With the bodies each feature made filled in above.
         crate::eval::note_loose_letters(doc, &mut model.results);
+        model.show_hardware(doc);
         Ok(model)
     }
 }

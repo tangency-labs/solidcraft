@@ -254,6 +254,9 @@ pub struct AlsoExported {
     pub format: String,
     /// The file beside the design.
     pub path: String,
+    /// STEP only, when non-zero: derived hardware bodies left out of the sheet export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_bodies_omitted: Option<usize>,
     /// Why it was not written; absent when it was. A file already at `path` is then as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,

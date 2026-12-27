@@ -1176,6 +1176,65 @@ fn a_parts_list_counts_the_press_in_hardware_of_its_parts() {
     );
 }
 
+/// Showing the purchased results changes neither the list nor what the sheet part weighs.
+/// Two nut holes and one stud hole are three pieces, irrespective of the three display bodies.
+#[test]
+fn showing_press_in_parts_keeps_the_parts_list_and_sheet_properties() {
+    let mut hidden = sheet_part();
+    let mut shown = sheet_part();
+    for params in [
+        json!({"kind": "nut", "thread": "M3", "position": [23, 24, 2]}),
+        json!({"kind": "nut", "thread": "M3", "position": [73, 24, 2]}),
+        json!({"kind": "stud", "thread": "M4", "length": "9 mm", "position": [48, 43, 2]}),
+    ] {
+        fit(&mut hidden, params.clone());
+        let mut params = params;
+        params["show_part"] = json!(true);
+        fit(&mut shown, params);
+    }
+    assert_eq!(shown.model.state().bodies.len(), hidden.model.state().bodies.len() + 3);
+    assert_eq!(listed_rows(&shown, false), listed_rows(&hidden, false));
+    assert_eq!(listed_rows(&shown, true), listed_rows(&hidden, true));
+    let properties = |s: &mut Session| s.execute("component.properties", &json!({"component": "Plate"})).unwrap();
+    assert_eq!(properties(&mut shown), properties(&mut hidden));
+    let mass = |s: &mut Session| s.execute("assembly.mass_properties", &json!({})).unwrap();
+    assert_eq!(mass(&mut shown), mass(&mut hidden));
+    let bom = |s: &mut Session| s.execute("assembly.bom", &json!({"mass": true})).unwrap();
+    assert_eq!(bom(&mut shown), bom(&mut hidden));
+}
+
+/// A mounting record counts once, each of four further pattern copies once, a mirror once,
+/// and each of two sheet placements once. Showing parts adds no row or quantity in any case.
+#[test]
+fn press_in_parts_count_once_for_single_pattern_mirror_and_placed_sheets() {
+    for (mode, pieces) in [("single", "1"), ("pattern", "5"), ("mirror", "2"), ("placed", "2")] {
+        let mut lists = Vec::new();
+        for show_part in [false, true] {
+            let mut s = sheet_part();
+            fit(&mut s, json!({"kind": "nut", "thread": "M3", "position": [17, 22, 2], "name": "Nut", "show_part": show_part}));
+            match mode {
+                "pattern" => {
+                    s.execute("solid.pattern.rectangular", &json!({"features": ["Nut"], "dir1": [1, 0, 0], "count1": 5, "spacing1": 14})).unwrap();
+                }
+                "mirror" => {
+                    s.execute("solid.mirror", &json!({"features": ["Nut"], "plane": {"origin": [0, 30, 0], "normal": [0, 1, 0]}})).unwrap();
+                }
+                "placed" => {
+                    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+                    s.execute("occurrence.copy", &json!({"component": "Plate", "translate": [0, 100, 0]})).unwrap();
+                }
+                _ => {}
+            }
+            let rows = listed_rows(&s, true);
+            assert_eq!(rows.len(), 2, "{mode}: one sheet row and one nut row, {rows:?}");
+            assert_eq!(rows[1].3, "nut.m3");
+            assert_eq!(rows[1].4, pieces, "{mode}: {rows:?}");
+            lists.push(rows);
+        }
+        assert_eq!(lists[0], lists[1], "{mode}");
+    }
+}
+
 /// Every copy of a patterned nut is a nut to fit; a nut whose hole a later cut removed is not.
 #[test]
 fn hardware_rows_count_every_pattern_copy_and_skip_a_cut_away_hole() {

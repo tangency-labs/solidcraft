@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.hardware_part_other_side": "Opposite side",
+    "ui.hardware_show_part": "Show the part",
+    "ui.hardware_show_part_hint": "Shows the nut, stud, or standoff as a separate purchased part at each mounting hole. The heads of studs and standoffs lie in the sheet's own material, so they are left out. Standoffs are blind. The mounting hole stays as it is."
+  },
+  "ar": {
+    "ui.hardware_part_other_side": "الجانب المقابل",
+    "ui.hardware_show_part": "إظهار القطعة",
+    "ui.hardware_show_part_hint": "يُظهر الصامولة أو المسمار أو المباعد كقطعة مشتراة منفصلة عند كل ثقب تثبيت. تقع رؤوس المسامير والمباعدات داخل مادة الصفيحة نفسها، لذلك لا تُرسم. المباعدات غير نافذة. يبقى ثقب التثبيت كما هو."
+  },
+  "de": {
+    "ui.hardware_part_other_side": "Gegenseite",
+    "ui.hardware_show_part": "Teil anzeigen",
+    "ui.hardware_show_part_hint": "Zeigt die Mutter, den Bolzen oder den Abstandshalter an jedem Montageloch als eigenes Kaufteil. Die Köpfe von Bolzen und Abstandshaltern liegen im Material des Blechs und werden deshalb weggelassen. Abstandshalter haben ein Sackloch. Das Montageloch bleibt, wie es ist."
+  },
+  "he": {
+    "ui.hardware_part_other_side": "הצד הנגדי",
+    "ui.hardware_show_part": "הצגת החלק",
+    "ui.hardware_show_part_hint": "מציג את האום, הבורג או עמוד המרווח כחלק קנוי נפרד בכל חור הרכבה. ראשי הברגים ועמודי המרווח נמצאים בתוך חומר הפח עצמו, ולכן אינם מוצגים. עמודי המרווח אינם עוברים. חור ההרכבה נשאר כפי שהוא."
+  },
+  "ja": {
+    "ui.hardware_part_other_side": "反対側",
+    "ui.hardware_show_part": "部品を表示",
+    "ui.hardware_show_part_hint": "ナット、スタッド、スタンドオフを、各取り付け穴に独立した購入部品として表示します。スタッドとスタンドオフの頭部は板の材料の中にあるため、表示されません。スタンドオフは止まり穴です。取り付け穴は変わりません。"
+  },
+  "ko": {
+    "ui.hardware_part_other_side": "반대쪽",
+    "ui.hardware_show_part": "부품 표시",
+    "ui.hardware_show_part_hint": "각 장착 구멍에 너트, 스터드 또는 스탠드오프를 별도의 구매 부품으로 표시합니다. 스터드와 스탠드오프의 머리는 판재 재료 안에 있으므로 표시하지 않습니다. 스탠드오프는 막힌 구멍입니다. 장착 구멍은 그대로 유지됩니다."
+  },
+  "vi": {
+    "ui.hardware_part_other_side": "Mặt đối diện",
+    "ui.hardware_show_part": "Hiển thị chi tiết",
+    "ui.hardware_show_part_hint": "Hiển thị đai ốc, bu lông cấy hoặc trụ đỡ thành một chi tiết mua sẵn riêng tại mỗi lỗ lắp. Đầu của bu lông cấy và trụ đỡ nằm trong chính vật liệu tấm nên được bỏ qua. Trụ đỡ có lỗ không thông. Lỗ lắp giữ nguyên."
+  },
+  "zh": {
+    "ui.hardware_part_other_side": "另一侧",
+    "ui.hardware_show_part": "显示零件",
+    "ui.hardware_show_part_hint": "在每个安装孔处将螺母、螺柱或支柱显示为单独的外购件。螺柱和支柱的头部位于板材自身的材料内，因此不显示。支柱为盲孔。安装孔保持不变。"
+  }
+}

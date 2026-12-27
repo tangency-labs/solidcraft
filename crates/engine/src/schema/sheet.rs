@@ -744,7 +744,13 @@ pub struct HardwareParams {
     /// One hole at one sketch point, drilled into the face there, that follows the point.
     #[serde(default)]
     pub single: Option<bool>,
-    /// Sketch points: drill to the other side of the sketch.
+    /// Make a separate purchased part from each mounting-hole record. Default: false.
+    #[serde(default)]
+    pub show_part: Option<bool>,
+    /// Put the part on the opposite side of the picked face. Default: false.
+    #[serde(default)]
+    pub other_side: Option<bool>,
+    /// Sketch points: drill to the other side of the sketch, independently of the part's side.
     #[serde(default)]
     pub flip: Option<bool>,
     /// A point [x, y, z] on the sheet's face, in place of a sketch.
@@ -772,6 +778,10 @@ pub struct HardwareResult {
 /// The hardware recorded on a hole, with the table's numbers it was checked against (mm).
 #[derive(Debug, serde::Serialize, JsonSchema)]
 pub struct HardwareInfo {
+    /// Whether separate purchased parts are requested.
+    pub show_part: bool,
+    /// Whether those parts stand on the opposite side of the picked face.
+    pub other_side: bool,
     pub kind: HardwareKindParam,
     pub thread: String,
     /// A stud's or standoff's length.

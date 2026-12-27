@@ -105,9 +105,19 @@ impl PlacementCell {
 
 type CamCurves = Vec<Vec<Vec3>>;
 
+/// Identity of a purchased insert derived from a sheet's mounting-hole record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardwareBody {
+    pub sheet: String,
+    pub feature: u64,
+    pub copy: u32,
+}
+
 /// A body in the evaluated model.
 #[derive(Clone, Debug)]
 pub struct ModelBody {
+    /// A feature result for display and inspection, never a timeline operand.
+    pub hardware: Option<HardwareBody>,
     /// Physical round-member data, valid only for the exact shape it certifies.
     pub(crate) round_member: Option<Arc<crate::frame_cope::CertifiedMember>>,
     pub name: String,
@@ -614,9 +624,16 @@ impl ModelBody {
         Ok(section)
     }
 
+    /// Purchased classification shared by component parts and derived hardware bodies.
+    pub fn is_purchased(&self, doc: &Document) -> bool {
+        self.hardware.is_some()
+            || doc.components.iter().find(|c| c.id == self.component).is_some_and(|c| c.metadata.bom_type() == crate::assembly::BomType::Purchased)
+    }
+
     /// A newly evaluated body with empty caches; a constructor adds its provenance afterward.
     pub fn new(name: String, body: Body, feature: u64) -> Self {
         ModelBody {
+            hardware: None,
             round_member: None,
             name,
             source_name: None,
@@ -2701,7 +2718,8 @@ impl ModelState {
         let mut out = Vec::new();
         if let Some(names) = self.feature_bodies.get(&feature_id) {
             for b in &self.bodies {
-                if !b.envelope
+                if b.hardware.is_none()
+                    && !b.envelope
                     && names.iter().any(|n| n == &b.name || b.source_name.as_deref() == Some(n.as_str()))
                     && !out.contains(&b.name.as_str())
                 {
@@ -2710,7 +2728,7 @@ impl ModelState {
             }
         }
         for b in &self.bodies {
-            if b.feature == feature_id && !b.envelope && !out.contains(&b.name.as_str()) {
+            if b.feature == feature_id && b.hardware.is_none() && !b.envelope && !out.contains(&b.name.as_str()) {
                 out.push(b.name.as_str());
             }
         }
@@ -5123,6 +5141,8 @@ pub struct FeatureChecksProgress {
 /// Incremental evaluator: holds the state after every feature.
 #[derive(Clone, Debug, Default)]
 pub struct Model {
+    /// Raw final state and its derived inserts. Timeline snapshots always remain raw.
+    hardware_state: Option<(Arc<ModelState>, Arc<ModelState>)>,
     pub results: Vec<FeatureResult>,
     /// Only shows a state another build computed ([`Model::showing`]): never evaluated, never
     /// current, never saved.
@@ -12630,8 +12650,58 @@ impl Model {
         let last = self.evaluated_state();
         match &self.held {
             Some(held) if Arc::ptr_eq(&held.base, &last) => held.shown.clone(),
-            _ => last,
+            _ => self.with_hardware(last),
         }
+    }
+
+    /// `last`, the evaluated state, with the press-in parts shown in its sheets.
+    fn with_hardware(&self, last: Arc<ModelState>) -> Arc<ModelState> {
+        self.hardware_state.as_ref().filter(|(base, _)| Arc::ptr_eq(base, &last)).map(|(_, shown)| shown.clone()).unwrap_or(last)
+    }
+
+    fn show_hardware(&mut self, doc: &Document) {
+        // These findings concern the final sheet, not a cached intermediate hole. Replace
+        // them on each build (including cache adoption), rather than accumulating stale notes.
+        let previous = self.hardware_state.take();
+        for result in &mut self.results {
+            if let Some(warning) = &result.warning {
+                if warning.starts_with("Hardware part: ") {
+                    result.warning = None;
+                } else if let Some((before, _)) = warning.split_once("; Hardware part: ") {
+                    result.warning = Some(before.to_string());
+                }
+            }
+        }
+        let base = self.evaluated_state();
+        if base.surface_sheets.is_empty()
+            || !doc
+                .features
+                .iter()
+                .any(|f| matches!(crate::sheet_hardware::hardware_source(doc, f, 0), crate::sheet_hardware::Source::One(h) if h.show_part))
+        {
+            return;
+        }
+        let mut shown = (*base).clone();
+        let notes = crate::sheet_hardware::add_parts(doc, &mut shown);
+        if let Some((_, previous)) = previous {
+            for body in shown.bodies.iter_mut().filter(|b| b.hardware.is_some()) {
+                if let Some(old) = previous.bodies.iter().find(|old| {
+                    old.name == body.name
+                        && old.hardware == body.hardware
+                        && old.component == body.component
+                        && old.transferred == body.transferred
+                        && old.body.same_content(&body.body)
+                }) {
+                    *body = old.clone();
+                }
+            }
+        }
+        for (id, note) in notes {
+            if let Some(result) = self.results.iter_mut().find(|r| r.id == id) {
+                append_warning(&mut result.warning, format!("Hardware part: {note}"));
+            }
+        }
+        self.hardware_state = Some((base, Arc::new(shown)));
     }
 
     /// The state after the last feature evaluated, without a failed sketch held for its editor.
@@ -12657,7 +12727,7 @@ impl Model {
             return false;
         }
         let Some(solved) = self.failed_sketch_shown(doc, id) else { return false };
-        let mut shown = (*base).clone();
+        let mut shown = (*self.with_hardware(base.clone())).clone();
         shown.sketches.retain(|s| s.feature != id);
         shown.sketches.push(solved);
         self.held = Some(HeldSketch { feature: id, base, shown: Arc::new(shown) });
@@ -13151,6 +13221,7 @@ impl Model {
     pub fn evaluate(&mut self, doc: &Document) {
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
         kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+        self.show_hardware(doc);
         // An import with no result now (its evaluation was stopped or failed, or it is suppressed)
         // keeps what it had for the next one.
         let results = &self.results;
@@ -16491,7 +16562,14 @@ fn note_press_in_hardware(doc: &Document, before: &ModelState, after: &mut Model
         for note in crate::sheet_hardware::findings(old, sk, hardware) {
             append_warning(warning, note);
         }
-        let marks = crate::sheet_hardware::marks(old, sk, f.id, hardware, length);
+        let mut marks = crate::sheet_hardware::marks(old, sk, f.id, hardware, length);
+        let vals = evaluation_values(doc).0;
+        let direction = hole_spots(doc, &vals, before, f).ok().map(|(_, dir, _)| dir);
+        // A feature copy carries its source panel side through exactly the same transform.
+        let copies = own_copies(doc, &vals, before, f).unwrap_or_default();
+        if hardware.show_part {
+            crate::sheet_hardware::place_sides(before, sk, &mut marks, direction, &copies, hardware.other_side);
+        }
         if let Some(sk) = after.surface_sheets.get_mut(i) {
             sk.hardware.extend(marks);
         }
@@ -44112,6 +44190,7 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.plan_mesh = placed.plan_mesh.clone();
     moved.held_plan = placed.held_plan.clone();
     moved.component = b.component;
+    moved.hardware = b.hardware.clone();
     moved.transferred = b.transferred;
     // Moving a body keeps what it is: a closed surface stays a surface (#35999).
     moved.sheet = b.sheet;
@@ -44311,6 +44390,7 @@ fn world_state_placed(
             placed.source_transform = crate::mat_mul(&bm, &b.source_transform).into();
             placed.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(&bm, s)));
             placed.component = comp;
+            placed.hardware = b.hardware.clone();
             placed.transferred = b.transferred;
             // A placed copy is what its definition is: a closed surface stays a surface (#35999).
             placed.sheet = b.sheet;

@@ -3838,7 +3838,7 @@ fn press_in_hardware_dialog_places_the_hardware_where_the_picks_are() {
     let at = |v: &Value| [0, 1, 2].map(|i| v["position"][i].as_f64().unwrap_or(f64::NAN));
     assert!((at(&c[0].1)[0] - 50.0).abs() < 1e-6 && (at(&c[0].1)[1] - 30.0).abs() < 1e-6, "{}", c[0].1);
 
-    if let Kind::Sheet(Sm::Hardware { kind, thread, length }) = &mut d.kind {
+    if let Kind::Sheet(Sm::Hardware { kind, thread, length, .. }) = &mut d.kind {
         (*kind, *thread, *length) = (2, "M4".into(), "8 mm".into());
     }
     let c = apply_commands(&app, &d).unwrap();
@@ -3894,7 +3894,7 @@ fn press_in_hardware_dialog_takes_sketch_points_and_edits_them() {
     app.session.selection = ["a", "b"].iter().map(|id| Sel::SketchPoint { id: format!("{sketch}:{id}") }).collect();
     app.start("sheet.hardware");
     let mut d = app.dialog.clone().unwrap();
-    if let Kind::Sheet(Sm::Hardware { kind, thread, length }) = &mut d.kind {
+    if let Kind::Sheet(Sm::Hardware { kind, thread, length, .. }) = &mut d.kind {
         (*kind, *thread, *length) = (3, "M3".into(), "6 mm".into());
     }
     let c = apply_commands(&app, &d).unwrap();
@@ -3905,7 +3905,7 @@ fn press_in_hardware_dialog_takes_sketch_points_and_edits_them() {
 
     let hole = app.session.doc.features.last().unwrap().id;
     let e = edit_dialog(&app, hole, None).expect("a hardware hole is edited in the Hardware window");
-    assert!(matches!(&e.kind, Kind::Sheet(Sm::Hardware { kind: 3, thread, length }) if thread == "M3" && length == "6 mm"), "{:?}", e.kind);
+    assert!(matches!(&e.kind, Kind::Sheet(Sm::Hardware { kind: 3, thread, length, .. }) if thread == "M3" && length == "6 mm"), "{:?}", e.kind);
     assert_eq!(e.inputs[0].items.len(), 2);
     let c = apply_commands(&app, &e).unwrap();
     assert_eq!((c[0].0.as_str(), c[0].1["command"].as_str()), ("timeline.redefine", Some("sheet.hardware")));
@@ -3973,7 +3973,7 @@ fn press_in_hardware_preview_says_what_the_sheet_cannot_hold() {
     };
     let preview = |place: [f64; 3], kind: usize, thread: &str| {
         let (app, mut d) = hardware_dialog_on(Some(place));
-        if let Kind::Sheet(Sm::Hardware { kind: k, thread: t, length }) = &mut d.kind {
+        if let Kind::Sheet(Sm::Hardware { kind: k, thread: t, length, .. }) = &mut d.kind {
             (*k, *t, *length) = (kind, thread.into(), "8 mm".into());
         }
         let commands = crate::dialogs::preview_commands(&app, &d).expect("the inputs make a command");
@@ -4332,4 +4332,100 @@ fn the_last_stretch_cannot_save_a_junction_relief() {
     edge.finish(false);
     assert!(edge.list[0].relief.is_some());
     assert!(edge.list.last().unwrap().relief.is_none());
+}
+
+/// The part is an explicit choice: false by default, true when ticked. Flipping it writes the
+/// part-side key, and Edit reads both booleans back without turning the mounting hole round.
+#[test]
+fn press_in_hardware_part_choices_round_trip_through_the_command_and_edit() {
+    let (mut app, mut d) = hardware_dialog_on(Some([50.0, 30.0, 2.5]));
+    let c = apply_commands(&app, &d).unwrap();
+    assert!(c[0].1.get("show_part").is_none(), "the default preserves older designs");
+    if let Kind::Sheet(Sm::Hardware { show_part, other_side, .. }) = &mut d.kind {
+        *show_part = true;
+        *other_side = true;
+    }
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["show_part"], true);
+    assert_eq!(c[0].1["other_side"], true);
+    run_all(&mut app, c);
+    let id = app.session.doc.features.last().unwrap().id;
+    let h = the_hardware_of(&app, id);
+    assert!(h.show_part && h.other_side);
+    let e = edit_dialog(&app, id, None).expect("the part choices reopen with the hole");
+    assert!(matches!(&e.kind, Kind::Sheet(Sm::Hardware { show_part: true, other_side: true, .. })));
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["show_part"], true);
+    assert_eq!(c[0].1["params"]["other_side"], true);
+    run_all(&mut app, c);
+    let h = the_hardware_of(&app, id);
+    assert!(h.show_part && h.other_side);
+}
+
+/// There is one part checkbox; the side control exists precisely while that checkbox is ticked.
+#[test]
+fn press_in_hardware_form_shows_the_side_choice_only_with_the_part() {
+    for show in [false, true] {
+        let (mut app, mut dialog) = hardware_dialog_on(Some([50.0, 30.0, 2.5]));
+        if let Kind::Sheet(Sm::Hardware { show_part, .. }) = &mut dialog.kind {
+            *show_part = show;
+        }
+        let ctx = crate::fonts::test_context();
+        let output = crate::test_support::frame(&ctx, egui::RawInput::default(), |ui| {
+            if let Kind::Sheet(k) = &mut dialog.kind {
+                rows(&mut app, ui, k, &mut dialog.inputs, &dialog.extra);
+            }
+        });
+        let texts: Vec<String> = crate::test_support::text_shapes(&output).map(|t| t.galley.text().to_string()).collect();
+        assert!(texts.iter().any(|t| t == "Show the part"), "{texts:?}");
+        assert_eq!(texts.iter().any(|t| t == "Opposite side"), show, "{texts:?}");
+    }
+}
+
+/// A sketch on the lower sheet's top normally drills down into it. `flip: true` instead reaches
+/// the upper 80 x 50 sheet at z=10..12.5. Showing the part on either side must keep that drilling
+/// choice: the upper mounting hole exists and the lower sheet remains untouched. With a 1.5 mm
+/// head, the nut's outermost face is z=8.5 below, or z=14 above, respectively.
+#[test]
+fn press_in_hardware_keeps_sketch_drilling_flip_independent_of_the_part_side() {
+    for other in [false, true] {
+        let (mut app, _) = hardware_dialog_on(None);
+        app.dialog = None;
+        app.run("sketch.create", json!({"name":"UpperOutline","plane":{"origin":[0,0,10],"x_dir":[1,0,0],"y_dir":[0,1,0]}})).unwrap();
+        app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[80,50]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        app.run("sheet.flange", json!({"sketch":"UpperOutline","body_name":"Upper"})).unwrap();
+        app.run("sketch.create", json!({"name":"HolePoint","plane":{"origin":[0,0,2.5],"x_dir":[1,0,0],"y_dir":[0,1,0]}})).unwrap();
+        app.run("sketch.point", json!({"point":[30,20],"id":"site"})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        let sketch = app.session.doc.find_feature("HolePoint").unwrap().id;
+        app.session.selection = vec![Sel::SketchPoint { id: format!("{sketch}:site") }];
+        app.start("sheet.hardware");
+        let mut d = app.dialog.clone().unwrap();
+        d.extra.insert("flip".into(), json!(true));
+        if let Kind::Sheet(Sm::Hardware { show_part, other_side, .. }) = &mut d.kind {
+            *show_part = true;
+            *other_side = other;
+        }
+        let c = apply_commands(&app, &d).unwrap();
+        assert_eq!(c[0].1["flip"], true, "drilling flip is always forwarded");
+        assert_eq!(c[0].1["other_side"], other);
+        run_all(&mut app, c);
+        let id = app.session.doc.features.last().unwrap().id;
+        let state = app.session.model.state();
+        for sheet in &state.surface_sheets {
+            assert_eq!(sheet.hardware_holes().len(), if sheet.body == "Upper" { 1 } else { 0 }, "{}", sheet.body);
+        }
+        let parts: Vec<_> = state.bodies.iter().filter(|b| b.hardware.is_some()).collect();
+        assert_eq!(parts.len(), 1);
+        let bounds = solidcraft_engine::kernel::measure(&parts[0].body).unwrap().bbox;
+        let outside = if other { bounds.max.z } else { bounds.min.z };
+        assert!((outside - if other { 14.0 } else { 8.5 }).abs() < 1e-7, "{bounds:?}");
+        let e = edit_dialog(&app, id, None).unwrap();
+        assert_eq!(e.extra["flip"], true);
+        assert!(matches!(&e.kind, Kind::Sheet(Sm::Hardware { show_part:true, other_side, .. }) if *other_side == other));
+        let c = apply_commands(&app, &e).unwrap();
+        assert_eq!(c[0].1["params"]["flip"], true);
+        assert_eq!(c[0].1["params"]["other_side"], other);
+    }
 }

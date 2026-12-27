@@ -6989,6 +6989,7 @@ fn a_hole_saves_its_press_in_hardware_only_when_set() {
     let FeatureKind::Hole { hardware: Some(h), .. } = &kind else { panic!("hardware lost") };
     assert_eq!((h.kind, h.thread.as_str(), h.part.as_str()), (crate::hardware_catalog::HardwareKind::FlushNut, "M4", "flush-nut.m4"));
     assert!(h.length.is_none());
+    assert!(!h.show_part && !h.other_side, "an old record requests no part or side change");
     // Saved as it was read: the hardware object is the same, and has no length key when it has none.
     assert_eq!(serde_json::to_value(&kind).unwrap()["hardware"], with["hardware"]);
 
@@ -6996,6 +6997,22 @@ fn a_hole_saves_its_press_in_hardware_only_when_set() {
     with["hardware"] = serde_json::json!({"kind": "stud", "thread": "M3", "length": "pin_len", "part": "stud.m3"});
     let kind: FeatureKind = serde_json::from_value(with).unwrap();
     assert!(kind.inputs().iter().any(|(label, e, _)| *label == "Hardware length" && e == "pin_len"), "{:?}", kind.inputs());
+}
+
+/// Optional hardware fields round-trip only when set. False is omitted, keeping old records
+/// byte-for-byte at the value level; a picked side has exactly two states, no through variant.
+#[test]
+fn a_hardware_part_and_side_are_optional_saved_choices() {
+    let old = serde_json::json!({"kind":"nut", "thread":"M3", "part":"nut.m3"});
+    let mut hardware: crate::Hardware = serde_json::from_value(old.clone()).unwrap();
+    assert!(!hardware.show_part && !hardware.other_side);
+    assert_eq!(serde_json::to_value(&hardware).unwrap(), old);
+    hardware.show_part = true;
+    hardware.other_side = true;
+    let saved = serde_json::to_value(&hardware).unwrap();
+    assert_eq!(saved["show_part"], true);
+    assert_eq!(saved["other_side"], true);
+    assert_eq!(serde_json::from_value::<crate::Hardware>(saved).unwrap(), hardware);
 }
 
 fn mat_close(a: &Mat, b: &Mat, tol: f64) -> bool {

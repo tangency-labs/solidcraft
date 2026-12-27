@@ -2137,12 +2137,18 @@ fn a_press_in_hardware_hole_is_noted_beside_it_on_its_own_layer() {
 /// The file for a shop (#17752): a sheet with press-in hardware, exported with the default options,
 /// gives what the same sheet gives with plain holes of the hardware's size and nothing else: the
 /// same layers and entities, the mounting holes as circles, no HARDWARE layer and no note texts.
-/// The hardware is only a property of the hole, so the sheet's STEP is the same too.
+/// Showing its purchased parts keeps the sheet's STEP the same too.
 #[test]
 fn a_sheet_with_press_in_hardware_exports_only_the_sheet_and_its_holes() {
     let mut with = plate_with(&[]);
-    run(&mut with, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [30, 30, 2.5]}));
-    run(&mut with, "sheet.hardware", json!({"kind": "stud", "thread": "M4", "length": "10 mm", "position": [70, 30, 2.5]}));
+    run(&mut with, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [30, 30, 2.5], "show_part": true}));
+    run(&mut with, "sheet.hardware", json!({"kind": "stud", "thread": "M4", "length": "10 mm", "position": [70, 30, 2.5], "show_part": true}));
+    // One sheet and one body per mounting hole: 1 + 2 = 3, with no extra shop contours.
+    assert_eq!(with.model.state().bodies.len(), 3);
+    let mut hidden = plate_with(&[]);
+    run(&mut hidden, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [30, 30, 2.5]}));
+    run(&mut hidden, "sheet.hardware", json!({"kind": "stud", "thread": "M4", "length": "10 mm", "position": [70, 30, 2.5]}));
+    assert_eq!(hidden.model.state().bodies.len(), 1);
     let listed = run(&mut with, "sheet.flat_pattern", json!({}))["hardware"].as_array().cloned().unwrap_or_default();
     let diameters: Vec<f64> = listed.iter().filter_map(|h| h["hole_diameter"].as_f64()).collect();
     assert_eq!(diameters.len(), 2, "{listed:?}");
@@ -2156,24 +2162,88 @@ fn a_sheet_with_press_in_hardware_exports_only_the_sheet_and_its_holes() {
     let (a, b) = (entities(&dxf), entities(&plain));
     let shapes = |es: &[Entity]| es.iter().map(|e| (e.0.clone(), e.1.clone(), e.2.clone())).collect::<Vec<_>>();
     assert_eq!(shapes(&a), shapes(&b));
+    assert_eq!(shapes(&a), shapes(&entities(&export(&mut hidden, json!({})))));
     assert_eq!(count(&a, "CIRCLE"), 2, "the mounting holes are plain circles");
     assert!(a.iter().all(|e| e.0 != "TEXT"), "no note texts");
     assert!(!dxf.contains("nut") && !dxf.contains("stud") && !dxf.contains("HARDWARE"));
-    // STEP: the bodies are all it writes, and the hardware is not a body or a part of one. Its data
-    // section (the header holds the time) is the same as the plain sheet's.
-    let step = |s: &mut Session, name: &str| {
+    // STEP: the two generated parts are omitted. Its data section (the header holds the time)
+    // is the same with bodies shown, hidden, or with plain mounting holes.
+    let step = |s: &mut Session, name: &str, command: &str, mut options: Value, omitted: usize| {
         // The same file name in a folder of its own: the STEP product is named after the file.
         let dir = std::env::temp_dir().join(format!("solidcraft-pih-{}-{name}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("sheet.step");
-        run(s, "file.export_step", json!({"path": path.to_string_lossy()}));
+        options["path"] = json!(path.to_string_lossy());
+        let reply = run(s, command, options);
+        assert_eq!(reply["hardware_bodies_omitted"], json!(omitted), "{reply}");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         text.split_once("DATA;").map(|(_, data)| data.to_string()).unwrap_or(text)
     };
-    let (with_step, plain_step) = (step(&mut with, "with"), step(&mut without, "plain"));
+    let (with_step, plain_step) =
+        (step(&mut with, "with", "file.export_step", json!({}), 2), step(&mut without, "plain", "file.export_step", json!({}), 0));
     assert!(!with_step.is_empty());
     assert_eq!(with_step, plain_step);
+    assert_eq!(with_step, step(&mut hidden, "hidden", "file.export_step", json!({}), 0));
+    // The generic export and each built-in STEP presentation use the same exclusion rule.
+    for (command, options) in [
+        ("file.export", json!({})),
+        ("file.export_step", json!({"structure": "products"})),
+        ("file.export_step", json!({"persistent_face_names": true})),
+        ("file.export_step", json!({"pmi": true})),
+        ("file.export_step", json!({"bodies": [with.model.state().surface_sheets[0].body.clone()]})),
+    ] {
+        assert_eq!(step(&mut with, "on", command, options.clone(), 2), step(&mut hidden, "off", command, options, 0), "{command}");
+    }
+}
+
+/// With no body selection a two-placement assembly exports two holed sheets and omits two
+/// nuts. Each sheet's volume is 100*60*2.5 - pi*(4.25/2)^2*2.5; its one nut adds nothing.
+#[test]
+fn a_sheet_assembly_and_exports_on_save_leave_out_press_in_parts() {
+    let assembly = |show_part| {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Bracket"}));
+        let mut s = plate_in(s, &[]);
+        run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [31, 27, 2.5], "show_part": show_part}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": "Bracket", "translate": [0, 90, 0]}));
+        s
+    };
+    let mut shown = assembly(true);
+    let mut hidden = assembly(false);
+    let folder = tempfile::tempdir().unwrap();
+    let data = |s: &mut Session, command: &str, label: &str, omitted: usize| {
+        let path = folder.path().join(label).join("sheet.step");
+        let reply = run(s, command, json!({"path": path}));
+        assert_eq!(reply["hardware_bodies_omitted"], json!(omitted), "{reply}");
+        let mut read = Session::default();
+        run(&mut read, "file.insert_step", json!({"path": path, "up": "z", "link": false}));
+        let world = read.world_state().unwrap();
+        assert_eq!(world.bodies.len(), 2, "only the two sheet placements");
+        let expected = 100.0 * 60.0 * 2.5 - PI * 2.125 * 2.125 * 2.5;
+        for body in &world.bodies {
+            let volume = solidcraft_kernel::measure_mass(&body.body).unwrap().volume;
+            assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        text.split_once("DATA;").unwrap().1.to_owned()
+    };
+    for command in ["file.export_step", "file.export"] {
+        assert_eq!(data(&mut shown, command, "on", 2), data(&mut hidden, command, "off", 0));
+    }
+    let save = |s: &mut Session, label: &str, omitted: u64| {
+        let into = folder.path().join(label);
+        std::fs::create_dir_all(&into).unwrap();
+        let path = into.join("sheet.sc");
+        let reply = run(s, "file.save_as", json!({"path": path, "also_export": ["step"], "cache": false}));
+        let exported = &reply["also_exported"][0];
+        assert!(exported.get("error").is_none(), "{reply}");
+        assert_eq!(exported["hardware_bodies_omitted"].as_u64().unwrap_or(0), omitted, "{reply}");
+        let text = std::fs::read_to_string(path.with_extension("step")).unwrap();
+        text.split_once("DATA;").unwrap().1.to_owned()
+    };
+    assert_eq!(save(&mut shown, "save-on", 2), save(&mut hidden, "save-off", 0));
 }
 
 // FR-13: the relief a segment asks for at the junction after it (`segments[].relief`). The sheet's

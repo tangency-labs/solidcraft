@@ -87,7 +87,21 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<PerforateParams>(), &keys(&["body", "cut", "diameter", "margin", "pattern", "pitch", "profiles", "sketch"]));
     assert_keys(
         input_schema_for::<HardwareParams>(),
-        &keys(&["diameter", "direction", "flip", "kind", "length", "points", "position", "single", "sketch", "targets", "thread"]),
+        &keys(&[
+            "diameter",
+            "direction",
+            "flip",
+            "kind",
+            "length",
+            "other_side",
+            "points",
+            "position",
+            "show_part",
+            "single",
+            "sketch",
+            "targets",
+            "thread",
+        ]),
     );
     assert_keys(input_schema_for::<HemParams>(), &keys(&["body", "edges", "flip", "gap", "length"]));
     assert_keys(
@@ -1263,13 +1277,22 @@ fn hardware_replies_match_the_output_schema() {
     let schema = output_schema_for::<HardwareResult>();
     let schema = schema.as_value();
     let mut s = sheet();
-    let r = quiet(&mut s, "sheet.hardware", json!({"kind": "stud", "thread": "M4", "length": "10 mm", "position": [50, 30, 2.5]}));
+    let r = quiet(
+        &mut s,
+        "sheet.hardware",
+        json!({"kind": "stud", "thread": "M4", "length": "10 mm", "position": [50, 30, 2.5], "show_part": true, "other_side": true}),
+    );
     assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
     assert_eq!((&r["hardware"]["kind"], &r["hardware"]["part"], &r["hardware"]["length"]), (&json!("stud"), &json!("stud.m4"), &json!(10.0)), "{r}");
+    // The two explicit choices are echoed unchanged; an absent option below is false.
+    assert_eq!(r["hardware"]["show_part"], true);
+    assert_eq!(r["hardware"]["other_side"], true);
     // A nut has no length: the key is null, and the feature's own keys are there too.
     let r = quiet(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [20, 30, 2.5]}));
     assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
     assert_eq!(r["hardware"]["length"], Value::Null);
+    assert_eq!(r["hardware"]["show_part"], false);
+    assert_eq!(r["hardware"]["other_side"], false);
     assert!(r["feature"].is_u64() && r["bodies"].is_array(), "{r}");
     // The flat pattern lists both, and its reply still matches its own schema.
     let schema = output_schema_for::<FlatPatternResult>();

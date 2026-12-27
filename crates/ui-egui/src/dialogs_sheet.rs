@@ -570,6 +570,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 kind: usize,
                 thread: String,
                 length: String,
+                show_part: bool,
+                other_side: bool,
             },
             /// The flat pattern of the picked (or last) sheet body.
             FlatPattern {
@@ -726,7 +728,13 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             )
         }
         "sheet.hardware" => (
-            Sm::Hardware { kind: 0, thread: "M3".into(), length: crate::dialogs::length_default(&app.session, "10") },
+            Sm::Hardware {
+                kind: 0,
+                thread: "M3".into(),
+                length: crate::dialogs::length_default(&app.session, "10"),
+                show_part: false,
+                other_side: false,
+            },
             vec![SelInput::new("ui.hardware_place", HOLE_FACES, true)],
         ),
         "sheet.flat_pattern" => (
@@ -1616,7 +1624,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
             );
             stays_row(host, inputs, stays, "sm_jog_stays", "sm_jog_swap");
         }
-        Sm::Hardware { kind, thread, length } => {
+        Sm::Hardware { kind, thread, length, show_part, other_side } => {
             render(host, [Field::choice("sm_hardware_kind", "Type", kind, &HARDWARE_LABELS)]);
             let which = HARDWARE_KINDS.get(*kind).copied().unwrap_or(HardwareKind::Nut);
             // The sizes the table has for the kind: a thread it lacks falls back to the first.
@@ -1639,6 +1647,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                     .into_iter()
                     .chain(limits.as_deref().map(|text| Field::hint("sm_hardware_limits", text))),
             );
+            render(host, [Field::toggle("sm_hardware_show_part", "ui.hardware_show_part", show_part).with_help(tr!("ui.hardware_show_part_hint"))]);
+            if *show_part {
+                render(host, [Field::toggle("sm_hardware_other_side", "ui.hardware_part_other_side", other_side)]);
+            }
             // What the sheet cannot hold is said as it is previewed: a sheet too thin is refused (the
             // preview's error, shown with the dialog's), a centre too near an edge or a bend warns.
             if let Some(warning) = app.preview.warning.as_deref() {
@@ -2368,9 +2380,11 @@ fn hardware_commands(
     kind: usize,
     thread: &str,
     length: &str,
+    part: (bool, bool),
     inputs: &[SelInput],
     extra: &Map<String, Value>,
 ) -> Result<Vec<(String, Value)>, String> {
+    let (show_part, other_side) = part;
     let which = HARDWARE_KINDS.get(kind).copied().unwrap_or(HardwareKind::Nut);
     let mut base = json!({"kind": which.name(), "thread": thread});
     if which.has_length() {
@@ -2378,6 +2392,10 @@ fn hardware_commands(
             return Err(format!("a {} needs its length", which.name()));
         }
         base["length"] = json!(length);
+    }
+    if show_part {
+        base["show_part"] = json!(true);
+        base["other_side"] = json!(other_side);
     }
     let size_now = format!("{}:{thread}", which.name());
     for (key, value) in extra {
@@ -2786,7 +2804,9 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             ("sheet.manage_rules", p)
         }
         Sm::FlatPattern { .. } | Sm::ExportDxf { .. } => return Ok(Vec::new()),
-        Sm::Hardware { kind, thread, length } => return hardware_commands(app, *kind, thread, length, inputs, extra),
+        Sm::Hardware { kind, thread, length, show_part, other_side } => {
+            return hardware_commands(app, *kind, thread, length, (*show_part, *other_side), inputs, extra);
+        }
     };
     k.fill_simple_params(&mut p);
     if let Value::Object(m) = &mut p {
@@ -3029,7 +3049,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         FeatureKind::Hole { hardware: Some(h), position, direction, diameter, points, .. } => {
             let which = HARDWARE_KINDS.iter().position(|k| *k == h.kind).unwrap_or(0);
             let length = h.length.as_ref().map_or_else(|| crate::dialogs::length_default(s, "10"), |e| e.to_string());
-            let k = Sm::Hardware { kind: which, thread: h.thread.clone(), length };
+            let k = Sm::Hardware { kind: which, thread: h.thread.clone(), length, show_part: h.show_part, other_side: h.other_side };
             // A hole that is not the table's size keeps its own.
             // It is that size's alone (`diameter_for`): the window has no diameter field, so a kind or
             // thread chosen afterwards takes the table's again.

@@ -2069,6 +2069,18 @@ fn press_in_hardware_cuts_its_mounting_hole_and_records_the_hardware() {
     assert_eq!(flat_circles(&mut s).len(), 1);
 }
 
+/// #41109: an M2 nut takes the hole two makers print for it, 4.25 mm.
+#[test]
+fn an_m2_nut_cuts_its_mounting_hole() {
+    let mut s = plate();
+    let v0 = exact_volume(&s);
+    let reply = run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M2", "position": [50, 30, T]}));
+    assert_eq!(reply["hardware"]["part"], "nut.m2");
+    assert_eq!(warning(&reply), "", "a centre 30 mm from every edge");
+    let want = v0 - PI * 2.125 * 2.125 * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+}
+
 /// #9015: in an inch design, a stud's length `1 - w` (`w` 0.2 in) is saved as 0.8 in (20.32 mm),
 /// what the command answered, and not as 1 mm less 5.08 mm.
 #[test]
@@ -2125,11 +2137,58 @@ fn a_stud_saved_by_0_62_with_a_length_beside_a_parameter_says_it_came_out_differ
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
         assert!(matches!(lengths(&s).as_slice(), [Some(l)] if (l - 0.492).abs() < 1e-9), "{file:?} shown as saved: {:?}", lengths(&s));
+        // The released file has no show_part option: its one sheet remains its only body.
+        assert_eq!(s.model.state().bodies.len(), 1);
+        assert!(s.model.state().bodies.iter().all(|b| b.hardware.is_none()));
         let said = s.settle_recheck(true).join(" ");
         assert!(said.contains("press-in hardware (Hole1) came out differently"), "{file:?}: {said}");
         assert!(said.contains("length 0.492 mm saved, 24.892 mm rebuilt"), "{file:?}: {said}");
         assert!(matches!(lengths(&s).as_slice(), [Some(l)] if (l - 24.892).abs() < 1e-9), "{file:?} rebuilt: {:?}", lengths(&s));
         assert_eq!(s.doc.features.len(), 3, "{file:?}: the plate is the same shape, nothing is kept as saved");
+        assert_eq!(s.model.state().bodies.len(), 1);
+        assert!(s.model.state().bodies.iter().all(|b| b.hardware.is_none()));
+        let json = s.doc.to_json();
+        assert!(!json.contains("show_part"), "an absent option stays absent on saving");
+    }
+}
+
+/// A cached design keeps its purchased result and its cosmetic thread without storing either
+/// as a timeline operand. An M5 stud of L=11 on t=2 has volume pi*(5/2)^2*11 = 68.75*pi mm³;
+/// its cosmetic thread covers the 11-2 = 9 mm outside the sheet and removes no volume.
+#[test]
+fn press_in_parts_and_their_threads_return_from_a_cached_design() {
+    let mut source = plate();
+    run(
+        &mut source,
+        "sheet.hardware",
+        json!({
+            "kind": "stud", "thread": "M5", "length": "11 mm", "position": [37, 29, T], "show_part": true, "other_side": true
+        }),
+    );
+    let source_side = source.model.state().surface_sheets[0].hardware_holes()[0].top;
+    let saved = source.model.saved(&source.doc).unwrap();
+    let doc = solidcraft_doc::Document::from_json(&source.doc.to_json()).unwrap();
+    let mut reopened = Session::new(doc);
+    reopened.model = solidcraft_doc::Model::adopt(&reopened.doc, &saved).unwrap();
+    assert_eq!(reopened.model.last_recomputed, 0, "the cache is adopted, not evaluated again");
+    for session in [&source, &reopened] {
+        let state = session.model.state();
+        assert_eq!(state.bodies.len(), 2, "one sheet plus one purchased stud");
+        let parts = state.bodies.iter().filter(|body| body.hardware.is_some()).collect::<Vec<_>>();
+        assert_eq!(parts.len(), 1);
+        let part = parts[0];
+        assert!(part.is_purchased(&session.doc));
+        let volume = solidcraft_kernel::measure_mass(&part.body).unwrap().volume;
+        assert!((volume - 68.75 * PI).abs() < 1e-6, "{volume}");
+        let threads = state.threads.iter().filter(|thread| thread.body == part.name).collect::<Vec<_>>();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].designation, "M5");
+        assert!(!threads[0].internal);
+        assert!((threads[0].end - threads[0].start - 9.0).abs() < 1e-9);
+        let hardware = state.surface_sheets[0].hardware_holes();
+        assert_eq!(hardware[0].top, source_side, "the recorded material side survives reopening");
+        // Flipped M5 stud: radius 2.5, starts on far face z=2 and projects 11-2=9 below z=0.
+        press_in_bounds(part, [34.5, 26.5, -9.0], [39.5, 31.5, 2.0]);
     }
 }
 
@@ -2167,6 +2226,7 @@ fn press_in_hardware_refuses_what_the_table_or_the_sheet_cannot_hold() {
     };
     assert!(p(json!({"kind": "nut", "thread": "M7"})).contains("the table has no nut in `M7`"));
     assert!(p(json!({"kind": "standoff", "thread": "M6", "length": "8 mm"})).contains("its sizes are M3, M4, M5"));
+    assert!(p(json!({"kind": "flush_nut", "thread": "M2"})).contains("its sizes are M2.5, M3, M4, M5, M6"));
     assert!(p(json!({"kind": "nut", "thread": "1/4-20 UNC"})).contains("the table has no nut"));
     assert!(p(json!({"kind": "nut", "thread": "M3", "diameter": "4.5 mm"})).contains("an M3 nut takes a hole of 4.25 to 4.33 mm"));
     assert!(
@@ -2338,10 +2398,11 @@ fn a_hardware_hole_inside_a_wide_bend_zone_warns() {
     let (y0, y1) = (zone[2].as_f64().unwrap_or(f64::NAN), zone[3].as_f64().unwrap_or(f64::NAN));
     let middle = (y0 + y1) / 2.0;
     assert!((y1 - y0) / 2.0 > 4.8 + 1.0, "the zone's middle is farther than the minimum from both sides: {zone}");
-    let reply = run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [50, middle, T]}));
+    let reply = run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [50, middle, T], "show_part": true}));
     let w = warning(&reply);
     assert!(w.contains("is in a bend") && w.contains("an M3 nut needs its centre 4.8 mm from where a bend starts"), "{w}");
     assert!(!w.contains("mm from a bend"), "{w}");
+    assert!(press_in_bodies(&s).is_empty(), "a mounting hole in a bend has no part");
     // Clear of the zone by more than the minimum: none.
     let far = run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [50, y1 + 12.0, T]}));
     assert_eq!(warning(&far), "");
@@ -2412,6 +2473,306 @@ fn a_mirrored_sheet_copy_keeps_its_hardware() {
     }
     let dxf = run(&mut s, "sheet.export_dxf", json!({"body": copy, "hardware_notes": true}))["dxf"].as_str().unwrap_or("").to_string();
     assert!(dxf.contains("M3 nut") && dxf.contains("M4 stud 10 mm"), "the copy's DXF names its hardware");
+}
+
+fn press_in_bodies(s: &Session) -> Vec<solidcraft_doc::ModelBody> {
+    s.model.state().bodies.iter().filter(|body| body.hardware.is_some()).cloned().collect()
+}
+
+fn press_in_bounds(body: &solidcraft_doc::ModelBody, min: [f64; 3], max: [f64; 3]) {
+    let bounds = body.body.exact_bounds().unwrap();
+    let actual = [bounds.min.x, bounds.min.y, bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z];
+    for (got, want) in actual.into_iter().zip(min.into_iter().chain(max)) {
+        assert!((got - want).abs() < 1e-7, "{}: {got} vs {want}", body.name);
+    }
+}
+
+/// A 2 mm sheet has top z=2 and bottom z=0. A nut stands 1.5 mm beyond the selected face
+/// with 1.38 mm of shank inside; a flush nut is 1.5 mm inside. A stud or standoff of L=9
+/// starts at the far face and ends 7 mm outside the picked face. Flipping exchanges faces.
+#[test]
+fn press_in_parts_have_exact_volumes_and_places_on_either_sheet_face() {
+    for flip in [false, true] {
+        for (kind, radius, z0, z1, volume) in [
+            (
+                "nut",
+                6.35 / 2.0,
+                if flip { -1.5 } else { 0.62 },
+                if flip { 1.38 } else { 3.5 },
+                // Two annuli: pi/4 [(E² - d²) T + (C² - d²) shank]. No modelled thread.
+                PI / 4.0 * ((6.35 * 6.35 - 9.0) * 1.5 + (4.2 * 4.2 - 9.0) * 1.38),
+            ),
+            (
+                "flush_nut",
+                4.35 / 2.0,
+                if flip { 0.0 } else { 0.5 },
+                if flip { 1.5 } else { 2.0 },
+                // One annulus, C=4.35, bore d=3, length 1.50: pi/4 (C² - d²) length.
+                PI / 4.0 * (4.35 * 4.35 - 9.0) * 1.5,
+            ),
+            (
+                "stud",
+                1.5,
+                if flip { -7.0 } else { 0.0 },
+                if flip { 2.0 } else { 9.0 },
+                // A solid pin: pi/4 d² L. Its embedded head is sheet material, not another body.
+                PI / 4.0 * 9.0 * 9.0,
+            ),
+            (
+                "standoff",
+                4.19 / 2.0,
+                if flip { -7.0 } else { 0.0 },
+                if flip { 2.0 } else { 9.0 },
+                // C=4.19, L=9; the next shorter listed length is 8, so its blind bore is 4 deep.
+                PI / 4.0 * (4.19 * 4.19 * 9.0 - 9.0 * 4.0),
+            ),
+        ] {
+            let mut s = plate();
+            let mut params = json!({"kind": kind, "thread": "M3", "position": [37, 23, T], "show_part": true, "other_side": flip});
+            if kind == "stud" || kind == "standoff" {
+                params["length"] = json!("9 mm");
+            }
+            run(&mut s, "sheet.hardware", params);
+            let parts = press_in_bodies(&s);
+            assert_eq!(parts.len(), 1, "{kind}, flip={flip}");
+            let part = &parts[0];
+            let from = part.hardware.as_ref().unwrap();
+            assert_eq!(part.name, format!("{} {} {}", from.sheet, kind.replace('_', " "), from.feature), "named after what it is");
+            assert!(part.is_purchased(&s.doc));
+            let measured = solidcraft_kernel::measure_mass(&part.body).unwrap().volume;
+            assert!((measured - volume).abs() < 1e-7 * volume, "{kind}, flip={flip}: {measured} vs {volume}");
+            press_in_bounds(part, [37.0 - radius, 23.0 - radius, z0], [37.0 + radius, 23.0 + radius, z1]);
+            // C is at most the mounting hole's diameter, and a head exists only outside the sheet:
+            // their exact common solid is empty, including for the stud's coincident hole wall.
+            let sheet = s.model.state().bodies.iter().find(|body| body.name == "Plate").unwrap().body.clone();
+            assert!(solidcraft_kernel::boolean(&sheet, &part.body, solidcraft_kernel::BoolOp::Intersect).unwrap().is_none());
+            assert_eq!(s.model.state().threads.len(), 1, "each simple part has its cosmetic thread");
+        }
+    }
+}
+
+/// The flange's outside face is y=0, material runs to y=2. A nut picked at (47,0,12) has
+/// its head at y=-1.5..0 and shank at y=0..1.38. Unfold carries it to a flat panel; refold
+/// returns it to those same coordinates without changing either annulus's volume.
+#[test]
+fn a_press_in_nut_follows_a_folded_flange_through_unfold_and_refold() {
+    let mut s = plate();
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+    run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [47, 0, 12], "show_part": true}));
+    let want = PI / 4.0 * ((6.35 * 6.35 - 9.0) * 1.5 + (4.2 * 4.2 - 9.0) * 1.38);
+    let check = |s: &Session| {
+        let bodies = press_in_bodies(s);
+        assert_eq!(bodies.len(), 1);
+        assert!((solidcraft_kernel::measure_mass(&bodies[0].body).unwrap().volume - want).abs() < 1e-7 * want);
+        press_in_bounds(&bodies[0], [47.0 - 3.175, -1.5, 12.0 - 3.175], [47.0 + 3.175, 1.38, 12.0 + 3.175]);
+    };
+    check(&s);
+    run(&mut s, "sheet.unfold", json!({}));
+    let unfolded = press_in_bodies(&s);
+    assert_eq!(unfolded.len(), 1);
+    assert!((solidcraft_kernel::measure_mass(&unfolded[0].body).unwrap().volume - want).abs() < 1e-7 * want);
+    let bounds = unfolded[0].body.exact_bounds().unwrap();
+    assert!((bounds.max.z - bounds.min.z - 2.88).abs() < 1e-7, "1.5 mm head plus 1.38 mm shank along the flat normal");
+    run(&mut s, "sheet.refold", json!({}));
+    check(&s);
+}
+
+/// Redefining an M3 stud at (31,24) with L=9 as M4 at (63,35), L=11, changes its radius
+/// from 1.5 to 2 and free end from z=9 to z=11; its volumes are pi/4 times d² L.
+#[test]
+fn a_press_in_part_changes_with_its_hole_thread_and_length() {
+    let mut s = plate();
+    let id = run(
+        &mut s,
+        "sheet.hardware",
+        json!({"kind": "stud", "thread": "M3", "position": [31, 24, T], "length": "9 mm", "show_part": true}),
+    )["feature"]
+        .clone();
+    let first = press_in_bodies(&s);
+    assert_eq!(first.len(), 1);
+    let original = PI / 4.0 * 9.0 * 9.0;
+    assert!((solidcraft_kernel::measure_mass(&first[0].body).unwrap().volume - original).abs() < 1e-7 * original);
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": id, "command": "sheet.hardware", "params": {
+            "kind": "stud", "thread": "M4", "position": [63, 35, T], "length": "11 mm", "show_part": true
+        }}),
+    );
+    let changed = press_in_bodies(&s);
+    assert_eq!(changed.len(), 1);
+    let want = PI / 4.0 * 16.0 * 11.0;
+    assert!((solidcraft_kernel::measure_mass(&changed[0].body).unwrap().volume - want).abs() < 1e-7 * want);
+    press_in_bounds(&changed[0], [61.0, 33.0, 0.0], [65.0, 37.0, 11.0]);
+    run(&mut s, "edit.undo", json!({}));
+    let restored = press_in_bodies(&s);
+    assert_eq!(restored.len(), 1);
+    press_in_bounds(&restored[0], [29.5, 22.5, 0.0], [32.5, 25.5, 9.0]);
+}
+
+/// A nut picked on the bottom face stays at z=0 as the gauge changes. Its longest code is
+/// 1.38 at t=2; at t=1.1 only the 1.0 code fits, so its shank ends at z=.97 instead.
+#[test]
+fn a_press_in_nut_changes_its_shank_when_the_gauge_changes() {
+    let mut s = session();
+    rule(&mut s, "Gauge", T, 0.44, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Web"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Web"}));
+    run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [43, 27, 0], "direction": [0, 0, 1], "show_part": true}));
+    let bodies = press_in_bodies(&s);
+    assert_eq!(bodies.len(), 1);
+    press_in_bounds(&bodies[0], [43.0 - 3.175, 27.0 - 3.175, -1.5], [43.0 + 3.175, 27.0 + 3.175, 1.38]);
+    rule(&mut s, "Gauge", 1.1, 0.44, 2.0, 0.5);
+    let bodies = press_in_bodies(&s);
+    assert_eq!(bodies.len(), 1);
+    press_in_bounds(&bodies[0], [43.0 - 3.175, 27.0 - 3.175, -1.5], [43.0 + 3.175, 27.0 + 3.175, 0.97]);
+    let want = PI / 4.0 * ((6.35 * 6.35 - 9.0) * 1.5 + (4.2 * 4.2 - 9.0) * 0.97);
+    assert!((solidcraft_kernel::measure_mass(&bodies[0].body).unwrap().volume - want).abs() < 1e-7 * want);
+}
+
+/// Pattern copies advance the hole's x by 23; a feature mirror about y=30 changes y=22 to
+/// 38. A sheet-body mirror in YZ changes x=20 to -20. In XY it changes z to -z: the copied
+/// nut then stands below the reflected sheet, with z bounds -3.5..-.62.
+#[test]
+fn press_in_parts_follow_patterns_feature_mirrors_and_mirrored_sheet_bodies() {
+    for mode in ["pattern", "feature", "body", "turnover"] {
+        let mut s = plate();
+        run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [20, 22, T], "show_part": true, "name": "Nut"}));
+        let centres = match mode {
+            "pattern" => {
+                run(&mut s, "solid.pattern.rectangular", json!({"features": ["Nut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 23}));
+                vec![(20.0, 22.0, 0.62, 3.5), (43.0, 22.0, 0.62, 3.5), (66.0, 22.0, 0.62, 3.5)]
+            }
+            "feature" => {
+                run(&mut s, "solid.mirror", json!({"features": ["Nut"], "plane": {"origin": [0, 30, 0], "normal": [0, 1, 0]}}));
+                vec![(20.0, 22.0, 0.62, 3.5), (20.0, 38.0, 0.62, 3.5)]
+            }
+            "body" => {
+                run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "YZ"}));
+                vec![(20.0, 22.0, 0.62, 3.5), (-20.0, 22.0, 0.62, 3.5)]
+            }
+            _ => {
+                run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "XY"}));
+                vec![(20.0, 22.0, 0.62, 3.5), (20.0, 22.0, -3.5, -0.62)]
+            }
+        };
+        let bodies = press_in_bodies(&s);
+        assert_eq!(bodies.len(), centres.len(), "{mode}");
+        for (x, y, z0, z1) in centres {
+            let found = bodies.iter().find(|body| {
+                let bounds = body.body.exact_bounds().unwrap();
+                ((bounds.min.x + bounds.max.x) / 2.0 - x).abs() < 1e-7
+                    && ((bounds.min.y + bounds.max.y) / 2.0 - y).abs() < 1e-7
+                    && (bounds.min.z - z0).abs() < 1e-7
+            });
+            press_in_bounds(found.unwrap(), [x - 3.175, y - 3.175, z0], [x + 3.175, y + 3.175, z1]);
+        }
+    }
+}
+
+/// One mounting record yields one purchased body. Suppression/deletion remove that record;
+/// Undo restores exactly one. A later 10 mm square cut removes the 4.25 mm mounting hole, so
+/// its body goes too even though the hardware feature remains in the timeline.
+#[test]
+fn a_press_in_part_disappears_with_its_hole_and_returns_on_undo() {
+    for command in ["timeline.suppress", "timeline.delete"] {
+        let mut s = plate();
+        let id = run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [41, 26, T], "show_part": true}))["feature"].clone();
+        assert_eq!(press_in_bodies(&s).len(), 1);
+        run(&mut s, command, json!({"feature": id}));
+        assert!(press_in_bodies(&s).is_empty(), "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(press_in_bodies(&s).len(), 1, "Undo {command}");
+        run(&mut s, "solid.box", json!({"corner": [36, 21, -1], "length": 10, "width": 10, "height": 4, "operation": "cut"}));
+        assert!(press_in_bodies(&s).is_empty(), "a cut-away mounting hole leaves no purchased body");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(press_in_bodies(&s).len(), 1);
+    }
+}
+
+/// A placement rotates 90 degrees about X and translates (130,7,11): (x,y,z) becomes
+/// (x+130,7-z,y+11). Thus the nut's .62..3.5 z extent becomes 3.5..6.38 along world y,
+/// and its y=23 +/- 3.175 becomes world z=34 +/- 3.175. Its volume is unchanged.
+#[test]
+fn a_press_in_part_follows_a_turned_assembly_placement() {
+    let mut s = session();
+    let component = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}))["component"].clone();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": T, "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, T]}));
+    run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [37, 23, T], "show_part": true}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": component}))["occurrence"].clone();
+    run(&mut s, "occurrence.move", json!({"occurrence": copy, "matrix": [1, 0, 0, 130, 0, 0, -1, 7, 0, 1, 0, 11]}));
+    let world = s.world_state().unwrap();
+    let parts: Vec<_> = world.bodies.iter().filter(|body| body.hardware.is_some()).collect();
+    assert_eq!(parts.len(), 2);
+    let original = parts.iter().find(|body| body.body.exact_bounds().unwrap().max.x < 100.0).unwrap();
+    press_in_bounds(original, [33.825, 19.825, 0.62], [40.175, 26.175, 3.5]);
+    let turned = parts.iter().find(|body| body.body.exact_bounds().unwrap().min.x > 100.0).unwrap();
+    press_in_bounds(turned, [163.825, 3.5, 30.825], [170.175, 6.38, 37.175]);
+    let want = PI / 4.0 * ((6.35 * 6.35 - 9.0) * 1.5 + (4.2 * 4.2 - 9.0) * 1.38);
+    for body in parts {
+        assert!((solidcraft_kernel::measure_mass(&body.body).unwrap().volume - want).abs() < 1e-7 * want);
+    }
+}
+
+/// A nut on a sheet in a component, its hole made in the root: the part belongs to the sheet's
+/// component in the lookup of one body and in the lookup of all, so it moves with it. Moved by
+/// (130, 7, 11), the nut at (37, 23) with z from .62 to 3.5 is at (167, 30), z from 11.62 to 14.5.
+#[test]
+fn a_press_in_part_with_a_hole_made_in_the_root_moves_with_its_sheets_component() {
+    let mut s = session();
+    let component = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}))["component"].as_u64().unwrap();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": T, "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, T]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [37, 23, T], "show_part": true}));
+    let state = s.model.state();
+    let at = state.bodies.iter().position(|b| b.hardware.is_some()).unwrap();
+    assert_eq!(s.doc.model_body_component(&state.bodies[at]), component);
+    assert_eq!(s.doc.model_body_components(&state)[at], component);
+    let occurrence = s.doc.occurrences.iter().find(|o| o.component == component).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "matrix": [1, 0, 0, 130, 0, 1, 0, 7, 0, 0, 1, 11]}));
+    let world = s.world_state().unwrap();
+    let parts: Vec<_> = world.bodies.iter().filter(|b| b.hardware.is_some()).collect();
+    assert_eq!(parts.len(), 1);
+    press_in_bounds(parts[0], [163.825, 26.825, 11.62], [170.175, 33.175, 14.5]);
+}
+
+/// The nut's head, 6.35 mm across, stands on the sheet's top at z=2 around (42, 23), so
+/// (44.5, 23, 2) is on both: a sketch there goes on the sheet. (44.5, 23, 3.5) is on the head's
+/// top only, and is refused.
+#[test]
+fn a_sketch_beside_a_press_in_nuts_hole_goes_on_the_sheet_under_its_head() {
+    let mut s = plate();
+    run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [42, 23, T], "show_part": true}));
+    let refused = s.execute("sketch.create", &json!({"plane": {"face": [44.5, 23, 3.5]}})).unwrap_err().to_string();
+    assert!(refused.contains("is press-in hardware"), "{refused}");
+    run(&mut s, "sketch.create", json!({"plane": {"face": [44.5, 23, T]}, "name": "Under"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Under").unwrap().id;
+    let state = s.model.state();
+    let plane = &state.sketch(feature).unwrap().plane;
+    assert!((plane.origin.z - T).abs() < 1e-9 && (plane.normal().z.abs() - 1.0).abs() < 1e-12, "{plane:?}");
+}
+
+/// L=2 ends at the picked face of a 2 mm sheet, so it has no projecting part. A blind
+/// standoff below the first listed length, 6 mm, also has none. Both mounting holes remain.
+#[test]
+fn an_unavailable_press_in_part_warns_and_keeps_its_mounting_hole() {
+    for (kind, length, reason) in [("stud", 2.0, "length"), ("standoff", 2.0, "length"), ("standoff", 5.7, "at least 6 mm")] {
+        let mut s = plate();
+        let reply =
+            run(&mut s, "sheet.hardware", json!({"kind": kind, "thread": "M3", "length": length, "position": [37, 23, T], "show_part": true}));
+        assert!(press_in_bodies(&s).is_empty());
+        assert_eq!(flat_circles(&mut s).len(), 1);
+        let warning = warning(&reply);
+        assert!(warning.contains(reason) && warning.contains("no hardware part"), "{kind}, L={length}: {warning}");
+    }
 }
 
 /// A sheet drawn at an angle has holes whose arcs went through float work (the sketch's rotation, the
@@ -3673,4 +4034,66 @@ fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
     assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
+}
+
+/// Each insert fills only its mounting hole and the space outside the sheet. Four separated
+/// centres give no insert/insert crossing; all five solids therefore have zero common volume
+/// in every pair. A cosmetic thread contributes no additional solid.
+#[test]
+fn the_interference_command_clears_a_sheet_with_each_press_in_part() {
+    let mut s = plate();
+    for mut params in [
+        json!({"kind": "nut", "thread": "M3", "position": [17, 17, T]}),
+        json!({"kind": "flush_nut", "thread": "M3", "position": [43, 17, T]}),
+        json!({"kind": "stud", "thread": "M4", "length": "9 mm", "position": [69, 17, T]}),
+        json!({"kind": "standoff", "thread": "M3", "length": "10 mm", "position": [43, 43, T]}),
+    ] {
+        params["show_part"] = json!(true);
+        run(&mut s, "sheet.hardware", params);
+    }
+    assert_eq!(s.model.state().bodies.len(), 5, "one sheet and four purchased parts");
+    let reply = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(reply["checked"], 5, "all five solids participate: {reply}");
+    assert_eq!(reply["count"], 0, "{reply}");
+    assert_eq!(reply["interferences"], json!([]), "{reply}");
+    assert_eq!(reply["unchecked"], json!([]), "no failed pair: {reply}");
+}
+
+/// Two M3 mounting holes, each copied once, are four identical purchased nuts. Showing one
+/// seed's part on the other side changes neither that 2 x 2 count nor any mounting-hole record.
+#[test]
+fn mixed_hardware_display_choices_preserve_pattern_hole_records_and_bom_counts() {
+    for shown in [false, true] {
+        let mut s = session();
+        rule(&mut s, "Stock", T, 0.44, 2.0, 0.5);
+        run(&mut s, "component.create", json!({"name":"Panel"}));
+        run(&mut s, "solid.box", json!({"length":94,"width":58,"height":T,"body_name":"Panel"}));
+        run(&mut s, "sheet.convert", json!({"body":"Panel","face":[47,29,T]}));
+        run(&mut s, "sheet.hardware", json!({"kind":"nut","thread":"M3","position":[22,17,T],"name":"First"}));
+        run(
+            &mut s,
+            "sheet.hardware",
+            json!({"kind":"nut","thread":"M3","position":[22,41,T],"name":"Second",
+            "show_part":shown,"other_side":shown}),
+        );
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["First","Second"],"dir1":[1,0,0],"count1":2,"spacing1":30}));
+        let pattern = s.doc.features.last().unwrap().id;
+        let parts = s.model.state().bodies.iter().filter(|b| b.hardware.is_some()).count();
+        if shown {
+            assert_eq!(parts, 1, "only the shown seed is unambiguous; copied visibility is not guessed");
+            assert!(s.model.result(pattern).unwrap().warning.as_deref().unwrap_or("").contains("different Show the part choices"));
+        } else {
+            assert_eq!(parts, 0);
+        }
+        let flat = run(&mut s, "sheet.flat_pattern", json!({"body":"Panel"}));
+        assert_eq!(flat["hardware"].as_array().map(Vec::len), Some(4), "{flat}");
+        let state = s.model.state();
+        let panel = state.surface_sheets.iter().find(|sheet| sheet.body == "Panel").unwrap();
+        assert_eq!(panel.regions.iter().map(|region| region.holes.len()).sum::<usize>(), 4, "all mounting holes are cut");
+        let mut tree = solidcraft_doc::bom::Tree::new(&s.doc, &state);
+        let list = solidcraft_doc::bom::list_with(&mut tree, &solidcraft_doc::bom::Request::default(), true).unwrap();
+        let hardware = tree.press_in_hardware(&list);
+        assert_eq!(hardware.len(), 1, "one kind and thread");
+        assert_eq!((hardware[0].part.as_str(), hardware[0].count), ("nut.m3", 4));
+    }
 }

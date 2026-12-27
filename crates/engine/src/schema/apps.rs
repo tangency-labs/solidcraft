@@ -55,6 +55,9 @@ pub struct SendToAppResult {
     pub bytes: usize,
     /// The format written: `3mf`, `stl`, `step` or `sc`.
     pub format: String,
+    /// STEP only: derived press-in hardware bodies omitted from the sheet sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_bodies_omitted: Option<usize>,
     /// The file name had to be numbered because the name was in use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numbered: Option<bool>,

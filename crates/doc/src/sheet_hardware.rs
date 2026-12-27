@@ -105,7 +105,10 @@ pub(crate) fn hardware_source<'a>(doc: &'a Document, f: &'a Feature, depth: usiz
                     Source::Mixed => return Source::Mixed,
                     Source::None => plain = true,
                     Source::One(h) => match found {
-                        Some(other) if other != h => return Source::Mixed,
+                        // Display choices do not change the mounting hole or the purchased item.
+                        Some(other) if other.kind != h.kind || other.thread != h.thread || other.length != h.length || other.part != h.part => {
+                            return Source::Mixed;
+                        }
                         _ => found = Some(h),
                     },
                 }
@@ -134,6 +137,7 @@ pub(crate) fn marks(
         .into_iter()
         .map(|(_, _, (center, radius))| SheetHardware {
             feature,
+            top: false,
             kind: hardware.kind,
             thread: hardware.thread.clone(),
             length,
@@ -176,6 +180,15 @@ impl SurfaceSheet {
     /// can't be laid out) has none. Edges are then named from these points as any picked edge is. A sheet
     /// with no such hole is not laid out at all, and one that has some is laid out once.
     pub fn hardware_edge_points(&self) -> Vec<Option<[Vec3; 2]>> {
+        self.hardware_points(true)
+    }
+
+    /// Centres on both material faces, in the same panel frame used to name the hole edges.
+    fn hardware_centres(&self) -> Vec<Option<[Vec3; 2]>> {
+        self.hardware_points(false)
+    }
+
+    fn hardware_points(&self, edge: bool) -> Vec<Option<[Vec3; 2]>> {
         let holes = self.hardware_holes();
         if holes.is_empty() {
             return Vec::new();
@@ -191,7 +204,7 @@ impl SurfaceSheet {
                     let there = own.holes.iter().filter_map(loop_circle).any(|c| same_circle(c, (local, h.radius), SAME));
                     // A quarter turn round from the circle's start: a hole's edge may be two half circles
                     // meeting at 0 and 180 degrees, and a point where they meet is on both.
-                    let on = |z: f64| frame.point(Vec3::new(local.x, local.y + h.radius, z));
+                    let on = |z: f64| frame.point(Vec3::new(local.x, local.y + if edge { h.radius } else { 0.0 }, z));
                     there.then(|| [on(0.0), on(self.thickness)])
                 })
             })
@@ -221,4 +234,186 @@ fn distances(before: Option<&SurfaceSheet>, after: &SurfaceSheet, size: &Hardwar
         }
     }
     out
+}
+
+/// Record a picked material side once; folding changes frames, never that side. Copies carry
+/// the source hole's outward direction through the feature's own transforms.
+pub(crate) fn place_sides(
+    before: &crate::ModelState,
+    after: &SurfaceSheet,
+    marks: &mut [SheetHardware],
+    direction: Option<Vec3>,
+    copies: &[crate::Mat],
+    other_side: bool,
+) {
+    let mut trial = after.clone();
+    trial.hardware = marks.to_vec();
+    let centres = trial.hardware_centres();
+    for (mark, at) in marks.iter_mut().zip(centres) {
+        let Some(at) = at else { continue };
+        if let Some(direction) = direction {
+            mark.top = cad_geom::cylinder::enters_top(at, direction) != other_side;
+            continue;
+        }
+        mark.top = before
+            .surface_sheets
+            .iter()
+            .filter(|s| s.body == after.body)
+            .find_map(|sheet| {
+                sheet.hardware_holes().into_iter().zip(sheet.hardware_centres()).find_map(|(source, points)| {
+                    let points = points?;
+                    copies.iter().find_map(|m| cad_geom::cylinder::copied_insert_side(points, source.top, m, at))
+                })
+            })
+            .unwrap_or(false);
+    }
+}
+
+/// A copier can share physical hardware while its seeds have different visibility choices.
+/// Without seed provenance the flat records cannot say which seed supplied each new circle.
+/// Keep the mounting records and BOM unchanged, but never guess a copied part's visibility.
+fn uniform_part_choice<'a>(doc: &'a Document, f: &'a Feature, depth: usize) -> Option<&'a Hardware> {
+    let Source::One(choice) = hardware_source(doc, f, depth) else { return None };
+    if let FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } = &f.kind
+        && bodies.is_empty()
+    {
+        if depth >= 8 {
+            return None;
+        }
+        for seed in features.iter().filter_map(|id| doc.feature(id.0)).filter(|g| !g.suppressed) {
+            let other = uniform_part_choice(doc, seed, depth + 1)?;
+            if other.show_part != choice.show_part {
+                return None;
+            }
+        }
+    }
+    Some(choice)
+}
+
+/// The sole interface between mounting-hole storage and purchased-part placement. When the
+/// mounting record becomes a hole attribute, only this lookup and side capture need to move.
+struct MountingHole<'a> {
+    options: Option<&'a Hardware>,
+    feature: u64,
+    copy: u32,
+    kind: crate::hardware_catalog::HardwareKind,
+    thread: &'a str,
+    length: Option<f64>,
+    faces: Option<[Vec3; 2]>,
+    radius: f64,
+    top: bool,
+}
+
+impl SurfaceSheet {
+    /// Surviving mounting holes: both material-face centres, radius and installed side. Options
+    /// always come from the Hole's feature record, through feature copies; never from flat data.
+    fn mounting_holes<'a>(&'a self, doc: &'a Document) -> Vec<MountingHole<'a>> {
+        self.hardware_copies()
+            .into_iter()
+            .zip(self.hardware_centres())
+            .filter_map(|((h, copy), faces)| {
+                let f = doc.feature(h.feature)?;
+                let Source::One(_) = hardware_source(doc, f, 0) else { return None };
+                let options = uniform_part_choice(doc, f, 0);
+                Some(MountingHole {
+                    options,
+                    feature: h.feature,
+                    copy,
+                    kind: h.kind,
+                    thread: &h.thread,
+                    length: h.length,
+                    faces,
+                    radius: h.radius,
+                    top: h.top,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Place reusable local parts after the timeline has finished. No shape or size is chosen here.
+/// Later modelling never sees them as operands; a failed part only warns on its mounting hole.
+pub(crate) fn add_parts(doc: &Document, state: &mut crate::ModelState) -> Vec<(u64, String)> {
+    use crate::eval::{HardwareBody, ModelBody};
+    use solidcraft_kernel as kernel;
+
+    let mut notes = Vec::new();
+    let mut bodies = Vec::new();
+    let mut threads = Vec::new();
+    for sheet in &state.surface_sheets {
+        let Some(parent) = state.bodies.iter().find(|b| b.name == sheet.body) else { continue };
+        for mounting in sheet.mounting_holes(doc) {
+            let Some(options) = mounting.options else {
+                let note = (
+                    mounting.feature,
+                    "the pattern or mirror copies hardware with different Show the part choices: no copied parts; pattern each choice separately"
+                        .to_string(),
+                );
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+                continue;
+            };
+            if !options.show_part {
+                continue;
+            }
+            let result = (|| -> crate::Result<(ModelBody, crate::ThreadInfo)> {
+                let faces = mounting
+                    .faces
+                    .ok_or_else(|| crate::DocError::Invalid("the mounting hole is in a bend or has no flat panel: no hardware part".into()))?;
+                let placement = cad_geom::cylinder::insert_placement(faces, mounting.top)
+                    .ok_or_else(|| crate::DocError::Invalid("the mounting hole has no finite panel frame".into()))?;
+                let part = crate::hardware_part::hardware_part(mounting.kind, mounting.thread, mounting.length, sheet.thickness)?;
+                if part.shank_radius > mounting.radius + SAME {
+                    return Err(crate::DocError::Invalid("the mounting hole is smaller than the shank: no hardware part".into()));
+                }
+                let body = kernel::place_matrix(&part.body, placement)?;
+                // the sheet, what it is, and its hole's number, with the copy's own after the first
+                let mut name = format!("{} {} {}", sheet.body, mounting.kind.label(), mounting.feature);
+                if mounting.copy > 0 {
+                    name.push_str(&format!(" ({})", mounting.copy.saturating_add(1)));
+                }
+                while state.bodies.iter().any(|b| b.name == name) {
+                    name.push('\'');
+                }
+                let mut made = ModelBody::new(name.clone(), body, mounting.feature);
+                made.hardware = Some(HardwareBody { sheet: sheet.body.clone(), feature: mounting.feature, copy: mounting.copy });
+                made.component = parent.component;
+                made.transferred = parent.transferred;
+                let thread = part.thread;
+                let axis = cad_geom::values::UnitVec3::new(thread.cylinder.axis)
+                    .ok_or_else(|| crate::DocError::Invalid("hardware part has no axis".into()))?;
+                let info = crate::ThreadInfo {
+                    feature: mounting.feature,
+                    body: name,
+                    designation: thread.size.designation,
+                    major_diameter: thread.size.major_diameter,
+                    radius: thread.cylinder.radius,
+                    pitch: thread.size.pitch,
+                    internal: thread.internal,
+                    axis_point: thread.cylinder.base,
+                    axis,
+                    start: 0.0,
+                    end: thread.cylinder.length,
+                    series: thread.size.series,
+                    class: None,
+                    hand: Default::default(),
+                    starts: 1,
+                }
+                .moved(&placement)
+                .ok_or_else(|| crate::DocError::Invalid("hardware thread has no finite placement".into()))?;
+                Ok((made, info))
+            })();
+            match result {
+                Ok((body, thread)) => {
+                    bodies.push(body);
+                    threads.push(thread);
+                }
+                Err(error) => notes.push((mounting.feature, error.to_string())),
+            }
+        }
+    }
+    state.bodies.extend(bodies);
+    state.threads.extend(threads);
+    notes
 }

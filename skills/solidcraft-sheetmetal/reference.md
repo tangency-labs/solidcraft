@@ -82,10 +82,18 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
   and recorded on the hole (`hardware`: kind, thread, `length`, `part` such as `nut.m3`). `length` is
   required for a stud or standoff and refused for a nut; `diameter?` is the table's size to 0.08 mm over.
 - The hole is a plain through hole: folded, in the flat pattern and in the DXF. It has no thread of its
-  own. Sizes: `docs/hardware-catalogue.md` (nuts M2.5-M8, flush nuts M2.5-M6, studs M3-M8, standoffs M3-M5).
+  own. Sizes: `docs/hardware-catalogue.md` (nuts M2-M8, flush nuts M2.5-M6, studs M3-M8, standoffs M3-M5).
 - A sheet thinner than the hardware needs is refused. A centre nearer an edge, a cut-out or a bend than
   the table's minimum is a `warning` in the reply (the hole is still cut); a bend is measured to where the
   bend starts. A later change of gauge warns instead of failing the timeline.
+- `show_part: true` makes a separate purchased part at each surviving mounting hole. It is off when
+  absent. A hole inside a bend gets none, and neither does a length the part isn't made in, or one that
+  doesn't reach past the sheet: the hole is still cut, and the feature's `warning` says why. The part stands on the picked face; `other_side: true` puts it on the other side. A nut's head,
+  a stud's pin and a standoff's barrel stand out of that face; a flush nut's open end is at it.
+  `flip` still reverses the sketch hole's drilling direction independently.
+  Standoffs are blind. The stud's pressed-in head and the standoff's pressed-in hex head occupy the
+  sheet's own material and are omitted. The parts list still counts from the holes once, and sheet
+  STEP exports omit these bodies and report how many were omitted. Flat patterns and DXF omit them too.
 - Redefine with `timeline.redefine {"command":"sheet.hardware"}`, never `solid.hole`.
 - `sheet.flat_pattern` lists each hardware hole under `hardware`: `kind`, `thread`, `length` (null for a
   nut), `part`, `position` (the hole's centre in the flat) and `hole_diameter`. The key is left out when
@@ -95,7 +103,8 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
   layer `HARDWARE` (as high as `note_height`), with `layers: roles`; `layers: single` leaves the notes out.
 - In the app: the Press-in Hardware button of the Sheet Metal tab opens a window with the kind, the thread
   (only the sizes the table has for the kind), a stud's or standoff's length and the place picked on a
-  face or at sketch points. It shows the table's numbers, the preview's refusal and its warnings. Edit
+  face or at sketch points. **Show the part** adds the purchased bodies; **Opposite side** appears
+  when it is ticked. It shows the table's numbers, the preview's refusal and its warnings. Edit
   Feature on the hole opens the same window.
 
 ### `sheet.flat_pattern`, `sheet.export_dxf`, `sheet.export_bend_table`

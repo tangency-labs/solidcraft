@@ -5385,11 +5385,14 @@ fn component_parts(s: &Session) -> Vec<(String, Vec<String>)> {
 /// ([`solidcraft_doc::WorldNames`]), as the placements and model bodies that
 /// [`solidcraft_io::step_assembly_of`] keeps. A name that no placed body has is skipped, as a
 /// STEP of bodies skips it.
-fn chosen_placements(s: &Session, bodies: &[String]) -> std::collections::HashMap<solidcraft_io::ChosenBody, String> {
+fn chosen_placements(
+    s: &Session,
+    st: &solidcraft_doc::ModelState,
+    bodies: &[String],
+) -> std::collections::HashMap<solidcraft_io::ChosenBody, String> {
     let doc = &s.doc;
-    let st = s.model.state();
-    let owners = doc.model_body_components(&st);
-    let names = solidcraft_doc::WorldNames::new(doc, &st);
+    let owners = doc.model_body_components(st);
+    let names = solidcraft_doc::WorldNames::new(doc, st);
     let wanted: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
     let mut chosen = std::collections::HashMap::new();
     for (comp, path, _) in doc.placements() {
@@ -5436,6 +5439,7 @@ fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: S
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &[])?;
     let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
+    let painted = sheet_step_state(&painted);
     let (bytes, mut warnings) =
         solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_from(&s.doc, &painted, &name, root, options))?;
     if s.moved_uncaptured() {
@@ -5461,8 +5465,9 @@ fn export_chosen_step(s: &Session, cmd: &str, path: &str, stamp: bool, bodies: &
     } else {
         &s.doc
     };
-    let (bytes, mut warnings) =
-        solidcraft_io::step_assembly_of(doc, &s.doc.painted(&s.model.state()), &name, &chosen_placements(s, bodies), options)?;
+    let painted = s.doc.painted(&s.model.state());
+    let painted = sheet_step_state(&painted);
+    let (bytes, mut warnings) = solidcraft_io::step_assembly_of(doc, &painted, &name, &chosen_placements(s, &painted, bodies), options)?;
     if s.moved_uncaptured() {
         warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
     }
@@ -5522,6 +5527,7 @@ fn export_to_stamped(
         let bytes;
         let world = solidcraft_profile::scope("export", "world_state", || s.world_state())?;
         let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&world));
+        let painted = if format == Format::STEP { sheet_step_state(&painted) } else { std::borrow::Cow::Borrowed(&painted) };
         let thumbnail = export_thumbnail(s, format, bodies);
         (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
             solidcraft_io::export_with_parts_noted(&painted, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())
@@ -6032,6 +6038,16 @@ fn visible_only(p: &Value, cmd: &str) -> Result<bool> {
 
 /// `file.export`; also what a save's `also_export` writes beside the design ([`super::also_export`]).
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
+    let reply = export_inner(s, p)?;
+    if reply["format"].as_str() == Some(format!("{:?}", Format::STEP).as_str()) {
+        let bodies = export_bodies(s, "file.export", p)?;
+        step_hardware_reply(s, &bodies, reply)
+    } else {
+        Ok(reply)
+    }
+}
+
+fn export_inner(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export";
     let path = path_arg(p, cmd)?;
     // Threads modelled for the file only (#24613): the export runs on a scratch copy whose chosen
@@ -6243,6 +6259,44 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(edition) = asked {
         reply["ap242_edition"] = json!(edition.number());
     }
+    step_hardware_reply(s, &export_bodies(s, cmd, p)?, reply)
+}
+
+/// Generated hardware is a result of the hole, never material sent to a sheet-metal shop.
+/// Filter the model rather than the chosen names: an empty name list means every body.
+fn sheet_step_state(state: &solidcraft_doc::ModelState) -> std::borrow::Cow<'_, solidcraft_doc::ModelState> {
+    if state.bodies.iter().all(|body| body.hardware.is_none()) {
+        return std::borrow::Cow::Borrowed(state);
+    }
+    let mut sheet = state.clone();
+    sheet.bodies.retain(|body| body.hardware.is_none());
+    std::borrow::Cow::Owned(sheet)
+}
+
+fn step_hardware_reply(s: &Session, bodies: &[String], mut reply: Value) -> Result<Value> {
+    let world = s.world_state()?;
+    // Naming the sheet alone also leaves out the inserts belonging to that placement. Resolve
+    // both names through the same placement, so choosing one copy never counts its siblings.
+    let mut associated = std::collections::HashSet::new();
+    if !bodies.is_empty() {
+        let local = s.model.state();
+        let owners = s.doc.model_body_components(&local);
+        let names = solidcraft_doc::WorldNames::new(&s.doc, &local);
+        for (component, path, _) in s.doc.placements() {
+            for (body, owner) in local.bodies.iter().zip(&owners) {
+                let Some(hardware) = body.hardware.as_ref().filter(|_| *owner == component) else { continue };
+                if bodies.contains(&names.name(&hardware.sheet, component, &path)) {
+                    associated.insert(names.name(&body.name, component, &path));
+                }
+            }
+        }
+    }
+    let omitted = world
+        .bodies
+        .iter()
+        .filter(|body| body.hardware.is_some() && (bodies.is_empty() || bodies.contains(&body.name) || associated.contains(&body.name)))
+        .count();
+    reply["hardware_bodies_omitted"] = json!(omitted);
     Ok(reply)
 }
 
@@ -6310,6 +6364,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
         let proof_notes = prove_for_export(s, &bodies)?;
         let state = s.doc.painted(&*s.world_state()?);
+        let state = sheet_step_state(&state);
         // The planes as the model is now (RFC 0025: worked out when read), so each dimension
         // writes what it measures on the geometry exported; one whose geometry is gone is listed.
         let mut now = s.doc.annotations.clone();
@@ -6353,6 +6408,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
     // a design of one body, built or imported, is the same file either way.
     let state = s.doc.painted(&*s.world_state()?);
+    let state = sheet_step_state(&state);
     // Opting into saved face names explicitly requests a flat file of all placed bodies.
     if !products && !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
         const LISTED: usize = 8;
@@ -6973,8 +7029,11 @@ fn export_cadmpeg(
         default_colour: viewer.then_some(solidcraft_io::GLB_DEFAULT_COLOR),
         omit_instance_suffix,
     };
+    let model = s.model.state();
+    let model = if format == Format::STEP { sheet_step_state(&model) } else { std::borrow::Cow::Borrowed(&*model) };
+    let world = if format == Format::STEP { sheet_step_state(&world) } else { std::borrow::Cow::Borrowed(&*world) };
     let (bytes, written) =
-        solidcraft_io::cadmpeg_export(&doc, &s.model.state(), &world, bodies, &options, path, quality.quality, format).map_err(EngineError::Other)?;
+        solidcraft_io::cadmpeg_export(&doc, &model, &world, bodies, &options, path, quality.quality, format).map_err(EngineError::Other)?;
     warnings.extend(written);
     warnings.extend(held.iter().map(|name| held_warning(name)));
     let label = format.label();

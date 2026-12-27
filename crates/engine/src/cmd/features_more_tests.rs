@@ -14182,6 +14182,41 @@ fn a_primitive_given_a_radius_and_a_diameter_that_disagree_is_refused() {
     assert!(e.contains("diameter"), "{e}");
 }
 
+/// A generated part is inspectable geometry but is never a modelling tool or target. The sheet
+/// is 84 x 46 x 2 mm, with an M3 nut at (42,23); its head's top is z=2+1.5=3.5 mm, and
+/// (44.5,23,3.5) is on that head alone (between bore radius 1.5 and head radius 3.175).
+#[test]
+fn press_in_hardware_parts_refuse_modelling_operands_and_face_picks() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name":"Stock","thickness":"2 mm","bend_radius":"1 mm","k_factor":0.44,"active":true}));
+    run(&mut s, "sketch.create", json!({"name":"Outline","plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[84,46]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch":"Outline","body_name":"Sheet"}));
+    run(&mut s, "sheet.hardware", json!({"kind":"nut","thread":"M3","position":[42,23,2],"show_part":true}));
+    let name = s.model.state().bodies.iter().find(|b| b.hardware.is_some()).expect("a shown part").name.clone();
+    let count = s.doc.features.len();
+    for (cmd, p) in [
+        ("solid.combine", json!({"target":"Sheet","tools":[name.clone()],"operation":"cut"})),
+        ("solid.combine", json!({"target":name.clone(),"tools":["Sheet"],"operation":"join"})),
+        ("solid.move", json!({"bodies":[name.clone()],"translate":[1,0,0]})),
+        ("solid.cylinder", json!({"base":[42,23,2],"radius":1,"height":1,"operation":"cut","targets":[name.clone()]})),
+        ("solid.hole", json!({"position":[44.5,23,3.5],"diameter":0.5})),
+        ("sketch.create", json!({"plane":{"face":[44.5,23,3.5]}})),
+    ] {
+        let error = s.execute(cmd, &p).expect_err("a purchased insert cannot be modelled on").to_string();
+        assert!(error.contains("press-in hardware") && error.contains("hardware feature"), "{cmd}: {error}");
+        assert_eq!(s.doc.features.len(), count, "{cmd} leaves the design unchanged");
+    }
+    // A command asking for every body works only on the sheet; the separate part is rebuilt
+    // from its still-present hole, rather than being cut or used up by the primitive.
+    let part_before = s.model.state().body(&name).unwrap().volume().unwrap();
+    run(&mut s, "solid.cylinder", json!({"base":[9,9,-1],"radius":1,"height":4,"operation":"cut","targets":["*"]}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.iter().filter(|b| b.hardware.is_some()).count(), 1);
+    assert!((state.body(&name).unwrap().volume().unwrap() - part_before).abs() < 1e-8);
+}
+
 /// Regression for #34786 review: a cylinder (r = 4, h = 11.5) split in half along Y and painted
 /// red on the seam-crossing half in 0.70.0 saved only one of its two seam pieces
 /// (`F1:side#[F3:split:left]#2`). Opening it must colour the whole painted half across the

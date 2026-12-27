@@ -1322,6 +1322,9 @@ pub struct ExportResult {
     /// STEP with `ap242_edition`: the edition the file declares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ap242_edition: Option<u8>,
+    /// STEP only: generated press-in hardware bodies left out of the sheet export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_bodies_omitted: Option<usize>,
     /// STEP with `pmi: true`: the semantic PMI written and what was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiWritten>,

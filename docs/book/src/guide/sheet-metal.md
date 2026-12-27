@@ -115,6 +115,36 @@ a 90° value is exported with the K-factor it works out to, so the pack gives th
 pattern. A rule whose thickness, radius or 90° value is a design's parameter has no K-factor
 outside that design: the export leaves it out and names it.
 
+## Press-in hardware
+
+**Sheet Metal → Create → Press-in Hardware** cuts a mounting hole and records which nut, flush nut,
+stud or standoff it holds. Choose the type and thread, enter a length for a stud or standoff, then
+pick a place on a sheet face or sketch points. The hole remains a plain through hole in the sheet,
+its flat pattern and its DXF.
+
+Tick **Show the part** to show a separate purchased part at each mounting hole. It is off by
+default, including in older designs. **Opposite side**, shown only while the part is shown, moves
+it to the other face. The nut's head, stud's pin or standoff's barrel stands out of the picked face;
+a flush nut's open end is at that face. Edit Feature restores these choices. The command uses `other_side` for this choice;
+`flip` continues to reverse a sketch hole's drilling direction independently.
+
+The bodies are simple cylinders with cosmetic threads. A stud's head and a standoff's hex head are
+pressed into the sheet's own material, so those heads are omitted: showing them would overlap the
+sheet and give false interference results. Standoffs are the blind kind. A nut's shank stops at the
+longest shank code its sheet thickness allows; a thicker sheet leaves the rest of the hole open.
+The dimensions and shank codes are in `docs/hardware-catalogue.md`.
+
+The hole's record remains the source for the parts list, so showing the bodies never counts a
+piece twice or changes the sheet's material, mass or volume. The bodies follow surviving holes as
+the sheet changes, folds or unfolds; a hole in a bend or without a supported outer size has no part
+and gives a warning. Sheet STEP exports omit the hardware and report how many bodies were left
+out. The flat pattern and its DXF contain only the sheet and holes, with optional hardware notes.
+
+```json
+{"command":"sheet.hardware","params":{"kind":"stud","thread":"M4","length":"9 mm",
+ "position":[30,20,2],"show_part":true,"other_side":false}}
+```
+
 ## Step by step
 
 A tray: a plate with a flange up each long side, and its flat pattern.

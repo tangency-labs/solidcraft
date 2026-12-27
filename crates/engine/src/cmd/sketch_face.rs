@@ -209,6 +209,9 @@ fn capture_impl(
     // The faces holding the point whose index isn't the one asked for, with their body's world
     // name: a pick whose index names another face is told which face the point is on.
     let mut elsewhere: Vec<(String, usize)> = Vec::new();
+    // A press-in part holds the picked point: refused only when no face of the model does, as a part
+    // stands on its sheet and shares points with it.
+    let mut hardware: Option<String> = None;
     let mut work = state.bodies.len().saturating_add(doc.occurrences.len());
     for (component, path, placement) in placements {
         let Some(bodies) = by_component.get(&component) else {
@@ -261,6 +264,12 @@ fn capture_impl(
                     continue;
                 }
             };
+            if body.hardware.is_some() {
+                if !holding.is_empty() {
+                    hardware.get_or_insert_with(|| body.name.clone());
+                }
+                continue;
+            }
             work = work.saturating_add(holding.len());
             for (index, _) in holding {
                 if requested_index.is_some_and(|requested| requested != index) {
@@ -331,6 +340,12 @@ fn capture_impl(
         }
     }
     let Some((body, index, path, plane)) = chosen else {
+        if let Some(name) = hardware {
+            return Err(bad(
+                cmd,
+                format!("`{name}` is press-in hardware made from a mounting hole; edit the hardware feature instead of modelling on its part"),
+            ));
+        }
         if let Some(message) = needs_fixed {
             return Err(bad(cmd, message));
         }

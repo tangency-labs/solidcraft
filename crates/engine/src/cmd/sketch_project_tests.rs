@@ -7690,6 +7690,24 @@ fn a_sketch_whose_projected_face_lost_its_name_says_which_projection_and_how_to_
     assert_eq!(error_of(&s, "Peg"), None);
 }
 
+/// A sketch that lost a projection is shown while it is edited, and the press-in part of a sheet
+/// elsewhere in the design stays in view with it.
+#[test]
+fn a_failed_sketch_shown_for_editing_keeps_the_press_in_parts_in_view() {
+    let (mut s, outline, front, _) = part_with_outline();
+    run(&mut s, "solid.box", json!({"corner":[200,0,0],"length":50,"width":40,"height":2,"body_name":"Plate"}));
+    run(&mut s, "sheet.convert", json!({"body":"Plate","face":[225,20,2]}));
+    run(&mut s, "sheet.hardware", json!({"kind":"nut","thread":"M3","position":[225,20,2],"show_part":true}));
+    let parts = |s: &Session| s.model.state().bodies.iter().filter(|b| b.hardware.is_some()).count();
+    assert_eq!(parts(&s), 1);
+    redraw_front(&mut s, outline, &front);
+    assert!(s.model.result(outline).unwrap().lost_projections.is_some());
+    assert!(s.model.state().sketch(outline).is_none(), "not shown until it is edited");
+    run(&mut s, "sketch.edit", json!({"sketch":outline}));
+    assert!(s.model.state().sketch(outline).is_some(), "shown for its editor");
+    assert_eq!(parts(&s), 1, "and the nut with it");
+}
+
 /// Redefine Sketch Plane on a sketch that fails only for lost projections changes the plane; the
 /// sketch then fails as before, for the same projection, and so does the feature built on it.
 #[test]

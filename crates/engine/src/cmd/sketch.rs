@@ -1923,6 +1923,7 @@ pub(super) fn sketch_on_plane_with_translation(
     if translation.is_none() && !face::is_face(p) {
         super::component::to_active_frame(s, &mut kind);
     }
+    super::features::refuse_hardware_inputs(s, p, &kind)?;
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);

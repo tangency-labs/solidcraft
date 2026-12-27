@@ -684,11 +684,12 @@ impl Session {
     /// #33717). The command and its preview both ask this, so the preview never refuses a cut the
     /// command makes (#3085).
     pub fn cut_takes_every_body(&self, st: &solidcraft_doc::ModelState) -> bool {
-        let mut own = st.bodies.iter().filter(|b| !b.envelope && self.doc.model_body_component(b) == self.active_component).peekable();
+        let mut own =
+            st.bodies.iter().filter(|b| !b.envelope && b.hardware.is_none() && self.doc.model_body_component(b) == self.active_component).peekable();
         if own.peek().is_none() {
-            return !st.bodies.is_empty();
+            return st.bodies.iter().any(|b| !b.envelope && b.hardware.is_none());
         }
-        own.all(|b| b.body.is_mesh()) && st.bodies.iter().any(|b| !b.envelope && !b.body.is_mesh() && b.is_closed())
+        own.all(|b| b.body.is_mesh()) && st.bodies.iter().any(|b| !b.envelope && b.hardware.is_none() && !b.body.is_mesh() && b.is_closed())
     }
 }
 
@@ -768,23 +769,25 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         _ => None,
     };
     let mut bodies: Vec<_> = if let Some(component) = part_scope {
-        st.bodies.iter().filter(|b| !b.envelope && b.component == component).collect()
+        st.bodies.iter().filter(|b| !b.envelope && b.hardware.is_none() && b.component == component).collect()
     } else if !parts.is_empty() {
         // The Extrude window names every shown body: thousands on a large design.
         let parts: std::collections::HashSet<&str> = parts.iter().map(String::as_str).collect();
         st.bodies.iter().filter(|b| parts.contains(b.name.as_str())).collect()
     } else if implicit_all {
         // As the evaluator's `*`: every body but the envelopes, which only stand in for checks.
-        st.bodies.iter().filter(|b| !b.envelope).collect()
+        st.bodies.iter().filter(|b| !b.envelope && b.hardware.is_none()).collect()
     } else {
         active_scope(s, st)
     };
     // The hidden body the sketch is on is never probed: a Join or Cut that names no body leaves it alone.
+    bodies.retain(|b| b.hardware.is_none());
     if parts.is_empty() && hidden_face.is_some() {
         bodies.retain(|b| shown_solid(s, b));
     }
     if parts.is_empty()
         && let Some(body) = started_on.as_deref().and_then(|name| st.body(name))
+        && body.hardware.is_none()
         && !bodies.iter().any(|b| b.name == body.name)
         && s.doc.component_within(s.doc.model_body_component(body), s.active_component)
     {
@@ -873,6 +876,7 @@ fn through_all_reach(st: &solidcraft_doc::ModelState, p: &Value, base: Vec3) -> 
     let reach = st
         .bodies
         .iter()
+        .filter(|b| b.hardware.is_none())
         .filter_map(|b| b.body.exact_bounds().ok())
         .filter(|bb| !bb.is_empty())
         .map(|bb| bb.center().dist(base) + bb.diagonal())
@@ -1581,6 +1585,55 @@ pub(super) fn checked_body_names(names: &mut [String]) -> std::result::Result<()
     Ok(())
 }
 
+/// A shown insert belongs to its mounting-hole feature. It may be inspected and selected, but
+/// must not become a feature's tool, target, reference face or modelling support.
+pub(super) fn refuse_hardware_inputs(s: &Session, p: &Value, kind: &FeatureKind) -> Result<()> {
+    let st = s.model.state();
+    let parts: Vec<_> = st.bodies.iter().filter(|b| b.hardware.is_some()).collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    let refusal = |name: &str| {
+        EngineError::Other(format!(
+            "`{name}` is press-in hardware made from a mounting hole; edit the hardware feature instead of modelling on its part"
+        ))
+    };
+    let mut names = kind.input_bodies();
+    if let FeatureKind::Sketch { plane, .. } = kind
+        && let Some(anchor) = solidcraft_doc::face_anchor::plane_face_anchor(plane)
+    {
+        names.push(anchor.target.body.clone());
+    }
+    // A Hole's `body` and a primitive's targets become participants after this check.
+    for key in ["body", "bodies", "face_body", "participants", "path_body", "target", "targets", "tools"] {
+        names.extend(string_list_or_default(p, key));
+    }
+    if let Some(b) = parts.iter().find(|b| names.iter().any(|n| n == &b.name || n == b.definition_name())) {
+        return Err(refusal(&b.name));
+    }
+    for point in kind.face_points() {
+        // Preserve the exact body of a placed pick. Where only coordinates were supplied, an
+        // exact boundary query prevents a pick on an insert falling through to the nearby sheet.
+        let picked = crate::frames::picked(point);
+        let part = parts.iter().find(|b| match &picked {
+            Some(names) => names.iter().any(|n| n == &b.name || n == b.definition_name()),
+            None => matches!(b.body.classify_point(point), Ok(solidcraft_kernel::PointClass::OnBoundary)),
+        });
+        if let Some(b) = part {
+            // A flush part or a pin may share a boundary with its mounting hole. That point is
+            // still a valid pick on the sheet, especially when editing the mounting feature.
+            let on_model = st
+                .bodies
+                .iter()
+                .any(|other| other.hardware.is_none() && matches!(other.body.classify_point(point), Ok(solidcraft_kernel::PointClass::OnBoundary)));
+            if !on_model {
+                return Err(refusal(&b.name));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `add_feature`; `world` is false when `kind` is already in the active component's frame.
 pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, world: bool) -> Result<Value> {
     let name = str_(p, "name");
@@ -1616,6 +1669,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         super::component::to_active_frame(s, &mut kind);
     }
     super::component::pin_picked_placements(s, &mut kind);
+    refuse_hardware_inputs(s, p, &kind)?;
     in_design_units(s, &mut kind);
     // Profiles picked by index are kept by the curves around them: a recompute can renumber a
     // sketch's profiles (a face sketch's projected outline rebuilt), never the curves.
@@ -2878,7 +2932,7 @@ fn shown_targets(s: &Session, mut bodies: Vec<&solidcraft_doc::ModelBody>, opera
 }
 
 fn shown_solid(s: &Session, b: &solidcraft_doc::ModelBody) -> bool {
-    s.body_visible(&b.name) && !b.is_surface()
+    b.hardware.is_none() && s.body_visible(&b.name) && !b.is_surface()
 }
 
 /// The bodies a feature of the active component works on when it names none: the component's
@@ -2889,7 +2943,7 @@ fn shown_solid(s: &Session, b: &solidcraft_doc::ModelBody) -> bool {
 fn active_scope<'a>(s: &Session, st: &'a solidcraft_doc::ModelState) -> Vec<&'a solidcraft_doc::ModelBody> {
     let active = s.active_component;
     // A component's envelope stands in for its parts in checks only: it is never worked on.
-    let own: Vec<_> = st.bodies.iter().filter(|b| !b.envelope && s.doc.model_body_component(b) == active).collect();
+    let own: Vec<_> = st.bodies.iter().filter(|b| !b.envelope && b.hardware.is_none() && s.doc.model_body_component(b) == active).collect();
     if !own.is_empty() {
         return own;
     }
@@ -2898,7 +2952,7 @@ fn active_scope<'a>(s: &Session, st: &'a solidcraft_doc::ModelState) -> Vec<&'a 
         .iter()
         .filter(|b| {
             let comp = s.doc.model_body_component(b);
-            if b.envelope || !s.doc.component_within(comp, active) {
+            if b.envelope || b.hardware.is_some() || !s.doc.component_within(comp, active) {
                 return false;
             }
             let frame = s.doc.component_transform(comp);
@@ -6053,7 +6107,7 @@ fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, featu
         return false;
     }
     let state = s.model.state();
-    let in_owner = |name: &str| state.body(name).is_some_and(|b| !b.envelope && b.component == owner);
+    let in_owner = |name: &str| state.body(name).is_some_and(|b| !b.envelope && b.hardware.is_none() && b.component == owner);
     let mut names_nothing = false;
     for id in features {
         let Some(src) = s.doc.feature(id.0) else { return false };
@@ -6079,7 +6133,7 @@ fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, featu
         names_nothing |= targets.is_empty() && src.participants.is_empty();
     }
     // Naming nothing, the copies take the top level's own bodies if it has any, else `owner`'s.
-    !names_nothing || !state.bodies.iter().any(|b| b.component == 0 && !b.envelope)
+    !names_nothing || !state.bodies.iter().any(|b| b.component == 0 && !b.envelope && b.hardware.is_none())
 }
 
 /// Add a mirror or pattern of `features`, in the component those features belong to. Its

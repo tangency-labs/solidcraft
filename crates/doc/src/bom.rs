@@ -722,7 +722,10 @@ impl<'a> Tree<'a> {
         }
         let mut bodies: HashMap<u64, Vec<&ModelBody>> = HashMap::new();
         for (body, owner) in state.bodies.iter().zip(doc.model_body_components(state)) {
-            bodies.entry(owner).or_default().push(body);
+            // Hardware is counted from its mounting hole, never weighed as sheet material.
+            if body.hardware.is_none() {
+                bodies.entry(owner).or_default().push(body);
+            }
         }
         let copies = copied_parts(doc, &children, &mut bodies, &state.surface_sheets);
         let suppressing = suppressing_components(doc).collect();

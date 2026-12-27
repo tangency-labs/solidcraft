@@ -16,7 +16,8 @@ pub enum HardwareKind {
     FlushNut,
     /// A self-clinching stud (a threaded pin).
     Stud,
-    /// A self-clinching standoff (a threaded spacer, blind or through).
+    /// A self-clinching standoff (a threaded spacer, blind or through: the hole is the same).
+    /// The part that can be shown is the blind kind.
     Standoff,
 }
 
@@ -84,6 +85,7 @@ use HardwareKind::{FlushNut, Nut, Standoff, Stud};
 
 /// Sorted by kind, then by size.
 const TABLE: &[HardwareSize] = &[
+    row(Nut, "M2", 4.25, 0.8, 4.8),
     row(Nut, "M2.5", 4.25, 0.8, 4.8),
     row(Nut, "M3", 4.25, 0.8, 4.8),
     row(Nut, "M4", 5.4, 0.8, 6.9),
@@ -122,6 +124,91 @@ pub fn hardware_size(kind: HardwareKind, thread: &str) -> Option<HardwareSize> {
     TABLE.iter().find(|s| s.kind == kind && s.thread == read.designation).copied()
 }
 
+/// The simple exact envelope of one purchased part, in millimetres. The head of a stud or
+/// standoff is pressed into sheet material and is omitted: only the material in the mounting
+/// hole and outside the sheet is represented. Threads are cosmetic and remove no volume.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HardwareOuter {
+    pub shank_diameter: f64,
+    pub head_diameter: f64,
+    pub head_height: f64,
+    /// A nut's shank length, or a stud's/standoff's overall length from the sheet's far face.
+    pub depth: f64,
+    /// A blind standoff's bore depth from its free end; other kinds have none here.
+    pub bore_depth: Option<f64>,
+}
+
+// The outer-size table uses the larger of the two printed head diameters/heights (outside
+// the sheet), and the smaller shank diameter/depth (inside its hole). Eligibility takes the
+// larger minimum sheet thickness. Only codes printed by both sources are used; see
+// docs/hardware-catalogue.md for the paired figures and sources.
+const SMALL_NUT_SHANKS: &[(f64, f64)] = &[(0.8, 0.77), (1.0, 0.97), (1.4, 1.38)];
+const M6_NUT_SHANKS: &[(f64, f64)] = &[(0.92, 0.89), (1.2, 1.15), (1.4, 1.38), (2.3, 2.21)];
+const M8_NUT_SHANKS: &[(f64, f64)] = &[(1.4, 1.38), (2.3, 2.21)];
+const SMALL_FLUSH_SHANKS: &[(f64, f64)] = &[(1.53, 1.50), (2.32, 2.30)];
+const M6_FLUSH_SHANKS: &[(f64, f64)] = &[(3.18, 3.05)];
+
+fn longest_shank(codes: &[(f64, f64)], thickness: f64) -> Option<f64> {
+    codes.iter().rev().find(|(from, depth)| thickness >= *from && thickness >= *depth).map(|(_, depth)| *depth)
+}
+
+/// Minimum blind thread depth for the next shorter listed overall length. Below 6 mm there
+/// is no part; above the longest listed length the last depth still applies.
+fn blind_depth(length: f64) -> Option<f64> {
+    [(6.0, 3.2), (8.0, 4.0), (10.0, 4.0), (12.0, 5.0), (14.0, 6.5), (16.0, 6.5), (18.0, 9.5), (20.0, 9.5), (22.0, 9.5), (25.0, 9.5)]
+        .into_iter()
+        .rev()
+        .find(|(from, _)| length >= *from)
+        .map(|(_, depth)| depth)
+}
+
+/// Dimensions for a visible part, independent of the mounting-hole checks. `None` leaves the
+/// mounting hole intact: no outer sizes, no permitted shank code, a non-finite input, a stud or
+/// standoff not longer than the sheet, or a blind standoff shorter than 6 mm.
+pub fn hardware_outer(kind: HardwareKind, thread: &str, thickness: f64, length: Option<f64>) -> Option<HardwareOuter> {
+    if !thickness.is_finite() || thickness <= 0.0 {
+        return None;
+    }
+    let size = hardware_size(kind, thread)?;
+    let (shank_diameter, head_diameter, head_height, depth, bore_depth) = match kind {
+        Nut => {
+            let (c, e, t, codes) = match size.thread {
+                "M2" | "M2.5" | "M3" => (4.20, 6.35, 1.5, SMALL_NUT_SHANKS),
+                "M4" => (5.38, 7.95, 2.0, SMALL_NUT_SHANKS),
+                "M5" => (6.33, 8.75, 2.0, SMALL_NUT_SHANKS),
+                "M6" => (8.72, 11.10, 4.08, M6_NUT_SHANKS),
+                "M8" => (10.47, 12.65, 5.47, M8_NUT_SHANKS),
+                _ => return None,
+            };
+            (c, e, t, longest_shank(codes, thickness)?, None)
+        }
+        FlushNut => {
+            let (c, codes) = match size.thread {
+                "M2.5" | "M3" => (4.35, SMALL_FLUSH_SHANKS),
+                "M4" => (7.35, SMALL_FLUSH_SHANKS),
+                "M5" => (7.90, SMALL_FLUSH_SHANKS),
+                "M6" => (8.72, M6_FLUSH_SHANKS),
+                _ => return None,
+            };
+            (c, 0.0, 0.0, longest_shank(codes, thickness)?, None)
+        }
+        Stud | Standoff => {
+            let length = length.filter(|length| length.is_finite() && *length > thickness)?;
+            if kind == Stud {
+                (read_thread(size.thread).ok()?.major_diameter, 0.0, 0.0, length, None)
+            } else {
+                let c = match size.thread {
+                    "M3" => 4.19,
+                    "M4" | "M5" => 7.12,
+                    _ => return None,
+                };
+                (c, 0.0, 0.0, length, Some(blind_depth(length)?))
+            }
+        }
+    };
+    Some(HardwareOuter { shank_diameter, head_diameter, head_height, depth, bore_depth })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +240,12 @@ mod tests {
         let m3 = hardware_size(HardwareKind::Nut, "m3").unwrap();
         assert_eq!((m3.hole, m3.min_sheet, m3.edge), (4.25, 0.8, 4.8));
         assert_eq!(m3.part(), "nut.m3");
+        // An M2 nut has the M3's shank, so the same hole; M2 comes as a nut only.
+        let m2 = hardware_size(HardwareKind::Nut, "M2x0.4").unwrap();
+        assert_eq!((m2.part().as_str(), m2.hole, m2.min_sheet, m2.edge), ("nut.m2", 4.25, 0.8, 4.8));
+        for kind in [HardwareKind::FlushNut, HardwareKind::Stud, HardwareKind::Standoff] {
+            assert_eq!(hardware_size(kind, "M2"), None);
+        }
         assert_eq!(hardware_size(HardwareKind::FlushNut, "M5").unwrap().part(), "flush-nut.m5");
         // Fine pitch is another size; a thread the kind lacks, or not metric, has no row.
         assert_eq!(hardware_size(HardwareKind::Nut, "M3x0.35"), None);
@@ -163,5 +256,130 @@ mod tests {
         assert_eq!(HardwareKind::from_name("flush_nut"), Some(HardwareKind::FlushNut));
         assert_eq!(HardwareKind::from_name("hex"), None);
         assert_eq!(hardware_sizes_of(HardwareKind::Stud).len(), 5);
+    }
+
+    #[test]
+    fn outer_sizes_choose_the_longest_permitted_shank_and_leave_a_thick_sheet_open() {
+        // A 1.25 mm sheet admits the 1.0 code (0.97 mm shank), but not 1.4. At 4 mm the
+        // longest M3 code is still 1.38: 4 - 1.38 = 2.62 mm of the hole remains unfilled.
+        let small = hardware_outer(Nut, "M3", 1.25, None).unwrap();
+        assert_eq!((small.shank_diameter, small.head_diameter, small.head_height, small.depth), (4.20, 6.35, 1.5, 0.97));
+        assert_eq!(hardware_outer(Nut, "M3", 4.0, None).unwrap().depth, 1.38);
+        // M6's two shorter codes are 0.92 (0.89 deep) and 1.2 (1.15 deep); 2.3 gives 2.21.
+        for (gauge, depth) in [(0.92, 0.89), (1.1, 0.89), (1.2, 1.15), (1.4, 1.38), (2.3, 2.21), (4.0, 2.21)] {
+            assert_eq!(hardware_outer(Nut, "M6", gauge, None).unwrap().depth, depth);
+        }
+        assert_eq!(hardware_outer(Nut, "M8", 2.3, None).unwrap().depth, 2.21);
+        assert_eq!(hardware_outer(Nut, "M8", 1.3, None), None);
+        // Both flush-nut tables permit the short code at 1.53, with the shorter length 1.50;
+        // at 2.32 their longer code has length 2.30, which stays within either sheet face.
+        assert_eq!(hardware_outer(FlushNut, "M3", 1.52, None), None);
+        assert_eq!(hardware_outer(FlushNut, "M3", 1.53, None).unwrap().depth, 1.50);
+        assert_eq!(hardware_outer(FlushNut, "M3", 2.32, None).unwrap().depth, 2.30);
+        assert_eq!(hardware_outer(FlushNut, "M6", 3.18, None).unwrap().depth, 3.05);
+    }
+
+    #[test]
+    fn blind_standoff_depth_uses_the_next_shorter_listed_length() {
+        // Between 10 and 12 the minimum is still 4 mm; at 12 it becomes 5 mm. Every
+        // breakpoint below is transcribed from the two agreed printed length columns.
+        for (length, depth) in [
+            (6.0, 3.2),
+            (8.0, 4.0),
+            (10.0, 4.0),
+            (11.3, 4.0),
+            (12.0, 5.0),
+            (14.0, 6.5),
+            (16.0, 6.5),
+            (17.2, 6.5),
+            (18.0, 9.5),
+            (20.0, 9.5),
+            (22.0, 9.5),
+            (25.0, 9.5),
+            (27.0, 9.5),
+        ] {
+            let outer = hardware_outer(Standoff, "M3", 1.7, Some(length)).unwrap();
+            assert_eq!(
+                (outer.shank_diameter, outer.head_diameter, outer.head_height, outer.depth, outer.bore_depth),
+                (4.19, 0.0, 0.0, length, Some(depth))
+            );
+        }
+        assert_eq!(hardware_outer(Standoff, "M3", 1.7, Some(5.9)), None);
+        assert_eq!(hardware_outer(Standoff, "M3", 8.0, Some(8.0)), None);
+    }
+
+    #[test]
+    fn outer_sizes_are_finite_and_fit_the_mounting_holes() {
+        // The selected C is never above the mounting-hole diameter; every nut/flush shank
+        // ends within the 3.7 mm sheet. A stud is precisely the thread's major diameter.
+        for size in hardware_sizes() {
+            let outer = hardware_outer(size.kind, size.thread, 3.7, Some(13.1)).unwrap();
+            assert!(outer.shank_diameter <= size.hole);
+            if !size.kind.has_length() {
+                assert!(outer.depth <= 3.7);
+            }
+        }
+        assert_eq!(hardware_outer(Stud, "M4", 2.1, Some(7.3)).unwrap().shank_diameter, 4.0);
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
+            assert_eq!(hardware_outer(Nut, "M3", bad, None), None);
+            assert_eq!(hardware_outer(Stud, "M3", 1.7, Some(bad)), None);
+        }
+        assert_eq!(hardware_outer(Nut, "M10", 1.7, None), None);
+    }
+
+    /// The local origin is the picked face, outward is +Z, and a 2 mm plate occupies -2..0.
+    /// Annulus volume is pi/4 (outer diameter squared minus bore diameter squared) times length.
+    /// A stud is a solid cylinder; a blind standoff subtracts only its 4 mm deep bore at L=9.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn standalone_press_in_parts_have_exact_local_geometry_without_a_document() {
+        use cad_values::Vec3;
+        use solidcraft_kernel::{self as kernel, BoolOp};
+        use std::f64::consts::PI;
+
+        for (kind, radius, z0, z1, volume, thread_start, thread_length) in [
+            (Nut, 3.175, -1.38, 1.5, PI / 4.0 * ((6.35 * 6.35 - 9.0) * 1.5 + (4.2 * 4.2 - 9.0) * 1.38), -1.38, 2.88),
+            (FlushNut, 2.175, -1.5, 0.0, PI / 4.0 * (4.35 * 4.35 - 9.0) * 1.5, -1.5, 1.5),
+            (Stud, 1.5, -2.0, 7.0, PI / 4.0 * 9.0 * 9.0, 0.0, 7.0),
+            (Standoff, 2.095, -2.0, 7.0, PI / 4.0 * (4.19 * 4.19 * 9.0 - 9.0 * 4.0), 3.0, 4.0),
+        ] {
+            let length = kind.has_length().then_some(9.0);
+            let part = crate::hardware_part::hardware_part(kind, "M3", length, 2.0).unwrap();
+            let actual = kernel::measure_mass(&part.body).unwrap().volume;
+            assert!((actual - volume).abs() < 1e-7 * volume, "{kind:?}: {actual} vs {volume}");
+            let bounds = part.body.exact_bounds().unwrap();
+            for (got, want) in [bounds.min.x, bounds.min.y, bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z]
+                .into_iter()
+                .zip([-radius, -radius, z0, radius, radius, z1])
+            {
+                assert!((got - want).abs() < 1e-7, "{kind:?}: {got} vs {want}");
+            }
+            assert_eq!(part.thread.size.designation, "M3");
+            assert_eq!(part.thread.internal, kind != Stud);
+            assert!((part.thread.cylinder.base.z - thread_start).abs() < 1e-7);
+            assert!((part.thread.cylinder.length - thread_length).abs() < 1e-7);
+            assert_eq!(part.thread.cylinder.axis, Vec3::Z);
+            // A 20 x 16 x 2 dummy plate with the catalogue mounting hole has no common solid
+            // with the part: only its shank is inside -2..0, and C never exceeds the hole size.
+            let plate = kernel::box_solid(Vec3::new(-10.0, -8.0, -2.0), Vec3::new(10.0, 8.0, 0.0)).unwrap();
+            let hole_radius = hardware_size(kind, "M3").unwrap().hole / 2.0;
+            let tool = kernel::cylinder(Vec3::new(0.0, 0.0, -2.0), Vec3::Z, hole_radius, 2.0).unwrap();
+            let plate = kernel::boolean(&plate, &tool, BoolOp::Cut).unwrap().unwrap();
+            assert!(kernel::boolean(&plate, &part.body, BoolOp::Intersect).unwrap().is_none(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn standalone_press_in_parts_refuse_unavailable_dimensions() {
+        // No outer row exists for M10. L=2 reaches only the picked face of a 2 mm plate;
+        // a blind standoff must reach its first listed 6 mm length before it has a part.
+        assert!(crate::hardware_part::hardware_part(Nut, "M10", None, 2.0).is_err());
+        assert!(crate::hardware_part::hardware_part(Stud, "M3", Some(2.0), 2.0).is_err());
+        let short = crate::hardware_part::hardware_part(Standoff, "M3", Some(5.7), 2.0).unwrap_err().to_string();
+        assert!(short.contains("at least 6 mm") && short.contains("no hardware part"), "{short}");
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -2.0] {
+            assert!(crate::hardware_part::hardware_part(Nut, "M3", None, bad).is_err());
+            assert!(crate::hardware_part::hardware_part(Stud, "M3", Some(bad), 2.0).is_err());
+        }
     }
 }

@@ -335,11 +335,251 @@ pub(crate) fn on_turn_about(a: f64, near: f64) -> f64 {
     near + (a - tau * (a / tau).round())
 }
 
+/// One coaxial cylindrical section of an insert, measured from the picked panel face.
+#[derive(Clone, Copy, Debug)]
+pub struct InsertCylinder {
+    /// The centre of the end the section starts from.
+    pub base: cad_values::Vec3,
+    /// The unit direction from that end to the other, out of the picked face.
+    pub axis: cad_values::Vec3,
+    /// Its radius.
+    pub radius: f64,
+    /// Its length along the axis.
+    pub length: f64,
+}
+
+/// Numeric dimensions of an insert; no catalogue or document state belongs in geometry.
+#[derive(Clone, Copy, Debug)]
+pub struct InsertDimensions {
+    /// The sheet's thickness.
+    pub thickness: f64,
+    /// The diameter of the shank, which fills the mounting hole.
+    pub shank_diameter: f64,
+    /// The diameter and height of the part standing on the picked face; a height of 0 is none.
+    pub head: [f64; 2],
+    /// The shank's length: from the far face where the insert projects, else from the picked face.
+    pub depth: f64,
+    /// The bore's diameter, and its depth from the outer end where it is blind.
+    pub bore: Option<(f64, Option<f64>)>,
+    /// Whether the shank stands out of the picked face, as a stud's and a standoff's do.
+    pub projects: bool,
+}
+
+/// Local material-face centres for an insert whose picked face is the origin and whose
+/// outward axis is +Z. The far face lies one thickness along -Z.
+pub fn insert_faces(thickness: f64) -> Option<[cad_values::Vec3; 2]> {
+    (thickness.is_finite() && thickness > 0.0).then(|| {
+        [
+            cad_values::Vec3::new(0.0, 0.0, -thickness),
+            cad_values::Vec3::ZERO,
+        ]
+    })
+}
+
+/// The exact cylindrical recipe for a stepped insert and its bore. `faces` are the bottom
+/// and top centres of the mounting hole. Material inside the sheet is restricted to the
+/// shank cylinder: the pressed head is deliberately not represented there.
+pub fn insert_cylinders(
+    faces: [cad_values::Vec3; 2],
+    top: bool,
+    dimensions: InsertDimensions,
+) -> Option<(Vec<InsertCylinder>, Option<InsertCylinder>, InsertCylinder)> {
+    use cad_values::Vec3;
+    let InsertDimensions {
+        thickness,
+        shank_diameter,
+        head,
+        depth,
+        bore,
+        projects,
+    } = dimensions;
+    let xyz = |p: Vec3| [p.x, p.y, p.z];
+    let vec = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let [bottom, upper] = faces;
+    let n = unit(sub(xyz(upper), xyz(bottom)))?;
+    let axis = if top { n } else { scaled(n, -1.0) };
+    let at = xyz(if top { upper } else { bottom });
+    let [head_diameter, head_height] = head;
+    if ![thickness, shank_diameter, head_diameter, head_height, depth]
+        .iter()
+        .all(|v| v.is_finite())
+        || thickness <= 0.0
+        || shank_diameter <= 0.0
+        || depth <= 0.0
+        || head_diameter < 0.0
+        || head_height < 0.0
+        || (projects && depth <= thickness)
+    {
+        return None;
+    }
+    let cylinder = |from: f64, to: f64, diameter: f64| InsertCylinder {
+        base: vec(add(at, scaled(axis, from))),
+        axis: vec(axis),
+        radius: diameter / 2.0,
+        length: to - from,
+    };
+    let (start, end) = if projects {
+        (-thickness, depth - thickness)
+    } else {
+        (-depth.min(thickness), 0.0)
+    };
+    let mut pieces = vec![cylinder(start, end, shank_diameter)];
+    if head_height > 0.0 {
+        pieces.push(cylinder(0.0, head_height, head_diameter));
+    }
+    let end = end.max(head_height);
+    let bore_cylinder = match bore {
+        Some((diameter, blind))
+            if diameter.is_finite()
+                && diameter > 0.0
+                && diameter < shank_diameter
+                && blind.is_none_or(|depth| depth.is_finite() && depth > 0.0) =>
+        {
+            let from = blind.map_or(start, |length| (end - length).max(start));
+            Some(cylinder(from, end, diameter))
+        }
+        Some(_) => return None,
+        None => None,
+    };
+    // Cosmetic threads occupy only the exposed pin, or the bore itself.
+    let threaded = bore_cylinder.unwrap_or_else(|| cylinder(0.0, end, shank_diameter));
+    Some((pieces, bore_cylinder, threaded))
+}
+
+/// Whether a drilling direction enters the top material face of a panel.
+pub fn enters_top(faces: [cad_values::Vec3; 2], direction: cad_values::Vec3) -> bool {
+    let [a, b] = faces;
+    dot(
+        [b.x - a.x, b.y - a.y, b.z - a.z],
+        [direction.x, direction.y, direction.z],
+    ) < 0.0
+}
+
+/// Rigid placement of a local insert, with its origin on the chosen material face and its
+/// local Z pointing out of that face. The radial X/Y choice does not change round parts.
+pub fn insert_placement(faces: [cad_values::Vec3; 2], top: bool) -> Option<crate::affine::Matrix> {
+    let xyz = |p: cad_values::Vec3| [p.x, p.y, p.z];
+    let [a, b] = faces.map(xyz);
+    let z = unit(if top { sub(b, a) } else { sub(a, b) })?;
+    let [x, y] = crate::affine::frame_axes(z, [0.0, 1.0, 0.0])
+        .or_else(|| crate::affine::frame_axes(z, [1.0, 0.0, 0.0]))?;
+    let at = if top { b } else { a };
+    at.iter().all(|v| v.is_finite()).then_some([
+        [x[0], x[1], x[2], 0.0],
+        [y[0], y[1], y[2], 0.0],
+        [z[0], z[1], z[2], 0.0],
+        [at[0], at[1], at[2], 1.0],
+    ])
+}
+
+/// The side of a copied insert: match the transformed mounting axis and carry its outward
+/// direction to the destination panel, including reflections. Exact frame values, no meshes.
+pub fn copied_insert_side(
+    source: [cad_values::Vec3; 2],
+    top: bool,
+    transform: &crate::affine::Matrix,
+    destination: [cad_values::Vec3; 2],
+) -> Option<bool> {
+    let xyz = |p: cad_values::Vec3| [p.x, p.y, p.z];
+    let [a, b] = source
+        .map(xyz)
+        .map(|p| crate::affine::apply_point(transform, p));
+    let [c, d] = destination.map(xyz);
+    // Both centres must agree, so a neighbouring coaxial hole cannot supply this side.
+    let same = |a: [f64; 3], b: [f64; 3]| {
+        let distance = length_squared(sub(a, b));
+        distance.is_finite() && distance <= 1e-10
+    };
+    // A reflection can interchange the material faces.
+    if !(same(a, c) && same(b, d) || same(a, d) && same(b, c)) {
+        return None;
+    }
+    let outward = if top { sub(b, a) } else { sub(a, b) };
+    Some(dot(outward, sub(d, c)) > 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    #[test]
+    fn insert_recipe_keeps_embedded_heads_out_of_material() {
+        use cad_values::Vec3;
+        // A 2 mm sheet at z=3..5 and a 9 mm barrel: it spans 3..12, a 4 mm blind
+        // bore spans 8..12. Flipping gives -4..5 with the bore at -4..0.
+        let faces = [Vec3::new(4.0, 7.0, 3.0), Vec3::new(4.0, 7.0, 5.0)];
+        let barrel = InsertDimensions {
+            thickness: 2.0,
+            shank_diameter: 4.19,
+            head: [0.0, 0.0],
+            depth: 9.0,
+            bore: Some((3.0, Some(4.0))),
+            projects: true,
+        };
+        for (top, base, bore_base, axis) in [(true, 3.0, 8.0, 1.0), (false, 5.0, 0.0, -1.0)] {
+            let (solid, bore, threaded) = insert_cylinders(faces, top, barrel).unwrap();
+            assert_eq!(solid.len(), 1, "no embedded head or hex");
+            assert_eq!(
+                (solid[0].base.z, solid[0].axis.z, solid[0].length),
+                (base, axis, 9.0)
+            );
+            assert_eq!((bore.unwrap().base.z, threaded.length), (bore_base, 4.0));
+        }
+        // A 1.38 shank is shorter than the sheet; the 1.5 head starts exactly on z=5.
+        let nut = InsertDimensions {
+            depth: 1.38,
+            head: [6.35, 1.5],
+            bore: Some((3.0, None)),
+            projects: false,
+            ..barrel
+        };
+        let (solid, bore, _) = insert_cylinders(faces, true, nut).unwrap();
+        assert!((solid[0].base.z - 3.62).abs() < 1e-12);
+        assert_eq!((solid[1].base.z, solid[1].length), (5.0, 1.5));
+        assert!((bore.unwrap().length - 2.88).abs() < 1e-12);
+    }
+
+    #[test]
+    fn copied_insert_side_survives_mirror_and_half_turn() {
+        use cad_values::Vec3;
+        let source = [Vec3::new(5.0, 4.0, 0.0), Vec3::new(5.0, 4.0, 2.0)];
+        // Reflection in z=0 sends the top outward direction +Z to -Z.
+        let mut mirror = crate::affine::IDENTITY;
+        mirror[2][2] = -1.0;
+        let destination = [Vec3::new(5.0, 4.0, 0.0), Vec3::new(5.0, 4.0, -2.0)];
+        assert_eq!(
+            copied_insert_side(source, true, &mirror, destination),
+            Some(true)
+        );
+        assert_eq!(
+            copied_insert_side(source, false, &mirror, destination),
+            Some(false)
+        );
+        // A half-turn about X sends Y and Z to their negatives; reverse chart order too.
+        mirror[1][1] = -1.0;
+        let destination = [Vec3::new(5.0, -4.0, -2.0), Vec3::new(5.0, -4.0, 0.0)];
+        assert_eq!(
+            copied_insert_side(source, true, &mirror, destination),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn insert_recipe_refuses_hostile_dimensions() {
+        use cad_values::Vec3;
+        let dimensions = InsertDimensions {
+            thickness: 2.0,
+            shank_diameter: 4.19,
+            head: [0.0, 0.0],
+            depth: 9.0,
+            bore: Some((3.0, Some(f64::NAN))),
+            projects: true,
+        };
+        assert!(insert_cylinders([Vec3::ZERO, Vec3::Z], true, dimensions).is_none());
+        assert!(insert_cylinders([Vec3::ZERO; 2], true, dimensions).is_none());
+    }
 
     fn section(radius: f64, height: f64, step: f64) -> Vec<[f64; 3]> {
         (0..24)

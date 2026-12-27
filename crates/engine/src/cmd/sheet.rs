@@ -150,7 +150,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&HARDWARE_CONTRACT)
         .output(output_schema_for::<HardwareResult>)
         .params(concat!(
-        "kind: nut|flush_nut|stud|standoff; thread: \"M3\" (ISO metric coarse; the sizes each kind has are in docs/hardware-catalogue.md); length?: expr (stud and standoff: required; a nut takes none); diameter?: expr (the mounting hole: the table's size to 0.08 mm over it; default the table's); sketch + points? (the holes' centres, as solid.hole), single?, flip? | position: [x,y,z] on the sheet's face; direction?; targets? - cuts the mounting hole of press-in hardware (a plain through hole, in the folded part, the flat pattern and the DXF) and records the hardware on it: kind, thread, length and part (e.g. nut.m3). A sheet thinner than the hardware's minimum is refused; a centre nearer an edge, a cut-out or a bend than its minimum is a warning (the hole is still cut). Redefine the hole with this command, not solid.hole",
+        "kind: nut|flush_nut|stud|standoff; thread: \"M3\" (ISO metric coarse; the sizes each kind has are in docs/hardware-catalogue.md); length?: expr (stud and standoff: required; a nut takes none); diameter?: expr (the mounting hole: the table's size to 0.08 mm over it; default the table's); sketch + points? (the holes' centres, as solid.hole), single? | position: [x,y,z] on the sheet's face; direction?; targets?; show_part?: bool (default false; a separate purchased part at each surviving hole), other_side?: bool (part on opposite side of the picked face); flip?: bool (sketch drilling side) - cuts the mounting hole of press-in hardware (a plain through hole, in the folded part, the flat pattern and the DXF) and records the hardware on it: kind, thread, length and part (e.g. nut.m3). A stud's pressed-in head and a standoff's pressed-in hex head are omitted because they occupy the sheet's own material; standoffs are blind. A sheet thinner than the hardware's minimum is refused; a centre nearer an edge, a cut-out or a bend than its minimum is a warning (the hole is still cut). Redefine the hole with this command, not solid.hole",
         feature_common_doc!(),
     )),
     CommandSpec::new("sheet.hem", "Hem", crate::checked!("sheet.hem", hem)).begins_edit()
@@ -1175,6 +1175,8 @@ const HOLE_SHAPE_KEYS: &[&str] = &[
 
 fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.hardware";
+    let show_part = bool_(p, "show_part").unwrap_or(false);
+    let other_side = bool_(p, "other_side").unwrap_or(false);
     let kind = str_(p, "kind").and_then(HardwareKind::from_name).ok_or_else(|| bad(cmd, "`kind` is nut, flush_nut, stud or standoff"))?;
     let thread = str_(p, "thread").map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad(cmd, "`thread` names the size, such as \"M3\""))?;
     let size = hardware_size(kind, thread).ok_or_else(|| {
@@ -1215,17 +1217,22 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(key) = HOLE_SHAPE_KEYS.iter().find(|k| q.contains_key(**k)) {
         return Err(bad(cmd, format!("press-in hardware cuts a plain through hole: remove `{key}`")));
     }
-    for key in ["kind", "thread", "length"] {
+    for key in ["kind", "thread", "length", "show_part", "other_side"] {
         q.remove(key);
     }
+    // `flip` always keeps the mounting hole's drilling side; `other_side` belongs to the part.
     q.insert("diameter".into(), json!(diameter));
-    let hardware = solidcraft_doc::Hardware { kind, thread: size.thread.to_string(), length: length.clone(), part: size.part() };
+    let hardware =
+        solidcraft_doc::Hardware { kind, thread: size.thread.to_string(), length: length.clone(), part: size.part(), show_part, other_side };
     let mut reply = super::features::hole_with(s, &Value::Object(q), cmd, Some(hardware))?;
     // The hole must lie in a sheet metal part, in a sheet thick enough for the hardware. A
     // refusal here undoes the feature; a design that is rebuilt thinner later only warns.
-    let changed: Vec<&str> =
-        reply.get("changed_bodies").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let state = s.model.state();
+    let changed: Vec<&str> = reply
+        .get("changed_bodies")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).filter(|name| state.body(name).is_none_or(|b| b.hardware.is_none())).collect())
+        .unwrap_or_default();
     let cut: Vec<_> = state.surface_sheets.iter().filter(|sk| changed.contains(&sk.body.as_str())).collect();
     if cut.is_empty() {
         return Err(bad(cmd, "the hole is not in a sheet metal part: place it on a face of a sheet (`sheet.flange`, `sheet.convert`)"));
@@ -1255,6 +1262,8 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
         hole_diameter: size.hole,
         min_sheet_thickness: size.min_sheet,
         min_edge_distance: size.edge,
+        show_part,
+        other_side,
     };
     if let Some(o) = reply.as_object_mut() {
         o.insert("hardware".into(), serde_json::to_value(info).map_err(|e| bad(cmd, e.to_string()))?);

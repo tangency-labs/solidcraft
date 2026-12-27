@@ -815,6 +815,9 @@ pub struct SheetPerforation {
 /// the sheet keeps them (`SurfaceSheet::shown` reads them as the flat pattern is read).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SheetHardware {
+    /// The picked side in the panel's material frame, including the part's other-side choice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub top: bool,
     /// The hole feature that cut it (or the pattern or mirror that copied it).
     pub feature: u64,
     pub kind: crate::hardware_catalog::HardwareKind,

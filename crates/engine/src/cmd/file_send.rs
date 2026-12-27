@@ -136,7 +136,7 @@ fn write_in_folder(s: &mut Session, r: &Send<'_>) -> Result<Value> {
             out["version"] = json!(n);
         }
         laid.report(&mut out);
-        return Ok(out);
+        return if ext == "step" { super::step_hardware_reply(s, &bodies, out) } else { Ok(out) };
     }
     let dir = slicer_files::dir().ok_or_else(|| bad(r.cmd, "no per-user folder on this system"))?;
     let stem = match r.name {
@@ -153,7 +153,7 @@ fn write_in_folder(s: &mut Session, r: &Send<'_>) -> Result<Value> {
     let (file, numbered) = slicer_files::write(&dir, &stem, ext, &bytes).map_err(|e| EngineError::Other(format!("{}: {e}", dir.display())))?;
     let mut out = json!({"path": file.to_string_lossy(), "bytes": bytes.len(), "format": ext, "numbered": numbered, "stl_fallback": fell_back});
     laid.report(&mut out);
-    Ok(out)
+    if ext == "step" { super::step_hardware_reply(s, &bodies, out) } else { Ok(out) }
 }
 
 /// Whether `<dir>/<stem>.<ext>` is the file the design was opened from or last saved to.
@@ -411,6 +411,33 @@ mod tests {
         assert!(near(bbox.max.x - bbox.min.x, 20.) && near(bbox.max.y - bbox.min.y, 10.), "{bbox:?}");
         assert!(near(c.x, 0.) && near(c.y, 0.) && near(c.z, 2.5), "{c:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A STEP send uses the central writer too. The plate's volume is 47*31*2 minus one
+    /// mounting cylinder pi*(4.25/2)^2*2, regardless of its separately drawn nut.
+    #[test]
+    fn a_step_send_leaves_out_the_sheets_press_in_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("sheet.manage_rules", &json!({"name": "Test", "thickness": "2 mm", "k_factor": "0.44", "bend_radius": "2 mm", "active": true}))
+            .unwrap();
+        s.execute("solid.box", &json!({"length": 47, "width": 31, "height": 2, "body_name": "Plate"})).unwrap();
+        s.execute("sheet.convert", &json!({"body": "Plate", "face": [23, 15, 2]})).unwrap();
+        s.execute("sheet.hardware", &json!({"kind": "nut", "thread": "M3", "position": [17, 13, 2], "show_part": true})).unwrap();
+        let mut request = design_send(Some(Copy { dir: dir.path().to_path_buf(), overwrite: false }));
+        request.design = false;
+        request.format = Format::STEP;
+        request.bodies = s.model.state().bodies.iter().map(|body| body.name.clone()).collect();
+        assert_eq!(request.bodies.len(), 2, "send the sheet and its purchased result");
+        let out = write_in_folder(&mut s, &request).unwrap();
+        assert_eq!(out["hardware_bodies_omitted"], 1, "{out}");
+        let mut read = Session::default();
+        read.execute("file.insert_step", &json!({"path": out["path"], "up": "z", "link": false})).unwrap();
+        let state = read.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let volume = solidcraft_kernel::measure_mass(&state.bodies[0].body).unwrap().volume;
+        let want = 47.0 * 31.0 * 2.0 - std::f64::consts::PI * 2.125 * 2.125 * 2.0;
+        assert!((volume - want).abs() < 1e-6, "{volume} vs {want}");
     }
 
     fn design_send<'a>(copy: Option<Copy>) -> Send<'a> {

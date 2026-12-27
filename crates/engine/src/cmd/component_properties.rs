@@ -565,7 +565,7 @@ fn measure_together(
     let mut by_component: std::collections::HashMap<u64, Vec<(usize, &solidcraft_doc::ModelBody)>> = std::collections::HashMap::new();
     // A body left out of the mass (`body.mass`) is left out here, as a reference placement is.
     for (index, (body, component)) in state.bodies.iter().zip(doc.model_body_components(&state)).enumerate() {
-        if doc.adds_mass(&body.name) {
+        if body.hardware.is_none() && doc.adds_mass(&body.name) {
             by_component.entry(component).or_default().push((index, body));
         }
     }

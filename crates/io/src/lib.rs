@@ -2070,8 +2070,10 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
 /// [`exact_bodies`] of bodies each named as the export names it: a body chosen where a component
 /// is placed is named by its world name, once for each placement (#31156).
 fn exact_bodies_named<'a>(sel: &[(&'a solidcraft_doc::ModelBody, &str)], format: &str) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
+    // Every STEP route, including sends to another program, writes the sheet without its
+    // derived hardware. The mounting hole is the part's manufacturing definition.
     let (meshes, exact): (Vec<(&solidcraft_doc::ModelBody, &str)>, Vec<(&solidcraft_doc::ModelBody, &str)>) =
-        sel.iter().copied().partition(|(b, _)| b.body.is_mesh());
+        sel.iter().copied().filter(|(b, _)| format != "STEP" || b.hardware.is_none()).partition(|(b, _)| b.body.is_mesh());
     let exact: Vec<&solidcraft_doc::ModelBody> = exact.into_iter().map(|(b, _)| b).collect();
     if exact.is_empty() && !meshes.is_empty() {
         let n = meshes.len();
@@ -3199,7 +3201,7 @@ pub fn step_assembly_from(
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
     let (_, mut notes) = exact_bodies(&all, "STEP")?;
     for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
-        if b.body.is_mesh() {
+        if b.body.is_mesh() || b.hardware.is_some() {
             continue;
         }
         let Some(p) = index.get(&comp).and_then(|i| products.get_mut(*i)) else { continue };
@@ -3284,8 +3286,13 @@ pub fn step_assembly_of(
     let _span = solidcraft_profile::span("io", "step_assembly_of");
     use solidcraft_kernel::{ExportBody, ExportProduct};
     // (by world name, so the notes come in one order whatever the map's)
-    let mut picked: Vec<(&solidcraft_doc::ModelBody, &str)> =
-        chosen.iter().filter_map(|((_, i), world)| Some((local.bodies.get(*i)?, world.as_str()))).collect();
+    let mut picked: Vec<(&solidcraft_doc::ModelBody, &str)> = chosen
+        .iter()
+        .filter_map(|((_, i), world)| {
+            let body = local.bodies.get(*i)?;
+            body.hardware.is_none().then_some((body, world.as_str()))
+        })
+        .collect();
     picked.sort_by(|a, b| a.1.cmp(b.1));
     if picked.is_empty() {
         return Err(IoError::Empty);
@@ -3331,7 +3338,7 @@ pub fn step_assembly_of(
 /// component's frame ([`step_assembly`]). Mesh bodies are none: the export leaves them out.
 fn chosen_tree_body<'a>(local: &'a ModelState, framed: &'a [Option<solidcraft_kernel::Body>], i: usize) -> Option<solidcraft_kernel::ExportBody<'a>> {
     let b = local.bodies.get(i)?;
-    if b.body.is_mesh() {
+    if b.body.is_mesh() || b.hardware.is_some() {
         return None;
     }
     let body = framed.get(i).and_then(Option::as_ref).unwrap_or(&b.body);
@@ -3370,7 +3377,11 @@ impl<'a> ChosenTree<'_, 'a> {
             .owners
             .iter()
             .enumerate()
-            .filter(|(i, owner)| **owner == component && self.chosen.contains_key(&(path.clone(), *i)))
+            .filter(|(i, owner)| {
+                **owner == component
+                    && self.chosen.contains_key(&(path.clone(), *i))
+                    && self.local.bodies.get(*i).is_some_and(|body| body.hardware.is_none())
+            })
             .map(|(i, _)| i)
             .collect();
         let mut inner = Vec::new();
