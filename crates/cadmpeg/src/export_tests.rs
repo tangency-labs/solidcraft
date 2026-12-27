@@ -88,6 +88,7 @@ fn galvanometer(frame: &solidcraft_kernel::Body, needle: &solidcraft_kernel::Bod
         hidden_in,
         mass: None,
         collision: Default::default(),
+        contact: None,
         closed: true,
     };
     let structure = Structure {
@@ -201,6 +202,7 @@ fn placements_are_written_as_deep_as_the_design_walks_them() {
             hidden_in: 0,
             mass: None,
             collision: Default::default(),
+            contact: None,
             closed: true,
         }],
         walked: walked.clone(),
@@ -500,6 +502,7 @@ fn component_bodies_keep_their_whole_names_through_open_usd() {
         hidden_in: 0,
         mass: None,
         collision: Default::default(),
+        contact: None,
         closed: true,
     };
     structure.parts.insert(1, second);

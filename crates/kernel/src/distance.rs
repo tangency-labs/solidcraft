@@ -802,6 +802,20 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
     Ok(Some(BodyDistance { distance: c.distance.mm(), from: p, to: v3(c.point), exact: true }))
 }
 
+/// The point of `b` farthest from `p`, on its exact vertices, edges and trimmed faces; `from` is
+/// `p`. `None` for a mesh body. scx has no such search yet (row PF10448), so an exact body is
+/// refused by name.
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for a B-rep body the kernel can't take, and `unported` for any other.
+pub fn point_farthest(_p: Vec3, b: &Body) -> Result<Option<BodyDistance>> {
+    if exact_body(b)?.is_none() {
+        return Ok(None);
+    }
+    Err(crate::scx::gaps::unported(crate::scx::gaps::Gap::Helper, "the point of a body farthest from a point (PF10448)").into())
+}
+
 /// The closest points of a bounded line segment and the selected faces or edges of a body.
 /// `from` lies on the segment, including its ends. A mesh body gives `None`.
 ///

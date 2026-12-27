@@ -442,3 +442,51 @@ fn exact_queries_on_a_mesh_body_are_refused() {
     let mesh_err = mesh.classify_points_with_normals(&[Vec3::ZERO], None).unwrap_err();
     assert!(matches!(&mesh_err, KernelError::Invalid(_)), "{mesh_err:?}");
 }
+
+/// A 100 x 100 x 1 mm plate on z = 0, and a point on its top (z = 1), 1 mm from the front wall
+/// (y = 0): the point is 0 mm from the top and 1 mm from the wall, but the wall's display
+/// triangles have corners and middles nearer to it than any of the top's.
+fn plate_and_a_point_on_its_top() -> (Body, Vec3) {
+    (box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 1.0)).unwrap(), Vec3::new(50.0, 1.0, 1.0))
+}
+
+/// A face pick takes the face the point lies on, by exact distance; on a body the kernel can't
+/// measure (a mesh), it says why and gives no face.
+#[test]
+fn a_face_pick_on_a_body_without_exact_faces_says_why() {
+    let (plate, at) = plate_and_a_point_on_its_top();
+    let face = crate::surfaces::nearest_face(&plate, at).unwrap();
+    assert!(plate.point_lies_on_face(face, at, 1e-9).unwrap().is_some());
+
+    // (each triangle of a mesh in a plane of its own is one face)
+    let p = [Vec3::ZERO, Vec3::X * 10.0, Vec3::Y * 10.0, Vec3::Z * 10.0];
+    let mesh = crate::mesh_body(&p, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+    assert!(mesh.face_count() > 1);
+    let why = crate::surfaces::nearest_face(&mesh, Vec3::new(1.0, 1.0, 0.0)).unwrap_err();
+    assert!(matches!(&why, KernelError::Invalid(m) if m.contains("exact faces")), "{why:?}");
+}
+
+/// Unstitch at a point takes off the face the point lies on, not the wall beside it whose display
+/// corners are nearer; without a pick it takes all six faces apart, and a pick on one of those
+/// pieces is its only face, whatever the point.
+#[test]
+fn unstitch_at_a_point_takes_the_face_the_point_lies_on() {
+    let (plate, at) = plate_and_a_point_on_its_top();
+    let (pieces, rest) = crate::unstitch(&plate, &[at]).unwrap();
+    assert_eq!((pieces.len(), rest.map(|r| r.face_count())), (1, Some(5)));
+    let top = pieces[0].exact_bounds().unwrap();
+    assert!((top.min.z - 1.0).abs() < 1e-9 && (top.max.z - 1.0).abs() < 1e-9, "{top:?}");
+    let (pieces, rest) = crate::unstitch(&plate, &[]).unwrap();
+    assert!(pieces.len() == 6 && pieces.iter().all(|p| (p.face_count(), p.edge_count()) == (1, 4)) && rest.is_none());
+    for piece in &pieces {
+        assert_eq!(crate::surfaces::nearest_face(piece, at).unwrap(), 0);
+    }
+}
+
+/// A point that is not finite is on no face, and the error is about the point.
+#[test]
+fn a_face_pick_at_a_point_that_is_not_finite_is_refused() {
+    let (plate, _) = plate_and_a_point_on_its_top();
+    let why = crate::surfaces::nearest_face(&plate, Vec3::new(50.0, f64::NAN, 1.0)).unwrap_err();
+    assert!(matches!(&why, KernelError::Invalid(m) if m.contains("not finite")), "{why:?}");
+}

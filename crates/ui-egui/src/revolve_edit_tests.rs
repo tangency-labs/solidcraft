@@ -1134,14 +1134,16 @@ fn revolve_dialog_centreline_closes_profile_and_edits_angle() {
     h.app.run("sketch.edit", json!({"sketch":"Profile"})).unwrap();
     h.app.run("sketch.centerline", json!({"curves":[axis], "value":true})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
-    assert!(h.app.session.world_state().unwrap().sketch(sketch).unwrap().profiles.is_empty());
+    // The centreline side closes the outline for every command (#3905).
+    let profiles = h.app.session.world_state().unwrap().sketch(sketch).unwrap().profiles.clone();
+    assert!(profiles.len() == 1 && profiles[0].outer_curves.contains(&axis), "{profiles:?}");
     h.app.session.selection = vec![Sel::Feature { id: sketch }, Sel::SketchCurve { id: axis.clone(), sketch: Some(sketch) }];
     let mut d = Dialog::for_command(&h.app, "solid.revolve").unwrap();
     if let Kind::Revolve { angle, .. } = &mut d.kind {
         *angle = "150 deg".into();
     }
     let cmds = apply_commands(&h.app, &d).unwrap();
-    assert_eq!(cmds[0].1["profiles"], json!("all"));
+    assert_eq!(cmds[0].1["profiles"], json!([0]));
     h.app.dialog = Some(d);
     h.frames(4);
     h.step(&json!({"widget":"OK"})).unwrap();
@@ -1210,6 +1212,8 @@ fn revolve_from_a_sketch_takes_its_only_centreline_as_the_axis() {
     assert_eq!(active, 0);
 }
 
+/// The outline is a profile like any drawn one, so it is picked as one. The solid is the whole
+/// outline's, is the same in the saved design, and follows a side moved afterwards.
 #[test]
 fn revolve_from_a_sketch_takes_the_profile_its_only_centreline_closes() {
     let mut h = Harness::new();
@@ -1219,8 +1223,27 @@ fn revolve_from_a_sketch_takes_the_profile_its_only_centreline_closes() {
     h.app.run("sketch.centerline", json!({"curves": [side], "value": true})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let (profile, axis, _) = revolve_started_in(&mut h, sketch);
-    assert_eq!(profile, vec![Sel::Feature { id: sketch }]);
+    assert_eq!(profile, vec![Sel::Profile { sketch, index: 0 }]);
     assert_eq!(axis, vec![Sel::SketchCurve { id: side, sketch: Some(sketch) }]);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let volume = |s: &solidcraft_engine::Session| {
+        s.world_state().unwrap().bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum::<f64>()
+    };
+    let turned = |radius: f64| std::f64::consts::PI * radius * radius * 20.0;
+    assert!((volume(&h.app.session) - turned(10.0)).abs() < 0.1, "{}", volume(&h.app.session));
+
+    let path = h.dir.join("turned.sc").to_string_lossy().into_owned();
+    h.app.run("file.save_as", json!({"path": path})).unwrap();
+    let mut opened = solidcraft_engine::Session::default();
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!((volume(&opened) - turned(10.0)).abs() < 0.1, "{}", volume(&opened));
+    let far = opened.world_state().unwrap().sketch(sketch).unwrap().sketch.points.iter().find(|p| (p.pos.x - 10.0).abs() < 1e-6).unwrap().clone();
+    opened.execute("sketch.edit", &json!({"sketch": "Profile"})).unwrap();
+    opened.execute("sketch.move_point", &json!({"point": far.id, "to": [12.0, far.pos.y]})).unwrap();
+    opened.execute("sketch.finish", &json!({})).unwrap();
+    assert!((volume(&opened) - turned(12.0)).abs() < 0.1, "{}", volume(&opened));
 }
 
 #[test]

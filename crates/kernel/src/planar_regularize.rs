@@ -97,8 +97,21 @@ impl Body {
             if !merged {
                 return Ok(None);
             }
-            let (out, changes) = draft.finish(&doc).map_err(|e| failed(format!("{e:?}")))?;
-            let made = crate::scx::made(out, &changes, &[held]).map_err(failed)?;
+            // The join only tidies a body that is whole without it. Where it is refused, the body
+            // stays as the operation made it, with its faces' sources. A crash or a stop is no
+            // refusal: it fails the operation.
+            let joined = draft
+                .finish(&doc)
+                .map_err(|e| failed(format!("{e:?}")))
+                .and_then(|(out, changes)| crate::scx::made(out, &changes, &[held]).map_err(failed));
+            let made = match joined {
+                Ok(made) => made,
+                Err(e) if crate::watch::stopped() || matches!(e.peeled(), KernelError::Internal(_) | KernelError::Stopped(_)) => return Err(e),
+                Err(e) => {
+                    log::debug!("faces of one plane left apart: {e}");
+                    return Ok(None);
+                }
+            };
             let body = Body::held(made);
             let h = match body.kernel_history(Some(&[&self])) {
                 Some(Ok(h)) => h,

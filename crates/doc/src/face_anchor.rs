@@ -1351,7 +1351,39 @@ impl Document {
     ///
     /// On a piece a join split off the attached body ([`Document::anchored_body`]), only the exact
     /// face counts.
+    ///
+    /// On the body a joined mirror's piece merged into, the face is looked for as on the piece. A
+    /// construction certificate is the same on a face and on its mirror image, so of the faces it
+    /// finds there only the image counts, never the source's own face across the mirror plane.
     pub fn anchored_face_indices(&self, state: &ModelState, body: &ModelBody, target: &ConfigFaceTarget) -> Result<(Vec<usize>, Option<String>)> {
+        if body.definition_name() != target.body
+            && state.merged_mirror_pieces.get(&target.body).is_some_and(|source| source == body.definition_name())
+        {
+            let mut on_source = target.clone();
+            on_source.body = body.definition_name().to_string();
+            if matches!(target.certificate, Some(crate::config::FaceCertificate::Lineage)) {
+                return self.anchored_face_indices(state, body, &on_source);
+            }
+            self.certify_config_face(&on_source)?;
+            let names = crate::naming::names(body);
+            let copied = |i: usize| {
+                names.faces.get(i).is_some_and(|name| crate::persistent_name::is_copy(name))
+                    || names
+                        .info
+                        .get(i)
+                        .is_some_and(|info| info.synonyms.iter().chain(&info.aliases).any(|name| crate::persistent_name::is_copy(name)))
+            };
+            let same_certificate = |i: usize| {
+                self.strong_face_target(body, i, target.point)
+                    .is_ok_and(|found| found.origin_feature == target.origin_feature && found.certificate == target.certificate)
+            };
+            let indices: Vec<usize> = (0..body.body.face_count()).filter(|&i| copied(i) && same_certificate(i)).collect();
+            if indices.is_empty() {
+                return Err(DocError::Unknown(format!("face `{}` on `{}` no longer exists", target.name, target.body)));
+            }
+            self.coplanar_pieces(body, &indices, |_| true)?;
+            return Ok((indices, None));
+        }
         if split_off(body, &target.body) {
             return self.split_face_indices(body, target).map(|indices| (indices, None));
         }
@@ -1419,7 +1451,8 @@ impl Document {
     /// leaves pieces of the face on the bodies split off it (`Body1 (1)`, by lineage), and the
     /// attachment stands for every piece ([`Document::anchored_pieces`]); one body is the one that
     /// holds the most of it. While the face is whole, or its pieces can't be found together, the
-    /// body it was attached on while that body has the face. `None` when the body is gone.
+    /// body it was attached on while that body has the face. A joined mirror's piece that merged
+    /// into its source is that body. `None` when the body is gone.
     pub fn anchored_body<'a>(&self, state: &'a ModelState, target: &ConfigFaceTarget) -> Option<&'a ModelBody> {
         match self.anchored_largest_piece(state, target) {
             Some(largest) => Some(largest.body),
@@ -1430,7 +1463,7 @@ impl Document {
     /// The body a design saved before decision 94 joins a face extrude to: the body the face was
     /// attached on while it holds any piece of it, else the one body split off it that does.
     pub(crate) fn legacy_anchored_body<'a>(&self, state: &'a ModelState, target: &ConfigFaceTarget) -> Option<&'a ModelBody> {
-        let own = state.body(&target.body);
+        let own = state.body(&target.body).or_else(|| state.merged_mirror_pieces.get(&target.body).and_then(|source| state.body(source)));
         if own.is_some_and(|body| self.anchored_face_indices(state, body, target).is_ok()) {
             return own;
         }

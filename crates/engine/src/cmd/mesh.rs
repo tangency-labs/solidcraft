@@ -32,12 +32,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&MESH_CONVERT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body?: mesh body name (default: the selected mesh body); tolerance?: length expression (default 0.05 mm); method?: standard (default) or reconstruct (the mesh painted into faces, each fitted a plane, cylinder, cone, sphere or torus; others stay facets); repair?: bool (default false: repair the mesh first without moving it, filling holes over their own corners, putting doubled, flipped and stray facets right and leaving edges of more than two triangles with two; refused, naming the edges left, when it cannot close the mesh, before either method): rebuild a closed mesh as an editable solid — supported straight-extrusion parts and planar shoulders as planar and cylindrical faces, other closed meshes as the faceted solid their triangles describe — with a parametric timeline feature in the mesh body's owning component (the active component must be that component or an ancestor; otherwise activate the named component first); the active component is unchanged; for meshes over the conversion triangle limit, run Reduce Mesh (mesh.reduce) on the source and convert the reduced copy; name?"),
+        .params("body?: mesh body name (default: the selected mesh body); tolerance?: length expression (default 0.05 mm); method?: standard (default) or reconstruct (the mesh painted into faces, each fitted a plane, cylinder, cone, sphere or torus; others stay facets); repair?: bool (default false: repair the mesh first without moving it, filling holes over their own corners, putting doubled, flipped and stray facets right and leaving edges of more than two triangles with two; refused, naming the edges left, when it cannot close the mesh, before either method); replace_source?: bool (default true: the solid takes the mesh body's place and name; false keeps the mesh and adds the solid beside it as `<mesh> Solid`): rebuild a closed mesh as an editable solid — supported straight-extrusion parts and planar shoulders as planar and cylindrical faces, other closed meshes as the faceted solid their triangles describe — with a parametric timeline feature in the mesh body's owning component (the active component must be that component or an ancestor; otherwise activate the named component first); the active component is unchanged; for meshes over the conversion triangle limit, run Reduce Mesh (mesh.reduce) on the source and convert the reduced mesh; name?"),
     CommandSpec::new("mesh.reduce", "Reduce Mesh", crate::checked!("mesh.reduce", reduce))
         .icon("mesh_reduce")
         .contract(&MESH_REDUCE_CONTRACT)
         .output(output_schema_for::<MeshReduceResult>)
-        .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; name?: feature name. Creates a separate mesh in the source component, preserving the original. Reports actual triangle count and warns when the target cannot be reached."),
+        .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; replace_source?: bool (default false); name?: feature name. Creates a separate mesh in the source component, preserving the original; with replace_source it takes the source body's place and name instead (its placement and component stay) and the source stays in the timeline only. Reports actual triangle count and warns when the target cannot be reached."),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -482,7 +482,8 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
     let repair = bool_(p, "repair").unwrap_or(false);
-    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, parts_apart: false });
+    let keep_mesh = !bool_(p, "replace_source").unwrap_or(true);
+    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, keep_mesh, parts_apart: false });
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     result
@@ -525,15 +526,21 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
-    let result = add_feature(s, p, FeatureKind::MeshReduce { body: body.into(), triangle_count, percentage });
+    let replace_source = bool_(p, "replace_source").unwrap_or(false);
+    let result = add_feature(s, p, FeatureKind::MeshReduce { body: body.clone().into(), triangle_count, percentage, replace_source });
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     let mut result = result?;
-    let name = result["created_bodies"]
-        .as_array()
-        .and_then(|names| names.first())
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad(cmd, "reduction did not create a body"))?;
+    // A reduction that replaces its source keeps the source's name and creates no body.
+    let name = if replace_source {
+        body.as_str()
+    } else {
+        result["created_bodies"]
+            .as_array()
+            .and_then(|names| names.first())
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad(cmd, "reduction did not create a body"))?
+    };
     let achieved = s
         .model
         .state()

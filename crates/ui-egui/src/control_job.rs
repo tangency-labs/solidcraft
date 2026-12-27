@@ -186,6 +186,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "plugin.check",
     "inspect.measure",
     "document.inspect",
+    // The kernel's check of every body, then every edge against the faces it lies near.
+    "inspect.check_body",
     "inspect.clearance",
     "inspect.free_occurrences",
     "inspect.holes",
@@ -435,6 +437,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "model.faces"
             | "model.select"
             | "inspect.measure"
+            | "inspect.check_body"
             | "inspect.machinability"
             | "inspect.center_of_mass"
             | "assembly.mass_properties"
@@ -2599,6 +2602,7 @@ impl SolveApp {
         let selected_before = self.session.selection.clone();
         let was_empty = self.session.undo.len() <= 2 && self.session.world_state().is_ok_and(|world| world.bodies.is_empty());
         self.docs.camera_recalled = false;
+        let design_before = self.session.design_revision();
         let result = match worker {
             Ok(Ok(computed)) => crate::agent_chat::with_tool_request(self, req.chat_turn.as_ref(), |app| app.session.accept_commands(computed))
                 .map_err(|e| e.to_string())
@@ -2634,6 +2638,7 @@ impl SolveApp {
         if let Some(level) = level {
             reply["param_check"] = json!(level.name());
         }
+        crate::control::say_revisions(&mut reply, design_before, self.session.design_revision());
         let _ = req.reply.send(reply);
         ctx.request_repaint();
     }
@@ -3781,6 +3786,7 @@ fn finish_background_break_link_job(
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
     let was_empty = slot.session.undo.len() <= 2 && slot.session.world_state().is_ok_and(|world| world.bodies.is_empty());
+    let design_before = slot.session.design_revision();
     let result = match worker {
         Ok(Ok(computed)) => {
             let accepted = if req.chat_turn.is_some() {
@@ -3834,6 +3840,7 @@ fn finish_background_break_link_job(
     if let Some(level) = level {
         reply["param_check"] = json!(level.name());
     }
+    crate::control::say_revisions(&mut reply, design_before, slot.session.design_revision());
     let _ = req.reply.send(reply);
     false
 }
@@ -4823,9 +4830,11 @@ mod tests {
         job.done = done;
     }
 
-    /// A reply without its times (`ms`, `*_ms`), which differ from one run to the next.
+    /// A reply without its times (`ms`, `*_ms`), which differ from one run to the next, and with
+    /// whether the design changed for its `revisions`, whose numbers do too.
     fn untimed(v: &Value) -> Value {
         match v {
+            Value::Object(o) if o.contains_key("before") && o.contains_key("after") && o.len() == 2 => json!({"changed": o["after"] != o["before"]}),
             Value::Object(o) => {
                 Value::Object(o.iter().filter(|(k, _)| *k != "ms" && !k.ends_with("_ms")).map(|(k, v)| (k.clone(), untimed(v))).collect())
             }
@@ -5440,6 +5449,7 @@ mod tests {
         h.app.run("doc.open", json!({"path": asm_path})).unwrap();
         h.app.session.settle_feature_checks(true);
         let doc_a = h.app.session.document_id.clone();
+        let before = h.app.session.design_revision();
 
         // Open Tab B and leave Tab A in the background.
         crate::documents::new_tab(&mut h.app);
@@ -5483,6 +5493,9 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), 1, "background tab undo recorded");
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.links.len(), 1, "background tab undo restores link");
+        // #41617: the reply says which design it ran on and which it left.
+        assert_eq!(got["revisions"]["before"], before, "{got}");
+        assert!(got["revisions"]["after"].as_u64().is_some_and(|after| after != before), "{got}");
     }
 
     /// #35347: a concurrent user edit while `Work::BreakLink` computes on the worker must never be

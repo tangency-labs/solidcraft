@@ -7305,6 +7305,7 @@ mod tests {
                 first_end: None,
                 second_end: None,
                 extension_from_point: false,
+                alternate_unit: None,
             })]);
         }
         doc.drawings.push(Arc::new(d));

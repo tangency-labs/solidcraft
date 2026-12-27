@@ -613,12 +613,20 @@ fn chained(body: &Body, edges: Vec<usize>) -> Result<(Chain, bool)> {
 
 /// Index of the face nearest a point, by the exact distance to each trimmed face (a tie goes
 /// to the first face). A display mesh's vertices miss a face whose triangles have none near the
-/// point, such as a concave floor picked inside its notch.
+/// point, such as a concave floor picked inside its notch. So a pick on a body the kernel can't
+/// measure is an error, saying why. A body of one face has no other to pick, so nothing is
+/// measured there.
 pub(crate) fn nearest_face(body: &Body, p: Vec3) -> Result<usize> {
     if !p.is_finite() {
-        return Err(invalid("no face there"));
+        return Err(invalid("no face there: the picked point is not finite"));
     }
-    body.nearest_face(p).map(|(_, f)| f).ok_or_else(|| invalid("no face there"))
+    if body.face_count() == 1 {
+        return Ok(0);
+    }
+    if body.is_mesh() {
+        return Err(invalid("face pick: a mesh body has no exact faces"));
+    }
+    body.nearest_face_measured(p)?.map(|(_, f)| f).ok_or_else(|| invalid("no face there"))
 }
 
 /// The cap closing one free rim of `body` (its edges picked by points on them) on face `face` of
@@ -1729,17 +1737,101 @@ fn stitch_using(bodies: &[&Body], gap: Option<f64>) -> Result<Body> {
 }
 
 /// A surface body thickened into a solid: offset along the faces' normals by `thickness`
-/// (negative: against them), or by half each way when `symmetric` (scx's thicken).
+/// (negative: against them), or by half each way when `symmetric` (scx's thicken). A body of
+/// several sheets is thickened sheet by sheet and the walls united ([`thicken_sheet_by_sheet`]).
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     body.require_brep("thicken")?;
     if thickness.is_finite() && thickness.abs() > 1e6 {
         return Err(invalid("thicken: the thickness must be at most 1000000 mm either way"));
     }
+    if body.is_surface() {
+        let sheets = Pieces::of(body, &[]);
+        if sheets.count > 1 {
+            // Named by this body's faces, not by a sheet's own.
+            crate::scx::ops::offset::one_side_to_thicken(body.held_body().ok_or_else(|| invalid("a mesh body has no B-rep"))?)?;
+            let walls = thicken_sheet_by_sheet(body, &sheets, thickness, symmetric)?;
+            // Only a centred wall can recover a mitre across an open seam. Keep
+            // walls that stayed apart sheet by sheet.
+            if !symmetric || walls.material_region_count() >= sheets.count {
+                return Ok(walls);
+            }
+            return match mitred_walls(body, thickness, &walls) {
+                Ok(Some(whole)) => Ok(whole),
+                Err(e) if crate::watch::stopped() => Err(e),
+                Ok(None) | Err(_) => Ok(walls),
+            };
+        }
+    }
+    thicken_whole(body, thickness, symmetric)
+}
+
+/// Every sheet of `body` thickened together by scx.
+fn thicken_whole(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     let held = body.held_body().ok_or_else(|| invalid("a mesh body has no B-rep"))?;
     let made = crate::scx::ops::offset::thicken(&crate::scx::ScxKernel, held, thickness, symmetric)
         .ok_or_else(|| failed("thicken: scx did not take the body"))?
         .map_err(KernelError::from)?;
     Ok(Body::held(made).with_kernel_history(&[body]))
+}
+
+/// Thickening together can fill the notches left by the union, but also lose a wall
+/// (#40614) or fill a cavity. Preserve the union's separate solids and cavities, and
+/// require both skins of every face, even when the total volume looks right. `None` where the
+/// sheets thickened together are not that wall.
+fn mitred_walls(body: &Body, thickness: f64, walls: &Body) -> Result<Option<Body>> {
+    let whole = thicken_whole(body, thickness, true)?;
+    if whole.is_surface() || whole.material_region_count() != walls.material_region_count() || whole.shell_count() != walls.shell_count() {
+        return Ok(None);
+    }
+    // Each face of the sheet has two skins: two faces of the wall made of it alone.
+    let Some(history) = whole.history() else { return Ok(None) };
+    let mut skins = vec![0usize; body.face_count()];
+    for f in &history.faces {
+        if let [FaceOrigin::Face { operand: 0, face } | FaceOrigin::Offset { operand: 0, face }] = f.origins.as_slice()
+            && let Some(n) = skins.get_mut(*face)
+        {
+            *n += 1;
+        }
+    }
+    if skins.iter().any(|n| *n < 2) || whole.validated_volume()? < walls.validated_volume()? || !whole.validity().is_empty() {
+        return Ok(None);
+    }
+    Ok((crate::validation::failing_check(&whole)? == crate::validation::Checked::Passed).then_some(whole))
+}
+
+/// A sheet continues across an edge shared by two faces. Stitch can put several sheets in
+/// one shell at a shared vertex. Thickening them together can turn one wall inside out, so
+/// thicken each sheet on its own and unite the walls where they overlap.
+fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool) -> Result<Body> {
+    let mut groups = vec![Vec::new(); sheets.count];
+    for (f, piece) in sheets.piece.iter().enumerate() {
+        let group = piece.and_then(|i| groups.get_mut(i)).ok_or_else(|| invalid("thicken: a face has no sheet"))?;
+        group.push((f, false));
+    }
+    let over_body = [(body.face_count(), body.edge_count())];
+    let mut made: Option<Body> = None;
+    for picked in &groups {
+        let part = taken(body, picked)?;
+        let wall = thicken_whole(&part, thickness, symmetric)?;
+        // The wall's history over `body`, through the sheet taken from it.
+        let history = wall.history().cloned().zip(part.history()).and_then(|(mut h, inner)| h.substitute(0, inner).ok().map(|()| h));
+        let wall = wall.with_checked_history(history, &over_body);
+        made = Some(match made {
+            None => wall,
+            Some(so_far) => {
+                let joined =
+                    crate::boolean(&so_far, &wall, crate::BoolOp::Union)?.ok_or_else(|| invalid("thicken: the union of the sheet walls is empty"))?;
+                let history = joined.history().cloned().zip(so_far.history()).zip(wall.history()).and_then(|((mut h, a), b)| {
+                    h.substitute(1, b).ok()?;
+                    h.substitute(0, a).ok()?;
+                    h.renumber(&[Some(0), Some(0)], 1).ok()?;
+                    Some(h)
+                });
+                joined.with_checked_history(history, &over_body)
+            }
+        });
+    }
+    made.ok_or_else(|| invalid("thicken: no faces"))
 }
 
 /// Form a symmetric wall by joining two one-sided half walls. Require the join
@@ -4392,6 +4484,96 @@ mod tests {
         let want = (p1 - p0) * (big * (rr * rr - r * r) / 2.0 * (t1 - t0) + (rr.det_powi(3) - r.det_powi(3)) / 3.0 * (t1.det_sin() - t0.det_sin()));
         let v = measure(&thicken(&face, 1.0, false).unwrap()).unwrap().volume;
         assert!(rel(v, want) < 3e-3, "{v} vs {want}"); // (measured on meshes)
+    }
+
+    fn open_rectangle(origin: Vec3, x: Vec3, y: Vec3, w: f64, h: f64) -> Body {
+        let outer = Loop2::polygon(&[Vec2::ZERO, Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)]);
+        patch_region(&Plane { origin, x, y }, &Region2 { outer, holes: vec![] }).unwrap()
+    }
+
+    fn check_open_walls(sheet: &Body, thickness: f64, symmetric: bool, volume: f64, topology: (usize, usize, usize)) {
+        assert!(Pieces::of(sheet, &[]).count > 1);
+        let wall = thicken(sheet, thickness, symmetric).unwrap();
+        crate::validation::check_kept(&wall).unwrap();
+        assert!(wall.validity().is_empty(), "{:?}", wall.validity());
+        let got = measure(&wall).unwrap().volume;
+        assert!(rel(got, volume) < 1e-9, "{got} vs {volume}");
+        assert_eq!((wall.face_count(), wall.shell_count(), wall.material_region_count()), topology);
+    }
+
+    /// Each outward-facing rectangle stops g short of every edge. A centred wall mitres
+    /// to the neighbouring planes. Outward slabs on their own stay apart, leaving the
+    /// box empty and contributing just their areas times the thickness.
+    #[test]
+    fn thicken_across_open_box_seams() {
+        let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+        let g = 0.0001;
+        let (w, d, h) = (100.0 - 2.0 * g, 60.0 - 2.0 * g, 20.0 - 2.0 * g);
+        let walls = [
+            open_rectangle(Vec3::new(g, 0.0, g), x, z, w, h),
+            open_rectangle(Vec3::new(g, 60.0, g), z, x, h, w),
+            open_rectangle(Vec3::new(0.0, g, g), z, y, h, d),
+            open_rectangle(Vec3::new(100.0, g, g), y, z, d, h),
+            open_rectangle(Vec3::new(g, g, 0.0), y, x, d, w),
+            open_rectangle(Vec3::new(g, g, 20.0), x, y, w, d),
+        ];
+        let full = stitch(&walls.iter().collect::<Vec<_>>(), 1e-5).unwrap();
+        let shell = 102.0 * 62.0 * 22.0 - 98.0 * 58.0 * 18.0;
+        check_open_walls(&full, 2.0, true, shell, (12, 2, 1));
+        check_open_walls(&full, 2.0, false, 4.0 * (w * d + w * h + d * h), (36, 6, 6));
+
+        // With just the two walls, only their common edge gains the missing strip.
+        let corner = stitch(&[&walls[0], &walls[2]], 1e-5).unwrap();
+        check_open_walls(&corner, 2.0, true, 2.0 * (w + d + 2.0 * g) * h, (8, 1, 1));
+    }
+
+    /// Across a right-angle seam the mitre restores g to both legs. Facing apart
+    /// (#40614), the independent slabs overlap in a square of side 0.5 − g.
+    #[test]
+    fn thicken_across_an_open_fold_keeps_both_walls() {
+        let g = 0.0001;
+        let legs = 31.0 + 25.0;
+        let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+        let a = open_rectangle(x * g, x, z, 31.0, 18.5);
+        let b = open_rectangle(y * g, z, y, 18.5, 25.0);
+        let apart = open_rectangle(y * g, y, z, 25.0, 18.5);
+        check_open_walls(&stitch(&[&a, &b], 1e-5).unwrap(), 1.0, true, (legs + 2.0 * g) * 18.5, (8, 1, 1));
+        check_open_walls(&stitch(&[&a, &apart], 1e-5).unwrap(), 1.0, true, (legs - (0.5 - g) * (0.5 - g)) * 18.5, (10, 1, 1));
+    }
+
+    /// Opposite L sections, each 20 high. Their four legs total 105. Each inside mitre
+    /// subtracts a square of side t, each outside mitre adds one, and a centred wall has
+    /// neither correction. Where the heights overlap, the two outside walls share two
+    /// such squares, the centred walls share one and the inside walls share no area.
+    #[test]
+    fn thicken_stitched_folded_sheets_keeps_both_walls() {
+        let folded = |x, y, z| {
+            let plane = Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY };
+            let lines = vec![Seg2::Line { a: Vec2::new(x, 0.0), b: Vec2::ZERO }, Seg2::Line { a: Vec2::ZERO, b: Vec2::new(0.0, y) }];
+            extrude_sheet(&plane, &[lines], 0.0, 20.0).unwrap()
+        };
+        let a = folded(30.0, 25.0, 0.0);
+        for z in [20.0, -20.0, 10.0, 15.0, 25.0] {
+            let b = folded(-28.0, -22.0, z);
+            let sheet = stitch(&[&a, &b], 1e-3).unwrap();
+            let overlap = (20.0 - z.abs()).max(0.0);
+            for t in [1.0, 2.0] {
+                let straight = 20.0 * 105.0 * t;
+                for (d, symmetric, want) in [
+                    (t, false, straight - 40.0 * t * t),
+                    (-t, false, straight + (40.0 - 2.0 * overlap) * t * t),
+                    (t, true, straight - overlap * t * t),
+                ] {
+                    let case = format!("z={z}, thickness={d}, symmetric={symmetric}");
+                    let wall = thicken(&sheet, d, symmetric).unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let got = measure(&wall).unwrap().volume;
+                    assert!(rel(got, want) < 1e-9, "{case}: {got} vs {want}");
+                    assert!(wall.validity().is_empty(), "{case}: {:?}", wall.validity());
+                    let joined = z.abs() <= 20.0 && (symmetric || d < 0.0);
+                    assert_eq!(wall.material_region_count(), if joined { 1 } else { 2 }, "{case}");
+                }
+            }
+        }
     }
 
     /// Three faces of a box meeting at a corner (sharp edges), thickened out by 1: each face's

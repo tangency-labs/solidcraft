@@ -306,6 +306,40 @@ pub fn with_fast_blend_faces(body: crate::Body) -> crate::Body {
 mod tests {
     use super::*;
 
+    /// A wall 4 mm thick along a control-point spline on a plate, built fast, the round at its foot
+    /// deleted again (#41736): a certifying thread, as Measure's is, takes the part, also as it is
+    /// saved and read back. On either side of the wall, at two sizes; the volume is that of the part
+    /// before the round, and as many faces are unchecked as before it. Main's test also pins one
+    /// unchecked face, solidcore's fitted offset; which of its faces scx leaves unproved is its own.
+    #[test]
+    fn a_round_deleted_from_a_fast_body_leaves_its_faces_unchecked() {
+        use solidcraft_values::{Plane, Seg2, Vec2, Vec3};
+        let line = Seg2::Cubic { p0: Vec2::new(0.0, 45.0), p1: Vec2::new(30.0, 45.0), p2: Vec2::new(60.0, 51.0), p3: Vec2::new(90.0, 51.0) };
+        let part = with_rigor(Rigor::Fast, || {
+            let sheet = crate::extrude_sheet(&Plane::XY, &[vec![line]], 0.0, 24.0).unwrap();
+            let wall = crate::thicken(&sheet, 4.0, false).unwrap();
+            let plate = crate::box_solid(Vec3::ZERO, Vec3::new(90.0, 90.0, 4.0)).unwrap();
+            crate::boolean(&plate, &wall, crate::BoolOp::Union).unwrap().unwrap()
+        });
+        let want = crate::measure(&part).unwrap().volume;
+        // the middle of the foot on either side: the spline's own, and 4 mm off it
+        let (own, off) = (Vec3::new(45.0, 48.0, 4.0), Vec3::new(45.0, 44.0, 4.0));
+        for (foot, radius) in [(own, 3.0), (own, 1.0), (off, 3.0)] {
+            let sharp = with_rigor(Rigor::Fast, || {
+                let rounded = crate::fillet(&part, &[foot], radius).unwrap();
+                let history = rounded.history().unwrap();
+                let copied = |f: usize| history.faces[f].origins.iter().any(|o| matches!(o, crate::history::FaceOrigin::Face { .. }));
+                let round: Vec<usize> = (0..rounded.face_count()).filter(|&f| !copied(f)).collect();
+                crate::delete_faces(&rounded, &round).unwrap()
+            });
+            let what = format!("{radius} mm at y {}", foot.y);
+            assert_eq!((sharp.face_count(), sharp.unchecked_faces().len()), (part.face_count(), part.unchecked_faces().len()), "{what}");
+            let read = crate::decode_native_body(&crate::encode_native_body(&sharp).unwrap()).unwrap();
+            let got = crate::measure(&read).unwrap().volume;
+            assert!((got - want).abs() < 1e-6 * want, "{what}: {got} for {want}");
+        }
+    }
+
     #[test]
     fn a_thread_certifies_outside_the_scope_and_gets_its_own_back() {
         assert_eq!(rigor(), Rigor::Certified);

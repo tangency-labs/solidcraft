@@ -309,7 +309,7 @@ pub(super) fn blend_dropping(body: &Body, what: &str, kind: Kind, edges: &[Vec3]
         };
         return run(body, what, false, &asks(kind, &picked.ids, sizes), &opts, &[])
             .map(|(out, removed)| (out, picked.ids.iter().map(|e| removed.contains(e)).collect()))
-            .map_err(|e| crate::blend::with_continuation(e, next));
+            .map_err(|e| crate::blend::noting_causes(e, next, body, &picked.edges, sizes));
     };
     // Constant-radius rounds: the body keeps what they were made on, and a later round at a
     // corner where they meet blends them again with it (crate::blend_corner).
@@ -331,7 +331,7 @@ pub(super) fn blend_dropping(body: &Body, what: &str, kind: Kind, edges: &[Vec3]
         }
     };
     let out = with(OnRecord::All).or_else(|e| or_own_rounds(e, body, &picked.edges, sizes, turn, || with(OnRecord::Own)));
-    out.map_err(|e| crate::blend::with_continuation(e, next))
+    out.map_err(|e| crate::blend::noting_causes(e, next, body, &picked.edges, sizes))
 }
 
 /// What `own` builds after a round of `picked` failed with `e` on a copy whose carried rounds are
@@ -502,7 +502,7 @@ pub(super) fn blend_cornered(
             }
         };
         let out = with(OnRecord::All).or_else(|e| or_own_rounds(e, body, &picked.edges, sizes, turn, || with(OnRecord::Own)));
-        return out.map_err(|e| crate::blend::with_continuation(e, next));
+        return out.map_err(|e| crate::blend::noting_causes(e, next, body, &picked.edges, sizes));
     }
     let (asks, opts, next) = setback_plan(body, what, Kind::Round(FilletTurn::Mitre), edges, sizes, setbacks)?;
     let opts = BlendOptions { corner: corner_choice(corners.all), corner_at: styled_corners(body, &picked.ids, corners)?, ..opts };
@@ -514,7 +514,7 @@ pub(super) fn blend_cornered(
                 .or_else(|| setback_too_long(brep, what, &e))
                 .unwrap_or_else(|| corner_style_named(brep, pick_tolerance(body), &pick_points(corners), &e, refusal_on(brep, what, false, &e)))
         })
-        .map_err(|e| crate::blend::with_continuation(e, next))?;
+        .map_err(|e| crate::blend::noting_causes(e, next, body, &picked.edges, sizes))?;
     if done.made.is_empty() {
         return Err(KernelError::Failed(format!("scx made no change: the {what} built no face")));
     }
@@ -584,6 +584,11 @@ fn setbacks_ok(what: &str, setbacks: &[(Vec3, f64)]) -> Result<()> {
     Ok(())
 }
 
+/// The edges `asks` blend, by their indices in `body`.
+fn asked_edges(body: &Body, asks: &[BlendAsk]) -> Vec<usize> {
+    asks.iter().flat_map(|a| &a.edges).filter_map(|e| body.edge_index(*e)).collect()
+}
+
 /// The asks and options of rounds with corner setbacks: each corner point picks the body's
 /// nearest vertex (within the pick tolerance).
 fn setback_plan(
@@ -605,9 +610,9 @@ fn setback_plan(
     Ok((asks(kind, &picked.ids, sizes), opts, next))
 }
 
-pub(super) fn blend_setback(body: &Body, edges: &[Vec3], sizes: &[f64], setbacks: &[(Vec3, f64)]) -> Result<Body> {
+pub(super) fn blend_setback(body: &Body, kind: Kind, edges: &[Vec3], sizes: &[f64], setbacks: &[(Vec3, f64)]) -> Result<Body> {
     let what = "fillet with corner setbacks";
-    let (asks, opts, next) = setback_plan(body, what, Kind::Round(FilletTurn::Mitre), edges, sizes, setbacks)?;
+    let (asks, opts, next) = setback_plan(body, what, kind, edges, sizes, setbacks)?;
     let brep = body.scx()?;
     let opts = super::scoped_options(&opts).into_owned();
     let done = crate::scx::with_cx(|cx| scx_blend::blend_with(brep, &asks, &opts, cx))
@@ -616,7 +621,7 @@ pub(super) fn blend_setback(body: &Body, edges: &[Vec3], sizes: &[f64], setbacks
                 .or_else(|| setback_too_long(brep, what, &e))
                 .unwrap_or_else(|| corner_style_named(brep, pick_tolerance(body), &[], &e, refusal_on(brep, what, false, &e)))
         })
-        .map_err(|e| crate::blend::with_continuation(e, next))?;
+        .map_err(|e| crate::blend::noting_causes(e, next, body, &asked_edges(body, &asks), sizes))?;
     if done.made.is_empty() {
         return Err(KernelError::Failed(format!("scx made no change: the {what} built no face")));
     }
@@ -742,7 +747,7 @@ pub(super) fn blend_setback_open(body: &Body, kind: Kind, edges: &[Vec3], sizes:
             scx_blend::OpenError::Blend(e) => fill_setback_too_short(brep, what, &opts, &e).unwrap_or_else(|| refusal_on(brep, what, false, &e)),
             e => KernelError::Failed(format!("scx refuses the {what}: {e:?}")),
         })
-        .map_err(|e| crate::blend::with_continuation(e, next))?;
+        .map_err(|e| crate::blend::noting_causes(e, next, body, &asked_edges(body, &asks), sizes))?;
     super::unhonoured(brep, body, what, &open.done.report.warnings);
     let sheet = held_result(body, open.done.body, &open.done.changes)?;
     let holes = {
@@ -806,7 +811,13 @@ pub(super) fn sides_each_along(body: &Body, edges: &[Vec3], d1: f64, side: crate
         };
         asks.push(BlendAsk { edges: vec![e], size: Size::Chamfer(chamfer), section: Section::Chord });
     }
-    run(body, "chamfer", true, &asks, &super::chamfer_options(), &[]).map(|(out, _)| out).map_err(|e| crate::blend::with_continuation(e, next))
+    let sizes = match side {
+        crate::ChamferSide::Distance(d2) => vec![d1, d2],
+        crate::ChamferSide::Angle(_) => vec![d1],
+    };
+    run(body, "chamfer", true, &asks, &super::chamfer_options(), &[])
+        .map(|(out, _)| out)
+        .map_err(|e| crate::blend::noting_causes(e, next, body, &picked.edges, &sizes))
 }
 
 pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
@@ -821,7 +832,9 @@ pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], fl
     })
     .map_err(|e| KernelError::Invalid(format!("the {what}: {e}")))?;
     let opts = BlendOptions { turn: TurnChoice::Mitre, ..BlendOptions::default() };
-    run(body, what, false, &asks, &opts, &[]).map(|(out, _)| out)
+    run(body, what, false, &asks, &opts, &[])
+        .map(|(out, _)| out)
+        .map_err(|e| crate::blend::noting_loose_edge(e, body, &picked.edges, &distances))
 }
 
 /// The radius law of `spline` on `edge`, running from its end nearest `start`.
@@ -849,7 +862,7 @@ pub(super) fn variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusS
     let picked = resolve(body, &[edge_at])?;
     let next = crate::blend::unfinished_chain(body, &[edge_at], &picked.edges, &[])?;
     let [e] = picked.ids[..] else { return Err(KernelError::Invalid("one edge".into())) };
-    one_law(body, e, start, spline).map_err(|err| crate::blend::with_continuation(err, next))
+    one_law(body, e, start, spline).map_err(|err| crate::blend::noting_causes(err, next, body, &picked.edges, &spline.radii))
 }
 
 pub(super) fn variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
@@ -865,6 +878,7 @@ pub(super) fn variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &
         [e] => one_law(body, e, start, spline),
         _ => chain_law(body, &once, start, spline),
     }
+    .map_err(|err| crate::blend::noting_loose_edge(err, body, &picked.edges, &spline.radii))
 }
 
 /// An edge of a round along picked edges: the edge, its body index, its ends and a point
@@ -1006,7 +1020,7 @@ pub(super) fn variable_along(body: &Body, picks: &[Vec3], start: Vec3, spline: &
     let chained = asks.iter().any(|a| a.edges.len() > 1);
     run(body, "variable fillet", false, &asks, &BlendOptions::default(), &[])
         .map(|(out, _)| (out, chained))
-        .map_err(|err| crate::blend::with_continuation(err, next))
+        .map_err(|err| crate::blend::noting_causes(err, next, body, &picked.edges, &spline.radii))
 }
 
 /// The asks of one run of edges in order (`steps`): the law `spline` over the run's length,

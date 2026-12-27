@@ -682,6 +682,8 @@ pub struct Part {
     pub mass: Option<Result<Option<BodyMass>, String>>,
     /// What it is to a simulator (`body.collision`).
     pub collision: solidcraft_doc::CollisionShape,
+    /// Its material's name and contact properties, when the material has them.
+    pub contact: Option<(String, solidcraft_doc::ContactProperties)>,
     /// Whether it is a closed solid: an open surface has no inside to collide with.
     pub closed: bool,
 }

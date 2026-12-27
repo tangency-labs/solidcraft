@@ -2951,9 +2951,14 @@ impl SolveApp {
                 }
                 // A linked design that couldn't be read keeps its bodies without history, the joints
                 // a flexible occurrence had go, and the kept parts move on their own: say each, so
-                // every one is in Messages and the last is on the status line (#34020). A rebuilt body used
-                // in place of the saved one says that sheets of it face the other way.
+                // every one is in Messages and the last is on the status line (#34020). Its notices,
+                // such as a configuration table that stays in the linked file (#36025), come first,
+                // so a warning keeps the line; they name files and rows, shown as they are. A rebuilt
+                // body used in place of the saved one says that sheets of it face the other way.
                 "component.break_link" | "timeline.use_rebuilt" => {
+                    for n in v.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_localized_status(n.to_string(), false);
+                    }
                     for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(w.to_string(), false);
                     }
@@ -6196,7 +6201,7 @@ impl SolveApp {
             || self.workshop.ask.is_some()
             || self.existing_drawing.is_some()
             || self.link_folders_prompt.iter().any(|p| p.session == self.session.uid)
-            || !self.recoverable.is_empty()
+            || !recovery_ui::offered(self).is_empty()
     }
 
     /// The design's own FRONT and TOP changed (#6455): the camera takes them and keeps the picture
@@ -7185,6 +7190,7 @@ impl SolveApp {
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         frame_watch::ui_begins(self);
+        recovery_ui::advance_offer(self, ui.ctx());
         // Each drawing asks for its rings again: a layout re-pass whose pointer moved to another
         // row asks for that row's face alone, not both ([`refused_part::next_frame`]).
         self.viewport.refused_ring_drawn = true;

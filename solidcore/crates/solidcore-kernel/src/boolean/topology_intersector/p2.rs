@@ -186,6 +186,7 @@ use super::p1::{
     IntersectorBrep, TopologyIntersector,
 };
 use super::p3::IntersectorBrepP3;
+use super::seam_run::read_runs_on_seams;
 
 const OP_REGISTER: &str = "boolean::topology_intersector::p2::register_existing_ssi";
 const OP_SQUEEZE: &str = "boolean::topology_intersector::p2::check_for_squeeze_vertices";
@@ -2021,7 +2022,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // `coincident_strip`), declared before any proto vertex of a face pair is made.
         let mut contacts = strip_contacts(k, brep, &intersections, approx_tol)?;
         // (#19680) and those of the strips between a curve and a seam beside it
-        contacts.extend(seam_strip_contacts(k, &*brep, &intersections)?);
+        let (seam_contacts, seam_runs) = seam_strip_contacts(k, &*brep, &intersections)?;
+        contacts.extend(seam_contacts);
+        // (tangency-labs/solidcraft#41283) and a curve as near a seam as an edge may be is on it
+        // (module docs of `seam_run`)
+        read_runs_on_seams(k, &*brep, &mut intersections, &seam_runs)?;
         self.proto_topo_mgr
             .as_mut()
             .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "no proto topology manager"))?

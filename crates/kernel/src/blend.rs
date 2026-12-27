@@ -833,13 +833,87 @@ fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&B
 /// and `keep` within a box `room` larger each way than `bounds` (the added material's box):
 /// `body` joined to the added material within `keep`, without taking that material on its own.
 /// `None` where a step fails.
-fn blended_within(body: &Body, slab: &Body, rounded: &Body, keep: &Body, bounds: solidcraft_geom::Aabb3, room: f64) -> Option<Body> {
+fn blended_within(body: &Traced, slab: &Traced, rounded: &Traced, keep: &Traced, bounds: solidcraft_geom::Aabb3, room: f64) -> Option<Traced> {
     let pad = Vec3::new(room, room, room);
-    let block = crate::box_solid(bounds.min - pad, bounds.max + pad).ok()?;
-    let outside = crate::boolean(&block, keep, crate::BoolOp::Cut).ok()??;
-    let waste = crate::boolean(&outside, slab, crate::BoolOp::Union).ok()??;
-    let waste = crate::boolean(&waste, body, crate::BoolOp::Cut).ok()??;
-    crate::boolean(rounded, &waste, crate::BoolOp::Cut).ok()?
+    let block = Traced::made(crate::box_solid(bounds.min - pad, bounds.max + pad).ok()?);
+    let outside = block.boolean(keep, crate::BoolOp::Cut).ok()??;
+    let waste = outside.boolean(slab, crate::BoolOp::Union).ok()??;
+    let waste = waste.boolean(body, crate::BoolOp::Cut).ok()??;
+    rounded.boolean(&waste, crate::BoolOp::Cut).ok()?
+}
+
+/// A body one of the carried-on recipes' steps made ([`carried_on_round`], [`filled_past_rim`]),
+/// with where its faces and edges came from: a history over the body the blend was asked on
+/// (operand 0) and everything the recipe made of its own, its slabs, boxes and prisms, as one
+/// operand after it ([`Traced::MADE`]). Each step's own history is over that step's operands
+/// alone, so the steps' are composed as they run. `None` where a step reported no history or its
+/// lineage cannot be expressed: never a guess.
+struct Traced {
+    body: Body,
+    from: Option<crate::history::History>,
+}
+
+impl Traced {
+    /// The operand that stands for what the recipe made of its own.
+    const MADE: usize = 1;
+
+    /// The body the blend was asked on.
+    fn asked(body: &Body) -> Traced {
+        Traced { from: crate::boolean_record::kept(body, 0, 2), body: body.clone() }
+    }
+
+    /// A body the recipe made of its own. Which of its faces is which never matters, only that
+    /// none is the asked body's.
+    fn made(body: Body) -> Traced {
+        use crate::history::{BodyHistory, Change, EdgeOrigin, FaceOrigin, FaceProv, History};
+        let mut from = History::identity(&body);
+        from.operands = 2;
+        from.faces.fill(FaceProv { origins: vec![FaceOrigin::Face { operand: Traced::MADE, face: 0 }], change: Change::Generated });
+        for e in &mut from.edges {
+            e.origins = vec![EdgeOrigin::Edge { operand: Traced::MADE, edge: 0 }];
+        }
+        Traced { body, from: Some(from) }
+    }
+
+    /// `op` of this body and `tool`; `None` where it leaves nothing.
+    fn boolean(&self, tool: &Traced, op: crate::BoolOp) -> Result<Option<Traced>> {
+        Ok(crate::boolean(&self.body, &tool.body, op)?.map(|body| {
+            let from = match (body.history(), &self.from, &tool.from) {
+                (Some(h), Some(a), Some(b)) => crate::boolean_record::composed(h.clone().over(&[a, b])),
+                _ => None,
+            };
+            Traced { body, from }
+        }))
+    }
+
+    /// `blend` of the edges `picks` take on this body, made from `asked`. An edge the recipe cut
+    /// again on this body is a new one by its history, but the same pick takes it, so what the
+    /// blend makes of it is made of the edge the pick takes on `asked`.
+    fn blended(&self, asked: &Body, picks: &[Vec3], blend: impl Fn(&Body) -> Result<Body>) -> Result<Traced> {
+        use crate::history::EdgeOrigin;
+        let body = blend(&self.body)?;
+        // scx gives the edges several picks take in the body's order, so each pick is asked alone.
+        let taken = |b: &Body, pick: Vec3| match crate::scx::ops::blend::picked_edges(b, &[pick]).ok()?.0.as_slice() {
+            [edge] => Some(*edge),
+            _ => None,
+        };
+        let from = body.history().and_then(|h| {
+            let mut before = self.from.clone()?;
+            let pairs = picks.iter().map(|&p| Some((taken(&self.body, p)?, taken(asked, p)?))).collect::<Option<Vec<_>>>()?;
+            for &(here, _) in &pairs {
+                before.edges.get_mut(here)?.origins.clear();
+            }
+            for &(here, edge) in &pairs {
+                let origin = EdgeOrigin::Edge { operand: 0, edge };
+                let origins = &mut before.edges.get_mut(here)?.origins;
+                if !origins.contains(&origin) {
+                    origins.push(origin);
+                }
+            }
+            crate::boolean_record::composed(h.clone().substituted(0, &before))
+        });
+        Ok(Traced { body, from })
+    }
 }
 
 /// A step of [`carried_on_round`] that failed, and why.
@@ -928,6 +1002,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
     };
     let nothing = |what: &'static str| -> Option<FailedStep> { Some((what, "it gave no body".to_owned())) };
     let volume = |x: &Body| crate::measure(x).map(|m| m.volume);
+    let asked = Traced::asked(body);
     // A face whose carried-on blend fails at a step gives way to the edge's other face. `None`:
     // the blend itself fails with the face carried on, so carrying it on does not apply.
     let carry = |c: &scx_blend::CarriedFace| -> std::result::Result<Body, Option<FailedStep>> {
@@ -935,56 +1010,61 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
         let rect = Loop2::polygon(&c.outline.map(|p| Vec2::new(p[0], p[1])));
         let what = "building the slab that carries the face on";
         let slab = crate::build::extrude(&plane, &[Region2 { outer: rect, holes: vec![] }], c.depth[0], c.depth[1]).map_err(failed(what))?;
-        let slab = slab.into_iter().next().ok_or_else(|| nothing(what))?;
+        let slab = Traced::made(slab.into_iter().next().ok_or_else(|| nothing(what))?);
         let what = "joining the slab to the body";
-        let carried = crate::boolean(body, &slab, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
-        let rounded = blend(&carried).map_err(|_| None)?;
+        let carried = asked.boolean(&slab, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
+        let rounded = carried.blended(body, &[pick], &blend).map_err(|_| None)?;
         let what = "cutting the carried-on body from the blended one";
         #[cfg(test)]
-        crate::test_repro::dump_active(&[("rounded", &rounded), ("carried", &carried)]);
-        let fill = crate::boolean(&rounded, &carried, crate::BoolOp::Cut).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
+        crate::test_repro::dump_active(&[("rounded", &rounded.body), ("carried", &carried.body)]);
+        let fill = rounded.boolean(&carried, crate::BoolOp::Cut).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
         // the face itself, by its index, for its sheet
         let what = "taking the flat face's sheet";
         let face = ids.face_index(c.face).ok_or_else(|| nothing(what))?;
         // Where the slab closes an opening's mouth under the blend, the blend was built for another body, and
         // comes out short or over the opening with nothing said (behaviour decision 170): not this recipe's.
-        if closes_opening(body, c, &plane, &fill, size) != Some(false) {
+        if closes_opening(body, c, &plane, &fill.body, size) != Some(false) {
             return Err(None);
         }
         let sheet = crate::surfaces::face_sheet(body, face).map_err(failed(what))?;
         // The fill touches the edge, so it stands no further off the face's plane or the edge's
         // line than its own box is across.
-        let bounds = fill.exact_bounds().map_err(failed("measuring the added material's box"))?;
+        let bounds = fill.body.exact_bounds().map_err(failed("measuring the added material's box"))?;
         let room = bounds.min.dist(bounds.max) + size * 1e-3 + 1.0;
-        let prism = crate::thicken(&sheet, 2.0 * room, true).map_err(failed("thickening the flat face's sheet"))?;
+        let prism = Traced::made(crate::thicken(&sheet, 2.0 * room, true).map_err(failed("thickening the flat face's sheet"))?);
         // Past the edge's line the fill stands over the other face, not over the flat face's
         // outline, and is kept whole: between the slab's two ends, as far as the slab reaches.
         let what = "building the box past the edge's line";
         let beyond = c.past_edge(room).map_err(|e| failed(what)(KernelError::Failed(e.to_string())))?;
         let beyond = Loop2::polygon(&beyond.map(|p| Vec2::new(p[0], p[1])));
         let beyond = crate::build::extrude(&plane, &[Region2 { outer: beyond, holes: vec![] }], -room, room).map_err(failed(what))?;
-        let beyond = beyond.into_iter().next().ok_or_else(|| nothing(what))?;
+        let beyond = Traced::made(beyond.into_iter().next().ok_or_else(|| nothing(what))?);
         let what = "joining the face's prism and the box past the edge's line";
-        let keep = crate::boolean(&prism, &beyond, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
+        let keep = prism.boolean(&beyond, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
         let what = "keeping the added material within the face's outline";
-        let kept = crate::boolean(&fill, &keep, crate::BoolOp::Intersect).map_err(failed(what)).and_then(|k| k.ok_or_else(|| nothing(what)));
-        let (joined, history) = match kept {
+        let kept = fill.boolean(&keep, crate::BoolOp::Intersect).map_err(failed(what)).and_then(|k| k.ok_or_else(|| nothing(what)));
+        let (joined, from) = match kept {
             Ok(kept) => {
                 let what = "joining the added material to the body";
-                (crate::boolean(body, &kept, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?, true)
+                let joined = crate::boolean(body, &kept.body, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
+                let from = joined.history().cloned();
+                (joined, from)
             }
             // Where the contact line runs only just past the face's outline, the added material
             // is thinner there than the boolean's tolerance and cutting it at the outline fails.
             // The blended body less what lies outside the body, the slab and the kept region is
             // the same body and does not cut that sliver on its own. Deliberate: where that fails
-            // too, the first route's failure is the one reported. Its history would run through
-            // four more booleans and is not composed: the result has none.
-            Err(first) => (blended_within(body, &slab, &rounded, &keep, bounds, room).ok_or(first)?, false),
+            // too, the first route's failure is the one reported. Its last step has no operand
+            // that is the body, so its history is the steps' composed.
+            Err(first) => {
+                let whole = blended_within(&asked, &slab, &rounded, &keep, bounds, room).ok_or(first)?;
+                (whole.body, whole.from)
+            }
         };
         let joined = closed(body, joined).map_err(failed("checking that the result is closed"))?;
         let what = "measuring the result";
         if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
-            Ok(if history { over_body_alone(joined, body, e) } else { joined.without_history() })
+            Ok(over_body_alone(joined, from, body, &[e]))
         } else {
             Err(Some(("checking that the result adds material", "it adds none".to_owned())))
         }
@@ -1020,9 +1100,9 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
 /// wall is one face from the floor up; then the chamfer, and what it adds inside the outside
 /// surface joined to the body. `Ok(None)` where it does not apply, or where the chamfer fails
 /// on the body with the walls carried on: the caller keeps scx's refusal. Where the chamfer
-/// builds there but a later step fails, [`KernelError::Failed`] naming that step and why. The
-/// result has no history: its faces come through several booleans, and a guessed history is
-/// never given. Its steps are checked as they are built whatever the evaluation checks.
+/// builds there but a later step fails, [`KernelError::Failed`] naming that step and why. Its
+/// history over `body` is its steps' composed ([`Traced`]). Its steps are checked as they are
+/// built whatever the evaluation checks.
 fn filled_past_rim(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     crate::validation::validating(crate::Validation::EachStep, || filled_past_rim_steps(body, picks, reach, blend)).0
 }
@@ -1055,26 +1135,27 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
         }
     };
     let nothing = |what: &'static str| filled_past_rim_failure((what, "it gave no body".to_owned()));
-    let bool_op = |what: &'static str, a: &Body, b: &Body, op: crate::BoolOp| -> Result<Body> {
-        crate::boolean(a, b, op).map_err(failed(what))?.ok_or_else(|| nothing(what))
+    let bool_op = |what: &'static str, a: &Traced, b: &Traced, op: crate::BoolOp| -> Result<Traced> {
+        a.boolean(b, op).map_err(failed(what))?.ok_or_else(|| nothing(what))
     };
     let plane_of = |f: &scx_num::frame::Frame| Plane { origin: of_point(f.origin()), x: of_scx(*f.x()), y: of_scx(*f.y()) };
-    let solid = |what: &'static str, bound: &scx_blend::RimBound| -> Result<Body> {
-        match *bound {
+    let solid = |what: &'static str, bound: &scx_blend::RimBound| -> Result<Traced> {
+        let made = match *bound {
             scx_blend::RimBound::Prism { frame, half, from, to } => {
                 let square = Loop2::polygon(&[Vec2::new(-half, -half), Vec2::new(half, -half), Vec2::new(half, half), Vec2::new(-half, half)]);
                 let made = crate::build::extrude(&plane_of(&frame), &[Region2 { outer: square, holes: vec![] }], from, to).map_err(failed(what))?;
-                made.into_iter().next().ok_or_else(|| nothing(what))
+                made.into_iter().next().ok_or_else(|| nothing(what))?
             }
             scx_blend::RimBound::Cylinder { base, axis, radius, height } => {
-                crate::build::cylinder(of_point(base), of_scx(axis), radius, height).map_err(failed(what))
+                crate::build::cylinder(of_point(base), of_scx(axis), radius, height).map_err(failed(what))?
             }
-            _ => Err(nothing(what)),
-        }
+            _ => return Err(nothing(what)),
+        };
+        Ok(Traced::made(made))
     };
     let what = "building the box the walls are carried on within";
     let (lo, hi) = (plan.bounds.min(), plan.bounds.max());
-    let mut block = crate::box_solid(of_point(lo), of_point(hi)).map_err(failed(what))?;
+    let mut block = Traced::made(crate::box_solid(of_point(lo), of_point(hi)).map_err(failed(what))?);
     for end in &plan.ends {
         let behind = solid("building the solid behind a face the chain ends on", end)?;
         block = bool_op("cutting the box back to a face the chain ends on", &block, &behind, crate::BoolOp::Intersect)?;
@@ -1085,25 +1166,27 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
     let what = "building the groove's column";
     let profile = crate::route::planar::region2_of(&plan.profile).ok_or_else(|| nothing(what))?;
     let column = crate::build::extrude(&plane_of(&plan.frame), &[profile], plan.levels[0], plan.levels[1]).map_err(failed(what))?;
-    let column = column.into_iter().next().ok_or_else(|| nothing(what))?;
+    let column = Traced::made(column.into_iter().next().ok_or_else(|| nothing(what))?);
+    let asked = Traced::asked(body);
     // The groove filled and the box past the outside surface joined on, then the groove cut
     // again in one piece: each wall is then one face from the floor up.
     let below = solid("building the solid below the floor", &plan.below)?;
     let groove = bool_op("cutting what lies below the floor from the groove's column", &column, &below, crate::BoolOp::Cut)?;
     let filling = bool_op("taking the groove's column inside the outside surface", &column, &inside, crate::BoolOp::Intersect)?;
-    let filled = bool_op("filling the groove", body, &filling, crate::BoolOp::Union)?;
+    let filled = bool_op("filling the groove", &asked, &filling, crate::BoolOp::Union)?;
     let collared = bool_op("joining the box past the outside surface to the body", &filled, &outside, crate::BoolOp::Union)?;
     let carried = bool_op("cutting the groove again, carried on past the rims", &collared, &groove, crate::BoolOp::Cut)?;
     // The chamfer failing with the walls carried on: carrying them on does not apply.
-    let Ok(chamfered) = blend(&carried) else { return Ok(None) };
+    let Ok(chamfered) = carried.blended(body, picks, &blend) else { return Ok(None) };
     let fill = bool_op("cutting the carried-on body from the chamfered one", &chamfered, &carried, crate::BoolOp::Cut)?;
     let kept = bool_op("keeping what the chamfer adds inside the outside surface", &fill, &inside, crate::BoolOp::Intersect)?;
-    let joined = bool_op("joining what the chamfer adds to the body", body, &kept, crate::BoolOp::Union)?;
+    let joined = bool_op("joining what the chamfer adds to the body", &asked, &kept, crate::BoolOp::Union)?;
+    let (joined, from) = (joined.body, joined.from);
     let joined = closed(body, joined).map_err(failed("checking that the result is closed"))?;
     let what = "measuring the result";
     let volume = |x: &Body| crate::measure(x).map(|m| m.volume);
     if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
-        Ok(Some(joined.without_history()))
+        Ok(Some(over_body_alone(joined, from, body, &picked)))
     } else {
         Err(filled_past_rim_failure(("checking that the result adds material", "it adds none".to_owned())))
     }
@@ -1149,51 +1232,67 @@ pub fn fillet_cornered(
     crate::scx::ops::blend::fillet_cornered(body, edges, radius, setbacks, corners, turn).and_then(|b| closed(body, b))
 }
 
-/// `joined` (the union of `body` and the material a round of its edge `edge` adds, its history
-/// over those two) with its history over `body` alone, as a fillet reports it: a face or an
-/// edge of the body stays that; a face only the added material brought is made in place of
-/// the edge, and an edge where such a face meets a face of the body is where the edge's round
-/// meets that face. Without a history where the union reported none or the rewritten one does
-/// not describe the body: a result is never given a guessed history.
-fn over_body_alone(joined: Body, body: &Body, edge: usize) -> Body {
+/// `joined` (`body` with the material a blend of its edges `edges` adds) with its history over
+/// `body` alone, as a fillet reports it, from `union`, its history over `body` and the added
+/// material: a face or an edge of the body, or a blend of one of its edges, stays that; a face only
+/// the added material brought is made in place of the edge, and an edge where such a face meets a
+/// face of the body is where the edge's round meets that face. Where the blend is of several edges
+/// such a face is of no one of them, and is given no origin. Without a history where `union` is
+/// none or the rewritten one does not describe the body: a result is never given a guessed history.
+fn over_body_alone(joined: Body, union: Option<crate::history::History>, body: &Body, edges: &[usize]) -> Body {
     use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
-    let Some(union) = joined.history().filter(|h| h.operands == 2).cloned() else { return joined.without_history() };
-    let round = FaceOrigin::Edge { operand: 0, edge };
-    // An origin in the body stays; one in the added material is the round.
-    let of_body = |o: &FaceOrigin| match *o {
-        FaceOrigin::Face { operand, .. } | FaceOrigin::Edge { operand, .. } | FaceOrigin::Offset { operand, .. } => operand == 0,
-        FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => false,
+    let Some(union) = union.filter(|h| h.operands == 2) else { return joined.without_history() };
+    let round = match edges {
+        [edge, rest @ ..] if rest.iter().all(|e| e == edge) => Some(FaceOrigin::Edge { operand: 0, edge: *edge }),
+        _ => None,
     };
-    let faces = union
+    // What a face came from over the body alone: its origins in the body, where it has any (a face
+    // of the body the added material's face was joined to is that face, grown), else the blend.
+    let over_body = |origins: &[FaceOrigin]| -> Vec<FaceOrigin> {
+        let of_body = |o: &&FaceOrigin| match **o {
+            FaceOrigin::Face { operand, .. } | FaceOrigin::Edge { operand, .. } | FaceOrigin::Offset { operand, .. } => operand == 0,
+            FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => false,
+        };
+        let own: Vec<FaceOrigin> = origins.iter().filter(of_body).copied().collect();
+        if own.is_empty() { round.into_iter().collect() } else { own }
+    };
+    let faces: Vec<FaceProv> = union
         .faces
         .iter()
         .map(|f| {
-            let origins: Vec<FaceOrigin> = f.origins.iter().filter(|o| of_body(o)).copied().collect();
-            if origins.is_empty() {
-                return FaceProv { origins: vec![round], change: Change::Generated };
-            }
-            // A face of the body the added material's face was joined to is that face, grown.
-            let change = if f.change == Change::Merged && origins.len() == 1 { Change::Modified } else { f.change };
+            let origins = over_body(&f.origins);
+            let change = match f.change {
+                _ if !origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. })) => Change::Generated,
+                Change::Merged if origins.len() == 1 => Change::Modified,
+                change => change,
+            };
             FaceProv { origins, change }
         })
         .collect();
-    let side = |s: &Side| Side::new(s.origins().iter().map(|o| if of_body(o) { *o } else { round }));
+    let meet = |a: Option<Side>, b: Option<Side>| match (a, b) {
+        (Some(a), Some(b)) if a != b => Some(EdgeOrigin::meet(a, b)),
+        _ => None,
+    };
     let edges = union
         .edges
         .iter()
         .map(|e| {
-            let origins = e
+            let mut origins: Vec<EdgeOrigin> = e
                 .origins
                 .iter()
                 .filter_map(|o| match o {
                     EdgeOrigin::Edge { operand: 0, .. } => Some(o.clone()),
                     EdgeOrigin::Edge { .. } => None,
-                    EdgeOrigin::Meet { a, b } => match (side(a), side(b)) {
-                        (Some(a), Some(b)) if a != b => Some(EdgeOrigin::meet(a, b)),
-                        _ => None,
-                    },
+                    EdgeOrigin::Meet { a, b } => meet(Side::new(over_body(a.origins())), Side::new(over_body(b.origins()))),
                 })
                 .collect();
+            // An edge the added material brought is where the two faces it separates now meet.
+            if origins.is_empty()
+                && let [a, b] = e.faces.as_slice()
+            {
+                let side = |f: usize| faces.get(f).and_then(|f| Side::new(f.origins.iter().copied()));
+                origins.extend(meet(side(*a), side(*b)));
+            }
             EdgeProv { faces: e.faces.clone(), origins }
         })
         .collect();
@@ -1319,10 +1418,14 @@ pub fn fillet_g2_corners_removing(body: &Body, edges: &[Vec3], radius: f64, setb
 }
 
 /// [`fillet_g2`] (curvature-continuous sections) whose corners where three or more rounded edges
-/// meet are G2 patches, as [`fillet_g2_corners`] builds them: scx's own patch at such a corner
-/// is only tangent to the rounds (its curvature jumps across their seams), which no
-/// curvature-continuous fillet may leave. Without such a corner this is [`fillet_g2`]. Refused
-/// as [`fillet_g2_corners`] is.
+/// meet are G2: each is set back as [`fillet_g2_corners`] sets it back and filled by scx's
+/// setback corner, whose fill for these sections between planes meets the rounds, the faces and
+/// its own parts to the second order ([`crate::scx::ops::blend::fillet_g2_setback`]). Where scx
+/// builds no such fill, the hole is filled with the patch [`fillet_g2_corners`] fits.
+/// [`fillet_g2`] alone chooses its own corners, G2 only where it sets one back. Without such a
+/// corner this is [`fillet_g2`]. Refused as [`fillet_g2_corners`] is, except that a corner of
+/// mixed convexity can build: scx sets one back for its order-2 fill (a saddle). scx's result is
+/// taken only where every seam at its set-back corners is shown G2 (`set_back_corners_are_g2`).
 pub fn fillet_g2_with_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
     fillet_g2_with_g2_corners_removing(body, edges, radius, setbacks).map(|(b, _)| b)
 }
@@ -1401,6 +1504,29 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     }
     let set_back: Vec<(Vec3, f64)> = corners.iter().copied().zip(distance).collect();
     setbacks_reach(body, edges, radius, &set_back)?;
+    // Curvature-continuous sections: scx's own setback corner fills each hole G2 to the rounds,
+    // the faces and its own parts, where the patch fitted below meets curvature only as closely
+    // as a fit comes. Where scx builds no such fill, the fitted patch is tried as before. A stop
+    // or a cancel is passed on at once, never read as scx's answer. A work budget that ran out is
+    // the attempt's own: each scx call has a budget of its own, so the attempt spends none of the
+    // patch's.
+    if curvature {
+        match setback_attempt(body, edges, radius, &set_back) {
+            Ok(made) => {
+                let g2 = set_back_corners_are_g2(&made, radius, &set_back);
+                // A measurement stopped by a cancel is no verdict on the corner.
+                if crate::watch::cancelled() {
+                    return Err(crate::watch::cancelled_error("fillet"));
+                }
+                if g2 {
+                    return Ok((made, Vec::new()));
+                }
+            }
+            Err(e) if stopped() => return Err(stopped_error(e)),
+            Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("fillet")),
+            Err(_) => {}
+        }
+    }
     let open = crate::scx::ops::blend::fillet_setback_open(body, edges, radius, &set_back, curvature)?;
     // scx's patch is the sheet with the hole closed, its ids kept: each hole is patched in the
     // body the last left, and the last is the closed solid.
@@ -1427,6 +1553,61 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     }
     let history = over_sheet.and_then(|h| corner_history(h, &solid, body, &open.sheet));
     Ok((closed(body, solid.with_checked_history(history, &[(body.face_count(), body.edge_count())]))?, Vec::new()))
+}
+
+/// scx's setback corner for curvature sections ([`g2_corners`]), closed.
+fn setback_attempt(body: &Body, edges: &[Vec3], radius: f64, set_back: &[(Vec3, f64)]) -> Result<Body> {
+    #[cfg(test)]
+    if SETBACK_ATTEMPT_REFUSED.with(std::cell::Cell::get) {
+        return Err(KernelError::Failed("fillet: the setback attempt is refused for this test".into()));
+    }
+    crate::scx::ops::blend::fillet_g2_setback(body, edges, radius, set_back).and_then(|b| closed(body, b))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: [`setback_attempt`] alone is refused on this thread, so a test can see the patch
+    /// tried after it.
+    pub(crate) static SETBACK_ATTEMPT_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether every seam at the set-back corners of `made` is curvature-continuous: each edge both
+/// of whose ends lie within reach of a corner (its setback cube's half-diagonal, `d·√3`, from
+/// the vertex it replaced), sampled, jumps in curvature by at most the G2 corner's own tolerance
+/// ([`crate::corner_g2::CURVATURE_SHARE`] / r) at every station. scx's setback fill meets its
+/// neighbours to the second order exactly; a corner scx builds some
+/// other way where it was asked to set one back (it takes a setback at an N x N corner whose
+/// blends it does not set back, curvature sections beside a curved face) is only tangent there,
+/// jumping by about 1 / r, and is not taken. A corner with no such edge, or a seam not sampled
+/// at every station, is not shown G2 and is not taken either.
+fn set_back_corners_are_g2(made: &Body, radius: f64, set_back: &[(Vec3, f64)]) -> bool {
+    let Ok(rec) = Faces::of(made) else { return false };
+    let tol = crate::corner_g2::CURVATURE_SHARE / radius;
+    for &(corner, distance) in set_back {
+        let reach = distance * 3f64.sqrt() + 1e-6 * made.size().max(1.0);
+        let near: Vec<usize> = (0..rec.edge_count())
+            .filter(|&e| {
+                // A seam between two faces (a periodic face's own seam is no seam to measure).
+                rec.faces_of(e).len() == 2
+                    && rec.edge_vertices(e).is_some_and(|ends| ends.iter().all(|&v| rec.point(v).is_some_and(|p| p.dist(corner) <= reach)))
+            })
+            .collect();
+        if near.is_empty() {
+            return false;
+        }
+        const SAMPLES: usize = 17;
+        let Ok(report) = crate::continuity::seam_diagnostics(made, &near, SAMPLES, crate::ContinuityTolerances::default()) else { return false };
+        // Every seam measured whole: none left out or unmeasured, no station dropped.
+        if report.unmeasured > 0
+            || report.skipped > 0
+            || report.seams.len() != near.len()
+            || report.seams.iter().any(|s| s.samples != SAMPLES)
+            || !report.seams.iter().flat_map(|s| &s.stations).all(|st| st.curvature_jump_per_mm.is_finite() && st.curvature_jump_per_mm <= tol)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// The history of the G2-cornered fillet over `[body]`: the patching's history (`over_sheet`,
@@ -3034,6 +3215,119 @@ pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelErr
     crate::failure::remember(error, code)
 }
 
+/// [`with_continuation`], then [`noting_loose_edge`]: what may be behind a blend's failure `e`
+/// on exactly `edges` of `body`, which run on into `next` ([`unfinished_chain`]), `sizes` its
+/// radii or distances.
+pub(crate) fn noting_causes(e: KernelError, next: Option<Vec3>, body: &Body, edges: &[usize], sizes: &[f64]) -> KernelError {
+    noting_loose_edge(with_continuation(e, next), body, edges, sizes)
+}
+
+/// How many times the body's tolerance an imported edge's own has to be before a failed blend of
+/// any size is put down to it ([`noting_loose_edge`]). Measured on a cylinder wider than its rims
+/// and a block with a bowed edge, in files accurate to 1e-7 to 1e-4 mm: chamfers began to fail at
+/// a gap of 60 to 90 times that, fillets later, and the STEP reader gives an edge two to three
+/// times its gap as its tolerance.
+const LOOSE_IMPORTED_EDGE: f64 = 130.0;
+
+/// The part of a blend's size an imported edge's tolerance has to pass to be behind its failure
+/// though it is under [`LOOSE_IMPORTED_EDGE`]. Measured on the same parts with sizes of 0.05 to
+/// 2 mm in coarser files: blends began to fail at a gap of 2.5 % of the size, two to three times
+/// that as the edge's tolerance.
+const LOOSE_FOR_SIZE: f64 = 0.04;
+
+/// How many times the body's tolerance an edge's has to be to count as off its faces at all: at
+/// less, the gap is about what the file says it is accurate to. For an edge the picked one meets
+/// at a corner this is enough: the blend ends on it, and on the measured block rounds of 8 mm
+/// began to fail beside an edge bowed 3 times the file's accuracy, rounds of 1 mm at 20 times.
+const OFF_ITS_FACES: f64 = 5.0;
+
+/// A blend's failure `e` on `edges` of `body` with `sizes` (its radii or
+/// distances), naming the loosest imported edge among them where it is loose enough to stop a
+/// blend ([`LOOSE_IMPORTED_EDGE`], [`LOOSE_FOR_SIZE`]), or else among those they meet at a corner
+/// ([`OFF_ITS_FACES`]; #39712), a face's own seam aside: the import takes such an edge and most
+/// operations work on it, but a blend trims both faces back to it and can find them apart. A
+/// closer edge is not named: the blend failed for something else. Only a failure of the operation
+/// gets the note, as scx fails or refuses it: a refusal of the input or the size names its own reason. An edge counts as
+/// imported where every face beside it is ([`crate::FaceSource::Imported`]); a step that keeps no
+/// sources, as a blend does, leaves none to name.
+pub(crate) fn noting_loose_edge(e: KernelError, body: &Body, edges: &[usize], sizes: &[f64]) -> KernelError {
+    if !matches!(e.peeled(), KernelError::Failed(_) | KernelError::Refused(_)) || e.to_string().contains(LOOSE_EDGE) {
+        return e;
+    }
+    match loose_imported_edge(body, edges, sizes) {
+        Some((at, tolerance)) => crate::failure::and_said(e, &format!(" ({})", loose_edge_note(at, tolerance, body.tolerance()))),
+        None => e,
+    }
+}
+
+/// The edge [`noting_loose_edge`] names: a point on it and its tolerance (mm).
+fn loose_imported_edge(body: &Body, edges: &[usize], sizes: &[f64]) -> Option<(Vec3, f64)> {
+    let sources = body.face_sources()?;
+    let rec = Faces::of(body).ok()?;
+    let over = loose_over(body.tolerance(), sizes);
+    let corners: BTreeSet<u32> = edges.iter().filter_map(|&e| rec.edge_vertices(e)).flatten().collect();
+    let (edge, tolerance) = loosest_imported_edge(body, &rec, sources, over, |e| edges.contains(&e)).or_else(|| {
+        // (a face's own seam, and a free edge, lie on one face)
+        let beside = |e: usize| {
+            !edges.contains(&e) && rec.faces_of(e).len() > 1 && rec.edge_vertices(e).is_some_and(|ends| ends.iter().any(|v| corners.contains(v)))
+        };
+        loosest_imported_edge(body, &rec, sources, OFF_ITS_FACES * body.tolerance(), beside)
+    })?;
+    Some((edge_middle(&rec, edge)?, tolerance))
+}
+
+/// The tolerance (mm) a picked edge has to pass to be behind the failure of its blend with `sizes`
+/// on a body of tolerance `body`.
+fn loose_over(body: f64, sizes: &[f64]) -> f64 {
+    let smallest = sizes.iter().copied().filter(|s| *s > 0.0).fold(f64::INFINITY, f64::min);
+    (LOOSE_IMPORTED_EDGE * body).min((LOOSE_FOR_SIZE * smallest).max(OFF_ITS_FACES * body))
+}
+
+/// The loosest edge of `body` (`rec` its faces) that `wanted` takes, between imported faces only
+/// (`sources`, one per face) and with a tolerance of more than `over` mm, with that tolerance.
+fn loosest_imported_edge(
+    body: &Body,
+    rec: &Faces,
+    sources: &[Option<crate::FaceSource>],
+    over: f64,
+    wanted: impl Fn(usize) -> bool,
+) -> Option<(usize, f64)> {
+    let imported = |face: u32| matches!(sources.get(face as usize), Some(Some(crate::FaceSource::Imported { .. })));
+    (0..rec.edge_count())
+        .filter_map(|e| Some((e, body.edge_tolerance(e).filter(|t| *t > over)?)))
+        .filter(|&(e, _)| {
+            let faces = rec.faces_of(e);
+            !faces.is_empty() && faces.iter().all(|&f| imported(f)) && wanted(e)
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// What a note on a loose edge says of it: also how a failure that already has one is told.
+const LOOSE_EDGE: &str = "meets its faces only to within";
+
+/// A failure's words on the edge through `at`, whose tolerance is `tolerance` mm in a body accurate
+/// to `body` mm, and what to change. The tolerance covers the gap the import found and a margin.
+fn loose_edge_note(at: Vec3, tolerance: f64, body: f64) -> String {
+    format!(
+        "the edge at ({:.3}, {:.3}, {:.3}) {LOOSE_EDGE} {} mm, in a part accurate to {} mm, which may be why: rebuild \
+         the faces at that edge in the program that made the file so that they meet, then export it again",
+        at.x,
+        at.y,
+        at.z,
+        short_mm(tolerance),
+        short_mm(body)
+    )
+}
+
+/// `v` mm to two significant digits, without an exponent.
+fn short_mm(v: f64) -> String {
+    // the exponent of `v` as it is written to two digits: 9.99e-5 is 0.00010
+    let exponent = format!("{v:.1e}").split_once('e').and_then(|(_, e)| e.parse::<i32>().ok()).unwrap_or(0);
+    let digits = usize::try_from(1 - exponent).unwrap_or(0);
+    let shown = format!("{v:.digits$}");
+    if shown.contains('.') { shown.trim_end_matches('0').trim_end_matches('.').to_string() } else { shown }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -3041,6 +3335,21 @@ mod tests {
     use solidcraft_math::det::DetMath;
     use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::PI;
+
+    /// #39712: how loose an edge has to be before a blend's failure is put down to it. On the parts
+    /// measured in a file accurate to 1e-6 mm every blend built at a gap of 3e-5 mm (an edge
+    /// tolerance of 9e-5 mm at three times the gap), and chamfers failed from 7e-5 mm on (1.4e-4 mm
+    /// at twice). In one accurate to 0.01 mm a 0.5 mm chamfer built at 0.01 mm (0.03 mm) and failed
+    /// at 0.02 mm (0.06 mm).
+    #[test]
+    fn an_edge_is_loose_for_a_blend_by_the_files_accuracy_or_by_the_blends_size() {
+        assert!((9e-5..1.4e-4).contains(&loose_over(1e-6, &[0.5])));
+        assert!((0.03..0.06).contains(&loose_over(0.01, &[0.5])));
+        // The smallest size decides, a law's zero end aside, and no edge is loose within the file's own accuracy.
+        assert_eq!(loose_over(1e-3, &[2.0, 0.0, 1.0]), 0.04);
+        assert_eq!(loose_over(1e-3, &[1e-3]), 5e-3);
+        assert_eq!(loose_over(1e-6, &[]), 130.0 * 1e-6);
+    }
 
     /// A refusal that names the size that fits outlives a second way that fails to build; any
     /// other failure of the second way is its own, and what it builds stands.
@@ -3342,6 +3651,159 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `out`, `body` blended at `picks`, says where each of its faces and edges came from, and
+    /// that is so: every origin holds against the geometry of `body` (a face made of an edge
+    /// within `made` of it, a face grown over the blend's room within `grown` of what it was), the
+    /// faces made of an edge are made of the picked edges and of no other, all of them, and every
+    /// other face is of the body's faces, a flat one still in the plane it was in. Where several
+    /// edges are blended at once, a face that cuts the blend off where the body has none to carry
+    /// on is of no one edge, and may have no origin.
+    fn assert_faces_known(case: &str, body: &Body, out: &Body, picks: &[Vec3], made: f64, grown: f64) {
+        use crate::boolean_record::tests::{Reach, checked};
+        use crate::history::FaceOrigin;
+        assert!(out.history().is_some(), "{case}: no history");
+        let h = checked(out, &[body], 0.01, Reach { made, moved: grown }, &|_| picks.len() > 1);
+        let (picked, _) = crate::scx::ops::blend::picked_edges(body, picks).unwrap();
+        let mut blended = BTreeSet::new();
+        for (i, f) in h.faces.iter().enumerate() {
+            for o in &f.origins {
+                match *o {
+                    FaceOrigin::Edge { operand: 0, edge } => {
+                        blended.insert(edge);
+                        assert!(f.origins.iter().all(|o| matches!(o, FaceOrigin::Edge { .. })), "{case}: face {i} {f:?}");
+                    }
+                    FaceOrigin::Face { operand: 0, face } => {
+                        if let (Some(now), Some(was)) = (out.planar_face(i), body.planar_face(face)) {
+                            let (n, m) = (now.x.cross(now.y), was.x.cross(was.y));
+                            assert!(n.cross(m).length() < 1e-9 && (now.origin - was.origin).dot(m).abs() < 1e-6, "{case}: face {i} {f:?}");
+                        }
+                    }
+                    _ => panic!("{case}: face {i} {f:?}"),
+                }
+            }
+        }
+        assert_eq!(blended, picked.into_iter().collect(), "{case}: the edges blended");
+    }
+
+    /// A 60 x 40 x 30 block with a notch `deep` deep, 15 wide and 15 tall in its side y = 40, and
+    /// the middle of the edge along the notch's back under its ceiling.
+    fn notched_block(deep: f64) -> (Body, Vec3) {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 30.0)).unwrap();
+        let notch = crate::box_solid(Vec3::new(20.0, 40.0 - deep, 5.0), Vec3::new(35.0, 50.0, 20.0)).unwrap();
+        (crate::boolean(&block, &notch, crate::BoolOp::Cut).unwrap().unwrap(), Vec3::new(27.5, 40.0 - deep, 20.0))
+    }
+
+    /// #29481: a chamfer of an inside edge wider than the face beside it (the ceiling of a notch
+    /// 2 deep) is clipped at the block's side, and said where none of its faces came from, so
+    /// none of them could keep a sketch. Now each is the block's face it was, or the chamfer of
+    /// the picked edge, as for a chamfer that fits (1.5). By `d` down the notch's back and `e`
+    /// along its ceiling the section is the triangle `d e / 2`, less, past the side, the one it is
+    /// similar to by `(e - 2) / e`, over the notch's 15. The ceiling is covered and the chamfer is
+    /// new, so there are as many faces as before.
+    #[test]
+    fn a_chamfer_wider_than_the_face_beside_it_keeps_where_every_face_came_from() {
+        use crate::history::FaceOrigin;
+        let (body, pick) = notched_block(2.0);
+        let before = crate::measure(&body).unwrap().volume;
+        assert!((before - (72_000.0 - 450.0)).abs() < 1e-6, "{before}");
+        let section = |d: f64, e: f64| d * e / 2.0 * (1.0 - ((e - 2.0).max(0.0) / e).det_powi(2));
+        let mut cases = vec![(1.5, 1.5, chamfer_carrying_face(&body, &[pick], 1.5).unwrap())];
+        for d in [2.5, 4.0] {
+            assert!(chamfer(&body, &[pick], d).is_err(), "{d} fits");
+            cases.push((d, d, chamfer_carrying_face(&body, &[pick], d).unwrap()));
+        }
+        // By two distances: which of the two runs along the ceiling is the kernel's choice, and
+        // `flip` takes the other.
+        let two = [false, true].map(|flip| chamfer_sides_carrying_face(&body, &[pick], 2.5, ChamferSide::Distance(4.0), flip).unwrap());
+        let added = |b: &Body| crate::measure(b).unwrap().volume - before;
+        let ceiling_long = added(&two[0]) < added(&two[1]);
+        for (out, long) in two.into_iter().zip([ceiling_long, !ceiling_long]) {
+            let (d, e) = if long { (2.5, 4.0) } else { (4.0, 2.5) };
+            cases.push((d, e, out));
+        }
+        for (d, e, out) in &cases {
+            let case = format!("{d} by {e}");
+            assert!(out.validity().is_empty(), "{case}: {:?}", out.validity());
+            let want = 15.0 * section(*d, *e);
+            assert!((added(out) - want).abs() < 1e-6, "{case}: added {}, want {want}", added(out));
+            assert_eq!(out.face_count(), if *e > 2.0 { body.face_count() } else { body.face_count() + 1 }, "{case}");
+            assert_faces_known(&case, &body, out, &[pick], d.max(*e), d.max(*e));
+            // every face of the block but the covered ceiling is still there, each once
+            let h = out.history().unwrap();
+            let of = |f: usize| h.faces.iter().filter(|p| p.origins.contains(&FaceOrigin::Face { operand: 0, face: f })).count();
+            let gone: Vec<usize> = (0..body.face_count()).filter(|&f| of(f) == 0).collect();
+            assert!((0..body.face_count()).all(|f| of(f) <= 1), "{case}");
+            assert_eq!(gone.len(), usize::from(*e > 2.0), "{case}: {gone:?}");
+            for f in gone {
+                let plane = body.planar_face(f).unwrap();
+                assert!((plane.origin.z - 20.0).abs() < 1e-9 && plane.x.cross(plane.y).z.abs() > 1.0 - 1e-9, "{case}: {plane:?} is gone");
+            }
+        }
+    }
+
+    /// The same of several edges in one chamfer, each face made of its own edge: the four edges
+    /// round a racetrack pocket's floor, one circle round a round pocket's, both floor edges of a
+    /// slot through a cylinder, and two edges of one notch that meet in its corner.
+    #[test]
+    fn a_chamfer_of_several_edges_past_their_rims_keeps_which_edge_made_each_face() {
+        let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut).unwrap().unwrap();
+        let pocketed = |segs: Vec<Seg2>| {
+            let plate = crate::box_solid(Vec3::ZERO, Vec3::new(60.0, 60.0, 10.0)).unwrap();
+            let pocket = crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 9.5, 11.0).unwrap().pop().unwrap();
+            cut(&plate, &pocket)
+        };
+        let track = pocketed(vec![
+            Seg2::Line { a: Vec2::new(20.0, 9.0), b: Vec2::new(40.0, 9.0) },
+            Seg2::Arc { center: Vec2::new(40.0, 15.0), radius: 6.0, start: -std::f64::consts::FRAC_PI_2, sweep: PI },
+            Seg2::Line { a: Vec2::new(40.0, 21.0), b: Vec2::new(20.0, 21.0) },
+            Seg2::Arc { center: Vec2::new(20.0, 15.0), radius: 6.0, start: std::f64::consts::FRAC_PI_2, sweep: PI },
+        ]);
+        let round = pocketed(vec![Seg2::Arc { center: Vec2::new(30.0, 30.0), radius: 20.0, start: std::f64::consts::FRAC_PI_4, sweep: 2.0 * PI }]);
+        let rod = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let slotted = cut(&rod, &crate::box_solid(Vec3::new(9.5, -2.0, -1.0), Vec3::new(11.0, 2.0, 21.0)).unwrap());
+        let (notched, under) = notched_block(2.0);
+        let cases = [
+            (
+                "racetrack",
+                track,
+                vec![Vec3::new(30.0, 9.0, 9.5), Vec3::new(46.0, 15.0, 9.5), Vec3::new(30.0, 21.0, 9.5), Vec3::new(14.0, 15.0, 9.5)],
+                1.0,
+            ),
+            ("round pocket", round, vec![Vec3::new(50.0, 30.0, 9.5)], 1.0),
+            ("slot", slotted, vec![Vec3::new(9.5, -2.0, 10.0), Vec3::new(9.5, 2.0, 10.0)], 0.5),
+            ("notch corner", notched, vec![under, Vec3::new(20.0, 38.0, 12.5)], 2.5),
+        ];
+        for (case, body, picks, d) in &cases {
+            assert!(chamfer(body, picks, *d).is_err(), "{case} fits");
+            let out = chamfer_carrying_face(body, picks, *d).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_faces_known(case, body, &out, picks, d * 2.0_f64.sqrt(), d * 2.0_f64.sqrt());
+            if *case == "notch corner" {
+                continue; // by two distances the kernel makes one face of both edges at such a corner, past the rims or not
+            }
+            let sides = chamfer_sides_carrying_face(body, picks, 0.8 * d, ChamferSide::Distance(*d), false).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_faces_known(&format!("{case} by sides"), body, &sides, picks, d * 2.0_f64.sqrt(), d * 2.0_f64.sqrt());
+        }
+    }
+
+    /// A round of the edge a ledge makes with a wall it stands out of, 0.004 wider than the ledge:
+    /// what it adds past the ledge's face is thinner than a boolean takes on its own, so the
+    /// round is built by cutting the rest away from the rounded body, and its faces still say
+    /// where they came from. Its material is its section `r^2 (1 - pi/4)` over the ledge's 20:
+    /// what is cut off past the ledge stands under `0.004^2 / 2r` tall, 1e-7 of that section.
+    #[test]
+    fn a_round_hardly_wider_than_its_ledge_keeps_where_every_face_came_from() {
+        let wall = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0)).unwrap();
+        let ledge = crate::box_solid(Vec3::new(-2.496, 10.0, 1.5), Vec3::new(5.0, 30.0, 16.8)).unwrap();
+        let body = crate::boolean(&wall, &ledge, crate::BoolOp::Union).unwrap().unwrap();
+        let (pick, r) = (Vec3::new(0.0, 20.0, 16.8), 2.5);
+        assert!(fillet(&body, &[pick], r).is_err());
+        let (out, gone) = fillet_removing(&body, &[pick], r, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty() && out.validity().is_empty(), "{:?}", out.validity());
+        let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
+        assert!((added - 20.0 * r * r * (1.0 - PI / 4.0)).abs() < 1e-5, "{added}");
+        assert_faces_known("ledge", &body, &out, &[pick], r, 1.01 * r);
     }
 
     /// #40403: a wall split into flat pieces, as a cut across a bend line leaves it on an unfolded

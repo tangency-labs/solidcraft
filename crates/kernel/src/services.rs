@@ -73,6 +73,12 @@ pub mod constraint {
         circumradius(s, m, e) * T::num(2.0) * u.cross(v).len().atan2(u.dot(v))
     }
 
+    /// The mirror image of `p` across the plane through `origin` with the unit `normal` (main's
+    /// `constraint::across_plane`).
+    pub fn across_plane<T: Num>(p: V<T>, origin: V<T>, normal: V<T>) -> V<T> {
+        p - normal.scale(plane_distance(p, origin, normal) * T::num(2.0))
+    }
+
     /// Whether a feasible target correction made measurable progress. The positional threshold is
     /// the caller's constraint acceptance tolerance, in the same units (main's
     /// `constraint::target_progress`, #30541).
@@ -158,6 +164,16 @@ pub mod constraint {
             assert_eq!(rigid_anchors(&solid, 1e-9), vec![0, 1, 3, 2]);
             assert_eq!(rigid_anchors(&[[1.0, 1.0, 1.0]; 3], 1e-9), vec![0]);
             assert!(rigid_anchors(&[], 1e-9).is_empty());
+        }
+
+        #[test]
+        fn a_mirror_image_is_as_far_on_the_other_side() {
+            let (o, n) = (V::<f64>::of([1.0, 1.0, 1.0]), V::<f64>::of([0.6, 0.0, 0.8]));
+            // 5 from the plane, straight off a point on it.
+            let foot = V::<f64>::of([1.8, 7.0, 0.4]);
+            let image = across_plane(foot + n.scale(5.0), o, n);
+            assert!((image - (foot - n.scale(5.0))).len() < 1e-12);
+            assert!((across_plane(foot, o, n) - foot).len() < 1e-12);
         }
 
         #[test]

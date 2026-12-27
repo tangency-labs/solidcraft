@@ -558,7 +558,15 @@ pub(crate) fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: Fill
 /// A constant-radius round whose corners at `setbacks` (a point at each corner's vertex, and the
 /// distance its patch starts along each edge there) are set back ([`crate::fillet_setback`]).
 pub(crate) fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
-    imp::blend_setback(body, edges, &vec![radius; edges.len()], setbacks)
+    imp::blend_setback(body, Kind::Round(FilletTurn::Mitre), edges, &vec![radius; edges.len()], setbacks)
+}
+
+/// Curvature-continuous rounds ([`fillet_g2`]) whose corners at `setbacks` are set back and
+/// filled by scx's setback corner: for these sections, on straight edges between planes, its fill
+/// meets the rounds, the faces and its own parts to the second order
+/// ([`crate::fillet_g2_with_g2_corners`]).
+pub(crate) fn fillet_g2_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    imp::blend_setback(body, Kind::Curvature, edges, &vec![radius; edges.len()], setbacks)
 }
 
 /// A constant-radius round whose corners take `corners`' styles, those at `setbacks` set back

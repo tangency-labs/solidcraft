@@ -854,6 +854,29 @@ fn one_round_under_a_sloping_end_of_a_block_comes_off() {
     }
 }
 
+/// A pin of radius 4 with a cone joined to each end: Delete Face takes one cone off, then both
+/// picked together, and the pin runs on to its full length. The cones came with a Boolean, so
+/// each rim is two half circles.
+#[test]
+fn joined_cones_at_a_pins_ends_come_off() {
+    let pi = std::f64::consts::PI;
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 1], "radius": 4, "height": 16, "body_name": "Pin"}));
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 0], "radius": 3, "top_radius": 4, "height": 1, "operation": "new", "body_name": "Foot"}));
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 17], "radius": 4, "top_radius": 2.5, "height": 1.5, "operation": "new", "body_name": "Tip"}));
+    run(&mut s, "solid.combine", json!({"target": "Pin", "tools": ["Foot", "Tip"], "operation": "join"}));
+    // the foot's cone frustum, 1 high from radius 3 to 4
+    let foot = pi * (9.0 + 12.0 + 16.0) / 3.0;
+    run(&mut s, "face.delete", json!({"body": "Pin", "faces": [[3.25, 0, 17.75]], "heal": true}));
+    let (v, want) = (volume(&mut s, "Pin"), foot + pi * 16.0 * 17.5);
+    assert!((v - want).abs() < 1e-3, "the tip off: {v} vs {want}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "face.delete", json!({"body": "Pin", "faces": [[3.25, 0, 17.75], [3.5, 0, 0.5]], "heal": true}));
+    let (v, want) = (volume(&mut s, "Pin"), pi * 16.0 * 18.5);
+    assert!((v - want).abs() < 1e-3, "both off: {v} vs {want}");
+    assert_eq!(faces(&s, "Pin"), 3);
+}
+
 /// Beside #38553, as before it: all four rounds of the sloping block come off together, and one
 /// round of a block with upright ends comes off alone. With `c = sqrt(10z - z^2)` a round
 /// reaches `5 - c` from its wall at the height z, so the block with three rounds left is
@@ -901,4 +924,56 @@ fn the_root_round_0_72_0_refused_on_a_bar_swept_without_turning_comes_off_when_r
     is(&mut opened, rounded, "kept as saved");
     run(&mut opened, "edit.undo", json!({}));
     is(&mut opened, sharp * reach, "rebuilt");
+}
+
+/// #25617: the round at the foot of a round boss, opened by cutting both sides of the plate off
+/// after it was made. Its two halves mirror each other in x = 0, but the one at x > 0 crosses the
+/// seam of the round's surface (39 degrees round the boss from +X), so the body holds it as two
+/// faces, and picking it was refused.
+///
+/// Either half comes off with one pick, and the note says where a face not picked went too. The
+/// sharp part is a plate 60 x 24 x 10 and the strip |y| < 12 of the boss's disc over 20, and with
+/// one half left on it has half of what the rounds add.
+#[test]
+fn each_half_of_a_boss_round_opened_by_a_cut_comes_off_with_one_pick() {
+    let part = || {
+        let mut s = crate::session();
+        let block = |x: f64, y: f64, z: f64, size: [f64; 3]| json!({"corner": [x, y, z], "length": size[0], "width": size[1], "height": size[2]});
+        let mut plate = block(-30.0, -30.0, -10.0, [60.0, 60.0, 10.0]);
+        plate["body_name"] = json!("P");
+        run(&mut s, "solid.box", plate);
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": "Z", "height": 20, "radius": 15, "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[-15, 0, 0]], "radius": 4}));
+        for y in [12.0, -52.0] {
+            let mut side = block(-40.0, y, -20.0, [80.0, 40.0, 60.0]);
+            side["operation"] = json!("cut");
+            run(&mut s, "solid.box", side);
+        }
+        s
+    };
+    let strip = 2.0 * (12.0 * 9.0 + 225.0 * solidcraft_math::det::asin(12.0 / 15.0));
+    let sharp = 60.0 * 24.0 * 10.0 + strip * 20.0;
+    let low = 4.0 - 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+    // the middle of the round's section, `turn` degrees round the boss from +X
+    let on_round = |turn: f64| {
+        let (sin, cos) = solidcraft_math::det::sin_cos(turn.to_radians());
+        [(15.0 + low) * cos, (15.0 + low) * sin, low]
+    };
+    let rest = "Delete Face: also removed 1 face (the rest of the same curved face)";
+    let picks: [(&[f64], f64, bool); 5] =
+        [(&[180.0], 0.5, false), (&[10.0], 0.5, true), (&[44.0], 0.5, true), (&[10.0, 44.0], 0.5, false), (&[180.0, 10.0], 0.0, true)];
+    for (turns, left, grew) in picks {
+        let mut s = part();
+        let added = volume(&mut s, "P") - sharp;
+        assert!(added > 100.0, "the rounds are there: {added}");
+        let faces: Vec<[f64; 3]> = turns.iter().map(|&t| on_round(t)).collect();
+        let done = run(&mut s, "face.delete", json!({"faces": faces, "body": "P"}));
+        let (v, want) = (volume(&mut s, "P"), sharp + left * added);
+        assert!((v - want).abs() < 1e-5, "{turns:?}: {v}, want {want}");
+        let id = done["feature"].as_u64().unwrap();
+        let said = s.model.result(id).and_then(|r| r.state.grown_faces(id).map(|grown| grown.notice()));
+        assert_eq!(said.as_deref(), grew.then_some(rest), "{turns:?}");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["P"]}));
+        assert_eq!(measured["bodies"][0]["closed"], json!(true), "{turns:?}: {measured}");
+    }
 }

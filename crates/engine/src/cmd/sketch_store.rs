@@ -78,6 +78,16 @@ pub(super) fn write(doc: &mut Document, id: u64, sk: Sketch) -> Result<()> {
     Ok(())
 }
 
+/// Store how the section link `link` of sketch `id` is read ([`super::old_sections`]): nothing the
+/// sketch draws changes, so nothing of it is checked.
+pub(super) fn settle_section(doc: &mut Document, id: u64, link: &str, section: solidcraft_sketch::SectionReading) {
+    if let Ok(sketch) = doc.sketch_mut(id)
+        && let Some(link) = sketch.links.iter_mut().find(|l| l.id == link)
+    {
+        link.section = section;
+    }
+}
+
 /// Change sketch `id` on a copy of the document, then keep both: the link and text commands'
 /// edit. As those commands always have, it neither solves the sketch nor runs [`checked`],
 /// but [`write`] still validates spline handles before keeping the edit. The copy is kept as it

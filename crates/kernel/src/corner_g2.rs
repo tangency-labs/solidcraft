@@ -19,6 +19,13 @@
 //! G2 to both the round and the plane at that point. The patch passes from one to the other
 //! within 15% of each side from the corner (`solidcraft_geom::fill_matched::FADE_SHARE`) and
 //! is G2 along the rest of every seam.
+//!
+//! Between curvature-continuous rounds ([`crate::fillet_g2_with_g2_corners`]) the rounds are G2
+//! to the planes, so nothing disagrees at the hole's corners either, and scx's own setback corner
+//! fills the hole: its patches take the rounds' end sections' derivatives as their own rows, so
+//! they are G2 to every neighbour exactly (scx's `planar_fill`, main's #34784). The patch fitted
+//! here is that corner's fallback only: a fit, it meets curvature only as closely as its search
+//! lets it.
 
 use crate::body::Body;
 use crate::{KernelError, Result};

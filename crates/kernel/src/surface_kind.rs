@@ -6,7 +6,7 @@ use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::extent3d::Extent3d;
 use scx_num::frame::{Frame, Sense};
-use scx_num::units::{Length, Resolution};
+use scx_num::units::{Accuracy, Length, Resolution};
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, UnitVec3 as XUnit, Vec3 as XVec};
 use scx_nurbs::Approach;
@@ -381,8 +381,10 @@ fn point_within(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
     sx * sx + sy * sy + sz * sz <= 1.0
 }
 
-/// What torus face `face` lies on, if its surface is a torus held as a NURBS surface (such as a
-/// constant-radius round).
+/// What torus face `face` lies on, where its NURBS surface is a torus (such as a constant-radius
+/// round on a circular edge): the one scx proves it lies on over the face, within the body's zone
+/// tolerance (`FaceSurface::recognized`). A surface farther than that from a torus, as a round
+/// swept along a bend without turning with it is, is none.
 fn torus_of_face(b: &Body, face: usize) -> Option<FaceSurface> {
     let brep = b.scx().ok()?;
     let f = brep.face(b.face_id(face).ok()?)?;
@@ -397,7 +399,17 @@ fn torus_of_face(b: &Body, face: usize) -> Option<FaceSurface> {
     let surface = f.surface();
     let point = |u: f64, v: f64| Some(of_p(surface.point(Point2::new(u, v))));
     let tol = (b.size() * 1e-6).max(1e-7) * 100.0;
-    find_torus(&point, [u0, u1, v0, v1], tol, false).or_else(|| find_torus(&point, [u0, u1, v0, v1], tol, true))
+    // The samples alone take a round swept along a bend without turning with it, or a tube along a
+    // nearly straight spline, for a torus (#38605): they only say where to ask for the proof.
+    find_torus(&point, [u0, u1, v0, v1], tol, false).or_else(|| find_torus(&point, [u0, u1, v0, v1], tol, true))?;
+    let within = Accuracy::new(Length::from_mm(b.tolerance()))?;
+    let proved = crate::scx::with_cx(|cx| {
+        let mut budget = cx.budget();
+        scx_bodyq::face_surface(brep, f.id()).ok()?.recognized(within, &mut budget, cx.stop).ok()?
+    })?;
+    let Ok(Analytic::Torus { centre, axis, major, minor }) = scx_surface::datum::analytic_of(&proved.surface) else { return None };
+    let axis = axis.as_vec();
+    of_held(HeldSurface::Torus { center: [centre.x, centre.y, centre.z], axis: [axis.x, axis.y, axis.z], major, minor })
 }
 
 /// Test if iso-curves in one parameter at stations of the other are circles of equal radius whose
@@ -1254,6 +1266,73 @@ fn held_as_sweep(s: &scx_surface::Surface) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #38605: a section with a round of radius 20 (its centre at y = z = 20 of the section's
+    /// plane, the YZ plane) is swept 30 along X, round a 3 degree bend of radius 40 about the
+    /// line through (30, 0, 40) along -Y, and 20 on. The round's face in the bend is a spline.
+    ///
+    /// Turned with the bend, the round is the section's arc turned about the bend's axis: the
+    /// torus about the line through (30, 20, 40) along Y, its ring the round's centre 40 - 20 =
+    /// 20 from the axis and its tube 20.
+    ///
+    /// Kept parallel, the section's circle stays in planes square to X, and these are not the
+    /// planes through the axis: it is no torus. Its circles are all of radius 20 and their
+    /// centres run on the circle of radius 40 about (30, 20, 60), which read it as that torus
+    /// before. The section's point (y, z) = (20, 0) at the bend's end is
+    /// (30 + 40 sin 3°, 20, 40 - 40 cos 3°), √((40 sin 3°)² + (20 + 40 cos 3°)²) = 59.98172 from
+    /// that torus's axis in its ring's plane: 0.0183 inside its tube.
+    #[test]
+    fn a_round_swept_along_a_bend_is_a_torus_only_turned_with_the_bend() {
+        use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2};
+        let r = 20.0;
+        // anticlockwise: round the 2 mm frame, then back up the round from (20, 0) to (0, 20)
+        let segs = vec![
+            Seg2::Line { a: Vec2::new(0.0, r), b: Vec2::new(-2.0, r) },
+            Seg2::Line { a: Vec2::new(-2.0, r), b: Vec2::new(-2.0, -2.0) },
+            Seg2::Line { a: Vec2::new(-2.0, -2.0), b: Vec2::new(r, -2.0) },
+            Seg2::Line { a: Vec2::new(r, -2.0), b: Vec2::new(r, 0.0) },
+            Seg2::Arc { center: Vec2::new(r, r), radius: r, start: 1.5 * std::f64::consts::PI, sweep: -std::f64::consts::FRAC_PI_2 },
+        ];
+        let section = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let across_start = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let (bend, centre) = (3.0_f64.to_radians(), Vec3::new(30.0, 0.0, 40.0));
+        let end = centre + Vec3::new(40.0 * bend.det_sin(), 0.0, -40.0 * bend.det_cos());
+        let path = [
+            crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(30.0, 0.0, 0.0) },
+            crate::PathSeg::Arc { a: Vec3::new(30.0, 0.0, 0.0), center: centre, axis: Vec3::new(0.0, -1.0, 0.0), angle: bend },
+            crate::PathSeg::Line { a: end, b: end + Vec3::new(bend.det_cos(), 0.0, bend.det_sin()) * 20.0 },
+        ];
+        let tori = |orientation| {
+            let options = crate::SweepControl { orientation, ..crate::SweepControl::default() };
+            let body = crate::sweep_with(&across_start, &section, &path, &options).unwrap();
+            (0..body.face_count()).filter_map(|f| face_surface(&body, f)).filter(|s| matches!(s, FaceSurface::Torus { .. })).collect::<Vec<_>>()
+        };
+        let parallel = tori(crate::SweepOrientation::Parallel);
+        assert!(parallel.is_empty(), "a round kept parallel round a bend is no torus: {parallel:?}");
+        let turned = tori(crate::SweepOrientation::Perpendicular);
+        let [FaceSurface::Torus { center, axis, major, minor }] = turned[..] else { panic!("one torus turned with the bend: {turned:?}") };
+        assert!((major - 20.0).abs() < 1e-9 && (minor - 20.0).abs() < 1e-9, "{major} {minor}");
+        assert!(
+            center.dist(Vec3::new(30.0, 20.0, 40.0)) < 1e-9 && axis.vec().dot(Vec3::new(0.0, 1.0, 0.0)).abs() > 1.0 - 1e-12,
+            "{center:?} {axis:?}"
+        );
+    }
+
+    /// The wall of `tests/step-regressions/swept_tube_last_wall.step` is a circle of radius 5 swept
+    /// along a 38-point 3D spline (#21379), a tube about a spine that is no circle: no torus. The
+    /// sampled fit this replaced read its iso-circles' centres as a ring of 6.8e6 mm and named it
+    /// a torus. The kernel fits about the axis the wall's normals meet, the tube's own: no torus
+    /// about it holds the wall within the zone tolerance, so it is a spline, and its two caps
+    /// planes.
+    #[test]
+    fn a_tube_swept_along_a_nearly_straight_spline_is_no_torus() {
+        let imp = crate::step_import(include_str!("../../../tests/step-regressions/swept_tube_last_wall.step")).unwrap();
+        let body = &imp.bodies[0].body;
+        let kinds: Vec<FaceSurfaceKind> = (0..body.face_count()).map(|f| face_surface_kind(body, f)).collect();
+        let splines = kinds.iter().filter(|k| **k == FaceSurfaceKind::Spline).count();
+        let planes = kinds.iter().filter(|k| matches!(k, FaceSurfaceKind::Analytic(FaceSurface::Plane { .. }))).count();
+        assert_eq!((kinds.len(), splines, planes), (3, 1, 2), "{kinds:?}");
+    }
 
     /// #34092: only a torus whose ring radius is negative is a lemon; a torus with a positive ring
     /// radius and every other surface is not.

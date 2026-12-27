@@ -443,6 +443,26 @@ fn measuring_a_body_its_feature_failed_to_build_names_the_failure_in_every_place
     assert!(e.contains("unknown body name"), "{e}");
 }
 
+/// So is a body a feature keeps the name of apart from those it makes: one a join left apart, and the
+/// material a cut kept; and the second body of a cut.
+#[test]
+fn measuring_a_body_a_failed_join_or_cut_left_names_the_failure() {
+    let block = json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "targets": ["Bar"], "name": "Second"});
+    let slot = json!({"length": 1, "width": 30, "height": 30, "corner": [6, -10, -10], "operation": "cut", "targets": ["Bar"], "name": "Second"});
+    let mut kept = slot.clone();
+    kept["keep_removed"] = json!(true);
+    for (what, second, body) in [("join", block, "Bar (1)"), ("cut", slot, "Bar (1)"), ("kept material", kept, "Body1")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "name": "Bar", "body_name": "Bar"}));
+        run(&mut s, "solid.box", second);
+        run(&mut s, "body.rename", json!({"body": body, "name": "Lug"}));
+        run(&mut s, "inspect.measure", json!({"bodies": ["Lug"]}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Bar", "suppressed": true}));
+        let e = s.execute("inspect.measure", &json!({"bodies": ["Lug"]})).unwrap_err().to_string();
+        assert!(e.contains("body `Lug` is not built: feature `Second` failed"), "{what}: {e}");
+    }
+}
+
 /// A body named twice in `bodies` is measured once, as `inspect.center_of_mass` and
 /// `inspect.clearance` take it; it is not refused as an unknown name. A name no body has is
 /// refused and named.

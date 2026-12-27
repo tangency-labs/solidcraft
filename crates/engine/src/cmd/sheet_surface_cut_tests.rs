@@ -1089,6 +1089,119 @@ fn a_ball_stepped_through_a_rolls_face_is_cut_alike_either_side() {
     }
 }
 
+/// A contour flange of a 40 line and a 90 degree arc of radius 20, 60 wide, of the default rule
+/// (2.5 thick): a flat panel x 0..40 and a roll rising from it about the line x = 40, z = 20,
+/// its metal 17.5 to 20 from that axis, ending level with it. Its volume is the flat's
+/// 40 x 60 x 2.5 and the roll's π/4 · (20² − 17.5²) · 60.
+fn rolled_sheet() -> Session {
+    let mut s = session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40, -20], "start": [40, 0], "end": [60, -20], "clockwise": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let flange = json!({"type": "contour", "sketch": "Sketch1", "curves": ["l1", "a1"], "distance": 60, "body_name": "Plate"});
+    run(&mut s, "sheet.flange", flange);
+    let v = 6000.0 + PI / 4.0 * (400.0 - 306.25) * 60.0;
+    assert!((exact_volume(&s) - v).abs() < 1e-6 * v, "{} vs {v}", exact_volume(&s));
+    s
+}
+
+/// Through All, up from the XY plane, of what `points` draw on it.
+fn cut_up(s: &mut Session, points: Value) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+    run(s, "sketch.line", json!({"points": points, "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Cut", "operation": "cut", "through_all": true, "flip": true}));
+}
+
+/// The roll of [`rolled_sheet`] after a cut took `angle` of its turn over 20 of its width, square
+/// through: the metal gone is angle · 20 · (20² − 17.5²)/2 = angle · 937.5, and the flat, whose
+/// roll is angle · 18.75 wide (at mid-thickness), loses angle · 18.75 · 20 of its outline's
+/// (40 + 18.75 · π/2) · 60, with no new cut-out. An unfold and a refold keep the volume.
+fn lost_from_the_roll(s: &mut Session, angle: f64) {
+    let want = 6000.0 + PI / 4.0 * (400.0 - 306.25) * 60.0 - angle * 937.5;
+    assert!((exact_volume(s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(s));
+    let (area, cutouts) = flat_outline(s);
+    let flat_want = (40.0 + 18.75 * PI / 2.0) * 60.0 - angle * 18.75 * 20.0;
+    assert!((area - flat_want).abs() < 1e-3 && cutouts == 0, "{area} vs {flat_want}, {cutouts} cut-outs");
+    run(s, "sheet.unfold", json!({}));
+    run(s, "sheet.refold", json!({}));
+    assert!((exact_volume(s) - want).abs() < 1e-6 * want, "refolded: {} vs {want}", exact_volume(s));
+}
+
+/// A square cut up through a roll, out through its end edge: its sides y = 20 and y = 40 stand
+/// square to the roll's axis, and its wall x = 45, which leans, lies inside the roll. That wall is
+/// first met on the face 20 from the axis, at sin θ = 5/20 round from the flat, so the sheet loses
+/// the roll from there to its end at π/2.
+#[test]
+fn a_cut_out_through_the_end_of_a_roll_is_cut_from_it() {
+    let mut s = rolled_sheet();
+    cut_up(&mut s, json!([[45, 20], [65, 20], [65, 40], [45, 40]]));
+    lost_from_the_roll(&mut s, PI / 2.0 - solidcraft_math::det::asin(0.25));
+}
+
+/// A wall through the roll's axis may run out through the roll's side: a wedge from 30 degrees
+/// round to the end, from the side y = 0 to y = 20, drawn on XZ (its y is −z).
+#[test]
+fn a_wall_through_a_rolls_axis_runs_out_through_its_side() {
+    let mut s = rolled_sheet();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Wedge"}));
+    // From 15 to 25 along the ray 30 degrees round from the flat, then round outside the metal.
+    let points = json!([[47.5, -7.0096189432334], [52.5, 1.650635094611], [70, 1.650635094611], [70, -30], [47.5, -30]]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "operation": "cut", "distance": 20, "direction": "positive"}));
+    lost_from_the_roll(&mut s, PI / 3.0);
+}
+
+/// The square cut ending inside the roll is as it was: x = 55 is last met on the face 17.5 from the
+/// axis, at sin θ = 15/17.5, so a cut-out of that turn from asin(1/4) over 20 of the width.
+#[test]
+fn a_cut_ending_inside_a_roll_is_a_cut_out_of_it() {
+    let mut s = rolled_sheet();
+    let v0 = exact_volume(&s);
+    cut_up(&mut s, json!([[45, 20], [55, 20], [55, 40], [45, 40]]));
+    let want = v0 - (solidcraft_math::det::asin(15.0 / 17.5) - solidcraft_math::det::asin(0.25)) * 937.5;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    assert_eq!(flat_outline(&mut s).1, 1);
+}
+
+/// A wall that leans where it runs out through a roll's outline is refused, and the roll stays as
+/// it was: the wall x = 45 run on past the side y = 0, and a side slanted in plan where it
+/// leaves by the end.
+#[test]
+fn a_leaning_wall_out_through_a_rolls_outline_is_refused() {
+    for points in [json!([[45, -10], [65, -10], [65, 20], [45, 20]]), json!([[45, 20], [65, 20], [65, 48], [45, 40]])] {
+        let mut s = rolled_sheet();
+        let v = exact_volume(&s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let p = json!({"sketch": "Cut", "operation": "cut", "through_all": true, "flip": true});
+        let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("reaches the edge of") && e.contains("on a roll"), "{points}: {e}");
+        assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "{points}: the sheet changed");
+    }
+}
+
+/// 0.69.0 saved `sheet-cut-to-roll-edge-refused-0.69.0.sc`: [`rolled_sheet`] and the square cut
+/// out through the roll's end, refused. Opened, it is shown as saved, the rebuild says the plate
+/// came out differently, and Undo shows the cut made.
+#[test]
+fn a_cut_out_through_a_roll_refused_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-to-roll-edge-refused-0.69.0.sc");
+    let whole = 6000.0 + PI / 4.0 * (400.0 - 306.25) * 60.0;
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((exact_volume(&opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {}", exact_volume(&opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert!((exact_volume(&opened) - whole).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let want = whole - (PI / 2.0 - solidcraft_math::det::asin(0.25)) * 937.5;
+    assert!((exact_volume(&opened) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&opened));
+}
+
 /// What a roll can't keep is refused, and the roll stays as it was: a dimple that stops inside
 /// the metal; and on a plate, a drill at a slant through its edge that scoops into its bend and
 /// flange without going through them.
@@ -2069,6 +2182,18 @@ fn press_in_hardware_cuts_its_mounting_hole_and_records_the_hardware() {
     assert_eq!(flat_circles(&mut s).len(), 1);
 }
 
+/// #41109: an M2 nut takes the hole two makers print for it, 4.25 mm.
+#[test]
+fn an_m2_nut_cuts_its_mounting_hole() {
+    let mut s = plate();
+    let v0 = exact_volume(&s);
+    let reply = run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M2", "position": [50, 30, T]}));
+    assert_eq!(reply["hardware"]["part"], "nut.m2");
+    assert_eq!(warning(&reply), "", "a centre 30 mm from every edge");
+    let want = v0 - PI * 2.125 * 2.125 * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+}
+
 /// #9015: in an inch design, a stud's length `1 - w` (`w` 0.2 in) is saved as 0.8 in (20.32 mm),
 /// what the command answered, and not as 1 mm less 5.08 mm.
 #[test]
@@ -2167,6 +2292,7 @@ fn press_in_hardware_refuses_what_the_table_or_the_sheet_cannot_hold() {
     };
     assert!(p(json!({"kind": "nut", "thread": "M7"})).contains("the table has no nut in `M7`"));
     assert!(p(json!({"kind": "standoff", "thread": "M6", "length": "8 mm"})).contains("its sizes are M3, M4, M5"));
+    assert!(p(json!({"kind": "flush_nut", "thread": "M2"})).contains("its sizes are M2.5, M3, M4, M5, M6"));
     assert!(p(json!({"kind": "nut", "thread": "1/4-20 UNC"})).contains("the table has no nut"));
     assert!(p(json!({"kind": "nut", "thread": "M3", "diameter": "4.5 mm"})).contains("an M3 nut takes a hole of 4.25 to 4.33 mm"));
     assert!(
@@ -3673,4 +3799,63 @@ fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
     assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
+}
+
+/// #39520: a box that takes a whole bend and ends exactly where the bend does, `radius + t` from
+/// the corner, takes no more than the bend. The bend came back whole, without a message. What is
+/// left is the flat of the plate and of the flange, 100 long and `t` thick: 60 and 30 less where
+/// the bend ends, and less what a box goes past it on one side.
+#[test]
+fn a_cut_that_ends_where_a_bend_does_takes_the_bend() {
+    // (The last bend ends at no round number: there its end is read a rounding inside it or out.)
+    for (t, k, radius) in [(3.0, 0.44, 1.0), (1.0, 0.44, 10.0), (2.057254237, 0.33, 3.189016338)] {
+        let end = radius + t;
+        let left = 100.0 * t * (60.0 - end + 30.0 - end);
+        let cut = |s: &mut Session, x: f64, length: f64, y: f64, z: f64| {
+            run(s, "solid.box", json!({"corner": [x, -5, -5], "length": length, "width": y + 5.0, "height": z + 5.0, "operation": "cut"}));
+        };
+        let near = |s: &Session, want: f64, what: &str| {
+            let v = exact_volume(s);
+            assert!((v - want).abs() < 1e-6 * want, "{what}, {t} thick, radius {radius}: {v} vs {want}");
+        };
+
+        let mut s = bend_of(t, k, radius);
+        cut(&mut s, -5.0, 110.0, end, end);
+        near(&s, left, "ending with the bend");
+        run(&mut s, "sheet.unfold", json!({}));
+        near(&s, left, "unfolded");
+        run(&mut s, "sheet.refold", json!({}));
+        near(&s, left, "refolded");
+
+        // 1 mm into the plate, or into the flange, and ending with the bend on the other side.
+        for (y, z) in [(end + 1.0, end), (end, end + 1.0)] {
+            let mut s = bend_of(t, k, radius);
+            cut(&mut s, -5.0, 110.0, y, z);
+            near(&s, left - 100.0 * t, "past the bend on one side");
+        }
+    }
+
+    // One half of the bend, whose end is a wall across it, and then the other half.
+    let mut s = bend_of(1.0, 0.44, 10.0);
+    for (x, want) in [(-5.0, 6800.0 + 50.0 * PI / 4.0 * 21.0), (50.0, 6800.0)] {
+        run(&mut s, "solid.box", json!({"corner": [x, -5, -5], "length": 55, "width": 16, "height": 16, "operation": "cut"}));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "from x = {x}: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// `sheet-cut-flush-with-a-bend-0.71.0.sc` is the part of #39520 as the 0.71.0 release saved it,
+/// its bend still there after the cut that took it (100 mm of the quarter ring between radius 1 and
+/// 4): it opens as saved, says that it came out differently, and Undo shows it without the bend.
+#[test]
+fn a_design_saved_with_a_bend_its_cut_took_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-flush-with-a-bend-0.71.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 24600.0 + 100.0 * PI / 4.0 * 15.0;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - 24600.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }

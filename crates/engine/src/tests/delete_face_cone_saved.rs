@@ -93,3 +93,28 @@ fn a_round_under_a_sloping_end_0_69_0_refused_to_delete_comes_off_when_opened() 
     assert_eq!(error_of(&s, "Unround"), None);
     assert!(rel(volume(&mut s), healed) < 1e-8, "the rebuild: {} vs {healed}", volume(&mut s));
 }
+
+/// `delete-face-hole-into-the-boss-then-drilled-0.71.0.sc`, saved by SolidCraft 0.71.0
+/// (`solidcraft-cli run --save`): a 100 x 100 x 8 plate, a boss of radius 16 and 4 high on it, a
+/// hole of radius 2 from below that ends inside the boss, 2 over the plate's top, a Delete Face on
+/// the boss's side and top, and a hole of radius 5 through the plate beside it. 0.71.0 closed the
+/// top over the hole from below, whose wall and floor stand out of it, and saved that with no error:
+/// 80000 - 40 pi, less 200 pi of the second hole (#39189). Opened, the plate is as it was saved.
+/// The rebuild refuses the Delete Face and says why, and drills the plate with its boss: 80000 and
+/// 1024 pi of the boss, less 40 pi and 200 pi.
+#[test]
+fn a_boss_deleted_over_a_hole_from_below_by_0_71_0_opens_as_saved_and_says_why_it_is_refused() {
+    use std::f64::consts::PI;
+    let saved = 80000.0 - 240.0 * PI;
+    let bossed = 80000.0 + 1024.0 * PI - 240.0 * PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-hole-into-the-boss-then-drilled-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-6, "shown as 0.71.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(rel(volume(&mut s), saved) < 1e-6, "kept as saved: {} ({said})", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let refused: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(refused.iter().any(|e| e.contains("ends among the faces taken off")), "{refused:?}, said {said}");
+    assert!(rel(volume(&mut s), bossed) < 1e-6, "the rebuild: {} vs {bossed}", volume(&mut s));
+}

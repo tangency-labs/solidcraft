@@ -218,6 +218,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         override_text: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         tolerance: None,
@@ -3665,7 +3666,9 @@ fn each_slot_reaches_its_own_reference() {
                 Ok(Slot::Point(ModelPoint::Body(p))) => Some(p.edges.concat()),
                 Ok(Slot::Point(ModelPoint::Intersection(_))) => Some("intersection".into()),
                 Ok(Slot::Point(ModelPoint::Crossing(c))) => Some(c.crossing.edge.name.clone()),
+                Ok(Slot::Point(ModelPoint::Centre(_))) => Some("centre point".into()),
                 Ok(Slot::Face(f)) => Some(f.name.clone()),
+                Ok(Slot::Centre(_)) => Some("centre annotation".into()),
                 Ok(Slot::Arm(AngleArm::Edge(e))) => Some(e.name.clone()),
                 Ok(Slot::Arm(AngleArm::Axis(line))) => Some(line.axis.name.clone()),
                 Err(e) => {
@@ -3677,6 +3680,47 @@ fn each_slot_reaches_its_own_reference() {
             assert_eq!(reached, expected, "{wanted:?} of {kind:?}");
         }
     }
+}
+/// A centre kind's slots (#32487): a pitch circle's dimension's `circle`, and `a` and `b` of a
+/// dimension between centres or of an angle between centre lines. A centre annotation there is a
+/// centre slot; a model point or edge among them is the model slot a linear or angle dimension has.
+#[test]
+fn each_centre_slot_reaches_its_own_reference() {
+    use solidcraft_doc::drawing::dimension::{AngleLine, CentreEnd};
+
+    let edge = ModelEdge { body: "Box".into(), origin_feature: 1, name: "edge e".into(), path: Vec::new() };
+    let point = ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+        body: "Box".into(),
+        origin_feature: 1,
+        edges: vec!["corner p".into()],
+        centre: false,
+        end_of_first: None,
+        extreme: None,
+        extreme_along: None,
+        path: Vec::new(),
+    });
+    let (direction, reading) = (LinearDirection::Aligned, Reading::Projected);
+    let reached = |kind: &mut DimensionKind, wanted: SlotParam| match slot(kind, wanted) {
+        Ok(Slot::Centre(_)) => Some("centre annotation".to_string()),
+        Ok(Slot::Point(ModelPoint::Body(p))) => Some(p.edges.concat()),
+        Ok(Slot::Edge(e)) => Some(e.name.clone()),
+        Ok(_) => Some("another slot".into()),
+        Err(e) => {
+            assert!(e.to_string().contains("this dimension's slots are"), "{e}");
+            None
+        }
+    };
+    let mut pitch = DimensionKind::Pitch { circle: 7, diameter: true };
+    assert_eq!(reached(&mut pitch, SlotParam::Circle).as_deref(), Some("centre annotation"));
+    assert_eq!(reached(&mut pitch, SlotParam::A), None);
+    let mut centres = DimensionKind::Centres { a: CentreEnd::Mark(7), b: CentreEnd::Point(point), direction, reading };
+    assert_eq!(reached(&mut centres, SlotParam::A).as_deref(), Some("centre annotation"));
+    assert_eq!(reached(&mut centres, SlotParam::B).as_deref(), Some("corner p"));
+    assert_eq!(reached(&mut centres, SlotParam::Circle), None);
+    let mut angle =
+        DimensionKind::CentreAngle { a: AngleLine::Edge(edge.clone()), b: AngleLine::Radius { circle: 7, hole: edge }, reading, other_side: false };
+    assert_eq!(reached(&mut angle, SlotParam::A).as_deref(), Some("edge e"));
+    assert_eq!(reached(&mut angle, SlotParam::B).as_deref(), Some("centre annotation"), "a radius is named by its circle");
 }
 
 /// A read changes nothing in the document: no undo step, nothing to save, the same document. Only
@@ -8701,6 +8745,40 @@ fn a_crossing_the_section_draws_wins_over_a_corner_hidden_bodies_share() {
     let wall = wall_past_hidden_boxes(&[[15.0, 0.0, 0.0], [10.0, -5.0, -5.0]]);
     assert_eq!(wall["record"]["kind"]["linear"]["b"]["crossing"]["edge"]["body"], json!("Tube"), "{wall}");
     assert!((wall["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{wall}");
+}
+
+/// A dimension takes the drawing's second unit unless it chooses (#22084): `none`, or a unit of its
+/// own, on `drawing.dimension.add` or `edit`, and `drawing` takes the drawing's again. The box's top
+/// edge, 80 mm, reads 3.15 in after it or 8.0 cm under it; an angle never shows one; a word or record
+/// it can't read is refused with nothing changed.
+#[test]
+fn a_dimension_shows_the_drawings_second_unit_or_its_own() {
+    let (mut s, view) = front_view();
+    let view = ids::encode(view);
+    run(&mut s, "drawing.set", json!({"units": "mm", "alternate_unit": {"unit": "in", "decimals": 2, "place": "brackets"}}));
+    let added = run(&mut s, ADD, json!({"view": view, "kind": {"length": {"edge": [40, 0, 30]}}, "decimals": 0}))["dimension"].clone();
+    let text = |s: &mut Session| run(s, INSPECT, json!({"dimension": added}))["text"].as_str().map(str::to_owned);
+    assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "none"}})).unwrap();
+    assert_eq!(text(&mut s).as_deref(), Some("80"), "none of its own");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": {"unit": "cm", "decimals": 1, "place": "below"}}})).unwrap();
+    assert_eq!(text(&mut s).as_deref(), Some("80\n8.0 cm"), "its own, under the first");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "drawing"}})).unwrap();
+    assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's again");
+    // With a tolerance, the limits it allows, rounded inward: 79.9 to 80.1 mm is 3.146 to 3.153 in.
+    let own = json!({"unit": "in", "decimals": 3, "place": "brackets"});
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": own, "tolerance": {"plus": 0.1, "minus": 0.1}}})).unwrap();
+    let toleranced = text(&mut s).unwrap();
+    assert!(toleranced.starts_with("80") && toleranced.ends_with(" [3.153/3.146 in]"), "{toleranced}");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "drawing", "tolerance": null}})).unwrap();
+    let steps = s.undo.len();
+    for hostile in [json!("inches"), json!({"unit": "deg", "decimals": 1, "place": "below"}), json!({"unit": "in"}), json!(2)] {
+        assert!(s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": hostile.clone()}})).is_err(), "{hostile}: accepted");
+        assert_eq!(s.undo.len(), steps, "{hostile}: nothing changed");
+    }
+    let own = json!({"unit": "in", "decimals": 2, "place": "brackets"});
+    let angle = run(&mut s, ADD, json!({"view": view, "kind": {"angle": {"a": [40, 0, 30], "b": [0, 0, 15]}}, "decimals": 1, "alternate_unit": own}));
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": angle["dimension"]}))["text"], json!("90.0°"), "an angle shows none");
 }
 
 /// #38838: a dimension can end at the centre of a slot, given by either of its round ends. A slot of

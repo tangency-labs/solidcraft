@@ -4,7 +4,7 @@
 //! z); scx has no shortest turn from +Z, so that part is copied (scx PF6092 decides how scx gives
 //! it).
 
-use crate::vector::{cross, length_and_unit};
+use crate::vector::{cross, length_and_unit, unit};
 use scx_num::frame::Frame;
 use scx_num::vector3d::{Point3, Vec3};
 
@@ -94,6 +94,15 @@ pub fn tilt_turns([x, y, z]: [[f64; 3]; 3], against: bool, tilt: f64) -> Option<
 #[must_use]
 pub(crate) fn proper_axes(axes: [[f64; 3]; 3], tolerance: f64) -> bool {
     scx_num::affine_fit::proper_axes(axes.map(|v| Vec3::new(v[0], v[1], v[2])), tolerance)
+}
+
+/// The proper frame `[x, y, z]` whose `x` is along `x` and whose xy-plane holds `xy`; `None`
+/// when `x`, or `x × xy`, has no direction. Main's cad-geom `frame::frame`.
+#[must_use]
+pub fn frame(x: [f64; 3], xy: [f64; 3]) -> Option<[[f64; 3]; 3]> {
+    let x = unit(x)?;
+    let z = unit(cross(x, xy))?;
+    Some([x, cross(z, x), z])
 }
 
 #[cfg(test)]

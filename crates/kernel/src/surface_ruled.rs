@@ -121,8 +121,7 @@ fn setup(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> 
 
 /// The face of `body` nearest `p`.
 fn picked_face(body: &Body, p: Vec3) -> Result<FaceId> {
-    let (_, face) = body.nearest_face(p).ok_or_else(|| KernelError::Invalid(format!("ruled surface: no face at {p}")))?;
-    body.face_id(face)
+    body.face_id(crate::surfaces::nearest_face(body, p)?)
 }
 
 /// scx's refusal in SolidCraft's words.

@@ -94,19 +94,25 @@ fn faces_facing_apart(body: &scx_brep::Brep) -> Option<(FaceId, FaceId)> {
     })
 }
 
+/// The refusal of a sheet that has no one side to thicken to ([`faces_facing_apart`]), naming the
+/// two faces.
+pub(crate) fn one_side_to_thicken(body: &dyn HeldBody) -> Result<(), BackendError> {
+    let b = ours(body)?;
+    let Some((x, y)) = faces_facing_apart(&b.body) else { return Ok(()) };
+    let index = |f: FaceId| b.ids().face_index(f).map_or_else(|| format!("{f:?}"), |i| i.to_string());
+    let (x, y) = if b.ids().face_index(x) <= b.ids().face_index(y) { (index(x), index(y)) } else { (index(y), index(x)) };
+    Err(BackendError::Invalid(format!(
+        "not supported yet: thickening a sheet whose faces face different ways (faces {x} and {y}): turn them to one side with Reverse Normal first"
+    )))
+}
+
 pub(crate) fn thicken(_k: &ScxKernel, body: &dyn HeldBody, thickness: f64, symmetric: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
     if !(thickness.is_finite() && thickness.abs() > 1e-9) {
         return Some(Err(unported(Gap::RefusalWords, format!("thicken by {thickness} mm, which solidcore refuses"))));
     }
     Some((|| {
         let b = ours(body)?;
-        if let Some((x, y)) = faces_facing_apart(&b.body) {
-            let index = |f: FaceId| b.ids().face_index(f).map_or_else(|| format!("{f:?}"), |i| i.to_string());
-            let (x, y) = if b.ids().face_index(x) <= b.ids().face_index(y) { (index(x), index(y)) } else { (index(y), index(x)) };
-            return Err(BackendError::Invalid(format!(
-                "not supported yet: thickening a sheet whose faces face different ways (faces {x} and {y}): turn them to one side with Reverse Normal first"
-            )));
-        }
+        one_side_to_thicken(body)?;
         let how = if symmetric {
             let half = Length::from_mm(thickness.abs() / 2.0);
             Thicken::Both { out: half, inside: half }

@@ -264,6 +264,7 @@ fn measured(doc: &Document, edges: &[&str]) -> crate::drawing::Drawing {
             first_end: None,
             second_end: None,
             extension_from_point: false,
+            alternate_unit: None,
         })]);
     }
     d

@@ -29,7 +29,9 @@
 //! - **Images** on its sheets, each file kept once however many places it sits ([`image`]).
 //! - **Tables** on its sheets: parts lists and revision tables ([`table`]).
 //! - **Centre marks and lines** on views, attached to named model references ([`centre_mark`],
-//!   [`centre_line`]), and pitch circles through several holes ([`centre_circle`]).
+//!   [`centre_line`]), and pitch circles through several holes ([`centre_circle`]), drawn in the
+//!   drawing's centre style ([`centre_mark::CentreStyle`]); automatic ones in the kinds and sizes the
+//!   drawing's rule takes ([`auto_marks::AutoCentres`]).
 //! - **Revisions**: one revision record for the whole drawing ([`RevisionRecord`]), its rows in the
 //!   order they were added, the newest last.
 //! - **Weld symbols** on its views, each pointing at a named edge or curved face outline ([`weld`]).
@@ -59,7 +61,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_geom::Aabb2;
-use solidcraft_geom::cell::Projection;
+use solidcraft_geom::cell::{PaperText, Projection};
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Margins, SheetLayout};
 use solidcraft_geom::drawing_view::Scale;
 use solidcraft_geom::paper::annotate::EndStyle;
@@ -68,7 +71,7 @@ use solidcraft_geom::revision::{RevisionRecord, Tag};
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
 use solidcraft_values::{Vec2, Vec3};
 
-use crate::display_units::{NumberFormat, unit_scale};
+use crate::display_units::{AlternateUnit, DecimalMarker, NumberFormat, unit_scale};
 use crate::drafting_profile::DraftingProfile;
 use crate::format::{CheckNumbers as _, DRAWING};
 use crate::ids::{self, IdSource};
@@ -106,6 +109,7 @@ pub mod template;
 pub mod thread_lines;
 pub mod view;
 pub mod weld;
+pub mod words;
 
 pub use fill::{
     FillPaint, FillRegionStatus, MAX_FILL_REGION_PIECES, MAX_FILLED_SKETCHES, MAX_PATTERN_SNAPSHOTS, MAX_SKETCH_FILLS, PatternSnapshot,
@@ -118,7 +122,7 @@ use balloon::Balloon;
 use by_id::ById;
 use centre_circle::CentreCircle;
 use centre_line::CentreLine;
-use centre_mark::CentreMark;
+use centre_mark::{CentreMark, CentreStyle};
 use dimension::{Dimension, DimensionSpacing};
 use image::{ImageFile, SheetImage};
 use length_format::LengthFormat;
@@ -193,6 +197,23 @@ pub struct Drawing {
     /// inch. Saved only when it isn't the decimal.
     #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
     pub length_format: LengthFormat,
+    /// The second unit its dimensions' lengths show after or under the first (#22084), unless a
+    /// dimension chooses its own; none by default. Saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_unit: Option<AlternateUnit>,
+    /// How it shows a day, a revision's date (#22084): ISO 8601 (`2026-12-21`) unless it chooses
+    /// another. The drawing's own, apart from its profile: a day is read the same whichever standard
+    /// the numbers follow. One saved before this field keeps the order its computer writes dates in
+    /// ([`DateFormat::Computer`], set as it opens). Saved only when it isn't ISO.
+    #[serde(default, skip_serializing_if = "DateFormat::is_iso")]
+    pub dates: DateFormat,
+    /// It was saved before the words and numbers SolidCraft gives a sheet followed the drawing
+    /// (#19884), so those it doesn't hold as text print as they did: a part nobody named and a bend's
+    /// direction in English, and its mass, its scale, its quantities and its callouts with a point,
+    /// whatever its language and profile ([`Drawing::words_language`], [`Drawing::decimal_marker`]).
+    /// Until its language or its profile is set again. Saved only when it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prints_as_saved: bool,
     /// First or third angle: what every projected view shows, and the title block's symbol.
     #[serde(default)]
     pub projection: Projection,
@@ -218,6 +239,21 @@ pub struct Drawing {
     /// every drawing made from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tangent_edges: Option<crate::drawing_view::TangentEdges>,
+    /// How its centre marks and lines are drawn ([`Drawing::centre_style`]). None: the default,
+    /// today's look. Saved only when set, so a drawing with none saves as before, and a template can
+    /// carry a style into every drawing made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_style: Option<CentreStyle>,
+    /// The text a new pitch circle dimension starts with ([`Drawing::pitch_text`]), copied into it so
+    /// each one's text stays its own. None: the default, `{value} PCD`. Saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_text: Option<String>,
+    /// Which automatic centre marks and lines its views draw, and whether new views start with them
+    /// ([`Drawing::auto_centres`]). None: the default, what every drawing drew before. Saved only when
+    /// set, so a drawing with none saves as before, and a template can carry a rule into every drawing
+    /// made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_centres: Option<auto_marks::AutoCentres>,
     /// How far a new dimension sits from what it measures ([`Drawing::dimension_spacing`]). None: the
     /// default, the 10 mm every new dimension has always taken. Saved only when set, so a drawing with
     /// none saves as before, and a template can carry a spacing into every drawing made from it.
@@ -311,6 +347,10 @@ const RECORD_FIELDS: &[&str] = &[
     "units",
     "drafting_profile",
     "length_format",
+    "alternate_unit",
+    "dates",
+    "prints_as_saved",
+    words::FIELD,
     "projection",
     "updates",
     "language",
@@ -318,6 +358,9 @@ const RECORD_FIELDS: &[&str] = &[
     "line_group",
     "text_height",
     "tangent_edges",
+    "centre_style",
+    "pitch_text",
+    "auto_centres",
     "dimension_spacing",
     "view_letters",
     "sheets",
@@ -397,9 +440,10 @@ pub struct Sheet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_block: Option<TitleBlock>,
     /// Text shown in place of a title block cell's value, by the cell's name: the value is still
-    /// worked out, so it can be shown beside it.
+    /// worked out, so it can be shown beside it. Typed text, or a built-in message that prints in the
+    /// drawing's language (a built-in template's note and document type, #19884).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub title_block_overrides: BTreeMap<String, String>,
+    pub title_block_overrides: BTreeMap<String, PaperText>,
     /// The resolution its pictures (its shaded views) are rendered at, in dots per inch.
     #[serde(default = "default_dpi")]
     pub dpi: f64,
@@ -633,6 +677,9 @@ impl Drawing {
             units: Units::default(),
             drafting_profile: None,
             length_format: LengthFormat::default(),
+            alternate_unit: None,
+            dates: DateFormat::default(),
+            prints_as_saved: false,
             projection: Projection::default(),
             updates: Updates::default(),
             language: language.into(),
@@ -640,6 +687,9 @@ impl Drawing {
             line_group: LineGroup::DEFAULT,
             text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
+            centre_style: None,
+            pitch_text: None,
+            auto_centres: None,
             dimension_spacing: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
@@ -699,6 +749,22 @@ impl Drawing {
             number.trailing_zeros = true;
         }
         number
+    }
+
+    /// The decimal mark the drawing's own numbers print with (a title block's mass and sheet metal
+    /// fields, its scale, a parts list's quantities, a view label's turn and scale, a callout's sizes):
+    /// its drafting profile's, as its dimensions' values (#4897), so one whose profile writes a comma
+    /// writes it everywhere. A drawing saved before that wrote these with a point under any profile, and
+    /// still does ([`Drawing::prints_as_saved`]).
+    pub fn decimal_marker(&self) -> DecimalMarker {
+        if self.prints_as_saved { DecimalMarker::Point } else { self.drafting_profile().number.marker }
+    }
+
+    /// The language of the words SolidCraft gives a sheet that the drawing doesn't hold (the name of a
+    /// design nobody named, a bend's direction): the drawing's; English, as they printed, in one saved
+    /// before they followed it ([`Drawing::prints_as_saved`]).
+    pub fn words_language(&self) -> &str {
+        if self.prints_as_saved { "en" } else { &self.language }
     }
 
     /// Read a drawing's JSON (any format this build knows; older ones are upgraded). A drawing
@@ -841,7 +907,9 @@ impl Drawing {
         image::take_back(&mut v);
         sketch::check_raw(&v).map_err(damaged)?;
         fill::check_raw(&v).map_err(damaged)?;
-        let d: Drawing = serde_json::from_value(v).map_err(damaged)?;
+        let asides = words::taken(&mut v).map_err(damaged)?;
+        let mut d: Drawing = serde_json::from_value(v).map_err(damaged)?;
+        words::take_back(&mut d, asides);
         Self::finish_decode(d)
     }
 
@@ -919,12 +987,23 @@ impl Drawing {
     }
 
     fn saved_record(&self) -> Result<newer::SavedValue<'_>> {
-        let mut value = serde_json::to_value(self).map_err(|e| DocError::Invalid(format!("drawing not saved: {e}")))?;
+        let mut value = self.with_words_aside()?;
         image::set_aside(&mut value);
         match &self.newer_file {
             Some(file) => file.saved_record(value),
             None => Ok(newer::SavedValue::Value(value)),
         }
+    }
+
+    /// Its record as JSON, its built-in words where a release from before them leaves them be ([`words`]).
+    fn with_words_aside(&self) -> Result<Value> {
+        let (plain, asides) = words::set_aside(self);
+        let written = if asides.is_empty() {
+            serde_json::to_value(&*plain)
+        } else {
+            serde_json::to_value(words::Saved { drawing: &plain, paper_words: &asides })
+        };
+        written.map_err(|e| DocError::Invalid(format!("drawing not saved: {e}")))
     }
 
     /// Images and opaque container parts also need a container when the drawing is in a design.
@@ -1158,6 +1237,9 @@ impl Drawing {
             profile.validate()?;
         }
         require(self.length_format.validate().is_ok(), || "the drawing's length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into())?;
+        require(self.alternate_unit.as_ref().is_none_or(|unit| unit.validate().is_ok()), || {
+            "the drawing's second unit is a length unit with at most 8 decimals".into()
+        })?;
         for record in &self.sketches {
             require(self.sketch_sheet(record).is_some(), || "drawing sketch owner is not one of this drawing's sheets or views".into())?;
         }
@@ -1183,6 +1265,9 @@ impl Drawing {
         self.check_dimensions()?;
         self.check_tables()?;
         self.check_balloons()?;
+        self.check_centre_style()?;
+        self.check_pitch_text()?;
+        self.check_auto_centres()?;
         self.check_centre_marks()?;
         self.check_centre_lines()?;
         self.check_centre_circles()?;
@@ -1309,11 +1394,18 @@ impl Drawing {
         }
         // Each override names a text cell of its block, and its text is a cell's.
         for name in sheet.title_block_overrides.keys() {
-            let named = || format!("its title block has no text cell `{name}` to override");
+            let named = || {
+                let other =
+                    fields::standard_block_with(name).map(|block| format!("; the standard block \"{block}\" has one (\"title_block\": \"{block}\")"));
+                format!("its title block has no text cell `{name}` to override{}", other.unwrap_or_default())
+            };
             require(fields::overridable(sheet.title_block.as_ref(), name), named)?;
         }
-        let texts = sheet.title_block_overrides.values().map(String::as_str);
-        solidcraft_geom::cell::check_text(texts).map_err(|e| DocError::Invalid(e.to_string()))?;
+        // Typed text by a cell's rule, a message by its id's; both count toward a cell's bytes.
+        let overrides = sheet.title_block_overrides.values();
+        let saved = overrides.clone().filter_map(|text| text.typed_text().or(text.message()));
+        solidcraft_geom::cell::check_text(saved).map_err(|e| DocError::Invalid(e.to_string()))?;
+        overrides.filter(|text| text.message().is_some()).try_for_each(PaperText::check).map_err(|e| DocError::Invalid(e.to_string()))?;
         require((MIN_DPI..=MAX_DPI).contains(&sheet.dpi), || format!("its pictures are {MIN_DPI} to {MAX_DPI} dpi"))?;
         match sheet.documents {
             Some(SheetComponent { source, .. }) => {
@@ -1349,7 +1441,12 @@ pub(crate) fn serialize_inline<S: serde::Serializer>(drawings: &[Arc<Drawing>], 
             drawing.validate().map_err(S::Error::custom)?;
             seq.serialize_element(&drawing.saved_record().map_err(S::Error::custom)?)?;
         } else {
-            seq.serialize_element(drawing)?;
+            let (plain, asides) = words::set_aside(drawing);
+            if asides.is_empty() {
+                seq.serialize_element(drawing)?;
+            } else {
+                seq.serialize_element(&words::Saved { drawing: &plain, paper_words: &asides })?;
+            }
         }
     }
     seq.end()
@@ -1551,6 +1648,14 @@ struct DrawingWire<'a> {
     #[serde(default)]
     length_format: LengthFormat,
     #[serde(default)]
+    alternate_unit: Option<AlternateUnit>,
+    #[serde(default)]
+    dates: DateFormat,
+    #[serde(default)]
+    prints_as_saved: bool,
+    #[serde(default)]
+    paper_words: words::Asides,
+    #[serde(default)]
     projection: Projection,
     #[serde(default)]
     updates: Updates,
@@ -1563,6 +1668,11 @@ struct DrawingWire<'a> {
     text_height: f64,
     #[serde(default)]
     tangent_edges: Option<crate::drawing_view::TangentEdges>,
+    #[serde(default)]
+    centre_style: Option<CentreStyle>,
+    #[serde(default)]
+    pitch_text: Option<String>,
+    auto_centres: Option<auto_marks::AutoCentres>,
     #[serde(default)]
     dimension_spacing: Option<DimensionSpacing>,
     #[serde(default)]
@@ -1630,6 +1740,9 @@ impl DrawingWire<'_> {
             units: self.units,
             drafting_profile: self.drafting_profile,
             length_format: self.length_format,
+            alternate_unit: self.alternate_unit,
+            dates: self.dates,
+            prints_as_saved: self.prints_as_saved,
             projection: self.projection,
             updates: self.updates,
             language: self.language,
@@ -1637,6 +1750,9 @@ impl DrawingWire<'_> {
             line_group: self.line_group,
             text_height: self.text_height,
             tangent_edges: self.tangent_edges,
+            centre_style: self.centre_style,
+            pitch_text: self.pitch_text,
+            auto_centres: self.auto_centres,
             dimension_spacing: self.dimension_spacing,
             view_letters: self.view_letters,
             sheets: self.sheets,
@@ -1664,6 +1780,7 @@ impl DrawingWire<'_> {
             newer_file: None,
             load_warnings: Vec::new(),
         };
+        words::take_back(&mut d, self.paper_words);
         image::take_back_typed(&mut d, self.images, self.sheet_images, self.image_files, self.placed_images, self.logo_cells).map_err(damaged)?;
         Ok(d)
     }
@@ -1699,6 +1816,13 @@ impl crate::Document {
     }
 }
 
+/// What a new table's headings and a new view label's words print in English: this crate's tests have
+/// no catalog.
+#[cfg(test)]
+pub(crate) fn english(text: &PaperText) -> Cow<'_, str> {
+    Cow::Borrowed(text.typed_text().or_else(|| words::english(text.message()?)).unwrap_or_default())
+}
+
 impl Drawing {
     /// Follow simultaneous body renames in every saved model reference, including closed drawings.
     /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
@@ -1715,7 +1839,7 @@ impl Drawing {
     /// stands: nothing else of the drawing changes, what a newer build saved in it included.
     pub(crate) fn each_reference(&mut self, f: &mut dyn FnMut(SavedReference<'_>)) {
         use crate::model_ref::{AngleArm, ModelEdge, ModelFace, ModelLine, ModelPoint};
-        use dimension::DimensionKind as K;
+        use dimension::{AngleLine, CentreEnd, DimensionKind as K};
         use note::{Anchor, Branch};
         type Visit<'a> = &'a mut dyn FnMut(SavedReference<'_>);
         fn edge(e: &mut ModelEdge, near: Option<Vec3>, f: Visit<'_>) {
@@ -1735,6 +1859,8 @@ impl Drawing {
                         }
                     }
                 }
+                // A centre annotation names no body: its own references are visited with it.
+                ModelPoint::Centre(_) => {}
                 ModelPoint::Crossing(p) => edge(&mut p.crossing.edge, Some(p.crossing.near), f),
             }
         }
@@ -1742,7 +1868,8 @@ impl Drawing {
             match a {
                 Anchor::Edge { edge: e, .. } => edge(e, None, f),
                 Anchor::Corner { point: p, .. } => point(p, f),
-                Anchor::Sheet(_) | Anchor::View(_) => {}
+                // A centre annotation's references are visited with the annotation.
+                Anchor::Sheet(_) | Anchor::View(_) | Anchor::Centre { .. } => {}
             }
         }
         fn controls(c: &mut gdt::Controls, f: Visit<'_>) {
@@ -1790,17 +1917,49 @@ impl Drawing {
                 K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => {
                     f(SavedReference { body, names: &mut [], path: &[], near: None });
                 }
+                // Its circle's holes are visited with the circle.
+                K::Pitch { .. } => {}
+                // A centre annotation end is visited with the annotation.
+                K::Centres { a, b, .. } => {
+                    for end in [a, b] {
+                        match end {
+                            CentreEnd::Point(p) => point(p, f),
+                            CentreEnd::Edge(e) => edge(e, None, f),
+                            _ => {}
+                        }
+                    }
+                }
+                K::CentreAngle { a, b, .. } => {
+                    for line in [a, b] {
+                        if let AngleLine::Edge(e) | AngleLine::Radius { hole: e, .. } = line {
+                            edge(e, None, f);
+                        }
+                    }
+                }
             }
         }
         self.balloons.iter_mut().for_each(|b| edge(&mut Arc::make_mut(b).edge, None, f));
-        self.centre_marks.iter_mut().for_each(|m| edge(&mut Arc::make_mut(m).edge, None, f));
+        for m in self.centre_marks.iter_mut() {
+            let m = Arc::make_mut(m);
+            edge(&mut m.edge, None, f);
+            if let Some(along) = &mut m.along {
+                edge(along, None, f);
+            }
+        }
         for c in self.centre_circles.iter_mut() {
             Arc::make_mut(c).holes.iter_mut().for_each(|hole| edge(hole, None, f));
         }
         for l in self.centre_lines.iter_mut() {
-            let l = Arc::make_mut(l);
-            point(&mut l.a, f);
-            point(&mut l.b, f);
+            match &mut Arc::make_mut(l).runs {
+                centre_line::LineEnds::Points { a, b } => {
+                    point(a, f);
+                    point(b, f);
+                }
+                centre_line::LineEnds::Between { a, b } => {
+                    edge(a, None, f);
+                    edge(b, None, f);
+                }
+            }
         }
         for n in self.notes.iter_mut() {
             let n = Arc::make_mut(n);
@@ -1809,6 +1968,7 @@ impl Drawing {
                 match b {
                     Branch::Edge(e) => edge(e, None, f),
                     Branch::Corner(p) => point(p, f),
+                    Branch::Centre(_) => {}
                 }
             }
         }

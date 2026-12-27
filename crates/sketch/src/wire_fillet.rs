@@ -44,7 +44,10 @@ fn no_corner(why: CornerRefusal) -> &'static str {
 /// follow their curves).
 fn own_points(kind: &mut WireConstraintKind) -> Vec<&mut WirePoint> {
     match kind {
-        WireConstraintKind::Coincident { a, b } | WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } => {
+        WireConstraintKind::Coincident { a, b }
+        | WireConstraintKind::Symmetric { a, b, .. }
+        | WireConstraintKind::Distance { a, b, .. }
+        | WireConstraintKind::AxisDistance { a, b, .. } => {
             vec![a, b]
         }
         WireConstraintKind::Midpoint { p, .. }
@@ -187,6 +190,13 @@ impl Sketch {
                     if *p == corner_a || *p == corner_b {
                         *p = at.clone();
                     }
+                }
+                // Both ends held symmetric are one point now, which its own mirror image keeps on
+                // the plane.
+                if let WireConstraintKind::Symmetric { a, b, plane } = &c.kind
+                    && a == b
+                {
+                    c.kind = WireConstraintKind::OnPlane { p: a.clone(), plane: plane.clone() };
                 }
             }
             // Both lines' ends held alike now say one thing twice: once is enough.

@@ -1776,6 +1776,11 @@ impl Body {
         self.nearest_face_query(p, reach).ok().flatten()
     }
 
+    /// [`Body::nearest_face`], with the error where the kernel can't measure the body's faces.
+    pub(crate) fn nearest_face_measured(&self, p: Vec3) -> Result<Option<(f64, usize)>> {
+        self.nearest_face_query(p, self.size().max(1.0) * 100.0)
+    }
+
     /// [`Body::nearest_face`]'s distance for each of `points`, in input order: infinite where none
     /// is answered (a mesh or empty body, a point that is not finite).
     #[must_use]

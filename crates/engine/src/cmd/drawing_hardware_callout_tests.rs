@@ -263,7 +263,7 @@ fn holes_before(s: &Session, d: &Drawing, view: u64) -> Vec<(u64, u32, String)> 
     seen.into_iter()
         .filter_map(|(feature, copy)| {
             let read = hardware_callout::read(&state.surface_sheets, &HardwareRef { feature, copy }).ok()?;
-            Some((feature, copy, hardware_callout::text(&read, &style).ok()?.join(" ")))
+            Some((feature, copy, hardware_callout::text(&read, hardware_callout::saved_name(read.kind, "en"), &style).ok()?.join(" ")))
         })
         .collect()
 }
@@ -567,4 +567,28 @@ fn the_holes_list_is_kept_until_the_design_changes() {
     assert_eq!(holes(&s, &copy, front), listed(&s, front));
     assert_eq!(holes(&s, &copy, front), listed(&s, front));
     assert_eq!(read(), 2, "the copy twice, the design's drawing kept");
+}
+
+/// A callout names its hardware in the drawing's language (#22084), and again when that changes: the
+/// catalog's word, German's own where its catalog lacks it, else the English. In a drawing saved before
+/// the name was a drawing message it stays as it was, English under any language but German.
+#[test]
+fn a_callout_names_its_hardware_in_the_drawings_language() {
+    use crate::paper_words::PSEUDO;
+    crate::paper_words::install_test_catalogs();
+    let (mut s, [first, _], view) = nuts();
+    let note = note_id(&add(&mut s, view, first));
+    for (language, text) in [(PSEUDO, "2× ‹FLUSH NUT› M5"), ("de", "2× BÜNDIGE EINPRESSMUTTER M5"), ("sw", "2× FLUSH NUT M5")] {
+        run(&mut s, "drawing.set", json!({"language": language}));
+        assert_eq!(inspect(&mut s, note)["text"], text, "{language}");
+        assert_eq!(holes(&s, s.drawing("test").unwrap(), view)[0].2, text, "{language}: as the view's panel offers it");
+    }
+    for (language, text) in [(PSEUDO, "2× FLUSH NUT M5"), ("de", "2× BÜNDIGE EINPRESSMUTTER M5")] {
+        s.edit_drawing("test", |d| {
+            (d.language, d.prints_as_saved) = (language.into(), true);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(inspect(&mut s, note)["text"], text, "{language}, saved before");
+    }
 }

@@ -21,6 +21,11 @@ fn fail(m: impl Into<String>) -> KernelError {
 /// The refusal of a gap the neighbours do not close.
 const OPEN_GAP: &str = "the neighbouring faces do not close the gap";
 
+/// The refusal of a heal that would run into a face of the part that is not beside the gap: a hole
+/// from below that ends inside a deleted boss, which would go on through the plate's new top with no
+/// opening there (main's `clear_of_the_rest`).
+const RUNS_THROUGH_THE_REST: &str = "healing this selection would run its neighbouring faces through the rest of the part";
+
 /// Run `run` (a [`delete_faces`] or [`delete_faces_grown`]) knowing, per face of the body it
 /// deletes faces of, the timeline position of the feature that made it and the body before that
 /// feature (main's undo of a later feature by the body before it, SolidCraft PR #30837; scx row
@@ -145,6 +150,9 @@ fn curved_refusal(body: &Body, faces: &[usize], why: &str) -> Option<KernelError
 /// `solidcraft_kernel_api::op_values::Growth`; the port's kernel API has no `op_values`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Growth {
+    /// The other pieces of a picked curved face, which the body holds as several faces on one
+    /// surface: a round opened by a later cut and parted along its surface's seam.
+    Continued,
     /// Faces whose every edge borders the pick: a blind hole's floor when its wall is picked.
     Enclosed,
     /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
@@ -188,14 +196,20 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
         return Ok(Grown { body, added, growth: Some(Growth::Underside) });
     }
     // Each rule gives the larger selections to try, in order; the first that heals wins.
+    let continued = || vec![other_pieces(body, &del)];
     let enclosed = || vec![enclosed_faces(body, &del)];
     let emptied = || emptied_rounds(body, &del);
     let stranded = || if refused.to_string().contains(OPEN_GAP) { vec![stranded_faces(body, &del)] } else { Vec::new() };
     let lump = || vec![fallen_lump(body, &del)];
     // The faces an open-gap refusal names are tried before the corner solve's guess: the
     // refusal has already healed with them.
-    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 4] =
-        [(Growth::Enclosed, &enclosed), (Growth::Stranded, &stranded), (Growth::Emptied, &emptied), (Growth::Lump, &lump)];
+    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 5] = [
+        (Growth::Continued, &continued),
+        (Growth::Enclosed, &enclosed),
+        (Growth::Stranded, &stranded),
+        (Growth::Emptied, &emptied),
+        (Growth::Lump, &lump),
+    ];
     for (growth, sets) in rules {
         for added in sets() {
             if added.is_empty() {
@@ -262,6 +276,21 @@ fn fallen_lump(body: &Body, del: &BTreeSet<usize>) -> Vec<usize> {
 /// The edges (indices) of each face of `body`.
 fn all_face_edges(body: &Body) -> Vec<Vec<u32>> {
     (0..body.face_count()).map(|f| crate::offset::face_edges(body, f)).collect()
+}
+
+/// The faces [`Growth::Continued`] adds, for a pick of curved faces only: those that run on from
+/// a picked one, or from one added, on the same surface with the same side out
+/// ([`crate::offset::with_same_surface`]). A line the user split a face along
+/// ([`Body::split_keep`]) is not crossed.
+fn other_pieces(body: &Body, del: &BTreeSet<usize>) -> Vec<usize> {
+    if del.iter().any(|&f| is_plane(body, f)) {
+        return Vec::new();
+    }
+    let picked: Vec<usize> = del.iter().copied().collect();
+    let mut added = crate::offset::with_same_surface(body, &picked);
+    added.retain(|f| !del.contains(f));
+    added.sort_unstable();
+    added
 }
 
 /// Faces left with no edge on the rest of the body once `del` goes: every edge of theirs is
@@ -470,7 +499,7 @@ fn refused(body: &Body, e: LocalError) -> KernelError {
         }
         LocalError::Refused(LocalRefusal::Delete(DeleteRefusal::PatchIntersectsFace { face })) => {
             let named = body.face_index(face).map(|i| format!(" (face {})", solidcraft_values::numbering::shown(i))).unwrap_or_default();
-            fail(format!("healing this selection would run its neighbouring faces through the rest of the part{named}"))
+            fail(format!("{RUNS_THROUGH_THE_REST}{named}"))
         }
         LocalError::Refused(LocalRefusal::Delete(DeleteRefusal::LeavesUnderside { faces })) => {
             leaves_underside(body, &faces.iter().filter_map(|f| body.face_index(*f)).collect::<Vec<_>>())
@@ -1463,6 +1492,59 @@ mod tests {
         let wall = cylinder_faces(&chamfered);
         assert_eq!(wall.len(), 1, "{wall:?}");
         heals_to(&chamfered, &wall, 6000.0 - frustum(5.0, 6.0, 11.0));
+    }
+
+    /// #39189: a hole from below ends inside the boss (radius 16, 4 high) taken off a 100 x 100 x 8
+    /// plate, above the plate's top or level with it, or a ball does: the plate's top would close
+    /// over it, so the pick is refused and the hole's face named, also where the pick may grow.
+    /// The hole's faces picked too, the plain plate comes back, 80000. One that ends in the plate,
+    /// 5 deep and of radius 2, stays as it is: 80000 less 20 pi.
+    #[test]
+    fn a_hole_from_below_that_ends_in_a_deleted_boss_is_refused() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 8.0)).unwrap();
+        let boss = cylinder(Vec3::new(50.0, 50.0, 8.0), Vec3::Z, 16.0, 4.0).unwrap();
+        let bossed = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+        let hole =
+            |top: f64| boolean(&bossed, &cylinder(Vec3::new(57.0, 50.0, -1.0), Vec3::Z, 2.0, top + 1.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        let picks = [Vec3::new(34.0, 50.0, 10.0), Vec3::new(50.0, 65.5, 12.0)];
+        // the refusal's words, with the number of the face the heal would run into
+        let named = |e: &str| e.contains(&format!("{} (face ", super::RUNS_THROUGH_THE_REST));
+        for top in [10.0, 8.0] {
+            let body = hole(top);
+            let mut faces = picked_faces(&body, &picks);
+            for refused in [delete_faces(&body, &faces).map(|_| ()), super::delete_faces_grown(&body, &faces).map(|_| ())] {
+                let e = refused.unwrap_err().to_string();
+                assert!(named(&e), "{top}: {e}");
+            }
+            faces.extend(picked_faces(&body, &[Vec3::new(55.0, 50.0, 4.0), Vec3::new(57.0, 50.0, top)]));
+            let whole = delete_faces(&body, &faces).unwrap();
+            assert!((whole.volume_at(1e-8).unwrap() - 80000.0).abs() < 1e-3, "{top}");
+        }
+        let short = hole(5.0);
+        let v = delete_faces(&short, &picked_faces(&short, &picks)).unwrap().volume_at(1e-8).unwrap();
+        assert!((v - (80000.0 - 20.0 * std::f64::consts::PI)).abs() < 1e-3, "{v}");
+        // a ball-shaped cavity across the plate's top, which no edge runs over
+        let ball = boolean(&bossed, &crate::sphere(Vec3::new(57.0, 50.0, 8.5), 2.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        let e = delete_faces(&ball, &picked_faces(&ball, &picks)).map(|_| ()).unwrap_err().to_string();
+        assert!(named(&e), "{e}");
+    }
+
+    /// A hole of radius 2.5 all the way across a 60 x 40 x 10 plate, under a boss (radius 9, 6 high)
+    /// that is taken off. With its axis at 7.5 the hole's highest line lies in the plate's top, which
+    /// closes the gap and only touches it: the boss goes, as where the hole runs lower. What is left
+    /// is the plate less the hole, 24000 - 60 (6.25 pi).
+    #[test]
+    fn a_boss_over_a_hole_that_only_touches_the_plates_top_is_deleted() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        let boss = cylinder(Vec3::new(30.0, 20.0, 10.0), Vec3::Z, 9.0, 6.0).unwrap();
+        let bossed = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+        for z in [7.0, 7.49, 7.5] {
+            let hole = cylinder(Vec3::new(-5.0, 20.0, z), Vec3::X, 2.5, 80.0).unwrap();
+            let body = boolean(&bossed, &hole, BoolOp::Cut).unwrap().unwrap();
+            let faces = picked_faces(&body, &[Vec3::new(39.0, 20.0, 13.0), Vec3::new(30.0, 20.0, 16.0)]);
+            let v = delete_faces(&body, &faces).unwrap_or_else(|e| panic!("{z}: {e}")).volume_at(1e-8).unwrap();
+            assert!((v - (24000.0 - 375.0 * std::f64::consts::PI)).abs() < 1e-3, "{z}: {v}");
+        }
     }
 
     /// Both chamfers of a tube picked (every blend face there is): the refusal does not ask for

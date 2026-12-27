@@ -1074,6 +1074,7 @@ fn mark_as_saved(d: &mut Document, version: u32, applied: Option<&[String]>) {
     d.rounds_named_before |= DESIGN.predates_change(version, applied, ROUNDS_NAMED);
     mark_piece_names(d, version, applied);
     keep_mesh_parts_apart(d, version, applied);
+    mark_sampled_sections(d, version, applied);
     if DESIGN.predates_change(version, applied, CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(d);
     }
@@ -1127,6 +1128,17 @@ fn keep_mesh_parts_apart(d: &mut Document, version: u32, applied: Option<&[Strin
         if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, parts_apart, .. } = &mut f.kind {
             *parts_apart = true;
         }
+    }
+}
+
+/// The change since which a section link says how it is read.
+const SECTIONS_READ_AS_MADE: &str = "sections-read-as-made";
+
+/// Mark the section links of `d`, just read from a design from before they said how they are read,
+/// so those made before sections were exact keep their curves (#40999).
+fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, SECTIONS_READ_AS_MADE) {
+        crate::project::mark_sampled_sections(d, version);
     }
 }
 

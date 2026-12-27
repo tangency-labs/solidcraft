@@ -269,6 +269,14 @@ fn offset_faces_warned(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Ve
         crate::offset_backend::offset_faces(&healed, &[second], distance)
     })?;
     let extended = crate::surface_kind::rounds_grown(&healed, &chosen, &moved)?;
-    let moved = crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]);
+    // Where the moved flat faces lie now: a kept face that comes to lie level with one can't be
+    // told from it by its plane, so it is named by nothing.
+    let landed: Vec<_> = chosen
+        .iter()
+        .filter_map(|&face| healed.planar_face(face))
+        .filter_map(|p| solidcraft_values::Plane::new(p.origin + p.normal() * distance, p.x, p.y))
+        .collect();
+    let moved =
+        crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]).with_unmoved_planar_sources(b, &landed);
     Ok((moved.with_rounds_extended(extended), warnings))
 }

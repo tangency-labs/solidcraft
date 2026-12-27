@@ -4109,6 +4109,14 @@ fn headless_screenshot_hides_isolates_and_fades_bodies_for_one_picture() {
     assert_ne!(picture, plain);
     let (_, labelled, hidden) = shoot(&mut s, json!({"isolate": ["Rear"]}));
     assert_eq!((labelled, hidden), (vec![json!("Rear")], json!([])));
+    // `fit` frames the body isolated, not the design: it is as large as alone in a design.
+    let (fitted, labelled, _) = shoot(&mut s, json!({"isolate": ["Rear"], "fit": true}));
+    assert_eq!(labelled, [json!("Rear")]);
+    let (whole, _, _) = shoot(&mut s, json!({"isolate": ["Rear"]}));
+    assert_ne!(fitted, whole);
+    tool(&mut s, "execute", json!({"command": "browser.visibility", "params": {"visible": true, "isolate": true, "items": ["Rear"]}}));
+    assert_eq!(shoot(&mut s, json!({})).0, fitted, "as a picture of a design that shows only that body");
+    tool(&mut s, "undo", json!({}));
     let (faded, _, _) = shoot(&mut s, json!({"opacity": [{"percent": 25, "bodies": ["Front"]}]}));
     assert!(faded != plain && faded != picture, "a faded cover is neither drawn solid nor left out");
     // The design shows both, as before, and the last undo step is still the second box.
@@ -4148,6 +4156,7 @@ fn bridged_screenshots_with_guides_or_labels_are_model_renders() {
                     }
                     Ok(reply)
                 }
+                "ui.view" => Ok(json!({})),
                 other => Err(format!("unknown method `{other}`")),
             }
         }
@@ -4193,6 +4202,20 @@ fn bridged_screenshots_with_guides_or_labels_are_model_renders() {
     assert!(r["isError"] != json!(true), "{r}");
     let render = json!({"path": path, "width": 64, "height": 48, "hide": ["Shell"], "isolate": [[4]], "opacity": opacity});
     assert_eq!(calls, [("ui.render".to_string(), render)]);
+    // Fitted, the picture frames what it shows: the app is asked to, as its view shows the design.
+    for ask in [json!({"fit": true}), json!({"view": "fit"}), json!({"view": "top", "fit": true})] {
+        let mut args = json!({"isolate": ["Shell"]});
+        args.as_object_mut().unwrap().extend(ask.as_object().unwrap().clone());
+        let (calls, r) = shoot(args, true);
+        assert!(r["isError"] != json!(true), "{r}");
+        let render = json!({"path": path, "width": 64, "height": 48, "isolate": ["Shell"], "fit": true});
+        assert_eq!(calls.last(), Some(&("ui.render".to_string(), render)), "{ask}");
+    }
+    // Not asked to, or with every body shown, the view is the design's as before.
+    for args in [json!({"isolate": ["Shell"], "view": "top"}), json!({"grid": false, "fit": true})] {
+        let (calls, _) = shoot(args.clone(), true);
+        assert_eq!(calls.last().map(|(_, p)| p.get("fit").is_some()), Some(false), "{args}");
+    }
     // The window shows what it shows: nothing is called, and the error says what to ask for.
     for args in [
         json!({"source": "window", "grid": false, "view": "top"}),
@@ -5759,6 +5782,8 @@ fn an_app_with_every_connection_taken_refuses_the_call_unrun() {
     assert!(text.contains("refused this call without running it") && !text.contains("may have run"), "{text}");
     let e = remote.call("engine.execute", json!({"command": "solid.box"})).unwrap_err();
     assert!(e.contains("refused this call without running it") && !e.contains("may have quit"), "{e}");
+    // #41617: a rollback goes on comparing with the step before it.
+    assert_eq!(remote.last_revisions(), crate::backend::Revisions::Unsaid);
     assert_eq!(remote.call("engine.execute", json!({"command": "solid.box"})).unwrap(), "ran");
     app.join().unwrap();
 }
@@ -9354,7 +9379,8 @@ fn a_way_back_taken_by_the_cancel_is_asked_again() {
             }
         });
         let mut remote = crate::Remote::connect(&addr).unwrap();
-        assert_eq!(crate::tools::Undo::Checkpoint(5).rollback(&mut remote, 3), back, "{first}");
+        let (went_back, undone, _) = crate::tools::Undo::Checkpoint(5).rollback(&mut remote, 3, &Default::default());
+        assert_eq!((went_back, undone), back, "{first}");
         assert_eq!(seen.lock().unwrap().1.iter().filter(|m| *m == "engine.execute edit.restore_checkpoint").count(), asked, "{first}");
     }
 }
@@ -12521,6 +12547,203 @@ fn docs_mcp_md_names_the_core_tools_and_gives_each_tool_one_row_with_every_param
                 assert!(names_param(args, param), "the docs/mcp.md row of `{name}` does not name its parameter `{param}`: {args}");
             }
         }
+    }
+}
+
+/// When the person at the window makes their box, in [`app_with_a_person`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Edits {
+    Never,
+    /// While the app computes the cylinder: their box goes first, as in the app.
+    During,
+    /// Right after the cylinder.
+    After,
+}
+
+/// A server bridged to an app that runs the engine and wants a batch's steps one by one, as it
+/// does for some of them. A person at its window makes a box around the first cylinder. An `old`
+/// app does not say the revisions around a command.
+fn app_with_a_person(edits: Edits, old: bool) -> (Server, std::sync::Arc<std::sync::Mutex<(usize, Vec<String>)>>) {
+    use crate::Backend;
+    use std::sync::Mutex;
+    solidcraft_engine_app::install();
+    let app = Mutex::new((Headless::new(app_session()), edits));
+    let (addr, seen) = scripted_app(move |request| {
+        let method = request["method"].as_str().unwrap_or("");
+        let params = request["params"].clone();
+        let mut guard = app.lock().unwrap();
+        let (h, edits) = &mut *guard;
+        let now =
+            if method == "engine.execute" && params["command"] == "solid.cylinder" { std::mem::replace(edits, Edits::Never) } else { Edits::Never };
+        let their_box = json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "operation": "new", "body_name": "Theirs"});
+        if now == Edits::During {
+            h.session.execute("solid.box", &their_box).unwrap();
+        }
+        let before = h.session.design_revision();
+        let res = match method {
+            "engine.batch" => Err("engine.batch unavailable: the steps go one by one".to_string()),
+            _ => h.call(method, params),
+        };
+        let after = h.session.design_revision();
+        if now == Edits::After {
+            h.session.execute("solid.box", &their_box).unwrap();
+        }
+        let mut reply = match res {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error}),
+        };
+        if method == "engine.execute" && !old {
+            reply["revisions"] = json!({"before": before, "after": after});
+        }
+        reply
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut s = Server::new(Box::new(remote)).with_options(crate::Options { core_tools: false, ..Default::default() });
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    (s, seen)
+}
+
+/// A tool reply's own JSON, whether it is an error or not.
+fn tool_body(reply: &Value) -> Value {
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// The names of the bodies in the design, sorted.
+fn body_names(s: &mut Server) -> Vec<String> {
+    let measured = tool(s, "measure", json!({}));
+    let mut names: Vec<String> = measured["bodies"].as_array().into_iter().flatten().filter_map(|b| b["name"].as_str().map(str::to_owned)).collect();
+    names.sort();
+    names
+}
+
+/// #41617: a rollback restores the whole design with its undo history. What a person made in the
+/// open window while the steps ran went with it, and undo could not bring it back.
+#[test]
+fn a_rollback_keeps_what_someone_else_made_meanwhile() {
+    let cyl = r#"solid.cylinder({diameter: 4, height: 9, operation: "new", body_name: "Ours"});"#;
+    let step = json!({"command": "solid.cylinder", "params": {"diameter": 4, "height": 9, "operation": "new", "body_name": "Ours"}});
+    let bad = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+    let cases = [
+        ("run_script", json!({"source": format!("{cyl}\nthrow new Error('stop');")})),
+        // The steps after it go on from the person's box, and it still counts.
+        ("run_script", json!({"source": format!("{cyl}\n{}\nthrow new Error('stop');", cyl.replace("Ours", "Second"))})),
+        ("run_script", json!({"source": cyl, "dry_run": true})),
+        ("batch", json!({"commands": [step, bad]})),
+        ("batch", json!({"commands": [step], "dry_run": true})),
+    ];
+    for (name, args) in cases {
+        // Nobody else at the design: it goes back, as before.
+        let (mut s, _) = app_with_a_person(Edits::Never, false);
+        let body = tool_body(&raw_tool(&mut s, name, args.clone()));
+        assert_eq!(body["rolled_back"], true, "{name} {args}: {body}");
+        assert_eq!(body["rollback_refused"], Value::Null, "{name} {args}: {body}");
+        assert!(body_names(&mut s).is_empty(), "{name} {args}");
+
+        for edits in [Edits::During, Edits::After] {
+            let (mut s, _) = app_with_a_person(edits, false);
+            let reply = raw_tool(&mut s, name, args.clone());
+            assert_eq!(reply["result"]["isError"], true, "{edits:?} {name} {args}: {reply}");
+            let body = tool_body(&reply);
+            assert_eq!(body["rolled_back"], false, "{edits:?} {name} {args}: {body}");
+            assert_eq!(body["ok"], false, "{edits:?} {name} {args}: {body}");
+            let why = if body["rollback_refused"].is_null() { &body["restore_error"] } else { &body["rollback_refused"] };
+            assert!(why.as_str().is_some_and(|w| w.contains("someone else")), "{edits:?} {name} {args}: {body}");
+            let names = body_names(&mut s);
+            assert!(names.contains(&"Theirs".to_string()) && names.contains(&"Ours".to_string()), "{edits:?} {name} {args}: {names:?}");
+        }
+    }
+}
+
+/// The revisions come with the replies: nothing more is asked of the app. A script that goes
+/// through keeps everyone's edits, and with an app that does not say them a rollback is as before.
+#[test]
+fn watching_for_someone_elses_edit_asks_the_app_nothing_more() {
+    let ours = "solid.cylinder({diameter: 4, height: 9, operation: \"new\", body_name: \"Ours\"});\ninspect.measure({});";
+    let (mut s, seen) = app_with_a_person(Edits::After, false);
+    let body = tool_body(&raw_tool(&mut s, "run_script", json!({"source": ours, "deltas": false})));
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(!seen.lock().unwrap().1.iter().any(|m| m.contains("document.revision")), "{:?}", seen.lock().unwrap().1);
+    assert_eq!(body_names(&mut s), ["Ours", "Theirs"]);
+
+    let (mut s, seen) = app_with_a_person(Edits::Never, true);
+    let body = tool_body(&raw_tool(&mut s, "run_script", json!({"source": format!("{ours}\nthrow new Error('stop');")})));
+    assert_eq!(body["rolled_back"], true, "{body}");
+    assert!(!seen.lock().unwrap().1.iter().any(|m| m.contains("document.revision")), "{:?}", seen.lock().unwrap().1);
+    assert!(body_names(&mut s).is_empty());
+}
+
+/// What is no one else's change: a command sent twice after a lost connection, one refused here
+/// before it was sent, and one whose reply did not come.
+#[test]
+fn a_steps_own_doings_are_not_someone_elses_edit() {
+    use crate::backend::Revisions::{self, NoReply, Said, Unsaid};
+    use crate::own_steps::OwnSteps;
+    struct Says(Revisions, Vec<Value>);
+    impl crate::Backend for Says {
+        fn call(&mut self, _method: &str, params: Value) -> Result<Value, String> {
+            self.1.push(params);
+            Ok(json!({}))
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            String::new()
+        }
+        fn last_revisions(&self) -> Revisions {
+            self.0
+        }
+    }
+    let after = |says: &[(Revisions, bool)]| {
+        let mut b = Says(Said { before: Some(1), after: 1 }, Vec::new());
+        let mut own = OwnSteps::begin(&b);
+        for (said, ok) in says {
+            b.0 = *said;
+            own.ran(&mut b, "solid.box", *ok);
+        }
+        own.go_back(&mut b, 7).map(|()| b.1[0]["params"]["expected_revision"].as_u64())
+    };
+    let said = |before, after| Said { before, after };
+    assert_eq!(after(&[(said(Some(1), 2), true)]), Ok(Some(2)));
+    assert_eq!(after(&[(said(None, 3), true), (said(Some(3), 4), true)]), Ok(Some(4)), "sent twice");
+    assert_eq!(after(&[(said(Some(1), 2), true), (Unsaid, false)]), Ok(Some(2)), "never sent");
+    assert_eq!(after(&[(said(Some(1), 2), true), (NoReply, false)]), Ok(None), "no reply");
+    assert!(after(&[(said(Some(1), 2), true), (said(Some(3), 4), true)]).is_err(), "someone else's");
+}
+
+/// A restore that was sent twice may have failed on its own first run: the reply says that it is
+/// not known whether the design went back. After a refusal nothing more is sent: the checkpoint's
+/// number may be another one's in the design shown by then.
+#[test]
+fn a_restore_sent_twice_is_not_someone_elses_edit() {
+    use crate::backend::Revisions::{self, Said};
+    use crate::own_steps::{OwnSteps, explained};
+    struct Moved(Revisions, usize);
+    impl crate::Backend for Moved {
+        fn call(&mut self, _method: &str, _params: Value) -> Result<Value, String> {
+            self.1 += 1;
+            Err("refused to restore checkpoint 7: design revision moved from 1 to 2 (external edit detected)".into())
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            String::new()
+        }
+        fn last_revisions(&self) -> Revisions {
+            self.0
+        }
+    }
+    let cases = [
+        (Said { before: None, after: 1 }, "did not confirm"),
+        (Revisions::NoReply, "did not confirm"),
+        (Said { before: Some(1), after: 1 }, "someone else"),
+    ];
+    for (said, says) in cases {
+        let mut b = Moved(said, 0);
+        let why = OwnSteps::begin(&b).go_back(&mut b, 7).unwrap_err();
+        assert!(why.contains(says) && explained(&why), "{said:?}: {why}");
+        assert_eq!(b.1, 1, "{said:?}: the restore and nothing after it");
     }
 }
 

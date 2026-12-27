@@ -31,7 +31,7 @@ use scx_tess_model::TessPlan;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
 use solidcraft_kernel::{self as kernel, Body, BoolOp, Contact};
-use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
+use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles, find_profiles_without_closing_lines};
 use solidcraft_values::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use crate::drawing::cutting_line::CuttingLine;
@@ -835,6 +835,13 @@ impl ModelBody {
             list.truncate(EDGES_KEPT);
         }
         found
+    }
+
+    /// Edge `index`'s midpoint and length on its exact curve, never on the polyline
+    /// [`ModelBody::edge_measures`] falls back on: `None` where the kernel gives no exact curve or no
+    /// measure.
+    pub fn exact_edge_measure(&self, index: usize) -> Option<(Vec3, f64)> {
+        exact_mid_and_length(&self.body, index)
     }
 
     /// A box around the body without meshing it ([`Body::outline_bounds`]), worked out once.
@@ -2111,7 +2118,7 @@ fn profiles_cut_short_note() -> String {
 }
 
 /// Add `note` to a feature's warning.
-fn append_warning(warning: &mut Option<String>, note: String) {
+pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
     *warning = Some(match warning.take() {
         Some(w) => format!("{w}; {note}"),
         None => note,
@@ -2473,6 +2480,8 @@ pub struct ModelState {
     /// a cosmetic marking, and `model.threads` lists them beside the cosmetic ones (#26387).
     pub modelled_threads: BTreeMap<u64, Vec<ThreadInfo>>,
     pub bodies: Vec<ModelBody>,
+    /// Stored names of joined mirror pieces now contained in their source body.
+    pub(crate) merged_mirror_pieces: BTreeMap<String, String>,
     /// Shared between states: a feature that does not change a sketch keeps it as it was.
     pub sketches: Vec<Arc<SolvedSketch>>,
     /// The other placements of each component sketch (by sketch feature id), in a world state:
@@ -2663,6 +2672,7 @@ impl GrownFaces {
     pub fn notice(&self) -> String {
         let n = self.faces.len();
         let why = match (self.growth, n) {
+            (kernel::Growth::Continued, _) => "the rest of the same curved face",
             (kernel::Growth::Enclosed, 1) => "the face closed in by the pick",
             (kernel::Growth::Enclosed, _) => "the faces closed in by the pick",
             (kernel::Growth::Lump, _) => "the rest of this boss or pocket",
@@ -2747,6 +2757,7 @@ impl ModelState {
             sketch_copies,
             body_counter,
             reserved_body_names,
+            merged_mirror_pieces,
             surface_sheets,
             construct,
             frame_members,
@@ -2794,6 +2805,7 @@ impl ModelState {
             sketch_copies: sketch_copies.clone(),
             body_counter: *body_counter,
             reserved_body_names: reserved_body_names.clone(),
+            merged_mirror_pieces: merged_mirror_pieces.clone(),
             surface_sheets: surface_sheets.clone(),
             construct: construct.clone(),
             frame_members: frame_members.clone(),
@@ -3282,10 +3294,12 @@ fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::Path
 /// an open one), and with several sketch curves each curve's side by its number (`in:2`, a piece
 /// inside the second; `out`, outside every closed one). `None` for every other face, and for a
 /// piece whose side the tool can't tell: it is told apart by the faces around it, as before.
-fn split_piece_roles(split: &kernel::Body, from: &[usize], picked: &[usize], tool: &kernel::SplitTool) -> Vec<Option<String>> {
+/// With them the faces that were not picked and the pieces the tool parts from them all the same
+/// ([`parted_along_edges`]).
+fn split_piece_roles(split: &kernel::Body, from: &[usize], picked: &[usize], tool: &kernel::SplitTool) -> (Vec<Option<String>>, Vec<[usize; 2]>) {
     let pieces: Vec<usize> = (0..from.len()).filter(|i| from.get(*i).is_some_and(|f| picked.contains(f))).collect();
     let mut roles = vec![None; from.len()];
-    let Ok(sides) = kernel::split_piece_sides(split, &pieces, tool) else { return roles };
+    let Ok(sides) = kernel::split_piece_sides(split, &pieces, tool) else { return (roles, Vec::new()) };
     let many = sides.fields.len() > 1;
     for (face, of) in pieces.iter().zip(&sides.sides) {
         let mut parts: Vec<String> = Vec::new();
@@ -3313,7 +3327,51 @@ fn split_piece_roles(split: &kernel::Body, from: &[usize], picked: &[usize], too
             *slot = Some(if parts.is_empty() { "out".to_string() } else { parts.join(".") });
         }
     }
-    roles
+    (roles, parted_along_edges(split, from, &pieces, &sides.along))
+}
+
+/// The faces of `split` that are no piece of a picked face, each with the pieces (`pieces`, `from`
+/// the face each came from) the tool parts from it by running along the edge they already met at
+/// (`along`, ascending): the pieces there, and those of the same face reached only through them.
+/// A piece that also meets the face at an edge the tool does not run along is not parted from it,
+/// nor is one reached through such a piece: only the cut the split made lies between.
+fn parted_along_edges(split: &kernel::Body, from: &[usize], pieces: &[usize], along: &[usize]) -> Vec<[usize; 2]> {
+    use std::collections::BTreeSet;
+    if along.is_empty() {
+        return Vec::new();
+    }
+    let topology = split.topology();
+    // The faces each edge joins, and whether the tool runs along it.
+    let mut met: Vec<(usize, usize, bool)> = Vec::new();
+    for e in 0..topology.edge_count() {
+        if let &[a, b] = topology.edge_faces(e).as_slice() {
+            let on = along.binary_search(&e).is_ok();
+            met.push((a, b, on));
+            met.push((b, a, on));
+        }
+    }
+    let beside = |face: usize, on: bool| met.iter().filter(move |(a, _, along)| *a == face && *along == on).map(|(_, b, _)| *b);
+    let others: BTreeSet<usize> = met.iter().filter(|(a, _, on)| *on && !pieces.contains(a)).map(|(a, _, _)| *a).collect();
+    let mut parted = Vec::new();
+    for other in others {
+        let sources: BTreeSet<usize> = beside(other, true).filter_map(|piece| from.get(piece).copied()).collect();
+        for source in sources {
+            let group: BTreeSet<usize> = pieces.iter().copied().filter(|p| from.get(*p) == Some(&source)).collect();
+            let mut joined: BTreeSet<usize> = beside(other, false).filter(|p| group.contains(p)).collect();
+            let cut_off: BTreeSet<usize> = beside(other, true).filter(|p| group.contains(p) && !joined.contains(p)).collect();
+            let mut queue: Vec<usize> = joined.iter().copied().collect();
+            while let Some(piece) = queue.pop() {
+                let next = met.iter().filter(|(a, _, _)| *a == piece).map(|(_, b, _)| *b);
+                for p in next.filter(|p| group.contains(p) && !cut_off.contains(p)) {
+                    if joined.insert(p) {
+                        queue.push(p);
+                    }
+                }
+            }
+            parted.extend(group.difference(&joined).map(|piece| [other, *piece]));
+        }
+    }
+    parted
 }
 
 /// The key [`ModelState::stamp`] gives body `name` that a feature evaluated with cache key `key`
@@ -5571,6 +5629,12 @@ pub(crate) fn copier_after(doc: &Document, at: usize) -> bool {
 /// Whether copying `features` copies a Fillet or a Chamfer, also one that a copied Pattern or
 /// Mirror among them copies.
 fn copies_blend(doc: &Document, features: &[FeatureId]) -> bool {
+    copies_kind(doc, features, |kind| matches!(kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }))
+}
+
+/// Whether copying `features` copies a feature `wanted` holds for, also one that a copied Pattern
+/// or Mirror among them copies.
+fn copies_kind(doc: &Document, features: &[FeatureId], wanted: impl Fn(&FeatureKind) -> bool) -> bool {
     let mut left = features.to_vec();
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = left.pop() {
@@ -5578,7 +5642,7 @@ fn copies_blend(doc: &Document, features: &[FeatureId]) -> bool {
             continue;
         }
         match doc.feature(id.0).map(|f| &f.kind) {
-            Some(FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) => return true,
+            Some(kind) if wanted(kind) => return true,
             Some(FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }) => left.extend(features.iter().copied()),
             _ => {}
         }
@@ -5622,6 +5686,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Copies of a fillet or chamfer rebuild once on open: development builds before this one
         // skipped a copy whose edges did not match (#27935), and that cached result is not this one.
         "patterned-blend-nearest-edges-27935".hash(&mut h);
+    }
+    if let FeatureKind::Pattern { features, bodies, join: false, .. } | FeatureKind::Mirror { features, bodies, .. } = &f.kind
+        && bodies.is_empty()
+        && copies_kind(doc, features, |kind| matches!(kind, FeatureKind::Rib { new_body: true, .. }))
+    {
+        // Copies of a separate rib or web saved before #38232 could overlap each other: they
+        // rebuild once.
+        "separate-rib-copies-apart-38232".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Shell { .. }) {
         // Saved shells must rebuild once: disconnected walls now become separate bodies.
@@ -7461,6 +7533,9 @@ fn chain_fingerprint(
     // where an end opens into a countersink (#33713), so one saved before rebuilds once. A thread
     // without chamfered ends or without `cone_tip` keeps the key it had.
     let fp = if !rolled_back && !f.suppressed && thread_has_cone_tips(f) { fp ^ thread_cone_tip_salt() } else { fp };
+    // A cable solved from its lengths is solved in its first anchor's part, not the world: it
+    // rebuilds once, as it can bow to its other side.
+    let fp = if !rolled_back && !f.suppressed && cable_body::solved_in_part_frame(doc, f) { fp ^ cable_part_frame_salt() } else { fp };
     // A Pattern or Mirror that replays a Hole starts a copy that lands in the hole's own bore on
     // the floor (#6307), which no result number covers: a saved one rebuilds once.
     let fp = if !rolled_back && !f.suppressed && copy_replays_hole(doc, f) { fp ^ copy_hole_salt() } else { fp };
@@ -8898,7 +8973,8 @@ impl EvalKey {
 }
 
 /// What the naming depth adds to a feature's keys: nothing up to the limit, past which the bodies
-/// it makes name their faces by position. Every body before it counts, so features it reads
+/// it makes take no name from geometry, and one without an exact history names its faces by
+/// position. Every body before it counts, so features it reads
 /// nothing of put it past the limit: a result named one way is not kept where the design
 /// evaluated afresh names it the other, and the references to it find other faces or none (#20956).
 fn depth_digest(st: &ModelState) -> u64 {
@@ -9610,6 +9686,8 @@ struct ModelChange {
     bodies: Arc<[Changed]>,
     sketch: Option<Arc<SolvedSketch>>,
     body_counter: usize,
+    /// The joined mirror pieces it recorded as absorbed ([`ModelState::merged_mirror_pieces`]).
+    merged_mirror_pieces: Vec<(String, String)>,
     /// A fillet's or chamfer's records of the edges it blended and the radii it used.
     blend: Option<Vec<Vec3>>,
     fitted: Option<Vec<f64>>,
@@ -9709,6 +9787,7 @@ impl Change {
                     + c.sketch.as_ref().map_or(0, |s| s.retained_bytes())
                     + c.added_threads.len() * 128
                     + c.modelled_threads.as_ref().map_or(0, |t| t.len()) * 128
+                    + c.merged_mirror_pieces.iter().map(|(a, b)| a.len() + b.len() + 48).sum::<usize>()
             }
             Change::Import(c) => {
                 let made: usize = c.bodies.iter().map(|b| b.body.retained_bytes()).sum();
@@ -9764,6 +9843,17 @@ impl Change {
         match self {
             Change::Model(c) => c.relative.as_ref(),
             Change::Import(_) => None,
+        }
+    }
+}
+
+/// Older joined mirrors stored a name for a disconnected reflected piece. When the exact union of
+/// `source` and its image is one region, that piece belongs to `source`. Only the mirror's own
+/// stored copy names (`stored`) are recorded.
+fn record_merged_pieces(st: &mut ModelState, stored: &[String], source: &str) {
+    for name in stored {
+        if split_unique_suffix(name).is_some_and(|(base, _)| base == source) {
+            st.merged_mirror_pieces.insert(name.clone(), source.to_string());
         }
     }
 }
@@ -10158,6 +10248,7 @@ impl ModelState {
             && (sketch.is_some() || kept.len() == before.sketches.len())
             && if sketch.is_some() { others_same(&self.sketch_keys, &before.sketch_keys, feature) } else { self.sketch_keys == before.sketch_keys }
             && self.construct == before.construct
+            && before.merged_mirror_pieces.keys().all(|name| self.merged_mirror_pieces.contains_key(name))
             && others_same(&self.blend_edges, &before.blend_edges, feature)
             && others_same(&self.fitted, &before.fitted, feature)
             && self.tapered.keys().filter(|k| **k != feature).eq(before.tapered.keys().filter(|k| **k != feature))
@@ -10236,6 +10327,12 @@ impl ModelState {
             bodies: bodies.into(),
             sketch,
             body_counter: self.body_counter,
+            merged_mirror_pieces: self
+                .merged_mirror_pieces
+                .iter()
+                .filter(|(name, base)| before.merged_mirror_pieces.get(*name) != Some(*base))
+                .map(|(name, base)| (name.clone(), base.clone()))
+                .collect(),
             blend: self.blend_edges.get(&feature).cloned(),
             fitted: self.fitted.get(&feature).cloned(),
             tapered: self.tapered.get(&feature).cloned(),
@@ -10364,6 +10461,7 @@ impl ModelState {
             next.sketches.push(s.clone());
         }
         next.body_counter = body_counter;
+        next.merged_mirror_pieces.extend(change.merged_mirror_pieces.iter().cloned());
         if !change.added_threads.is_empty() {
             next.threads.extend(change.added_threads.iter().cloned());
         }
@@ -11414,6 +11512,17 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.placed_body(st, body);
             if let Some(st) = st {
                 let name = copy_body_name(st, f, 0, &format!("{body} Reduced"));
+                serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
+            } else {
+                reads.all = true;
+            }
+        }
+        // A solid added beside a kept mesh carries the mesh's placement, unless it has its own,
+        // as a reduced copy does: both are read.
+        FeatureKind::MeshConvert { body, keep_mesh: true, .. } => {
+            reads.placed_body(st, body);
+            if let Some(st) = st {
+                let name = mesh_convert_copy_name(st, f, body);
                 serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
             } else {
                 reads.all = true;
@@ -14375,6 +14484,9 @@ impl Model {
                 // What the frame error's kind says of the cause, read before it becomes words
                 // (decision 100): a face point whose named face is gone is an input lost.
                 let mut frame_inputs_lost = false;
+                // A body it names that merged into another is that body, where its faces are now.
+                let merged = if cached.is_some() { None } else { merged_pieces_resolved(eval_doc, &state, f) };
+                let f = merged.as_ref().unwrap_or(f);
                 let f = match if cached.is_some() { Ok(None) } else { with_named_face_points(eval_doc, vals, &state, f) } {
                     Ok(Some((g, notes))) => {
                         if !notes.is_empty() {
@@ -16824,6 +16936,13 @@ fn join_pattern_copies(
         }
     }
     joined_threads(st, &sources, &outputs)
+}
+
+/// The name of the solid Convert Mesh adds beside a kept mesh: its stored name unless that is
+/// the mesh's own, else `<mesh> Solid`, made unique. The evaluation and the fingerprint share it.
+fn mesh_convert_copy_name(state: &ModelState, f: &Feature, body: &str) -> String {
+    let stored = f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != body);
+    unique_body_name(state, stored.map_or_else(|| format!("{body} Solid"), str::to_owned).as_str())
 }
 
 /// Where in `f.body_names` the names of the `made` separate pieces a pattern's Join leaves are
@@ -19916,7 +20035,7 @@ fn vertex_chamfer_body(st: &ModelState, body: &Option<crate::BodyName>, picks: &
 }
 
 /// How far `p` is from body `b`'s exact box (0 inside it).
-fn box_dist(b: &ModelBody, p: Vec3) -> f64 {
+pub(crate) fn box_dist(b: &ModelBody, p: Vec3) -> f64 {
     #[cfg(test)]
     cost_tests::count(|c| c.tight_boxes += 1);
     match b.body.exact_bounds() {
@@ -22177,8 +22296,8 @@ fn blend_raw(
             let d2 = val(vals, distance2, Kind::Length)?;
             (kernel::fillet_two_distances(&mb.body, edges, [r, d2], *flip)?, input)
         }
-        // A curvature-continuous fillet's corners are G2 patches, whatever `corner` says: the kernel's
-        // own corner patch is only tangent to its rounds.
+        // A curvature-continuous fillet's corners are G2, whatever `corner` says: the kernel's
+        // G2 corners refuse a corner rather than leave one only tangent to its rounds.
         FeatureKind::Fillet { style: crate::FilletStyle::Curvature, setbacks, .. } => {
             let mut corners = Vec::with_capacity(setbacks.len());
             for c in setbacks {
@@ -25041,7 +25160,14 @@ pub fn revolve_axis_profiles(ss: &mut SolvedSketch, sketch: crate::SketchId, axi
     // private sketch so Extrude and other consumers still exclude construction geometry.
     // Only when the sketch has no closed profile without it: a sketch that already has
     // profiles keeps its saved profile numbers, so existing designs revolve as before.
-    if ss.profiles.is_empty()
+    // Profiles that a construction line or centerline closes don't count as such: they are
+    // offered to every feature, and with them an outline that another helper line closes would
+    // be turned as well.
+    let helpers: std::collections::HashSet<&str> =
+        ss.sketch.curves.iter().filter(|c| c.construction || c.centerline).map(|c| c.id.as_str()).collect();
+    let by_helper = |p: &Profile| p.outer_curves.iter().chain(p.hole_curves.iter().flatten()).any(|id| helpers.contains(id.as_str()));
+    let none_drawn = ss.profiles.iter().all(by_helper);
+    if none_drawn
         && let AxisRef::SketchLine { curve, sketch: owner } = axis
         && owner.is_none_or(|owner| owner == sketch.0)
         && let Some(line) = ss.sketch.curves.iter_mut().find(|c| c.id == *curve)
@@ -25051,7 +25177,10 @@ pub fn revolve_axis_profiles(ss: &mut SolvedSketch, sketch: crate::SketchId, axi
     {
         line.centerline = false;
         line.construction = false;
-        ss.profiles = find_profiles(&ss.sketch);
+        let by_axis = find_profiles_without_closing_lines(&ss.sketch);
+        if !by_axis.is_empty() {
+            ss.profiles = by_axis;
+        }
     }
 }
 
@@ -32409,7 +32538,7 @@ fn copies_cut_by_history(
 /// How many of a pattern's cut copies (`instances`, ranges of `copies`) remove no material, and
 /// how many copies there are. [`copy_misses`] intersects a copy with every target, which on a
 /// body with many holes costs far more than cutting the copy (#9007). A copy that a point test
-/// shows takes material from a target ([`shares_material`]) is not a miss, and skips it; only
+/// shows takes material from a target ([`share_material`]) is not a miss, and skips it; only
 /// copies the test cannot place (in an earlier hole, on the edge, thinner than its samples) are
 /// intersected. The targets don't change while their copies are counted, so each one's exact box
 /// is worked out once, not once for every copy, and each copy's tool box once, not once for every
@@ -32432,20 +32561,18 @@ fn count_copy_misses(
     let _span = solidcraft_profile::span("doc", "copy_misses");
     let scope: Vec<(&ModelBody, Option<solidcraft_geom::Aabb3>)> =
         miss_scope(st, f, targets).map(|b| (b, (!b.body.is_mesh()).then(|| more::exact_box(&b.body)).flatten())).collect();
-    let (mut missed, mut total) = (0, 0);
+    let mut missed = 0;
+    let asked: Vec<(&[Traced], &[(Vec3, Vec3)])> = instances
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| !i.is_empty())
+        .filter_map(|(k, i)| Some((copies.get(i.clone())?, axes.get(k).map_or(&[][..], Vec::as_slice))))
+        .collect();
+    let total = asked.len();
+    let targets_and_boxes: Vec<_> = scope.iter().map(|(b, target_box)| (&b.body, target_box.as_ref())).collect();
+    let take = share_material(&targets_and_boxes, &asked);
     // The copies the point test cannot place: they are asked about together.
-    let mut unsure: Vec<&[Traced]> = Vec::new();
-    for (k, tools) in instances.iter().enumerate().filter(|(_, i)| !i.is_empty()).filter_map(|(k, i)| Some((k, copies.get(i.clone())?))) {
-        total += 1;
-        let lines = axes.get(k).map_or(&[][..], Vec::as_slice);
-        let takes = tools.iter().any(|t| {
-            let tool_box = (!t.body.is_mesh()).then(|| more::exact_box(&t.body)).flatten();
-            scope.iter().any(|(b, target_box)| shares_material(&b.body, target_box.as_ref(), &t.body, tool_box.as_ref(), lines))
-        });
-        if !takes {
-            unsure.push(tools);
-        }
-    }
+    let unsure: Vec<&[Traced]> = asked.iter().zip(&take).filter(|&(_, takes)| !takes).map(|((tools, _), _)| *tools).collect();
     if unsure.is_empty() {
         return (missed, total);
     }
@@ -32495,51 +32622,90 @@ fn count_copy_misses(
     (missed, total)
 }
 
-/// Whether some point lies in the material of both B-rep bodies `target` and `tool`, by their
-/// exact point classification (a point on either's boundary does not count). Tried along
-/// `lines` (a hole's axis: through the wall it drills into, however thin and slanted), along the
-/// axes of the tool's round faces (a cylinder's axis, the middle of a slot's ends) and along the
-/// three lines parallel to the axes through the middle of the box both exact boxes hold (the
-/// axis of a straight hole through a plate), within that box. `target_box` is `target`'s exact
-/// box and `tool_box` `tool`'s ([`more::exact_box`]), each worked out once by the caller; none,
-/// as when it can't be worked out, is no answer. `false` says nothing.
-/// The points of a line are classified in one call for the tool and one for the target
-/// ([`classified_inside`]), not one call a point: the kernel makes the body's copy and its
-/// search structures once for all the points of a call.
-fn shares_material(
-    target: &Body,
-    target_box: Option<&solidcraft_geom::Aabb3>,
-    tool: &Body,
-    tool_box: Option<&solidcraft_geom::Aabb3>,
-    lines: &[(Vec3, Vec3)],
-) -> bool {
-    if target.is_mesh() || tool.is_mesh() {
-        return false;
-    }
-    let (Some(a), Some(b)) = (target_box, tool_box) else { return false };
-    let both = a.intersection(b);
-    if both.is_empty() {
-        return false;
-    }
-    let c = both.center();
-    let mut all = lines.to_vec();
-    all.extend(round_face_axes(tool, MAX_PROBED_FACES));
-    all.extend([(c, Vec3::X), (c, Vec3::Y), (c, Vec3::Z)]);
-    all.iter().any(|&(o, d)| {
-        let Some((lo, hi)) = line_in_box(&both, o, d) else { return false };
-        let points: Vec<Vec3> = (0..SAMPLES_PER_LINE).map(|k| o + d * (lo + (hi - lo) * (k as f64 + 0.5) / SAMPLES_PER_LINE as f64)).collect();
-        // The points of the line are classified in one call for the tool and one for the
-        // target: the kernel makes the body's copy and its search structures once for all
-        // the points of a call, and again for every call a point makes on its own (#11257:
-        // the six copies of the pattern of the report asked for 130 classifications, against
-        // ten).
-        let in_tool = classified_inside(tool, &points);
-        let wanted: Vec<Vec3> = points.iter().zip(&in_tool).filter(|&(_, &b)| b).map(|(p, _)| *p).collect();
-        if wanted.is_empty() {
-            return false;
+/// For each of `copies` (its tools, and the axes of its holes), whether some point lies in the
+/// material of both a B-rep body of `targets` and a tool of the copy, by their exact point
+/// classification (a point on either's boundary does not count). Tried along the copy's axes
+/// (through the wall a hole drills into, however thin and slanted), along the axes of the tool's
+/// round faces (a cylinder's axis, the middle of a slot's ends) and along the three lines parallel
+/// to the axes through the middle of the box both exact boxes hold (the axis of a straight hole
+/// through a plate), within that box. A target comes with its exact box ([`more::exact_box`]);
+/// none, as when it can't be worked out, is no answer. `false` says nothing.
+///
+/// The points of a line are classified in one call for the tool, and those of every copy in one
+/// call for the target ([`classified_inside`]): the kernel makes the body's copy and its search
+/// structures once for all the points of a call. A call a copy made them 484 times for the second
+/// 22 x 22 pattern of a plate (#27942). One point of each copy goes first, and only the copies it
+/// doesn't settle go on, a line of each at a time.
+fn share_material(targets: &[(&Body, Option<&solidcraft_geom::Aabb3>)], copies: &[(&[Traced], &[(Vec3, Vec3)])]) -> Vec<bool> {
+    let tool_boxes: Vec<Vec<_>> =
+        copies.iter().map(|(tools, _)| tools.iter().map(|t| (!t.body.is_mesh()).then(|| more::exact_box(&t.body)).flatten()).collect()).collect();
+    let mut take = vec![false; copies.len()];
+    for &(target, target_box) in targets {
+        let Some(target_box) = target_box.filter(|_| !target.is_mesh()) else { continue };
+        let mut probes = Vec::new();
+        for (k, (&(tools, axes), boxes)) in copies.iter().zip(&tool_boxes).enumerate() {
+            if take[k] {
+                continue;
+            }
+            for (tool, tool_box) in tools.iter().zip(boxes) {
+                let Some(both) = tool_box.as_ref().map(|b| target_box.intersection(b)).filter(|b| !b.is_empty()) else { continue };
+                let c = both.center();
+                let mut lines = axes.to_vec();
+                lines.extend(round_face_axes(&tool.body, MAX_PROBED_FACES));
+                lines.extend([(c, Vec3::X), (c, Vec3::Y), (c, Vec3::Z)]);
+                probes.push((k, &tool.body, both, lines.into_iter()));
+            }
         }
-        classified_inside(target, &wanted).iter().any(|&b| b)
-    })
+        let mut first = true;
+        while !probes.is_empty() {
+            // The next line of each probe that has points in its tool.
+            let mut asks: Vec<(usize, Vec<Vec3>)> = Vec::with_capacity(probes.len());
+            probes.retain_mut(|(k, tool, both, lines)| {
+                if take[*k] {
+                    return false;
+                }
+                let next = lines.find_map(|(o, d)| {
+                    let (lo, hi) = line_in_box(both, o, d)?;
+                    let at = |k: usize| o + d * (lo + (hi - lo) * (k as f64 + 0.5) / SAMPLES_PER_LINE as f64);
+                    let points: Vec<Vec3> = (0..SAMPLES_PER_LINE).map(at).collect();
+                    let inside: Vec<Vec3> = classified_inside(tool, &points).iter().zip(points).filter_map(|(&b, p)| b.then_some(p)).collect();
+                    (!inside.is_empty()).then_some(inside)
+                });
+                next.map(|points| asks.push((*k, points))).is_some()
+            });
+            if std::mem::take(&mut first) {
+                let middles: Vec<_> = asks.iter().filter_map(|(k, p)| Some((*k, vec![*p.get(p.len() / 2)?]))).collect();
+                settle(target, &middles, &mut take);
+            }
+            asks.retain(|(k, _)| !take[*k]);
+            settle(target, &asks, &mut take);
+        }
+    }
+    take
+}
+
+/// Marks in `take` the copies of `asks` that have one of their points in the material of `target`.
+/// The points are classified in one call, or a copy at a time when the kernel refuses them
+/// together, so that one bad point costs only its own copy.
+fn settle(target: &Body, asks: &[(usize, Vec<Vec3>)], take: &mut [bool]) {
+    let all: Vec<Vec3> = asks.iter().flat_map(|(_, points)| points.iter().copied()).collect();
+    if all.is_empty() {
+        return;
+    }
+    let together = if asks.len() > 1 { target.classify_points(&all).ok() } else { None };
+    #[cfg(test)]
+    cost_tests::count(|c| c.classifications += usize::from(together.is_some()));
+    let mut classes = together.map(Vec::into_iter);
+    for (k, points) in asks {
+        let inside = match &mut classes {
+            // Every point of the copy is taken, so that the next copy's come next.
+            Some(classes) => classes.by_ref().take(points.len()).filter(|c| *c == kernel::PointClass::Inside).count() > 0,
+            None => classified_inside(target, points).contains(&true),
+        };
+        if inside && let Some(took) = take.get_mut(*k) {
+            *took = true;
+        }
+    }
 }
 
 /// Which of `points` lie in the material of `body`: the kernel classifies them all in one
@@ -32560,9 +32726,9 @@ fn classified_inside(body: &Body, points: &[Vec3]) -> Vec<bool> {
     }
 }
 
-/// Points tried on each line by [`shares_material`].
+/// Points tried on each line by [`share_material`].
 const SAMPLES_PER_LINE: usize = 16;
-/// Most faces of a tool whose surfaces [`shares_material`] looks along.
+/// Most faces of a tool whose surfaces [`share_material`] looks along.
 const MAX_PROBED_FACES: usize = 32;
 
 /// The axes of the round faces among the first `max` faces of `body`, from their exact surfaces:
@@ -33004,17 +33170,10 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             {
                 *p = q
             }
-            // A deleted face is picked by its point as well: when its name is gone (a design saved by
-            // an older version names merged faces differently), the face is the one face of the same
-            // body that holds the point. With none, or with several (the point on an edge they share),
-            // nothing is deleted: the feature asks for the face to be picked again (#14206).
+            // A deleted face is picked by its point as well. Where that finds no face either, nothing
+            // is deleted: the feature asks for the face to be picked again (#14206).
             None if matches!(f.kind, FeatureKind::DeleteFace { .. }) => {
-                let mut holders = state
-                    .bodies
-                    .iter()
-                    .filter(|b| !b.body.is_mesh() && f.kind.face_body().is_none_or(|name| b.name == name))
-                    .flat_map(|b| crate::appearance::faces_within(b, *p, b.body.size() * 1e-3 + 1e-6));
-                if holders.next().is_none() || holders.next().is_some() {
+                if deleted_face_at_point(state, &f.kind, *p).is_none() {
                     return Err(DocError::reselect(n.as_str()));
                 }
                 notes.push(format!("face `{n}` is no longer named so: the one face at [{}, {}, {}] is used", p.x, p.y, p.z));
@@ -35862,6 +36021,10 @@ fn replay_planned(
             } else {
                 Vec::new()
             };
+            // The copies stay bodies of their own, so no two may hold the same material. Copies the
+            // pattern joins are united whole.
+            let separate = *new_body && !matches!(f.kind, FeatureKind::Pattern { join: true, .. });
+            let mut earlier = Vec::new();
             let mut why_buried = None;
             for placement in placements {
                 if *new_body && !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
@@ -35887,7 +36050,16 @@ fn replay_planned(
                         None
                     };
                     // Each copy's faces are named as the rib's, with the instance.
-                    copies.push(Traced { lineage: t.lineage.map(|l| l.copied_from(src.id, placement.instance, source)), body: t.body, recipe: None });
+                    let copy = Traced { lineage: t.lineage.map(|l| l.copied_from(src.id, placement.instance, source)), body: t.body, recipe: None };
+                    copies.push(if separate {
+                        let bounds = more::exact_box(&copy.body);
+                        let beside = more::rib_copy_beside(copy.clone(), &bounds, &earlier)?;
+                        // A copy cut by this one is not a copy of the same instance.
+                        earlier.push((bounds, copy.uncopied()));
+                        beside
+                    } else {
+                        copy
+                    });
                 }
             }
             // With the original buried too there is no wall anywhere: refused.
@@ -36068,6 +36240,9 @@ fn replay_planned(
                 apply_traced_with(doc, st, &named, copies, op, &targets, &[], &name_slots, &output_seeds, cut_slots)?;
             }
         }
+        if matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) {
+            more::round_rib_roots(vals, st, src, inputs.named_from)?;
+        }
         if let Some((shown, before, count, copies)) = miss_check {
             // A copy whose tool left a wall in a target took material: the cut says so itself
             // (#18396: asking the kernel about every copy was half of a design's rebuild). The
@@ -36199,7 +36374,13 @@ fn replay_planned(
     // starting on the boss) names, though the later source means the original's (#11792).
     // A hole placed from edges names those edges too (#16799): the second hole's edge names
     // mean the original's edges, which the first hole's copy has already cut into.
-    let named_from = plan.iter().any(|(src, _, _)| src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())).then(|| st.clone());
+    // A rib's root fillet also needs to tell the original wall's faces from the supporting part.
+    let named_from = plan
+        .iter()
+        .any(|(src, _, _)| {
+            matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) || src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())
+        })
+        .then(|| st.clone());
     // The copies of one hole source are cut before the next source's are placed, and the bodies cut
     // so far have no face names until this feature ends: a bore is known by the model before it.
     let uncopied = (plan.len() > 1 && plan.iter().any(|(src, _, _)| matches!(src.kind, FeatureKind::Hole { .. }))).then(|| st.clone());
@@ -37576,7 +37757,7 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
-pub use cable_body::{installation_now, path_seg as cable_path_seg, solved_shape, swept_cable_body};
+pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, path_seg as cable_path_seg, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, ReadBody, SavedModel, UnreadName};
 pub(crate) use more::mirror_y;
 pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
@@ -39930,6 +40111,124 @@ pub(crate) fn effective_participants<'a>(st: &ModelState, f: &'a Feature) -> std
     }
 }
 
+/// The body that `name`, a joined mirror's piece no longer in the model, is part of now: the
+/// source it merged into ([`record_merged_pieces`]), or the body an earlier Combine joined that
+/// source into since ([`joined_into`]). `None` for a body still there, and for any other name.
+fn merged_piece_now(doc: &Document, st: &ModelState, f: &Feature, name: &str) -> Option<String> {
+    if st.body(name).is_some() {
+        return None;
+    }
+    let source = st.merged_mirror_pieces.get(name)?;
+    if st.body(source).is_some() { Some(source.clone()) } else { joined_into(doc, st, f, source).map(str::to_string) }
+}
+
+/// The bodies `kind` works on one after another, where it takes a list of them: a body listed
+/// twice would be worked on twice.
+fn listed_bodies(kind: &mut FeatureKind) -> Option<&mut Vec<crate::BodyName>> {
+    match kind {
+        FeatureKind::Move { bodies, .. }
+        | FeatureKind::Scale { bodies, .. }
+        | FeatureKind::Mirror { bodies, .. }
+        | FeatureKind::Pattern { bodies, .. }
+        | FeatureKind::Align { bodies, .. }
+        | FeatureKind::BodyTransfer { bodies, .. }
+        | FeatureKind::BoundingSolid { bodies, .. }
+        | FeatureKind::Stitch { bodies, .. }
+        | FeatureKind::Thicken { bodies, .. } => Some(bodies),
+        FeatureKind::Form { targets, .. }
+        | FeatureKind::Extrude { targets, .. }
+        | FeatureKind::Revolve { targets, .. }
+        | FeatureKind::Loft { targets, .. }
+        | FeatureKind::Sweep { targets, .. }
+        | FeatureKind::Pipe { targets, .. }
+        | FeatureKind::Emboss { targets, .. }
+        | FeatureKind::CellGrid { targets, .. }
+        | FeatureKind::LivingHinge { targets, .. }
+        | FeatureKind::Coil { targets, .. } => Some(targets),
+        FeatureKind::Thread { target_bodies, .. } => Some(target_bodies),
+        _ => None,
+    }
+}
+
+/// The name today of the edge `name` that was picked on a joined mirror's piece, on the body
+/// `b` it merged into: the one edge between a face that is still the piece's own and a face the
+/// piece's other one was joined into. `None` when an edge has that very name, when both faces were
+/// joined (that edge runs on along the source), and when several edges answer.
+fn merged_piece_edge(b: &ModelBody, name: &str) -> Option<String> {
+    use crate::history_names::Match;
+    if name.is_empty() || b.body.is_mesh() {
+        return None;
+    }
+    let edges = crate::naming::edge_name_index(b);
+    if edges.find_exact(name).is_some() {
+        return None;
+    }
+    let read = crate::persistent_name::EdgeName::parse(name).ok()?;
+    let [first, second] = read.faces.as_slice() else { return None };
+    let (first, second) = (first.to_string(), second.to_string());
+    let faces = crate::naming::names(b);
+    let own = |face: usize, name: &str| matches!(crate::history_names::matches(&faces, face, name), Some(Match::Exact | Match::Piece));
+    let joined = |face: usize, name: &str| crate::history_names::matches(&faces, face, name) == Some(Match::Alias);
+    let topology = b.body.topology();
+    let mut found = (0..topology.edge_count()).filter(|&edge| {
+        let around = topology.edge_faces(edge);
+        let &[p, q] = around.as_slice() else { return false };
+        [(p, q), (q, p)].into_iter().any(|(p, q)| (own(p, &first) && joined(q, &second)) || (joined(p, &first) && own(q, &second)))
+    });
+    let edge = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    edges.names.get(edge).cloned()
+}
+
+/// `f` with every body it names that is a joined mirror's piece merged into its source
+/// ([`merged_piece_now`]) named as the body the piece is part of now. `None` when it names none.
+///
+/// A list that then holds the body twice keeps it once. A feature that names the piece and its
+/// source for two different parts (a split and its tool) stays as it is and is refused, as one
+/// body can't be both. So does Remove: the piece it took away was a copy, and the source with
+/// the rest of the part is not. A Combine's target and tools are read in [`eval_feature`].
+fn merged_pieces_resolved(doc: &Document, st: &ModelState, f: &Feature) -> Option<Feature> {
+    if st.merged_mirror_pieces.is_empty() || matches!(f.kind, FeatureKind::Combine { .. } | FeatureKind::Remove { .. }) {
+        return None;
+    }
+    let named = f.kind.input_bodies();
+    let now: BTreeMap<String, String> =
+        named.iter().chain(&f.participants).filter_map(|name| Some((name.clone(), merged_piece_now(doc, st, f, name)?))).collect();
+    if now.is_empty() {
+        return None;
+    }
+    let sources: std::collections::BTreeSet<&str> = now.values().map(String::as_str).collect();
+    let mut g = f.clone();
+    g.kind.remap_bodies(&now);
+    if let Some(list) = listed_bodies(&mut g.kind) {
+        let mut seen = std::collections::BTreeSet::new();
+        list.retain(|name| !sources.contains(name.0.as_str()) || seen.insert(name.0.clone()));
+    }
+    // Split Face names the body of each face it splits, so one body stands there many times.
+    if !matches!(g.kind, FeatureKind::SplitFace { .. }) {
+        let after = g.kind.input_bodies();
+        if sources.iter().any(|source| after.iter().filter(|name| name.as_str() == *source).count() > 1) {
+            return None;
+        }
+    }
+    for name in &mut g.participants {
+        if let Some(source) = now.get(name) {
+            name.clone_from(source);
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    g.participants.retain(|name| !sources.contains(name.as_str()) || seen.insert(name.clone()));
+    let merged_into: Vec<&ModelBody> = sources.iter().filter_map(|source| st.body(source)).collect();
+    for name in &mut g.edge_names {
+        if let Some(today) = merged_into.iter().find_map(|b| merged_piece_edge(b, name)) {
+            *name = today;
+        }
+    }
+    Some(g)
+}
+
 /// Evaluate one feature into its scratch state; the caller commits it only after validation.
 #[allow(clippy::too_many_arguments)]
 fn eval_feature(
@@ -39963,6 +40262,44 @@ fn eval_feature(
             &scoped
         }
         std::borrow::Cow::Borrowed(_) => f,
+    };
+    // Resolve only names a joined mirror actually absorbed, never arbitrary numbered copies.
+    // Keep the saved feature untouched so a later edit that separates the pieces restores it.
+    let merged = merged_pieces_resolved(doc, st, f);
+    let f = merged.as_ref().unwrap_or(f);
+    let combined;
+    let f = match &f.kind {
+        FeatureKind::Combine { target: old_target, tools: old_tools, .. } if !st.merged_mirror_pieces.is_empty() => {
+            let mut g = f.clone();
+            if let FeatureKind::Combine { target, tools, tool_features, operation, .. } = &mut g.kind {
+                for name in std::iter::once(&mut *target).chain(tools.iter_mut()) {
+                    if let Some(now) = merged_piece_now(doc, st, f, name) {
+                        *name = now.into();
+                    }
+                }
+                if matches!(operation, Operation::Join | Operation::NewBody)
+                    && old_tools.iter().all(|tool| tool != old_target)
+                    && (old_target != target || old_tools != tools)
+                {
+                    tools.retain(|tool| tool != target);
+                    // A feature picked as a tool may hold live bodies of its own, and the body the
+                    // pieces merged into: resolve them all here, leaving out the target.
+                    if !tool_features.is_empty() && st.body(target).is_some() {
+                        let mut inputs = vec![target.clone()];
+                        inputs.append(tools);
+                        *tools = resolve_body_inputs(doc, st, f, &inputs, tool_features, warning)?;
+                        tools.retain(|tool| tool != target);
+                        tool_features.clear();
+                    }
+                    if tools.is_empty() && tool_features.is_empty() {
+                        return Ok(());
+                    }
+                }
+            }
+            combined = g;
+            &combined
+        }
+        _ => f,
     };
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     let _old = crate::old_cap_names::reading(&f.old_cap_names);
@@ -40855,7 +41192,9 @@ fn eval_feature_kind(
         | FeatureKind::SheetUnfold { .. }
         | FeatureKind::SheetConvert { .. }
         | FeatureKind::SheetSurfaceConvert { .. }
-        | FeatureKind::SheetRecognize { .. } => more::sheet_eval(doc, vals, f, st, warning),
+        | FeatureKind::SheetRecognize { .. } => {
+            crate::sheet_surface_through::watched(f, st, warning, |st, warning| more::sheet_eval(doc, vals, f, st, warning))
+        }
         FeatureKind::Boss { .. } | FeatureKind::Lip { .. } | FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. } => {
             more::plastic_eval(doc, vals, f, st)
         }
@@ -41790,8 +42129,8 @@ fn eval_feature_kind(
                         at.join(", ")
                     ));
                 }
-                let pieces = split_piece_roles(&nb, &from, &picked, &split_tool);
-                let nb = Traced::step(nb, &[&mb.traced()]).with_pieces(pieces);
+                let (pieces, parted) = split_piece_roles(&nb, &from, &picked, &split_tool);
+                let nb = Traced::step(nb, &[&mb.traced()]).with_pieces(pieces).with_parted(parted);
                 results.push((i, mb.remade(nb)));
             }
             for (i, body) in results {
@@ -42322,6 +42661,9 @@ fn eval_feature_kind(
                 for (p, res) in prepped.into_iter().zip(results) {
                     match res? {
                         MirrorOut::Combined(parts) => {
+                            if parts.len() == 1 {
+                                record_merged_pieces(st, &f.body_names, &p.mb.name);
+                            }
                             let was_surface = p.mb.is_surface();
                             let threads = copied_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
                             copy_modelled_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
@@ -42379,6 +42721,9 @@ fn eval_feature_kind(
                     let joined = Traced::step(joined, &[&mb.traced(), &mirrored]);
                     let pieces = joined.body.lumps()?;
                     let lineages = crate::lineage::Lineage::lumps(&joined.body, joined.lineage.as_ref(), &pieces);
+                    if pieces.len() == 1 {
+                        record_merged_pieces(st, &f.body_names, &mb.name);
+                    }
                     let threads = copied_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
                     copy_modelled_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
                     st.threads.extend(threads);
@@ -43394,7 +43739,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance, method, repair, parts_apart } => {
+        FeatureKind::MeshConvert { body, tolerance, method, repair, keep_mesh, parts_apart } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -43493,18 +43838,32 @@ fn eval_feature_kind(
                     crate::lineage::reconstructed_primitives_tool(converted, positions, triangles, tolerance)
                 }
             };
+            let stored = f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != source.name);
+            if *keep_mesh {
+                // The mesh stays, so the solid is a new body beside it. As Reduce Mesh's copy
+                // does, a stored placement for the new body wins; otherwise the mesh's placement
+                // is materialized in the solid's geometry, so the solid shows where the mesh does.
+                let name = mesh_convert_copy_name(st, f, body);
+                let converted = match doc.model_body_offset(source).copied().filter(|_| !doc.body_offsets.contains_key(&name)) {
+                    Some(offset) => crate::lineage::Traced { body: kernel::transform_matrix(&converted.body, offset)?, ..converted },
+                    None => converted,
+                };
+                st.bodies.push(ModelBody::traced_new(name, converted, f.id));
+                return Ok(());
+            }
             // The solid takes the mesh's place, so the mesh's own name is free for it.
-            let name = match f.body_names.first().map(|n| n.trim()) {
-                Some(stored) if !stored.is_empty() && stored != source.name => unique_body_name(st, stored),
-                _ => source.name.clone(),
+            let name = match stored {
+                Some(stored) => unique_body_name(st, stored),
+                None => source.name.clone(),
             };
             let result = ModelBody::traced_new(name, converted, f.id);
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             *target = result;
             Ok(())
         }
-        FeatureKind::MeshReduce { body, triangle_count, percentage } => {
-            let source = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+        FeatureKind::MeshReduce { body, triangle_count, percentage, replace_source } => {
+            let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             if doc.model_body_component(source) != f.component {
                 return Err(DocError::Invalid("activate the mesh body's component before reducing it".into()));
             }
@@ -43542,6 +43901,15 @@ fn eval_feature_kind(
                     Some(other) => format!("{cleanup}; {other}"),
                     None => cleanup,
                 });
+            }
+            if *replace_source {
+                // The reduced mesh takes the source's place and name, as Repair does: no name is
+                // freed for a later body, and the source's placement and component keep applying
+                // to it. The source stays in the timeline only.
+                let reduced = ModelBody::new(source.name.clone(), result, source.feature);
+                let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+                *target = reduced;
+                return Ok(());
             }
             let source_offset = doc.model_body_offset(source).copied();
             let name = copy_body_name(st, f, 0, &format!("{body} Reduced"));
@@ -44707,6 +45075,23 @@ pub fn face_point_state<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKi
         FeatureKind::Revolve { .. } | FeatureKind::Form { .. } => state_in_frame(doc, st, comp),
         _ => Ok(std::borrow::Cow::Borrowed(st)),
     }
+}
+
+/// The face a Delete Face (`kind`) takes by its saved point `p` when the name saved with it finds
+/// none in `st` (a design saved by an older version names merged faces differently, #14206): the
+/// one face of the feature's body that holds the point, as its body's index and its own. `None`
+/// where no face holds it or several do (the point on an edge they share), and for other features.
+pub fn deleted_face_at_point(st: &ModelState, kind: &FeatureKind, p: Vec3) -> Option<(usize, usize)> {
+    if !matches!(kind, FeatureKind::DeleteFace { .. }) {
+        return None;
+    }
+    let mut holders = st
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.body.is_mesh() && kind.face_body().is_none_or(|name| b.name == name))
+        .flat_map(|(i, b)| crate::appearance::faces_within(b, p, b.body.size() * 1e-3 + 1e-6).into_iter().map(move |face| (i, face)));
+    holders.next().filter(|_| holders.next().is_none())
 }
 
 /// The model face point `slot` of `kind` is named and found again in, when the slot names its own

@@ -1084,6 +1084,13 @@ impl ToolSide {
         self.0.iter().filter_map(|m| m.near(p, &mut budget, &stop)).min_by(|a, b| a.distance.total_cmp(&b.distance)).map_or(f64::NAN, |f| f.side)
     }
 
+    /// Whether `p` lies on one of the tool's patches, within `tol` (not where it can't be told).
+    fn holds(&self, p: Vec3, tol: f64) -> bool {
+        let mut budget = crate::scx::budget();
+        let stop = crate::scx::call_stop();
+        self.0.iter().filter_map(|m| m.near(p, &mut budget, &stop)).any(|f| f.distance <= tol)
+    }
+
     /// [`ToolSide::at`] for a tool of one whole surface, where it means a side of it: `None` past
     /// an end of the surface, where the nearest point is on that end and the offset does not run
     /// square to the surface. There the sign changes from place to place with nothing crossed.
@@ -1830,6 +1837,10 @@ pub struct PieceSides {
     /// normal side, outside a tool face, inside a closed curve, left of an open one), `Some(false)`
     /// on the other, `None` where it can't be told.
     pub sides: Vec<Vec<Option<bool>>>,
+    /// The edges that lie along the tool between a face asked about and one that was not, in
+    /// ascending order: there the tool ran along an edge the body already had (a cylinder's seam)
+    /// and cut nothing.
+    pub along: Vec<usize>,
 }
 
 /// The heights a closed 3D curve's sheet spans about it ([`SweptCurve::span`]).
@@ -1864,6 +1875,9 @@ impl Span {
 /// face (`scx_brep::Face::inner_point`). Each piece of a split face lies wholly on one side of
 /// every field, so one point says which; a face that lies on a field says nothing, and nor does
 /// any piece about a closed 3D curve that turns no one way about its sweep.
+///
+/// With them the edges between those faces and the others that lie along the tool
+/// ([`edges_along`]).
 pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Result<PieceSides> {
     let fields: Vec<ToolSide> = cutters(tool, &reach_of(split)?, resolution_of(split)?)?.iter().map(|g| ToolSide::of_group(g)).collect();
     // Each patch's positive side is a sketch curve's left: inside a counter-clockwise loop,
@@ -1928,7 +1942,29 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
                 .collect()
         })
         .collect();
-    Ok(PieceSides { fields: kinds.into_iter().map(|(k, _)| k).collect(), sides })
+    let along = edges_along(split, faces, &fields, tol)?;
+    Ok(PieceSides { fields: kinds.into_iter().map(|(k, _)| k).collect(), sides, along })
+}
+
+/// The edges of `split` between one of `faces` and a face that is none of them that lie along one
+/// of the tool's `fields`, within `tol` at their ends and three points inside: a tool that runs
+/// along an edge the body already had cuts nothing there, so no new edge says that it did.
+fn edges_along(split: &Body, faces: &[usize], fields: &[ToolSide], tol: f64) -> Result<Vec<usize>> {
+    let asked: std::collections::BTreeSet<usize> = faces.iter().copied().collect();
+    let b = split.scx()?;
+    let along = |e: scx_brep::Edge<'_>| {
+        let scx_brep::EdgeShape::Curve { curve, interval } = e.shape() else { return false };
+        let (t0, t1) = (interval.min(), interval.max());
+        let points: Vec<Vec3> = (0..=4).map(|k| v3(curve.point(t0 + (t1 - t0) * f64::from(k) / 4.0))).collect();
+        fields.iter().any(|field| points.iter().all(|p| field.holds(*p, tol)))
+    };
+    Ok(crate::history::edge_faces(b)
+        .into_iter()
+        .zip(crate::scx::edges_of(b))
+        .enumerate()
+        .filter(|(_, (between, e))| matches!(between.as_slice(), [f, g] if asked.contains(f) != asked.contains(g)) && along(*e))
+        .map(|(k, _)| k)
+        .collect())
 }
 
 /// A point inside each face of `body` (in its face order), on its surface away from its
