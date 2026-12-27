@@ -175,6 +175,92 @@ fn showing_a_placement_shows_the_bodies_hidden_under_it() {
     assert!(s.body_visible("Box"), "the first placement's body is untouched");
 }
 
+/// #42537: hiding a component and showing it again leaves the bodies hidden one by one under it
+/// hidden, with other work active, under a parent, and beside another placement of the same part.
+#[test]
+fn hiding_and_showing_a_component_leaves_its_bodies_as_they_were() {
+    for outer_parent in [false, true] {
+        let mut s = Session::default();
+        let (_, assembly) = created(&mut s, "Assembly");
+        let (_, part) = created(&mut s, "Part");
+        for n in 1..=5 {
+            run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"corner":[n * 3,0,0],"body_name":format!("Body{n}")}));
+        }
+        let (_, child) = created(&mut s, "Child");
+        run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"Child body"}));
+        run(&mut s, "component.activate", json!({"component":0}));
+        let copy = run(&mut s, "occurrence.copy", json!({"occurrence":assembly,"translate":[50,0,0]}))["occurrence"].as_u64().unwrap();
+        let (other, _) = created(&mut s, "Other");
+        run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"Other body"}));
+        let copy_bodies = s.occurrence_bodies(&[copy, part], false).unwrap();
+        assert_eq!(copy_bodies.len(), 5);
+        let copy_hidden = copy_bodies[0].clone();
+        run(&mut s, "browser.visibility", json!({"items":["Body1","Body2",copy_hidden],"visible":false}));
+        run(&mut s, "browser.visibility", json!({"paths":[[assembly,part,child]],"visible":false}));
+        let before = s.visibility.clone();
+        let path = if outer_parent { vec![assembly] } else { vec![assembly, part] };
+        let bodies = s.occurrence_bodies(&path, true).unwrap();
+        let drawn = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), s.body_visible(&b.name))).collect::<Vec<_>>();
+        let original_drawn = drawn(&s);
+
+        // By hand: five bodies, two hidden. Hide changes one parent flag, so all five
+        // disappear and the two body flags stay set. The other copy keeps one of five hidden.
+        assert_eq!(s.active_component, other);
+        run(&mut s, "browser.visibility", json!({"paths":[path],"visible":false}));
+        assert_eq!(s.visibility.hidden_bodies, before.hidden_bodies);
+        assert!(s.occurrence_hidden(&[assembly, part, child]));
+        assert!(bodies.iter().all(|name| !s.body_visible(name)));
+        for name in &copy_bodies {
+            assert_eq!(s.body_visible(name), *name != copy_hidden, "the other copy: {name}");
+        }
+        assert!(s.body_visible("Other body"));
+        let hidden = s.visibility.clone();
+        let hidden_drawn = drawn(&s);
+
+        // The existing file representation preserves both lists and effective drawing state.
+        let mut saved = (*s.doc).clone();
+        saved.visibility = hidden.clone();
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_json_checked().unwrap()).unwrap());
+        assert_eq!(reopened.visibility, hidden);
+        assert_eq!(drawn(&reopened), hidden_drawn);
+
+        run(&mut s, "component.activate", json!({"component":0}));
+        let out = run(&mut s, "browser.visibility", json!({"paths":[path],"visible":true}));
+        // One setting changes, the hide of the component itself: everything is as before it.
+        assert_eq!(out["changed"], 1);
+        assert_eq!(s.visibility, before);
+        assert_eq!(drawn(&s), original_drawn);
+        assert!(!s.body_visible("Body1") && !s.body_visible("Body2") && s.body_visible("Body3"));
+        assert!(!s.body_visible("Child body"));
+        let shown_drawn = drawn(&s);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, hidden);
+        assert_eq!(drawn(&s), hidden_drawn);
+        assert_eq!(s.active_component, 0, "undoing visibility does not change the active work");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(drawn(&s), shown_drawn);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, before);
+        assert_eq!(drawn(&s), original_drawn);
+
+        // Shown while it isn't hidden itself, it shows the bodies hidden under it (#33539).
+        run(&mut s, "browser.visibility", json!({"paths":[path],"visible":true}));
+        assert_eq!(s.visibility.hidden_bodies, [copy_hidden.clone()]);
+        // With every body under it hidden one by one, hiding and showing it brings them back:
+        // otherwise Show would change nothing on the screen.
+        run(&mut s, "browser.visibility", json!({"items":bodies,"visible":false}));
+        run(&mut s, "browser.visibility", json!({"paths":[path],"visible":false}));
+        run(&mut s, "browser.visibility", json!({"paths":[path],"visible":true}));
+        assert_eq!(s.visibility.hidden_bodies, [copy_hidden.clone()]);
+
+        // Show All is explicitly recursive, including the independently hidden child and copy.
+        run(&mut s, "browser.show_all", json!({}));
+        assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.hidden_occurrences.is_empty());
+        assert!(s.world_state().unwrap().bodies.iter().all(|b| s.body_visible(&b.name)));
+    }
+}
+
 /// The same as above, but the hidden body is under a linked subassembly's first placement
 /// (`structure: true`, its components kept) rather than a local copy: #33539's own case, whose
 /// `hidden_bodies` entry is the linked design's bare body name, not a placement-suffixed one
