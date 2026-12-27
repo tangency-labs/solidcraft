@@ -1704,3 +1704,58 @@ fn a_round_of_a_boss_on_a_rounded_edge_equals_its_twin() {
         }
     }
 }
+
+/// A 60 x 40 x 20 floor with a block 30 deep and 10 higher at its back edge, and a boss r 10, 10
+/// higher still, whose axis is 2 behind the block's face, its seam at `seam` degrees: less than
+/// half of its foot is free. With the edges of that arc, from its left end to its right.
+fn boss_in_a_wall(seam: f64) -> (Body, Vec<usize>) {
+    let floor = make_box([-30.0, -30.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let wall = make_box([-30.0, 10.0, 0.0], [60.0, 30.0, 30.0]).unwrap();
+    let b = boolean(floor, wall, BooleanOp::Union).unwrap().unwrap();
+    let boss = seam_at(make_cylinder([0.0; 3], 10.0, 40.0).unwrap(), seam);
+    boss.transform(&translation([0.0, 12.0, 0.0]).unwrap())
+        .unwrap();
+    let b = boolean(b, boss, BooleanOp::Union).unwrap().unwrap();
+    let mut edges = Vec::new();
+    for i in 0..30 {
+        let (s, c) = (195.0 + f64::from(i) * 5.0 + 1.0).to_radians().sin_cos();
+        let e = edge_within(&b, [10.0 * c, 12.0 + 10.0 * s, 20.0], 1e-5);
+        if !edges.contains(&e) {
+            edges.push(e);
+        }
+    }
+    (b, edges)
+}
+
+/// The seam splits that arc, and is in the way of the round's end. Turned into the block, it
+/// leaves the arc in one piece: a round asked with one size for both pieces is the round of the
+/// whole, and one asked with two is refused, whichever of the two pieces' edges is kept for it.
+#[test]
+fn two_sizes_on_the_pieces_of_an_arc_a_seam_splits_are_not_made_one() {
+    all_fixes();
+    let (whole, edge) = boss_in_a_wall(90.0);
+    assert_eq!(edge.len(), 1);
+    let (want, _) = blended_counts(&whole, Blend::Round, 4.0, &edge).unwrap();
+    for seam in [200.0, 230.0, 340.0] {
+        let (b, edges) = boss_in_a_wall(seam);
+        assert_eq!(edges.len(), 2, "seam at {seam}");
+        for sizes in [[4.0, 4.5], [4.5, 4.0], [2.0, 9.0]] {
+            for turned in [false, true] {
+                let mut edges = edges.clone();
+                if turned {
+                    edges.reverse();
+                }
+                let (before, counts) = (volume(&b), b.counts().unwrap());
+                let refused = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled);
+                assert!(
+                    matches!(refused, Err(Error::TooLarge { .. })),
+                    "seam at {seam}, sizes {sizes:?}: {refused:?}"
+                );
+                assert_eq!((volume(&b), b.counts().unwrap()), (before, counts));
+            }
+        }
+        let made = blend(&b, Blend::Round, &edges, &[4.0; 2], &[], Corners::Filled).unwrap();
+        assert_eq!(made.dropped, [false; 2]);
+        assert!(rel(volume(&b), want) < 1e-9, "seam at {seam}");
+    }
+}

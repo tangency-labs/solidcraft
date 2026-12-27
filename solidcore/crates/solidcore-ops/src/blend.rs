@@ -4088,6 +4088,8 @@ fn blend_impl(
         }
         _ => false,
     };
+    // what the picks name as the blend is asked for: they are indices into the body's lists
+    let named = NamedEdge::all(body, order, edges);
     // counted from the start of the try that made the blend
     let kept_at = std::cell::Cell::new(0);
     let made = or_with_trace_ends_closed(|| {
@@ -4103,22 +4105,32 @@ fn blend_impl(
                 sizes,
                 edge_turns,
             };
-            with_end_seams_turned(body, order, refused, asked, |body, asked| {
-                or_with_trace_ends_closed(|| {
-                    kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
-                    blend_impl_tried(
-                        body,
-                        None,
-                        kind,
-                        asked.edges,
-                        asked.sizes,
-                        asked.edge_turns,
-                        setbacks,
-                        corners,
-                        options,
-                    )
-                })
-            })
+            // the caller's check was of the body before its seams were turned
+            let options = BlendOptions {
+                input_checked: false,
+                ..options
+            };
+            with_end_seams_turned(
+                (body, order, named.as_deref()),
+                refused,
+                asked,
+                |body, asked| {
+                    or_with_trace_ends_closed(|| {
+                        kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
+                        blend_impl_tried(
+                            body,
+                            None,
+                            kind,
+                            asked.edges,
+                            asked.sizes,
+                            asked.edge_turns,
+                            setbacks,
+                            corners,
+                            options,
+                        )
+                    })
+                },
+            )
         }
         made => made,
     };
@@ -4136,6 +4148,44 @@ struct AskedPieces<'a> {
     edges: &'a [usize],
     sizes: &'a [f64],
     edge_turns: &'a [EdgeTurn],
+}
+
+/// What a pick names in a body: how often the body has been open to change does not say whether it
+/// still names the same, since the reads of a refused blend count too.
+#[derive(Clone, Debug, PartialEq)]
+struct NamedEdge {
+    /// Its place in the body's own edge list.
+    place: usize,
+    edge: EdgeId,
+    ends: [Option<solidcore::Point3>; 2],
+}
+
+impl NamedEdge {
+    /// What each of `edges` names in `body`, read under one lock: record indices through `order`,
+    /// or places in the body's own list. `None` where one names nothing.
+    fn all(body: &Body, order: Option<&crate::Order>, edges: &[usize]) -> Option<Vec<Self>> {
+        crate::session::read_locked(body, |b| {
+            let native = b.edge_list();
+            let list = order.map_or(native, |o| o.edges.as_slice());
+            edges
+                .iter()
+                .map(|&i| {
+                    let &edge = list.get(i)?;
+                    let place = match native.get(i) {
+                        Some(&here) if here == edge => i,
+                        _ => native.iter().position(|&n| n == edge)?,
+                    };
+                    let (s, z) = edge::start_end_vertices(b, edge).ok()?;
+                    let at = |v: Option<_>| v.and_then(|v| Some(b.vertex(v).ok()?.point));
+                    Some(Self {
+                        place,
+                        edge,
+                        ends: [at(s), at(z)],
+                    })
+                })
+                .collect()
+        })
+    }
 }
 
 /// Whether a seam in the way of a blend can be behind its refusal `refused`
@@ -4178,10 +4228,10 @@ fn a_seam_can_refuse(refused: &Error) -> bool {
 ///
 /// # Errors
 /// `refused`; a cancellation, or the fuel run out; [`Error::ChangedMeanwhile`] where another call
-/// changed `body` while the copy was blended.
+/// changed `body` while the copy was blended, or before that so that the picks name other edges
+/// than `named`, what they named as the blend was asked for.
 fn with_end_seams_turned(
-    body: &Body,
-    order: Option<&crate::Order>,
+    (body, order, named): (&Body, Option<&crate::Order>, Option<&[NamedEdge]>),
     refused: Error,
     asked: AskedPieces<'_>,
     build: impl FnOnce(&Body, AskedPieces<'_>) -> Result<Blended>,
@@ -4194,10 +4244,15 @@ fn with_end_seams_turned(
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     let made = crate::attempts::run("ops.blend.end_seams_turned", || {
-        let Some(places) = native_places(body, order, asked.edges)? else {
+        let Some(named) = named else {
             return Ok(None);
         };
+        // the copy keeps the places; an edit after it is made is caught as the result goes in
         let (copy, seen) = body.copy_counted()?;
+        if NamedEdge::all(body, order, asked.edges).as_deref() != Some(named) {
+            return Err(Error::ChangedMeanwhile);
+        }
+        let places: Vec<usize> = named.iter().map(|edge| edge.place).collect();
         let Some(pieces) = turn_end_seams(&copy, &places, asked)? else {
             return Ok(None);
         };
@@ -4283,6 +4338,10 @@ fn turn_end_seams(
             return Ok(Ok(None));
         }
         turn_seams(k, b, turns)?;
+        // a turn that joins two pieces may keep either one's edge for both
+        let gone: Vec<usize> = (0..chain.len())
+            .filter(|&i| chain.get(i).is_some_and(|e| !b.edge_list().contains(e)))
+            .collect();
         let mut pieces = TurnedPieces {
             edges: Vec::new(),
             sizes: Vec::new(),
@@ -4290,9 +4349,16 @@ fn turn_end_seams(
             of: Vec::new(),
         };
         for (place, &e) in b.edge_list().iter().enumerate() {
-            // an edge the turn left is itself; one it made, a piece of those between its faces
+            // an edge the turn left is itself, and may hold those gone from between its faces;
+            // one it made, a piece of those between its faces
             let of: Vec<usize> = match chain.iter().position(|&c| c == e) {
-                Some(i) => vec![i],
+                Some(i) => std::iter::once(i)
+                    .chain(
+                        gone.iter()
+                            .copied()
+                            .filter(|&j| between.get(j) == between.get(i)),
+                    )
+                    .collect(),
                 None if before.contains(&e) => continue,
                 None => {
                     let faces = faces_of(b, e)?;
