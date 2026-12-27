@@ -11334,6 +11334,18 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.placed_body(st, body);
                 reads.placed_body(st, target);
             }
+            // The sheets beside it are read too, for the note that a side has left one (#37159):
+            // those kept where it is. Only a move of its own can take a sheet of its component
+            // there or away, so a design without one keys as it did.
+            if !doc.body_offsets.is_empty()
+                && let Some(st) = st
+                && let Some(sheet) = st.body(body)
+            {
+                reads.placed_body(Some(st), body);
+                for b in surface::sheets_beside(doc, st, sheet, components) {
+                    reads.placed_body(Some(st), &b.name);
+                }
+            }
         }
         // A mutual trim, and a fillet or chamfer of two surfaces, cut the second body where it is
         // shown from the first.
@@ -15946,13 +15958,11 @@ fn loft_sections_to_point(
     let Some((ss, r)) = base else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
     // the rails run from the end at the base, through every section on to the point (the boat
     // hull of #15860)
-    let rails = if rails.is_empty() {
-        Vec::new()
-    } else {
-        let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
-        rail_polylines(doc, st, rails, f.component, start)?
-    };
-    let body = kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?;
+    let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
+    let planes: Vec<_> = secs.iter().map(|(p, _)| rail_plane(p)).collect();
+    let body = along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+        Ok(kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?)
+    })?;
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
 }
 
@@ -16513,40 +16523,48 @@ fn absorb_sheet_cuts(
     let drawn = after.cut_extents.get(&f.id).copied();
     // The cut's sketch, whose curves name the walls a cut across a bend leaves.
     let named = if after.surface_sheets.is_empty() { None } else { more::cut_sketch(vals, after, f) };
-    for (i, absorbed) in crate::sheet_surface_cuts::absorb(doc, before, after, f, weigh || !cuts, drawn.as_ref(), named.as_ref())? {
+    // The sides an Offset Face moves, which the sheet can move with them.
+    let sides = match &f.kind {
+        FeatureKind::OffsetFace { faces, distance, .. } if !after.surface_sheets.is_empty() => {
+            Some(crate::sheet_surface_sides::MovedSides { at: crate::plain(faces), by: val(vals, distance, Kind::Length)? })
+        }
+        _ => None,
+    };
+    for (i, absorbed) in crate::sheet_surface_cuts::absorb(doc, before, after, f, weigh || !cuts, drawn.as_ref(), named.as_ref(), sides.as_ref())? {
+        // A sheet whose side was moved follows its body only where it is the same solid. A cut it
+        // would hold as another shape (a leaning hole, which a sheet has square to it) it doesn't take.
+        let stays = after.surface_sheets.get(i).is_some_and(|sk| sk.side_moved)
+            || matches!(&absorbed, crate::sheet_surface_cuts::Absorbed::Read(read) if read.0.side_moved);
+        let same = match (&absorbed, after.surface_sheets.get(i).and_then(|sk| after.body(&sk.body))) {
+            (crate::sheet_surface_cuts::Absorbed::Read(read), Some(cut)) if stays => {
+                crate::sheet_surface_sides::same_solid(&read.1, &cut.body, crate::sheet_surface_cuts::tolerance(&cut.body))?
+            }
+            _ => true,
+        };
         let (mut sk, built) = match absorbed {
-            crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
+            crate::sheet_surface_cuts::Absorbed::Read(read) if same => *read,
             crate::sheet_surface_cuts::Absorbed::OnSavedBody => {
                 if let Some(sk) = after.surface_sheets.get_mut(i) {
                     sk.altered_by = Some(f.name.clone());
                 }
                 continue;
             }
+            crate::sheet_surface_cuts::Absorbed::Read(_) => {
+                leave_on_body(after, i, f, warning);
+                continue;
+            }
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
             // the sheet can read back instead.
             crate::sheet_surface_cuts::Absorbed::Refused(why)
-                if cuts && matches!(&f.kind, FeatureKind::Extrude { operation: Operation::Intersect, .. }) =>
+                if cuts && !stays && matches!(&f.kind, FeatureKind::Extrude { operation: Operation::Intersect, .. }) =>
             {
                 return Err(DocError::Invalid(format!(
                     "{why}; this sheet machining cannot be read back onto the sheet: use a parallel extrude, or unfold the sheet before intersecting"
                 )));
             }
-            crate::sheet_surface_cuts::Absorbed::Refused(why) if cuts => return Err(DocError::Invalid(why)),
+            crate::sheet_surface_cuts::Absorbed::Refused(why) if cuts && !stays => return Err(DocError::Invalid(why)),
             crate::sheet_surface_cuts::Absorbed::Refused(_) => {
-                // Its body is no longer as it built it: what it said of the body's faces is gone.
-                if let Some(sk) = after.surface_sheets.get_mut(i) {
-                    sk.parts.clear();
-                }
-                if let Some(sk) = after.surface_sheets.get_mut(i).filter(|sk| sk.altered_by.is_none()) {
-                    sk.altered_by = Some(f.name.clone());
-                    append_warning(
-                        warning,
-                        format!(
-                            "`{}` is sheet metal: its flat pattern, DXF and bend table can't include this change yet and are refused; a later sheet metal feature rebuilds the body without it",
-                            sk.body
-                        ),
-                    );
-                }
+                leave_on_body(after, i, f, warning);
                 continue;
             }
         };
@@ -16555,6 +16573,18 @@ fn absorb_sheet_cuts(
         // The sheet remembers where the cut's letters went.
         if let Some(flat) = letters.as_ref().and_then(|(plane, regions)| sk.flat_of(plane, regions)) {
             sk.labels.extend(flat);
+        }
+        // Built from the sheet, the end of a bend that was moved is in pieces, one per panel and bend:
+        // there the body stays as its features leave it, the end one face, and the sheet follows for
+        // the flat pattern alone. Where the build has the body's faces and names each (a side of one
+        // panel was moved), it is the body, as after a cut.
+        let faces = |st: &ModelState| st.body(&sk.body).map(|b| b.body.face_count());
+        let named = before.surface_sheets.iter().find(|s| s.body == sk.body).map(|s| s.parts.len());
+        if stays && (faces(after) != Some(built.face_count()) || named != faces(before)) {
+            // What the sheet says of the faces of a body built from it is not this body's.
+            sk.parts.clear();
+            after.surface_sheets.set(i, sk);
+            continue;
         }
         // Its faces named from what the sheet says each was made for, and what it said of the body
         // the feature found (see `lineage::sheet_lineage`).
@@ -16569,6 +16599,25 @@ fn absorb_sheet_cuts(
     }
     note_press_in_hardware(doc, before, after, f, warning);
     Ok(())
+}
+
+/// Leaves what `f` changed on the body of sheet `i` alone, and marks the sheet, whose flat pattern
+/// is refused from there on (see `SurfaceSheet::altered_by`).
+fn leave_on_body(after: &mut ModelState, i: usize, f: &Feature, warning: &mut Option<String>) {
+    // Its body is no longer as it built it: what it said of the body's faces is gone.
+    if let Some(sk) = after.surface_sheets.get_mut(i) {
+        sk.parts.clear();
+    }
+    if let Some(sk) = after.surface_sheets.get_mut(i).filter(|sk| sk.altered_by.is_none()) {
+        sk.altered_by = Some(f.name.clone());
+        append_warning(
+            warning,
+            format!(
+                "`{}` is sheet metal: its flat pattern, DXF and bend table can't include this change yet and are refused; a later sheet metal feature rebuilds the body without it",
+                sk.body
+            ),
+        );
+    }
 }
 
 /// Press-in hardware a hole made in a sheet (#17752): what the sheet can't hold is a warning,
@@ -26484,13 +26533,10 @@ fn feature_tools_with_constructor(
             } else {
                 // The rails run from the end at the section.
                 let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
-                kernel::loft_to_point_with_rails(
-                    &ss.plane,
-                    &r.outer,
-                    apex,
-                    &rail_polylines(doc, st, rails, f.component, start)?,
-                    loft_rail_fit(*rail_fit, *rails_leaning, rails.len()),
-                )?
+                let fit = loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
+                along_rails(doc, st, rails, f.component, start, &[rail_plane(&ss.plane)], |rails| {
+                    Ok(kernel::loft_to_point_with_rails(&ss.plane, &r.outer, apex, &rails, fit)?)
+                })?
             };
             // Its sides are named by the profile's curves, its base `start`.
             Ok(vec![crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None)])
@@ -26835,8 +26881,12 @@ fn feature_tools_with_constructor(
                 {
                     let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
                     let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
-                    let polylines = rail_polylines(doc, st, std::slice::from_ref(only), f.component, start)?;
-                    polylines.first().is_some_and(|rail| kernel::loft_rail_runs_through_middles(&outlines, rail)).then_some(only)
+                    let planes: Vec<_> = outlines.iter().map(|(p, _)| rail_plane(p)).collect();
+                    let through = |planes: &[(Vec3, Vec3)]| -> Result<bool> {
+                        let polylines = rail_polylines(doc, st, std::slice::from_ref(only), f.component, start, planes)?;
+                        Ok(polylines.first().is_some_and(|rail| kernel::loft_rail_runs_through_middles(&outlines, rail)))
+                    };
+                    (through(&[])? || through(&planes)?).then_some(only)
                 }
                 _ => None,
             };
@@ -26891,9 +26941,11 @@ fn feature_tools_with_constructor(
                     // The rails run from the end at the first section; they also turn the pairing of
                     // smooth sections.
                     let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                    let rails = rail_polylines(doc, st, rails, f.component, start)?;
+                    let planes: Vec<_> = outlines.iter().map(|(p, _)| rail_plane(p)).collect();
                     let fit = loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
-                    kernel::loft_with_rails_shaped(&outlines, &joins, &rails, fit, &shape)?
+                    along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+                        Ok(kernel::loft_with_rails_shaped(&outlines, &joins, &rails, fit, &shape)?)
+                    })?
                 }
             };
             let roles = crate::lineage::SectionRoles {
@@ -26933,9 +26985,10 @@ fn feature_tools_with_constructor(
                 let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
                 let segs = edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
-                let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
-                let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                return regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect();
+                return along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
+                    let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                    regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
+                });
             }
             // Each path curve in the sketch it is in, mapped into the feature's frame: the path
             // may join the curves of several sketches (#16168). The profile and the path are read
@@ -26964,13 +27017,14 @@ fn feature_tools_with_constructor(
                 .and_then(|p| kernel::point_path_points(p).first().copied())
                 .or_else(|| segs.first().map(kernel::PathSeg::start))
                 .unwrap_or(start);
-            let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
-            let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-            // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
-            if let Some(path) = points {
-                return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, &path, &ctl)?))).collect();
-            }
-            regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
+            along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
+                let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
+                if let Some(path) = &points {
+                    return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, path, &ctl)?))).collect();
+                }
+                regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
+            })
         }
         FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, .. } => {
             let r = val(vals, diameter, Kind::Length)? / 2.0;
@@ -27150,11 +27204,55 @@ pub(crate) fn loft_rail_fit(fit: crate::RailFit, leaning: bool, rails: usize) ->
     if leaning && rails > 2 { kernel::RailFit::LeaningWarp } else { kernel_rail_fit(fit) }
 }
 
+/// What `build` makes along the guide `rails` of a loft or sweep whose sections lie in `planes`.
+///
+/// A rail's samples lie up to 0.01 mm off its curve between them, so a section drawn on the curve
+/// there could be refused as off the rail (#35852). Where the rails are refused, `build` runs
+/// again with the exact points at which they cross the planes. What builds along the samples
+/// alone keeps the shape it always had, and where neither builds the first refusal is the answer.
+pub(crate) fn along_rails<T>(
+    doc: &Document,
+    st: &ModelState,
+    rails: &[crate::SweepRail],
+    consumer: u64,
+    start: Vec3,
+    planes: &[(Vec3, Vec3)],
+    mut build: impl FnMut(Vec<Vec<Vec3>>) -> Result<T>,
+) -> Result<T> {
+    let sampled = rail_polylines(doc, st, rails, consumer, start, &[])?;
+    let refusal = match build(sampled.clone()) {
+        Err(e @ DocError::Kernel(kernel::KernelError::Invalid(_))) if !rails.is_empty() => e,
+        answer => return answer,
+    };
+    let crossing = rail_polylines(doc, st, rails, consumer, start, planes)?;
+    if crossing == sampled {
+        return Err(refusal);
+    }
+    match build(crossing) {
+        Err(DocError::Kernel(kernel::KernelError::Invalid(_))) => Err(refusal),
+        answer => answer,
+    }
+}
+
+/// The plane of a section, for [`along_rails`].
+pub(crate) fn rail_plane(plane: &Plane) -> (Vec3, Vec3) {
+    (plane.origin, plane.normal())
+}
+
 /// A sweep's or a loft's guide rails as polylines in the feature's frame, each a chain of curves
 /// (planar or 3D, each in the rail's sketch or in a sketch of its own, #15267) from the end
-/// nearest `start` (the start of the path, the loft's first section).
-pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
-    rail_polylines_within(doc, st, rails, consumer, start, 1e-2)
+/// nearest `start` (the start of the path, the loft's first section). A curved rail also gets the
+/// exact points where it crosses the `planes` (an origin and a normal each) between its samples
+/// (#35852); one that crosses none of them there has the same points as without.
+pub(crate) fn rail_polylines(
+    doc: &Document,
+    st: &ModelState,
+    rails: &[crate::SweepRail],
+    consumer: u64,
+    start: Vec3,
+    planes: &[(Vec3, Vec3)],
+) -> Result<Vec<Vec<Vec3>>> {
+    rail_polylines_within(doc, st, rails, consumer, start, 1e-2, planes)
 }
 
 /// [`rail_polylines`], each planar curve within `chord` (mm) of the lines between its points.
@@ -27165,6 +27263,7 @@ pub(crate) fn rail_polylines_within(
     consumer: u64,
     start: Vec3,
     chord: f64,
+    planes: &[(Vec3, Vec3)],
 ) -> Result<Vec<Vec<Vec3>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
@@ -27187,11 +27286,11 @@ pub(crate) fn rail_polylines_within(
                 curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
             }
             match path_points(&curves, start)? {
-                Some(path) => Ok(kernel::point_path_points(&path)),
+                Some(path) => Ok(kernel::point_path_points_at_planes(&path, planes)),
                 None => {
                     let segs = path_segments_at(&curves, start, None)?;
                     let from = segs.first().map(kernel::PathSeg::start);
-                    Ok(from.into_iter().chain(segs.iter().flat_map(|s| s.points_after_start(chord))).collect())
+                    Ok(from.into_iter().chain(segs.iter().flat_map(|s| s.points_after_start_at_planes(chord, planes))).collect())
                 }
             }
         })
@@ -30233,6 +30332,9 @@ fn pattern_mats_in_parent<'a>(doc: &Document, feature_component: u64, src_parent
 /// Surviving copies keep their occurrence ids. Chained component patterns (`features: [...]`)
 /// place copies of all active occurrences belonging to their referenced pattern features.
 ///
+/// Copies whose original is gone stay where they stand (#41887), as do the copies a chained pattern
+/// made of them: a pattern never copies its own copies.
+///
 /// A pattern whose placements cannot be worked out keeps the copies it has, as does one that
 /// copies it, and the others are still placed: the failed patterns are returned, each with its
 /// reason. An error is a design past its limits; `doc` is then partly placed, to be dropped.
@@ -30252,6 +30354,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         pattern: crate::PatternKind,
         feature_component: u64,
     }
+    let owners = doc.pattern_copy_owners();
     // Snapshot each component Pattern (direct and chained) in timeline order before mutating
     // the document. The placement tree excludes the stored copies of suppressed and rolled-back
     // patterns.
@@ -30284,6 +30387,14 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
     // The failed patterns, and the ones that copy them.
     let mut kept = std::collections::HashSet::new();
     for PlanEntry { feature_id, inactive, kind, pattern, feature_component } in plans {
+        // For each listed component, whether it has no placement left to copy. Read here, as an
+        // earlier pattern placed again can have removed the copy this one was copied from.
+        let lost = doc.feature(feature_id).map(|f| doc.pattern_seeds_lost(f, &owners)).unwrap_or_default();
+        // A pattern that copies one with no placement left to copy keeps its copies too, also while
+        // that one is suppressed or rolled back.
+        if lost.contains(&true) {
+            kept.insert(feature_id);
+        }
         if inactive {
             continue;
         }
@@ -30296,7 +30407,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         let seed = match &kind {
             // The first component still placed: one no longer placed is dropped below.
             ComponentPatternPlan::Direct { components, seeds } => (0..components.len())
-                .find(|l| doc.pattern_seed_at(components, seeds, *l).is_some())
+                .find(|l| lost.get(*l) != Some(&true) && doc.pattern_seed_at(components, seeds, *l).is_some())
                 .and_then(|l| occurrence_origin(doc, feature_component, components, seeds, l)),
             ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, feature_component, features),
         };
@@ -30312,6 +30423,16 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
             Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
             _ => Vec::new(),
         };
+        if lost.contains(&true) {
+            if previous.is_empty() {
+                failed.push((FeatureId(feature_id), DocError::Invalid("only copies made by a pattern are left to copy".into())));
+            }
+            // The copies are stored in blocks of one length for each component, so the other
+            // components are placed only while their number of copies stays.
+            if !lost.contains(&false) || mats.len().saturating_mul(lost.len()) != previous.len() {
+                continue;
+            }
+        }
         // New copies are placed through one batch, gathered at the first: placing each with
         // `add_occurrence` looked through the whole design, so the first placing of a pattern of
         // many copies took minutes. A copy kept from before may move to another parent, which the
@@ -30358,6 +30479,11 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 for (ci, &component) in components.iter().enumerate() {
                     let start = ci.saturating_mul(old_per);
                     let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
+                    if lost.get(ci) == Some(&true) {
+                        placed.push(component);
+                        made.extend(block.iter().copied());
+                        continue;
+                    }
                     // A component no longer placed (its seed deleted in a design saved before
                     // that took its pattern with it) has nothing to copy: its copies go, and the
                     // design's other patterns are still placed. A component listed twice copies
@@ -30477,6 +30603,10 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
     }
     Ok(failed)
 }
+
+/// Said of a Pattern of components that has no placement left to copy.
+const LOST_PATTERN_SEED: &str = "the placement this pattern copied is gone, so its copies stay where they are and do not follow its count and \
+     spacing: edit it and pick a placement that is not a pattern's copy, or delete it with its copies";
 
 /// [`Document::add_occurrence`] for a component pattern's new copy, through `batch`, gathered
 /// from the design for the first copy placed through it.
@@ -41346,6 +41476,10 @@ fn eval_feature_kind(
             if is_comp_pattern {
                 if *join {
                     return Err(DocError::Invalid("`join` joins bodies: a pattern of components places occurrences, which are not joined".into()));
+                }
+                if doc.pattern_seeds_lost(f, &doc.pattern_copy_owners()).contains(&true) {
+                    append_warning(warning, LOST_PATTERN_SEED.into());
+                    return Ok(());
                 }
                 let _ = own_copies(doc, vals, st, f)?;
                 return Ok(());
