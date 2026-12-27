@@ -1,0 +1,1 @@
+boolean: cuts and joins that don't touch each other are made in one go, so a body's coordinates and its stated accuracy can differ in the last digits (#17793)
