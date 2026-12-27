@@ -678,6 +678,8 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         // Edit Canvas's image and grips: a press there drags the image, also where a preset's
         // left drag on empty space orbits (OpenSCAD).
         || crate::browser_canvas::owns_pointer(app, proj, p)
+        // A construction plane's or axis's facing arrow: a double-click there reverses it (#42266).
+        || (app.dialog.as_ref().is_some_and(|d| d.command().is_some_and(crate::dialogs::reversible)) && facing_arrow_at(p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || crate::tspline_edit::triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
@@ -734,6 +736,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     let _tool_window = ToolWindow::enter(app);
     let grid_ctx = grid_draw_context(app, proj);
     crate::extrude_face_snap::set(None);
+    FACING_DRAWN.with(|drawn| drawn.borrow_mut().clear());
     // Plane Along Path's handle owns the pointer only where this frame draws it.
     if let Some(d) = app.dialog.as_mut() {
         d.path_plane_grip = None;
@@ -783,7 +786,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
-    draw_normal_arrows(app, painter, proj, &d);
+    draw_normal_arrows(app, ui, painter, proj, &mut d);
     if let Kind::Measure { result, show, labels, dual_units, .. } = &mut d.kind {
         labels.start_frame();
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -5298,7 +5301,26 @@ fn face_spots(body: &solidcraft_engine::kernel::Body) -> Vec<(usize, Vec3)> {
         .collect()
 }
 
-fn draw_normal_arrows(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &Dialog) {
+thread_local! {
+    /// The facing arrows of a construction plane's or axis's window drawn this frame, from tail
+    /// to tip on screen: where a press takes one ([`facing_arrow_at`]).
+    static FACING_DRAWN: std::cell::RefCell<Vec<(Pos2, Pos2)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether `p` is on a facing arrow drawn this frame, which a double-click reverses (#42266):
+/// its tip's square or its stem's reach, as a value arrow takes a press, where no placement
+/// handle is.
+fn facing_arrow_at(p: Pos2) -> bool {
+    !crate::place_gizmo::drawn_at(p)
+        && FACING_DRAWN.with(|drawn| {
+            drawn
+                .borrow()
+                .iter()
+                .any(|(a, b)| egui::Rect::from_center_size(*b, vec2(ARROW_TIP, ARROW_TIP)).contains(p) || to_segment(p, *a, *b) <= ARROW_STEM_REACH)
+        })
+}
+
+fn draw_normal_arrows(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
     let arrows = normal_arrows(app, d);
     if arrows.is_empty() {
         return;
@@ -5306,17 +5328,93 @@ fn draw_normal_arrows(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &
     // A construction's arrow shows which way it faces, in the construction colour, apart from
     // the blue arrows that drag a value.
     let t = Tokens::get();
-    let ink = if d.command().is_some_and(crate::dialogs::reversible) { t.construction_geom } else { t.manipulator };
+    let reversible = d.command().is_some_and(crate::dialogs::reversible);
+    let ink = if reversible { t.construction_geom } else { t.manipulator };
     let step = app.cam.half_height() * 0.01;
-    for (at, n) in arrows {
+    let mut reverse = false;
+    for (k, (at, n)) in arrows.into_iter().enumerate() {
         let (Some(a), Some(b)) = (proj.to_screen(at), proj.to_screen(at + n * step)) else { continue };
         // The arrow is 48 points long on screen, whatever the zoom.
         let pixels = (b - a).length();
         if pixels < 1e-3 {
             continue;
         }
-        arrow(painter, a, a + (b - a) * (48.0 / pixels), ink);
+        let tip = a + (b - a) * (48.0 / pixels);
+        if !reversible {
+            arrow(painter, a, tip, ink);
+            continue;
+        }
+        reverse |= facing_arrow(ui, painter, (a, tip), k, ink);
     }
+    // A double-click on the arrow is the Reverse normal or Reverse direction tick (#42266): the
+    // tick, the preview and OK all read it from here.
+    if reverse {
+        d.reverse = !d.reverse;
+    }
+}
+
+/// A construction plane's or axis's facing arrow from `a` to `tip`, the `k`th of its window: lit
+/// with a turn-around mark at its tip and a tooltip while the pointer is on it. Whether it was
+/// double-clicked.
+fn facing_arrow(ui: &egui::Ui, painter: &egui::Painter, (a, tip): (Pos2, Pos2), k: usize, ink: Color32) -> bool {
+    FACING_DRAWN.with(|drawn| drawn.borrow_mut().push((a, tip)));
+    crate::scenario::publish_handle(&if k == 0 { "reverse_arrow".to_owned() } else { format!("reverse_arrow:{k}") }, tip);
+    // Over the stem, the arrow answers where the pointer is, as a value arrow does.
+    let at_tip = egui::Rect::from_center_size(tip, vec2(ARROW_TIP, ARROW_TIP));
+    let on_this = |p: Pos2| !crate::place_gizmo::drawn_at(p) && (at_tip.contains(p) || to_segment(p, a, tip) <= ARROW_STEM_REACH);
+    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| on_this(*p));
+    let area = match hover {
+        Some(p) if !at_tip.contains(p) => egui::Rect::from_center_size(p, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH)),
+        Some(_) => at_tip,
+        // Not on this arrow, or a placement handle has the pointer: the arrow answers nowhere.
+        None if ui.input(|i| i.pointer.hover_pos()).is_some_and(crate::place_gizmo::drawn_at) => egui::Rect::NOTHING,
+        None => at_tip,
+    };
+    let r = crate::motion::handle(ui, area, egui::Id::unique(("sc_facing_arrow", k)), egui::Sense::click());
+    let lit = r.hovered() && hover.is_some();
+    if !lit {
+        arrow(painter, a, tip, ink);
+        return r.double_clicked();
+    }
+    // Lit in its own colour, with a soft halo, not in the blue of the arrows that drag a value.
+    painter.line_segment([a, tip], Stroke::new(8.0, ink.gamma_multiply(0.35)));
+    arrow_wide(painter, a, tip, ink, 3.0);
+    turn_mark(painter, a, tip, ink);
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    // Said while pointing, not while a button is down: the press is busy. Beside the arrow and its
+    // turn-around mark, not over them.
+    if !ui.input(|i| i.pointer.any_down()) {
+        r.clone().backing_on_hover_text_beside(arrow_grab(a, tip).expand(16.0), solidcraft_ui_text::tr_label("Double-click to reverse"));
+    }
+    r.double_clicked()
+}
+
+/// A small U-turn beside the tip of the arrow from `a` to `tip`: a half circle that leaves the
+/// tip and comes back pointing the other way, the way a double-click turns the arrow.
+fn turn_mark(painter: &egui::Painter, a: Pos2, tip: Pos2, col: Color32) {
+    let v = tip - a;
+    let l = v.length();
+    if l < 1.0 {
+        return;
+    }
+    let u = v / l;
+    let side = vec2(-u.y, u.x);
+    let radius = 6.0;
+    // The half circle starts a little past the tip and ends one diameter to its side.
+    let centre = tip + u * 3.0 + side * (radius + 4.0);
+    let points: Vec<Pos2> = (0..=12)
+        .map(|i| {
+            let angle = std::f32::consts::PI * i as f32 / 12.0;
+            centre + (-side * angle.det_cos() + u * angle.det_sin()) * radius
+        })
+        .collect();
+    let Some(&end) = points.last() else { return };
+    let back = end - u * 4.0;
+    let mut line = points;
+    line.push(back);
+    painter.add(egui::Shape::line(line, Stroke::new(1.8, col)));
+    let head = 5.0;
+    painter.add(egui::Shape::convex_polygon(vec![back - u * head, back + side * head * 0.55, back - side * head * 0.55], col, Stroke::NONE));
 }
 
 fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32) {
