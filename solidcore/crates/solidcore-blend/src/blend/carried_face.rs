@@ -644,10 +644,10 @@ pub struct Raised {
     /// The mouths of those of these holes that lean a little ([`BORE_ASIDE`]), each with the two
     /// directions of the plane square to the hole's axis it is drawn in, from the slab's origin: a
     /// blend that covers one is open over it along that axis, their cross product.
-    pub open_aside: Vec<([Vec3; 2], Region2)>,
+    pub open_aside: Vec<AsideOutline>,
     /// Those of them that lie in part on a cone and in part on the cylinder above it, each with its
     /// outline as in `open_aside`, for a blend it can't be cut out of as it is.
-    pub open_cones: Vec<(ConeMouth, Option<([Vec3; 2], Region2)>)>,
+    pub open_cones: Vec<(ConeMouth, Option<AsideOutline>)>,
     /// The outlines, square to the face, of what stands beside those holes and covers some of them
     /// ([`leaning_beside_a_foot`]): the blend is not open over these.
     pub aside_feet: Vec<Region2>,
@@ -1466,7 +1466,7 @@ fn aside_outline(
     rim: &[(EdgeId, OrientType)],
     axis: Vec3,
     tol: f64,
-) -> Result<Option<([Vec3; 2], Region2)>> {
+) -> Result<Option<AsideOutline>> {
     let Ok(along) = (c.along - axis * axis.dot(c.along)).unitize() else {
         return Ok(None);
     };
@@ -1520,6 +1520,10 @@ fn aside_outline(
     let holes = Vec::new();
     Ok(outer.map(|outer| ([aside.along, aside.across], Region2 { outer, holes })))
 }
+
+/// The two directions of the plane square to the axis of a hole that leans a little, and the opening
+/// over it drawn in that plane.
+pub type AsideOutline = ([Vec3; 2], Region2);
 
 /// The mouth of a round hole that leans a little and widens to its mouth (a countersink), where the
 /// face cuts the hole's rim: a part of the mouth lies on the cone and the rest on the cylinder above

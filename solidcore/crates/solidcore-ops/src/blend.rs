@@ -11479,6 +11479,9 @@ fn carried_face_indices(
     Ok(Ok(out))
 }
 
+/// The outline of a hole that leans a little, and the plane square to its axis it is drawn in.
+pub type AsideColumn = (solidcore_record::Plane, solidcore_record::Region2);
+
 /// What stands up on a carried face (the kernel's [`solidcore::blend::carried_face::Raised`]):
 /// the edges of its feet by index, their outlines, and the bores that run down through it past the
 /// face, in the frame of the face's slab ([`CarriedFace::origin`], `along`, `across`).
@@ -11496,12 +11499,12 @@ pub struct Raised {
     /// The outlines of the bores that open on the face itself and run square into it.
     pub open: Vec<solidcore_record::Region2>,
     /// The outlines of those that lean a little, each in the plane square to its axis.
-    pub open_aside: Vec<(solidcore_record::Plane, solidcore_record::Region2)>,
+    pub open_aside: Vec<AsideColumn>,
     /// Those of them that lie in part on a cone and in part on the cylinder above it, each with its
     /// outline as in `open_aside`.
     pub open_cones: Vec<(
         solidcore::blend::carried_face::ConeMouth,
-        Option<(solidcore_record::Plane, solidcore_record::Region2)>,
+        Option<AsideColumn>,
     )>,
     /// The outlines on the face of what covers some of those: the blend is not open over them.
     pub aside_feet: Vec<solidcore_record::Region2>,
