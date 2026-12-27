@@ -494,7 +494,7 @@ pub fn cone_at_heights_of(
         face::p2::surface(body, f)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
     let mid = surface.evaluate_point(k, face::p2::uv_domain(body, f)?.evaluate(0.5, 0.5))? - origin;
     let radial = (mid - axis * mid.dot(axis)).unitize()?;
-    let mut on_wall = Vec::with_capacity(points.len());
+    let mut on_wall = Vec::new();
     for &p in points {
         let s = (p - origin).dot(axis);
         let here = radius + tan_angle * s;

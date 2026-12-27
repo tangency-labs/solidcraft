@@ -1298,7 +1298,7 @@ body, at such an end is refused naming a size that stays on the face. Tests: `ta
 A cylindrical or conical wall the blend ends on is continued the same way, along its axis: a round
 ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. A
 cone is continued as deep as the blend's corners lie, not only to their feet on it, which lie nearer its
-wide end. The wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
+wide end; a cone that closes to its apex before that depth is continued to the feet only. The wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
 blend wider than the notch comes back to the face it left, and is not ended on the wall this way. Nor is
 any end of a blend that would run on past such a notch, along an edge nobody picked: it ends flat at both.
 Tests: `blend_room.rs` `a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor`,
