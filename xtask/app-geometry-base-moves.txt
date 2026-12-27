@@ -5,18 +5,35 @@
 # crates have it at `main` (a hand-port of solidcore's cad-geom into crates/math is the port's,
 # not main's). Each baseline move rewrites this file: set the three commits, run
 # `cargo xtask app-geometry --print-moves`, and give each site its reason. Sorted.
-base 3082f5a084
-previous 6ba14fc7be
-main e1f9a0303d
-crates/kernel/src/offset_backend.rs:one_meant c35 main's #39345: whether two flat faces lie on each other, facing opposite ways; scx has none yet, debt PF7808
-crates/kernel/src/offset_backend.rs:transform_numbered c35 transform_face's own body, split off for main's #39345: the turn's axis made a unit vector by scx_num, as before
-crates/kernel/src/offset_curve.rs:curve_side c35 main's #40261: the side of a curve a point lies on, by scx's own nearest points and offsets
-crates/kernel/src/prism.rs:kept_in_plane c35 main's #40181: the part of a plane's box that half-spaces keep; scx has none yet, debt PF7808
-crates/math/src/bands.rs:along c35 main's cad-geom bands.rs, same text: the point one distance along an axis; Convert Mesh only, debt PF10007
-crates/math/src/bands.rs:apart c35 main's cad-geom bands.rs, same text: distance of two points of a half-plane; Convert Mesh only, debt PF10007
-crates/math/src/bands.rs:arc_of c35 main's cad-geom bands.rs, same text: the arc through three points of a half-plane; Convert Mesh only, debt PF10007
-crates/math/src/bands.rs:runs c35 main's cad-geom bands.rs, same text: the straight and round runs of a stack of circles; Convert Mesh only, debt PF10007
-crates/math/src/lay_against.rs:laid_against c35 main's cad-geom lay_against.rs (#40834), same text: turns a frame's section until it touches a line; app-only until PF9908 moves
-crates/math/src/loop_close.rs:without_runs_along c35 main's cad-geom loop_close.rs (#40844), same text: the segments left once those along an outline are out; scx has none yet, debt PF10165
-crates/math/src/path.rs:rotate_about c35 main's cad-geom path.rs, same text: a point turned about an axis; replaced by scx_num Affine::rotation in the next commit
-crates/viewport/src/camera.rs:dial_enters_circle c35 main's camera.rs: how near a pointer's step comes to a dial's centre, in screen points
+base 1b9e1b5490
+previous 3082f5a084
+main 58b1877ee3
+crates/kernel/src/matchsurf.rs:match_surface_with_warning c36 the function match_surface under main's new name: the same maths
+crates/math/src/circle_points.rs:common_depth c36 main's cad-geom circle_points.rs (#32487): the one depth a bolt circle's holes lie at; scx's base crates have none (row to ask)
+crates/math/src/circle_points.rs:hole_grid c36 main's cad-geom circle_points.rs (#32487): the rectangular grid hole centres make; scx's base crates have none (row to ask)
+crates/math/src/circle_points.rs:moved_along_3d c36 main's cad-geom circle_points.rs (#32487): moved_along in model space; debt PF5787 with it
+crates/math/src/circle_points.rs:opens_towards c36 main's cad-geom circle_points.rs (#32487): the side two radii open towards; scx's base crates have none (row to ask)
+crates/math/src/circle_points.rs:ray_out c36 main's cad-geom circle_points.rs (#32487): the way out of a radius from its centre; scx's base crates have none (row to ask)
+crates/math/src/circle_points.rs:run_apart c36 main's cad-geom circle_points.rs (#32487): whether two segments run opposite ways; scx's base crates have none (row to ask)
+crates/math/src/circle_points.rs:same_ray c36 main's cad-geom circle_points.rs (#32487): whether two pieces lie on one radial line; scx's base crates have none (row to ask)
+crates/math/src/circle_points.rs:turned_about c36 main's cad-geom circle_points.rs (#32487): a centre mark's point turned with its edge; scx's base crates have none (row to ask)
+crates/math/src/circle_points.rs:turned_plane c36 main's cad-geom circle_points.rs (#32487): a view plane turned to a mark's edge; scx's base crates have none (row to ask)
+crates/math/src/circle_points.rs:way_to c36 main's cad-geom circle_points.rs (#32487): the unit way from one point to another; scx's base crates have none (row to ask)
+crates/math/src/cylinder.rs:plane_square_through_wall c36 main's cad-geom cylinder.rs (#37798): whether a cut wall runs square through a roll; scx's base crates have none (row to ask)
+crates/math/src/label_place.rs:filling_height c36 main's cad-geom label_place.rs (#19884): the letter height that fills a title block's cell; scx's base crates have none (row to ask)
+crates/math/src/line_pair.rs:centre_between c36 main's cad-geom line_pair.rs (#32487): the centre line between two edges; scx's base crates have none (row to ask)
+crates/math/src/line_pair.rs:clip c36 main's cad-geom line_pair.rs (#32487): that line cut to what both edges share; scx's base crates have none (row to ask)
+crates/math/src/line_pair.rs:crossing c36 main's cad-geom line_pair.rs (#32487): where two lines cross, refused where parallel within a tolerance; scx's base crates have none (row to ask)
+crates/math/src/line_pair.rs:direction c36 main's cad-geom line_pair.rs (#32487): an edge's way and length, refused seen end on; scx's base crates have none (row to ask)
+crates/math/src/line_pair.rs:foot c36 main's cad-geom line_pair.rs (#32487): a point's foot as a share of a line; scx_planar loop_lines::foot gives the point, with no tolerance or reason (row to ask)
+crates/math/src/line_pair.rs:middle c36 main's cad-geom line_pair.rs (#32487): an edge's middle; part of centre_between (row to ask)
+crates/math/src/line_pair.rs:parallel_foot c36 main's cad-geom line_pair.rs (#32487): the foot of a parallel line's middle; scx's base crates have none (row to ask)
+crates/math/src/loop_close.rs:on_turn_near c36 main's cad-geom loop_close.rs (#37798): an angle brought within half a turn of another; scx ParamDomain::turned_to is given the turns (row to ask)
+crates/math/src/mass.rs:area_and_signed_volume6 c36 main's (#39876), moved here from crates/gpu, which had it at the last baseline; one copy less
+crates/math/src/mass.rs:moment_about_line c36 main's cad-geom mass.rs (#40227): the moment of inertia about a line; scx's base crates have none (row to ask)
+crates/math/src/parted.rs:parted c36 main's cad-geom parted.rs (#36426): whether a direction parts two sets of points; scx's base crates have none (row to ask)
+crates/math/src/runs_along.rs:boxes_that_meet c36 main's cad-geom runs_along.rs (#38346): which boxes of an outline drawn twice meet; scx's base crates have none (row to ask)
+crates/math/src/runs_along.rs:off_box c36 main's cad-geom runs_along.rs (#38346): a point's distance from a box; part of runs_along (row to ask)
+crates/math/src/runs_along.rs:sides_beside c36 main's cad-geom runs_along.rs (#38346): on which side of a curve the next one lies; scx's base crates have none (row to ask)
+crates/math/src/vec.rs:label_beyond c36 main's cad-geom vec.rs (#32487): a letter set past its mark; scx's base crates have none (row to ask)
+crates/sketch/src/text.rs:quadratic_cleanup_chord c36 the port's form of main's quadratic_cleanup_chord: whether a quadratic turns back, then scx_profile's cubic_cleanup_chord on it one degree up (PF5068)
