@@ -240,6 +240,7 @@ pub use blend::short_walls_ordered;
 pub use blend::square_wall_refusals;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;
+pub use blend::then_at_end_rims;
 pub use blend::wall_carried_face;
 pub use blend::wall_carried_face_ordered;
 pub use blend::wall_fill;
