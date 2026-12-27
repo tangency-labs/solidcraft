@@ -113,6 +113,7 @@ pub mod lines;
 pub mod loft_relimit;
 pub mod lump;
 pub mod measure;
+pub mod mesh_combine;
 pub mod mesh_edit;
 pub mod mesh_fit;
 pub mod mid_joint;

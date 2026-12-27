@@ -13,6 +13,8 @@ cad-mesh = { version = "0.1.0", path = "../cad-mesh" }
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
 # A closed mesh's mass properties, which faceted_exchange::mesh re-exports.
 cad-geom = { version = "0.1.0", path = "../cad-geom" }
+# Threads a call waits for: mesh_combine shares its searches and splits over them.
+solidcore-par = { version = "0.1.0", path = "../solidcore-par" }
 thiserror.workspace = true
 
 [lints]

@@ -4598,7 +4598,7 @@ fn side_of_plane(points: &[V3], t: Tri, at: V3) -> Option<i32> {
 }
 
 #[path = "repair_exact.rs"]
-mod exact;
+pub(crate) mod exact;
 
 #[cfg(test)]
 #[path = "repair_tests.rs"]

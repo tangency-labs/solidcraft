@@ -525,6 +525,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("import", json!({"type": "import", "file": "a.step", "step": ""})),
         ("mesh_convert", json!({"type": "mesh_convert", "body": "B", "tolerance": "mesh_convert.tolerance"})),
         ("mesh_reduce", json!({"type": "mesh_reduce", "body": "B", "triangle_count": 10})),
+        ("mesh_combine", json!({"type": "mesh_combine", "target": "B", "tools": ["T"], "operation": "cut"})),
         ("mesh_import", json!({"type": "mesh_import", "file": "a.stl", "meshes": []})),
         ("repair", json!({"type": "repair", "body": "B", "gap": "repair.gap", "patch_holes": true})),
     ]
@@ -552,6 +553,7 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
             json!({"tab_plates": [{"key": 1, "body": "B", "near": o}], "slot_plates": [{"key": 2, "body": "B"}], "sheet_picks": [{"kind": "joint", "key": 3, "name": "J"}]})
         }
         "combine" => json!({"target": "B", "tools": ["B"], "tool_features": [7]}),
+        "mesh_combine" => json!({"tools": ["B"]}),
         "boundary_fill" => json!({"tool_features": [7]}),
         "scale" | "bounding_solid" | "align" | "remove" | "stitch" | "move" => json!({"body_features": [7]}),
         "pattern_rectangular" | "pattern_circular" | "pattern_path" | "mirror" => json!({"bodies": ["B"]}),

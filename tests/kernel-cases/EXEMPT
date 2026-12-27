@@ -486,6 +486,7 @@ measurement.add                   kept measurements: crates/engine/src/cmd/marku
 measurement.delete                kept measurements: crates/engine/src/cmd/markups_tests.rs
 measurement.edit                  kept measurements: crates/engine/src/cmd/markups_tests.rs
 measurement.list                  kept measurements: crates/engine/src/cmd/markups_tests.rs
+mesh.combine                      joins, cuts and intersects closed meshes; tested in crates/engine/src/tests/mesh_convert.rs::combined_meshes_have_the_exact_volume_and_survive_a_reopen
 mesh.reduce                       reduces a mesh without changing the source; tested in crates/engine/src/tests/mesh_convert.rs::reduction_persists_a_separate_mesh_for_conversion_and_undo
 mesh.section_stack                sketches on a row of planes through a mesh body, and slabs between them; crates/engine/src/cmd/mesh_tests.rs
 model.body_features               a listing of the model's timeline per body; crates/engine/src/schema/inspect_tests.rs

@@ -9,7 +9,7 @@ use super::{
 type Triangle = [[f64; 3]; 3];
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) struct Bounds {
+pub(crate) struct Bounds {
     min: [f64; 3],
     max: [f64; 3],
 }
@@ -26,7 +26,7 @@ impl Bounds {
         min > max
     }
 
-    pub(super) fn triangle(t: Triangle) -> Self {
+    pub(crate) fn triangle(t: Triangle) -> Self {
         if !t.iter().flatten().all(|x| x.is_finite()) {
             return Self {
                 min: [f64::NEG_INFINITY; 3],
@@ -68,7 +68,7 @@ impl Bounds {
         result
     }
 
-    pub(super) fn overlaps(self, other: Self, padding: f64) -> bool {
+    pub(crate) fn overlaps(self, other: Self, padding: f64) -> bool {
         !padding.is_finite()
             || padding < 0.0
             || self
@@ -83,7 +83,7 @@ impl Bounds {
 }
 
 /// Complete binary tree with spatially arranged, stable-ID leaf slots.
-pub(super) struct Bvh {
+pub(crate) struct Bvh {
     base: usize,
     leaves: Vec<usize>,
     ids: Vec<usize>,
@@ -96,7 +96,7 @@ impl Bvh {
         Self::new_with_cancel(len, triangle, &mut || false).unwrap()
     }
 
-    pub(super) fn new_with_cancel(
+    pub(crate) fn new_with_cancel(
         len: usize,
         mut triangle: impl FnMut(usize) -> Option<Triangle>,
         cancel: &mut impl FnMut() -> bool,
@@ -330,7 +330,7 @@ impl Bvh {
     }
 
     /// Visit faces overlapping precomputed bounds, conservatively for invalid padding.
-    pub(super) fn any_overlapping_bounds(
+    pub(crate) fn any_overlapping_bounds(
         &self,
         bounds: Bounds,
         padding: f64,
@@ -471,7 +471,7 @@ pub(super) fn orient2_exact(a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: usize) 
 
 /// The exact sign of the volume of `a b c d`: 0 when the four are coplanar (`None` past
 /// the exact range, or for a non-finite coordinate).
-pub(super) fn orient3(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> Option<i8> {
+pub(crate) fn orient3(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> Option<i8> {
     if (a == b || a == c || a == d || b == c || b == d || c == d)
         && a.iter()
             .chain(&b)

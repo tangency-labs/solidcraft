@@ -4,6 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::config::NameList;
 use super::sketch_session::SketchPlane;
 use super::types::{LengthExpr, StringList};
 
@@ -174,6 +175,64 @@ pub struct MeshReduceParams {
     /// Existing participating bodies.
     #[serde(default)]
     pub participants: Option<StringList>,
+}
+
+/// What the tool meshes do to the target.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshCombineOperation {
+    /// One mesh of what any of them holds.
+    Join,
+    /// The target without the tools.
+    Cut,
+    /// What the target shares with every tool.
+    Intersect,
+}
+
+/// Join closed mesh bodies into one, cut the tools from the target, or keep what they share. The
+/// result is a mesh with the target's name, place and colour. Triangles are split exactly where the
+/// meshes meet; every other corner stays where it is. One undo step.
+///
+/// A mesh may touch or pass through itself: it holds what its surface goes round.
+///
+/// Refused, with nothing changed: a mesh with open edges, one of more than 200,000 triangles, and
+/// an intersection that would be empty. A cut that leaves nothing removes the target, with a
+/// warning.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeshCombineParams {
+    /// The mesh body the tools combine with, by name.
+    pub target: String,
+    /// The mesh bodies to combine with it, by name.
+    pub tools: NameList,
+    /// What the tools do to the target. Default: join.
+    #[serde(default)]
+    pub operation: Option<MeshCombineOperation>,
+    /// Keep the tool bodies as they are. Default: false (they are used up).
+    #[serde(default)]
+    pub keep_tools: Option<bool>,
+    /// Timeline feature name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Existing participating bodies.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+}
+
+/// Feature result with what the combined mesh is.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshCombineResult {
+    #[serde(flatten)]
+    pub feature: super::features::FeatureResult,
+    /// The combined body; absent when a cut leaves nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// How many triangles it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triangles: Option<usize>,
+    /// Its volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_mm3: Option<f64>,
 }
 
 /// Feature result with the requested and actual triangle counts.

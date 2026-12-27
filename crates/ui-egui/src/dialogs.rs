@@ -513,6 +513,12 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The reduced mesh takes the source body's place.
                 replace_source: bool,
             },
+            /// Closed mesh bodies joined, cut or intersected into one mesh.
+            MeshCombine {
+                /// 0 join, 1 cut, 2 intersect: [`OPS`] past its first.
+                operation: usize,
+                keep_tools: bool,
+            },
             /// A row of parallel planes through a mesh body, a fitted sketch on each, and the
             /// slabs between them when `extrude` (#2698). An empty `from` or `to` is left to the
             /// command: the body's reach along the plane's normal.
@@ -1543,7 +1549,7 @@ fn computes_on_ok(d: &Dialog) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn begin_applying(app: &SolveApp, d: &Dialog) -> Option<Applying> {
     let wait = app.apply_off_thread?;
-    if !computes_on_ok(d) && !matches!(d.kind, Kind::MeshReduce { .. } | Kind::MeshConvert { .. }) && d.editing.is_none() {
+    if !computes_on_ok(d) && !matches!(d.kind, Kind::MeshReduce { .. } | Kind::MeshConvert { .. } | Kind::MeshCombine { .. }) && d.editing.is_none() {
         return None;
     }
     let computation = DialogComputation::new(app, d).ok()?;
@@ -2031,6 +2037,10 @@ impl Dialog {
             "mesh.reduce" => Dialog::new(
                 Kind::MeshReduce { mode: 0, count: String::new(), percentage: "50".into(), replace_source: false },
                 vec![SelInput::new("Mesh body", BODIES, false)],
+            ),
+            "mesh.combine" => Dialog::new(
+                Kind::MeshCombine { operation: 0, keep_tools: false },
+                vec![SelInput::new("Target Body", BODIES, false), SelInput::new("Tool Bodies", BODIES, true)],
             ),
             "mesh.section_stack" => Dialog::new(
                 Kind::MeshSectionStack { from: String::new(), to: String::new(), spacing: length_default(s, "1"), extrude: false },
@@ -5920,6 +5930,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Midplane { .. } => "MIDPLANE",
         Kind::MeshConvert { .. } => "CONVERT MESH",
         Kind::MeshReduce { .. } => "REDUCE MESH",
+        Kind::MeshCombine { .. } => "COMBINE MESHES",
         Kind::MeshSectionStack { .. } => "SECTION STACK",
         Kind::Construct { title, .. } => title,
         Kind::ConstructAuto { command: "construct.plane", .. } => "cmd.construct.plane",
@@ -13695,6 +13706,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("mesh.convert", params)
         }
+        Kind::MeshCombine { operation, keep_tools } => {
+            need(0, "the target body")?;
+            need(1, "tool bodies")?;
+            let target = sels(d, 0).body_names().into_iter().next().unwrap_or_default();
+            let mut tools = sels(d, 1).body_names();
+            tools.retain(|t| *t != target);
+            let operation = OPS.get(operation + 1).copied().unwrap_or("join");
+            ("mesh.combine", json!({"target": target, "tools": tools, "operation": operation, "keep_tools": keep_tools}))
+        }
         Kind::MeshReduce { mode, count, percentage, replace_source } => {
             need(0, "the mesh body")?;
             let body = match sels(d, 0).first() {
@@ -17950,6 +17970,17 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = body_and_feature_sels(tools, tool_features);
+            }
+            d
+        }
+        FeatureKind::MeshCombine { target, tools, operation, keep_tools } => {
+            let mut d = start("mesh.combine")?;
+            d.kind = Kind::MeshCombine { operation: op_index(operation).saturating_sub(1), keep_tools: *keep_tools };
+            if let Some(inp) = d.inputs.get_mut(0) {
+                inp.items = vec![Sel::Body { name: target.to_string() }];
+            }
+            if let Some(inp) = d.inputs.get_mut(1) {
+                inp.items = tools.iter().map(|t| Sel::Body { name: t.to_string() }).collect();
             }
             d
         }

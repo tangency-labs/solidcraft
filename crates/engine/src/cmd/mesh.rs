@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{FeatureKind, MeshConvertMethod};
+use solidcraft_doc::{FeatureKind, MeshConvertMethod, Operation};
 use solidcraft_geom::PlaneGeom;
 
 use super::{
@@ -12,15 +12,19 @@ use super::{
     not_in_sketch,
 };
 use crate::schema::features::FeatureResult;
-use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
+use crate::schema::mesh::{
+    MeshCombineParams, MeshCombineResult, MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult,
+    SkippedSection,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
-    params::{bad, bool_, expr, str_},
+    params::{bad, bool_, expr, str_, string_list},
 };
 
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
 const MESH_REDUCE_CONTRACT: TypedContract<MeshReduceParams> = TypedContract::new();
+const MESH_COMBINE_CONTRACT: TypedContract<MeshCombineParams> = TypedContract::new();
 const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContract::new();
 
 /// Why the section at the stack's end has no slab, in a reply's `skipped`: every stack that
@@ -38,6 +42,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MESH_REDUCE_CONTRACT)
         .output(output_schema_for::<MeshReduceResult>)
         .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; replace_source?: bool (default false); name?: feature name. Creates a separate mesh in the source component, preserving the original; with replace_source it takes the source body's place and name instead (its placement and component stay) and the source stays in the timeline only. Reports actual triangle count and warns when the target cannot be reached."),
+    CommandSpec::new("mesh.combine", "Combine Meshes", crate::checked!("mesh.combine", combine))
+        .icon("combine")
+        .contract(&MESH_COMBINE_CONTRACT)
+        .output(output_schema_for::<MeshCombineResult>)
+        .params("target: mesh body; tools: [mesh body]; operation?: join|cut|intersect (default join); keep_tools?: bool (default false: the tools are used up); name?: feature name. Joins closed meshes into one, cuts the tools from the target or keeps what they share, as a mesh with the target's name, place and colour; triangles are split exactly where the meshes meet and every other corner stays where it is. A mesh that passes through itself is taken as all that it encloses. Refused, changing nothing: a mesh with open edges (the message names the mesh and the place), one over 200000 triangles, and an intersection of closed meshes that share no space (`the intersection is empty`). Reports volume (mm³) and triangle count."),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -556,6 +565,59 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     result["target_triangles"] = target.into();
     result["achieved_triangles"] = achieved.into();
     Ok(result)
+}
+
+fn combine(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "mesh.combine";
+    let state = s.model.state();
+    // Every body by its own name, seen to be a mesh.
+    let mesh = |given: &str| -> Result<String> {
+        let name = s.own_body_name(given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+        let body = state.body(&name).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+        if !body.body.is_mesh() {
+            return Err(bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(body))));
+        }
+        Ok(name.to_string())
+    };
+    let given = str_(p, "target").ok_or_else(|| bad(cmd, "`target` must be a mesh body name"))?;
+    let target = mesh(given)?;
+    let mut tools: Vec<String> = Vec::new();
+    for given in string_list(cmd, p, "tools")? {
+        let name = mesh(&given)?;
+        if name == target {
+            return Err(bad(cmd, "a mesh body cannot be combined with itself"));
+        }
+        if !tools.contains(&name) {
+            tools.push(name);
+        }
+    }
+    if tools.is_empty() {
+        return Err(bad(cmd, "`tools` must list mesh bodies"));
+    }
+    let operation = match str_(p, "operation") {
+        None => Operation::Join,
+        Some(o) => Operation::parse(o).filter(|o| *o != Operation::NewBody).ok_or_else(|| bad(cmd, "operation must be join, cut or intersect"))?,
+    };
+    let owner = state.body(&target).map(|b| s.doc.model_body_component(b)).unwrap_or_default();
+    if !s.doc.component_within(owner, s.active_component) {
+        let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
+        return Err(bad(cmd, format!("activate component '{name}' first")));
+    }
+    let keep_tools = bool_(p, "keep_tools").unwrap_or(false);
+    let kind = FeatureKind::MeshCombine { target: target.clone().into(), tools: tools.into_iter().map(Into::into).collect(), operation, keep_tools };
+    let active_component = std::mem::replace(&mut s.active_component, owner);
+    let active_occurrence_path = s.active_occurrence_path.take();
+    let result = add_feature(s, p, kind);
+    s.active_component = active_component;
+    s.active_occurrence_path = active_occurrence_path;
+    let mut reply = result?;
+    // Nothing is left of a target cut away whole.
+    if let Some(body) = s.model.state().body(&target) {
+        reply["body"] = target.as_str().into();
+        reply["triangles"] = body.body.triangle_mesh().map_or(0, |(_, t)| t.len()).into();
+        reply["volume_mm3"] = json!(solidcraft_kernel::measure(&body.body).ok().map(|m| m.volume));
+    }
+    Ok(reply)
 }
 
 /// The facet of the mesh body `b` nearest `p` and its distance: a mesh body has no exact faces, its

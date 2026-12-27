@@ -362,6 +362,8 @@ mesh_convert
   remap_bodies: body
 mesh_reduce
   remap_bodies: body
+mesh_combine
+  remap_bodies: target, tools[0]
 mesh_import
 repair
   remap_bodies: body

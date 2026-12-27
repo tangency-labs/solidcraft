@@ -9,7 +9,7 @@ use solidcore_record::Vec3;
 use solidcraft_geom::Mesh;
 
 use crate::body::{Body, FaceInfo};
-use crate::{KernelError, Result};
+use crate::{BoolOp, KernelError, Result};
 
 /// Most triangles in one mesh body: kernel-api's, so every build names it.
 pub use solidcraft_kernel_api::op_values::MAX_TRIANGLES;
@@ -126,6 +126,43 @@ impl Hash for MeshEdge {
 /// triangles dropped, and a closed mesh with inward winding is turned outward.
 pub fn mesh_body(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Body> {
     mesh_body_with_normals(positions, triangles, &[])
+}
+
+/// Two closed mesh bodies, each with the name its messages call it, made one: joined, the second
+/// cut from the first, or what they share. It has the first one's colour and flat shading: no
+/// corner normals or fan diagonals are kept. `None` where nothing is left.
+pub fn combine_meshes(first: (&Body, &str), second: (&Body, &str), op: BoolOp) -> Result<Option<Body>> {
+    use solidcore_ops::mesh_combine::{CombineError, MOST_TRIANGLES, Operation, combine};
+    let no_mesh = |name: &str| KernelError::Invalid(format!("`{name}` is not a mesh body"));
+    let a = first.0.triangle_mesh().ok_or_else(|| no_mesh(first.1))?;
+    let b = second.0.triangle_mesh().ok_or_else(|| no_mesh(second.1))?;
+    let operation = match op {
+        BoolOp::Union => Operation::Join,
+        BoolOp::Cut => Operation::Cut,
+        BoolOp::Intersect => Operation::Intersect,
+    };
+    let run = || combine(a, b, operation);
+    let made = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, run),
+        None => run(),
+    };
+    let name = |is_second: bool| if is_second { second.1 } else { first.1 };
+    let place = |[x, y, z]: [f64; 3]| format!("({x:.3}, {y:.3}, {z:.3})");
+    let (positions, triangles, _) = made.map_err(|e| match e {
+        CombineError::Open { second, at } => {
+            KernelError::Invalid(format!("`{}` has an open edge at {}: only closed meshes can be combined", name(second), place(at)))
+        }
+        CombineError::Invalid => KernelError::Invalid("a mesh to combine has a triangle without its corners".into()),
+        CombineError::Limit { second } => {
+            KernelError::Invalid(format!("`{}` has more than the {MOST_TRIANGLES} triangles that can be combined: reduce it first", name(second)))
+        }
+        CombineError::Cancelled => KernelError::Stopped("combining meshes cancelled".into()),
+        CombineError::Internal => KernelError::Failed("the meshes could not be combined: move one of them a little and try again".into()),
+    })?;
+    if triangles.is_empty() {
+        return Ok(None);
+    }
+    mesh_body(&positions, &triangles).map(|body| Some(body.with_color(first.0.color())))
 }
 
 /// Create a reduced copy using SolidCore's checked connectivity, without import-time welding.

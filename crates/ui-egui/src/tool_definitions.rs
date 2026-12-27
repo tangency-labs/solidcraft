@@ -167,6 +167,10 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::section("mesh_reduce_options", "Options", true, vec![Field::toggle("replace_source", "Replace source mesh", replace_source)]),
             ]
         }
+        Kind::MeshCombine { operation, keep_tools } => vec![
+            Field::choice("mesh_combine_operation", "Operation", operation, &super::OP_LABELS[1..]),
+            Field::toggle("keep_tools", "Keep Tools", keep_tools),
+        ],
         Kind::MeshSectionStack { from, to, spacing, extrude } => vec![
             Field::expr("spacing", "Spacing", spacing, ""),
             Field::expr("from", "From", from, ""),

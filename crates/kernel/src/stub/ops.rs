@@ -1146,6 +1146,14 @@ pub fn reduce_mesh(_body: &Body, _target: usize) -> Result<(Body, usize)> {
     refused("reduce mesh")
 }
 
+/// Two closed mesh bodies made one; `None` where nothing is left.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn combine_meshes(_first: (&Body, &str), _second: (&Body, &str), _op: BoolOp) -> Result<Option<Body>> {
+    refused("combine meshes")
+}
+
 /// As [`reduce_mesh`], also counting the exact zero-area facets dropped.
 ///
 /// # Errors

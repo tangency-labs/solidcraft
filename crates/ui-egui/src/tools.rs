@@ -51,6 +51,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "takes both parts and the decision as parameters",
         })
     },
+    combine_meshes,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "canvas.check_dimensions",
@@ -124,6 +125,52 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         })
     },
 ];
+
+/// Combine Meshes: the target and the tools, each picked in a box, what to do and whether the tools stay.
+fn combine_meshes() -> Result<solidcraft_ui_intent::form::registration::Registration, String> {
+    use solidcraft_ui_intent::NodeId;
+    use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
+    use solidcraft_ui_intent::form::{Accessory, Field, GeometryPick, PickOutcome};
+
+    let id = |name: &str| NodeId::new(name).map_err(|e| format!("{name}: {e}"));
+    let boundary = id("mesh.combine")?;
+    let field = |name: &str| boundary.child(name).map_err(|e| e.to_string());
+    let pick = |label| GeometryPick {
+        label,
+        prompt: "",
+        help: "",
+        active: true,
+        filled: false,
+        available: true,
+        clearable: false,
+        expanded: None,
+        chain: None,
+        listed: None,
+        colour: None,
+    };
+    let (target, tools) = (pick("Target Body"), pick("Tool Bodies"));
+    let (mut on_target, mut on_tools) = (PickOutcome::default(), PickOutcome::default());
+    let (mut operation, mut keep_tools) = (0, false);
+    // `pick_0` and `pick_1` are the ids the panel gives a dialog's first two boxes.
+    let fields = [
+        Field::accessory("pick_0", Accessory::GeometryPick(&target, &mut on_target)),
+        Field::accessory("pick_1", Accessory::GeometryPick(&tools, &mut on_tools)),
+        Field::choice("mesh_combine_operation", "Operation", &mut operation, &crate::dialogs::OP_LABELS[1..]),
+        Field::toggle("keep_tools", "Keep Tools", &mut keep_tools),
+    ];
+    let system = |parameter, reason| Input { parameter: Some(parameter), route: Route::System { reason } };
+    let inputs = [
+        Input { parameter: Some("target"), route: Route::Pick(field("pick_0")?) },
+        Input { parameter: None, route: Route::PickGroup { field: field("pick_1")?, role: id("tools")?, parameters: &["tools", "tools[]"] } },
+        Input { parameter: Some("operation"), route: Route::Panel(field("mesh_combine_operation")?) },
+        Input { parameter: Some("keep_tools"), route: Route::Panel(field("keep_tools")?) },
+        system("name", "The timeline names the feature, and renames it there"),
+        system("participants", "Only scripts limit the bodies a feature takes part in"),
+        system("participants[]", "Only scripts limit the bodies a feature takes part in"),
+    ];
+    let mode = Mode::bind(id("combine")?, &boundary, &fields, &inputs, None)?;
+    Ok(Registration::Interactive { command: "mesh.combine", boundary, modes: vec![mode], inventory: None })
+}
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 

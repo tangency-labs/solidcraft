@@ -56,6 +56,7 @@ fn keywords(id: &str) -> &'static str {
         "file.export_urdf" | "file.export_urdf_options" => "robot ros simulation",
         "file.export_sdf" => "gazebo model simulation world texture",
         "file.export_mjcf" => "mujoco robot simulation",
+        "mesh.combine" => "boolean union unite merge join subtract difference cut intersect",
         "sketch.arc.tangent" => "tangentialbogen",
         "sketch.rectangle.rounded" => "abgerundetes rechteck",
         "sketch.constraint.tangent" => "g1 tangency continuity smooth",

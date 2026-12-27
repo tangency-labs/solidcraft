@@ -1617,6 +1617,7 @@ form_case!(offset_plane, "construct.plane.offset", ["Distance"]);
 form_case!(midplane, "construct.plane.midplane", []);
 form_case!(mesh_convert, "mesh.convert", ["Method", "Tolerance"]);
 form_case!(mesh_reduce, "mesh.reduce", ["Target", "Retained percentage"]);
+form_case!(mesh_combine, "mesh.combine", ["Operation"]);
 
 #[test]
 fn mesh_reduce_builds_exactly_one_valid_target() {

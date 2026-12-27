@@ -5283,6 +5283,17 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         replace_source: bool,
     },
+    /// Closed mesh bodies made one by exact splitting of their triangles. The result takes the
+    /// target's place and name (`format/pending/mesh-combine.rs`).
+    MeshCombine {
+        target: BodyName,
+        tools: Vec<BodyName>,
+        /// Join, cut or intersect.
+        operation: Operation,
+        /// The tools stay beside the result instead of being used up.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_tools: bool,
+    },
     /// Mesh bodies imported from a 3MF or STL file, embedded in the design.
     MeshImport {
         /// Source file name (display only).
@@ -7186,6 +7197,7 @@ impl FeatureKind {
             FeatureKind::MeshImport { .. } => "MeshFeature",
             FeatureKind::MeshConvert { .. } => "MeshConvertFeature",
             FeatureKind::MeshReduce { .. } => "MeshReduceFeature",
+            FeatureKind::MeshCombine { .. } => "MeshCombineFeature",
             FeatureKind::Repair { .. } => "RepairFeature",
             FeatureKind::CapturePosition { .. } => "CapturePositionFeature",
         }
@@ -7307,6 +7319,7 @@ impl FeatureKind {
             FeatureKind::Import { .. } => "import",
             FeatureKind::MeshConvert { .. } => "mesh_convert",
             FeatureKind::MeshReduce { .. } => "mesh_reduce",
+            FeatureKind::MeshCombine { .. } => "mesh_combine",
             FeatureKind::MeshImport { .. } => "mesh_import",
             FeatureKind::Repair { .. } => "repair",
             FeatureKind::CapturePosition { .. } => "capture_position",
@@ -7429,6 +7442,7 @@ impl FeatureKind {
             "MeshFeature" => "mesh_import",
             "MeshConvertFeature" => "mesh_convert",
             "MeshReduceFeature" => "mesh_reduce",
+            "MeshCombineFeature" => "mesh_combine",
             "RepairFeature" => "repair",
             "CapturePositionFeature" => "capture_position",
             _ => return None,
@@ -7566,6 +7580,7 @@ impl FeatureKind {
             FeatureKind::Form { .. } => DefaultFeatureKind::Form,
             FeatureKind::MeshConvert { .. } => DefaultFeatureKind::ConvertMesh,
             FeatureKind::MeshReduce { .. } => DefaultFeatureKind::ReduceMesh,
+            FeatureKind::MeshCombine { .. } => DefaultFeatureKind::CombineMeshes,
             FeatureKind::Repair { .. } => DefaultFeatureKind::Repair,
             FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
         }
@@ -7839,6 +7854,7 @@ define_default_feature_kinds!(
     Form => ("Form", "feature_name.Form", None),
     ConvertMesh => ("ConvertMesh", "feature_name.ConvertMesh", Some("cmd.mesh_convert")),
     ReduceMesh => ("ReduceMesh", "feature_name.ReduceMesh", Some("cmd.mesh_reduce")),
+    CombineMeshes => ("CombineMeshes", "feature_name.CombineMeshes", Some("cmd.mesh_combine")),
     Repair => ("Repair", "feature_name.Repair", Some("ui.feature_kind.repair")),
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
 );
@@ -13180,6 +13196,9 @@ impl<'a> BodyCreators<'a> {
                     let gone = resolve(&live, &ever_seen, &feature_bodies, tools, tool_features, false).unwrap_or_default();
                     live.retain(|n| *n == target.0.as_str() || !gone.contains(n));
                 }
+                FeatureKind::MeshCombine { target, tools, keep_tools: false, .. } => {
+                    live.retain(|n| *n == target.0.as_str() || !tools.iter().any(|t| t.0.as_str() == *n));
+                }
                 FeatureKind::BoundaryFill { tools, tool_features, remove_tools: true, .. } => {
                     let gone = resolve(&live, &ever_seen, &feature_bodies, tools, tool_features, false).unwrap_or_default();
                     live.retain(|n| !gone.contains(n));
@@ -13200,7 +13219,7 @@ impl<'a> BodyCreators<'a> {
                 }
             }
             match &g.kind {
-                FeatureKind::Combine { target, .. } => {
+                FeatureKind::Combine { target, .. } | FeatureKind::MeshCombine { target, .. } => {
                     let s = target.0.as_str();
                     if live.contains(&s) && !owned.contains(&s) {
                         owned.push(s);

@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 /// A whole number of any size: its sign and its magnitude in 64-bit limbs, least first, with
 /// no top limb 0 (so 0 has none, and is not negative).
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Wide {
+pub(crate) struct Wide {
     negative: bool,
     limbs: Vec<u64>,
 }
@@ -46,6 +46,83 @@ impl Wide {
         Some(Self { negative, limbs }.trimmed())
     }
 
+    /// The power of two `x` is a whole multiple of, counted from `2^-1074`: the largest one.
+    /// `None` for 0, which is a multiple of any, and where `x` is not finite.
+    pub(crate) fn step(x: f64) -> Option<u64> {
+        let (mantissa, shift) = parts(x)?;
+        (mantissa != 0).then(|| shift.saturating_add(u64::from(mantissa.trailing_zeros())))
+    }
+
+    /// `x` as a multiple of the power of two `step` stands for, exactly. `step` is no more than
+    /// `x`'s own [`Wide::step`].
+    pub(crate) fn in_steps(x: f64, step: u64) -> Option<Self> {
+        let (mantissa, shift) = parts(x)?;
+        if mantissa == 0 {
+            return Some(Self {
+                negative: false,
+                limbs: Vec::new(),
+            });
+        }
+        let zeros = mantissa.trailing_zeros();
+        let mantissa = mantissa >> zeros;
+        let shift = shift.saturating_add(u64::from(zeros)).checked_sub(step)?;
+        let low = shift & 63;
+        let mut limbs = vec![0u64; usize::try_from(shift >> 6).ok()?];
+        limbs.push(mantissa << low);
+        if low > 0 {
+            limbs.push(mantissa >> (64 - low));
+        }
+        let negative = x < 0.0;
+        Some(Self { negative, limbs }.trimmed())
+    }
+
+    /// 1.
+    pub(crate) fn one() -> Self {
+        Self {
+            negative: false,
+            limbs: vec![1],
+        }
+    }
+
+    /// The number without its sign.
+    pub(crate) fn size(&self) -> Self {
+        Self {
+            negative: false,
+            limbs: self.limbs.clone(),
+        }
+    }
+
+    /// `self / over` steps as a double, off by a few of its last digits at most; `None` where
+    /// that is not a finite number.
+    pub(crate) fn over(&self, over: &Self, step: u64) -> Option<f64> {
+        if self.limbs.is_empty() {
+            return Some(0.0);
+        }
+        let ((a, i), (b, j)) = (self.leading()?, over.leading()?);
+        let mut power = i - j + i64::try_from(step).ok()? - 1074;
+        let mut value = if self.negative { -(a / b) } else { a / b };
+        while power != 0 {
+            let part = power.clamp(-1000, 1000);
+            value *= f64::from_bits(u64::try_from(part + 1023).ok()? << 52);
+            power -= part;
+        }
+        value.is_finite().then_some(value)
+    }
+
+    /// The top 64 bits, and the power of two they count.
+    fn leading(&self) -> Option<(f64, i64)> {
+        let top = *self.limbs.last()?;
+        let next = self.limbs.iter().rev().nth(1).copied().unwrap_or(0);
+        let gap = top.leading_zeros();
+        let bits = if gap == 0 {
+            top
+        } else {
+            (top << gap) | (next >> (64 - gap))
+        };
+        let limbs = i64::try_from(self.limbs.len()).ok()?;
+        Some((bits as f64, (limbs - 1) * 64 - i64::from(gap)))
+    }
+
     /// The same number with no top limb 0.
     fn trimmed(mut self) -> Self {
         while self.limbs.last() == Some(&0) {
@@ -58,7 +135,7 @@ impl Wide {
     }
 
     /// `1`, `-1` or `0`.
-    fn sign(&self) -> i32 {
+    pub(crate) fn sign(&self) -> i32 {
         if self.limbs.is_empty() {
             0
         } else if self.negative {
@@ -68,7 +145,7 @@ impl Wide {
         }
     }
 
-    fn plus(&self, other: &Self) -> Self {
+    pub(crate) fn plus(&self, other: &Self) -> Self {
         if self.negative == other.negative {
             return Self {
                 negative: self.negative,
@@ -89,7 +166,7 @@ impl Wide {
         .trimmed()
     }
 
-    fn minus(&self, other: &Self) -> Self {
+    pub(crate) fn minus(&self, other: &Self) -> Self {
         let mut negated = other.clone();
         if !negated.limbs.is_empty() {
             negated.negative = !negated.negative;
@@ -97,13 +174,24 @@ impl Wide {
         self.plus(&negated)
     }
 
-    fn times(&self, other: &Self) -> Self {
+    pub(crate) fn times(&self, other: &Self) -> Self {
         Self {
             negative: self.negative != other.negative,
             limbs: multiply(&self.limbs, &other.limbs),
         }
         .trimmed()
     }
+}
+
+/// `x` without its sign as a mantissa and the power of two it counts, from `2^-1074`.
+fn parts(x: f64) -> Option<(u64, u64)> {
+    let exponent = (x.to_bits() >> 52) & 0x7ff;
+    let fraction = x.to_bits() & ((1u64 << 52) - 1);
+    x.is_finite().then_some(if exponent == 0 {
+        (fraction, 0)
+    } else {
+        (fraction | (1u64 << 52), exponent.saturating_sub(1))
+    })
 }
 
 /// `a + b`, magnitudes.

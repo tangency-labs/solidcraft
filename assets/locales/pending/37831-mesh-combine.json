@@ -1,0 +1,42 @@
+{
+  "en": {
+    "COMBINE MESHES": "COMBINE MESHES",
+    "cmd.mesh_combine": "Combine Meshes",
+    "help.mesh.combine": "Joins closed mesh bodies into one, cuts one from another, or keeps what they share. The result stays a mesh."
+  },
+  "de": {
+    "COMBINE MESHES": "NETZE KOMBINIEREN",
+    "cmd.mesh_combine": "Netze kombinieren",
+    "help.mesh.combine": "Verbindet geschlossene Netzkörper zu einem, schneidet einen aus dem anderen oder behält ihre Schnittmenge. Das Ergebnis bleibt ein Netz."
+  },
+  "fr": {
+    "COMBINE MESHES": "COMBINER LES MAILLAGES",
+    "cmd.mesh_combine": "Combiner les maillages",
+    "help.mesh.combine": "Joint des corps de maillage fermés en un seul, coupe l’un dans l’autre ou conserve leur partie commune. Le résultat reste un maillage."
+  },
+  "ar": {
+    "COMBINE MESHES": "دمج الشبكات",
+    "cmd.mesh_combine": "دمج الشبكات",
+    "help.mesh.combine": "يضم الأجسام الشبكية المغلقة في جسم واحد، أو يقطع أحدها من الآخر، أو يُبقي الجزء المشترك بينها. تبقى النتيجة شبكة."
+  },
+  "he": {
+    "COMBINE MESHES": "שילוב רשתות",
+    "cmd.mesh_combine": "שילוב רשתות",
+    "help.mesh.combine": "איחוד גופי רשת סגורים לגוף אחד, חיתוך גוף אחד מאחר או שמירת החלק המשותף להם. התוצאה נשארת רשת."
+  },
+  "ja": {
+    "COMBINE MESHES": "メッシュを結合",
+    "cmd.mesh_combine": "メッシュを結合",
+    "help.mesh.combine": "閉じたメッシュボディを 1 つに結合、一方から他方を切り取り、または共通部分を残します。結果はメッシュのままです。"
+  },
+  "vi": {
+    "COMBINE MESHES": "KẾT HỢP LƯỚI",
+    "cmd.mesh_combine": "Kết hợp lưới",
+    "help.mesh.combine": "Nối các thân lưới kín thành một, cắt thân này khỏi thân kia hoặc giữ phần chung. Kết quả vẫn là lưới."
+  },
+  "zh": {
+    "COMBINE MESHES": "合并网格",
+    "cmd.mesh_combine": "合并网格",
+    "help.mesh.combine": "将封闭的网格实体合并为一个、从一个中切除另一个，或保留它们的共有部分。结果仍为网格。"
+  }
+}
