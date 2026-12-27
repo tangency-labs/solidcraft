@@ -10,7 +10,10 @@
 //! end tangent to meet it (a line lengthened; a curve kept, with a straight edge added along
 //! its tangent). Where the offset of a curve ends before a neighbour reaches it, as where the
 //! curve runs askew into its corner, it is carried on along its own end tangent by a straight
-//! edge too. Every other edge and every inner loop is kept. The face is built again on a
+//! edge too. Edges picked together ([`extend_trim_together`]) all move at once: two that meet at
+//! a corner end where they meet once both have moved ([`joint`]), so a round moved with the
+//! straight sides it runs smoothly into stays smooth. Every other edge and every inner loop is
+//! kept. The face is built again on a
 //! copy of its plane (its domain widened to hold the new trim, its frame and orientation
 //! kept), and the result is checked valid.
 //!
@@ -387,13 +390,30 @@ pub fn extend_trim(
     e: EdgeId,
     distance: f64,
 ) -> Result<TrimExtension> {
+    extend_trim_together(k, b, f, &[e], distance)
+}
+
+/// [`extend_trim`] with the edges `picked` of the face's outer loop all moved at once, each
+/// `distance` outward: the order they are named in, and naming one twice, make no difference.
+///
+/// # Errors
+///
+/// As [`extend_trim`]; `InvalidInput` for no edge; `Unsupported` where two picked edges that
+/// meet at a corner no longer meet once moved.
+pub fn extend_trim_together(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: &[EdgeId],
+    distance: f64,
+) -> Result<TrimExtension> {
     if !(distance.is_finite() && distance > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
             "a distance not finite and positive",
         ));
     }
-    let g = grown(k, b, f, e, Move::By(distance))?;
+    let g = grown(k, b, f, picked, Move::By(distance))?;
     let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     nb.set_tolerance(g.tol);
     let Built { face, edges, added } = build_into(k, &mut nb, g)?;
@@ -429,7 +449,7 @@ pub fn extend_trim_through(
     e: EdgeId,
     through: Point3,
 ) -> Result<TrimExtension> {
-    let g = grown(k, b, f, e, Move::Through(through))?;
+    let g = grown(k, b, f, &[e], Move::Through(through))?;
     let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     nb.set_tolerance(g.tol);
     let Built { face, edges, added } = build_into(k, &mut nb, g)?;
@@ -529,9 +549,168 @@ pub fn through_distance(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, p: Point3) -
     distance_through(k, picked, x.cross(y), p, tol)
 }
 
-/// Face `f` of `b` with its edge `e` moved as `how` says and its neighbours carried (module
-/// docs): the grown trim's curves and the plane that holds them. `b` is only read.
-pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Result<Grown> {
+/// A picked edge moved outward within the plane.
+struct Moved {
+    /// The edge as it was, run as the loop runs.
+    was: Use,
+    /// Where it lies now, run the same way: a straight edge's line (a line, or a spline whose
+    /// control points lie on its chord, as a skin's rails and flat sections are), exact along the
+    /// in-plane normal and carried on `reach` past both its ends; a curved edge's offset.
+    now: Use,
+    /// The ends of the edge moved with it, as the loop runs: where the offset starts and ends.
+    ends: [Point3; 2],
+    /// Whether it is straight.
+    straight: bool,
+}
+
+/// The picked edge `was` moved `distance` to its right seen from `normal` ([`Moved`]).
+fn moved(
+    k: &Kernel,
+    was: &Use,
+    normal: Vec3,
+    distance: f64,
+    reach: f64,
+    tol: f64,
+) -> Result<Moved> {
+    if is_straight(&was.curve, tol)? {
+        let (v0, v1) = (was.start(k)?, was.end(k)?);
+        let (u, out) = outward(v0, v1, normal)?;
+        let (p, q) = (v0 + out * distance, v1 + out * distance);
+        let curve = Curve::from(create_line_segment(p - u * reach, q + u * reach)?);
+        return Ok(Moved {
+            was: was.clone(),
+            now: Use {
+                edge: was.edge,
+                interval: curve.natural_interval(),
+                curve,
+                same: true,
+            },
+            ends: [p, q],
+            straight: true,
+        });
+    }
+    // to its right seen from the side it runs with: the face's normal when it runs along its curve
+    let side = if was.same { normal } else { -normal };
+    let curve = offset(k, &was.curve, side, distance, 0.1 * tol)?;
+    let now = Use {
+        edge: was.edge,
+        interval: curve.natural_interval(),
+        curve,
+        same: was.same,
+    };
+    Ok(Moved {
+        was: was.clone(),
+        ends: [now.start(k)?, now.end(k)?],
+        now,
+        straight: false,
+    })
+}
+
+/// Where an edge that is kept, leaving the corner carried on along its end tangent (`ray`: from,
+/// along, how far), meets the edge `moved` at its end (`at_end`) or start.
+fn meet_kept(
+    k: &Kernel,
+    ray: (Point3, Vec3, f64),
+    moved: &Moved,
+    at_end: bool,
+    tol: f64,
+) -> Result<Meeting> {
+    if !moved.straight {
+        return meet(k, ray, &moved.now, at_end, tol);
+    }
+    let (from, along, reach) = ray;
+    let (point, t) = hit(k, from, along, reach, &moved.now.curve, tol)?;
+    Ok(Meeting {
+        point,
+        t,
+        carried_from: None,
+    })
+}
+
+/// Where two moved edges meet that met at the corner `v`, `before` ending there and `after`
+/// starting: the end of the one and the start of the other. Where the edges ran smoothly into
+/// each other their moved ends are one point still. Where the corner sticks out, each is carried
+/// on along its end tangent to the point `distance` from both tangents; two lines meet there at
+/// any corner. Where it points into the face and one is curved, the two cross before their ends:
+/// at the crossing nearest `v`.
+fn joint(
+    k: &Kernel,
+    v: Point3,
+    before: &Moved,
+    after: &Moved,
+    normal: Vec3,
+    (distance, reach): (f64, f64),
+    tol: f64,
+) -> Result<[Meeting; 2]> {
+    let apart = || unsupported("two picked edges no longer meet once both are moved");
+    let ([_, a], [z, _]) = (before.ends, after.ends);
+    let at_own_end =
+        |m: &Moved, at_end: bool, point: Point3, carried_from: Option<Point3>| Meeting {
+            point,
+            t: if m.now.same == at_end {
+                m.now.interval.max()
+            } else {
+                m.now.interval.min()
+            },
+            carried_from,
+        };
+    if (a - z).length() <= tol {
+        // a curve ends on its own offset; a line can be drawn to there
+        let point = if before.straight { z } else { a };
+        return Ok([
+            at_own_end(before, true, point, None),
+            at_own_end(after, false, point, None),
+        ]);
+    }
+    let (d0, d1) = (
+        before.was.direction(k, true)?,
+        after.was.direction(k, false)?,
+    );
+    let sticks_out = d0.cross(d1).dot(normal) > 0.0;
+    if sticks_out || (before.straight && after.straight) {
+        let (n0, n1) = (d0.cross(normal), d1.cross(normal));
+        let point = v + (n0 + n1) * (distance / (1.0 + n0.dot(n1)));
+        // (an edge that turns straight back has no such point: not finite, or out of reach)
+        let near = (point - v).length();
+        if !(near.is_finite() && near <= reach) {
+            return Err(apart());
+        }
+        let carried =
+            |m: &Moved, end: Point3| (!m.straight && (point - end).length() > tol).then_some(end);
+        return Ok([
+            at_own_end(before, true, point, carried(before, a)),
+            at_own_end(after, false, point, carried(after, z)),
+        ]);
+    }
+    let found = match native_failure(intersect_curves(
+        k,
+        &before.now.curve,
+        &after.now.curve,
+        true,
+    ))? {
+        Some(found) => found,
+        None => return Err(apart()),
+    };
+    let points = found.points.unwrap_or_default();
+    let mut best: Option<(Point3, f64, f64)> = None;
+    for ((&p, &s), &t) in points.iter().zip(&found.params1).zip(&found.params2) {
+        if best.is_none_or(|(q, _, _)| (p - v).length() < (q - v).length()) {
+            best = Some((p, s, t));
+        }
+    }
+    let (point, s, t) = best.ok_or_else(apart)?;
+    let on = |t: f64| Meeting {
+        point,
+        t,
+        carried_from: None,
+    };
+    Ok([on(s), on(t)])
+}
+
+/// Face `f` of `b` with its edges `picks` moved together as `how` says (through a point, one edge
+/// only) and their neighbours carried (module docs): the grown trim's curves and the plane that
+/// holds them. `b` is only read.
+pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, picks: &[EdgeId], how: Move) -> Result<Grown> {
     let surface = b
         .face(f)?
         .surface
@@ -550,31 +729,36 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
     let scale = plane.uv_scale();
     let tol = b.tolerance();
     let loops = loops_of(k, b, f)?;
-    let outer = loops
+    let mut outer = loops
         .first()
         .cloned()
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without loops"))?;
-    let Some(at) = outer.iter().position(|u| u.edge == e) else {
+    if picks.iter().any(|e| !outer.iter().any(|u| u.edge == *e)) {
         return Err(SolidError::invalid_input(
             OP,
             "an edge not on the face's outer loop",
         ));
-    };
-    let picked = outer
-        .get(at)
-        .cloned()
-        .ok_or_else(|| SolidError::invalid_input(OP, "the picked edge"))?;
+    }
+    let at = outer
+        .iter()
+        .position(|u| picks.contains(&u.edge))
+        .ok_or_else(|| SolidError::invalid_input(OP, "no picked edge"))?;
     let n = outer.len();
-    let straight = is_straight(&picked.curve, tol)?;
+    // the loop from the second edge after the first picked one round to the edge after it
+    outer.rotate_left((at + 2) % n);
     let distance = match how {
         Move::By(d) => d,
         Move::Through(p) => {
-            if !straight || n < 3 {
+            let picked = outer.iter().find(|u| picks.contains(&u.edge));
+            let (Some(picked), [_]) = (picked, picks) else {
+                return Err(unsupported("several edges moved through a point"));
+            };
+            if !is_straight(&picked.curve, tol)? || n < 3 {
                 return Err(unsupported(
                     "a curved edge, or one without two neighbours, moved through a point",
                 ));
             }
-            distance_through(k, &picked, normal, p, tol)?
+            distance_through(k, picked, normal, p, tol)?
         }
     };
 
@@ -585,173 +769,84 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
     }
     let reach = REACH * (size + distance);
 
-    // the moved edge, run as the picked one, to its right seen from the face's normal: a straight
-    // edge (a line, or a spline whose control points lie on its chord, as a skin's
-    // rails and flat sections are) moves exactly along the in-plane normal; a curved one to its
-    // offset (to its right seen from the side it runs with: the face's normal when it runs along
-    // its curve)
-    let moved = if straight {
-        None
-    } else {
-        let side = if picked.same { normal } else { -normal };
-        Some(offset(k, &picked.curve, side, distance, 0.1 * tol)?)
-    };
+    let mut run: Vec<(Use, Option<Moved>)> = Vec::new();
+    for u in outer {
+        let m = if picks.contains(&u.edge) {
+            Some(moved(k, &u, normal, distance, reach, tol)?)
+        } else {
+            None
+        };
+        run.push((u, m));
+    }
 
     let mut new_outer: Vec<NewCurve> = Vec::new();
     let mut corners: Vec<Point3> = Vec::new();
-    if n == 1 {
+    if let [(_, Some(m))] = run.as_slice() {
         // a closed edge: no neighbours, the offset alone
-        let Some(moved) = moved else {
+        if m.straight {
             return Err(unsupported("a loop of one straight edge"));
-        };
+        }
         new_outer.push(NewCurve {
-            from: Some(e),
-            curve: moved,
-            orientation: picked.orientation(),
+            from: Some(m.was.edge),
+            curve: m.now.curve.copy(k)?,
+            orientation: m.was.orientation(),
         });
     } else {
-        // the loop from the edge after the picked one round to the edge before it (one edge that
-        // is both, in a loop of two: a half disc's arc, or its chord)
-        let round: Vec<Use> = outer
-            .iter()
-            .cycle()
-            .skip(at + 1)
-            .take(n - 1)
-            .cloned()
-            .collect();
-        let after = round
-            .first()
-            .cloned()
-            .ok_or_else(|| SolidError::invalid_input(OP, "the edge after"))?;
-        let before = round
-            .last()
-            .cloned()
-            .ok_or_else(|| SolidError::invalid_input(OP, "the edge before"))?;
-        let (v0, v1) = (picked.start(k)?, picked.end(k)?);
-        let before_ray = (v0, before.direction(k, true)?, reach);
-        let after_ray = (v1, -after.direction(k, false)?, reach);
-        // the moved edge far enough along to meet the neighbours: a line extended both ways;
-        // a curve as its offset over its own interval, then carried on along its end tangents
-        let (first, second) = match &moved {
-            None => {
-                // the line `distance` out along the in-plane normal to the right of the run
-                let (u, out) = outward(v0, v1, normal)?;
-                let (p, q) = (v0 + out * distance, v1 + out * distance);
-                let line = Curve::from(create_line_segment(p - u * reach, q + u * reach)?);
-                let on_line = |(from, along, reach): (Point3, Vec3, f64)| -> Result<Meeting> {
-                    let (point, t) = hit(k, from, along, reach, &line, tol)?;
-                    Ok(Meeting {
-                        point,
-                        t,
-                        carried_from: None,
-                    })
-                };
-                (on_line(before_ray)?, on_line(after_ray)?)
-            }
-            Some(moved) => {
-                let run = Use {
-                    edge: picked.edge,
-                    curve: moved.copy(k)?,
-                    same: picked.same,
-                    interval: moved.natural_interval(),
-                };
-                (
-                    meet(k, before_ray, &run, false, tol)?,
-                    meet(k, after_ray, &run, true, tol)?,
-                )
-            }
-        };
-        let (w0, t0, w1, t1) = (first.point, first.t, second.point, second.t);
-        // a straight moved edge still runs the way the picked one did, its new ends in order
-        // along it (a curved one is checked by its parameters at the ends, below: its chord
-        // need not run along its start tangent, as an arc's does not)
-        if straight {
-            let run = picked.direction(k, false)?;
-            if (w1 - w0).dot(run) <= tol {
-                return Err(unsupported("the neighbours cross before the distance"));
-            }
+        // each corner, before the edge it starts: where the edge before it now ends and where
+        // the edge after it now starts; none where neither moves
+        let mut meetings: Vec<Option<[Meeting; 2]>> = Vec::new();
+        for ((before, before_moved), (after, after_moved)) in
+            run.iter().cycle().skip(n - 1).zip(&run)
+        {
+            // (a kept edge has no end of its own to read: it is drawn to the point)
+            let kept = |m: &Meeting| Meeting {
+                point: m.point,
+                t: m.t,
+                carried_from: None,
+            };
+            meetings.push(match (before_moved, after_moved) {
+                (None, None) => None,
+                (None, Some(m)) => {
+                    let ray = (after.start(k)?, before.direction(k, true)?, reach);
+                    let start = meet_kept(k, ray, m, false, tol)?;
+                    Some([kept(&start), start])
+                }
+                (Some(m), None) => {
+                    let ray = (before.end(k)?, -after.direction(k, false)?, reach);
+                    let end = meet_kept(k, ray, m, true, tol)?;
+                    let start = kept(&end);
+                    Some([end, start])
+                }
+                (Some(m0), Some(m1)) => {
+                    let v = after.start(k)?;
+                    Some(joint(k, v, m0, m1, normal, (distance, reach), tol)?)
+                }
+            });
         }
+        corners.extend(meetings.iter().flatten().flatten().map(|m| m.point));
         if let Move::Through(p) = how {
-            let at = |w: Point3| (w - p).length() <= 10.0 * tol;
-            if !(at(w0) || at(w1)) {
+            if !corners.iter().any(|w| (*w - p).length() <= 10.0 * tol) {
                 return Err(unsupported(
                     "a neighbour carried along its tangent does not meet the moved edge at the point",
                 ));
             }
         }
-        corners.push(w0);
-        corners.push(w1);
-        // the curves from the edge after the picked one round to the edge before it, then the
-        // edge before carried, the moved edge, the edge after carried
-        let carried_before = is_straight(&before.curve, tol)?;
-        let carried_after = is_straight(&after.curve, tol)?;
-        let last = round.len().saturating_sub(1);
-        if last == 0 && !carried_before {
-            // the one other edge, kept below as the edge after, carried at its far end too
-            new_outer.push(segment(v0, w0)?);
-        }
-        for (i, u) in round.iter().enumerate().skip(1) {
-            if i == last {
-                // the edge before the picked one
-                if carried_before {
-                    let mut c = segment(u.start(k)?, w0)?;
-                    c.from = Some(u.edge);
-                    new_outer.push(c);
-                } else {
-                    new_outer.push(NewCurve {
-                        from: Some(u.edge),
-                        curve: u.curve.copy(k)?,
-                        orientation: u.orientation(),
-                    });
-                    new_outer.push(segment(v0, w0)?);
+        let ends = meetings.iter().cycle().skip(1);
+        for (((u, m), start), end) in run.iter().zip(&meetings).zip(ends) {
+            let start = start.as_ref().map(|[_, start]| start);
+            let end = end.as_ref().map(|[end, _]| end);
+            match (m, start, end) {
+                (Some(m), Some(start), Some(end)) => {
+                    push_moved(k, m, start, end, tol, &mut new_outer)?
                 }
-            } else {
-                new_outer.push(NewCurve {
-                    from: Some(u.edge),
-                    curve: u.curve.copy(k)?,
-                    orientation: u.orientation(),
-                });
+                (Some(_), _, _) => {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "a moved edge without its corners",
+                    ))
+                }
+                (None, _, _) => push_kept(k, u, start, end, tol, &mut new_outer)?,
             }
-        }
-        if let Some(moved) = moved {
-            let mut c = moved;
-            let mut ivl = Extent1d::from_raw(t0.min(t1), t0.max(t1));
-            c.trim(k, &mut ivl, TrimMode::Silent)?;
-            if (t1 > t0) != picked.same {
-                return Err(unsupported(
-                    "the neighbours meet the moved edge the other way round",
-                ));
-            }
-            if let Some(end) = first.carried_from {
-                new_outer.push(segment(w0, end)?);
-            }
-            new_outer.push(NewCurve {
-                from: Some(e),
-                curve: c,
-                orientation: picked.orientation(),
-            });
-            if let Some(end) = second.carried_from {
-                new_outer.push(segment(end, w1)?);
-            }
-        } else {
-            let mut c = segment(w0, w1)?;
-            c.from = Some(e);
-            new_outer.push(c);
-        }
-        // the edge after the picked one
-        if carried_after {
-            // (alone beside the picked edge, it is lengthened at both ends)
-            let far = if last == 0 { w0 } else { after.end(k)? };
-            let mut c = segment(w1, far)?;
-            c.from = Some(after.edge);
-            new_outer.push(c);
-        } else {
-            new_outer.push(segment(w1, v1)?);
-            new_outer.push(NewCurve {
-                from: Some(after.edge),
-                curve: after.curve.copy(k)?,
-                orientation: after.orientation(),
-            });
         }
     }
 
@@ -800,6 +895,84 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         curves: all,
         tol,
     })
+}
+
+/// The moved edge `m` from `start` to `end` as curves of the new loop, with the straight edges
+/// that carry a curved one on.
+fn push_moved(
+    k: &Kernel,
+    m: &Moved,
+    start: &Meeting,
+    end: &Meeting,
+    tol: f64,
+    to: &mut Vec<NewCurve>,
+) -> Result<()> {
+    let (w0, w1) = (start.point, end.point);
+    if m.straight {
+        // it still runs the way it did, its new ends in order along it (a curved one is checked
+        // by its parameters at the ends, below: its chord need not run along its start tangent,
+        // as an arc's does not)
+        if (w1 - w0).dot(m.was.direction(k, false)?) <= tol {
+            return Err(unsupported("the neighbours cross before the distance"));
+        }
+        let mut c = segment(w0, w1)?;
+        c.from = Some(m.was.edge);
+        to.push(c);
+        return Ok(());
+    }
+    let mut curve = m.now.curve.copy(k)?;
+    let mut ivl = Extent1d::from_raw(start.t.min(end.t), start.t.max(end.t));
+    curve.trim(k, &mut ivl, TrimMode::Silent)?;
+    if (end.t > start.t) != m.was.same {
+        return Err(unsupported(
+            "the neighbours meet the moved edge the other way round",
+        ));
+    }
+    if let Some(from) = start.carried_from {
+        to.push(segment(w0, from)?);
+    }
+    to.push(NewCurve {
+        from: Some(m.was.edge),
+        curve,
+        orientation: m.was.orientation(),
+    });
+    if let Some(from) = end.carried_from {
+        to.push(segment(from, w1)?);
+    }
+    Ok(())
+}
+
+/// The kept edge `u` as curves of the new loop, carried to `start` and `end` where the edge
+/// beside it moved: a straight one lengthened, a curved one with straight edges added.
+fn push_kept(
+    k: &Kernel,
+    u: &Use,
+    start: Option<&Meeting>,
+    end: Option<&Meeting>,
+    tol: f64,
+    to: &mut Vec<NewCurve>,
+) -> Result<()> {
+    let (v0, v1) = (u.start(k)?, u.end(k)?);
+    let w0 = start.map(|m| m.point);
+    let w1 = end.map(|m| m.point);
+    if (w0.is_some() || w1.is_some()) && is_straight(&u.curve, tol)? {
+        let mut c = segment(w0.unwrap_or(v0), w1.unwrap_or(v1))?;
+        c.from = Some(u.edge);
+        to.push(c);
+        return Ok(());
+    }
+    if let Some(w0) = w0 {
+        to.push(segment(w0, v0)?);
+    }
+    to.push(NewCurve {
+        from: Some(u.edge),
+        curve: u.curve.copy(k)?,
+        orientation: u.orientation(),
+    });
+    if let Some(w1) = w1 {
+        to.push(segment(v1, w1)?);
+    }
+    Ok(())
 }
 
 /// A grown face made in a body ([`build_into`]).
@@ -1192,6 +1365,56 @@ mod tests {
             );
             assert_eq!(out.added.len(), added);
             assert_eq!(out.edges.len(), 2);
+        }
+    }
+
+    /// Edges picked together that meet at corners pointing into the face: a half disc of radius 10
+    /// standing on a 40 x 10 plate, its arc and the plate's shoulders all moved 2 out. The arc of
+    /// radius 12 and the shoulders at y = 2 cross at x = -√140 and √140, the shoulders shortened
+    /// and the plate's sides lengthened to meet them; no edge is added.
+    #[test]
+    fn an_arc_and_the_shoulders_it_stands_on_move_together() {
+        let mut k = Kernel::default();
+        let arc =
+            Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 180.0).expect("arc"));
+        let corners = [
+            [-10.0, 0.0],
+            [-20.0, 0.0],
+            [-20.0, -10.0],
+            [20.0, -10.0],
+            [20.0, 0.0],
+            [10.0, 0.0],
+        ];
+        let mut curves: Vec<Curve> = corners.windows(2).map(|w| line(w[0], w[1])).collect();
+        curves.push(arc);
+        let (b, f) = planar(&mut k, &curves);
+        let round = edge_between(&b, [-10.0, 0.0], [10.0, 0.0]);
+        let left = edge_between(&b, [-20.0, 0.0], [-10.0, 0.0]);
+        let right = edge_between(&b, [10.0, 0.0], [20.0, 0.0]);
+        let x = 140.0f64.sqrt();
+        for picked in [[round, left, right], [right, round, left]] {
+            let out = extend_trim_together(&mut k, &b, f, &picked, 2.0).expect("extended");
+            assert!(out.added.is_empty());
+            assert_eq!(out.edges.len(), 6);
+            let mut at: Vec<[f64; 2]> = Vec::new();
+            for &v in out.brep.vertex_list() {
+                let p = out.brep.vertex(v).expect("vertex").point;
+                at.push([p.x, p.y]);
+            }
+            for w in [
+                [-x, 2.0],
+                [-20.0, 2.0],
+                [-20.0, -10.0],
+                [20.0, -10.0],
+                [20.0, 2.0],
+                [x, 2.0],
+            ] {
+                assert!(
+                    at.iter()
+                        .any(|p| (p[0] - w[0]).abs() < 1e-7 && (p[1] - w[1]).abs() < 1e-7),
+                    "no corner at {w:?}: {at:?}"
+                );
+            }
         }
     }
 

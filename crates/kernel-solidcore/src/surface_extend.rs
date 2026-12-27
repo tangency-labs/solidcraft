@@ -1697,7 +1697,15 @@ fn one_face(
     let (sb, ob) = smlib_operand_ordered(body)?;
     let mut sheet = sb.tagged(0).map_err(|e| failed("tag", e))?;
     let mut notes = Vec::new();
-    for p in at {
+    // The edges of a flat face all move at once: one moved after another would carry the last
+    // one's neighbours on straight, though they are picked too. A flat face has no notes.
+    let points: Vec<[f64; 3]> = at.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let together = sheet.extend_flat_sheet(&points, reach, distance).map_err(|e| Refusal::Other(one_face_error(e, None, distance)))?;
+    let one_by_one = if together.is_some() { &[] } else { at };
+    if let Some(next) = together {
+        sheet = next;
+    }
+    for p in one_by_one {
         let extended = if keep_side_splits {
             sheet.extend_sheet_keeping_splits([p.x, p.y, p.z], reach, distance, how, measure)
         } else {
@@ -1707,7 +1715,7 @@ fn one_face(
             // too far for the surface: the kernel's reason and the longest that works, kept
             // whole for a search for a length, worded where it is said ([`Refusal::error`])
             solidcraft_smlib::Error::ExtendTooFar { largest, why } => Refusal::TooFar { at: Some(*p), distance, why, largest },
-            e => Refusal::Other(one_face_error(e, *p, distance)),
+            e => Refusal::Other(one_face_error(e, Some(*p), distance)),
         })?;
         sheet = next;
         notes.extend(note.and_then(|n| said(n, *p)));
@@ -1754,9 +1762,10 @@ fn offset_refusal(why: &solidcore_ops::Error) -> String {
     }
 }
 
-/// SMLib's refusal `e` of the edge at `p` continued `distance`, other than too far for its
-/// surface ([`one_face`]), as this command says it.
-fn one_face_error(e: solidcraft_smlib::Error, p: Vec3, distance: f64) -> KernelError {
+/// SMLib's refusal `e` of the edge at `at` (the edges together: `None`) continued `distance`,
+/// other than too far for its surface ([`one_face`]), as this command says it.
+fn one_face_error(e: solidcraft_smlib::Error, at: Option<Vec3>, distance: f64) -> KernelError {
+    let edge = at.map_or_else(|| "the edges".to_string(), |at| format!("the edge at {at}"));
     match e {
         solidcraft_smlib::Error::Unsupported => KernelError::Invalid("not supported yet: extending this edge".into()),
         // solidcore-ops' reason for a sheet it cannot extend yet (a trimmed edge whose trim
@@ -1765,17 +1774,17 @@ fn one_face_error(e: solidcraft_smlib::Error, p: Vec3, distance: f64) -> KernelE
         solidcraft_smlib::Error::NotExact => KernelError::Invalid(format!(
             "the surface cannot be extended exactly {distance} mm there: the extension would run past a pole of its surface, wrap round it, or not reach that length"
         )),
-        solidcraft_smlib::Error::NoMatch { .. } => KernelError::Invalid(format!("no edge at {p}")),
+        solidcraft_smlib::Error::NoMatch { .. } => {
+            KernelError::Invalid(at.map_or_else(|| "no edge at a picked point".into(), |at| format!("no edge at {at}")))
+        }
         solidcraft_smlib::Error::NoEffect => KernelError::Invalid(format!(
             "the extension distance {distance} mm is too short to move the edge: within the body's tolerance or below what the surface's side can carry"
         )),
         // the kernel's refusal of this edge at this distance, in its words (the surface is
         // singular there; an offset that folds or leaves the surface is too far, typed)
-        solidcraft_smlib::Error::Rejected { reason, .. } => {
-            KernelError::Invalid(format!("the edge at {p} cannot be extended {distance} mm: {reason}"))
-        }
+        solidcraft_smlib::Error::Rejected { reason, .. } => KernelError::Invalid(format!("{edge} cannot be extended {distance} mm: {reason}")),
         solidcraft_smlib::Error::Argument => {
-            KernelError::Invalid(format!("the edge at {p} cannot be extended: it is not an edge of its face's outer boundary"))
+            KernelError::Invalid(format!("{edge} cannot be extended: it is not an edge of its face's outer boundary"))
         }
         e => failed("extend", e),
     }
@@ -3861,6 +3870,74 @@ mod tests {
             assert!(rel(area(&up), 150.0) < 1e-9, "{what}: {}", area(&up));
             assert!(up.split_lines().is_none(), "{what}: {:?}", up.split_lines());
             assert!(!up.regularization_protected, "{what}");
+        }
+    }
+
+    /// A round picked with the straight sides it runs smoothly into moves with them (#42126): it
+    /// stays smooth, about the same centre, in whatever order the edges are picked and named how
+    /// often. So does a slot's whole outline. Areas by hand.
+    #[test]
+    fn a_rounded_corner_extends_with_the_sides_beside_it() {
+        let (p, line) = (Vec2::new, |a, b| Seg2::Line { a, b });
+        let arc = |center, radius, start, sweep| Seg2::Arc { center, radius, start, sweep };
+        let sheet = |segs, holes| patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes }).unwrap();
+        // 40 x 20 with the corner at (40, 20) rounded at radius 10
+        let rounded = sheet(
+            vec![
+                line(p(0.0, 0.0), p(40.0, 0.0)),
+                line(p(40.0, 0.0), p(40.0, 10.0)),
+                arc(p(30.0, 10.0), 10.0, 0.0, FRAC_PI_2),
+                line(p(30.0, 20.0), p(0.0, 20.0)),
+                line(p(0.0, 20.0), p(0.0, 0.0)),
+            ],
+            vec![],
+        );
+        let (round, top, right) = (Vec3::new(30.0 + 5.0 * SQRT_2, 10.0 + 5.0 * SQRT_2, 0.0), Vec3::new(15.0, 20.0, 0.0), Vec3::new(40.0, 5.0, 0.0));
+        // the top's strip 30 x 2, the right's 10 x 2, and the round's quarter ring from 10 to 12
+        let want = 800.0 - 100.0 + 25.0 * PI + 80.0 + FRAC_PI_4 * 44.0;
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+            for picks in [&[round, top, right][..], &[top, round, right], &[right, top, round], &[round, top, round, right]] {
+                let out = extend_surface(&rounded, picks, &ExtendOptions { mode, ..natural(2.0) }).unwrap();
+                assert!(rel(area(&out), want) < 1e-9, "{mode:?} {picks:?}: {} vs {want}", area(&out));
+                assert_eq!(edges(&out), 5, "{mode:?} {picks:?}");
+                let at = Vec3::new(30.0 + 6.0 * SQRT_2, 10.0 + 6.0 * SQRT_2, 0.0);
+                let (off, moved) = nearest_rim_edge(out.record(), at, 1e-6).unwrap();
+                let circle = crate::edge_circle(&out, moved).unwrap();
+                assert!(off < 1e-9 && circle.center.dist(Vec3::new(30.0, 10.0, 0.0)) < 1e-9 && (circle.radius - 12.0).abs() < 1e-9);
+            }
+        }
+        // a slot 30 long and 10 wide round a hole, all its outline by 3
+        let slot = sheet(
+            vec![
+                line(p(0.0, -5.0), p(30.0, -5.0)),
+                arc(p(30.0, 0.0), 5.0, -FRAC_PI_2, PI),
+                line(p(30.0, 5.0), p(0.0, 5.0)),
+                arc(p(0.0, 0.0), 5.0, FRAC_PI_2, PI),
+            ],
+            vec![Loop2::circle(p(10.0, 0.0), 2.0)],
+        );
+        let ends = [Vec3::new(35.0, 0.0, 0.0), Vec3::new(15.0, 5.0, 0.0), Vec3::new(-5.0, 0.0, 0.0), Vec3::new(15.0, -5.0, 0.0)];
+        let out = extend_surface(&slot, &ends, &natural(3.0)).unwrap();
+        assert!(rel(area(&out), 30.0 * 16.0 + PI * 60.0) < 1e-9, "{}", area(&out));
+        assert_eq!(edges(&out), 5);
+    }
+
+    /// Picked edges that meet at a sharp corner move together too, a curved one as a straight one
+    /// (#42126): a half disc extended at its arc and its chord by 2 is half a disc of radius 12
+    /// on a strip 24 x 2, whichever is picked first.
+    #[test]
+    fn an_arc_and_its_chord_extend_alike_in_either_order() {
+        let outer = Loop2 {
+            segs: vec![
+                Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: PI },
+                Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+            ],
+        };
+        let half = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+        let (arc, chord) = (Vec3::new(0.0, 10.0, 0.0), Vec3::ZERO);
+        for picks in [[arc, chord], [chord, arc]] {
+            let out = extend_surface(&half, &picks, &natural(2.0)).unwrap();
+            assert!(rel(area(&out), 72.0 * PI + 48.0) < 1e-9, "{picks:?}: {}", area(&out));
         }
     }
 

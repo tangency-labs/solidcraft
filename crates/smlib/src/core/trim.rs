@@ -147,6 +147,21 @@ pub(crate) fn extend_sheet_keeping_splits(
     extend_sheet_inner(sheet, point, tol, distance, how, measure, true)
 }
 
+/// The sheet `sheet`, of one flat face, continued `distance` past its edges nearest `points`
+/// (within `tol`) all at once ([`solidcore_ops::extend::extend_flat_sheet`]), each picked as
+/// [`extend_sheet_measured`] picks its one. `None` for any other sheet and for fewer than two
+/// edges.
+pub(crate) fn extend_flat_sheet(sheet: &Body, points: &[[f64; 3]], tol: f64, distance: f64) -> Result<Option<Body>> {
+    const CALL: &str = "smlib_extend_flat_sheet";
+    if !points.iter().flatten().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) || !distance.is_finite() || !(distance > 0.0) {
+        return Err(Error::Argument);
+    }
+    let order = sheet.own_order();
+    let candidates = candidates(CALL, sheet, &order, extend_error)?;
+    let edges = nearest_edges(CALL, sheet, &order, &candidates, points, tol, extend_error)?;
+    ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_flat_sheet(sheet, &order, &edges, distance))
+}
+
 fn extend_sheet_inner(
     sheet: &Body,
     point: [f64; 3],
@@ -231,7 +246,7 @@ pub(crate) fn extend_distances_at_corners(sheet: &Body, points: &[[f64; 3]], tol
     }
     let order = sheet.own_order();
     let all: Vec<usize> = (0..order.edges.len()).collect();
-    let edges = nearest_edges(CALL, sheet, &order, &all, points, tol)?;
+    let edges = nearest_edges(CALL, sheet, &order, &all, points, tol, corner_error)?;
     let how = match how {
         Continuation::Natural => solidcore_ops::extend::Continuation::Natural,
         Continuation::Tangent => solidcore_ops::extend::Continuation::Tangent,
@@ -250,10 +265,11 @@ fn nearest_edges(
     candidates: &[usize],
     points: &[[f64; 3]],
     tol: f64,
+    worded: Worded,
 ) -> Result<Vec<usize>> {
     let mut edges = Vec::new();
     for (i, point) in points.iter().enumerate() {
-        edges.push(nearest_edge(call, sheet, order, candidates, *point, tol, corner_error)?.ok_or(Error::NoMatch { point: i })?);
+        edges.push(nearest_edge(call, sheet, order, candidates, *point, tol, worded)?.ok_or(Error::NoMatch { point: i })?);
     }
     Ok(edges)
 }
@@ -267,7 +283,7 @@ pub(crate) fn extend_room_to_a_turn(sheet: &Body, points: &[[f64; 3]], tol: f64)
     }
     let order = sheet.own_order();
     let candidates = candidates(CALL, sheet, &order, corner_error)?;
-    let edges = nearest_edges(CALL, sheet, &order, &candidates, points, tol)?;
+    let edges = nearest_edges(CALL, sheet, &order, &candidates, points, tol, corner_error)?;
     ops_as(CALL, &[("sheet", sheet)], corner_error, || solidcore_ops::extend::extend_room_to_a_turn(sheet, &order, &edges))
 }
 

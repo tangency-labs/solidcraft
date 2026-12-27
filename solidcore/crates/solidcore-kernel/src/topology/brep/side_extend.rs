@@ -313,7 +313,7 @@ pub fn extended_side(
     let mut grown_legs = Vec::new();
     for &(t, _, leg, le) in &legs {
         let q = grown_surf.evaluate_point(k, corner(&new_dom, s, t))?;
-        grown_legs.push((leg, grown(k, b, leg, le, Move::Through(q))?));
+        grown_legs.push((leg, grown(k, b, leg, &[le], Move::Through(q))?));
     }
 
     // the new body: the curved face, then the planes

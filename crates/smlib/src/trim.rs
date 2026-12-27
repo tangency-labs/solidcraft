@@ -157,6 +157,25 @@ impl Brep {
         self.extend_sheet_impl(point, tolerance, distance, how, measure, true)
     }
 
+    /// A sheet of one flat face continued `distance` past its edges nearest `points` (each within
+    /// `tolerance`) all at once, so edges that run smoothly into each other still do, whatever the
+    /// order of the points. `None` for any other sheet and for fewer than two edges: extended one
+    /// after another by [`Brep::extend_sheet`], whose refusals these are.
+    pub fn extend_flat_sheet(&self, points: &[[f64; 3]], tolerance: f64, distance: f64) -> Result<Option<Brep>> {
+        let r = match core::trim::extend_flat_sheet(self.core(), points, tolerance, distance) {
+            Ok(None) => return Ok(None),
+            Ok(Some(b)) => Ok(Brep::made_core(b)),
+            Err(e) => Err(e),
+        };
+        trace::made(
+            "extend_flat_sheet",
+            &[self],
+            &r,
+            || json!({"edges": trace::picks(self, trace::PickKind::NearestEdge, points, tolerance), "distance": distance}),
+        );
+        r.map(Some)
+    }
+
     fn extend_sheet_impl(
         &self,
         point: [f64; 3],

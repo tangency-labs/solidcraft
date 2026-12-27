@@ -21,7 +21,7 @@
 //! other such face (one with holes, or trimmed within its plane), or one whose widening is
 //! refused (but for a distance below the side's resolution, which no route extends), is
 //! extended by growing its trim within the surface instead, as the kernel's
-//! [`extend_trim`] makes it: the edge moved outward by the distance, its neighbours carried
+//! [`extend_trim_together`] makes it: the edge moved outward by the distance, its neighbours carried
 //! along their tangents to meet it, its holes kept; every continuation is the plane itself.
 //!
 //! A curved face that is its surface's whole box, the edge all of one side of it, grows its
@@ -71,7 +71,7 @@ use solidcore::topology::brep::trim_extend::corner::corner_distances;
 use solidcore::topology::brep::trim_extend::curved::{
     extend_trim_on_surface, extend_trim_past_the_sides_told,
 };
-use solidcore::topology::brep::trim_extend::extend_trim;
+use solidcore::topology::brep::trim_extend::extend_trim_together;
 use solidcore::topology::brep::trim_extend::turn::room_to_a_turn;
 /// The room a sheet's edges have round their cylinder ([`extend_room_to_a_turn`]).
 pub use solidcore::topology::brep::trim_extend::turn::TurnRoom;
@@ -79,6 +79,8 @@ use solidcore::topology::face::{p1 as face_p1, p2 as face_p2, p4 as face_p4};
 use solidcore::topology::{Brep, EdgeId, FaceId};
 use solidcore::{EntityRef, SolidError};
 use solidcore_convert::brep::Order;
+
+use std::collections::BTreeSet;
 
 use crate::body::{copy_attributes, finish, upward, Body, Expect};
 use crate::error::status;
@@ -380,7 +382,7 @@ fn extension(
 ///   its surface as a trimmed one does (below), every point of the new edge the distance from
 ///   the old, or where that cannot be built its surface as before ([`extend_sheet_measured`]). A
 ///   face on a surface that goes on past its trims (a plane) that is not its surface's whole box,
-///   or has holes, is extended by growing its trim ([`extend_trim`]: the edge, on its outer loop,
+///   or has holes, is extended by growing its trim ([`extend_trim_together`]: the edge, on its outer loop,
 ///   moved `distance` outward, its neighbours carried along their tangents), the same for every
 ///   `how`; so is a whole one whose surface's widening is refused. A curved face that is not its
 ///   surface's whole box, has holes, or whose edge is not all of one side of the box (a trimmed
@@ -408,7 +410,7 @@ fn extension(
 ///   into one, an edge between two faces, a side whose collapse is undecided, a surface with no
 ///   exact extension; on a curved face trimmed within its surface, the trim refused
 ///   ([`extend_trim_on_surface`]: an outer loop of fewer than three edges, a neighbour that never
-///   meets the moved edge, neighbours meeting it the wrong way round); on a plane, the trim refused ([`extend_trim`]: a neighbour that never meets the
+///   meets the moved edge, neighbours meeting it the wrong way round); on a plane, the trim refused ([`extend_trim_together`]: a neighbour that never meets the
 ///   moved edge, neighbours that cross, a moved edge crossing the others); across a curved face
 ///   and the planes beside it, the sheet not that ([`extended_side`]'s refusals: a plane's edge
 ///   that does not run on into a curved face, faces beyond the curved face and the planes beside
@@ -456,6 +458,48 @@ pub fn extend_sheet_measured(
     measure: Measure,
 ) -> Result<(Body, Option<ExtendNote>)> {
     extend_sheet_with_splits(sheet, order, edge, distance, how, measure, false)
+}
+
+/// A sheet of one flat face continued `distance` past several of its outer edges at once
+/// ([`extend_trim_together`]): the edges `edges` (named twice, taken once) all move together, so
+/// two that run smoothly into each other still do, in whatever order they are named, and every
+/// continuation is the same. `None` for any other sheet and for fewer than two edges: extended
+/// one after another by [`extend_sheet`].
+///
+/// # Errors
+/// Those of [`extend_sheet`] on a flat face; [`Error::NoEffect`] for a distance within the body's
+/// tolerance.
+pub fn extend_flat_sheet(
+    sheet: &Body,
+    order: &Order,
+    edges: &[usize],
+    distance: f64,
+) -> Result<Option<Body>> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(Error::Argument);
+    }
+    let picked = edges
+        .iter()
+        .map(|&e| order.edges.get(e).copied().ok_or(Error::Argument))
+        .collect::<Result<BTreeSet<EdgeId>>>()?;
+    if picked.len() < 2 {
+        return Ok(None);
+    }
+    let picked: Vec<EdgeId> = picked.into_iter().collect();
+    read_body("extend_flat_sheet", sheet, |k, b| {
+        let faces = brep_p1::faces(b, None)?;
+        let [f] = faces.as_slice() else {
+            return Ok(Ok(None));
+        };
+        if !face_p2::surface(b, *f)?.is_some_and(Surface::reaches_past_trims) {
+            return Ok(Ok(None));
+        }
+        if distance <= b.tolerance() {
+            return Ok(Err(Error::NoEffect));
+        }
+        Ok(trim_grown(k, b, *f, &picked, distance)?.map(Some))
+    })
+    .and_then(|r| r.map(|b| b.map(Body::new)))
 }
 
 /// [`extend_sheet_measured`] preserving interior split vertices along ungrown sides of a
@@ -609,7 +653,7 @@ fn one_face(
             return Ok(r.map(plain));
         }
     }
-    Ok(trim_grown(k, b, f, picked, distance)?.map(plain))
+    Ok(trim_grown(k, b, f, &[picked], distance)?.map(plain))
 }
 
 /// [`one_face`] on a curved face that is its surface's whole box, side `grow` of which the
@@ -669,20 +713,21 @@ fn all_along(
     .map(|r| (r, note)))
 }
 
-/// [`one_face`] on a plane face by its trim ([`extend_trim`]): the edge, on its outer loop,
-/// moved `distance` outward, its neighbours carried along their tangents.
+/// [`one_face`] on a plane face by its trim ([`extend_trim_together`]): the edges, on its outer
+/// loop, moved `distance` outward, their neighbours carried along their tangents.
 fn trim_grown(
     k: &mut Kernel,
     b: &Brep,
     f: FaceId,
-    picked: EdgeId,
+    picked: &[EdgeId],
     distance: f64,
 ) -> solidcore::Result<Result<Brep>> {
-    // the trim grows past an edge of its outer loop, not of a hole
-    if !face_p4::edges(b, f, None, true, None)?.contains(&picked) {
+    // the trim grows past edges of its outer loop, not of a hole
+    let outer = face_p4::edges(b, f, None, true, None)?;
+    if !picked.iter().all(|e| outer.contains(e)) {
         return Ok(Err(Error::Argument));
     }
-    let made = match extend_trim(k, b, f, picked, distance) {
+    let made = match extend_trim_together(k, b, f, picked, distance) {
         Ok(made) => made,
         Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
         Err(SolidError::NotConverged { .. }) => {
@@ -1071,7 +1116,7 @@ pub fn past_corner_ordered(
 /// [`extend_sheet_measured`]'s route for it at [`Measure::AtMiddle`], and the caller sews them.
 ///
 /// Ops tells the kernel which faces grow their trim within their surfaces (the faces
-/// [`extend_sheet`] routes to [`extend_trim`] or [`extend_trim_on_surface`]): only
+/// [`extend_sheet`] routes to [`extend_trim_together`] or [`extend_trim_on_surface`]): only
 /// corners with such a face are solved; a corner of faces that grow their surfaces past a side of
 /// their boxes keeps `distance` on both, as they meet today. It computes nothing.
 ///
@@ -1081,7 +1126,7 @@ pub fn past_corner_ordered(
 /// - [`Error::Unsupported`] (with what): an edge between two faces; the kernel's refusals (a face
 ///   with another picked edge that must move on to meet a corner, a face that would move more than four times the distance to meet a corner, faces that carry their
 ///   shared side along different curves, corners that do not settle) and those of each face's
-///   grown trim ([`extend_trim`], [`extend_trim_on_surface`]);
+///   grown trim ([`extend_trim_together`], [`extend_trim_on_surface`]);
 /// - [`Error::NotExact`]: an offset or a corner not met to the kernel's stop;
 /// - the kernel's errors.
 pub fn extend_distances_at_corners(
