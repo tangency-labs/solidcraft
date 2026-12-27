@@ -1049,8 +1049,7 @@ fn make_face_transfer_attempt_with_state(
             transfer.install(b, new_face)?;
         }
         transfer.surface_mut(b)?.set_owner(Some(owner));
-        b.geometry_owner_keys
-            .insert(EntityRef::Face(new_face), owner);
+        b.set_geometry_owner_key(EntityRef::Face(new_face), Some(owner));
         b.sync_face_surface_tolerance(new_face)?;
         Ok(())
     })();
@@ -1060,7 +1059,7 @@ fn make_face_transfer_attempt_with_state(
             // result canonical without changing its status or construction order.
             let owner = this_face(face);
             transfer.surface_mut(b)?.set_owner(Some(owner));
-            b.geometry_owner_keys.insert(EntityRef::Face(face), owner);
+            b.set_geometry_owner_key(EntityRef::Face(face), Some(owner));
             b.sync_face_surface_tolerance(face)?;
         }
     }
