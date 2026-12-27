@@ -1428,22 +1428,6 @@ fn selection_indices_in(
                     }
                     indices.push(unique_profile(ss, &ss.sketch.offset_boundary(id)?)?);
                 } else {
-                    // Every curve of the loop deleted (a hole taken out of the sketch): leave the
-                    // loop out and say so; the other loops still build.
-                    if let Some(notes) = notes.as_deref_mut()
-                        && loop_is_gone(&ss.sketch, curves)
-                        && solidcraft_sketch::profile_by_curves(&ss.profiles, curves).is_err()
-                    {
-                        let distinct = solidcraft_sketch::distinct_curves(curves);
-                        // The interface reads this wording back to translate it (`profile_fallback_parts`).
-                        notes.push(format!(
-                            "no profile of {} is bounded by exactly {} any more (each of those curves deleted or made construction); leaving it out of the feature",
-                            ss.name,
-                            quoted(&distinct)
-                        ));
-                        recovery.gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
-                        continue;
-                    }
                     // A saved walk can name both pieces at a touch even when its set of
                     // curves names just one (#40159). Check it before discarding repeats.
                     let repeated = curves.iter().collect::<BTreeSet<_>>().len() != curves.len();
@@ -1460,6 +1444,44 @@ fn selection_indices_in(
                         continue;
                     }
                     let saved = saved_sides(loops, sides, k);
+                    // An outline drawn twice, a hair apart (#38512): its area is bounded by the first
+                    // drawing now, where the saved loop changed between the two at each crossing.
+                    // Only while a feature is evaluated: a command's pick stays exact.
+                    if notes.is_some()
+                        && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
+                        && (saved.is_none() || is_analytic_loop(&ss.sketch, curves))
+                        && let Some(pick) = solidcraft_sketch::pick_drawn_twice(&ss.profiles, curves)
+                    {
+                        let mut add = |index: usize| {
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                        };
+                        match pick {
+                            solidcraft_sketch::DrawnTwicePick::Profile(index) => add(index),
+                            solidcraft_sketch::DrawnTwicePick::Divided(parts) => parts.into_iter().for_each(add),
+                            solidcraft_sketch::DrawnTwicePick::Crumb => {
+                                recovery.gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
+                            }
+                        }
+                        continue;
+                    }
+                    // Every curve of the loop deleted (a hole taken out of the sketch): leave the
+                    // loop out and say so; the other loops still build.
+                    if let Some(notes) = notes.as_deref_mut()
+                        && loop_is_gone(&ss.sketch, curves)
+                        && solidcraft_sketch::profile_by_curves(&ss.profiles, curves).is_err()
+                    {
+                        let distinct = solidcraft_sketch::distinct_curves(curves);
+                        // The interface reads this wording back to translate it (`profile_fallback_parts`).
+                        notes.push(format!(
+                            "no profile of {} is bounded by exactly {} any more (each of those curves deleted or made construction); leaving it out of the feature",
+                            ss.name,
+                            quoted(&distinct)
+                        ));
+                        recovery.gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
+                        continue;
+                    }
                     // Repeated saved IDs of free curves identify exact graph spans. Their
                     // multiplicity must not silently turn into a whole-source certificate on
                     // resize. Lines, arcs and circles are exempt: how many pieces such a curve is

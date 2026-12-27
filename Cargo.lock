@@ -7304,6 +7304,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-properties",
  "web-time",
+ "winapi-util",
  "zip",
 ]
 
@@ -7375,6 +7376,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "solidcore",
  "solidcore-nurbs",
  "solidcore-ops",
  "solidcore-par",
