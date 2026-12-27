@@ -30284,6 +30284,9 @@ fn pattern_mats_in_parent<'a>(doc: &Document, feature_component: u64, src_parent
 /// Surviving copies keep their occurrence ids. Chained component patterns (`features: [...]`)
 /// place copies of all active occurrences belonging to their referenced pattern features.
 ///
+/// Copies whose original is gone stay where they stand (#41887), as do the copies a chained pattern
+/// made of them: a pattern never copies its own copies.
+///
 /// A pattern whose placements cannot be worked out keeps the copies it has, as does one that
 /// copies it, and the others are still placed: the failed patterns are returned, each with its
 /// reason. An error is a design past its limits; `doc` is then partly placed, to be dropped.
@@ -30303,6 +30306,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         pattern: crate::PatternKind,
         feature_component: u64,
     }
+    let owners = doc.pattern_copy_owners();
     // Snapshot each component Pattern (direct and chained) in timeline order before mutating
     // the document. The placement tree excludes the stored copies of suppressed and rolled-back
     // patterns.
@@ -30335,6 +30339,14 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
     // The failed patterns, and the ones that copy them.
     let mut kept = std::collections::HashSet::new();
     for PlanEntry { feature_id, inactive, kind, pattern, feature_component } in plans {
+        // For each listed component, whether it has no placement left to copy. Read here, as an
+        // earlier pattern placed again can have removed the copy this one was copied from.
+        let lost = doc.feature(feature_id).map(|f| doc.pattern_seeds_lost(f, &owners)).unwrap_or_default();
+        // A pattern that copies one with no placement left to copy keeps its copies too, also while
+        // that one is suppressed or rolled back.
+        if lost.contains(&true) {
+            kept.insert(feature_id);
+        }
         if inactive {
             continue;
         }
@@ -30347,7 +30359,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         let seed = match &kind {
             // The first component still placed: one no longer placed is dropped below.
             ComponentPatternPlan::Direct { components, seeds } => (0..components.len())
-                .find(|l| doc.pattern_seed_at(components, seeds, *l).is_some())
+                .find(|l| lost.get(*l) != Some(&true) && doc.pattern_seed_at(components, seeds, *l).is_some())
                 .and_then(|l| occurrence_origin(doc, feature_component, components, seeds, l)),
             ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, feature_component, features),
         };
@@ -30363,6 +30375,16 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
             Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
             _ => Vec::new(),
         };
+        if lost.contains(&true) {
+            if previous.is_empty() {
+                failed.push((FeatureId(feature_id), DocError::Invalid("only copies made by a pattern are left to copy".into())));
+            }
+            // The copies are stored in blocks of one length for each component, so the other
+            // components are placed only while their number of copies stays.
+            if !lost.contains(&false) || mats.len().saturating_mul(lost.len()) != previous.len() {
+                continue;
+            }
+        }
         // New copies are placed through one batch, gathered at the first: placing each with
         // `add_occurrence` looked through the whole design, so the first placing of a pattern of
         // many copies took minutes. A copy kept from before may move to another parent, which the
@@ -30409,6 +30431,11 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 for (ci, &component) in components.iter().enumerate() {
                     let start = ci.saturating_mul(old_per);
                     let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
+                    if lost.get(ci) == Some(&true) {
+                        placed.push(component);
+                        made.extend(block.iter().copied());
+                        continue;
+                    }
                     // A component no longer placed (its seed deleted in a design saved before
                     // that took its pattern with it) has nothing to copy: its copies go, and the
                     // design's other patterns are still placed. A component listed twice copies
@@ -30528,6 +30555,10 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
     }
     Ok(failed)
 }
+
+/// Said of a Pattern of components that has no placement left to copy.
+const LOST_PATTERN_SEED: &str = "the placement this pattern copied is gone, so its copies stay where they are and do not follow its count and \
+     spacing: edit it and pick a placement that is not a pattern's copy, or delete it with its copies";
 
 /// [`Document::add_occurrence`] for a component pattern's new copy, through `batch`, gathered
 /// from the design for the first copy placed through it.
@@ -41397,6 +41428,10 @@ fn eval_feature_kind(
             if is_comp_pattern {
                 if *join {
                     return Err(DocError::Invalid("`join` joins bodies: a pattern of components places occurrences, which are not joined".into()));
+                }
+                if doc.pattern_seeds_lost(f, &doc.pattern_copy_owners()).contains(&true) {
+                    append_warning(warning, LOST_PATTERN_SEED.into());
+                    return Ok(());
                 }
                 let _ = own_copies(doc, vals, st, f)?;
                 return Ok(());

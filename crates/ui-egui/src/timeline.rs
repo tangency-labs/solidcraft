@@ -918,15 +918,10 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // in every language (#8301).
     let suppress = if feature.suppressed { tr!("timeline.unsuppress_features") } else { tr!("timeline.suppress_features") };
     let targets = menu_targets(app, id);
-    let parent = crate::timeline_folders::group_parent(&doc.timeline_groups, &targets);
     v.push(rule.one(Item::action("ui.rename", "Rename", "rename").with(json!({ "feature": id, "dialog": true }))));
     v.extend(crate::context_menu::feature_color_item(app, feature, &rule));
-    // A new folder of the selected features, or of this one when it isn't selected.
-    v.push(
-        Item::action("ui.groupFeatures", "Group Features", "feature_group")
-            .with(json!({ "features": targets, "parent": parent }))
-            .off_because(app.session.group_refusal(&targets, parent)),
-    );
+    // The folders, for the selected features, or for this one when it isn't selected.
+    v.extend(crate::timeline_folders::menu_items(app, &targets, &[]));
     // On several selected features the entry for them all takes this one's place. With the
     // rule off it is an extra entry, and this one still acts on this feature alone.
     if !rule.many {
@@ -4736,7 +4731,7 @@ mod tests {
             assert_eq!(row(&h, label), Some((false, Some(SELECT_ONE.to_string()))), "{label}");
         }
         assert_eq!(row(&h, "Suppress Feature"), None);
-        for label in ["Suppress 2 Selected Features", "Copy", "Add to New Folder", "Delete 2 Selected Features"] {
+        for label in ["Suppress 2 Selected Features", "Copy", "New Folder", "Delete 2 Selected Features"] {
             assert_eq!(row(&h, label).map(|(enabled, _)| enabled), Some(true), "{label}");
         }
         h.step(&json!({"widget": "Roll Back Here"})).unwrap();
@@ -5118,7 +5113,7 @@ mod tests {
             .map(|(_, n)| n.is_disabled())
     }
 
-    /// Group Features in a feature's menu folds the selected features, or the one right-clicked
+    /// New Folder in a feature's menu folds the selected features, or the one right-clicked
     /// when it isn't selected, into one folded chip whose name is typed next, in one undo step.
     /// Features apart in the history can't be grouped: the item is shown off.
     #[test]
@@ -5128,7 +5123,7 @@ mod tests {
         h.step(&json!({"click": {"handle": "timeline:A"}})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:C"}, "ctrl": true})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:C"}, "button": "right"})).unwrap();
-        assert_eq!(disabled(&h, "Group Features"), Some(true), "A and C are apart");
+        assert_eq!(disabled(&h, "New Folder"), Some(true), "A and C are apart");
         // The control channel's report of the menu says why too.
         let group_item = |h: &mut Harness| {
             let menu = h.call("ui.menu", json!({}))["result"].clone();
@@ -5137,16 +5132,16 @@ mod tests {
         let item = group_item(&mut h);
         assert_eq!(item["enabled"], false, "{item}");
         assert!(item["tip"].as_str().is_some_and(|t| !t.is_empty()), "{item}");
-        h.step(&json!({"widget": "Group Features"})).unwrap();
+        h.step(&json!({"widget": "New Folder"})).unwrap();
         assert!(h.app.session.doc.timeline_groups.is_empty());
         h.step(&json!({"key": "Escape"})).unwrap();
 
         // One feature: the one right-clicked, not the selection.
         h.step(&json!({"click": {"handle": "timeline:E"}, "button": "right"})).unwrap();
-        assert_eq!(disabled(&h, "Group Features"), Some(false));
+        assert_eq!(disabled(&h, "New Folder"), Some(false));
         assert!(group_item(&mut h)["tip"].is_null(), "on, it gives no reason");
         let undo = h.app.session.undo.len();
-        h.step(&json!({"widget": "Group Features"})).unwrap();
+        h.step(&json!({"widget": "New Folder"})).unwrap();
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
         assert!(
             matches!(h.app.menu.rename.as_ref().map(|r| &r.what), Some(crate::context_menu::RenameWhat::TimelineGroup(_))),
@@ -5161,7 +5156,7 @@ mod tests {
         h.step(&json!({"click": {"handle": "timeline:C"}})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:D"}, "ctrl": true})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:D"}, "button": "right"})).unwrap();
-        h.step(&json!({"widget": "Group Features"})).unwrap();
+        h.step(&json!({"widget": "New Folder"})).unwrap();
         h.step(&json!({"text": "Pair"})).unwrap();
         h.step(&json!({"key": "Enter"})).unwrap();
         assert!(folder_names(&h, &[("Solo", &["E"]), ("Pair", &["C", "D"])]), "{:?}", folders(&h));
