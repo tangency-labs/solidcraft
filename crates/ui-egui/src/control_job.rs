@@ -186,6 +186,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "plugin.check",
     "inspect.measure",
     "document.inspect",
+    // The kernel's check of every body, then every edge against the faces it lies near.
+    "inspect.check_body",
     "inspect.clearance",
     "inspect.free_occurrences",
     "inspect.holes",
@@ -435,6 +437,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "model.faces"
             | "model.select"
             | "inspect.measure"
+            | "inspect.check_body"
             | "inspect.machinability"
             | "inspect.center_of_mass"
             | "assembly.mass_properties"

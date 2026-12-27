@@ -102,9 +102,12 @@ same-file = { workspace = true }
 # MIT-licensed process lookup, safe API.
 sysinfo = { workspace = true }
 
-# The free space of a folder's disk (src/disk_space.rs).
 [target.'cfg(windows)'.dependencies]
+# The free space of a folder's disk (src/disk_space.rs).
 sysinfo = { workspace = true, features = ["disk"] }
+# How many names a backup has before it is written in place (src/safe_write.rs), safe API; already
+# in the tree through same-file.
+winapi-util = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 trash = { workspace = true }
