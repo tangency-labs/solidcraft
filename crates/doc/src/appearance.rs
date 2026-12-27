@@ -1011,7 +1011,9 @@ pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
         return exact;
     }
     let rounding = 1e-9 * (b.body.size() + p.length());
-    on_triangles().filter(|&(d, _)| d <= rounding).map(|(d, face)| (d.max(tolerance), face)).or(exact)
+    // How far: as the exact faces say where one holds the point, else no less than the tolerance.
+    let held = exact.map(|(d, _)| d).filter(|&d| d <= tolerance);
+    on_triangles().filter(|&(d, _)| d <= rounding).map(|(d, face)| (held.unwrap_or(d.max(tolerance)), face)).or(exact)
 }
 
 /// How far from a face of `b` a picked point may lie and still pick it (`face_index_at`).
