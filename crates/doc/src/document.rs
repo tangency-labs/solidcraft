@@ -4799,6 +4799,11 @@ pub enum FeatureKind {
         tolerance: Expr,
         #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
         continuity: NetContinuity,
+        /// Each rebuilt face keeps its u, v, and sense. Every new rebuild does; one saved
+        /// without it hands a sheet's backward face back with u and v swapped and its sense
+        /// turned, which the steps saved after it were made on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keeps_directions: bool,
     },
     /// The faces at `faces` of `body` put on their exact NURBS forms (`surface.convert_to_nurbs`):
     /// a plane, cylinder, cone, sphere or torus face becomes a face on the B-spline surface it is
@@ -4835,6 +4840,10 @@ pub enum FeatureKind {
         /// Without it an analytic face is refused, never converted behind the user's back.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         freeform: bool,
+        /// The edited face keeps its u, v, and sense, as in
+        /// [`FeatureKind::SurfaceRebuild`]'s `keeps_directions`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keeps_directions: bool,
         /// The moves given as expressions, worked out again on every evaluation and added to
         /// `field`, which holds the moves given as numbers.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5086,6 +5095,11 @@ pub enum FeatureKind {
         /// (`format/pending/mesh-replace-source.rs`). Off in designs from before it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_mesh: bool,
+        /// Name the faces of a reduced or repaired mesh with a digest of what it was made from too
+        /// (`format/pending/converted-mesh-inputs.rs`). Off in designs from before it, whose names
+        /// have none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        named_by_inputs: bool,
         /// Parts of the mesh that run through each other keep their own faces instead of being
         /// united: the conversion of designs from before format 101, whose features name those
         /// faces (`format/pending/mesh-convert-parts-apart.rs`). Never set on a new conversion.
@@ -8489,17 +8503,68 @@ pub fn is_counted_body_name(name: &str) -> bool {
     name.strip_prefix("Body").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<usize>().is_ok())
 }
 
-const MAX_BODY_NAME_LOG: usize = 400;
+const MAX_NAME_LOG: usize = 400;
 
-static NEXT_BODY_NAME_LOG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NEXT_NAME_LOG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Per-document log of simultaneous body renames (`Arc`-shared across unmodified clones, capped at
-/// [`MAX_BODY_NAME_LOG`] entries) so history steps and background copies compose renames without
-/// relying on document pointer addresses.
+/// Per-document log of simultaneous renames, of bodies or of parameters (`Arc`-shared across
+/// unmodified clones, capped at [`MAX_NAME_LOG`] entries) so history steps and background copies
+/// compose renames without relying on document pointer addresses.
 #[derive(Clone, Debug, Default)]
-pub struct BodyNameLog {
+pub struct NameLog {
     entries: std::sync::Arc<Vec<(u64, std::sync::Arc<[(String, String)]>)>>,
     truncated: bool,
+}
+
+impl NameLog {
+    /// Record one simultaneous rename step (`pairs`), assigning a unique process-wide ID and
+    /// evicting the oldest entries once the log reaches [`MAX_NAME_LOG`].
+    fn note(&mut self, pairs: impl IntoIterator<Item = (String, String)>) {
+        let pairs: Vec<(String, String)> = pairs.into_iter().filter(|(old, new)| old != new && !old.is_empty() && !new.is_empty()).collect();
+        if pairs.is_empty() {
+            return;
+        }
+        let id = NEXT_NAME_LOG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entries = std::sync::Arc::make_mut(&mut self.entries);
+        if entries.len() >= MAX_NAME_LOG {
+            let drop_count = entries.len() + 1 - MAX_NAME_LOG;
+            entries.drain(..drop_count);
+            self.truncated = true;
+        }
+        entries.push((id, pairs.into()));
+    }
+
+    /// Simultaneous rename map from the names at `self` to the names at `other`, keeping the
+    /// common log prefix by entry ID, undoing `self`'s suffix, and redoing `other`'s suffix.
+    /// Empty if no entry ID is shared and at least one non-empty log was truncated.
+    fn renames_to(&self, other: &NameLog) -> std::collections::BTreeMap<String, String> {
+        use std::collections::{BTreeMap, HashMap};
+        if std::sync::Arc::ptr_eq(&self.entries, &other.entries) {
+            return BTreeMap::new();
+        }
+        let mine = &self.entries;
+        let theirs = &other.entries;
+        let their_pos: HashMap<u64, usize> = theirs.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
+        let common = mine.iter().enumerate().rev().find_map(|(i, (id, _))| their_pos.get(id).map(|&j| (i, j)));
+        let (self_suffix, other_suffix) = match common {
+            Some((i, j)) => (&mine[i + 1..], &theirs[j + 1..]),
+            None => {
+                if (!mine.is_empty() && self.truncated) || (!theirs.is_empty() && other.truncated) {
+                    return BTreeMap::new();
+                }
+                (&mine[..], &theirs[..])
+            }
+        };
+        let mut composed = BTreeMap::new();
+        for (_, pairs) in self_suffix.iter().rev() {
+            let reversed: Vec<(String, String)> = pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+            compose_rename_step(&mut composed, &reversed);
+        }
+        for (_, pairs) in other_suffix {
+            compose_rename_step(&mut composed, pairs);
+        }
+        composed
+    }
 }
 
 fn compose_rename_step(cur: &mut std::collections::BTreeMap<String, String>, step: &[(String, String)]) {
@@ -8517,7 +8582,7 @@ fn compose_rename_step(cur: &mut std::collections::BTreeMap<String, String>, ste
             Some(_) => {
                 cur.remove(k);
             }
-            // The step gives this name to another body: the one that had it was gone.
+            // The step gives this name to something else: what had it was gone.
             None if targets.contains(mid.as_str()) => {
                 cur.remove(k);
             }
@@ -8569,7 +8634,10 @@ pub struct Document {
     pub joins_saved_as_one: std::collections::BTreeSet<u64>,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
-    pub body_name_log: BodyNameLog,
+    pub body_name_log: NameLog,
+    /// The same for parameters, whose names the sketches on a drawing's sheets use (#39397).
+    #[serde(skip)]
+    pub param_name_log: NameLog,
     /// Set when a newer SolidCraft saved the file this came from: what to tell the user, and what
     /// this build couldn't read and keeps for the next save ([`crate::newer_file`]).
     #[serde(skip)]
@@ -9442,7 +9510,8 @@ impl Document {
             renamed_faces: Vec::new(),
             pieces_never_asked: false,
             joins_saved_as_one: Default::default(),
-            body_name_log: BodyNameLog::default(),
+            body_name_log: NameLog::default(),
+            param_name_log: NameLog::default(),
             newer_file: None,
             container_generator: None,
             weld_touches: Default::default(),
@@ -9647,20 +9716,35 @@ impl Document {
         // A saved intended contact's body side follows its body, also by a placed name (`KB (K:2)`
         // becomes `KC (K:2)`), so a body that later takes the old name is not paired in its place
         // (#32248). No body has the new name yet, so a side saved under it names a body that is
-        // gone: it stays gone rather than pairing this body, as a saved selection does.
-        if !self.assembly.intended_contacts.is_empty() {
+        // gone: it stays gone rather than pairing this body, as a saved selection does. The
+        // decisions on clashes and the findings of the last saved check do the same (#39281).
+        if !(self.assembly.intended_contacts.is_empty() && self.assembly.clash_review.is_empty()) {
             let sources: std::collections::HashSet<&str> = self.features.iter().flat_map(|f| f.body_names.iter().map(String::as_str)).collect();
-            for side in self.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]) {
-                let crate::motion::ContactSide::Body(name) = side else { continue };
+            // Gives `name` its new name; false: its body is gone.
+            let follow = |name: &mut String| {
                 if let Some(&new) = renames.get(name.as_str()) {
                     *name = new.to_string();
                 } else if targets.contains(name.as_str()) {
-                    *side = crate::motion::ContactSide::GoneBody(std::mem::take(name));
+                    return false;
                 } else if !sources.contains(name.as_str())
                     && let Some(placed) = renamed_placement(name, &renames)
                 {
                     *name = placed;
                 }
+                true
+            };
+            let assembly = &mut self.assembly;
+            let contacts = assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]);
+            let decisions = assembly.clash_review.decisions.iter_mut().flat_map(|d| [&mut d.a, &mut d.b]);
+            for side in contacts.chain(decisions) {
+                if let crate::motion::ContactSide::Body(name) = side
+                    && !follow(name)
+                {
+                    *side = crate::motion::ContactSide::GoneBody(std::mem::take(name));
+                }
+            }
+            for body in assembly.clash_review.findings.iter_mut().flat_map(|f| [&mut f.a, &mut f.b]).filter(|b| !b.gone) {
+                body.gone = !(follow(&mut body.body) && body.source.as_mut().is_none_or(follow));
             }
         }
         // A plugin's screen follows its body, so a body given the old name is not drawn on in its place.
@@ -9718,53 +9802,25 @@ impl Document {
         }
     }
 
-    /// Record one simultaneous body rename step (`pairs`) on this design, assigning a unique
-    /// process-wide ID and evicting the oldest entries once the log reaches [`MAX_BODY_NAME_LOG`].
+    /// Record one simultaneous body rename step (`pairs`) on this design.
     pub fn note_body_renames(&mut self, pairs: impl IntoIterator<Item = (String, String)>) {
-        let pairs: Vec<(String, String)> = pairs.into_iter().filter(|(old, new)| old != new && !old.is_empty() && !new.is_empty()).collect();
-        if pairs.is_empty() {
-            return;
-        }
-        let id = NEXT_BODY_NAME_LOG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let entries = std::sync::Arc::make_mut(&mut self.body_name_log.entries);
-        if entries.len() >= MAX_BODY_NAME_LOG {
-            let drop_count = entries.len() + 1 - MAX_BODY_NAME_LOG;
-            entries.drain(..drop_count);
-            self.body_name_log.truncated = true;
-        }
-        entries.push((id, pairs.into()));
+        self.body_name_log.note(pairs);
     }
 
-    /// Simultaneous body rename map from `self`'s body names to `other`'s body names, keeping the
-    /// common log prefix by entry ID, undoing `self`'s suffix, and redoing `other`'s suffix.
-    /// Returns an empty map if no entry ID is shared and at least one non-empty log was truncated.
+    /// Simultaneous body rename map from `self`'s body names to `other`'s body names. Empty if the
+    /// designs share no rename and at least one of their logs was truncated.
     pub fn body_renames_to(&self, other: &Document) -> std::collections::BTreeMap<String, String> {
-        use std::collections::{BTreeMap, HashMap};
-        if std::sync::Arc::ptr_eq(&self.body_name_log.entries, &other.body_name_log.entries) {
-            return BTreeMap::new();
-        }
-        let mine = &self.body_name_log.entries;
-        let theirs = &other.body_name_log.entries;
-        let their_pos: HashMap<u64, usize> = theirs.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
-        let common = mine.iter().enumerate().rev().find_map(|(i, (id, _))| their_pos.get(id).map(|&j| (i, j)));
-        let (self_suffix, other_suffix) = match common {
-            Some((i, j)) => (&mine[i + 1..], &theirs[j + 1..]),
-            None => {
-                if (!mine.is_empty() && self.body_name_log.truncated) || (!theirs.is_empty() && other.body_name_log.truncated) {
-                    return BTreeMap::new();
-                }
-                (&mine[..], &theirs[..])
-            }
-        };
-        let mut composed = BTreeMap::new();
-        for (_, pairs) in self_suffix.iter().rev() {
-            let reversed: Vec<(String, String)> = pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
-            compose_rename_step(&mut composed, &reversed);
-        }
-        for (_, pairs) in other_suffix {
-            compose_rename_step(&mut composed, pairs);
-        }
-        composed
+        self.body_name_log.renames_to(&other.body_name_log)
+    }
+
+    /// Record one simultaneous parameter rename step (`pairs`) on this design.
+    pub(crate) fn note_param_renames(&mut self, pairs: impl IntoIterator<Item = (String, String)>) {
+        self.param_name_log.note(pairs);
+    }
+
+    /// Like [`Document::body_renames_to`], for the parameters' names.
+    pub fn param_renames_to(&self, other: &Document) -> std::collections::BTreeMap<String, String> {
+        self.param_name_log.renames_to(&other.param_name_log)
     }
 
     /// `drawing`, saved with this design, as it reads in `other`: its references follow every
@@ -9962,6 +10018,7 @@ impl Document {
             // read from the evaluation, never an edit
             copied_bodies: _,
             body_name_log: _,
+            param_name_log: _,
             newer_file,
             container_generator,
             render,
@@ -10941,14 +10998,38 @@ impl Document {
         kinds
     }
 
+    /// Finish patterned seed edits on a save copy. The reader can only trust listed members,
+    /// so it cannot adopt replacement curves or propagate them to copies on reopening.
+    pub fn with_closed_pattern_seeds(&self) -> Result<std::borrow::Cow<'_, Self>> {
+        let mut saved = std::borrow::Cow::Borrowed(self);
+        for feature in &self.features {
+            if let FeatureKind::Sketch { sketch, .. } = &feature.kind
+                && let Some(open) = sketch.open_group_now()
+                && !sketch.patterns_of_seed_group(&open.id).is_empty()
+            {
+                saved
+                    .to_mut()
+                    .sketch_mut(feature.id)?
+                    .close_group(&open.id)
+                    .map_err(|e| DocError::Invalid(format!("design not saved: cannot close group {}: {e}", open.label())))?;
+            }
+        }
+        Ok(saved)
+    }
+
     /// The design as the text of a `.json` file. The same design always gives the same text, and a
     /// short list of numbers such as a point stays on one line (the layout is in `json_layout.rs`).
     pub fn to_json(&self) -> String {
-        self.to_json_checked().unwrap_or_default()
+        // Diagnostic snapshots can still describe an unfinished edit that cannot be saved.
+        self.with_closed_pattern_seeds().unwrap_or(std::borrow::Cow::Borrowed(self)).json_text().unwrap_or_default()
     }
 
-    /// The same text as `to_json`, reporting serialization failures to a file writer.
+    /// The same text as `to_json`, reporting unfinished edits and serialization failures to a file writer.
     pub fn to_json_checked(&self) -> Result<String> {
+        self.with_closed_pattern_seeds()?.json_text()
+    }
+
+    fn json_text(&self) -> Result<String> {
         let error = |why: serde_json::Error| DocError::Invalid(format!("design not saved: {why}"));
         let opaque_drawings = self.drawings.iter().any(|drawing| drawing.newer_file.is_some());
         let compact = if self.newer_file.is_some() || self.plugin_data.save_error().is_some() || !self.identification.bodies.is_empty() {
@@ -11991,6 +12072,7 @@ impl Document {
         let counts: Vec<_> = sk
             .patterns
             .iter()
+            .filter(|p| !sk.is_closed_group_pattern(&p.id) && !sk.pattern_has_open_seed_group(p))
             .filter_map(|p| p.count_expression.as_ref().map(|e| (p.id.clone(), e)))
             .map(|(id, e)| {
                 let n = crate::eval::val(vals, e, Kind::Unitless)?;
@@ -12007,8 +12089,22 @@ impl Document {
     pub fn apply_pattern_values(&self, vals: &std::collections::BTreeMap<String, expr::Value>, sk: &mut Sketch) -> Result<()> {
         use solidcraft_sketch::SketchPatternKind;
         self.apply_pattern_quantities(vals, sk)?;
-        for index in 0..sk.patterns.len() {
+        let pattern_ids: Vec<String> = sk.patterns.iter().map(|p| p.id.clone()).collect();
+        // Updating a pattern keeps its index unless it prunes dependent patterns.
+        // Only build an index for the remaining IDs when that happens.
+        let mut remapped: Option<std::collections::HashMap<String, usize>> = None;
+        for (original, pat_id) in pattern_ids.into_iter().enumerate() {
+            let index = match &remapped {
+                Some(indices) => {
+                    let Some(&index) = indices.get(&pat_id) else { continue };
+                    index
+                }
+                None => original,
+            };
             let Some(pattern) = sk.patterns.get(index) else { continue };
+            if sk.is_closed_group_pattern(&pattern.id) || sk.pattern_has_open_seed_group(pattern) {
+                continue;
+            }
             let mut kind = pattern.kind.clone();
             for (key, expression) in &pattern.expressions {
                 let unit = match key.as_str() {
@@ -12036,7 +12132,11 @@ impl Document {
             crate::eval::resolve_sketch_pattern_rows(vals, &mut kind, &pattern.expressions)
                 .map_err(|e| DocError::Invalid(format!("pattern {}: {e}", pattern.id)))?;
             if kind != pattern.kind {
+                let before = sk.patterns.len();
                 sk.update_pattern(index, kind)?;
+                if sk.patterns.len() != before {
+                    remapped = Some(sk.patterns.iter().enumerate().map(|(i, p)| (p.id.clone(), i)).collect());
+                }
             }
         }
         Ok(())

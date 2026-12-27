@@ -1958,9 +1958,9 @@ fn a_spoked_wheel_saved_by_0_69_0_keeps_the_names_it_was_saved_with() {
 }
 
 /// #39228: three cylinders whose whole rim has a smooth variable round, saved by SolidCraft 0.71.0.
-/// This version's check finds a gap of a few thousandths of a millimetre at the round's edge and
-/// refuses to build it. Each still opens with its round, says that it was kept as it was saved, and
-/// is the same when it is saved and opened again.
+/// Each opens with its round and is the same when it is saved and opened again. 0.72.0 refused to
+/// build these rounds; that a body with such a gap at its round's edge can be kept is
+/// `cmd::open_kept_tests::a_saved_round_with_a_gap_at_its_edge_can_be_kept`.
 #[test]
 fn a_smooth_rim_round_an_earlier_version_built_stays_as_saved() {
     let shape = |s: &Session| {
@@ -1981,7 +1981,6 @@ fn a_smooth_rim_round_an_earlier_version_built_stays_as_saved() {
         let said = s.settle_recheck(true).join(" ");
         let same = |(faces, now): (usize, f64)| faces == 4 && (now - volume).abs() < 1e-6 * volume;
         assert!(same(shape(&s)), "{file}: {:?}, {said}", shape(&s));
-        assert!(said.contains("The body as it was saved is kept"), "{file}: {said}");
         assert!(!said.contains("could not be kept"), "{file}: {said}");
 
         let dir = std::env::temp_dir().join(format!("solidcraft-rim-kept-{}", std::process::id()));
@@ -2705,6 +2704,7 @@ fn join_of_two_overlapping_rings_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod creased_bulge_join_saved;
 mod leaning_walls_joined_saved;
 
 /// A disc with a lobe on its rim, patterned six times about its centre: every copy shares the
@@ -2769,6 +2769,7 @@ mod cone_section_region_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
+mod counterbore_on_bore_saved;
 mod countersink_seat_saved;
 mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
@@ -2822,6 +2823,8 @@ mod join_copies_saved;
 mod join_cylinder_sliver_saved;
 mod join_targets_merged_saved;
 mod join_touching_cylinders_saved;
+mod joined_body_made_a_part;
+mod joined_body_used_up;
 mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;
@@ -2911,6 +2914,7 @@ mod shell_hollow_touching_pocket_saved;
 mod shell_lost_far_corners_saved;
 mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
+mod shell_off_centre_reducer;
 mod shell_one_face_round;
 mod shell_post_with_a_side_boss;
 mod shell_ring_open_end_saved;
@@ -2920,6 +2924,7 @@ mod shell_thin_rounds_saved;
 mod shelled_ball_saved;
 mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
+mod sketch_line_beside_a_projected_edge;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
@@ -2929,6 +2934,7 @@ mod spline_corner_side_saved;
 mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
+mod step_loose_edge_saved;
 mod steps_fixed_since_saved;
 mod stitch_mirrored_nose_saved;
 mod stitch_overlapping_solids_saved;
