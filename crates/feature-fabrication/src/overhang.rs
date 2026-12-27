@@ -179,8 +179,12 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
             // Just inside the box too: a trim can end on a pole, where the normal is rounding alone
             // and can point the wrong way (#41971).
             let [[u0, u1], [v0, v1]] = surface.uv_bounds();
+            // A point clearly outside the box, as on a trim a whole turn off, is left out.
+            let near = |value: f64, lo: f64, hi: f64| (value.clamp(lo, hi) - value).abs() <= (hi - lo) * 1e-6;
             for [u, v] in boundary {
-                let _ = samples.eval(surface, cut, [inside(u, u0, u1), inside(v, v0, v1)]);
+                if near(u, u0, u1) && near(v, v0, v1) {
+                    let _ = samples.eval(surface, cut, [inside(u, u0, u1), inside(v, v0, v1)]);
+                }
             }
         }
         let mut steepest = samples.steepest?;
