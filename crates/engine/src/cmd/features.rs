@@ -161,7 +161,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "centerline?: {sketch, curves: [ids in order]} (one chain of lines, arcs and splines meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
             "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
             "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
-            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with one or two rails the end leaves square and the loft follows the rails from there; not with three or more rails, an apex, a centerline, connectors or an end angle or strength); ",
+            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors or an end angle or strength); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them)",
             feature_common_doc!(all_bodies_touched),
         )),
@@ -1671,13 +1671,17 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         // A patch on edges, a boundary surface through edges and an extension find them again by
         // name when a change before them moves them (#33103, #37145).
         FeatureKind::Patch { .. } | FeatureKind::SurfaceNetwork { .. } | FeatureKind::SurfaceExtend { .. } => {
-            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind))
+            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind, false))
         }
         _ => (Vec::new(), Vec::new()),
     };
     // A hem or path flange redefined keeps the names of the picks it leaves where they were, so
     // the edit window never moves it by sending its saved points back (#31498).
     let names = match s.redefining.and_then(|id| s.doc.feature(id)) {
+        // A patch whose loop is sent as it was saved keeps that loop (#41739).
+        Some(old) if matches!(kind, FeatureKind::Patch { .. }) => {
+            solidcraft_doc::patch_names_kept(&s.doc, &s.model.state(), s.active_component, old, &kind, names)
+        }
         Some(old) => super::edit::sheet_pick_names(old, &kind, names),
         None => names,
     };
@@ -1803,6 +1807,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.face_names = face_names;
         f.plain_face_names = false;
         f.piece_face_names = one_piece;
+        f.exact_box_pick = false;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
@@ -2172,6 +2177,47 @@ fn show_volume(v: f64) -> String {
 
 type FaceProfile = (u64, Option<ProfileSel>, Option<String>);
 
+/// A piece an edit splits off later (a step moved, a value changed) is made of what its body was,
+/// as a piece of the step that first split it is: it takes the body's physical material and
+/// appearance, unless it has its own. `before` is the model and `doc` the design before the edit;
+/// a step the edit itself added has given its pieces theirs already. True when something was given.
+pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_doc::ModelState, doc: &solidcraft_doc::Document) -> bool {
+    let state = s.model.state();
+    let count = |st: &solidcraft_doc::ModelState| {
+        let mut n = std::collections::HashMap::<String, usize>::new();
+        for from in st.bodies.iter().filter_map(|b| b.split_from.clone()) {
+            *n.entry(from).or_default() += 1;
+        }
+        n
+    };
+    // Only the marker moved, or a step was suppressed or turned on: nothing was edited, and a piece
+    // that comes back keeps what was chosen for it.
+    let same_steps =
+        doc.features.len() == s.doc.features.len() && doc.features.iter().zip(&s.doc.features).all(|(a, b)| a.id == b.id && a.kind == b.kind);
+    let toggled = doc.marker != s.doc.marker || doc.features.iter().zip(&s.doc.features).any(|(a, b)| a.suppressed != b.suppressed);
+    if same_steps && toggled && doc.params == s.doc.params {
+        return false;
+    }
+    let had = count(before);
+    let now = count(&state);
+    if now.is_empty() {
+        return false;
+    }
+    let names: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
+    let pieces: Vec<(String, String)> = state
+        .bodies
+        .iter()
+        .filter_map(|b| b.split_from.clone().map(|from| (b, from)))
+        .filter(|(b, _)| !names.contains(b.name.as_str()) && doc.feature(b.feature).is_some())
+        // A renamed piece is new by name only: the body has no more pieces than it had.
+        .filter(|(_, from)| now.get(from) > had.get(from))
+        .map(|(b, from)| (b.name.clone(), from))
+        .collect();
+    let design = s.doc.clone();
+    carry_looks(s, &pieces);
+    !std::sync::Arc::ptr_eq(&design, &s.doc)
+}
+
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was. A piece that
 /// already has its own (kept under its name from before) keeps it.
@@ -2179,9 +2225,19 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
         doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
     };
+    // A cell of the active configuration says what the piece is made of, Default and none included.
+    let configured = |doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column| {
+        doc.configs.active.is_some() && doc.configs.columns.contains(&column)
+    };
+    let takes_material = |doc: &solidcraft_doc::Document, piece: &str| {
+        !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
+    };
+    let takes_look = |doc: &solidcraft_doc::Document, piece: &str| {
+        !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
+    };
     let needs = |piece: &str, from: &str| {
-        (!s.doc.materials.contains_key(piece) && inherited_material(&s.doc, from).is_some())
-            || (!s.doc.appearances.bodies.contains_key(piece) && s.doc.appearances.bodies.contains_key(from))
+        (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
+            || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
             || (s.doc.identification_body(piece).is_none() && s.doc.identification_body(from).is_some())
     };
     if !pieces.iter().any(|(piece, from)| needs(piece, from)) {
@@ -2189,7 +2245,7 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     }
     let doc = s.doc_mut();
     for (piece, from) in pieces {
-        if !doc.materials.contains_key(piece)
+        if takes_material(doc, piece)
             && let Some(material) = inherited_material(doc, from)
         {
             doc.materials.insert(piece.clone(), material);
@@ -2197,7 +2253,7 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
         if let Some(tint) = doc.identification_body(from) {
             doc.identification.bodies.entry(piece.clone()).or_insert(tint);
         }
-        if !doc.appearances.bodies.contains_key(piece)
+        if takes_look(doc, piece)
             && let Some(look) = doc.appearances.bodies.get(from).cloned()
         {
             doc.appearances.bodies.insert(piece.clone(), look);
@@ -5875,11 +5931,8 @@ pub(super) fn copy_keeps_appearance_for(
         // A new copy, or one whose source changed, takes the source's edge lines, triangle edges
         // and whether it adds mass; a copy rebuilt from the same body keeps what was set on it.
         if !same_source {
-            if s.doc.adds_mass(&source) {
-                s.doc_mut().massless_bodies.remove(&copy);
-            } else {
-                s.doc_mut().massless_bodies.insert(copy.clone());
-            }
+            let mass = s.doc.mass_choice(&source);
+            s.doc_mut().set_mass_choice(&copy, mass);
             if s.doc.edgeless_bodies.contains(&source) {
                 s.doc_mut().edgeless_bodies.insert(copy.clone());
             } else {
@@ -7373,7 +7426,8 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Copies are made of what the bodies they were made from are: each takes its source's body and
-/// face appearances, unless it has its own (kept under its name from before). Physical material is
+/// face appearances, unless it has its own (kept under its name from before), and what `body.mass`
+/// says of its source, as a pattern's copies do. Physical material is
 /// inherited dynamically via [`solidcraft_doc::Document::resolved_body_material`]. The copies are
 /// the bodies feature `reply` made, in the order of `sources`, as
 /// [`super::print_face::copies_keep_print_faces`] takes them.
@@ -7428,6 +7482,12 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
                 strict_name: false,
                 certificate: None,
             });
+        }
+    }
+    for (copy, from) in &pairs {
+        let mass = s.doc.mass_choice(from);
+        if s.doc.mass_choice(copy) != mass {
+            s.doc_mut().set_mass_choice(copy, mass);
         }
     }
     let needs = |copy: &str, from: &str| {
@@ -7816,6 +7876,17 @@ fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedB
             }
             return Err(bad(cmd, format!("body `{own}` was listed more than once")));
         }
+    }
+    // Bare picks of the active component's own un-offset bodies target its definition directly
+    // instead of pinning copies to its first placement (which would warn or lift copies out once
+    // another occurrence is added).
+    // One saved with placements keeps them through an edit: later features use its copy there.
+    let pinned = s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(
+        |f| matches!(&f.kind, FeatureKind::Pattern { placements, .. } | FeatureKind::Mirror { placements, .. } if !placements.is_empty()),
+    );
+    if !pinned && picked.iter().all(|(own, component, _, bare)| *bare && *component == s.active_component && !s.doc.body_offsets.contains_key(own)) {
+        let bodies = picked.into_iter().map(|(own, ..)| own).collect();
+        return Ok(ResolvedBodies { bodies, placements: Vec::new(), warning: None });
     }
     let mut warnings = Vec::new();
     let mut warned_owns: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
@@ -8879,6 +8950,18 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         _ => None,
     };
     let thread = str_(p, "thread").map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    // A value given for one of `diameter`, `thread` and `clearance` but of no usable kind (`true`, a
+    // list, `6` for `M6`) is named, rather than said to be missing.
+    let of_no_kind = |v: &Value| !matches!(v, Value::Null | Value::String(_));
+    // A `thread` of no usable kind, with no diameter or clearance to size the hole by, is named
+    // before the guards below that say `thread` is missing. Beside a usable size it is left alone.
+    if p.get("thread").is_some_and(of_no_kind)
+        && expr(p, "diameter").is_none()
+        && !p.get("diameter").is_some_and(of_no_kind)
+        && str_(p, "clearance").is_none_or(|c| c.trim().is_empty())
+    {
+        return Err(bad(cmd, "`thread` must be text, such as \"M6\""));
+    }
     // The size the tapped thread comes to now: a text parameter or expression evaluated, a
     // designation as written.
     let evaluated_thread = thread.as_deref().map(|t| s.doc.eval_thread_designation(t, &s.doc.param_values().0));
@@ -9120,7 +9203,9 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // thread comes to on every rebuild; a drill given, or a literal size's, stays as saved.
     let auto_thread_diameter =
         expr(p, "diameter").is_none() && str_(p, "clearance").is_none() && thread.as_deref().is_some_and(|t| solidcraft_doc::read_thread(t).is_err());
-    let diameter = match (expr(p, "diameter"), &tapped, str_(p, "clearance")) {
+    // A blank `clearance` with no thread beside it sizes nothing: the size is missing.
+    let clearance = str_(p, "clearance").filter(|c| !c.trim().is_empty() || tapped.is_some());
+    let diameter = match (expr(p, "diameter"), &tapped, clearance) {
         (Some(d), _, _) => d,
         (None, _, Some(c)) => {
             let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
@@ -9135,7 +9220,6 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (None, None, None) => {
             // Nothing to size the hole by. A value given for one of the three but of no usable kind
             // (`true`, a list, `6` for `M6`) is named, rather than said to be missing.
-            let of_no_kind = |v: &Value| !matches!(v, Value::Null | Value::String(_));
             if p.get("diameter").is_some_and(of_no_kind) {
                 return Err(bad(cmd, format!("`diameter` {}", expr_problem(p.get("diameter")))));
             }

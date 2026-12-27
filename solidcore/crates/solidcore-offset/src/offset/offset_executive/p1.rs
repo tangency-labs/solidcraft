@@ -130,7 +130,7 @@ use crate::nurbs::knots::Side;
 use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreation, SsiData};
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
-use crate::surface::offset_surface::OffsetSurface;
+use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -394,6 +394,9 @@ pub struct OffsetExecutive {
     /// uses whose edge `EdgeuseOffset` could not mate (`MateEdges` failed); the merge
     /// intersects their faces' offsets as upstream does, not taking them as mated.
     pub(super) unmated_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (solidcraft#39735): the original's inside edges whose two faces' insets part,
+    /// each closed with a round ([`Self::find_parted_edges`]).
+    pub(super) parted_edges: BTreeSet<EdgeId>,
     /// Not upstream (#22792): a seam end of the edge being mated waits for the boundaries
     /// at its far corner (`PeriodicEnd::Pending`), noted during one `MateEdges`.
     pub(super) periodic_pending: bool,
@@ -642,6 +645,7 @@ impl OffsetExecutive {
             wall_extensions: Vec::new(),
             walls_cut_through: Vec::new(),
             unmated_edgeuses: BTreeSet::new(),
+            parted_edges: BTreeSet::new(),
             periodic_pending: false,
             pending_periodic_mates: Vec::new(),
             mated_edgeuses: BTreeSet::new(),
@@ -2149,16 +2153,16 @@ impl OffsetExecutive {
             let Some(at) = face_middle(kernel, result, f)? else {
                 continue;
             };
-            let Some(fu) = result.face(f)?.faceuse else {
-                continue;
-            };
+            // Both sides are tested, so the sense of the normal does not matter. Asked for one with
+            // its sense proved, a wall face that is an offset surface had none and the shell was
+            // refused, or not, by whether the face's kept cache placed `at` on it.
             let Some(normal) =
-                crate::query::api_queries::face_normal_at_point(kernel, result, f, at, tol, fu)?
+                crate::query::api_queries::face_normal_line_at_point(kernel, result, f, at, tol)?
             else {
                 continue;
             };
             let mut inside_either = false;
-            for side in [at + normal.value * step, at - normal.value * step] {
+            for side in [at + normal * step, at - normal * step] {
                 // as above: the solve runs with the original's editing disabled
                 original.set_editing_enabled(false);
                 let (cache, keys) = &*match &mut *original_cache {
@@ -2591,7 +2595,8 @@ impl OffsetExecutive {
             // exactly, as a lamina side wall does, and is kept out of the face extensions
             // as one (extended along its rulings it can pass through its own axis, a step
             // round a circle, and fold over itself).
-            if cap.closing_wall {
+            // (nor is the round of a parted edge, which ends on its two rails)
+            if cap.closing_wall || self.parted_edges.contains(&edge) {
                 self.closing_faces.push(new_face);
             }
             // map origEdge to its offset capFaces
@@ -6477,7 +6482,43 @@ pub(super) fn extension_of(
         }
         _ => base,
     };
-    super::reach::carried_on_by_margin(kernel, base, margin, round)
+    let refused = match super::reach::carried_on_by_margin(kernel, base, margin, round) {
+        // (work given up, a cancel or a proof's budget spent, never becomes another surface)
+        Err(e) if !e.is_unported_or_cancelled() => e,
+        made => return made,
+    };
+    // the offset of a blend, as the offset of its net
+    match offset_of_net(kernel, base)? {
+        Some(net) => super::reach::carried_on_by_margin(kernel, &net, margin, round),
+        None => Err(refused),
+    }
+}
+
+/// `s`, an offset surface over a blend (offsets of it in between or not), as the same offset over
+/// the blend's net; `None` for any other surface. A blend is evaluated on its net, so the two are
+/// one surface; without its definition it is extended as any B-spline is.
+///
+/// A blend's definition cannot always be carried on (solidcraft#40953): a radius that varies along
+/// the edge runs down to nothing past the edge's end, a ball leaves the wall it rolls on, and a
+/// blend trimmed across its section has no whole section to carry on.
+///
+/// # Errors
+///
+/// Those of making the offset surface.
+fn offset_of_net(kernel: &Kernel, s: &Surface) -> Result<Option<Surface>> {
+    let mut distance = 0.0;
+    let mut at = s;
+    while let SurfaceKind::OffsetSurface(o) = at.kind() {
+        distance += o.offset_distance();
+        at = o.base_surface();
+    }
+    let SurfaceKind::ProceduralBlend(pb) = at.kind() else {
+        return Ok(None);
+    };
+    let net = Surface::from(pb.net.clone());
+    Ok(Some(Surface::from(OffsetSurface::new(
+        kernel, distance, net, true, SS_UNKNOWN,
+    )?)))
 }
 
 #[cfg(test)]
