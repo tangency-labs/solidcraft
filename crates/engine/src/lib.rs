@@ -1675,6 +1675,13 @@ impl ComputedCommands {
         source.selection_all_bodies = session.selection_all_bodies;
     }
 
+    /// Commands that select what they made whatever was selected before them (a paste): a pick made
+    /// in `session` while they ran is no reason to compute them again.
+    pub fn whatever_is_selected(&mut self, session: &Session) {
+        self.source.selection.clone_from(&session.selection);
+        self.source.selection_all_bodies = session.selection_all_bodies;
+    }
+
     fn selection_is_current(&self, session: &Session) -> bool {
         if session.selection == self.source.selection && session.selection_all_bodies == self.source.selection_all_bodies {
             return true;

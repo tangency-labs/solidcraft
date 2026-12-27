@@ -95,7 +95,7 @@ impl Drop for KernelFormGuard<'_> {
 }
 
 /// Worker thread cap for `inspect.clearance`, scaled down when host memory headroom is tight.
-fn clearance_worker_limit(items: usize, avail_bytes: Option<u64>) -> usize {
+pub(super) fn clearance_worker_limit(items: usize, avail_bytes: Option<u64>) -> usize {
     let cap = match avail_bytes {
         Some(avail) if avail < (2u64 << 30) => 1,
         Some(avail) if avail < (4u64 << 30) => 2,
