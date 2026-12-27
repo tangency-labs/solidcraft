@@ -3034,12 +3034,12 @@ fn validate_link_ids_str(s: &str) -> Result<()> {
     validate_offset_associations_str(s)
 }
 
-fn parse_sided_loop_curves(s: &str, remaining: &mut usize) -> Result<BTreeSet<String>> {
-    struct EntrySeed;
+fn parse_sided_loop_curves(s: &str, remaining: &mut usize, allow_spline: bool) -> Result<BTreeSet<String>> {
+    struct EntrySeed(bool);
     impl<'de> DeserializeSeed<'de> for EntrySeed {
         type Value = String;
         fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<String, D::Error> {
-            struct V;
+            struct V(bool);
             impl<'de> Visitor<'de> for V {
                 type Value = String;
                 fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -3051,6 +3051,9 @@ fn parse_sided_loop_curves(s: &str, remaining: &mut usize) -> Result<BTreeSet<St
                     while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
                         match key.0.as_ref() {
                             "curve" => curve = Some(map.next_value_seed(BoundedIdSeed)?),
+                            "spline" if self.0 => {
+                                map.next_value::<bool>()?;
+                            }
                             "side" => {
                                 let side = map.next_value::<BorrowedKey<'de>>()?;
                                 if !matches!(side.0.as_ref(), "inside" | "outside" | "left" | "right" | "both") {
@@ -3067,10 +3070,10 @@ fn parse_sided_loop_curves(s: &str, remaining: &mut usize) -> Result<BTreeSet<St
                     Ok(curve)
                 }
             }
-            d.deserialize_map(V)
+            d.deserialize_map(V(self.0))
         }
     }
-    struct LoopVisitor;
+    struct LoopVisitor(bool);
     impl<'de> Visitor<'de> for LoopVisitor {
         type Value = BTreeSet<String>;
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -3078,7 +3081,7 @@ fn parse_sided_loop_curves(s: &str, remaining: &mut usize) -> Result<BTreeSet<St
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<BTreeSet<String>, A::Error> {
             let mut seen = BTreeSet::new();
-            while let Some(curve) = seq.next_element_seed(EntrySeed)? {
+            while let Some(curve) = seq.next_element_seed(EntrySeed(self.0))? {
                 if seen.len() >= MAX_SIDED_LOOP_CURVES || !seen.insert(curve) {
                     return Err(de::Error::custom("too many or duplicate sided curves"));
                 }
@@ -3090,7 +3093,7 @@ fn parse_sided_loop_curves(s: &str, remaining: &mut usize) -> Result<BTreeSet<St
         }
     }
     let mut de = serde_json::Deserializer::from_str(s);
-    let seen = de.deserialize_seq(LoopVisitor).and_then(|seen| de.end().map(|()| seen)).map_err(|_| invalid_offset_ref())?;
+    let seen = de.deserialize_seq(LoopVisitor(allow_spline)).and_then(|seen| de.end().map(|()| seen)).map_err(|_| invalid_offset_ref())?;
     *remaining = remaining.checked_sub(seen.len()).ok_or_else(invalid_offset_ref)?;
     Ok(seen)
 }
@@ -3110,7 +3113,7 @@ fn validate_sided_loops_str(s: &str) -> Result<()> {
                 if count > MAX_SIDED_PROFILES {
                     return Err(de::Error::custom("too many sided loops"));
                 }
-                parse_sided_loop_curves(raw.get(), &mut remaining).map_err(|_| de::Error::custom("invalid sided loop"))?;
+                parse_sided_loop_curves(raw.get(), &mut remaining, false).map_err(|_| de::Error::custom("invalid sided loop"))?;
             }
             if count == 0 {
                 return Err(de::Error::custom("empty sided loops"));
@@ -3215,7 +3218,7 @@ fn validate_curve_sides_str(loops_s: &str, sides_s: &str) -> Result<()> {
         if is_empty_array(loop_sides_raw.get()) {
             continue;
         }
-        let named = parse_sided_loop_curves(loop_sides_raw.get(), &mut remaining)?;
+        let named = parse_sided_loop_curves(loop_sides_raw.get(), &mut remaining, true)?;
         check_curve_names_match(curves_raw.get(), &named)?;
     }
     Ok(())

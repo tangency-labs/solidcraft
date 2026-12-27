@@ -346,7 +346,10 @@ pub enum ProfileSel {
     /// (#22548). Found again on every evaluation; after a change of the regions, the profile that
     /// shares the most of those curves on the same sides and lies against none of them. A tie is
     /// an error, never a guess.
-    SidedCurves { loops: Vec<Vec<SidedCurve>> },
+    SidedCurves {
+        #[serde(deserialize_with = "read_analytic_sides")]
+        loops: Vec<Vec<SidedCurve>>,
+    },
     /// Every profile inside the faces these face projections (links of the sketch) outline: the
     /// whole face a face extrude was made from. Found again from the face on every evaluation,
     /// whatever curves its outline is drawn with after a change gave the face more or fewer
@@ -431,6 +434,23 @@ pub enum CurveSide {
 pub struct SidedCurve {
     pub curve: String,
     pub side: CurveSide,
+    /// An older reader must keep the feature unread rather than select a
+    /// different region by span count without checking this spline's side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spline: bool,
+}
+
+// Commands can supply a typed selection directly, without the file reader's
+// checks. Only Curves.sides can carry spline sides, including in a mixed pick.
+fn read_analytic_sides<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Vec<SidedCurve>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AnalyticSide {
+        curve: String,
+        side: CurveSide,
+    }
+    let loops = Vec::<Vec<AnalyticSide>>::deserialize(d)?;
+    Ok(loops.into_iter().map(|entries| entries.into_iter().map(|e| SidedCurve { curve: e.curve, side: e.side, spline: false }).collect()).collect())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]

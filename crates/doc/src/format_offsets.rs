@@ -152,6 +152,18 @@ mod tests {
     }
 
     #[test]
+    fn only_a_curve_pick_can_record_spline_sides() {
+        let sides = json!([[{"curve":"s1","side":"left","spline":true},{"curve":"l1","side":"right"}]]);
+        let pick = json!({"type":"curves","loops":[["s1","l1"]],"sides":sides});
+        let decoded = selection_from_value(&pick, &["curves"]).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), pick);
+        assert!(sided_curves_selection_from_value(&json!({"type":"sided_curves","loops":sides})).is_err());
+        let mut bad = pick;
+        bad["sides"][0][0]["spline"] = json!("true");
+        assert!(selection_from_value(&bad, &["curves"]).is_err());
+    }
+
+    #[test]
     fn curve_pick_sides_are_one_list_per_loop_and_a_loop_may_have_none() {
         let pick = |sides: Value| json!({"features":[{"type":"extrude","profiles":{"type":"curves","loops":[["c1"],["l1","l2"]],"sides":sides}}]});
         assert!(validate_raw(&pick(json!([[{"curve":"c1","side":"inside"}],[{"curve":"l1","side":"left"},{"curve":"l2","side":"right"}]]))).is_ok());

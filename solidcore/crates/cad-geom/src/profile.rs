@@ -40,6 +40,15 @@ pub fn snap_cubic_ends(
     segment
 }
 
+/// Whether two ordered cuts leave a span. On a long cubic even a fraction
+/// of the normal split interval can separate the cuts by more than `tol`.
+pub fn has_span(seg: &Seg2, t0: f64, t1: f64, tol: f64) -> bool {
+    t1 - t0 > Seg2::MIN_SPLIT
+        || (t1 > t0
+            && matches!(seg, Seg2::Cubic { .. })
+            && seg.point_at(t0).dist(seg.point_at(t1)) > tol)
+}
+
 /// Returns the cubic between the cuts if any of the three parameter
 /// intervals is nonzero and shorter than [`Seg2Geom::MIN_SPLIT`].
 /// Returns `None` for ordinary splits, other curves or invalid intervals.
@@ -2965,6 +2974,30 @@ mod tests {
         let [a, b] = [1.9999, 2.0001].map(|x| Vec2::new(x, 0.));
         let out = insert_crossings(points.to_vec(), vec![(a.x / 4., a), (b.x / 4., b)], 0.001);
         assert_eq!(out, [points[0], points[1], a, b, points[3], points[4]]);
+    }
+
+    #[test]
+    fn close_cuts_need_distinct_endpoints_on_a_cubic() {
+        let line = Seg2::Line {
+            a: Vec2::ZERO,
+            b: Vec2::new(300_000., 0.),
+        };
+        let cubic = Seg2::Cubic {
+            p0: Vec2::ZERO,
+            p1: Vec2::new(100_000., 0.),
+            p2: Vec2::new(200_000., 0.),
+            p3: Vec2::new(300_000., 0.),
+        };
+        let dt = Seg2::MIN_SPLIT;
+        // Both curves have x(t) = 300000 t.
+        let tol = 100_000. * dt;
+        assert!(has_span(&line, 0., 2. * dt, tol));
+        assert!(!has_span(&line, 0., dt, tol));
+        assert!(has_span(&cubic, 0., dt, tol));
+        assert!(has_span(&cubic, 0., dt / 2., tol));
+        assert!(!has_span(&cubic, 0., dt / 4., tol));
+        assert!(!has_span(&cubic, dt, dt, tol));
+        assert!(!has_span(&cubic, dt, 0., tol));
     }
 
     #[test]

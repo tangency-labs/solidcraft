@@ -2007,7 +2007,7 @@ fn sided_capture(ss: &SolvedSketch, picked: &[usize]) -> Option<ProfileSel> {
         .map(|index| {
             let sides = curve_sides(&ss.sketch, ss.profiles.get(*index)?)?;
             remaining = remaining.checked_sub(sides.len())?;
-            Some(sides.into_iter().map(|(curve, side)| SidedCurve { curve, side }).collect::<Vec<_>>())
+            Some(sides.into_iter().map(|(curve, side)| SidedCurve { curve, side, spline: false }).collect::<Vec<_>>())
         })
         .collect::<Option<Vec<_>>>()?;
     (sided_indices(ss, &loops, None).ok()? == picked).then_some(ProfileSel::SidedCurves { loops })
@@ -2028,22 +2028,16 @@ pub fn picked_sides(ss: &SolvedSketch, picked: &[usize], loops: &[Vec<String>], 
     let mut remaining = MAX_SIDED_CURVES;
     let mut sides = Vec::with_capacity(picked.len());
     for (index, skip) in picked.iter().zip(skip) {
-        let found = if *skip {
-            None
-        } else {
-            ss.profiles.get(*index).and_then(|profile| {
-                if profile.has_exact_outer() && !is_analytic_loop(&ss.sketch, &profile.outer_curves) {
-                    spline_sides(&ss.sketch, profile)
-                } else {
-                    curve_sides(&ss.sketch, profile)
-                }
-            })
-        };
+        let profile = ss.profiles.get(*index).filter(|_| !*skip);
+        let exact = profile.is_some_and(|p| p.has_exact_outer() && !is_analytic_loop(&ss.sketch, &p.outer_curves));
+        let found = profile.and_then(|p| if exact { spline_sides(&ss.sketch, p) } else { curve_sides(&ss.sketch, p) });
         let Some(left) = remaining.checked_sub(found.as_ref().map_or(0, std::collections::BTreeMap::len)) else {
             return Vec::new();
         };
         remaining = left;
-        sides.push(found.map(|sides| sides.into_iter().map(|(curve, side)| SidedCurve { curve, side }).collect()).unwrap_or_default());
+        sides.push(
+            found.into_iter().flatten().map(|(curve, side)| SidedCurve { spline: exact && is_spline(&ss.sketch, &curve), curve, side }).collect(),
+        );
     }
     let named: Vec<bool> = (0..sides.len()).map(|k| saved_sides(loops, &sides, k).is_some()).collect();
     for (sided, named) in sides.iter_mut().zip(named) {

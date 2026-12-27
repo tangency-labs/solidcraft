@@ -14,7 +14,7 @@ use crate::drawn_twice::{Drawings, LeaveOut};
 use cad_geom::det::DetMath;
 use cad_geom::profile::{
     CubicCrossings, circle_crossings_on_cubic, clockwise_turn, close_cubic_part, cubic_crossing_candidate, cubic_crossings, cubic_on_chord,
-    cubic_on_line,
+    cubic_on_line, has_span,
 };
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
@@ -863,7 +863,11 @@ fn restore_exact(
                 };
                 let fixed = (snap(t0, a, 0.0), snap(t1, b, 1.0));
                 let (t0, t1) = (if fixed.0 { 0.0 } else { t0 }, if fixed.1 { 1.0 } else { t1 });
-                if has_span(&seg, t0, t1) { Run::Exact { seg, t0, t1, fixed, plain, chords: (false, false) } } else { Run::Plain(plain) }
+                if has_span(&seg, t0, t1, ON_CARRIER_TOL) {
+                    Run::Exact { seg, t0, t1, fixed, plain, chords: (false, false) }
+                } else {
+                    Run::Plain(plain)
+                }
             }
             None => Run::Plain(plain),
         });
@@ -1019,10 +1023,10 @@ impl Run {
     }
     /// Whether a crossing at parameter `t` can be the run's end: after its start.
     fn may_end_at(&self, t: f64) -> bool {
-        !matches!(self, Run::Exact { seg, t0, .. } if !has_span(seg, *t0, t))
+        !matches!(self, Run::Exact { seg, t0, .. } if !has_span(seg, *t0, t, ON_CARRIER_TOL))
     }
     fn may_start_at(&self, t: f64) -> bool {
-        !matches!(self, Run::Exact { seg, t1, .. } if !has_span(seg, t, *t1))
+        !matches!(self, Run::Exact { seg, t1, .. } if !has_span(seg, t, *t1, ON_CARRIER_TOL))
     }
     fn set_end(&mut self, p: Vec2, t: f64) {
         match self {
@@ -1109,7 +1113,7 @@ impl Run {
                 let tail = plain.last().filter(|_| chords.1).map(|s| if together { set_start(*s, seg.point_at(t1)) } else { *s });
                 // Use the same graph vertex on both sides of a crossing.
                 let node = |p: &Vec2| cubic_nodes.contains(*p);
-                let part = (!together || has_span(&seg, t0, t1))
+                let part = (!together || has_span(&seg, t0, t1, ON_CARRIER_TOL))
                     .then(|| {
                         cad_geom::profile::snap_cubic_ends(
                             exact_part(seg, t0, t1),
@@ -1123,11 +1127,6 @@ impl Run {
             }
         }
     }
-}
-
-/// On a long cubic even a fraction of the normal split interval can separate two cuts.
-fn has_span(seg: &Seg2, t0: f64, t1: f64) -> bool {
-    t1 - t0 > Seg2::MIN_SPLIT || (t1 > t0 && matches!(seg, Seg2::Cubic { .. }) && seg.point_at(t0).dist(seg.point_at(t1)) > ON_CARRIER_TOL)
 }
 
 /// The part of `seg` between parameters `t0` and `t1`.

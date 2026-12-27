@@ -356,7 +356,7 @@ fn a_saved_lens_keeps_both_parts_and_the_sides_of_an_independent_disc() {
     let saved = ProfileSel::Curves {
         loops: vec![lens_spans(60), vec!["c1".into()]],
         holes: vec![],
-        sides: vec![vec![], vec![SidedCurve { curve: "c1".into(), side: CurveSide::Inside }]],
+        sides: vec![vec![], vec![SidedCurve { curve: "c1".into(), side: CurveSide::Inside, spline: false }]],
     };
     let (found, _) = solidcraft_doc::profile_selection_indices_lenient(ss, &saved).unwrap();
     assert_eq!(found.len(), 3);
@@ -640,6 +640,28 @@ fn check_saved_cut_stops_on_plate(s: &mut Session) {
         assert!(last_error(plate).is_some());
         assert!((exact_volumes(plate)[0] - 3_600_000.).abs() < 1e-6);
     }
+}
+
+#[test]
+fn an_older_reader_must_not_take_the_new_right_spline_cut_for_the_saved_left_cut() {
+    let mut s = saved_spline_plate("twins");
+    let original = serde_json::to_value(extrude_kind(&s)).unwrap();
+    assert_eq!(original, json!({"type":"curves","loops":[["s1","s3","s2"]]}));
+    let mut params = cut_at(RIGHT_SPLINE_PICK);
+    params["profiles"] = json!([{"curves":["s1","s3","s2"]}]);
+    run(&mut s, "timeline.redefine", json!({"feature":3,"command":"solid.extrude","params":params}));
+
+    // The old reader accepts these IDs without checking the sides. Its
+    // strict sided-curve reader must see a field it does not understand.
+    let saved = s.doc.to_json();
+    let design: Value = serde_json::from_str(&saved).unwrap();
+    let pick = &design["features"][2]["profiles"];
+    assert_eq!(pick["loops"], original["loops"]);
+    let sides = pick["sides"][0].as_array().unwrap();
+    assert_eq!(sides.len(), 3);
+    assert!(sides.iter().all(|side| side["spline"] == true));
+    let reopened = crate::session_new(solidcraft_doc::format::read(&saved).unwrap());
+    check_plate_side(&reopened, RIGHT_SPLINE_PICK, LEFT_SPLINE_PICK);
 }
 
 #[test]
@@ -1327,6 +1349,12 @@ fn a_mixed_spline_pick_keeps_both_sides_when_the_number_of_spans_changes() {
     run(&mut s, "timeline.redefine", json!({"feature":3,"command":"solid.extrude","params":params}));
     let area = 0.511_141_162_613 + 0.000_030_358_473;
     check_spline_plate(&s, 2., area, &[LEFT_SPLINE_PICK, RIGHT_SPLINE_PICK]);
+    let saved = s.doc.to_json();
+    let design: Value = serde_json::from_str(&saved).unwrap();
+    let picks = &design["features"][2]["profiles"]["picks"];
+    assert_eq!(picks[1]["sides"][0][0]["spline"], true);
+    let reopened = crate::session_new(solidcraft_doc::format::read(&saved).unwrap());
+    check_spline_plate(&reopened, 2., area, &[LEFT_SPLINE_PICK, RIGHT_SPLINE_PICK]);
     for point in &mut s.doc_mut().sketch_mut(2).unwrap().points {
         point.pos = point.pos * 2.;
     }
@@ -2811,6 +2839,17 @@ fn timeline_edit_takes_the_stored_curve_pick_without_its_type() {
     assert!(matches!(extrude_kind(&s), ProfileSel::SidedCurves { .. }), "{:?}", extrude_kind(&s));
     assert_eq!(last_error(&s), None);
     assert!((total(&s) - 500.0).abs() < 1e-3, "{:?}", volumes(&s));
+
+    // A spline side belongs to a curve pick only. Refuse an edit that would
+    // leave the stored sided_curves selection unreadable.
+    let before = s.doc.to_json();
+    let mut invalid = json!({"type":"sided_curves","loops":[sided]});
+    for flag in [true, false] {
+        invalid["loops"][0][0]["spline"] = json!(flag);
+        assert!(s.execute("timeline.edit", &json!({"feature":"Pad","set":{"profiles":invalid}})).is_err());
+        assert_eq!(s.doc.to_json(), before);
+    }
+    solidcraft_doc::format::read(&before).unwrap();
 
     // The stored form with its `type` still passes.
     run(&mut s, "timeline.edit", json!({"feature": "Pad", "set": {"profiles": stored}}));
