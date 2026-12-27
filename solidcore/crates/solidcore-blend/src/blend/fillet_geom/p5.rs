@@ -690,6 +690,28 @@ fn rail_solve_options(curve: &Curve) -> GlobalPointSolveOptions<'static, CurveOb
     }
 }
 
+/// The places [`all_places_near`] finds.
+type PlacesNear = SolutionArray<CurveObjectHandle>;
+
+/// Every place on `rail`, within `ivl`, that is locally nearest to `point`.
+fn all_places_near(
+    k: &Kernel,
+    rail: &Curve,
+    ivl: &Extent1d,
+    point: Point3,
+    app_tol: f64,
+) -> Result<PlacesNear> {
+    rail.global_point_solve(
+        k,
+        ivl,
+        SolverOperation::Minimize,
+        point,
+        app_tol,
+        SolutionRequested::All,
+        &rail_solve_options(rail),
+    )
+}
+
 /// Ignores a status upstream does not check, but never an [`SolidError::Unported`].
 fn ignore_non_unported<T>(r: Result<T>) -> Result<()> {
     match r {
@@ -3841,6 +3863,7 @@ impl FilletBrep {
                 // Not upstream (solidcraft#41697): the rail's two ends on the pass its edge runs
                 // along, where the ends found by their points alone lie on two passes
                 let mut one_pass: Option<[f64; 2]> = None;
+                let mut end_found: Option<PlacesNear> = None;
                 if v0_processed {
                     // drop V0->point to rail->Curve over sequence of ranges until we
                     // get a hit
@@ -3885,15 +3908,17 @@ impl FilletBrep {
                     }
 
                     if v1_processed {
+                        let found = all_places_near(k, &rail_curve, &trim_ivl, pnt1, app_tol)?;
                         one_pass = rail_ends_on_one_pass(
                             k,
                             &rail_curve,
                             &trim_ivl,
-                            [pnt0, pnt1],
+                            ([pnt0, pnt1], &found),
                             t,
                             || solver_edge_middle(k, resolve(sid, OP_TRIM)?, target),
                             app_tol,
                         )?;
+                        end_found = Some(found);
                         if let Some([start, _]) = one_pass {
                             t = start;
                         }
@@ -3935,16 +3960,10 @@ impl FilletBrep {
                 // when V1 vertex is processed
                 if v1_processed {
                     // find 3DCurve points close to V1
-                    let opts = rail_solve_options(&rail_curve);
-                    let sols = rail_curve.global_point_solve(
-                        k,
-                        &trim_ivl,
-                        SolverOperation::Minimize,
-                        pnt1,
-                        app_tol,
-                        SolutionRequested::All,
-                        &opts,
-                    )?;
+                    let sols = match end_found {
+                        Some(found) => found,
+                        None => all_places_near(k, &rail_curve, &trim_ivl, pnt1, app_tol)?,
+                    };
                     param2 = match one_pass {
                         Some([_, end]) => end,
                         None => rail_end_beyond(&sols, param1)
@@ -4615,8 +4634,8 @@ where
 }
 
 /// Not upstream (solidcraft#41697): the parameters on `rail` of its two ends (`ends`, start then
-/// end), where the end found by its point alone ([`rail_end_beyond`]) lies before the start found
-/// so (`start`).
+/// end, and the end's places [`all_places_near`] it), where the end found by its point alone
+/// ([`rail_end_beyond`]) lies before the start found so (`start`).
 ///
 /// A rail is built on past both ends of its edge, and along the edge of a face that closes on
 /// itself it runs round again. Where the face closes in a sharp corner the round ends at that
@@ -4636,23 +4655,11 @@ fn rail_ends_on_one_pass(
     k: &Kernel,
     rail: &Curve,
     ivl: &Extent1d,
-    ends: [Point3; 2],
+    (ends, ends_found): ([Point3; 2], &PlacesNear),
     start: f64,
     middle: impl FnOnce() -> Result<Option<Point3>>,
     app_tol: f64,
 ) -> Result<Option<[f64; 2]>> {
-    let opts = rail_solve_options(rail);
-    let solve = |p: Point3| {
-        rail.global_point_solve(
-            k,
-            ivl,
-            SolverOperation::Minimize,
-            p,
-            app_tol,
-            SolutionRequested::All,
-            &opts,
-        )
-    };
     // the places of `solved` where the rail passes `p`
     let places = |solved: &SolutionArray<_>, p: Point3| -> Result<Vec<f64>> {
         let mut at = Vec::new();
@@ -4665,13 +4672,15 @@ fn rail_ends_on_one_pass(
         Ok(at)
     };
     let [start_pnt, end_pnt] = ends;
-    let ends_found = solve(end_pnt)?;
     // (written to go on only for an end before the start: a NaN keeps the ends as found)
-    if !rail_end_beyond(&ends_found, start).is_some_and(|end| end < start) {
+    if !rail_end_beyond(ends_found, start).is_some_and(|end| end < start) {
         return Ok(None);
     }
-    let to = places(&ends_found, end_pnt)?;
-    let from = places(&solve(start_pnt)?, start_pnt)?;
+    let to = places(ends_found, end_pnt)?;
+    let from = places(
+        &all_places_near(k, rail, ivl, start_pnt, app_tol)?,
+        start_pnt,
+    )?;
     if from.len() < 2 && to.len() < 2 {
         return Ok(None);
     }
