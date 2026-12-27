@@ -625,6 +625,9 @@ pub struct Raised {
     /// hole that cuts the face's straight end does ([`without_bites`]). `false` for a face in more
     /// than one piece ([`Raised::faces`]), which ends where they do together.
     pub short: bool,
+    /// The contact lies past a straight smooth boundary spanning the edge, onto a nonplanar
+    /// face. Extending this plane would replace the blend's support instead of carrying it on.
+    pub crosses_smooth_boundary: bool,
     /// Whether it ends so far before it that a round kept over the face alone would end in a ledge
     /// higher than [`LEDGE`] of its radius.
     pub ledge: bool,
@@ -785,6 +788,73 @@ fn ends_short(c: &CarriedFace, outline: &Loop2, reach: f64) -> bool {
 /// ends there, on a side that need not run straight.
 const AT_THE_ENDS: f64 = 1.0 / 64.0;
 
+/// The distances to a straight boundary where it meets the slab's two end planes. Both
+/// intersections must be on the boundary segment. In the slab frame those planes are
+/// `u = ends[0] * v` and `u = length + ends[1] * v`; solving these affine equations also
+/// handles leaning ends and either orientation of the boundary. No section sampling.
+fn boundary_widths(c: &CarriedFace, ends: [Point3; 2], tol: f64) -> Option<[f64; 2]> {
+    let [a, b] = ends.map(|p| p - c.origin);
+    let d = b - a;
+    let length = d.length();
+    if length <= tol {
+        return None;
+    }
+    let (u, v) = (a.dot(c.along), a.dot(c.across));
+    let (du, dv) = (d.dot(c.along), d.dot(c.across));
+    let at = |end: f64, lean: f64| {
+        let divisor = du - lean * dv;
+        if divisor == 0.0 {
+            return None;
+        }
+        let t = (end + lean * v - u) / divisor;
+        let margin = tol / length;
+        (-margin..=1.0 + margin)
+            .contains(&t)
+            .then_some(-c.other_side * (v + t * dv))
+    };
+    Some([at(0.0, c.ends[0])?, at(c.length, c.ends[1])?])
+}
+
+/// Whether carrying this plane on would erase a required smooth support change. For a
+/// straight seam spanning the edge, its distance from the edge is affine, so the smaller
+/// end distance proves whether the contact runs beyond it anywhere. Coplanar splits do
+/// not change support. Curved or shorter seams are left undecided here.
+fn crosses_smooth_boundary(k: &Kernel, b: &mut Brep, c: &CarriedFace) -> Result<bool> {
+    use crate::query::tangent_edge::{tangent_all_along, Tangency};
+    let tol = b.tolerance();
+    for e in face_p4::edges(b, c.face, None, false, None)? {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        if !curve.is_linear(k, tol, false)?.linear {
+            continue;
+        }
+        let interval = b.edge(e)?.interval;
+        let ends = [
+            curve.evaluate_point(k, interval.min())?,
+            curve.evaluate_point(k, interval.max())?,
+        ];
+        let Some([first, last]) = boundary_widths(c, ends, tol) else {
+            continue;
+        };
+        let nearest = first.min(last);
+        if nearest <= tol || nearest >= c.contact[0] - tol {
+            continue;
+        }
+        let neighbors = edge::faces(b, e, None)?;
+        let Some(&next) = neighbors.iter().find(|&&f| f != c.face) else {
+            continue;
+        };
+        if plane_normal(k, b, next, tol)?.is_some() {
+            continue;
+        }
+        if tangent_all_along(k, b, e, (1.0_f64 - SMOOTH).acos())? == Some(Tangency::Tangent) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// How many points of an edge the outline of a foot is read at.
 const FOOT_SAMPLES: usize = 32;
 
@@ -843,6 +913,11 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         faces: faces.clone(),
         ..Raised::default()
     };
+    for &face in &faces {
+        let mut piece = *c;
+        piece.face = face;
+        out.crosses_smooth_boundary |= crosses_smooth_boundary(k, b, &piece)?;
+    }
     let mut feet: Vec<Loop2> = Vec::new();
     let mut mouths: Vec<Mouth> = Vec::new();
     for &face in &faces {
@@ -967,6 +1042,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             lids: out.lids,
             lid_depth: out.lid_depth,
             short: out.short,
+            crosses_smooth_boundary: out.crosses_smooth_boundary,
             ledge: out.ledge,
             ..Raised::default()
         });

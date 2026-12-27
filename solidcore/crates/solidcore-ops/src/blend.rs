@@ -11853,6 +11853,8 @@ pub struct Raised {
     pub lid_depth: [f64; 2],
     /// Whether the face ends before the round's contact line somewhere along the edge.
     pub short: bool,
+    /// Whether the contact crosses a straight smooth boundary onto a nonplanar support.
+    pub crosses_smooth_boundary: bool,
     /// Whether a round kept over the face alone would end in a ledge there.
     pub ledge: bool,
 }
@@ -11965,6 +11967,7 @@ pub fn raised_ordered(
                     .collect(),
                 lid_depth: raised.lid_depth,
                 short: raised.short,
+                crosses_smooth_boundary: raised.crosses_smooth_boundary,
                 ledge: raised.ledge,
             })
             .ok_or(Error::Exception))

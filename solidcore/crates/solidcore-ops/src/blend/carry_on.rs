@@ -684,6 +684,8 @@ fn opened<O: CarryOnOps>(
 /// ([`fills_behind_other`]), gives way to the next. After that last kind, the next face's blend is
 /// taken only where it has all of the blend that the one before it has in front of its other face,
 /// but for what stands over the open bores of that face ([`lacks_blend_of`]). `Ok(None)` where no face builds and none failed at a later step.
+/// A contact past a straight smooth boundary onto a nonplanar face is not carried on as a
+/// plane: that would erase the support change, so that face also gives way to the next.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -732,6 +734,13 @@ pub fn carry_on<O: CarryOnOps>(
         let (sheet, raised) = ops
             .face_sheet(c)
             .map_err(failed("taking the flat face's sheet"))?;
+        // A smooth boundary changes the support the blend must touch. Extending the plane
+        // across it and clipping back builds a different blend (a full-radius toe and a
+        // strip on a low rounded wall), even when the result is a closed solid. Leave that
+        // support in place for the other face's construction, or keep the caller's refusal.
+        if raised.crosses_smooth_boundary {
+            return Err(None);
+        }
         // The fill touches the edge, so it stands no further off the face's plane or the edge's
         // line than its own box is across.
         let bounds = ops

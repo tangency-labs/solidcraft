@@ -3977,6 +3977,84 @@ mod tests {
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::PI;
 
+    /// #42288: extending the low wall must not substitute a plane for the upper round.
+    /// The raw volume is `26.099*30*10 + 20*30*(7.717+8.702)/2 = 12755.4` mm³.
+    /// With `k = 0.985/30`, the top round removes `30*sqrt(1+k²)*r²*(1-π/4)`:
+    /// its normal section is a quarter-square spandrel, swept along the inclined axis.
+    /// The remaining wall is `h(y)-r*sqrt(1+k²)` high, or 1.772799 to 2.757799 mm.
+    /// Thus a 1.772 mm foot still touches both planes and adds exactly
+    /// `30*1.772²*(1-π/4)`. A 5.941 mm foot cannot touch that wall: its ball must touch
+    /// the upper cylinder instead. Its floor toe is `sqrt(4r²-d(y)²)-r`, where
+    /// `d(y) = (r*(1+sqrt(1+k²))-h(y))/sqrt(1+k²)`, rather than a constant `r`.
+    /// The core refuses that requested round today; keep its refusal and verified smaller fit.
+    /// Reflection and reversing the slope preserve all these volumes and support decisions.
+    /// A level top at the mean height `h = 8.2095` still builds at the full radius: equal
+    /// circular segment terms at the upper/foot contact cancel, leaving the section area
+    /// `260.99 + (20-r)*h + h*sqrt(h*(4r-h))/2`, swept 30 mm.
+    #[test]
+    fn a_sloped_step_keeps_the_requested_support_or_the_core_refusal() {
+        let radius = 5.941_f64;
+        let small = 1.772_f64;
+        let slope = 0.985_f64 / 30.0;
+        let q = (1.0_f64 + slope * slope).sqrt();
+        let top_volume = 12755.4 - 30.0 * q * radius * radius * (1.0 - PI / 4.0);
+        let small_volume = top_volume + 30.0 * small * small * (1.0 - PI / 4.0);
+        for (mirrored, reversed, level) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+            let (from, to, low, high) = if mirrored { (-20.0, 0.0, -20.0, 6.099) } else { (0.0, 20.0, -6.099, 20.0) };
+            let (h0, h1) = if level { (18.2095, 18.2095) } else if reversed { (18.702, 17.717) } else { (17.717, 18.702) };
+            let top_volume = if level { 12755.4 - 30.0 * radius * radius * (1.0 - PI / 4.0) } else { top_volume };
+            let base = crate::box_solid(Vec3::new(low, 0.0, 0.0), Vec3::new(high, 30.0, 10.0)).unwrap();
+            let outline = [Vec2::new(0.0, 10.0), Vec2::new(30.0, 10.0), Vec2::new(30.0, h1), Vec2::new(0.0, h0)];
+            let step = crate::extrude(&Plane::YZ, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], from, to)
+                .unwrap()
+                .pop()
+                .unwrap();
+            let raw = crate::boolean(&base, &step, crate::BoolOp::Union).unwrap().unwrap();
+            assert!((crate::measure(&raw).unwrap().volume - 12755.4).abs() < 1e-6);
+            let top = [Vec3::new(0.0, 5.0, h0 + (h1 - h0) / 6.0)];
+            let (part, _) = fillet_removing(&raw, &top, radius, FilletTurn::Auto).unwrap();
+            assert!((crate::measure(&part).unwrap().volume - top_volume).abs() < 1e-4);
+            let foot = [Vec3::new(0.0, 5.0, 10.0)];
+            let (picked, _) = crate::blend_smlib::picked_edges(&part, &foot).unwrap();
+            let [edge] = picked.as_slice() else { panic!("one foot edge") };
+            let form = part.ops_body().unwrap();
+            let found = solidcore_ops::carried_faces_ordered(&form.0, &form.1, *edge, radius).unwrap();
+            let mut crossing = Vec::new();
+            for c in &found {
+                crossing.push(solidcore_ops::raised_ordered(&form.0, &form.1, c, *edge).unwrap().crosses_smooth_boundary);
+            }
+            assert_eq!(crossing.iter().filter(|&&c| c).count(), 1, "only the wall changes support: {crossing:?}");
+            if level {
+                let h = 8.2095_f64;
+                let expected = 30.0 * (260.99 + (20.0 - radius) * h + h * (h * (4.0 * radius - h)).sqrt() / 2.0);
+                let (neighbor, _) = fillet_removing(&part, &foot, radius, FilletTurn::Auto).unwrap();
+                assert!(neighbor.validity().is_empty(), "{:?}", neighbor.validity());
+                assert!((crate::measure(&neighbor).unwrap().volume - expected).abs() < 1e-4);
+                continue;
+            }
+            let direct = crate::blend_smlib::fillet_removing(&part, &foot, radius, FilletTurn::Auto).err().unwrap();
+            assert!(matches!(&direct, KernelError::TooLarge(_)), "{direct:?}");
+            // Exercise the recovery itself as well as the full app route. Carrying the floor
+            // on leaves the low wall in place, so it cannot repair the core's refusal either.
+            let recovered = concave_rolling_round(&part, foot[0], radius, |b| {
+                crate::blend_smlib::fillet(b, &foot, radius, FilletTurn::Auto)
+            })
+            .unwrap();
+            assert!(recovered.is_none(), "a planar extension is not the requested rolling ball");
+            let refused = fillet_removing(&part, &foot, radius, FilletTurn::Auto).err().unwrap();
+            assert_eq!(refused.to_string(), direct.to_string(), "keep the core's reason and smaller fit");
+            // The neighbor that already builds: the contact never leaves either plane.
+            let found = solidcore_ops::carried_faces_ordered(&form.0, &form.1, *edge, small).unwrap();
+            for c in &found {
+                assert!(!solidcore_ops::raised_ordered(&form.0, &form.1, c, *edge).unwrap().crosses_smooth_boundary);
+            }
+            let (neighbor, _) = fillet_removing(&part, &foot, small, FilletTurn::Auto).unwrap();
+            assert!(neighbor.validity().is_empty(), "{:?}", neighbor.validity());
+            assert!((crate::measure(&neighbor).unwrap().volume - small_volume).abs() < 1e-4);
+            assert!((crate::measure(&part).unwrap().volume - top_volume).abs() < 1e-4, "refusal leaves the input whole");
+        }
+    }
+
     /// #39712: how loose an edge has to be before a blend's failure is put down to it. On the parts
     /// measured in a file accurate to 1e-6 mm every blend built at a gap of 3e-5 mm (an edge
     /// tolerance of 9e-5 mm at three times the gap), and chamfers failed from 7e-5 mm on (1.4e-4 mm
