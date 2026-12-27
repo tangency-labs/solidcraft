@@ -700,7 +700,7 @@ fn wire_end_is_held(sk: &Sketch, id: &str, end_idx: usize, end_pt: Vec3, space: 
     let is_this_end = |p: &WirePoint| p.wire == id && p.index == end_idx;
     for c in &sk.wire_constraints {
         match &c.kind {
-            WireConstraintKind::Coincident { a, b } if is_this_end(a) || is_this_end(b) => return true,
+            WireConstraintKind::Coincident { a, b } | WireConstraintKind::Symmetric { a, b, .. } if is_this_end(a) || is_this_end(b) => return true,
             WireConstraintKind::Fix { p, .. } | WireConstraintKind::OnPlane { p, .. } | WireConstraintKind::PlaneDistance { p, .. }
                 if is_this_end(p) =>
             {
@@ -996,7 +996,7 @@ fn remap_trim_constraints(
             WireConstraintKind::Equal { a, b, arcs: false } if a == id || b == id => false,
             // Nor does the whole arc's length fit a piece of it.
             WireConstraintKind::ArcLength { arc, .. } if arc == id && !c.driven => false,
-            WireConstraintKind::Coincident { a, b } => {
+            WireConstraintKind::Coincident { a, b } | WireConstraintKind::Symmetric { a, b, .. } => {
                 if touches_removed(a) || touches_removed(b) {
                     return false;
                 }
