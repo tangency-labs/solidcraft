@@ -509,7 +509,7 @@ fn edge_partners_are_indexed_once_for_multiple_bodies() {
     let mut first = None;
     for item in items {
         let mut reader = Reader::new(&ex, context.units);
-        let solid = read_with(&ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &edge_partners).unwrap();
+        let solid = read_with(&ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &edge_partners, None).unwrap();
         assert!(!solid.sheet);
         assert_eq!(counts(&solid.brep), [2, 1, 6, 12, 8]);
         solidcore_ops::record_check::validate(&solid.brep).unwrap();
@@ -578,6 +578,89 @@ fn shared_corner_partner_probes_are_bounded_by_local_members() {
             solidcore_ops::record_check::validate(&s.brep).unwrap();
             solidcore_ops::record_check::agreement(&s.brep).unwrap();
         }
+    }
+}
+
+/// A file's solids read on several threads are the ones one thread reads, in the file's order:
+/// sheets of growing size in two contexts (millimetres, and the default), one of them with a face
+/// that is not in the file, and with a face budget the file runs past. Where the caller is
+/// cancelled, the threads leave every solid to it.
+#[test]
+fn solids_read_on_several_threads_are_the_ones_read_on_one() {
+    let mut w = W::default();
+    let mut items = Vec::new();
+    for i in 0..9_u32 {
+        let mut faces = Vec::new();
+        for j in 0..=i {
+            let at = [100.0 * f64::from(i), 100.0 * f64::from(j), 0.0];
+            let corner = |dx: f64, dy: f64| [at[0] + dx, at[1] + dy, 0.0];
+            let [a, b, c] = [corner(0.0, 0.0), corner(10.0, 0.0), corner(0.0, 20.0)].map(|p| (w.vertex(p), p));
+            let oes = [w.line_edge(a, b, true, 1.0), w.line_edge(b, c, true, 1.0), w.line_edge(c, a, true, 1.0)].map(|e| w.oe(e, true));
+            let bound = w.bound(&oes, true, true);
+            let plane = w.plane(at, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            faces.push(w.face(&[bound], plane, true));
+        }
+        if i == 4 {
+            faces.push(999_999);
+        }
+        let shell = w.add(format!("OPEN_SHELL('',({}))", list(&faces)));
+        items.push(w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))")));
+    }
+    let ex = w.file(&items);
+    for (budget, read, failed) in [(MAX_FILE_FACES, 8, 1), (12, 4, 5)] {
+        let one = read_solids_in(&ex, None, 1, budget);
+        assert_eq!((one.solids.len(), one.failures.len()), (read, failed), "{:?}", one.failures);
+        for threads in [2, 5, 32] {
+            let several = read_solids_in(&ex, None, threads, budget);
+            assert_eq!(format!("{several:?}"), format!("{one:?}"), "{threads} threads, {budget} faces");
+        }
+    }
+    let (index, partners) = (Index::new(&ex), EdgePartners::new());
+    let ahead = |threads, budget| read_ahead(&ex, &items, &index, None, &partners, threads, budget);
+    assert!(ahead(1, MAX_FILE_FACES).is_empty());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(ahead(4, MAX_FILE_FACES).len(), items.len(), "every solid is read on the threads");
+        // The first four list 1, 2, 3 and 4 faces, the fifth 6.
+        let within = ahead(4, 12);
+        assert!(within.len() == 4 && items[..4].iter().all(|i| within.contains_key(i)), "only what the budget holds is read");
+    }
+    let stop = solidcore::kernel::CancelToken::new();
+    stop.cancel();
+    assert!(solidcore_ops::cancel::within(&stop, || ahead(4, MAX_FILE_FACES)).is_empty());
+    let counted = solidcore::kernel::CancelToken::after_polls(u64::MAX);
+    assert_eq!(solidcore_ops::cancel::within(&counted, readers), 1);
+}
+
+/// Models that share a shell count its faces each time they are read ahead, also through an
+/// oriented shell, so the threads never make more faces than the file's budget holds.
+#[test]
+fn solids_that_share_a_shell_are_read_ahead_within_the_budget() {
+    let mut w = W::default();
+    let mut faces = Vec::new();
+    for j in 0..3_u32 {
+        let at = [0.0, 100.0 * f64::from(j), 0.0];
+        let corner = |dx: f64, dy: f64| [at[0] + dx, at[1] + dy, 0.0];
+        let [a, b, c] = [corner(0.0, 0.0), corner(10.0, 0.0), corner(0.0, 20.0)].map(|p| (w.vertex(p), p));
+        let oes = [w.line_edge(a, b, true, 1.0), w.line_edge(b, c, true, 1.0), w.line_edge(c, a, true, 1.0)].map(|e| w.oe(e, true));
+        let bound = w.bound(&oes, true, true);
+        let plane = w.plane(at, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    let shell = w.add(format!("OPEN_SHELL('',({}))", list(&faces)));
+    let turned = w.add(format!("ORIENTED_OPEN_SHELL('',*,#{shell},.F.)"));
+    let items: Vec<u64> = (0..6).map(|i| w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{}))", if i % 2 == 0 { shell } else { turned }))).collect();
+    let ex = w.file(&items);
+    for budget in [MAX_FILE_FACES, 18, 10] {
+        let (one, several) = (read_solids_in(&ex, None, 1, budget), read_solids_in(&ex, None, 4, budget));
+        assert_eq!(one.solids.len(), 6.min(budget / 3), "{:?}", one.failures);
+        assert_eq!(format!("{several:?}"), format!("{one:?}"), "{budget} faces");
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let made = read_ahead(&ex, &items, &Index::new(&ex), None, &EdgePartners::new(), 4, 10);
+        assert_eq!(made.len(), 3);
+        assert!(made.values().all(|(read, faces)| read.is_ok() && *faces == 3));
     }
 }
 
@@ -6638,6 +6721,115 @@ fn a_half_circle_turned_beside_its_ends_is_no_ball_however_far_off_its_axis_is_w
     assert!(turned_is_ball([0.6, 0.8, 0.0], [6.0, 8.0, 0.0]), "about its ends, slanted");
     assert!(!turned_is_ball([0.6, 0.8, 0.0], [18_000_000_000.0, 24_000_000_000.000_004, 0.0]), "beside them, slanted and far off");
     assert!(!is_ball(3e10, 0.0), "too far off to tell");
+
+    // #39493: a half circle whose axis passes 6e-9 mm off its ends (within 0.5 * tol = 5e-8, as
+    // happens when coordinates and directions are rounded to nine decimals) is still a ball, while
+    // a circle lying flat across the axis is never a ball even under a coarse file tolerance.
+    assert!(is_ball(0.0, 6e-9), "6e-9 beside ends is within half of 1e-7 tol");
+    let flat_circle =
+        Curve::Circle { position: Placement { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], ref_direction: [1.0, 0.0, 0.0] }, radius: 0.005 };
+    let flat_half = Curve::Trimmed {
+        basis: std::sync::Arc::new(flat_circle),
+        trim_1: vec![crate::geom::Trim::Parameter(0.0)],
+        trim_2: vec![crate::geom::Trim::Parameter(PI)],
+        sense: true,
+        preference: crate::geom::TrimPreference::Parameter,
+    };
+    let flat_turned = crate::geom::Surface::Revolution {
+        profile: std::sync::Arc::new(flat_half),
+        axis: crate::geom::Axis1 { origin: [0.0; 3], direction: [0.0, 0.0, 1.0] },
+    };
+    assert!(swept::turned_ball(&flat_turned, &swept::Extent::default(), 0.02).is_none(), "flat circle across axis is no ball");
+}
+
+/// #39493: a ball of radius 5.477 with one flat opening written as a turned half circle, slanted
+/// and away from the origin, with every coordinate and direction rounded to nine decimals, is still
+/// read as the ball less its cap (not off by a whole ball or refused).
+#[test]
+fn a_turned_half_circle_rounded_to_nine_decimals_is_still_the_ball() {
+    let round9 = |x: f64| (x * 1e9).round() / 1e9;
+    let r9 = |v: V| [round9(v[0]), round9(v[1]), round9(v[2])];
+    let add = |a: V, b: V| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    let scale = |a: V, s: f64| [a[0] * s, a[1] * s, a[2] * s];
+    let cross = |a: V, b: V| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let unit = |a: V| scale(a, 1.0 / len3(a));
+
+    let r = 5.477_f64;
+    let h = 4.0_f64;
+    let rim = (r * r - h * h).sqrt();
+    let cap_h = r - h;
+    let expected = 4.0 / 3.0 * PI * r * r * r - PI * cap_h * cap_h * (3.0 * r - cap_h) / 3.0;
+
+    // Slanted frames away from the origin where 9-decimal rounding of the orthonormal frame moves
+    // the half-circle ends past 1e-9 * r (5.48e-9 mm) off the axis, yet well within 0.5 * tol.
+    let k3 = unit([-0.71, 0.37, 0.59]);
+    let n3 = unit(cross(k3, [0.23, 0.89, -0.39]));
+    let cases: [(V, V, V, f64); 3] = [
+        // Exact orthonormal frame whose 9-decimal rounding yields end_off = 5.80e-9 mm (> 5.48e-9).
+        (
+            [37.123_456_789, -19.876_543_210, 52.345_678_912],
+            [-0.720_569_799, 0.463_815_128, -0.515_417_008],
+            [0.647_525_374, 0.184_286_876, -0.739_424_937],
+            0.0,
+        ),
+        // Same with the axis origin written 2 mm along the axis (and rounded to 9 decimals).
+        (
+            [-14.285_714_286, 83.333_333_333, -27.777_777_778],
+            [-0.720_569_799, 0.463_815_128, -0.515_417_008],
+            [0.647_525_374, 0.184_286_876, -0.739_424_937],
+            2.0,
+        ),
+        ([123.456_789_012, 45.678_901_234, -67.890_123_456], k3, n3, 0.0),
+    ];
+
+    let mut saw_past_billionth = false;
+    for (centre, raw_k, raw_n, axis_shift) in cases {
+        let k = unit(raw_k);
+        let n = unit(raw_n);
+        let open_dir = unit(cross(n, k));
+        let (c9, k9, n9, open9) = (r9(centre), r9(raw_k), r9(raw_n), r9(open_dir));
+        let o9 = r9(add(centre, scale(k, axis_shift)));
+        // Gram-Schmidt shift of `k9` made orthogonal to `n9` (as STEP's Placement does).
+        let nu = unit(n9);
+        let kn = k9[0] * nu[0] + k9[1] * nu[1] + k9[2] * nu[2];
+        let x_perp = unit(sub3(k9, scale(nu, kn)));
+        let ku = unit(k9);
+        let end_off = len3(cross(scale(x_perp, r), ku));
+        if end_off > 1e-9 * r {
+            saw_past_billionth = true;
+        }
+
+        let mut w = W::default();
+        let rim_c = r9(add(centre, scale(open_dir, h)));
+        let v_pos = r9(add(rim_c, scale(k, rim)));
+        let v = w.vertex(v_pos);
+        let rim_circle = w.circle(rim_c, open9, k9, round9(rim));
+        let rim_edge = w.add(format!("EDGE_CURVE('',#{v},#{v},#{rim_circle},.T.)"));
+
+        let prof_circle = w.circle(c9, n9, k9, round9(r));
+        let half = w.add(format!("TRIMMED_CURVE('',#{prof_circle},(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({})),.T.,.PARAMETER.)", round9(PI)));
+        let (o, d) = (w.pt(o9), w.dir(k9));
+        let about = w.add(format!("AXIS1_PLACEMENT('',#{o},#{d})"));
+        let surface = w.add(format!("SURFACE_OF_REVOLUTION('',#{half},#{about})"));
+
+        let ball_u = w.oe(rim_edge, false);
+        let ball_bound = w.bound(&[ball_u], false, true);
+        let ball = w.face(&[ball_bound], surface, false);
+
+        let flat_u = w.oe(rim_edge, true);
+        let flat_bound = w.bound(&[flat_u], true, true);
+        let plane = w.plane(rim_c, open9, k9);
+        let flat = w.face(&[flat_bound], plane, true);
+
+        let shell = closed_shell(&mut w, &[flat, ball]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball9',#{shell})"));
+        let s = one_solid(&w.file(&[solid]));
+        let (volume, report) = volume_and_check(&s);
+        assert!((volume - expected).abs() < 1e-5 * expected, "end_off={end_off:.3e}: {volume}, {expected} expected");
+        assert!(report.is_valid(), "end_off={end_off:.3e}: {report}");
+        assert!(!s.notes.iter().any(|note| note.contains("turned")), "end_off={end_off:.3e}: {:?}", s.notes);
+    }
+    assert!(saw_past_billionth, "test must cover a 9-decimal case with end offset past 1e-9 * radius");
 }
 
 #[test]
@@ -7991,6 +8183,46 @@ fn a_spline_surface_whose_ends_meet_within_the_tolerance_is_closed() {
     assert!(closed_within(&BSurface::RationalSpline { u_knots, v_knots, homogeneous }, tol).is_none(), "weights differ at the ends");
 }
 
+/// A ring meets itself along both parameters, and its ends within the tolerance are made one along
+/// both (#38635): along one only where the other's are farther apart than the tolerance or already
+/// one, and along neither where the two together would move it farther than the tolerance.
+#[test]
+fn a_spline_ring_whose_ends_meet_within_the_tolerance_is_closed_along_both() {
+    // A square tube of side 4 round the square of side 20 it is swept along, degree 1 both ways,
+    // its last row moved by `u` along x and its last column by `v` along z.
+    let ring = |u: f64, v: f64| {
+        let square = [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0], [1.0, 1.0]];
+        let row = |i: usize, [x, y]: [f64; 2]| {
+            let at = |(j, [r, z]): (usize, [f64; 2])| {
+                [(10.0 + 2.0 * r) * x + if i == 4 { u } else { 0.0 }, (10.0 + 2.0 * r) * y, 2.0 * z + if j == 4 { v } else { 0.0 }]
+            };
+            square.into_iter().enumerate().map(at).collect()
+        };
+        let knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0];
+        BSurface::Spline { u_knots: knots.clone(), v_knots: knots, points: square.into_iter().enumerate().map(|(i, p)| row(i, p)).collect() }
+    };
+    let tol = 1e-3;
+    let periodic = |s: &BSurface| SurfaceEval::new(s).unwrap().domain().period;
+    assert_eq!(periodic(&ring(1e-5, 1e-5)), [None, None]);
+    let closed = closed_within(&ring(1e-5, 1e-5), tol).expect("closed along both");
+    assert_eq!(periodic(&closed), [Some(4.0), Some(4.0)]);
+    let (BSurface::Spline { points: old, .. }, BSurface::Spline { points: new, .. }) = (&ring(1e-5, 1e-5), &closed) else { panic!("splines") };
+    for (p, q) in old.iter().flatten().zip(new.iter().flatten()) {
+        assert!(v3(*p).dist(v3(*q)) <= 1e-5 + 1e-15, "{p:?} moved to {q:?}");
+    }
+    assert_eq!(periodic(&closed_within(&ring(1e-5, 1e-2), tol).expect("closed along u")), [Some(4.0), None]);
+    assert_eq!(periodic(&closed_within(&ring(0.0, 1e-5), tol).expect("closed along v")), [Some(4.0), Some(4.0)]);
+    assert!(closed_within(&ring(0.0, 0.0), tol).is_none(), "already closed");
+    // A billionth of its size apart the evaluator takes them as one, the kernel's trims do not.
+    let near = ring(1e-8, 1e-8);
+    assert_eq!(periodic(&near), [Some(4.0), Some(4.0)]);
+    let BSurface::Spline { points, .. } = closed_within(&near, tol).expect("ends made one") else { panic!("a spline") };
+    assert_eq!(points.first(), points.last());
+    assert!(points.iter().all(|row| row.first() == row.last()));
+    // Half of each gap: 0.6 of the tolerance for one, 1.2 for the two.
+    assert!(closed_within(&ring(1.2e-3, 1.2e-3), 1e-3).is_none(), "farther than the tolerance");
+}
+
 /// A fan narrowing to a point at v = 1, degree 2 along u and 1 along v, whose last control
 /// column is the apex `(0, 0, 10)` with the k-th of its three points moved by `off[k]` along x.
 fn fan(off: [f64; 3]) -> BSurface {
@@ -8968,13 +9200,13 @@ const TURNED: [[f64; 3]; 3] =
 /// The patch of [`shifted_trims_patch`] turned by `rotation` (orthonormal rows), with the kernel's
 /// pcurve of each side made by `pcurve` from the side's knots and its points turned back; the
 /// second value counts the pcurves made.
-fn trims_patch(rotation: [[f64; 3]; 3], pcurve: impl Fn(&[f64], &[[f64; 3]]) -> Curve2) -> (Result<crate::assembly::Solid, String>, usize) {
+fn trims_patch(rotation: [[f64; 3]; 3], pcurve: impl Fn(&[f64], &[[f64; 3]]) -> Curve2 + Sync) -> (Result<crate::assembly::Solid, String>, usize) {
     use crate::assembly::{Assembly, Bound, Kind};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let turn = move |p: [f64; 3]| -> [f64; 3] { std::array::from_fn(|i| (0..3).map(|j| rotation[i][j] * p[j]).sum()) };
     let back = move |p: &[f64; 3]| -> [f64; 3] { std::array::from_fn(|i| (0..3).map(|j| rotation[j][i] * p[j]).sum()) };
     struct Made<F, B>(AtomicUsize, F, B);
-    impl<F: Fn(&[f64], &[[f64; 3]]) -> Curve2, B: Fn(&[f64; 3]) -> [f64; 3]> Trims for Made<F, B> {
+    impl<F: Fn(&[f64], &[[f64; 3]]) -> Curve2 + Sync, B: Fn(&[f64; 3]) -> [f64; 3] + Sync> Trims for Made<F, B> {
         fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
             let mut out = Vec::new();
             for l in &face.loops {
@@ -9557,6 +9789,25 @@ fn the_note_on_edges_off_their_faces_gives_the_gap_and_says_what_to_change() {
     }
 }
 
+/// tangency-labs/solidcraft#38418: a trim the kernel attaches raises an edge to four times its gap in
+/// the record, and the check refuses an edge of 1000 times the body's tolerance. In a file that
+/// states 1e-5 mm that is a gap of 0.0025 mm, though the edge as read, three times its gap, is taken
+/// up to 0.00333 mm. Between the two the body is given the tolerance its loosest edge needs, 1.02 x
+/// 4 x gap / 1000; below and above it keeps the file's.
+#[test]
+fn a_body_with_edges_too_loose_for_a_trim_is_given_the_tolerance_they_need() {
+    for (off, needs) in [(0.0024, None), (0.0026, Some(1.0608e-5)), (0.0033, Some(1.3464e-5)), (0.00337, None)] {
+        let s = one_solid(&block_with_a_wall_at(10.0 + off, [0.0; 4], [false; 4], false));
+        let got = s.brep.tolerance;
+        let wanted = needs.unwrap_or(1e-5);
+        assert!((got - wanted).abs() <= 0.011 * wanted, "{off}: {got} against {wanted}");
+        if needs.is_none() {
+            assert!((got - 1e-5).abs() < 1e-18, "{off}: {got}");
+        }
+        assert!(s.brep.edges.iter().all(|e| e.tolerance >= got) && s.brep.vertices.iter().all(|v| v.tolerance >= got), "{off}");
+    }
+}
+
 /// One edge of a [`patch_sheet`]'s loop: the line between two points on the patch, or the curved
 /// edge from (0, 10, 5) to (0, 0, 5) that bulges 2 mm in x: the patch's own curve u = 0.8 t (1 - t),
 /// v = 1 - t, exactly (a cubic).
@@ -9569,6 +9820,12 @@ enum Run {
 /// 5 + u v) with its control points `off` mm above, whose loops (the first the outer one) are `loops`.
 fn patch_sheet(off: f64, loops: &[Vec<Run>]) -> p21::Exchange {
     let mut w = W::default();
+    let model = patch_model(&mut w, off, loops);
+    w.file_with_uncertainty(&[model], 1e-5)
+}
+
+/// The surface model of a [`patch_sheet`], written into `w`.
+fn patch_model(w: &mut W, off: f64, loops: &[Vec<Run>]) -> u64 {
     let mut vertices: Vec<(V, u64)> = Vec::new();
     let mut vertex = |w: &mut W, p: V| -> (u64, V) {
         if let Some((_, id)) = vertices.iter().find(|(q, _)| *q == p) {
@@ -9584,11 +9841,11 @@ fn patch_sheet(off: f64, loops: &[Vec<Run>]) -> p21::Exchange {
         for run in l {
             let e = match run {
                 Run::Line(a, b) => {
-                    let (va, vb) = (vertex(&mut w, *a), vertex(&mut w, *b));
+                    let (va, vb) = (vertex(w, *a), vertex(w, *b));
                     w.line_edge(va, vb, true, len3(sub3(*b, *a)))
                 }
                 Run::Bulge => {
-                    let (va, vb) = (vertex(&mut w, [0.0, 10.0, 5.0]), vertex(&mut w, [0.0, 0.0, 5.0]));
+                    let (va, vb) = (vertex(w, [0.0, 10.0, 5.0]), vertex(w, [0.0, 0.0, 5.0]));
                     let poles = [[0.0, 10.0, 5.0], [8.0 / 3.0, 20.0 / 3.0, 5.0 + 0.8 / 3.0], [8.0 / 3.0, 10.0 / 3.0, 5.0], [0.0, 0.0, 5.0]];
                     let ids: Vec<u64> = poles.iter().map(|p| w.pt(*p)).collect();
                     let c = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&ids)));
@@ -9606,8 +9863,7 @@ fn patch_sheet(off: f64, loops: &[Vec<Run>]) -> p21::Exchange {
     ));
     let face = w.face(&bounds, patch, true);
     let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
-    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('patch',(#{open}))"));
-    w.file_with_uncertainty(&[model], 1e-5)
+    w.add(format!("SHELL_BASED_SURFACE_MODEL('patch',(#{open}))"))
 }
 
 /// The four corners of [`patch_sheet`]'s patch, counter-clockwise in (u, v).
@@ -9629,6 +9885,48 @@ fn read_sheet(ex: &p21::Exchange, off: f64) -> (Brep, usize, usize) {
     let b = r.solids.into_iter().next().expect("a sheet").brep;
     let raised = b.edges.iter().filter(|e| e.tolerance >= 3.0 * off && e.tolerance <= 3.0 * off * 1.001).count();
     (b, kernel.0.load(std::sync::atomic::Ordering::Relaxed), raised)
+}
+
+/// The caller's fuel and "Certify geometry" hold on every thread the solids are read on: a
+/// [`Trims`] asked there for a pcurve sees them, as it does on the calling thread.
+#[test]
+fn solids_read_on_several_threads_are_read_under_the_callers_settings() {
+    use solidcore_ops::fuel::{self, Fuel};
+    use solidcore_ops::session::{certifies, certifying};
+    struct Seen(OnPatch, std::sync::Mutex<Vec<(std::thread::ThreadId, bool, Fuel)>>);
+    impl Trims for Seen {
+        fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            self.1.lock().unwrap().push((std::thread::current().id(), certifies(), fuel::current()));
+            self.0.trims(face)
+        }
+    }
+    let mut w = W::default();
+    let models: Vec<u64> = (0..6)
+        .map(|_| {
+            let mut trimmed: Vec<Run> = patch_sides().into_iter().take(3).collect();
+            trimmed.push(Run::Bulge);
+            patch_model(&mut w, 2e-5, &[trimmed])
+        })
+        .collect();
+    let ex = w.file_with_uncertainty(&models, 1e-5);
+    let here = std::thread::current().id();
+    for (certify, limit) in [(false, Fuel::Limit(1 << 40)), (true, Fuel::Times(3))] {
+        let read = |threads| {
+            let seen = Seen(OnPatch(Default::default()), std::sync::Mutex::default());
+            let solids = certifying(certify, || fuel::within(limit, || read_solids_in(&ex, Some(&seen), threads, MAX_FILE_FACES)));
+            assert_eq!((solids.solids.len(), solids.failures.len()), (models.len(), 0), "{:?}", solids.failures);
+            (format!("{solids:?}"), seen.1.into_inner().unwrap())
+        };
+        let ((one, on_one), (several, on_several)) = (read(1), read(4));
+        assert_eq!(several, one);
+        assert_eq!((on_one.len(), on_several.len()), (models.len(), models.len()), "each sheet asks once");
+        for (thread, certified, fuel) in on_one.iter().chain(&on_several) {
+            assert_eq!((*certified, *fuel), (certify, limit), "{thread:?}");
+        }
+        assert!(on_one.iter().all(|s| s.0 == here));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(on_several.iter().all(|s| s.0 != here), "read on the threads");
+    }
 }
 
 /// A face is raised for the proof only as a whole patch: exactly one loop of four uses on the
@@ -12102,6 +12400,93 @@ fn a_trimmed_torus_sector_across_its_seam_imports_closed() {
     let expected = 2.0 * angle * major * minor * (PI + 2.0) + PI * minor * minor;
     let area = body.area(1e-7).unwrap();
     assert!((area - expected).abs() < 1e-6 * expected, "{area} versus {expected}");
+}
+
+/// Runs `there` and each of `each`'s workers on threads of their own, catching a panic there as
+/// the kernel's threads do (`kernel-solidcore`'s `join_beside` and `map_on_threads`).
+struct Threads;
+
+impl Beside for Threads {
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(there));
+            });
+            here();
+        });
+    }
+
+    fn each(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
+        std::thread::scope(|s| {
+            for i in 0..count {
+                s.spawn(move || {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(i)));
+                });
+            }
+        });
+    }
+}
+
+/// The file's one solid item and the context it is read in, as [`read_solids`] finds them.
+fn the_item(ex: &p21::Exchange) -> (u64, units::Context) {
+    let item = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).min().unwrap();
+    let context = Index::new(ex).context.get(&item).map(|&c| units::context(ex, c)).unwrap_or_default();
+    (item, context)
+}
+
+/// A solid's record, notes and face origins, bit for bit, or why it was refused.
+fn read_as_text(read: R<Solid>) -> String {
+    match read {
+        Ok(s) => format!("{:?}\n{:?}\n{:?}", s.brep, s.notes, s.face_origin),
+        Err(why) => format!("refused: {why}"),
+    }
+}
+
+/// A solid read with its faces' pcurves and its finer read made ahead, on threads, is the solid
+/// read one face and one read after the other: the hair step read finer for its riser (the
+/// finer read made beside the stated one and taken), the cube whose top edges lie off its PLANE,
+/// and the block whose patch's edges stand 0.5 mm off it (its pcurves made by the kernel, here
+/// [`OnPatch`], for each face ahead).
+#[test]
+fn a_solid_read_with_work_made_ahead_is_the_solid_read_in_order() {
+    let files = [hair_step(3e-4, 0.0, 4e-4, 1e-3), cube_with_its_top_plane_lifted(1e-3, 1e-5), block_with_a_twisted_patch(0.5)];
+    for ex in &files {
+        let (item, context) = the_item(ex);
+        let in_order = OnPatch(Default::default());
+        let alone = read_as_text(read_solid_with(ex, item, context, &in_order));
+        assert!(!alone.starts_with("refused"), "{alone}");
+        for _ in 0..3 {
+            let ahead = OnPatch(Default::default());
+            assert_eq!(read_as_text(read_solid_with_beside(ex, item, context, &ahead, &Threads)), alone);
+        }
+    }
+    let (item, context) = the_item(&files[0]);
+    let s = read_solid_with_beside(&files[0], item, context, &OnPatch(Default::default()), &Threads).unwrap();
+    assert!(s.notes.iter().any(|n| n.ends_with("read at 7.500e-5 mm")), "{:?}", s.notes);
+}
+
+/// [`OnPatch`], panicking the first time it is asked on a thread other than the test's own.
+struct PanicsAhead(OnPatch, std::sync::atomic::AtomicBool);
+
+impl Trims for PanicsAhead {
+    fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+        if std::thread::current().name().is_none() && !self.1.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            panic!("a face made ahead panics");
+        }
+        self.0.trims(face)
+    }
+}
+
+/// A face whose making ahead panics is made again in order: the read neither waits on it for
+/// ever nor differs from the read made in order.
+#[test]
+fn a_face_whose_making_ahead_panics_is_made_again_in_order() {
+    let ex = block_with_a_twisted_patch(0.5);
+    let (item, context) = the_item(&ex);
+    let alone = read_as_text(read_solid_with(&ex, item, context, &OnPatch(Default::default())));
+    let panics = PanicsAhead(OnPatch(Default::default()), Default::default());
+    assert_eq!(read_as_text(read_solid_with_beside(&ex, item, context, &panics, &Threads)), alone);
+    assert!(panics.1.load(std::sync::atomic::Ordering::Relaxed), "the kernel was asked ahead");
 }
 
 /// #32903: a shelled 270-degree revolve with a sphere cut exported to STEP and imported back

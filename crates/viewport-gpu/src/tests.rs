@@ -53,6 +53,11 @@ fn out_of_memory_is_reported_before_secondary_validation_errors() {
     let picked = preferred_error([validation()]).map(|e| describe_error(&e));
     assert!(picked.is_some_and(|m| m.contains("invalid buffer")));
     assert!(preferred_error([]).is_none());
+    // A refused buffer keeps that kind, with the same message as before.
+    let refused = GpuError::refused(&oom());
+    assert!(matches!(refused, GpuError::OutOfMemory));
+    assert_eq!(refused.to_string(), GpuError::Render(describe_error(&oom())).to_string());
+    assert!(matches!(GpuError::refused(&validation()), GpuError::Render(m) if m.contains("invalid buffer")));
     let Ok((_, device, _)) = open_headless(test_env::policy()) else { return };
     let buffer = buffer_init(&device, "test", &[1, 2, 3], wgpu::BufferUsages::VERTEX);
     assert_eq!(buffer.map(|b| b.size()).map_err(|e| e.to_string()), Ok(wgpu::COPY_BUFFER_ALIGNMENT));
