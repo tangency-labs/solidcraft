@@ -127,7 +127,9 @@ use crate::math::{Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreation, SsiData};
+use crate::offset::offset_geometry_creation::{
+    MatchedEnds, MateSsiAhead, OffsetGeometryCreation, SsiData,
+};
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
@@ -265,6 +267,10 @@ pub struct OffsetExecutive {
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
     pub(super) edgeuse_to_edgeuses: Relation<EdgeuseId, EdgeuseId>,
+    /// Not upstream (tangency-labs/solidcore#3411): for an original edge use and the offset use
+    /// matched to it, which ends of the two stand for each other ([`MatchedEnds`]), as they
+    /// were when the uses were matched, before any mating moved a vertex.
+    pub(super) matched_ends: BTreeMap<(EdgeuseId, EdgeuseId), MatchedEnds>,
     pub(super) edge_to_faces: Relation<EdgeId, FaceId>,
     pub(super) vertex_to_faces: Relation<VertexId, FaceId>,
     pub(super) blend_to_faces: Relation<FaceId, FaceId>,
@@ -600,6 +606,7 @@ impl OffsetExecutive {
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),
             edgeuse_to_edgeuses: Relation::default(),
+            matched_ends: BTreeMap::new(),
             edge_to_faces: Relation::default(),
             vertex_to_faces: Relation::default(),
             blend_to_faces: Relation::default(),
@@ -1044,6 +1051,14 @@ impl OffsetExecutive {
         self.edgeuse_to_edgeuses.second(original)
     }
 
+    /// Not upstream (tangency-labs/solidcore#3411): which ends of the offset use of `original`
+    /// ([`Self::offset_edgeuse`]) stand for which of its own; `None` where there is no such use,
+    /// or it was not matched by `MapEdgeuses` (a use related later, to a piece of a split edge).
+    pub(super) fn matched_ends(&self, original: EdgeuseId) -> Option<MatchedEnds> {
+        let offset = self.offset_edgeuse(original)?;
+        self.matched_ends.get(&(original, offset)).copied()
+    }
+
     /// The offset faces related to a face use (`m_vFUToF.GetSeconds`; protected
     /// upstream, for harness observation), in id order.
     pub fn offset_faces(&self, original: FaceuseId) -> Vec<FaceId> {
@@ -1252,6 +1267,7 @@ impl OffsetExecutive {
     fn clear_relations(&mut self) {
         self.faceuse_to_faces.remove_all();
         self.edgeuse_to_edgeuses.remove_all();
+        self.matched_ends.clear();
         self.edge_to_faces.remove_all();
         self.vertex_to_faces.remove_all();
         self.blend_to_faces.remove_all();
@@ -4482,7 +4498,7 @@ impl OffsetExecutive {
                         // Not upstream (WR-671, tangency-labs/solidcore#2111): the offset
                         // edge and its vertices, made at the B-rep's zone tolerance, keep
                         // the matched original edge's tolerance and its vertices' own.
-                        keep_source_tolerances(
+                        let ends = keep_source_tolerances(
                             kernel.kernel(),
                             original,
                             original_use,
@@ -4494,6 +4510,7 @@ impl OffsetExecutive {
                             // piece's middle, never moves an end (#18010).
                             uv_tol,
                         )?;
+                        self.matched_ends.insert((original_use, offset), ends);
                         if let Some(slot) = original_uses.get_mut(slot) {
                             *slot = None;
                         }
@@ -4567,6 +4584,8 @@ impl OffsetExecutive {
 /// joined that edge's two ends. A NaN distance is near nothing. Tolerances only grow
 /// (`SetTolerance(.., bUpdateOnlyIfLarger = TRUE)`).
 ///
+/// Returns that pairing of the ends.
+///
 /// # Errors
 ///
 /// [`SolidError::PortInvariant`] for a matched edge use without a mate or vertex; those
@@ -4580,7 +4599,7 @@ fn keep_source_tolerances(
     offset_use: EdgeuseId,
     offset_edge: EdgeId,
     uv_tol: f64,
-) -> Result<()> {
+) -> Result<MatchedEnds> {
     const OP: &str = "offset::offset_executive::keep_source_tolerances";
     let edge_tolerance = edge::tolerance(original, original_edge)?;
     edge::set_tolerance(result, offset_edge, edge_tolerance, true, true)?;
@@ -4603,14 +4622,20 @@ fn keep_source_tolerances(
         (source_start_uv, vertex::tolerance(original, source_start)?),
         (source_end_uv, vertex::tolerance(original, source_end)?),
     ];
-    for (v, at) in made.into_iter().zip(uv_ends(result, offset_use)?) {
-        for (end, tolerance) in source_ends {
+    let mut ends = MatchedEnds::default();
+    for ((v, at), stands_for) in made
+        .into_iter()
+        .zip(uv_ends(result, offset_use)?)
+        .zip(&mut ends.0)
+    {
+        for ((end, tolerance), same) in source_ends.into_iter().zip(stands_for) {
             if end.distance(at) < uv_tol {
                 vertex::set_tolerance(result, v, tolerance, true, true)?;
+                *same = true;
             }
         }
     }
-    Ok(())
+    Ok(ends)
 }
 
 /// The vertex an edge use starts at (`GetVertexuse()->GetVertex()`).
@@ -9374,6 +9399,74 @@ mod tests {
                 vertex::tolerance(&result, split).unwrap(),
                 5e-4,
                 "{reversed}"
+            );
+        }
+    }
+
+    /// `keep_source_tolerances` returns which ends stand for each other
+    /// (tangency-labs/solidcore#3411), whichever way the matched uses run. On a box's edge
+    /// matched whole, start with start and end with end, or crossed where the match is the
+    /// edge's mate. On a piece of the edge, the split end stands for neither. An end is ruled
+    /// out at a corner only where it stands for the other one alone.
+    #[test]
+    fn matched_ends_stand_for_each_other_either_way() {
+        let mut k = Kernel::default();
+        let original = crate::primitive::api_primitives::create_box(
+            &mut k,
+            crate::math::Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let e = original.edges().ids().next().unwrap();
+        let u = edge::edgeuses(&original, e, None, None).unwrap()[0];
+        let start = use_vertex(&original, u).unwrap();
+        let mate = eu::mate(&original, u).unwrap().unwrap();
+        for (matched, ends, at_start, at_end) in [
+            (
+                u,
+                [[true, false], [false, true]],
+                [true, false],
+                [false, true],
+            ),
+            (
+                mate,
+                [[false, true], [true, false]],
+                [false, true],
+                [true, false],
+            ),
+        ] {
+            let mut result = original.clone_standing_for_self().unwrap();
+            let made =
+                keep_source_tolerances(&k, &original, u, e, &mut result, matched, e, 1e-6).unwrap();
+            assert_eq!(made, MatchedEnds(ends));
+            assert_eq!(made.may_stand_for(true), at_start);
+            assert_eq!(made.may_stand_for(false), at_end);
+        }
+        let (mut result, pieces, split) = split_copy(&mut k, &original, e, u, 1e-5);
+        for (piece, use_on) in pieces {
+            let tol = uv_tol_at(&k, &result, use_on);
+            let made = keep_source_tolerances(&k, &original, u, e, &mut result, use_on, piece, tol)
+                .unwrap();
+            let split_first = use_vertex(&result, use_on).unwrap() == split;
+            let holds_start = edge::vertices(&result, piece, None)
+                .unwrap()
+                .contains(&Some(start));
+            let kept = [holds_start, !holds_start];
+            assert_eq!(
+                made,
+                MatchedEnds(if split_first {
+                    [[false; 2], kept]
+                } else {
+                    [kept, [false; 2]]
+                })
+            );
+            // the piece's own end is ruled out at the far corner, the split end nowhere
+            assert_eq!(made.may_stand_for(holds_start), [true; 2]);
+            assert_eq!(
+                made.may_stand_for(!holds_start),
+                [split_first, !split_first]
             );
         }
     }
