@@ -393,10 +393,10 @@ fn the_bound_on_a_moved_side_includes_its_rounding() {
         ],
     };
     let mut of = box_loop([[0.0, 1.0], [0.0, 1.5]]);
-    let strayed = 1.5 + 2.0_f64.powi(-40);
+    let strayed = 1.5 + crate::math::det::powi(2.0, -40);
     of[2] = (line(&[[1.0, 1.5], [0.5, strayed], [0.0, 1.5]]), true);
     let made = owned(&flat, &of).unwrap();
-    let moved = 2.0_f64.powi(-41);
+    let moved = crate::math::det::powi(2.0, -41);
     assert_eq!(made.domain, [[0.0, 1.0], [0.0, 1.5 + moved]]);
     // 3 × the bound less the true 2⁻⁴¹, rounded once
     assert!(made.moved.mul_add(3.0, -moved) >= 0.0, "{}", made.moved);

@@ -18,7 +18,7 @@ use solidcore_record::brep::{Brep, Face, Loop};
 
 use super::{solid_verdict, stays_solid, untrimmed_face, Surface};
 use crate::body::Body;
-use crate::curve_gap::{GapFace, STATED_GAP_FLOOR};
+use crate::curve_gap::{stated_gap_floor, GapFace};
 use crate::{Error, Result};
 
 /// What [`own_surfaces`] did, by face of the record.
@@ -174,7 +174,7 @@ fn on_its_own(body: &Brep, face: &Face) -> Result<Option<Face>> {
                 edge.parameters(),
                 edge.interval,
                 &pcurve,
-                STATED_GAP_FLOOR * edge.tolerance,
+                stated_gap_floor(edge.tolerance),
                 [edge.tolerance; 2],
             )?;
             let on_its_edge = gap.is_some_and(|gap| gap <= edge.tolerance);

@@ -1002,7 +1002,7 @@ mod one_pass_lineage {
             assert_eq!(whole, (area - 100.0).abs() < 1e-9, "face {face}: {area}");
         }
 
-        let (sin, cos) = 30f64.to_radians().sin_cos();
+        let (sin, cos) = cad_geom::det::sin_cos(30f64.to_radians());
         let there = [[cos, sin, 0.0, 0.0], [-sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.1, 0.7, 1.0 / 3.0, 1.0]];
         let back = crate::mat_inverse(&there).unwrap();
         let moved = kernel::transform_matrix(&cut, there).unwrap();
