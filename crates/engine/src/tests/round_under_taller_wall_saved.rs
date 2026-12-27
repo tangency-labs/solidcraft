@@ -165,3 +165,67 @@ fn a_corner_chamfer_past_a_foot_round_and_an_offset_saved_by_0_70_0_rebuild() {
     assert!(!said.contains("came out differently"), "{said}");
     assert!(rel(volume(&mut s), want) < 1e-9, "rebuilt: {} against {want}", volume(&mut s));
 }
+
+/// A plate 82 x 60 x 10 with a wall 6 high on it. The wall's foot leaves the plate's edge y = 0 at x = 0 on an
+/// arc of radius 50, for 0.1 radians, and goes on straight to the plate's end x = 22. The edge from there on has a
+/// round of 4: at the end x = 22 its contact line is still under the wall, under the straight part and not the arc.
+///
+/// The volume without the round, and what the round takes off. At the depth `d = 4 (1 - cos t)` in from the edge the
+/// round is `4 (1 - sin t)` high and runs from the wall, `sqrt(100 d - d^2)` from the touch point along the arc and
+/// then straight, to the plate's end, as long as the wall is not past it.
+fn plate_under_a_wall_that_goes_on_straight() -> (f64, f64) {
+    let (big, turn, len, r) = (50.0_f64, 0.1_f64, 22.0_f64, 4.0_f64);
+    let (end, up) = (big * turn.det_sin(), big * (1.0 - turn.det_cos()));
+    let far = up + (len - end) * turn.det_tan();
+    let under_the_arc = big * end - 0.5 * (end * (big * big - end * end).sqrt() + big * big * turn);
+    let sharp = 49200.0 + 6.0 * (82.0 * 60.0 - under_the_arc - 0.5 * (len - end) * (up + far));
+    let step = 0.5 * PI / 4000.0;
+    let taken = (0..4000)
+        .map(|i| {
+            let (sin, cos) = ((f64::from(i) + 0.5) * step).det_sin_cos();
+            let d = r * (1.0 - cos);
+            let wall = if d < up { (2.0 * big * d - d * d).sqrt() } else { end + (d - up) / turn.det_tan() };
+            r * (1.0 - sin) * (len - wall).max(0.0) * r * sin * step
+        })
+        .sum::<f64>();
+    assert!((taken - 38.5928).abs() < 1e-3, "{taken}");
+    (sharp, sharp - taken)
+}
+
+/// The round of [`plate_under_a_wall_that_goes_on_straight`].
+#[test]
+fn a_round_under_a_wall_that_goes_on_straight_builds() {
+    let (sharp, rounded) = plate_under_a_wall_that_goes_on_straight();
+    let end = [4.991670832341408, 0.249791736098712];
+    let mut s = Session::default();
+    for (command, params) in [
+        ("solid.box", json!({"corner": [-60, 0, 0], "length": 82, "width": 60, "height": 10, "operation": "new", "body_name": "Plate"})),
+        ("sketch.create", json!({"plane": "XY", "name": "Wall"})),
+        ("sketch.line", json!({"points": [[-60, 0], [0, 0]]})),
+        ("sketch.arc.three_point", json!({"start": [0, 0], "through": [2.498958463533951, 0.06248698025159], "end": end})),
+        ("sketch.line", json!({"points": [end, [22, 1.9563168658571382], [22, 60], [-60, 60], [-60, 0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Wall", "distance": 16, "operation": "join"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    assert!((volume(&mut s) - sharp).abs() < 1e-3, "{} against {sharp}", volume(&mut s));
+    run(&mut s, "solid.fillet", json!({"edges": [[13.2, 0, 10]], "radius": 4, "tangent_chain": false}));
+    assert!((volume(&mut s) - rounded).abs() < 1e-3, "{} against {rounded}", volume(&mut s));
+}
+
+/// `round-under-a-wall-carried-on-0.69.0.sc`, the same part saved by the SolidCraft 0.69.0 release CLI, opens
+/// and rebuilds with its round.
+#[test]
+fn a_round_under_a_wall_that_goes_on_straight_saved_by_0_69_0_rebuilds() {
+    let (_, rounded) = plate_under_a_wall_that_goes_on_straight();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-under-a-wall-carried-on-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    holds(&mut s, "shown as saved", &[("Plate", 78566.34924801285, 10)]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((volume(&mut s) - rounded).abs() < 1e-3, "rebuilt: {} against {rounded}", volume(&mut s));
+}
