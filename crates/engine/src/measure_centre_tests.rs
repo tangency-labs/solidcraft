@@ -1472,7 +1472,7 @@ fn a_sketch_spline_or_conic_measures_its_exact_distance_to_other_items() {
             (above, 60.0),
             (json!({"type": "external_sketch_point", "sketch": sketch, "id": "over"}), 7.0),
             (flat(&s, near_side), 90.0),
-            (edge(&s, |p| near_side(p) && (p.z - 5.0).abs() < 1e-9), 90f64.hypot(5.0)),
+            (edge(&s, |p| near_side(p) && (p.z - 5.0).abs() < 1e-9), 90f64.det_hypot(5.0)),
             (json!({"type": "body", "name": "Block"}), 90.0),
         ];
         for (item, want) in items {
@@ -1515,7 +1515,7 @@ fn a_sketch_spline_of_many_pieces_measures_its_nearest_piece() {
             pieces.iter().flat_map(|piece| (0..=400).map(|k| piece.point_at(f64::from(k) / 400.0))).collect()
         };
         for (i, at) in probes.iter().enumerate() {
-            let sampled = drawn.iter().map(|p| (p.x - at[0]).hypot(p.y - at[1])).fold(f64::INFINITY, f64::min);
+            let sampled = drawn.iter().map(|p| (p.x - at[0]).det_hypot(p.y - at[1])).fold(f64::INFINITY, f64::min);
             let point = json!({"type": "external_sketch_point", "sketch": sketch, "id": format!("probe{i}")});
             // A circle about the same point is nearer by its radius, by the curve-to-curve solve.
             let circle = drawn_circles[i].clone();
