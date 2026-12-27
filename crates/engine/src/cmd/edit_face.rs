@@ -291,11 +291,13 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
     let ((model_name, at, mb, fi), shown) = picked_face(s, cmd, body, &face)?;
     needs_freeform(cmd, &mb, fi, freeform)?;
     // The cage is the net in the body's own frame, placed where the body is shown, so it is drawn
-    // on the shown face: the frame the viewport pick was taken into (the placement picked, which
-    // for a part placed more than once is not always the first), else the placed body's frame.
-    let picked = match &face {
-        RebuildFace::Point(seen) => crate::frames::picked_frame(*seen),
-        RebuildFace::Name(_) => None,
+    // on the shown face. A pick on a named body: the frame the viewport pick was taken into (the
+    // placement picked, which for a part placed more than once is not always the first). Without
+    // `body` that one may be hidden and passed over, so it is the frame of the body `picked_face`
+    // found, as it is for a face given by name.
+    let picked = match (&face, body) {
+        (RebuildFace::Point(seen), Some(_)) => crate::frames::picked_frame(*seen),
+        _ => None,
     };
     let frames = s.body_frames();
     let frame = match picked.or_else(|| frames.iter().find(|(w, _, _)| *w == shown).map(|(_, _, m)| *m)) {
