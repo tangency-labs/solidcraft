@@ -66,7 +66,10 @@ mod tests {
     use super::*;
     use crate::body::Body;
     use crate::offset::offset_sheet_defined;
-    use crate::surface_cvs::{control_net, face_surface_net, move_face_cvs, NetRefusal};
+    use crate::surface_cvs::{
+        control_net, convert_faces, convert_faces_unchecked, face_surface_net, move_face_cvs,
+        surface_kind, ConvertRefusal, FaceConverted, NetRefusal,
+    };
     use crate::sweep::{loft_sheet, Curve};
     use crate::Contract;
 
@@ -120,6 +123,35 @@ mod tests {
         let mut edited = move_face_cvs(&nets, 0, &lifted).unwrap();
         assert!(keep_offset_definitions(&body, &mut edited, &[]).is_empty());
         assert!(edited.faces[0].nurbs.is_none());
+    }
+
+    /// A conversion to NURBS puts a kept offset on the very net it is read on, box and trims as
+    /// they were, with its definition gone: it was an `offset`, so it is not one that was a spline
+    /// already, which it is when asked again. The same where its bound was only sampled. A face
+    /// whose record has the definition without the net keeps no offset, and is refused as a blend.
+    #[test]
+    fn a_kept_offset_converts_to_its_own_net() {
+        let body = moved();
+        let nets = on_offset_nets(&body).into_owned();
+        let now = surface_kind(&nets.faces[0].surface);
+        for unchecked in [&[][..], &[0]] {
+            let (made, report) = convert_faces_unchecked(&body, &[0], unchecked).unwrap();
+            assert_eq!(made, nets, "{unchecked:?}");
+            let was = "offset";
+            assert_eq!(report, [FaceConverted { face: 0, was, now }]);
+            assert!(!report[0].already());
+        }
+        let (again, report) = convert_faces(&nets, &[0]).unwrap();
+        assert_eq!(again, nets);
+        assert!(report[0].already());
+
+        let mut bare = body.clone();
+        bare.faces[0].nurbs = None;
+        let kind = "blend";
+        assert_eq!(
+            convert_faces(&bare, &[0]),
+            Err(ConvertRefusal::Definition { face: 0, kind })
+        );
     }
 
     /// A body with no kept offset is lent as it is.

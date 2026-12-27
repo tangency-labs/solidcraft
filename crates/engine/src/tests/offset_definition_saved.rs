@@ -667,7 +667,101 @@ fn cuts_through_two_faces_0_73_0_saved_on_an_offset_say_they_came_out_differentl
         let f = 4.625 * std::f64::consts::FRAC_1_SQRT_2;
         let refused = s.execute("face.delete", &json!({"body": "New", "faces": [[0, f, 60.0 + f]], "heal": false})).unwrap_err().to_string();
         assert!(refused.contains("every face of the body") && refused.contains("on the same surface"), "{refused}");
+
+        // Converted to NURBS, a half gives up its offset. A net whose circles are not written as
+        // such is no turned surface to the count, so from the first half on they are two faces, and
+        // both converted have three edges, as 0.74.0 counts its own offset of Turned, the net alone.
+        for (y, edges) in [(f, None), (-f, Some(3))] {
+            let made = run(&mut s, "surface.convert_to_nurbs", json!({"body": "New", "faces": [[0, y, 60.0 + f]]}));
+            assert_eq!((&made["faces"][0]["was"], &made["faces"][0]["already"]), (&json!("offset"), &json!(false)), "{made}");
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            let new = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == json!("New")).unwrap().clone();
+            assert_eq!(new["faces"], json!(2), "each half its own: {new}");
+            assert!(edges.is_none_or(|edges| new["edges"] == json!(edges)), "{new}");
+            assert!(rel(new["area_mm2"].as_f64().unwrap(), 253.61226002370438) < NEAR, "{new}");
+        }
+        builds(&s);
     });
+}
+
+/// Convert to NURBS takes a face that keeps its offset (#32919) and puts it on the net
+/// `model.control_net` reads there: the same points, knots and weights, the area as it was, no
+/// definition after, and the reply says it was an `offset` and not a spline already. Asked again it
+/// is one already, and left. A new Surface Offset of [`CUTTER`]'s wall, whose area 0.74.0 gives as
+/// 349.93595 on the net it fitted, and the inner face of the wall's Thicken (0.74.0: 349.93598),
+/// whose solid keeps its volume and its other faces. Undo gives the offset back; built again from
+/// the features, and saved and opened, the shapes are the same. All of it with Certify geometry off
+/// and on.
+#[test]
+fn a_kept_offset_converts_to_the_net_it_is_read_on() {
+    following_designs(|| offset_converted(false));
+    offset_converted(true);
+}
+
+/// [`a_kept_offset_converts_to_the_net_it_is_read_on`] with the design's Certify geometry `certify`.
+fn offset_converted(certify: bool) {
+    let mut s = Session::default();
+    if certify {
+        run(&mut s, "document.certify_geometry", json!({"on": true}));
+    }
+    let placed = Placed(false);
+    placed.wall(&mut s, "Wall", 0.0, &[CUTTER.p]);
+    placed.offset(&mut s, "Wall", "Cutter", &[[0.0, 4.5, 10.0]]);
+    run(&mut s, "surface.thicken", json!({"bodies": ["Wall"], "thickness": 2, "body_name": "Thick"}));
+    let volume = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == json!("Thick")).unwrap()["volume_mm3"].as_f64().unwrap()
+    };
+    let (solid, faces) = (volume(&mut s), of_faces(&mut s, "Thick", "name"));
+    let at = json!([0, 2.5, 10]);
+    let read = |s: &mut Session, body: &str| run(s, "model.control_net", json!({"body": body, "face": at}));
+    let unchecked = |s: &Session, body: &str| s.model.state().body(body).unwrap().body.unchecked_faces();
+    for (body, area) in [("Cutter", 349.93594929998255), ("Thick", 349.93597896928156)] {
+        let before = read(&mut s, body);
+        assert_eq!((before["surface"].as_str(), before["trimmed"].as_bool()), (Some("offset"), Some(false)), "{body}");
+        assert!(body == "Thick" || unchecked(&s, body).len() == usize::from(!certify), "{body}");
+        let made = run(&mut s, "surface.convert_to_nurbs", json!({"body": body, "faces": [at]}));
+        assert!(made["warning"].is_null(), "{body}: {made}");
+        let face = made["faces"][0].clone();
+        assert_eq!((&face["was"], &face["already"], &face["exact"]), (&json!("offset"), &json!(false), &json!(true)), "{body}: {face}");
+        let areas = ["area_mm2_before", "area_mm2_after"].map(|k| face[k].as_f64().unwrap());
+        assert!(rel(areas[0], areas[1]) < 1e-6 && rel(areas[1], area) < NEAR, "{body}: {areas:?}, not {area}");
+        let after = read(&mut s, body);
+        assert_eq!(after["surface"], face["now"], "{body}");
+        assert!(matches!(after["surface"].as_str(), Some("spline" | "rational_spline")), "{body}: {}", after["surface"]);
+        for k in ["degree", "count", "knots", "control_points", "weights", "trimmed", "editable"] {
+            assert!(after[k] == before[k], "{body}: the net's {k} is as it was read");
+        }
+        let index = face["face"].clone();
+        let kernel = run(&mut s, "inspect.face_kernel_info", json!({"body": body, "face": index}));
+        assert!(kernel["blend"].is_null() && kernel["offset"].is_null() && kernel["bound"].is_null(), "{body}: {kernel}");
+        assert!(!unchecked(&s, body).contains(&(face["face"].as_u64().unwrap() as usize)), "{body}: no bound is left to prove");
+        let again = run(&mut s, "surface.convert_to_nurbs", json!({"body": body, "faces": [at]}));
+        assert_eq!(again["faces"][0]["already"], json!(true), "{body}: {again}");
+        assert!(again["warning"].to_string().contains("already on a B-spline surface"), "{body}: {again}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(read(&mut s, body)["surface"] == json!("offset"), "{body}: undone");
+        run(&mut s, "edit.redo", json!({}));
+    }
+    assert!(rel(volume(&mut s), solid) < 1e-6);
+    assert_eq!(of_faces(&mut s, "Thick", "name"), faces);
+    builds(&s);
+
+    let nets = |s: &mut Session| ["Cutter", "Thick"].map(|body| read(s, body));
+    let was = nets(&mut s);
+    let mut fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    builds(&fresh);
+    assert!(nets(&mut fresh) == was, "built again from its features");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("converted.sc");
+    run(&mut s, "file.save_as", json!({"path": path.to_string_lossy()}));
+    let mut back = Session::default();
+    run(&mut back, "doc.open", json!({"path": path.to_string_lossy()}));
+    let said = back.settle_recheck(true);
+    assert!(said.is_empty(), "nothing differs: {said:?}");
+    builds(&back);
+    assert!(nets(&mut back) == was, "saved and opened");
 }
 
 /// A saved model that marks a face as a net fitted to its offset while the face's record keeps the

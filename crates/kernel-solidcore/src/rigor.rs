@@ -205,6 +205,17 @@ impl crate::Body {
         crate::Body { placing: std::sync::Arc::new(crate::body::Placing::marked(fast, faces)), ..self }
     }
 
+    /// This body, just made from a record, with the faces unchecked that its history takes from
+    /// unchecked faces of `operands` ([`unchecked_from`]): an operation that copies faces proves
+    /// none of them. Without a history it stays as it is.
+    #[must_use]
+    pub(crate) fn unchecked_as_in(self, operands: &[&crate::Body]) -> crate::Body {
+        match self.history().map(|h| unchecked_from(h, operands)) {
+            Some(faces) => self.with_unchecked_faces(faces),
+            None => self,
+        }
+    }
+
     /// The body's SMLib form made from its record, its unchecked faces taken as built.
     pub(crate) fn smlib_import(&self) -> solidcraft_smlib::Result<solidcraft_smlib::Brep> {
         let fast = self.unchecked_faces();
@@ -529,6 +540,42 @@ mod tests {
         taken(&open, unchecked.len(), "a proved face deleted");
         taken(&crate::surfaces::reverse_faces(&open, &[]).unwrap(), unchecked.len(), "turned over");
         taken(&crate::surfaces::as_surface(&fast).unwrap(), unchecked.len(), "as a surface");
+    }
+
+    /// A wall 4 mm thick along a control-point spline on a plate, built fast, the round at its foot
+    /// deleted again (#41736): the wall's second face, a fitted offset, stays unproved, and a
+    /// certifying thread, as Measure's is, takes the part. On either side of the wall, at two sizes;
+    /// the volume is that of the part before the round.
+    #[test]
+    fn a_round_deleted_from_a_fast_body_leaves_its_faces_unchecked() {
+        use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+        let line = Seg2::Cubic { p0: Vec2::new(0.0, 45.0), p1: Vec2::new(30.0, 45.0), p2: Vec2::new(60.0, 51.0), p3: Vec2::new(90.0, 51.0) };
+        let part = with_rigor(Rigor::Fast, || {
+            let sheet = crate::extrude_sheet(&Plane::XY, &[vec![line]], 0.0, 24.0).unwrap();
+            let wall = crate::thicken(&sheet, 4.0, false).unwrap();
+            let plate = crate::box_solid(Vec3::ZERO, Vec3::new(90.0, 90.0, 4.0)).unwrap();
+            crate::boolean(&plate, &wall, crate::BoolOp::Union).unwrap().unwrap()
+        });
+        let fitted = part.unchecked_faces().len();
+        assert_eq!(fitted, 1, "the offset side of the wall");
+        let want = part.volume_at(0.0).unwrap();
+        // the middle of the foot on either side: the spline's own, and 4 mm off it
+        let (own, off) = (Vec3::new(45.0, 48.0, 4.0), Vec3::new(45.0, 44.0, 4.0));
+        for (foot, radius) in [(own, 3.0), (own, 1.0), (off, 3.0)] {
+            let sharp = with_rigor(Rigor::Fast, || {
+                let rounded = crate::fillet(&part, &[foot], radius).unwrap();
+                let history = rounded.history().unwrap();
+                let copied = |f: usize| history.faces[f].origins.iter().any(|o| matches!(o, crate::history::FaceOrigin::Face { .. }));
+                let round: Vec<usize> = (0..rounded.face_count()).filter(|&f| !copied(f)).collect();
+                crate::delete_faces(&rounded, &round).unwrap()
+            });
+            let what = format!("{radius} mm at y {}", foot.y);
+            assert_eq!((sharp.face_count(), sharp.unchecked_faces().len()), (part.face_count(), fitted), "{what}");
+            let read = crate::Body::from_record(sharp.record().clone()).unwrap().with_unchecked_faces(sharp.unchecked_faces());
+            assert!(read.smlib().is_ok(), "{what}: {:?}", read.smlib_refusal());
+            let got = read.volume_at(0.0).unwrap();
+            assert!((got - want).abs() < 1e-6 * want, "{what}: {got} for {want}");
+        }
     }
 
     /// The same shell opened along the edges of one unproved wall (#34051). Opened along one of

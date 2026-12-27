@@ -426,6 +426,43 @@ fn an_edit_of_one_face_leaves_anothers_fitted_mark() {
     assert!(face_debug(&itself, domed).unwrap().offset.is_some());
 }
 
+/// Convert to NURBS puts a kept offset on the net it counts as and takes its definition away
+/// (#32919), and leaves the faces beside it as they are: the fitted one named fitted by the same
+/// tolerance, the other dome's its offset, and unchecked where it was sampled. The converted face
+/// states no bound, so it is unchecked no more. The body is the fitted face of
+/// [`an_edit_of_one_face_leaves_anothers_fitted_mark`] beside the offsets of two domes.
+#[test]
+fn a_conversion_of_a_kept_offset_leaves_the_other_faces_marks() {
+    use crate::backend::Solidcore;
+    use solidcraft_kernel_api::ControlNets;
+    let at = |x: f64| crate::transform_matrix(&dome(), [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [x, 0., 0., 1.]]).unwrap();
+    let base = crate::surfaces::stitch(&[&ridge(12.00002), &at(200.0), &at(400.0)], 0.01).unwrap();
+    for rigor in [Rigor::Certified, Rigor::Fast] {
+        with_rigor(rigor, || {
+            let off = offset_surface(&base, &[0, 1, 2], 0.05, 0.01).unwrap();
+            let kept = |b: &Body| (0..b.face_count()).filter(|&f| face_debug(b, f).unwrap().offset.is_some()).collect::<Vec<_>>();
+            let domes = kept(&off);
+            let &[picked, other] = domes.as_slice() else { panic!("{rigor:?}: both domes' offsets are kept: {domes:?}") };
+            let fitted = off.fitted_faces();
+            assert_eq!(fitted.len(), 1, "{rigor:?}: the creased face: {fitted:?}");
+            assert_eq!(off.unchecked_faces(), if rigor == Rigor::Fast { domes.clone() } else { vec![] }, "{rigor:?}");
+
+            let (made, report) = Solidcore.convert_to_nurbs(&off, &[picked]).unwrap();
+            assert_eq!((report[0].face, report[0].was, report[0].already()), (picked, "offset", false), "{rigor:?}");
+            let (was, now) = (&off.record().faces, &made.record().faces);
+            assert_eq!((Some(&now[picked].surface), &now[picked].nurbs), (was[picked].nurbs.as_ref(), &None), "{rigor:?}: its own net");
+            assert_eq!((&now[picked].domain, &now[picked].loops), (&was[picked].domain, &was[picked].loops), "{rigor:?}");
+            for f in (0..was.len()).filter(|&f| f != picked) {
+                assert_eq!(now[f], was[f], "{rigor:?}: face {f}");
+            }
+            assert_eq!(kept(&made), [other], "{rigor:?}");
+            assert_eq!(made.fitted_faces(), fitted, "{rigor:?}");
+            assert_eq!(made.unchecked_faces(), if rigor == Rigor::Fast { vec![other] } else { vec![] }, "{rigor:?}");
+            assert!(made.smlib().is_ok(), "{rigor:?}: {:?}", made.smlib_refusal());
+        });
+    }
+}
+
 /// Fair of one face leaves a kept offset beside it as built (#32919): two domes moved 0.05 with
 /// "Certify geometry" off are two unchecked offsets; the first faired is a plain spline, and the
 /// second keeps its definition and is still unchecked, taken with its bound as stated and not
