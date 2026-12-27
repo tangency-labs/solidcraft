@@ -15,11 +15,16 @@
 //! radii, so the arc over both their angles is the same conic, exactly, whatever the rounding of
 //! the angles they were cut at. Its UV curves are dropped from it anew, and it is taken only with
 //! their lifts proved within the edge's tolerance on both surfaces ([`certified_lift`]).
+//!
+//! No arcs are joined where the edge itself ends at the tangent point ([`Mate::ends_at`]). Where
+//! two equal pipes cross, not at a corner of one, four edges meet at each point where they touch,
+//! and each edge's offset is one half. Joined, the ellipse ran on past the end of its edge along
+//! another's, and some of these shells were refused.
 
 use super::contact_branches::as_found_unless_defect;
 use super::{
     continues_through_tangent_point, drop_index, ends_of_piece, max2, Curve, CurveKind, Extent1d,
-    Extent2d, Kernel, NoObject, PieceEnd, Result, Surface, SurfaceIntersection,
+    Extent2d, Kernel, NoObject, PieceEnd, Point3, Result, Surface, SurfaceIntersection,
 };
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::surface::surface::exact_pieces::certified_lift;
@@ -35,10 +40,19 @@ pub(super) struct Mate<'a> {
     pub(super) drop_tol: f64,
     pub(super) tol: f64,
     pub(super) sine: f64,
+    /// The points where the surfaces touch and the edge ends: no arcs are joined there.
+    pub(super) ends_at: Vec<Point3>,
 }
 
 /// An arc made of two: the ellipse, its UV curves and the proved bound on their lifts.
 type Whole = (Curve, [Curve; 2], f64);
+
+/// Whether `ssi` holds two arcs of ellipses, so that [`join_conic_arcs`] can join any.
+pub(super) fn has_arcs_to_join(ssi: &SurfaceIntersection) -> bool {
+    let arcs = ssi.curves_3d.iter();
+    let ellipse = |c: &&Curve| matches!(c.kind(), CurveKind::Ellipse(_));
+    arcs.filter(ellipse).nth(1).is_some()
+}
 
 /// The arcs of `ssi` that are of one ellipse and continue each other at a point where the
 /// surfaces are tangent ([`continues_through_tangent_point`]: the same points in 3D and on both
@@ -101,7 +115,8 @@ fn next_join(
     }
     for (i, (a, end_a)) in ends.iter().enumerate() {
         for (b, end_b) in ends.iter().skip(i + 1) {
-            if end_a.piece == end_b.piece {
+            let edge_ends = |q: &Point3| q.distance(end_a.point) <= mate.tol;
+            if end_a.piece == end_b.piece || mate.ends_at.iter().any(edge_ends) {
                 continue;
             }
             let Some(span) = joined_span(a, end_a.last, b, mate.tol) else {

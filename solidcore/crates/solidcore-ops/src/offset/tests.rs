@@ -26784,3 +26784,46 @@ fn a_round_pipe_with_a_sharp_corner_is_hollowed_at_every_diameter() {
     // outward: the wall lies round the pipe
     hollow(o, 10.0, 90.0, 0.0, 1.0, -2.0, true);
 }
+
+/// solidcraft#40910, from its review: two equal pipes that cross at 13.8 degrees, open at both ends
+/// of the first. The cavity's edges end at the two points where the pipes touch, each on a half of
+/// an ellipse; with the halves made one arc there, the shell was refused ("an edge of the wall
+/// closes to nothing").
+///
+/// Two cylinders of radius r whose axes cross at the angle a share 16 r^3 / (3 sin a). The pipes
+/// are L long; the cavity's are L and, between the second pipe's closed ends, L - 2 t.
+#[test]
+fn two_equal_pipes_crossing_at_a_shallow_angle_shell_to_their_closed_form() {
+    crate::test_corpus::rig_fixes();
+    let (r, long, t) = (56.988_360_184_021_89, 1_436.441_782_836_601_3, 5.6988);
+    let (c, s) = (0.971_189_395_328_605_7, 0.238_308_955_772_243_65);
+    // each body read back from its record, as SolidCraft hands it on: the corners' rounding, which
+    // this shell stands or falls by, is then the app's
+    let read_back = |b: Body| {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    // a pipe along (x, y), its middle at the origin, its seam 0.6131 rad round from the horizontal
+    let pipe = |x: f64, y: f64| {
+        let circle = crate::sweep::Curve::Arc {
+            center: [-0.5 * long * x, -0.5 * long * y, 0.0],
+            axis: [x, y, 0.0],
+            reference: [-y, x, 0.0],
+            radius: r,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        };
+        let corner = crate::sweep::DraftCorner::Curvature;
+        read_back(crate::sweep::extrude(&[circle], [x, y, 0.0], long, 0.0, corner, true).unwrap())
+    };
+    let both = crate::boolean::boolean(pipe(1.0, 0.0), pipe(c, s), crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let both = read_back(both);
+    let o = order(&both);
+    let open = [0.5, -0.5].map(|x| through(&both, &o, [x * long, 0.0, 0.0]));
+    let crossed = |r: f64, second: f64| PI * r * r * (long + second) - 16.0 * r * r * r / (3.0 * s);
+    let want = crossed(r, long) - crossed(r - t, long - 2.0 * t);
+    shells_to(&both, &open, t, want, "crossing pipes");
+}

@@ -2504,10 +2504,10 @@ fn mate_intersection<O: SolutionObject + Copy + PartialEq>(
 /// rounding (3.4e-11 in `a_tilted_box_top_meets_its_sides_at_the_exact_plane_meets`)
 /// where the marched piece is on both to 1e-15.
 ///
-/// (not upstream, #40910 and #17210) Then one curve through a tangent point of the
-/// surfaces, at the edge's B-rep tolerance `tol`: the exact arcs of one conic
-/// ([`whole_conics::join_conic_arcs`]) and the marched pieces
-/// ([`join_through_tangent_points`]).
+/// (not upstream, #17210) Then the marched pieces are one curve through a tangent point of
+/// the surfaces, at the edge's B-rep tolerance `tol` ([`join_through_tangent_points`]). The
+/// exact arcs are joined by the mate, which knows where its edge ends
+/// ([`whole_conics::join_conic_arcs`]).
 ///
 /// # Errors
 ///
@@ -2604,14 +2604,6 @@ fn mate_exact_pieces(
             }
         }
     }
-    let mate = whole_conics::Mate {
-        surfaces,
-        domains,
-        drop_tol: ssi_tol,
-        tol,
-        sine: det::sin(tangency_tol_radians.abs().min(PI / 2.0)),
-    };
-    whole_conics::join_conic_arcs(k, ssi, &mate)?;
     join_through_tangent_points(k, ssi, surfaces, tol, tangency_tol_radians)
 }
 
@@ -10477,6 +10469,23 @@ impl OffsetGeometryCreation {
             )?,
         }
 
+        // (not upstream, #40910) the exact arcs of one conic through a point where the offsets
+        // touch are one arc, but where the edge itself ends at that point: its offset ends there
+        // too, on a half, and another edge's goes on.
+        if whole_conics::has_arcs_to_join(&ssi) {
+            let ends = [edgeuse, other_edgeuse];
+            let found = self.contacts_at_ends(k, brep, &*executive, ends, tol);
+            let mate = whole_conics::Mate {
+                surfaces: [&s1, other],
+                domains: [&domain1, &domain2],
+                drop_tol: ssi_tol,
+                tol,
+                sine: det::sin(tangency.abs().min(PI / 2.0)),
+                ends_at: contact_branches::as_found_unless_defect(found)?.unwrap_or_default(),
+            };
+            whole_conics::join_conic_arcs(k, &mut ssi, &mate)?;
+        }
+
         // (not upstream, solidcore#3776) where the edge's two faces touch at an end of it, so do
         // their offsets, and their intersection's branches cross there: the marched curves,
         // which can turn from one branch onto the other, run through that point. Where a step of
@@ -14317,6 +14326,7 @@ mod tests {
                 drop_tol: 0.25 * tol,
                 tol,
                 sine: det::sin(0.5_f64.to_radians()),
+                ends_at: Vec::new(),
             };
             whole_conics::join_conic_arcs(&k, &mut ssi, &mate).unwrap();
             assert_eq!(ssi.curves_3d.len(), joined, "{turn1} {turn2}");
