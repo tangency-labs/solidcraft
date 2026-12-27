@@ -25933,50 +25933,50 @@ fn a_quarter_ring_with_a_rounded_open_end_shells() {
 /// of the arc, coincident only away from their common end) and kept that vertex once the copies
 /// were stitched: the difference took it for a crossing beside the round's tangent edge, and left
 /// the outer round with a domain of a point (round 3, refused by name since #35746, the gate
-/// kept) or needed a merged vertex wider than its neighbours allow (round 2).
+/// kept) or needed a merged vertex wider than its neighbours allow (round 2). Round 2 has the
+/// same vertex at walls of 1.4, 1.5 and 1.6 (1.2 µm from the corner at 1.5); their volumes are
+/// the closed form of `a_ring_with_a_rounded_open_end_shells_to_its_closed_form_volume`
+/// (`crates/engine/src/tests.rs`).
 #[test]
 #[allow(clippy::disallowed_methods)] // a face pick, not ops geometry
-fn the_apps_quarter_ring_with_a_thin_wall_shells_or_is_refused_unchanged() {
+fn the_apps_quarter_ring_shells_where_its_cavitys_merge_split_an_edge() {
     all_fixes();
-    for (label, bytes) in [
-        (
-            "round 3",
-            &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_3_from_the_app.smb")[..],
-        ),
-        (
-            "round 2",
-            &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_2_from_the_app.smb")[..],
-        ),
+    let round_3 =
+        &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_3_from_the_app.smb")[..];
+    let round_2 =
+        &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_2_from_the_app.smb")[..];
+    let mut misses = Vec::new();
+    for (label, bytes, wall, want) in [
+        ("round 3, wall 0.5", round_3, 0.5, 862.106_165_4),
+        ("round 2, wall 0.5", round_2, 0.5, 857.748_671_2),
+        ("round 2, wall 1.4", round_2, 1.4, 2_192.124_626_959),
+        ("round 2, wall 1.5", round_2, 1.5, 2_324.593_219_052),
+        ("round 2, wall 1.6", round_2, 1.6, 2_454.023_594_880),
     ] {
         let b = Body::from_smb(bytes.to_vec(), false).unwrap();
         let o = order(&b);
         let end = face(&b, &o, |bx| {
             bx.min().y.abs() < 1e-9 && bx.max().y.abs() < 1e-9 && bx.min().x > 1.0
         });
-        let shelled = shell_with(&b, &o, &[end], -0.5, Contract::Closed);
-        match (label, shelled) {
-            ("round 3" | "round 2", Ok(())) => {
-                let want = if label == "round 3" {
-                    862.106_165_4
-                } else {
-                    857.748_671_2
-                };
-                assert!(b.is_manifold_solid().unwrap(), "{label}");
-                assert!(
-                    rel(volume(&b), want) < 1e-6,
-                    "{label}: volume {}",
-                    volume(&b)
-                );
-                let (record, _) = b.to_record().unwrap();
-                crate::record_check::validate_built(&record).unwrap();
-                for (i, f) in record.faces.iter().enumerate() {
-                    let [[u0, u1], [v0, v1]] = f.domain;
-                    assert!(u0 < u1 && v0 < v1, "{label}: face {i} {:?}", f.domain);
-                }
-            }
-            (_, r) => panic!("{label}: {r:?}"),
+        // every case is tried before the test fails
+        if let Err(e) = shell_with(&b, &o, &[end], -wall, Contract::Closed) {
+            misses.push(format!("{label}: {e}"));
+            continue;
+        }
+        assert!(b.is_manifold_solid().unwrap(), "{label}");
+        assert!(
+            rel(volume(&b), want) < 1e-6,
+            "{label}: volume {}",
+            volume(&b)
+        );
+        let (record, _) = b.to_record().unwrap();
+        crate::record_check::validate_built(&record).unwrap();
+        for (i, f) in record.faces.iter().enumerate() {
+            let [[u0, u1], [v0, v1]] = f.domain;
+            assert!(u0 < u1 && v0 < v1, "{label}: face {i} {:?}", f.domain);
         }
     }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
 /// A plate 108 x 216, 4.76 thick, its top at z = 0, on a block of the same outline 41.6 deep
@@ -26106,6 +26106,188 @@ fn a_hole_widening_through_a_leaning_side_shells() {
             "wall {wall}, seams at {seams:?}: {v} vs {want}"
         );
     }
+}
+
+/// solidcraft#38060: a 30 x 12 x 5 block cut 1 deep over x 6..21 from `film` off y = 0 out past
+/// y = 12, with round holes of radius 1.5 through it, shelled 0.3 inward open at the bottom. The
+/// top is one face, its two sides joined by a strip `film` wide; moved in it comes apart into the
+/// two, and a hole in either was refused.
+///
+/// The solid is `1800 - 15 (12 - film)` less `pi 1.5^2` times 5 for a hole beside the cut and 4
+/// for one in its floor. The cavity is `29.4 * 11.4 * 4.7` less the cut grown by the wall, 15.6
+/// long, 1 deep and the cavity's whole 11.4 wide, less `pi 1.8^2` times 4.7 or 3.7 a hole.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form, not ops geometry
+fn a_top_joined_by_a_thin_strip_shells_with_holes() {
+    all_fixes();
+    let wall = 0.3;
+    let mut failures = Vec::new();
+    let sides: [&[[f64; 2]]; 6] = [
+        &[],
+        &[[26.0, 6.0]],
+        &[[3.0, 6.0]],
+        &[[3.0, 6.0], [26.0, 6.0]],
+        &[[25.0, 3.5], [25.0, 8.5], [3.0, 6.0]],
+        &[[13.0, 6.0], [26.0, 6.0]],
+    ];
+    for film in [1.1e-5, 1.5e-5, 5.0e-5, 1.0e-3] {
+        for holes in sides {
+            let what = format!("strip {film}, holes {holes:?}");
+            let mut b = make_box([0.0; 3], [30.0, 12.0, 5.0]).unwrap();
+            let tool = make_box([6.0, film, 4.0], [15.0, 12.0, 5.0]).unwrap();
+            b = crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let mut solid = 1800.0 - 15.0 * (12.0 - film);
+            let mut cavity = 29.4 * 11.4 * 4.7 - 15.6 * 11.4;
+            for &[x, y] in holes {
+                let tool = make_cylinder([x, y, -1.0], 1.5, 8.0).unwrap();
+                b = crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+                let less = if (6.0..21.0).contains(&x) { 1.0 } else { 0.0 };
+                solid -= PI * 2.25 * (5.0 - less);
+                cavity -= PI * 3.24 * (4.7 - less);
+            }
+            assert!(rel(volume(&b), solid) < 1e-9, "{what}: {}", volume(&b));
+            let o = order(&b);
+            let open = face(&b, &o, |bx| {
+                bx.min().z.abs() < 1e-8 && bx.max().z.abs() < 1e-8
+            });
+            if let Err(e) = shell(&b, &o, &[open], -wall) {
+                failures.push(format!("{what}: {e}"));
+                continue;
+            }
+            let (got, want) = (volume(&b), solid - cavity);
+            if rel(got, want) > 1e-8
+                || !b.is_manifold_solid().unwrap()
+                || b.check(crate::CheckLevel::All).unwrap().failures > 0
+            {
+                failures.push(format!("{what}: {got} {want}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// solidcraft#38170: a hole near a corner cuts that corner off the hollow, whose top comes apart
+/// into the corner and the rest. With another hole in the rest the shell was refused: a box with one
+/// or two such corners, a block with a cut that leaves 5e-5 of it standing, its other hole beside
+/// the cut or in its floor, and a plate that a wide hole breaks out of the side of.
+///
+/// Each part is a box less its cut and holes. The hollow, open at the bottom, is the box moved in by
+/// the wall, less the cut and the holes grown by it: a grown hole takes its circle less the segments
+/// beyond the walls it runs out over, and over the cut it starts at the cut's floor.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form, not ops geometry
+fn a_corner_a_hole_cuts_off_shells_beside_other_holes() {
+    type Hole = [f64; 3]; // x, y, radius
+    type Part = (&'static str, [f64; 3], f64, Option<[f64; 4]>, Vec<Hole>);
+
+    all_fixes();
+    // (box, wall, the cut's x from and to, its y from and its depth, holes)
+    let block = ([36.0, 25.0, 4.0], 0.5, Some([7.0, 15.0, 5.0e-5, 2.0]));
+    let corner = [1.4, 1.4, 0.6];
+    let parts: [Part; 5] = [
+        (
+            "box, one corner",
+            [40.0, 30.0, 8.0],
+            1.0,
+            None,
+            vec![[4.2, 4.2, 3.0], [25.0, 15.0, 4.0]],
+        ),
+        (
+            "box, two corners",
+            [40.0, 30.0, 8.0],
+            1.0,
+            None,
+            vec![[4.2, 4.2, 3.0], [35.8, 4.2, 3.0], [25.0, 15.0, 4.0]],
+        ),
+        (
+            "strip, beside the cut",
+            block.0,
+            block.1,
+            block.2,
+            vec![corner, [31.0, 18.0, 2.4]],
+        ),
+        (
+            "strip, in its floor",
+            block.0,
+            block.1,
+            block.2,
+            vec![corner, [11.0, 18.0, 2.0]],
+        ),
+        (
+            "plate",
+            [82.0, 40.0, 8.0],
+            1.0,
+            None,
+            vec![[33.0, 11.8, 26.0], [6.2, 33.8, 5.0], [70.0, 30.0, 4.0]],
+        ),
+    ];
+    let segment = |r: f64, d: f64| {
+        if d < r {
+            r * r * (d / r).acos() - d * (r * r - d * d).sqrt()
+        } else {
+            0.0
+        }
+    };
+    let mut failures = Vec::new();
+    for (what, [l, w, h], wall, cut, holes) in parts {
+        let mut b = make_box([0.0; 3], [l, w, h]).unwrap();
+        let mut take = |tool| {
+            let from = std::mem::replace(&mut b, make_box([0.0; 3], [1.0; 3]).unwrap());
+            b = crate::boolean::boolean(from, tool, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        };
+        // the part's volume, or with `g` the wall the hollow's
+        let volume_in = |g: f64| {
+            let mut v = (l - 2.0 * g) * (w - 2.0 * g) * (h - g);
+            if let Some([from, to, off, deep]) = cut {
+                let wide = if g > 0.0 { w - 2.0 * g } else { w - off };
+                v -= (to - from + 2.0 * g) * wide * deep;
+            }
+            for &[x, y, r] in &holes {
+                let over = cut.is_some_and(|[from, to, ..]| (from..to).contains(&x));
+                let deep = h - g - if over { cut.unwrap()[3] } else { 0.0 };
+                let out: f64 = [x, l - x, y, w - y]
+                    .map(|d| segment(r + g, d - g))
+                    .iter()
+                    .sum();
+                v -= (PI * (r + g) * (r + g) - out) * deep;
+            }
+            v
+        };
+        if let Some([from, to, off, deep]) = cut {
+            take(make_box([from, off, h - deep], [to - from, w, h]).unwrap());
+        }
+        for &[x, y, r] in &holes {
+            take(make_cylinder([x, y, -1.0], r, h + 2.0).unwrap());
+        }
+        let solid = volume_in(0.0);
+        assert!(
+            rel(volume(&b), solid) < 1e-9,
+            "{what}: {} {solid}",
+            volume(&b)
+        );
+        let o = order(&b);
+        let open = face(&b, &o, |bx| {
+            bx.min().z.abs() < 1e-8 && bx.max().z.abs() < 1e-8
+        });
+        if let Err(e) = shell(&b, &o, &[open], -wall) {
+            failures.push(format!("{what}: {e}"));
+            continue;
+        }
+        let (got, want) = (volume(&b), solid - volume_in(wall));
+        if rel(got, want) > 1e-8
+            || !b.is_manifold_solid().unwrap()
+            || b.check(crate::CheckLevel::All).unwrap().failures > 0
+        {
+            failures.push(format!("{what}: {got} {want}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// #19551: two slots through a half-cylinder, with the front end open.

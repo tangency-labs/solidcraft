@@ -348,7 +348,7 @@ pub fn second_try() -> bool {
 /// on its loose edge ([`settling_splits`], tangency-labs/solidcraft#36678): inside every later try
 /// they made a refusal of a ball's cut six times as long. Puts the thread's own state back after
 /// it, also when `f` panics.
-fn trying_again<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn trying_again<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -357,6 +357,12 @@ fn trying_again<R>(f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(TRYING_AGAIN.with(|c| c.replace(true)));
     f()
+}
+
+/// Whether this thread is in a later try of an operation: one of [`trying_again`], or the second
+/// of [`settling_grazes`].
+pub(crate) fn later_try() -> bool {
+    TRYING_AGAIN.with(Cell::get) || grazes().are_shared()
 }
 
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
@@ -518,6 +524,34 @@ fn settled<T>(
     }
     let others = readings.others().map(by).collect();
     settling(first, others, attempt, stands)
+}
+
+/// Runs `attempt` with this thread's readings, and once more where its answer does not stand
+/// (`stands`) and a short line that leaves an edge was taken as running along it: then with every
+/// such line crossing its edge ([`ContactReadings::crossing_short_lines`],
+/// tangency-labs/solidcraft#29806). Two boxes whose edges cross just past the tolerance may need
+/// it. The second answer is returned only where it stands, and else the first, with its failure's
+/// words and code for [`take_failure_detail`] and [`take_failure_code`]. It may be the attempt of
+/// [`settling_contacts`]: each reading of the contacts is then tried both ways.
+///
+/// `stands` is asked only where there was such a line. It is to be `true` for stopped work, which
+/// is then passed on and not tried again.
+pub fn settling_short_lines<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let readings = CONTACTS.with(|c| c.borrow().clone());
+    // (an operation before this one may have noted into the same record)
+    readings.forget_short_lines();
+    let first = reading_contacts(readings.clone(), &mut attempt);
+    if !readings.had_short_line() || readings.crosses_short_lines() || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let second = reading_contacts(readings.crossing_short_lines(), &mut attempt);
+    if stands(&second) {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
 }
 
 /// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew
