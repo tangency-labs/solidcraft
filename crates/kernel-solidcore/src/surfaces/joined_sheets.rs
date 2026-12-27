@@ -40,8 +40,8 @@ pub(crate) struct Rebuilt {
 
 impl Rebuilt {
     /// The record `c` as a body; `c`'s parts are the faces and edges of the body before, in order.
-    /// Its regions are those of `before`, whose face `face` gives for a part ([`in_regions`]).
-    fn of(c: Canonical, before: &Brep, face: impl Fn(usize) -> Option<usize>) -> Result<Rebuilt> {
+    /// Its regions are those `before` says, whose face `face` gives for a part ([`in_regions`]).
+    fn of(c: Canonical, before: &Lying, face: impl Fn(usize) -> Option<usize>) -> Result<Rebuilt> {
         let c = in_regions(c, before, face)?;
         Ok(Rebuilt { body: c.body()?, faces: c.faces, edges: c.edges })
     }
@@ -69,24 +69,101 @@ impl Rebuilt {
     }
 }
 
-/// `c` with the regions of `before`, the record its faces are from: `face` gives the face of
-/// `before` that a part is, `None` or an index past its faces for a part from elsewhere.
-/// [`Parts::canonical`] sees faces alone, so it takes every closed shell to hold material and to lie
-/// in the outside region. Here a closed shell encloses empty space where it did (a closed surface),
-/// and lies in the region it lay in (a cavity in its solid). A shell from elsewhere lies outside.
-/// `c` as it is where the outer shell of a region is not one shell here.
-fn in_regions(c: Canonical, before: &Brep, face: impl Fn(usize) -> Option<usize>) -> Result<Canonical> {
-    let mut shell_of: Vec<Option<u32>> = vec![None; before.faces.len()];
-    for (s, shell) in (0..).zip(&before.shells) {
-        for f in faces_of(shell) {
-            if let Some(slot) = shell_of.get_mut(f) {
-                *slot = Some(s);
+/// Where the faces of a record lie: the shell each face is in, and the regions that list the shells.
+struct Lying {
+    shell_of: Vec<Option<u32>>,
+    regions: Vec<b::Region>,
+}
+
+impl Lying {
+    fn of(r: &Brep) -> Lying {
+        let mut shell_of: Vec<Option<u32>> = vec![None; r.faces.len()];
+        for (s, shell) in (0..).zip(&r.shells) {
+            for f in faces_of(shell) {
+                if let Some(slot) = shell_of.get_mut(f) {
+                    *slot = Some(s);
+                }
+            }
+        }
+        Lying { shell_of, regions: r.regions.clone() }
+    }
+
+    /// The region that lists the shell of face `f` first: of an open shell, the one it lies in.
+    fn region_of(&self, f: usize) -> Option<usize> {
+        let shell = self.shell_of.get(f).copied().flatten()?;
+        self.regions.iter().position(|region| region.shells.contains(&shell))
+    }
+
+    /// The shells region `k` lists, each with whether it is the one round the region.
+    fn sides(&self, k: usize) -> impl Iterator<Item = (u32, bool)> + '_ {
+        // A bounded region's first shell is its outer one; the outside region has none.
+        self.regions.get(k).into_iter().flat_map(|region| &region.shells).enumerate().map(move |(at, s)| (*s, k > 0 && at == 0))
+    }
+
+    /// The faces of `sheets` after these, its open shell i in the region `regions[i]`: in none where
+    /// that is `None`. `first` is the number of shells here.
+    fn with(mut self, first: u32, sheets: &Brep, regions: &[Option<usize>]) -> Lying {
+        self.shell_of.extend(Lying::of(sheets).shell_of.into_iter().map(|s| s.map(|s| first + s)));
+        for (s, region) in (first..).zip(regions) {
+            if let Some(region) = region.and_then(|k| self.regions.get_mut(k)) {
+                region.shells.push(s);
+            }
+        }
+        self
+    }
+}
+
+/// The region of `now` that region `region` of `was` became, `h` being the history of `now`'s faces
+/// over those of `was`. The outside stays the outside. Any other is known by its shells: a shell of
+/// `now` with a face made from one of a shell of `was` is what became of that shell, however an
+/// operation changed it, and the region is the one that lists it on the same side (round the region,
+/// or in it). So neither the order of the regions nor a point in them matters. `None` where no shell
+/// of the region is left, or where they are not all in one region any more.
+fn region_after(region: usize, was: &Lying, now: &Lying, h: &History) -> Option<usize> {
+    if region == 0 {
+        return Some(0);
+    }
+    // Each shell before with each shell made from it.
+    let mut became: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for (shell, prov) in now.shell_of.iter().zip(&h.faces) {
+        for origin in &prov.origins {
+            if let crate::history::FaceOrigin::Face { face, .. } = origin
+                && let (Some(before), Some(after)) = (was.shell_of.get(*face).copied().flatten(), *shell)
+            {
+                became.extend([(before, after)]);
             }
         }
     }
+    let mut left: Option<BTreeSet<usize>> = None;
+    for (before, round) in was.sides(region) {
+        let here = |k: &usize| now.sides(*k).any(|(after, side)| side == round && became.contains(&(before, after)));
+        let found: BTreeSet<usize> = (0..now.regions.len()).filter(here).collect();
+        // A shell that is gone, or was set aside, says nothing.
+        if !found.is_empty() {
+            left = Some(left.map_or_else(|| found.clone(), |left| left.intersection(&found).copied().collect()));
+        }
+    }
+    let left = left?;
+    if left.len() == 1 { left.first().copied() } else { None }
+}
+
+/// `c` with the regions `before` has, where its faces lay: `face` gives the face there that a part
+/// is. [`Parts::canonical`] sees faces alone, so it takes every closed shell to hold material and to
+/// lie in the outside region. Here a closed shell encloses empty space where it did (a closed
+/// surface), and every shell lies in the region it lay in (a cavity in its solid, a sheet in the
+/// cavity). `c` as it is where the outer shell of a region is not one shell here. A shell that lies
+/// in no region of `before` is refused: nothing says which space it belongs in.
+fn in_regions(c: Canonical, before: &Lying, face: impl Fn(usize) -> Option<usize>) -> Result<Canonical> {
     // The shell of `before` that each shell here is, or is a part of.
-    let was = |shell: &b::Shell| faces_of(shell).find_map(|f| shell_of.get(face(*c.faces.get(f)?)?).copied().flatten());
+    let was = |shell: &b::Shell| faces_of(shell).find_map(|f| before.shell_of.get(face(*c.faces.get(f)?)?).copied().flatten());
     let from: Vec<(u32, Option<u32>)> = (0..).zip(c.brep.shells.iter().map(was)).collect();
+    if from.iter().any(|(_, s)| !s.is_some_and(|s| before.regions.iter().any(|region| region.shells.contains(&s)))) {
+        return Err(KernelError::Failed(
+            "the change was built, but it is not clear any more in which closed space of the body the sheets lie that it does not reach: \
+             make the change first and stitch those sheets to the body after"
+                .into(),
+        ));
+    }
     let mut regions: Vec<b::Region> = Vec::with_capacity(before.regions.len());
     for region in &before.regions {
         let mut shells: Vec<u32> = Vec::new();
@@ -101,8 +178,7 @@ fn in_regions(c: Canonical, before: &Brep, face: impl Fn(usize) -> Option<usize>
             }
             inner = rest;
         }
-        let elsewhere = regions.is_empty();
-        shells.extend(from.iter().filter(|(_, s)| s.map_or(elsewhere, |s| inner.contains(&s))).map(|(k, _)| *k));
+        shells.extend(from.iter().filter(|(_, s)| s.is_some_and(|s| inner.contains(&s))).map(|(k, _)| *k));
         regions.push(b::Region { shells, void: region.void });
     }
     if regions == c.brep.regions {
@@ -187,13 +263,19 @@ impl Aside {
 
     /// `out`, made from the other sheets of `body`, with these after it, sharing again the corners
     /// they shared ([`rejoined`]): `h`, the history of the two ([`Aside::after`]), says what became
-    /// of them.
+    /// of them. A sheet that shares none any more lies in what became of the region of `body` it lay
+    /// in ([`region_after`]).
     fn put_back(&self, out: &Body, h: &History, body: &Body) -> Result<(Rebuilt, History)> {
         let (parts, offsets) = Parts::joined(&[out.kernel_record(), &self.sheets.brep])?;
         let mut parts = parts.with_unchecked(&offsets, &[out.unchecked_faces(), self.sheets.unchecked.clone()]);
         share(&mut parts, &held_after(h, &[body]))?;
-        // `out`'s faces come first.
-        let rebuilt = Rebuilt::of(parts.canonical()?, out.kernel_record(), Some)?;
+        // `out`'s faces come first, here and in the history.
+        let (was, now) = (Lying::of(body.kernel_record()), Lying::of(out.kernel_record()));
+        let lay = |shell: &b::Shell| was.region_of(*self.faces.get(faces_of(shell).next()?)?);
+        let regions: Vec<Option<usize>> =
+            self.sheets.brep.shells.iter().map(|shell| lay(shell).and_then(|region| region_after(region, &was, &now, h))).collect();
+        let lying = now.with(index(out.kernel_record().shells.len())?, &self.sheets.brep, &regions);
+        let rebuilt = Rebuilt::of(parts.canonical()?, &lying, Some)?;
         let h = rebuilt.history(h).ok_or_else(|| reference("a face's or an edge's history"))?;
         Ok((rebuilt, h))
     }
@@ -220,13 +302,13 @@ pub(crate) fn apart(body: &Body, picked: &[usize]) -> Result<Option<(Rebuilt, Op
     let away: BTreeSet<usize> =
         if sheets.iter().any(|s| taken(&s)) { sheets.iter().filter(|s| !taken(s) && held(s)).flatten().copied().collect() } else { BTreeSet::new() };
     if away.is_empty() {
-        return if own_corners(&mut parts)? { Ok(Some((Rebuilt::of(parts.canonical()?, r, Some)?, None))) } else { Ok(None) };
+        return if own_corners(&mut parts)? { Ok(Some((Rebuilt::of(parts.canonical()?, &Lying::of(r), Some)?, None))) } else { Ok(None) };
     }
     let (away, kept): (Vec<usize>, Vec<usize>) = (0..r.faces.len()).partition(|f| away.contains(f));
     let of = |faces: &[usize]| Parts::of_body(body, r, &faces.iter().map(|f| (*f, false)).collect::<Vec<_>>());
     let mut parts = of(&kept)?;
     own_corners(&mut parts)?;
-    let mut rebuilt = Rebuilt::of(parts.canonical()?, r, |f| kept.get(f).copied())?;
+    let mut rebuilt = Rebuilt::of(parts.canonical()?, &Lying::of(r), |f| kept.get(f).copied())?;
     // A record made from the faces `kept` names them by their place there.
     rebuilt.faces = named(&rebuilt.faces, &kept, "a face")?;
     let sheets = of(&away)?.canonical()?;
@@ -320,7 +402,7 @@ fn rejoin(out: &Body, h: &History, operands: &[&Body]) -> Result<Option<Rebuilt>
     if !share(&mut parts, &held)? {
         return Ok(None);
     }
-    Rebuilt::of(parts.canonical()?, out.kernel_record(), Some).map(Some)
+    Rebuilt::of(parts.canonical()?, &Lying::of(out.kernel_record()), Some).map(Some)
 }
 
 /// Shares the corners of `parts` that sheets `held` to each other both have at one point, within
@@ -840,7 +922,7 @@ mod tests {
                     assert_eq!((inside, b.material_region_count()), (vec![solids == 0], solids), "{what}, {op}");
                 };
                 is(&body, (2, 9, 16), "stitched");
-                let shared = through(&body, on_the_line()).iter().find(|(_, faces)| *faces == 2).unwrap().0;
+                let shared = shared_at(&body, on_the_line());
                 for (picked, taken_apart) in [(vec![shared], (2, 8, 14)), (Vec::new(), (3, 9, 18))] {
                     let (taken, aside) = apart(&body, &picked).unwrap().unwrap();
                     is(&taken.body, taken_apart, "apart");
@@ -871,7 +953,7 @@ mod tests {
         let body = Body::from_record(r.canonical().unwrap().brep).unwrap();
         let shape = |b: &Body| -> Vec<(usize, bool)> { b.record().regions.iter().map(|region| (region.shells.len(), region.void)).collect() };
         assert_eq!(shape(&body), [(2, false), (2, false), (1, true)]);
-        let shared = through(&body, on_the_line()).iter().find(|(_, faces)| *faces == 2).unwrap().0;
+        let shared = shared_at(&body, on_the_line());
         for (picked, outside) in [(vec![shared], 2), (Vec::new(), 3)] {
             let (taken, aside) = apart(&body, &picked).unwrap().unwrap();
             assert_eq!(shape(&taken.body), [(outside, false), (2, false), (1, true)], "{picked:?}");
@@ -883,6 +965,119 @@ mod tests {
             let (whole, h, _) = whole_again(taken.body.clone(), Some(h), (true, aside.as_ref()), &body, "fillet").unwrap();
             assert_eq!(shape(&whole), shape(&body), "{picked:?}");
             h.unwrap().check(&whole, &[&body]).unwrap();
+        }
+    }
+
+    /// Hollow boxes 124 wide and 64 high with walls 2 thick, one round each of `at` on the x axis,
+    /// each with three walls on the line there in its cavity: (shells, faces, vertices) = (3, 15,
+    /// 24) for each.
+    fn walls_in_cavities(at: &[f64]) -> Body {
+        let mut pieces = Vec::new();
+        for x in at {
+            let cavity = box_solid(Vec3::new(x - 60.0, -60.0, -20.0), Vec3::new(x + 60.0, 60.0, 40.0)).unwrap();
+            pieces.push(crate::surfaces::thicken(&cavity, 2.0, false).unwrap());
+            let walls: Vec<Body> = TIPS[..3].iter().map(|(dx, y)| wall((*x, 0.0), (x + dx, *y))).collect();
+            pieces.push(stitch(&walls.iter().collect::<Vec<_>>(), 0.0).unwrap());
+        }
+        let records: Vec<&Brep> = pieces.iter().map(Body::record).collect();
+        let mut r = Parts::joined(&records).unwrap().0.canonical().unwrap().brep;
+        // Of each box in turn its outer shell, its inner one and the walls.
+        let region = |shells: &[u32], void: bool| b::Region { shells: shells.to_vec(), void };
+        let firsts: Vec<u32> = (0..at.len()).map(|k| 3 * u32::try_from(k).unwrap()).collect();
+        r.regions = vec![region(&firsts, false)];
+        for k in firsts {
+            r.regions.extend([region(&[k, k + 1], false), region(&[k + 1, k + 2], true)]);
+        }
+        let body = Body::from_record(r.canonical().unwrap().brep).unwrap();
+        assert_eq!(counts(&body), (3 * at.len(), 15 * at.len(), 24 * at.len()));
+        body
+    }
+
+    /// The number of shells outside, and for each cavity from the least x on, where its middle is
+    /// and how many shells it holds, every one of them between its ends by its corners.
+    fn held_in(b: &Body) -> (usize, Vec<(f64, usize)>) {
+        let r = b.record();
+        let ends = |s: u32| {
+            let faces: Vec<usize> = faces_of(&r.shells[s as usize]).collect();
+            let edges = r.edges.iter().filter(|e| e.uses.iter().any(|u| faces.contains(&(u.face as usize))));
+            let xs = edges.flat_map(|e| e.vertices).map(|v| r.vertices[v as usize].point[0]);
+            xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)))
+        };
+        let mut cavities = Vec::new();
+        for region in r.regions.iter().filter(|region| region.void) {
+            let (lo, hi) = ends(region.shells[0]);
+            for s in &region.shells[1..] {
+                let (from, to) = ends(*s);
+                assert!(lo < from && to < hi, "a sheet from {from} to {to} in the cavity from {lo} to {hi}");
+            }
+            cavities.push((((lo + hi) / 2.0).round(), region.shells.len() - 1));
+        }
+        cavities.sort_by(|a, b| a.0.total_cmp(&b.0));
+        (r.regions[0].shells.len(), cavities)
+    }
+
+    /// The edge of `b` through `p`, by index, that joins two faces.
+    fn shared_at(b: &Body, p: Vec3) -> usize {
+        through(b, p).iter().find(|(_, faces)| *faces == 2).unwrap().0
+    }
+
+    /// Walls inside a hollow box stay in its cavity: put back round a step that changed nothing, all
+    /// three set aside for an edge of the box or one for the line; and through a round of the line,
+    /// which the third wall touches no more, of the cavity's own shell, and of the box's outer one.
+    #[test]
+    fn sheets_in_a_cavity_are_put_back_in_it() {
+        let body = walls_in_cavities(&[0.0]);
+        assert_eq!(held_in(&body), (1, vec![(0.0, 1)]));
+        let (inner, outer) = (Vec3::new(60.0, 60.0, 10.0), Vec3::new(62.0, 62.0, 10.0));
+        for at in [on_the_line(), inner, outer] {
+            let (taken, aside) = apart(&body, &[shared_at(&body, at)]).unwrap().unwrap();
+            let aside = aside.unwrap();
+            let h = aside.after(&taken.body, taken.history(&History::identity(&body)).unwrap(), &body).unwrap();
+            let (whole, h) = aside.put_back(&taken.body, &h, &body).unwrap();
+            assert_eq!((counts(&whole.body), held_in(&whole.body)), (counts(&body), held_in(&body)), "an edge at {at:?}");
+            h.check(&whole.body, &[&body]).unwrap();
+        }
+        // A face more, and two vertices more, or four where the third wall keeps the line's ends.
+        for (at, size, want, sheets) in [(on_the_line(), 2.0, (4, 16, 28), 2), (inner, 2.0, (3, 16, 26), 1), (outer, 1.0, (3, 16, 26), 1)] {
+            let out = crate::fillet(&body, &[at], size).unwrap_or_else(|e| panic!("at {at:?}: {e}"));
+            assert_eq!((counts(&out), held_in(&out)), (want, (1, vec![(0.0, sheets)])), "a round at {at:?}");
+        }
+    }
+
+    /// With walls in two cavities, each set comes back into its own, whichever set has the edge that
+    /// is rounded, and also where what the operation made lists the two boxes the other way round.
+    /// Where its history names no face of a cavity's walls, nothing says which space the walls lie
+    /// in, and they are not put in some other: that is refused.
+    #[test]
+    fn sheets_in_two_cavities_go_back_to_their_own() {
+        let body = walls_in_cavities(&[0.0, 300.0]);
+        assert_eq!(held_in(&body), (2, vec![(0.0, 1), (300.0, 1)]));
+        for (x, rounded) in [(0.0, vec![(0.0, 2), (300.0, 1)]), (300.0, vec![(0.0, 1), (300.0, 2)])] {
+            for at in [Vec3::new(x, 0.0, 10.0), Vec3::new(x + 60.0, 60.0, 10.0)] {
+                let (taken, aside) = apart(&body, &[shared_at(&body, at)]).unwrap().unwrap();
+                let aside = aside.unwrap();
+                let h = taken.history(&History::identity(&body)).unwrap();
+                // The same body, its regions, and so its shells and faces, in another order.
+                let mut r = taken.body.record().clone();
+                r.regions[1..].rotate_left(2);
+                r.regions[0].shells.reverse();
+                let part = r.canonical().unwrap();
+                let index = |list: Vec<u32>| list.into_iter().map(|i| i as usize).collect::<Vec<_>>();
+                let turned = Rebuilt { body: Body::from_record(part.brep).unwrap(), faces: index(part.faces), edges: index(part.edges) };
+                let turned_h = turned.history(&h).unwrap();
+                for (out, h) in [(&taken.body, h), (&turned.body, turned_h)] {
+                    let h = aside.after(out, h, &body).unwrap();
+                    let (whole, back) = aside.put_back(out, &h, &body).unwrap();
+                    assert_eq!((counts(&whole.body), held_in(&whole.body)), (counts(&body), held_in(&body)), "an edge at {at:?}");
+                    back.check(&whole.body, &[&body]).unwrap();
+                    let mut lost = h;
+                    lost.faces.iter_mut().take(out.face_count()).for_each(|face| face.origins.clear());
+                    let Err(said) = aside.put_back(out, &lost, &body) else { panic!("an edge at {at:?}: put somewhere") };
+                    assert!(said.to_string().contains("in which closed space"), "{said}");
+                }
+            }
+            let out = crate::fillet(&body, &[Vec3::new(x, 0.0, 10.0)], 2.0).unwrap();
+            assert_eq!((counts(&out), held_in(&out)), ((7, 31, 52), (2, rounded)), "a round at {x}");
         }
     }
 }
