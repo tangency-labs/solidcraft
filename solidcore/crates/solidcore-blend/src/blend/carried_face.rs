@@ -1535,7 +1535,8 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
 /// side: nothing of the blend is left out.)
 ///
 /// # Errors
-/// A cancellation; where the body can't be read there, nothing is known to stand in the bore.
+/// A cancellation. Where the body can't be read there, the bore counts as covered: that keeps it shut,
+/// where a guess the other way could take out material without a word.
 fn covered_at_other(
     k: &Kernel,
     b: &Brep,
@@ -1560,8 +1561,9 @@ fn covered_at_other(
         y_axis: [y.x, y.y, y.z],
     };
     let there = match plane_section_regions(k, b, &front, tol) {
+        Ok(there) => there,
         Err(e) if e.is_cancelled() => return Err(e),
-        read => read.unwrap_or_default(),
+        Err(_) => return Ok(true),
     };
     #[allow(clippy::cast_precision_loss)]
     let along = |seg: &Seg2, i: usize| seg.point_at(i as f64 / FOOT_SAMPLES as f64);
