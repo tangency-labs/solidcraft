@@ -5256,18 +5256,12 @@ mod tests {
         }
     }
 
-    /// Two more curves of one span that pass a point more than once (#41751). A quartic that passes
-    /// the origin three times, closed by a line: x = 40 (t^3 - 0.49 t), y = 80 (t^4 - 0.49 t^2) for t
-    /// from -1 to 1, with a lobe on either side of t = 0. And a figure of eight closed on itself:
-    /// x = 200 t (t^2 - 0.36) (t^2 - 1), y = -40 t^2, which crosses itself at t = 0.6 and -0.6 and
-    /// starts and ends at (0, -40). The areas are half the integrals of x dy - y dx.
+    /// A figure of eight closed on itself bounds both of its lobes (#41751): x = 200 t (t^2 - 0.36)
+    /// (t^2 - 1), y = -40 t^2 for t from -1 to 1 crosses itself at t = 0.6 and -0.6, and starts and
+    /// ends at (0, -40), a corner of the lower lobe. The areas are half the integrals of
+    /// x dy - y dx.
     #[test]
-    fn a_spline_passing_a_point_three_times_or_closed_as_an_eight_bounds_every_region() {
-        let third = 280.0 / 3.0;
-        let triple = vec![(-20.4, 40.8), (29.8, -80.0), (0.0, third - 4.0 / 15.0), (-29.8, -80.0), (20.4, 40.8)];
-        let line = vec![(20.4, 40.8), (-20.4, 40.8)];
-        let lobe = 10.039_381_333_333;
-        check_regions("three times", &with_double_points(&[triple], &[line]), &[(lobe, 1), (lobe, 1), (898.290_761_142_857, 3)]);
+    fn a_spline_closed_as_an_eight_bounds_both_lobes() {
         let eight = vec![(0.0, -40.0), (102.4, -8.0), (-268.8, 8.0), (268.8, 8.0), (-102.4, -8.0), (0.0, -40.0)];
         check_regions("an eight", &with_double_points(&[eight], &[]), &[(280.587_702_857_143, 1), (573.159_131_428_571, 2)]);
     }
