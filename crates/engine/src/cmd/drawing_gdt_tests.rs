@@ -2786,7 +2786,7 @@ fn step_insert_with_pmi_brings_the_datums_and_frames_an_export_wrote_back_in() {
 }
 
 /// The items `annotation.list` gives of component `component`, of kind `kind`.
-fn listed(s: &mut Session, component: &Value, kind: &str) -> Vec<Value> {
+fn listed_on(s: &mut Session, component: &Value, kind: &str) -> Vec<Value> {
     run(s, "annotation.list", json!({"component": component, "kind": kind}))["items"].as_array().unwrap().clone()
 }
 
@@ -2819,14 +2819,14 @@ fn each_inserted_step_file_has_its_own_datums_on_its_own_component() {
     let turned = run(&mut s, "file.insert_step", json!({"path": sample, "pmi": true, "name": "Third", "up": "y", "translate": [0, 0, 80]}));
     assert_eq!(findings_but_no_axis(&mut s), Vec::<Value>::new());
     assert_eq!(run(&mut s, "annotation.list", json!({"component": 0}))["items"], json!([]));
-    let of_first = [listed(&mut s, &first["component"], "datum"), listed(&mut s, &first["component"], "frame")].concat();
+    let of_first = [listed_on(&mut s, &first["component"], "datum"), listed_on(&mut s, &first["component"], "frame")].concat();
     for reply in [&first, &moved, &turned] {
         // The sample's A and B, its flatness, perpendicularity and runout; its position is on a size.
         assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{reply}");
         assert_eq!(reply["pmi"]["not_read"].as_array().map(Vec::len), Some(1), "only the position is listed: {reply}");
         assert!(reply["pmi"].get("planes").is_none(), "one component, one plane: {reply}");
-        let datums = listed(&mut s, &reply["component"], "datum");
-        let frames = listed(&mut s, &reply["component"], "frame");
+        let datums = listed_on(&mut s, &reply["component"], "datum");
+        let frames = listed_on(&mut s, &reply["component"], "frame");
         assert_eq!(datums.iter().filter_map(|d| d["text"].as_str()).collect::<Vec<_>>(), ["A", "B"], "{datums:?}");
         // A is named by the perpendicularity and the runout, the last two of the file's frames.
         assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"]]), "{datums:?}");
@@ -2877,7 +2877,7 @@ fn a_step_files_datums_without_a_relationship_go_by_their_letters() {
     assert_eq!(findings_but_no_axis(&mut s), Vec::<Value>::new());
     for reply in &replies {
         assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{reply}");
-        let (datums, frames) = (listed(&mut s, &reply["component"], "datum"), listed(&mut s, &reply["component"], "frame"));
+        let (datums, frames) = (listed_on(&mut s, &reply["component"], "datum"), listed_on(&mut s, &reply["component"], "frame"));
         assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"]]), "{datums:?}");
     }
 }
@@ -3083,7 +3083,7 @@ fn a_step_assemblys_pmi_is_on_the_component_of_each_body() {
         assert_eq!(pmi["plane"], pmi["planes"][0]);
         // Lid's plane is in Lid's frame, 10 mm up: its boxes are that much lower on it.
         for (component, body, letters, up) in [(base, 0_usize, vec!["A", "B"], 0.0), (lid, 1, vec!["A"], 10.0)] {
-            let (datums, frames) = (listed(&mut s, &json!(component), "datum"), listed(&mut s, &json!(component), "frame"));
+            let (datums, frames) = (listed_on(&mut s, &json!(component), "datum"), listed_on(&mut s, &json!(component), "frame"));
             assert_eq!(datums.iter().filter_map(|d| d["text"].as_str()).collect::<Vec<_>>(), letters, "{datums:?}");
             assert_eq!(frames.len(), 1, "{frames:?}");
             assert_eq!(datums[0]["frames"], json!([frames[0]["id"]]), "{datums:?}");
