@@ -550,6 +550,20 @@ two (an edge of tolerance 7.6e-3 running 4.5e-3 off a face: two curve ends 0.019
 their distances from the face 4e-5 apart). With two vertices for one crossing the intersection
 loop stayed open between them.
 
+An edge can cross a face below that angle, too. A round of radius 10 that ends 7.5e-4 past a wall
+crosses it at a sine of √(2 · 7.5e-4 / 10) = 0.0122. Below 0.017 the points are one crossing only
+where the edge is seen to pass through the face. `2 band / sine` is as far as a straight edge goes
+from one side of the band to the other. The two points are no farther apart than that at a sine of
+0.017 (2.4e-3 for a band of 2e-5). The edge runs through the face the same way at both. That far past
+either of them, at the sine there is, the edge is out of the band, on one side of the face before
+them and on the other after them. An edge that touches the face goes in at one point and comes back
+out at the other, or is still in the band, and its two points stay two
+(`a_shallow_crossing_is_one_place_and_a_touch_is_not`, `proto_topology/p3.rs`), also where it
+crosses the face farther on (`a_touch_before_a_crossing_further_on_is_not_one_place`). So do points
+farther apart, the ends of a stretch the edge and the face share: a cone's seam that a notch's wall
+crosses at a sine of 2e-4 keeps the 0.2 they share as an edge
+(`a_round_notch_overlapping_a_cones_seam_backwards_is_cut`).
+
 **A spur on an edge in a face.** A tube's hole rim, read at a STEP file's tolerance of 0.01, runs
 within that of an M4 thread's flank over about 80° of the hole, up to 0.0095 below the flank's curve
 across the hole's wall. That curve is classified on the rim where the gap is within the rim's
@@ -770,6 +784,14 @@ Still on the intersection tolerance:
   Where the curve/edge classifier lacks a separation proof, a curve that stays within the
   sum of the two zone tolerances can be classified along the edge. For a rectangular groove
   this still puts the groove's floor on the edge of the block and loses the groove.
+  One case is off it (`crossing_of_a_short_line`): where both are lines, the curve is no
+  longer than twice that sum, and one of its ends is on the edge by the coincidence rule and
+  the other is past it, the curve may cross the edge at their closest approach. Each curve of
+  a crossing is asked on its own, and askew or near an edge's end their answers differ, so an
+  operation reads it so only on a second try, after the first failed or its result did not
+  pass the check (`session::settling_short_lines`). A curve that stays 1.5e-5 beside the edge,
+  both ends past the rule, is still along it, and so is a longer one that leaves the edge at a
+  smaller angle.
 - a vertex of one operand on a line edge of the other (`split_edges_at_vertices`,
   `topology_intersector/p2.rs`), the two vertices of a pair that a proto vertex relates
   (`find_or_create_proto_vertex_crossing`, `proto_topology/p3.rs`) and the combine radius of
@@ -804,6 +826,24 @@ edge (placed midway), is 1e-5 from where the seam crosses the bar's face beside 
 where to look. Upstream merges everything within it, and points 1.4e-4 to 1.7e-4 apart (a box edge
 crossing a 0.3 mm sphere twice, each crossing fixed to 5e-6) became one vertex: the arc between them
 a loop, the boolean the sphere alone or "no radial sector of the edge takes the new edge use".
+
+Two intersection curves of one tool face can end at one point that a third runs through. A hole's
+flat floor touches the wall of a bore along a line, and that line is an edge of the floor but not of
+the bore: a narrower hole through the floor meets the bore in one closed curve, and the floor in an
+arc on either side of the line, and all three pass the two points where the hole's wall crosses the
+line. The closed curve has to be split at both, or the arcs have no vertex on the bore's face and are
+left out (tangency-labs/solidcraft#40935). Where the two proto edges already share one of the points
+nothing intersected them, so an end of one within the tolerance of the other is looked for
+(`split_where_the_other_ends`, `proto_topology/p3.rs`). An edge that never goes more than four times
+the tolerance from the other runs along it instead, and is not split: the walls of a prism turned
+about a leaning axis have such edges, and splitting them left strips that no union joined
+(`leaves_the_other`; `a_prism_turned_about_a_leaning_axis_joins_walls_that_run_together`). Where they share none, the curves touch
+there, and the solver answers a point, or a short overlap, up to the root of the tolerance off the
+end; the split is made at the end instead (`touch_at_an_end`, `touching_stretch_at_an_end`). The
+split's point is classified on the curve's own face where the body's nearest object there is an edge
+that face does not have and the tool's face crosses it there (`source_point_3d_classify`); a second
+floor that only touches the bore along the same line parts nothing (`solidcore-ops` `boolean.rs`,
+`a_hole_through_a_floor_that_touches_a_bore_opens_into_the_bore`).
 
 A point's tolerance is how well it is known across the curves that fix it. Along an edge that a
 curve crosses at angle θ, the crossing is known only to tolerance / sin θ: a curve moved by the
@@ -860,6 +900,49 @@ its arcs, which reaches the corner: one point, the box and the sphere meeting th
 along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 apart at 1e-5: one
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
+
+A self-loop that runs from a corner, where a line edge of each operand cross, to a point not proved
+apart from it is that corner. A bar goes through a slab's lower edge, which is rounded at r = 8. The
+bar's own lower edge is chamfered, and the two undersides lie on one plane. The round meets the
+chamfer in an ellipse. It passes the crossing of the chamfer's lower edge, along x, and the round's
+lower edge, along y, tangent to the first and square to the second. With the bar lifted by 1e-9, a
+rounding, the ellipse meets the chamfer's edge √(2 · 8 · 1e-9) = 1.3e-4 along x from there. The two
+crossings are one proto vertex, and the ellipse's piece between them is a self-loop there. Upstream
+splits a self-loop longer than twice its tolerance into two definitions, one at each end. Both lay on
+the same two edges, and the merge refused the vertex for both ends (`MergedVertexReaches`). The
+piece's ends are one place along the round's edge, and it is absorbed into the corner's definition,
+as a piece grazing a face is (`grazing_self_loop_absorbable`, `proto_topology/p2.rs`;
+`a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins`, `solidcore-ops/tests/boolean.rs`). A
+straight piece crosses an edge once, so its two ends are two crossings and it still splits: two boxes'
+edges that cross askew, 1.09e-5 deep, are refused with one corner there
+(`edges_that_cross_askew_or_near_an_end_still_join`). A stretch whose ends lie apart along both edges
+still splits: a boss's arc that crosses a block's edge twice, 2.8e-3 apart, keeps the sliver between
+the crossings (`a_boss_overhanging_a_block_edge_by_the_tolerance_sum_is_valid`).
+
+A corner whose own tolerance is wider than the gap beside it takes the other operand's edge for its
+own. Each blend widens the corners it touches: a post's corner stands at 3.2e-4 once a round and a
+chamfer have both ended there, while the body's tolerance is still 1e-5. Its front 3.4e-4 past a
+slab's wall, the post's edges cross the slab's edge beside that corner, the crossing takes the
+corner for its vertex, and the merge refuses the vertex for both (`MergedVertexReaches`). Before a
+boolean, operands are tightened for the narrowest feature between them (`tighten_for_clearance`,
+`boolean/operand_tolerances.rs`), but by the bodies' tolerances alone. So after such a refusal, the
+last try tightens an operand that has a corner wider than the feature needs beside a line edge of the
+other, no farther than twice the two tolerances and no nearer than half the feature
+(`tighten_grown_corners`; `a_post_whose_corners_reach_past_its_shift_off_a_wall_joins`). It is a
+retry, not a step before the first try: tightened first, joins of such posts that build as they are
+were refused (`LoopLeftOpen`). A refusal of the last try leaves the first error.
+
+Two straight edges that cross within the coincidence rule of each other touch at one point.
+Each also crosses the two faces beside the other, a little way along itself, and the face pairs'
+curves run between those crossings: all of it is at one proto vertex, by the regions above.
+`resolve_edge_touch` (`proto_topology/p2.rs`) makes that proto vertex one definition, edge against
+edge, and drops the curves, when it holds nothing else, each face crossed is one of the other
+edge's, and each curve lies within the sum of the two tolerances of the touch. Imprinted apart and
+glued together again, the four crossings of two boxes' edges 7e-6 to 1e-5 deep left a record no
+reader took, or one box alone, by how the scene was turned. Past the tolerance the edges cross: the
+four points are at two proto vertices, and the four curves between them are one proto edge's
+definitions. Each runs the way its ends lie at the two (`runs_against`): two of them stand at an
+obtuse angle, and by their tangents, upstream's test, one was joined end for end.
 
 Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
 points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
@@ -978,6 +1061,20 @@ generator at every ball, some 40 ms for a pipe crossing a plane, so every other 
 sweep without one, as upstream. At 1.5e-5 the cut is still refused, by name: the intersection
 loop is left open across the cut (`LoopLeftOpen`).
 
+A strip no wider than the band is the plain case, a wall that crosses the seamed face steeply. The
+curve L1 is then on the seam as any curve within the band of an edge is on that edge, and
+`read_runs_on_seams` (`topology_intersector/seam_run.rs`) reads it there before a proto vertex is
+made. Read inside the face, as a seam's own reach has it past 1e-5, L1 stayed a second edge between
+the seam's two points. A curve that crosses the strip from the seam to L1's end lies in that one
+contact, so it is no edge: an interval of a curve all of which is proved within one tolerance of
+the segment across the strip is dropped. A groove revolved to end 1.1e-5 to 2e-5 past a rod's seam
+had both faults: the arcs of its floor and ceiling gave an edge from the contact to itself, and the
+cut was refused or lost part of the rod (`solidcore-ops` `boolean.rs`,
+`a_groove_that_ends_a_hair_past_a_revolved_rods_seam_gives_valid_booleans`). The edge the two
+operands then share keeps the wall's own curve, up to the band beyond the seam. The check that an
+edge's inside lies in the surface reads the side of a seam from the edge use's trim, not from where
+that curve drops, a period away (`is_edgeuse_side_in_surface`, `topology/edgeuse/p2.rs`).
+
 **One edge or two.** The same holds one dimension up. An intersection curve that runs between two
 vertices of a face which already has an edge between those two vertices is that edge when the two
 are proved one curve: every point of each within the sum of their tolerances (the larger of the
@@ -1069,6 +1166,14 @@ intersection's curve, which can lie on the far side of the seam from the face, s
 put back on the face's side (`trim_back_on_seam`, `boolean/merge/p2.rs`). The run was proved within
 the sum of the two edges' tolerances, so the moved trim is held to that sum, and the edge takes the
 proved gap as its tolerance where its own is smaller.
+
+Where a seam ends on a vertex of the face, the check asks whether it runs on inside the face, from
+the turn between the directions the face's two edges leave the vertex in. The two edges of a
+crescent's tip leave in one direction, so that turn is nothing or everything by its last digits. One
+that comes out as everything is checked a little way along the edges, where they have parted
+(`cusp_is_sliver`, `intersect/curve_class/p4.rs`): joining or cutting two rings, one touching the
+other's seam, was refused with "Face crosses Seam" at some positions and not at others
+(tangency-labs/solidcraft#41230).
 
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
 known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")
@@ -1262,8 +1367,10 @@ What the port does today:
   arc over it, at most the sagitta R − √(R² − c²/4) = δ apart. The circles must be the same and
   on both surfaces to half of δ (two rims a hair apart are not). Within twice the intersection
   tolerance each band takes the class of the point a hundred intersection tolerances off its
-  middle, away from the other band. There is no lower bound: the circles are imprinted below the
-  contact tolerance too.
+  middle, away from the other band: the region the other band's face bounds on that side, read
+  from the face itself. (A ray cast from that point can pass a thin band within its edges'
+  tolerance and meet nothing, and took a point inside a ring for one outside.) There is no lower
+  bound: the circles are imprinted below the contact tolerance too.
   The same proof holds for any two coaxial surfaces whose meridians are a line and a circle or
   two circles (#34750): a torus about the axis of a cylinder, a cone, a plane square to it or a
   ball centred on it, and two tori. Each circle meridian passes through both of the circles'
@@ -1437,6 +1544,26 @@ What the port does today:
   them had no vertex to end on (a plate cut by notches whose entry arcs are tangent to its
   side). The touch is taken only along an end that the requested part of the wall holds and
   where its line meets the plane's own patch; else the crossing stays.
+  A plane along a cone's axis that comes within the contact tolerance of the cone's nearer
+  rim from inside, by `lens`, cuts the wall in a hyperbola that dips `lens / sin(a)` below
+  the rim and crosses the rim's plane, so the rim and a line edge of the plane's face, at
+  the lens's two ends; the curve lies within the tolerance of both edges all across the
+  lens, and each edge met it wherever the rounding put the solve: a hexagonal prism whose
+  flats lie 2.4e-10 inside a cone ring's rim of radius 8 had the line edge met at a
+  crossing and the rim 2e-5 further on, or both at the touch, as the revolve's axis origin
+  moved along the axis (#36333). Where the touch lies within the contact tolerance of a
+  side of the plane's domain (a line edge of the plane's face runs through it,
+  `touch_on_a_side`), the section is taken instead of the cone narrowed by `lens` at that rim and
+  not at the far one (`section_touching_a_rim`, `surface/cone/p3.rs`): on the plane exactly,
+  at most `lens` inside the wall, its vertex the touch both edges read, the foot of the axis on
+  the plane at the rim, and its far end on the far rim itself. The branch is trimmed to the plane's domain whole, and a piece that
+  runs through the touch is split there, so each edge meets it at a piece's end. Where the
+  wall's sweep ends within the contact tolerance of the touch, the piece stays whole and
+  ends there; where the plane's patch lies beyond the side, so the branch only grazes it
+  from outside, the section is that one point, a touch (#33610). A plane face that runs on
+  past the rim keeps the exact section in one piece: a vertex there, at an exact tangency
+  with the face's own curve, is one the face narrows to (a chamfer between walls tangent to
+  a round shoulder).
   A plane that leans a hair off a cylinder's axis direction, past the parallel test's angle
   (3.6e-8 rad), is read as a cone's generator is: where a face's wall and the plane meet and
   both ends of the wall's generator under the normal lie within the zone tolerance of the

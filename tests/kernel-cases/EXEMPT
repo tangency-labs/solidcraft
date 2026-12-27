@@ -123,9 +123,12 @@ construct.plane                   builds with the first construct.plane.* method
 construct.plane.square_to_line    a plane through a point, square to a line: plane_through_point_square_to_line_* (crates/engine/tests/unit/construct_tests.rs)
 construct.point                   builds with the first construct.point.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
 construct.point.average           the point at the average of two or more points: tested in crates/engine/tests/unit/construct_tests.rs
+design_notes.add                  the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
 design_notes.clear                the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
+design_notes.delete               the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
 design_notes.list                 the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
 design_notes.record               the assistant's design notes: no geometry, tested in crates/ui-egui/src/agent_chat/tests.rs
+design_notes.update               the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
 diagnostics.crash_report          crash reports
 diagnostics.crash_reports         crash reports
 diagnostics.crash_reports.clear   crash reports
@@ -392,6 +395,7 @@ generator.parse                   reads an ordering code against a package, no g
 generator.template                tries a field template alone: crates/engine/tests/unit/cmd/generator_tests.rs and crates/engine/tests/unit/generator/code_template_tests.rs
 inspect.accessibility             display analysis: shading
 inspect.analysis                  display analysis: which one is on
+inspect.check_body                read-only query: tested in crates/engine/src/schema/inspect_tests.rs
 inspect.classify_points           exact read query: crates/engine/src/schema/inspect_tests.rs classification, normals, trim, tolerance and hostile inputs
 inspect.colored_components        display: component colours
 inspect.compare_picture           display analysis: a picture compared with the outline

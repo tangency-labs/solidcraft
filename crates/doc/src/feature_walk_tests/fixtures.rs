@@ -439,7 +439,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "surface_rebuild",
             json!({"type": "surface_rebuild", "body": "B", "faces": [o], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4},
-                "tolerance": "srebuild.tolerance"}),
+                "tolerance": "srebuild.tolerance", "keeps_directions": true}),
         ),
         (
             "surface_insert_knot",
@@ -467,7 +467,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "edit_face", "body": "B", "face": o,
                 "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
                     "vectors": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]},
-                "made_on": {"degree": {"u": 3, "v": 3}, "count": {"u": 4, "v": 4}, "same_sense": true}, "freeform": true,
+                "made_on": {"degree": {"u": 3, "v": 3}, "count": {"u": 4, "v": 4}, "same_sense": true}, "freeform": true, "keeps_directions": true,
                 "driven": [{"by": ["eface.x", "eface.y", "eface.z"], "points": [{"at": [0, 1]}, {"at": [1, 1], "weight": 0.5}]}]}),
         ),
         (
