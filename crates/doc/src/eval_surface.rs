@@ -284,7 +284,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             {
                 return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
             }
-            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            let worked_on = bodies_worked_on(doc, st, f, bodies, body_features, warning)?;
+            // The names stored for the bodies made from those left out stay theirs, and so do their constructions.
+            let places = worked_on.places();
+            let WorkedOn { bodies: resolved_bodies, left_out, nothing } = worked_on;
+            st.pattern_left_out.remove(&f.id);
+            if !left_out.is_empty() {
+                st.pattern_left_out.insert(f.id, left_out);
+            }
+            if nothing {
+                return Ok(());
+            }
             let resolved_targets = if *operation == Operation::NewBody {
                 crate::plain(targets)
             } else {
@@ -295,7 +305,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 slot.and_then(|j| choices.as_ref()?.get(j).copied()).unwrap_or(false)
             };
             let mut tools = Vec::new();
-            for (index, n) in resolved_bodies.iter().enumerate() {
+            for (&index, n) in places.iter().zip(&resolved_bodies) {
                 let b = st.body(n).cloned().ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
                 // The slab is made in the feature's component frame (a new body is kept there, and
                 // the targets of a cut or join are moved to meet it), so a sheet kept in another
@@ -366,7 +376,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if tools.is_empty() {
                 return Err(DocError::Invalid("pick the surfaces to thicken".into()));
             }
-            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| {
+                apply_traced_with(doc, st, f, tools, *operation, &resolved_targets, &[], &places, &[], 1)
+            })
         }
         FeatureKind::SurfaceFillet { a, b, trim, extend, hold: Some(line), section, picks_on_bodies, .. } => {
             if *section != crate::SurfaceFilletType::Constant {
