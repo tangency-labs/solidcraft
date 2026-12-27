@@ -6405,7 +6405,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // the picks just as saved (`timeline.inspect` has them so) stay as saved
         // (`surface::pick_frame`), unless the part's own frame moves them; those kept on the sheet are
         // read where it is shown, as any new pick is
-        let frames = if given == saved && !picks_on_bodies && solidcraft_doc::is_identity(&crate::frames::component_frame(s, old.component)) {
+        let as_saved = given == saved && !picks_on_bodies && solidcraft_doc::is_identity(&crate::frames::component_frame(s, old.component));
+        let frames = if as_saved {
             vec![solidcraft_doc::IDENTITY]
         } else {
             crate::frames::saved_pick_frames(s, &old, body.as_ref().map(|b| &**b), saved.first().copied(), named.as_deref(), on_body)
@@ -6415,7 +6416,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // (an edit with no picks is `surface.offset`'s to refuse)
         if offset_box_kept && !given.is_empty() {
             let shown = |at| solidcraft_doc::apply_point(&kept.frame, at);
+            // (on another sheet they stay where they are shown)
+            let as_saved = as_saved && parameters.get("body").and_then(Value::as_str) == body.as_ref().map(|b| &**b);
             let varies = |own: &solidcraft_doc::Expr, v: &solidcraft_doc::VaryingFaceDistance| {
+                if as_saved {
+                    return crate::schema::sizes::given_back_as_saved(own, &v.places, &stored_length);
+                }
                 crate::schema::sizes::given_back(own, &v.places, &shown, &stored_length)
             };
             let own = |from: &Option<usize>| {

@@ -158,6 +158,55 @@ fn the_distances_an_older_build_saved_no_names_for_get_theirs_back() {
     assert!(!["", "a", "b", "t", "w", "x", "y", "z"].contains(&opened[0][3].as_str()), "{opened:?}");
 }
 
+/// An older build gave `z`, the name of A's 10 mm, to the one distance of another offset. B goes by
+/// `z / 2` at its first face, C by a parameter that is `z / 2` and D by C's distance + 1 mm: they are
+/// dropped with a warning that names the name. A keeps its 10 mm under a new name, which is none of
+/// those lost, and E is as it was. A warning says what else reads `z`: the parameter.
+#[test]
+fn distances_that_read_a_name_an_older_build_gave_away_are_dropped_with_a_warning() {
+    let mut d = Document::new("Shells");
+    let sizes = [
+        ("A", ["5", "10 mm"], ["d1", "d2", "z"]),
+        ("B", ["z / 2", "5"], ["d3", "d4", "d5"]),
+        ("C", ["5", "w"], ["d6", "d7", "d8"]),
+        ("D", ["5", "d8 + 1 mm"], ["d9", "d10", "d11"]),
+        ("E", ["5", "3 mm"], ["d12", "d13", "d14"]),
+    ];
+    for (name, own, names) in sizes {
+        let mut kind = each().features[0].kind.clone();
+        if let FeatureKind::SurfaceOffset { face_distances, .. } = &mut kind {
+            *face_distances = own.map(Into::into).to_vec();
+        }
+        let id = d.add_feature(kind, Some(name)).unwrap();
+        d.feature_mut(id).unwrap().param_names = names.map(str::to_owned).to_vec();
+    }
+    let one = json!({"type": "surface_offset", "body": "L", "faces": [[10, 0, 5]], "distance": "30 mm", "corners": "extended"});
+    let taker = d.add_feature(serde_json::from_value(one).unwrap(), Some("Taker")).unwrap();
+    d.feature_mut(taker).unwrap().param_names = vec!["d15".into()];
+    d.set_param("w", "z / 2", Some("mm"), None).unwrap();
+    let mut file = saved(&d);
+    for (at, (_, _, [first, ..])) in sizes.iter().enumerate() {
+        file["features"][at]["param_names"] = json!([first]);
+    }
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(opened.load_warnings.is_empty() && opened.features[0].param_names == ["d1", "d2", "z"], "{:?}", opened.load_warnings);
+
+    file["features"][5]["param_names"] = json!(["z"]);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    let own = |f: &crate::Feature| matches!(&f.kind, FeatureKind::SurfaceOffset { face_distances, .. } if !face_distances.is_empty());
+    assert_eq!(opened.features.iter().map(own).collect::<Vec<_>>(), [true, false, false, false, true, false]);
+    assert_eq!(opened.features[0].param_names, ["d1", "d2", "d15"], "the lowest free name that wasn't a distance's");
+    assert_eq!((&opened.features[4].param_names, &opened.features[5].param_names), (&d.features[4].param_names, &vec!["z".to_owned()]));
+    let said = &opened.load_warnings;
+    assert_eq!(said.len(), 4, "{said:?}");
+    for (warning, starts) in
+        said.iter().zip(["B: depends on `z`, which was a size of A ", "C: depends on `", "D: depends on `", "A: an older SolidCraft gave `z`"])
+    {
+        assert!(warning.starts_with(starts), "{warning}");
+    }
+    assert!(said[0].contains("(z / 2, 5 mm)") && said[3].contains("read now by parameter w: check"), "{said:?}");
+}
+
 /// Distances of a feature whose settings aren't a new one's say which they go with: with whole
 /// chains moved apart they stay through a change of the tolerance, which goes with any distances,
 /// and where `corners` is no longer saved, which means apart too. They are dropped where the faces
@@ -555,6 +604,68 @@ fn distances_that_vary_get_their_names_back() {
         let opened = Document::from_json(&file.to_string()).unwrap();
         assert!(opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
         assert_eq!(opened.features[0].param_names, names, "{read}");
+    }
+}
+
+/// An older build that reads one distance gave `z`, a size of `A`'s, to another input. `B` has distances
+/// per face and one that varies. Where only that one reads `z` it alone is dropped, and each face is moved by
+/// its one distance; where a face's distance does, all are, with one warning. Its names go with them:
+/// `C`, whose size is `B`'s varying one, is dropped too, and where `C` is a face's distance it stays while
+/// that does. `A` keeps `z`'s size under a new name, whichever of its sizes it was.
+#[test]
+fn sizes_of_both_kinds_that_read_a_name_an_older_build_gave_away_are_dropped() {
+    let offset = |own: [&str; 2], end: &str| {
+        let mut kind = varying(true).features[0].kind.clone();
+        if let FeatureKind::SurfaceOffset { face_distances, varying, .. } = &mut kind {
+            *face_distances = own.map(Into::into).to_vec();
+            varying[0].places.then[0].size = end.into();
+        }
+        kind
+    };
+    // the size of `A` that is `z`, `B`'s sizes, `C`'s first, and how many each of B and C keeps
+    for (z, own, end, c, left) in [
+        (3, ["5", "10"], "z / 2", "b3", [[2, 0], [0, 0]]),
+        (3, ["5", "10"], "z / 2", "b2", [[2, 0], [2, 1]]),
+        (2, ["5", "z / 2"], "4", "b3", [[0, 0], [0, 0]]),
+        (2, ["5", "z / 2"], "z", "7", [[0, 0], [2, 1]]),
+    ] {
+        let mut d = Document::new("Shells");
+        for (name, kind) in
+            [("a", offset(["5", "10 mm"], "4 mm")), ("b", offset(own, end)), ("c", offset([c, "5"], "4")), ("t", each().features[0].kind.clone())]
+        {
+            let id = d.add_feature(kind, Some(name)).unwrap();
+            let f = d.feature_mut(id).unwrap();
+            f.param_names = (0..f.kind.inputs().len()).map(|k| if name == "a" && k == z { "z".into() } else { format!("{name}{k}") }).collect();
+        }
+        if let FeatureKind::SurfaceOffset { face_distances, .. } = &mut d.features[3].kind {
+            face_distances.clear();
+        }
+        d.features[3].param_names.truncate(1);
+        let mut file = saved(&d);
+        for at in 0..3 {
+            file["features"][at]["param_names"].as_array_mut().unwrap().truncate(1);
+        }
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        assert!(opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
+        assert_eq!(opened.features[0].param_names, d.features[0].param_names);
+
+        file["features"][3]["param_names"] = json!(["z"]);
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        let count = |at: usize| {
+            let FeatureKind::SurfaceOffset { face_distances, varying, .. } = &opened.features[at].kind else { panic!("an offset") };
+            [face_distances.len(), varying.len()]
+        };
+        let what = format!("{own:?} to {end}, then {c}: {:?}", opened.load_warnings);
+        assert_eq!((count(0), [count(1), count(2)]), ([2, 1], left), "{what}");
+        let mut names = d.features[0].param_names.clone();
+        names[z] = "d1".into();
+        assert_eq!(opened.features[0].param_names, names, "{what}");
+        assert_eq!(opened.features[3].param_names, ["z"], "{what}");
+        let dropped = left.iter().filter(|left| left[1] == 0).count();
+        assert_eq!(opened.load_warnings.len(), dropped, "{what}");
+        let so = if left[0][0] == 0 { "it builds as that version built it" } else { "each face is moved by one distance" };
+        let b = &opened.load_warnings[0];
+        assert!(b.starts_with("b: depends on `z`, which was a size of a ") && b.ends_with(so), "{what}");
     }
 }
 

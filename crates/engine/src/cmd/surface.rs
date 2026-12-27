@@ -115,7 +115,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_offset")
         .contract(&OFFSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("faces: [[x,y,z]] (points on the faces); body?; distance: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} | [expr or {sizes}, …] (signed, along the faces' normals; 0 copies the faces; {sizes}: a distance that varies across a flat face, a size at each of two different places, changing evenly along the line through them and on at that rate past them, the places in world coordinates, where the sheet is shown; a list gives each point of `faces` its own, in its order, with `chain` for the pick's whole chain: across a sharp edge two faces at different distances still meet where their offsets do, as at one distance; two faces that meet smoothly can't take different distances with corners extended, as their offsets never meet); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; faces it cannot join (facing different ways, three on one edge, a face left with nothing) move apart, with a warning naming them; apart: each face moves on its own and they come apart there, as features saved before it build). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("faces: [[x,y,z]] (points on the faces); body?; distance: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} | [expr or {sizes}, …] (signed, along the faces' normals; 0 copies the faces; {sizes}: a distance that varies across a flat face, a size at each of two different places, changing evenly along the line through them and on at that rate past them, the places in world coordinates, where the sheet is shown, or with frame: component beside sizes where it is modelled, as timeline.inspect has them; a list gives each point of `faces` its own, in its order, with `chain` for the pick's whole chain: across a sharp edge two faces at different distances still meet where their offsets do, as at one distance; two faces that meet smoothly can't take different distances with corners extended, as their offsets never meet); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; faces it cannot join (facing different ways, three on one edge, a face left with nothing) move apart, with a warning naming them; apart: each face moves on its own and they come apart there, as features saved before it build). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_midsurface")
@@ -841,7 +841,13 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
 /// any body). An edit that keeps the body and picks keeps what the feature had, so one saved with
 /// picks where the sheet is modelled stays so. An Offset Surface, Ruled or Untrim with `shown_pick`
 /// then keeps its picks on the source ([`keep_picks_on_source`]).
-fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
+fn pick_frame(s: &Session, kind: FeatureKind) -> FeatureKind {
+    pick_frame_given(s, kind, false)
+}
+
+/// [`pick_frame`]; with `in_world`, of an Offset Surface with points said to be given in the world: its
+/// picks are read there too, also where they have the numbers of the saved ones.
+fn pick_frame_given(s: &Session, mut kind: FeatureKind, in_world: bool) -> FeatureKind {
     use FeatureKind::{Patch, SurfaceOffset, SurfaceRuled, SurfaceUntrim};
     let old = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind);
     let kept = match (old, &kind) {
@@ -849,7 +855,9 @@ fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
         (Some(SurfaceOffset { picks_on_bodies: true, .. }), SurfaceOffset { .. })
         | (Some(SurfaceRuled { picks_on_bodies: true, .. }), SurfaceRuled { .. })
         | (Some(SurfaceUntrim { picks_on_bodies: true, .. }), SurfaceUntrim { .. }) => Some(true),
-        (Some(SurfaceOffset { body: a, faces: x, shown_pick, .. }), SurfaceOffset { body: b, faces: y, .. }) if a == b && x == y => Some(*shown_pick),
+        (Some(SurfaceOffset { body: a, faces: x, shown_pick, .. }), SurfaceOffset { body: b, faces: y, .. }) if a == b && x == y && !in_world => {
+            Some(*shown_pick)
+        }
         (Some(SurfaceRuled { body: a, edges: x, shown_pick, .. }), SurfaceRuled { body: b, edges: y, .. }) if a == b && x == y => Some(*shown_pick),
         (Some(SurfaceUntrim { face: a, shown_pick, .. }), SurfaceUntrim { face: b, .. }) if a == b => Some(*shown_pick),
         (Some(Patch { body: a, edges: x, shown_pick, .. }), Patch { body: b, edges: y, .. }) if a == b && x == y => Some(*shown_pick),
@@ -952,7 +960,39 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         shown_pick: false,
         picks_on_bodies: false,
     };
-    add_feature(s, p, pick_frame(s, kind))
+    let modelled = modelled_places(p.get("distance"), &kind);
+    let mut kind = pick_frame_given(s, kind, modelled.iter().any(Option::is_none));
+    put_modelled_places(s, &mut kind, modelled).map_err(|why| bad(cmd, why))?;
+    add_feature(s, p, kind)
+}
+
+/// The places of each distance of `kind`, a Surface Offset, that varies, where `given`, its `distance`,
+/// says that they are where the sheet is modelled (`frame`); `None` for one given in the world.
+fn modelled_places(given: Option<&Value>, kind: &FeatureKind) -> Vec<Option<SizePlaces>> {
+    let FeatureKind::SurfaceOffset { varying, .. } = kind else { return Vec::new() };
+    let one = |v: &VaryingFaceDistance| match given {
+        Some(Value::Array(list)) => list.get(v.face.unwrap_or(0)),
+        one => one,
+    };
+    varying.iter().map(|v| one(v).is_some_and(crate::schema::sizes::in_component).then(|| v.places.clone())).collect()
+}
+
+/// Puts the places given where the sheet is modelled ([`modelled_places`]) into a Surface Offset whose
+/// picks [`pick_frame_given`] has put where the feature keeps them, which is in the sheet's own frame too:
+/// on it (`picks_on_bodies`), or in the component it is not apart from. `Err` where they are in neither.
+fn put_modelled_places(s: &Session, kind: &mut FeatureKind, modelled: Vec<Option<SizePlaces>>) -> std::result::Result<(), String> {
+    let FeatureKind::SurfaceOffset { varying, shown_pick, picks_on_bodies, .. } = kind else { return Ok(()) };
+    // `add_feature` takes the points from the world into the active component
+    let active = if super::component::moves_into_active_frame(s) { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
+    for (v, places) in varying.iter_mut().zip(modelled) {
+        let Some(mut places) = places else { continue };
+        if *shown_pick && !*picks_on_bodies {
+            return Err(r#"places with `frame` "component" are where one sheet is modelled: name it in `body`"#.into());
+        }
+        places.move_by(&active);
+        v.places = places;
+    }
+    Ok(())
 }
 
 /// Surface Offset's `distance`, as the feature saves it: its one distance, each pick's own where they
@@ -982,8 +1022,11 @@ fn offset_distances(s: &Session, p: &Value, faces: usize, cmd: &str) -> Result<(
         each.push(one_or_varying(s, v, &format!("distance[{i}]"), VaryingFaceDistance::PLACES, cmd)?);
     }
     let first = each.first().cloned().ok_or_else(|| bad(cmd, "`distance` is required"))?;
-    // the same in every entry is that distance for every face: saved as one, as before
-    if each.iter().all(|one| *one == first) {
+    // the same in every entry is that distance for every face: saved as one, as before (places with
+    // the same numbers in another frame are others)
+    let framed = |v: &Value| crate::schema::sizes::in_component(v);
+    let one_frame = first.1.is_none() || list.windows(2).all(|two| two.first().map(framed) == two.last().map(framed));
+    if one_frame && each.iter().all(|one| *one == first) {
         return Ok(every(first));
     }
     let (own, places): (Vec<Expr>, Vec<Option<SizePlaces>>) = each.into_iter().unzip();
@@ -10298,6 +10341,29 @@ mod tests {
         }
     }
 
+    /// `surface-offset-each-name-taken-0.74.0.sc`: the L of `offset_surface_takes_a_distance_per_face`
+    /// offset four times by 1 mm and b, 10 · (41 + b), and boxes with a 5 mm wide section. The 0.74.0
+    /// release CLI, which reads only the first distance, added `Taker`, 30 × 5 × 5 mm, and gave its 5 mm width
+    /// the free name d4, which was the name of `Named`'s 10 mm.
+    /// - `Named` keeps its 10 mm (510 mm²) under another name; `Own`, 3 mm, is as it was (440).
+    /// - `Direct`, `d4 / 2`, and `Through`, a parameter that is `d4 / 2`, were 5 mm (460) and would be 2.5
+    ///   (435). They are dropped, with a warning each: both faces move by 1 mm as in that release, 420.
+    /// - `Box`, `d4 + 5 mm` long, was 15 mm and is 10 there and here (250 mm³), and a warning says so.
+    #[test]
+    fn distances_per_face_that_read_a_name_0_74_0_gave_away_are_dropped() {
+        let (s, opened) = opened_as_designed("surface-offset-each-name-taken-0.74.0.sc", false);
+        let said = opened["warnings"].to_string();
+        for (name, want, dropped) in [("Named", 510.0, false), ("Direct", 420.0, true), ("Through", 420.0, true), ("Own", 440.0, false)] {
+            assert!((area(&s, name) - want).abs() < 1e-9, "{name}: {} for {want}", area(&s, name));
+            assert_eq!(said.contains(&format!("{name}: depends on `d4`, which was a size of Named ")), dropped, "{name}: {opened}");
+        }
+        assert!((volume(&s, "Box") - 250.0).abs() < 1e-9, "{}", volume(&s, "Box"));
+        assert!(said.contains("Named: an older SolidCraft gave `d4`") && said.contains("read now by parameter w, Box: check"), "{opened}");
+        let names = |name: &str| s.doc.features.iter().find(|f| f.name == name).unwrap().param_names.clone();
+        assert_eq!(names("Taker"), ["d3", "d4", "d6"]);
+        assert_eq!(names("Own"), ["d11", "d12", "d13"]);
+    }
+
     /// The model saved with a distance per face says so, also in its format, which an older build
     /// (one that moves every face by the first) then doesn't read: it would keep these sheets as
     /// bodies of its own. Without the mark it is such a build's, and is not adopted. One distance
@@ -10962,6 +11028,30 @@ mod tests {
         }
     }
 
+    /// `surface-offset-varying-name-taken-0.74.0.sc`: a 20 × 10 mm sheet offset four times by a distance
+    /// from 1 mm at x = 0 to b at x = 20, so that it leans, 10 · √(20² + (b − 1)²), and boxes with a
+    /// 5 × 5 mm section. The 0.74.0 release CLI, which reads only the first size, added `Taker`, 30 mm
+    /// long, and gave it the free name d3, which was the name of `Named`'s 10 mm.
+    /// - `Named` keeps its 10 mm under another name; `Own`, to 3 mm, is as it was.
+    /// - `Direct`, to `d3 / 2`, and `Through`, to a parameter that is `d3 / 2`, went to 5 mm and would go
+    ///   to 15. They are dropped, with a warning each: the sheet is moved by 1 mm as in that release, 200.
+    /// - `Box`, `d3 + 5 mm` long, was 15 mm and is 35 there and here (875 mm³), and a warning says so.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn varying_offset_distances_that_read_a_name_0_74_0_gave_away_are_dropped() {
+        let (s, opened) = opened_as_designed("surface-offset-varying-name-taken-0.74.0.sc", false);
+        let said = opened["warnings"].to_string();
+        for (name, rise, dropped) in [("Named", 9.0, false), ("Direct", 0.0, true), ("Through", 0.0, true), ("Own", 2.0, false)] {
+            let want = leaning(20.0, rise) / 4.0;
+            assert!((area(&s, name) - want).abs() < 1e-6, "{name}: {} for {want}", area(&s, name));
+            assert_eq!(said.contains(&format!("{name}: depends on `d3`, which was a size of Named ")), dropped, "{name}: {opened}");
+        }
+        assert!((volume(&s, "Box") - 875.0).abs() < 1e-6, "{}", volume(&s, "Box"));
+        assert!(said.contains("Named: an older SolidCraft gave `d3`") && said.contains("read now by parameter w, Box: check"), "{opened}");
+        assert_eq!(feature_in_file(&s, "Taker")["param_names"][0], "d3");
+        assert_eq!(feature_in_file(&s, "Own")["param_names"], json!(["d8", "d9"]));
+    }
+
     /// The model saved with a Surface Offset whose distance varies names that beside the distances
     /// per face (#34045): a build that reads only those would make every face flat at its first
     /// size, and its model, which names the one kind, is not adopted.
@@ -11325,6 +11415,62 @@ mod tests {
                     assert!(reply.get("note").is_none(), "{}: {reply}", what(when));
                 }
             }
+        }
+    }
+
+    /// The places are read where the command says, not by their numbers. An offset made in the root on
+    /// Part's sheet, which is then moved 7 mm along x: its pick and places stay saved as they were given,
+    /// 0 and 20 along x. An edit leaves them there with its one box, or given with `frame: "component"`,
+    /// also with the pick where it is shown. The saved numbers given anew are in the world, x = −7 and 13
+    /// of the sheet: 1.7 + x/10, 1.7 to 3.7 over it. Each is the same when Part moves on. An offset made on
+    /// the moved sheet takes places where it is modelled too, with the root and with Part active.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_is_read_in_the_frame_it_is_given_in() {
+        let framed = |mut distance: Value, frame: &str| {
+            distance["frame"] = json!(frame);
+            distance
+        };
+        let saved = || along_x(0.0, 1.0, 20.0, 3.0);
+        let (own, anew) = (([1.0, 3.0], [0.0, 20.0]), ([1.7, 3.7], [-7.0, 13.0]));
+        for (what, x, distance, (by, places)) in [
+            ("the box alone", 10, json!(1), own),
+            ("as saved, and said so", 10, framed(saved(), "component"), own),
+            ("so in a list", 10, json!([framed(saved(), "component")]), own),
+            ("so with the pick where it is shown", 17, framed(saved(), "component"), own),
+            ("the saved numbers anew", 10, saved(), anew),
+            ("in the world, and said so", 10, framed(saved(), "world"), anew),
+            ("where the sheet is shown", 17, along_x(7.0, 1.0, 27.0, 3.0), own),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            square_sheet_20(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let params = |x: i64, distance: Value| json!({"body": "Sheet", "faces": [[x, 10, 0]], "distance": distance, "body_name": "Lean"});
+            let id = run(&mut s, "surface.offset", params(10, saved()))["feature"].as_u64().unwrap();
+            move_part(&mut s, [7.0, 0.0, 0.0], false);
+            leans_by(&s, what, "Lean", &part_frame(&s), own.0);
+            assert!(places_along_x(&s, id, 0.0, 20.0), "{what}: {:?}", saved_offset_places(&s, id));
+            run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.offset", "params": params(x, distance)}));
+            for moved in [false, true] {
+                if moved {
+                    move_part(&mut s, [5.0, -3.0, 2.0], false);
+                }
+                for s in [&s, &reopened(&s)] {
+                    leans_by(s, &format!("{what}, moved on: {moved}"), "Lean", &part_frame(s), by);
+                    assert!(places_along_x(s, id, places[0], places[1]), "{what}: {:?}", saved_offset_places(s, id));
+                }
+            }
+        }
+        for active in ["root", "Part"] {
+            let (mut s, _) = leaning_on_a_moved_part(true);
+            run(&mut s, "component.activate", json!({"component": active}));
+            let faces = [shown_at(&part_frame(&s), [10.0, 10.0, 0.0])];
+            let distance = framed(along_x(0.0, 2.0, 20.0, 5.0), "component");
+            let p = json!({"body": "Sheet", "faces": faces, "distance": distance, "body_name": "Next"});
+            let id = run(&mut s, "surface.offset", p)["feature"].as_u64().unwrap();
+            leans_by(&s, active, "Next", &part_frame(&s), [2.0, 5.0]);
+            assert!(places_along_x(&s, id, 0.0, 20.0), "{active}: {:?}", saved_offset_places(&s, id));
         }
     }
 
