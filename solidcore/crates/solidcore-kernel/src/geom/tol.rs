@@ -562,8 +562,10 @@ pub fn contact_reach(contact: f64, size: f64) -> f64 {
 /// How far a distance read off two copies of the same geometry can stand past the true
 /// one by rounding alone: `γ_32` of `size`, the largest coordinate a point of either copy
 /// has ([`within_contact_tol`] derives it). Shared by the contact and the coincidence rule,
-/// so both read a length at their tolerance the same way.
-fn rounding_of_copies(size: f64) -> f64 {
+/// so both read a length at their tolerance the same way, and by the tolerance update, whose
+/// raise of a vertex has to cover its gap as the check reads it off another copy of the body
+/// (`topology::brep::validation::assert_valid::brep`, `validate_and_update_body`).
+pub(crate) fn rounding_of_copies(size: f64) -> f64 {
     gamma(32) * size.abs()
 }
 

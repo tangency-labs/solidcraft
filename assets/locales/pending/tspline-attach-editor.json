@@ -39,7 +39,7 @@
     "ui.tspline.continuity": "الاستمرارية",
     "ui.tspline.detach_side": "فصل الجانب",
     "ui.tspline.flip_automatic": "تلقائي",
-    "ui.tspline.pick_edges": "اختر الحواف التي يُربط بها هذا الجانب، ثم اضغط Enter. يعيدك Esc إلى الخطوة السابقة."
+    "ui.tspline.pick_edges": "اختر الحواف التي يُربط بها هذا الجانب، ثم اضغط Enter. اضغط Esc للرجوع."
   },
   "he": {
     "ui.tspline.attach_side": "חיבור צד",
