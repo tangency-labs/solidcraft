@@ -62,6 +62,8 @@ pub mod spline;
 // solidcraft-geom's one-surface fill of a closed loop, on those spline types, moved the same way.
 #[rustfmt::skip]
 pub mod fill;
+#[rustfmt::skip]
+pub mod fill_general;
 pub mod spline_space;
 pub mod tensor;
 pub mod tspline;

@@ -1065,13 +1065,13 @@ impl Document {
             }
             match plane {
                 PlaneRef::Face { anchor: Some(anchor), name, at, plane: saved, centred } => {
-                    let found = match doc.resolve_face_anchor_saved(anchor, author, state, Some(saved)) {
+                    let found = match doc.resolve_face_anchor_saved(anchor, author, state, Some((saved, *at))) {
                         Ok(found) => found,
                         Err(error) => doc.old_cap_plane(anchor, name.as_deref(), *at, saved, state).ok_or(error)?,
                     };
                     let (mut resolved, note) = found;
                     // The middle of the face as it is now, on the face's plane.
-                    if *centred && let Some(centre) = doc.face_anchor_centre(anchor, author, state, saved) {
+                    if *centred && let Some(centre) = doc.face_anchor_centre(anchor, author, state, (saved, *at)) {
                         resolved.origin = resolved.to_world(resolved.to_local(centre));
                     }
                     *plane = PlaneRef::Custom { plane: resolved };
@@ -1216,7 +1216,52 @@ impl Document {
     ///
     /// On a piece a join split off the attached body ([`Document::anchored_body`]), only the exact
     /// face counts.
+    ///
+    /// On the body a joined mirror's piece merged into, the face is looked for as on the piece. A
+    /// construction certificate is the same on a face and on its mirror image, so of the faces it
+    /// finds there only the image counts, never the source's own face across the mirror plane.
     pub fn anchored_face_indices(&self, state: &ModelState, body: &ModelBody, target: &ConfigFaceTarget) -> Result<(Vec<usize>, Option<String>)> {
+        self.anchored_faces(state, body, target, None)
+    }
+
+    /// [`Document::anchored_face_indices`], where a converted mesh's face that another build named
+    /// must face along the plane the attachment was saved in, when known, and lie under its pick
+    /// (`saved`: both in the body's coordinates).
+    fn anchored_faces(
+        &self,
+        state: &ModelState,
+        body: &ModelBody,
+        target: &ConfigFaceTarget,
+        saved: Option<(&Plane, Option<Vec3>)>,
+    ) -> Result<(Vec<usize>, Option<String>)> {
+        if body.definition_name() != target.body
+            && state.merged_mirror_pieces.get(&target.body).is_some_and(|source| source == body.definition_name())
+        {
+            let mut on_source = target.clone();
+            on_source.body = body.definition_name().to_string();
+            if matches!(target.certificate, Some(crate::config::FaceCertificate::Lineage)) {
+                return self.anchored_faces(state, body, &on_source, saved);
+            }
+            self.certify_config_face(&on_source)?;
+            let names = crate::naming::names(body);
+            let copied = |i: usize| {
+                names.faces.get(i).is_some_and(|name| crate::persistent_name::is_copy(name))
+                    || names
+                        .info
+                        .get(i)
+                        .is_some_and(|info| info.synonyms.iter().chain(&info.aliases).any(|name| crate::persistent_name::is_copy(name)))
+            };
+            let same_certificate = |i: usize| {
+                self.strong_face_target(body, i, target.point)
+                    .is_ok_and(|found| found.origin_feature == target.origin_feature && found.certificate == target.certificate)
+            };
+            let indices: Vec<usize> = (0..body.body.face_count()).filter(|&i| copied(i) && same_certificate(i)).collect();
+            if indices.is_empty() {
+                return Err(DocError::Unknown(format!("face `{}` on `{}` no longer exists", target.name, target.body)));
+            }
+            self.coplanar_pieces(body, &indices, |_| true)?;
+            return Ok((indices, None));
+        }
         if body.definition_name() != target.body && split_piece_of(body.definition_name(), &target.body) {
             return self.split_face_indices(body, target).map(|indices| (indices, None));
         }
@@ -1224,6 +1269,10 @@ impl Document {
             Ok(indices) => return Ok((indices, None)),
             Err(error) => error,
         };
+        // A converted mesh's face that another build named: the one its saved point lies on.
+        if let Some(face) = crate::name_lookup::reconverted_face_on(body, target, saved) {
+            return Ok((vec![face], None));
+        }
         let Some(crate::config::FaceCertificate::ExtrudeCap { sketch, high, outer, holes }) = &target.certificate else { return Err(error) };
         let exact = |source: &Option<solidcraft_kernel::FaceSource>| {
             matches!(source, Some(solidcraft_kernel::FaceSource::CertifiedExtrudeCap { producer, sketch: from, high: end, outer: around, holes: inside, .. })
@@ -1283,9 +1332,10 @@ impl Document {
     /// the face. A join that leaves a piece touching the rest only along an edge or at a point
     /// makes it a body of its own (`Body1 (2)`, [`Touching::Separate`](crate::Touching)); when
     /// that piece took the face with it, the attachment follows it there, as long as it is the
-    /// only such piece holding the exact face. `None` when the body is gone.
+    /// only such piece holding the exact face. A joined mirror's piece that merged into its source
+    /// is that body. `None` when the body is gone.
     pub fn anchored_body<'a>(&self, state: &'a ModelState, target: &ConfigFaceTarget) -> Option<&'a ModelBody> {
-        let own = state.body(&target.body);
+        let own = state.body(&target.body).or_else(|| state.merged_mirror_pieces.get(&target.body).and_then(|source| state.body(source)));
         if own.is_some_and(|body| self.anchored_face_indices(state, body, target).is_ok()) {
             return own;
         }
@@ -1448,21 +1498,38 @@ impl Document {
         self.resolve_face_anchor_saved(anchor, author, state, None).map(|(plane, _)| plane)
     }
 
+    /// [`Document::anchored_face_indices`] for an attachment the design `saved` with the plane it
+    /// resolved to and the point picked on the face, in the author's frame, which tell the face where its name no longer does: one cap of an
+    /// offset extrude ([`Document::lineage_cap_end_at`]), or a converted mesh's face that another
+    /// build named ([`crate::name_lookup::reconverted_face_on`]).
+    pub(crate) fn attachment_face_indices(
+        &self,
+        anchor: &FaceAnchor,
+        author: u64,
+        state: &ModelState,
+        body: &ModelBody,
+        (saved, at): (&Plane, Vec3),
+    ) -> Result<(Vec<usize>, Option<String>)> {
+        let to_body = anchor.source_to_author(self, author, body).ok().and_then(|matrix| crate::mat_inverse(&matrix));
+        let facing = to_body.and_then(|matrix| crate::map_plane(&matrix, saved));
+        let at = to_body.map(|matrix| crate::apply_point(&matrix, at));
+        self.anchored_faces(state, body, &anchor.target, facing.as_ref().map(|plane| (plane, at))).or_else(|error| {
+            let cap = || {
+                self.certify_config_face(&anchor.target).ok()?;
+                self.lineage_cap_end_at(body, &anchor.target, facing.as_ref()?)
+            };
+            Ok((cap().ok_or(error)?, None))
+        })
+    }
+
     /// The middle of the face an attachment holds, as `state` has it, in the author's frame: the
     /// area centroid of its pieces together. The pieces are the ones the attachment resolves to
-    /// ([`Document::resolve_face_anchor_saved`]), with its fallback to the cap that faces the way
+    /// ([`Document::resolve_face_anchor_saved`]), with its fallback to the face that faces the way
     /// the `saved` plane does. `None` when the face or its area can't be found, so the plane keeps
     /// the origin the attachment gives it.
-    pub fn face_anchor_centre(&self, anchor: &FaceAnchor, author: u64, state: &ModelState, saved: &Plane) -> Option<Vec3> {
+    pub fn face_anchor_centre(&self, anchor: &FaceAnchor, author: u64, state: &ModelState, saved: (&Plane, Vec3)) -> Option<Vec3> {
         let body = self.anchored_body(state, &anchor.target)?;
-        let indices = match self.anchored_face_indices(state, body, &anchor.target) {
-            Ok((indices, _)) => indices,
-            Err(_) => {
-                self.certify_config_face(&anchor.target).ok()?;
-                let to_body = crate::mat_inverse(&anchor.source_to_author(self, author, body).ok()?)?;
-                self.lineage_cap_end_at(body, &anchor.target, &crate::map_plane(&to_body, saved)?)?
-            }
-        };
+        let (indices, _) = self.attachment_face_indices(anchor, author, state, body, saved).ok()?;
         let centre = face_centroid(body, &indices)?;
         Some(crate::apply_point(&anchor.source_to_author(self, author, body).ok()?, centre))
     }
@@ -1479,14 +1546,15 @@ impl Document {
         anchor: &FaceAnchor,
         author: u64,
         state: &ModelState,
-        saved: Option<&Plane>,
+        saved: Option<(&Plane, Vec3)>,
     ) -> Result<(Plane, Option<String>)> {
         if !anchor.moved_frame {
             return self.resolve_face_anchor_noted(anchor, author, state, false, saved);
         }
         let moved = self.resolve_face_anchor_noted(anchor, author, state, true, saved)?;
         let Some(saved) = saved else { return Ok(moved) };
-        let off = |p: &Plane| (p.origin - saved.origin).len() + (p.x - saved.x).len() * (1. + saved.origin.len());
+        let (plane, _) = saved;
+        let off = |p: &Plane| (p.origin - plane.origin).len() + (p.x - plane.x).len() * (1. + plane.origin.len());
         match self.resolve_face_anchor_noted(anchor, author, state, false, Some(saved)) {
             Ok(plain) if off(&plain.0) <= off(&moved.0) => Ok(plain),
             _ => Ok(moved),
@@ -1504,23 +1572,15 @@ impl Document {
         author: u64,
         state: &ModelState,
         moved: bool,
-        facing: Option<&Plane>,
+        facing: Option<(&Plane, Vec3)>,
     ) -> Result<(Plane, Option<String>)> {
         anchor.validate()?;
         let body = self
             .anchored_body(state, &anchor.target)
             .ok_or_else(|| DocError::Unknown(format!("attached body `{}` no longer exists", anchor.target.body)))?;
-        let (indices, note) = match (self.anchored_face_indices(state, body, &anchor.target), facing) {
-            (Ok(found), _) => found,
-            (Err(error), Some(saved)) => {
-                let in_body = || {
-                    self.certify_config_face(&anchor.target).ok()?;
-                    let to_body = crate::mat_inverse(&anchor.source_to_author(self, author, body).ok()?)?;
-                    self.lineage_cap_end_at(body, &anchor.target, &crate::map_plane(&to_body, saved)?)
-                };
-                (in_body().ok_or(error)?, None)
-            }
-            (Err(error), None) => return Err(error),
+        let (indices, note) = match facing {
+            Some(saved) => self.attachment_face_indices(anchor, author, state, body, saved)?,
+            None => self.anchored_face_indices(state, body, &anchor.target)?,
         };
         let first = indices.first().copied().ok_or_else(|| DocError::Unknown("attached face no longer exists".into()))?;
         let certificate = anchor.target.certificate.as_ref();
@@ -1554,7 +1614,7 @@ impl Document {
         target: &ConfigFaceTarget,
         plane: &Plane,
     ) -> Result<(Vec<usize>, Option<String>)> {
-        match self.anchored_face_indices(state, body, target) {
+        match self.anchored_faces(state, body, target, Some((plane, None))) {
             Ok(found) => Ok(found),
             Err(error) => self.lineage_cap_end_at(body, target, plane).map(|indices| (indices, None)).ok_or(error),
         }
@@ -1570,7 +1630,7 @@ impl Document {
     /// along `facing` are the face that was picked, wherever an edit has moved its level. Any other
     /// name or attachment, no end or both ends facing that way, or an end whose pieces are not on
     /// one plane finds nothing.
-    pub(crate) fn lineage_cap_end_at(&self, body: &ModelBody, target: &ConfigFaceTarget, facing: &Plane) -> Option<Vec<usize>> {
+    fn lineage_cap_end_at(&self, body: &ModelBody, target: &ConfigFaceTarget, facing: &Plane) -> Option<Vec<usize>> {
         if !matches!(target.certificate, Some(crate::config::FaceCertificate::Lineage))
             || body.body.is_mesh()
             || body.definition_name() != target.body
