@@ -6113,6 +6113,77 @@ fn two_holes_grown_until_they_merge_are_cut_by_their_rings_together() {
     }
 }
 
+/// The plate of [`two_holes_grown_until_they_merge_are_cut_by_their_rings_together`] with its
+/// upright edge at the origin rounded or chamfered by 4 first, which stores the plate's cylinders
+/// with u and v swapped. The rings did not take such a wall, so the two holes grown by 3 were
+/// refused though the edge is nowhere near them. The volume and the area are the plain plate's
+/// less what the edge loses: a corner of area `c` (`16 - 4 pi` rounded, 8 chamfered) from the
+/// height 8, the top and the bottom, and `8 - 2 pi` or `8 - 4 sqrt 2` from the outline. One hole,
+/// and a boss of radius 3 and height 5 on the top, move by one ring each, both ways.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form's angle and roots, not ops geometry
+fn holes_and_bosses_move_by_their_rings_after_an_edge_is_rounded() {
+    use solidcore::kernel::WorkCounters;
+    all_fixes();
+    let a = det::acos(5.0 / 6.0);
+    let union = 72.0 * (PI - a) + 10.0 * 11f64.sqrt();
+    for (kind, corner, outline) in [
+        (Blend::Round, 16.0 - 4.0 * PI, 8.0 - 2.0 * PI),
+        (Blend::Chamfer, 8.0, 8.0 - 4.0 * 2f64.sqrt()),
+    ] {
+        let part = |boss: bool| {
+            let mut b = make_box([0.0; 3], [40.0, 30.0, 8.0]).unwrap();
+            for x in [15.0, 25.0] {
+                let hole = make_cylinder([x, 15.0, -1.0], 3.0, 10.0).unwrap();
+                b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            if boss {
+                let post = make_cylinder([34.0, 24.0, 8.0], 3.0, 5.0).unwrap();
+                b = crate::boolean::boolean(b, post, crate::BooleanOp::Union)
+                    .unwrap()
+                    .unwrap();
+            }
+            let e = edge_at(&b, [0.0, 0.0, 4.0]);
+            blend(&b, kind, &[e], &[4.0], &[], Corners::Filled).unwrap();
+            b
+        };
+        let moved = |at: &[[f64; 3]], boss: bool, d: f64, want_rings, want_v: f64| {
+            let what = format!("{kind:?}, {at:?} moved {d}");
+            let b = part(boss);
+            let o = order(&b);
+            let walls: Vec<_> = at.iter().map(|&p| through(&b, &o, p)).collect();
+            let (moved, rings) = session::counted(WorkCounters::cylinder_rings, || {
+                offset_faces(&b, &o, &walls, d)
+            });
+            moved.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(rings, want_rings, "{what}: rings");
+            let v = volume(&b);
+            assert!(rel(v, want_v) < 1e-9, "{what}: V {v} vs {want_v}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {}", report.text);
+            b
+        };
+        let (one, two, post) = ([15.0, 18.0, 4.0], [25.0, 18.0, 4.0], [34.0, 27.0, 10.5]);
+        let plate = 1200.0 - corner;
+
+        let b = moved(&[one, two], false, -3.0, 2, 8.0 * (plate - union));
+        let want_a = 2.0 * (plate - union) + 8.0 * (140.0 - outline + 24.0 * (PI - a));
+        let area = b.area(1e-10).unwrap();
+        assert!(rel(area, want_a) < 1e-9, "{kind:?}: A {area} vs {want_a}");
+
+        for (d, hole, boss) in [(-1.0, 4.0_f64, 2.0_f64), (1.0, 2.0, 4.0)] {
+            let less = PI * (9.0 + hole * hole);
+            moved(&[one], false, d, 1, 8.0 * (plate - less));
+            let holes = 18.0 * PI;
+            let post_v = 5.0 * PI * boss * boss;
+            moved(&[post], true, d, 1, 8.0 * (plate - holes) + post_v);
+        }
+    }
+}
+
 /// A bore of radius 8 through a 40 x 40 x 7 plate, and a boss of radius 8 and height 7 on it,
 /// with holes of radius 1.75 centred on the rim, so the wall is left in arcs. All arcs moved
 /// together by less than 1.75 still cross the holes. Moved further they pass them: the holes
