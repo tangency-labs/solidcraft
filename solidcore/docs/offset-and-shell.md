@@ -1158,6 +1158,11 @@ stitch:
    and stitched: from a tenth of the input's tolerance, ×10 per pass, at most four passes and never
    past |d| / 2. With `merge_sheet_side_walls` the side walls of a thickened sheet's coplanar edges
    become one face.
+   Where a crease ends partway along a straight rim (a wall on a part of a floor's side), the
+   triangle that closes the wall's end (`cap_vertex_gaps`) bounds the solid outside the corner.
+   Inside it lies in the floor's material and is left with a free edge. If the stitch leaves
+   the shell open, `take_out_walls_inside` takes such faces out (a face with a free edge has the
+   same region on both its sides) and stitches again.
 5. **A solid** goes to `shell_difference`: an inset is the input minus the offset, an outset the
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).
