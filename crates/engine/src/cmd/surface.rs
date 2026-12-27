@@ -15378,7 +15378,7 @@ mod tests {
             s
         };
         for (turned, symmetric) in [(false, false), (false, true), (true, false), (true, true)] {
-            for t in [1.0, -1.0, 2.0] {
+            for t in [1.0_f64, -1.0, 2.0] {
                 let mut s = sheets(turned);
                 run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": t, "symmetric": symmetric, "body_name": "W"}));
                 let (got, want) = (volume(&s, "W"), 250.0 * t.abs());
