@@ -4844,6 +4844,38 @@ mod tests {
         }
     }
 
+    /// An IGES colour has no transparency: the export says which see-through bodies it writes
+    /// opaque, and says nothing of opaque ones.
+    #[test]
+    fn iges_says_which_see_through_bodies_it_writes_opaque() {
+        let (_, m) = model();
+        let notes = |paints: &[(&str, f32, Option<f32>)]| {
+            let mut st = (*m.state()).clone();
+            let body = st.bodies[0].clone();
+            st.bodies = paints
+                .iter()
+                .map(|(name, opacity, face)| {
+                    let mut b = body.clone();
+                    b.name = (*name).to_string();
+                    let faces = face.map(|o| solidcraft_kernel::FacePaint { face: 0, color: [1.0, 0.0, 0.0], opacity: o, name: None });
+                    let paint = solidcraft_kernel::Paint { opacity: *opacity, faces: faces.into_iter().collect(), name: None, layer: None };
+                    b.body = b.body.clone().with_paint(Some(paint));
+                    b
+                })
+                .collect();
+            export_with_parts_noted(&st, &[], &[], Format::IGES, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap().1
+        };
+
+        assert_eq!(notes(&[("Plate", 1.0, None), ("Lid", 1.0, Some(1.0))]), Vec::<String>::new());
+
+        let said = notes(&[("Glass", 0.4, None), ("Plate", 1.0, None), ("Pane", 1.0, Some(0.7))]);
+        assert!(matches!(said.as_slice(), [note] if note.contains("2 bodies") && note.ends_with("`Glass`, `Pane`")), "{said:?}");
+
+        let said = notes(&[("A", 0.5, None), ("B", 0.5, None), ("C", 0.5, None), ("D: skipped: x", 0.5, None), ("E", 0.5, None)]);
+        assert!(matches!(said.as_slice(), [note] if note.contains("5 bodies") && note.ends_with("`C` and 2 more")), "{said:?}");
+        assert!(!said[0].contains(": skipped: "), "{said:?}");
+    }
+
     /// A refusal of an all-mesh STEP or IGES export names the first three meshes and counts the
     /// rest (#25828): a few hundred mesh bodies made a message of thousands of characters.
     #[test]
