@@ -411,6 +411,29 @@ when running, three alternating runs each: `bench-open` of a 1,280-body design w
 model cache took 9.6 s of CPU time against 9.0 s (wall 3.94–5.08 s against 3.76–4.82 s), and
 `run examples/acceptance/sensor_enclosure.json` 3.4 s against 3.2–3.3 s (wall 1.40–1.42 s
 against 1.33–1.41 s): about 4–7% more CPU time.
+
+## Building for a small edit: the `edit` profile (2026-12-26)
+
+The `edit` profile is for the local loop: change a line, rebuild, look at the result. It is `dev`
+with our own crates at `opt-level = 0` and incremental builds spelled out. Dependencies keep the
+optimisation `dev` gives them, so solidcore and egui don't get slower. If you have the
+[`forge`](https://github.com/0xtlt/forge) binary (not Foundry's tool of the same name), run:
+
+    forge build --profile edit
+
+Otherwise Cargo does the same job:
+
+    cargo build --profile edit
+
+Add `-p <crate>` to build only the crate you're working on. The output goes to `target/edit/`, so
+the first build compiles the dependencies again. Our own code runs slower than in `dev`, so
+don't take timings with this profile: use `profiling` for that. CI keeps using `ci`.
+
+On an AMD Ryzen 9 9900X (Linux), rebuilding `solidcraft-color` with Cargo after touching one file
+took 0.12 s, three runs. That crate is about 390 lines with no dependencies, and `dev` took the
+same time, so this only shows that a small leaf crate is quick. Larger crates, the whole app and
+Forge aren't measured yet.
+
 ## The stand-up offer waits beside the window (2026-11-12)
 
 After a STEP or IGES file opens, SolidCraft may offer to stand it up, after weighing how its
