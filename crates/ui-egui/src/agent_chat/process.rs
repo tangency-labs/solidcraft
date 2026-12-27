@@ -27,12 +27,40 @@ const GRACE: Duration = Duration::from_millis(1200);
 
 // Disconnected chats no longer own their backend, but their process groups still belong to
 // the app until cleanup finishes. Keep the cleanup threads joinable across that disconnect.
-static CLEANUPS: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+#[cfg(not(test))]
+static CLEANUPS: Cleanups = Cleanups::new(Vec::new());
+// The unit tests of one process run side by side, each on a thread of its own: each keeps its own
+// cleanups, so none takes another's while that one waits for them.
+#[cfg(test)]
+thread_local! {
+    static CLEANUPS: Cleanups = const { Cleanups::new(Vec::new()) };
+}
+
+type Cleanups = std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>;
+
+fn with_cleanups<R>(act: impl FnOnce(&mut Vec<std::thread::JoinHandle<()>>) -> R) -> R {
+    let act = |cleanups: &Cleanups| act(&mut cleanups.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    #[cfg(test)]
+    {
+        CLEANUPS.with(act)
+    }
+    #[cfg(not(test))]
+    {
+        act(&CLEANUPS)
+    }
+}
 
 /// The cleanups still running for chats that were already disconnected, for quit to wait on.
 pub(super) fn take_cleanups() -> Vec<std::thread::JoinHandle<()>> {
-    let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::mem::take(&mut *cleanups)
+    with_cleanups(std::mem::take)
+}
+
+/// Keep `cleanup` for quit to wait on.
+pub(super) fn keep_cleanup(cleanup: std::thread::JoinHandle<()>) {
+    with_cleanups(|cleanups| {
+        cleanups.retain(|cleanup| !cleanup.is_finished());
+        cleanups.push(cleanup);
+    });
 }
 
 /// Quitting must also finish cleanups started by chats that were already disconnected.
@@ -65,15 +93,18 @@ impl ProcessHandle {
     fn take_child(&self) -> Option<Child> {
         self.0.lock().ok().and_then(|mut c| c.take())
     }
+    /// Nobody can end the process until the guard is dropped.
+    #[cfg(all(test, unix))]
+    pub(super) fn hold(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
     /// End it and everything it started; `wait`: block until done.
     pub fn shutdown(&self, wait: bool) {
         let Some(child) = self.take_child() else { return };
         if wait {
             end_tree(child);
         } else if let Some(cleanup) = end_tree_on_a_thread(child) {
-            let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            cleanups.retain(|cleanup| !cleanup.is_finished());
-            cleanups.push(cleanup);
+            keep_cleanup(cleanup);
         }
     }
     /// Begin ending the process tree on a worker thread and return its join handle when a child

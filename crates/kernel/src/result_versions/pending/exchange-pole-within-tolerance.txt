@@ -1,1 +1,0 @@
-exchange: a curve dropped onto an imported face near a pole, and a vertex beside a pole, are on the pole only within the tolerance (#32208)

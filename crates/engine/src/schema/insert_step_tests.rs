@@ -81,6 +81,9 @@ fn strict_keeps_todays_errors() {
         ("file.insert_step", json!({"path": "a.step", "matrix": [1, 2, 3], "tolerance": "loose"})),
         ("file.insert_step", json!({"path": "a.step", "matrix": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "tolerance": 0})),
         ("file.insert_step", json!({"path": "a.step", "matrix": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "tolerance": 0.01})),
+        ("file.insert_step", json!({"path": "a.step", "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "translate": [1, 0, 0]})),
+        ("file.insert_step", json!({"path": "a.step", "translate": [1, 2]})),
+        ("file.insert_step", json!({"path": "a.step", "translate": "shift"})),
         ("file.insert_step", json!({"path": "a.step", "link": "yes"})),
         ("file.insert_step", json!({"path": "a.stl", "link": "yes"})),
         // A file that isn't there.
@@ -182,6 +185,11 @@ fn the_check_names_what_is_wrong() {
     assert!(issues(json!({"path": "a.stl", "up": "y", "names": 5, "folder": "x", "matrix": 5})).is_empty());
     assert!(issues(json!({"path": "a.step", "matrix": "turn it", "tolerance": 5})).is_empty(), "no `matrix` given means no `tolerance`");
     assert!(issues(json!({"path": "a.step", "matrix": [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0]})).is_empty());
+    assert_eq!(
+        issues(json!({"path": "a.step", "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "translate": [1, 0, 0]})),
+        ["give either matrix or translate, not both"]
+    );
+    assert_eq!(issues(json!({"path": "a.step", "translate": [1, 2]})), ["`translate` must be [x, y, z] in mm"]);
 }
 
 /// The published schema: `path` is required and shaped as the handler reads it; `tolerance` has
@@ -359,6 +367,9 @@ fn replies_match_the_output_schema() {
     let quarter = json!([0, -1, 0, 100, 1, 0, 0, 0, 0, 0, 1, 0]);
     let placed = run(json!({"path": frame, "up": "y", "matrix": quarter, "tolerance": 1e-9}));
     assert_eq!(placed["transform"][3][0], json!(100.0), "{placed}");
+    let shifted = run(json!({"path": block, "translate": [10, 0, 0]}));
+    assert_eq!(shifted["transform"][3][0], json!(10.0), "{shifted}");
+    run(json!({"path": block, "translate": null}));
     // With an envelope: a hidden box around the plate and both posts, in the import's component.
     let enveloped = run(json!({"path": frame, "envelope": "box", "matrix": [1, 0, 0, 100, 0, 1, 0, 0, 0, 0, 1, 0]}));
     assert_eq!(enveloped["envelope"], json!(format!("{} Envelope", enveloped["component_name"].as_str().unwrap_or(""))), "{enveloped}");
@@ -405,6 +416,8 @@ fn strict_runs_the_calls_that_work() {
         json!({"path": frame, "flatten": true}),
         json!({"path": frame, "flatten": null}),
         json!({"path": frame, "matrix": [0, -1, 0, 100, 1, 0, 0, 0, 0, 0, 1, 0], "tolerance": 1e-9}),
+        json!({"path": block, "translate": [10, 0, 0]}),
+        json!({"path": block, "translate": null}),
         json!({"path": frame, "envelope": "box"}),
     ] {
         s.execute("file.insert_step", &p).unwrap_or_else(|e| panic!("{p}: {e}"));

@@ -1,1 +1,0 @@
-sketch: a sketch link that intersects or projects onto an offset surface reads the exact limits of its normal at a boundary its base collapses to one point, also where that normal turns along it (#28775, #28776)

@@ -326,6 +326,23 @@ fn creation_schemas_and_the_key_check_agree() {
 
 /// The calls the handlers refuse before they look at a sketch: strict gives their messages.
 #[test]
+fn a_minor_radius_outside_the_limits_is_named_as_out_of_range_not_as_not_positive() {
+    for strict in [false, true] {
+        let level = if strict { ParamCheck::Strict } else { ParamCheck::Off };
+        let mut s = Session { param_check: level, ..Session::default() };
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap_or_else(|e| panic!("sketch.create: {e}"));
+        for r in [0.0, -3.0, 1e-10, 1e8, 1e12] {
+            let e = s.execute("sketch.ellipse", &json!({"center": [0, 0], "major": [10, 0], "minor_radius": r})).unwrap_err().to_string();
+            if r <= 0.0 {
+                assert!(e.contains("the minor radius must be positive"), "strict {strict}, {r}: {e}");
+            } else {
+                assert!(e.contains("the minor radius must be between 1e-9 and 1e8"), "strict {strict}, {r}: {e}");
+            }
+        }
+    }
+}
+
+#[test]
 fn strict_keeps_todays_errors_before_the_sketch() {
     let long = "x".repeat(solidcraft_sketch::MAX_TEXT_CHARS + 1);
     let at = json!([0, 0]);

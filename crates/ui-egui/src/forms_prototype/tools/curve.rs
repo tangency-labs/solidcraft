@@ -18,6 +18,12 @@ fn fail(app: &mut SolveApp, message: String) {
     app.set_status(message, true);
 }
 pub(super) fn point(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pos: Pos2, clicked: bool) -> Option<([usize; 2], f64, Vec3)> {
+    if super::needs_symmetry_off(app) {
+        if clicked {
+            super::refuse_symmetry(app);
+        }
+        return None;
+    }
     if clicked {
         if app.forms_prototype.tools.curve.clicks.len() + app.forms_prototype.tools.chain.len() >= 32 {
             app.set_status(tr!(app, "forms.prototype.insert_point_limit").to_owned(), true);

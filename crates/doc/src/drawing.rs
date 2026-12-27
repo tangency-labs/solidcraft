@@ -29,9 +29,12 @@
 //! - **Images** on its sheets, each file kept once however many places it sits ([`image`]).
 //! - **Tables** on its sheets: parts lists and revision tables ([`table`]).
 //! - **Centre marks and lines** on views, attached to named model references ([`centre_mark`],
-//!   [`centre_line`]), and pitch circles through several holes ([`centre_circle`]).
+//!   [`centre_line`]), and pitch circles through several holes ([`centre_circle`]), drawn in the
+//!   drawing's centre style ([`centre_mark::CentreStyle`]); automatic ones in the kinds and sizes the
+//!   drawing's rule takes ([`auto_marks::AutoCentres`]).
 //! - **Revisions**: one revision record for the whole drawing ([`RevisionRecord`]), its rows in the
 //!   order they were added, the newest last.
+//! - **Weld symbols** on its views, each pointing at a named edge or curved face outline ([`weld`]).
 //!
 //! The rules, which every later kind of record (views, annotations, tables) keeps too:
 //! - Every object has an id of [`crate::ids`]: random, so objects added side by side never take
@@ -59,7 +62,8 @@ use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_geom::Aabb2;
-use solidcraft_geom::cell::Projection;
+use solidcraft_geom::cell::{PaperText, Projection};
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Margins, SheetLayout};
 use solidcraft_geom::drawing_view::Scale;
 use solidcraft_geom::paper::annotate::EndStyle;
@@ -67,7 +71,7 @@ use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::revision::{RevisionRecord, Tag};
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
 
-use crate::display_units::{NumberFormat, unit_scale};
+use crate::display_units::{AlternateUnit, DecimalMarker, NumberFormat, unit_scale};
 use crate::drafting_profile::DraftingProfile;
 use crate::format::{CheckNumbers as _, DRAWING};
 use crate::ids::{self, IdSource};
@@ -104,6 +108,8 @@ pub mod table;
 pub mod template;
 pub mod thread_lines;
 pub mod view;
+pub mod weld;
+pub mod words;
 
 pub use fill::{
     FillPaint, FillRegionStatus, MAX_FILL_REGION_PIECES, MAX_FILLED_SKETCHES, MAX_PATTERN_SNAPSHOTS, MAX_SKETCH_FILLS, PatternSnapshot,
@@ -116,14 +122,14 @@ use balloon::Balloon;
 use by_id::ById;
 use centre_circle::CentreCircle;
 use centre_line::CentreLine;
-use centre_mark::CentreMark;
+use centre_mark::{CentreMark, CentreStyle};
 use dimension::{Dimension, DimensionSpacing};
 use image::{ImageFile, SheetImage};
 use length_format::LengthFormat;
 use note::{Anchor, Note};
 use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
-use view::{View, ViewLetters};
+use view::{CutOnly, HatchedSection, View, ViewLetters};
 
 /// The most drawings a design may hold.
 pub const MAX_DRAWINGS: usize = 1000;
@@ -191,6 +197,23 @@ pub struct Drawing {
     /// inch. Saved only when it isn't the decimal.
     #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
     pub length_format: LengthFormat,
+    /// The second unit its dimensions' lengths show after or under the first (#22084), unless a
+    /// dimension chooses its own; none by default. Saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_unit: Option<AlternateUnit>,
+    /// How it shows a day, a revision's date (#22084): ISO 8601 (`2026-12-21`) unless it chooses
+    /// another. The drawing's own, apart from its profile: a day is read the same whichever standard
+    /// the numbers follow. One saved before this field keeps the order its computer writes dates in
+    /// ([`DateFormat::Computer`], set as it opens). Saved only when it isn't ISO.
+    #[serde(default, skip_serializing_if = "DateFormat::is_iso")]
+    pub dates: DateFormat,
+    /// It was saved before the words and numbers SolidCraft gives a sheet followed the drawing
+    /// (#19884), so those it doesn't hold as text print as they did: a part nobody named and a bend's
+    /// direction in English, and its mass, its scale, its quantities and its callouts with a point,
+    /// whatever its language and profile ([`Drawing::words_language`], [`Drawing::decimal_marker`]).
+    /// Until its language or its profile is set again. Saved only when it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prints_as_saved: bool,
     /// First or third angle: what every projected view shows, and the title block's symbol.
     #[serde(default)]
     pub projection: Projection,
@@ -216,6 +239,21 @@ pub struct Drawing {
     /// every drawing made from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tangent_edges: Option<crate::drawing_view::TangentEdges>,
+    /// How its centre marks and lines are drawn ([`Drawing::centre_style`]). None: the default,
+    /// today's look. Saved only when set, so a drawing with none saves as before, and a template can
+    /// carry a style into every drawing made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_style: Option<CentreStyle>,
+    /// The text a new pitch circle dimension starts with ([`Drawing::pitch_text`]), copied into it so
+    /// each one's text stays its own. None: the default, `{value} PCD`. Saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_text: Option<String>,
+    /// Which automatic centre marks and lines its views draw, and whether new views start with them
+    /// ([`Drawing::auto_centres`]). None: the default, what every drawing drew before. Saved only when
+    /// set, so a drawing with none saves as before, and a template can carry a rule into every drawing
+    /// made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_centres: Option<auto_marks::AutoCentres>,
     /// How far a new dimension sits from what it measures ([`Drawing::dimension_spacing`]). None: the
     /// default, the 10 mm every new dimension has always taken. Saved only when set, so a drawing with
     /// none saves as before, and a template can carry a spacing into every drawing made from it.
@@ -229,6 +267,14 @@ pub struct Drawing {
     /// By id ([`Drawing::add_views`]), each behind its own `Arc`, as the sheets are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<Arc<View>>,
+    /// Section views that hatch thin faces. Keeping their ids outside the view records lets
+    /// older readers draw every section and preserve the choice as a single unknown field.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub thin_section_hatches: BTreeSet<HatchedSection>,
+    /// Section views that show their cut faces alone, and where each puts them ([`CutOnly`]). Kept
+    /// outside the view records as the thin faces are: an older reader draws the whole section.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cut_only_sections: BTreeMap<HatchedSection, CutOnly>,
     /// By id ([`Drawing::add_dimensions`]), each behind its own `Arc`, as the views are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dimensions: Vec<Arc<Dimension>>,
@@ -261,7 +307,8 @@ pub struct Drawing {
     /// Where its symbols sit: each on a sheet, a view or a view's model, as a note is.
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub placed_symbols: ById<PlacedSymbol>,
-    /// ISO or ASME for its GD&T, once chosen ([`Drawing::gdt_standard_in_use`]).
+    /// ISO or ASME for its dimensions and GD&T, once chosen, or kept when its paper changed
+    /// ([`Drawing::gdt_standard_in_use`], [`Drawing::keep_standard`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gdt_standard: Option<solidcraft_geom::gdt::Standard>,
     /// Its feature control frames, by id ([`gdt`]).
@@ -270,6 +317,9 @@ pub struct Drawing {
     /// Its datum features, by id ([`gdt`]).
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub datum_features: ById<gdt::DatumFeature>,
+    /// Its weld symbols, by id ([`weld`]).
+    #[serde(default, skip_serializing_if = "ById::is_empty")]
+    pub weld_annotations: ById<weld::WeldAnnotation>,
     /// Behind an `Arc` as the sheets are, so an undo step shares it while it doesn't change.
     #[serde(default, skip_serializing_if = "no_revisions")]
     pub revisions: Arc<RevisionRecord>,
@@ -301,6 +351,10 @@ const RECORD_FIELDS: &[&str] = &[
     "units",
     "drafting_profile",
     "length_format",
+    "alternate_unit",
+    "dates",
+    "prints_as_saved",
+    words::FIELD,
     "projection",
     "updates",
     "language",
@@ -308,10 +362,15 @@ const RECORD_FIELDS: &[&str] = &[
     "line_group",
     "text_height",
     "tangent_edges",
+    "centre_style",
+    "pitch_text",
+    "auto_centres",
     "dimension_spacing",
     "view_letters",
     "sheets",
     "views",
+    "thin_section_hatches",
+    "cut_only_sections",
     "dimensions",
     "balloons",
     "images",
@@ -329,6 +388,7 @@ const RECORD_FIELDS: &[&str] = &[
     "gdt_standard",
     "feature_frames",
     "datum_features",
+    "weld_annotations",
     "revisions",
     // Where image files, placements and logos are set aside (`image::set_aside`).
     "image_files",
@@ -385,9 +445,10 @@ pub struct Sheet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_block: Option<TitleBlock>,
     /// Text shown in place of a title block cell's value, by the cell's name: the value is still
-    /// worked out, so it can be shown beside it.
+    /// worked out, so it can be shown beside it. Typed text, or a built-in message that prints in the
+    /// drawing's language (a built-in template's note and document type, #19884).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub title_block_overrides: BTreeMap<String, String>,
+    pub title_block_overrides: BTreeMap<String, PaperText>,
     /// The resolution its pictures (its shaded views) are rendered at, in dots per inch.
     #[serde(default = "default_dpi")]
     pub dpi: f64,
@@ -516,12 +577,14 @@ pub struct OnSheet {
     pub feature_frames: Vec<u64>,
     /// The datum features in its views.
     pub datum_features: Vec<u64>,
+    /// The weld annotations in its views.
+    pub weld_annotations: Vec<u64>,
 }
 
 impl OnSheet {
     /// Every kind's ids. The struct is taken apart field by field, so a new kind does not compile until
     /// it is listed here, and [`OnSheet::is_empty`] and [`OnSheet::contains`] count it.
-    fn kinds(&self) -> [&[u64]; 15] {
+    fn kinds(&self) -> [&[u64]; 16] {
         let OnSheet {
             views,
             dimensions,
@@ -538,6 +601,7 @@ impl OnSheet {
             placed_symbols,
             feature_frames,
             datum_features,
+            weld_annotations,
         } = self;
         [
             views,
@@ -555,6 +619,7 @@ impl OnSheet {
             placed_symbols,
             feature_frames,
             datum_features,
+            weld_annotations,
         ]
     }
 
@@ -617,6 +682,9 @@ impl Drawing {
             units: Units::default(),
             drafting_profile: None,
             length_format: LengthFormat::default(),
+            alternate_unit: None,
+            dates: DateFormat::default(),
+            prints_as_saved: false,
             projection: Projection::default(),
             updates: Updates::default(),
             language: language.into(),
@@ -624,10 +692,15 @@ impl Drawing {
             line_group: LineGroup::DEFAULT,
             text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
+            centre_style: None,
+            pitch_text: None,
+            auto_centres: None,
             dimension_spacing: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
+            thin_section_hatches: BTreeSet::new(),
+            cut_only_sections: BTreeMap::new(),
             dimensions: Vec::new(),
             balloons: ById::default(),
             images: ById::default(),
@@ -642,6 +715,7 @@ impl Drawing {
             gdt_standard: None,
             feature_frames: ById::default(),
             datum_features: ById::default(),
+            weld_annotations: ById::default(),
             revisions: Arc::default(),
             newer_file: None,
             load_warnings: Vec::new(),
@@ -681,6 +755,22 @@ impl Drawing {
             number.trailing_zeros = true;
         }
         number
+    }
+
+    /// The decimal mark the drawing's own numbers print with (a title block's mass and sheet metal
+    /// fields, its scale, a parts list's quantities, a view label's turn and scale, a callout's sizes):
+    /// its drafting profile's, as its dimensions' values (#4897), so one whose profile writes a comma
+    /// writes it everywhere. A drawing saved before that wrote these with a point under any profile, and
+    /// still does ([`Drawing::prints_as_saved`]).
+    pub fn decimal_marker(&self) -> DecimalMarker {
+        if self.prints_as_saved { DecimalMarker::Point } else { self.drafting_profile().number.marker }
+    }
+
+    /// The language of the words SolidCraft gives a sheet that the drawing doesn't hold (the name of a
+    /// design nobody named, a bend's direction): the drawing's; English, as they printed, in one saved
+    /// before they followed it ([`Drawing::prints_as_saved`]).
+    pub fn words_language(&self) -> &str {
+        if self.prints_as_saved { "en" } else { &self.language }
     }
 
     /// Read a drawing's JSON (any format this build knows; older ones are upgraded). A drawing
@@ -823,7 +913,9 @@ impl Drawing {
         image::take_back(&mut v);
         sketch::check_raw(&v).map_err(damaged)?;
         fill::check_raw(&v).map_err(damaged)?;
-        let d: Drawing = serde_json::from_value(v).map_err(damaged)?;
+        let asides = words::taken(&mut v).map_err(damaged)?;
+        let mut d: Drawing = serde_json::from_value(v).map_err(damaged)?;
+        words::take_back(&mut d, asides);
         Self::finish_decode(d)
     }
 
@@ -847,6 +939,7 @@ impl Drawing {
         d.placed_symbols.put_in_order();
         d.feature_frames.put_in_order();
         d.datum_features.put_in_order();
+        d.weld_annotations.put_in_order();
         d.validate().map_err(damaged)?;
         for index in 0..d.sketches.len() {
             let sheet = d.sketch_sheet(&d.sketches[index]).and_then(|id| d.sheets.iter().find(|sheet| sheet.id == id));
@@ -900,12 +993,23 @@ impl Drawing {
     }
 
     fn saved_record(&self) -> Result<newer::SavedValue<'_>> {
-        let mut value = serde_json::to_value(self).map_err(|e| DocError::Invalid(format!("drawing not saved: {e}")))?;
+        let mut value = self.with_words_aside()?;
         image::set_aside(&mut value);
         match &self.newer_file {
             Some(file) => file.saved_record(value),
             None => Ok(newer::SavedValue::Value(value)),
         }
+    }
+
+    /// Its record as JSON, its built-in words where a release from before them leaves them be ([`words`]).
+    fn with_words_aside(&self) -> Result<Value> {
+        let (plain, asides) = words::set_aside(self);
+        let written = if asides.is_empty() {
+            serde_json::to_value(&*plain)
+        } else {
+            serde_json::to_value(words::Saved { drawing: &plain, paper_words: &asides })
+        };
+        written.map_err(|e| DocError::Invalid(format!("drawing not saved: {e}")))
     }
 
     /// Images and opaque container parts also need a container when the drawing is in a design.
@@ -957,6 +1061,7 @@ impl Drawing {
             || self.revision_tag(id).is_some()
             || self.feature_frames.by_id(id).is_some()
             || self.datum_features.by_id(id).is_some()
+            || self.weld_annotations.by_id(id).is_some()
             || self.tables.by_id(id).is_some()
     }
 
@@ -1001,6 +1106,7 @@ impl Drawing {
         fills.sort_unstable();
         let feature_frames = self.feature_frames.iter().filter(|f| views.binary_search(&f.view).is_ok()).map(|f| f.id).collect();
         let datum_features = self.datum_features.iter().filter(|d| views.binary_search(&d.view).is_ok()).map(|d| d.id).collect();
+        let weld_annotations = self.weld_annotations.iter().filter(|w| views.binary_search(&w.view).is_ok()).map(|w| w.id).collect();
         OnSheet {
             views,
             dimensions,
@@ -1017,6 +1123,7 @@ impl Drawing {
             placed_symbols,
             feature_frames,
             datum_features,
+            weld_annotations,
         }
     }
 
@@ -1035,6 +1142,8 @@ impl Drawing {
     /// left must still keep the record's rules.
     pub fn remove_objects(&mut self, objects: &OnSheet) {
         self.views.retain(|v| objects.views.binary_search(&v.id).is_err());
+        self.thin_section_hatches.retain(|v| objects.views.binary_search(&v.0).is_err());
+        self.cut_only_sections.retain(|v, _| objects.views.binary_search(&v.0).is_err());
         self.dimensions.retain(|d| objects.dimensions.binary_search(&d.id).is_err());
         self.balloons.retain(|b| objects.balloons.binary_search(&b.id).is_err());
         self.centre_marks.retain(|mark| objects.centre_marks.binary_search(&mark.id).is_err());
@@ -1049,6 +1158,7 @@ impl Drawing {
         let on_gone = |c: &gdt::Controls| c.dimension().is_some_and(|d| objects.dimensions.binary_search(&d).is_ok());
         self.feature_frames.retain(|f| objects.feature_frames.binary_search(&f.id).is_err() && !on_gone(&f.controls));
         self.datum_features.retain(|d| objects.datum_features.binary_search(&d.id).is_err() && !on_gone(&d.controls));
+        self.weld_annotations.retain(|w| objects.weld_annotations.binary_search(&w.id).is_err());
         // A balloon outlives the list it named, and goes back to the lists it could read.
         for balloon in self.balloons.iter_mut() {
             if balloon.parts_list.is_some_and(|list| objects.tables.binary_search(&list).is_ok()) {
@@ -1099,6 +1209,7 @@ impl Drawing {
             .chain(self.placed_symbols.iter().map(|p| p.id))
             .chain(self.feature_frames.iter().map(|f| f.id))
             .chain(self.datum_features.iter().map(|d| d.id))
+            .chain(self.weld_annotations.iter().map(|w| w.id))
             .chain(self.revisions.ids())
             .chain(self.sketches.iter().map(|s| s.id))
             .chain(self.fills.iter().map(|fill| fill.id))
@@ -1133,6 +1244,9 @@ impl Drawing {
             profile.validate()?;
         }
         require(self.length_format.validate().is_ok(), || "the drawing's length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into())?;
+        require(self.alternate_unit.as_ref().is_none_or(|unit| unit.validate().is_ok()), || {
+            "the drawing's second unit is a length unit with at most 8 decimals".into()
+        })?;
         for record in &self.sketches {
             require(self.sketch_sheet(record).is_some(), || "drawing sketch owner is not one of this drawing's sheets or views".into())?;
         }
@@ -1158,6 +1272,9 @@ impl Drawing {
         self.check_dimensions()?;
         self.check_tables()?;
         self.check_balloons()?;
+        self.check_centre_style()?;
+        self.check_pitch_text()?;
+        self.check_auto_centres()?;
         self.check_centre_marks()?;
         self.check_centre_lines()?;
         self.check_centre_circles()?;
@@ -1166,6 +1283,7 @@ impl Drawing {
         self.check_symbols()?;
         self.check_placed_symbols()?;
         self.check_gdt()?;
+        self.check_weld_annotations()?;
         fill::check_drawing(self)
     }
 
@@ -1283,11 +1401,18 @@ impl Drawing {
         }
         // Each override names a text cell of its block, and its text is a cell's.
         for name in sheet.title_block_overrides.keys() {
-            let named = || format!("its title block has no text cell `{name}` to override");
+            let named = || {
+                let other =
+                    fields::standard_block_with(name).map(|block| format!("; the standard block \"{block}\" has one (\"title_block\": \"{block}\")"));
+                format!("its title block has no text cell `{name}` to override{}", other.unwrap_or_default())
+            };
             require(fields::overridable(sheet.title_block.as_ref(), name), named)?;
         }
-        let texts = sheet.title_block_overrides.values().map(String::as_str);
-        solidcraft_geom::cell::check_text(texts).map_err(|e| DocError::Invalid(e.to_string()))?;
+        // Typed text by a cell's rule, a message by its id's; both count toward a cell's bytes.
+        let overrides = sheet.title_block_overrides.values();
+        let saved = overrides.clone().filter_map(|text| text.typed_text().or(text.message()));
+        solidcraft_geom::cell::check_text(saved).map_err(|e| DocError::Invalid(e.to_string()))?;
+        overrides.filter(|text| text.message().is_some()).try_for_each(PaperText::check).map_err(|e| DocError::Invalid(e.to_string()))?;
         require((MIN_DPI..=MAX_DPI).contains(&sheet.dpi), || format!("its pictures are {MIN_DPI} to {MAX_DPI} dpi"))?;
         match sheet.documents {
             Some(SheetComponent { source, .. }) => {
@@ -1323,7 +1448,12 @@ pub(crate) fn serialize_inline<S: serde::Serializer>(drawings: &[Arc<Drawing>], 
             drawing.validate().map_err(S::Error::custom)?;
             seq.serialize_element(&drawing.saved_record().map_err(S::Error::custom)?)?;
         } else {
-            seq.serialize_element(drawing)?;
+            let (plain, asides) = words::set_aside(drawing);
+            if asides.is_empty() {
+                seq.serialize_element(drawing)?;
+            } else {
+                seq.serialize_element(&words::Saved { drawing: &plain, paper_words: &asides })?;
+            }
         }
     }
     seq.end()
@@ -1525,6 +1655,14 @@ struct DrawingWire<'a> {
     #[serde(default)]
     length_format: LengthFormat,
     #[serde(default)]
+    alternate_unit: Option<AlternateUnit>,
+    #[serde(default)]
+    dates: DateFormat,
+    #[serde(default)]
+    prints_as_saved: bool,
+    #[serde(default)]
+    paper_words: words::Asides,
+    #[serde(default)]
     projection: Projection,
     #[serde(default)]
     updates: Updates,
@@ -1538,12 +1676,21 @@ struct DrawingWire<'a> {
     #[serde(default)]
     tangent_edges: Option<crate::drawing_view::TangentEdges>,
     #[serde(default)]
+    centre_style: Option<CentreStyle>,
+    #[serde(default)]
+    pitch_text: Option<String>,
+    auto_centres: Option<auto_marks::AutoCentres>,
+    #[serde(default)]
     dimension_spacing: Option<DimensionSpacing>,
     #[serde(default)]
     view_letters: ViewLetters,
     sheets: Vec<Arc<Sheet>>,
     #[serde(default)]
     views: Vec<Arc<View>>,
+    #[serde(default)]
+    thin_section_hatches: BTreeSet<HatchedSection>,
+    #[serde(default)]
+    cut_only_sections: BTreeMap<HatchedSection, CutOnly>,
     #[serde(default)]
     dimensions: Vec<Arc<Dimension>>,
     #[serde(default)]
@@ -1573,6 +1720,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     datum_features: ById<gdt::DatumFeature>,
     #[serde(default)]
+    weld_annotations: ById<weld::WeldAnnotation>,
+    #[serde(default)]
     revisions: Arc<RevisionRecord>,
     #[serde(default)]
     sketches: Vec<Arc<SheetSketch>>,
@@ -1600,6 +1749,9 @@ impl DrawingWire<'_> {
             units: self.units,
             drafting_profile: self.drafting_profile,
             length_format: self.length_format,
+            alternate_unit: self.alternate_unit,
+            dates: self.dates,
+            prints_as_saved: self.prints_as_saved,
             projection: self.projection,
             updates: self.updates,
             language: self.language,
@@ -1607,10 +1759,15 @@ impl DrawingWire<'_> {
             line_group: self.line_group,
             text_height: self.text_height,
             tangent_edges: self.tangent_edges,
+            centre_style: self.centre_style,
+            pitch_text: self.pitch_text,
+            auto_centres: self.auto_centres,
             dimension_spacing: self.dimension_spacing,
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,
+            thin_section_hatches: self.thin_section_hatches,
+            cut_only_sections: self.cut_only_sections,
             dimensions: self.dimensions,
             balloons: self.balloons,
             images: ById::default(),
@@ -1625,6 +1782,7 @@ impl DrawingWire<'_> {
             gdt_standard: self.gdt_standard,
             feature_frames: self.feature_frames,
             datum_features: self.datum_features,
+            weld_annotations: self.weld_annotations,
             revisions: self.revisions,
             sketches: self.sketches,
             fills: self.fills,
@@ -1632,6 +1790,7 @@ impl DrawingWire<'_> {
             newer_file: None,
             load_warnings: Vec::new(),
         };
+        words::take_back(&mut d, self.paper_words);
         image::take_back_typed(&mut d, self.images, self.sheet_images, self.image_files, self.placed_images, self.logo_cells).map_err(damaged)?;
         Ok(d)
     }
@@ -1667,12 +1826,19 @@ impl crate::Document {
     }
 }
 
+/// What a new table's headings and a new view label's words print in English: this crate's tests have
+/// no catalog.
+#[cfg(test)]
+pub(crate) fn english(text: &PaperText) -> Cow<'_, str> {
+    Cow::Borrowed(text.typed_text().or_else(|| words::english(text.message()?)).unwrap_or_default())
+}
+
 impl Drawing {
     /// Follow simultaneous body renames in every saved model reference, including closed drawings.
     /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
     /// rename.
     pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
-        use dimension::{DimensionKind as K, ModelLine, ModelPoint};
+        use dimension::{AngleLine, CentreEnd, DimensionKind as K, ModelLine, ModelPoint};
         use note::{Anchor, Branch};
         fn name(body: &mut String, renames: &std::collections::HashMap<&str, &str>) {
             if let Some(&new) = renames.get(body.as_str()) {
@@ -1690,6 +1856,8 @@ impl Drawing {
                         }
                     }
                 }
+                // A centre annotation names no body: its own references are renamed with it.
+                ModelPoint::Centre(_) => {}
                 ModelPoint::Crossing(p) => name(&mut p.crossing.edge.body, renames),
             }
         }
@@ -1697,13 +1865,14 @@ impl Drawing {
             match a {
                 Anchor::Edge { edge, .. } => name(&mut edge.body, renames),
                 Anchor::Corner { point: p, .. } => point(p, renames),
-                Anchor::Sheet(_) | Anchor::View(_) => {}
+                // A centre annotation follows the rename with the annotation.
+                Anchor::Sheet(_) | Anchor::View(_) | Anchor::Centre { .. } => {}
             }
         }
         fn controls(c: &mut gdt::Controls, renames: &std::collections::HashMap<&str, &str>) {
             match c {
-                gdt::Controls::Edge { edge, .. } => name(&mut edge.body, renames),
-                gdt::Controls::Face { face, .. } => name(&mut face.body, renames),
+                gdt::Controls::Edge { edge, .. } | gdt::Controls::Axis(gdt::AxisPick::Edge { edge, .. }) => name(&mut edge.body, renames),
+                gdt::Controls::Face { face, .. } | gdt::Controls::Axis(gdt::AxisPick::Face { face, .. }) => name(&mut face.body, renames),
                 gdt::Controls::Dimension(_) => {}
             }
         }
@@ -1746,6 +1915,25 @@ impl Drawing {
                     name(&mut a.face.body, renames);
                     name(&mut b.face.body, renames);
                 }
+                // Its circle's holes follow the rename with the circle.
+                K::Pitch { .. } => {}
+                // A centre annotation end follows the rename with the annotation.
+                K::Centres { a, b, .. } => {
+                    for end in [a, b] {
+                        match end {
+                            CentreEnd::Point(p) => point(p, renames),
+                            CentreEnd::Edge(edge) => name(&mut edge.body, renames),
+                            _ => {}
+                        }
+                    }
+                }
+                K::CentreAngle { a, b, .. } => {
+                    for line in [a, b] {
+                        if let AngleLine::Edge(edge) | AngleLine::Radius { hole: edge, .. } = line {
+                            name(&mut edge.body, renames);
+                        }
+                    }
+                }
                 K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => name(body, renames),
             }
         }
@@ -1753,7 +1941,11 @@ impl Drawing {
             name(&mut Arc::make_mut(b).edge.body, renames);
         }
         for m in self.centre_marks.iter_mut() {
-            name(&mut Arc::make_mut(m).edge.body, renames);
+            let m = Arc::make_mut(m);
+            name(&mut m.edge.body, renames);
+            if let Some(along) = &mut m.along {
+                name(&mut along.body, renames);
+            }
         }
         for c in self.centre_circles.iter_mut() {
             for hole in &mut Arc::make_mut(c).holes {
@@ -1761,9 +1953,16 @@ impl Drawing {
             }
         }
         for l in self.centre_lines.iter_mut() {
-            let l = Arc::make_mut(l);
-            point(&mut l.a, renames);
-            point(&mut l.b, renames);
+            match &mut Arc::make_mut(l).runs {
+                centre_line::LineEnds::Points { a, b } => {
+                    point(a, renames);
+                    point(b, renames);
+                }
+                centre_line::LineEnds::Between { a, b } => {
+                    name(&mut a.body, renames);
+                    name(&mut b.body, renames);
+                }
+            }
         }
         for n in self.notes.iter_mut() {
             let n = Arc::make_mut(n);
@@ -1772,6 +1971,7 @@ impl Drawing {
                 match b {
                     Branch::Edge(e) => name(&mut e.body, renames),
                     Branch::Corner(p) => point(p, renames),
+                    Branch::Centre(_) => {}
                 }
             }
         }
@@ -1783,6 +1983,9 @@ impl Drawing {
         }
         for d in self.datum_features.iter_mut() {
             controls(&mut Arc::make_mut(d).controls, renames);
+        }
+        for w in self.weld_annotations.iter_mut() {
+            controls(&mut Arc::make_mut(w).controls, renames);
         }
     }
 }
