@@ -210,6 +210,7 @@ fn place_one(
         override_text: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         tolerance: None,
@@ -600,7 +601,7 @@ fn walls(s: &Session, edge: &ModelEdge) -> Vec<ModelFace> {
     let Some(body) = state.bodies.iter().find(|b| b.name == edge.body && b.feature == edge.origin_feature && !b.body.is_mesh()) else {
         return Vec::new();
     };
-    let Some(index) = naming::edge_names(body).iter().position(|name| *name == edge.name) else { return Vec::new() };
+    let Some(index) = naming::edge_named(body, &edge.name) else { return Vec::new() };
     let names = naming::face_names(body);
     let faces: Vec<u32> = body.body.topology().edge_uses(index).into_iter().flatten().map(|u| u.face).collect();
     let mut out: Vec<ModelFace> = Vec::new();

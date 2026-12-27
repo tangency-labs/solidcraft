@@ -29,6 +29,7 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         override_text: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         tolerance: None,
@@ -76,6 +77,7 @@ fn read(points: &[[f64; 2]], text: &str) -> Resolved {
         tolerance: None,
         shows: Default::default(),
         followed: None,
+        second_line: None,
         warnings: Vec::new(),
         members: Vec::new(),
         exact: true,
@@ -2529,6 +2531,29 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
     .unwrap();
     let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
     assert!(close(exts[0][0].y, SIZES.gap), "parallel reach ignored: {:?}", exts[0][0]);
+}
+/// A dimension between centres starts its extension lines `SIZES.gap` past a centre mark's arm that
+/// lies along them (#32487), as a linear one does past an edge-on rim; a reach along the measuring
+/// direction is ignored.
+#[test]
+fn centres_extension_lines_start_past_the_marks_arms() {
+    use solidcraft_doc::drawing::dimension::CentreEnd;
+    let kind =
+        DimensionKind::Centres { a: CentreEnd::Mark(1), b: CentreEnd::Mark(2), direction: LinearDirection::Horizontal, reading: Reading::Projected };
+    let mut r = read(&[[-20.0, 0.0], [0.0, 0.0]], "20.00");
+    // Each mark's vertical arms, its rim at 4 and 2 past it.
+    r.reach = [vec![[Vec3::new(-20.0, 0.0, -6.0), Vec3::new(-20.0, 0.0, 6.0)]], vec![[Vec3::new(0.0, 0.0, 6.0), Vec3::new(0.0, 0.0, -6.0)]]];
+    let extensions = |resolved: &Resolved, offset: f64| {
+        let on = laid(&dimension(kind.clone(), offset, TextPlace::Centred), resolved, &view_at("1:1")).unwrap();
+        on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l[0]).collect::<Vec<Vec2>>()
+    };
+    for (offset, sign) in [(20.0, 1.0), (-20.0, -1.0)] {
+        let starts = extensions(&r, offset);
+        assert_eq!(starts.len(), 2, "two extension lines at offset {offset}");
+        assert!(starts.iter().all(|p| close(p.y, sign * (6.0 + SIZES.gap))), "past the arms: {starts:?}");
+    }
+    r.reach = [vec![[Vec3::new(-26.0, 0.0, 0.0), Vec3::new(-14.0, 0.0, 0.0)]], Vec::new()];
+    assert!(close(extensions(&r, 20.0)[0].y, SIZES.gap), "an arm along the distance is ignored");
 }
 
 /// The view's lines as one stroke of `seg`, `width_mm` wide, dashed by `pattern` when it has one.
