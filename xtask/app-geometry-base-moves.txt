@@ -12,11 +12,11 @@ crates/kernel/src/offset_backend.rs:one_meant c35 main's #39345: whether two fla
 crates/kernel/src/offset_backend.rs:transform_numbered c35 transform_face's own body, split off for main's #39345: the turn's axis made a unit vector by scx_num, as before
 crates/kernel/src/offset_curve.rs:curve_side c35 main's #40261: the side of a curve a point lies on, by scx's own nearest points and offsets
 crates/kernel/src/prism.rs:kept_in_plane c35 main's #40181: the part of a plane's box that half-spaces keep; scx has none yet, debt PF7808
-crates/math/src/bands.rs:along c35 main's cad-geom bands.rs, same text: the point one distance along an axis; Convert Mesh only, debt PF7808
-crates/math/src/bands.rs:apart c35 main's cad-geom bands.rs, same text: distance of two points of a half-plane; Convert Mesh only, debt PF7808
-crates/math/src/bands.rs:arc_of c35 main's cad-geom bands.rs, same text: the arc through three points of a half-plane; Convert Mesh only, debt PF7808
-crates/math/src/bands.rs:runs c35 main's cad-geom bands.rs, same text: the straight and round runs of a stack of circles; Convert Mesh only, debt PF7808
-crates/math/src/lay_against.rs:laid_against c35 main's cad-geom lay_against.rs (#40834), same text: turns a frame's section until it touches a line; scx has none yet, debt PF7808
-crates/math/src/loop_close.rs:without_runs_along c35 main's cad-geom loop_close.rs (#40844), same text: the segments left once those along an outline are out; scx has none yet, debt PF7808
-crates/math/src/path.rs:rotate_about c35 main's cad-geom path.rs, same text: a point turned about an axis; crates/kernel build.rs has it over scx
+crates/math/src/bands.rs:along c35 main's cad-geom bands.rs, same text: the point one distance along an axis; Convert Mesh only, debt PF10007
+crates/math/src/bands.rs:apart c35 main's cad-geom bands.rs, same text: distance of two points of a half-plane; Convert Mesh only, debt PF10007
+crates/math/src/bands.rs:arc_of c35 main's cad-geom bands.rs, same text: the arc through three points of a half-plane; Convert Mesh only, debt PF10007
+crates/math/src/bands.rs:runs c35 main's cad-geom bands.rs, same text: the straight and round runs of a stack of circles; Convert Mesh only, debt PF10007
+crates/math/src/lay_against.rs:laid_against c35 main's cad-geom lay_against.rs (#40834), same text: turns a frame's section until it touches a line; app-only until PF9908 moves
+crates/math/src/loop_close.rs:without_runs_along c35 main's cad-geom loop_close.rs (#40844), same text: the segments left once those along an outline are out; scx has none yet, debt PF10165
+crates/math/src/path.rs:rotate_about c35 main's cad-geom path.rs, same text: a point turned about an axis; replaced by scx_num Affine::rotation in the next commit
 crates/viewport/src/camera.rs:dial_enters_circle c35 main's camera.rs: how near a pointer's step comes to a dial's centre, in screen points

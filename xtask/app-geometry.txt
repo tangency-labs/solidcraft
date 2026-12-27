@@ -3208,7 +3208,6 @@ crates/math/src/mass.rs:closed_surface_volume cross=1,dot=1,vector_fn=6
 crates/math/src/mass.rs:faceted_area_properties cross=1,dot=1,normalized=1
 crates/math/src/narrow_bump.rs:FlatSide::off dot=1
 crates/math/src/narrow_bump.rs:narrow_bump components=3,cross=1,dot=1,vector_fn=1
-crates/math/src/path.rs:rotate_about components=1,cross=1,dot=1
 crates/math/src/placed_copy.rs:mesh_is_placed_copy triangles=2,vector_fn=1
 crates/math/src/placed_copy.rs:placed_points vector_fn=1
 crates/math/src/plane.rs:Plane::dir_to_local dot=2

@@ -832,8 +832,14 @@ fn runs_on_to(now: &Body, q: &Query, slab: &dyn Fibers, f: usize, side: f64, tol
     let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(now, f) else { return Ok(false) };
     let axis = axis.vec();
     // The wall's point `s` on from `p`, along the axis or round it.
-    let on = |p: Vec3, round: bool, s: f64| {
-        if round { solidcraft_math::path::rotate_about(p, origin, axis, s / radius) } else { p + axis * s }
+    let on = |p: Vec3, round: bool, s: f64| -> Result<Vec3, String> {
+        if !round {
+            return Ok(p + axis * s);
+        }
+        let (centre, k) = (scx_num::vector3d::Point3::new(origin.x, origin.y, origin.z), scx_num::vector3d::Vec3::new(axis.x, axis.y, axis.z));
+        let turn = scx_num::math::Affine::rotation(centre, k, s / radius).map_err(|e| e.to_string())?;
+        let q = turn.apply(scx_num::vector3d::Point3::new(p.x, p.y, p.z));
+        Ok(Vec3::new(q.x, q.y, q.z))
     };
     let t = slab.thickness();
     let step = t / 16.0;
@@ -849,14 +855,14 @@ fn runs_on_to(now: &Body, q: &Query, slab: &dyn Fibers, f: usize, side: f64, tol
                 let mut last = 0.0;
                 for k in 1..=128 {
                     let at = f64::from(k);
-                    let Some(d) = slab.depth(on(at)) else { break };
+                    let Some(d) = slab.depth(on(at)?) else { break };
                     if (d.w - side).abs() > tol * 10.0 && d.w > 0.0 && d.w < t {
                         last = at;
                         continue;
                     }
                     // Out of the sheet: at the face looked for, with nothing but the gap before it.
                     let reaches = if side > 0.0 { d.w >= t - tol * 10.0 } else { d.w <= tol * 10.0 };
-                    if reaches && last > 0.0 && outside(on(0.5))? && outside(on(0.5 * last))? && outside(on(last))? {
+                    if reaches && last > 0.0 && outside(on(0.5)?)? && outside(on(0.5 * last)?)? && outside(on(last)?)? {
                         return Ok(true);
                     }
                     break;
