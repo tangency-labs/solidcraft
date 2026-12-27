@@ -3193,7 +3193,21 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(picks_past_marker(cmd, &f.name, "bend edges"));
         } else {
             s.flush_deferred_edits();
-            nf.edge_names = solidcraft_doc::sheet::bend_edge_names(&s.model.state_before(id), body, &solidcraft_doc::plain(a));
+            let before = s.model.state_before(id);
+            let mut names = solidcraft_doc::sheet::bend_edge_names(&before, body, &solidcraft_doc::plain(a));
+            // A point sent as it was saved means the bend's own edge while that edge is there: by
+            // now another edge, or none, may lie at the point.
+            if body == was
+                && let Some(made_on) = before.body(body)
+            {
+                for (name, point) in names.iter_mut().zip(solidcraft_doc::plain(a)) {
+                    let saved = b.iter().position(|w| w.0 == point).and_then(|k| f.edge_names.get(k));
+                    if let Some(saved) = saved.filter(|n| !n.is_empty() && solidcraft_doc::naming::locate_edge(made_on, n, point).is_ok()) {
+                        name.clone_from(saved);
+                    }
+                }
+            }
+            nf.edge_names = names;
         }
     }
     // Profiles picked by index or point are kept by their curves, as when the feature was made.
