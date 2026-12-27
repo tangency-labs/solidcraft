@@ -11651,7 +11651,8 @@ fn a_piece_of_a_frozen_projection_stays_when_it_is_resumed_after_a_reversal() {
 /// by a release that keeps no record of the source's points, where the source's sketch was replaced by
 /// one drawn from the other end, and where the projection was repaired to such a spline. So it is where
 /// the source follows a parameter that was changed before: by the next change of it the piece goes
-/// along, and it is still there when the source is suppressed.
+/// along, and it is still there when the source is suppressed. After each step the design shows the
+/// same from what is stored.
 #[test]
 fn a_piece_stays_on_its_part_however_its_source_came_to_run_the_other_way() {
     let ways = ["reversed", "pasted", "older", "replaced", "repaired"];
@@ -11703,10 +11704,16 @@ fn a_piece_stays_on_its_part_however_its_source_came_to_run_the_other_way() {
                 run(&mut s, "sketch.finish", json!({}));
             }
         }
+        // In the design as it is; saved and opened again; and with what it was solved to stored first.
         let near = |s: &Session, by: f64, step: &str| {
+            let mut solved = (*s.doc).clone();
+            s.model.clone().adopt_solved_sketches(&mut solved);
+            let again = |doc: &solidcraft_doc::Document| Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
             let by = cad_values::Vec2::new(by, 0.0);
-            let miss = along(s, name).iter().zip(&before).map(|(p, q)| p.dist(*q + by)).fold(0.0, f64::max);
-            assert!(miss < 1e-5, "{what}, {t}, {step}: {miss} off");
+            for (from, s) in [("shown", s), ("opened", &again(&s.doc)), ("stored and opened", &again(&solved))] {
+                let miss = along(s, name).iter().zip(&before).map(|(p, q)| p.dist(*q + by)).fold(0.0, f64::max);
+                assert!(miss < 1e-5, "{what}, {t}, {step}, {from}: {miss} off");
+            }
         };
         assert_eq!(said(&s), Vec::<String>::new(), "{what}, {t}");
         near(&s, 0.0, "done");
