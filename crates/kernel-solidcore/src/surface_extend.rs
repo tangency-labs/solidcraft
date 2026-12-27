@@ -2866,6 +2866,8 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
     // and the stop's refusal: where no length is cut whole, the faces it meets first may still
     // stop it
     let mut longest: Option<(f64, Body, GrownPast, BTreeSet<usize>, KernelError)> = None;
+    // the whole extension, where the surfaces that pass the surface by don't stop it
+    let mut whole: Option<(Body, GrownPast, BTreeSet<usize>, KernelError)> = None;
     let attempt = |length: f64| -> Attempted<Option<((Body, Vec<usize>), BTreeSet<usize>)>> {
         let (long, grown, free, _, _) = continued(body, at, picked, length, mode, false).inspect_err(|r| shortened |= too_long(r))?;
         match crate::surface_trim::stop_extension(&long, &sides_ending_on(body, &long, &grown)?, body, &inside, target) {
@@ -2880,7 +2882,13 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
                 Ok(None)
             }
             // the whole extension passes the body by in part: the faces it meets first stop it
-            Err(e) if never_meets(&e) => Ok(Some((met_first(&to, &long, &grown, reach, e)?, free))),
+            Err(e) if never_meets(&e) => match met_first(&to, &long, &grown, None, e.clone()) {
+                Ok(cut) => Ok(Some((cut, free))),
+                Err(refused) => {
+                    whole = Some((long, grown, free, e));
+                    Err(refused.into())
+                }
+            },
             Err(e) => Err(e.into()),
         }
     };
@@ -2894,16 +2902,29 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
         // whole extension builds ([`past_the_body`]'s checks guard it). Where that refuses too,
         // the search's own answer is said.
         _ => {
-            if let Some((_, long, grown, free, e)) = longest {
-                match met_first(&to, &long, &grown, reach, e) {
+            // The surfaces that cross the surface itself away from the picked edges are asked last:
+            // where the others stop the extension at any length, that is the answer.
+            let longest = longest.as_ref().map(|(_, long, grown, free, e)| (long, grown, free, e));
+            let whole = whole.as_ref().map(|(long, grown, free, e)| (long, grown, free, e));
+            let mut said = None;
+            for (tried, beside) in [(longest, None), (whole, Some(reach)), (longest, Some(reach))] {
+                let Some((long, grown, free, e)) = tried else { continue };
+                match met_first(&to, long, grown, beside, e.clone()) {
                     Ok(cut) => {
                         // A side run on free is checked as it is kept, after the cut.
-                        crosses_nothing_now(&cut.0, &free)?;
+                        crosses_nothing_now(&cut.0, free)?;
                         return Ok(cut);
                     }
                     Err(e) if halts(&e) => return Err(e),
-                    Err(_) => {}
+                    Err(e) => {
+                        if whole.is_some() && beside.is_some() {
+                            said.get_or_insert(e);
+                        }
+                    }
                 }
+            }
+            if let Some(said) = said {
+                return Err(said);
             }
         }
     }
@@ -2938,14 +2959,15 @@ struct ToBody<'a> {
 /// (`missed`, the stop's refusal), stopped by the surfaces of the target's faces it meets first
 /// ([`stopping_faces`]), with those faces: by the ones that pass the whole surface by
 /// ([`past_the_body`]), and where those don't stop it, by the ones that cross the surface away
-/// from the picked edges too ([`up_to_faces_beside`], at most `longest` long).
-fn met_first(to: &ToBody, long: &Body, grown: &GrownPast, longest: f64, missed: KernelError) -> Result<(Body, Vec<usize>)> {
+/// from the picked edges too, where `beside` says how long that extension may be at most
+/// ([`up_to_faces_beside`]).
+fn met_first(to: &ToBody, long: &Body, grown: &GrownPast, beside: Option<f64>, missed: KernelError) -> Result<(Body, Vec<usize>)> {
     let ToBody { body, inside, target, .. } = *to;
     let met = crate::surface_trim::faces_met_first(long, body, inside, target)?;
     let edges = to.picked.iter().map(|(e, _)| *e).collect();
     let stops = stopping_faces(body, &edges, target, met, missed)?;
     let past = if stops.kept.is_empty() { Past::RunsOn } else { past_the_body(body, long, grown, inside, target, &stops)? };
-    stops.told(past, || up_to_faces_beside(to, &stops, longest))
+    stops.told(past, || beside.map_or_else(|| Err(runs_past_the_body()), |longest| up_to_faces_beside(to, &stops, longest)))
 }
 
 /// The most faces of a target whose surfaces, extended, cut an extension past it.
