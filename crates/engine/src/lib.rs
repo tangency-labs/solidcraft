@@ -2365,6 +2365,7 @@ struct DesignFile {
     user_named: bool,
     save_extension: Option<&'static str>,
     drawing_files: std::collections::BTreeMap<u64, String>,
+    linked_bodies: bool,
     saved: Arc<Document>,
     saved_visibility: Visibility,
     opened_import: Option<Arc<Document>>,
@@ -2382,6 +2383,7 @@ impl DesignFile {
             user_named: s.user_named,
             save_extension: s.save_extension,
             drawing_files: s.drawing_files.clone(),
+            linked_bodies: s.linked_bodies,
             saved: s.saved.clone(),
             saved_visibility: s.saved_visibility.clone(),
             opened_import: s.opened_import.clone(),
@@ -2394,6 +2396,11 @@ impl DesignFile {
         if self.path.is_some() && self.path == s.path {
             return;
         }
+        self.put_back(s);
+    }
+
+    /// Give `s` the file back whatever it has now: a restore that failed changes nothing.
+    fn put_back(self, s: &mut Session) {
         s.forget_dirty_answer();
         s.path = self.path;
         s.source_path = self.source_path;
@@ -2404,6 +2411,7 @@ impl DesignFile {
         s.user_named = self.user_named;
         s.save_extension = self.save_extension;
         s.drawing_files = self.drawing_files;
+        s.linked_bodies = self.linked_bodies;
         s.saved = self.saved;
         s.saved_visibility = self.saved_visibility;
         s.opened_import = self.opened_import;
@@ -3448,8 +3456,8 @@ impl Session {
     /// are the user's rather than the design's: `auto_project` is a preference (#680).
     /// Checkpoints survive too: a batch that failed after `file.new` or `doc.open` goes back
     /// from the checkpoint it took before its first step, and that checkpoint belongs to the
-    /// design before the batch, which is what the batch promised (#3242). The design is what a
-    /// checkpoint keeps, not the replaced session's file path (docs/mcp.md).
+    /// design before the batch, which is what the batch promised (#3242). The design's file is
+    /// kept with them, so a design gone back to saves there again (docs/mcp.md).
     pub fn replace_design(&mut self, fresh: Session) {
         drop(self.replace_design_keeping_old(fresh));
     }
@@ -6810,6 +6818,10 @@ impl Session {
         let ids = self.ids.clone();
         let design_before = self.design_revision.clone();
         let identity_before = self.document_id.clone();
+        // Going back to a checkpoint can bring another design, with its file and history. Cancelled,
+        // it leaves the design that was open with its own, and the checkpoint to go back to again.
+        let restore_before =
+            (spec.id == "edit.restore_checkpoint").then(|| (DesignFile::of(self), self.undo.clone(), self.redo.clone(), self.checkpoints.clone()));
         let section_before = self.section_state();
         // Where new geometry goes: not in the design, but a replay needs it (component.activate).
         let active_before = (self.active_component, self.active_occurrence_path.clone());
@@ -7247,6 +7259,12 @@ impl Session {
                 self.plugin_state.linked_files = linked_files_before;
                 self.design_revision = design_before;
                 self.document_id = identity_before;
+                if let Some((file, undo, redo, checkpoints)) = restore_before {
+                    file.put_back(self);
+                    self.undo = undo;
+                    self.redo = redo;
+                    self.checkpoints = checkpoints;
+                }
                 self.redo_watch = redo_watch_before;
                 self.open_drawing = open_drawing;
                 self.active_sheet_sketch = before.active_sheet_sketch.clone();
