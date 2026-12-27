@@ -233,6 +233,20 @@ fn a_reviewed_width_uses_the_current_model_and_keeps_absolute_sheet_limits() {
 }
 
 #[test]
+fn a_reviewed_width_with_one_frozen_end_cannot_confirm_a_match() {
+    let (mut s, pair) = reviewed_width();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    let link = s.doc.annotations.planes[0].sketch.links[0].id.clone();
+    run(&mut s, "sketch.freeze_link", json!({"sketch": pair["plane"], "link": link}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let frozen = comparison(&mut s, &pair);
+    assert_eq!(frozen["status"], "unresolved", "{frozen}");
+    assert!(frozen["why"].as_str().unwrap().contains("frozen"));
+    assert_eq!(frozen["differences"], json!([]));
+}
+
+#[test]
 fn a_reviewed_angle_reports_both_limits_in_degrees() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));

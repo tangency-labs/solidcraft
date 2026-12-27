@@ -28,6 +28,7 @@ pub static COMMANDS: &[CommandSpec] =
         .icon("inspect")
         .in_drawing()
         .noundo()
+        .read_only()
         .doc_only()
         .contract(&CONTRACT)
         .output(output_schema_for::<ComparisonResult>)
@@ -155,6 +156,10 @@ fn read_pair(s: &Session, d: &Drawing, id: u64, out: &mut ComparisonResult) -> s
     }
     let mut bodies = BTreeSet::new();
     for link in links {
+        // Refresh leaves frozen projections at their last positions, even if the body moved.
+        if link.frozen {
+            return Err(unresolved("model dimension uses a frozen projection"));
+        }
         let placed = match &link.placement {
             Some(p) => p.source == out.path,
             None => s.doc.path_transform(plane.component, &out.path).is_some(),
