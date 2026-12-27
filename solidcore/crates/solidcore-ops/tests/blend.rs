@@ -26711,10 +26711,10 @@ fn a_leaning_slot_across_a_revolved_cup_s_seam_blends_with_the_seam_left() {
 }
 
 /// solidcraft#35892's review: a ring (a torus) with its top cut flat and a notch 0.1 to 0.3
-/// degrees wide across the flat, on the ring's seam or a little past it, the flat's outer edge
-/// rounded. The seam goes into the notch, the only gap the edge leaves it, and the round builds
-/// as on main. On an earlier state of #35892 a gap that narrow was none, the seam stayed beside
-/// the notch, and the round was refused.
+/// degrees wide across the flat, just past the ring's seam or 100 degrees from it, the flat's
+/// outer edge rounded. The seam goes into the notch, the only gap the edge leaves it, and the
+/// round builds as on main. On an earlier state of #35892 a gap that narrow was none, the seam
+/// stayed beside the notch, and the round was refused.
 ///
 /// What the round takes off is the integral over z of the area between the ball's circle and the
 /// ring's, from the height they touch at to the flat, less the notch's strip between the two.
