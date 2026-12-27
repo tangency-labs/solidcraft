@@ -54,6 +54,10 @@ use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
+mod touching;
+
+pub use touching::kept_so_far;
+
 /// Which boolean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BooleanOp {
@@ -300,6 +304,12 @@ pub fn boolean(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
 /// As [`boolean`]; under [`Contract::Proved`], [`Error::NotSolidBecause`] too for a result of
 /// proved solids that is not proved valid and facing out.
 pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result<Option<Body>> {
+    let taken = touching::few_at_a_time(&a, &b, op, contract)?;
+    touching::kept(taken, || boolean_as_one(a, b, op, contract))
+}
+
+/// [`boolean_with`] of the two bodies as they are.
+fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result<Option<Body>> {
     let both = [a, b];
     usable("SmApiBoolean", &both)?;
     // (#33616) the operation whose solids met but none of whose intersection could be
@@ -382,7 +392,8 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
 /// shared edge between solid operands, retry in reverse order and, if needed, with rebuilt native
 /// operands. Solid operands whose union is [`Error::NotSolid`], or leaves one of the solids open
 /// to the outside ([`BooleanFailure::SolidLeaks`]), are united once more in reverse order, and
-/// keep that refusal unless it gives a proved solid. The inputs and the attributes
+/// keep that refusal unless it gives a proved solid; after a leak also unless that solid holds
+/// the operands' whole boundaries ([`Held::holds_all`]). The inputs and the attributes
 /// that carry their provenance are kept.
 pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
     let inputs = [("a", a), ("b", b)];
@@ -391,6 +402,13 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
             "SmApiBoolean: the body was left unfinished by an earlier panic".into(),
         ));
     }
+    let taken = touching::few_at_a_time(a, b, BooleanOp::Union, Contract::Closed)?;
+    touching::kept(taken, || union_copies_as_one(a, b))
+}
+
+/// [`union_copies`] of the two bodies as they are.
+fn union_copies_as_one(a: &Body, b: &Body) -> Result<Option<Body>> {
+    let inputs = [("a", a), ("b", b)];
     let d = run_on("SmApiBoolean", &inputs, |k| {
         let (ca, source_a) = read_locked(a, |a| brep_copy_with_source_map(k, a))?;
         let (cb, source_b) = read_locked(b, |b| brep_copy_with_source_map(k, b))?;
@@ -398,22 +416,33 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         let expect = expect_of(k, &mut operands, Contract::Closed)?;
         let [(ca, _), (cb, _)] = operands;
         let first = union_pair(k, ca, cb, expect, Contract::Closed);
-        let leaks =
-            |e: &SolidError| matches!(e.boolean_failure(), Some(BooleanFailure::SolidLeaks { .. }));
-        if expect.solid()
-            && (matches!(first, Ok(Done::Refused(Error::NotSolid)))
-                || first.as_ref().is_err_and(leaks))
-        {
+        let leaks = first
+            .as_ref()
+            .is_err_and(|e| matches!(e.boolean_failure(), Some(BooleanFailure::SolidLeaks { .. })));
+        if expect.solid() && (leaks || matches!(first, Ok(Done::Refused(Error::NotSolid)))) {
             // A test ray along a wall that only just misses the other operand can put one piece
             // on the wrong side in this order and on the right side in the other (#38420); so can
             // a piece that ends a rounding from the other operand's face (#29354).
             let cb = read_locked(b, |b| brep_copy(k, b))?;
             let ca = read_locked(a, |a| brep_copy(k, a))?;
-            return match union_pair(k, cb, ca, expect, Contract::Proved) {
-                done @ (Ok(Done::Body(..))
-                | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => done,
-                _ => first,
+            let (held, again) = match union_pair_held(k, cb, ca, expect, Contract::Proved) {
+                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                    return Err(e)
+                }
+                Ok((held, again @ Done::Body(..))) => (held, again),
+                _ => return first,
             };
+            // A piece of an operand can also be left out in this order, and the rest is still a
+            // closed solid: a wave's crest past a box's face went, with no vertex of the plate on
+            // it. So the whole boundary of both operands is asked, not their vertices alone.
+            if let (true, Done::Body(r, _)) = (leaks, &again) {
+                let whole = held.holds_all(k, r)?;
+                k.check_cancelled("SmApiBoolean")?;
+                if !whole {
+                    return first;
+                }
+            }
+            return Ok(again);
         }
         let Err(original) = first else {
             return first.and_then(|done| {
@@ -572,11 +601,22 @@ fn diagnose_exhausted_retry(k: &Kernel, a: &Body, b: &Body, original: SolidError
 
 fn union_pair(
     k: &mut Kernel,
+    a: Brep,
+    b: Brep,
+    expect: Expect,
+    contract: Contract,
+) -> KernelResult<Done> {
+    union_pair_held(k, a, b, expect, contract).map(|(_, done)| done)
+}
+
+/// [`union_pair`], with what it held of the operands.
+fn union_pair_held(
+    k: &mut Kernel,
     mut a: Brep,
     mut b: Brep,
     expect: Expect,
     contract: Contract,
-) -> KernelResult<Done> {
+) -> KernelResult<(Held, Done)> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
@@ -586,7 +626,8 @@ fn union_pair(
         finished(k, r, expect, contract)
     });
     let done = misplaced_as_refusal(done)?;
-    held.refute(k, done)
+    let done = held.refute(k, done)?;
+    Ok((held, done))
 }
 
 fn union_pair_constrained(
@@ -706,6 +747,13 @@ pub fn intersect_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
             "SmApiBoolean: the body was left unfinished by an earlier panic".into(),
         ));
     }
+    let taken = touching::few_at_a_time(a, b, BooleanOp::Intersect, Contract::Closed)?;
+    touching::kept(taken, || intersect_copies_as_one(a, b))
+}
+
+/// [`intersect_copies`] of the two bodies as they are.
+fn intersect_copies_as_one(a: &Body, b: &Body) -> Result<Option<Body>> {
+    let inputs = [("a", a), ("b", b)];
     let d = run_on("SmApiBoolean", &inputs, |k| {
         let (ca, source_a) = read_locked(a, |a| brep_copy_with_source_map(k, a))?;
         let (cb, source_b) = read_locked(b, |b| brep_copy_with_source_map(k, b))?;
