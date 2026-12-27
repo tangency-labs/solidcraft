@@ -1,0 +1,1 @@
+exchange: a STEP face whose circle runs a hair across its seam at both ends (a barrel on a torus whose axis leans by 1e-7 rad) is read; the face was left out and the body came in open (#40001)

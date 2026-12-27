@@ -284,8 +284,14 @@ fn a_chamfer_of_a_post_foot_and_one_rim_ignores_the_post_seam() {
 
 /// #36264: a 1 mm fillet of a top rim and the foot of a post as wide as the bar, on its middle at
 /// (10, 0), with the tangent chain: the foot is rounded all the way round, so there is no gap to
-/// turn the post's seam into. 0.70.0 builds it unturned and refuses it turned 30 degrees; turned
-/// 60 it gives 16262.35726 mm³ with 21 faces, which every turn gives now.
+/// turn the post's seam into. 0.70.0 builds it unturned and refuses it turned 30 degrees. Every
+/// turn gives 16260.0473 mm³: bar and post, 16283.1853, less the rims' round, 13.1826 on the two
+/// half circles and 19.8360 on the straight rims outside the post, and the foot's round on what
+/// that leaves, 9.8806. The sums are at solidcore-ops'
+/// `issue_36264_post_on_the_middle_of_the_bar_rounds_at_every_turn`.
+/// The seam lies between the two points where the rims touch the foot, so it splits one half of the
+/// foot's round at every turn: 23 faces. Left on one of those points, as at 90 degrees without
+/// that, it splits none, and there are 22.
 #[test]
 fn a_fillet_of_a_post_foot_on_the_middle_of_a_bar_builds_at_every_turn() {
     for turn in [0.0, 30.0, 60.0, 90.0, 180.0] {
@@ -303,7 +309,7 @@ fn a_fillet_of_a_post_foot_on_the_middle_of_a_bar_builds_at_every_turn() {
             .unwrap_or_else(|e| panic!("turned {turn}: {e}"));
         let m = run(&mut x, "inspect.measure", json!({"bodies": ["Part"]}));
         let (v, f) = (m["bodies"][0]["volume_mm3"].as_f64().expect("volume"), m["bodies"][0]["faces"].as_u64().expect("faces"));
-        assert!((v - 16262.357258).abs() < 1e-4 && f == 21, "turned {turn}: {v} ({f} faces)");
+        assert!((v - 16260.0473).abs() < 0.01 && f == 23, "turned {turn}: {v} ({f} faces)");
     }
 }
 
