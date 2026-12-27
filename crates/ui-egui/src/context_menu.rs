@@ -80,6 +80,9 @@ pub enum Target {
     InsertDesign,
     /// Model › Edit Sketch: choose an existing sketch when none is uniquely selected.
     EditSketch,
+    /// Move to Folder started from the command search: the timeline folders to move the selected
+    /// features and folders into.
+    MoveToFolder,
     /// Assemble › Joint Limits: choose the joint when none, or more than one, is picked (#39151).
     JointLimits,
     /// Replace Sketch from a design file (#11125): the file's sketches, one of which takes the
@@ -984,6 +987,9 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 .collect();
             if items.is_empty() { vec![act("ui.editSketch", tr!(app, "ui.edit_sketch_empty"), "sketch").on(false)] } else { items }
         }
+        Target::MoveToFolder => {
+            crate::timeline_folders::destinations(app, &crate::timeline::selected_feature_ids(app), &app.tree.picked_timeline_groups)
+        }
         Target::JointLimits => crate::dialogs_assembly::limit_choices(app)
             .into_iter()
             .map(|(id, name)| act(&format!("ui.editJointLimits:{id}"), &name, "joint"))
@@ -1270,15 +1276,9 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         items.extend(crate::timeline::transfer_items(&f.kind, id));
         items.extend(crate::timeline::kept_items(&app.session, id));
     }
-    // With the history in the browser its rows put features in timeline folders, as the
-    // History's feature menu does (#7221).
-    if app.preferences.history_in_browser {
-        let parent = crate::timeline_folders::group_parent(&app.session.doc.timeline_groups, &targets);
-        items.push(
-            act("ui.groupFeatures", "Group Features", "feature_group")
-                .with(json!({ "features": targets, "parent": parent }))
-                .on(exists && app.session.group_refusal(&targets, parent).is_none()),
-        );
+    // The timeline folders, as in the History's feature menu (#7221).
+    if exists {
+        items.extend(crate::timeline_folders::menu_items(app, &targets, &[]));
     }
     items
 }
@@ -3579,8 +3579,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::dialogs_move::start_at_menu_point(app);
             }
         }
-        "solid.convert_blend" => {
-            let _ = app.run_heavy("solid.convert_blend", p);
+        // Moving features into or out of a folder can rebuild them.
+        id @ ("solid.convert_blend" | "timeline.move_to_group") => {
+            let _ = app.run_heavy(id, p);
         }
         crate::break_links::COMMAND if p.get("component").is_some_and(Value::is_u64) => {
             crate::break_links::start(app, p.get("component").and_then(Value::as_u64).into_iter().collect(), true);
@@ -4281,6 +4282,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::InsertDesign
         | Target::EditSketch
         | Target::JointLimits
+        | Target::MoveToFolder
         | Target::VisualStyle
         | Target::DragScope
         | Target::RestoreView
