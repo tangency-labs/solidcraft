@@ -672,8 +672,10 @@ fn restore_exact(
         if k != key(i + 1) {
             return false;
         }
-        let (Some(seg), Some(a), Some(b)) = (k.and_then(directed), chord(i), chord(i + 1)) else { return true };
-        a == b || a.1 == b.0 || (b.0 > a.1 && seg.point_at(0.5 * (a.1 + b.0)).dist(seg.point_at(a.1)) <= ENDPOINT_JOIN_TOL)
+        let (Some(a), Some(b)) = (chord(i), chord(i + 1)) else { return true };
+        a == b
+            || a.1 == b.0
+            || (b.0 > a.1 && k.and_then(directed).is_none_or(|seg| seg.point_at(0.5 * (a.1 + b.0)).dist(seg.point_at(a.1)) <= ENDPOINT_JOIN_TOL))
     };
     // Start where a run begins so no run wraps around.
     let r = (0..n).find(|i| !carries_on(*i + n - 1)).unwrap_or(0);
@@ -3741,11 +3743,14 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> (Vec<Vec2>, Vec<f64>
     // conic's split renormalises: a conic passes no point twice, so there the nearest place is it.
     let along = |piece: &[Vec2], lo: f64, hi: f64| -> Vec<f64> {
         let steps = piece.len().saturating_sub(1).max(1) as f64;
-        let even = |i: usize| if (i as f64) < steps { lo + (hi - lo) * i as f64 / steps } else { hi };
         piece
             .iter()
             .enumerate()
-            .map(|(i, p)| if matches!(seg, Seg2::Conic { .. }) && (lo, hi) != (0.0, 1.0) { seg.closest_param(*p) } else { even(i) })
+            .map(|(i, p)| match i as f64 {
+                i if i >= steps => hi,
+                i if i > 0.0 && matches!(seg, Seg2::Conic { .. }) && (lo, hi) != (0.0, 1.0) => seg.closest_param(*p),
+                i => lo + (hi - lo) * i / steps,
+            })
             .collect()
     };
     let whole = |poly: Vec<Vec2>| {
@@ -5184,6 +5189,166 @@ mod tests {
         assert!(part.start().dist(from) < 1e-9 && part.end().dist(to) < 1e-9, "{part:?}");
         let back = exact_between(&conic, to, from, 1e-9).expect("both points lie on the conic");
         assert!(back.start().dist(to) < 1e-9 && back.end().dist(from) < 1e-9, "{back:?}");
+    }
+
+    /// A sketch of single-span control `splines` and chains of `lines`, each by its points.
+    fn with_double_points(splines: &[Vec<(f64, f64)>], lines: &[Vec<(f64, f64)>]) -> Sketch {
+        let mut sk = Sketch::new();
+        for points in splines {
+            let pts: Vec<usize> = points.iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+            let degree = u8::try_from(pts.len() - 1).unwrap();
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        }
+        for chain in lines {
+            let pts: Vec<usize> = chain.iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+            for ends in pts.windows(2) {
+                sk.add_curve(CurveKind::Line { a: ends[0], b: ends[1] }, None).unwrap();
+            }
+        }
+        sk
+    }
+
+    /// Checks that `sk` has the regions of `want`, each its area (to a millionth) and how many
+    /// pieces bound it, in order of area, and that every boundary is closed.
+    fn check_regions(what: &str, sk: &Sketch, want: &[(f64, usize)]) {
+        let mut found = find_profiles(sk);
+        found.sort_by(|a, b| a.area.total_cmp(&b.area));
+        let got: Vec<(f64, usize)> = found.iter().map(|p| (p.area, p.region.outer.segs.len())).collect();
+        assert_eq!(got.len(), want.len(), "{what}: {got:?}, wanted {want:?}");
+        for (p, (g, w)) in found.iter().zip(got.iter().zip(want)) {
+            assert!((g.0 - w.0).abs() < 1e-6 * w.0 && g.1 == w.1, "{what}: {got:?}, wanted {want:?}");
+            assert!(p.region.outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-9), "{what}: open: {:?}", p.region.outer.segs);
+        }
+    }
+
+    /// The control points of the same curve, one degree higher.
+    fn raised(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        let n = points.len();
+        (0..=n)
+            .map(|i| {
+                let (w, before, here) = (i as f64 / n as f64, points[i.saturating_sub(1)], points[i.min(n - 1)]);
+                (w * before.0 + (1.0 - w) * here.0, w * before.1 + (1.0 - w) * here.1)
+            })
+            .collect()
+    }
+
+    /// #41751: a spline that crosses itself, closed by a line, bounds two regions, whichever way
+    /// it is drawn and at any degree of its one span: the loop above the crossing, one piece of the
+    /// curve, and the region between the crossing and the line. The loop came back as its 339
+    /// chords and the other region was lost. The areas are the integrals of the curve between its
+    /// two passes of the crossing (at t = 0.0774 and 0.9226, and at 0.0962 and 0.9038).
+    #[test]
+    fn a_spline_that_crosses_itself_bounds_both_regions() {
+        for (points, low, loop_area) in [
+            ([(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)], 122.208_966_312_221, 362.208_966_312_221),
+            ([(0.0, 0.0), (90.0, 50.0), (-50.0, 50.0), (40.0, 0.0)], 245.008_460_749_197, 395.008_460_749_197),
+        ] {
+            let closing = vec![points[3], points[0]];
+            let mut spline = points.to_vec();
+            for degree in 3..=5 {
+                for turned in [false, true] {
+                    let sk = with_double_points(std::slice::from_ref(&spline), std::slice::from_ref(&closing));
+                    check_regions(&format!("degree {degree}, turned {turned}"), &sk, &[(low, 3), (loop_area, 1)]);
+                    spline.reverse();
+                }
+                spline = raised(&spline);
+            }
+        }
+    }
+
+    /// Two more curves of one span that pass a point more than once (#41751). A quartic that passes
+    /// the origin three times, closed by a line: x = 40 (t^3 - 0.49 t), y = 80 (t^4 - 0.49 t^2) for t
+    /// from -1 to 1, with a lobe on either side of t = 0. And a figure of eight closed on itself:
+    /// x = 200 t (t^2 - 0.36) (t^2 - 1), y = -40 t^2, which crosses itself at t = 0.6 and -0.6 and
+    /// starts and ends at (0, -40). The areas are half the integrals of x dy - y dx.
+    #[test]
+    fn a_spline_passing_a_point_three_times_or_closed_as_an_eight_bounds_every_region() {
+        let third = 280.0 / 3.0;
+        let triple = vec![(-20.4, 40.8), (29.8, -80.0), (0.0, third - 4.0 / 15.0), (-29.8, -80.0), (20.4, 40.8)];
+        let line = vec![(20.4, 40.8), (-20.4, 40.8)];
+        let lobe = 10.039_381_333_333;
+        check_regions("three times", &with_double_points(&[triple], &[line]), &[(lobe, 1), (lobe, 1), (898.290_761_142_857, 3)]);
+        let eight = vec![(0.0, -40.0), (102.4, -8.0), (-268.8, 8.0), (268.8, 8.0), (-102.4, -8.0), (0.0, -40.0)];
+        check_regions("an eight", &with_double_points(&[eight], &[]), &[(280.587_702_857_143, 1), (573.159_131_428_571, 2)]);
+    }
+
+    /// A closed spline of one span is one piece whichever way round it is drawn: drawn clockwise it
+    /// came back as its 141 chords, the walk round it starting next to where the curve closes, not
+    /// there (#41751). The area is the curve's integral, 18.
+    #[test]
+    fn a_closed_spline_of_one_span_is_one_piece_either_way_round() {
+        let mut points = vec![(0.0, 0.0), (5.0, -8.0), (15.0, 0.0), (0.0, 0.0)];
+        for way in ["as drawn", "turned"] {
+            check_regions(way, &with_double_points(std::slice::from_ref(&points), &[]), &[(18.0, 1)]);
+            points.reverse();
+        }
+    }
+
+    /// A line across the loop of a spline that crosses itself, away from the crossing, leaves the
+    /// region under the crossing as it is and halves the loop into two that add up to it (#41751).
+    #[test]
+    fn a_line_across_the_loop_of_a_self_crossing_spline_splits_only_the_loop() {
+        let spline = vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)];
+        let sk = with_double_points(&[spline], &[vec![(30.0, 0.0), (0.0, 0.0)], vec![(-10.0, 20.0), (40.0, 20.0)]]);
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        let [low, a, b] = areas[..] else { panic!("{areas:?}") };
+        assert!((low - 122.208_966_312_221).abs() < 1e-6 && (a + b - 362.208_966_312_221).abs() < 1e-6, "{areas:?}");
+    }
+
+    /// What meets a spline at the point where it crosses itself: nothing but the curve's own samples,
+    /// one of which lies there on each pass, a line, and an ellipse (#41751).
+    #[test]
+    fn a_self_crossing_spline_bounds_its_regions_with_a_sample_or_another_curve_at_the_crossing() {
+        // x = 0.99 * 320 (s^3 - s / 16), y = 0.99 * 80 (1/4 - s^2) with s = t - 1/2 crosses itself at
+        // t = 1/4 and 3/4, both among its 348 even steps.
+        let (across, up) = (0.99 * 130.0 / 3.0, 0.99 * 80.0 / 3.0);
+        let points = [(-29.7, 0.0), (across, up), (-across, up), (29.7, 0.0)];
+        let [p0, p1, p2, p3] = points.map(|(x, y)| Vec2::new(x, y));
+        let samples = Seg2::Cubic { p0, p1, p2, p3 }.polyline(SAMPLE_TOL).len() - 1;
+        assert_eq!(samples % 4, 0, "no sample at the crossing");
+        let sk = with_double_points(&[points.to_vec()], &[vec![points[3], points[0]]]);
+        check_regions("on a sample", &sk, &[(0.9801 * 40.0 / 3.0, 1), (0.9801 * 1160.0 / 3.0, 3)]);
+
+        let spline = vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)];
+        let closing = vec![(30.0, 0.0), (0.0, 0.0)];
+        // The curve is its own mirror image in x = 15, which the crossing lies on.
+        let halves = with_double_points(std::slice::from_ref(&spline), &[closing.clone(), vec![(15.0, -10.0), (15.0, 40.0)]]);
+        let (low, high) = (61.104_483_156_111, 181.104_483_156_111);
+        check_regions("a line", &halves, &[(low, 3), (low, 3), (high, 2), (high, 2)]);
+
+        // An ellipse with half axes 6 and 2 whose left end is the crossing: it cuts a sliver off
+        // either region, and the rest of it lies in neither.
+        let mut sk = with_double_points(&[spline], &[closing]);
+        let height = 60.0 / 7.0;
+        let [c, m] = [21.0, 27.0].map(|x| sk.add_point(Vec2::new(x, height), None).unwrap());
+        sk.add_curve(CurveKind::Ellipse { c, m, r: 2.0 }, None).unwrap();
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        let want = [0.692_147_014, 0.783_968_587, 36.222_996_242, 121.424_997_725, 361.516_819_298];
+        assert!(areas.len() == want.len() && areas.iter().zip(want).all(|(a, w)| (a - w).abs() < 1e-5), "an ellipse: {areas:?}, wanted {want:?}");
+    }
+
+    /// The parameters given with a free-form segment's samples are where they lie on it, also
+    /// where ends of other curves on it split it, on a conic too.
+    #[test]
+    fn the_samples_of_a_segment_come_with_their_parameters() {
+        let p = Vec2::new;
+        let cubic = Seg2::Cubic { p0: p(0.0, 0.0), p1: p(80.0, 40.0), p2: p(-50.0, 40.0), p3: p(30.0, 0.0) };
+        let conic = Seg2::Conic { a: p(0.0, 0.0), apex: p(10.0, 20.0), b: p(20.0, 0.0), w: 0.7 };
+        for seg in [cubic, conic, cubic.reversed()] {
+            for on in [vec![], vec![0.4], vec![0.3, 0.55, 0.8]] {
+                let mut ends: Vec<Vec2> = on.iter().map(|t| seg.point_at(*t)).collect();
+                ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+                let (points, at) = polyline_through(&seg, &ends, NODE_TOL);
+                assert_eq!(points.len(), at.len());
+                assert_eq!((at.first(), at.last()), (Some(&0.0), Some(&1.0)));
+                assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+                for (q, t) in points.iter().zip(&at) {
+                    assert!(seg.point_at(*t).dist(*q) < 1e-7, "{on:?}: {t} is {:?}, not {q:?}", seg.point_at(*t));
+                }
+            }
+        }
     }
 
     fn text_into(sk: &mut Sketch, text: &str, at: Vec2, height: f64) {
