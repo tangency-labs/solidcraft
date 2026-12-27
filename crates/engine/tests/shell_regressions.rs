@@ -1021,6 +1021,26 @@ fn a_shell_grown_outward_keeps_the_wall_beside_an_opening_in_an_inside_corner() 
     }
 }
 
+/// #42475, three of bherbruck's blocks with a narrower one on top, open at the flat beside it, with their
+/// volumes by hand: the hollow pushed out through the flat took the foot of the upper block's wall.
+#[test]
+fn a_shell_grown_outward_keeps_the_foot_of_the_wall_beside_an_open_flat() {
+    let cases = [
+        ([84.274, 77.138, 17.961], [84.274, 42.426, 23.187], [0.0, 15.428], [42.137, 67.496], 1.581, 38_402.733),
+        ([37.773, 30.786, 13.063], [37.773, 16.933, 9.008], [0.0, 6.157], [18.8865, 26.938], 2.417, 13_770.996),
+        ([98.831, 82.5, 29.634], [49.416, 82.5, 33.052], [19.766, 0.0], [84.0065, 41.25], 5.566, 215_287.081),
+    ];
+    for ([l, w, h], [l2, w2, h2], [x, y], [px, py], t, want) in cases {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": l, "width": w, "height": h}));
+        run(&mut s, "solid.box", json!({"corner": [x, y, h], "length": l2, "width": w2, "height": h2, "operation": "join"}));
+        run(&mut s, "solid.shell", json!({"faces": [[px, py, h]], "thickness": t, "direction": "outside"}));
+        sound(&s);
+        let got = volume(&s);
+        assert!((got - want).abs() < 0.001, "{l} x {w} x {h}: volume {got}, want {want}");
+    }
+}
+
 /// #42475, a turned step: a cylinder of radius 10 on one of radius 20, each 10 mm high, open at the
 /// upper one's side. The hollow used to be pushed out through that side and took the wall on the
 /// flat all round it, 785 mm³. The upper cylinder's top comes out as a loose disc, as its side is
