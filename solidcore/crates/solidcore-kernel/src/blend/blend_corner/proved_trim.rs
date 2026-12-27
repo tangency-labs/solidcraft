@@ -167,8 +167,8 @@ pub fn lifted_trim(
 /// its end, cut finer until its distance from the edge is proved within `tol`
 /// ([`proved_trim_gap`]). A straight `line` between the ends of the edge can lie on it and
 /// still pass its points at other parameters. The face is cut where it was: only the pace
-/// changes. `None` where the nearest point is not found (the surface does not move along
-/// `line` there) or the distance is not proved at [`MOST`] intervals.
+/// changes. `None` where the line has no pace of the edge ([`pace_along`]) or the distance is
+/// not proved at [`MOST`] intervals.
 ///
 /// # Errors
 ///
@@ -180,26 +180,80 @@ pub fn paced_trim(
     curve: &Curve,
     tol: f64,
 ) -> Result<Option<Curve>> {
-    let own = line.natural_interval();
     proved_through_feet(k, surface, curve, tol, |params| {
-        let count = params.len().saturating_sub(1);
-        let mut feet = Vec::new();
-        let mut at = own.min();
-        for (ii, &t) in params.iter().enumerate() {
-            at = if ii == 0 {
-                own.min()
-            } else if ii == count {
-                own.max()
-            } else {
-                match nearest_along(k, surface, line, curve.evaluate_point(k, t)?, at)? {
-                    Some(at) => at,
-                    None => return Ok(None),
-                }
-            };
-            feet.push(line.evaluate_point(k, at)?);
-        }
-        Ok(Some(feet))
+        let Some(pace) = pace_along(k, surface, line, curve, params)? else {
+            return Ok(None);
+        };
+        let feet: Result<Vec<Point3>> = pace
+            .into_iter()
+            .map(|at| line.evaluate_point(k, at))
+            .collect();
+        feet.map(Some)
     })
+}
+
+/// The pace of the edge `curve` along `line`, a curve in the parameters of `surface` between
+/// the edge's ends: at each of the edge's parameters `params`, which increase from its start
+/// to its end, the parameter of the line whose point on the surface is nearest the edge's
+/// ([`nearest_along`]). It runs from the line's start to its end.
+///
+/// The nearest points are followed twice, on from the line's start and back from its end,
+/// each found from the one before. Where the edge covers the line once, both find the same
+/// points, and every step goes on along the line. `None` where they do not: a step does not
+/// go on, or by no more than the two are parted at either side of it. A line that runs on past
+/// the edge's end and comes back to it, or turns back on its way, has a part nearest no point
+/// of the edge; the two stop on either side of it, and a trim through either would stand still
+/// or run the part left out in one step. No tolerance tells that from a pace: a tiny edge has
+/// the whole of such a line within it. `None` too where a nearest point is not found.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn pace_along(
+    k: &Kernel,
+    surface: &Surface,
+    line: &Curve,
+    curve: &Curve,
+    params: &[f64],
+) -> Result<Option<Vec<f64>>> {
+    let own = line.natural_interval();
+    let within = params
+        .iter()
+        .take(params.len().saturating_sub(1))
+        .skip(1)
+        .map(|&t| curve.evaluate_point(k, t))
+        .collect::<Result<Vec<Point3>>>()?;
+    let follow = |points: &mut dyn Iterator<Item = &Point3>, from: f64| {
+        let mut feet = vec![from];
+        let mut at = from;
+        for &point in points {
+            match nearest_along(k, surface, line, point, at)? {
+                Some(foot) => at = foot,
+                None => return Ok(None),
+            }
+            feet.push(at);
+        }
+        Ok::<_, SolidError>(Some(feet))
+    };
+    let Some(mut on) = follow(&mut within.iter(), own.min())? else {
+        return Ok(None);
+    };
+    let Some(mut back) = follow(&mut within.iter().rev(), own.max())? else {
+        return Ok(None);
+    };
+    on.push(own.max());
+    back.push(own.min());
+    // the furthest both have come, and how far they were parted there
+    let (mut reached, mut parted) = (f64::NEG_INFINITY, 0.0_f64);
+    for (&a, &b) in on.iter().zip(back.iter().rev()) {
+        let (near, far) = (a.min(b), a.max(b));
+        let gap = far - near;
+        if near - reached <= gap.max(parted) {
+            return Ok(None);
+        }
+        (reached, parted) = (far, gap);
+    }
+    Ok(Some(on))
 }
 
 /// The parameter of `line`, a curve in the parameters of `surface`, whose point on the
@@ -604,5 +658,42 @@ mod tests {
         assert!(paced_trim(&k, &trough(), &on_trough, &across(1e-3), tol)
             .unwrap()
             .is_none());
+    }
+
+    /// Lines along `v = 1/2` of the trough that share the ends of their edge and cover part
+    /// of it more than once: one that runs on past the edge's end to `u = 2/3` and comes back
+    /// to it at 1/2, the same run the other way (it sets out behind the edge's start), and one
+    /// that turns back on its way, at `u = 0.62` and again at 0.38. Each lies within 1/4 of its
+    /// edge, and the trim that stands still where the nearest points do is proved within
+    /// that. It is no pace of the edge, and is not taken.
+    #[test]
+    fn a_line_that_covers_part_of_its_edge_twice_has_no_pace() {
+        let k = Kernel::default();
+        let along = |us: &[f64]| {
+            let points: Vec<[f64; 3]> = us.iter().map(|&u| [u, 0.5, 0.0]).collect();
+            Curve::from(spline(&points, 2))
+        };
+        // S(a + (b - a) t, 1/2), whose height has the Bezier points a^2 / 2, a b / 2, b^2 / 2
+        let edge = |a: f64, b: f64| {
+            Curve::from(spline(
+                &[
+                    [a, 0.5, a * a / 2.0],
+                    [(a + b) / 2.0, 0.5, a * b / 2.0],
+                    [b, 0.5, b * b / 2.0],
+                ],
+                3,
+            ))
+        };
+        for (line, edge) in [
+            // 2 s - 1.5 s^2: 2/3 at s = 2/3
+            (along(&[0.0, 1.0, 0.5]), edge(0.0, 0.5)),
+            (along(&[0.5, 1.0, 0.0]), edge(0.5, 0.0)),
+            // 4.8 s - 11.4 s^2 + 7.6 s^3: 0.62 at s = 0.30, 0.38 at s = 0.70
+            (along(&[0.0, 1.6, -0.6, 1.0]), edge(0.0, 1.0)),
+        ] {
+            assert!(paced_trim(&k, &trough(), &line, &edge, 0.25)
+                .unwrap()
+                .is_none());
+        }
     }
 }
