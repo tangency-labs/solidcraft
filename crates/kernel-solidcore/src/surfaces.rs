@@ -2610,7 +2610,8 @@ fn mitred_walls(body: &Body, thickness: f64, walls: &Body) -> Result<Option<Body
     Ok(crate::validation::would_keep("SMLib thicken", &whole, &[body])?.then_some(whole))
 }
 
-/// A sheet continues across an edge shared by two faces. Stitch can put several sheets in
+/// A sheet continues across an edge shared by two faces, but for one a plate runs on past
+/// ([`sheets_run_on`]). Stitch can put several sheets in
 /// one shell at a shared vertex. Thickening them together can turn one wall inside out, so
 /// thicken each sheet on its own and unite the walls where they overlap.
 fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool) -> Result<Body> {
