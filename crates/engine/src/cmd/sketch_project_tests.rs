@@ -9934,6 +9934,43 @@ fn features_on_a_refined_projection_saved_by_0_72_0_still_build() {
     builds(&other, REFINED, "`Lower` edited, saved, opened, then refined");
 }
 
+/// `refined-projection-3d-line-0.74.0.sc`, saved by the 0.74.0 release: an arch projected into
+/// `Lower`, which also has a 3D line up from (0, 0, 30). The arch then got a point more and its end
+/// moved to (80, 30), so that release has the projection as `s2` with the end `p7`, where the saved
+/// `Lower` has `s1` and `p3`. A loft made after that names `s2`. A 3D dimension from the line to a
+/// point of the projection takes those ids, with `Lower` open or not: the distances and the area of
+/// the loft are the release's.
+#[test]
+fn a_3d_dimension_to_a_refined_projection_saved_by_0_74_0_takes_the_ids_it_is_shown_with() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/refined-projection-3d-line-0.74.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.settle_recheck(true), Vec::<String>::new());
+    has_areas(&opened, &[2141.473827], "opened");
+    let lower = opened.doc.features.iter().find(|f| f.name == "Lower").unwrap().id;
+    let far = 8200.0_f64.sqrt();
+    let near = 1800.0_f64.sqrt();
+    for (to, distance) in [("s2.end", far), ("p7", far), ("s2.start", near), ("p1", near)] {
+        for open in [false, true] {
+            let what = format!("{to}, open {open}");
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+            assert!(s.doc.sketch(lower).unwrap().curve_index("s2").is_none(), "{what}: `Lower` is stored with `s1`");
+            if open {
+                run(&mut s, "sketch.edit", json!({"sketch": "Lower"}));
+            }
+            let r = run(&mut s, "sketch.dimension", json!({"sketch": "Lower", "entities": ["w1.start", to]}));
+            assert!((r["measured"].as_f64().unwrap() - distance).abs() < 1e-5, "{what}: {r}");
+            if open {
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            has_areas(&s, &[2141.473827], &what);
+            let now = &s.model.state().sketch(lower).unwrap().sketch;
+            assert_eq!(now.wire_constraints.len(), 1, "{what}");
+            assert!(now.curve_index("s2").is_some(), "{what}");
+        }
+    }
+}
+
 /// The S curve `y = x - x³/900` from (-30, 0) to (30, 0), 0 to 20 higher.
 fn on_s(x: f64, up: f64) -> cad_values::Vec2 {
     cad_values::Vec2::new(x, x - x * x * x / 900.0 + up)
