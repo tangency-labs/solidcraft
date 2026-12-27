@@ -687,102 +687,18 @@ impl SurfaceSheet {
     /// center line into several stretches, all within the same zone. A cut that takes
     /// the entire zone leaves no box.
     pub fn bend_zone_bounds(&self) -> Vec<Aabb2> {
+        // Use the same grid and exact queries as the flat. Reading its boundaries
+        // keeps even the holes carried past the booleans in `join_pieces` out of
+        // the boolean's size cap.
+        let clip = cad_geom::profile::RegionClip { close: CLOSE, on_grid: ON_GRID, crossings, contains: region_holds };
         let mut boxes = Vec::with_capacity(self.bends.len());
         for bend in &self.bends {
-            // Match the grid of the laid-out pieces. Read only the two boundaries:
-            // reconstructing their intersection as regions would put even the holes
-            // carried past the booleans in `join_pieces` under the boolean's size cap.
-            let zone = on_grid(&bend.zone);
-            let reach = zone.bounds();
-            let mut bounds = Aabb2::EMPTY;
-            for region in &self.regions {
-                let outer = region.outer.segs.iter().fold(Aabb2::EMPTY, |b, s| b.union(&s.bounds()));
-                if !reach.overlaps(&outer) {
-                    continue;
-                }
-                // Either boundary can supply an extreme. Once the cut edges have
-                // accounted for the entire possible box, even a perforated sheet's
-                // holes need no further reading.
-                let possible = reach.intersection(&outer);
-                for lp in region.loops() {
-                    if bounds.contains(possible.min) && bounds.contains(possible.max) {
-                        break;
-                    }
-                    for s in &lp.segs {
-                        include_inside(&mut bounds, s, &zone, reach);
-                    }
-                }
-                for s in &zone.outer.segs {
-                    include_inside(&mut bounds, s, region, outer);
-                }
-            }
+            let bounds = clip.bounds(&on_grid(&bend.zone), &self.regions);
             if !bounds.is_empty() {
                 boxes.push(bounds);
             }
         }
         boxes
-    }
-}
-
-/// Include the parts of a flat or zone edge bounding material common to both.
-/// Between consecutive crossings the whole open interval is on the same side.
-/// An isolated touch supplies no interval, and hence no point to the box.
-fn include_inside(bounds: &mut Aabb2, s: &Seg2, other: &Region2, other_box: Aabb2) {
-    let reach = s.bounds();
-    let possible = reach.intersection(&other_box);
-    if reach.min == reach.max || possible.is_empty() || (bounds.contains(possible.min) && bounds.contains(possible.max)) {
-        return;
-    }
-    let near = reach.inflated(CLOSE);
-    let mut edges = Vec::new();
-    let mut cuts = vec![0.0, 1.0];
-    for e in other.loops().flat_map(|l| &l.segs).filter(|e| near.meets(&e.bounds())) {
-        if s == e {
-            *bounds = bounds.union(&reach);
-            return;
-        }
-        if *s == e.reversed() {
-            return;
-        }
-        edges.push(e);
-        // Take each pair separately: crossings coalesces points shared by adjacent
-        // edges, and parallel edges have no isolated crossing. Split at the ends of
-        // a shared stretch as well, even where just one boundary has a vertex.
-        cuts.extend(crossings(std::slice::from_ref(s), std::slice::from_ref(e)).into_iter().map(|c| c.1));
-        for p in [e.start(), e.end()] {
-            let t = s.closest_param(p);
-            if s.point_at(t).dist(p) <= CLOSE {
-                cuts.push(t);
-            }
-        }
-    }
-    cuts.sort_by(f64::total_cmp);
-    cuts.dedup();
-    for pair in cuts.windows(2) {
-        let &[a, b] = pair else { continue };
-        let (start, mid, end) = (s.point_at(a), s.point_at(a.midpoint(b)), s.point_at(b));
-        if start.dist(end) <= ON_GRID && start.dist(mid) <= ON_GRID {
-            continue;
-        }
-        // Measure to the crossings themselves, including any turns between them.
-        // Making a separate piece would move splits very close to either end.
-        let span = s.bounds_between(a, b);
-        if bounds.contains(span.min) && bounds.contains(span.max) {
-            continue;
-        }
-        // Shown loops run with material on the left (also around holes). Where
-        // they coincide, opposite travel means contact only. A ray cast right
-        // on such an edge would pick an arbitrary side.
-        let shared = edges.iter().find_map(|e| {
-            if e.distance_to(mid) > ON_GRID {
-                return None;
-            }
-            let (u, v) = (e.closest_param(start), e.closest_param(end));
-            (u != v && e.point_at(u).dist(start) <= CLOSE && e.point_at(v).dist(end) <= CLOSE).then_some(u < v)
-        });
-        if shared.unwrap_or_else(|| region_holds(other, mid)) {
-            *bounds = bounds.union(&span);
-        }
     }
 }
 

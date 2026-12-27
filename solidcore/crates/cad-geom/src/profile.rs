@@ -397,6 +397,134 @@ pub(crate) fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
         .min(to(d, a, b))
 }
 
+/// The edge index and parameter on each side of a crossing, and its point.
+type Crossing = (usize, f64, usize, f64, Vec2);
+
+/// Measure the overlap of planar profiles using the caller's exact boundary
+/// queries, without constructing the intersection loops.
+pub struct RegionClip {
+    /// How far apart two ends may be and still close a loop.
+    pub close: f64,
+    /// The grid spacing for coincident edges and vanishing intervals.
+    pub on_grid: f64,
+    /// Each crossing's edge index and parameter on each path, then its point.
+    /// Parameters are in `0..=1` on the original segments.
+    pub crossings: fn(&[Seg2], &[Seg2]) -> Vec<Crossing>,
+    /// Whether a point is inside the outline and outside all holes.
+    pub contains: fn(&Region2, Vec2) -> bool,
+}
+
+impl RegionClip {
+    /// One box around the material common to the hole-free `clip` and any of
+    /// `regions`, or [`Aabb2::EMPTY`] for no overlap or mere contact. Each loop
+    /// must run with material to its left, including the holes.
+    pub fn bounds(&self, clip: &Region2, regions: &[Region2]) -> Aabb2 {
+        let reach = clip.bounds();
+        let mut bounds = Aabb2::EMPTY;
+        for region in regions {
+            let outer = region
+                .outer
+                .segs
+                .iter()
+                .fold(Aabb2::EMPTY, |b, s| b.union(&s.bounds()));
+            if !reach.overlaps(&outer) {
+                continue;
+            }
+            // Either boundary can supply an extreme. Once the box covers the
+            // entire possible overlap, skip the remaining holes.
+            let possible = reach.intersection(&outer);
+            for lp in region.loops() {
+                if bounds.contains(possible.min) && bounds.contains(possible.max) {
+                    break;
+                }
+                for s in &lp.segs {
+                    self.include_inside(&mut bounds, s, clip, reach);
+                }
+            }
+            for s in &clip.outer.segs {
+                self.include_inside(&mut bounds, s, region, outer);
+            }
+        }
+        bounds
+    }
+
+    /// Include the parts of an edge bounding material common to both.
+    /// Between consecutive crossings the whole open interval is on the same side.
+    /// An isolated touch supplies no interval, and hence no point to the box.
+    fn include_inside(&self, bounds: &mut Aabb2, s: &Seg2, other: &Region2, other_box: Aabb2) {
+        let reach = s.bounds();
+        let possible = reach.intersection(&other_box);
+        if reach.min == reach.max
+            || possible.is_empty()
+            || (bounds.contains(possible.min) && bounds.contains(possible.max))
+        {
+            return;
+        }
+        let near = reach.inflated(self.close);
+        let mut edges = Vec::new();
+        let mut cuts = vec![0.0, 1.0];
+        for e in other
+            .loops()
+            .flat_map(|l| &l.segs)
+            .filter(|e| near.meets(&e.bounds()))
+        {
+            if s == e {
+                *bounds = bounds.union(&reach);
+                return;
+            }
+            if *s == e.reversed() {
+                return;
+            }
+            edges.push(e);
+            // Query one pair at a time so crossings shared by adjacent edges
+            // stay distinct. Parallel edges have no isolated crossing. Also
+            // split at a shared stretch's ends if only one side has a vertex.
+            cuts.extend(
+                (self.crossings)(std::slice::from_ref(s), std::slice::from_ref(e))
+                    .into_iter()
+                    .map(|c| c.1),
+            );
+            for p in [e.start(), e.end()] {
+                let t = s.closest_param(p);
+                if s.point_at(t).dist(p) <= self.close {
+                    cuts.push(t);
+                }
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            let &[a, b] = pair else { continue };
+            let (start, mid, end) = (s.point_at(a), s.point_at(a.midpoint(b)), s.point_at(b));
+            if start.dist(end) <= self.on_grid && start.dist(mid) <= self.on_grid {
+                continue;
+            }
+            // Measure to the crossings themselves, including any turns between them.
+            // Making a separate piece would move splits very close to either end.
+            let span = s.bounds_between(a, b);
+            if bounds.contains(span.min) && bounds.contains(span.max) {
+                continue;
+            }
+            // Loops run with material on the left (also around holes). Where
+            // they coincide, opposite travel means contact only. A ray cast right
+            // on such an edge would pick an arbitrary side.
+            let shared = edges.iter().find_map(|e| {
+                if e.distance_to(mid) > self.on_grid {
+                    return None;
+                }
+                let (u, v) = (e.closest_param(start), e.closest_param(end));
+                (u != v
+                    && e.point_at(u).dist(start) <= self.close
+                    && e.point_at(v).dist(end) <= self.close)
+                    .then_some(u < v)
+            });
+            if shared.unwrap_or_else(|| (self.contains)(other, mid)) {
+                *bounds = bounds.union(&span);
+            }
+        }
+    }
+}
+
 /// The geometry of a profile segment ([`Seg2`]): evaluation, derivatives, lengths, splits and
 /// closest points.
 pub trait Seg2Geom {
@@ -2778,6 +2906,117 @@ mod tests {
             holes: vec![],
         };
         assert!(empty.bounds().is_empty());
+    }
+
+    // For straight boundaries the line intersection and polygon ray test are exact.
+    const POLYGON_CLIP: RegionClip = RegionClip {
+        close: 1e-7,
+        on_grid: 1e-9,
+        crossings: |a, b| {
+            let ([s], [e]) = (a, b) else {
+                panic!("expected one edge pair")
+            };
+            crate::plate_layout::lines_meet(
+                s.start(),
+                s.end() - s.start(),
+                e.start(),
+                e.end() - e.start(),
+            )
+            .filter(|&p| s.bounds().contains(p) && e.bounds().contains(p))
+            .map(|p| (0, s.closest_param(p), 0, e.closest_param(p), p))
+            .into_iter()
+            .collect()
+        },
+        contains: Region2::contains,
+    };
+
+    #[test]
+    fn clipped_bounds_span_separate_pieces_but_exclude_a_point_touch() {
+        let v = Vec2::new;
+        let clip = solid(square(0.0, 0.0, 10.0));
+        // The triangle lies beyond x - y = 10, except at the square's corner.
+        let touch = solid(Loop2::polygon(&[v(10.0, 0.0), v(9.0, -2.0), v(12.0, 1.0)]));
+        assert!(
+            POLYGON_CLIP
+                .bounds(&clip, std::slice::from_ref(&touch))
+                .is_empty()
+        );
+        // The two remaining squares cross the left and top sides respectively.
+        let pieces = [
+            solid(square(-2.0, 1.0, 4.0)),
+            touch,
+            solid(square(5.0, 8.0, 4.0)),
+        ];
+        assert_eq!(
+            POLYGON_CLIP.bounds(&clip, &pieces),
+            Aabb2 {
+                min: v(0.0, 1.0),
+                max: v(9.0, 10.0)
+            }
+        );
+    }
+
+    #[test]
+    fn clipped_bounds_keep_shared_material_and_exclude_hole_edges() {
+        let clip = solid(square(0.0, 0.0, 4.0));
+        let bounds = |r: &Region2| POLYGON_CLIP.bounds(&clip, std::slice::from_ref(r));
+        assert_eq!(bounds(&clip), clip.bounds());
+        let mut material = solid(square(-2.0, -2.0, 10.0));
+        assert_eq!(bounds(&material), clip.bounds());
+        // The hole runs along half of each horizontal edge, leaving only x = 0..2.
+        material.holes.push(square(2.0, 0.0, 4.0).reversed());
+        assert_eq!(
+            bounds(&material),
+            Aabb2 {
+                min: Vec2::ZERO,
+                max: Vec2::new(2.0, 4.0)
+            }
+        );
+        material.holes = vec![clip.outer.reversed()];
+        assert!(bounds(&material).is_empty());
+    }
+
+    #[test]
+    fn clipped_bounds_include_arc_turns_and_stop_at_short_crossings() {
+        // Clip the upper semicircle against straight sides. Supply its crossings
+        // from the circle and line, independently of how the spans are measured.
+        let clip = RegionClip {
+            crossings: |a, b| {
+                let ([s], [e]) = (a, b) else {
+                    panic!("expected one edge pair")
+                };
+                let Seg2::Arc { center, radius, .. } = *s else {
+                    panic!("expected an arc")
+                };
+                let d = (e.end() - e.start()).normalized().unwrap();
+                crate::sketch::line_meets_circle(e.start(), d, center, radius)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&p| p.y >= 0.0 && e.bounds().contains(p))
+                    .map(|p| (0, s.closest_param(p), 0, e.closest_param(p), p))
+                    .collect()
+            },
+            ..POLYGON_CLIP
+        };
+        let bounds = |radius, region: Region2| {
+            let arc = Seg2::Arc {
+                center: Vec2::ZERO,
+                radius,
+                start: 0.0,
+                sweep: PI,
+            };
+            let mut b = Aabb2::EMPTY;
+            clip.include_inside(&mut b, &arc, &region, region.bounds());
+            b
+        };
+        // The chord at y = 4 runs from -3 to 3. The arc reaches y = 5 between them.
+        let cap = bounds(5.0, solid(square(-6.0, 4.0, 12.0)));
+        assert!(cap.min.dist(Vec2::new(-3.0, 4.0)) < 1e-12, "{cap:?}");
+        assert!(cap.max.dist(Vec2::new(3.0, 5.0)) < 1e-12, "{cap:?}");
+        // asin(2e-9) / π is less than MIN_SPLIT. The span ends at the crossing.
+        let tip = bounds(1000.0, solid(square(995.0, 2e-6 - 6.0, 6.0)));
+        assert!(tip.min.dist(Vec2::new(1000.0, 0.0)) < 1e-12, "{tip:?}");
+        assert!(tip.max.dist(Vec2::new(1000.0, 2e-6)) < 1e-12, "{tip:?}");
     }
 
     #[test]
