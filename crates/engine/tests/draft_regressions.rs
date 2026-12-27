@@ -431,3 +431,62 @@ fn draft_builds_when_a_boss_touches_the_side_wall() {
     run(&mut s, "solid.draft", json!({"body": "A", "angle": 4.5746782, "faces": faces, "neutral": neutral}));
     check_touching_draft(&s, 5621.7611256063265 + 14.0 * 0.042108855318);
 }
+
+/// The tilted top has height (y - 40 + r)/2 above the plate. Its low point
+/// touches the foot, and its mean height over the disk is the centre height.
+fn draft_round_boss_to_foot(r: f64, neutral_y: f64, ribs: usize) {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 23.52, "body_name": "P"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [50, 40, 11.76], "radius": r, "height": 31.133, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]}),
+    );
+    let mut want = 100.0 * 80.0 * 23.52 + std::f64::consts::PI * r * r * (19.373 - (neutral_y - 40.0) / 2.0);
+    for x in [25, 50].into_iter().take(ribs) {
+        run(&mut s, "solid.box", json!({"corner": [x, 41, 23.52], "length": 25, "width": 2, "height": 2, "operation": "join", "targets": ["P"]}));
+        // Both ribs stay below the top. Subtract the overlap with the half disk
+        // by integrating sqrt(r² - u²) from u = 1 to 3, where u = y - 40.
+        let under = |u: f64| (u * (r * r - u * u).sqrt() + r * r * cad_geom::det::asin(u / r)) / 2.0;
+        want += 2.0 * (25.0 * 2.0 - (under(3.0) - under(1.0)));
+    }
+    let neutral = json!({"origin": [50, neutral_y, 23.52], "normal": [0, 1, 0]});
+    run(&mut s, "solid.draft", json!({"body": "P", "angle": "-atan(0.5)", "faces": [[50.09168, 40.18336, 42.893]], "neutral": neutral}));
+    check_touching_draft(&s, want);
+}
+
+#[test]
+fn draft_round_boss_touches_foot() {
+    draft_round_boss_to_foot(9.168, 69.578, 0);
+    draft_round_boss_to_foot(10.168, 68.578, 0);
+}
+
+#[test]
+fn draft_round_boss_touches_foot_with_one_rib() {
+    draft_round_boss_to_foot(9.168, 69.578, 1);
+}
+
+#[test]
+fn draft_round_boss_touches_foot_with_two_ribs() {
+    draft_round_boss_to_foot(9.168, 69.578, 2);
+}
+
+#[test]
+fn draft_round_boss_crossing_foot_with_split_lines_is_refused() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 23.52, "body_name": "P"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [50, 40, 11.76], "radius": 9.168, "height": 31.1329, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]}),
+    );
+    for x in [49.943, 50.057] {
+        run(&mut s, "solid.split_face", json!({"body": "P", "faces": [[99, 1, 23.52]], "plane": {"origin": [x, 40, 23.52], "normal": [1, 0, 0]}}));
+    }
+    let neutral = json!({"origin": [50, 69.578, 23.52], "normal": [0, 1, 0]});
+    let err = s
+        .execute("solid.draft", &json!({"body": "P", "angle": "-atan(0.5)", "faces": [[50.09168, 40.18336, 42.8929]], "neutral": neutral}))
+        .expect_err("split-face self-crossing draft must be refused");
+    let msg = err.to_string().to_lowercase();
+    assert!(msg.contains("crosses itself"), "expected self-crossing refusal, got {msg}");
+}

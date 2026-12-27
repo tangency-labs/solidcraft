@@ -51,6 +51,7 @@ use crate::intersect::curve_class::p3::curve_runs_along;
 use crate::kernel::Kernel;
 use crate::math::{Vec3, EFF_ZERO, EFF_ZERO_SQ};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
+use crate::topology::brep::validation::crossing::{shallow_crossing, TrimBranch};
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3 as eu3;
@@ -1013,7 +1014,10 @@ fn loop_contacts(k: &Kernel, b: &mut Brep, f: FaceId, kind: Contact) -> Result<u
                     ) else {
                         continue;
                     };
-                    if rays_alternate(first, second) {
+                    let crosses = shallow_crossing(k, first, second, tol)?.unwrap_or_else(|| {
+                        rays_alternate(first.map(|r| r.tangent), second.map(|r| r.tangent))
+                    });
+                    if crosses {
                         count = count.saturating_add(1);
                         continue 'loops;
                     }
@@ -1027,19 +1031,15 @@ fn loop_contacts(k: &Kernel, b: &mut Brep, f: FaceId, kind: Contact) -> Result<u
 /// The two directions away from this visit to a contact in UV. At an interior
 /// knot the one-sided tangents can differ. At a vertex follow the adjacent use in the
 /// loop, so a second visit to the same vertex has its own pair of directions.
-fn departure_rays(
+fn departure_rays<'a>(
     k: &Kernel,
-    b: &Brep,
+    b: &'a Brep,
     eu: crate::topology::EdgeuseId,
-    trim: &UvTrim,
+    trim: &'a UvTrim,
     t: f64,
     tol: f64,
-) -> Result<Option<[Vec3; 2]>> {
+) -> Result<Option<[TrimBranch<'a>; 2]>> {
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-    let tangent = |curve: &Curve, at: f64, from_left: bool| -> Result<Option<Vec3>> {
-        let eval = curve.evaluate(k, at, 1, from_left, false)?;
-        Ok(eval.get(1).and_then(|v| v.unitize().ok()))
-    };
     let point = trim.curve.evaluate_point(k, t)?;
     let (lo, hi) = (trim.interval.min(), trim.interval.max());
     let at_lo = point.distance(trim.curve.evaluate_point(k, lo)?) <= tol;
@@ -1066,11 +1066,9 @@ fn departure_rays(
                 }
             }
         }
-        // The spline evaluator names the end of the span at t: Side::Right
-        // (false) ends there, Side::Left (true) starts there.
-        return Ok(tangent(&trim.curve, at, false)?
-            .zip(tangent(&trim.curve, at, true)?)
-            .map(|(incoming, outgoing)| [-incoming, outgoing]));
+        return Ok(TrimBranch::new(k, &trim.curve, at, false)?
+            .zip(TrimBranch::new(k, &trim.curve, at, true)?)
+            .map(|(incoming, outgoing)| [incoming, outgoing]));
     }
     let at_start = at_lo == (eu1::orientation(b, eu)? == OrientType::Same);
     let neighbor = if at_start {
@@ -1085,10 +1083,10 @@ fn departure_rays(
         return Ok(None);
     };
     let other_lo = at_start != (eu1::orientation(b, other)? == OrientType::Same);
-    let away = |c: &Curve, low: bool| -> Result<Option<Vec3>> {
+    let away = |c: &'a Curve, low: bool| {
         let span = c.natural_interval();
         let end = if low { span.min() } else { span.max() };
-        Ok(tangent(c, end, !low)?.map(|v| if low { v } else { -v }))
+        TrimBranch::new(k, c, end, low)
     };
     Ok(away(&trim.curve, at_lo)?
         .zip(away(curve, other_lo)?)
@@ -1185,7 +1183,8 @@ mod tests {
             for t in [u, next_down(u), next_up(u)] {
                 let rays = departure_rays(&k, &body, eu, &trim, t, 1e-5)
                     .unwrap()
-                    .unwrap();
+                    .unwrap()
+                    .map(|r| r.tangent);
                 assert!(rays[0].distance((c - knot).unitize().unwrap()) < 1e-12);
                 assert!(rays[1].distance((d - knot).unitize().unwrap()) < 1e-12);
                 assert_eq!(rays_alternate([-axis, axis], rays), y < 0.0);

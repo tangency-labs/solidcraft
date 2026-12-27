@@ -61,6 +61,145 @@ pub(super) fn min_crossing_sin() -> f64 {
     crate::math::det::sin(MIN_CROSSING_ANGLE_DEG.to_radians())
 }
 
+/// One half of a UV trim leaving a loop contact. The two halves of a visit
+/// can belong to different edge uses at a vertex.
+#[derive(Clone, Copy)]
+pub(in crate::topology) struct TrimBranch<'a> {
+    curve: &'a crate::curve::curve::Curve,
+    at: f64,
+    forward: bool,
+    pub(in crate::topology) tangent: Vec3,
+}
+
+impl<'a> TrimBranch<'a> {
+    pub(in crate::topology) fn new(
+        k: &Kernel,
+        curve: &'a crate::curve::curve::Curve,
+        at: f64,
+        forward: bool,
+    ) -> Result<Option<Self>> {
+        // Side::Left (true) starts the span here, Side::Right ends it.
+        let eval = curve.evaluate(k, at, 1, forward, false)?;
+        Ok(eval.get(1).and_then(|v| v.unitize().ok()).map(|v| Self {
+            curve,
+            at,
+            forward,
+            tangent: if forward { v } else { -v },
+        }))
+    }
+}
+
+/// At a shallow contact a small error along the curves can make even a
+/// double root look transverse. Compare the actual trims on each side.
+/// Return None for corners and transverse contacts, where the one-sided
+/// tangent rays already give the cyclic order.
+pub(in crate::topology) fn shallow_crossing(
+    k: &Kernel,
+    [a, b]: [TrimBranch<'_>; 2],
+    [mut c, mut d]: [TrimBranch<'_>; 2],
+    tol: f64,
+) -> Result<Option<bool>> {
+    let smooth = |u: Vec3, v: Vec3| (u + v).length() <= crate::math::EFF_ZERO_SQRT;
+    if !smooth(a.tangent, b.tangent)
+        || !smooth(c.tangent, d.tangent)
+        || a.tangent.cross(c.tangent).z.abs() > min_crossing_sin()
+    {
+        return Ok(None);
+    }
+    if a.tangent.dot(c.tangent) < 0.0 {
+        std::mem::swap(&mut c, &mut d);
+    }
+    // Both comparisons look outwards. The reference direction reverses
+    // between them, so equal nonzero signs mean the trims exchanged sides.
+    // If either side cannot separate before ending, leave the decision to
+    // the one-sided tangent test.
+    let (Some(left), Some(right)) = (departure_side(k, a, c, tol)?, departure_side(k, b, d, tol)?)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(left == right))
+}
+
+/// Take equal chord lengths, independent of parameter speed. Use the first
+/// separation outside the intersection tolerance on this side. If a branch
+/// ends before the next step, test once more at the nearer end before
+/// giving up.
+fn departure_side(
+    k: &Kernel,
+    a: TrimBranch<'_>,
+    b: TrimBranch<'_>,
+    tol: f64,
+) -> Result<Option<bool>> {
+    use crate::curve::curve::p2::euclidian_step_off;
+    let p = a.curve.evaluate_point(k, a.at)?;
+    let q = b.curve.evaluate_point(k, b.at)?;
+    let step = |branch: TrimBranch<'_>, r: f64| -> Result<Option<Point3>> {
+        let span = branch.curve.natural_interval();
+        let found = euclidian_step_off(
+            k,
+            branch.curve,
+            &span,
+            branch.at,
+            branch.forward,
+            r,
+            crate::math::EFF_ZERO_SQRT,
+        )?;
+        if !found.converged {
+            return Ok(None);
+        }
+        Ok(Some(branch.curve.evaluate_point(k, found.end_param)?))
+    };
+    let end_point = |branch: TrimBranch<'_>| -> Result<Point3> {
+        let span = branch.curve.natural_interval();
+        let end_t = if branch.forward {
+            span.max()
+        } else {
+            span.min()
+        };
+        branch.curve.evaluate_point(k, end_t)
+    };
+    let judge = |x: Point3, y: Point3| -> Option<Option<bool>> {
+        let axis = (x - p) + (y - q);
+        if axis.dot(a.tangent) <= 0.0 || axis.dot(b.tangent) <= 0.0 {
+            return None;
+        }
+        let side = axis.cross(y - x).z;
+        if side.abs() > tol * axis.length() {
+            return Some(Some(side > 0.0));
+        }
+        Some(None)
+    };
+    let mut prev_radius = 0.0;
+    let mut radius = 2.0 * tol.max(crate::math::EFF_ZERO);
+    // Cover up to 2^32 tolerance lengths, with bounded work for overlaps.
+    for _ in 0..32 {
+        let (Some(x), Some(y)) = (step(a, radius)?, step(b, radius)?) else {
+            let ea = end_point(a)?;
+            let eb = end_point(b)?;
+            let (da, db) = (ea.distance(p), eb.distance(q));
+            let near = da.min(db);
+            if near > prev_radius && near < radius {
+                let x = if da <= db { Some(ea) } else { step(a, near)? };
+                let y = if db <= da { Some(eb) } else { step(b, near)? };
+                if let (Some(x), Some(y)) = (x, y) {
+                    if let Some(Some(side)) = judge(x, y) {
+                        return Ok(Some(side));
+                    }
+                }
+            }
+            break;
+        };
+        match judge(x, y) {
+            None => break,
+            Some(Some(side)) => return Ok(Some(side)),
+            Some(None) => {}
+        }
+        prev_radius = radius;
+        radius *= 2.0;
+    }
+    Ok(None)
+}
+
 /// A crossing found: an edge that runs through the inside of a face.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Crossing {
@@ -590,6 +729,114 @@ mod tests {
     use crate::kernel::Kernel;
     use crate::math::Vec3;
     use crate::primitive::api_primitives::create_box;
+
+    /// On y = x², a hit reported at x = 0.0001 misses the axis by only
+    /// 1e-8 but reads exactly the same slope as the crossing line y = 0.0002x.
+    #[test]
+    fn shallow_crossing_distinguishes_a_smooth_touch_from_a_side_change() {
+        use super::{shallow_crossing, TrimBranch};
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurveForm;
+        use crate::primitive::api_curves::{create_canonical_curve, CanonicalCurveParams};
+
+        let k = Kernel::default();
+        let graph = |a, b, c| {
+            Curve::from(
+                create_canonical_curve(&CanonicalCurveParams {
+                    points: &[
+                        Vec3::new(-1.0, a, 0.0),
+                        Vec3::new(0.0, b, 0.0),
+                        Vec3::new(1.0, c, 0.0),
+                    ],
+                    knots: &[-1.0, 1.0],
+                    knot_multiplicities: &[3, 3],
+                    weights: None,
+                    degree: 2,
+                    form: BSplineCurveForm::Unspecified,
+                })
+                .unwrap(),
+            )
+        };
+        let axis = graph(0.0, 0.0, 0.0);
+        let kiss = graph(1.0, -1.0, 1.0);
+        let line = graph(-0.0002, 0.0, 0.0002);
+        let check = |curve: &Curve, at, tol, crosses| {
+            let visit = |curve| {
+                [false, true]
+                    .map(|forward| TrimBranch::new(&k, curve, at, forward).unwrap().unwrap())
+            };
+            let a = visit(&axis);
+            let [c, d] = visit(curve);
+            for b in [[c, d], [d, c]] {
+                assert_eq!(shallow_crossing(&k, a, b, tol).unwrap(), Some(crosses));
+            }
+        };
+        for at in [-0.0001, 0.0, 0.0001] {
+            check(&kiss, at, 1e-6, false);
+            check(&line, at, 1e-6, true);
+        }
+        // Even an angle below the tangent comparison threshold can cross.
+        check(&graph(-5e-7, 0.0, 5e-7), 0.0, 1e-8, true);
+    }
+
+    /// A crossing branch that ends just past separation still reports a crossing,
+    /// and one too short to separate returns None instead of overruling the tangent test.
+    #[test]
+    fn shallow_crossing_does_not_clear_short_branches_that_end_early() {
+        use super::{shallow_crossing, TrimBranch};
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::create_line_segment;
+
+        fn visit<'a>(k: &Kernel, curve: &'a Curve, at: f64) -> [TrimBranch<'a>; 2] {
+            [false, true].map(|forward| TrimBranch::new(k, curve, at, forward).unwrap().unwrap())
+        }
+
+        let k = Kernel::default();
+        let line = |x0, y0, x1, y1| {
+            Curve::from(
+                create_line_segment(Vec3::new(x0, y0, 0.0), Vec3::new(x1, y1, 0.0)).unwrap(),
+            )
+        };
+        let axis = line(-1.0, 0.0, 1.0, 0.0);
+        // Slope 1e-4 at tol = 1e-6 needs ~0.01 chord to exceed tol; 0.015 falls
+        // between doubling steps (0.008192 and 0.016384), so the endpoint check decides.
+        let ends_past = line(-1.0, -1e-4, 0.015, 1.5e-6);
+        let a = visit(&k, &axis, 0.5);
+        let b = visit(&k, &ends_past, 1.0 / 1.015);
+        assert_eq!(shallow_crossing(&k, a, b, 1e-6).unwrap(), Some(true));
+
+        // A very short segment spanning the crossing cannot separate past tol before ending;
+        // returning None lets the tangent test keep reporting the crossing.
+        let short_span = line(-0.005, -5e-7, 0.005, 5e-7);
+        let c = visit(&k, &short_span, 0.5);
+        assert_eq!(shallow_crossing(&k, a, c, 1e-6).unwrap(), None);
+    }
+
+    /// Opposite edges of the bow tie cross inside both trims, including
+    /// when the two diagonals are almost parallel.
+    #[test]
+    fn a_bow_tie_has_one_self_crossing_loop_even_at_a_shallow_angle() {
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+        use crate::topology::face::assert_tests::self_crossing_loop_count;
+
+        let mut k = Kernel::default();
+        for h in [4.0, 0.001] {
+            // Unequal lobes give the planar face constructor a nonzero area normal.
+            let points = [(0., 0.), (10., h), (10., 0.), (0., 0.5 * h), (0., 0.)];
+            let curves: Vec<_> = points
+                .windows(2)
+                .map(|pair| {
+                    let point = |(x, y)| Vec3::new(x, y, 0.);
+                    Curve::from(create_line_segment(point(pair[0]), point(pair[1])).unwrap())
+                })
+                .collect();
+            let mut body = create_planar_faces(&mut k, &curves).unwrap();
+            let face = body.faces().ids().next().unwrap();
+            assert_eq!(self_crossing_loop_count(&k, &mut body, face).unwrap(), 1);
+        }
+    }
 
     /// A face quadratic in U and linear in V with an interior V knot at 0.5, its 3 x 3 net flat
     /// at z = 0 but for the middle point at z = 2, reaches z = 1 at (0.5, 0.5) (the quadratic
