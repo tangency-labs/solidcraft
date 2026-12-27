@@ -1952,8 +1952,8 @@ mod tests {
             for reversed in [false, true] {
                 for speed in [0.5, 2.0] {
                     let mut app = app();
-                    app.preferences.nav = "solidworks".into();
-                    app.preferences.free_orbit = true;
+                    app.preferences.navigation.nav = "solidworks".into();
+                    app.preferences.navigation.free_orbit = true;
                     app.preferences.space_mouse_reverse[3] = reversed;
                     app.preferences.space_mouse_axis_speed[3] = speed;
                     app.cam = initial;
@@ -2050,8 +2050,8 @@ mod tests {
     fn reverse_zoom_setting_flips_the_wheel_and_leaves_the_cap() {
         let wheel_zooms_in = |reverse: bool| {
             let mut h = crate::scenario::Harness::new();
-            h.app.preferences.zoom_reverse = reverse;
-            h.app.preferences.smooth_wheel_zoom = false;
+            h.app.preferences.navigation.zoom_reverse = reverse;
+            h.app.preferences.navigation.smooth_wheel_zoom = false;
             h.call("ui.move", serde_json::json!({"x":800,"y":500}));
             let before = h.app.cam.half_height();
             h.call("ui.scroll", serde_json::json!({"x":800,"y":500,"delta":120}));
@@ -2063,7 +2063,7 @@ mod tests {
         // invert switch for that axis on or off.
         let cap_distance = |wheel_reversed: bool, cap_inverted: bool| {
             let mut app = app();
-            app.preferences.zoom_reverse = wheel_reversed;
+            app.preferences.navigation.zoom_reverse = wheel_reversed;
             app.preferences.space_mouse_reverse[1] = cap_inverted;
             let ctx = window(true);
             app.space_mouse.device = Some("hid 046d:c62b".into());
@@ -2437,7 +2437,7 @@ mod tests {
 
         let mut app = app();
         app.space_mouse.device = Some(device.into());
-        app.preferences.radial_context_menu = false;
+        app.preferences.navigation.radial_context_menu = false;
         app.preferences.space_mouse_buttons.insert(
             device.into(),
             [(1, ButtonJob::View("fit".into())), (2, ButtonJob::View("home".into())), (3, ButtonJob::Key(ButtonKey::Shift))].into(),
@@ -2898,10 +2898,10 @@ mod tests {
     fn a_device_app_asks_for_standard_views_as_a_3d_mouse_key_does() {
         let ctx = window(true);
         let mut app = self::app();
-        app.preferences.look_at_anim = false;
+        app.preferences.navigation.look_at_anim = false;
         assert!(device_app_views(&mut app, &ctx, &["top".to_string()]));
         let mut key = self::app();
-        key.preferences.look_at_anim = false;
+        key.preferences.navigation.look_at_anim = false;
         run_button_job(&mut key, &ButtonJob::View("top".into()), egui::Modifiers::NONE, &mut egui::RawInput::default());
         let target = |app: &SolveApp| app.cam_anim.map_or(app.cam, |a| a.to);
         assert_eq!(target(&app), target(&key), "the same view as the key's");

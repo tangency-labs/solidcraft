@@ -58,7 +58,6 @@ pub use helix::{loft_sections_to_point, loft_to_point, loft_to_point_tangent, lo
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
 pub use offset_backend::transform_face;
-pub use offset_backend::{KeptRounds, kept_rounds_scope};
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
 pub use ops::boolean;
@@ -94,6 +93,7 @@ mod distance;
 mod draft_corners;
 mod eval_geometry;
 pub mod exact;
+mod extend_crossing;
 mod face_debug;
 mod face_flux;
 #[cfg(test)]
@@ -258,6 +258,7 @@ mod step_in;
 mod step_out;
 mod stitch_split;
 mod surface_extend;
+mod surface_extend_beside;
 mod surface_kind;
 mod surface_offset;
 mod surface_replace;
@@ -305,6 +306,7 @@ pub use blend::blend_edges;
 pub use blend::blend_edges_along;
 pub use blend::blend_too_large;
 pub use blend::built_fit_note;
+pub use blend::chamfer_angle_builds;
 pub use blend::chamfer_max;
 pub use blend::chamfer_max_why;
 pub use blend::chamfer_sides_max_why;
@@ -338,6 +340,7 @@ pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
 pub use blend_variable::fillet_chord;
 pub use blend_variable::fillet_chord_removing;
+pub use blend_variable::fillet_hold_line;
 pub use blend_variable::fillet_tapered;
 pub use blend_variable::fillet_variable;
 pub use blend_variable::fillet_variable_points;
@@ -390,6 +393,7 @@ pub use boundary_network::MAX_TANGENT_STRENGTH;
 pub use boundary_network::MIN_TANGENT_STRENGTH;
 pub use boundary_network::boundary_join;
 pub use boundary_network::boundary_surface;
+pub use boundary_network::boundary_surface_noted;
 pub use bridge::Frame;
 pub use bridge::blend_between;
 pub use bridge::bridge;
@@ -411,6 +415,7 @@ pub use build::offset_loop;
 pub use build::path_nearest;
 pub use build::path_plane_normal;
 pub use build::path_polyline;
+pub use build::path_polyline_at_planes;
 pub use build::planar_face_record;
 pub use build::plane_gap;
 pub use build::plane_raised;
@@ -460,7 +465,9 @@ pub use distance::interiors_disjoint;
 pub use distance::overlap_witness;
 pub use distance::penetration_at;
 pub use distance::point_closest;
+pub use distance::point_farthest;
 pub use distance::segment_closest;
+pub use distance::solid_gap_at;
 pub use dome::dome;
 pub use draft_corners::CornerFill;
 pub use draft_corners::CornerOption;
@@ -535,11 +542,12 @@ pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
 pub use loft_centerline::loft_sheet_along_centerline;
+pub use loft_rails::loft_rails_meet;
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
 };
-pub use matchsurf::match_surface;
+pub use matchsurf::match_surface_with_warning;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
 pub use measure::MassMeasure;
@@ -610,6 +618,7 @@ pub use point_path::piece_points;
 pub use point_path::piece_spans;
 pub use point_path::point_path_outline;
 pub use point_path::point_path_points;
+pub use point_path::point_path_points_at_planes;
 pub use point_path::project_onto_face;
 pub use point_path::project_onto_face_with_turns;
 pub use point_path::project_past_face;
@@ -630,7 +639,7 @@ pub use prism::offset_planar_regions;
 pub use prism::subtract_planar_openings;
 pub use prism::{
     BoundaryLoop, InputBoundary, RegionWithHistory, parallel_faces, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
-    plane_section_regions, region_place, region_reach_lower, regions_overlap, section_measure,
+    plane_section_regions, plane_section_regions_within, region_place, region_reach_lower, regions_overlap, section_measure,
 };
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
@@ -701,6 +710,7 @@ pub use solidcraft_smlib::trace as smlib_trace;
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::write_kernel_profiles;
 
+pub use extend_crossing::extension_crossings;
 pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
 pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
@@ -817,6 +827,7 @@ pub use surface_extend::TANGENT_FOLLOWS_THE_SURFACE;
 pub use surface_extend::extend_surface;
 pub use surface_extend::extend_surface_growing_target;
 pub use surface_extend::extend_surface_noted;
+pub use surface_extend_beside::side_parted;
 pub use surface_kind::AxialPiece;
 pub use surface_kind::AxisSpread;
 pub use surface_kind::CommonAxis;
@@ -868,6 +879,7 @@ pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
 pub use surface_trim::extrude_to_next;
 pub use surface_trim::mutual_trim;
+pub use surface_trim::mutual_trim_noted;
 pub use surface_trim::split_sheet_where_it_cuts;
 pub use surface_trim::stop_at_bodies;
 pub use surface_trim::trim;
@@ -953,6 +965,7 @@ pub use topo::cylinder_start_at;
 pub use topo::material_in_ring;
 pub use topo::merged_topology;
 pub use topo::running_on_vertices;
+pub use topo::seam_face_pairs;
 pub use topo::seam_flags;
 pub use topo::whole_edge;
 pub use tspline::fitted_nurbs_region_sheet;

@@ -69,6 +69,7 @@ mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
 pub mod crash_ui;
+pub(crate) mod cut_face;
 pub mod deferred;
 pub mod delete;
 pub mod design_notes_window;
@@ -249,6 +250,8 @@ mod prompt_cards_tests;
 mod scale_tests;
 #[cfg(test)]
 mod surface_errors_tests;
+#[cfg(test)]
+mod surface_fullness_tests;
 #[cfg(test)]
 mod timeline_dependents_tests;
 #[cfg(test)]
@@ -448,6 +451,7 @@ pub mod save_job;
 mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
+pub(crate) mod section_look_at;
 pub mod select_other;
 pub mod selection;
 pub(crate) mod selection_mode;
@@ -1172,6 +1176,8 @@ pub struct SolveApp {
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
     pub(crate) last_fillet_radius: String,
+    /// Font and height of the last text the Text tool placed this session, for the next one.
+    pub(crate) last_text: Option<sketch_text::LastText>,
     /// The Flange window's last Profile Sketch choice for a new edge flange, read once from
     /// egui's persisted memory (where it is kept across sessions) when the window first draws.
     pub(crate) flange_profile_sketch: Option<bool>,
@@ -1262,6 +1268,8 @@ pub struct SolveApp {
     pub(crate) dim_waiting: Vec<dim_view::Waiting>,
     /// Links being broken off the window thread, or waiting their turn ([`break_links`], #37964).
     pub(crate) breaking_links: Vec<break_links::BreakLinks>,
+    /// A part drag's release computing off the window thread ([`joint_drag::Released`]).
+    pub(crate) released: Option<joint_drag::Released>,
     /// Commands asked for while a tab showed its saved model during a rebuild, each with that
     /// tab: they run, in order, once the rebuilt design is in it ([`file_load::run_after_rebuild`]).
     pub(crate) rebuild_queue: Vec<(u64, String, Value)>,
@@ -1341,6 +1349,8 @@ pub struct SolveApp {
     /// same number of frames however slowly they run.
     pub status_clock_ms: Option<f64>,
     pub quit_requested: bool,
+    /// The host is closing the app, asked or not ([`SolveApp::force_close`]).
+    close_forced: bool,
     /// How long quitting has waited for queued view memories (`view_memory::quit_may_proceed`).
     quit_wait: std::cell::Cell<view_memory::QuitWait>,
     /// Autosave into the recovery folder (the desktop app turns it on).
@@ -1368,6 +1378,8 @@ pub struct SolveApp {
     pub recovery_discard_all: bool,
     /// The selection's measurement in the view's corner (#7000).
     pub(crate) quick_measure: quick_measure::QuickMeasure,
+    /// Finding a section's cut faces for the picks and the highlight (#6620).
+    pub(crate) cut_faces: cut_face::Finder,
     /// An STL or OBJ file waiting for the unit its coordinates are in (`mesh_units`).
     pub mesh_units: Option<mesh_units::Ask>,
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
@@ -1623,6 +1635,19 @@ impl Drop for SolveApp {
 }
 
 impl SolveApp {
+    /// Tells the threads drawing the Home pictures to stop, without waiting for them: for a host about
+    /// to start the app again, which may end this process at once. Only the mark of a recent design cut off
+    /// by it is waited for, shortly: left behind, it would keep the design from being built at the next start.
+    /// [`Self::finish_gpu_work`] or dropping the app then waits for the threads.
+    ///
+    /// `within` is how long it waits for the mark. A host that closes calls this first with no wait at all, before
+    /// anything a build needs is shut down: a design that finds no renderer then would be marked as having no
+    /// picture.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop_home_pictures(&self, within: std::time::Duration) {
+        home::stop_pictures_within(&self.home, within);
+    }
+
     /// For a host that ends the process without dropping the app: waits for the GPU work
     /// dropping it waits for, the Home pictures and the plan evaluation's compile. Either one cut
     /// off can crash the graphics driver.
@@ -1768,6 +1793,7 @@ impl SolveApp {
             snaps: Default::default(),
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
+            last_text: None,
             flange_profile_sketch: None,
             params: None,
             design_properties: None,
@@ -1813,6 +1839,7 @@ impl SolveApp {
             deferred_queue: Vec::new(),
             dim_waiting: Vec::new(),
             breaking_links: Vec::new(),
+            released: None,
             rebuild_queue: Vec::new(),
             start_after_roll: None,
             command_tab_before_start: None,
@@ -1846,6 +1873,7 @@ impl SolveApp {
             status_sticky_at: None,
             status_clock_ms: None,
             quit_requested: false,
+            close_forced: false,
             quit_wait: std::cell::Cell::new(view_memory::QuitWait::default()),
             autosave: None,
             locks: None,
@@ -1858,6 +1886,7 @@ impl SolveApp {
             reopen_guard_dir: None,
             recovery_discard_all: false,
             quick_measure: Default::default(),
+            cut_faces: Default::default(),
             mesh_units: None,
             revision_dialog: None,
             import_options: None,
@@ -2525,6 +2554,10 @@ impl SolveApp {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
         let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
+        // A save or a close takes the design with the part where a release still computing puts it.
+        if id.starts_with("file.") || matches!(id, "doc.open" | "document.close") {
+            joint_drag::land(self);
+        }
         crate::sketch_view::sync(self)?;
         self.sketch_view_named = params.get("view").is_some_and(|view| !view.is_null());
         let finished_sketch = crate::sketch_view::prepare_edit(self, id, &params)?;
@@ -2574,6 +2607,10 @@ impl SolveApp {
             };
             if let Some(command) = prototype_command {
                 let result = self.session.execute(command, &params).map_err(|e| e.to_string());
+                if result.is_ok() {
+                    // It told of the edit now taken back or redone, as with the panel's buttons.
+                    self.status = None;
+                }
                 return self.command_completed(command, result);
             }
         }
@@ -2835,6 +2872,9 @@ impl SolveApp {
             {
                 self.set_status(note, false);
             }
+            if matches!(id, "form.prototype.weld" | "form.prototype.unweld" | "form.prototype.tool.apply") && v["symmetry_off"] == true {
+                self.set_status(tr!(self, "forms.symmetry.turned_off").to_owned(), false);
+            }
             // A sketch id can be reused after undo or deletion. Its predecessor's view
             // must never become the starting camera of the newly created sketch.
             if id == "sketch.create"
@@ -2929,10 +2969,26 @@ impl SolveApp {
                 }
                 // A linked design that couldn't be read keeps its bodies without history, the joints
                 // a flexible occurrence had go, and the kept parts move on their own: say each, so
-                // every one is in Messages and the last is on the status line (#34020).
+                // every one is in Messages and the last is on the status line (#34020). Its notices,
+                // such as a configuration table that stays in the linked file (#36025), come first,
+                // so a warning keeps the line; they name files and rows, shown as they are.
                 "component.break_link" => {
+                    for n in v.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_localized_status(n.to_string(), false);
+                    }
                     for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(w.to_string(), false);
+                    }
+                }
+                // Saved items an edit or a delete took away are not selected: say how many.
+                "named_selection.apply" => {
+                    if let (Some(name), Some(skipped)) = (v.get("selection").and_then(Value::as_str), v.get("skipped").and_then(Value::as_u64))
+                        && skipped > 0
+                    {
+                        use i18n::LocaleNames as _;
+                        let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        let status = tr!(language, "ui.named_selection_skipped", name = &language.given_name(name), count = &skipped.to_string());
+                        self.set_localized_status(status, false);
                     }
                 }
                 // What a paste left out (a body transfer) or left attached outside the copy: the
@@ -3423,6 +3479,7 @@ impl SolveApp {
                     dim_view::cancel();
                     self.bom = None;
                     design_properties::close_object(self);
+                    documents::close_design_windows(self);
                     timeline::stop_playback(self);
                     self.menu.props = None;
                     sketch_attachment_ui::clear(self);
@@ -3954,24 +4011,7 @@ impl SolveApp {
         }
         if id == "view.normal_to" {
             if self.run(id, json!({"camera": self.cam})).is_ok() {
-                if let (Some(mut camera), Some(layout), Ok(usable)) = (self.session.camera, self.viewport.layout.as_ref(), shell::host_usable(self)) {
-                    // Match the established follow-view up-axis semantics before
-                    // calculating the exact full-domain projection offset.
-                    if !render_workspace::active(self) {
-                        camera.up = self.cam.up;
-                    }
-                    let bounds = viewport::selection_bounds(self);
-                    let centred = if render_workspace::active(self) {
-                        render_workspace::centre_host_product_camera(self, camera, bounds.as_ref(), layout, &usable)
-                    } else {
-                        viewport_layout::centre_host_camera(camera, bounds.as_ref(), layout, &usable, self.view_fov())
-                    };
-                    if let Some(centred) = centred {
-                        self.session.camera = Some(centred);
-                    }
-                }
-                self.follow_view_request(true);
-                self.home.open = false;
+                self.show_normal_view(viewport::selection_bounds(self));
             }
             return;
         }
@@ -4084,6 +4124,11 @@ impl SolveApp {
                 | "browser.collapse_all"
         ) {
             let _ = self.run(id, json!({}));
+            return;
+        }
+        // They act on the selected features and folders, and the ribbon keeps its tab.
+        if matches!(id, "timeline.group" | "timeline.move_to_group") {
+            timeline_folders::start(self, id, opener);
             return;
         }
         // A display choice opens its choices, as the navigation bar's menus do: run with no
@@ -4210,7 +4255,7 @@ impl SolveApp {
         let moving_placements = id == "solid.move"
             && !self.session.selection.is_empty()
             && self.session.selection.iter().all(|sel| matches!(sel, solidcraft_engine::Sel::Occurrence { .. }));
-        if !moving_placements && browser::needs_capture(self, id) && !(id == "sketch.dimension" && self.session.active_sketch.is_some()) {
+        if !moving_placements && !(id == "sketch.dimension" && self.session.active_sketch.is_some()) && browser::asks_capture(self, id) {
             self.tree.capture_prompt = Some(id.to_string());
             return;
         }
@@ -5455,8 +5500,8 @@ impl SolveApp {
             return Vec::new();
         }
         let mut v = self.session.selection.clone();
-        if joint_handles::began_on(self).is_some() {
-            // While dragging a Move handle on the GPU motion table, sub-body highlights
+        if joint_handles::began_on(self).is_some() || joint_drag::released_on(self).is_some() {
+            // While dragging a Move handle on the GPU motion table, or while a release computes, sub-body highlights
             // (face/edge/vertex) would stay at the pre-drag pose and force a CPU world rebuild;
             // highlight their whole body instead so it moves with the GPU motion table.
             for item in &mut v {
@@ -5931,7 +5976,7 @@ impl SolveApp {
     /// Open a chosen file; one whose format has import options (a STEP file, a KiCad board) asks
     /// them first (`import_options`).
     pub fn open_chosen_file(&mut self, path: &str) {
-        self.open_path_async(path);
+        self.open_path_async(&whole_path(path));
     }
 
     /// Open the files the system hands over (at launch, from a second launch or a macOS open), each
@@ -5957,6 +6002,7 @@ impl SolveApp {
     /// whatever its name (`part.sc.bak`), so it opens read-only too.
     pub fn open_chosen_file_read_only(&mut self, path: &str) {
         use solidcraft_engine::io::formats::{ImportTarget, import_for_path};
+        let path = &whole_path(path);
         let import = import_for_path(path).and_then(|f| f.import.as_ref()).map(|i| i.target);
         let plugin = solidcraft_engine::cmd::runs_plugin_importer(&self.session, "doc.open", &json!({"path": path}));
         if !plugin && import.is_none_or(|target| target == ImportTarget::Design) {
@@ -6158,7 +6204,7 @@ impl SolveApp {
             || self.workshop.ask.is_some()
             || self.existing_drawing.is_some()
             || self.link_folders_prompt.iter().any(|p| p.session == self.session.uid)
-            || !self.recoverable.is_empty()
+            || !recovery_ui::offered(self).is_empty()
     }
 
     /// The design's own FRONT and TOP changed (#6455): the camera takes them and keeps the picture
@@ -6220,7 +6266,7 @@ impl SolveApp {
         let bounds = viewport::view_bounds(self);
         // Framed as the Home button frames: with the navigators' Fit on, that is their shared
         // zoom and centre, so a design opens the way Home shows it (#10091).
-        let shared = self.preferences.navigator_fit;
+        let shared = self.preferences.navigation.navigator_fit;
         self.pending_fit = Some((self.cam, bounds, false, shared));
         self.fit_waits = 0;
         self.cam = if shared { self.navigator_fitted(self.cam) } else { self.fitted(self.cam) };
@@ -6258,12 +6304,19 @@ impl SolveApp {
             if render_workspace::active(self) {
                 return render_workspace::fit_host_product_bounds(self, cam, bounds, layout, &usable);
             }
-            return viewport_layout::fit_host_bounds(cam, bounds, layout, &usable, self.view_fov(), f64::from(self.preferences.home_fit_size));
+            return viewport_layout::fit_host_bounds(
+                cam,
+                bounds,
+                layout,
+                &usable,
+                self.view_fov(),
+                f64::from(self.preferences.navigation.home_fit_size),
+            );
         }
         if render_workspace::active(self) {
             return viewport_layout::fit_product_bounds(cam, bounds, &render_workspace::picture_layout(self, layout));
         }
-        viewport_layout::fit_bounds_sized(cam, bounds, layout, self.view_fov(), f64::from(self.preferences.home_fit_size))
+        viewport_layout::fit_bounds_sized(cam, bounds, layout, self.view_fov(), f64::from(self.preferences.navigation.home_fit_size))
     }
 
     /// `cam` framing the whole model the navigators' way (#10091): looking at the middle of the
@@ -6399,13 +6452,13 @@ impl SolveApp {
             return;
         }
         // Preferences › Navigation: animated (at a chosen speed) or immediate.
-        if !self.preferences.look_at_anim {
+        if !self.preferences.navigation.look_at_anim {
             self.cam = to;
             self.cam_anim = None;
             return;
         }
         let mut anim = CameraAnim::new(self.cam, to, self.now);
-        let speed = f64::from(self.preferences.look_at_speed);
+        let speed = f64::from(self.preferences.navigation.look_at_speed);
         if speed.is_finite() && speed > 0.0 {
             anim.duration /= speed;
         }
@@ -6438,7 +6491,7 @@ impl SolveApp {
     /// navigators' Home, faces, corners, arrows and axes (`navigator_fitted`).
     pub fn animate_to_fitted(&mut self, to: Camera) {
         let Ok(bounds) = solidcraft_engine::view::bounds(&self.session) else { return };
-        let shared = self.preferences.navigator_fit;
+        let shared = self.preferences.navigation.navigator_fit;
         let framed = if shared { self.navigator_fitted(to) } else { self.fitted(to) };
         self.animate_to(framed);
         self.pending_fit = Some((to, bounds, true, shared));
@@ -6503,7 +6556,7 @@ impl SolveApp {
             to.set_view(StandardView::Iso);
         }
         if let Some(bounds) = preview_bounds {
-            let shared = home && self.preferences.navigator_fit;
+            let shared = home && self.preferences.navigation.navigator_fit;
             self.pending_fit = Some((to, bounds, true, shared));
             to = if shared {
                 self.navigator_fitted_bounds(to, &bounds).unwrap_or_else(|| self.fitted_bounds(to, &bounds))
@@ -6513,7 +6566,7 @@ impl SolveApp {
         } else if home {
             // With the navigators' Fit on, Home shares their zoom, so a face clicked after it
             // keeps the zoom (#10091).
-            let shared = self.preferences.navigator_fit;
+            let shared = self.preferences.navigation.navigator_fit;
             self.pending_fit = Some((to, viewport::view_bounds(self), true, shared));
             to = if shared { self.navigator_fitted(to) } else { self.fitted(to) };
         } else {
@@ -6541,6 +6594,28 @@ impl SolveApp {
         self.pending_fit = None;
         self.animate_to(to);
         self.pending_fit = Some((from, bounds, true, false));
+    }
+
+    /// Show the camera `view.normal_to` turned to, what it faces in the middle of the free view:
+    /// the box `bounds`, else the camera's target.
+    pub(crate) fn show_normal_view(&mut self, bounds: Option<solidcraft_engine::geom::Aabb3>) {
+        if let (Some(mut camera), Some(layout), Ok(usable)) = (self.session.camera, self.viewport.layout.as_ref(), shell::host_usable(self)) {
+            // Match the established follow-view up-axis semantics before
+            // calculating the exact full-domain projection offset.
+            if !render_workspace::active(self) {
+                camera.up = self.cam.up;
+            }
+            let centred = if render_workspace::active(self) {
+                render_workspace::centre_host_product_camera(self, camera, bounds.as_ref(), layout, &usable)
+            } else {
+                viewport_layout::centre_host_camera(camera, bounds.as_ref(), layout, &usable, self.view_fov())
+            };
+            if let Some(centred) = centred {
+                self.session.camera = Some(centred);
+            }
+        }
+        self.follow_view_request(true);
+        self.home.open = false;
     }
 
     /// Move the viewport to the camera a command asked for (`view.apply`): animated like a view
@@ -6628,7 +6703,7 @@ impl SolveApp {
         ui_kit::set_viewport_half_height(ctx, self.cam.half_height());
         // The orbit's wrap setting covers label drags too; a synthetic drag (control channel,
         // scripts) has no real cursor to move.
-        ui_kit::set_scrub_cursor_wrap(ctx, self.preferences.orbit_cursor_wrap && !self.synthetic_press);
+        ui_kit::set_scrub_cursor_wrap(ctx, self.preferences.navigation.orbit_cursor_wrap && !self.synthetic_press);
         // Tab or Shift+Tab into any text or number box selects its text, app-wide.
         ui_kit::install_keyboard_focus(ctx);
         // A setting the organization's policy sets keeps its value, whatever changed it.
@@ -7140,6 +7215,7 @@ impl SolveApp {
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         frame_watch::ui_begins(self);
+        recovery_ui::advance_offer(self, ui.ctx());
         // Each drawing asks for its rings again: a layout re-pass whose pointer moved to another
         // row asks for that row's face alone, not both ([`refused_part::next_frame`]).
         self.viewport.refused_ring_drawn = true;
@@ -7253,7 +7329,11 @@ impl SolveApp {
                 dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
-            // The quit waits for its answer, clean view or not.
+            // Quitting waits for an export, then for its answer, clean view or not. The operations
+            // panel is in the clean view too; the card is there for when it can't show the export.
+            if self.quit_waits_for_export() {
+                file_load::show(self, ui.ctx());
+            }
             update::at_quit::show(self, ui.ctx());
             return;
         }
@@ -7405,12 +7485,38 @@ impl SolveApp {
         }
     }
 
-    /// Whether the host can close: queued view preferences have reached disk, or quitting has
+    /// A close nobody chose: the system is stopping, or the graphics device is lost for good.
+    /// It doesn't wait for an export, since unsaved changes have to be kept while there is time,
+    /// nor for an answer about the background programs still at work (`update::at_quit`).
+    pub fn force_close(&mut self) {
+        self.quit_requested = true;
+        self.close_forced = true;
+        update::at_quit::system_quit(self);
+    }
+
+    /// Quitting the person chose waits for an export still to be written. A close the host forces
+    /// doesn't, also one that comes while a chosen quit is waiting.
+    pub(crate) fn quit_waits_for_export(&self) -> bool {
+        self.quit_requested && self.docs.quit_chosen && !self.close_forced && self.file_load.exporting(self.docs.current_tab())
+    }
+
+    /// Whether the host can close: an export the person's quit waits for is on disk (the window stays, with
+    /// its progress and Cancel); queued view preferences have reached disk, or quitting has
     /// waited `view_memory::QUIT_WAIT` (10 s) for them (another process may hold their file); and
     /// what quitting does about the other programs from this installation is decided
     /// (`update::at_quit`).
     pub fn ready_to_quit(&self) -> bool {
-        self.quit_requested && crate::view_memory::quit_may_proceed(&self.quit_wait) && update::at_quit::settled(self)
+        self.quit_requested
+            && !self.quit_waits_for_export()
+            && crate::view_memory::quit_may_proceed(&self.quit_wait)
+            && update::at_quit::settled(self)
+    }
+
+    /// The person chose to quit and has been asked about unsaved changes: until the window closes,
+    /// also in the frames after what it waits for ([`SolveApp::ready_to_quit`]), nothing may change
+    /// a design any more. The browser app has no window of its own to close.
+    pub(crate) fn quit_under_way(&self) -> bool {
+        !cfg!(target_arch = "wasm32") && self.quit_requested && self.docs.quit_chosen && !self.close_forced
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
@@ -7450,13 +7556,14 @@ impl SolveApp {
     fn control_waits(&self) -> bool {
         // A file loading (also when the person can go on working: an agent's open and the edit
         // after it go in that order), a ready file result waiting to land on the active tab, a
-        // save being written, an agent's design change computing, or the agent cursor acting one
-        // out: commands that change the design wait their turn (the window, inspection and
-        // screenshots still answer, #1989). `engine.script` runs directly, past `SolveApp::run`'s
+        // save being written, a quit under way, an agent's design change computing, or the agent
+        // cursor acting one out: commands that change the design wait their turn (the window,
+        // inspection and screenshots still answer, #1989). `engine.script` runs directly, past `SolveApp::run`'s
         // guard, so without the save here it changed the design the save was taken up for (#6003).
         self.file_load.holds_tab(self.docs.current_tab(), self.session.path.as_deref())
             || self.file_picker.is_some()
             || self.insert_design_options.is_some()
+            || self.quit_under_way()
             || self.saving.is_some()
             || self.control_job.is_some()
             || self.chat_jobs.job.is_some()
@@ -7746,6 +7853,11 @@ impl SolveApp {
                     continue;
                 }
             };
+            // A chosen quit has asked about unsaved changes: one made now would be lost, in any tab.
+            if self.quit_under_way() && control_job::lost_by_a_quit(&req) {
+                let _ = req.reply.send(control_job::closing());
+                continue;
+            }
             // Another tab's design is not the one being checked: its requests go there as usual,
             // also while requests wait held for the checks — except a close that switches the
             // active tab (`then_activate`), which must wait in order behind held requests so an
@@ -8107,6 +8219,17 @@ pub fn command_label(id: &str) -> &str {
     solidcraft_engine_app::find_command(id).map_or(id, |c| c.label)
 }
 
+/// `path` as a whole path. A file named on the command line may be relative to the folder
+/// SolidCraft was started in, while the tab's file is also kept for the recent list, the designs
+/// reopened at the next start and recovery, which are read from any folder.
+fn whole_path(path: &str) -> String {
+    let typed = std::path::Path::new(path);
+    if cfg!(target_arch = "wasm32") || !typed.is_relative() || path.contains("://") {
+        return path.to_string();
+    }
+    std::path::absolute(typed).ok().and_then(|p| p.into_os_string().into_string().ok()).unwrap_or_else(|| path.to_string())
+}
+
 /// Format a file path for user-facing notices and labels.
 ///
 /// Native OS paths are returned unchanged. Browser virtual-filesystem mount
@@ -8233,6 +8356,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "sketch.toggle_driven",
     "tab.view.move_to_window",
     "timeline.edit",
+    "timeline.move_to_group",
     "timeline.redefine",
     "view.ambient_occlusion",
     "view.angle_readout",
