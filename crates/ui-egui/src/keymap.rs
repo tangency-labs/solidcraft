@@ -1887,6 +1887,17 @@ mod tests {
         assert!(!crate::dialog_drag_undo::input_held_elsewhere(&a));
     }
 
+    /// Nor while the design waits for a file to open, as the main window's shortcuts then do
+    /// nothing (#34244 review).
+    #[test]
+    fn a_dialog_window_runs_no_key_while_the_design_waits_for_a_file() {
+        let mut a = app();
+        assert!(!a.file_load_holds() && !crate::dialog_drag_undo::input_held_elsewhere(&a));
+        a.preferences.file_operations_wait = true;
+        a.file_load.queue_for_test();
+        assert!(a.file_load_holds() && crate::dialog_drag_undo::input_held_elsewhere(&a));
+    }
+
     #[test]
     fn open_for_leaves_any_preferences_search_and_filters_to_the_command() {
         let mut a = app();

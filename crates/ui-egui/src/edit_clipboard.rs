@@ -887,10 +887,12 @@ pub fn menu_edit(app: &mut SolveApp, ctx: &egui::Context, raw: &mut egui::RawInp
         [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers })
     };
     let widget = ctx.egui_wants_keyboard_input();
+    // The window with the keyboard: a dialog in a window of its own has its fields there.
+    let window = raw.viewports.iter().find(|(_, v)| v.focused == Some(true)).map_or(raw.viewport_id, |(id, _)| *id);
     match edit {
-        MenuEdit::Cut => ctx.send_viewport_cmd_to(raw.viewport_id, egui::ViewportCommand::RequestCut),
-        MenuEdit::Copy => ctx.send_viewport_cmd_to(raw.viewport_id, egui::ViewportCommand::RequestCopy),
-        MenuEdit::Paste => ctx.send_viewport_cmd_to(raw.viewport_id, egui::ViewportCommand::RequestPaste),
+        MenuEdit::Cut => ctx.send_viewport_cmd_to(window, egui::ViewportCommand::RequestCut),
+        MenuEdit::Copy => ctx.send_viewport_cmd_to(window, egui::ViewportCommand::RequestCopy),
+        MenuEdit::Paste => ctx.send_viewport_cmd_to(window, egui::ViewportCommand::RequestPaste),
         MenuEdit::Undo if widget => raw.events.extend(shortcut(egui::Key::Z, false)),
         MenuEdit::Redo if widget => raw.events.extend(shortcut(egui::Key::Z, true)),
         MenuEdit::SelectAll if widget => raw.events.extend(shortcut(egui::Key::A, false)),

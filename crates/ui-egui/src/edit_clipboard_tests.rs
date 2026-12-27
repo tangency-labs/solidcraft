@@ -222,6 +222,16 @@ fn an_edit_menu_item_does_what_its_key_does() {
     requests.retain(|c| matches!(c, RequestCut | RequestCopy | RequestPaste));
     assert_eq!(requests, vec![RequestCut, RequestCopy, RequestPaste]);
 
+    // With the keyboard in a window of its own (a dialog moved out), they go to that window.
+    let own = egui::ViewportId::from_hash_of("menu edit window");
+    let mut there = egui::RawInput::default();
+    there.viewports.insert(own, egui::ViewportInfo { focused: Some(true), ..Default::default() });
+    super::menu_edit(&mut h.app, &ctx, &mut there, MenuEdit::Paste);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+    out.textures_delta.clear();
+    let asked = |id| out.viewport_output.get(&id).is_some_and(|v| v.commands.contains(&RequestPaste));
+    assert_eq!((asked(own), asked(egui::ViewportId::ROOT)), (true, false));
+
     let done = h.app.session.undo.len();
     super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Undo);
     assert_eq!(h.app.session.undo.len(), done - 1, "the design's undo runs");

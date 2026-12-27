@@ -671,6 +671,11 @@ impl FileLoad {
         self.running.as_ref().map(|running| &running.request).or_else(|| self.queued.front())
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_for_test(&mut self) {
+        self.queued.push_back(Request::new("waiting.sc", Kind::Open));
+    }
+
     /// How many more requests can wait.
     pub(crate) fn room(&self) -> usize {
         crate::documents::MAX_OPEN.saturating_sub(self.queued.len())

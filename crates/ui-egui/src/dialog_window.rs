@@ -180,13 +180,14 @@ fn answers_wait(window: &DialogWindow) -> bool {
     keys_wait(window) || window.answer_later.is_some() || window.click_held
 }
 
-/// Whether the window's runner has a click, an Enter or an Escape for its next pass
+/// Whether the window's runner has a click, an Enter, an Escape or typing for its next pass: typing
+/// still has to reach its field before the window goes
 /// ([`solidcraft_window_gpu::waiting`]). The web build has no such window.
 fn unread_answer(ctx: &egui::Context) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let waiting = solidcraft_window_gpu::waiting::waiting(ctx, viewport());
-        waiting.click || waiting.answer
+        waiting.click || waiting.answer || waiting.typing
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -273,6 +274,10 @@ pub(crate) fn run_keys_of_held(app: &mut SolveApp, ctx: &egui::Context) {
 /// its dialog may belong to a design shown in a window of its own, while this pass holds another
 /// design (#34244 review).
 pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
+    // What reached the window since its last pass: Pop Out Dialog run by the main window waits for it.
+    if app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d)) {
+        app.dialog_window.click_held |= unread_answer(ctx);
+    }
     let keys = std::mem::take(&mut app.dialog_window.keys_out);
     if keys.is_empty() {
         return;
@@ -295,8 +300,6 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
     // are dropped.
     let still = |app: &SolveApp| app.dialog.as_ref().is_some_and(|d| d.opened == opened && shows(&app.dialog_window, d));
     let mut ended = false;
-    // One given since the window's last pass: docking on a key waits for it too.
-    app.dialog_window.click_held |= unread_answer(ctx);
     for key in keys {
         // Save and Save As have fixed keys, before the keymap, as in the main window: saving must
         // not need a click there first (#34244 review). An editing embed's host saves by itself.
@@ -614,7 +617,8 @@ pub(crate) fn show<R: Default>(
                     .filter(|c| {
                         // Undo, Redo and Save on their own keys repeat while held, as in the main
                         // window; any other key's repeats are the keymap's to skip.
-                        let repeats = c.modifiers.command && !c.modifiers.alt && matches!(c.key, egui::Key::Z | egui::Key::Y | egui::Key::S);
+                        let history = matches!(c.key, egui::Key::Z | egui::Key::Y);
+                        let repeats = c.modifiers.command && (history || (c.key == egui::Key::S && !c.modifiers.alt));
                         c.pressed
                             && !(c.repeat && chords.once && !repeats)
                             && if field {
@@ -1337,7 +1341,8 @@ mod tests {
         assert_eq!(h.app.dialog_window.popped, None, "read, it lets the dialog dock");
         // One made after the window's last pass is seen too, and so is an Enter or an Escape.
         let key = solidcraft_window_gpu::waiting::Waiting { answer: true, ..Default::default() };
-        for unread in [click, key] {
+        let typed = solidcraft_window_gpu::waiting::Waiting { typing: true, ..Default::default() };
+        for unread in [click, key, typed] {
             let mut h = box_dialog_out();
             crate::keymap::bind(&mut h.app, "ui.dialog_pop_out", "F10", false).expect("F10 is free");
             let ctx = h.ctx.clone();
@@ -1345,6 +1350,13 @@ mod tests {
             h.app.dialog_window.keys_out.push("F10".into());
             run_keys_of_held(&mut h.app, &ctx);
             assert!(h.app.dialog_window.popped.is_some() && h.app.dialog_window.dock_later, "{unread:?} comes first");
+            // The same where the main window runs the command, with no key from this window.
+            let mut h = box_dialog_out();
+            let ctx = h.ctx.clone();
+            solidcraft_window_gpu::waiting::set_waiting(&ctx, viewport(), unread);
+            run_keys(&mut h.app, &ctx);
+            toggle(&mut h.app);
+            assert!(h.app.dialog_window.popped.is_some() && h.app.dialog_window.dock_later, "{unread:?} comes first there too");
         }
         // With nothing to wait for the key docks at once.
         let mut h = box_dialog_out();
