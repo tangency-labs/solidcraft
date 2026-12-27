@@ -37,7 +37,7 @@ use super::{
 use crate::boolean::api_brep::boolean_intersection;
 use crate::error::EntityRef;
 use crate::geom::axis2_placement::Axis2Placement;
-use crate::math::{Point3, Vec3};
+use crate::math::{det, Point3, Vec3};
 use crate::nurbs::math::gamma;
 use crate::offset::offset_executive::cancel::privately;
 use crate::offset::offset_executive::consumed::{match_plane, plane, within_cylinder};
@@ -52,9 +52,11 @@ use crate::topology::brep::p5::{
     remove_topological_edges_and_vertices, remove_topological_joins_between_curves,
 };
 use crate::topology::brep::{p1 as bp1, p2 as bp2};
+use crate::topology::face::p4 as face4;
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{edge, Brep, FaceId};
+use crate::topology::{edge, vertex, Brep, FaceId};
 use std::collections::BTreeSet;
+use std::f64::consts::TAU;
 
 const OP: &str = "offset::screw_reach::thread_core";
 
@@ -137,14 +139,15 @@ pub(in crate::offset) fn rod_core(
 
 /// The core of the rod `rod` of `body`, which has other faces inside its root (module docs):
 /// `body` cut by the root land's cylinder, of the body's tolerance and run past the body both
-/// ways along the axis so that its ends meet nothing. Only the pieces of the root's cylinder
+/// ways along the axis so that its ends meet nothing, its seam clear of the vertices of the
+/// root's pieces. Only the pieces of the root's cylinder
 /// are joined: every edge with another face beside it stays, and every vertex off those
 /// pieces, so the other faces are as they were. The pieces of the cylinder's rim on each cap,
 /// a circle of the root land's own arcs and the cut's between them, each held by its own
 /// curve, are joined where that grows no tolerance. `open` (caps) is found again by each
-/// cap's plane. `None`, which leaves the body to the ordinary offset, where the cut leaves
-/// another tolerance, no manifold solid or a screw face, or where an opened cap's plane holds
-/// another face.
+/// cap's plane. The core takes the body's tolerance. `None`, which leaves the body to the
+/// ordinary offset, where the cut leaves no manifold solid or a screw face, or where an
+/// opened cap's plane holds another face.
 ///
 /// # Errors
 ///
@@ -177,11 +180,6 @@ fn cut_core(
     if !(length.is_finite() && length > 0.0) {
         return Ok(None);
     }
-    let frame = Axis2Placement::new(
-        rod.origin + rod.axis * (low - length),
-        rod.radial,
-        rod.axis.cross(rod.radial),
-    );
     let tolerance = body.tolerance();
     // a piece of the root's cylinder: the other faces lie inside it, so none has its radius
     let on_root = |b: &Brep, f: FaceId| -> Result<bool> {
@@ -193,6 +191,37 @@ fn cut_core(
             )
         }))
     };
+    // The cylinder's seam lies in the middle of the widest gap between the angles, about the
+    // axis, of the vertices of the root's pieces. Those pieces end on straight edges in the
+    // plane of the thread's section: a seam along them, or through a vertex, would leave the
+    // cut to tell coincident edges apart.
+    let across = rod.axis.cross(rod.radial);
+    let mut angles = Vec::new();
+    for f in bp1::faces(body, None)? {
+        k.check_cancelled(OP)?;
+        if on_root(body, f)? {
+            for v in face4::vertices(body, f, None, false, None)? {
+                let from = vertex::point(body, v)? - rod.origin;
+                angles.push(det::atan2(from.dot(across), from.dot(rod.radial)));
+            }
+        }
+    }
+    angles.sort_by(f64::total_cmp);
+    let (mut seam, mut widest) = (0.0, 0.0);
+    if let Some(&first) = angles.first() {
+        for (i, &angle) in angles.iter().enumerate() {
+            let gap = angles.get(i + 1).copied().unwrap_or(first + TAU) - angle;
+            if gap > widest {
+                (seam, widest) = (angle + 0.5 * gap, gap);
+            }
+        }
+    }
+    let toward = rod.radial * det::cos(seam) + across * det::sin(seam);
+    let frame = Axis2Placement::new(
+        rod.origin + rod.axis * (low - length),
+        toward,
+        rod.axis.cross(toward),
+    );
     let mut core = privately(k, |k| {
         let mut cylinder = create_cylinder_on(k, &frame, rod.radius, 3.0 * length)?;
         bp2::set_tolerance(k, &mut cylinder, tolerance, false, true)?;
@@ -244,10 +273,14 @@ fn cut_core(
         }
         let rims: Vec<_> = rims.into_iter().collect();
         remove_topological_joins_between_curves(k, &mut core, &rims)?;
+        // A boolean's result takes the widest tolerance it meets, a vertex's too. The core is
+        // the body's own, as the plain rod's is: its tolerance is the body's, and its edges
+        // and vertices keep theirs.
+        bp2::set_tolerance(k, &mut core, tolerance, false, true)?;
         Ok(core)
     })?;
     core.refresh_cached_topology();
-    if core.tolerance() != tolerance || !brep_is_manifold_solid(&core)? {
+    if !brep_is_manifold_solid(&core)? {
         return Ok(None);
     }
     for f in bp1::faces(&core, None)? {
