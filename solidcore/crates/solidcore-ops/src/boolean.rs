@@ -1094,6 +1094,11 @@ fn finish_or_refute_empty(
             if let Some(at) = witnesses.tool_missed(k, &b, primary_orig_slots) {
                 return Ok(Done::Refused(Error::ToolMissed { at }));
             }
+            if one_operand_whole(&b, primary_orig_slots) {
+                if let Some(at) = witnesses.kept_beyond(k, &b) {
+                    return Ok(Done::Refused(Error::KeptBeyond { at }));
+                }
+            }
             Ok(match witnesses.piece_lost(k, &b)? {
                 Some(at) => Done::Refused(Error::PieceLost { at }),
                 None => Done::Body(Box::new(b), outward),
@@ -1175,6 +1180,17 @@ fn probe_not_solid_operands(
     Ok(None)
 }
 
+/// How many vertices of an operand [`Witnesses::kept_beyond`] asks at most.
+const KEPT_ASKED: usize = 64;
+
+/// Whether the faces of `result`, a boolean's, are all of one operand: the first's keep their
+/// slots, those below `primary_orig_slots`, and the merge gives a face it copies in from the second
+/// or splits off a new one. True of an operand that comes back whole, right or wrong.
+fn one_operand_whole(result: &Brep, primary_orig_slots: u32) -> bool {
+    let mut own = result.faces().ids().map(|f| f.index() < primary_orig_slots);
+    own.next().is_some_and(|first| own.all(|o| o == first))
+}
+
 /// One operand's vertices (point and 3D zone tolerance) paired with a copy of the other
 /// operand, which the boolean consumes, and the side of it (material or void) on which a
 /// vertex proves the result is not empty.
@@ -1244,6 +1260,45 @@ impl Witnesses {
                 )
             })
             .map(|(&(at, _), _)| at)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#38456): a vertex of an operand on the boundary of
+    /// `result`, a difference or an intersection, that lies more than a skin ([`skin_reach_3d`])
+    /// inside the other operand where the operation keeps what is outside it, or outside it where
+    /// it keeps what is inside: `result` has material there that it must not have. A ball that
+    /// reached 2e-5 into a coil round it came back whole as what the two share: only an arc of the
+    /// sliver's rim was found, which parts no face, and the whole ball took the side that one of
+    /// the arc's edge uses tells of. Asked where the result has the faces of one operand alone
+    /// ([`one_operand_whole`]), so the operand has one side, and at most [`KEPT_ASKED`] of its
+    /// vertices, spread over it, are asked: a plate of 1600 holes inside a ball took 10 s with all.
+    fn kept_beyond(&self, k: &Kernel, result: &Brep) -> Option<[f64; 3]> {
+        for check in &self.0 {
+            let points: Vec<([f64; 3], f64)> = check
+                .points
+                .iter()
+                .step_by(check.points.len().div_ceil(KEPT_ASKED).max(1))
+                .map(|&(at, tol)| (at, skin_reach_3d(tol)))
+                .collect();
+            let beyond: Vec<([f64; 3], f64)> = points
+                .iter()
+                .zip(locate_points_with_tolerances(k, &check.against, &points))
+                .filter(|(_, l)| {
+                    matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if *m != check.material)
+                })
+                .map(|(&p, _)| p)
+                .collect();
+            if beyond.is_empty() {
+                continue;
+            }
+            let on_result = beyond
+                .iter()
+                .zip(locate_points_with_tolerances(k, result, &beyond))
+                .find(|(_, l)| matches!(l, Ok(Located::OnBoundary)));
+            if let Some((&(at, _), _)) = on_result {
+                return Some(at);
+            }
+        }
+        None
     }
 
     /// Not upstream (tangency-labs/solidcraft#39048): a vertex of an operand that shows that
@@ -2728,6 +2783,53 @@ mod tests {
                 assert_eq!(has.unwrap(), Some(whole), "{op:?}, a bar of {length}");
             }
         }
+    }
+
+    /// solidcraft#38456: a result that is the first operand whole keeps material it must not have
+    /// where a vertex of that operand lies on the wrong side of the second: outside it for an
+    /// intersection, inside it for a difference. One on its boundary, or a skin past it, shows
+    /// nothing.
+    #[test]
+    fn a_vertex_kept_on_the_wrong_side_of_the_other_body_refutes_the_result() {
+        all_fixes();
+        let block = make_box([0.0; 3], [1.0; 3]).unwrap();
+        // the other body is a box from (-1, -1, -1) to (2, 2, top)
+        let beyond = |top: f64, op: BooleanOp| {
+            let other = make_box([-1.0; 3], [3.0, 3.0, top + 1.0]).unwrap();
+            session::run("kept_beyond", |k| {
+                let a = block.lock();
+                let b = other.lock();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(w.kept_beyond(k, &a)))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for (top, op, z) in [
+            (0.5, BooleanOp::Intersect, 1.0),
+            (0.5, BooleanOp::Subtract, 0.0),
+        ] {
+            let at = beyond(top, op).unwrap();
+            assert!((at[2] - z).abs() < 1e-12, "{op:?}: {at:?}");
+        }
+        for top in [2.0, 1.0, 1.0 - 1e-6] {
+            assert_eq!(beyond(top, BooleanOp::Intersect), None, "{top}");
+        }
+        for top in [-0.5, 0.0, 1e-6] {
+            assert_eq!(beyond(top, BooleanOp::Subtract), None, "{top}");
+        }
+        assert_eq!(beyond(0.5, BooleanOp::Union), None);
+    }
+
+    /// Every face of the first operand or none: the faces the merge copies in have later slots.
+    #[test]
+    fn a_result_with_the_faces_of_one_operand_alone_is_that_operand() {
+        let block = make_box([0.0; 3], [1.0; 3]).unwrap();
+        let b = block.lock();
+        let slots = b.faces().ids().map(|f| f.index() + 1).max().unwrap();
+        assert!(one_operand_whole(&b, slots) && one_operand_whole(&b, 0));
+        assert!(!one_operand_whole(&b, slots - 1));
+        assert!(!one_operand_whole(&Brep::new(), slots));
     }
 
     /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.
