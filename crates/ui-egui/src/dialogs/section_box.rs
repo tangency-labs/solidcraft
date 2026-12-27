@@ -67,6 +67,14 @@ struct Seen {
     visibility: solidcraft_engine::doc::Visibility,
 }
 
+/// The selection and the side fields when measurement began. Typing and dragging can change
+/// individual fields while the exact bounds are being measured.
+#[derive(Clone, Debug)]
+struct Fit {
+    names: Vec<String>,
+    sides: [[String; 2]; 3],
+}
+
 /// The box of an open Section Analysis window, and the window's choice between it and a plane.
 #[derive(Clone, Debug)]
 pub struct Form {
@@ -84,7 +92,7 @@ pub struct Form {
     /// The space the sides have now (mm).
     spaced: f64,
     /// The parts being measured.
-    fit: Option<Job<Vec<String>, Result<Aabb3, String>>>,
+    fit: Option<Job<Fit, Result<Aabb3, String>>>,
     /// Whether the box shows a part, worked out for the box it names.
     look: Option<Job<Seen, bool>>,
     /// Why the box can't go around the parts picked.
@@ -110,7 +118,7 @@ impl Default for Form {
 impl Form {
     /// The form of a new window: by a plane, with the usual space in the design's unit.
     pub(super) fn new(s: &Session) -> Box<Form> {
-        let space = crate::length_input::default(&s.doc, &BOX_SPACE_MM.to_string());
+        let space = crate::length_input::precise(&s.doc, BOX_SPACE_MM);
         let spaced = space_of(s, &space).unwrap_or(BOX_SPACE_MM);
         Box::new(Form { space, spaced, ..Form::default() })
     }
@@ -129,11 +137,16 @@ impl Form {
         for (side, text) in b.iter_mut().flatten().zip(self.sides.iter().flatten()) {
             *side = crate::length_input::eval(&s.doc, text, ValueKind::Length).map_err(|e| e.to_string())?;
         }
-        if !b.iter().all(|[from, to]| to - from >= SLICE_MIN_MM - 1e-9) {
-            return Err(tr!("section.box_sides", least = &crate::length_input::shown(&s.doc, SLICE_MIN_MM)));
-        }
         let [[x0, x1], [y0, y1], [z0, z1]] = b;
-        Ok(Aabb3 { min: Vec3::new(x0, y0, z0), max: Vec3::new(x1, y1, z1) })
+        check_sides(s, Aabb3 { min: Vec3::new(x0, y0, z0), max: Vec3::new(x1, y1, z1) })
+    }
+
+    /// Apply a spacing change in full or leave all six sides and the previous spacing intact.
+    fn with_space(&self, s: &Session) -> Result<(Aabb3, f64), String> {
+        let space = space_of(s, &self.space).ok_or_else(|| tr!("section.box_space_wrong").to_string())?;
+        let b = self.bounds(s)?;
+        let adjusted = if space == self.spaced { b } else { check_sides(s, b.inflated(space - self.spaced))? };
+        Ok((adjusted, space))
     }
 
     /// Write `b` into the fields of its sides.
@@ -150,40 +163,42 @@ impl Form {
         told.is_some_and(|job| self.bounds(s).is_ok_and(|b| b == job.of.bounds))
     }
 
-    /// Keep the sides around the parts `names`: they are measured again when the parts change, and
-    /// all sides move when the space does, so a side moved by itself keeps its own place. Then see
+    /// Keep the sides around the parts `names`: they are measured again when the parts change. Then see
     /// whether the box shows a part, once it is `resting`. Whether an answer is still awaited.
     fn follow(&mut self, s: &Session, names: &[String], resting: bool) -> bool {
-        if let Some(job) = self.fit.take_if(|job| job.answer.get().is_some()) {
+        if let Some(job) = self.fit.take_if(|job| job.answer.get().is_some())
+            && job.of.names == names
+        {
             match job.answer.get() {
-                Some(Ok(b)) => self.put(s, &b.inflated(self.spaced)),
+                Some(Ok(b)) => {
+                    let edited = std::mem::take(&mut self.sides);
+                    self.spaced = space_of(s, &self.space).unwrap_or(self.spaced);
+                    self.put(s, &b.inflated(self.spaced));
+                    let changes = job.of.sides.into_iter().flatten().zip(edited.into_iter().flatten());
+                    for (side, (before, now)) in self.sides.iter_mut().flatten().zip(changes) {
+                        if now != before {
+                            *side = now;
+                        }
+                    }
+                }
                 Some(Err(why)) => self.problem = Some(why.clone()),
                 None => {}
             }
-            self.around = Some(job.of);
+            self.around = Some(job.of.names);
         }
         if self.fit.is_none() && self.around.as_deref() != Some(names) {
             self.problem = None;
             match s.section_box_parts(names) {
                 Ok(parts) if parts.is_empty() => self.problem = Some(tr!("section.box_empty").into()),
                 Ok(parts) => {
-                    self.fit = Some(Job::start("section box", names.to_vec(), move || box_around(&parts).map_err(|e| e.to_string())));
+                    let fit = Fit { names: names.to_vec(), sides: self.sides.clone() };
+                    self.fit = Some(Job::start("section box", fit, move || box_around(&parts).map_err(|e| e.to_string())));
                 }
                 Err(why) => self.problem = Some(why.to_string()),
             }
             if self.problem.is_some() {
                 self.around = Some(names.to_vec());
             }
-        }
-        if let Some(space) = space_of(s, &self.space)
-            && space != self.spaced
-        {
-            if let Ok(b) = self.bounds(s) {
-                let size: [f64; 3] = b.size().into();
-                let room = size.into_iter().fold(f64::INFINITY, f64::min) - SLICE_MIN_MM;
-                self.put(s, &b.inflated((space - self.spaced).max(-room / 2.0)));
-            }
-            self.spaced = space;
         }
         if resting
             && self.fit.is_none()
@@ -196,6 +211,16 @@ impl Form {
             self.look = Some(Job::start("section box parts", seen, move || box_holds_a_part(&parts, &bounds)));
         }
         self.fit.is_some() || self.look.as_ref().is_some_and(|job| job.answer.get().is_none())
+    }
+}
+
+/// The same minimum gap applies to a typed side and to a change in spacing.
+fn check_sides(s: &Session, b: Aabb3) -> Result<Aabb3, String> {
+    let size: [f64; 3] = b.size().into();
+    if size.into_iter().all(|length| length >= SLICE_MIN_MM - 1e-9) {
+        Ok(b)
+    } else {
+        Err(tr!("section.box_sides", least = &crate::length_input::shown(&s.doc, SLICE_MIN_MM)))
     }
 }
 
@@ -305,10 +330,7 @@ pub(super) fn params(s: &Session, d: &Dialog, preview: bool) -> Result<Value, St
     if !preview && let Some(why) = &to_box.problem {
         return Err(why.clone());
     }
-    if !preview && space_of(s, &to_box.space).is_none() {
-        return Err(tr!("section.box_space_wrong").into());
-    }
-    let b = to_box.bounds(s)?;
+    let b = if preview { to_box.bounds(s)? } else { to_box.with_space(s)?.0 };
     let (min, max): ([f64; 3], [f64; 3]) = (b.min.into(), b.max.into());
     let mut p = json!({"box": {"min": min, "max": max}, "hatch": hatch});
     if blocked(s, *edit) {
@@ -357,15 +379,24 @@ pub(super) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
         render(host, [Field::hint("section_box_problem", why)]);
     } else if form.fit.is_some() {
         render(host, [Field::hint("section_box_measuring", tr!("section.box_measuring"))]);
-    } else if space_of(s, &form.space).is_none() {
-        render(host, [Field::hint("section_box_space", tr!("section.box_space_wrong"))]);
-    } else if let Err(why) = form.bounds(s) {
-        render(host, [Field::hint("section_box_sides", &why)]);
-    } else if form.empty(s) {
-        host.note([
-            Field::hint("section_box_empty", tr!("section.box_empty")),
-            Field::action("section_box_fit", tr!("section.box_fit"), true, &mut fit),
-        ]);
+    } else {
+        match form.with_space(s) {
+            Err(why) => {
+                render(host, [Field::hint("section_box_sides", &why)]);
+            }
+            Ok((b, space)) if space != form.spaced => {
+                form.put(s, &b);
+                form.spaced = space;
+                host.request_repaint();
+            }
+            Ok(_) if form.empty(s) => {
+                host.note([
+                    Field::hint("section_box_empty", tr!("section.box_empty")),
+                    Field::action("section_box_fit", tr!("section.box_fit"), true, &mut fit),
+                ]);
+            }
+            Ok(_) => {}
+        }
     }
     if fit {
         fit_to_all(d);
@@ -512,5 +543,30 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         // A click in the view gives the form's first value the keyboard. That is the space here,
         // and the next number typed is not meant for it.
         d.restore_value_focus = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finishing_a_fit_updates_only_sides_left_alone_since_it_started() {
+        let s = Session::default();
+        let mut form = Form::new(&s);
+        form.around = Some(vec!["First".into()]);
+        form.put(&s, &Aabb3 { min: Vec3::ZERO, max: Vec3::new(10.0, 10.0, 10.0) });
+        let names = vec!["Second".to_string()];
+        let answer = Arc::new(OnceLock::new());
+        form.fit = Some(Job { of: Fit { names: names.clone(), sides: form.sides.clone() }, answer: answer.clone() });
+        form.sides[0][0] = "2 cm".into();
+        form.sides[2][1] = "42 mm".into();
+        assert!(form.follow(&s, &names, false));
+        answer.set(Ok(Aabb3 { min: Vec3::new(20.0, 20.0, 20.0), max: Vec3::new(30.0, 30.0, 30.0) })).unwrap();
+        assert!(!form.follow(&s, &names, false));
+        assert_eq!(form.sides[0][0], "2 cm");
+        let b = form.bounds(&s).unwrap();
+        assert_eq!(b.min, Vec3::new(20.0, 15.0, 15.0));
+        assert_eq!(b.max, Vec3::new(35.0, 35.0, 42.0));
     }
 }

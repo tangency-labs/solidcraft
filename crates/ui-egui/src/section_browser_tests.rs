@@ -2370,6 +2370,32 @@ fn a_section_box_goes_around_the_parts_picked() {
     assert_eq!(section_dialog(&h).2, vec![solidcraft_engine::Sel::Body { name: "Body2".into() }]);
 }
 
+#[test]
+fn a_section_box_starts_five_millimetres_from_the_part_in_an_inch_design() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":30})).unwrap();
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    h.app.start("inspect.section");
+    h.frames(3);
+    h.step(&json!({"widget":"Box"})).unwrap();
+    assert_eq!(box_corners(&mut h), [[-5.0, 65.0], [-5.0, 45.0], [-5.0, 35.0]]);
+}
+
+#[test]
+fn a_section_box_rejects_a_shrink_that_would_cross_the_opposite_side() {
+    let mut h = box_window(&["Body2"]);
+    box_corners(&mut h);
+    type_into(&mut h, "Z to", "4 mm");
+    let before = box_corners(&mut h);
+    type_into(&mut h, "section.box_space", "0 mm");
+    assert!(h.widget("Each side must stay at least 0.01 mm before the opposite one.").is_some());
+    assert_eq!(box_corners(&mut h), before);
+    type_into(&mut h, "section.box_space", "5 mm");
+    assert_eq!(box_corners(&mut h), before);
+    type_into(&mut h, "section.box_space", "2 mm");
+    assert_eq!(box_corners(&mut h), [[98.0, 107.0], [-2.0, 7.0], [-2.0, 1.0]]);
+}
+
 /// An arrow moves its side alone, and stops 0.01 mm before the opposite one.
 #[test]
 fn a_section_box_side_is_dragged_and_stops_before_the_opposite_one() {
