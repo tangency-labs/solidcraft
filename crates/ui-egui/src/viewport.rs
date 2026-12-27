@@ -8141,7 +8141,7 @@ fn scoped_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>)
 /// How far from the pointer things are picked, as a multiple of the usual distances (Preferences › Sketch › Selection
 /// distance, #42042): 1 at the default. The setting is the distance to an edge; points reach a little further than
 /// edges and axes a little less, in the same proportion at every setting.
-fn pick_scale(app: &SolveApp) -> f32 {
+pub(crate) fn pick_scale(app: &SolveApp) -> f32 {
     crate::prefs::selection_distance(&app.preferences) / crate::prefs::SELECTION_DISTANCE_DEFAULT
 }
 

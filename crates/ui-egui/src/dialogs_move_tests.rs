@@ -2457,6 +2457,16 @@ fn a_moved_bodys_woken_points_show_where_it_is_drawn() {
     let hits = crate::snap_wake::hits(&h.app, &proj, screen(drawn));
     assert!(matches!(hits.first(), Some((_, crate::viewport::Hit::Vertex { point, .. }, _)) if point.dist(drawn) < 1e-6), "{hits:?}");
     assert!(crate::snap_wake::hits(&h.app, &proj, screen(model)).is_empty(), "nothing where the model has the plate");
+    // The selection distance that is set decides how near the pointer must be (#42042).
+    for (distance, reach) in [(3.0, 8.0), (6.0, 16.0), (12.0, 32.0_f32)] {
+        h.app.preferences.selection_distance = distance;
+        let near = |pixels: f32| {
+            let hits = crate::snap_wake::hits(&h.app, &proj, screen(drawn) + egui::vec2(pixels, 0.0));
+            hits.iter().any(|(_, hit, _)| matches!(hit, crate::viewport::Hit::Vertex { point, .. } if point.dist(drawn) < 1e-6))
+        };
+        assert_eq!((near(reach - 0.5), near(reach + 0.5)), (true, false), "a woken point at {distance} pixels");
+    }
+    h.app.preferences.selection_distance = 6.0;
     h.step(&json!({ "click": { "world": [75, 20, 10] } })).unwrap();
     let from = &h.app.dialog.as_ref().unwrap().inputs[1].items;
     assert!(matches!(from.as_slice(), [Sel::Vertex { body, point }] if body == "Body1" && point.dist(drawn) < 1e-6), "{from:?}");

@@ -1054,8 +1054,8 @@ pub fn dimension_text_scale(p: &Prefs) -> f32 {
     if accepted::dimension_text_scale(p) { p.dimension_text_scale } else { 1.0 }
 }
 
-/// How wide the edge under the pointer is drawn: the preference, or 2 when a saved value is
-/// outside the accepted range (a hand edit).
+/// How near the pointer must be to an edge to pick it: the preference, or the usual distance when
+/// a saved value is outside the accepted range (a hand edit).
 pub fn selection_distance(p: &Prefs) -> f32 {
     if accepted::selection_distance(p) { p.selection_distance } else { SELECTION_DISTANCE_DEFAULT }
 }
@@ -1064,6 +1064,8 @@ pub fn selection_distance(p: &Prefs) -> f32 {
 pub(crate) const SELECTION_DISTANCE: std::ops::RangeInclusive<f32> = 1.0..=20.0;
 pub(crate) const SELECTION_DISTANCE_DEFAULT: f32 = 6.0;
 
+/// How wide the edge under the pointer is drawn: the preference, or 2 when a saved value is
+/// outside the accepted range (a hand edit).
 pub fn hover_edge_width(p: &Prefs) -> f32 {
     if accepted::hover_edge_width(p) { p.hover_edge_width } else { 2.0 }
 }

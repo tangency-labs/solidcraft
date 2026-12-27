@@ -1292,7 +1292,17 @@ fn the_selection_distance_decides_how_near_a_pick_must_be() {
     // A line and a point of the open sketch: what is being edited reaches 2 further at 6, as before.
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.run("sketch.line", json!({"points":[[-30,-20],[-10,-20]],"infer":false,"connect":false})).unwrap();
-    let line = screen(-20.0, -20.0, 0.0);
+    h.frames(2);
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(1);
+    assert!(crate::sketch_view::active_sketch(&h.app).is_some(), "the sketch is the one edited in the view");
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let line = proj.to_screen(cad_values::Vec3::new(-20.0, -20.0, 0.0)).unwrap();
+    let hits = |h: &mut Harness, distance: f32, at: egui::Pos2| -> Vec<Hit> {
+        h.app.preferences.selection_distance = distance;
+        pick(&h.app, &proj, at)
+    };
     let curve = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::SketchCurve { .. }));
     for (distance, reach) in [(1.5, 2.0), (6.0, 8.0), (12.0, 16.0_f32)] {
         let mut off = |pixels: f32| curve(&hits(&mut h, distance, line + egui::vec2(0.0, pixels)));
