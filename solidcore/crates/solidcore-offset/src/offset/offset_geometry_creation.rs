@@ -8901,7 +8901,7 @@ impl OffsetGeometryCreation {
         let (new, stays) = (surface_of(brep, new)?, surface_of(brep, stays)?);
         // the rail's point at `t`, and its direction: past an end of the edge, straight on
         let at = |t: f64| -> Result<Option<(Point3, Vec3)>> {
-            let inside = t.clamp(interval.min(), interval.max());
+            let inside = t.max(interval.min()).min(interval.max());
             let d = curve.evaluate(k, inside, 1, false, true)?;
             Ok(match (d.first(), d.get(1)) {
                 (Some(&p), Some(&along)) => Some((p + along * (t - inside), along)),
@@ -8938,7 +8938,7 @@ impl OffsetGeometryCreation {
         let Some(to) = to else {
             return Ok(false);
         };
-        if t.clamp(interval.min(), interval.max()) != t && brep.vertex_edges(end)?.len() != 3 {
+        if (t < interval.min() || t > interval.max()) && brep.vertex_edges(end)?.len() != 3 {
             return Ok(false);
         }
         let before = distance_along_normal::<O>(k, stays, &stays_domain, from, tol)?;
