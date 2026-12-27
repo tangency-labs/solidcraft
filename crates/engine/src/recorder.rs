@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::cmd::{CommandSpec, did_you_mean};
-use crate::schema::recorder::{PreflightIssue, PreflightResult, ReplayResult, StepInfo};
+use crate::schema::recorder::{
+    CapabilityTier, PickHint, PickMode, PreflightIssue, PreflightResult, PromoteMode, PromotedInputInfo, ReplayResult, StepInfo,
+};
 use crate::{EngineError, Result, Session, StepId, find_command, script_api};
 
 /// Maximum number of steps held in one live recording session.
@@ -98,6 +100,15 @@ pub struct RecordedStep {
     /// Named resource created by this command (sketch, construction plane/axis/point, component,
     /// joint, or joint origin), rebound when referenced by later steps.
     pub created_resource: Option<CreatedResource>,
+    /// Numeric sketch id created by `sketch.create` / `sketch.create3d` (from `reply.sketch`),
+    /// used when later UI commands pass numeric `sketch: 7` instead of `"Sketch3"`.
+    pub created_sketch_id: Option<u64>,
+    /// Static capability classification for this step.
+    pub capability: CapabilityTier,
+    /// Pick resolution metadata synthesized for `faces` / `edges` selections.
+    pub pick_hints: Vec<PickHint>,
+    /// Parameters promoted to script inputs (`param_key -> input_name`).
+    pub promoted: BTreeMap<String, String>,
     /// Stable undo snapshot id created by this command, if it pushed an undo step.
     pub undo_step_id: Option<StepId>,
 }
@@ -198,6 +209,129 @@ impl Recorder {
         self.steps.iter().filter(|s| s.enabled).count()
     }
 
+    /// Highest capability tier required across all enabled steps.
+    pub fn capability_audit(&self) -> CapabilityTier {
+        self.steps.iter().filter(|s| s.enabled).map(|s| s.capability).max().unwrap_or(CapabilityTier::PureModelling)
+    }
+
+    /// Collect all promoted script inputs across enabled steps in step order.
+    pub fn promoted_inputs(&self) -> Vec<PromotedInputInfo> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for step in self.steps.iter().filter(|s| s.enabled) {
+            for (param, input_name) in &step.promoted {
+                if !seen.insert(input_name.clone()) {
+                    continue;
+                }
+                let default_value = step.params.get(param).cloned().unwrap_or(Value::Null);
+                let ts_type = infer_ts_type(&default_value).to_owned();
+                out.push(PromotedInputInfo { name: input_name.clone(), step_id: step.id, param: param.clone(), ts_type, default_value });
+            }
+        }
+        out
+    }
+
+    /// Bind or unbind a step parameter as a promoted input, semantic `model.select` query,
+    /// active selection, or literal.
+    pub fn promote_input(
+        &mut self,
+        step_id: u64,
+        param: &str,
+        mode: PromoteMode,
+        input_name: Option<String>,
+        query: Option<Value>,
+    ) -> Result<(Option<String>, usize)> {
+        let Some(pos) = self.steps.iter().position(|s| s.id == step_id) else {
+            return Err(EngineError::BadParams { cmd: "recorder.promote_input".into(), msg: format!("no recorded step with id {step_id}") });
+        };
+        let key = param.trim();
+        if key.is_empty() {
+            return Err(EngineError::BadParams { cmd: "recorder.promote_input".into(), msg: "`param` must not be empty".into() });
+        }
+        let step = &mut self.steps[pos];
+        let mut bound_name = None;
+        match mode {
+            PromoteMode::Input => {
+                if step.params.get(key).is_none() {
+                    return Err(EngineError::BadParams {
+                        cmd: "recorder.promote_input".into(),
+                        msg: format!("step {step_id} ({}) has no parameter `{key}`", step.command),
+                    });
+                }
+                let candidate = input_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(key);
+                if !is_js_identifier(candidate) {
+                    return Err(EngineError::BadParams {
+                        cmd: "recorder.promote_input".into(),
+                        msg: format!("`{candidate}` is not a valid JavaScript identifier"),
+                    });
+                }
+                step.promoted.insert(key.to_owned(), candidate.to_owned());
+                for hint in &mut step.pick_hints {
+                    if hint.param == key {
+                        hint.mode = PickMode::Input;
+                        hint.reason = format!("input `{candidate}`");
+                    }
+                }
+                bound_name = Some(candidate.to_owned());
+            }
+            PromoteMode::Literal => {
+                step.promoted.remove(key);
+                for hint in &mut step.pick_hints {
+                    if hint.param == key {
+                        hint.mode = PickMode::Exact;
+                        hint.query = None;
+                        hint.reason = "exact pick".to_owned();
+                    }
+                }
+            }
+            PromoteMode::Semantic => {
+                step.promoted.remove(key);
+                let existing = step.pick_hints.iter().position(|h| h.param == key);
+                if let Some(q) = query {
+                    if let Some(idx) = existing {
+                        step.pick_hints[idx].mode = PickMode::Semantic;
+                        step.pick_hints[idx].query = Some(q);
+                        step.pick_hints[idx].reason = "custom model.select query".to_owned();
+                    } else {
+                        step.pick_hints.push(PickHint {
+                            param: key.to_owned(),
+                            index: 0,
+                            mode: PickMode::Semantic,
+                            query: Some(q),
+                            reason: "custom model.select query".to_owned(),
+                        });
+                    }
+                } else if existing.is_some_and(|idx| step.pick_hints[idx].query.is_some()) {
+                    if let Some(idx) = existing {
+                        step.pick_hints[idx].mode = PickMode::Semantic;
+                    }
+                } else {
+                    return Err(EngineError::BadParams {
+                        cmd: "recorder.promote_input".into(),
+                        msg: "`query` is required when no semantic query was synthesized for this pick".into(),
+                    });
+                }
+            }
+            PromoteMode::ActiveSelection => {
+                step.promoted.remove(key);
+                if let Some(hint) = step.pick_hints.iter_mut().find(|h| h.param == key) {
+                    hint.mode = PickMode::ActiveSelection;
+                    hint.reason = "active viewport selection".to_owned();
+                } else {
+                    step.pick_hints.push(PickHint {
+                        param: key.to_owned(),
+                        index: 0,
+                        mode: PickMode::ActiveSelection,
+                        query: None,
+                        reason: "active viewport selection".to_owned(),
+                    });
+                }
+            }
+        }
+        self.bump();
+        Ok((bound_name, self.promoted_inputs().len()))
+    }
+
     pub fn edit_step(&mut self, id: u64, enabled: Option<bool>, delete: bool) -> Result<(bool, bool)> {
         let Some(pos) = self.steps.iter().position(|s| s.id == id) else {
             return Err(EngineError::BadParams { cmd: "recorder.edit_step".into(), msg: format!("no recorded step with id {id}") });
@@ -232,14 +366,18 @@ impl Recorder {
                     craft_plugin::Effect::Edit => "edit".to_owned(),
                     craft_plugin::Effect::Open => "open".to_owned(),
                 },
+                capability: s.capability,
                 params: s.params.clone(),
                 summary: summarize_params(&s.params),
+                pick_hints: s.pick_hints.clone(),
             })
             .collect()
     }
 
     /// Capture one finished outermost non-live command from `Session::execute_spec_inner` or
     /// `Session::accept_commands`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn note_command(
         &mut self,
         spec: &CommandSpec,
@@ -250,6 +388,22 @@ impl Recorder {
         undo_step_id: Option<StepId>,
         undone_step_id: Option<StepId>,
         redone_step_id: Option<StepId>,
+    ) {
+        self.note_command_with_hints(spec, given_params, reply, changed, hidden, undo_step_id, undone_step_id, redone_step_id, Vec::new());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn note_command_with_hints(
+        &mut self,
+        spec: &CommandSpec,
+        given_params: &Value,
+        reply: &Value,
+        changed: bool,
+        hidden: bool,
+        undo_step_id: Option<StepId>,
+        undone_step_id: Option<StepId>,
+        redone_step_id: Option<StepId>,
+        pick_hints: Vec<PickHint>,
     ) {
         if self.state != RecorderState::Recording {
             return;
@@ -302,6 +456,8 @@ impl Recorder {
         let created_bodies = extract_created_bodies(reply);
         let created_feature = reply.get("feature").and_then(Value::as_u64);
         let created_resource = created_resource_for(spec.id, reply);
+        let created_sketch_id = matches!(spec.id, "sketch.create" | "sketch.create3d").then(|| reply.get("sketch").and_then(Value::as_u64)).flatten();
+        let capability = capability_for(spec);
         self.steps.push(RecordedStep {
             id,
             enabled: true,
@@ -312,6 +468,10 @@ impl Recorder {
             created_bodies,
             created_feature,
             created_resource,
+            created_sketch_id,
+            capability,
+            pick_hints,
+            promoted: BTreeMap::new(),
             undo_step_id,
         });
         self.bump();
@@ -319,6 +479,11 @@ impl Recorder {
 
     /// Emit erasable TypeScript runnable directly in `craft_script::ts`.
     pub fn emit_typescript(&self) -> String {
+        self.emit_typescript_with_overrides(None)
+    }
+
+    /// Emit erasable TypeScript with optional runtime overrides for promoted `inputs.*`.
+    pub fn emit_typescript_with_overrides(&self, overrides: Option<&Map<String, Value>>) -> String {
         let mut out = String::new();
         let title = if self.name.is_empty() { "Recorded Script" } else { self.name.as_str() };
         for line in title.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
@@ -333,23 +498,56 @@ impl Recorder {
             return out;
         }
         let _ = writeln!(out);
+
+        let inputs = self.promoted_inputs();
+        if !inputs.is_empty() {
+            let _ = writeln!(out, "interface Inputs {{");
+            for inp in &inputs {
+                let _ = writeln!(out, "  {}: {};", inp.name, inp.ts_type);
+            }
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "const inputs: Inputs = {{");
+            for (idx, inp) in inputs.iter().enumerate() {
+                let val = overrides.and_then(|m| m.get(&inp.name)).unwrap_or(&inp.default_value);
+                let json_val = serde_json::to_string(val).unwrap_or_else(|_| "null".to_owned());
+                let comma = if idx + 1 < inputs.len() { "," } else { "" };
+                let _ = writeln!(out, "  {}: {json_val}{comma}", inp.name);
+            }
+            let _ = writeln!(out, "}};");
+            let _ = writeln!(out);
+        }
+
         let bindable: BTreeSet<&'static str> = script_api::script_commands().into_iter().collect();
 
         // Collect all body names, named resources (sketches, construction planes/axes/points,
         // components, joints, joint origins), and `F<id>:` topology references used by later
-        // steps so we bind newly created resources to local variables (`step1`, `body1`, `sketch1`).
+        // steps or semantic pick queries so we bind newly created resources to local variables.
         let mut referenced_bodies = BTreeSet::new();
         let mut referenced_resources = BTreeSet::new();
+        let mut referenced_sketch_ids = BTreeSet::new();
         let mut referenced_features = BTreeSet::new();
         for step in &enabled {
             collect_referenced_bodies(&step.params, &mut referenced_bodies);
             collect_referenced_resources(&step.params, &mut referenced_resources);
+            collect_referenced_sketch_ids(&step.params, &mut referenced_sketch_ids);
             collect_referenced_features(&step.params, &mut referenced_features);
+            collect_referenced_feature_ids(&step.params, &mut referenced_features);
+            for hint in &step.pick_hints {
+                if hint.mode == PickMode::Semantic
+                    && let Some(q) = &hint.query
+                {
+                    collect_referenced_bodies(q, &mut referenced_bodies);
+                    if let Some(fid) = q.get("feature").and_then(Value::as_u64) {
+                        referenced_features.insert(fid);
+                    }
+                }
+            }
         }
 
         let mut bindings = EmitBindings::default();
         let mut next_body_var: usize = 1;
         let mut next_resource_var: BTreeMap<ResourceKind, usize> = BTreeMap::new();
+        let mut next_sel_var: usize = 1;
 
         for (i, step) in enabled.iter().enumerate() {
             if i > 0 {
@@ -357,7 +555,23 @@ impl Recorder {
             }
             let step_num = i + 1;
             let _ = writeln!(out, "// {step_num}. {}", step.label);
-            let args = format_ts_params(&step.params, &bindings);
+
+            // Emit verified `model.select` queries for semantic picks before the step call.
+            let mut pick_overrides: BTreeMap<(String, usize), String> = BTreeMap::new();
+            for hint in &step.pick_hints {
+                if hint.mode == PickMode::Semantic
+                    && let Some(q) = &hint.query
+                {
+                    let sel_var = format!("sel{next_sel_var}");
+                    next_sel_var = next_sel_var.saturating_add(1);
+                    let q_ts = format_select_query(q, &bindings);
+                    let _ = writeln!(out, "const {sel_var} = model.select({q_ts});");
+                    let expr = if hint.param == "edges" { format!("{sel_var}.matches[0].point") } else { format!("{sel_var}.matches[0].name") };
+                    pick_overrides.insert((hint.param.clone(), hint.index), expr);
+                }
+            }
+
+            let args = format_ts_step_params(&step.params, &bindings, &step.promoted, &pick_overrides);
             let call = if bindable.contains(step.command.as_str()) {
                 format!("{}({args})", step.command)
             } else {
@@ -368,15 +582,19 @@ impl Recorder {
             let to_bind_bodies: Vec<(usize, &String)> =
                 step.created_bodies.iter().enumerate().filter(|(_, name)| referenced_bodies.contains(name.as_str())).collect();
             let bind_feature = step.created_feature.filter(|fid| referenced_features.contains(fid));
+            let bind_sketch_id = step.created_sketch_id.filter(|sid| referenced_sketch_ids.contains(sid));
             let bind_resource = step.created_resource.as_ref().filter(|res| referenced_resources.contains(&(res.kind, res.name.clone())));
 
-            if to_bind_bodies.is_empty() && bind_feature.is_none() && bind_resource.is_none() {
+            if to_bind_bodies.is_empty() && bind_feature.is_none() && bind_sketch_id.is_none() && bind_resource.is_none() {
                 let _ = writeln!(out, "{call};");
             } else {
                 let step_var = format!("step{step_num}");
                 let _ = writeln!(out, "const {step_var} = {call};");
                 if let Some(fid) = bind_feature {
                     bindings.feature_vars.insert(fid, step_var.clone());
+                }
+                if let Some(sid) = bind_sketch_id {
+                    bindings.sketch_id_vars.insert(sid, step_var.clone());
                 }
                 for (idx, body_name) in to_bind_bodies {
                     let var = format!("body{next_body_var}");
@@ -615,7 +833,52 @@ fn format_ts_key(key: &str) -> String {
 struct EmitBindings {
     body_vars: BTreeMap<String, String>,
     resource_vars: BTreeMap<(ResourceKind, String), String>,
+    sketch_id_vars: BTreeMap<u64, String>,
     feature_vars: BTreeMap<u64, String>,
+}
+
+fn collect_referenced_sketch_ids(value: &Value, out: &mut BTreeSet<u64>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if matches!(k.as_str(), "sketch" | "path_sketch")
+                    && let Some(id) = v.as_u64()
+                {
+                    out.insert(id);
+                } else {
+                    collect_referenced_sketch_ids(v, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_referenced_sketch_ids(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_referenced_feature_ids(value: &Value, out: &mut BTreeSet<u64>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k == "feature"
+                    && let Some(id) = v.as_u64()
+                {
+                    out.insert(id);
+                } else {
+                    collect_referenced_feature_ids(v, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_referenced_feature_ids(item, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_referenced_resources(value: &Value, out: &mut BTreeSet<(ResourceKind, String)>) {
@@ -743,6 +1006,313 @@ fn rewrite_feature_tag(s: &str, feature_vars: &BTreeMap<u64, String>) -> Option<
     changed.then(|| format!("`{out}`"))
 }
 
+/// Static capability classification of one command from its id.
+fn capability_for(spec: &CommandSpec) -> CapabilityTier {
+    if spec.id.starts_with("plugin.") {
+        return CapabilityTier::NeedsPlugin;
+    }
+    if spec.id.starts_with("file.")
+        || spec.id.starts_with("drawing.export")
+        || spec.id.starts_with("document.")
+        || spec.id.starts_with("preferences.")
+        || spec.id.starts_with("view.")
+        || spec.id.starts_with("tab.")
+        || spec.id.starts_with("panel.")
+        || spec.id.starts_with("layout.")
+    {
+        return CapabilityTier::SessionScript;
+    }
+    CapabilityTier::PureModelling
+}
+
+fn infer_ts_type(value: &Value) -> &'static str {
+    match value {
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number | string",
+        Value::String(_) => "string",
+        Value::Array(arr) if arr.iter().all(Value::is_string) => "string[]",
+        Value::Array(arr) if arr.iter().all(Value::is_number) => "number[]",
+        Value::Array(_) => "unknown[]",
+        Value::Object(_) => "Record<string, unknown>",
+        Value::Null => "unknown",
+    }
+}
+
+/// Parse a simple cardinal planar face suffix (`+z`, `-x`, etc., optionally followed by `@F...`)
+/// into its exact unit normal vector.
+fn cardinal_face_normal(tag: &str) -> Option<[f64; 3]> {
+    let (_, rest) = tag.split_once(':')?;
+    let role = rest.split('@').next().unwrap_or(rest);
+    match role {
+        "+x" => Some([1.0, 0.0, 0.0]),
+        "-x" => Some([-1.0, 0.0, 0.0]),
+        "+y" => Some([0.0, 1.0, 0.0]),
+        "-y" => Some([0.0, -1.0, 0.0]),
+        "+z" => Some([0.0, 0.0, 1.0]),
+        "-z" => Some([0.0, 0.0, -1.0]),
+        _ => None,
+    }
+}
+
+/// Synthesize verified unique `model.select` queries for `faces` / `edges` picks against the
+/// **pre-command** state of `Session`. Never silently guesses: only returns `PickMode::Semantic`
+/// when running `model.select(..., mode: "one")` returns the exact picked face or edge.
+pub(crate) fn synthesize_pick_hints(s: &Session, cmd_id: &str, params: &Value) -> Vec<PickHint> {
+    if !matches!(cmd_id, "solid.fillet" | "solid.chamfer" | "solid.shell") {
+        return Vec::new();
+    }
+    let Some(map) = params.as_object() else {
+        return Vec::new();
+    };
+    let created_bodies: BTreeSet<&str> =
+        s.recorder.steps.iter().filter(|st| st.enabled).flat_map(|st| st.created_bodies.iter().map(String::as_str)).collect();
+    let created_features: BTreeMap<&str, u64> = s
+        .recorder
+        .steps
+        .iter()
+        .filter(|st| st.enabled)
+        .filter_map(|st| st.created_feature.map(|fid| (fid, &st.created_bodies)))
+        .flat_map(|(fid, bodies)| bodies.iter().map(move |b| (b.as_str(), fid)))
+        .collect();
+    let top_body = map.get("body").and_then(Value::as_str);
+
+    let mut hints = Vec::new();
+    if let Some(faces) = map.get("faces").and_then(Value::as_array) {
+        for (idx, item) in faces.iter().enumerate() {
+            let Some(face_name) = item.as_str() else { continue };
+            let Some(body_name) = top_body else {
+                hints.push(PickHint {
+                    param: "faces".to_owned(),
+                    index: idx,
+                    mode: PickMode::Exact,
+                    query: None,
+                    reason: "exact face pick — promote or refine".to_owned(),
+                });
+                continue;
+            };
+            if !created_bodies.contains(body_name) {
+                hints.push(PickHint {
+                    param: "faces".to_owned(),
+                    index: idx,
+                    mode: PickMode::Exact,
+                    query: None,
+                    reason: "pre-existing face — promote to input".to_owned(),
+                });
+                continue;
+            }
+            let Some(fid) = created_features.get(body_name).copied() else {
+                hints.push(PickHint {
+                    param: "faces".to_owned(),
+                    index: idx,
+                    mode: PickMode::Exact,
+                    query: None,
+                    reason: "exact face pick — no recorded feature".to_owned(),
+                });
+                continue;
+            };
+            let mut matched = None;
+            if let Some(norm) = cardinal_face_normal(face_name) {
+                let candidate = json!({
+                    "kind": "face",
+                    "body": body_name,
+                    "feature": fid,
+                    "type": "plane",
+                    "normal": norm,
+                    "furthest": norm,
+                    "mode": "one"
+                });
+                if let Ok(res) = crate::cmd::model_select::query(s, &candidate)
+                    && res.get("matches").and_then(Value::as_array).and_then(|a| a.first()).and_then(|m| m.get("name")).and_then(Value::as_str)
+                        == Some(face_name)
+                {
+                    matched = Some(candidate);
+                }
+            }
+            if let Some(q) = matched {
+                hints.push(PickHint {
+                    param: "faces".to_owned(),
+                    index: idx,
+                    mode: PickMode::Semantic,
+                    query: Some(q),
+                    reason: "verified unique model.select face".to_owned(),
+                });
+            } else {
+                hints.push(PickHint {
+                    param: "faces".to_owned(),
+                    index: idx,
+                    mode: PickMode::Exact,
+                    query: None,
+                    reason: "exact face pick — ambiguous or non-cardinal".to_owned(),
+                });
+            }
+        }
+    }
+
+    if let Some(edges) = map.get("edges").and_then(Value::as_array) {
+        for (idx, item) in edges.iter().enumerate() {
+            let edge_body = item.get("body").and_then(Value::as_str).or(top_body);
+            let edge_idx = item.get("index").and_then(Value::as_u64);
+            let Some(body_name) = edge_body else {
+                hints.push(PickHint {
+                    param: "edges".to_owned(),
+                    index: idx,
+                    mode: PickMode::Exact,
+                    query: None,
+                    reason: "exact edge pick — promote or refine".to_owned(),
+                });
+                continue;
+            };
+            if !created_bodies.contains(body_name) {
+                hints.push(PickHint {
+                    param: "edges".to_owned(),
+                    index: idx,
+                    mode: PickMode::Exact,
+                    query: None,
+                    reason: "pre-existing edge — promote to input".to_owned(),
+                });
+                continue;
+            }
+            let mut matched = None;
+            if let Some(eidx) = edge_idx
+                && let Some(fid) = created_features.get(body_name).copied()
+                && let Ok(all) = crate::cmd::model_select::query(s, &json!({ "kind": "edge", "body": body_name, "mode": "all" }))
+                && let Some(row) = all
+                    .get("matches")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.iter().find(|m| m.get("index").and_then(Value::as_u64) == Some(eidx)))
+                && let Some(etype) = row.get("type").and_then(Value::as_str)
+                && matches!(etype, "line" | "circle")
+                && let Some(axis) = row.get("axis").cloned()
+                && let Some(pt) = row.get("point").and_then(Value::as_array)
+                && pt.len() == 3
+            {
+                // Try the edge's own axis first, then paired with furthest cardinal axis.
+                let mut candidates = vec![json!({
+                    "kind": "edge",
+                    "body": body_name,
+                    "feature": fid,
+                    "type": etype,
+                    "axis": axis,
+                    "mode": "one"
+                })];
+                if let (Some(px), Some(py), Some(pz)) = (pt[0].as_f64(), pt[1].as_f64(), pt[2].as_f64()) {
+                    let furthest_dir = if pz.abs() >= px.abs() && pz.abs() >= py.abs() {
+                        [0.0, 0.0, if pz >= 0.0 { 1.0 } else { -1.0 }]
+                    } else if py.abs() >= px.abs() {
+                        [0.0, if py >= 0.0 { 1.0 } else { -1.0 }, 0.0]
+                    } else {
+                        [if px >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0]
+                    };
+                    candidates.push(json!({
+                        "kind": "edge",
+                        "body": body_name,
+                        "feature": fid,
+                        "type": etype,
+                        "axis": axis,
+                        "furthest": furthest_dir,
+                        "mode": "one"
+                    }));
+                }
+                for cand in candidates {
+                    if let Ok(res) = crate::cmd::model_select::query(s, &cand)
+                        && res.get("matches").and_then(Value::as_array).and_then(|a| a.first()).and_then(|m| m.get("index")).and_then(Value::as_u64)
+                            == Some(eidx)
+                    {
+                        matched = Some(cand);
+                        break;
+                    }
+                }
+            }
+            if let Some(q) = matched {
+                hints.push(PickHint {
+                    param: "edges".to_owned(),
+                    index: idx,
+                    mode: PickMode::Semantic,
+                    query: Some(q),
+                    reason: "verified unique model.select edge".to_owned(),
+                });
+            } else {
+                hints.push(PickHint {
+                    param: "edges".to_owned(),
+                    index: idx,
+                    mode: PickMode::Exact,
+                    query: None,
+                    reason: "exact edge pick — ambiguous or non-unique".to_owned(),
+                });
+            }
+        }
+    }
+    hints
+}
+
+/// Format a `model.select` query object, substituting bound `body` and `feature` variables so
+/// synthesized semantic picks work on both empty and occupied designs.
+fn format_select_query(q: &Value, bindings: &EmitBindings) -> String {
+    let Some(map) = q.as_object() else {
+        return format_ts_value(q, bindings, None, 0);
+    };
+    let parts: Vec<String> = map
+        .iter()
+        .map(|(k, v)| {
+            let rendered = if k == "feature"
+                && let Some(fid) = v.as_u64()
+                && let Some(step_var) = bindings.feature_vars.get(&fid)
+            {
+                format!("{step_var}.feature")
+            } else {
+                format_ts_field(k, v, bindings, None, 1)
+            };
+            format!("{}: {rendered}", format_ts_key(k))
+        })
+        .collect();
+    format!("{{ {} }}", parts.join(", "))
+}
+
+/// Format command parameters for one step, applying promoted `inputs.<name>` bindings and
+/// synthesized `model.select` pick overrides.
+fn format_ts_step_params(
+    value: &Value,
+    bindings: &EmitBindings,
+    promoted: &BTreeMap<String, String>,
+    pick_overrides: &BTreeMap<(String, usize), String>,
+) -> String {
+    if promoted.is_empty() && pick_overrides.is_empty() {
+        return format_ts_params(value, bindings);
+    }
+    let Some(map) = value.as_object() else {
+        return format_ts_params(value, bindings);
+    };
+    let render = |indent_step: Option<usize>| {
+        let mut parts = Vec::with_capacity(map.len());
+        for (k, v) in map {
+            let val_str = if let Some(input_name) = promoted.get(k) {
+                format!("inputs.{input_name}")
+            } else if let Some(arr) = v.as_array()
+                && arr.iter().enumerate().any(|(idx, _)| pick_overrides.contains_key(&(k.clone(), idx)))
+            {
+                let items: Vec<String> = arr
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, item)| pick_overrides.get(&(k.clone(), idx)).cloned().unwrap_or_else(|| format_ts_value(item, bindings, None, 1)))
+                    .collect();
+                format!("[{}]", items.join(", "))
+            } else {
+                format_ts_field(k, v, bindings, indent_step, 1)
+            };
+            parts.push(format!("{}: {val_str}", format_ts_key(k)));
+        }
+        match indent_step {
+            None => format!("{{ {} }}", parts.join(", ")),
+            Some(step) => {
+                let pad = " ".repeat(step);
+                format!("{{\n{pad}{}\n}}", parts.join(&format!(",\n{pad}")))
+            }
+        }
+    };
+    let compact = render(None);
+    if compact.len() <= 64 { compact } else { render(Some(2)) }
+}
+
 /// Format command parameters as clean, readable TypeScript object literals, substituting tracked
 /// body-name strings and `F<id>:` topology tags with their bound local variables.
 fn format_ts_params(value: &Value, bindings: &EmitBindings) -> String {
@@ -816,6 +1386,18 @@ fn format_ts_field(key: &str, value: &Value, bindings: &EmitBindings, indent_ste
         && let Some(var) = bindings.body_vars.get(name)
     {
         return var.clone();
+    }
+    if matches!(key, "sketch" | "path_sketch")
+        && let Some(id) = value.as_u64()
+        && let Some(step_var) = bindings.sketch_id_vars.get(&id)
+    {
+        return format!("{step_var}.sketch");
+    }
+    if key == "feature"
+        && let Some(id) = value.as_u64()
+        && let Some(step_var) = bindings.feature_vars.get(&id)
+    {
+        return format!("{step_var}.feature");
     }
     if let Some(kind) = resource_key_kind(key)
         && let Some(name) = value.as_str()

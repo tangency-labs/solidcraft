@@ -9,7 +9,7 @@ use crate::params::bad;
 use crate::recorder::{self, Recorder};
 use crate::schema::recorder::{
     EditStepParams, EditStepResult, EmptyParams, ExportFormat, ExportParams, ExportResult, InspectParams, InspectResult, PreflightParams,
-    PreflightResult, ReplayParams, ReplayResult, StartParams, StateResult,
+    PreflightResult, PromoteInputParams, PromoteInputResult, ReplayParams, ReplayResult, StartParams, StateResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -18,6 +18,7 @@ const EMPTY_CONTRACT: TypedContract<EmptyParams> = TypedContract::new();
 const START_CONTRACT: TypedContract<StartParams> = TypedContract::new();
 const INSPECT_CONTRACT: TypedContract<InspectParams> = TypedContract::new();
 const EDIT_STEP_CONTRACT: TypedContract<EditStepParams> = TypedContract::new();
+const PROMOTE_INPUT_CONTRACT: TypedContract<PromoteInputParams> = TypedContract::new();
 const PREFLIGHT_CONTRACT: TypedContract<PreflightParams> = TypedContract::new();
 const REPLAY_CONTRACT: TypedContract<ReplayParams> = TypedContract::new();
 const EXPORT_CONTRACT: TypedContract<ExportParams> = TypedContract::new();
@@ -83,6 +84,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_STEP_CONTRACT)
         .output(output_schema_for::<EditStepResult>)
         .params("id: step id; enabled?: true|false; delete?: true|false → id, deleted, enabled, steps, enabled_steps"),
+    CommandSpec::new("recorder.promote_input", "Promote Input or Pick", crate::checked!("recorder.promote_input", promote_input))
+        .icon("edit")
+        .noundo()
+        .read_only()
+        .doc_only()
+        .contract(&PROMOTE_INPUT_CONTRACT)
+        .output(output_schema_for::<PromoteInputResult>)
+        .params("step_id: step id; param: parameter key; mode: input|literal|semantic|active_selection; input_name?: JS identifier; query?: model.select query → step_id, param, mode, input_name?, promoted_count"),
     CommandSpec::new("recorder.preflight", "Check Recorded Script", crate::checked!("recorder.preflight", preflight))
         .icon("drawing_check")
         .noundo()
@@ -95,7 +104,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("play")
         .contract(&REPLAY_CONTRACT)
         .output(output_schema_for::<ReplayResult>)
-        .params("source?: TypeScript source (defaults to the current recording). Runs in craft_script::ts as one Undo step → commands_run, output, value, changed"),
+        .params("source?: TypeScript source (defaults to the current recording); inputs?: overrides for promoted inputs. Runs in craft_script::ts as one Undo step → commands_run, output, value, changed"),
     CommandSpec::new("recorder.export", "Export Recorded Script", crate::checked!("recorder.export", export))
         .icon("export")
         .noundo()
@@ -157,8 +166,10 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         include_reads: s.recorder.include_reads,
         collapse_undo: s.recorder.collapse_undo,
         truncated: s.recorder.truncated,
+        capability_audit: s.recorder.capability_audit(),
         step_count: s.recorder.steps.len(),
         enabled_count: s.recorder.enabled_count(),
+        promoted_inputs: s.recorder.promoted_inputs(),
         steps: s.recorder.step_infos(),
         typescript: include_code.then(|| s.recorder.emit_typescript()),
     };
@@ -170,6 +181,13 @@ fn edit_step(s: &mut Session, p: &Value) -> Result<Value> {
     let (deleted, enabled) = s.recorder.edit_step(args.id, args.enabled, args.delete.unwrap_or(false))?;
     let reply = EditStepResult { id: args.id, deleted, enabled, steps: s.recorder.steps.len(), enabled_steps: s.recorder.enabled_count() };
     serde_json::to_value(reply).map_err(|e| bad("recorder.edit_step", e.to_string()))
+}
+
+fn promote_input(s: &mut Session, p: &Value) -> Result<Value> {
+    let args: PromoteInputParams = serde_json::from_value(p.clone()).map_err(|e| bad("recorder.promote_input", e.to_string()))?;
+    let (input_name, promoted_count) = s.recorder.promote_input(args.step_id, &args.param, args.mode, args.input_name, args.query)?;
+    let reply = PromoteInputResult { step_id: args.step_id, param: args.param, mode: args.mode, input_name, promoted_count };
+    serde_json::to_value(reply).map_err(|e| bad("recorder.promote_input", e.to_string()))
 }
 
 fn preflight(s: &mut Session, p: &Value) -> Result<Value> {
@@ -190,7 +208,7 @@ fn replay(s: &mut Session, p: &Value) -> Result<Value> {
             if s.recorder.enabled_count() == 0 {
                 return Err(bad("recorder.replay", "no recorded steps to replay"));
             }
-            s.recorder.emit_typescript()
+            s.recorder.emit_typescript_with_overrides(args.inputs.as_ref())
         }
     };
     let reply = recorder::replay_typescript(s, &source)?;

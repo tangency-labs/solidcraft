@@ -279,7 +279,9 @@ fn recorded_body_creation_rebinds_body_name_so_fillet_replays_on_empty_design() 
     // Replay on a completely empty design (where Box becomes Body1, not Body3) succeeds cleanly!
     let mut fresh = strict_session();
     let replayed = fresh.execute("recorder.replay", &json!({ "source": &ts })).unwrap();
-    assert_eq!(replayed["commands_run"], 2);
+    // Includes the synthesized `model.select` query between `solid.box` and `solid.fillet`.
+    assert!(ts.contains("model.select("), "{ts}");
+    assert_eq!(replayed["commands_run"], 3);
     assert_eq!(replayed["changed"], true);
     assert_eq!(fresh.doc.features.len(), 2);
     assert!(volume_mm3(&mut fresh) > 7000.0 && volume_mm3(&mut fresh) < 8000.0);
@@ -563,4 +565,135 @@ fn recorder_keeps_sketch_edit_and_drawing_sketch_context_commands() {
     let mut fresh = strict_session();
     fresh.execute("recorder.replay", &json!({ "source": &ts })).unwrap();
     assert!((volume_mm3(&mut fresh) - expected).abs() < 1e-3);
+}
+
+#[test]
+fn recorder_rebinds_numeric_sketch_ids_and_feature_ids_from_ui_calls() {
+    let mut s = strict_session();
+    // Distractors so recorded sketch and feature ids differ from a fresh empty design.
+    s.execute("solid.box", &json!({ "length": 10, "width": 10, "height": 10, "corner": [-40, 0, 0] })).unwrap();
+    s.execute("sketch.create", &json!({ "plane": "XY" })).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+
+    s.execute("recorder.start", &json!({ "name": "UiNumericSketchEdit" })).unwrap();
+    let sk = s.execute("sketch.create", &json!({ "plane": "XY" })).unwrap();
+    let sk_id = sk["sketch"].as_u64().unwrap();
+    assert!(sk_id > 1, "expected distractor to shift sketch id, got {sk_id}");
+    s.execute("sketch.circle.center", &json!({ "center": [0, 0], "radius": 8 })).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+
+    // UI passes numeric `sketch: <id>` to sketch.edit and solid.extrude.
+    s.execute("sketch.edit", &json!({ "restore_marker": null, "sketch": sk_id })).unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({ "p0": [20, -5], "p1": [35, 5] })).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let ext = s.execute("solid.extrude", &json!({ "sketch": sk_id, "distance": 10, "operation": "new" })).unwrap();
+    let feat_id = ext["feature"].as_u64().unwrap();
+
+    // Re-open the same sketch by numeric id and redefine the extrude referencing both ids.
+    s.execute("sketch.edit", &json!({ "restore_marker": null, "sketch": sk_id })).unwrap();
+    s.execute("sketch.circle.center", &json!({ "center": [50, 0], "radius": 4 })).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute(
+        "timeline.redefine",
+        &json!({ "command": "solid.extrude", "feature": feat_id, "params": { "sketch": sk_id, "distance": 12, "operation": "new" } }),
+    )
+    .unwrap();
+    s.execute("recorder.stop", &json!({})).unwrap();
+
+    let ts = s.recorder.emit_typescript();
+    assert!(ts.contains("const step1 = sketch.create("), "{ts}");
+    assert!(ts.contains("sketch: step1.sketch"), "{ts}");
+    assert!(ts.contains("feature: step"), "{ts}");
+    assert!(!ts.contains(&format!("sketch: {sk_id}")), "hardcoded numeric sketch id leaked:\n{ts}");
+
+    let mut fresh = strict_session();
+    fresh.execute("recorder.replay", &json!({ "source": &ts })).unwrap();
+    assert!(volume_mm3(&mut fresh) > 0.0);
+}
+
+#[test]
+fn phase2_semantic_pick_synthesis_input_promotion_and_capability_audit() {
+    let mut s = strict_session();
+    // Pre-existing distractor body (used to verify external picks fall back to `exact`).
+    let ext = s.execute("solid.box", &json!({ "length": 10, "width": 10, "height": 10, "corner": [-50, 0, 0] })).unwrap();
+    let ext_body = ext["created_bodies"][0].as_str().unwrap().to_owned();
+    let ext_top = s.execute("model.faces", &json!({ "body": &ext_body })).unwrap()["faces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"].as_str().is_some_and(|n| n.ends_with(":+z")))
+        .unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    s.execute("recorder.start", &json!({ "name": "Phase2Boss" })).unwrap();
+    let created = s.execute("solid.box", &json!({ "length": 20, "width": 20, "height": 12, "operation": "new" })).unwrap();
+    let new_body = created["created_bodies"][0].as_str().unwrap().to_owned();
+    let new_top = s.execute("model.faces", &json!({ "body": &new_body })).unwrap()["faces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"].as_str().is_some_and(|n| n.ends_with(":+z")))
+        .unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Internal face pick synthesizes a verified unique `model.select` query.
+    s.execute("solid.fillet", &json!({ "body": &new_body, "faces": [&new_top], "radius": 2 })).unwrap();
+    // External pre-existing face pick falls back transparently to `exact`.
+    s.execute("solid.fillet", &json!({ "body": &ext_body, "faces": [&ext_top], "radius": 1 })).unwrap();
+    s.execute("recorder.stop", &json!({})).unwrap();
+
+    let insp = s.execute("recorder.inspect", &json!({})).unwrap();
+    assert_eq!(insp["capability_audit"], "pure_modelling");
+    let steps = insp["steps"].as_array().unwrap();
+    let box_id = steps[0]["id"].as_u64().unwrap();
+    let fillet_id = steps[1]["id"].as_u64().unwrap();
+    assert_eq!(steps[1]["pick_hints"][0]["mode"], "semantic", "{steps:?}");
+    assert_eq!(steps[2]["pick_hints"][0]["mode"], "exact", "{steps:?}");
+
+    // Verify synthesized `model.select` TS passes preflight.
+    let ts_sem = insp["typescript"].as_str().unwrap().to_owned();
+    assert!(ts_sem.contains("const sel1 = model.select("), "{ts_sem}");
+    assert!(ts_sem.contains("sel1.matches[0].name"), "{ts_sem}");
+    let pre = s.execute("recorder.preflight", &json!({ "source": &ts_sem })).unwrap();
+    assert_eq!(pre["ok"], true, "{pre:?}");
+
+    // Disable external chamfer step, promote `length` and `radius`, and replay with overrides.
+    s.execute("recorder.edit_step", &json!({ "id": steps[2]["id"], "enabled": false })).unwrap();
+    let p1 = s.execute("recorder.promote_input", &json!({ "step_id": box_id, "param": "length", "mode": "input" })).unwrap();
+    assert_eq!(p1["input_name"], "length");
+    let p2 =
+        s.execute("recorder.promote_input", &json!({ "step_id": fillet_id, "param": "radius", "mode": "input", "input_name": "fillet_r" })).unwrap();
+    assert_eq!(p2["input_name"], "fillet_r");
+    assert_eq!(p2["promoted_count"], 2);
+
+    let ts_inp = s.execute("recorder.inspect", &json!({})).unwrap()["typescript"].as_str().unwrap().to_owned();
+    assert!(ts_inp.contains("interface Inputs {"), "{ts_inp}");
+    assert!(ts_inp.contains("length: inputs.length"), "{ts_inp}");
+    assert!(ts_inp.contains("radius: inputs.fillet_r"), "{ts_inp}");
+
+    let mut fresh = strict_session();
+    fresh.recorder = s.recorder.clone();
+    fresh.execute("recorder.replay", &json!({ "inputs": { "length": 30, "fillet_r": 1 } })).unwrap();
+    let v_override = volume_mm3(&mut fresh);
+    // 30 x 20 x 12 = 7200 minus small r=1 top-face fillet (< 200 mm^3).
+    assert!(v_override > 7000.0 && v_override < 7200.0, "unexpected override volume {v_override}");
+    assert_eq!(fresh.undo.len(), 1);
+
+    // Reverting to literal removes the promoted input cleanly.
+    let rev = s.execute("recorder.promote_input", &json!({ "step_id": box_id, "param": "length", "mode": "literal" })).unwrap();
+    assert_eq!(rev["promoted_count"], 1);
+
+    // Strict schema rejects unknown keys on recorder.promote_input.
+    assert!(s.execute("recorder.promote_input", &json!({ "step_id": box_id, "param": "length", "mode": "input", "extra": 1 })).is_err());
+
+    // Capability audit escalates to `session_script` when a session/document command is recorded.
+    let mut cap_rec = crate::recorder::Recorder::default();
+    cap_rec.start(None, None, None, false);
+    let units_spec = crate::find_command("document.units").unwrap();
+    cap_rec.note_command(units_spec, &json!({ "units": "in" }), &json!({}), true, false, None, None, None);
+    assert_eq!(cap_rec.capability_audit(), crate::schema::recorder::CapabilityTier::SessionScript);
 }

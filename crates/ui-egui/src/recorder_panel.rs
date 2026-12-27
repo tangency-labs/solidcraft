@@ -7,6 +7,7 @@
 use egui::RichText;
 use serde_json::{Value, json};
 use solidcraft_engine::recorder::{MAX_SOURCE_BYTES, RecorderState, summarize_params};
+use solidcraft_engine::schema::recorder::{CapabilityTier, PickMode};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -199,6 +200,15 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel) {
             tr!("recorder.step_count", enabled = &enabled.to_string(), total = &total.to_string())
         };
         ui.label(RichText::new(count_text).color(t.text_dim));
+
+        if total > 0 {
+            let (cap_label, cap_color) = match app.session.recorder.capability_audit() {
+                CapabilityTier::PureModelling => (tr!("recorder.cap_pure"), t.form_success),
+                CapabilityTier::SessionScript => (tr!("recorder.cap_session"), t.accent),
+                CapabilityTier::NeedsPlugin => (tr!("recorder.cap_needs_plugin"), t.warning),
+            };
+            ui.label(RichText::new(cap_label).size(t.font_small).color(cap_color));
+        }
     });
 
     let mut collapse_undo = app.session.recorder.collapse_undo;
@@ -236,6 +246,22 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel) {
                         let label_color = if step.enabled { t.text } else { t.text_dim };
                         ui.label(RichText::new(num).color(t.text_dim));
                         ui.label(RichText::new(&step.label).strong().color(label_color));
+                        if !step.pick_hints.is_empty() {
+                            let has_exact = step.pick_hints.iter().any(|h| h.mode == PickMode::Exact);
+                            let has_semantic = step.pick_hints.iter().any(|h| h.mode == PickMode::Semantic);
+                            let has_input = step.pick_hints.iter().any(|h| h.mode == PickMode::Input);
+                            let (badge, color) = if has_exact {
+                                (tr!("recorder.pick_exact"), t.warning)
+                            } else if has_input {
+                                (tr!("recorder.pick_input"), t.accent)
+                            } else if has_semantic {
+                                (tr!("recorder.pick_semantic"), t.form_success)
+                            } else {
+                                (tr!("recorder.pick_exact"), t.text_dim)
+                            };
+                            let tip = step.pick_hints.iter().map(|h| h.reason.as_str()).collect::<Vec<_>>().join("\n");
+                            ui.label(RichText::new(badge).size(t.font_small).color(color)).backing_on_hover_text(tip);
+                        }
                         let summary = summarize_params(&step.params);
                         if !summary.is_empty() {
                             let avail = (ui.available_width() - 28.0).max(32.0);

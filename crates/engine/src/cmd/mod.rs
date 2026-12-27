@@ -367,7 +367,7 @@ pub(crate) use mesh::nearest_facet;
 pub(crate) mod cap_names;
 mod metadata;
 pub mod mode;
-mod model_select;
+pub(crate) mod model_select;
 mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
