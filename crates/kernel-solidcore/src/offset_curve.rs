@@ -84,8 +84,7 @@ pub fn offset_on_face_to(
     let trims = FaceTrims::new(body, face)?;
     let sheet = crate::surfaces::face_sheet(body, face)?;
     let size = body.size().max(1e-9);
-    let accept = size * 1e-6 + 1e-6;
-    let on = OnFace { trims: &trims, accept, strays: accept, eps: trims.widths(size * 1e-6 + 1e-7) };
+    let on = OnFace::new(&trims, size, tolerance);
     let mut edge_at = None;
     let mut picked = None;
     let sources = match from {
@@ -139,10 +138,7 @@ pub(crate) fn offset_edge_into_face(body: &Body, face: usize, edge: usize, forwa
     let trims = FaceTrims::new(body, face)?;
     let sheet = crate::surfaces::face_sheet(body, face)?;
     let size = body.size().max(1e-9);
-    // The fit leaves the surface by up to the tolerance between the geodesics' ends: an offset cut
-    // where it does would be in pieces, none of which reaches the face's boundary.
-    let accept = size * 1e-6 + 1e-6;
-    let on = OnFace { trims: &trims, accept, strays: accept.max(tolerance), eps: trims.widths(size * 1e-6 + 1e-7) };
+    let on = OnFace::new(&trims, size, tolerance);
     let e = body.record().edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("offset curve: the body has no edge {edge}")))?;
     let mut s = Source { curve: e.parameters().clone(), range: e.interval, side: if forward { OffsetSide::Left } else { OffsetSide::Right } };
     // On a plane the edge is offset on a sheet no geodesic leaves. On this face's own, the geodesics
@@ -160,8 +156,7 @@ pub(crate) fn offset_edge_into_face(body: &Body, face: usize, edge: usize, forwa
 pub(crate) fn parts_on_face(body: &Body, face: usize, curve: &brep::Curve, range: [f64; 2], tolerance: f64) -> Result<Vec<[f64; 2]>> {
     let trims = FaceTrims::new(body, face)?;
     let size = body.size().max(1e-9);
-    let accept = size * 1e-6 + 1e-6;
-    let on = OnFace { trims: &trims, accept, strays: accept.max(tolerance), eps: trims.widths(size * 1e-6 + 1e-7) };
+    let on = OnFace::new(&trims, size, tolerance);
     Ok(on.cut(curve, range)?.0)
 }
 
@@ -423,7 +418,15 @@ struct OnFace<'a> {
     eps: [f64; 2],
 }
 
-impl OnFace<'_> {
+impl<'a> OnFace<'a> {
+    /// The face `trims` reads, of a body `size` mm across, for offsets made within `tolerance`.
+    /// The fit leaves the surface by up to the tolerance between the geodesics' ends: an offset cut
+    /// where it does would be in pieces with gaps between them, none of them the whole curve.
+    fn new(trims: &'a FaceTrims<'a>, size: f64, tolerance: f64) -> Self {
+        let accept = size * 1e-6 + 1e-6;
+        Self { trims, accept, strays: accept.max(tolerance), eps: trims.widths(size * 1e-6 + 1e-7) }
+    }
+
     /// The side of an edge the face is on: the side whose offset by a small `step` along the
     /// whole edge lies in the face at more of [`SIDE_VOTES`] points spread along it inside its
     /// ends (the loop's guess on a tie), so a narrow place on the edge (a notch near it) does not

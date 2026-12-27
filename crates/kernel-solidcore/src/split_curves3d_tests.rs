@@ -1,6 +1,7 @@
 //! Split Face by curves in space (3D sketch curves, #22414): on the scratch sheet (a circular arc
 //! 40 mm wide with an 8 mm rise, radius 29 mm, extruded 30 mm) and on a box's top, each piece's
 //! area against its closed form.
+use crate::offset_curve_tests::{WALL_FOOT, spline_wall};
 use crate::*;
 use cad_geom::det::DetMath;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
@@ -433,5 +434,43 @@ fn a_loop_round_a_ring_is_cut_along_its_top_only() {
     assert!(one.face_count() > 1 && one.face_count() < all.face_count(), "{} and {}", one.face_count(), all.face_count());
     for s in [&all, &one] {
         assert!(rel(areas(s).iter().sum(), 4.0 * PI * PI * 300.0) < 1e-6, "{:?}", areas(s));
+    }
+}
+
+/// `wall` split along the offset of its bottom edge (through `at`) by `d`, made to the 0.01 mm a
+/// sketch's offset is made to: the pieces' areas, smallest first.
+fn split_along_offset(wall: &Body, at: Vec3, d: f64) -> Vec<f64> {
+    let offset = offset_on_face(wall, 0, OffsetFrom::Edge(at), d, Vec3::new(at.x, at.y, 12.0), 0.01).unwrap();
+    let wires = offset.curves.iter().map(|(c, r)| curve_path(c, *r).unwrap()).collect();
+    areas(&split_by(wall, &[0], wires, None).unwrap_or_else(|e| panic!("{d}: {e}")))
+}
+
+/// tangency-labs/solidcraft#42015: a spline wall, 25 high, split along the offset of its bottom
+/// edge at the 0.01 mm a sketch's offset is made to. The offset is square to the edge, so it runs
+/// level at the distance and divides the wall's area there: `d / 25` of it below, the rest above.
+#[test]
+fn a_spline_wall_splits_along_the_offset_of_its_edge_at_every_distance() {
+    let (wall, at) = spline_wall(WALL_FOOT);
+    let whole = areas(&wall)[0];
+    for d in [1.0, 2.0, 3.0, 5.0, 6.0, 8.0, 9.0, 12.0, 20.0] {
+        let mut expected = [whole * d / 25.0, whole * (1.0 - d / 25.0)];
+        expected.sort_by(f64::total_cmp);
+        let a = split_along_offset(&wall, at, d);
+        assert_eq!(a.len(), 2, "{d}: {a:?}");
+        assert!(rel(a[0], expected[0]) < 1e-6 && rel(a[1], expected[1]) < 1e-6, "{d}: {a:?} against {expected:?}");
+    }
+}
+
+/// tangency-labs/solidcraft#42015: a wall twisted between two splines, split the same way. The
+/// offset came in pieces with gaps, each run on along its own tangents: the wall was refused or fell
+/// into many faces, not the two the one curve from side to side makes, whose areas add up to it.
+#[test]
+fn a_twisted_wall_splits_in_two_along_the_offset_of_its_edge() {
+    let (wall, at) = spline_wall([4.0, -2.0, 1.0, 5.0, -1.0, 3.0]);
+    let whole = areas(&wall)[0];
+    for d in [2.0, 5.0, 9.0] {
+        let a = split_along_offset(&wall, at, d);
+        assert_eq!(a.len(), 2, "{d}: {a:?}");
+        assert!(rel(a[0] + a[1], whole) < 1e-9, "{d}: {a:?} against {whole}");
     }
 }
