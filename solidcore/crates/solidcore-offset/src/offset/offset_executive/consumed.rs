@@ -18,6 +18,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{gamma, CPoint, NOW};
 use crate::nurbs::nurbs_crv::crv_split;
@@ -108,6 +109,60 @@ const MAX_PIECES: u32 = 8;
 /// each enclosed by its own net: the nets close in on the face as the parts shrink. `None`
 /// where no hull proves it: a face of another kind, or a boundary or net that cannot be made.
 fn hull(k: &Kernel, b: &Brep, f: FaceId, pieces: u32) -> Result<Option<Vec<CPoint>>> {
+    hull_over(k, b, f, pieces, false)
+}
+
+/// How near a knot a bound of the rectangle given to `copy_sub_patch` is moved onto that knot
+/// (`1e-8`, `nurbs::srf_tool::p1::extract_patch`), doubled: the doubling covers the rounding
+/// of the sums on both sides.
+const SNAP_REACH: f64 = 2.0e-8;
+
+/// The bounds to ask `copy_sub_patch` for so that the patch it cuts holds all of `[lo, hi]`
+/// of a net with the distinct `knots` between `least` and `most`. The cut moves a bound onto
+/// a knot within [`SNAP_REACH`] of it, so a knot that near on the inner side of a bound
+/// would leave the strip between them out of the patch. Such a bound is asked for two
+/// reaches further out, no further than the net's own end: a knot the cut can move it onto
+/// then lies on its outer side. `None` where a knot still lies within reach on the inner
+/// side of a bound, as it can at the net's end, and for bounds that are not numbers or out
+/// of order.
+fn cut_holding(lo: f64, hi: f64, least: f64, most: f64, knots: &[f64]) -> Option<(f64, f64)> {
+    if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+        return None;
+    }
+    let inside_low = |from: f64| {
+        knots
+            .iter()
+            .any(|&knot| knot > lo && knot < from + SNAP_REACH)
+    };
+    let inside_high = |from: f64| {
+        knots
+            .iter()
+            .any(|&knot| knot < hi && knot > from - SNAP_REACH)
+    };
+    let low = if inside_low(lo) {
+        (lo - 2.0 * SNAP_REACH).max(least)
+    } else {
+        lo
+    };
+    let high = if inside_high(hi) {
+        (hi + 2.0 * SNAP_REACH).min(most)
+    } else {
+        hi
+    };
+    (!inside_low(low) && !inside_high(high)).then_some((low, high))
+}
+
+/// [`hull`], and with `whole` one whose nets hold the face's whole rectangle: the rectangle
+/// cut out of the net is the one [`cut_holding`] gives, and its last part ends on the
+/// rectangle's own bound. Without `whole` a knot within `1e-8` inside a bound of the face's
+/// rectangle leaves the strip between them out of the nets.
+fn hull_over(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    pieces: u32,
+    whole: bool,
+) -> Result<Option<Vec<CPoint>>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -134,8 +189,28 @@ fn hull(k: &Kernel, b: &Brep, f: FaceId, pieces: u32) -> Result<Option<Vec<CPoin
     {
         return Ok(None);
     }
+    let domain = if whole {
+        let u = nurb.knots(SurfParamType::U, None)?.0;
+        let v = nurb.knots(SurfParamType::V, None)?.0;
+        let (lo, hi, least, most) = (domain.min(), domain.max(), natural.min(), natural.max());
+        let (Some(u), Some(v)) = (
+            cut_holding(lo.x, hi.x, least.x, most.x, &u),
+            cut_holding(lo.y, hi.y, least.y, most.y, &v),
+        ) else {
+            return Ok(None);
+        };
+        Extent2d::from_bounds(u.0, v.0, u.1, v.1)
+    } else {
+        domain
+    };
     let mut points = Vec::new();
-    let part = |lo: f64, hi: f64, i: u32| lo + (hi - lo) * f64::from(i) / f64::from(pieces);
+    let part = |lo: f64, hi: f64, i: u32| {
+        if whole && i == pieces {
+            hi
+        } else {
+            lo + (hi - lo) * f64::from(i) / f64::from(pieces)
+        }
+    };
     for i in 0..pieces {
         for j in 0..pieces {
             let rectangle = if pieces == 1 {
@@ -370,7 +445,8 @@ fn hull_rounding(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<usize>> {
 /// Whether face `f` lies, by its hulls ([`hull`]), within `radius` of the line through
 /// `origin` along the unit `axis`, clear of that radius by the face's tolerances: a cylinder
 /// is convex, so it holds what the hull points hold. The face is cut into 1, 2, 4, then 8
-/// pieces each way until they do.
+/// pieces each way until they do. The hulls are those of the face's whole rectangle
+/// ([`hull_over`]).
 ///
 /// Each point's distance is taken with what it can be off by. First the largest tolerance of
 /// the body, the face's edges and their vertices: the face's boundary lies that near its
@@ -404,7 +480,7 @@ pub(in crate::offset) fn within_cylinder(
     let mut pieces = 1;
     while pieces <= MAX_PIECES {
         k.check_cancelled(OP)?;
-        let Some(points) = hull(k, b, f, pieces)? else {
+        let Some(points) = hull_over(k, b, f, pieces, true)? else {
             return Ok(false);
         };
         if points.is_empty()
@@ -1188,6 +1264,33 @@ mod tests {
         assert!(within_cylinder(&k, &block, f, origin, axis, 12.0).unwrap());
         from(&mut block, 0.5);
         assert!(within_cylinder(&k, &block, f, origin, axis, 2.5).unwrap());
+    }
+
+    /// solidcraft#21873 (review): the bounds a cut is asked for. They are the rectangle's own
+    /// where no knot lies within reach on their inner side: far from every knot, on a knot,
+    /// or with a knot a hair outside, onto which the cut only moves the bound outward. With a
+    /// knot a hair inside, the bound is asked for two reaches further out. At the net's end
+    /// it cannot be, so a knot a hair inside that end leaves no bounds. Nor do bounds that
+    /// are not numbers or out of order.
+    #[test]
+    fn the_bounds_asked_of_a_cut_hold_the_whole_rectangle() {
+        let knots = [0.0, 0.5, 1.0];
+        let hair = 5e-9;
+        let out = 2.0 * SNAP_REACH;
+        let cut = |lo: f64, hi: f64| cut_holding(lo, hi, 0.0, 1.0, &knots);
+        assert_eq!(cut(0.25, 0.75), Some((0.25, 0.75)));
+        assert_eq!(cut(0.5, 1.0), Some((0.5, 1.0)));
+        assert_eq!(cut(0.5 + hair, 1.0), Some((0.5 + hair, 1.0)));
+        assert_eq!(cut(0.0, 0.5 - hair), Some((0.0, 0.5 - hair)));
+        assert_eq!(cut(0.5 - hair, 1.0), Some((0.5 - hair - out, 1.0)));
+        assert_eq!(cut(0.0, 0.5 + hair), Some((0.0, 0.5 + hair + out)));
+        assert_eq!(cut_holding(0.0, 1.0, 0.0, 1.0, &[0.0, hair, 1.0]), None);
+        assert_eq!(
+            cut_holding(0.0, 1.0, 0.0, 1.0, &[0.0, 1.0 - hair, 1.0]),
+            None
+        );
+        assert_eq!(cut(f64::NAN, 1.0), None);
+        assert_eq!(cut(0.75, 0.25), None);
     }
 
     /// Two 10 x 10 x 6 blocks, 4 apart along x, joined by a bar 4 long and 2 x 2 across
