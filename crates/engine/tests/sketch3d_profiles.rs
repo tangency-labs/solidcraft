@@ -770,3 +770,23 @@ fn a_patch_whose_hole_leaves_its_plane_says_so() {
     };
     assert!(told.contains("a hole this patch was made with"), "{told}");
 }
+
+#[test]
+fn a_patch_whose_hole_was_made_of_centerlines_fills_it() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    let c = [[-10, -10], [10, -10], [10, 10], [-10, 10]];
+    for k in 0..c.len() {
+        let [a, b] = [c[k], c[(k + 1) % c.len()]];
+        run(&mut s, "sketch.line3d", json!({ "points": [[a[0], a[1], 0], [b[0], b[1], 0]] }));
+    }
+    let ids = ["h1", "h2", "h3", "h4"];
+    run(&mut s, "sketch.line", json!({ "points": [[-4, -4], [4, -4], [4, 4], [-4, 4]], "closed": true, "ids": ids }));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    assert_eq!(patch_error(&s), None);
+    run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+    run(&mut s, "sketch.centerline", json!({ "curves": ids }));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(patch_error(&s), None);
+}

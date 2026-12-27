@@ -348,7 +348,9 @@ pub fn patch_loop_lost_hole(ss: &SolvedSketch, saved: &Loop3d, found: usize) -> 
     let Some(now) = ss.profiles_3d.get(found) else { return false };
     saved.holes.iter().any(|hole| {
         let ids: BTreeSet<&str> = hole.iter().map(String::as_str).collect();
-        !curves_left(ss, &ids).is_empty() && !now.hole_curves.iter().flatten().any(|id| ids.contains(id.as_str()))
+        // A centerline bounds nothing, so a hole made one was taken out on purpose.
+        let centerline = |id: &str| ss.sketch.curves.iter().any(|c| c.centerline && c.id == id);
+        curves_left(ss, &ids).into_iter().any(|id| !centerline(id)) && !now.hole_curves.iter().flatten().any(|id| ids.contains(id.as_str()))
     })
 }
 
