@@ -10517,7 +10517,7 @@ fn centre_marks_on_a_flat_pattern_view_refuse_what_it_does_not_draw() {
     let (on_a, on_b) = (mark(&mut s, &a), mark(&mut s, &b));
     let before = s.drawing("test").unwrap().clone();
     for (command, params, why) in [
-        ("drawing.dimension.add", json!({"view": flat, "centres": {"a": {"mark": on_a}, "b": {"mark": on_b}}}), "give the cut-out itself"),
+        ("drawing.dimension.add", json!({"view": flat, "centres": {"a": {"mark": on_a}, "b": {"mark": on_b}}}), "pick the cut-out itself"),
         ("drawing.center_mark.add", json!({"view": flat, "edge": [35, 35, 2], "overshoot_mm": 2.0}), "give a round cut-out of the flat"),
         ("drawing.center_line.add", json!({"view": flat, "a": [0, 60, 2], "b": b, "overshoot_mm": 2.0}), "give a round cut-out of the flat"),
         ("drawing.center_mark.add", json!({"view": base, "edge": a, "overshoot_mm": 2.0}), "this view draws the model"),

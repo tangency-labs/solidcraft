@@ -26,7 +26,7 @@ pub const MAX_FLAT_MARKS: usize = super::auto_marks::MAX_GROUP_EDGES;
 pub(super) const MODEL_ON_FLAT: &str = "it names the model, and its view draws a flat pattern";
 
 /// Why a dimension or a leader can't read a mark or a line that names a flat pattern's cut-outs.
-pub(super) const ON_FLAT: &str = "it is on a flat pattern's round cut-out: give the cut-out itself";
+pub(super) const ON_FLAT: &str = "it is on a flat pattern's round cut-out: pick the cut-out itself";
 
 /// The round thing a centre mark is on: a rim of the model, or on a flat pattern view a round cut-out
 /// of the flat the view draws (#39212). An edge is saved as marks have always saved theirs.
