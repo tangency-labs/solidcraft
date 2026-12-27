@@ -1030,6 +1030,87 @@ fn a_saved_knot_on_a_net_changed_and_turned_over_is_refused_by_name() {
     }
 }
 
+/// A net that is the same both ways does not say that its u and v were swapped. `Skin` as a loft
+/// through four cubics, 4 x 4 points and cubic both ways: a Rebuild to the same net swaps its u and v
+/// and turns its sense (#36719), and with a Reverse Normal before it or after it the sense is as it
+/// was, and the net too. A knot named without the Reverse Normal, or with it, is refused where that
+/// changes (or stays, should a Rebuild swap nothing any more), never put in the other way; with the
+/// Rebuild alone put in or taken out, or the Reverse Normal alone, it stays along the cubics, or
+/// across them. Named along u and along v.
+#[test]
+fn a_saved_knot_on_a_net_the_same_both_ways_keeps_its_direction_or_is_refused() {
+    // On or not: a Reverse Normal before the Rebuild, the Rebuild, a Reverse Normal after it.
+    let cases = [
+        ([false, true, false], [true, true, false], false),
+        ([true, true, false], [false, true, false], false),
+        ([false, false, false], [false, true, true], false),
+        ([false, false, false], [false, true, false], true),
+        ([false, true, false], [false, false, false], true),
+        ([false, false, false], [true, false, false], true),
+    ];
+    let sections = [
+        [[0, 0], [10, 10], [20, -10], [30, 0]],
+        [[0, 6], [10, -4], [20, 12], [30, 2]],
+        [[0, -3], [10, 9], [20, 1], [30, 8]],
+        [[0, 4], [10, 0], [20, -6], [30, -2]],
+    ];
+    for way in ["u", "v"] {
+        for (made, now, told) in cases {
+            let mut s = Session::default();
+            let mut through = Vec::new();
+            for (i, points) in sections.iter().enumerate() {
+                let (sketch, plane) = (format!("S{i}"), if i == 0 { "XY".to_string() } else { format!("P{i}") });
+                if i > 0 {
+                    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10 * i, "name": plane}));
+                }
+                run(&mut s, "sketch.create", json!({"plane": plane, "name": sketch}));
+                let curve = run(&mut s, "sketch.spline.control_point", json!({"points": points}))["curves"][0].clone();
+                run(&mut s, "sketch.finish", json!({}));
+                through.push(json!({"sketch": sketch, "curves": [curve]}));
+            }
+            run(&mut s, "surface.loft", json!({"sections": through, "body_name": "Skin"}));
+            let reverse = json!({"body": "Skin"});
+            let before = [("surface.reverse_normal", reverse.clone()), ("surface.rebuild", patch_spans([1, 1])), ("surface.reverse_normal", reverse)]
+                .map(|(command, params)| {
+                    run(&mut s, command, params);
+                    s.doc.features.last().map(|f| f.id)
+                });
+            let mut on = [true; 3];
+            let mut set = |s: &mut Session, want: [bool; 3]| {
+                for (feature, (on, want)) in before.iter().zip(on.iter().zip(want)) {
+                    if *on != want {
+                        run(s, "timeline.suppress", json!({"feature": feature, "suppressed": !want}));
+                    }
+                }
+                on = want;
+            };
+            // the points on the section at z = 0: 5 with the knot along the cubics, 4 with it across them
+            let along = |s: &mut Session| {
+                let net = skin_net(s);
+                let (low, across) = lower_section(&net);
+                assert_eq!(low.len() * across, 20, "{net}");
+                low.len()
+            };
+            let what = format!("{way}: {made:?} to {now:?}");
+            set(&mut s, made);
+            run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": way, "value": 0.37}));
+            let id = s.doc.features.last().map(|f| f.id).unwrap();
+            let was = along(&mut s);
+            set(&mut s, now);
+            // refused only for the net, and only where a swap can have been undone in the sense
+            let error = s.model.result(id).unwrap().error.clone();
+            match error {
+                Some(why) => assert!(!told && why.contains("(net_turned)"), "{what}: {why}"),
+                None => assert_eq!(along(&mut s), was, "{what}"),
+            }
+            set(&mut s, made);
+            let error = s.model.result(id).unwrap().error.clone();
+            assert!(error.is_none(), "{what} and back: {error:?}");
+            assert_eq!(along(&mut s), was, "{what} and back");
+        }
+    }
+}
+
 /// A Rebuild before a knot edit that is edited to trade its spans, 2 x 1 to 1 x 2, makes a net that
 /// reads as the old one with u and v swapped. Nothing was swapped: an inserted knot stays along u
 /// (5 x 5 points, where u taken as v gives 4 x 6), and a removal named along u finds no such knot

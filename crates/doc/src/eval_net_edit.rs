@@ -201,12 +201,15 @@ pub(crate) enum NetRuns {
 /// reads as the swapped one and is not, Reverse Normal turns the sense as a swap does, and a body
 /// turned a quarter about the face's normal runs in the swapped directions. So all three are read:
 /// the net (its degrees, counts and knots, the one's or the other's swapped), the sense, which a
-/// swap turns, and the directions at the pick ([`same_directions`]). Each that a reading of the
-/// face does not account for is one more change made upstream, a swap being one itself.
+/// swap turns, and the directions at the pick: the lines u and v run along ([`same_directions`])
+/// and which way round u turns to v ([`same_way_round`]), which a swap turns and a body turned a
+/// quarter keeps.
 ///
-/// The face is read the way that takes one change at most. The other way then takes two or more: as
-/// it was is the net, the sense and the directions with at most one of them changed, and swapped is
-/// all three swapped and nothing else. Where both take more than one change it can't be told.
+/// Swapped is all of it: the net, the sense and the directions, the other way round. As it was is
+/// at most one of the three changed, and the directions not to those of a swap: with the net and
+/// the sense as they were these say that the face was swapped and reversed (a Reverse Normal put
+/// before the edit that swaps it), or that its body was turned over about the line midway between
+/// u and v, and a net that is the same both ways doesn't tell which. The rest can't be told.
 pub(crate) fn net_runs(made_on: &NetMadeOn, now: &NetMadeOn) -> Option<NetRuns> {
     // Knots within rounding of each other, on the larger span.
     let near = |a: &[f64], b: &[f64]| {
@@ -219,17 +222,12 @@ pub(crate) fn net_runs(made_on: &NetMadeOn, now: &NetMadeOn) -> Option<NetRuns> 
     let net_kept = now.degree == made_on.degree && now.count == made_on.count && near(&then.u, &is.u) && near(&then.v, &is.v);
     let net_swapped = now.degree == swapped(made_on.degree) && now.count == swapped(made_on.count) && near(&then.u, &is.v) && near(&then.v, &is.u);
     let sense_kept = now.same_sense == made_on.same_sense;
-    let runs = |swap: bool| {
-        made_on.runs.zip(now.runs).is_some_and(|(then, now)| same_directions(then, if swap { NetDirections { u: now.v, v: now.u } } else { now }))
-    };
-    let changes = |accounted: [bool; 3]| accounted.iter().filter(|a| !**a).count();
-    if changes([net_kept, sense_kept, runs(false)]) <= 1 {
-        Some(NetRuns::AsMade)
-    } else if changes([net_swapped, !sense_kept, runs(true)]) == 0 {
-        Some(NetRuns::Transposed)
-    } else {
-        None
-    }
+    let directions = made_on.runs.zip(now.runs);
+    let runs_kept = directions.is_some_and(|(then, now)| same_directions(then, now) && same_way_round(then, now));
+    let runs_swapped =
+        directions.is_some_and(|(then, now)| same_directions(then, NetDirections { u: now.v, v: now.u }) && !same_way_round(then, now));
+    let changed = [net_kept, sense_kept, runs_kept].iter().filter(|kept| !**kept).count();
+    if runs_swapped { (net_swapped && !sense_kept).then_some(NetRuns::Transposed) } else { (changed <= 1).then_some(NetRuns::AsMade) }
 }
 
 /// Whether u and v run along `now` as they did along `then`, whichever way along: each less than
@@ -243,6 +241,13 @@ fn same_directions(then: NetDirections, now: NetDirections) -> bool {
     };
     let half = between(then.u, then.v) / 2.0;
     between(then.u, now.u) < half && between(then.v, now.v) < half
+}
+
+/// Whether u turns to v the same way round now as then: the surface's normals, u x v, less than a
+/// right angle apart.
+fn same_way_round(then: NetDirections, now: NetDirections) -> bool {
+    let normal = |d: NetDirections| Plane::new(Vec3::ZERO, d.u, d.v).map(|plane| plane.normal());
+    normal(then).zip(normal(now)).is_some_and(|(a, b)| kernel::angle_between_deg([a.x, a.y, a.z], [b.x, b.y, b.z]) < 90.0)
 }
 
 /// `edit`, its knots named by the u and v of the net `made_on`, for face `face` of `mb`, picked at
@@ -435,7 +440,8 @@ mod tests {
 
     /// The nets of one face, as an edit upstream can hand it on: swapped is said only where the
     /// net, the sense and the directions all are, and as it was only where at most one of them
-    /// changed. The directions cross at a right angle (x and y) but where they are said to.
+    /// changed, and not the directions to a swap's. First by name, then every net, sense and
+    /// directions together. The directions cross at a right angle (x and y) but where they are said to.
     #[test]
     fn a_net_s_u_and_v_are_told_apart_or_not_at_all() {
         use super::{NetRuns, net_runs};
@@ -468,7 +474,7 @@ mod tests {
         for (what, then, now, want) in [
             ("the loft as it was", &loft, loft.clone(), as_made),
             ("the loft swapped", &loft, net(three, one, true, along(y, x)), swapped),
-            ("swapped, its v the other way along", &loft, net(three, one, true, along([0.0, -1.0], x)), swapped),
+            ("swapped, and its body turned over about u", &loft, net(three, one, true, along([0.0, -1.0], x)), None),
             ("the loft reversed", &loft, net(one, three, true, along(x, y)), as_made),
             ("the loft swapped and reversed", &loft, net(three, one, false, along(y, x)), None),
             // a Rebuild that trades the degrees, or the spans, and swaps nothing
@@ -479,6 +485,7 @@ mod tests {
             ("swapped, told by its knots", &uneven, net(quarter, half, false, along(y, x)), swapped),
             ("a square net as it was", &square, square.clone(), as_made),
             ("a square net swapped", &square, net(three, three, false, along(y, x)), swapped),
+            ("a square net swapped and reversed", &square, net(three, three, true, along(y, x)), None),
             ("a square net reversed", &square, net(three, three, false, along(x, y)), as_made),
             ("its body turned a quarter", &square, net(three, three, true, along(y, [-1.0, 0.0])), as_made),
             ("its body turned a quarter and extended", &square, net(half, three, true, along(y, [-1.0, 0.0])), None),
@@ -492,6 +499,27 @@ mod tests {
             ("the loft swapped with none", &loft, net(three, one, true, None), None),
         ] {
             assert_eq!(net_runs(then, &now), want, "{what}");
+        }
+        // One letter for each net and sense: m as made, s swapped, - not told.
+        let nets =
+            [("kept", &loft, one, three), ("swapped", &loft, three, one), ("same both ways", &square, three, three), ("changed", &loft, one, half)];
+        for (directions, runs, want) in [
+            ("as they were", along(x, y), "mm m- mm m-"),
+            ("as they were, turned over", along(x, [0.0, -1.0]), "m- -- m- --"),
+            ("a quarter round", along(y, [-1.0, 0.0]), "m- -- m- --"),
+            ("a swap's", along(y, x), "-- -s -s --"),
+            ("neither", along(at(60.0), at(100.0)), "m- -- m- --"),
+            ("not read", None, "m- -- m- --"),
+        ] {
+            let told = nets.map(|(_, then, u, v)| {
+                [true, false].map(|kept| match net_runs(then, &net(u, v, then.same_sense == Some(kept), runs)) {
+                    Some(NetRuns::AsMade) => 'm',
+                    Some(NetRuns::Transposed) => 's',
+                    None => '-',
+                })
+            });
+            let told = told.map(|pair| pair.iter().collect::<String>()).join(" ");
+            assert_eq!(told, want, "{directions}, for the nets {:?}, each with its sense and turned", nets.map(|(name, ..)| name));
         }
     }
 
