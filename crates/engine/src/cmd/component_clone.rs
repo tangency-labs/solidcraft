@@ -186,10 +186,13 @@ fn same_as_original(source: &Document, original: &solidcraft_doc::ModelBody, des
 /// take most of a large paste (#35940). How many are done goes to whoever watches the paste.
 fn check_copies(source: &Document, design: &Document, pairs: &[(&solidcraft_doc::ModelBody, &solidcraft_doc::ModelBody)]) -> Result<()> {
     let threads = super::clearance::clearance_worker_limit(pairs.len(), solidcraft_kernel::available_memory_bytes());
-    let checked = std::sync::atomic::AtomicUsize::new(0);
-    let told = |done: usize| {
+    // Counted and told under one lock: a thread held up between the two would tell an older count last.
+    let checked = std::sync::Mutex::new(0);
+    let told = |more: usize| {
+        let mut done = checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *done += more;
         if let Some(watch) = solidcraft_kernel::watch::current() {
-            watch.progress("checking", done, pairs.len());
+            watch.progress("checking", *done, pairs.len());
         }
     };
     told(0);
@@ -198,7 +201,7 @@ fn check_copies(source: &Document, design: &Document, pairs: &[(&solidcraft_doc:
             return Err(bad(CMD, "cancelled"));
         }
         let same = same_as_original(source, original, design, copy);
-        told(checked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        told(1);
         same
     });
     for ((original, _), result) in pairs.iter().zip(results) {

@@ -738,6 +738,8 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         && !slot.agent_chat.has_active_turn()
         && slot.agent_chat.backend.is_none();
     if !presenting {
+        // Another tab puts down what Paste and Place holds; another design only painted does not.
+        crate::paste_place::cancel(app);
         crate::forms_prototype::leave_document(app);
         crate::select_other::close(app);
         crate::semantic_content::leave_document(app);

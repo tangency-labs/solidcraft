@@ -4145,6 +4145,54 @@ fn a_paste_new_cancelled_in_part_names_what_was_pasted() {
     assert!(h.app.pastes.is_empty());
 }
 
+/// The last of two pastes cancelled once the first is in: that one is selected and named.
+#[test]
+fn a_paste_new_whose_last_copy_is_cancelled_names_what_is_there() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    release.send(()).unwrap();
+    for _ in 0..500 {
+        h.frame();
+        if component_names(&h).len() > before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(component_names(&h).len(), before + 1, "the first is in");
+    let row = crate::operations::current(&h.app).into_iter().find(|row| row.key.starts_with("history")).expect("the second waits or computes");
+    crate::operations::cancel(&mut h.app, &row.key).unwrap();
+    drop(release);
+    until_settled(&mut h);
+    h.frames(2);
+    assert_eq!(component_names(&h).len(), before + 1);
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1".into(), false)));
+    assert_eq!(h.app.session.selection.len(), 1);
+    assert!(h.app.pastes.is_empty());
+}
+
+/// #41678: a copy placed with a click is moved from its original. When that one moves before the
+/// copy is in, the copy would not come where it was shown, so it is refused and says why. The one
+/// whose original stayed comes in.
+#[test]
+fn a_copy_placed_with_a_click_is_refused_when_its_original_has_moved_since() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    let release = hold_work(&mut h);
+    let copied = h.app.copied_placements.clone();
+    let right = copied[1][0];
+    assert!(crate::edit_clipboard::paste_moved(&mut h.app, copied, true, (0, Vec::new()), cad_values::Vec3::new(0.0, 200.0, 0.0)));
+    h.app.run("occurrence.move", json!({"occurrence": right, "translate": [0, 0, 50], "capture": true})).unwrap();
+    drop(release);
+    until_settled(&mut h);
+    h.frames(2);
+    assert_eq!(component_names(&h).len(), before + 1, "{:?}", status(&h));
+    let (said, error) = status(&h).unwrap();
+    assert!(error && said.contains("moved"), "{said}");
+    assert!(h.app.pastes.is_empty());
+}
+
 /// Bodies copied in another design come in beside the window too, are selected, and go into the
 /// browser group whose menu pasted them. Copying something else meanwhile changes nothing.
 #[test]

@@ -1336,7 +1336,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
             app.params.as_ref().and_then(|p| p.preview_commands()).unwrap_or_default()
         }
         // Copied components following the pointer: there is no dialog then.
-        _ if app.placing_paste.is_some() && app.dialog.is_none() => match crate::paste_place::preview(app) {
+        _ if crate::paste_place::in_hand(app) && app.dialog.is_none() => match crate::paste_place::preview(app) {
             Some(commands) => commands,
             None => return app.preview.clear(),
         },

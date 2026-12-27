@@ -31,7 +31,9 @@ pub(crate) struct Placing {
     middle: Vec3,
     /// How far the copies are moved from the originals. None until the pointer is in the view.
     by: Option<Vec3>,
-    /// The design they were copied in: once it changes, what is in hand may be gone.
+    /// The design they were copied in. Another one may be painted meanwhile, in a window of its own.
+    design: u64,
+    /// The revision of that design: once it changes, what is in hand may be gone.
     revision: u64,
 }
 
@@ -75,8 +77,8 @@ pub(crate) fn begin(app: &mut SolveApp, new_copy: bool, into: Option<(u64, Vec<u
     if middle.is_empty() {
         return crate::edit_clipboard::paste_into(app, None, new_copy, Some(into));
     }
-    let (middle, revision) = (middle.center(), app.session.revision);
-    app.placing_paste = Some(Placing { copied, new_copy, into, middle, by: None, revision });
+    let (middle, design, revision) = (middle.center(), app.session.uid, app.session.revision);
+    app.placing_paste = Some(Placing { copied, new_copy, into, middle, by: None, design, revision });
     app.set_status(tr!(app, "clipboard.place_hint").to_string(), false);
     true
 }
@@ -84,6 +86,11 @@ pub(crate) fn begin(app: &mut SolveApp, new_copy: bool, into: Option<(u64, Vec<u
 /// Put down what is in hand without pasting it (Esc). False when nothing is.
 pub(crate) fn cancel(app: &mut SolveApp) -> bool {
     app.placing_paste.take().is_some()
+}
+
+/// Whether copies of the design being drawn are in hand.
+pub(crate) fn in_hand(app: &SolveApp) -> bool {
+    app.placing_paste.as_ref().is_some_and(|placing| placing.design == app.session.uid)
 }
 
 /// The copies as the preview draws them, once the pointer is in the view.
@@ -96,8 +103,9 @@ pub(crate) fn preview(app: &SolveApp) -> Option<Vec<(String, Value)>> {
 /// Follow the pointer, and paste where it clicks. True while the copies are in hand: the click and
 /// what is under the pointer are not the selection's then.
 pub(crate) fn input(app: &mut SolveApp, ui: &Ui, proj: &Proj, response: &Response, available: bool) -> bool {
-    let Some(placing) = app.placing_paste.as_ref() else { return false };
-    // Another command, or a change of the design (Undo, another tab), ends it.
+    // Another design drawn meanwhile has its own pointer, and says nothing about this one.
+    let Some(placing) = app.placing_paste.as_ref().filter(|_| in_hand(app)) else { return false };
+    // Another command, or a change of the design (Undo), ends it.
     if !free(app) || app.session.active_sketch.is_some() || placing.revision != app.session.revision {
         app.placing_paste = None;
         return false;
@@ -108,7 +116,7 @@ pub(crate) fn input(app: &mut SolveApp, ui: &Ui, proj: &Proj, response: &Respons
     }
     if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()).filter(|p| response.contains_pointer() && proj.rect.contains(*p)) {
         let (origin, direction) = proj.ray(pointer);
-        let by = cad_geom::view_plane::on_facing_plane(origin, direction, middle, proj.cam.back()).map(|point| point - middle);
+        let by = cad_geom::view_plane::moved_on_facing_plane(origin, direction, middle, proj.cam.back());
         if let Some(placing) = app.placing_paste.as_mut()
             && by.is_some()
             && placing.by != by

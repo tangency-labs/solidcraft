@@ -169,3 +169,36 @@ fn an_undo_meanwhile_ends_it() {
     h.frames(2);
     assert!(h.app.placing_paste.is_none());
 }
+
+/// More copies than the history keeps steps are still one step, that goes back to before the first.
+#[test]
+fn more_copies_than_the_history_holds_are_one_undo_step() {
+    let (mut h, originals) = two_copied();
+    let undo = h.app.session.undo.len();
+    let copied = vec![vec![originals[0]]; 201];
+    assert!(crate::edit_clipboard::paste_moved(&mut h.app, copied, false, (0, Vec::new()), Vec3::new(50.0, 0.0, 0.0)));
+    assert_eq!((h.app.session.doc.occurrences.len(), h.app.session.undo.len()), (203, undo + 1));
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(h.app.session.doc.occurrences.len(), 2);
+}
+
+/// Another design painted in a window of its own leaves the copies in hand and does not show them;
+/// going to its tab puts them down.
+#[test]
+fn another_design_painted_meanwhile_leaves_the_copies_in_hand() {
+    let (mut h, _) = two_copied();
+    let first = h.app.docs.current_tab();
+    crate::documents::new_design(&mut h.app);
+    let second = h.app.docs.current_tab();
+    crate::documents::switch(&mut h.app, 0);
+    h.frames(2);
+    assert!(begin(&mut h.app, false, None) && in_hand(&h.app));
+    assert!(crate::documents::select_tab(&mut h.app, second));
+    h.frames(2);
+    assert!(h.app.placing_paste.is_some() && !in_hand(&h.app));
+    assert!(crate::documents::select_tab(&mut h.app, first));
+    h.frames(2);
+    assert!(in_hand(&h.app), "still in hand where they were copied");
+    crate::documents::switch(&mut h.app, 1);
+    assert!(h.app.placing_paste.is_none());
+}

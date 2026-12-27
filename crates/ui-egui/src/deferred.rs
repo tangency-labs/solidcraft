@@ -463,7 +463,7 @@ impl SolveApp {
             self.deferred_queue.push((id.to_string(), params, serial));
             return Ok(Value::Null);
         }
-        crate::paste_job::prepare(self, serial);
+        crate::paste_job::prepare(self, serial)?;
         let start = if computes_whole(id) { self.begin_whole(id, &params, serial)? } else { self.begin_deferred(id, &params, serial) };
         match start {
             Start::Later(job) => {

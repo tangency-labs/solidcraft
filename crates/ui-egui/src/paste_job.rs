@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use solidcraft_engine::doc::Mat;
 use solidcraft_engine::{ForeignCopy, Sel};
 
 use crate::SolveApp;
@@ -27,6 +28,9 @@ pub(crate) struct Paste {
     what: What,
     /// The components of this design still to be pasted, by name and operation.
     names: Vec<(u64, String)>,
+    /// Where each original stood when its copy was put somewhere with a click, by operation and path:
+    /// the copy is moved from the original, so it would land elsewhere once that one has moved.
+    placed_from: Vec<(u64, Vec<u64>, Mat)>,
     /// The names of those pasted so far: one cancelled is not said to be there.
     pasted: Vec<String>,
     /// The placement pasted into.
@@ -68,7 +72,13 @@ fn start(app: &mut SolveApp, id: &str, asked: Vec<Value>, what: What, names: Vec
     let asked: Vec<(u64, Value)> = asked.into_iter().map(|params| (crate::operations::serial(), params)).collect();
     let waiting: Vec<u64> = asked.iter().map(|(serial, _)| *serial).collect();
     let names = waiting.iter().copied().zip(names).collect();
-    app.pastes.push(Paste { waiting, what, names, pasted: Vec::new(), into, made: Vec::new(), notices: Vec::new(), group: None });
+    let placed_from = asked.iter().filter(|(_, params)| params.get("translate").is_some()).filter_map(|(serial, params)| {
+        let path: Vec<u64> = params.get("path")?.as_array()?.iter().filter_map(Value::as_u64).collect();
+        let world = app.session.occurrence_placement(&path).ok()?.world;
+        Some((*serial, path, world))
+    });
+    let placed_from = placed_from.collect();
+    app.pastes.push(Paste { waiting, what, names, placed_from, pasted: Vec::new(), into, made: Vec::new(), notices: Vec::new(), group: None });
     for (serial, params) in asked {
         let result = app.run_heavy_as(id, params, serial);
         if !app.heavy_waiting(serial) {
@@ -87,11 +97,24 @@ fn at(app: &SolveApp, serial: u64) -> Option<usize> {
 }
 
 /// Before the operation `serial` starts, or starts again for a design changed meanwhile: what it
-/// pastes is what was copied when it was asked for.
-pub(crate) fn prepare(app: &mut SolveApp, serial: u64) {
-    if let Some(Paste { what: What::Foreign(copy), .. }) = at(app, serial).and_then(|at| app.pastes.get(at)) {
+/// pastes is what was copied when it was asked for. Refused where its original has moved since the
+/// click that placed it: it would not come where it was shown.
+pub(crate) fn prepare(app: &mut SolveApp, serial: u64) -> Result<(), String> {
+    let Some(paste) = at(app, serial).and_then(|at| app.pastes.get(at)) else { return Ok(()) };
+    let moved = paste.placed_from.iter().filter(|(of, _, _)| *of == serial).any(|(_, path, was)| {
+        // One that is gone is refused by the command itself.
+        let now = app.session.occurrence_placement(path).ok();
+        now.is_some_and(|now| now.world.iter().flatten().zip(was.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9))
+    });
+    if moved {
+        let why = tr!(app, "clipboard.original_moved").to_string();
+        app.set_status(why.clone(), true);
+        return Err(why);
+    }
+    if let What::Foreign(copy) = &paste.what {
         app.session.foreign_copy = Some(copy.clone());
     }
+    Ok(())
 }
 
 /// The operation of the paste asked for last, when one computes.
@@ -130,12 +153,15 @@ pub(crate) fn finished(app: &mut SolveApp, serial: u64, result: &Result<Value, S
     }
 }
 
-/// A paste whose computation was dropped (Cancel) says nothing more; what it pasted before stays.
+/// A paste whose last computation was dropped (Cancel) ends: what it pasted before stays, and is
+/// selected and said. With nothing pasted it says nothing.
 pub(crate) fn forget_dropped(app: &mut SolveApp) {
     for mut paste in std::mem::take(&mut app.pastes) {
         paste.waiting.retain(|serial| app.heavy_waiting(*serial));
         if !paste.waiting.is_empty() {
             app.pastes.push(paste);
+        } else if !paste.made.is_empty() {
+            paste.report(app);
         }
     }
 }

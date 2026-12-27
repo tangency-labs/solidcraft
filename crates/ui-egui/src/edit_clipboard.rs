@@ -800,6 +800,9 @@ fn paste_cut(app: &mut SolveApp, (component, path): (u64, Vec<u64>)) -> bool {
 /// never goes inside itself or what it holds: that is refused and says so. `by` moves them all in
 /// the world, together ([`paste_moved`]).
 fn paste_placements(app: &mut SolveApp, copied: Vec<Vec<u64>>, new_copy: bool, (active, base): (u64, Vec<u64>), by: Option<[f64; 3]>) -> bool {
+    // One undo step for all that is moved together. Folded after each: more copies than the history
+    // keeps steps would push out the step that goes back to before the first.
+    let start = by.map(|_| crate::undo_merge::GestureStart::of(&app.session.undo));
     let mut made = Vec::new();
     let mut names = Vec::new();
     let mut copies = Vec::new();
@@ -819,6 +822,9 @@ fn paste_placements(app: &mut SolveApp, copied: Vec<Vec<u64>>, new_copy: bool, (
         }
         // A paste that can't be done (into itself) has said why.
         let Ok(out) = app.run("occurrence.copy", source) else { return false };
+        if let Some(start) = &start {
+            start.fold(&mut app.session.undo);
+        }
         if let Some(id) = out.get("occurrence").and_then(Value::as_u64) {
             let path: Vec<u64> = base.iter().copied().chain([id]).collect();
             // Pasted components arrive folded.
@@ -842,12 +848,7 @@ fn paste_placements(app: &mut SolveApp, copied: Vec<Vec<u64>>, new_copy: bool, (
 /// Paste the components `copied`, moved together by `by` in the world, in one undo step (independent
 /// copies compute beside the window, a step each).
 pub(crate) fn paste_moved(app: &mut SolveApp, copied: Vec<Vec<u64>>, new_copy: bool, into: (u64, Vec<u64>), by: cad_values::Vec3) -> bool {
-    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
-    let pasted = paste_placements(app, copied, new_copy, into, Some([by.x, by.y, by.z]));
-    if !new_copy && !start.is_at(&app.session.undo) {
-        start.fold(&mut app.session.undo);
-    }
-    pasted
+    paste_placements(app, copied, new_copy, into, Some([by.x, by.y, by.z]))
 }
 
 /// Which of the window's Edit actions would do something now, for a menu bar that greys the rest.

@@ -25,6 +25,16 @@ pub fn on_facing_plane(origin: Vec3, direction: Vec3, through: Vec3, view: Vec3)
     (distance >= 0.0 && point.is_finite()).then_some(point)
 }
 
+/// How far `held` moves to come under the ray, on the plane [`on_facing_plane`] picks through it.
+pub fn moved_on_facing_plane(
+    origin: Vec3,
+    direction: Vec3,
+    held: Vec3,
+    view: Vec3,
+) -> Option<Vec3> {
+    on_facing_plane(origin, direction, held, view).map(|point| point - held)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +75,19 @@ mod tests {
         };
         assert_eq!((one.z, other.z), (0.0, 0.0));
         assert!((one - other).len() < 0.01, "{one:?} {other:?}");
+    }
+
+    /// What is held moves in the plane alone, by where the ray meets it.
+    #[test]
+    fn what_is_held_moves_in_the_plane() {
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        let by = moved_on_facing_plane(
+            Vec3::new(7.0, 8.0, 50.0),
+            down,
+            Vec3::new(1.0, 2.0, 3.0),
+            down,
+        );
+        assert_eq!(by, Some(Vec3::new(6.0, 6.0, 0.0)));
     }
 
     /// Nothing is met behind the eye, or by a ray without a direction.
