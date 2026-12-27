@@ -1130,6 +1130,7 @@ pub struct WorkCounters {
     mass_closure_evaluations: Cell<u64>,
     mass_turned_passes: Cell<u64>,
     coincident_curves_classified: Cell<u64>,
+    coincidence_direction_tests: Cell<u64>,
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
     loop_walk_edge_uses: Cell<u64>,
@@ -1388,6 +1389,14 @@ impl WorkCounters {
     #[must_use]
     pub fn coincident_curves_classified(&self) -> u64 {
         self.coincident_curves_classified.get()
+    }
+
+    /// Directions the exact B-spline coincidence proof tested against others to show that two
+    /// surfaces fold over nowhere (`surface::bspline_coincide`), for the coincidence checks.
+    /// Not upstream.
+    #[must_use]
+    pub fn coincidence_direction_tests(&self) -> u64 {
+        self.coincidence_direction_tests.get()
     }
 
     /// Edge curves the loop containment test (`query::loop::contains_uv_point`) drops the
@@ -2091,6 +2100,7 @@ impl WorkCounters {
         self.mass_closure_evaluations.set(0);
         self.mass_turned_passes.set(0);
         self.coincident_curves_classified.set(0);
+        self.coincidence_direction_tests.set(0);
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
         self.loop_walk_edge_uses.set(0);
@@ -2655,6 +2665,7 @@ impl WorkCounters {
             mass_closure_evaluations,
             mass_turned_passes,
             coincident_curves_classified,
+            coincidence_direction_tests,
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
@@ -2761,6 +2772,7 @@ impl WorkCounters {
             mass_closure_evaluations,
             mass_turned_passes,
             coincident_curves_classified,
+            coincidence_direction_tests,
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
@@ -2882,6 +2894,12 @@ impl WorkCounters {
     pub(crate) fn add_coincident_curve_classified(&self) {
         self.coincident_curves_classified
             .set(self.coincident_curves_classified.get().saturating_add(1));
+    }
+
+    /// Counts `n` directions the exact coincidence proof tested against others.
+    pub(crate) fn add_coincidence_direction_tests(&self, n: u64) {
+        self.coincidence_direction_tests
+            .set(self.coincidence_direction_tests.get().saturating_add(n));
     }
 
     /// Counts one drop of a containment test's point onto an edge curve.
