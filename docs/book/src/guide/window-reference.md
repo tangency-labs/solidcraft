@@ -428,7 +428,17 @@ different folders, the sketch keeps a row of its own. The timeline along the bot
 features in creation order, so picking **Under their feature** while the History is only at the
 bottom also turns on **Show History in the Browser**.
 
-Feature Folders can contain joints as well as features; closing a folder hides both behind one tile.
+**Folders** keep the features of a long History together. Right-click a feature, or one of several
+selected features, in the History or in the Browser's Features folder:
+
+- **New Folder** puts them in a new folder and asks for its name. The features must be next to each
+  other in the History.
+- **Move to Folder** lists the design's folders. Features that are not next to the folder move there;
+  SolidCraft refuses the move when a feature would fail in its new place.
+- **Move out of Folder** takes them out again.
+
+The same entries are in a folder's own menu, and **New Folder** and **Move to Folder** are in the
+command search. A folder can hold joints as well as features; closing it hides both.
 
 Click the view button in the History's header, with History placed at the **Bottom**, for a multi-track
 component matrix view that maps features across their owning components, visualizes cross-component actions

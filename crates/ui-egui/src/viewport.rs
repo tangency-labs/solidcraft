@@ -18443,6 +18443,9 @@ pub fn show_hidden_under_cursor(app: &mut SolveApp) {
 }
 
 pub fn look_at_selection(app: &mut SolveApp) {
+    if crate::section_look_at::look_at_picked(app) {
+        return;
+    }
     let Some(command) = solidcraft_engine::find_command("view.normal_to") else { return };
     if let Some(reason) = command.info(&app.session).disabled_reason {
         if app.session.active_sketch.is_none() && app.session.selection.iter().any(|item| matches!(item, Sel::Face { .. })) {

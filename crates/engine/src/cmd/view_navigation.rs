@@ -10,7 +10,7 @@ use crate::schema::view_navigation::{
     AmbientOcclusionParams, AmbientOcclusionResult, BrowserTreeParams, BrowserTreeResult, CameraReply, DisplayToggleParams, DisplayToggleResult,
     FitHomeParams, FitHomeResult, GraphicsPreset, GraphicsPresetParams, GraphicsPresetResult, HistoryDock, HistoryLayoutParams, HistoryLayoutResult,
     LayoutMode, LayoutParams, LayoutResult, NavigateParams, NavigateResult, NavigationBarParams, NavigationBarResult, NavigationTool,
-    NavigatorParams, NormalToParams, PerspectiveParams, PerspectiveResult, PresetQuality, RenderBrowser, RenderFocus, RenderLive,
+    NavigatorParams, NormalToParams, NormalToReply, PerspectiveParams, PerspectiveResult, PresetQuality, RenderBrowser, RenderFocus, RenderLive,
     RenderPanelVisibilityParams, RenderPanelVisibilityResult, RenderSelect, RenderStageParams, RenderStageResult, RibbonTabsOnly,
     RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, TimelinePanelParams, TimelinePanelResult, ToolParams, ToolResult,
     ToolbarResetAll, ToolbarResetAllParams, VisualStyle, VisualStyleParams, VisualStyleResult, ZoomTool,
@@ -228,8 +228,8 @@ CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.
         .noundo()
         .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| normal_needs(s).into()))
         .contract(&NORMAL_TO_CONTRACT)
-        .output(output_schema_for::<CameraReply>)
-        .params("camera?: Camera (default: current session camera or home view) → camera; look along a straight edge or normal to a planar edge, face, cut face of a section, plane, finished sketch curve or profile; pick a point on a curved face for its outward normal; a selected circular rim takes precedence over its wall; repeat while aligned to flip the side; preserves scale and projection"),
+        .output(output_schema_for::<NormalToReply>)
+        .params("camera?: Camera (default: current session camera or home view) → camera; look along a straight edge or normal to a planar edge, face, cut face of a section, plane, finished sketch curve or profile; pick a point on a curved face for its outward normal; aim at the circle center for rims and arcs, preferring a selected rim over its wall; section?: a plane's id in the Section Analysis, hidden or not, or a saved section's name (its first plane), faced from its open side instead of the selection and centered on what it cuts (`cuts`: whether it cuts a visible body; if not, the view keeps looking where it did); repeat while aligned to flip the side; preserves scale and projection"),
 CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).icon("view_front").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).icon("view_back").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).icon("view_left").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
@@ -474,16 +474,28 @@ fn status_details(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn normal_to(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.normal_to";
-    let (point, normal) = normal_target(s).ok_or_else(|| bad(cmd, normal_needs(s)))?;
+    let section = p.get("section").filter(|v| !v.is_null()).map(|v| super::section::faced_plane(s, v, cmd)).transpose()?;
+    let picked = match section {
+        Some(_) => None,
+        None => Some(normal_target(s).ok_or_else(|| bad(cmd, normal_needs(s)))?),
+    };
     let cam = given_camera(s, p)?
         .filter(|cam| cam.yaw.abs() <= 1e6 && cam.roll.abs() <= 1e6 && cam.pitch.abs() <= std::f64::consts::FRAC_PI_2)
         .ok_or_else(|| bad(cmd, "invalid camera"))?;
+    // A section hides its normal's side, so its cut is seen from there. A plane that cuts nothing
+    // keeps the view where it looked, on the plane.
+    let middle = section.and_then(|c| crate::view::section_middle(s, &c));
+    let faced = section.map(|c| {
+        let looked_at = || cad_values::Plane::from_normal(c.origin, c.normal).map_or(cam.target, |on| on.to_world(on.to_local(cam.target)));
+        (middle.unwrap_or_else(looked_at), c.normal)
+    });
+    let (point, normal) = faced.or(picked).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?;
     // Promoted from viewport::look_at_selection: asking again from the normal side flips it.
     let direction = if cam.back().dot(normal) > 0.999 { -normal } else { normal };
     let mut to = cam.looking_from(direction);
     to.target = point;
     s.camera = Some(to);
-    camera_reply(cmd, to)
+    typed_reply(cmd, NormalToReply { camera: to, cuts: section.map(|_| middle.is_some()), param_warnings: Vec::new() })
 }
 
 // UI-owned settings follow the layout command: validate here, apply in the UI adapter.
@@ -1374,6 +1386,25 @@ mod tests {
         assert!(camera.target.dist(Vec3::new(35. + 5. * d, 25. + 5. * d, 10.)) < 1e-5);
         // A bad explicit pick on the same patch must never fall back to the mean.
         refused_face(&mut s, json!({"type":"face","body":body,"index":index,"point":[35,25,10]}));
+    }
+
+    #[test]
+    fn normal_to_section_overrides_a_wall_pick_without_replacing_it() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"body_name":"Round","radius":5,"height":10})).unwrap();
+        s.execute("inspect.section", &json!({"plane":"XY","at":6})).unwrap();
+        s.execute("select.set", &json!({"items":[{"type":"face","body":"Round","point":[3,4,5]}]})).unwrap();
+        s.execute("view.front", &json!({})).unwrap();
+        let selection = s.selection.clone();
+        let section = s.execute("view.normal_to", &json!({"section":1})).unwrap();
+        assert_eq!(section["cuts"], true);
+        assert!(s.camera.unwrap().target.dist(Vec3::new(0., 0., 6.)) < 1e-6);
+        let wall = s.execute("view.normal_to", &json!({})).unwrap();
+        assert!(wall.get("cuts").is_none());
+        let camera = s.camera.unwrap();
+        assert!(camera.back().dist(Vec3::new(0.6, 0.8, 0.)) < 2e-6);
+        assert!(camera.target.dist(Vec3::new(3., 4., 5.)) < 1e-8);
+        assert_eq!(s.selection, selection);
     }
 
     #[test]
