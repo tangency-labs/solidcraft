@@ -680,10 +680,12 @@ mod tests {
         let f = edge::faces(&b, e, None).unwrap()[0];
         let outside = face::outer_faceuse(&b, f).unwrap().unwrap();
         let loops = b.faceuse(outside).unwrap().loopuses.clone();
-        let mut uses = loops
-            .iter()
-            .flat_map(|&lu| eu::loopuse_edgeuses(&b, lu).unwrap());
-        let u = uses.find(|&u| eu::edge(&b, u).unwrap() == Some(e)).unwrap();
+        let u = {
+            let mut uses = loops
+                .iter()
+                .flat_map(|&lu| eu::loopuse_edgeuses(&b, lu).unwrap());
+            uses.find(|&u| eu::edge(&b, u).unwrap() == Some(e)).unwrap()
+        };
         let across = eu::radial(&b, u).unwrap();
         let t = edge::interval(&b, e).unwrap().mid();
         let found = corner(k, &mut b, e, [Some(u), across], t, wall).unwrap();
