@@ -433,8 +433,8 @@ fn rounds_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
         _ => {}
     }
     let pick_of = |w: &ShortWall| edges.get(w.pick).copied();
-    let with_rolled = |(b, gone, smlibs): (Body, Vec<Vec3>, bool)| {
-        let rolled = short.iter().filter(|w| smlibs || keeps_top_edge(&b, &w.wall)).filter_map(pick_of).collect::<Vec<Vec3>>();
+    let with_rolled = |(b, gone, smlibs): (Body, Vec<Vec3>, bool), on_top: Vec<Vec3>| {
+        let rolled = short.iter().filter(|w| smlibs || keeps_top_edge(&b, &w.wall)).filter_map(pick_of).chain(on_top).collect::<Vec<Vec3>>();
         (b, gone, rolled)
     };
     match fillet_carrying(body, edges, radius, turn) {
@@ -444,9 +444,12 @@ fn rounds_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 return Err(crate::watch::cancelled_error("fillet"));
             }
             or_refused(e, || attempts::run_opt("app.fillet.lone_rounds_in_turn", || lone_rounds_in_turn(body, edges, radius, turn)))
-                .map(|(b, gone)| with_rolled((b, gone, false)))
+                .map(|(b, gone, on_top)| with_rolled((b, gone, false), on_top))
         }
-        out => out.map(with_rolled),
+        out => out.map(|(b, gone, made)| {
+            let on_top = if made == Made::OnTopEdge { edges.to_vec() } else { Vec::new() };
+            with_rolled((b, gone, made == Made::Smlibs), on_top)
+        }),
     }
 }
 
@@ -550,13 +553,34 @@ fn rounds_overlap(body: &Body, edges: &[Vec3], radius: f64) -> bool {
         && pairs.any(|(a, b)| opposite_rounds::rounds_overlap(&sides, &vertices, &a.1, &b.1, radius, tol))
 }
 
+/// Which rounds [`fillet_carrying`] built.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Made {
+    /// SMLib's of the body as it is.
+    Smlibs,
+    /// With a flat face carried on or its holes closed for the round.
+    CarriedOn,
+    /// As [`Made::CarriedOn`], on the top edge of a low wall with a hole, which can't be carried on
+    /// ([`round_past_closed_holes`]).
+    OnTopEdge,
+}
+
+/// The round of radius `radius` of the edge at `pick` of `closed`, a body with the holes in the
+/// flat faces beside the edge closed, past a wall lower than its contact line: the wall carried on
+/// as without the holes. `None` where it can't be.
+fn round_past_closed_holes(closed: &Body, pick: Vec3, radius: f64, turn: FilletTurn) -> Option<Body> {
+    let walls = walls_to_carry_on(closed, &[pick], radius);
+    let [w] = walls.as_slice() else { return None };
+    w.wall.carry.as_ref()?;
+    carried_wall_round(closed, pick, radius, turn, w)
+}
+
 /// [`fillet_removing`] in one go: SMLib's rounds of `edges`, or where it refuses them, the round
-/// of a single edge or of a closed loop carried on past its flat face; and whether it is SMLib's
-/// round of the body as it is.
-fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>, bool)> {
+/// of a single edge or of a closed loop carried on past its flat face; and which of them it is.
+fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>, Made)> {
     let first = attempts::run("app.fillet.smlib", || crate::blend_smlib::fillet_removing(body, edges, radius, turn));
     match first {
-        Ok((b, gone)) => Ok((attempts::run("app.fillet.closed_check", || closed(body, b))?, gone, true)),
+        Ok((b, gone)) => Ok((attempts::run("app.fillet.closed_check", || closed(body, b))?, gone, Made::Smlibs)),
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
@@ -565,12 +589,25 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 if crate::watch::cancelled() {
                     return Err(crate::watch::cancelled_error("fillet"));
                 }
+                // whether the last round made ends on the top edge of a low wall with a hole
+                let on_top = std::cell::Cell::new(false);
+                let round = |carried: &Body| {
+                    on_top.set(false);
+                    crate::blend_smlib::fillet(carried, &[*pick], radius, turn)
+                };
+                // a low wall without a hole is carried on before this, or can't be
+                let holed = carries_low_walls() && short_walls(body, edges, radius).is_empty();
+                let past_holes = |closed: &Body| match round_past_closed_holes(closed, *pick, radius, turn).filter(|_| holed) {
+                    Some(b) => {
+                        on_top.set(false);
+                        Ok(b)
+                    }
+                    None => round(closed).inspect(|_| on_top.set(holed)),
+                };
                 or_refused(e, || {
-                    attempts::run_opt("app.fillet.concave_overflow_round", || {
-                        concave_rolling_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))
-                    })
+                    attempts::run_opt("app.fillet.concave_overflow_round", || concave_rolling_round(body, *pick, radius, &past_holes, round))
                 })
-                .map(|b| (b, Vec::new(), false))
+                .map(|b| (b, Vec::new(), if on_top.get() { Made::OnTopEdge } else { Made::CarriedOn }))
             }
             _ if loop_may_carry(&e) => {
                 if crate::watch::cancelled() {
@@ -581,7 +618,7 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                         concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn))
                     })
                 })
-                .map(|b| (b, Vec::new(), false))
+                .map(|b| (b, Vec::new(), Made::CarriedOn))
             }
             _ => Err(e),
         },
@@ -603,11 +640,12 @@ pub(crate) fn cancelled() -> bool {
 /// coming up through the floor of a window, by its corner) is built only that way, and it made
 /// SMLib refuse every other round picked with it. Rounds that stand alone meet no other round at a
 /// corner, so in turn they are the rounds SMLib would make together. The result has the history
-/// of the steps composed over `body`, and the picks a step said were removed whole. `Ok(None)`
+/// of the steps composed over `body`, the picks a step said were removed whole, and those whose
+/// round ends on the top edge of a low wall with a hole ([`Made::OnTopEdge`]). `Ok(None)`
 /// where no pick is such an edge, where a step fails, or where a step's edge is no longer whole
 /// where it was (an earlier round reached it): the caller keeps SMLib's refusal. A cancellation
 /// from the watch or stop token is returned as an error instead.
-fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Body, Vec<Vec3>)>> {
+fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Body, Vec<Vec3>, Vec<Vec3>)>> {
     if cancelled() {
         return Err(crate::watch::cancelled_error("fillet"));
     }
@@ -652,7 +690,7 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     }
     let mut out = body.clone();
     let mut history: Option<crate::history::History> = None;
-    let mut gone = Vec::new();
+    let (mut gone, mut on_top) = (Vec::new(), Vec::new());
     for (k, (at, stands_for)) in steps.iter().enumerate() {
         if cancelled() {
             return Err(crate::watch::cancelled_error("fillet"));
@@ -664,7 +702,7 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         {
             return Ok(None);
         }
-        let (next, step_gone, _) = match attempts::run("app.fillet.lone_rounds_step", || fillet_carrying(&out, at, radius, turn)) {
+        let (next, step_gone, made) = match attempts::run("app.fillet.lone_rounds_step", || fillet_carrying(&out, at, radius, turn)) {
             Ok(step) => step,
             Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => {
                 return Err(if e.to_string().contains("cancelled") { e } else { crate::watch::cancelled_error("fillet") });
@@ -682,6 +720,9 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
                 gone.push(pick);
             }
         }
+        if made == Made::OnTopEdge {
+            on_top.extend(stands_for.iter().filter_map(|&i| edges.get(i)));
+        }
         history = match (k, next.history(), history) {
             (0, Some(h), _) => Some(h.clone()),
             (_, Some(outer), Some(inner)) => outer.clone().substituted(0, &inner).ok(),
@@ -689,7 +730,7 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         };
         out = next;
     }
-    Ok(Some((out.with_checked_history(history, &crate::record::counts(&[body])), gone)))
+    Ok(Some((out.with_checked_history(history, &crate::record::counts(&[body])), gone, on_top)))
 }
 
 /// Whether a pick's round carries a face on, from [`solidcore_ops::carried_faces_ordered`]'s
@@ -775,13 +816,20 @@ enum Beside {
 fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Each step checked as it is built: one whose result the check refuses fails that step, so
     // the caller never gets a body the feature's check refuses later.
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, (false, beside), blend)).0
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, (None, beside), blend)).0
 }
 
-/// [`concave_overflow_round`] of a round of `radius`, which rolls on over the end of a face lower than
-/// it ([`solidcore_ops::blend_over_holes`]).
-fn concave_rolling_round(body: &Body, pick: Vec3, radius: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, radius, (true, Beside::Read), blend)).0
+/// [`concave_overflow_round`] of a round of `radius`, which goes past the end of a face lower than
+/// it as `past_holes` makes it on the body with the holes in its faces closed
+/// ([`solidcore_ops::blend_over_holes`]).
+fn concave_rolling_round(
+    body: &Body,
+    pick: Vec3,
+    radius: f64,
+    past_holes: &dyn Fn(&Body) -> Result<Body>,
+    blend: impl Fn(&Body) -> Result<Body>,
+) -> Result<Option<Body>> {
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, radius, (Some(past_holes), Beside::Read), blend)).0
 }
 
 /// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
@@ -860,13 +908,13 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
 /// [`concave_overflow_round`]'s steps: where it applies, the kernel's recipe
 /// ([`solidcore_ops::carry_on`]) on this body's operations. Where no face builds and the blend with
 /// one carried on was refused for a pin or hole it would remove, that refusal: it names what is in
-/// the way, which the blend's own first failure may not. `rolls`: whether the blend is a round of
-/// radius `reach` ([`concave_rolling_round`]).
+/// the way, which the blend's own first failure may not. `past_holes`: for a round of radius
+/// `reach`, the one made with the holes closed ([`concave_rolling_round`]).
 fn carried_on_round(
     body: &Body,
     pick: Vec3,
     reach: f64,
-    (rolls, beside): (bool, Beside),
+    (past_holes, beside): (Option<&dyn Fn(&Body) -> Result<Body>>, Beside),
     blend: impl Fn(&Body) -> Result<Body>,
 ) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
@@ -882,11 +930,11 @@ fn carried_on_round(
     let rec = Faces::of(body)?;
     // A face that ends before the round does, with a hole in it or beside it: the round as it is
     // without the hole, less the hole (solidcraft#39498).
-    if rolls {
+    if let Some(past_holes) = past_holes {
         let lost = std::cell::Cell::new(None);
         let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
         let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
-        match solidcore_ops::blend_over_holes(&steps, body, &found, body.size(), &blend) {
+        match solidcore_ops::blend_over_holes(&steps, body, &found, body.size(), past_holes) {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
                 return Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() }));
             }

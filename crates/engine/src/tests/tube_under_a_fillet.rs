@@ -576,6 +576,45 @@ fn a_hole_in_a_low_wall_does_not_change_its_foot_s_round() {
     }
 }
 
+/// A round rolling past a low wall (`roll_past`) carries the wall on, with holes in it as without
+/// them (#27370): they take their columns out of it, from the wall to the circle tangent to the
+/// wall's plane and the floor, `r - sqrt(r^2 - (t - u)^2)` long at `u` up the wall, where the circle
+/// touches the plane at `t = r / tan(turn / 2)`. With the holes it ended on the wall's top edge, 454.25 mm³
+/// of round instead of 601.90 in the upright wall here, and nothing said so.
+#[test]
+fn a_hole_in_a_low_wall_carried_on_takes_its_column_only() {
+    for part in [
+        LOW_WALL,
+        LowWall { turn: 90.0, high: 6.0, round: 10.0, holes: &[[1.0, 3.0, 12.0]] },
+        LowWall { turn: 110.0, high: 4.0, round: 8.0, holes: &[[0.5, 1.0, 5.0], [0.7, 2.9, 15.0], [0.3, 2.0, 25.0]] },
+    ] {
+        let added = |part: &LowWall| {
+            let mut s = part.drilled();
+            let before = volume(&mut s);
+            run(&mut s, "solid.fillet", json!({"edges": [[2, 0, 0]], "radius": part.round, "overflow": "roll_past"}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{} degrees: {:?}", part.turn, s.model.results);
+            assert!(s.model.state().body("B").unwrap().body.validity().is_empty(), "{} degrees", part.turn);
+            volume(&mut s) - before
+        };
+        let (r, touches) = (part.round, part.round / (part.turn / 2.0).to_radians().det_tan());
+        let strips = 20_000_u32;
+        let columns: f64 = part
+            .holes
+            .iter()
+            .flat_map(|&[radius, up, _]| {
+                (0..strips).map(move |i| {
+                    let a = PI * (f64::from(i) + 0.5) / f64::from(strips);
+                    let before = touches - (up - radius * a.det_cos());
+                    (r - (r * r - before * before).sqrt()) * 2.0 * (radius * a.det_sin()).det_powi(2) * PI / f64::from(strips)
+                })
+            })
+            .sum();
+        let (got, whole) = (added(&part), added(&LowWall { holes: &[], ..part }));
+        assert!((got - (whole - columns)).abs() < 1e-4, "{} degrees: {got} against {whole} less {columns}", part.turn);
+        assert!(got > part.added() + 1.0, "{} degrees: {got} is the round that ends on the top edge", part.turn);
+    }
+}
+
 /// #39498 with a hole wider at its mouth: a countersink, a chamfered rim, and counterbores shallow
 /// and deep. What the round adds is open straight out of the mouth, so it is what it adds over a
 /// plain hole as wide as the mouth.

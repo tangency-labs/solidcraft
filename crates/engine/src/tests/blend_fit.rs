@@ -904,6 +904,83 @@ fn a_round_whose_contact_line_lies_above_a_low_walls_top_ends_on_its_top_edge() 
     }
 }
 
+/// The same with a hole in the low wall: it can't be carried on either, so rolling past, the round
+/// is the one that keeps the wall's top edge, and the warning names it.
+#[test]
+fn a_round_that_cant_carry_a_low_wall_with_a_hole_on_says_so() {
+    let built = |overflow: &str| {
+        let mut s = leaning_step(90.0, 0.0, 25.0);
+        let hole = json!({"radius": 0.2, "height": 10, "base": [5, 5.5, 12], "axis": [1, 0, 0], "operation": "cut", "targets": ["Main"]});
+        run(&mut s, "solid.cylinder", hole);
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", concave_round_with(json!([[15, 5, 5]]), 2.0, overflow));
+        assert_edge_contact_warning(&s, overflow);
+        assert!(s.model.state().body("Main").unwrap().body.validity().is_empty(), "{overflow}");
+        volume(&mut s) - before
+    };
+    let (kept, rolled) = (built("keep_edges"), built("roll_past"));
+    assert!(kept > 1.0 && (kept - rolled).abs() < 1e-6, "{kept} against {rolled}");
+}
+
+/// Of two rounds in one fillet beside low walls with holes, the warning names the one that can't
+/// be carried on: a rib 1 high with a blind bore in each side, its floor level on the left and rising
+/// 25 degrees on the right. Each round is the one it gets alone.
+#[test]
+fn of_two_rounds_beside_low_walls_with_holes_the_warning_names_the_one_not_carried_on() {
+    let added = |edges: serde_json::Value| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let up = 5.0 + 19.0 * 25.0_f64.to_radians().det_tan();
+        let outline = [[-20.0, 0.0], [20.0, 0.0], [20.0, up], [1.0, 5.0], [1.0, 6.0], [-1.0, 6.0], [-1.0, 5.0], [-20.0, 5.0]];
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 24, "operation": "new", "body_name": "Main"}));
+        for x in [-1.0, 0.4] {
+            let bore = json!({"radius": 0.2, "height": 0.6, "base": [x, 5.5, 12], "axis": [1, 0, 0], "operation": "cut", "targets": ["Main"]});
+            run(&mut s, "solid.cylinder", bore);
+        }
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", round_rolling_past(edges, 2.0));
+        assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
+        (volume(&mut s) - before, s)
+    };
+    let (left, carried) = added(json!([[-1, 5, 5]]));
+    assert!(carried.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", carried.model.results);
+    let (right, kept) = added(json!([[1, 5, 5]]));
+    assert_rolled_warning(&kept);
+    let (both, s) = added(json!([[-1, 5, 5], [1, 5, 5]]));
+    assert!((both - left - right).abs() < 1e-6, "{both} vs {left} and {right}");
+    assert_rolled_warning(&s);
+    let warning = s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("(1, 5, 5)") && !warning.contains("(-1, 5, 5)"), "{warning}");
+}
+
+/// A rib 1 high with a blind bore of radius 0.2 in each side: rounds of 1.25 along both, in one
+/// fillet rolling past, carry both sides on as without them, less each bore's column: the round
+/// stands r - sqrt(r^2 - (r - z)^2) before the wall at height z.
+#[test]
+fn rounds_carry_both_sides_of_a_rib_with_blind_bores_on() {
+    let mut s = rib_on_plate(1.0);
+    for (x, y) in [(-5.0, -3.0), (0.4, 3.0)] {
+        let bore = json!({"radius": 0.2, "height": 4.6, "base": [x, y, 0.5], "axis": [1, 0, 0], "operation": "cut", "targets": ["Main"]});
+        run(&mut s, "solid.cylinder", bore);
+    }
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", round_rolling_past(json!([[1, 5, 0], [-1, 5, 0]]), 1.25));
+    let (r, n) = (1.25_f64, 20_000);
+    let column: f64 = (0..n)
+        .map(|i| {
+            let a = std::f64::consts::PI * (i as f64 + 0.5) / n as f64;
+            let down = r - (0.5 - 0.2 * a.det_cos());
+            (r - (r * r - down * down).sqrt()) * 2.0 * (0.2 * a.det_sin()).det_powi(2) * std::f64::consts::PI / n as f64
+        })
+        .sum();
+    let (got, want) = (volume(&mut s) - before, 40.0 * carried_on_section(r, 1.0) - 2.0 * column);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", s.model.results);
+    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
+}
+
 /// A 60 x 40 x 6 block with a pocket 1 deep cut into its top, x from `x0` to 50 and y from 8 to
 /// 32: walls 1 high, lower than a round of 2's contact line. With `x0` 0 the pocket runs out
 /// through the block's end, a notch.
