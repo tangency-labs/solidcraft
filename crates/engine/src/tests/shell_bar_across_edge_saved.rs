@@ -64,3 +64,32 @@ fn a_shell_0_73_0_left_a_boss_over_a_pocket_solid_in_says_so_and_rebuilds_hollow
 fn an_offset_face_after_the_shell_of_a_boss_over_a_pocket_finds_its_wall_again() {
     opens_as_saved_and_rebuilds("shell-boss-over-pocket-edge-then-offset-face-0.73.0.sc", "B", 12_351.717_934, 12_348.576_342);
 }
+
+/// #42125: the boss over either long edge of the pocket is hollowed. Over the one on the side of
+/// -Y the shell was refused: the boss's rim there is one arc, and no point was found in the patch
+/// it bounds.
+///
+/// A 60 × 40 × 20 mm block with a pocket 20 × 16 × 12 mm in its top, and a boss of radius 1.9 from
+/// z = 19 to 25 whose axis is 0.42 inside the pocket, shelled by 1.2 mm. By hand: the block less its
+/// pocket is 44160; the boss adds π·1.9²·6 less the 1 mm high segment it shares with the block,
+/// 1.9² · acos(0.42 / 1.9) - 0.42 · √(1.9² - 0.42²) = 4.087670. The hollows are the block's,
+/// 57.6 · 38.8 · 17.6 - 22.4 · 18.4 · 12, and the boss's, π·0.7²·3.6.
+#[test]
+fn a_boss_over_either_edge_of_a_pocket_is_shelled_hollow() {
+    let hollow = 57.6 * 38.8 * 17.6 - 22.4 * 18.4 * 12.0;
+    let boss = std::f64::consts::PI * (1.9 * 1.9 * 6.0 - 0.7 * 0.7 * 3.6) - 4.087_670;
+    let right = 44_160.0 + boss - hollow;
+    for (y, open) in [(12.42, 40), (27.58, 0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"corner": [20, 12, 8], "length": 20, "width": 16, "height": 22, "operation": "cut", "targets": ["B"]}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [30, y, 19], "axis": [0, 0, 1], "radius": 1.9, "height": 6, "operation": "join", "targets": ["B"]}),
+        );
+        run(&mut s, "solid.shell", json!({"body": "B", "faces": [[30, open, 10]], "thickness": 1.2}));
+        let got = volume(&mut s);
+        assert!((got - right).abs() < 1e-5, "boss at y = {y}: {got}, want {right}");
+    }
+}

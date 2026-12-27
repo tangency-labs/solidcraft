@@ -16692,22 +16692,6 @@ fn shell_bar_across_edge_thinner_than_two_walls() {
     }
 }
 
-/// A cylinder up from `base`, swept from its circle, whose seam is at an odd angle, as SolidCraft
-/// makes one.
-fn swept_cylinder(base: [f64; 3], r: f64, h: f64) -> Body {
-    use crate::sweep::{extrude, Curve, DraftCorner};
-    let circle = Curve::Arc {
-        center: base,
-        axis: [0.0, 0.0, 1.0],
-        reference: [1.0, 0.0, 0.0],
-        radius: r,
-        start: 0.6131,
-        end: 0.6131 + 2.0 * PI,
-    };
-    let up = [0.0, 0.0, 1.0];
-    extrude(&[circle], up, h, 0.0, DraftCorner::default(), true).unwrap()
-}
-
 /// A 60 x 40 x 20 block with a 20 x 10 pocket `deep` into its top, joined with a boss of radius `r`
 /// that stands over the pocket's edge y = 25: its axis at (30, 25 - `back`), from z = 19 up by
 /// `h`. Shelled `t` inward open at y = 0, against its volume by hand. Then the same with the boss
@@ -16732,7 +16716,7 @@ fn check_boss_over_a_pocket_at(y: f64, r: f64, back: f64, t: f64, h: f64, deep: 
     let cut = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
         .unwrap()
         .unwrap();
-    let boss = swept_cylinder([30.0, y, 19.0], r, h);
+    let boss = turned_cylinder([30.0, y, 19.0], r, h);
     let joined = crate::boolean::union_copies(&cut, &boss).unwrap().unwrap();
     let (b, o) = Body::from_record(&joined.to_record().unwrap().0, true).unwrap();
     let past = r * r * det::acos(back / r) - back * (r * r - back * back).sqrt();
