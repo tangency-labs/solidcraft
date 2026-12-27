@@ -142,6 +142,7 @@ fn drag_frames_settle_where_the_reach_does_and_leave_out_the_report() {
         joints: None,
         path: Vec::new(),
         scope: Default::default(),
+        along: None,
     };
     let told = full(&s.doc, &st, &r).unwrap();
     assert!(!told.limits.is_empty(), "{told:?}");
@@ -197,6 +198,7 @@ fn a_hinge_follows_a_pointer_far_from_its_axis_frame_by_frame() {
         joints: None,
         path: Vec::new(),
         scope: Default::default(),
+        along: None,
     };
     let angle = |doc: &solidcraft_doc::Document| doc.assembly.joints.iter().find(|j| j.name == "Shoulder").map_or(0.0, |j| j.values[0]).to_degrees();
     let mut pose = (*s.doc).clone();
@@ -246,6 +248,7 @@ fn a_frame_cut_at_a_limit_ends_on_it_and_the_other_values_go_on() {
         joints: None,
         path: Vec::new(),
         scope: Default::default(),
+        along: None,
     };
     let rose = solidcraft_doc::joints::reach(&s.doc, &st, &probe).is_ok_and(|told| told.values.values().any(|q| q.first().is_some_and(|v| *v > 5.0)));
     let toward_zero = if rose { -1.0 } else { 1.0 };
@@ -262,7 +265,16 @@ fn a_frame_cut_at_a_limit_ends_on_it_and_the_other_values_go_on() {
         for frame in 0..24 {
             let y = if frame < 12 { 40.0 } else { 80.0 };
             let to = Vec3::new(toward_zero * (25.0 + 0.01 * f64::from(k)), y, 0.0);
-            let r = Reach { occurrence: table, point: Vec3::ZERO, to, axis: None, joints: None, path: Vec::new(), scope: Default::default() };
+            let r = Reach {
+                occurrence: table,
+                point: Vec3::ZERO,
+                to,
+                axis: None,
+                joints: None,
+                path: Vec::new(),
+                scope: Default::default(),
+                along: None,
+            };
             super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
         }
         if value(&pose, "X") != 0.0 {
@@ -325,8 +337,16 @@ fn a_reach_held_at_a_limit_settles_quickly() {
     let at = Vec3::new(-36.672, -2.706, 14.855);
     for k in [1.0, 2.0] {
         let to = Vec3::new(at.x, at.y + 2.0 * k, at.z + 1.5 * k);
-        let ask =
-            solidcraft_doc::joints::Reach { occurrence: plate, point: at, to, axis: None, joints: None, path: Vec::new(), scope: Default::default() };
+        let ask = solidcraft_doc::joints::Reach {
+            occurrence: plate,
+            point: at,
+            to,
+            axis: None,
+            joints: None,
+            path: Vec::new(),
+            scope: Default::default(),
+            along: None,
+        };
         let st = s.model.state();
         let first = solidcraft_doc::joints::reach(&s.doc, &st, &ask).unwrap_or_default();
         // A tenth of the 200 000 placements one solve may spend; the crawl spent all of them.
@@ -514,6 +534,7 @@ fn a_ball_held_on_its_cone_follows_the_pointer_and_stops_with_it() {
         joints: None,
         path: Vec::new(),
         scope: Default::default(),
+        along: None,
     };
     let held = |doc: &solidcraft_doc::Document| solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(doc, stick), grab);
     let pitch = |doc: &solidcraft_doc::Document| doc.assembly.joints.iter().find(|j| j.name == "Ball").map_or(f64::NAN, |j| j.values[1].to_degrees());
@@ -713,6 +734,7 @@ fn a_drag_frame_past_a_limit_on_a_closed_loop_ends_on_the_limit() {
             joints: None,
             path: Vec::new(),
             scope: Default::default(),
+            along: None,
         };
         assert!(super::reach_preview(&mut pose, &st, &r, &mut carry).is_ok());
     }
@@ -746,6 +768,7 @@ fn a_reach_from_the_last_frames_start_ends_where_the_frames_showed() {
             joints: None,
             path: Vec::new(),
             scope: Default::default(),
+            along: None,
         };
         assert!(super::reach_preview(&mut pose, &s.model.state(), &r, &mut carry).is_ok());
         last = Some((before, to));
@@ -794,6 +817,7 @@ fn a_mirror_image_follows_its_part_in_a_joint_drags_frames() {
         joints: None,
         path: Vec::new(),
         scope: Default::default(),
+        along: None,
     };
     for _ in 0..60 {
         super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();

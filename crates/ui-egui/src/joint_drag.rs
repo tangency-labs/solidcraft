@@ -1,5 +1,7 @@
 //! Dragging a part that joints place moves it as far as its joints allow: the point grabbed goes
-//! toward the pointer in the plane through it that faces the view. Each frame solves the reach on
+//! as near the pointer on the screen as they let it, also where they move it at an angle to the
+//! view (#31869, `joint.reach`'s `along`); what they leave free along the view stays in the plane
+//! through the point that faces the view. Each frame solves the reach on
 //! the drag's own copy of the design and only shows it (`Session::drag_preview`); the release
 //! applies the last frame as one `joint.reach`, the drag's one undo step, and Escape leaves the
 //! design as it was (#6325). Where the parts' new places make slow features compute again (a cut
@@ -164,6 +166,10 @@ impl std::fmt::Debug for Checked {
 struct Aim {
     to: Vec3,
     z: Option<Vec3>,
+    /// The way the view looks through the pointer (world): the part follows the pointer on the
+    /// screen, however far it goes along this (#31869). `None` for a part turning about a pivot,
+    /// and for the release, which asks for the very point the last frame showed.
+    along: Option<Vec3>,
 }
 
 /// The point a part turns about, in the world, and the least radius a pointer's move turns it
@@ -423,10 +429,10 @@ fn moves(design: &Document, pose: &Document) -> BTreeMap<u64, Mat> {
 /// pointer's move across the line from the pivot as a turn on a sphere about it, on from the turn
 /// the last frame stopped short of ([`Drag::ahead`]) if it did. `None` when the pointer's move
 /// turns nothing and no turn is left to reach.
-fn aim(d: &Drag, world: &Mat, target: Vec3) -> Option<Aim> {
-    let Some(pv) = d.pivot else { return Some(Aim { to: target, z: None }) };
+fn aim(d: &Drag, world: &Mat, target: Vec3, along: Option<Vec3>) -> Option<Aim> {
+    let Some(pv) = d.pivot else { return Some(Aim { to: target, z: None, along }) };
     let (grabbed, axis) = match d.ahead {
-        Some(Aim { to, z: Some(z) }) => (to, z),
+        Some(Aim { to, z: Some(z), .. }) => (to, z),
         _ => (apply_point(world, d.local), apply_vector(world, Vec3::Z)),
     };
     let turn = || {
@@ -437,7 +443,7 @@ fn aim(d: &Drag, world: &Mat, target: Vec3) -> Option<Aim> {
         let angle = across.len() / arm.len().max(pv.radius);
         let k = out.cross(across).normalized().filter(|_| angle.is_finite() && angle > 0.0)?;
         let z = turned(axis, k, angle).normalized()?;
-        Some(Aim { to: pv.at + turned(arm, k, angle), z: Some(z) })
+        Some(Aim { to: pv.at + turned(arm, k, angle), z: Some(z), along: None })
     };
     turn().or(d.ahead)
 }
@@ -476,6 +482,9 @@ fn reach_params(occurrence: u64, path: &[u64], at: Vec3, aim: Aim, scope: joints
     }
     if let Some(z) = aim.z {
         params["z"] = json!([z.x, z.y, z.z]);
+    }
+    if let Some(v) = aim.along {
+        params["along"] = json!([v.x, v.y, v.z]);
     }
     params
 }
@@ -537,7 +546,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         // for the pointer's point less the shift between the design's placement and the shown one
         // (#25873). A part that only turns about a pivot aims in the design's own space already,
         // its pointer's move a difference the shift leaves alone.
-        let mut reach = target;
+        let (mut reach, mut along) = (target, dir.normalized());
         if d.pivot.is_none() && matches!(d.frames, Frames::Applied { .. }) && !app.session.pending_moves.is_empty() {
             let shown = world_of(&app.session.placed_document(), d.occurrence, &d.shown_path);
             let design_shown = world_of(frame_doc, d.occurrence, &d.shown_path);
@@ -545,8 +554,9 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         }
         if let Some(to_solve) = shown_to_solve(frame_doc, d.occurrence, &d.path, &d.shown_path) {
             reach = apply_point(&to_solve, reach);
+            along = along.map(|v| apply_vector(&to_solve, v));
         }
-        let aimed = aim(&d, &world, reach);
+        let aimed = aim(&d, &world, reach, along);
         if d.pivot.is_some() {
             d.pointer = reach;
         }
@@ -645,7 +655,16 @@ fn kept_in(reply: &Value) -> Vec<ExpressionStop> {
 /// moved that expressions set.
 fn show(app: &mut SolveApp, occurrence: u64, path: &[u64], local: Vec3, scope: joints::ReachScope, sh: &mut Shown, aim: Aim) -> Vec<ExpressionStop> {
     let start = values(&sh.pose);
-    let reach = joints::Reach { occurrence, path: path.to_vec(), point: local, to: aim.to, axis: aim.z.map(|z| (Vec3::Z, z)), joints: None, scope };
+    let reach = joints::Reach {
+        occurrence,
+        path: path.to_vec(),
+        point: local,
+        to: aim.to,
+        axis: aim.z.map(|z| (Vec3::Z, z)),
+        joints: None,
+        scope,
+        along: aim.along,
+    };
     // A reach that can't move (a limit, a loop) leaves the pose where it was.
     let reached = solidcraft_engine::cmd::reach_preview(&mut sh.pose, &app.session.model.state(), &reach, &mut sh.carry);
     let kept = reached.as_ref().map(|r| solidcraft_engine::cmd::kept_by_expressions(&sh.pose, r)).unwrap_or_default();
@@ -744,7 +763,7 @@ pub fn end(app: &mut SolveApp) {
     };
     let Some((_, aim)) = sh.last else { return };
     let shown = world_of(&sh.pose, d.occurrence, &d.path);
-    let there = Aim { to: apply_point(&shown, d.local), z: aim.z.and_then(|_| apply_vector(&shown, Vec3::Z).normalized()) };
+    let there = Aim { to: apply_point(&shown, d.local), z: aim.z.and_then(|_| apply_vector(&shown, Vec3::Z).normalized()), along: None };
     let mut params = reach_params(d.occurrence, &d.path, at, there, d.scope);
     let from = solidcraft_engine::cmd::reach_from(&sh.design, &values(&sh.pose));
     if from.as_array().is_some_and(|f| !f.is_empty()) {
@@ -1196,6 +1215,79 @@ mod tests {
         assert!(!h.app.session.log.iter().any(|l| l.contains("Reach")), "frames are not echoed: {:?}", h.app.session.log);
         run(&mut h, "edit.undo", json!({}));
         assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
+    }
+
+    /// #31869: seen at an angle, a part dragged along its joint stays under the pointer wherever the
+    /// joint lets it go, with contact sets on too. A block on a plate slides in the plate's plane: the
+    /// point grabbed is where the pointer is, at each stop. On a rail it is where the rail comes
+    /// nearest the pointer on the screen; it stops at the rail's end, and is under the pointer again
+    /// as soon as that comes back. Going toward the pointer in the plane that faces the view instead,
+    /// the block was left behind by a third of the pointer's way and more.
+    #[test]
+    fn a_part_seen_at_an_angle_stays_under_the_pointer_as_far_as_its_joint_goes() {
+        let grabbed = Vec3::new(0.0, 0.0, 15.0);
+        for (kind, z) in [("planar", [0, 0, 1]), ("slider", [1, 0, 0])] {
+            for contact in [false, true] {
+                let mut h = Harness::new();
+                h.app.home.open = false;
+                for (name, corner, size) in [("Base", [-60, -60, 0], [120, 120, 5]), ("Arm", [-5, -5, 5], [10, 10, 10])] {
+                    run(&mut h, "component.activate", json!({"component": "root"}));
+                    run(&mut h, "component.create", json!({"name": name}));
+                    run(&mut h, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+                }
+                run(&mut h, "component.activate", json!({"component": "root"}));
+                run(&mut h, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+                let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 5], "z": z});
+                run(&mut h, "joint.create", json!({"type": kind, "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Rail"}));
+                if kind == "slider" {
+                    run(&mut h, "joint.limits", json!({"joint": "Rail", "index": 0, "min": -40, "max": 40}));
+                }
+                run(&mut h, "contact.enable_sets", json!({"enabled": contact}));
+                run(&mut h, "assemble.begin", json!({}));
+                h.call("ui.view", json!({"view": "iso"}));
+                h.app.cam.distance = 300.0;
+                h.frames(3);
+                let from = screen(&mut h, grabbed);
+                // The pointer's stops, as places on the plate's plane, and where the part then is.
+                let stops: &[(Vec3, Vec3)] = if kind == "planar" {
+                    &[
+                        (Vec3::new(30.0, 0.0, 15.0), Vec3::new(30.0, 0.0, 15.0)),
+                        (Vec3::new(30.0, 35.0, 15.0), Vec3::new(30.0, 35.0, 15.0)),
+                        (Vec3::new(-35.0, -20.0, 15.0), Vec3::new(-35.0, -20.0, 15.0)),
+                    ]
+                } else {
+                    &[
+                        (Vec3::new(25.0, 0.0, 15.0), Vec3::new(25.0, 0.0, 15.0)),
+                        (Vec3::new(58.0, 0.0, 15.0), Vec3::new(40.0, 0.0, 15.0)),
+                        (Vec3::new(38.0, 0.0, 15.0), Vec3::new(38.0, 0.0, 15.0)),
+                        (Vec3::new(-20.0, 0.0, 15.0), Vec3::new(-20.0, 0.0, 15.0)),
+                    ]
+                };
+                let mut p = from;
+                for (i, (over, want)) in stops.iter().enumerate() {
+                    let to = screen(&mut h, *over);
+                    if i == 0 {
+                        press_and_move(&mut h, p, to);
+                    } else {
+                        h.app.synthetic.extend((1..=8).map(|k| egui::Event::PointerMoved(p + (to - p) * (k as f32 / 8.0))));
+                        play(&mut h);
+                    }
+                    p = to;
+                    assert!(h.app.viewport.joint_drag.is_some(), "{kind}: a joint drag");
+                    let now = match shown(&h) {
+                        Some(sh) => {
+                            let o = sh.pose.find_component("Arm").and_then(|c| sh.pose.occurrence_of(c)).map(|o| o.id).unwrap_or(0);
+                            apply_point(&joints::occurrence_world(&sh.pose, o), grabbed)
+                        }
+                        None => posed_at(&h, "Arm", grabbed),
+                    };
+                    assert!(now.dist(*want) < 0.3, "{kind}, contact {contact}, stop {i}: {now:?}, want {want:?}");
+                }
+                release(&mut h, p);
+                let last = stops[stops.len() - 1].1;
+                assert!(arm_at(&h, grabbed).dist(last) < 0.3, "{kind}, contact {contact}, let go: {:?}", arm_at(&h, grabbed));
+            }
+        }
     }
 
     /// A study step previewed through the control channel (`motion.play` with `preview`) is shown

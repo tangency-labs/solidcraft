@@ -579,6 +579,7 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
             axis: Some((solidcraft_engine::doc::apply_vector(&inverse, direction), direction)),
             joints: Some(BTreeSet::from([axis.joint])),
             scope: joints::ReachScope::Chain,
+            along: None,
         })
     });
     mode.drag = Some(Drag {

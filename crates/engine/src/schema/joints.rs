@@ -3206,6 +3206,13 @@ pub struct ReachParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub frame_checks: Option<u64>,
+    /// A frame of a drag: the direction in the world the view looks along. The point goes as near
+    /// as it can to the line through `point` that way, under the pointer, and how far along the
+    /// line it ends counts little. `error_mm` and `reached` are then measured to that line.
+    /// Default: the point itself is the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "WorldDirection")]
+    pub along: Option<[f64; 3]>,
 }
 
 fn reach_required(schema: &mut Schema) {
@@ -3230,6 +3237,7 @@ impl<'de> Deserialize<'de> for ReachParams {
         let at = reach_vector(&m, "at", false)?;
         let z = reach_vector(&m, "z", true)?;
         let axis = reach_vector(&m, "axis", true)?;
+        let along = reach_vector(&m, "along", true)?;
         let joints = given(&m, "joints", JointKeyList::read)?;
         let scope = match m.get("scope").filter(|v| !v.is_null()) {
             None => None,
@@ -3255,6 +3263,7 @@ impl<'de> Deserialize<'de> for ReachParams {
             quiet: flag(&m, "quiet")?,
             continuous: flag(&m, "continuous")?,
             frame_checks,
+            along,
         })
     }
 }
@@ -3327,7 +3336,7 @@ pub struct ReachResult {
     pub occurrence: String,
     /// Where its point is now, in world coordinates (mm).
     pub point: [f64; 3],
-    /// How far that is from the target, in mm.
+    /// How far that is from the target, in mm (with `along`, from the line through it).
     pub error_mm: f64,
     /// With `z`: how far the axis points from where it was asked to, in degrees. Left out without.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -400,6 +400,7 @@ fn a_follower_goes_along_when_the_part_the_cam_turns_on_is_moved() {
         joints: None,
         path: Vec::new(),
         scope: Default::default(),
+        along: None,
     };
     crate::cmd::reach_preview(&mut pose, &st, &r, &mut solidcraft_doc::joints::FrameCarry::default()).unwrap();
     assert!(close(x(&pose, "Bearing"), 12.0, 1e-3) && close(x(&pose, "Tappet"), x(&pose, "Bearing"), 1e-3), "{}", x(&pose, "Tappet"));
@@ -1007,6 +1008,7 @@ fn cam_on_sliding_bearing_follows_in_reach_preview_and_skips_unrelated_cam() {
             joints: None,
             path: Vec::new(),
             scope: solidcraft_doc::joints::ReachScope::Chain,
+            along: None,
         };
         crate::cmd::joints::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
         ends.push(tappet_end(&pose));
@@ -1027,6 +1029,7 @@ fn cam_on_sliding_bearing_follows_in_reach_preview_and_skips_unrelated_cam() {
         joints: None,
         path: Vec::new(),
         scope: solidcraft_doc::joints::ReachScope::Chain,
+        along: None,
     };
     crate::cmd::joints::reach_preview(&mut pose, &st, &steady, &mut carry).unwrap();
     assert_eq!(crate::cmd::joints::solve_counts::take_cam_couplings(), 0, "steady preview frame should not re-evaluate cams");
@@ -1049,6 +1052,7 @@ fn cam_on_sliding_bearing_follows_in_reach_preview_and_skips_unrelated_cam() {
             joints: Some(std::collections::BTreeSet::from([cam_jid])),
             path: Vec::new(),
             scope: solidcraft_doc::joints::ReachScope::Joint,
+            along: None,
         };
         crate::cmd::joints::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
     }

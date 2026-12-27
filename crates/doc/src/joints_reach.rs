@@ -21,6 +21,13 @@ use crate::{Document, ModelState, apply_point, apply_vector, mat_mul};
 /// How close counts as reached: mm for the point, degrees for the axis.
 pub const REACH_TOL: f64 = 1e-4;
 
+/// How much a miss along [`Reach::along`] counts beside one across it. Counted in full, a part
+/// sliding on a plane seen at an angle trails the pointer: at 30° to the view it went a quarter
+/// of the way. At this weight it goes 99.9 % of it. Not counted at all, a part free to move along
+/// the view would drift, and one whose joint runs almost along the view would run away: this
+/// weight keeps such a part's move to 25 times the pointer's.
+const ALONG_WEIGHT: f64 = 0.02;
+
 /// What a reach asks.
 #[derive(Clone, Debug)]
 pub struct Reach {
@@ -41,6 +48,23 @@ pub struct Reach {
     pub path: Vec<u64>,
     /// Which joints of its chain may move (with `joints`, only those of them given).
     pub scope: ReachScope,
+    /// The unit direction (world) the view looks along, for a drag: the point then goes as near
+    /// as it can to the line through `to` that way, which is what lies under the pointer, and how
+    /// far along the line it ends counts little ([`ALONG_WEIGHT`]).
+    pub along: Option<Vec3>,
+}
+
+impl Reach {
+    /// A miss of the target (or the rate it changes at) as the reach weighs it.
+    fn weighed(&self, d: Vec3) -> Vec3 {
+        self.along.map_or(d, |v| d - v * (d.dot(v) * (1.0 - ALONG_WEIGHT)))
+    }
+
+    /// How far (mm) a point at `at` is from the target, or with `along` from its line.
+    pub fn miss(&self, at: Vec3) -> f64 {
+        let d = at - self.to;
+        self.along.map_or(d, |v| d - v * d.dot(v)).len()
+    }
 }
 
 /// Which joints of an occurrence's chain a reach moves: `joint.reach`'s `scope`, and what a drag
@@ -289,7 +313,14 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
             Some(apply_point(&mat_mul(&tree.world(j.a.occurrence, &vals)?, &frames.a), Vec3::ZERO).dist(point?))
         })
         .fold(0.0, f64::max);
-    let span = point.map_or(scale, |p| scale.max(p.dist(r.to)).max(lever));
+    // Following the pointer along a joint that leans toward the view takes a longer way than the
+    // pointer's own ([`ALONG_WEIGHT`]). A closed loop keeps to shorter steps: it stays on its branch.
+    let way = match (r.along, closers.is_empty()) {
+        (None, _) => 1.0,
+        (Some(_), true) => 0.5 / ALONG_WEIGHT,
+        (Some(_), false) => 4.0,
+    };
+    let span = point.map_or(scale, |p| scale.max(way * p.dist(r.to)).max(lever));
     let cap: Vec<f64> = vars
         .iter()
         .map(|(id, i)| if tree.joints.get(id).is_some_and(|j| j.kind.is_angle(*i)) { STEP_ANGLE.to_radians() } else { STEP_SHARE * span })
@@ -748,7 +779,7 @@ fn slopes(
             continue;
         }
         let rate = rate.as_ref().filter(|_| chain.contains(id));
-        let p = rate.map_or(Vec3::ZERO, |m| apply_point(m, point));
+        let p = r.weighed(rate.map_or(Vec3::ZERO, |m| apply_point(m, point)));
         let mut rows = vec![p.x, p.y, p.z];
         if let Some(a) = axis {
             let w = rate.map_or(Vec3::ZERO, |m| apply_vector(m, a) * scale);
@@ -768,7 +799,7 @@ fn target(tree: &Tree, r: &Reach, scale: f64, vals: &Values) -> Option<Vec<f64>>
 }
 
 fn target_at(t: &crate::Mat, r: &Reach, scale: f64) -> Vec<f64> {
-    let d = apply_point(t, r.point) - r.to;
+    let d = r.weighed(apply_point(t, r.point) - r.to);
     let mut out = vec![d.x, d.y, d.z];
     if let Some((a, z)) = r.axis {
         let w = (apply_vector(t, a) - z) * scale;
@@ -1022,6 +1053,7 @@ mod tests {
                 joints: None,
                 path: Vec::new(),
                 scope: ReachScope::Chain,
+                along: None,
             };
             for x in [0.2, 0.2 + 1e-6, 0.2 - 1e-6, 1.3] {
                 let mut reference = base.clone();
@@ -1087,6 +1119,7 @@ mod tests {
                     joints: None,
                     path: Vec::new(),
                     scope: ReachScope::Chain,
+                    along: None,
                 };
                 let mut workspace = super::super::PlacementWorkspace::new(&tree);
                 let mut work = base.clone();

@@ -847,8 +847,16 @@ fn a_subassembly_reach_inside_a_flexible_linked_subassembly_moves_its_joint() {
     use super::super::{Reach, ReachScope, reach};
     let doc = two_flexible();
     let st = ModelState::default();
-    let ask =
-        |scope| Reach { occurrence: 21, point: Vec3::ZERO, to: Vec3::new(105.0, 0.0, 7.0), axis: None, joints: None, path: vec![10, 21], scope };
+    let ask = |scope| Reach {
+        occurrence: 21,
+        point: Vec3::ZERO,
+        to: Vec3::new(105.0, 0.0, 7.0),
+        axis: None,
+        joints: None,
+        path: vec![10, 21],
+        scope,
+        along: None,
+    };
     let chain = reach(&doc, &st, &ask(ReachScope::Chain)).expect("the chain moves the arm");
     let within = reach(&doc, &st, &ask(ReachScope::Subassembly)).expect("so does the subassembly's own joint");
     assert!(!chain.values.is_empty());
