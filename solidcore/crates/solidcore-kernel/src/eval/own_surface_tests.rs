@@ -304,6 +304,36 @@ fn a_side_a_rounding_off_a_knot_is_on_it() {
     assert_eq!(u_knots, &[0.0, 0.0, 1.0, 3.0, 3.0]);
 }
 
+/// A flat surface `reach` mm long for u in [0, 1], with a knot at 1/2, up to u = 1/2 + 5e-9: on one
+/// 100 mm long that is 5e-7 mm past the knot, which the edges allow (1e-5 mm), and the side is on
+/// the knot. On one 10 m long it is 5e-5 mm past it, which they do not: the side stays where it is,
+/// and the net's last row with it, at x = 5000.00005.
+#[test]
+fn a_side_farther_off_a_knot_than_its_edge_allows_stays_where_it_is() {
+    let past = 0.500_000_005_f64;
+    let ends = |reach: f64| {
+        let flat = Surface::Spline {
+            u_knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: [0.0, 0.5, 1.0]
+                .iter()
+                .map(|&u| vec![[u * reach, 0.0, 0.0], [u * reach, 1.0, 0.0]])
+                .collect(),
+        };
+        let made = owned(&flat, &box_loop([[0.0, past], [0.0, 1.0]])).unwrap();
+        let Surface::Spline { points, .. } = &made.surface else {
+            panic!("a polynomial surface stays one");
+        };
+        (made.domain[0], made.moved, points[points.len() - 1][0][0])
+    };
+    let (domain, moved, last) = ends(100.0);
+    assert_eq!((domain, last), ([0.0, 0.5], 50.0));
+    assert!((moved - 5e-7).abs() < 1e-12, "{moved}");
+    let (domain, moved, last) = ends(10_000.0);
+    assert_eq!((domain, moved), ([0.0, past], 0.0));
+    assert!((last - 5_000.000_05).abs() < 1e-9, "{last}");
+}
+
 /// An outline with a step holds a third value; one that leaves the surface's range (a face over
 /// a closed surface's start) is no box of it.
 #[test]

@@ -148,9 +148,10 @@ pub struct SplitFaceParams {
     pub plane: Option<PlaneParam>,
     /// Give each face split along parameter lines of its B-spline surface (u or v constant) a
     /// surface of its own: the same points, over the face alone, as a net of four sides that
-    /// `surface.edit_face`, `surface.rebuild` and `surface.match` take. A cut face with any
-    /// other edge, a hole, or a whole turn of a surface on periodic knots keeps the whole surface
-    /// under it, with a warning. The part of the surface outside the face is then gone: a later
+    /// `surface.edit_face` and `surface.rebuild` take, on a solid too. `surface.match` works on a
+    /// whole surface body: it refuses a solid, and of a sheet it leaves only the matched face. A
+    /// cut face with any other edge, a hole, or a whole turn of a surface on periodic knots keeps
+    /// the whole surface under it, with a warning. The part of the surface outside the face is then gone: a later
     /// `surface.untrim` cannot bring it back, and a later `surface.extend` continues the face's
     /// own surface. Default: false, the whole surface kept under the face.
     #[serde(default)]

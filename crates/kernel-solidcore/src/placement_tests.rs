@@ -449,6 +449,19 @@ fn offsets(body: &Body) -> Vec<(solidcore_record::brep::blend::OffsetDefinitionR
         .collect()
 }
 
+/// Reading SMLib's body back proves an offset face's bound again, a kernel call the job's stop token
+/// stops: work cancelled there ends as a stop, not as a failure the caller would go on from.
+#[test]
+fn a_stopped_export_is_passed_on_as_stopped() {
+    let smlib = hollowed_oval().smlib().unwrap();
+    let (back, _) = crate::native::body_from_smlib_ordered(&smlib).unwrap();
+    assert!(!offsets(&back).is_empty(), "no offset face, so nothing to stop at");
+    let stop = crate::Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| crate::native::body_from_smlib_ordered(&smlib).map(|_| ()));
+    assert!(matches!(stopped, Err(crate::KernelError::Stopped(_))), "{stopped:?}");
+}
+
 /// An offset face (a shell's inner wall on a spline outline) moves with its definition: its base
 /// moves with its net, its distance and map stay, and its bound is the distance the record's
 /// reader proves for the moved numbers. A bound carried over the motion would hold, but the

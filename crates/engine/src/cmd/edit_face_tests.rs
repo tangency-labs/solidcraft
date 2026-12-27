@@ -1639,6 +1639,39 @@ fn a_trimmed_half_turn_gets_a_rational_net_of_its_own() {
     }
 }
 
+/// #36722: a solid's spline wall split level at z = 15 gets two nets of four sides, and Match Surface
+/// still refuses the solid. The help and the schema of Split Face say that, and name Edit Face and
+/// Rebuild Surface alone as taking a piece.
+#[test]
+fn match_surface_refuses_the_solid_a_split_wall_is_on_and_the_help_says_so() {
+    let mut s = Session::default();
+    wall(&mut s, "Wall", 0);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8], [60, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "L", "distance": 20, "body_name": "Lens"}));
+    let plane = json!({"origin": [0, 0, 15], "normal": [0, 0, 1]});
+    let r = run(&mut s, "solid.split_face", json!({"body": "Lens", "faces": [[60, 0, 10]], "plane": plane, "shrink_surface": true}));
+    assert_eq!(r["warning"], Value::Null, "{r}");
+    for z in [5, 18] {
+        let r = run(&mut s, "model.control_net", json!({"body": "Lens", "face": [60, 0, z]}));
+        assert_eq!(r["trimmed"], json!(false), "{r}");
+    }
+    let onto = json!({"body": "Lens", "faces": [[60, 0, 5]], "target": "Wall", "edges": [[15, 0, 20]]});
+    let e = s.execute("surface.match", &onto).expect_err("a solid is not matched").to_string();
+    assert!(e.contains("match rebuilds a surface body"), "{e}");
+
+    let specs = crate::cmd::command_specs();
+    let help = specs.iter().find(|c| c.id == "solid.split_face").map_or("", |c| c.params);
+    let schema = crate::schema::input_schema_for::<crate::schema::split::SplitFaceParams>();
+    // the schema's words run over the lines of the comment they come from
+    let schema = serde_json::to_string(&schema).unwrap().replace("\\n", " ").replace('`', "");
+    for words in [help, schema.as_str()] {
+        assert!(words.contains("whole surface body: it refuses a solid"), "{words}");
+        assert!(!words.contains("surface.rebuild and surface.match take"), "{words}");
+    }
+}
+
 /// #36722: a slanted cut follows no parameter line: the face keeps the whole surface, and the
 /// feature says so.
 #[test]

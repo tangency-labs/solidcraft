@@ -22,7 +22,8 @@ use crate::math::Vec3;
 use crate::nurbs::math::gamma;
 
 /// How close to a knot of the surface a side is taken to be on it, as a share of 1 + the
-/// surface's range: a cut there would leave a span of rounding only.
+/// surface's range, where that moves no point of the surface under it by more than its edges allow
+/// ([`Run::allowed`]): a cut there would leave a span their tolerance does not tell from none.
 const ON_KNOT: f64 = 1e-8;
 
 /// One use of an edge in a face's loop.
@@ -310,6 +311,11 @@ impl Run {
         })
     }
 
+    /// How far (mm) the surface under this run may move when it is put on its side.
+    fn allowed(&self) -> f64 {
+        SIDE_GAP.min(self.tolerance / 2.0)
+    }
+
     /// The parameter this run holds: the one it stays within `band` of, the other not.
     fn held(&self, band: [f64; 2]) -> Option<usize> {
         let still = |axis| at(self.hi, axis) - at(self.lo, axis) <= at(band, axis);
@@ -318,6 +324,17 @@ impl Run {
             (false, true) => Some(1),
             _ => None,
         }
+    }
+}
+
+/// A bound (mm), rounded up, of how far a surface no faster than `speed` moves when a parameter of
+/// it moves by `by`: a difference, a product and a sum; the least normal number for one that
+/// underflows.
+fn shift(by: f64, speed: f64) -> f64 {
+    if by > 0.0 {
+        by * speed * (1.0 + gamma(8)) + f64::MIN_POSITIVE
+    } else {
+        0.0
     }
 }
 
@@ -343,8 +360,13 @@ fn runs(uses: &[LoopUse<'_>], band: [f64; 2]) -> Option<Vec<Run>> {
 }
 
 /// The box the runs go round, `[[u0, u1], [v0, v1]]`, with each run's side of it; `None` when they
-/// do not go once round one.
-fn box_of(grid: &Grid<'_>, runs: &[Run], band: [f64; 2]) -> Option<([[f64; 2]; 2], Vec<Side>)> {
+/// do not go once round one. `speed` is the surface's along u and v ([`Grid::speed`]).
+fn box_of(
+    grid: &Grid<'_>,
+    runs: &[Run],
+    band: [f64; 2],
+    speed: [f64; 2],
+) -> Option<([[f64; 2]; 2], Vec<Side>)> {
     let held: Vec<usize> = runs
         .iter()
         .map(|r| r.held(band))
@@ -380,17 +402,31 @@ fn box_of(grid: &Grid<'_>, runs: &[Run], band: [f64; 2]) -> Option<([[f64; 2]; 2
         }
         let range = grid.range(axis)?;
         let snap = ON_KNOT * (1.0 + (range.1 - range.0));
-        let place = |from: f64, to: f64| {
+        // Whether every edge on a side allows the side at `value`. The gap a pole leaves has no
+        // edge: the surface is one point there.
+        let allowed = |high: bool, value: f64| {
+            runs.iter()
+                .zip(&sides)
+                .filter(|&(r, &side)| side == (axis, high) && !r.gap)
+                .all(|(r, _)| {
+                    let by = (at(r.lo, axis) - value)
+                        .abs()
+                        .max((at(r.hi, axis) - value).abs());
+                    shift(by, at(speed, axis)) <= r.allowed()
+                })
+        };
+        let place = |high: bool, from: f64, to: f64| {
             let middle = (from + to) / 2.0;
             let knot = at(grid.knots, axis)
                 .iter()
                 .copied()
                 .filter(|&k| range.0 <= k && k <= range.1 && from - snap <= k && k <= to + snap)
-                .min_by(|a, b| (a - middle).abs().total_cmp(&(b - middle).abs()));
+                .min_by(|a, b| (a - middle).abs().total_cmp(&(b - middle).abs()))
+                .filter(|&k| allowed(high, k));
             let value = knot.unwrap_or(middle);
             (range.0 <= value && value <= range.1).then_some(value)
         };
-        *out = [place(least, low)?, place(high, most)?];
+        *out = [place(false, least, low)?, place(true, high, most)?];
     }
     // Once round: every run the same way about the box, and as far each way as its two sides.
     let mut travelled = [0.0_f64; 2];
@@ -444,13 +480,13 @@ pub fn own_surface(surface: &Surface, uses: &[LoopUse<'_>]) -> Result<Option<Own
     let Some(runs) = runs(uses, band) else {
         return Ok(None);
     };
-    let Some((domain, sides)) = box_of(&grid, &runs, band) else {
+    let speed = [grid.speed(0), grid.speed(1)];
+    let Some((domain, sides)) = box_of(&grid, &runs, band, speed) else {
         return Ok(None);
     };
-    let speed = [grid.speed(0), grid.speed(1)];
     let mut moved = 0.0_f64;
     for (r, &(axis, high)) in runs.iter().zip(&sides) {
-        let allowed = SIDE_GAP.min(r.tolerance / 2.0);
+        let allowed = r.allowed();
         let [from, to] = at(domain, axis);
         let side = if high { to } else { from };
         if r.gap {
@@ -477,17 +513,12 @@ pub fn own_surface(surface: &Surface, uses: &[LoopUse<'_>]) -> Result<Option<Own
                 at(speed, along),
             ),
         ];
-        let shift: f64 = off
-            .into_iter()
-            .filter(|&(by, _)| by > 0.0)
-            // (a difference, a product and a sum; the least normal number for one that underflows)
-            .map(|(by, speed)| by * speed * (1.0 + gamma(8)) + f64::MIN_POSITIVE)
-            .sum();
+        let by: f64 = off.into_iter().map(|(by, speed)| shift(by, speed)).sum();
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
-        if !(shift <= allowed) {
+        if !(by <= allowed) {
             return Ok(None);
         }
-        moved = moved.max(shift);
+        moved = moved.max(by);
     }
     let mut knots = [grid.knots[0].to_vec(), grid.knots[1].to_vec()];
     for (axis, whole) in [(1, v), (0, u)] {
