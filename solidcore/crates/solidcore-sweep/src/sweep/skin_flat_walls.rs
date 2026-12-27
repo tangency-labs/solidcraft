@@ -11,17 +11,19 @@
 //! (`ReplaceSurface` with `bCreateUVTrimCurves`).
 
 use crate::blend::fillet_cliff_overflow::{plane_within, PlaneFrame};
+use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
-use crate::math::{Vec2, Vec3, EFF_ZERO};
+use crate::math::{Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::{replace_surface, with_reused_arena_env, OldSurface};
-use crate::topology::{Brep, FaceId};
+use crate::topology::{Brep, EdgeId, FaceId};
 
 /// How far the plane's domain reaches past the wall's control net, as a fraction of its size.
 const MARGIN: f64 = 0.01;
@@ -200,10 +202,6 @@ const OP_UNFOLDED: &str = "sweep::skin_flat_walls::check_skin_face_unfolded";
 /// Checks whether any two distinct boundary edges of a planar face intersect away from
 /// their shared vertices (a self-crossing boundary loop such as a planar bowtie).
 fn planar_face_edges_cross(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
-    use solidcore_kernel::curve::curve::p8::CurveIntersectOptions;
-    use solidcore_kernel::geom::solution_array::SolutionType;
-    use solidcore_kernel::topology::{edge as tedge, ObjectHandle};
-
     let mut edges = Vec::new();
     let mut prev_loop_edges = Vec::new();
     for &l in &b.face(face)?.loops {
@@ -250,84 +248,189 @@ fn planar_face_edges_cross(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
             }
         }
     }
-    let body_tol = b.tolerance();
     for (ii, &e1) in edges.iter().enumerate() {
         k.check_cancelled(OP_UNFOLDED)?;
-        let ed1 = b.edge(e1)?;
-        let Some(c1) = ed1.curve.as_ref() else {
+        for &e2 in edges.get(ii.saturating_add(1)..).unwrap_or(&[]) {
+            if !edges_meet(k, b, e1, e2)?.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// How two edges of a face meet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Meeting {
+    /// They run along each other.
+    Along,
+    /// At one point, given by the parameters of the one's curve and the other's.
+    At(f64, f64),
+}
+
+/// Where the edges `e1` and `e2` of `b` meet away from the vertices they share.
+fn edges_meet(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<Vec<Meeting>> {
+    use solidcore_kernel::curve::curve::p8::CurveIntersectOptions;
+    use solidcore_kernel::geom::solution_array::SolutionType;
+    use solidcore_kernel::topology::{edge as tedge, ObjectHandle};
+
+    k.check_cancelled(OP_UNFOLDED)?;
+    let (ed1, ed2) = (b.edge(e1)?, b.edge(e2)?);
+    let (Some(c1), Some(c2)) = (ed1.curve.as_ref(), ed2.curve.as_ref()) else {
+        return Ok(Vec::new());
+    };
+    let tol = ed1.tolerance.max(ed2.tolerance).max(b.tolerance());
+    let v1s = tedge::start_vertex(b, e1)?;
+    let v1e = tedge::end_vertex(b, e1)?;
+    let v2s = tedge::start_vertex(b, e2)?;
+    let v2e = tedge::end_vertex(b, e2)?;
+    let mut shared = Vec::new();
+    for v in [v1s, v1e].into_iter().flatten() {
+        if (v2s == Some(v) || v2e == Some(v)) && !shared.contains(&v) {
+            shared.push(v);
+        }
+    }
+    let Some(found) = solidcore_kernel::error::ignored(c1.global_curve_intersect::<ObjectHandle>(
+        k,
+        &ed1.interval,
+        c2,
+        &ed2.interval,
+        tol,
+        &CurveIntersectOptions::default(),
+    ))?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut meetings = Vec::new();
+    for sol in found.as_slice() {
+        if sol.solution_type == SolutionType::RangeOfValues {
+            let s1 = sol.start.param(0)?;
+            let e1_p = sol.end.param(0)?;
+            let Some(p_start) = solidcore_kernel::error::ignored(c1.evaluate_point(k, s1))? else {
+                continue;
+            };
+            let Some(p_end) = solidcore_kernel::error::ignored(c1.evaluate_point(k, e1_p))? else {
+                continue;
+            };
+            if p_start.distance(p_end) > 2.0 * tol {
+                meetings.push(Meeting::Along);
+            }
+            continue;
+        }
+        let s1 = sol.start.param(0)?;
+        let s2 = sol.start.param(1)?;
+        let Some(p1) = solidcore_kernel::error::ignored(c1.evaluate_point(k, s1))? else {
             continue;
         };
-        let i1 = ed1.interval;
-        let t1 = ed1.tolerance;
-        let v1s = tedge::start_vertex(b, e1)?;
-        let v1e = tedge::end_vertex(b, e1)?;
-        for &e2 in edges.get(ii.saturating_add(1)..).unwrap_or(&[]) {
-            k.check_cancelled(OP_UNFOLDED)?;
-            let ed2 = b.edge(e2)?;
-            let Some(c2) = ed2.curve.as_ref() else {
-                continue;
-            };
-            let i2 = ed2.interval;
-            let t2 = ed2.tolerance;
-            let tol = t1.max(t2).max(body_tol);
-            let v2s = tedge::start_vertex(b, e2)?;
-            let v2e = tedge::end_vertex(b, e2)?;
-            let mut shared = Vec::new();
-            for v in [v1s, v1e].into_iter().flatten() {
-                if (v2s == Some(v) || v2e == Some(v)) && !shared.contains(&v) {
-                    shared.push(v);
-                }
+        let Some(p2) = solidcore_kernel::error::ignored(c2.evaluate_point(k, s2))? else {
+            continue;
+        };
+        if p1.distance(p2) > 2.0 * tol {
+            continue;
+        }
+        let at_shared_vertex = shared.iter().any(|&v| {
+            b.vertex(v).is_ok_and(|vert| {
+                let vtol = vert.tolerance.max(tol);
+                p1.distance(vert.point) <= 2.0 * (vtol + tol)
+            })
+        });
+        if !at_shared_vertex {
+            meetings.push(Meeting::At(s1, s2));
+        }
+    }
+    Ok(meetings)
+}
+
+/// Whether two edges of the flat wall `face` that lie on the profile curves `sections` cross each
+/// other: the wall is then two pieces that touch where they cross, one the other way up. Its
+/// rulings may cross, as at a step whose edge turns round
+/// ([`crate::sweep::api_surfaces::refuse_folded_wall`]); that is not asked here.
+///
+/// # Errors
+///
+/// A cancellation ([`crate::SolidError::is_cancelled`]), and those of the queries.
+fn sections_cross_on_flat_wall(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    sections: &[Option<&Curve>],
+) -> Result<bool> {
+    let f = b.face(face)?;
+    let Some(surface) = f.surface.as_ref() else {
+        return Ok(false);
+    };
+    let flat = matches!(surface.kind(), SurfaceKind::Plane(_))
+        || surface.is_planar(k, b.tolerance())?.is_planar;
+    if !flat {
+        return Ok(false);
+    }
+    let mut edges = Vec::new();
+    for &l in &f.loops {
+        edges.extend(b.loop_(l)?.edges.iter().map(|le| le.edge));
+    }
+    for (i, &e1) in edges.iter().enumerate() {
+        for &e2 in edges.get(i.saturating_add(1)..).unwrap_or(&[]) {
+            if e1 != e2
+                && edges_cross(k, b, e1, e2)?
+                && on_a_section(k, b, e1, sections)?
+                && on_a_section(k, b, e2, sections)?
+            {
+                return Ok(true);
             }
-            let Some(found) =
-                solidcore_kernel::error::ignored(c1.global_curve_intersect::<ObjectHandle>(
-                    k,
-                    &i1,
-                    c2,
-                    &i2,
-                    tol,
-                    &CurveIntersectOptions::default(),
-                ))?
-            else {
-                continue;
-            };
-            for sol in found.as_slice() {
-                if sol.solution_type == SolutionType::RangeOfValues {
-                    let s1 = sol.start.param(0)?;
-                    let e1_p = sol.end.param(0)?;
-                    let Some(p_start) = solidcore_kernel::error::ignored(c1.evaluate_point(k, s1))?
-                    else {
-                        continue;
-                    };
-                    let Some(p_end) = solidcore_kernel::error::ignored(c1.evaluate_point(k, e1_p))?
-                    else {
-                        continue;
-                    };
-                    if p_start.distance(p_end) > 2.0 * tol {
-                        return Ok(true);
-                    }
-                    continue;
-                }
-                let s1 = sol.start.param(0)?;
-                let s2 = sol.start.param(1)?;
-                let Some(p1) = solidcore_kernel::error::ignored(c1.evaluate_point(k, s1))? else {
-                    continue;
-                };
-                let Some(p2) = solidcore_kernel::error::ignored(c2.evaluate_point(k, s2))? else {
-                    continue;
-                };
-                if p1.distance(p2) > 2.0 * tol {
-                    continue;
-                }
-                let at_shared_vertex = shared.iter().any(|&v| {
-                    b.vertex(v).is_ok_and(|vert| {
-                        let vtol = vert.tolerance.max(tol);
-                        p1.distance(vert.point) <= 2.0 * (vtol + tol)
-                    })
-                });
-                if !at_shared_vertex {
-                    return Ok(true);
-                }
-            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the edges `e1` and `e2` of `b` cross at a point inside both, going different ways there:
+/// two that only touch leave the wall between them one way up.
+fn edges_cross(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<bool> {
+    let (Some(c1), Some(c2)) = (b.edge(e1)?.curve.as_ref(), b.edge(e2)?.curve.as_ref()) else {
+        return Ok(false);
+    };
+    for meeting in edges_meet(k, b, e1, e2)? {
+        let Meeting::At(t1, t2) = meeting else {
+            continue;
+        };
+        let way = |c: &Curve, t: f64| -> Result<Option<Vec3>> {
+            let along = c.evaluate(k, t, 1, true, true)?;
+            let unit = along.get(1).and_then(|d| d.length_and_unit());
+            Ok(unit.map(|(_, d)| d))
+        };
+        let Some((d1, d2)) = way(c1, t1)?.zip(way(c2, t2)?) else {
+            continue;
+        };
+        if d1.cross(d2).length() > EFF_ZERO_SQRT {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the edge `e` runs along one of the profile curves `sections`, by two points inside it.
+/// (A ruling runs from one profile to the next, so it has no two such points on one curve.)
+fn on_a_section(k: &Kernel, b: &Brep, e: EdgeId, sections: &[Option<&Curve>]) -> Result<bool> {
+    let edge = b.edge(e)?;
+    let Some(curve) = edge.curve.as_ref() else {
+        return Ok(false);
+    };
+    let tol = edge.tolerance.max(b.tolerance());
+    let mut inside = Vec::new();
+    for share in [0.25, 0.625] {
+        inside.push(curve.evaluate_point(k, edge.interval.evaluate(share))?);
+    }
+    for section in sections.iter().flatten() {
+        let mut on = true;
+        for &p in &inside {
+            let range = section.natural_interval();
+            let op = SolverOperation::Intersect;
+            on = on
+                && section
+                    .drop_point(k, &range, p, None, 2.0 * tol, None, op)?
+                    .success;
+        }
+        if on {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -343,12 +446,11 @@ fn planar_face_edges_cross(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
 /// A cancellation ([`crate::SolidError::is_cancelled`]).
 pub fn any_section_crosses_itself(
     k: &Kernel,
-    curves_3d: &[Option<&solidcore_kernel::curve::curve::Curve>],
+    curves_3d: &[Option<&Curve>],
     tol: f64,
 ) -> Result<bool> {
     use solidcore_kernel::curve::curve::CurveKind;
     use solidcore_kernel::geom::solution_array::SolutionType;
-    use solidcore_kernel::math::EFF_ZERO_SQRT;
     use solidcore_kernel::topology::ObjectHandle;
 
     for curve in curves_3d.iter().flatten() {
@@ -438,6 +540,32 @@ pub fn check_skin_face_unfolded(k: &Kernel, b: &Brep, face: FaceId) -> Result<()
         )),
         Err(e) if e.is_cancelled() => Err(e),
         Ok(false) | Err(_) => Ok(()),
+    }
+}
+
+/// Refuses a flat side face two of whose profiles (`sections`) cross each other on it
+/// ([`sections_cross_on_flat_wall`]), unless a profile curve was drawn crossing itself. A face the
+/// check cannot judge stays as built.
+///
+/// # Errors
+///
+/// [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`] for such a face; a
+/// cancellation ([`crate::SolidError::is_cancelled`]).
+pub fn refuse_crossed_sections(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    sections: &[Option<&Curve>],
+) -> Result<()> {
+    use solidcore_kernel::error::sweep::SweepFailure;
+    use solidcore_kernel::error::SolidError;
+
+    match sections_cross_on_flat_wall(k, b, face, sections) {
+        Ok(true) if !any_section_crosses_itself(k, sections, b.tolerance())? => Err(
+            SolidError::sweep(OP_UNFOLDED, SweepFailure::LoftWallsFold { section: 0 }),
+        ),
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(_) | Err(_) => Ok(()),
     }
 }
 
