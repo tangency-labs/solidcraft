@@ -830,10 +830,12 @@ fn an_older_drawing_reads_as_it_did_and_a_copied_view_follows_the_sketch() {
     let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": top, "sheet": sheet, "position_mm": [150, 150]}))["view"].clone();
     let copied: Vec<Value> =
         s.drawing("test").unwrap().dimensions.iter().filter(|d| json!(ids::encode(d.view)) == copy).map(|d| json!(ids::encode(d.id))).collect();
-    let texts = |s: &mut Session, of: &[Value]| of.iter().map(|d| said(s, d).0).collect::<Vec<_>>();
-    assert_eq!(texts(&mut s, &copied), ["80.00 ±0.10", "⌀20.00 H7", "50.00", "40.00"]);
+    // The copies are in the order of their new IDs, which is another one each time.
+    let texts = |s: &mut Session, of: &[Value]| of.iter().map(|d| said(s, d).0).collect::<std::collections::BTreeSet<_>>();
+    let expected = |diameter: &str| ["80.00 ±0.10", diameter, "50.00", "40.00"].map(str::to_string).into();
+    assert_eq!(texts(&mut s, &copied), expected("⌀20.00 H7"));
     tolerance_in_the_sketch(&mut s, &bore, json!({"tolerance": {"fit": "H8"}}));
-    assert_eq!(texts(&mut s, &copied)[1], "⌀20.00 H8");
+    assert_eq!(texts(&mut s, &copied), expected("⌀20.00 H8"));
 
     s.edit_drawing("test", |d| {
         d.dimensions.iter_mut().for_each(|dimension| Arc::make_mut(dimension).tolerance_from = None);
