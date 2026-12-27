@@ -225,26 +225,26 @@ fn a_full_round_kept_side_stays_joined() {
     stands_on_its_curved_side(&sheet, v(-10.0, 0.0, 5.0), &wall(15.0, 25.0), v(-10.0, 0.0, 15.0), 10.0 * turn, turn);
 }
 
-/// The cubic (0, 0), (5, h), (15, −h), (20, 0), an S about the line y = 0 through (10, 0), moved by
-/// `dy`.
-fn wave(h: f64, dy: f64) -> [Vec2; 4] {
-    [(0.0, 0.0), (5.0, h), (15.0, -h), (20.0, 0.0)].map(|(x, y)| Vec2::new(x, y + dy))
+/// The cubic (0, 0), (5, h), (15, −h), (20, 0), an S about the line y = 0 through (10, 0), `k` times
+/// as large.
+fn wave(k: f64, h: f64) -> [Vec2; 4] {
+    [(0.0, 0.0), (5.0, h), (15.0, -h), (20.0, 0.0)].map(|(x, y)| Vec2::new(k * x, k * y))
 }
 
 /// The wall standing on [`wave`] from `z0` to `z1`.
-fn wavy_wall(h: f64, dy: f64, z0: f64, z1: f64) -> Body {
-    let [p0, p1, p2, p3] = wave(h, dy);
+fn wavy_wall(k: f64, h: f64, z0: f64, z1: f64) -> Body {
+    let [p0, p1, p2, p3] = wave(k, h);
     crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Cubic { p0, p1, p2, p3 }]], z0, z1).unwrap()
 }
 
 /// A floor from y = −20 up to [`wave`], and the wall standing on that side from z = 0 to 10.
-fn wall_on_a_wavy_floor(h: f64) -> Body {
-    let [p0, p1, p2, p3] = wave(h, 0.0);
-    let (left, right) = (Vec2::new(0.0, -20.0), Vec2::new(20.0, -20.0));
+fn wall_on_a_wavy_floor(k: f64, h: f64) -> Body {
+    let [p0, p1, p2, p3] = wave(k, h);
+    let (left, right) = (Vec2::new(0.0, -20.0), Vec2::new(k * 20.0, -20.0));
     let back = Seg2::Cubic { p0: p3, p1: p2, p2: p1, p3: p0 };
     let outer = Loop2 { segs: vec![Seg2::Line { a: left, b: right }, Seg2::Line { a: right, b: p3 }, back, Seg2::Line { a: p0, b: left }] };
     let floor = crate::patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
-    crate::stitch(&[&floor, &wavy_wall(h, 0.0, 0.0, 10.0)], 1e-6).unwrap()
+    crate::stitch(&[&floor, &wavy_wall(k, h, 0.0, 10.0)], 1e-6).unwrap()
 }
 
 /// Wavy kept sides, each a wall on a floor cut along [`wave`]. Their length and the angle they turn
@@ -259,7 +259,7 @@ fn a_wavy_kept_side_stays_joined() {
     {
         println!("h = {h}");
         // the cubic at its middle parameter is (10, 0)
-        stands_on_its_curved_side(&wall_on_a_wavy_floor(h), v(10.0, 0.0, 5.0), &wavy_wall(h, 0.0, 15.0, 25.0), v(10.0, 0.0, 15.0), rim, turn);
+        stands_on_its_curved_side(&wall_on_a_wavy_floor(1.0, h), v(10.0, 0.0, 5.0), &wavy_wall(1.0, h, 15.0, 25.0), v(10.0, 0.0, 15.0), rim, turn);
     }
 }
 
@@ -470,8 +470,8 @@ fn a_rebuilt_face_is_as_the_match_alone_makes_it() {
 }
 
 /// The quarter (100, 0) to (0, 60) of an ellipse about the origin: a conic with its apex at (100, 60)
-/// and weight cos 45°. Its length is 127.635 mm: a quarter of π·160·(1 + 3h/(10 + √(4 − 3h))), h =
-/// (40/160)², Ramanujan's second formula, exact to 1e-6 here.
+/// and weight cos 45°. solidcore needs about 1420 halvings (counted by its rule) to prove it to lie on
+/// itself within 1e-4 mm, and allows itself 1024.
 const QUARTER: Seg2 =
     Seg2::Conic { a: Vec2::new(100.0, 0.0), apex: Vec2::new(100.0, 60.0), b: Vec2::new(0.0, 60.0), w: std::f64::consts::FRAC_1_SQRT_2 };
 
@@ -490,17 +490,19 @@ fn wall_on_a_quarter() -> Body {
     sheet
 }
 
-/// The wall of [`wall_on_a_quarter`] matched at its foot to an edge 5 mm higher: it is rebuilt over
-/// z ∈ [5, 25], 20 · 127.635 = 2552.70 mm², and leaves the floor, which is said. solidcore can't
-/// prove an arc this long to lie on itself within the sewing distance in the halvings it allows
-/// (about 1420 of 1024), which was read as an arc elsewhere, so nothing was said.
+/// The wall of [`wall_on_a_wavy_floor`] at twice its width (40 mm), matched at its foot to an edge
+/// 4 mm higher: it is rebuilt over z ∈ [4, 10], 6 · 73.6033 = 441.620 mm² (the cubic's length,
+/// integrated; the new foot, through 33 stations, takes 0.054 mm² off that in 0.74.0, measured), and
+/// leaves the floor, which is said. solidcore can't prove so long a curve to lie on
+/// itself within the sewing distance in the 1024 halvings it allows (about 1290 are needed, counted
+/// by its rule), which was read as a curve elsewhere, so nothing was said.
 #[test]
 fn a_face_left_along_a_long_curved_edge_is_said() {
-    let sheet = wall_on_a_quarter();
-    let on = v(100.0 * std::f64::consts::FRAC_1_SQRT_2, 60.0 * std::f64::consts::FRAC_1_SQRT_2, 0.0);
-    let (out, rebuilt, warning) = matched(&sheet, on + Z * 15.0, &quarter_wall(-15.0, 5.0), on + Z * 5.0);
+    let sheet = wall_on_a_wavy_floor(2.0, 25.0);
+    assert_eq!(shared_count(&sheet), 1);
+    let (out, rebuilt, warning) = matched(&sheet, v(20.0, 0.0, 7.0), &wavy_wall(2.0, 25.0, -10.0, 4.0), v(20.0, 0.0, 4.0));
     assert_eq!(warning, Some(came_apart(1)));
-    assert!((rebuilt - 2552.70).abs() < 0.05, "{rebuilt}");
+    assert!((rebuilt - 441.620).abs() < 0.1, "{rebuilt}");
     assert_eq!(shared_count(&out), 0);
 }
 
