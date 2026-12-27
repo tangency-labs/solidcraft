@@ -7831,11 +7831,23 @@ pub struct Feature {
     /// that are there and does nothing about the rest (#38071). `None` on a Remove the user made
     /// or has edited since, and on those saved before this mark: a body missing there is an error.
     /// A saved design lists here the bodies the step had, so the mark goes when a version that
-    /// doesn't know it changed them (`format::serialize_features`). The list is empty otherwise.
+    /// doesn't know it changed them ([`Feature::as_saved`]). The list is empty otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_by_open: Option<Vec<BodyName>>,
     #[serde(flatten)]
     pub kind: FeatureKind,
+}
+
+impl Feature {
+    /// This feature as every design file holds it. A Remove that opening the design added is saved
+    /// with the bodies it has now in its mark ([`Feature::added_by_open`]): a version that doesn't
+    /// know the mark keeps it as it was while the user can change the step's bodies there.
+    pub fn as_saved(&self) -> std::borrow::Cow<'_, Feature> {
+        match (&self.added_by_open, &self.kind) {
+            (Some(_), FeatureKind::Remove { bodies, .. }) => std::borrow::Cow::Owned(Feature { added_by_open: Some(bodies.clone()), ..self.clone() }),
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
 }
 
 /// Record `name` as the request in `slot` of `requests`; an empty name clears it.

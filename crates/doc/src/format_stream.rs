@@ -4244,27 +4244,12 @@ fn peek_feature_type(s: &str) -> Option<String> {
     de.deserialize_map(V).and_then(|k| de.end().map(|()| k)).ok().flatten()
 }
 
-/// Serialize `Document.features`. A Remove that opening the design added is saved with the bodies it
-/// has now in its mark ([`crate::Feature::added_by_open`]): a version that doesn't know the mark
-/// keeps it as it was while the user can change the step's bodies there.
+/// Serialize `Document.features`, each as [`crate::Feature::as_saved`] has it.
 pub(crate) fn serialize_features<S: serde::Serializer>(features: &[crate::Feature], serializer: S) -> std::result::Result<S::Ok, S::Error> {
-    struct Saved<'a>(&'a crate::Feature);
-    impl serde::Serialize for Saved<'_> {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-            match (&self.0.added_by_open, &self.0.kind) {
-                (Some(_), crate::FeatureKind::Remove { bodies, .. }) => {
-                    let mut marked = self.0.clone();
-                    marked.added_by_open = Some(bodies.clone());
-                    marked.serialize(serializer)
-                }
-                _ => self.0.serialize(serializer),
-            }
-        }
-    }
-    serializer.collect_seq(features.iter().map(Saved))
+    serializer.collect_seq(features.iter().map(crate::Feature::as_saved))
 }
 
-/// The mark [`serialize_features`] saved holds only while the step has the bodies it lists: with
+/// The mark [`crate::Feature::as_saved`] saved holds only while the step has the bodies it lists: with
 /// others, they are the user's choice.
 fn settle_added_by_open(f: &mut crate::Feature) {
     if let Some(marked) = f.added_by_open.take()
