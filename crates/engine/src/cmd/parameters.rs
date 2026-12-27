@@ -844,12 +844,12 @@ fn gap_in_design_unit(why: &str, units: &str) -> String {
     format!("off by {}{rest}", solidcraft_doc::display_units::format_length(mm, units, 4))
 }
 
-/// The feature suppression expressions (`Document::apply_suppression_expressions`) and
+/// The feature suppression expressions (`Document::apply_suppression_expressions_since`) and
 /// configuration rules (`Document::apply_suppression_rules`) that switch a feature's suppression,
 /// applied before the design is rebuilt, so that one rebuild has them:
 /// `[{feature, name, suppressed}]` for each feature they switched.
 fn switch_by_rules(s: &mut Session, before: &std::collections::BTreeMap<String, expr::Value>) -> (Vec<SwitchedFeature>, Vec<String>) {
-    let outcome = s.doc_mut().apply_suppression_expressions();
+    let outcome = s.doc_mut().apply_suppression_expressions_since(before);
     let suppression_warnings = outcome.format_warnings();
     let mut switched = outcome.switched;
     if !s.doc.configs.rules.is_empty() {

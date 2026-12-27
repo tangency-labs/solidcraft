@@ -7966,6 +7966,24 @@ fn timeline_suppress_by_expression_follows_parameters_rename_undo_and_roundtrip(
     let reopened = solidcraft_doc::format::read(&saved).unwrap();
     assert_eq!(reopened.feature(rib_id).unwrap().suppress_expr.as_deref(), Some("if(gt(plate_len, 100 mm), 1, 0)"));
 
+    // Manual suppress and unsuppress preserve the suppression expression and keep working afterwards.
+    run(&mut s, "parameters.add", json!({"name": "unrelated", "expression": "10 mm", "unit": "mm"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Rib", "suppressed": true}));
+    assert!(s.doc.feature(rib_id).unwrap().suppressed);
+    assert_eq!(s.doc.feature(rib_id).unwrap().suppress_expr.as_deref(), Some("if(gt(plate_len, 100 mm), 1, 0)"));
+    // Unrelated parameter edits do not override the manual suppression.
+    run(&mut s, "parameters.change", json!({"name": "unrelated", "expression": "20 mm"}));
+    assert!(s.doc.feature(rib_id).unwrap().suppressed);
+    // Manual unsuppress keeps the expression intact.
+    run(&mut s, "timeline.suppress", json!({"feature": "Rib", "suppressed": false}));
+    assert!(!s.doc.feature(rib_id).unwrap().suppressed);
+    assert_eq!(s.doc.feature(rib_id).unwrap().suppress_expr.as_deref(), Some("if(gt(plate_len, 100 mm), 1, 0)"));
+    // Changing the referenced parameter drives suppression again as before.
+    run(&mut s, "parameters.change", json!({"name": "plate_len", "expression": "80 mm"}));
+    assert!(s.doc.feature(rib_id).unwrap().suppressed);
+    run(&mut s, "parameters.change", json!({"name": "plate_len", "expression": "140 mm"}));
+    assert!(!s.doc.feature(rib_id).unwrap().suppressed);
+
     // Clearing via expression: null removes the expression and allows deleting the parameter.
     run(&mut s, "timeline.suppress", json!({"feature": "Rib", "expression": null}));
     assert!(s.doc.feature(rib_id).unwrap().suppress_expr.is_none());

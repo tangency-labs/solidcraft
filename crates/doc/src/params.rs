@@ -2335,9 +2335,39 @@ impl Document {
         if !self.features.iter().any(|f| f.suppress_expr.is_some()) {
             return SuppressionExprOutcome::default();
         }
+        let (values, _) = self.param_values();
+        self.eval_suppression_expressions_inner(None, &values)
+    }
+
+    /// Like [`Self::eval_suppression_expressions`], but only evaluates features whose
+    /// `suppress_expr` references a parameter whose value changed (or was added/removed) since
+    /// `before`. Features manually suppressed or unsuppressed keep their state across unrelated
+    /// edits until one of their expression's referenced parameters changes.
+    pub fn eval_suppression_expressions_since(&self, before: &BTreeMap<String, expr::Value>) -> SuppressionExprOutcome {
+        if !self.features.iter().any(|f| f.suppress_expr.is_some()) {
+            return SuppressionExprOutcome::default();
+        }
+        let (values, _) = self.param_values();
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
+        let changed: BTreeSet<String> = values
+            .iter()
+            .filter(|(name, v)| before.get(*name).is_none_or(|b| !close(b.v, v.v) || b.len != v.len || b.ang != v.ang))
+            .map(|(name, _)| name.clone())
+            .chain(before.keys().filter(|name| !values.contains_key(*name)).cloned())
+            .collect();
+        if changed.is_empty() {
+            return SuppressionExprOutcome::default();
+        }
+        self.eval_suppression_expressions_inner(Some(&changed), &values)
+    }
+
+    fn eval_suppression_expressions_inner(
+        &self,
+        changed: Option<&BTreeSet<String>>,
+        values: &BTreeMap<String, expr::Value>,
+    ) -> SuppressionExprOutcome {
         let config_driven: std::collections::BTreeSet<u64> =
             if self.configs.active.is_some() { self.configuration_suppression_targets() } else { std::collections::BTreeSet::new() };
-        let (values, _) = self.param_values();
         let mut switched = Vec::new();
         let mut warnings = Vec::new();
         for f in &self.features {
@@ -2345,7 +2375,12 @@ impl Document {
             if config_driven.contains(&f.id) {
                 continue;
             }
-            match self.eval_suppress_expr_with(expr_str, &values) {
+            if let Some(changed_names) = changed
+                && !expr::references(expr_str).iter().any(|r| changed_names.contains(r))
+            {
+                continue;
+            }
+            match self.eval_suppress_expr_with(expr_str, values) {
                 Ok(want) => {
                     if f.suppressed != want {
                         switched.push((f.id, want));
@@ -2369,6 +2404,18 @@ impl Document {
     /// report it.
     pub fn apply_suppression_expressions(&mut self) -> SuppressionExprOutcome {
         let outcome = self.eval_suppression_expressions();
+        for &(id, want) in &outcome.switched {
+            if let Some(f) = self.feature_mut(id) {
+                f.suppressed = want;
+            }
+        }
+        outcome
+    }
+
+    /// Re-evaluate only the `suppress_expr` features whose referenced parameters changed since
+    /// `before`, and update `suppressed` for each feature whose state changed.
+    pub fn apply_suppression_expressions_since(&mut self, before: &BTreeMap<String, expr::Value>) -> SuppressionExprOutcome {
+        let outcome = self.eval_suppression_expressions_since(before);
         for &(id, want) in &outcome.switched {
             if let Some(f) = self.feature_mut(id) {
                 f.suppressed = want;
@@ -4860,5 +4907,25 @@ mod user_group_tests {
         let out = d.apply_suppression_expressions();
         assert!(out.switched.is_empty());
         assert!(d.feature(id).unwrap().suppressed, "unrelated parameter edit does not undo active configuration");
+
+        // Unrelated parameter edits leave a manually suppressed feature in its manual state
+        // when using `apply_suppression_expressions_since`, while editing a referenced parameter
+        // re-evaluates the expression.
+        d.configs.active = None;
+        d.configs.columns.clear();
+        d.configs.rows.clear();
+        d.feature_mut(id).unwrap().suppress_expr = Some("if(gt(plate_len, 100 mm), 1, 0)".into());
+        d.feature_mut(id).unwrap().suppressed = true; // manually suppressed while plate_len = 140 mm
+        let before = d.param_values().0;
+        d.change_param("other", "30 mm", None, None).unwrap();
+        let out = d.apply_suppression_expressions_since(&before);
+        assert!(out.switched.is_empty());
+        assert!(d.feature(id).unwrap().suppressed, "unrelated parameter change preserves manual suppress");
+
+        let before = d.param_values().0;
+        d.change_param("plate_len", "160 mm", None, None).unwrap();
+        let out = d.apply_suppression_expressions_since(&before);
+        assert_eq!(out.switched, vec![(id, false)]);
+        assert!(!d.feature(id).unwrap().suppressed, "referenced parameter change re-evaluates expression");
     }
 }

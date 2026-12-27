@@ -1903,6 +1903,9 @@ pub struct Session {
     visibility_revision: u64,
     /// [`Document::browser_stamp`] when the browser's groups and order were last checked.
     browser_stamp: [u64; 7],
+    /// Parameter values last seen when checking feature suppression expressions on refresh, so
+    /// manual suppress/unsuppress stays in place until a referenced parameter changes.
+    suppress_expr_params: Option<std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
     /// The open-session design identity for programs that follow it (`document.revision`).
     pub document_id: String,
     /// The current plugin revision, outside authored data and undo snapshots.
@@ -3199,6 +3202,7 @@ impl Session {
             revision: 1,
             visibility_revision: 0,
             browser_stamp: [0; 7],
+            suppress_expr_params: None,
             document_id,
             design_revision: solidcraft_doc::ids::new_design_revision(),
             design_state,
@@ -4818,16 +4822,24 @@ impl Session {
         let mut solved = None;
         // Welds sized by expressions take the parameters' values before their beads are laid.
         self.follow_weld_expressions();
-        // Keep feature suppression expressions in sync after any edit path (timeline.edit,
-        // timeline.redefine, sketch.dimension, etc.), touching the document only when a state flips.
-        let suppress_outcome = self.doc.eval_suppression_expressions();
-        if !suppress_outcome.switched.is_empty() {
-            let doc = self.doc_mut();
-            for &(id, want) in &suppress_outcome.switched {
-                if let Some(f) = doc.feature_mut(id) {
-                    f.suppressed = want;
+        // Keep feature suppression expressions in sync when a referenced parameter changes
+        // through any edit path (timeline.edit, timeline.redefine, sketch.dimension, etc.),
+        // while preserving manual suppress/unsuppress across unrelated edits and restores.
+        if self.doc.features.iter().any(|f| f.suppress_expr.is_some()) {
+            if let Some(prev) = &self.suppress_expr_params {
+                let suppress_outcome = self.doc.eval_suppression_expressions_since(prev);
+                if !suppress_outcome.switched.is_empty() {
+                    let doc = self.doc_mut();
+                    for &(id, want) in &suppress_outcome.switched {
+                        if let Some(f) = doc.feature_mut(id) {
+                            f.suppressed = want;
+                        }
+                    }
                 }
             }
+            self.suppress_expr_params = Some(self.doc.param_values().0);
+        } else {
+            self.suppress_expr_params = None;
         }
         self.model.set_background_checks(self.background_checks && !self.is_copy);
         let evaluated = self.model.evaluate_shared(&self.doc);
@@ -7089,6 +7101,7 @@ impl Session {
                     let previous_doc = self.doc.clone();
                     self.doc_generation = self.doc_generation.wrapping_add(1);
                     self.doc = before.doc;
+                    self.suppress_expr_params = None;
                     self.active_sketch = before.active_sketch;
                     self.pending_moves = before.pending_moves;
                     self.exploded = before.exploded;
@@ -7348,6 +7361,7 @@ impl Session {
         });
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.doc = c.doc;
+        self.suppress_expr_params = None;
         self.document_id = c.document_id;
         self.design_revision = solidcraft_doc::ids::new_design_revision();
         // A row put on the design after the checkpoint is gone with it.
@@ -7514,6 +7528,7 @@ impl Session {
             revision: self.revision,
             visibility_revision: self.visibility_revision,
             browser_stamp: self.browser_stamp,
+            suppress_expr_params: self.suppress_expr_params.clone(),
             document_id: self.document_id.clone(),
             design_revision: self.design_revision.clone(),
             design_state: self.design_state.clone(),
@@ -7814,6 +7829,7 @@ impl Session {
             revision: self.revision,
             visibility_revision: self.visibility_revision,
             browser_stamp: self.browser_stamp,
+            suppress_expr_params: self.suppress_expr_params.clone(),
             document_id: self.document_id.clone(),
             design_revision: self.design_revision.clone(),
             design_state: self.design_state.clone(),
@@ -8711,6 +8727,7 @@ impl Session {
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.history_traversals = computed.history_traversals;
         self.doc = computed.doc;
+        self.suppress_expr_params = computed.suppress_expr_params;
         for change in link_reads {
             Arc::make_mut(&mut self.plugin_state.link_reads).insert(change.component);
             plugin::record_link_change(self, change.component, change.path, change.digest, true);

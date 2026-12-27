@@ -830,7 +830,8 @@ pub struct TimelineSuppressParams {
     #[schemars(with = "Option<bool>")]
     pub suppressed: Option<bool>,
     /// Optional parameter expression driving suppression (`<= 0` suppresses, `> 0` keeps active).
-    /// Pass `null` or `""` to clear an existing expression and return to manual suppression.
+    /// Pass `null` or `""` to clear an existing expression. Omitting `expression` keeps any
+    /// existing suppression expression intact while toggling or setting `suppressed` manually.
     #[serde(default, deserialize_with = "suppress_expression_arg", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub expression: Option<Option<String>>,

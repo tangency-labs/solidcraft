@@ -622,6 +622,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         }
     }
     snap.doc = Session::refreshed_sheet_fill_history_document(&s.doc, &snap.doc, snap.part, cmd)?;
+    s.suppress_expr_params = None;
     let same = Arc::ptr_eq(&s.doc, &snap.doc);
     let entering_sketch = s.active_sketch != snap.active_sketch;
     let moved = s.active_sketch != snap.active_sketch
@@ -1799,7 +1800,6 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             ExprAction::KeepManual => {
-                f.suppress_expr = None;
                 f.suppressed = want;
             }
         }
