@@ -37445,8 +37445,22 @@ fn a_round_beside_a_tube_keeps_the_holes_and_loses_no_boss() {
     };
     let b = cut(wall_and_tube(3.0, 12.0, false), [3.0, 8.0, -8.0], 40.0);
     let foot = edge_at(&b, [0.0, 15.0, 0.0]);
-    blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled).unwrap();
+    let made = blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled)
+        .unwrap()
+        .made;
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the faces told as the round's: the one halfway round it, on both sides of the tube and the
+    // hole, and the fill's flat end at each end of the wall, halfway there
+    let halfway = 6.0 - 6.0 / 2.0_f64.sqrt();
+    let on_round = [(-15.0, 1.0), (15.0, 1.0), (-20.0, 0.5), (20.0, 0.5)]
+        .map(|(y, part)| [halfway * part, y, halfway * part]);
+    let mut round = solidcore_ops::pick::faces(&b, &on_round, 1e-6)
+        .unwrap()
+        .unwrap();
+    round.sort_unstable();
+    round.dedup();
+    assert_eq!(round.len(), 3);
+    assert_eq!(made, round);
     // the hole alone: a tube of no height, less the part with its foot rounded
     let bare = 13_000.0 + (1.0 - PI / 4.0) * 36.0 * 40.0;
     let hole = rounded_beside_a_tube(3.0, 0.0, false) - bare;
