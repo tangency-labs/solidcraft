@@ -133,7 +133,7 @@ fn omitted(kind: &str) -> Result<DxfShape> {
 /// Whether the entity's own X axis runs along -X. A circle's and an arc's centre and a
 /// lightweight polyline's vertices are in the entity's OCS. For a -Z normal, the DXF
 /// arbitrary axis algorithm gives -X and +Y as its in-plane axes.
-fn reversed_x(entity: &Ent) -> bool {
+pub(super) fn reversed_x(entity: &Ent) -> bool {
     matches!(
         (layered_number(entity, 210), layered_number(entity, 220), layered_number(entity, 230)),
         (Ok(None | Some(0.0)), Ok(None | Some(0.0)), Ok(Some(-1.0)))
@@ -295,12 +295,11 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                         let text = text.trim();
                         budget.charge(text.len(), 1)?;
                         budget.copied(text.len())?;
-                        DxfShape::Text {
-                            at: pt(x, y),
-                            height: height * k,
-                            angle_deg: text_angle_deg(&entity),
-                            text: sketch_text(text, entity.kind == "TEXT")?,
-                        }
+                        // TEXT is placed in its OCS; MTEXT in world coordinates. With the OCS X
+                        // axis reversed, the text starts at -x and runs the other way round.
+                        let angle = text_angle_deg(&entity);
+                        let (x, angle) = if entity.kind == "TEXT" && reversed_x(&entity) { (-x, 180.0 - angle) } else { (x, angle) };
+                        DxfShape::Text { at: pt(x, y), height: height * k, angle_deg: angle, text: sketch_text(text, entity.kind == "TEXT")? }
                     }
                     _ => omitted(&entity.kind)?,
                 },

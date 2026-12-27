@@ -290,7 +290,9 @@ fn layered_source_text(entity: Ent, k: f64, bytes: &mut usize) -> Result<Option<
         "MTEXT" => crate::DxfTextRecordKind::MText,
         _ => return Ok(None),
     };
-    let first_anchor_mm = entity.get(10).zip(entity.get(20)).map(|(x, y)| scale_point(Vec2::new(x, y), k));
+    // As the shape's own anchor: a TEXT's point is in its OCS.
+    let side = if matches!(kind, crate::DxfTextRecordKind::Text) && source_import::reversed_x(&entity) { -1.0 } else { 1.0 };
+    let first_anchor_mm = entity.get(10).zip(entity.get(20)).map(|(x, y)| scale_point(Vec2::new(side * x, y), k));
     // Decoder work already charged these bytes; retained payload charges them
     // separately before adopting the record into the returned file.
     let raw_group1 = raw_text_value(&entity)?;
@@ -2895,6 +2897,23 @@ mod tests {
         let block = format!("0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~{}{}0~ENDBLK~0~ENDSEC~", line(0, 0), line(1, 3));
         assert_eq!(read(&block, "0~INSERT~2~B~10~0~20~0~"), shown);
         assert_eq!(read(&block, "0~INSERT~2~B~60~1~10~0~20~0~").0, []);
+    }
+
+    /// A TEXT's point and angle are in its own coordinate system too, an MTEXT's in the world's.
+    #[test]
+    fn sketch_import_places_reversed_ocs_text_in_world_xy() {
+        let read = |entities: &str| read_dxf(&format!("0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        let placed = |entities: &str| match read(entities).as_slice() {
+            [Geom2::Text { at, angle, .. }] => (at.x, at.y, angle.to_degrees().rem_euclid(360.0)),
+            other => panic!("{other:?}"),
+        };
+        let close = |got: (f64, f64, f64), want: (f64, f64, f64)| {
+            assert!((got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9 && (got.2 - want.2).abs() < 1e-9, "{got:?}, not {want:?}");
+        };
+        let reversed = "210~0~220~0~230~-1~";
+        close(placed(&format!("0~TEXT~10~-4~20~2~40~1~1~A~50~30~{reversed}")), (4.0, 2.0, 150.0));
+        close(placed("0~TEXT~10~-4~20~2~40~1~1~A~50~30~230~1~"), (-4.0, 2.0, 30.0));
+        close(placed(&format!("0~MTEXT~10~-4~20~2~40~1~1~A~{reversed}")), (-4.0, 2.0, 0.0));
     }
 
     /// The same reversed Z axis on the other entities that have one. An old-style polyline's
