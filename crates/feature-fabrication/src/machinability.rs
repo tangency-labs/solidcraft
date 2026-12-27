@@ -483,17 +483,17 @@ fn reachability(
         .collect()
 }
 
-/// Whether the ray from the inside point `sight` (and its normal) along `d` meets a face;
-/// `None` when there is no point, or a face the ray cannot be tested against exactly (which
-/// sets `failed`).
+/// Whether the ray from the inside point `sight` (and its normal) along `d` meets a face: one it is
+/// known to meet shades it, whatever the others are. `None` when there is no point, or it meets
+/// none and a face is left that it cannot be tested against exactly (which sets `failed`).
 fn shaded(query: &Query, sight: Option<(Vec3, Vec3)>, d: Vec3, failed: &std::cell::Cell<bool>) -> Option<bool> {
     let (q, n) = sight?;
-    if let Ok(hits) = query.ray(q + n * OFFSET, d, ACCEPT, f64::INFINITY) {
-        Some(!hits.is_empty())
-    } else {
+    let (hits, untested) = query.ray_known(q + n * OFFSET, d, ACCEPT, f64::INFINITY);
+    if hits.is_empty() && untested.is_some() {
         failed.set(true);
-        None
+        return None;
     }
+    Some(!hits.is_empty())
 }
 
 /// The concave cylinder faces whose axis runs along a setup, that do not close round it and
