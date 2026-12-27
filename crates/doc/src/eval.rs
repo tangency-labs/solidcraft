@@ -18,6 +18,7 @@ mod plane_trim;
 use solidcraft_feature_mesh_fit::ops::mesh::ConvertedMesh;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -16181,33 +16182,42 @@ pub fn emboss_box(regions: &[Region2], shift: Vec2, angle: f64) -> Result<Vec<Ve
 }
 
 pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region2>> {
+    let region = |p: Cow<'_, solidcraft_sketch::Profile>| match p {
+        Cow::Borrowed(p) => p.region.clone(),
+        Cow::Owned(p) => p.region,
+    };
+    Ok(selected_profiles(ss, sel)?.into_iter().map(region).collect())
+}
+
+/// The profiles [`select_profiles`] takes the regions of, which also name the curves round them.
+pub(crate) fn selected_profiles<'a>(ss: &'a SolvedSketch, sel: &ProfileSel) -> Result<Vec<Cow<'a, solidcraft_sketch::Profile>>> {
     let ps = &ss.profiles;
     if ps.is_empty() {
         return Err(no_closed_profiles(ss));
     }
-    let out: Vec<Region2> = match sel {
+    let out: Vec<Cow<'a, solidcraft_sketch::Profile>> = match sel {
         // "All" means what was drawn: projected reference geometry (a face's auto-projected
         // edges) only counts when the drawn curves alone make no profile. Text is drawn, and
         // its letters keep their counters as holes (the counters are not filled in).
         ProfileSel::All => {
             let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
             let chosen = if drawn.is_empty() { ps.clone() } else { drawn };
-            solidcraft_sketch::without_text_counters(&ss.sketch, chosen).into_iter().map(|p| p.region).collect()
+            solidcraft_sketch::without_text_counters(&ss.sketch, chosen).into_iter().map(Cow::Owned).collect()
         }
         // What a feature left without `profiles` takes, worked out from the sketch as it is now,
         // so it follows an outline drawn again with new curves (#33362).
         ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled => match crate::profile_refs::drawn_pick(ss, sel) {
-            crate::profile_refs::DrawnPick::Every => return select_profiles(ss, &ProfileSel::All),
+            crate::profile_refs::DrawnPick::Every => return selected_profiles(ss, &ProfileSel::All),
             // The drawn material as it is: projected references neither add to it nor cut it, and
             // its holes stay open whether or not curve ids name its pieces.
-            crate::profile_refs::DrawnPick::Material(material) => material.into_iter().map(|p| p.region).collect(),
+            crate::profile_refs::DrawnPick::Material(material) => material.into_iter().map(Cow::Owned).collect(),
         },
         ProfileSel::Indices { indices } => {
             // A design file may list a profile more than once; it is still one profile.
             let mut seen = std::collections::BTreeSet::new();
             let mut v = Vec::new();
             for i in indices.iter().filter(|i| seen.insert(**i)) {
-                v.push(ps.get(*i).ok_or_else(|| DocError::Unknown(format!("profile {i} of {}", ss.name)))?.region.clone());
+                v.push(Cow::Borrowed(ps.get(*i).ok_or_else(|| DocError::Unknown(format!("profile {i} of {}", ss.name)))?));
             }
             v
         }
@@ -16222,9 +16232,7 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
         | ProfileSel::SidedCurves { .. } => crate::profile_selection_indices_lenient(ss, sel)?
             .0
             .into_iter()
-            .map(|index| {
-                ps.get(index).map(|profile| profile.region.clone()).ok_or_else(|| DocError::Invalid("profile index changed during resolution".into()))
-            })
+            .map(|index| ps.get(index).map(Cow::Borrowed).ok_or_else(|| DocError::Invalid("profile index changed during resolution".into())))
             .collect::<Result<Vec<_>>>()?,
         ProfileSel::Points { points } => {
             let mut v = Vec::new();
@@ -16237,7 +16245,7 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
                 // Points a change of the regions brought into one region (the halves of a lens a
                 // line no longer cuts) take it once (#22390).
                 if index.is_some_and(|i| taken.insert(i)) {
-                    v.push(found.region.clone());
+                    v.push(Cow::Borrowed(found));
                 }
             }
             v
@@ -32317,7 +32325,10 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         }
         let body = f.kind.face_slot_body(k).or_else(|| f.kind.face_body());
         // Only a thread may find a numbered piece of a round side again as its whole face (#16602).
-        let hit = if let FeatureKind::TransformFace { body, .. } = &f.kind {
+        // A face changed in place (Transform Face, Convert to NURBS) is found only on its own body:
+        // a name another body took over must not move the pick to a point that picks some other
+        // face of the edited body.
+        let hit = if let FeatureKind::TransformFace { body, .. } | FeatureKind::SurfaceConvertToNurbs { body, .. } = &f.kind {
             crate::name_lookup::locate_owned_face(input, body, n, from)
         } else if matches!(f.kind, FeatureKind::SurfaceOffset { .. }) {
             crate::name_lookup::locate_offset_face_on_body(doc, input, body, n, from).map(|(hit, whole_wall)| {
@@ -40278,6 +40289,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceRuled { .. }
         | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
         FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
+        FeatureKind::SurfaceConvertToNurbs { .. } => net_edit::convert(f, st, warning),
         FeatureKind::SurfaceFromNet { .. } => net_edit::eval_from_net(f, st),
         FeatureKind::EditFace { .. } => edit_face::eval(vals, f, st, warning),
         FeatureKind::Emboss { .. }
@@ -46927,6 +46939,26 @@ mod named_face_lookup_tests {
         assert!(crate::naming::locate_face(&st, &other, p).is_some());
         doc.feature_mut(id).unwrap().face_names = vec![other];
         assert!(with_named_face_points(&doc, &BTreeMap::new(), &st, doc.feature(id).unwrap()).is_err());
+    }
+
+    /// Convert to NURBS changes a face in place, so its faces, like Transform Face's, are looked
+    /// for on its own body only. A saved name found on that body gives the pick back; a name only
+    /// another body has (the generic lookup would find it there) asks for the face to be picked
+    /// again, for each pick of several.
+    #[test]
+    fn a_conversion_will_not_follow_a_name_onto_another_body() {
+        let st = parts(2);
+        let (top, side) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0));
+        let own = [name_at(&st, "Part0", top), name_at(&st, "Part0", side)];
+        let other = name_at(&st, "Part1", Vec3::new(25.0, 5.0, 10.0));
+        assert!(crate::naming::locate_face(&st, &other, top).is_some());
+        let mut doc = Document::new("Owned conversion faces");
+        let id = doc.add_feature(FeatureKind::SurfaceConvertToNurbs { body: "Part0".into(), faces: vec![top.into(), side.into()] }, None).unwrap();
+        for (names, found) in [(own.to_vec(), true), (vec![other.clone(), own[1].clone()], false), (vec![own[0].clone(), other], false)] {
+            doc.feature_mut(id).unwrap().face_names = names.clone();
+            let r = with_named_face_points(&doc, &BTreeMap::new(), &st, doc.feature(id).unwrap());
+            assert_eq!(r.is_ok(), found, "{names:?}");
+        }
     }
 
     /// A copy of a body has its source's face names. Over every body the name finds the face on

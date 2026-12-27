@@ -17,7 +17,7 @@ use solidcore_ops::sweep::railed::{
     section_positions, BlendFrame, Continuity, RailFit, RailLoft, RailSection,
 };
 use solidcore_ops::sweep::Curve;
-use solidcore_ops::Error;
+use solidcore_ops::{Error, PointClass};
 
 fn line(start: [f64; 3], end: [f64; 3]) -> Curve {
     Curve::Line { start, end }
@@ -513,4 +513,51 @@ fn a_section_held_by_position_sits_on_its_frames_stations() {
         section_positions(&lower, &[99_999], [0.0, 0.0, 1.0], 5).err(),
         Some(Error::Argument)
     );
+}
+
+/// Three sections, the middle one twice as deep, with four rails bent at it: two straight
+/// runs each. The walls between the rails' corners have to follow the rails in both halves,
+/// though the flat walls beside them hold each rail whatever the curved walls do.
+#[test]
+fn four_bent_rails_hold_the_curved_walls_between_the_flat_ones() {
+    let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let levels = [(1.0, 0.0), (2.0, 10.0), (1.0, 20.0)];
+    let sections: Vec<RailSection> = levels
+        .iter()
+        .map(|&(y, z)| {
+            let c = corners.map(|[a, b]| [a, b * y, z]);
+            RailSection {
+                origin: [0.0, 0.0, z],
+                normal: [0.0, 0.0, 1.0],
+                curves: (0..4).map(|i| line(c[i], c[(i + 1) % 4])).collect(),
+            }
+        })
+        .collect();
+    let rails: Vec<Curve> = corners
+        .iter()
+        .map(|&[a, b]| polyline_rail(&levels.map(|(y, z)| [a, b * y, z])).unwrap())
+        .collect();
+    let body = loft_rails(&sections, &rails, &RailLoft::relative(1e-4)).unwrap();
+    let v = body.volume(1e-10).unwrap();
+    assert!((v - 120.0).abs() <= 1e-4 * 120.0, "{v} against 120");
+    for z in [2.0, 5.0, 8.0, 12.0, 15.0, 18.0] {
+        let wall = if z < 10.0 {
+            1.0 + z / 10.0
+        } else {
+            3.0 - z / 10.0
+        };
+        for side in [-1.0, 1.0] {
+            let at = |y: f64| [0.0, side * y, z];
+            assert_eq!(
+                body.classify_point(at(wall - 0.02)).unwrap(),
+                PointClass::Inside,
+                "inside the wall at z {z}"
+            );
+            assert_eq!(
+                body.classify_point(at(wall + 0.02)).unwrap(),
+                PointClass::Outside,
+                "outside the wall at z {z}"
+            );
+        }
+    }
 }

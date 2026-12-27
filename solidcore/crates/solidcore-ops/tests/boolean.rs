@@ -2145,6 +2145,259 @@ fn a_hole_whose_wall_dips_a_hair_into_a_crossing_hole_cuts_as_touching() {
     }
 }
 
+/// What a hole of radius `r` takes of the material between a bore of radius `big` and the plane
+/// touching it, the hole square to both and its axis `off` from the line they touch along: the
+/// integral over the hole's circle of `big − √(big² − y²)`. With y = off + r sin t it is that of
+/// a smooth periodic function, which the trapezoidal rule sums to rounding.
+#[allow(clippy::disallowed_methods)] // the test's expected value, not ops computing geometry
+fn under_a_touching_floor(big: f64, r: f64, off: f64) -> f64 {
+    let n = 512;
+    let sum: f64 = (0..n)
+        .map(|i| {
+            let (s, c) = (TAU * f64::from(i) / f64::from(n)).sin_cos();
+            let y = off + r * s;
+            c * c * (big - (big * big - y * y).sqrt())
+        })
+        .sum();
+    TAU * r * r * sum / f64::from(n)
+}
+
+/// A block with a bore along x through its middle, less a wide hole from the top down to `floor`
+/// and then a narrow one, its axis `off` beside the wide one's, down to `bottom`, each operand
+/// moved by `pose` first.
+fn stepped_hole_over_a_bore(
+    size: [f64; 3],
+    [big, wide, narrow]: [f64; 3],
+    [floor, bottom, off]: [f64; 3],
+    pose: &[[f64; 4]; 4],
+) -> Result<Body, Error> {
+    let [x, y, z] = [size[0] / 2.0, size[1] / 2.0, size[2]];
+    let rim = [Curve::Arc {
+        center: [-1.0, y, z / 2.0],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: big,
+        start: 0.0,
+        end: TAU,
+    }];
+    let (along, length) = ([1.0, 0.0, 0.0], size[0] + 2.0);
+    let bore = extrude(&rim, along, length, 0.0, DraftCorner::Curvature, true)?;
+    let hole =
+        |y: f64, r: f64, low: f64| solidcore_ops::make_cylinder([x, y, low], r, z + 1.0 - low);
+    let mut part = make_box([0.0; 3], size)?;
+    part.transform(pose)?;
+    for tool in [bore, hole(y, wide, floor)?, hole(y + off, narrow, bottom)?] {
+        tool.transform(pose)?;
+        part = boolean(part, tool, BooleanOp::Subtract)?.ok_or(Error::Argument)?;
+    }
+    Ok(part)
+}
+
+const AS_DRAWN: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// Checks that `part`, of [`stepped_hole_over_a_bore`] as drawn, has a face at points on the bore,
+/// both holes' walls, the floor between them and the block's bottom, each point worked out from
+/// those surfaces, and that the narrow hole is open where it goes into the bore.
+#[allow(clippy::disallowed_methods)] // the test's expected points, not ops computing geometry
+fn stands_on_its_surfaces(
+    part: &Body,
+    size: [f64; 3],
+    [big, wide, narrow]: [f64; 3],
+    [floor, bottom, _]: [f64; 3],
+) {
+    let [x, y, middle] = [size[0] / 2.0, size[1] / 2.0, size[2] / 2.0];
+    let above_the_bore = middle + (big * big - narrow * narrow).sqrt();
+    let mut on_faces = vec![
+        [0.25 * x, y + 0.6 * big, middle + 0.8 * big],
+        [0.25 * x, y, middle - big],
+        [x + 0.6 * wide, y + 0.8 * wide, 0.5 * (floor + size[2])],
+        [x, y - 0.5 * (narrow + wide), floor],
+        [x, y + narrow, 0.5 * (above_the_bore + floor)],
+        [x, y - narrow, 0.5 * (above_the_bore + floor)],
+        [0.25 * x, 0.5 * y, 0.0],
+    ];
+    let mut open = vec![[x, y, middle + 0.999 * big], [x, y, floor + 0.01]];
+    if bottom <= 0.0 {
+        on_faces.push([x + narrow, y, 0.5 * (middle - big)]);
+        open.push([x, y, 0.5 * (middle - big)]);
+    }
+    let (_, order) = part.to_record().unwrap();
+    let faces: Vec<usize> = (0..part.counts().unwrap()[0]).collect();
+    for at in on_faces {
+        let closest = part.closest_to_point(&order, &faces, &[], at);
+        let distance = closest.unwrap().unwrap().distance;
+        // written to accept: a NaN distance fails
+        assert!(distance <= 1e-9, "{at:?} is {distance:e} off the result");
+    }
+    for at in open {
+        assert_eq!(
+            part.classify_point(at).unwrap(),
+            PointClass::Outside,
+            "{at:?}"
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#40935: a block with a bore along x, a wide hole from the top whose
+/// flat floor touches the bore along a line, then a narrow hole through that floor. The narrow
+/// hole's wall inside the empty bore bounds nothing, so the cut leaves the block less the bore,
+/// the wide hole and the narrow hole's part above the bore, however deep the narrow hole goes.
+#[test]
+fn a_hole_through_a_floor_that_touches_a_bore_opens_into_the_bore() {
+    all_fixes();
+    // block, bore radius, wide and narrow radii, the narrow hole's depths (the last one through)
+    for (size, radii, depths) in [
+        (
+            [60.0, 40.0, 40.0],
+            [5.0, 4.5, 2.5],
+            [16.0, 20.0, 22.0, 24.0, 41.0],
+        ),
+        (
+            [80.0, 50.0, 50.0],
+            [8.0, 7.0, 4.0],
+            [19.0, 24.0, 28.0, 30.0, 51.0],
+        ),
+        (
+            [70.0, 60.0, 60.0],
+            [10.0, 9.0, 5.0],
+            [22.0, 26.0, 34.0, 36.0, 61.0],
+        ),
+        (
+            [50.0, 30.0, 30.0],
+            [6.0, 4.0, 2.0],
+            [10.0, 14.0, 16.0, 20.0, 31.0],
+        ),
+    ] {
+        let [big, wide, narrow] = radii;
+        let floor = size[2] / 2.0 + big;
+        let above = under_a_touching_floor(big, narrow, 0.0);
+        let to_the_bore = size[0] * size[1] * size[2]
+            - PI * big * big * size[0]
+            - PI * wide * wide * (size[2] - floor)
+            - above;
+        for depth in depths {
+            // through all, it goes on below the bore as well
+            let below = if depth > size[2] {
+                PI * narrow * narrow * (size[2] / 2.0 - big) + above
+            } else {
+                0.0
+            };
+            let want = to_the_bore - below;
+            let heights = [floor, size[2] - depth, 0.0];
+            let part = stepped_hole_over_a_bore(size, radii, heights, &AS_DRAWN)
+                .unwrap_or_else(|e| panic!("bore {big}, depth {depth}: {e:?}"));
+            let report = part.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "bore {big}, depth {depth}: {}",
+                report.text
+            );
+            assert_eq!(part.solid_count().unwrap(), 1, "bore {big}, depth {depth}");
+            // the block's six faces, the bore, the wide wall, the floor, and the narrow wall in two
+            // wedges, one on either side of the line they touch along; below the bore, it is whole
+            let counts = if depth > size[2] {
+                [12, 28, 17]
+            } else {
+                [11, 25, 15]
+            };
+            assert_eq!(part.counts().unwrap(), counts, "bore {big}, depth {depth}");
+            stands_on_its_surfaces(&part, size, radii, heights);
+            assert!(
+                near(volume(&part), want),
+                "bore {big}, depth {depth}: {}, expected {want}",
+                volume(&part)
+            );
+        }
+    }
+}
+
+/// The same part (tangency-labs/solidcraft#40935) turned, far from the origin, large and small,
+/// with the narrow hole beside the line the floor touches the bore along, and with the floor a
+/// hair above or below that touch.
+#[test]
+fn a_hole_through_a_floor_touching_a_bore_opens_into_it_in_every_pose_and_size() {
+    all_fixes();
+    let (size, radii) = ([60.0, 40.0, 40.0], [5.0, 4.5, 2.5]);
+    let (s, c) = sin_cos_degrees(37.0);
+    let turned = [
+        [c, s * s, -s * c, 0.0],
+        [0.0, c, s, 0.0],
+        [s, -s * c, c * c, 0.0],
+        [3.0, -7.0, 11.0, 1.0],
+    ];
+    let far = [
+        [0.0, 1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [1500.0, -2300.0, 900.0, 1.0],
+    ];
+    let sized = |k: f64| {
+        [
+            [k, 0.0, 0.0, 0.0],
+            [0.0, k, 0.0, 0.0],
+            [0.0, 0.0, k, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    };
+    let mut rows = vec![
+        ("turned", turned, 1.0, 0.0, 0.0),
+        ("far", far, 1.0, 0.0, 0.0),
+        ("large", sized(100.0), 100.0, 0.0, 0.0),
+        ("small", sized(0.1), 0.1, 0.0, 0.0),
+    ];
+    for off in [-1.5, 0.3, 0.7, 1.9] {
+        rows.push(("beside", AS_DRAWN, 1.0, off, 0.0));
+        rows.push(("turned beside", turned, 1.0, off, 0.0));
+    }
+    for lift in [
+        1e-7, 1e-6, 5e-6, 1e-5, 2e-5, 1e-4, 1e-3, -1e-7, -1e-6, -1e-4, -1e-3,
+    ] {
+        rows.push(("lifted", AS_DRAWN, 1.0, 0.0, lift));
+    }
+    let [big, wide, narrow] = radii;
+    let mut wrong = Vec::new();
+    for (name, pose, scale, off, lift) in rows {
+        let floor = 25.0 + lift;
+        // the wide hole a hair too deep takes less than 1e-3 mm³ more or less than this
+        let want = (96000.0
+            - PI * big * big * 60.0
+            - PI * wide * wide * (40.0 - floor)
+            - PI * narrow * narrow * lift
+            - under_a_touching_floor(big, narrow, off))
+            * scale
+            * scale
+            * scale;
+        let row = format!("{name}, beside {off}, lifted {lift:e}");
+        match stepped_hole_over_a_bore(size, radii, [floor, 18.0, off], &pose) {
+            Ok(part) => {
+                let report = part.check(CheckLevel::All).unwrap();
+                let got = volume(&part);
+                // beside the line, the narrow wall's seam parts one of its two wedges; a lifted floor
+                // no longer meets the bore in that line alone
+                let counts = match (off == 0.0, lift == 0.0) {
+                    (true, true) => Some([11, 25, 15]),
+                    (false, true) => Some([12, 28, 17]),
+                    (_, false) => None,
+                };
+                let found = part.counts().unwrap();
+                if counts.is_some_and(|c| c != found) {
+                    wrong.push(format!("{row}: {found:?}, expected {counts:?}"));
+                }
+                if !report.is_valid() || !near(got, want) || part.solid_count().unwrap() != 1 {
+                    wrong.push(format!("{row}: {got}, expected {want}; {}", report.text));
+                }
+            }
+            Err(e) => wrong.push(format!("{row}: {e:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The area two circles of radius `r` whose centres are `d` apart have in common.
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn lens_area(r: f64, d: f64) -> f64 {
