@@ -107,7 +107,7 @@ fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
     // One of its sides is now a curve the sketch no longer has.
     loops[0][0] = "gone".into();
     let state = h.app.session.world_state().unwrap();
-    let selection = ProfileSel::Curves { loops, sides: Vec::new() };
+    let selection = ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() };
     assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
 }
 
@@ -123,7 +123,7 @@ fn profile_refill_of_a_saved_split_pick_keeps_every_piece() {
     h.app.run("sketch.line", json!({"points": [[0, -5], [20, -5], [20, 5], [0, 5]]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let saved = ["c1", "c1", "c1", "c1", "l1", "l2", "l3", "l4", "c1"].map(String::from).to_vec();
-    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new() };
     let state = h.app.session.world_state().unwrap();
     let ss = state.sketch(sketch).unwrap();
     let mut refilled = profile_indices(ss, &selection);
@@ -166,9 +166,11 @@ fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
         let curve = &state.sketch(path).unwrap().sketch.curves[0].id;
         let made = h.app.run(command, json!({"sketch":sketch,"profiles":[1,0],"distance":10,"path_sketch":path,"path":[curve]})).unwrap();
         let feature = made["feature"].as_u64().unwrap();
-        for selection in
-            [ProfileSel::Points { points }, ProfileSel::Curves { loops, sides: Vec::new() }, ProfileSel::Indices { indices: order.clone() }]
-        {
+        for selection in [
+            ProfileSel::Points { points },
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() },
+            ProfileSel::Indices { indices: order.clone() },
+        ] {
             let kind = &mut h.app.session.doc_mut().feature_mut(feature).unwrap().kind;
             match kind {
                 FeatureKind::Extrude { profiles, .. } | FeatureKind::Sweep { profiles, .. } => *profiles = selection,
@@ -550,13 +552,13 @@ fn boundary_recall_keeps_the_rows_but_not_the_curves_settings() {
     let mut h = Harness::new();
     h.app.preferences.remember_dialog_values = true;
     let mut boundary = Dialog::for_command(&h.app, "surface.boundary").unwrap();
-    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &mut boundary.kind else { panic!("boundary") };
+    let Kind::Surface(Surf::Boundary { continuity, join, curves, .. }) = &mut boundary.kind else { panic!("boundary") };
     *continuity = Continuity::G2;
     *join = true;
     curves.push(CurveSetting { input: 0, body: "Sheet".into(), point: Vec3::new(5.0, 0.0, 0.0), continuity: None, strength: "2".into() });
     remember(&mut h.app, &boundary);
     let recalled = Dialog::for_command(&h.app, "surface.boundary").unwrap();
-    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &recalled.kind else { panic!("boundary") };
+    let Kind::Surface(Surf::Boundary { continuity, join, curves, .. }) = &recalled.kind else { panic!("boundary") };
     assert!(*continuity == Continuity::G2 && *join, "the rows come back");
     assert!(curves.is_empty(), "{curves:?}");
 }
@@ -1534,7 +1536,7 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
         *percentage = "12,5".into();
     }
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","percentage":12.5}), "a decimal comma");
-    if let Kind::MeshReduce { mode, count, percentage } = &mut d.kind {
+    if let Kind::MeshReduce { mode, count, percentage, .. } = &mut d.kind {
         *percentage = "100".into();
         *count = "42".into();
         assert_eq!(*mode, 0);
@@ -1544,11 +1546,32 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
         *mode = 1;
     }
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42}));
+    // Replace source mesh is sent only when ticked.
+    if let Kind::MeshReduce { replace_source, .. } = &mut d.kind {
+        *replace_source = true;
+    }
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42,"replace_source":true}));
     if let Kind::MeshReduce { count, .. } = &mut d.kind {
         *count = "0".into();
     }
     assert!(apply_commands(&h.app, &d).is_err());
 }
+
+/// Convert Mesh's Replace source mesh starts ticked, the command's default, and is sent only
+/// when unticked.
+#[test]
+fn mesh_convert_sends_replace_source_only_when_unticked() {
+    let h = Harness::new();
+    let mut d = Dialog::for_command(&h.app, "mesh.convert").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Mesh".into() }];
+    assert!(apply_commands(&h.app, &d).unwrap()[0].1.get("replace_source").is_none());
+    if let Kind::MeshConvert { replace_source, .. } = &mut d.kind {
+        assert!(*replace_source);
+        *replace_source = false;
+    }
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["replace_source"], json!(false));
+}
+
 form_case!(axis_two_planes, "construct.axis.two_planes", []);
 form_case!(point_along_path, "construct.point.along_path", ["Position (0 to 1)"]);
 form_case!(angle_plane, "construct.plane.at_angle", ["Angle"]);
@@ -1718,7 +1741,7 @@ fn scale_about_follows_the_features_before_it() {
 form_case!(offset_faces, "solid.offset_face", ["Distance"]);
 form_case!(section, "inspect.section", ["Distance"]);
 form_case!(move_copy, "solid.move", ["Move Type", "X Distance", "Y Distance", "Z Distance", "X Angle", "Y Angle", "Z Angle"]);
-form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth"]);
+form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth", "ui.rib_root_fillet"]);
 
 /// Extend ends is opt-in (#13019): a new Rib or Web starts with it off, so it builds as before
 /// unless it is ticked.
@@ -1730,6 +1753,42 @@ fn a_new_rib_starts_with_extend_ends_off() {
         assert!(matches!(&d.kind, Kind::Rib { extend: false, .. }), "{command}");
     }
 }
+
+#[test]
+fn rib_root_fillet_reopens_with_its_radius_and_can_be_cleared() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[5, 10], [35, 10]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let made = h.app.run(command, json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "fillet": "1 mm"})).unwrap();
+        h.app.edit_feature(made["feature"].as_u64().unwrap());
+        h.frames(4);
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Rib { fillet, .. } = &mut d.kind else { panic!("a rib or web") };
+        assert_eq!(fillet, "1 mm");
+        fillet.clear();
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(commands.last().unwrap().1["params"].get("fillet").is_none());
+    }
+}
+
+/// A wall kept as a body of its own has no root on the part: the radius typed before is not sent.
+#[test]
+fn rib_root_fillet_is_left_out_for_a_new_body() {
+    let mut h = fixture();
+    let mut d = representative(&h, "solid.rib");
+    for (separate, sent) in [(false, Some("1 mm")), (true, None)] {
+        if let Kind::Rib { new_body, fillet, .. } = &mut d.kind {
+            (*new_body, *fillet) = (separate, "1 mm".into());
+        }
+        draw_form(&mut h, &mut d, "solid.rib");
+        let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+        assert_eq!(p.get("fillet").and_then(Value::as_str), sent);
+    }
+}
+
 #[test]
 fn rib_and_web_default_to_join_and_can_keep_a_new_body() {
     let h = Harness::new();
@@ -1753,7 +1812,7 @@ fn rib_and_web_send_the_new_body_option() {
     }
 }
 
-form_case!(web, "solid.web", ["Direction", "Thickness", "Depth"]);
+form_case!(web, "solid.web", ["Direction", "Thickness", "Depth", "ui.rib_root_fillet"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(
     cell_grid,
@@ -2505,7 +2564,19 @@ form_case!(surface_ruled, "surface.ruled", ["Distance", "Type", "Corners"]);
 form_case!(surface_stitch, "surface.stitch", ["Tolerance"]);
 form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iterations", "Tolerance"]);
 form_case!(surface_match, "surface.match", ["Continuity"]);
-form_case!(surface_fillet, "surface.fillet", ["Type", "Radius", "ui.trim"]);
+/// Surface Fillet with no hold line picked: the type is chosen and the radius typed.
+#[test]
+fn surface_fillet() {
+    check_form_with("surface.fillet", &["Type", "Radius", "ui.trim"], &[], |d| d.inputs[2].items.clear());
+}
+/// Surface Fillet with a hold line picked: the line sets the radius, and its round is circular, so there
+/// is no Radius and no Type row.
+#[test]
+fn surface_fillet_with_a_hold_line() {
+    check_form_with("surface.fillet", &["ui.trim"], &["Type", "Radius"], |d| {
+        assert!(!d.inputs[2].items.is_empty(), "the representative fills the hold line")
+    });
+}
 form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
 /// Surface Chamfer asks which surface is the reference only where its two sizes differ (#32436).
 #[test]
@@ -4859,7 +4930,7 @@ fn pattern_skip_uses_the_viewports_selection_shape_modifiers_and_navigation() {
     assert_eq!(skipped(&h), [4], "the toggle modifier can restore a boxed marker");
     h.step(&json!({"click": two})).unwrap();
 
-    h.app.preferences.nav = "alias".into();
+    h.app.preferences.navigation.nav = "alias".into();
     let camera = h.app.cam;
     h.step(&json!({"drag": diagonal, "shift": true, "alt": true})).unwrap();
     assert_ne!(h.app.cam, camera, "Alias's navigation chord still moves the view");
@@ -5754,7 +5825,7 @@ fn coil_revolutions_arrows_step_whole_turns() {
 fn chamfer_paste_fixture() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.preferences.nav = "blender".into();
+    h.app.preferences.navigation.nav = "blender".into();
     h.call("ui.view", json!({"view":"front"}));
     h.step(&json!({"start":"solid.chamfer"})).unwrap();
     h.frames(4);
@@ -8082,6 +8153,38 @@ fn rectangular_pattern_total_length_fields_have_distinct_ids() {
     assert_ne!(first, second);
 }
 
+/// #9083: Revolve and Coil cut off the choices themselves ("One …", "Two …", "Symm…"). Choices
+/// that don't fit side by side are a dropdown now, and the card widens for a dropdown's longest
+/// choice, so nothing the card shows is cut.
+#[test]
+fn revolve_coil_pattern_and_thread_cards_cut_off_no_choice() {
+    fn each(shape: &egui::Shape, f: &mut impl FnMut(&egui::epaint::TextShape)) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| each(shape, f)),
+            egui::Shape::Text(text) => f(text),
+            _ => {}
+        }
+    }
+    let mut h = fixture();
+    for command in ["solid.revolve", "solid.coil", "solid.pattern.rectangular", "solid.thread"] {
+        h.call("ui.start", json!({"command": command}));
+        h.frames_after_sketch_refresh(8);
+        let card = crate::scenario::rect_of("dialog:card").unwrap_or_else(|| panic!("{command}: its card is open"));
+        let mut cut = Vec::new();
+        for clipped in &h.shapes {
+            each(&clipped.shape, &mut |text| {
+                if card.contains(text.pos) && text.galley.rows.iter().any(|row| row.glyphs.iter().any(|glyph| glyph.chr == '…')) {
+                    cut.push(text.galley.text().to_string());
+                }
+            });
+        }
+        assert!(cut.is_empty(), "{command}: cut off: {cut:?}");
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.frames(4);
+    }
+}
+
 /// Audit what a command can open, even when the current selection cannot
 /// seed its dialog. Keep the exceptional routes beside the audit, since
 /// changing SolveApp::interactive would also change runtime dispatch.
@@ -8135,8 +8238,20 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
     let commands = solidcraft_engine_app::command_specs();
     // Tools that were in review before definitions were required: exempt once they land. The list
     // only shrinks (`cargo xtask ui-modules`), so every later tool gets the full check.
-    let in_review = include_str!("../../../xtask/viewport-tools-in-review.txt").lines().filter(|id| commands.iter().any(|spec| spec.id == *id));
-    let exempt = include_str!("../../../xtask/viewport-legacy.txt").lines().chain(in_review).collect::<Vec<_>>().join("\n");
+    // An entry whose command isn't here, or has its definition by now, is passed over.
+    let defined: Vec<&str> = (crate::tools::REGISTRATIONS.iter().filter_map(|definition| definition().ok()))
+        .map(|entry| match entry {
+            registration::Registration::Interactive { command, .. } | registration::Registration::NonInteractive { command, .. } => command,
+        })
+        .collect();
+    let landed = |id: &&str| commands.iter().any(|spec| spec.id == *id) && !defined.contains(id);
+    let in_review = include_str!("../../../xtask/viewport-tools-in-review.txt").lines().filter(landed);
+    // So are the commands that were in review then and open no tool: one that does needs its definition.
+    let no_tool: Vec<&str> = include_str!("../../../xtask/viewport-commands-in-review.txt").lines().filter(landed).collect();
+    for id in &no_tool {
+        assert!(!can_start_tool(&h.app, id), "{id} can open a tool: remove it from xtask/viewport-commands-in-review.txt and add its definition");
+    }
+    let exempt = include_str!("../../../xtask/viewport-legacy.txt").lines().chain(in_review).chain(no_tool).collect::<Vec<_>>().join("\n");
     let report = registration::audit(
         commands.iter().map(|spec| spec.id),
         &exempt,
