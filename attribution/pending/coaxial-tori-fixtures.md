@@ -1,0 +1,3 @@
+| `crates/engine/src/tests/fixtures/tori6-join-outer-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: two rings about one axis joined, and a round where they cross, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/tori7-join-inner-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: two rings about one axis joined, and a round where they cross, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/tori8-cut-outer-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: two rings about one axis cut, and a round where they cross, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |
