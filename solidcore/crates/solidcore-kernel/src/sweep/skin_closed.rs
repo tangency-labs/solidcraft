@@ -27,12 +27,22 @@
 //! along the skin, since periodic interpolation of a constant is that constant. A net whose
 //! interpolated weights are not all above 0 has no rational form and is refused.
 //!
+//! Between sections of very different size the spline can overshoot: the wall then runs through
+//! itself, as an open skin's does (tangency-labs/solidcraft#38194). [`ring_walls_are_wrong`] tells, and
+//! [`skinned_surface_closed_again`] makes the skin that takes its place, by the rule of
+//! [`crate::sweep::skin_through_stack`] carried round the ring: cubic Hermite pieces, the first
+//! section treated as every other. It is smooth to the first derivative across a section, not the
+//! second. A ring's sections have no one direction to be spaced along, so they are spaced by the way
+//! from middle to middle, and at each section the middle moves as on the periodic cubic spline
+//! through the middles. About its middle each section is mixed with the next as in the stack.
+//!
 //! The spline is kept in the clamped form of its space, whose first and last control rows are
 //! the seam's value: they are made the same row exactly, so the iso curves at both ends of the
 //! skin are the same curve (the first section) and the faces' edges there stitch into one.
 
 use crate::error::{sweep::SweepFailure, Result, SolidError};
 use crate::geom::spline_space::{Interpolant, Space};
+use crate::math::{Point3, Vec3, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p1::create_nlib_curve;
@@ -40,7 +50,12 @@ use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_tool::p2::{share_full_breaks, KnotMap};
 use crate::nurbs::math::{CPoint, NOW};
 use crate::nurbs::srf_basic::Surface;
+#[cfg(doc)]
+use crate::sweep::ring_walls::ring_walls_are_wrong;
 use crate::sweep::skin_ends::{measured_params, prepared};
+use crate::sweep::skin_through_stack::{
+    hermite_skin, inner_slopes, rows_of, shares_of, steps_between, MappedSkin, Row,
+};
 
 const OP: &str = "sweep::skin_closed::skinned_surface_closed";
 
@@ -66,7 +81,34 @@ pub const CLOSED_SKIN_FEWEST_SECTIONS: usize = 3;
 pub(crate) fn skinned_surface_closed(
     cross_sections: &[BSplineCurve],
     want_maps: bool,
-) -> Result<(BSplineSurface, Option<Vec<Option<KnotMap>>>)> {
+) -> Result<MappedSkin> {
+    let (curves, maps) = compatible(cross_sections, want_maps)?;
+    Ok((BSplineSurface::from_gw_nurb(&closed_skin(&curves)?), maps))
+}
+
+/// [`skinned_surface_closed`]'s skin made again so that it does not overshoot between sections of
+/// very different size (the module's documentation). `ease` from 1 down to 0 scales how each
+/// section already changes as the wall passes it; at 0 the whole wall moves there as the middle
+/// does.
+///
+/// # Errors
+///
+/// As [`skinned_surface_closed`]; `InvalidInput` for two neighbouring sections about one middle.
+pub(crate) fn skinned_surface_closed_again(
+    cross_sections: &[BSplineCurve],
+    ease: f64,
+    want_maps: bool,
+) -> Result<MappedSkin> {
+    let (curves, maps) = compatible(cross_sections, want_maps)?;
+    let skin = closed_skin_again(&curves, ease)?;
+    Ok((BSplineSurface::keeping_knots(&skin), maps))
+}
+
+/// Compatible curves, and where each one's knots went.
+type Compatible = (Vec<Curve>, Option<Vec<Option<KnotMap>>>);
+
+/// The sections of a closed skin made compatible (the module's documentation).
+fn compatible(cross_sections: &[BSplineCurve], want_maps: bool) -> Result<Compatible> {
     let sections = cross_sections.len();
     if sections < CLOSED_SKIN_FEWEST_SECTIONS {
         return Err(SolidError::sweep(
@@ -95,8 +137,111 @@ pub(crate) fn skinned_surface_closed(
         true,
         false,
     )?;
-    let skin = closed_skin(&curves)?;
-    Ok((BSplineSurface::from_gw_nurb(&skin), maps))
+    Ok((curves, maps))
+}
+
+/// `items` with the first again after the last.
+fn closed_chain<T: Clone>(items: &[T]) -> Vec<T> {
+    items.iter().chain(items.first()).cloned().collect()
+}
+
+/// `items` with the last again before the first.
+fn from_the_last<T: Clone>(items: &[T]) -> Vec<T> {
+    items.last().into_iter().chain(items).cloned().collect()
+}
+
+/// The middle of the closed polygon `points`: its centroid, or their mean where it has no area.
+fn middle(points: &[(Vec3, f64)]) -> Point3 {
+    let Some(&(o, _)) = points.first() else {
+        return Vec3::ZERO;
+    };
+    let spokes = || points.iter().map(move |(p, _)| *p - o);
+    let corners = || {
+        spokes()
+            .zip(spokes().skip(1))
+            .map(|(a, b)| (a, b, a.cross(b)))
+    };
+    let area = corners().fold(Vec3::ZERO, |sum, (.., turn)| sum + turn);
+    let reach = spokes().map(Vec3::length_squared).fold(0.0, f64::max);
+    if let Some((size, normal)) = area.length_and_unit() {
+        if size > 1e-9 * reach {
+            let moment = corners().fold(Vec3::ZERO, |sum, (a, b, turn)| {
+                sum + (a + b) * turn.dot(normal)
+            });
+            return o + moment * (1.0 / (3.0 * size));
+        }
+    }
+    o + spokes().fold(Vec3::ZERO, |sum, d| sum + d) * (1.0 / points.len() as f64)
+}
+
+/// The closed skin of [`skinned_surface_closed_again`] through compatible `curves`.
+fn closed_skin_again(curves: &[Curve], ease: f64) -> Result<Surface> {
+    let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
+    let first = curves.first().ok_or_else(|| bad("no sections"))?;
+    if curves.iter().any(|c| c.cpts().len() != first.cpts().len()) {
+        return Err(bad("the sections are not compatible"));
+    }
+    let rows = closed_chain(&rows_of(curves));
+    let middles: Vec<Point3> = rows.iter().map(|row| middle(row)).collect();
+    // The parameters: the way from middle to middle, 0 to 1.
+    let mut far = 0.0;
+    let mut ts = vec![0.0];
+    for (a, b) in middles.iter().zip(middles.iter().skip(1)) {
+        far += (*b - *a).length();
+        ts.push(far);
+    }
+    for t in &mut ts {
+        *t /= far;
+    }
+    let gaps: Vec<f64> = ts
+        .iter()
+        .zip(ts.iter().skip(1))
+        .map(|(a, b)| b - a)
+        .collect();
+    if !gaps
+        .iter()
+        .all(|g| *g > 2.0 * EFF_ZERO_PARAM && g.is_finite())
+    {
+        return Err(bad(
+            "two neighbouring sections of a closed loft about one middle",
+        ));
+    }
+    // How the middles move at the sections.
+    let way = Interpolant::periodic(
+        Space::with_breaks(CLOSED_SKIN_DEGREE, &ts)?,
+        ts.iter().copied().take(curves.len()).collect(),
+    )?;
+    let fitted = way.fit(middles.get(..curves.len()).unwrap_or_default())?;
+    // How each section changes about its middle there: from the step that arrives and the one
+    // that leaves.
+    let about: Vec<Row> = rows
+        .iter()
+        .zip(&middles)
+        .map(|(row, m)| row.iter().map(|(p, w)| (*p - *m, *w)).collect())
+        .collect();
+    let steps = from_the_last(&steps_between(&about, &gaps));
+    let moves: Vec<f64> = steps
+        .iter()
+        .map(|step| step.iter().map(|(d, _)| d.length()).fold(0.0, f64::max))
+        .collect();
+    let slopes: Vec<Row> = inner_slopes(&steps, &shares_of(&moves))
+        .into_iter()
+        .zip(&ts)
+        .map(|(row, t)| {
+            let along = way.space().eval(&fitted, *t, 1)?;
+            Ok(row
+                .into_iter()
+                .map(|(d, v)| (along + d * ease, v))
+                .collect())
+        })
+        .collect::<Result<_>>()?;
+    hermite_skin(
+        &rows,
+        &closed_chain(&slopes),
+        &ts,
+        (first.degree(), first.knots().to_vec()),
+        first.is_rational(),
+    )
 }
 
 /// The closed skin through compatible `curves` (at least three): the module's construction.
@@ -169,7 +314,6 @@ fn closed_skin(curves: &[Curve]) -> Result<Surface> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::Vec3;
     use crate::nurbs::knots::Side;
     use crate::nurbs::nurbs_crv::crv_derivs_into;
 

@@ -7818,6 +7818,17 @@ fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedB
             return Err(bad(cmd, format!("body `{own}` was listed more than once")));
         }
     }
+    // Bare picks of the active component's own un-offset bodies target its definition directly
+    // instead of pinning copies to its first placement (which would warn or lift copies out once
+    // another occurrence is added).
+    // One saved with placements keeps them through an edit: later features use its copy there.
+    let pinned = s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(
+        |f| matches!(&f.kind, FeatureKind::Pattern { placements, .. } | FeatureKind::Mirror { placements, .. } if !placements.is_empty()),
+    );
+    if !pinned && picked.iter().all(|(own, component, _, bare)| *bare && *component == s.active_component && !s.doc.body_offsets.contains_key(own)) {
+        let bodies = picked.into_iter().map(|(own, ..)| own).collect();
+        return Ok(ResolvedBodies { bodies, placements: Vec::new(), warning: None });
+    }
     let mut warnings = Vec::new();
     let mut warned_owns: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for (own, _, path, bare) in &picked {
@@ -8880,6 +8891,18 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         _ => None,
     };
     let thread = str_(p, "thread").map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    // A value given for one of `diameter`, `thread` and `clearance` but of no usable kind (`true`, a
+    // list, `6` for `M6`) is named, rather than said to be missing.
+    let of_no_kind = |v: &Value| !matches!(v, Value::Null | Value::String(_));
+    // A `thread` of no usable kind, with no diameter or clearance to size the hole by, is named
+    // before the guards below that say `thread` is missing. Beside a usable size it is left alone.
+    if p.get("thread").is_some_and(of_no_kind)
+        && expr(p, "diameter").is_none()
+        && !p.get("diameter").is_some_and(of_no_kind)
+        && str_(p, "clearance").is_none_or(|c| c.trim().is_empty())
+    {
+        return Err(bad(cmd, "`thread` must be text, such as \"M6\""));
+    }
     // The size the tapped thread comes to now: a text parameter or expression evaluated, a
     // designation as written.
     let evaluated_thread = thread.as_deref().map(|t| s.doc.eval_thread_designation(t, &s.doc.param_values().0));
@@ -9121,7 +9144,9 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // thread comes to on every rebuild; a drill given, or a literal size's, stays as saved.
     let auto_thread_diameter =
         expr(p, "diameter").is_none() && str_(p, "clearance").is_none() && thread.as_deref().is_some_and(|t| solidcraft_doc::read_thread(t).is_err());
-    let diameter = match (expr(p, "diameter"), &tapped, str_(p, "clearance")) {
+    // A blank `clearance` with no thread beside it sizes nothing: the size is missing.
+    let clearance = str_(p, "clearance").filter(|c| !c.trim().is_empty() || tapped.is_some());
+    let diameter = match (expr(p, "diameter"), &tapped, clearance) {
         (Some(d), _, _) => d,
         (None, _, Some(c)) => {
             let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
@@ -9136,7 +9161,6 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (None, None, None) => {
             // Nothing to size the hole by. A value given for one of the three but of no usable kind
             // (`true`, a list, `6` for `M6`) is named, rather than said to be missing.
-            let of_no_kind = |v: &Value| !matches!(v, Value::Null | Value::String(_));
             if p.get("diameter").is_some_and(of_no_kind) {
                 return Err(bad(cmd, format!("`diameter` {}", expr_problem(p.get("diameter")))));
             }

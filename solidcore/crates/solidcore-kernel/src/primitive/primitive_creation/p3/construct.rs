@@ -92,10 +92,17 @@ use crate::surface::surface::{
     p2::{BlendEndType, CurvatureType, DerivSurfDefinition},
     Surface,
 };
-use crate::sweep::skin_closed::{skinned_surface_closed, CLOSED_SKIN_FEWEST_SECTIONS};
+use crate::sweep::ring_walls::ring_walls_are_wrong;
+use crate::sweep::skin_closed::{
+    skinned_surface_closed, skinned_surface_closed_again, CLOSED_SKIN_FEWEST_SECTIONS,
+};
 use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, open_end_tangents, skinned_surface_leaving,
     skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
+};
+use crate::sweep::skin_through_stack::{
+    skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, LoftWalls, MappedSkin,
+    Stack, WALLS_CROSS,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -886,6 +893,102 @@ impl SectionPlanes {
     }
 }
 
+/// What [`through_stack`] and [`round_ring`] find of the skins they are given.
+enum ThroughStack {
+    /// None is shown wrong, or, for an open skin, the sections are no stack of planes in order.
+    AsTheyAre,
+    /// One is, and these are the skins to take for them.
+    Again(Vec<MappedSkin>),
+    /// One is, and so is every other try, or none is asked for ([`LoftWalls::Refused`]).
+    AllWrong,
+}
+
+/// The skins through sections on parallel planes in order, made so that they neither fold back
+/// nor turn inside out ([`skinned_surfaces_through_stack`]), where one of `surfaces`, the skins
+/// as they are, is shown to ([`stack_skin_is_wrong`]) and none of the new ones is. The walls lean at
+/// the sections as their neighbours have them, or, where that is wrong too, stand square there.
+fn through_stack(
+    a: &impl PrimitiveAccess,
+    k: &crate::kernel::Kernel,
+    faces: &[FaceRef],
+    surfaces: &[MappedSkin],
+    layer_curves: &[Vec<BSplineCurve>],
+    want_maps: bool,
+    walls: LoftWalls,
+) -> Result<ThroughStack> {
+    let Some(planes) = SectionPlanes::of(a, faces)? else {
+        return Ok(ThroughStack::AsTheyAre);
+    };
+    let stack = Stack {
+        origin: planes.origin,
+        unit: planes.unit,
+        last: planes.last,
+        heights: planes.params(),
+    };
+    let wrong = |skins: &[MappedSkin]| -> Result<bool> {
+        for (s, _) in skins {
+            if stack_skin_is_wrong(k, s, &stack)? {
+                return Ok(true);
+            }
+        }
+        stack_skins_cross(k, &skins.iter().map(|(s, _)| s).collect::<Vec<_>>(), &stack)
+    };
+    if !wrong(surfaces)? {
+        return Ok(ThroughStack::AsTheyAre);
+    }
+    if walls == LoftWalls::Refused {
+        return Ok(ThroughStack::AllWrong);
+    }
+    for ease in [1.0, 0.0] {
+        let again = skinned_surfaces_through_stack(layer_curves, &stack, ease, want_maps)?;
+        if !wrong(&again)? {
+            return Ok(ThroughStack::Again(again));
+        }
+    }
+    Ok(ThroughStack::AllWrong)
+}
+
+/// [`through_stack`] for a closed skin (#34056), whose sections need be no stack: where the skin
+/// as it is is shown to run through itself ([`ring_walls_are_wrong`]) it is made again
+/// ([`skinned_surface_closed_again`]), leaning at the sections as their neighbours have it or, where
+/// that is wrong too, square there. A try that cannot be made is no better than one that is wrong.
+fn round_ring(
+    k: &crate::kernel::Kernel,
+    surfaces: &[MappedSkin],
+    layer_curves: &[Vec<BSplineCurve>],
+    tolerance: f64,
+    want_maps: bool,
+    walls: LoftWalls,
+) -> Result<ThroughStack> {
+    let wrong = |skins: &[MappedSkin]| -> Result<bool> {
+        for (s, _) in skins {
+            if ring_walls_are_wrong(k, s, tolerance)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if !wrong(surfaces)? {
+        return Ok(ThroughStack::AsTheyAre);
+    }
+    if walls == LoftWalls::Refused {
+        return Ok(ThroughStack::AllWrong);
+    }
+    for ease in [1.0, 0.0] {
+        let made = layer_curves
+            .iter()
+            .map(|curves| skinned_surface_closed_again(curves, ease, want_maps))
+            .collect::<Result<Vec<_>>>()
+            .and_then(|again| Ok((!wrong(&again)?).then_some(again)));
+        match made {
+            Ok(Some(again)) => return Ok(ThroughStack::Again(again)),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
+    Ok(ThroughStack::AllWrong)
+}
+
 /// Distance of a coordinate interval from the range `[lo, hi]`, including subtraction rounding.
 fn outside_interval(p: Ivl, lo: f64, hi: f64) -> Ivl {
     let below = Ivl::from(lo).sub_ulp(p);
@@ -1582,6 +1685,34 @@ impl PrimitiveCreation {
             }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(SkinPlan::ChordLength) | Err(_) => {}
+        }
+        // Not upstream: a skin shown to fold back through a section's plane or itself, or to turn
+        // inside out between two sections, is made again as one that cannot, every layer alike
+        // (tangency-labs/solidcraft#38194). Where that is wrong too the loft is refused; an error on
+        // the way there keeps the skins as they are.
+        // The caller may ask for the skins as they are, or for the refusal at once. A closed skin is
+        // asked by a rule of its own (#34056): it is cubic whatever the degree, it closes, and its
+        // sections need not be parallel.
+        let walls = a.kernel(brep)?.caches.loft_walls.get();
+        if free_ends && (closed || degree >= 3) && walls != LoftWalls::AsTheyAre {
+            let k = a.kernel(brep)?;
+            let found = if closed {
+                let tolerance = a.brep(brep)?.tolerance();
+                round_ring(k, &surfaces, &layer_curves, tolerance, want_maps, walls)
+            } else {
+                through_stack(&*a, k, faces, &surfaces, &layer_curves, want_maps, walls)
+            };
+            match found {
+                Ok(ThroughStack::Again(again)) => {
+                    surfaces = again;
+                    a.kernel(brep)?.note_loft_walls_remade();
+                }
+                Ok(ThroughStack::AllWrong) => {
+                    return Err(SolidError::invalid_input(OP, WALLS_CROSS));
+                }
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(ThroughStack::AsTheyAre) | Err(_) => {}
+            }
         }
         // Not upstream: both ends conditioned against each layer's free skin as built, at the
         // same parameters, when an end asks for an angle or a strength.
