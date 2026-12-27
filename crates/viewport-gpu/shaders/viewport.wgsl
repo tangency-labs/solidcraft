@@ -566,16 +566,34 @@ fn fs_section_count_flat(i: FOut) -> @location(0) vec4<f32> {
 /// hidden itself, where the material behind the cut reaches past another plane before its far
 /// wall.
 @fragment
-fn fs_section_fill(i: TOut) -> @location(0) vec4<f32> {
+fn fs_section_fill(i: TOut) -> CutOut {
+    var o: CutOut;
+    // Derivatives first, before the discard.
+    o.depth = fill_depth(i.pos.z, i.h);
     if (!past_entry(kept_span(i.wp))) { discard; }
-    return cap_color(i);
+    o.c = cap_color(i);
+    return o;
+}
+
+/// The depth `Cut::fill` picks the far wall by. Walls of two bodies in one plane (both bodies
+/// stand on it) differ there only by rounding, which speckled the cut with both colours, so each
+/// is set back by its body's hatch: the earlier one then wins over its whole area. At most a
+/// tenth of a pixel's slope, and only the fill passes compare it: `Cut::cap` writes the final one.
+fn fill_depth(z: f32, h: u32) -> f32 {
+    let slope = max(abs(dpdx(z)), abs(dpdy(z)));
+    let step = select(1.0 / 16777216.0, abs(z) * 1.1920929e-7, reversed());
+    let push = f32(h & 255u) * (slope / 64.0 + step * 16.0);
+    return clamp(z - select(-push, push, reversed()), 0.0, 1.0);
 }
 
 @fragment
-fn fs_section_fill_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_section_fill_flat(i: FOut, @builtin(front_facing) front: bool) -> CutOut {
     let t = flat_fragment(i, front);
+    var o: CutOut;
+    o.depth = fill_depth(t.pos.z, t.h);
     if (!past_entry(kept_span(t.wp))) { discard; }
-    return cap_color(t);
+    o.c = cap_color(t);
+    return o;
 }
 
 fn solid(i: TOut, front: bool) -> vec4<f32> {
