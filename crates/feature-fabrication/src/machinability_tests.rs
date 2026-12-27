@@ -12,7 +12,7 @@ use solidcraft_math::prelude::*;
 
 use super::{
     ACCEPT, BACK, CENTER_OUT, GRID, Gap, Grid, LEVEL, Limits, MAX_CHECKS, MAX_PAIRS, PARALLEL, Report, Row, SAG, Slab, ThinWall, across, analyse,
-    boundary, collect_slabs, extent, gaps_with, label_forward, overlap, probe, thin_walls_with,
+    boundary, collect_slabs, extent, farthest, gaps_with, label_forward, overlap, probe, thin_walls_with,
 };
 
 fn frame(origin: [f64; 3]) -> Frame {
@@ -189,6 +189,28 @@ fn an_overhang_is_an_undercut_but_the_stocks_underside_is_not() {
     assert!(run(&overhang(), &[Vec3::Z, -Vec3::Z]).undercuts.is_empty());
     // A setup along a face: it neither faces toward nor away from the cutter.
     assert!(run(&overhang(), &[Vec3::X]).undercuts.is_empty());
+}
+
+/// A shadow ray is followed as far as the body can reach (#41968): from its edges, about a sphere's
+/// centre, and without a limit where a face can lie anywhere.
+#[test]
+fn a_shadow_ray_goes_as_far_as_the_body() {
+    let far = |extra: Option<Surface>| {
+        let mut r = quarter(false, false);
+        r.faces.extend(extra.map(|s| Face { surface: s, nurbs: None, domain: [[0.0, 1.0], [0.0, 1.0]], loops: Vec::new() }));
+        let q = Query::new(&r);
+        let samples: Vec<Vec<Vec3>> =
+            (0..r.edges.len()).map(|e| q.edge_points(e, SAG).unwrap_or_default().into_iter().map(|(_, p)| p).collect()).collect();
+        let bounds: Vec<Vec<Vec3>> = r.faces.iter().map(|f| boundary(&r, f, &samples)).collect();
+        farthest(&r, &samples, &bounds)
+    };
+    // The wall's corners are up to √(3² + 3² + 2²) = 4.69 mm apart.
+    let wall = far(None);
+    assert!(wall > 4.69 && wall < 50.0, "{wall}");
+    let ball = far(Some(Surface::Sphere { frame: frame([0.0, 0.0, 0.0]), radius: 40.0 }));
+    assert!(ball > 80.0 && ball < 1000.0, "{ball}");
+    let torus = Surface::Torus { frame: frame([0.0, 0.0, 0.0]), major_radius: 5.0, minor_radius: 1.0 };
+    assert_eq!(far(Some(torus)), f64::INFINITY);
 }
 
 #[test]

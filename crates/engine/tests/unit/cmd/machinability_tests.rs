@@ -445,8 +445,8 @@ fn a_shown_body_that_is_no_solid_is_named_as_not_checked() {
 /// #41968: an undercut stays one when the part and its setups are turned together. A pin of radius 2
 /// stands half over a pocket: the half of its foot over the pocket faces down, and of the setups from
 /// above, from below and from the side none reaches it. From the side alone seven faces are not
-/// reached. Turned, a ray toward the cutter also meets a wall's plane beside the wall, where the
-/// kernel can't say whether the wall is there; what the ray is known to meet was dropped with it.
+/// reached. Turned, a ray toward the cutter can meet the plane of a wall it runs along, by rounding,
+/// some 10¹⁵ mm away. The kernel can't place a point there on the wall, and the whole ray was given up.
 #[test]
 fn an_undercut_is_found_at_every_angle_the_part_is_turned() {
     let checked = |height: f64, degrees: f64, side_only: bool| {
@@ -460,15 +460,14 @@ fn an_undercut_is_found_at_every_angle_the_part_is_turned() {
         let (sin, cos) = degrees.to_radians().det_sin_cos();
         let setups = if side_only { json!([[cos, sin, 0]]) } else { json!([[0, 0, 1], [0, 0, -1], [cos, sin, 0]]) };
         let r = run(&mut s, "inspect.machinability", json!({"setups": setups}));
-        let found = [found(&r, "undercut"), found(&r, "sharp_internal_corner"), found(&r, "small_internal_radius")];
-        (found, r["summary"]["machinable_in_setups"].clone(), r)
+        (r["summary"].clone(), r)
     };
     for (height, degrees) in [3.0, 3.5, 5.0].map(|h| (h, 45.0)).into_iter().chain((1..=17).map(|k| (4.0, 5.0 * f64::from(k)))) {
         for (side_only, undercuts) in [(false, 1), (true, 7)] {
-            let (upright, _, was) = checked(height, 0.0, side_only);
-            assert_eq!(upright[0], undercuts, "{height} high: {was}");
-            let (turned, machinable, r) = checked(height, degrees, side_only);
-            assert_eq!((turned, machinable), (upright, json!(false)), "{height} high, turned {degrees}, side only: {side_only}: {r}");
+            let (upright, was) = checked(height, 0.0, side_only);
+            assert_eq!((&upright["undercuts"], &was["shadows_checked"]), (&json!(undercuts), &json!(true)), "{height} high: {was}");
+            let (turned, r) = checked(height, degrees, side_only);
+            assert_eq!((turned, &r["shadows_checked"]), (upright, &json!(true)), "{height} high, turned {degrees}, side only: {side_only}: {r}");
         }
     }
 }
