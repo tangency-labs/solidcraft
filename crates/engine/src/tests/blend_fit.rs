@@ -4463,6 +4463,31 @@ fn chamfers_beside_a_leaning_flat_that_ran_past_its_end_have_their_size() {
     }
 }
 
+/// #41907: two parts whose flat leans more, of which 0.74.0 left only the strip the chamfer cuts off (70.4445 and
+/// 65.8205), with no message. Each is right or refused, never the strip.
+#[test]
+fn chamfers_beside_a_flat_that_leans_more_never_leave_the_strip() {
+    for (height, base, axis, z, size, want) in [
+        (31.174, [-5.382_132_512, -6.504_070_617, 0.0], [-0.637_529_284, -0.770_426_123, 0.179_193], 11.534_38, 2.2975, 8_093.897_264),
+        (28.897, [-7.183_924_697, -6.051_135_195, 0.0], [-0.764_831_754, -0.644_230_074, 0.163_161], 10.691_89, 2.4179, 8_118.086_111),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "radius": 10, "height": height, "axis": [0, 0, 1], "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": 400, "height": 400, "axis": axis, "operation": "cut", "targets": ["P"]}));
+        let whole = volume(&mut s);
+        let made = s.execute("solid.chamfer", &json!({"body": "P", "edges": [[-10.0, 0.0, z]], "distance": size}));
+        let got = volume(&mut s);
+        let refused = made.is_err() || s.model.results.iter().any(|r| r.error.is_some());
+        let expected = if refused { whole } else { want };
+        println!("height {height}: {}", if refused { "refused" } else { "built" });
+        assert!((got - expected).abs() < 1e-7 * expected, "height {height}, refused {refused}: {got} against {expected}");
+    }
+}
+
 /// #41907: with a plane on both sides of the edge, one leaning, the chamfer takes off a prism between
 /// the block's two ends: `d² sin(a) / 2` square to the edge, times the edge's length.
 #[test]
