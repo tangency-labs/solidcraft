@@ -1085,8 +1085,8 @@ fn closed_cubic(s: &mut Session, name: &str, offset: f64, points: [[f64; 2]; 4])
 /// A spline whose loop meets itself at 9.4° extrudes: over the loop as one closed wall, which turns
 /// back there by more than 170°, SMLib's check refused the body ("Bad NonMonotonic CPts"). The
 /// volumes are the curve's integrals between its passes of the crossing and of the line. The loop
-/// (6.914) lies outside the region it touches (92.635); joined to it by the walk, it was taken off
-/// that one, which came out as 85.720.
+/// (6.914) lies outside the region it touches (92.635). That one came out as 85.720 before #41751:
+/// its two parts of the curve were joined through the loop, which was taken off it.
 #[test]
 fn a_spline_whose_loop_closes_narrowly_extrudes_every_region() {
     let mut s = crate::session();
