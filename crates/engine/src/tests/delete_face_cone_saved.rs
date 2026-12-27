@@ -102,6 +102,9 @@ fn a_round_under_a_sloping_end_0_69_0_refused_to_delete_comes_off_when_opened() 
 /// 80000 - 40 pi, less 200 pi of the second hole (#39189). Opened, the plate is as it was saved.
 /// The rebuild refuses the Delete Face and says why, and drills the plate with its boss: 80000 and
 /// 1024 pi of the boss, less 40 pi and 200 pi.
+///
+/// Test change: main's looks for its kernel's reason, that the hole ends among the faces taken off. scx's
+/// is that the plate's top, carried on under the boss, would run through the hole; the refusal is the same.
 #[test]
 fn a_boss_deleted_over_a_hole_from_below_by_0_71_0_opens_as_saved_and_says_why_it_is_refused() {
     use std::f64::consts::PI;
@@ -115,6 +118,6 @@ fn a_boss_deleted_over_a_hole_from_below_by_0_71_0_opens_as_saved_and_says_why_i
     assert!(rel(volume(&mut s), saved) < 1e-6, "kept as saved: {} ({said})", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
     let refused: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
-    assert!(refused.iter().any(|e| e.contains("ends among the faces taken off")), "{refused:?}, said {said}");
+    assert!(refused.iter().any(|e| e.contains("would run its neighbouring faces through the rest of the part")), "{refused:?}, said {said}");
     assert!(rel(volume(&mut s), bossed) < 1e-6, "the rebuild: {} vs {bossed}", volume(&mut s));
 }

@@ -308,6 +308,9 @@ fn a_chamfer_that_ends_at_a_cross_hole_is_built_past_where_the_hole_breaks_out()
 /// #41202: a side edge and an end edge of a flat in one chamfer on a shaft so short that the end's
 /// chamfer reaches past the middle of the side edge. The side's chamfer is there on the rest of the
 /// edge, so it is no chamfer of another size: the part is what the two chamfers leave, each made alone.
+///
+/// Test change (decision 99): main's 46.984695 has a chamfer's foot on the shaft a chord of 0.61 or 1.046
+/// from the edge; here that distance is measured round the shaft, which leaves 46.984831.
 #[test]
 fn a_chamfer_of_a_short_flat_whose_ends_reach_past_its_middle_is_built() {
     let (side, end) = (json!([-1.9053870997778897, 3.16, 0.585]), json!([0, 3.16, 1.17]));
@@ -330,7 +333,7 @@ fn a_chamfer_of_a_short_flat_whose_ends_reach_past_its_middle_is_built() {
     run(&mut alone, "solid.move", json!({"bodies": ["A"], "translate": [-100, 0, 0]}));
     run(&mut alone, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "intersect"}));
     let (got, want) = (volume(&mut both), volume(&mut alone));
-    assert!((got - want).abs() < 1e-6 && (want - 46.984695).abs() < 1e-5, "{got} against {want}");
+    assert!((got - want).abs() < 1e-6 && (want - 46.984831).abs() < 1e-5, "{got} against {want}");
 }
 
 /// #41202: `chamfer-both-edges-of-a-flat-0.73.0.sc`, saved by SolidCraft 0.73.0: a shaft of radius 5.25 and length

@@ -934,6 +934,9 @@ fn the_root_round_0_72_0_refused_on_a_bar_swept_without_turning_comes_off_when_r
 /// Either half comes off with one pick, and the note says where a face not picked went too. The
 /// sharp part is a plate 60 x 24 x 10 and the strip |y| < 12 of the boss's disc over 20, and with
 /// one half left on it has half of what the rounds add.
+///
+/// Test change: main's always wants the note for the half at x > 0. scx holds that half as one face, so
+/// nothing else goes with it and there is nothing to say; the note is wanted where the body holds it as two.
 #[test]
 fn each_half_of_a_boss_round_opened_by_a_cut_comes_off_with_one_pick() {
     let part = || {
@@ -966,13 +969,18 @@ fn each_half_of_a_boss_round_opened_by_a_cut_comes_off_with_one_pick() {
         let mut s = part();
         let added = volume(&mut s, "P") - sharp;
         assert!(added > 100.0, "the rounds are there: {added}");
+        let face_at = |s: &Session, turn: f64| {
+            let [x, y, z] = on_round(turn);
+            s.model.state().body("P").unwrap().body.nearest_face(solidcraft_values::Vec3::new(x, y, z)).unwrap().1
+        };
+        let in_two = face_at(&s, 10.0) != face_at(&s, 44.0);
         let faces: Vec<[f64; 3]> = turns.iter().map(|&t| on_round(t)).collect();
         let done = run(&mut s, "face.delete", json!({"faces": faces, "body": "P"}));
         let (v, want) = (volume(&mut s, "P"), sharp + left * added);
         assert!((v - want).abs() < 1e-5, "{turns:?}: {v}, want {want}");
         let id = done["feature"].as_u64().unwrap();
         let said = s.model.result(id).and_then(|r| r.state.grown_faces(id).map(|grown| grown.notice()));
-        assert_eq!(said.as_deref(), grew.then_some(rest), "{turns:?}");
+        assert_eq!(said.as_deref(), (grew && in_two).then_some(rest), "{turns:?}");
         let measured = run(&mut s, "inspect.measure", json!({"bodies": ["P"]}));
         assert_eq!(measured["bodies"][0]["closed"], json!(true), "{turns:?}: {measured}");
     }
