@@ -110,6 +110,8 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     crate::cmd::component_clone::bring_materials(&mut scratch, &copy.doc, &assigned)?;
+    // `copied_body_properties` kept the built-in ones the copied bodies are made of, and no other.
+    crate::cmd::component_clone::bring_built_in_contacts(&mut scratch, &copy.doc, &copy.names);
     scratch.selection = names.iter().map(|name| crate::Sel::Body { name: name.clone() }).collect();
     s.accept_computed(scratch)?;
     Ok(json!({"bodies": names, "feature": feature, "component": to}))
