@@ -1804,10 +1804,16 @@ fn a_reduced_slot_end_round_saved_by_0_74_0_keeps_its_size() {
     let mut again = read_again(&s);
     as_saved(&mut again, "saved and read again");
 
-    run(&mut s, "timeline.edit", json!({"feature": "End round", "set": {"radius": "0.7"}}));
-    let new = radii(&s, "End round").unwrap_or_default();
-    assert!(matches!(new[..], [r] if r >= 0.635 && r < tip), "{new:?}, no more than {tip}");
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    for asked in ["0.3", "0.65", "0.7", "2"] {
+        run(&mut s, "timeline.edit", json!({"feature": "End round", "set": {"radius": asked}}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{asked}: {:?}", s.model.results);
+        let new = radii(&s, "End round");
+        if asked == "0.3" {
+            assert_eq!(new, None, "0.3 fits");
+        } else {
+            assert!(matches!(new.as_deref(), Some([r]) if *r >= 0.634 && *r < tip), "{asked}: {new:?}, under {tip}");
+        }
+    }
 }
 
 /// `three-boss-foot-round-reduce-0.70.0.sc`, saved by SolidCraft 0.70.0: a big boss on a plate with

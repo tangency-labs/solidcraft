@@ -2170,7 +2170,7 @@ pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, KernelErr
 /// A candidate refused as too large or failing as an operation (its check refusing the result,
 /// say) narrows the search, a refusal as too large leading it to the size it names
 /// ([`named_fit`]; `hint` for the request's own refusal); bad input and the kernel's own faults
-/// are errors. Each candidate is checked as it is built whatever the evaluation's validation
+/// are errors, but a refusal as bad input after a size built narrows it too: the input was good. Each candidate is checked as it is built whatever the evaluation's validation
 /// mode, and its refusal is read only for where to look next: solidcore's estimate, not a size it
 /// builds again for each candidate. A cancelled evaluation stops the search with an error,
 /// before its next candidate or as the candidate it stopped returns.
@@ -2208,6 +2208,8 @@ fn searched(
 ) -> Result<FitSearch> {
     // Set when a candidate returns the cancel: that stops the search, whatever its words.
     let stopped = std::cell::Cell::new(false);
+    // Set when a candidate built: the edges are ones the blend takes.
+    let built = std::cell::Cell::new(false);
     let cancelled = || {
         stopped.set(true);
         search_cancelled()
@@ -2219,6 +2221,7 @@ fn searched(
             return Err(cancelled());
         }
         let outcome = fit_candidate(at, &blend);
+        built.set(built.get() || outcome.is_ok());
         // Cancelled while the candidate ran: its failure says nothing of its size.
         if crate::watch::cancelled() {
             return Err(cancelled());
@@ -2229,6 +2232,10 @@ fn searched(
         _ if stopped.get() => solidcore_ops::FitRefusal::Stop,
         KernelError::TooLarge(why) => solidcore_ops::FitRefusal::TooLarge { named: named_fit(why) },
         KernelError::Failed(_) | KernelError::Wrapper { .. } => solidcore_ops::FitRefusal::Failed,
+        // The same edges built at another size, so it is this size they do not take, whatever the
+        // refusal blames: past the largest round of an edge that runs on smoothly, solidcore says
+        // the round cannot end there (#40839).
+        KernelError::Invalid(_) if built.get() => solidcore_ops::FitRefusal::Failed,
         // Not a size the blend could not take: bad input, or the kernel's own fault.
         _ => solidcore_ops::FitRefusal::Stop,
     };
@@ -6713,6 +6720,18 @@ mod tests {
                 .unwrap();
         let (at, _) = search.found.expect("built");
         assert!((0.949..=0.95).contains(&at), "{at}");
+    }
+
+    /// #40839: a candidate refused as bad input after a smaller one built narrows the search: the
+    /// same edges were good, so it is the size. Where nothing built, it is the input, an error.
+    #[test]
+    fn a_candidate_refused_as_bad_input_after_one_built_narrows_the_search() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let bad = || Err(KernelError::Invalid("the fillet cannot end on the edge".into()));
+        let search = largest_that_fits(1.0, Some(0.5), |r| if r <= 0.635 { Ok(body.clone()) } else { bad() }).unwrap();
+        let (at, _) = search.found.expect("built");
+        assert!((0.634..=0.635).contains(&at), "{at}");
+        assert!(matches!(largest_that_fits(1.0, Some(0.5), |_| bad()), Err(KernelError::Invalid(_))));
     }
 
     /// A refusal that names an estimate within a step of the largest size that fits settles the
