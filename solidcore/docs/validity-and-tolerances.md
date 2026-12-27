@@ -359,8 +359,16 @@ tenth of the body's tolerance and doubles it while lamina edges remain, up to 1/
 diagonal; the result is a solid when no lamina edge is left and there is more than one region.
 
 `validate_and_update_tolerances` (`assert_valid.rs`) is the other gap repair: it grows a vertex
-whose gap is over its tolerance to twice the gap, and an edge whose edge/face gap is over its
+whose gap is over half its tolerance to twice the gap, and an edge whose edge/face gap is over its
 tolerance to twice the gap when the gap is under 1/800 of the box diagonal; tolerances only grow.
+The check holds a vertex's gap to exactly half its tolerance, and reads the gap again, often off
+another copy of the body (its record read back, a move of it), where the same distance comes out
+some rounding larger. So the vertex's half tolerance covers the gap and that rounding, `γ_32` of
+the body's largest coordinate (`rounding_of_copies`, `geom/tol.rs`, rounded up to a power of two),
+and a vertex whose tolerance leaves less room is grown too: a boolean's imprint covers a
+contact's gap with its rounding where the operands lie then, moved to the origin, so a vertex
+7e-6 off a cone at (1000, 250) was refused by its last digit once the result was moved back and
+read back (#36333).
 The offset executive calls it (`offset/offset_executive/p2.rs`); with `validate_only` it is the
 tolerance pass of `AssertValid`.
 
