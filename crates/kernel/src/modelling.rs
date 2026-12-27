@@ -491,7 +491,14 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 /// As [`chamfer`].
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
     let first = first.into();
-    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_sides_carrying_face(h, edges, d1, side, first)) {
+    // Which surface a face was sewn from is in `body`'s history, which a held body need not have.
+    if let Some(made) =
+        held_body(
+            body,
+            OpKind::Chamfer,
+            |k, h| if first.sewn_from.is_some() { None } else { k.chamfer_sides_carrying_face(h, edges, d1, side, first) },
+        )
+    {
         return made;
     }
     match which(OpKind::Chamfer) {
@@ -906,6 +913,24 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
     match which(OpKind::Split) {
         Which::Solidcore => {
             crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim(a, b, keep_a, keep_b, extend))
+        }
+    }
+}
+
+/// [`mutual_trim`] as the Mutual Trim tool runs it
+/// (`solidcraft_kernel_solidcore::mutual_trim_noted`): also saying of `a` and of `b` whether a
+/// side of it that heads toward the other could not be extended to it and was left as it was. A
+/// held kernel says neither.
+///
+/// # Errors
+/// As [`mutual_trim`].
+pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body, [bool; 2])> {
+    if let Some(made) = held_mutual_trim(a, b, keep_a, keep_b, extend) {
+        return made.map(|(ta, tb)| (ta, tb, [false; 2]));
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend))
         }
     }
 }
