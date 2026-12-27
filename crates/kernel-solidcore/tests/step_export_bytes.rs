@@ -26,7 +26,9 @@ use cad_geom::det::DetMath;
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::Vec3;
-use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, cylinder, measure, step_export_bodies, step_export_products, step_import};
+use solidcraft_kernel::{
+    ExportBody, ExportProduct, IssueKind, StepHeader, box_solid, cylinder, measure, step_export_bodies, step_export_products, step_import,
+};
 
 /// FNV-1a, 64 bits: a stable digest of the written text.
 fn digest(text: &str) -> String {
@@ -315,9 +317,18 @@ fn measures(bodies: &[solidcraft_kernel::ImportedBody]) -> Vec<(usize, f64)> {
         .collect()
 }
 
-/// The export reads back as the same bodies: face counts equal, volumes within 1e-6.
-fn round_trip(name: &str, first: &[(usize, f64)], text: &str) -> Result<(), String> {
+/// Whether an import's checks name no body that needs repair.
+fn sound(imp: &solidcraft_kernel::StepImport) -> bool {
+    imp.report.checks.wait().expect("the checks ended").iter().all(|i| i.kind != IssueKind::NeedsRepair)
+}
+
+/// The export reads back as the same bodies: face counts equal, volumes within 1e-6, and none in
+/// need of repair where none was (`was_sound`).
+fn round_trip(name: &str, first: &[(usize, f64)], was_sound: bool, text: &str) -> Result<(), String> {
     let again = step_import(text).map_err(|e| format!("{name}: the export does not read back: {e}"))?;
+    if was_sound && !sound(&again) {
+        return Err(format!("{name}: sound as read, its export needs repair: {:?}", again.warnings));
+    }
     let second = measures(&again.bodies);
     if first.len() != second.len() {
         return Err(format!("{name}: {} bodies read back as {}", first.len(), second.len()));
@@ -410,7 +421,7 @@ fn step_export_keeps_its_bytes_and_reads_back() {
         #[cfg(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"))]
         let output_digest = if print { output_digest } else { fixed_input_digest(&name, &imp.bodies, &header).unwrap_or(output_digest) };
         table.push((name.clone(), output_digest));
-        let read_back = round_trip(&name, &measures(&imp.bodies), &out);
+        let read_back = round_trip(&name, &measures(&imp.bodies), sound(&imp), &out);
         if NO_READ_BACK.contains(&name.as_str()) {
             // Still the known gap: when it is fixed this fails, and the fixture leaves the list.
             if read_back.is_ok() {
@@ -460,8 +471,9 @@ fn step_export_keeps_its_bytes_and_reads_back() {
         return;
     }
     let expected: Vec<(String, String)> = DIGESTS.iter().map(|(n, d)| ((*n).to_string(), (*d).to_string())).collect();
-    assert_eq!(table, expected, "the export's bytes changed");
     assert!(failures.is_empty(), "round trips: {failures:#?}");
+    let changed: Vec<_> = table.iter().filter(|row| !expected.contains(row)).collect();
+    assert_eq!(table, expected, "the export's bytes changed: {changed:#?}");
 }
 
 /// Kernel case 3098 is a 30 × 20 × 10 block whose 12 straight edges are degree-1 B-splines on the

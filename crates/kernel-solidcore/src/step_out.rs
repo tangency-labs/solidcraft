@@ -336,7 +336,7 @@ mod tests {
     /// The uncertainty a file states is the body's own, or a hundredth of its loosest edge's or
     /// vertex's tolerance where that is more. STEP keeps no tolerance per edge: a reader refuses
     /// an edge far looser than the file (#11997), and takes a coarse file's small details for
-    /// nothing (#42543).
+    /// nothing (#42543). (A vertex off its edges' ends asks for more; these lie on them.)
     #[test]
     fn uncertainty_is_the_bodys_own_or_what_its_loosest_edge_needs() {
         let bx = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 5.0)).unwrap();

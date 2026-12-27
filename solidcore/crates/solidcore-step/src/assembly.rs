@@ -90,6 +90,64 @@ pub(crate) fn vertex_cover(gap: f64, stated: f64) -> f64 {
 /// (`SmBrep` Test #82), where the gap it would cover is a refusal of its own that names it.
 pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
 
+/// What a vertex's gaps at the ends of the edge uses it bounds ask of its tolerance.
+#[derive(Clone, Copy, Default)]
+struct UseEndNeed {
+    /// The tolerance the reader gives it ([`cover_use_ends`]).
+    cover: f64,
+    /// The least tolerance the record check takes for its widest gap.
+    least: f64,
+}
+
+/// [`UseEndNeed`] of each vertex of `brep`, read from a file that states `stated` mm.
+fn use_end_needs(brep: &Brep, stated: f64) -> Vec<UseEndNeed> {
+    let curves: Vec<Option<CurveEval>> = brep.edges.iter().map(|e| CurveEval::new(e.parameters()).ok()).collect();
+    let mut needs = vec![UseEndNeed::default(); brep.vertices.len()];
+    for face in &brep.faces {
+        let Ok(surface) = SurfaceEval::new(face.parameters()) else { continue };
+        for l in &face.loops {
+            let Loop::Edges { edges } = l else { continue };
+            for u in edges {
+                let (Some(edge), Some(Some(curve))) = (brep.edges.get(u.edge as usize), curves.get(u.edge as usize)) else { continue };
+                for (t, v) in edge.interval.into_iter().zip(edge.vertices) {
+                    let (Some(x), Some(end)) = (brep.vertices.get(v as usize), curve.point(t)) else { continue };
+                    let p = v3(x.point);
+                    let gap = end.dist(p);
+                    // The least record tolerance the check takes for a gap: the kernel's zone is
+                    // half of it.
+                    let at = solidcore::geom::vector3d::Vec3::new(x.point[0], x.point[1], x.point[2]);
+                    let least_for = |gap: f64| 2.0 * solidcore::geom::tol::vertex_tol_covering_gap(gap, at);
+                    let mut least = least_for(gap);
+                    let mut cover = vertex_cover(gap, stated);
+                    if let Some(s) = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q)) {
+                        let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
+                        cover = cover.max(vertex_cover(s.dist(p), stated.max(edge_gap)));
+                        if least <= edge_gap {
+                            cover = cover.max(least);
+                        }
+                        least = least.max(least_for(s.dist(p)));
+                    }
+                    if let Some(n) = needs.get_mut(v as usize) {
+                        *n = UseEndNeed { cover: n.cover.max(cover), least: n.least.max(least) };
+                    }
+                }
+            }
+        }
+    }
+    needs
+}
+
+/// How much more than its widest uncovered vertex gap needs a file states
+/// ([`accuracy_for_vertices`]): a pcurve fitted again on reading may end a little elsewhere.
+const STATED_GAP_MARGIN: f64 = 1.02;
+
+/// The accuracy a file must state for the reader to cover every vertex of `brep` as the record
+/// check asks: `own`, or more where a vertex lies off its edges' ends by a gap the reader covers
+/// only up to the stated accuracy ([`cover_use_ends`]).
+pub(crate) fn accuracy_for_vertices(brep: &Brep, own: f64) -> f64 {
+    use_end_needs(brep, own).into_iter().filter(|n| n.cover < n.least).map(|n| STATED_GAP_MARGIN * n.least).fold(own, f64::max)
+}
+
 /// Each vertex of a finished record covers its gaps at the ends of the edge uses it bounds, as the
 /// record check measures them (`SmBrep` tests #0 to #3): from the end of its edge's curve, and from
 /// the face's surface where the use's pcurve ends. That is where the check's solve for the
@@ -113,8 +171,7 @@ pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SM
 /// made with; a curve, pcurve or surface that does not evaluate is the record check's to name.
 /// The edges whose gaps these are are named in the body's note already (`raised_edges`).
 fn cover_use_ends(brep: &mut Brep, stated: f64) {
-    let curves: Vec<Option<CurveEval>> = brep.edges.iter().map(|e| CurveEval::new(e.parameters()).ok()).collect();
-    let mut need = vec![0.0f64; brep.vertices.len()];
+    let need: Vec<f64> = use_end_needs(brep, stated).into_iter().map(|n| n.cover).collect();
     // Each vertex's distance to the nearest vertex it shares an edge with.
     let mut apart = vec![f64::INFINITY; brep.vertices.len()];
     for e in &brep.edges {
@@ -127,35 +184,6 @@ fn cover_use_ends(brep: &mut Brep, stated: f64) {
         for v in [a, b] {
             if let Some(x) = apart.get_mut(v as usize) {
                 *x = x.min(d);
-            }
-        }
-    }
-    for face in &brep.faces {
-        let Ok(surface) = SurfaceEval::new(face.parameters()) else { continue };
-        for l in &face.loops {
-            let Loop::Edges { edges } = l else { continue };
-            for u in edges {
-                let (Some(edge), Some(Some(curve))) = (brep.edges.get(u.edge as usize), curves.get(u.edge as usize)) else { continue };
-                for (t, v) in edge.interval.into_iter().zip(edge.vertices) {
-                    let (Some(x), Some(end)) = (brep.vertices.get(v as usize), curve.point(t)) else { continue };
-                    let p = v3(x.point);
-                    let gap = end.dist(p);
-                    let mut cover = vertex_cover(gap, stated);
-                    if let Some(s) = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q)) {
-                        let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
-                        cover = cover.max(vertex_cover(s.dist(p), stated.max(edge_gap)));
-                        // The least record tolerance the check takes for the gap from the curve's
-                        // end: the kernel's zone is half of it.
-                        let at = solidcore::geom::vector3d::Vec3::new(x.point[0], x.point[1], x.point[2]);
-                        let least = 2.0 * solidcore::geom::tol::vertex_tol_covering_gap(gap, at);
-                        if least <= edge_gap {
-                            cover = cover.max(least);
-                        }
-                    }
-                    if let Some(n) = need.get_mut(v as usize) {
-                        *n = n.max(cover);
-                    }
-                }
             }
         }
     }

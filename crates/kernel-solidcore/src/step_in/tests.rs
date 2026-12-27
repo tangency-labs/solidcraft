@@ -15395,19 +15395,40 @@ fn a_loose_corner_does_not_cost_a_parts_details_in_our_own_export() {
         ("step", vec![[0.0, 0.0], [8.0, 0.0], [8.0, w], [20.0, w], [20.0, 10.0], [0.0, 10.0]], 4, 200.0 - 12.0 * w),
         ("chamfer", vec![[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [w, 10.0], [0.0, 10.0 - w]], 1, 200.0 - 0.5 * w * w),
     ];
-    for (name, outline, loose, area) in details {
-        let mut text = prism_with_a_loose_corner(&outline, loose, 0.1, 0.01);
+    // 0.01 is above a hundredth of the loosest tolerance, 1e-4 below it: that file's own corner
+    // is too loose for it, so only our exports of it are held to be sound.
+    for ((name, outline, loose, area), accuracy) in details.iter().flat_map(|d| [(d, 0.01), (d, 1e-4)]) {
+        let mut text = prism_with_a_loose_corner(outline, *loose, 0.1, accuracy);
         for trip in 0..3 {
+            let what = format!("{name}, file {accuracy}, trip {trip}");
             let imp = step_import(&text).unwrap();
             let issues = imp.report.checks.wait().expect("ended");
-            assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{name}, trip {trip}: {issues:?}");
-            assert!(imp.bodies[0].closed, "{name}, trip {trip}: {:?}", imp.warnings);
+            if trip > 0 || accuracy == 0.01 {
+                assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{what}: {issues:?}");
+                assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+            }
             let body = &imp.bodies[0].body;
-            assert_eq!(body.face_count(), outline.len() + 2, "{name}, trip {trip}");
-            // The loose corner's own gap is up to 0.1 mm of height at one corner of the top.
+            assert_eq!(body.face_count(), outline.len() + 2, "{what}");
             let volume = measure(body).unwrap().volume;
-            assert!((volume - 5.0 * area).abs() < 1e-3, "{name}, trip {trip}: {volume} for {}", 5.0 * area);
+            assert!((volume - 5.0 * area).abs() < 1e-3, "{what}: {volume} for {}", 5.0 * area);
             text = step_export(&[body], "part").unwrap();
+        }
+    }
+}
+
+/// A corner off its edges' ends by a gap its file covers stays covered in our own export of the
+/// part: the export states what that corner needs, not a hundredth of its tolerance (#42543,
+/// #22579).
+#[test]
+fn a_corner_off_its_edges_ends_stays_sound_in_our_own_export() {
+    for (gap, accuracy) in [(1e-4, 1e-3), (2.4e-4, 1e-3), (1e-4, 5e-4)] {
+        let mut text = hair_step_step_file(3e-4, gap, accuracy);
+        for trip in 0..3 {
+            let imp = step_import(&text).unwrap();
+            let body = &imp.bodies[0].body;
+            assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{gap} {accuracy}, trip {trip}");
+            assert_eq!(body.face_count(), 8, "{gap} {accuracy}, trip {trip}");
+            text = step_export(&[body], "Stepped").unwrap();
         }
     }
 }
