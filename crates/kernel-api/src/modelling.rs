@@ -102,6 +102,9 @@ pub enum OtherThere {
     Uncut,
     /// A side of it that stops short as well: both are extended until they meet.
     Short,
+    /// As [`OtherThere::Uncut`], left short, but a side of the other stops short there as well, and
+    /// the two would meet, both extended. What the trim says in words of the sides left free names it.
+    Free,
 }
 
 /// A side of a surface besides the one nearest another ([`ShortSides::Nearest`]) that stops short
@@ -126,23 +129,34 @@ pub struct FurtherSide {
 
 impl FurtherSide {
     /// What a feature says where the surface is left short at this side: which side and why, and
-    /// where the other is cut there, that the two don't meet. `None` where it is extended.
+    /// where the other is cut there, that the two don't meet. `None` where it is extended, and
+    /// where the trim's own words say so ([`OtherThere::Free`]).
     #[must_use]
     pub fn note(&self) -> Option<String> {
+        if self.there == OtherThere::Free {
+            return None;
+        }
+        self.note_between(&format!("the {} surface", self.surface), "the other")
+    }
+
+    /// [`FurtherSide::note`] with the surface called `surface` and the other one `other`, as a
+    /// feature of more than two bodies has to name them, whose trims' own words it doesn't show:
+    /// also where those say so.
+    #[must_use]
+    pub fn note_between(&self, surface: &str, other: &str) -> Option<String> {
         let why = self.left_short.as_ref()?;
         let at = self.at.map_or_else(|| "another side".to_string(), |p| format!("its side at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z));
         Some(match self.there {
             OtherThere::Cut => format!(
-                "the {} surface is extended at one side only: {at} stops short of the other too, where the other is cut, but is left short: {why}; \
-                 the other's cut there has no edge to meet",
-                self.surface
+                "{surface} is extended at one side only: {at} stops short of {other} too, where {other} is cut, but is left short: {why}; \
+                 {other}'s cut there has no edge to meet"
             ),
-            OtherThere::Uncut => {
-                format!("the {} surface is not extended at every side: {at} heads toward the other too, but is left short: {why}", self.surface)
-            }
+            OtherThere::Uncut => format!("{surface} is not extended at every side: {at} heads toward {other} too, but is left short: {why}"),
             OtherThere::Short => format!(
-                "the {} surface is extended at one side only: {at} stops short of the other too, as the other does there, but both are left short: {why}",
-                self.surface
+                "{surface} is extended at one side only: {at} stops short of {other} too, as {other} does there, but both are left short: {why}"
+            ),
+            OtherThere::Free => format!(
+                "{surface} is not extended at every side: {at} heads toward {other} too, as {other} does there, but both are left short: {why}"
             ),
         })
     }
