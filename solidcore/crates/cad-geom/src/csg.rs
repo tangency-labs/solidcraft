@@ -19,10 +19,13 @@ use crate::ring::Ring;
 pub enum Solid {
     /// From the origin to these three lengths.
     Block([f64; 3]),
-    /// About +Z from z = 0: the radius there, the radius at `height`, and the height.
+    /// About +Z from z = 0.
     Cone {
+        /// The radius at z = 0.
         bottom: f64,
+        /// The radius at `height`.
         top: f64,
+        /// Up to this z.
         height: f64,
     },
     /// About the origin.
@@ -37,9 +40,11 @@ pub enum Solid {
     Facets(Arc<Facets>),
     /// A solid placed; the matrix takes a point of the placed solid back to the solid.
     Placed(Box<Matrix>, Arc<Solid>),
+    /// All of them together.
     Union(Vec<Arc<Solid>>),
     /// The first less all the others.
     Difference(Vec<Arc<Solid>>),
+    /// What lies in every one of them.
     Intersection(Vec<Arc<Solid>>),
 }
 
@@ -53,6 +58,7 @@ pub struct Facets {
 }
 
 impl Facets {
+    /// The surface of these triangles, each three places in `points`.
     #[must_use]
     pub fn new(points: Vec<[f64; 3]>, triangles: Vec<[u32; 3]>) -> Facets {
         let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -70,11 +76,13 @@ impl Facets {
         }
     }
 
+    /// The corners.
     #[must_use]
     pub fn points(&self) -> &[[f64; 3]] {
         &self.points
     }
 
+    /// The triangles, each three places in [`Facets::points`].
     #[must_use]
     pub fn triangles(&self) -> &[[u32; 3]] {
         &self.triangles
@@ -90,7 +98,7 @@ impl Facets {
         if !inside_box {
             return false;
         }
-        let ray = Vec3::new(0.577_213_1, 0.301_029_9, 0.758_213_7);
+        let ray = Vec3::new(0.577_213_1, 0.303_141_9, 0.758_213_7);
         let corner = |i: u32| self.points.get(i as usize).map(|q| Vec3::from(*q));
         let crossings = self
             .triangles

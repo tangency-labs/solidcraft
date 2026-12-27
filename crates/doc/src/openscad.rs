@@ -487,7 +487,7 @@ impl Writer<'_> {
         use solidcraft_sketch::ConstraintKind::{Diameter, Radius};
         let here = |c: usize| {
             matches!(ss.sketch.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { c, r: own }) if (own - r).abs() < 1e-9
-                && ss.sketch.points.get(*c).is_some_and(|p| (p.x - center.x).abs() + (p.y - center.y).abs() < 1e-9))
+                && ss.sketch.points.get(*c).is_some_and(|p| (p.pos.x - center.x).abs() + (p.pos.y - center.y).abs() < 1e-9))
         };
         let named = ss.sketch.constraints.iter().filter(|c| !c.driven).find_map(|k| {
             let (c, share) = match k.kind {
