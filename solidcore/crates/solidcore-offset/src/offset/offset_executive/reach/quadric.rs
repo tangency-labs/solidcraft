@@ -858,8 +858,10 @@ pub(super) struct Rise {
 /// For `v = x − origin` write `v = t a + w` with `w` square to the axis `a`. The wall holds
 /// `x` where `n·(origin − wall) + t n·a + n·w = 0`, so with `n·a` not zero `t` is a function
 /// of `w`, and the height is affine in `w`:
-/// `out·(x − point) = A + u·w`, `λ = out·a / n·a`, `u = out − λ n`,
-/// `A = out·(origin − point) − λ n·(origin − wall)`.
+/// `out·(x − point) = A + u·w`, `u = a × (out × n) / (n·a)`,
+/// `A = out·(wall − point) + u·(origin − wall)`. These are
+/// `u = out − n (out·a)/(n·a)` and the section centre's height with the
+/// axial cancellation performed algebraically, before interval rounding.
 /// On the cylinder `|w| = ρ`, so the heights are `A ± ρ |u|`: the curve (an ellipse) has one
 /// lowest and one highest point, `2 ρ |u|` apart in height. `ρ` is the radius, for a stored
 /// axis `a·a = 1 − δ` off unit length `ρ² = r² − t² (1 − δ) δ` ([`evaluate`]'s equation),
@@ -889,20 +891,25 @@ pub(super) fn plane_cylinder_rise(
     let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
     let dot = |v: I3, w: I3| v[0] * w[0] + v[1] * w[1] + v[2] * w[2];
     let less = |v: I3, w: I3| [v[0] - w[0], v[1] - w[1], v[2] - w[2]];
+    let cross = |v: I3, w: I3| {
+        [
+            v[1] * w[2] - v[2] * w[1],
+            v[2] * w[0] - v[0] * w[2],
+            v[0] * w[1] - v[1] * w[0],
+        ]
+    };
     let (m, n, a, o) = (of(out), of(normal), of(axis), of(origin));
     let along = dot(n, a);
     let (out_length, normal_length) = (dot(m, m).sqrt(), dot(n, n).sqrt());
     if !(along.mig() > 0.0 && out_length.lo > 0.0 && normal_length.is_finite()) {
         return None;
     }
-    let lambda = dot(m, a) / along;
-    let u = [
-        m[0] - lambda * n[0],
-        m[1] - lambda * n[1],
-        m[2] - lambda * n[2],
-    ];
+    // The origin may be far down the cylinder's axis. Subtracting its two
+    // axial heights after rounding can swamp a tangent section's zero height.
+    // The triple product removes that dependency before enclosing the result.
+    let u = cross(a, cross(m, n)).map(|v| v / along);
     let wall_height = dot(n, less(o, of(wall)));
-    let base = dot(m, less(o, of(point))) - lambda * wall_height;
+    let base = dot(m, less(of(wall), of(point))) + dot(u, less(o, of(wall)));
     // every `t` at which the wall holds a point within twice the radius of the axis
     let r = i(radius);
     let across = (i(2.0) * r * normal_length).mag();

@@ -44,11 +44,27 @@
 //!   (W's own seam, where it has one, runs on as the new one), its UV curves given;
 //! - P's offset rebuilt: the whole circle of its edge with W.
 //!
+//! **A through bore leaving a slanted face.** W may instead end on two outer
+//! planes, neither a pocket floor. The end beside F has one wall arc between
+//! two F/end rim pieces; the remote end already has a closed wall rim. Prove
+//! both complete plane/cylinder sections are inside F', and that the new disc
+//! on the opened end fits every other boundary's material half-space. This
+//! uses `reach::cylinder_section_height`, including oblique end planes, not
+//! the cylinder's bounding box. Each end meets every ruling once, the end
+//! sections are strictly ordered, and the disappearing arcs form one chain.
+//! Rebuild F and the opened end as above, keep the remote end, and close W
+//! round the two exact sections with its own seam. Sections are obtained by
+//! parallel projection of a rational circle along the cylinder's axis, so
+//! both start on the same ruling even when the end is oblique. At exact
+//! contact the existing loop-contact pass joins the touching rim and hole.
+//! A failed proof leaves the reach refusal; no topology is guessed.
+//!
 //! Each offset face is rebuilt on its own surface from its loops' curves, as round an
 //! [`super::open_lens`] (a plane's domain grown to hold its new loops), and takes the old
 //! face's attributes and places in the maps; the merge joins them.
 //!
-//! Deviations: none (no upstream counterpart). No recursion.
+//! Deviations: none (no upstream counterpart). No recursion. The through-bore
+//! chain walk consumes at most 256 arc pieces; other walks visit input topology.
 
 use super::open_lens::{ends, OffsetLoop, Slot};
 use super::p1::OffsetExecutive;
@@ -62,7 +78,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
-use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam, ProjectionType};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::surface::surface::p2::SurfaceKind;
@@ -89,8 +105,8 @@ pub(crate) struct CoveredRecess {
     pub(super) covered: Vec<EdgeId>,
     /// Their ends: no image.
     pub(super) vertices: Vec<VertexId>,
-    /// W's edges with G (one arc).
-    pub(super) top_arc: EdgeId,
+    /// W's arc chain with G, possibly split at the cylinder's seam.
+    pub(super) top_arcs: Vec<EdgeId>,
     /// W's edges with P (one arc).
     pub(super) floor_arc: EdgeId,
     /// F's two edges with G that end at the recess.
@@ -100,6 +116,9 @@ pub(crate) struct CoveredRecess {
     pub(super) cylinder: (Point3, Vec3, Vec3, f64),
     /// The heights of G and P along the axis from its point.
     pub(super) heights: [f64; 2],
+    /// A through bore has two outer end faces instead of a pocket floor. Their
+    /// planes cut closed ellipses, parametrised from the cylinder's own seam.
+    through_ends: Option<[(Point3, Vec3); 2]>,
 }
 
 fn missing(why: &'static str) -> SolidError {
@@ -226,6 +245,56 @@ pub(super) fn orient_along(k: &Kernel, c: &Curve, old: &Slot) -> Result<OrientTy
     } else {
         OrientType::Opposite
     })
+}
+
+/// Ends of one simple open chain, with at most 256 pieces. Each link is
+/// consumed once; a branch, a repeated vertex or a separate cycle is declined.
+/// A cylinder's section may have extra vertices at its seam or at an earlier
+/// split, so requiring a single edge would confuse topology with geometry.
+fn open_chain_ends(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<Option<[VertexId; 2]>> {
+    const MAX_ARC_PIECES: usize = 256;
+    if edges.is_empty() || edges.len() > MAX_ARC_PIECES {
+        return Ok(None);
+    }
+    let mut links = Vec::new();
+    let mut degrees: Vec<(VertexId, usize)> = Vec::new();
+    for &e in edges {
+        let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+            return Ok(None);
+        };
+        if s == t {
+            return Ok(None);
+        }
+        links.push((s, t));
+        for v in [s, t] {
+            if let Some((_, degree)) = degrees.iter_mut().find(|(had, _)| *had == v) {
+                *degree += 1;
+            } else {
+                degrees.push((v, 1));
+            }
+        }
+    }
+    let ends: Vec<VertexId> = degrees
+        .iter()
+        .filter(|(_, degree)| *degree == 1)
+        .map(|(v, _)| *v)
+        .collect();
+    let [start, end] = ends.as_slice() else {
+        return Ok(None);
+    };
+    if degrees.iter().any(|(_, degree)| *degree > 2) {
+        return Ok(None);
+    }
+    let mut at = *start;
+    for _ in 0..edges.len() {
+        k.check_cancelled(OP)?;
+        let Some(&(s, t)) = links.iter().find(|&&(s, t)| s == at || t == at) else {
+            return Ok(None);
+        };
+        links.retain(|&link| link != (s, t));
+        at = if s == at { t } else { s };
+    }
+    Ok((at == *end && links.is_empty()).then_some([*start, *end]))
 }
 
 /// The surface of offset face `face` of `b` and its domain grown to hold every curve of
@@ -540,6 +609,22 @@ impl OffsetExecutive {
         let [a, b] = others.as_slice() else {
             return Ok(None);
         };
+        // Two outward-facing ends bound a through bore, rather than a pocket.
+        // Select the topology event before taking any reach; failure of its proof
+        // leaves the original, typed refusal in place.
+        if let (Some(pa), Some(pb)) = (
+            super::consumed::plane(original, *a)?,
+            super::consumed::plane(original, *b)?,
+        ) {
+            let (na, nb) = (pa.normal.dot(axis), pb.normal.dot(axis));
+            if na * nb < 0.0 {
+                let ha = (pa.origin - origin).dot(pa.normal) / na;
+                let hb = (pb.origin - origin).dot(pb.normal) / nb;
+                if na * (hb - ha) < 0.0 && nb * (ha - hb) < 0.0 {
+                    return self.covered_through_bore(k, original, [f, w, *a, *b], moves);
+                }
+            }
+        }
         // each plane's height on the axis and its outward normal's component along it
         let height = |g: FaceId| -> Result<Option<(f64, f64)>> {
             if self.moved_faces.contains(&g) {
@@ -618,11 +703,241 @@ impl OffsetExecutive {
             floor,
             covered,
             vertices,
-            top_arc: *top_arc,
+            top_arcs: vec![*top_arc],
             floor_arc: *floor_arc,
             pieces: [*p0, *p1],
             cylinder: (origin, axis, frame.x_axis().unitize()?, radius),
             heights,
+            through_ends: None,
+        }))
+    }
+
+    /// A finite cylindrical neighbour left completely behind by a moved plane.
+    /// Each ruling meets each end once; the two end sections lie strictly inside
+    /// the opposite end's half-space, so they bound one annulus, never crossed ends.
+    /// The opened end has one boundary, one wall arc and two rim pieces. Every
+    /// other boundary of that end is a plane whose material half-space contains
+    /// the whole section disc. Thus completing the arc introduces neither another
+    /// hole nor a crossing of the outer rim. The remote end already has a closed
+    /// rim and is kept. The general solid gate still checks the rebuilt body.
+    /// Work is bounded by the input's edges and vertices, with two section proofs
+    /// per boundary face; there is no search or subdivision loop here.
+    fn covered_through_bore(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        [f, w, a, z]: [FaceId; 4],
+        moves: &[(FaceId, Surface, Vec3, Vec3)],
+    ) -> Result<Option<CoveredRecess>> {
+        let tol = b.tolerance();
+        // The existing pocket event also accepts other moved surfaces. This event
+        // proves the entire finite band against one moved plane only.
+        let [(moved, new, _, out)] = moves else {
+            return Ok(None);
+        };
+        if *moved != f
+            || !matches!(new.kind(), SurfaceKind::Plane(_))
+            || new.procedural_definition().is_some()
+            || !face2::surface(b, f)?.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)))
+        {
+            return Ok(None);
+        }
+        let surface = |g| face2::surface(b, g)?.ok_or_else(|| missing("face without surface"));
+        let wall = surface(w)?;
+        let SurfaceKind::Cone(c) = wall.kind() else {
+            return Ok(None);
+        };
+        // The projection used below must represent the definition, not a fitted net.
+        let frame = c.rev.position;
+        let (origin, axis) = (frame.origin(), frame.z_axis());
+        if wall.procedural_definition().is_some()
+            || !c.is_cylinder()
+            || axis.length_squared() != 1.0
+            || c.rev.anal_uv_domain.max().x - c.rev.anal_uv_domain.min().x != 360.0
+        {
+            return Ok(None);
+        }
+        let Some((at, normal)) = outward_normal(k, b, w)? else {
+            return Ok(None);
+        };
+        let radial = at - origin - axis * (at - origin).dot(axis);
+        if normal.dot(radial).partial_cmp(&0.0) != Some(core::cmp::Ordering::Less) {
+            return Ok(None); // a peg is not a hole
+        }
+        let ea = edges_across(b, a)?;
+        let ez = edges_across(b, z)?;
+        let (top, floor) = match (edges_with(&ea, f).len(), edges_with(&ez, f).len()) {
+            (2, 0) => (a, z),
+            (0, 2) => (z, a),
+            _ => return Ok(None),
+        };
+        if self.moved_faces.contains(&top)
+            || self.moved_faces.contains(&floor)
+            || self.shell_faces().contains(&top)
+            || self.shell_faces().contains(&floor)
+            || loop_count(b, top)? != 1
+        {
+            return Ok(None);
+        }
+        let Some(top_plane) = super::consumed::plane(b, top)? else {
+            return Ok(None);
+        };
+        let Some(floor_plane) = super::consumed::plane(b, floor)? else {
+            return Ok(None);
+        };
+        let planes = [top_plane, floor_plane];
+        let ends = [surface(top)?, surface(floor)?];
+        if ends.iter().any(|s| s.procedural_definition().is_some()) {
+            return Ok(None);
+        }
+        let [top_end, floor_end] = ends;
+        for (plane, opposite) in [(top_plane, floor_end), (floor_plane, top_end)] {
+            let Some(height) = reach::cylinder_section_height(
+                k,
+                (plane.origin, -plane.normal),
+                opposite,
+                wall,
+                tol,
+            )?
+            else {
+                return Ok(None);
+            };
+            if height.lo.partial_cmp(&tol) != Some(core::cmp::Ordering::Greater) {
+                return Ok(None);
+            }
+        }
+        let SurfaceKind::Plane(new_plane) = new.kind() else {
+            return Ok(None);
+        };
+        // An affine height attains its extrema at an end of each ruling. Proving
+        // both full end sections inside F' proves every point of the band inside.
+        // At a tangency use exactly the contact predicate used by crossing_loops:
+        // rounding of copies only, never an enlarged modelling tolerance.
+        let new_normal = new_plane.evaluate_normal().unitize()?;
+        let inward = if new_normal.dot(*out) > 0.0 {
+            -new_normal
+        } else {
+            new_normal
+        };
+        let size = planes.iter().fold(c.radius(0.0), |size, p| {
+            size.max(p.origin.x.abs())
+                .max(p.origin.y.abs())
+                .max(p.origin.z.abs())
+        });
+        for end in &ends {
+            let Some(height) = reach::cylinder_section_height(
+                k,
+                (new_plane.position().origin(), inward),
+                end,
+                wall,
+                tol,
+            )?
+            else {
+                return Ok(None);
+            };
+            if !(height.lo > tol
+                || (height.lo >= -crate::geom::tol::contact_tol_3d(k)
+                    && crate::geom::tol::within_contact_tol(-height.lo, 0.0, size)))
+            {
+                return Ok(None);
+            }
+        }
+        let w_edges = edges_across(b, w)?;
+        let (top_arcs, floor_arcs) = (edges_with(&w_edges, top), edges_with(&w_edges, floor));
+        let [floor_arc] = floor_arcs.as_slice() else {
+            return Ok(None);
+        };
+        let Some(rim_ends) = open_chain_ends(k, b, &top_arcs)? else {
+            return Ok(None);
+        };
+        let (Some(remote_start), Some(remote_end)) = edge::start_end_vertices(b, *floor_arc)?
+        else {
+            return Ok(None);
+        };
+        if remote_start != remote_end {
+            return Ok(None);
+        }
+        // All of the restored disc must fit inside the other boundaries of the
+        // opened end. One loop and these supporting half-spaces prove containment;
+        // a nonplanar boundary or another loop keeps the refusal.
+        for (_, across) in edges_across(b, top)? {
+            let [g] = across.as_slice() else {
+                return Ok(None);
+            };
+            if *g == f || *g == w {
+                continue;
+            }
+            let Some(p) = super::consumed::plane(b, *g)? else {
+                return Ok(None);
+            };
+            if self.moved_faces.contains(g) {
+                return Ok(None);
+            }
+            let Some(height) =
+                reach::cylinder_section_height(k, (p.origin, -p.normal), top_end, wall, tol)?
+            else {
+                return Ok(None);
+            };
+            if height.lo.partial_cmp(&tol) != Some(core::cmp::Ordering::Greater) {
+                return Ok(None);
+            }
+        }
+        let covered = edges_with(&w_edges, f);
+        let Some(arc_ends) = open_chain_ends(k, b, &covered)? else {
+            return Ok(None);
+        };
+        let [rim_start, rim_end] = rim_ends;
+        if !(arc_ends == rim_ends || arc_ends == [rim_end, rim_start]) {
+            return Ok(None);
+        }
+        let mut vertices = Vec::new();
+        for &e in &covered {
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            for v in [s, t].into_iter().flatten() {
+                if !vertices.contains(&v) {
+                    vertices.push(v);
+                }
+            }
+        }
+        let pieces = edges_with(&edges_across(b, top)?, f);
+        let [p0, p1] = pieces.as_slice() else {
+            return Ok(None);
+        };
+        // Only the two corners on the opened end may disappear. Interior vertices
+        // where the wall's seam splits F's arc are allowed, no additional face is.
+        for &v in &vertices {
+            if crate::topology::vertex::faces(b, v)?
+                .iter()
+                .any(|g| ![f, w, top].contains(g))
+            {
+                return Ok(None);
+            }
+        }
+        for &e in &pieces {
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            if [s, t]
+                .into_iter()
+                .flatten()
+                .filter(|v| vertices.contains(v))
+                .count()
+                != 1
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(CoveredRecess {
+            moved: f,
+            top,
+            wall: w,
+            floor,
+            covered,
+            vertices,
+            top_arcs,
+            floor_arc: *floor_arc,
+            pieces: [*p0, *p1],
+            cylinder: (origin, axis, frame.x_axis().unitize()?, c.radius(0.0)),
+            heights: planes.map(|p| (p.origin - origin).dot(p.normal) / axis.dot(p.normal)),
+            through_ends: Some(planes.map(|p| (p.origin, p.normal))),
         }))
     }
 
@@ -669,8 +984,28 @@ impl OffsetExecutive {
             )?))
         };
         let [top_h, floor_h] = r.heights;
-        let top_circle = circle_at(top_h)?;
-        let floor_circle = circle_at(floor_h)?;
+        let (top_circle, floor_circle) = if let Some(planes) = r.through_ends {
+            let frame = Axis2Placement::new(origin, x_axis, axis.cross(x_axis));
+            let circle = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                radius,
+                0.0,
+                360.0,
+                NurbCircleParam::Quadratic,
+            )?;
+            let section = |(point, normal)| -> Result<Curve> {
+                Ok(Curve::from(circle.create_plane_projection(
+                    ProjectionType::Parallel,
+                    point,
+                    normal,
+                    axis,
+                )?))
+            };
+            (section(planes[0])?, section(planes[1])?)
+        } else {
+            (circle_at(top_h)?, circle_at(floor_h)?)
+        };
 
         // F's offset: without the recess's edges, its pieces along G one edge
         let f_face = self.offset_face_of(original, r.moved)?;
@@ -698,11 +1033,15 @@ impl OffsetExecutive {
         // G's offset: the pieces on the same curve, W's circle an inner loop
         let g_face = self.offset_face_of(original, r.top)?;
         let mut g_loops = Vec::new();
-        let mut hole = None;
+        let mut hole: Option<Slot> = None;
         for slots in self.offset_loops(kernel, original, g_face)? {
             let mut kept: OffsetLoop = Vec::new();
             for (slot, e) in slots {
-                if e == Some(r.top_arc) {
+                if e.is_some_and(|e| r.top_arcs.contains(&e)) {
+                    if let Some(hole) = &mut hole {
+                        hole.sources.extend(slot.sources);
+                        continue;
+                    }
                     let orientation = orient_along(kernel, &top_circle, &slot)?;
                     hole = Some(Slot {
                         curve: top_circle.copy(kernel)?,
@@ -730,46 +1069,54 @@ impl OffsetExecutive {
         let on = grown_on_plane(kernel, self.offset_b()?, g_face, &g_loops)?;
         self.replace_offset_face_on(kernel, g_face, on, g_loops, notifications)?;
 
-        // P's offset: the whole disc
-        let p_face = self.offset_face_of(original, r.floor)?;
-        let mut rim = None;
-        for slots in self.offset_loops(kernel, original, p_face)? {
-            for (slot, e) in slots {
-                if e == Some(r.floor_arc) {
-                    let orientation = orient_along(kernel, &floor_circle, &slot)?;
-                    rim = Some(Slot {
-                        curve: floor_circle.copy(kernel)?,
-                        uv: None,
-                        orientation,
-                        sources: slot.sources,
-                        chain: false,
-                        near: None,
-                        whole: None,
-                        vertices: None,
-                    });
+        // A through bore's remote end already has its full closed rim. It must
+        // keep all its other boundaries; only a pocket floor becomes a whole disc.
+        if r.through_ends.is_none() {
+            // P's offset: the whole disc
+            let p_face = self.offset_face_of(original, r.floor)?;
+            let mut rim = None;
+            for slots in self.offset_loops(kernel, original, p_face)? {
+                for (slot, e) in slots {
+                    if e == Some(r.floor_arc) {
+                        let orientation = orient_along(kernel, &floor_circle, &slot)?;
+                        rim = Some(Slot {
+                            curve: floor_circle.copy(kernel)?,
+                            uv: None,
+                            orientation,
+                            sources: slot.sources,
+                            chain: false,
+                            near: None,
+                            whole: None,
+                            vertices: None,
+                        });
+                    }
                 }
             }
+            let Some(rim) = rim else {
+                return Err(unsupported(
+                    "the floor's offset has no edge along the recess's wall",
+                ));
+            };
+            let p_loops = vec![vec![rim]];
+            let on = grown_on_plane(kernel, self.offset_b()?, p_face, &p_loops)?;
+            self.replace_offset_face_on(kernel, p_face, on, p_loops, notifications)?;
         }
-        let Some(rim) = rim else {
-            return Err(unsupported(
-                "the floor's offset has no edge along the recess's wall",
-            ));
-        };
-        let p_loops = vec![vec![rim]];
-        let on = grown_on_plane(kernel, self.offset_b()?, p_face, &p_loops)?;
-        self.replace_offset_face_on(kernel, p_face, on, p_loops, notifications)?;
 
         // W's offset: the whole band between the circles, closed across its surface's seam
         let w_face = self.offset_face_of(original, r.wall)?;
-        let mut top_old = None;
+        let mut top_old: Option<Slot> = None;
         let mut floor_old = None;
         // W's own seam, where it has one, runs on as the new seam: its uses, up and down
         let mut seam_up = Vec::new();
         let mut seam_down = Vec::new();
         for slots in self.offset_loops(kernel, original, w_face)? {
             for (slot, e) in slots {
-                if e == Some(r.top_arc) {
-                    top_old = Some(slot);
+                if e.is_some_and(|e| r.top_arcs.contains(&e)) {
+                    if let Some(old) = &mut top_old {
+                        old.sources.extend(slot.sources);
+                    } else {
+                        top_old = Some(slot);
+                    }
                 } else if e == Some(r.floor_arc) {
                     floor_old = Some(slot);
                 } else if let Some(e) = e {
@@ -859,6 +1206,20 @@ impl OffsetExecutive {
         let mut domain = Extent2d::from_points(top_end.0, top_end.1);
         domain.add_point(floor_end.0);
         domain.add_point(floor_end.1);
+        // An oblique end's height has extrema away from the seam. Its two
+        // endpoints alone do not bound the band's parameters. Enclose every
+        // trim curve, including those interior extrema, before installing it.
+        if r.through_ends.is_some() {
+            for uv in band.iter().filter_map(|s| s.uv.as_ref()) {
+                let Some(extent) = uv.certified_bounding_box(kernel, &uv.natural_interval())?
+                else {
+                    return Err(unsupported("a bore's end section has no certified UV box"));
+                };
+                let (lo, hi) = (extent.min(), extent.max());
+                domain.add_point(Point2::new(lo.x, lo.y));
+                domain.add_point(Point2::new(hi.x, hi.y));
+            }
+        }
         self.replace_offset_face_on(
             kernel,
             w_face,
@@ -880,6 +1241,6 @@ impl OffsetExecutive {
     pub(super) fn in_covered_recess(&self, f: FaceId) -> bool {
         self.covered_recesses
             .iter()
-            .any(|r| r.wall == f || r.floor == f)
+            .any(|r| r.wall == f || (r.through_ends.is_none() && r.floor == f))
     }
 }

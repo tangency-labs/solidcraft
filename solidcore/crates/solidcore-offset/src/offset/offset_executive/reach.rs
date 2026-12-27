@@ -2064,6 +2064,27 @@ pub(crate) fn walls_meet_beyond_face(
         && rise.swing.lo > contact)
 }
 
+/// Least signed height of a complete plane/cylinder section over another plane.
+/// Reuses the rounded quadric proof, rather than a box of the cylinder (which loses
+/// the correlation between an oblique end's axial and radial coordinates).
+/// `None` means no closed elliptic section was proved, never an empty intersection.
+pub(super) fn cylinder_section_height(
+    k: &Kernel,
+    plane: (Vec3, Vec3),
+    section: &Surface,
+    wall: &Surface,
+    tolerance: f64,
+) -> Result<Option<Ivl>> {
+    let Some(end) = plane_of_class(k, section, exact_class(k, section, tolerance)?.as_ref())?
+    else {
+        return Ok(None);
+    };
+    let Some(Exact::Quadric(q)) = exact_class(k, wall, tolerance)? else {
+        return Ok(None);
+    };
+    Ok(quadric::plane_cylinder_rise(plane, (end.point, end.raw), &q).map(|r| r.least))
+}
+
 /// The plane a surface of exact class `class` ([`exact_class`]) is proved to be: its
 /// label's, with its form proved on it, or, of a surface kept as a bare net (a moved plane
 /// face is one once the local operation has extended it), the plane that net is proved to
