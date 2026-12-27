@@ -85,6 +85,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("engine.describe", "describes one command and its schemas"),
     ("explode.list", "lists records"),
     ("file.apps", "asks the system, not the design"),
+    ("file.list", "lists a folder on disk, not the design"),
     ("file.slicers", "asks the system, not the design"),
     ("frame.profile.list", "lists a catalog"),
     ("generator.list", "lists records"),
