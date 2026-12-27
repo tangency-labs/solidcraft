@@ -6748,6 +6748,63 @@ mod tests {
         }
     }
 
+    /// A block whose top front edge is rounded (r 3) and whose sides bend where that round ends,
+    /// chamfered 0.75 round both sides. The strip on the round goes the same way at either side,
+    /// whichever face its outline starts at: the upright strip in front runs on up to the round, and
+    /// only the one on top, which bends away, gets an end face.
+    #[test]
+    fn deleting_the_chamfer_strip_on_a_rounded_edge_ends_the_strips_beside_it_alike_at_both_sides() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        use solidcraft_geom::PlaneGeom;
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let bend = |x: f64, start: f64| Seg2::Arc { center: Vec2::new(x, 3.0), radius: 9.0, start, sweep: quarter };
+        let segs = vec![
+            line((0.0, 0.0), (20.0, 0.0)),
+            line((20.0, 0.0), (20.0, 3.0)),
+            bend(11.0, 0.0),
+            line((11.0, 12.0), (9.0, 12.0)),
+            bend(9.0, quarter),
+            line((0.0, 3.0), (0.0, 0.0)),
+        ];
+        let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+        let plain = crate::extrude(&plane, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 12.0).unwrap().pop().unwrap();
+        let (big, small) = (3.0f64, 0.75f64);
+        let plain = fillet(&plain, &[Vec3::new(10.0, 0.0, 12.0)], big).unwrap();
+        let round_sides = |p: &Vec3| {
+            let side = (p.x - 10.0).abs() > 9.99 && p.y < 2.9 && p.z > 0.1;
+            side || (p.z > 11.99 && p.y > 3.1)
+        };
+        let rims: Vec<Vec3> = plain.edges(0.001).unwrap().into_iter().map(|e| e.mid).filter(round_sides).collect();
+        assert_eq!(rims.len(), 7, "{rims:?}");
+        let chamfered = chamfer(&plain, &rims, small).unwrap();
+        assert_eq!(chamfered.face_count(), 16);
+        // The strip was a triangle swept a quarter turn, its middle a third of its width off the
+        // round. The upright strip's plane, run on, cuts off what lies outside it above z 9: at the
+        // height h over that, a triangle with legs of sqrt(9 - h^2) - 2.25.
+        let swept = 0.5 * small * small * quarter * (big - small / 3.0);
+        let inner = big - small;
+        let up = (big * big - inner * inner).sqrt();
+        let cut = 0.5 * (big * big * up - up.powi(3) / 3.0 - inner * big * big * cad_geom::det::atan(up / inner));
+        let on_round = (big - 0.5 * small) * std::f64::consts::FRAC_1_SQRT_2;
+        let strip = |x: f64| Vec3::new(x, big - on_round, 12.0 - big + on_round);
+        let mut both = chamfered.clone();
+        for (x, gone) in [(0.5 * small, 1.0), (20.0 - 0.5 * small, 2.0)] {
+            // alone, and with the ones before it gone
+            for (body, count) in [(chamfered.clone(), 1.0), (both.clone(), gone)] {
+                let (gap, pick) = body.nearest_face(strip(x)).unwrap();
+                assert!(gap < 1e-3, "{gap}");
+                let grown = super::delete_faces_grown(&body, &[pick]).unwrap_or_else(|e| panic!("{x}: {e}"));
+                sound(&grown.body);
+                assert!(grown.added.is_empty(), "{x}");
+                assert_eq!(grown.body.face_count(), 16, "{x}: one strip gone, one end face made");
+                let filled = grown.body.volume_at(1e-8).unwrap() - chamfered.volume_at(1e-8).unwrap();
+                assert!((filled - count * (swept - cut)).abs() < 1e-5, "{x}: {filled} vs {count} x {}", swept - cut);
+                both = grown.body;
+            }
+        }
+    }
+
     /// The top and the walls would run on through an arm of the part that ends over the chamfer,
     /// inside the sharp edge: refused, not a part that passes through itself.
     #[test]

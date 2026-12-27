@@ -319,6 +319,7 @@ fn heal_strip_with(body: &Body, rec: &Brep, del: &BTreeSet<usize>, cut: bool) ->
     // The flat faces beside it in turn as the one it was cut from; for a curved one with end faces
     // the round ones as well (the chamfer along the end of a rounded edge lies on that round).
     let curved = del.iter().any(|f| !matches!(surf_of(rec, *f), Some(Surf::Plane { .. })));
+    let mut ways = Vec::new();
     for (at, (top, side, _)) in beside.iter().enumerate() {
         let (top, Some(side)) = (*top, *side) else { continue };
         if !(matches!(side, Side::Plane(..)) || cut && curved) {
@@ -339,7 +340,15 @@ fn heal_strip_with(body: &Body, rec: &Brep, del: &BTreeSet<usize>, cut: bool) ->
                 })
             })
             .collect();
-        let Some(Corners { moved, ended, ends, crossings, cuts }) = corners(&asm, &walls, (top, side), del, rec, cut, tol) else { continue };
+        if let Some(found) = corners(&asm, &walls, (top, side), del, rec, cut, tol) {
+            ways.push((at, (top, side), walls, found));
+        }
+    }
+    // The fewest end faces first: a strip that reaches the round from one of the faces is cut off
+    // when taken from another, and which one comes first in the outline says nothing.
+    ways.sort_by_key(|(.., found)| found.cuts.len());
+    for (at, (top, side), walls, Corners { moved, ended, ends, crossings, cuts }) in ways {
+        let asm = Assembly::keeping_vertex_loops(rec)?;
         let on_top = |asm: &Assembly, v: u32| ends.get(&v).map_or_else(|| position(asm, &moved, v), |end| Ok(*end));
         let is_cut = |wall: &Wall| wall.uses.iter().any(|u| cuts.iter().any(|c| c.across.edge == u.edge));
         // The new edge between the top and `wall`, or the end face there; none where they no longer meet.
