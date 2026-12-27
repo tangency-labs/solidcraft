@@ -553,6 +553,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 web: bool,
                 thickness: String,
                 depth: String,
+                fillet: String,
                 draft: String,
                 pull: String,
                 flip: bool,
@@ -756,6 +757,12 @@ crate::dialog_descriptor::dialog_descriptors! {
                 pmi: bool,
                 /// The AP242 edition declared: an index into `toolbar::STEP_EDITIONS`.
                 edition: usize,
+                /// Write the curves of the visible sketches beside the bodies.
+                sketch_curves: bool,
+            },
+            IgesExport {
+                /// Write the curves of the visible sketches beside the bodies.
+                sketch_curves: bool,
             },
             Package(crate::dialogs_package::Package),
             ViewDxf {
@@ -997,7 +1004,7 @@ struct HolePlacementDraft {
 /// The viewport picks before a command distributed them among its inputs (#32769).
 /// A dialog may convert a face to a body, skip a pick or replace it during editing.
 #[derive(Clone, Debug)]
-struct Preselection {
+pub(crate) struct Preselection {
     design: solidcraft_engine::plugin::DesignToken,
     history: u64,
     sketch: Option<u64>,
@@ -1009,7 +1016,7 @@ struct Preselection {
 pub struct Dialog {
     pub kind: Kind,
     /// Preview copies of the dialog share the original selection until Cancel or Apply.
-    preselection: Option<std::sync::Arc<Preselection>>,
+    pub(crate) preselection: Option<std::sync::Arc<Preselection>>,
     /// Selection inputs, in order; clicks in the viewport go to the active one.
     pub inputs: Vec<SelInput>,
     pub active: usize,
@@ -1096,8 +1103,8 @@ pub struct Dialog {
     /// A pattern's (or Align's) objects of each Object Type not shown now, by its index in the
     /// Object Type row, restored when it is chosen again.
     pub(crate) other_objects: [Vec<Sel>; 4],
-    /// The placements a pattern's body objects make up whole, for its offer to pattern those
-    /// components instead ([`crate::pattern_components`]).
+    /// The placements a pattern's or Mirror's body objects make up whole, for its offer to take
+    /// those components instead ([`crate::pattern_components`]).
     pub(crate) whole_components: Option<crate::pattern_components::WholeCache>,
     /// Whole pattern placements left out, stored independently of their displayed numbers.
     skipped_pattern_slots: Vec<PatternAddress>,
@@ -1132,6 +1139,9 @@ pub struct Dialog {
     /// An extrude Press Pull opened with nothing selected: its first pick may be a curved face or
     /// an edge, which reopens Press Pull on it (an offset or a fillet).
     pub press_pull: bool,
+    /// Press Pull opened this window in place of another and kept that one's distance, which is then
+    /// no start value, whatever it reads.
+    pub(crate) distance_kept: bool,
     /// The operation the window chooses by itself (#6901).
     pub op_auto: crate::op_auto::OpAuto,
     /// Plane, Axis or Point standing in for the method its picks call for: this dialog is that
@@ -1646,6 +1656,7 @@ impl Dialog {
             parting_flat_back: Default::default(),
             pick_listing: Default::default(),
             press_pull: false,
+            distance_kept: false,
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,
@@ -1830,6 +1841,7 @@ impl Dialog {
                     new_body: false,
                     web: id == "solid.web",
                     thickness: length_default(s, "2"),
+                    fillet: String::new(),
                     depth: String::new(),
                     draft: String::new(),
                     pull: String::new(),
@@ -2457,6 +2469,23 @@ impl Dialog {
                         Vec::new()
                     }
                     (Kind::Measure { .. }, _) => vec![crate::viewport::measurement_selection(s, sel)],
+                    (
+                        Kind::SketchModify(
+                            crate::sketch_modify_ui::Mod::PatternRect { .. }
+                            | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                            | crate::sketch_modify_ui::Mod::Move { .. }
+                            | crate::sketch_modify_ui::Mod::Transform { .. }
+                            | crate::sketch_modify_ui::Mod::Scale { .. }
+                            | crate::sketch_modify_ui::Mod::Mirror,
+                        ),
+                        _,
+                    ) if inp.multi => {
+                        if inp.items.iter().any(|y| selection::same_item(y, sel)) {
+                            Vec::new()
+                        } else {
+                            crate::sketch_group_tree::whole_groups(s, crate::viewport::grouped_selection(s, sel))
+                        }
+                    }
                     _ if inp.multi => crate::viewport::grouped_selection(s, sel),
                     _ => vec![sel.clone()],
                 };
@@ -3115,6 +3144,12 @@ impl Dialog {
             && (matches!(self.kind, Kind::Move { .. }) || (matches!(self.kind, Kind::Construct { .. }) && inp.accept & selection::VERTICES != 0))
     }
 
+    /// Does the active input take sketch points, but not the origin of a finished sketch, which
+    /// isn't drawn? The view then offers a point drawn on that origin first (#40483).
+    pub(crate) fn refuses_sketch_origins(&self) -> bool {
+        self.active == 0 && matches!(self.kind, Kind::Loft { .. })
+    }
+
     /// Does the active input pick component occurrences rather than bodies?
     pub(crate) fn takes_components(&self) -> bool {
         self.active == 0
@@ -3354,8 +3389,7 @@ impl Dialog {
         // Finished sketches do not draw their origin. Do not let that invisible
         // hit steal a loft section pick from the face or profile behind it.
         // Explicit sketch points (including circle centres) remain apex picks.
-        if self.active == 0
-            && matches!(self.kind, Kind::Loft { .. })
+        if self.refuses_sketch_origins()
             && let Hit::SketchPoint { sketch, id, .. } = h
             && id == "origin"
             && s.active_sketch != Some(*sketch)
@@ -3869,6 +3903,19 @@ impl Dialog {
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
         let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
+        let whole_sketch_entities = self.active == 0
+            && matches!(
+                self.kind,
+                Kind::SketchModify(
+                    crate::sketch_modify_ui::Mod::Scale { .. }
+                        | crate::sketch_modify_ui::Mod::Mirror
+                        | crate::sketch_modify_ui::Mod::Move { .. }
+                        | crate::sketch_modify_ui::Mod::Transform { .. }
+                        | crate::sketch_modify_ui::Mod::PatternRect { .. }
+                        | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                )
+            );
+        let single = if whole_sketch_entities { crate::sketch_group_tree::whole_groups(s, single) } else { single };
         // Tangent chain: an edge brings the edges that continue it smoothly.
         let picked = if is_fillet
             && self.sheet_corners
@@ -4038,6 +4085,17 @@ impl Dialog {
             }
             // A marquee over members in Trim/Extend's To takes the members, not each edge's line.
             Kind::FrameTrim(_) if self.active == 1 => crate::dialogs_frame::trim_window(s, sels),
+            Kind::SketchModify(
+                crate::sketch_modify_ui::Mod::PatternRect { .. }
+                | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                | crate::sketch_modify_ui::Mod::Move { .. }
+                | crate::sketch_modify_ui::Mod::Transform { .. }
+                | crate::sketch_modify_ui::Mod::Scale { .. }
+                | crate::sketch_modify_ui::Mod::Mirror,
+            ) if self.active == 0 => {
+                let in_sketch: Vec<Sel> = sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect();
+                crate::sketch_group_tree::whole_groups(s, in_sketch)
+            }
             Kind::SketchModify(_) => sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect(),
             _ => sels,
         };
@@ -5509,6 +5567,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::UrdfExport(_) => "Export URDF",
         Kind::SdfExport(_) => "cmd.file.export_sdf",
         Kind::StepExport { .. } => "cmd.file.export_step",
+        Kind::IgesExport { .. } => "iges_export.title",
         Kind::Package(_) => "cmd.file.package",
         Kind::ViewDxf { .. } => "Export Current View as DXF",
         Kind::ViewNavigator(_) => "CUSTOM VIEW NAVIGATOR",
@@ -5598,10 +5657,10 @@ pub(crate) fn start_from_sketch(app: &mut SolveApp, command: &str, sketch: u64) 
     sync_feature_edit(app);
 }
 
-/// Whether the dialog is an extrude opened by Press Pull (the Q shortcut), which says
-/// PRESS PULL, not EXTRUDE (#11705).
+/// Whether the dialog is an extrude or a flat face's offset opened by Press Pull (the Q shortcut),
+/// which says PRESS PULL, not EXTRUDE or OFFSET FACE (#11705, #20226).
 fn press_pull_extrude(d: &Dialog) -> bool {
-    d.press_pull && matches!(d.kind, Kind::Extrude { .. })
+    d.press_pull && matches!(d.kind, Kind::Extrude { .. } | Kind::OffsetFaces { .. })
 }
 
 /// The dialog's title: an extrude opened by Press Pull (the Q shortcut) says PRESS PULL, not
@@ -5761,7 +5820,7 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
     if ty == 3 {
         host.show([crate::tool_form::Field::hint("pattern_faces_note", tr!("ui.pattern_faces_tip"))]);
     }
-    if d.editing.is_none() && !mirror && ty == 0 {
+    if d.editing.is_none() && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
     // Placements in a subassembly's other placements, in two components, or placed by another
@@ -6687,7 +6746,7 @@ impl PickEvents {
             }
             None => {}
         }
-        outcome.activate || outcome.clear
+        (outcome.activate || outcome.clear) && !outcome.by_keyboard
     }
 }
 
@@ -6761,8 +6820,12 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
 
 /// Only one field may look active at a time (#10066): while any control in this dialog (or a
 /// text editor, including a canvas value box) holds the keyboard, no pick field draws its accent
-/// ring, and clicking a pick field takes the keyboard back.
+/// ring, and clicking a pick field takes the keyboard back. A pick field holding it is no other
+/// control: the active one keeps its look (#39320).
 pub(crate) fn keyboard_elsewhere(ui: &egui::Ui) -> bool {
+    if crate::ui_kit::pick_field_has_focus(ui.ctx()) {
+        return false;
+    }
     crate::ui_kit::editor_has_focus(ui.ctx())
         || ui.ctx().memory(|m| m.focused()).is_some_and(|id| ui.ctx().read_response(id).is_some_and(|r| r.layer_id == ui.layer_id()))
 }
@@ -8670,6 +8733,7 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
         Kind::UrdfExport(_) => ("Export URDF…", "Cancel"),
         Kind::SdfExport(_) => ("Export SDF Model…", "Cancel"),
         Kind::StepExport { .. } => ("Export STEP…", "Cancel"),
+        Kind::IgesExport { .. } => ("iges_export.button", "Cancel"),
         Kind::Package(_) => ("package.button", "Cancel"),
         Kind::ViewDxf { .. } | Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { .. }) => ("Export DXF…", "Cancel"),
         // A new section is kept by Save or thrown away by Done; a section opened again is
@@ -8782,6 +8846,7 @@ pub(crate) fn takes_full_height(kind: &Kind) -> bool {
 /// view, sized to its content. The right edge is its place, except while a sketch is open: the
 /// Sketch Palette keeps the right there, and the dialog takes the left so both stay on screen.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    crate::press_pull::sync(app);
     // The Custom Opacity card is drawn after this dialog and owns the keyboard while it is open.
     let opacity_card = crate::opacity_menu::asking(app);
     let escape_routed_here =
@@ -8955,6 +9020,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // no failure to report (#39530).
         Kind::ModelGdt(k) => !k.placing(&d.inputs),
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
+        Kind::IgesExport { .. } => crate::toolbar::FileAction::Export("igs").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
         // OK waits for values the engine takes; the drawing says why it does not.
         Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
@@ -9065,7 +9131,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let icon = spec.as_ref().map_or("", |s| s.icon);
     let label = spec.as_ref().map_or(heading.as_str(), |s| tr(s.label));
-    let label = if d.editing.is_some() { heading.as_str() } else { label };
+    // `file.export` writes every format, so the command's name does not say this is IGES.
+    let label = if d.editing.is_some() || matches!(d.kind, Kind::IgesExport { .. }) { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
     let host = ToolHost::new(panel, header, actions, drag_key, moved, docked);
     let window = host.panel.window(ctx);
@@ -11126,12 +11193,23 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::SdfExport(f) = &d.kind {
         return crate::dialogs_sdf::run(app, f);
     }
-    if let Kind::StepExport { named_selections, pmi, edition } = d.kind {
+    let export = match d.kind {
+        Kind::StepExport { .. } => Some("step"),
+        Kind::IgesExport { .. } => Some("igs"),
+        _ => None,
+    };
+    if let Some(ext) = export {
         // A keyboard confirmation can arrive while a save is holding the picker.
-        if !crate::toolbar::FileAction::Export("step").enabled(app) {
+        if !crate::toolbar::FileAction::Export(ext).enabled(app) {
             return Err(tr!(app, "a file operation is in progress").to_string());
         }
-        crate::toolbar::export_step(app, named_selections, pmi, edition);
+        match d.kind {
+            Kind::StepExport { named_selections, pmi, edition, sketch_curves } => {
+                crate::toolbar::export_step(app, named_selections, pmi, edition, sketch_curves);
+            }
+            Kind::IgesExport { sketch_curves } => crate::toolbar::export_iges(app, sketch_curves),
+            _ => {}
+        }
         return Ok(());
     }
     if let Kind::Package(f) = &d.kind {
@@ -13118,7 +13196,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.at_angle", p)
         }
-        Kind::Rib { new_body, web, thickness, depth, draft, pull, flip, normal, extend, symmetric } => {
+        Kind::Rib { new_body, web, thickness, depth, fillet, draft, pull, flip, normal, extend, symmetric } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
             let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
@@ -13130,6 +13208,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 p["symmetric"] = json!(true);
             }
             put(&mut p, &[("depth", depth), ("draft", draft)]);
+            // A wall kept as a body of its own has no root on the part.
+            if !*new_body {
+                put(&mut p, &[("fillet", fillet)]);
+            }
             if !draft.trim().is_empty() && !pull.trim().is_empty() {
                 p["pull"] = serde_json::from_str::<Value>(pull).ok().filter(|v| v.is_array() || v.is_object()).unwrap_or_else(|| json!(pull.trim()));
             }
@@ -13886,6 +13968,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::UrdfExport(_)
         | Kind::SdfExport(_)
         | Kind::StepExport { .. }
+        | Kind::IgesExport { .. }
         | Kind::Package(_)
         | Kind::ViewDxf { .. }
         | Kind::ViewNavigator(_)
@@ -17761,12 +17844,13 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { new_body, sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib { new_body, sketch, curves, thickness, depth, fillet, draft, pull, flip, web, normal, extend, symmetric, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
                 new_body: *new_body,
                 web: *web,
                 thickness: shown_expr(thickness, ValueKind::Length),
+                fillet: fillet.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 draft: draft.as_deref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
                 pull: pull.map(|d| pt3(solidcraft_engine::doc::apply_vector(&feature_frame(s, f.component), d.0)).to_string()).unwrap_or_default(),
