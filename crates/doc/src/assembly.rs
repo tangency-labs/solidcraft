@@ -1002,9 +1002,18 @@ impl FeatureKind {
             FeatureKind::SurfaceRemoveKnots { made_on, .. } => made_on.as_mut(),
             _ => None,
         };
-        if let Some(runs) = made_on.and_then(|on| on.runs.as_mut()) {
-            for along in [&mut runs.u, &mut runs.v] {
-                *along = apply_vector(m, *along);
+        if let Some(on) = made_on {
+            if let Some(runs) = on.runs.as_mut() {
+                for along in [&mut runs.u, &mut runs.v] {
+                    *along = apply_vector(m, *along);
+                }
+            }
+            // and so are those from before the body's Moves, which move into the frame with it
+            if let Some(own) = on.own.as_mut() {
+                own.at = apply_point(m, own.at);
+                for along in [&mut own.u, &mut own.v] {
+                    *along = apply_vector(m, *along);
+                }
             }
         }
         // A box has no axis to turn: its own rotation carries the turn of the frame it moves

@@ -997,13 +997,11 @@ fn patch_spans([u, v]: [u32; 2]) -> Value {
     json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": {"u": 3, "v": 3}, "spans": {"u": u, "v": v}, "tolerance": 0.001})
 }
 
-/// A knot edit saved on a patch follows it as far as its u and v can be told. Reverse Normal turns
-/// the sense and keeps the net and the directions, so with it suppressed the knot stays along u,
-/// though the patch reads the same with u and v swapped. With the rebuild before it suppressed as
-/// well the net changed too, and the edit is refused by name; with only the rebuild suppressed it
-/// is along u again, on the net of one span.
+/// A knot edit saved on a patch follows it through a Rebuild and a Reverse Normal before it,
+/// suppressed one by one and both: neither swaps anything here, so the knot stays along u, on the
+/// net of two spans each way (6 x 5 points) or of one (5 x 4).
 #[test]
-fn a_saved_knot_on_a_net_changed_and_turned_over_is_refused_by_name() {
+fn a_saved_knot_on_a_net_changed_and_turned_over_stays_along_its_direction() {
     let mut s = Session::default();
     patch(&mut s);
     let mut spans = patch_spans([2, 2]);
@@ -1012,22 +1010,299 @@ fn a_saved_knot_on_a_net_changed_and_turned_over_is_refused_by_name() {
     run(&mut s, "surface.reverse_normal", json!({"body": "Skin", "name": "Turn"}));
     let id = run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": "u", "value": 0.25}))["feature"].as_u64().unwrap();
     assert_eq!(skin_net(&mut s)["count"], json!({"u": 6, "v": 5}));
-    for (feature, suppressed, count) in
-        [("Turn", true, Some([6, 5])), ("Refine", true, None), ("Turn", false, Some([5, 4])), ("Refine", false, Some([6, 5]))]
-    {
+    for (feature, suppressed, [u, v]) in [("Turn", true, [6, 5]), ("Refine", true, [5, 4]), ("Turn", false, [5, 4]), ("Refine", false, [6, 5])] {
         run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": suppressed}));
         let error = s.model.result(id).unwrap().error.clone();
-        match count {
-            Some([u, v]) => {
-                assert!(error.is_none(), "{feature} {suppressed}: {error:?}");
-                assert_eq!(skin_net(&mut s)["count"], json!({"u": u, "v": v}), "{feature} {suppressed}");
+        assert!(error.is_none(), "{feature} {suppressed}: {error:?}");
+        assert_eq!(skin_net(&mut s)["count"], json!({"u": u, "v": v}), "{feature} {suppressed}");
+    }
+}
+
+/// How many points the net of `body`'s one face has along each of `sides`, two vectors from one
+/// corner of the net to the next: each is matched to the side of the net nearest its line, so it
+/// doesn't matter which of the two the net calls u.
+fn points_along(s: &mut Session, body: &str, sides: [[f64; 3]; 2]) -> [usize; 2] {
+    let net = run(s, "model.control_net", json!({"body": body, "face": {"index": 0}}));
+    let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(net["control_points"].clone()).unwrap();
+    assert_eq!(net["count"], json!({"u": rows.len(), "v": rows[0].len()}));
+    let corner = rows[0][0];
+    let along = |p: [f64; 3], side: [f64; 3]| {
+        let d = [0, 1, 2].map(|i| p[i] - corner[i]);
+        let dot = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        dot(d, side).abs() / (dot(d, d) * dot(side, side)).sqrt()
+    };
+    let (u, v) = (rows[rows.len() - 1][0], rows[0][rows[0].len() - 1]);
+    let kept = along(u, sides[0]) + along(v, sides[1]) > along(u, sides[1]) + along(v, sides[0]);
+    if kept { [rows.len(), rows[0].len()] } else { [rows[0].len(), rows.len()] }
+}
+
+fn suppress(s: &mut Session, feature: &str, suppressed: bool) {
+    run(s, "timeline.suppress", json!({"feature": feature, "suppressed": suppressed}));
+}
+
+/// The design with what its knot edits keep of the sides and of the body's own directions taken
+/// out, as one saved before they were kept.
+fn saved_before(s: &Session) -> Session {
+    let mut design: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let mut taken = 0;
+    for f in design["features"].as_array_mut().unwrap() {
+        if let Some(on) = f.get_mut("made_on").and_then(Value::as_object_mut) {
+            assert!(on.remove("own").is_some() && on.remove("turned_over").is_some(), "{on:?}");
+            taken += 1;
+        }
+    }
+    assert!(taken > 0, "no knot edit in {design}");
+    Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap())
+}
+
+/// #42447's first sheet: a bicubic net whose u and v are about 12 degrees apart at each corner.
+/// Rebuilt to two spans each way it has 5 x 5 points, and a knot along the side to (103.7, 0, 0.1)
+/// makes that side 6. A Reverse Normal before the Rebuild, which makes the Rebuild swap u and v, is
+/// switched on after the knot was put in, or off: the knot stays along its side, picked at each of
+/// the four corners. In a design that kept neither the sides nor the body's own directions it is
+/// refused by name while they are swapped, never put in along the other side.
+#[test]
+fn a_saved_knot_at_an_acute_corner_stays_along_its_side() {
+    let points = json!([
+        [[0, 0, 0], [33.82295, 7.18929, 3.624], [67.64589, 14.37858, 0.2002], [101.46884, 21.56787, 1.228]],
+        [[34.57857, 0, 1.9414], [68.40152, 6.48711, 4.1227], [102.22446, 14.47811, 3.3782], [136.04741, 21.56787, 4.1256]],
+        [[69.15714, 0, 5.0117], [102.98009, 6.86431, 4.8208], [136.80304, 13.44452, 1.5503], [170.62598, 21.56787, 3.2393]],
+        [[103.73571, 0, 0.0902], [137.55866, 7.18929, 4.9856], [171.38161, 14.37858, 1.8997], [205.20455, 21.56787, 2.5589]]
+    ]);
+    let sides = [[103.73571, 0.0, 0.0902], [101.46884, 21.56787, 1.228]];
+    for corner in [[0, 0], [0, 3], [3, 0], [3, 3]] {
+        for made_turned in [false, true] {
+            let what = format!("at {corner:?}, made with it turned {made_turned}");
+            let mut s = Session::default();
+            run(&mut s, "surface.from_net", json!({"net": {"control_points": points, "degree": {"u": 3, "v": 3}}, "body_name": "Skin"}));
+            run(&mut s, "surface.reverse_normal", json!({"body": "Skin", "name": "Turn"}));
+            let mut rebuild = patch_spans([2, 2]);
+            rebuild["tolerance"] = json!(0.01);
+            run(&mut s, "surface.rebuild", rebuild);
+            suppress(&mut s, "Turn", !made_turned);
+            assert_eq!(points_along(&mut s, "Skin", sides), [5, 5], "{what}");
+            // the direction that runs along the first side, as the net reads now
+            let at = &points[corner[0]][corner[1]];
+            let mut insert = json!({"face": at, "direction": "u", "value": 0.342});
+            run(&mut s, "surface.insert_knot", insert.clone());
+            if points_along(&mut s, "Skin", sides) != [6, 5] {
+                run(&mut s, "edit.undo", json!({}));
+                insert["direction"] = json!("v");
+                run(&mut s, "surface.insert_knot", insert);
             }
-            None => {
-                let why = error.expect("refused");
-                assert!(why.contains("Insert Knot") && why.contains("(net_turned)"), "{why}");
+            assert_eq!(points_along(&mut s, "Skin", sides), [6, 5], "{what}");
+            let mut before = saved_before(&s);
+            for (kept, s) in [(true, &mut s), (false, &mut before)] {
+                for turned in [!made_turned, made_turned] {
+                    suppress(s, "Turn", !turned);
+                    let error = s.model.results.iter().find_map(|r| r.error.clone());
+                    let want = match error {
+                        None => [6, 5],
+                        Some(why) => {
+                            assert!(!kept && turned != made_turned && why.contains("(net_turned)"), "{what}, kept {kept}, turned {turned}: {why}");
+                            [5, 5]
+                        }
+                    };
+                    assert_eq!(points_along(s, "Skin", sides), want, "{what}, kept {kept}, turned {turned}");
+                }
             }
         }
     }
+}
+
+/// #42447's second case: the 30 x 30 patch with a Move and a Reverse Normal before its Rebuild,
+/// each on or off when the knot is put in and each switched after. The Move turns the body about
+/// its corner at the origin, by 60 and 90 degrees and upside down: about u, about v and about the
+/// line midway between them, which alone runs u and v as a swap does. An inserted knot along the
+/// side that starts to (30, 0, 0) makes it 6 points of 5; the rebuilt knot removed there makes it 4.
+/// It is that side always, never the other and never refused.
+#[test]
+fn a_saved_knot_follows_a_body_turned_and_reversed() {
+    let half = 0.75_f64.sqrt();
+    // the axis, the angle, and where (1, 0, 0) and (0, 1, 0) go
+    let turns = [
+        ([0, 0, 1], "60 deg", [[0.5, half, 0.0], [-half, 0.5, 0.0]]),
+        ([0, 0, 1], "90 deg", [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]]),
+        ([1, 0, 0], "180 deg", [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]),
+        ([0, 1, 0], "180 deg", [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+        ([1, 1, 0], "180 deg", [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]),
+        ([1, 1, 1], "120 deg", [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+    ];
+    let states = [[false, false], [true, false], [false, true], [true, true]];
+    for (axis, angle, moved) in turns {
+        for insert in [true, false] {
+            for made in states {
+                let what = format!("{angle} about {axis:?}, insert {insert}, made {made:?}");
+                let mut s = Session::default();
+                patch(&mut s);
+                run(&mut s, "solid.move", json!({"bodies": ["Skin"], "axis": axis, "angle": angle, "name": "Swing"}));
+                run(&mut s, "surface.reverse_normal", json!({"body": "Skin", "name": "Turn"}));
+                run(&mut s, "surface.rebuild", patch_spans([2, 2]));
+                let set = |s: &mut Session, [swing, turn]: [bool; 2]| {
+                    suppress(s, "Swing", !swing);
+                    suppress(s, "Turn", !turn);
+                    if swing { moved } else { [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] }
+                };
+                let sides = set(&mut s, made);
+                assert_eq!(points_along(&mut s, "Skin", sides), [5, 5], "{what}");
+                let edit = |s: &mut Session, along: &str| {
+                    if insert {
+                        run(s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": along, "value": 0.342}));
+                    } else {
+                        let knots = json!([{"direction": along, "value": 0.5}]);
+                        run(s, "surface.remove_knots", json!({"face": [0, 0, 0], "knots": knots, "tolerance": 1e-6}));
+                    }
+                };
+                let want = if insert { [6, 5] } else { [4, 5] };
+                edit(&mut s, "u");
+                if points_along(&mut s, "Skin", sides) != want {
+                    run(&mut s, "edit.undo", json!({}));
+                    edit(&mut s, "v");
+                }
+                assert_eq!(points_along(&mut s, "Skin", sides), want, "{what}");
+                for now in states {
+                    let sides = set(&mut s, now);
+                    for r in &s.model.results {
+                        assert!(r.error.is_none(), "{what}, now {now:?}: {:?}", r.error);
+                    }
+                    assert_eq!(points_along(&mut s, "Skin", sides), want, "{what}, now {now:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The second case in a design that kept neither the sides nor the body's own directions: with the
+/// body turned 60 degrees and reversed before the Rebuild, u turns to v the other way round and
+/// nothing kept says why, so the knot is refused by name, not put in along the other side. Without
+/// the Reverse Normal it follows the turned body.
+#[test]
+fn a_saved_knot_that_kept_no_side_is_refused_on_a_body_turned_and_reversed() {
+    let half = 0.75_f64.sqrt();
+    let mut s = Session::default();
+    patch(&mut s);
+    run(&mut s, "solid.move", json!({"bodies": ["Skin"], "axis": [0, 0, 1], "angle": "60 deg", "name": "Swing"}));
+    run(&mut s, "surface.reverse_normal", json!({"body": "Skin", "name": "Turn"}));
+    run(&mut s, "surface.rebuild", patch_spans([2, 2]));
+    suppress(&mut s, "Swing", true);
+    suppress(&mut s, "Turn", true);
+    let id = run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": "u", "value": 0.342}))["feature"].as_u64().unwrap();
+    let mut s = saved_before(&s);
+    suppress(&mut s, "Swing", false);
+    assert!(s.model.result(id).unwrap().error.is_none());
+    assert_eq!(points_along(&mut s, "Skin", [[0.5, half, 0.0], [-half, 0.5, 0.0]]), [6, 5]);
+    suppress(&mut s, "Turn", false);
+    let sides = [[0.5, half, 0.0], [-half, 0.5, 0.0]];
+    // refused, or kept should a Rebuild swap nothing any more
+    match s.model.result(id).unwrap().error.clone() {
+        Some(why) => {
+            assert!(why.contains("Insert Knot") && why.contains("(net_turned)"), "{why}");
+            assert_eq!(points_along(&mut s, "Skin", sides), [5, 5]);
+        }
+        None => assert_eq!(points_along(&mut s, "Skin", sides), [6, 5]),
+    }
+}
+
+/// A knot on the mirrored copy of the patch, mirrored in x = 0 after its Rebuild: the copy's side
+/// starts to (-30, 0, 0). With a Reverse Normal of the sheet it copies switched on before the
+/// Rebuild, or off, the knot stays along that side.
+#[test]
+fn a_saved_knot_on_a_mirrored_copy_stays_along_its_side() {
+    let sides = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    for made_turned in [false, true] {
+        let mut s = Session::default();
+        patch(&mut s);
+        run(&mut s, "surface.reverse_normal", json!({"body": "Skin", "name": "Turn"}));
+        run(&mut s, "surface.rebuild", patch_spans([2, 2]));
+        run(&mut s, "solid.mirror", json!({"bodies": ["Skin"], "plane": "YZ"}));
+        let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Skin").unwrap();
+        suppress(&mut s, "Turn", !made_turned);
+        let insert = |s: &mut Session, along: &str| {
+            run(s, "surface.insert_knot", json!({"body": copy, "face": [-30, 0, 0], "direction": along, "value": 0.342}));
+        };
+        insert(&mut s, "u");
+        if points_along(&mut s, &copy, sides) != [6, 5] {
+            run(&mut s, "edit.undo", json!({}));
+            insert(&mut s, "v");
+        }
+        for turned in [made_turned, !made_turned, made_turned] {
+            suppress(&mut s, "Turn", !turned);
+            for r in &s.model.results {
+                assert!(r.error.is_none(), "made {made_turned}, now {turned}: {:?}", r.error);
+            }
+            assert_eq!(points_along(&mut s, &copy, sides), [6, 5], "made {made_turned}, now {turned}");
+            assert_eq!(points_along(&mut s, "Skin", sides), [5, 5], "made {made_turned}, now {turned}");
+        }
+    }
+}
+
+/// A Reverse Normal before the Rebuild is switched on and the Rebuild's spans are traded in the
+/// same go, 2 x 1 to 1 x 2: the net reads as it did, and u and v were swapped. The rebuilt patch has
+/// a points along x and b along y; the knot along x makes them a + 1 and b, whichever net it is on.
+#[test]
+fn a_saved_knot_stays_along_its_side_when_u_and_v_are_swapped_and_their_spans_traded() {
+    let sides = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let mut s = Session::default();
+    patch(&mut s);
+    run(&mut s, "surface.reverse_normal", json!({"body": "Skin", "name": "Turn"}));
+    let rebuild = run(&mut s, "surface.rebuild", patch_spans([2, 1]))["feature"].clone();
+    suppress(&mut s, "Turn", true);
+    assert_eq!(points_along(&mut s, "Skin", sides), [5, 4]);
+    run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": "u", "value": 0.25, "name": "K"}));
+    assert_eq!(points_along(&mut s, "Skin", sides), [6, 4]);
+    for (turned, spans) in [(true, [1, 2]), (true, [2, 1]), (false, [1, 2]), (false, [2, 1])] {
+        suppress(&mut s, "Turn", !turned);
+        run(&mut s, "timeline.redefine", json!({"feature": rebuild, "command": "surface.rebuild", "params": patch_spans(spans)}));
+        suppress(&mut s, "K", true);
+        let [a, b] = points_along(&mut s, "Skin", sides);
+        assert_eq!(a + b, 9, "turned {turned}, {spans:?}");
+        suppress(&mut s, "K", false);
+        for r in &s.model.results {
+            assert!(r.error.is_none(), "turned {turned}, {spans:?}: {:?}", r.error);
+        }
+        assert_eq!(points_along(&mut s, "Skin", sides), [a + 1, b], "turned {turned}, {spans:?}");
+    }
+}
+
+/// The sheet itself drawn again. Its points turned 60 degrees about the origin, with a Reverse
+/// Normal before the Rebuild switched on: no Move says how it was turned, so the directions read as
+/// neither, and the sides say that u and v were swapped: the knot stays along the side that is now
+/// to (15, 26, 0). Its net's rows and columns traded: what was u is v by the design's own word and
+/// neither of the two is the other's successor, so the knot is refused by name.
+#[test]
+fn a_saved_knot_on_a_sheet_drawn_again_follows_its_side_or_is_refused() {
+    let half = 0.75_f64.sqrt();
+    let net = |at: &dyn Fn(f64, f64) -> [f64; 2]| {
+        let row = |i: u32| -> Vec<[f64; 3]> {
+            (0..4u32)
+                .map(|j| {
+                    let [x, y] = at(10.0 * f64::from(i), 10.0 * f64::from(j));
+                    [x, y, if (i, j) == (1, 2) { 5.0 } else { 0.0 }]
+                })
+                .collect()
+        };
+        json!({"net": {"control_points": (0..4).map(row).collect::<Vec<_>>(), "degree": {"u": 3, "v": 3}}, "body_name": "Skin"})
+    };
+    let mut s = Session::default();
+    let sheet = run(&mut s, "surface.from_net", net(&|x, y| [x, y]))["feature"].clone();
+    run(&mut s, "surface.reverse_normal", json!({"body": "Skin", "name": "Turn"}));
+    run(&mut s, "surface.rebuild", patch_spans([2, 2]));
+    suppress(&mut s, "Turn", true);
+    let id = run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": "u", "value": 0.342}))["feature"].as_u64().unwrap();
+    let redraw = |s: &mut Session, params: Value| {
+        run(s, "timeline.redefine", json!({"feature": sheet, "command": "surface.from_net", "params": params}));
+    };
+    redraw(&mut s, net(&|x, y| [0.5 * x - half * y, half * x + 0.5 * y]));
+    for turned in [false, true] {
+        suppress(&mut s, "Turn", !turned);
+        let error = s.model.result(id).unwrap().error.clone();
+        assert!(error.is_none(), "turned {turned}: {error:?}");
+        assert_eq!(points_along(&mut s, "Skin", [[0.5, half, 0.0], [-half, 0.5, 0.0]]), [6, 5], "turned {turned}");
+    }
+    suppress(&mut s, "Turn", true);
+    redraw(&mut s, net(&|x, y| [y, x]));
+    let why = s.model.result(id).unwrap().error.clone().expect("refused");
+    assert!(why.contains("Insert Knot") && why.contains("(net_turned)"), "{why}");
 }
 
 /// A net that is the same both ways does not say that its u and v were swapped. `Skin` as a loft

@@ -397,14 +397,17 @@ fn add_knot_edit(s: &mut Session, cmd: &str, p: &Value, model_name: String, mut 
         FeatureKind::SurfaceRemoveKnots { face, tolerance, .. } => (face.0, Some(tolerance.clone())),
         _ => return Err(bad(cmd, "the knot edit was not made")),
     };
-    let mb = s.model.state().body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
+    let before = s.model.state();
+    let mb = before.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
     let fi = solidcraft_doc::appearance::one_face_at(&mb, face)
         .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, face, &held)))?;
     // A face with no net of its own is refused by the feature, in the kernel's words.
     if let Ok(net) = crate::kernel::nets::face_net(&mb.body, fi, usize::MAX) {
         match &mut kind {
-            FeatureKind::SurfaceInsertKnot { made_on, .. } => *made_on = NetMadeOn::of(&mb, fi, face, &net),
-            FeatureKind::SurfaceRemoveKnots { knots, made_on, .. } if !knots.is_empty() => *made_on = Some(NetMadeOn::of(&mb, fi, face, &net)),
+            FeatureKind::SurfaceInsertKnot { made_on, .. } => *made_on = NetMadeOn::of(&s.doc, &before, &mb, fi, face, &net),
+            FeatureKind::SurfaceRemoveKnots { knots, made_on, .. } if !knots.is_empty() => {
+                *made_on = Some(NetMadeOn::of(&s.doc, &before, &mb, fi, face, &net))
+            }
             _ => {}
         }
     }

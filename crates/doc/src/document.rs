@@ -5504,7 +5504,8 @@ pub struct EditFaceBase {
 /// it, under the same names, its knots, and which way u and v ran at the point picked. A later
 /// evaluation tells from it whether the face it finds has the same u and v, them swapped, or a net
 /// on which that can't be told (`eval_net_edit::net_runs`): neither the sense nor the net says it
-/// alone, since Reverse Normal turns the one and a Rebuild can make the other look swapped.
+/// alone, since Reverse Normal turns the one and a Rebuild can make the other look swapped, so the
+/// Reverse Normals are kept too, and the directions as they were before the body was moved.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NetMadeOn {
     pub degree: NetCounts,
@@ -5516,11 +5517,28 @@ pub struct NetMadeOn {
     /// frame: a vector each. `None` where they were not read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs: Option<NetDirections>,
+    /// The same, with that point, before the Moves of the body ([`crate::ModelBody::support_frame`]):
+    /// where a Move upstream changes, these read as they did. `None` where they were not read, and
+    /// in a design saved before they were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<OwnDirections>,
+    /// Whether the Reverse Normals before the edit had turned the face over: an odd number of them.
+    /// `None` where that can't be told (a face of several bodies' making), and as `own`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turned_over: Option<bool>,
 }
 
 /// The directions u and v of a face run in, at a point of it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetDirections {
+    pub u: Vec3,
+    pub v: Vec3,
+}
+
+/// The directions u and v of a face run in at the point `at` of it, as the body was before its Moves.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OwnDirections {
+    pub at: Vec3,
     pub u: Vec3,
     pub v: Vec3,
 }

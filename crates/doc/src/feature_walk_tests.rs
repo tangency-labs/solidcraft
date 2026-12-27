@@ -431,7 +431,8 @@ fn an_edit_faces_displacements_turn_with_its_frame() {
 #[test]
 fn a_knot_edits_directions_turn_with_its_frame() {
     let made_on = serde_json::json!({"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "same_sense": true,
-        "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]}, "runs": {"u": [2.0, 0.0, 0.0], "v": [0.0, 0.0, 3.0]}});
+        "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]}, "runs": {"u": [2.0, 0.0, 0.0], "v": [0.0, 0.0, 3.0]},
+        "own": {"at": [1.0, 2.0, 3.0], "u": [2.0, 0.0, 0.0], "v": [0.0, 0.0, 3.0]}, "turned_over": true});
     let insert = serde_json::json!({"type": "surface_insert_knot", "body": "B", "face": [1.0, 2.0, 3.0], "direction": "u", "value": 0.5,
         "made_on": made_on.clone()});
     let remove = serde_json::json!({"type": "surface_remove_knots", "body": "B", "face": [1.0, 2.0, 3.0],
@@ -443,8 +444,11 @@ fn a_knot_edits_directions_turn_with_its_frame() {
         kind.transform_geometry(&quarter);
         let saved = serde_json::to_value(&kind).unwrap();
         let read = |v: &serde_json::Value| v.as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect::<Vec<_>>();
-        assert_eq!(read(&saved["made_on"]["runs"]["u"]), [0.0, 2.0, 0.0], "{saved}");
-        assert_eq!(read(&saved["made_on"]["runs"]["v"]), [0.0, 0.0, 3.0], "{saved}");
+        for runs in ["runs", "own"] {
+            assert_eq!(read(&saved["made_on"][runs]["u"]), [0.0, 2.0, 0.0], "{saved}");
+            assert_eq!(read(&saved["made_on"][runs]["v"]), [0.0, 0.0, 3.0], "{saved}");
+        }
+        assert_eq!(read(&saved["made_on"]["own"]["at"]), [3.0, 7.0, 10.0], "{saved}");
         assert_eq!(read(&saved["face"]), [3.0, 7.0, 10.0], "{saved}");
     }
 }
