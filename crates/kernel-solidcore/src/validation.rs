@@ -467,6 +467,15 @@ pub(crate) fn refuses(checks: impl ExactSizeIterator<Item = solidcraft_smlib::Re
     format!("SMLib's check refuses the result{whose}")
 }
 
+/// SMLib's test of a surface with a row of its control net in one point away from its ends.
+const POLE_TEST: &str = "SmBSplineSurface::Test #2 Bad Internal Pole";
+
+/// Whether `err` is a step's refusal because its result, not an operand, has a surface with a pole
+/// inside ([`POLE_TEST`]).
+pub(crate) fn left_a_pole(err: &KernelError) -> bool {
+    is_result_only_check_refusal(err) && err.failed_words().is_some_and(|msg| msg.contains(POLE_TEST))
+}
+
 /// SMLib's test of a surface whose control net doubles back on itself.
 const FOLD_TEST: &str = "SmBSplineSurface::Test #5 Bad NonMonotonic CPts";
 

@@ -1703,3 +1703,118 @@ fn bad_edge_cuts_are_refused() {
     );
     assert_eq!(b.to_record().unwrap().0, r, "the operand stands");
 }
+
+/// The area of the disc of radius `r` about the origin inside `x0..x1` by `y0..y1`, whose
+/// corners all lie outside the disc: the disc less the segments past the four sides.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn disc_in(r: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
+    let segment = |d: f64| {
+        if d >= r {
+            return 0.0;
+        }
+        // half the angle the segment spans, from its height
+        let half = 2.0 * det::asin(((r - d) / (2.0 * r)).sqrt());
+        r * r * (half - 0.5 * det::sin(2.0 * half))
+    };
+    PI * r * r - [-x0, x1, -y0, y1].map(segment).iter().sum::<f64>()
+}
+
+/// The sheet `x0..x1` by `y0..y1` at z = 0, and a band of the ball of radius `r` about the
+/// origin, 60 degrees up and down from its equator, all the way round.
+fn sheet_and_ball(r: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> (Body, Body) {
+    let flat = polygon(&[[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]]);
+    let arc = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: -PI / 3.0,
+        end: PI / 3.0,
+    };
+    let ball = solidcore_ops::sweep::revolve(&[arc], [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, false);
+    (planar_faces(&flat).unwrap(), ball.unwrap())
+}
+
+/// #39190. Trims the sheet from `-r - near` to `r - near` by `-below` to `above` with a ball of
+/// radius `r` about the origin: the disc kept, and the corners kept, have their closed-form
+/// areas, to what the sheet's tolerance allows along the cut (2e-5 times the circle's length).
+fn assert_ball_cuts_disc(r: f64, near: f64, below: f64, above: f64) {
+    let (x0, x1) = (-r - near, r - near);
+    let (flat, ball) = sheet_and_ball(r, x0, x1, -below, above);
+    let disc = disc_in(r, x0, x1, -below, above);
+    let corners = 2.0 * r * (below + above) - disc;
+    let slack = 2e-5 * 2.0 * PI * r;
+    let ends = [
+        [-r, -below, 0.0],
+        [r, -below, 0.0],
+        [-r, above, 0.0],
+        [r, above, 0.0],
+    ];
+    for (keep, want) in [(&[[0.0; 3]][..], disc), (&ends[..], corners)] {
+        let got = area(&trim_sheet(&flat, &ball, keep).unwrap());
+        assert!((got - want).abs() < slack, "{r} {near:e}: {got} vs {want}");
+    }
+}
+
+/// #39190. A ball as wide as the sheet, a hair off centre: it crosses one long edge at two
+/// points close together, and stops a hair short of the other. An arc that ended at one of the
+/// two crossings on the sheet and between them on the ball was matched with none of the ball's
+/// edges, and the sheet's corners past it stayed on.
+#[test]
+fn a_ball_that_just_crosses_a_sheets_edge_cuts_off_its_corners() {
+    for (r, below, above) in [
+        (2.079210297087786, 2.852988611515242, 3.341566304146305),
+        (0.3, 0.4, 0.5),
+        (12.0, 15.0, 14.0),
+    ] {
+        for gap in [1e-7, 6e-7, 2.374e-6, 4e-6, 1.5e-5, 3e-5] {
+            assert_ball_cuts_disc(r, gap, below, above);
+            assert_ball_cuts_disc(r, -gap, below, above);
+        }
+    }
+}
+
+/// #39190. The same with the ball far off the sheet's middle, or cutting an end of it too.
+#[test]
+fn a_ball_that_just_crosses_a_long_sheets_edge_cuts_off_its_corners() {
+    for (r, near, below, above) in [
+        (
+            43.91720149764717,
+            1.2251084827823e-9,
+            104.68062012813489,
+            78.6727322724691,
+        ),
+        (
+            2.8642895055597175,
+            1.0396825726228938e-7,
+            3.759622241925009,
+            7.105754052727888,
+        ),
+        (
+            0.8983281714686311,
+            3.834433000307106e-9,
+            2.198051336562812,
+            0.9090938532973878,
+        ),
+        (
+            0.6488039418596596,
+            3.981352225864873e-6,
+            1.39473158793152,
+            0.6350670964374321,
+        ),
+        (
+            0.8084152075181851,
+            -3.3266577286227953e-9,
+            1.0547838122365807,
+            0.9683230900201765,
+        ),
+        (
+            0.7208746084810422,
+            8.850914461554308e-6,
+            1.0332924508090537,
+            0.7392895467038938,
+        ),
+    ] {
+        assert_ball_cuts_disc(r, near, below, above);
+    }
+}
