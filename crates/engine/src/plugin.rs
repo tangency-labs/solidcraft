@@ -1333,7 +1333,7 @@ impl PluginHost for SolidCraftHost {
         // trying one design after another mostly changes the last features only.
         let before = self.evaluation.take();
         let opened = solidcraft_io::vfs::scoped(Some(Default::default()), || match &before {
-            Some((before, _)) => Session::opened_sharing_cache(doc, validation, &before.model),
+            Some((before, _)) => Session::opened_sharing_cache(doc, validation, &before.model).located_with(None, None),
             None => Session::opened_at_validating(doc, None, None, validation),
         });
         self.evaluation = Some((Box::new(opened), true));
