@@ -621,7 +621,8 @@ fn planes_line(
         let (d, g) = ((p - at).dot(n), (q - at).dot(m));
         let by = n * ((d - cos * g) / square) + m * ((g - cos * d) / square);
         // (also where the planes are one, and nothing here is finite)
-        if !(by.length() <= b.vertex(v)?.tolerance) {
+        let off = by.length();
+        if off.is_nan() || off > b.vertex(v)?.tolerance {
             return Ok(None);
         }
         *on = at + by;
