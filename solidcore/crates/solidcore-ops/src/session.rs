@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, Grazes,
-    HookTurns, KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, GapClosing,
+    Grazes, HookTurns, KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings,
     UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -185,16 +185,17 @@ pub fn set_thread_fixes<'a>(
 }
 
 /// Runs `f` with this thread's calls on exactly the fixes `fixes` ([`set_thread_fixes`] for a
-/// scope), putting back the thread's own setting after it, also when `f` panics: for a thread
-/// that work inside a call starts, whose calls run with that call's fixes.
-pub(crate) fn with_thread_fixes<R>(fixes: UpstreamFixes, f: impl FnOnce() -> R) -> R {
+/// scope; `None`: the process's, whatever this thread named), putting back the thread's own
+/// setting after it, also when `f` panics: for a thread that work inside a call starts, whose
+/// calls run with that call's fixes.
+pub(crate) fn with_thread_fixes<R>(fixes: Option<UpstreamFixes>, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<UpstreamFixes>);
     impl Drop for Restore {
         fn drop(&mut self) {
             THREAD_FIXES.with(|f| f.set(self.0));
         }
     }
-    let _restore = Restore(THREAD_FIXES.with(|f| f.replace(Some(fixes))));
+    let _restore = Restore(THREAD_FIXES.with(|f| f.replace(fixes)));
     f()
 }
 
@@ -211,6 +212,62 @@ pub fn certifying<R>(on: bool, f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(CERTIFY.with(|c| c.replace(on)));
     f()
+}
+
+/// The settings this thread's calls run with (their stop, fuel, fixes and "Certify geometry"),
+/// for work a heal's caller runs on another thread beside it ([`crate::heal::Join`]): there its
+/// calls run [`ThreadSettings::within`] them, as they would have here.
+pub(crate) struct ThreadSettings {
+    stop: Option<CancelToken>,
+    fuel: crate::fuel::Fuel,
+    fixes: Option<UpstreamFixes>,
+    certify: bool,
+}
+
+impl ThreadSettings {
+    /// This thread's.
+    pub(crate) fn here() -> Self {
+        Self {
+            stop: crate::cancel::current(),
+            fuel: crate::fuel::current(),
+            fixes: THREAD_FIXES.with(Cell::get),
+            certify: certifies(),
+        }
+    }
+
+    /// Whether a poll of the stop is counted or observed: work polled on two threads at once
+    /// would count its polls in another order, so it stays on one.
+    pub(crate) fn counts_polls(&self) -> bool {
+        self.stop.as_ref().is_some_and(CancelToken::counts_polls)
+    }
+
+    /// `f`, its calls run with these settings, stopped also by `also`.
+    pub(crate) fn within_also<R>(&self, also: &CancelToken, f: impl FnOnce() -> R) -> R {
+        let stop = match &self.stop {
+            Some(stop) => also.either(stop),
+            None => also.clone(),
+        };
+        Self {
+            stop: Some(stop),
+            fuel: self.fuel,
+            fixes: self.fixes,
+            certify: self.certify,
+        }
+        .within(f)
+    }
+
+    /// `f`, its calls run with these settings.
+    pub(crate) fn within<R>(&self, f: impl FnOnce() -> R) -> R {
+        let run = || {
+            crate::fuel::within(self.fuel, || {
+                certifying(self.certify, || with_thread_fixes(self.fixes, f))
+            })
+        };
+        match &self.stop {
+            Some(token) => crate::cancel::within(token, run),
+            None => run(),
+        }
+    }
 }
 
 /// Runs `f` with this thread's calls only trying whether a size builds (solidcore's
@@ -277,7 +334,7 @@ pub fn second_try() -> bool {
 /// on its loose edge ([`settling_splits`], tangency-labs/solidcraft#36678): inside every later try
 /// they made a refusal of a ball's cut six times as long. Puts the thread's own state back after
 /// it, also when `f` panics.
-fn trying_again<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn trying_again<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -286,6 +343,12 @@ fn trying_again<R>(f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(TRYING_AGAIN.with(|c| c.replace(true)));
     f()
+}
+
+/// Whether this thread is in a later try of an operation: one of [`trying_again`], or the second
+/// of [`settling_grazes`].
+pub(crate) fn later_try() -> bool {
+    TRYING_AGAIN.with(Cell::get) || grazes().are_shared()
 }
 
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
@@ -447,6 +510,34 @@ fn settled<T>(
     }
     let others = readings.others().map(by).collect();
     settling(first, others, attempt, stands)
+}
+
+/// Runs `attempt` with this thread's readings, and once more where its answer does not stand
+/// (`stands`) and a short line that leaves an edge was taken as running along it: then with every
+/// such line crossing its edge ([`ContactReadings::crossing_short_lines`],
+/// tangency-labs/solidcraft#29806). Two boxes whose edges cross just past the tolerance may need
+/// it. The second answer is returned only where it stands, and else the first, with its failure's
+/// words and code for [`take_failure_detail`] and [`take_failure_code`]. It may be the attempt of
+/// [`settling_contacts`]: each reading of the contacts is then tried both ways.
+///
+/// `stands` is asked only where there was such a line. It is to be `true` for stopped work, which
+/// is then passed on and not tried again.
+pub fn settling_short_lines<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let readings = CONTACTS.with(|c| c.borrow().clone());
+    // (an operation before this one may have noted into the same record)
+    readings.forget_short_lines();
+    let first = reading_contacts(readings.clone(), &mut attempt);
+    if !readings.had_short_line() || readings.crosses_short_lines() || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let second = reading_contacts(readings.crossing_short_lines(), &mut attempt);
+    if stands(&second) {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
 }
 
 /// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew
@@ -689,6 +780,43 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
     first
 }
 
+/// `attempt`, an operation that makes one shell, with the narrow gaps in its offset faces' loops
+/// left open ([`solidcore::kernel::NarrowGaps`], tangency-labs/solidcraft#37182). Where its answer
+/// does not stand (`stands`) and the kernel refused a shell at such a gap, it is made once more with
+/// them closed. Which answer is returned, and what `stands` is to be, are as for [`settling_by`].
+///
+/// Without it a refused shell closes them at once, before any other way `attempt` has to make it:
+/// a whole offset more for each.
+pub fn settling_narrow_gaps<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    struct Restore(GapClosing, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GAPS.with(|g| g.set((self.0, self.1)));
+        }
+    }
+    let mut closing = |how| {
+        let (held, met) = GAPS.with(|g| g.replace((how, false)));
+        let _restore = Restore(held, met);
+        let answer = attempt();
+        (answer, GAPS.with(Cell::get).1)
+    };
+    let (first, met) = closing(GapClosing::Never);
+    if !met {
+        return first;
+    }
+    settling_by(first, || closing(GapClosing::First).0, stands)
+}
+
+/// When this thread's shells close the narrow gaps in their loops ([`settling_narrow_gaps`]).
+pub(crate) fn gap_closing() -> GapClosing {
+    GAPS.with(Cell::get).0
+}
+
+/// Notes that a shell of this thread was refused with its narrow gaps left open.
+pub(crate) fn note_narrow_gaps() {
+    GAPS.with(|g| g.set((g.get().0, true)));
+}
+
 /// `first`, an operation's answer, or where it does not stand (`stands`) the answer of `second`,
 /// the same operation made another way, where that one does. Where neither stands it is `first`,
 /// with its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
@@ -803,8 +931,13 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// face, and two bodies' walls can run a hair apart.
 /// In a later try of the operation ([`trying_again`]) that is not tried again.
 ///
-/// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so or a
-/// vertex was moved so.
+/// Last, an answer that does not stand is tried with a flat face and a cylinder's face apart where
+/// they were taken as coincident and only stay together along a strip
+/// ([`ContactReadings::along_all_over`], tangency-labs/solidcraft#41541): a box's side can stop a
+/// hair inside a bore. Not in a later try either.
+///
+/// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
+/// vertex was moved so or two faces were taken so.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -825,6 +958,7 @@ pub fn settling_splits_held<T>(
 ) -> T {
     let split = Cell::new(false);
     let left_edge = Cell::new(false);
+    let in_part = Cell::new(false);
     let first = settling_contacts_held(
         || {
             let answer = attempt();
@@ -832,13 +966,14 @@ pub fn settling_splits_held<T>(
                 let readings = c.borrow();
                 split.set(split.get() || readings.split_at_tolerance());
                 left_edge.set(left_edge.get() || readings.left_a_loose_edge());
+                in_part.set(in_part.get() || readings.along_in_part());
             });
             answer
         },
         &stands,
         &refuted,
     );
-    if !split.get() && !left_edge.get() {
+    if !split.get() && !left_edge.get() && !in_part.get() {
         return first;
     }
     // (asked of the answer given, which is not always the last one made)
@@ -870,6 +1005,12 @@ pub fn settling_splits_held<T>(
         let (on_edge, stands) = again(ContactReadings::on_loose_edges);
         if stands {
             return on_edge;
+        }
+    }
+    if in_part.get() && !stood && !TRYING_AGAIN.with(Cell::get) {
+        let (apart, stands) = again(ContactReadings::along_all_over);
+        if stands {
+            return apart;
         }
     }
     DETAIL.with(|d| d.replace(words));
@@ -1016,7 +1157,7 @@ where
         }
     };
     let as_caller = || {
-        with_thread_fixes(fixes, || {
+        with_thread_fixes(Some(fixes), || {
             certifying(certify, || {
                 reading_contacts(contacts.clone(), || {
                     holding_grazes(grazes.clone(), || {
@@ -1305,6 +1446,9 @@ thread_local! {
     static TRYING_AGAIN: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
+    /// When this thread's shells close their narrow gaps, and whether one was refused with them
+    /// left open ([`settling_narrow_gaps`]).
+    static GAPS: Cell<(GapClosing, bool)> = const { Cell::new((GapClosing::AfterRefusal, false)) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());

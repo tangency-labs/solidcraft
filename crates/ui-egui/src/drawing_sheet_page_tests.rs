@@ -1967,6 +1967,41 @@ fn a_view_waiting_for_its_first_lines_says_projecting() {
     assert_eq!(h.app.session.evaluation_count(), evaluations, "placing and drawing the views evaluates the model no further");
 }
 
+/// #41094: a deferred drawing with no lines (as after opening its file) works on none, so its views
+/// say Needs update where they stand, not Projecting…, until the drawing is updated.
+#[test]
+fn a_deferred_drawing_without_lines_says_it_needs_an_update() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    h.app.run("drawing.create", json!({"standard_views": true})).unwrap();
+    h.app.run("drawing.set", json!({"updates": "deferred"})).unwrap();
+    settle(&mut h);
+    let texts = |h: &mut Harness| {
+        h.frame();
+        let mut texts = Vec::new();
+        for shape in &h.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                texts.push(text.galley.text().to_owned());
+            }
+        }
+        texts
+    };
+    let said = |texts: &[String], word: &str| texts.iter().filter(|t| t.contains(word)).count();
+    let shown = page(&mut h);
+    assert_eq!((shown["waiting_views"].as_array().map(Vec::len), &shown["waiting_for_update"]), (Some(4), &json!(true)), "{shown}");
+    let words = texts(&mut h);
+    assert_eq!((said(&words, "Needs update"), said(&words, "Projecting")), (4, 0), "{words:?}");
+
+    h.app.run("drawing.update", json!({})).unwrap();
+    settle(&mut h);
+    let shown = page(&mut h);
+    assert_eq!((&shown["waiting_views"], &shown["waiting_for_update"]), (&json!([]), &json!(false)), "{shown}");
+    let words = texts(&mut h);
+    assert_eq!((said(&words, "Needs update"), said(&words, "Projecting")), (0, 0), "{words:?}");
+}
+
 #[test]
 fn dimension_tool_places_text_below_the_paper() {
     let (mut h, front) = plate_sheet();
@@ -12055,6 +12090,40 @@ fn center_mark_tool_marks_a_hole_seen_beyond_a_sections_cut() {
     assert_eq!(marks.len(), 1, "one mark: {:?}", status(&h));
     let holes = [1.0, -1.0].map(|y| bush_round_edge(&h, part, [on_circle, y * on_circle, 8.0], 4.5));
     assert!(holes.contains(&marks[0].edge), "it marks the hole's rim: {:?}", marks[0].edge);
+}
+
+/// On a section of the cut face alone, turned into the front view or beside it, Center Mark marks the bolt
+/// hole whose circle is clicked. The cut runs halfway up the flange, so the circle is the hole's wall and
+/// neither of its rims: the mark names a rim of that hole, and is drawn about the circle clicked.
+#[test]
+fn center_mark_tool_marks_a_hole_in_a_cut_face_shown_alone() {
+    use solidcraft_engine::{doc::ids, drawing_scene, geom::Vec2Geom};
+    let on_circle = 22.5 * std::f64::consts::FRAC_1_SQRT_2;
+    // The line z = 4 of the front view is at y = 64 on paper.
+    for (only, centre) in [("revolved", Vec2::new(100.0, 64.0)), ("removed", Vec2::new(190.0, 150.0))] {
+        let (mut h, part) = sectioned_bush_sheet();
+        let d = h.app.session.drawing("drawing.inspect").unwrap();
+        let front = d.views.iter().find(|v| d.view_centre(v.id).unwrap() == Vec2::new(100.0, 80.0)).map(|v| ids::encode(v.id));
+        let mut p = json!({"parent": front, "line": {"kind": "full", "points": [[-40, 4], [40, 4]], "arrows": "right"}, "cut_only": only});
+        if only == "removed" {
+            p["place"] = json!({"at": [centre.x, centre.y]});
+        }
+        let view = h.app.run("drawing.view.section", p).unwrap()["view"].clone();
+        settle(&mut h);
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+        h.frames(4);
+        let hole = centre + Vec2::new(on_circle, on_circle);
+        click_paper(&mut h, (hole.x + 4.5) as f32, hole.y as f32);
+        let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
+        assert_eq!(d.centre_marks.len(), 1, "{only}: one mark: {:?}", status(&h));
+        let mark = &d.centre_marks[0];
+        assert_eq!(json!(ids::encode(mark.view)), view, "{only}: on the section");
+        let rims = [1.0, -1.0].map(|y| [0.0, 8.0].map(|z| bush_round_edge(&h, part, [on_circle, y * on_circle, z], 4.5)));
+        assert!(rims.concat().contains(&mark.edge), "{only}: it names the hole's rim: {:?}", mark.edge);
+        let objects = drawing_scene::build(&h.app.session, &d, d.sheets[0].id).unwrap().objects;
+        let drawn = objects.iter().find(|o| o.kind == ObjectKind::CentreMark && o.object == mark.id).unwrap().bounds_mm;
+        assert!(drawn.center().dist(hole) < 1e-6, "{only}: about {hole:?}: {drawn:?}");
+    }
 }
 
 /// On a section through the axis, the Balloon tool passes over a bore wall (the bore's outline, not
