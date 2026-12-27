@@ -420,8 +420,26 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // which may build the shell without them; it says so, or the evaluation could keep its refusal
     // as final. That holds with no certified run behind it too: a preview would show, and offer to
     // later picks, a body OK does not make.
-    let attempt = |t: f64| {
-        let first = by(t, ShellRules::Usual);
+    // Before that, one that left a hair of an offset closing to a point, and is refused for the pole
+    // the hair makes there, is made once more with it carried on (#40953): once, and not for the
+    // thinner walls a refusal tries, or the tries would multiply. After another refusal the hair is
+    // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
+    // certified run too.
+    let attempt = |t: f64, further: bool| {
+        let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
+        let mut first = by(t, ShellRules::Usual);
+        let pole = first.as_ref().err().is_some_and(|refusal| crate::validation::left_a_pole(&refusal.0));
+        if further && pole && solidcore_ops::offset::shells_leaving_a_closing_hair() != left {
+            if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+                crate::rigor::worded_by_rigor();
+                return first;
+            }
+            let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+            first = solidcore_ops::session::settling_by(first, || once(t, ShellRules::ClosingHairs), stands).map_err(|refusal| {
+                let (error, failure) = *refusal;
+                Box::new((crate::failure::remember(error, code), failure))
+            });
+        }
         let refused = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(rules_may_cure));
         if !refused || stands(&first) || !tagged.curved_wall_at_four_face_corner().unwrap_or(false) {
             return first;
@@ -436,7 +454,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
-    let ((r, h), walls) = match attempt(thickness) {
+    let ((r, h), walls) = match attempt(thickness, true) {
         Ok(done) => done,
         Err(refusal) => {
             let (first, failure) = *refusal;
@@ -465,13 +483,13 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    gap_refusal(thickness, &f, first, |t| attempt(t).is_ok())
+                    gap_refusal(thickness, &f, first, |t| attempt(t, false).is_ok())
                 }
                 Some(f) if shell_may_be_thinner(&f) => {
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    thinner_shell_hint(thickness, &f, first, |t| attempt(t).is_ok())
+                    thinner_shell_hint(thickness, &f, first, |t| attempt(t, false).is_ok())
                 }
                 _ => first,
             };
@@ -716,6 +734,27 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     b.require_brep(NAME)?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
+    offset_picked(b, (&sb, order), picked, at, distance)
+}
+
+/// [`offset_faces`] of the faces given by their numbers in `b`'s face order, where a point could
+/// name another face that lies there too (#41893). `None` where that order is not known.
+pub(crate) fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<(Body, Vec<usize>)>> {
+    const NAME: &str = "offset faces";
+    if let Some(&face) = faces.iter().find(|&&f| f >= b.face_count()) {
+        return Err(KernelError::Invalid(format!("{NAME}: no face {face}")));
+    }
+    let (sb, order) = smlib_operand_ordered(b)?;
+    let Some(numbers) = order.as_ref() else { return Ok(None) };
+    let input = crate::offset::with_same_surface(b, faces);
+    let smlib = in_smlib_order(NAME, &input, numbers)?;
+    offset_picked(b, (&sb, order), PickedFaces { input, smlib }, &[], distance).map(Some)
+}
+
+/// The faces `picked` of `b` moved by `distance`. `sb` is the SMLib form `b` keeps, with its
+/// numbering, and `at` the points that picked the faces, where points did.
+fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFaces, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
+    const NAME: &str = "offset faces";
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     // (only a body the boolean made of touching solids taken a few at a time is asked for the face meant)
     let apart = solidcore_ops::boolean::kept_so_far();
@@ -733,7 +772,7 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
             return Ok((moved, picked.input));
         }
     };
-    let (r, h) = finish_run(NAME, b, &sb, order, r)?;
+    let (r, h) = finish_run(NAME, b, sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         one_meant(&settled)?;
@@ -797,7 +836,6 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
 /// [`crate::thicken`] through SMLib: the sheet `b` grown by `thickness` along its faces'
 /// normals, or half each way when `symmetric`. Open sheets grow side walls along their rim;
 /// closed single-shell sheets become hollow two-shell solids.
-/// A result in which one sheet's wall is inside out is refused ([`refuse_walls_inside_out`]).
 pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     if !(thickness.is_finite() && thickness.abs() > 1e-9) {
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
@@ -821,84 +859,10 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
-    if let Some(h) = &h {
-        refuse_walls_inside_out(&r, b, h, (!symmetric).then_some(thickness))?;
-    }
     // Half each way, both skins lie `step` from the sheet and come out as offsets of the same
     // face, so neither has a name of its own (#16784): the one behind keeps the face's.
     let h = if symmetric { h.map(|h| behind_keeps_source(&r, b, h, step)) } else { h };
     Ok(r.with_checked_history(h, &record::counts(&[b])))
-}
-
-/// Refuses `result`, the thickened surface `b`, where one sheet's wall is inside out. `h` is its
-/// history with the moved skins marked ([`with_offsets`]), `one_way` the signed thickness of a wall
-/// that grows to one side only.
-///
-/// SMLib agrees the sides of faces across the edges they share, so one sheet's wall is turned as a
-/// whole. Two sheets of `b` share no edge: they can face different ways, and where a seam between
-/// them is open by less than SMLib merges, their walls stand on opposite sides of it and are sewn
-/// into one shell that crosses itself there. That shell is closed and passes the check, but one
-/// wall in it is inside out and is taken away from the other's volume (#39232).
-fn refuse_walls_inside_out(result: &Body, b: &Body, h: &History, one_way: Option<f64>) -> Result<()> {
-    let sheet_of = crate::surfaces::sheets_of(b.record());
-    if sheet_of.iter().all(|s| Some(s) == sheet_of.first()) {
-        return Ok(());
-    }
-    let turned: BTreeSet<usize> = match skins_facing_in(result, b, h, one_way) {
-        Ok(faces) => faces.iter().filter_map(|&f| sheet_of.get(f).copied()).collect(),
-        Err(e) if crate::smlib_boolean::stopped(&e) => return Err(e),
-        // A skin that can't be measured says nothing against the wall.
-        Err(_) => return Ok(()),
-    };
-    if turned.is_empty() { Ok(()) } else { Err(crate::surfaces::refused_at_an_open_seam(b, &sheet_of, &turned)?) }
-}
-
-/// The faces of `b` whose moved skin in `result` faces its source face, where the outside of a wall
-/// faces away from it. A wall `one_way` thick stands on one side of its face, by the sign: where the
-/// skin's point lies nearer the back of another turn of the face (a spiral whose turns are closer
-/// than two walls), it is not over the point found there and says nothing.
-fn skins_facing_in(result: &Body, b: &Body, h: &History, one_way: Option<f64>) -> Result<Vec<usize>> {
-    let bounds = b.exact_bounds()?;
-    let Some(centre) = solidcore_ops::measure::point_bounds_center([bounds.min, bounds.max].map(|p| [p.x, p.y, p.z])) else {
-        return Ok(Vec::new());
-    };
-    let skins = h.faces.iter().enumerate().filter_map(|(i, f)| match f.origins[..] {
-        [FaceOrigin::Offset { operand: 0, face }] => Some((i, face)),
-        _ => None,
-    });
-    // From a point of the source face to the skin's nearest, and back to the source face's nearest
-    // to that: the two then lie across the wall from each other, also where a skin is trimmed short
-    // of the first point's own.
-    let (skins, asked): (Vec<(usize, usize)>, Vec<(usize, [f64; 3])>) = skins.map(|(i, face)| ((i, face), (face, centre))).unzip();
-    let starts = b.closest_on_faces(&asked)?;
-    let (skins, asked): (Vec<(usize, usize)>, Vec<(usize, [f64; 3])>) =
-        skins.into_iter().zip(starts).filter_map(|((i, face), c)| Some(((i, face), (i, c?.to)))).unzip();
-    let ends = result.closest_on_faces(&asked)?;
-    let (skins, asked): (Vec<(usize, usize)>, Vec<(usize, [f64; 3])>) =
-        skins.into_iter().zip(ends).filter_map(|((i, face), c)| Some(((i, face), (face, c?.to)))).unzip();
-    let feet = b.closest_on_faces(&asked)?;
-    let mut facing_in = Vec::new();
-    // How far `end` lies from `foot` along the normal of `body`'s face at `at`; none where it has none
-    // (a pole, an apex).
-    let along = |body: &Body, face: usize, at: [f64; 3], foot: [f64; 3], end: [f64; 3]| match body.face_normal_at(face, Vec3::from(at)) {
-        Ok(n) => Ok(n.map(|n| solidcore_ops::affine::distance_along(foot, [n.x, n.y, n.z], end))),
-        Err(KernelError::Invalid(_)) => Ok(None),
-        Err(e) => Err(e),
-    };
-    for (((i, face), (_, end)), foot) in skins.into_iter().zip(asked).zip(feet) {
-        let Some(foot) = foot.map(|c| c.to) else { continue };
-        if along(result, i, end, foot, end)?.is_none_or(|out| out >= 0.0) {
-            continue;
-        }
-        let over = match one_way {
-            Some(thickness) => along(b, face, foot, foot, end)?.is_some_and(|up| (up > 0.0) == (thickness > 0.0)),
-            None => true,
-        };
-        if over {
-            facing_in.push(face);
-        }
-    }
-    Ok(facing_in)
 }
 
 /// The volume of a sheet that lies in one plane, thickened by `wall`: its area times that. `None`
