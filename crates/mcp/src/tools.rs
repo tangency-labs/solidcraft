@@ -429,7 +429,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              don't evaluate; `cylinders`: every cylindrical face as {body, radius, origin, axis, faces, name}, the halves the \
              kernel splits one cylinder into merged (origin is the axis point closest to the world origin). The reply ends with \
              `restored: true`; if the design could not be put back, also because someone else changed it meanwhile, the call is \
-             an error with `restored: false`, the values can still be applied, and `previous` has their expressions from before. An \
+             an error with `restored: false`: the tried values may still be in the design, and `previous` has the expressions from before. An \
              unknown parameter name is an error and nothing changes. Replaces the loop set_parameter, measure, body_topology, \
              set_parameter back. On a large design keep the reply small with `bodies` (only those bodies are measured and \
              their cylinders listed) and `summary: true` (measure as the measure tool's summary).",
