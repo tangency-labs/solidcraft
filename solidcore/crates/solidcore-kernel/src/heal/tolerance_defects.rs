@@ -112,6 +112,10 @@ pub const MAX_EDGES: usize = 1 << 20;
 /// to twice the gap it is given).
 pub(super) const GAP_SHARE: f64 = 0.5;
 
+/// The share of the distance a cleaned trim may lie from its original below which a tighter
+/// bound changes nothing: the bound is not refined further there.
+const CLEANED_ENOUGH: f64 = 1.0e-3;
+
 /// Why an edit was not made: the proof it needs was not found.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Refusal {
@@ -1104,6 +1108,64 @@ type Gaps = Vec<(FaceId, f64)>;
 /// An edge re-ended for a squeeze: the edge, its new curve and its certified face gaps.
 type ReEnded = (EdgeId, Curve, Vec<(FaceId, f64)>);
 
+/// What [`certified_neighbours`] gives.
+type Neighbours = std::result::Result<Vec<ReEnded>, Refusal>;
+
+/// [`certified_neighbours`]' arguments past the B-rep: the edge, the vertex kept, the one that
+/// goes, and the point's bits.
+type NeighboursKey = (EdgeId, VertexId, VertexId, [u64; 3]);
+
+/// Not upstream: the neighbours of a pass's candidate squeezes ([`certified_neighbours`], which
+/// only reads the B-rep), worked out ahead on the kernel's workers on the B-rep as it was at
+/// `stamps`, each with the work it counted. A squeeze takes its own, once, and only while the
+/// B-rep is unwritten since; else it works them out itself, as before.
+#[derive(Default)]
+pub(crate) struct NeighboursAhead {
+    stamps: Option<crate::topology::WriteStamps>,
+    made: BTreeMap<NeighboursKey, crate::beside::Beside<Result<Neighbours>>>,
+}
+
+impl NeighboursAhead {
+    fn key(e: EdgeId, v: VertexId, w: VertexId, p: Point3) -> NeighboursKey {
+        (e, v, w, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+    }
+
+    /// The neighbours of `key` worked out ahead on `b` as it is, if there are.
+    fn take(
+        &mut self,
+        b: &Brep,
+        key: &NeighboursKey,
+    ) -> Option<crate::beside::Beside<Result<Neighbours>>> {
+        if self.stamps.as_ref() != Some(&b.write_stamps()) {
+            self.made.clear();
+            return None;
+        }
+        self.made.remove(key)
+    }
+
+    /// The neighbours of each squeeze in `asks` (`(e, survivor, removed, p)`) on `b` as it is,
+    /// worked out on the kernel's workers. Nothing where they decline (one thread, a counted
+    /// stop, the browser build without threads).
+    fn work_out(&mut self, k: &Kernel, b: &Brep, asks: &[(EdgeId, VertexId, VertexId, Point3)]) {
+        self.made.clear();
+        if asks.len() < 2 || crate::beside::declines(k) {
+            return;
+        }
+        let Some(made) = crate::beside::work_out_beside(k, asks.len(), |wk, i| match asks.get(i) {
+            Some(&(e, v, w, p)) => certified_neighbours(wk, b, e, v, w, p),
+            None => Ok(Err(Refusal::Closed)),
+        }) else {
+            return;
+        };
+        self.stamps = Some(b.write_stamps());
+        self.made = asks
+            .iter()
+            .map(|&(e, v, w, p)| Self::key(e, v, w, p))
+            .zip(made)
+            .collect();
+    }
+}
+
 /// Whether curve `c` at parameter `t` is certified within vertex `x`'s tolerance of its point:
 /// `Err(bound)` when it is not (infinite when no bound was found).
 pub(super) fn end_on_vertex(
@@ -1681,6 +1743,111 @@ pub(super) fn rebind_affected_edges(
     Ok(())
 }
 
+/// Only non-cascading scalar changes belong here.
+#[derive(Clone, Copy)]
+pub(super) enum WidthTarget {
+    Edge(EdgeId),
+    Vertex(VertexId),
+}
+
+impl WidthTarget {
+    fn set(self, b: &mut Brep, width: f64) -> Result<()> {
+        match self {
+            Self::Edge(e) => edge::set_tolerance(b, e, width, false, false),
+            Self::Vertex(v) => {
+                vertex::set_tolerance(b, v, width, false, false)?;
+                reset_vertex_gap_caches(b, v)
+            }
+        }
+    }
+}
+
+pub(super) fn try_width(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    edges: &[EdgeId],
+    target: WidthTarget,
+    width: f64,
+) -> Result<bool> {
+    // Named bodies run both local checks. They can populate caches beyond the
+    // target, so retain the normal snapshot and rollback for that path.
+    if b.naming() != NamingScheme::Unknown {
+        return try_non_regressing_local(k, b, faces, edges, |b| target.set(b, width));
+    }
+
+    // local_check returns None before inspecting an unnamed body. Resolve
+    // every fallible lookup before writing the scalar or clearing any gaps.
+    // Neither setter cascades or changes the vertex-use list.
+    let preflight = || -> Result<()> {
+        match target {
+            WidthTarget::Edge(e) => {
+                b.edge(e)?;
+            }
+            WidthTarget::Vertex(v) => {
+                for &vu in &b.vertex(v)?.vertexuses {
+                    b.vertexuse(vu)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    match preflight() {
+        Ok(()) => {
+            target.set(b, width)?;
+            Ok(true)
+        }
+        Err(e) if is_fatal_error(&e) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::*;
+    #[test]
+    fn unnamed_width_edits_match_snapshot_and_refuse_a_dangling_use() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 3.0, 4.0)
+                .unwrap();
+        b.set_naming(NamingScheme::Unknown);
+        let e = b.edge_list()[0];
+        let v = b.vertex_list()[0];
+        let mut reference = b.clone_standing_for_self_keeping_definitions().unwrap();
+        for t in [WidthTarget::Edge(e), WidthTarget::Vertex(v)] {
+            let expected =
+                try_non_regressing_local(&mut k, &mut reference, &[], &[], |b| t.set(b, 0.125))
+                    .unwrap();
+            assert!(expected);
+            assert!(try_width(&mut k, &mut b, &[], &[], t, 0.125).unwrap());
+        }
+        assert_eq!(
+            b.edge(e).unwrap().tolerance,
+            reference.edge(e).unwrap().tolerance
+        );
+        assert_eq!(
+            b.vertex(v).unwrap().tolerance,
+            reference.vertex(v).unwrap().tolerance
+        );
+        let uses = |b: &Brep| {
+            b.vertexuses()
+                .iter()
+                .map(|(i, u)| (i, *u))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(uses(&b), uses(&reference));
+        let before = uses(&b);
+        b.vertex_mut(v)
+            .unwrap()
+            .vertexuses
+            .push(VertexuseId::from_index(100000));
+        assert!(!try_width(&mut k, &mut b, &[], &[], WidthTarget::Vertex(v), 0.25).unwrap());
+        assert_eq!(b.vertex(v).unwrap().tolerance, 0.125);
+        assert_eq!(uses(&b), before);
+    }
+}
+
 /// Runs `edit` on `b` with per-edit snapshot/rollback checking local check non-regression.
 /// Returns `Ok(true)` if kept, `Ok(false)` if rolled back.
 pub(super) fn try_non_regressing_local(
@@ -1722,9 +1889,10 @@ pub(super) struct EditCheckScope<'a> {
     pub(super) cut: bool,
 }
 
-/// Runs `edit` inside a `Brep::with_rollback` transaction, also rolling back `env`'s records and
-/// attributes on refusal or soft error, and rejecting any edit that grows a watched tolerance or
-/// introduces a new local SMLib check failure on the surviving affected faces and edges.
+/// Runs `edit` so that a refusal or a soft error leaves nothing of it, in `b` or in `env`'s
+/// records and attributes, and rejects any edit that grows a watched tolerance or introduces a
+/// new local SMLib check failure on the surviving affected faces and edges. What it copies to
+/// put back is what the edit and its checks write ([`Brep::with_undo_log`]), not the body.
 pub(super) fn try_certified_edit<T>(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1737,41 +1905,47 @@ pub(super) fn try_certified_edit<T>(
     ) -> Result<std::result::Result<T, Refusal>>,
 ) -> Result<std::result::Result<T, Refusal>> {
     let tols = snapshot_tolerances(b, scope.watched_edges, scope.extra_vertices)?;
-    let saved_records = env.records.clone();
     let saved_attributes = env.attributes.clone();
-    let out = b.with_rollback(
-        |b| {
-            let before = local_check(k, b, scope.check_faces, scope.check_edges)?;
-            let res = match edit(k, b, env)? {
-                Ok(v) => v,
-                Err(why) => return Ok(Err(why)),
-            };
-            let mut rebind_edges = scope.check_edges.to_vec();
-            rebind_edges.extend(face_incident_edges(b, scope.check_faces)?);
-            rebind_affected_edges(b, env, &rebind_edges)?;
-            if tolerances_grew(b, &tols) {
-                return Ok(Err(Refusal::TrimWouldGrow { cut: scope.cut }));
-            }
-            let after = match local_check(k, b, scope.check_faces, scope.check_edges) {
-                Ok(c) => c,
-                Err(e) if is_fatal_error(&e) => return Err(e),
-                Err(_) => return Ok(Err(Refusal::CheckRegressed { cut: scope.cut })),
-            };
-            let regressed = match (before.as_ref(), after.as_ref()) {
-                (Some(before), Some(after)) => after.regressed_from(before),
-                _ => false,
-            };
-            if regressed {
-                return Ok(Err(Refusal::CheckRegressed { cut: scope.cut }));
-            }
-            Ok(Ok(res))
-        },
-        |r| matches!(r, Ok(Ok(_))),
-    );
-    if !matches!(out, Ok(Ok(_))) {
-        *env.records = saved_records;
+    let records = env.records.undo_point();
+    let tried = catch_unwind(AssertUnwindSafe(|| {
+        b.with_undo_log(
+            |b| {
+                let before = local_check(k, b, scope.check_faces, scope.check_edges)?;
+                let res = match edit(k, b, env)? {
+                    Ok(v) => v,
+                    Err(why) => return Ok(Err(why)),
+                };
+                let mut rebind_edges = scope.check_edges.to_vec();
+                rebind_edges.extend(face_incident_edges(b, scope.check_faces)?);
+                rebind_affected_edges(b, env, &rebind_edges)?;
+                if tolerances_grew(b, &tols) {
+                    return Ok(Err(Refusal::TrimWouldGrow { cut: scope.cut }));
+                }
+                let after = match local_check(k, b, scope.check_faces, scope.check_edges) {
+                    Ok(c) => c,
+                    Err(e) if is_fatal_error(&e) => return Err(e),
+                    Err(_) => return Ok(Err(Refusal::CheckRegressed { cut: scope.cut })),
+                };
+                let regressed = match (before.as_ref(), after.as_ref()) {
+                    (Some(before), Some(after)) => after.regressed_from(before),
+                    _ => false,
+                };
+                if regressed {
+                    return Ok(Err(Refusal::CheckRegressed { cut: scope.cut }));
+                }
+                Ok(Ok(res))
+            },
+            |r| matches!(r, Ok(Ok(_))),
+        )
+    }));
+    let keep = matches!(tried, Ok((Ok(Ok(_)), _)));
+    let copied = env.records.settle_undo(records, keep);
+    if !keep {
         *env.attributes = saved_attributes;
     }
+    let (out, records) = tried.unwrap_or_else(|panic| resume_unwind(panic));
+    k.work_counters
+        .add_heal_undo_records(copied.saturating_add(records));
     out
 }
 
@@ -1793,7 +1967,7 @@ pub fn collapse_short_edge(
     e: EdgeId,
     target: Option<Point3>,
 ) -> Result<std::result::Result<Squeezed, Refusal>> {
-    collapse_short_edge_with_defer(k, b, env, e, target, false)
+    collapse_short_edge_with_defer(k, b, env, e, target, false, None)
 }
 
 /// [`collapse_short_edge`] into `survivor`, one of edge `e`'s two vertices, where it is: the
@@ -1812,6 +1986,25 @@ pub fn collapse_short_edge_onto(
     e: EdgeId,
     survivor: VertexId,
 ) -> Result<std::result::Result<Squeezed, Refusal>> {
+    let reach = edge::tolerance(b, e)?;
+    collapse_short_edge_onto_within(k, b, env, e, survivor, reach)
+}
+
+/// [`collapse_short_edge_onto`] for an edge certified to lie within `reach` of `survivor`, where
+/// the caller knows by more than the edge's own tolerance that its two ends are one place. The
+/// edges of the vertex that goes are certified as there.
+///
+/// # Errors
+///
+/// As [`collapse_short_edge_onto`].
+pub fn collapse_short_edge_onto_within(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+    survivor: VertexId,
+    reach: f64,
+) -> Result<std::result::Result<Squeezed, Refusal>> {
     let Some((v, w)) = ends(b, e)? else {
         return Ok(Err(Refusal::Closed));
     };
@@ -1826,7 +2019,9 @@ pub fn collapse_short_edge_onto(
     let held = env.context.as_deref_mut().map(Context::open_candidate);
     // a squeeze that unwinds is refused too
     let out = catch_unwind(AssertUnwindSafe(|| {
-        collapse_short_edge_into(k, b, &mut *env, e, survivor, removed, p, false)
+        collapse_short_edge_into_within(
+            k, b, &mut *env, e, survivor, removed, p, reach, false, None,
+        )
     }));
     if let (Some(held), Some(context)) = (held, env.context.as_deref_mut()) {
         context.close_candidate(held, matches!(out, Ok(Ok(Ok(_)))));
@@ -1841,13 +2036,14 @@ pub(crate) fn collapse_short_edge_with_defer(
     e: EdgeId,
     target: Option<Point3>,
     defer_two_edge_faces: bool,
+    ahead: Option<&mut NeighboursAhead>,
 ) -> Result<std::result::Result<Squeezed, Refusal>> {
     let Some((v, w)) = ends(b, e)? else {
         return Ok(Err(Refusal::Closed));
     };
     let (pv, pw) = (vertex::point(b, v)?, vertex::point(b, w)?);
     let p = target.unwrap_or_else(|| midpoint(pv, pw));
-    collapse_short_edge_into(k, b, env, e, v, w, p, defer_two_edge_faces)
+    collapse_short_edge_into(k, b, env, e, v, w, p, defer_two_edge_faces, ahead)
 }
 
 fn collapse_short_edge_into(
@@ -1859,17 +2055,51 @@ fn collapse_short_edge_into(
     removed: VertexId,
     p: Point3,
     defer_two_edge_faces: bool,
+    ahead: Option<&mut NeighboursAhead>,
+) -> Result<std::result::Result<Squeezed, Refusal>> {
+    let reach = edge::tolerance(b, e)?;
+    collapse_short_edge_into_within(
+        k,
+        b,
+        env,
+        e,
+        survivor,
+        removed,
+        p,
+        reach,
+        defer_two_edge_faces,
+        ahead,
+    )
+}
+
+/// [`collapse_short_edge_into`] for an edge certified to lie within `reach` of `p`.
+fn collapse_short_edge_into_within(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+    survivor: VertexId,
+    removed: VertexId,
+    p: Point3,
+    reach: f64,
+    defer_two_edge_faces: bool,
+    ahead: Option<&mut NeighboursAhead>,
 ) -> Result<std::result::Result<Squeezed, Refusal>> {
     let bound = match short_edge_bound(b, e, Some(p))? {
         Ok(found) => found,
         Err(why) => return Ok(Err(why)),
     };
-    if !within(bound, edge::tolerance(b, e)?) {
+    if !within(bound, reach) {
         return Ok(Err(Refusal::TooLong(bound)));
     }
     let ps = vertex::point(b, survivor)?;
     let survivor_unmoved = ps == p;
-    let neighbours = match certified_neighbours(k, b, e, survivor, removed, p)? {
+    let worked_out = ahead.and_then(|a| a.take(b, &NeighboursAhead::key(e, survivor, removed, p)));
+    let neighbours = match worked_out {
+        Some(made) => made.take(k),
+        None => certified_neighbours(k, b, e, survivor, removed, p),
+    };
+    let neighbours = match neighbours? {
         Ok(n) => n,
         Err(why) => return Ok(Err(why)),
     };
@@ -1962,10 +2192,15 @@ pub fn collapse_short_edges(
     // at are tried again: a refusal reads only the edges at its own two vertices, so any other
     // would be refused the same way.
     let mut dirty: Option<BTreeSet<VertexId>> = None;
+    let mut ahead = NeighboursAhead::default();
     // each pass that continues removes an edge
     for _ in 0..=edges.len() {
         let mut squeezed = false;
         let mut touched: BTreeSet<VertexId> = BTreeSet::new();
+        if !crate::beside::declines(k) {
+            let asks = squeeze_asks(k, b, dirty.as_ref(), targets)?;
+            ahead.work_out(k, b, &asks);
+        }
         for e in p1::edges(b, None)? {
             k.check_cancelled(OP)?;
             if b.edge(e).is_err() {
@@ -1989,7 +2224,7 @@ pub fn collapse_short_edges(
                 .iter()
                 .find(|(x, _)| *x == v || *x == w)
                 .map(|(_, p)| *p);
-            match collapse_short_edge_with_defer(k, b, env, e, target, true)? {
+            match collapse_short_edge_with_defer(k, b, env, e, target, true, Some(&mut ahead))? {
                 Ok(s) => {
                     // the edge is gone: none of its refusals stands
                     healed.refused_edges.retain(|(x, _)| *x != e);
@@ -2022,6 +2257,64 @@ pub fn collapse_short_edges(
     let live = p1::edges(b, None)?;
     healed.refused_edges.retain(|(e, _)| live.contains(e));
     Ok(any)
+}
+
+/// The squeezes a pass of [`collapse_short_edges`] would try on `b` as it is, whose neighbours it
+/// would certify: each candidate edge (as the pass picks them) whose bound is within its
+/// tolerance, with its two vertices and the point they would meet at. An edge that cannot be
+/// read is left to the pass.
+///
+/// # Errors
+///
+/// A cancellation or a spent work budget.
+fn squeeze_asks(
+    k: &Kernel,
+    b: &Brep,
+    dirty: Option<&BTreeSet<VertexId>>,
+    targets: &[(VertexId, Point3)],
+) -> Result<Vec<SqueezeAsk>> {
+    let mut asks = Vec::new();
+    for e in crate::beside::found_ahead(p1::edges(b, None))? {
+        k.check_cancelled(OP)?;
+        asks.extend(crate::beside::found_ahead(squeeze_ask(
+            b, e, dirty, targets,
+        ))?);
+    }
+    Ok(asks)
+}
+
+/// A squeeze to work out ahead: the edge, its two vertices and the point they would meet at.
+type SqueezeAsk = (EdgeId, VertexId, VertexId, Point3);
+
+/// [`squeeze_asks`] of the one edge `e`.
+fn squeeze_ask(
+    b: &Brep,
+    e: EdgeId,
+    dirty: Option<&BTreeSet<VertexId>>,
+    targets: &[(VertexId, Point3)],
+) -> Result<Option<SqueezeAsk>> {
+    #[cfg(test)]
+    crate::beside::failing::look()?;
+    if b.edge(e).is_err() {
+        return Ok(None);
+    }
+    let Some((v, w)) = ends(b, e)? else {
+        return Ok(None);
+    };
+    if dirty.is_some_and(|d| !d.contains(&v) && !d.contains(&w)) {
+        return Ok(None);
+    }
+    let (pv, pw) = (vertex::point(b, v)?, vertex::point(b, w)?);
+    if !within(bounds::points(pv, pw)?, edge::tolerance(b, e)?) {
+        return Ok(None);
+    }
+    let p = targets
+        .iter()
+        .find(|(x, _)| *x == v || *x == w)
+        .map_or_else(|| midpoint(pv, pw), |(_, p)| *p);
+    let bound = short_edge_bound(b, e, Some(p))?;
+    let tolerance = edge::tolerance(b, e)?;
+    Ok(matches!(bound, Ok(bound) if within(bound, tolerance)).then_some((e, v, w, p)))
 }
 
 /// The two edges of a face bounded by one loop of two uses of two different edges between the
@@ -3876,6 +4169,7 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
                                 .is_ok()
                                 && reparamed.natural_interval() == orig_ivl;
                             if reparam_ok {
+                                let enough = CLEANED_ENOUGH * uv_budget;
                                 let uv_diff_res: Result<f64> = (|| {
                                     let orig_c = Curve::from(orig_trim.clone());
                                     let rep_c = Curve::from(reparamed.clone());
@@ -3898,11 +4192,14 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
                                             continue;
                                         };
                                         if ta < tb {
-                                            let d = bounds::curves(
+                                            // (nor below the largest gap so far: the
+                                            // bound is the largest of the pieces')
+                                            let d = bounds::curves_within(
                                                 &orig_c,
                                                 [ta, tb],
                                                 &rep_c,
                                                 [ta, tb],
+                                                enough.max(max_diff),
                                             )?;
                                             max_diff = max_diff.max(d);
                                         }
@@ -4363,7 +4660,7 @@ mod tests {
         let check_before = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
 
         let squeezed = edit_brep(&mut k, &mut b, |k, b, scope| {
-            collapse_short_edge_into(k, b, scope.env, e0, v, w, pv, false)
+            collapse_short_edge_into(k, b, scope.env, e0, v, w, pv, false, None)
         })
         .unwrap()
         .unwrap();
@@ -4739,5 +5036,135 @@ mod tests {
                 EndTrimOutcome::None => "None".to_string(),
             }
         );
+    }
+
+    /// A box 2e-4 mm thick, its edges and vertices at a tolerance of 1e-3 mm: four short edges
+    /// to squeeze, so a pass of [`collapse_short_edges`] has its squeezes' neighbours worked out
+    /// ahead ([`NeighboursAhead`]).
+    fn thin_box(k: &mut crate::Kernel) -> crate::Brep {
+        use super::*;
+        let mut b = crate::primitive::api_primitives::create_box(k, Point3::ZERO, 2e-4, 10.0, 10.0)
+            .unwrap();
+        for e in b.edge_list().to_vec() {
+            b.edge_mut(e).unwrap().tolerance = 1e-3;
+        }
+        for v in b.vertex_list().to_vec() {
+            b.vertex_mut(v).unwrap().tolerance = 1e-3;
+        }
+        b
+    }
+
+    /// The squeezes' neighbours worked out ahead on the kernel's workers heal the thin box to the
+    /// same B-rep, bit for bit, with the same work counted, as with no workers (a cancel token
+    /// that counts its polls declines them).
+    #[test]
+    fn squeezes_worked_out_ahead_heal_as_without_workers() {
+        use super::*;
+        use crate::topology::brep::p3::edit_brep;
+        let heal = |serial: bool| {
+            let mut k = Kernel::default();
+            let mut b = thin_box(&mut k);
+            k.work_counters.reset();
+            if serial {
+                k.cancel = Some(crate::kernel::CancelToken::after_polls(u64::MAX));
+            }
+            let mut healed = Healed::default();
+            let any = edit_brep(&mut k, &mut b, |k, b, scope| {
+                collapse_short_edges(k, b, scope.env, &[], &mut healed)
+            })
+            .unwrap();
+            let points: Vec<[u64; 3]> = b
+                .vertex_list()
+                .iter()
+                .map(|&v| {
+                    let p = vertex::point(&b, v).unwrap();
+                    [p.x, p.y, p.z].map(f64::to_bits)
+                })
+                .collect();
+            let tolerances: Vec<u64> = b
+                .edge_list()
+                .iter()
+                .map(|&e| b.edge(e).unwrap().tolerance.to_bits())
+                .collect();
+            (
+                any,
+                points,
+                tolerances,
+                format!("{healed:?}"),
+                format!("{:?}", k.work_counters),
+            )
+        };
+        let alone = heal(true);
+        assert!(alone.0, "the thin box's short edges are squeezed");
+        assert_eq!(heal(false), alone);
+    }
+
+    /// Where the look for squeezes to work out ahead fails, the pass does what it does without
+    /// workers; a cancellation in it still stops the heal.
+    #[test]
+    fn a_failed_look_for_squeezes_ahead_heals_as_without_workers() {
+        use super::*;
+        use crate::topology::brep::p3::edit_brep;
+        let heal = |serial: bool| {
+            let mut k = Kernel::default();
+            let mut b = thin_box(&mut k);
+            if serial {
+                k.cancel = Some(crate::kernel::CancelToken::after_polls(u64::MAX));
+            }
+            let mut healed = Healed::default();
+            edit_brep(&mut k, &mut b, |k, b, scope| {
+                collapse_short_edges(k, b, scope.env, &[], &mut healed)
+            })
+            .map(|any| (any, b.edge_list().len(), format!("{healed:?}")))
+        };
+        if crate::beside::declines(&Kernel::default()) {
+            return;
+        }
+        let alone = heal(true).unwrap();
+        assert!(alone.0, "the thin box's short edges are squeezed");
+        let (healed, failed) =
+            crate::beside::failing::with(|| invalid("a failed look"), || heal(false));
+        assert!(failed >= 12, "every edge of the box: {failed}");
+        assert_eq!(healed.unwrap(), alone);
+        let (stopped, failed) =
+            crate::beside::failing::with(|| SolidError::cancelled(OP), || heal(false));
+        assert_eq!(failed, 1);
+        assert!(stopped.is_err_and(|e| e.is_cancelled()));
+    }
+
+    /// Neighbours worked out ahead are given only for the B-rep as it was when they were worked
+    /// out: after any write to it, none is given (and all are dropped), so the squeeze works its
+    /// own out.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn neighbours_worked_out_ahead_are_dropped_after_a_write() {
+        use super::*;
+        let mut k = Kernel::default();
+        if crate::beside::declines(&k) {
+            return;
+        }
+        let mut b = thin_box(&mut k);
+        let asks = squeeze_asks(&k, &b, None, &[]).unwrap();
+        assert!(asks.len() >= 2, "{asks:?}");
+        let key = |i: usize| {
+            let (e, v, w, p) = asks[i];
+            NeighboursAhead::key(e, v, w, p)
+        };
+        let mut ahead = NeighboursAhead::default();
+        // (asked from a thread of another Rayon pool, so that they are worked out on threads
+        // started for the call: the kept pool gives nothing while another test's call holds it.
+        // On a kernel of its own, as `k` cannot be lent to that thread)
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| ahead.work_out(&Kernel::default(), &b, &asks));
+        assert_eq!(ahead.made.len(), asks.len());
+        assert!(ahead.take(&b, &key(0)).is_some(), "as worked out");
+        assert!(ahead.take(&b, &key(0)).is_none(), "taken once");
+        let v = b.vertex_list()[0];
+        let _ = b.vertex_mut(v).unwrap();
+        assert!(ahead.take(&b, &key(1)).is_none(), "after a write");
+        assert!(ahead.made.is_empty());
     }
 }

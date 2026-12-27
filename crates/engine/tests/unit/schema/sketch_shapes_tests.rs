@@ -218,7 +218,7 @@ fn replies_match_the_output_schema_and_forms_are_accepted() {
         ("sketch.arc.center_point", json!({"center": [0, 40], "start": [5, 40], "end": [0, 45]})),
         ("sketch.arc.center_point", json!({"center": [0, 50], "start": [5, 50], "end": [0, 55], "clockwise": true, "id": "arc_two"})),
         ("sketch.arc.center_point", json!({"center": [0, 60], "start": [5, 60], "sweep": 90})),
-        ("sketch.arc.center_point", json!({"center": [0, 70], "start": [5, 70], "sweep": -45, "end": [0, 75]})),
+        ("sketch.arc.center_point", json!({"center": [0, 70], "start": [5, 70], "sweep": -45})),
         ("sketch.slot.center_to_center", json!({"p0": [0, 100], "p1": [20, 100], "width": 6})),
         ("sketch.slot.center_to_center", json!({"p0": {"x": 0, "y": 120}, "p1": {"x": 20, "y": 120}, "width": 0.5, "connect": false})),
         ("sketch.slot.overall", json!({"p0": [0, 140], "p1": [20, 140], "width": 6})),

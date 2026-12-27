@@ -9,6 +9,8 @@ mod bracket_example;
 mod check_drawing;
 #[path = "cli_ergonomics.rs"]
 mod cli_ergonomics;
+#[path = "support/cli.rs"]
+mod cli_support;
 #[path = "commands_output.rs"]
 mod commands_output;
 #[path = "design_corpus.rs"]
@@ -65,7 +67,7 @@ mod straight_edges_after_cuts;
 #[test]
 fn every_test_file_is_built() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let here = include_str!("integration.rs").replace("\r\n", "\n");
+    let here = include_str!("integration.rs");
     let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).expect("Cargo.toml");
     let mut missing = Vec::new();
     for entry in std::fs::read_dir(dir.join("tests")).expect("tests/") {

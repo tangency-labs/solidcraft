@@ -1,1 +1,0 @@
-make: a body read from a trusted record and moved by a rotation, translation, mirror or uniform scale keeps the edge tolerances it states, scaled with it, where the move could raise one to cover its trims (tangency-labs/solidcore#3761)

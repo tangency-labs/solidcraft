@@ -50,6 +50,8 @@ mod popup_owner_capture;
 mod popup_regressions;
 #[path = "projection_preselection.rs"]
 mod projection_preselection;
+#[path = "snap_cycling.rs"]
+mod snap_cycling;
 #[path = "stand_up_offer.rs"]
 mod stand_up_offer;
 #[path = "ui_layout.rs"]
@@ -64,7 +66,7 @@ mod woken_centre;
 #[test]
 fn every_test_file_is_built() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let here = include_str!("integration.rs").replace("\r\n", "\n");
+    let here = include_str!("integration.rs");
     let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).expect("Cargo.toml");
     let mut missing = Vec::new();
     for entry in std::fs::read_dir(dir.join("tests")).expect("tests/") {

@@ -13,6 +13,8 @@ mod mesh_export_regressions;
 mod pleat_regressions;
 #[path = "save_as_cache.rs"]
 mod save_as_cache;
+#[path = "sheet_3d_first.rs"]
+mod sheet_3d_first;
 #[path = "sheetmetal_documented_examples.rs"]
 mod sheetmetal_documented_examples;
 #[path = "shell_opening_regressions.rs"]
@@ -63,7 +65,7 @@ use unit::{
 #[test]
 fn every_test_file_is_built() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let here = include_str!("integration.rs").replace("\r\n", "\n");
+    let here = include_str!("integration.rs");
     let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).expect("Cargo.toml");
     let mut missing = Vec::new();
     for entry in std::fs::read_dir(dir.join("tests")).expect("tests/") {

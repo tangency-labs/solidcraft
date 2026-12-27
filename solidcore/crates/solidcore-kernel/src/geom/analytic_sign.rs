@@ -74,7 +74,7 @@ const WINDOW_HI: f64 = 18_446_744_073_709_551_616.0;
 const U: f64 = 1.110_223_024_625_156_5e-16;
 
 /// The filter's factor for an evaluation of count `n`: `(n + 1) u`.
-const fn err(n: u32) -> f64 {
+pub(super) const fn err(n: u32) -> f64 {
     #[allow(clippy::cast_lossless)]
     let k = (n + 1) as f64;
     k * U
@@ -82,13 +82,13 @@ const fn err(n: u32) -> f64 {
 
 /// Whether `x` is zero or of magnitude in `[2^-64, 2^64]` (false for NaN and infinities).
 #[inline]
-fn in_window(x: f64) -> bool {
+pub(super) fn in_window(x: f64) -> bool {
     let a = x.abs();
     x == 0.0 || (WINDOW_LO..=WINDOW_HI).contains(&a)
 }
 
 #[inline]
-fn vec_in_window(v: Vec3) -> bool {
+pub(super) fn vec_in_window(v: Vec3) -> bool {
     in_window(v.x) && in_window(v.y) && in_window(v.z)
 }
 
@@ -96,7 +96,7 @@ fn vec_in_window(v: Vec3) -> bool {
 /// clear it. One well-predicted test, and the sign a select: a branch on the side itself
 /// mispredicts on points that fall either side at random.
 #[inline]
-fn decide(f: f64, bound: f64) -> Option<Ordering> {
+pub(super) fn decide(f: f64, bound: f64) -> Option<Ordering> {
     let side = if f > 0.0 {
         Ordering::Greater
     } else {
@@ -115,7 +115,7 @@ fn grow_all(acc: &mut Vec<f64>, e: &[f64], negate: bool) -> Option<()> {
 }
 
 /// `e + f` as a nonoverlapping expansion, grown from empty.
-fn x_sum(e: &[f64], f: &[f64]) -> Option<Vec<f64>> {
+pub(super) fn x_sum(e: &[f64], f: &[f64]) -> Option<Vec<f64>> {
     let mut acc = Vec::new();
     grow_all(&mut acc, e, false)?;
     grow_all(&mut acc, f, false)?;
@@ -123,7 +123,7 @@ fn x_sum(e: &[f64], f: &[f64]) -> Option<Vec<f64>> {
 }
 
 /// `e - f` as a nonoverlapping expansion, grown from empty.
-fn x_diff(e: &[f64], f: &[f64]) -> Option<Vec<f64>> {
+pub(super) fn x_diff(e: &[f64], f: &[f64]) -> Option<Vec<f64>> {
     let mut acc = Vec::new();
     grow_all(&mut acc, e, false)?;
     grow_all(&mut acc, f, true)?;
@@ -132,7 +132,7 @@ fn x_diff(e: &[f64], f: &[f64]) -> Option<Vec<f64>> {
 
 /// `e f` as a nonoverlapping expansion, grown from empty; `None` for a product out of the
 /// exact product's range.
-fn x_mul(e: &[f64], f: &[f64]) -> Option<Vec<f64>> {
+pub(super) fn x_mul(e: &[f64], f: &[f64]) -> Option<Vec<f64>> {
     let mut acc = Vec::new();
     add_mul_into(&mut acc, e, f)?;
     Some(acc)
@@ -140,12 +140,12 @@ fn x_mul(e: &[f64], f: &[f64]) -> Option<Vec<f64>> {
 
 /// The exact sign of an expansion built by the helpers above.
 #[inline]
-fn x_sign(e: &[f64]) -> Ordering {
+pub(super) fn x_sign(e: &[f64]) -> Ordering {
     sign(e).cmp(&0)
 }
 
 /// `x - o`, each component an exact expansion.
-fn x_diff3(x: Vec3, o: Vec3) -> Option<[Vec<f64>; 3]> {
+pub(super) fn x_diff3(x: Vec3, o: Vec3) -> Option<[Vec<f64>; 3]> {
     Some([
         x_diff(&[x.x], &[o.x])?,
         x_diff(&[x.y], &[o.y])?,
@@ -154,14 +154,14 @@ fn x_diff3(x: Vec3, o: Vec3) -> Option<[Vec<f64>; 3]> {
 }
 
 /// `u . v` for expansions `u` and doubles `v`, exactly.
-fn x_dot(u: &[Vec<f64>; 3], v: Vec3) -> Option<Vec<f64>> {
+pub(super) fn x_dot(u: &[Vec<f64>; 3], v: Vec3) -> Option<Vec<f64>> {
     let [ux, uy, uz] = u;
     let s = x_sum(&x_mul(ux, &[v.x])?, &x_mul(uy, &[v.y])?)?;
     x_sum(&s, &x_mul(uz, &[v.z])?)
 }
 
 /// `|u|^2` for expansions `u`, exactly.
-fn x_norm2(u: &[Vec<f64>; 3]) -> Option<Vec<f64>> {
+pub(super) fn x_norm2(u: &[Vec<f64>; 3]) -> Option<Vec<f64>> {
     let [ux, uy, uz] = u;
     let s = x_sum(&x_mul(ux, ux)?, &x_mul(uy, uy)?)?;
     x_sum(&s, &x_mul(uz, uz)?)

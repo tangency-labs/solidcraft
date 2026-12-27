@@ -5,6 +5,8 @@
 //! are never compared with each other. See tests/kernel-cases/README.md.
 
 use cad_geom::det::DetMath;
+use cad_geom::expected_measure::{ExpectedMeasure, MEASURE_ACCURACY};
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
 
@@ -65,11 +67,39 @@ fn script_at(dir: &str, out: &str, recipe: &Value, depth: usize) -> Result<Value
     Ok(json!({"commands": commands}))
 }
 
-/// A scratch directory for one case's output files.
-fn scratch(area: &str, name: &str) -> Result<String, String> {
-    let d = std::env::temp_dir().join(format!("solidcraft-kernel-cases-{}", std::process::id())).join(format!("{area}-{name}"));
-    std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-    Ok(d.to_string_lossy().to_string())
+/// One case's scratch folder for its output files (`$OUT`), removed when this is dropped, however
+/// the case ends. It lies in a folder shared by the cases of this process, which goes with the
+/// last of them.
+struct Scratch(std::path::PathBuf);
+
+/// Held while a scratch folder is made or removed, so no case removes the shared folder while
+/// another is making its own in it.
+static SCRATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl Scratch {
+    fn new(area: &str, name: &str) -> Result<Self, String> {
+        // `cargo xtask kernel-cases` removes the folder of this name for a process that was killed
+        // or crashed (`remove_scratch`).
+        Self::new_in(&std::env::temp_dir().join(format!("solidcraft-kernel-cases-{}", std::process::id())), area, name)
+    }
+
+    fn new_in(shared: &std::path::Path, area: &str, name: &str) -> Result<Self, String> {
+        let d = shared.join(format!("{area}-{name}"));
+        let _lock = SCRATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        Ok(Self(d))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _lock = SCRATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = std::fs::remove_dir_all(&self.0);
+        // Fails while another case's folder is still in it.
+        if let Some(shared) = self.0.parent() {
+            let _ = std::fs::remove_dir(shared);
+        }
+    }
 }
 
 /// Chord tolerance of the mesh a `watertight` case is checked on (mm).
@@ -729,7 +759,7 @@ fn check_construction(s: &solidcraft_engine::Session, want: &Value, tol: f64, c:
 }
 
 fn unsupported(e: &str) -> bool {
-    e.contains("not supported yet")
+    e.contains("not supported yet") || solidcraft_engine::kernel::blend_too_large(e)
 }
 
 /// A panic caught by the engine or the kernel guard.
@@ -839,7 +869,7 @@ fn check_case_in(
         out["error"] = json!(missing);
         return out;
     }
-    let scratch_dir = match scratch(&area, &name) {
+    let scratch = match Scratch::new(&area, &name) {
         Ok(o) => o,
         Err(e) => {
             out["status"] = json!("fail");
@@ -847,6 +877,7 @@ fn check_case_in(
             return out;
         }
     };
+    let scratch_dir = scratch.0.to_string_lossy().to_string();
     let commands = match read_json(&format!("{dir}/recipe.json")).and_then(|r| script(dir, &scratch_dir, &r)) {
         Ok(s) => s,
         Err(e) => {
@@ -1150,13 +1181,10 @@ fn check_case_in(
     count(&mut c, "edges", edges);
     count(&mut c, "vertices", vertices);
     // A measure is a value within `rel`, or an inclusive range `[min, max]` where analysis only
-    // bounds it (a cut removes at most its tool's volume).
+    // bounds it (a cut removes at most its tool's volume): solidcore's replay grades by the same rule.
     let measure = |c: &mut Checks, k: &str, g: f64| {
         if has(k) {
-            match want[k].as_array() {
-                Some(r) => c.push(k, json!(g), want[k].clone(), within(r, g)),
-                None => c.rel(k, g, want[k].as_f64(), rel),
-            }
+            c.push(k, json!(g), want[k].clone(), meets(&want[k], g, rel));
         }
     };
     measure(&mut c, "volume_mm3", got.volume);
@@ -1281,12 +1309,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     failures(&results).map_or(Ok(()), Err)
 }
 
-/// `g` lies in the inclusive range `[min, max]`; a range without both ends holds nothing.
-fn within(range: &[Value], g: f64) -> bool {
-    match (range.first().and_then(Value::as_f64), range.get(1).and_then(Value::as_f64), range.len()) {
-        (Some(lo), Some(hi), 2) => lo <= g && g <= hi,
-        _ => false,
-    }
+/// `g`, measured at SolidCraft's accuracy ([`MEASURE_ACCURACY`]), meets the case's expected
+/// measure `want` at the relative tolerance `rel`: a value within `rel`, or the inclusive range
+/// `[min, max]` ([`ExpectedMeasure::admits`], the rule solidcore's replay of the corpus grades
+/// by). A `want` that is neither, such as a list without both ends, holds nothing.
+fn meets(want: &Value, g: f64, rel: f64) -> bool {
+    ExpectedMeasure::deserialize(want).is_ok_and(|w| w.admits(g, rel, MEASURE_ACCURACY))
 }
 
 #[cfg(test)]
@@ -1449,13 +1477,63 @@ mod tests {
         assert_eq!(failures(&[failed, unexported]).as_deref(), Some("1 kernel case(s) failed; 1 not exported"));
     }
 
+    /// A case's `$OUT` folder is gone once the case is graded, passed or failed, or could not be
+    /// read. The box is read back from the file it wrote there, so the folder was used.
+    #[test]
+    fn a_case_leaves_no_scratch_folder() {
+        let root = std::env::temp_dir().join(format!("solidcraft-kernel-cases-test-scratch-{}", std::process::id()));
+        let recipe = json!({"commands": [
+            {"command": "solid.box", "params": {"corner": [5, -10, 0], "length": 30, "width": 20, "height": 10, "body_name": "Block"}},
+            {"command": "file.export_obj", "params": {"path": "$OUT/scratch-box.obj"}},
+            {"command": "file.new", "params": {"name": "Reimported"}},
+            {"command": "file.insert_mesh", "params": {"path": "$OUT/scratch-box.obj"}},
+            {"command": "component.activate", "params": {"component": "scratch-box"}},
+            {"command": "mesh.convert", "params": {"body": "Block"}},
+        ]});
+        let run = |name: &str, recipe: &Value, faces: u32| {
+            let dir = case_dir(&root, name, recipe);
+            std::fs::write(format!("{dir}/expected.json"), json!({"source": "analytic", "volume_mm3": 6000.0, "faces": faces}).to_string()).unwrap();
+            let r = check_case(&dir, None, solidcraft_engine::kernel::Validation::default(), None);
+            let (area, case) = case_name(&dir);
+            let left = std::env::temp_dir().join(format!("solidcraft-kernel-cases-{}", std::process::id())).join(format!("{area}-{case}"));
+            (r, left.exists())
+        };
+        let passed = run("passed", &recipe, 6);
+        let failed = run("failed", &recipe, 7);
+        let unread = run("unread", &json!({"base": "../no-such-case"}), 6);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(passed.0["status"], "pass", "{}", passed.0);
+        assert_eq!(failed.0["status"], "fail", "{}", failed.0);
+        assert!(unread.0["error"].as_str().is_some_and(|e| e.starts_with("recipe.json: ")), "{}", unread.0);
+        assert_eq!((passed.1, failed.1, unread.1), (false, false, false));
+    }
+
+    /// Cases side by side: each removes its own folder only, and the last one the shared folder.
+    #[test]
+    fn the_shared_scratch_folder_goes_with_its_last_case() {
+        let shared = std::env::temp_dir().join(format!("solidcraft-kernel-cases-test-shared-{}", std::process::id()));
+        let a = Scratch::new_in(&shared, "area", "a").unwrap();
+        let b = Scratch::new_in(&shared, "area", "b").unwrap();
+        std::fs::write(a.0.join("a.obj"), "a").unwrap();
+        std::fs::write(b.0.join("b.obj"), "b").unwrap();
+        let of_a = a.0.clone();
+        drop(a);
+        assert!(!of_a.exists());
+        assert!(b.0.join("b.obj").exists());
+        drop(b);
+        assert!(!shared.exists());
+    }
+
     #[test]
     fn a_measure_range_holds_its_ends_and_nothing_outside() {
-        let r = [json!(22500.0), json!(24000.0)];
-        assert!(within(&r, 22500.0) && within(&r, 24000.0) && within(&r, 23000.0));
-        assert!(!within(&r, 22499.9) && !within(&r, 24000.1));
-        assert!(!within(&[json!(1.0)], 1.0), "one end is no range");
-        assert!(!within(&[json!(1.0), json!(2.0), json!(3.0)], 1.5), "three ends are no range");
+        let r = json!([22500.0, 24000.0]);
+        assert!(meets(&r, 22500.0, 0.0) && meets(&r, 24000.0, 0.0) && meets(&r, 23000.0, 0.0));
+        assert!(!meets(&r, 22499.9, REL_TOL) && !meets(&r, 24000.1, REL_TOL), "a range is not widened");
+        assert!(!meets(&json!([1.0]), 1.0, REL_TOL), "one end is no range");
+        assert!(!meets(&json!([1.0, 2.0, 3.0]), 1.5, REL_TOL), "three ends are no range");
+        // a value is met within `rel` of its size: 5600 mm² takes 5594.4 to 5605.6, not 5520
+        assert!(meets(&json!(5600.0), 5605.6, REL_TOL) && !meets(&json!(5600.0), 5520.0, REL_TOL));
+        assert!(!meets(&json!("5600"), 5600.0, REL_TOL), "a string is no measure");
     }
 
     #[test]

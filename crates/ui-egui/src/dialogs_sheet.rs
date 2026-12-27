@@ -33,17 +33,7 @@ const HARDWARE_LABELS: [&str; 4] = ["ui.hardware_kind_nut", "ui.hardware_kind_fl
 /// What the Hardware dialog passes on to the command's own keys, and the keys it keeps to itself.
 const HARDWARE_OWN_KEYS: [&str; 5] = ["single_point", "flip", "position_exprs", "all_points", "diameter_for"];
 
-const CORNER_KINDS: [CornerJoinKind; 3] = [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::Miter];
-const CORNER_ICONS: [&str; 3] = ["sheet_corner_butt", "sheet_corner_overlap", "sheet_corner_miter"];
-const FLIPPED_CORNER_ICONS: [&str; 3] = ["sheet_corner_butt", "sheet_corner_overlap_flipped", "sheet_corner_miter"];
-
-fn corner_kind_index(kind: CornerJoinKind) -> usize {
-    match kind {
-        CornerJoinKind::Butt => 0,
-        CornerJoinKind::PartialOverlap | CornerJoinKind::FullOverlap => 1,
-        CornerJoinKind::Miter => 2,
-    }
-}
+const CORNER_KINDS: [CornerJoinKind; 3] = [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap];
 
 /// The id of the Jog window's "Measure" row (how the offset is measured). Its own id (#28027):
 /// the bare label "Measure" is the Measure command's. A language that has no text for the row
@@ -404,7 +394,7 @@ pub(crate) fn flange_corner_sources(before: &ModelState, after: &ModelState, edi
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
     pub enum Sm {
-        Perforate("sheet.perforate", "ui.perforate_title", [("Body (last if none)", BODIES | FACES, false)],
+        Perforate("sheet.perforate", "ui.perforate_title", [("Body", BODIES | FACES, false)],
             FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, cut, .. }) {
             diameter: String = "3 mm".into() => diameter.to_string(),
             pitch: String = "6 mm".into() => pitch.to_string(),
@@ -549,6 +539,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 rule: usize,
                 /// The name of a new rule made from the body (empty: the rule chosen).
                 new_rule: String,
+                /// Each bend modelled with its radius keeps it, in place of the rule's.
+                keep_radii: bool,
                 /// The body last measured with the Surface Face and Skip Faces picks it was read
                 /// with, and what was read of it or why it is no sheet.
                 measured: Option<((String, Option<Vec3>, Vec<Vec3>), Result<String, String>)>,
@@ -708,20 +700,11 @@ pub(crate) fn remember_profile_sketch(app: &mut SolveApp, ctx: &egui::Context, k
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let (sm, inputs) = match id {
         "sheet.flange" => (new_flange(app, 0), vec![SelInput::new("Profile / Edges", PROFILES | EDGES | CURVES, true)]),
-        "sheet.corner_join" => (
-            Sm::CornerJoin {
-                kind: corner_kind_index(CornerJoinKind::default()),
-                overlap: String::new(),
-                gap: String::new(),
-                saved: None,
-                flipped: false,
-            },
-            corner_inputs(),
-        ),
-        "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
-        "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
+        "sheet.corner_join" => (Sm::CornerJoin { kind: 0, overlap: String::new(), gap: String::new(), saved: None, flipped: false }, corner_inputs()),
+        "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body", BODIES, false)]),
+        "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body", BODIES, false)]),
         "sheet.convert" => (Sm::Convert { rule: 0, side: 0, thin: None, keep_body: false }, convert_inputs()),
-        "sheet.recognize" => (Sm::Recognize { rule: 0, new_rule: String::new(), measured: None }, recognize_inputs()),
+        "sheet.recognize" => (Sm::Recognize { rule: 0, new_rule: String::new(), keep_radii: false, measured: None }, recognize_inputs()),
         "sheet.manage_rules" => {
             let active = app.session.doc.sheet.active.clone();
             let rules = rule_list(app);
@@ -840,7 +823,7 @@ fn own_thickness(app: &SolveApp, name: &str) -> Option<f64> {
 fn measure_text(app: &SolveApp, name: &str, face: Option<Vec3>, skip: &[Vec3]) -> Result<String, String> {
     let state = crate::open_meshing::session_world(&app.session);
     let mb = state.body(name).ok_or_else(|| format!("no body `{name}`"))?;
-    let m = solidcraft_engine::doc::measure_sheet_body(mb, face, skip, &solidcraft_engine::doc::IDENTITY).map_err(|e| e.to_string())?;
+    let m = solidcraft_engine::doc::measure_sheet_to_recognize(mb, face, skip, &solidcraft_engine::doc::IDENTITY).map_err(|e| e.to_string())?;
     let radii: Vec<String> = m.radii.iter().map(|r| format!("R {r:.3}")).collect();
     let bends = if radii.is_empty() { "-".to_string() } else { radii.join(", ") };
     Ok(tr!("sheet.recognize_measured", thickness = &format!("{:.3}", m.thickness), bends = &bends))
@@ -898,7 +881,7 @@ pub(crate) fn corner_kind(kind: usize, overlap: &str) -> CornerJoinKind {
     match CORNER_KINDS.get(kind) {
         Some(CornerJoinKind::PartialOverlap) if overlap.trim().is_empty() => CornerJoinKind::FullOverlap,
         Some(kind) => *kind,
-        None => CornerJoinKind::default(),
+        None => CornerJoinKind::Butt,
     }
 }
 
@@ -916,12 +899,12 @@ pub(crate) fn corner_overlap_error(doc: &solidcraft_engine::doc::Document, kind:
     }
 }
 
-fn corner_icon(kind: usize, flipped: bool) -> &'static str {
-    corner_icons(flipped).get(kind).copied().unwrap_or(CORNER_ICONS[0])
-}
-
-fn corner_icons(flipped: bool) -> &'static [&'static str; 3] {
-    if flipped { &FLIPPED_CORNER_ICONS } else { &CORNER_ICONS }
+fn corner_icon(overlap: bool, flipped: bool) -> &'static str {
+    match (overlap, flipped) {
+        (false, _) => "sheet_corner_butt",
+        (true, false) => "sheet_corner_overlap",
+        (true, true) => "sheet_corner_overlap_flipped",
+    }
 }
 
 fn corner_fields<'a>(
@@ -933,15 +916,16 @@ fn corner_fields<'a>(
     flipped: bool,
     swap: &'a mut bool,
 ) -> Vec<Field<'a>> {
-    *kind = (*kind).min(CORNER_KINDS.len() - 1);
-    let overlap_selected = *kind == 1;
-    let icons: &[&str] = corner_icons(flipped);
+    let overlap_selected = *kind != 0;
+    *kind = usize::from(overlap_selected);
+    let icons: &[&str] =
+        if flipped { &["sheet_corner_butt", "sheet_corner_overlap_flipped"] } else { &["sheet_corner_butt", "sheet_corner_overlap"] };
     let mut fields = vec![Field::control(
         "sm_corner_type",
         Control::Icons {
             label: "ui.surface_corner_type",
             selected: kind,
-            labels: &["ui.surface_corner_butt", "ui.surface_corner_overlap", "ui.surface_corner_miter"],
+            labels: &["ui.surface_corner_rip", "ui.surface_corner_overlap"],
             icons,
             off: None,
             leading: can_swap.then_some(solidcraft_ui_intent::form::IconAction {
@@ -1006,10 +990,8 @@ pub(crate) fn discover_flange_corners(app: &SolveApp, dialog: &mut Dialog) {
         if dialog.editing.is_none() || changed_picks {
             corners.retain(|corner| corner_pairs.iter().any(|pair| same_corner(pair, &corner.sources)));
         }
-    } else {
-        if changed_picks {
-            corners.clear();
-        }
+    } else if changed_picks {
+        corners.clear();
     }
     *corner_query = Some(Box::new(query));
 }
@@ -1038,7 +1020,7 @@ fn corner_rows(app: &SolveApp, corners: &[FlangeCorner], discovered: &[[SheetEdg
             let saved = corners.iter().position(|corner| same_corner(&corner.sources, &sources));
             let corner = saved.and_then(|i| corners.get(i)).cloned().unwrap_or_else(|| FlangeCorner {
                 sources: sources.clone(),
-                kind: corner_kind_index(CornerJoinKind::default()),
+                kind: 0,
                 overlap: String::new(),
                 gap: String::new(),
             });
@@ -1066,7 +1048,7 @@ fn corner_section<'a>(rows: &'a mut [CornerRow], can_add: bool) -> Field<'a> {
         .iter_mut()
         .map(|row| {
             let corner = &mut row.corner;
-            let icon = corner_icon(corner.kind, row.flipped);
+            let icon = corner_icon(corner.kind != 0, row.flipped);
             let children =
                 corner_fields(&mut corner.kind, &mut corner.overlap, &mut corner.gap, row.error.as_deref(), true, row.flipped, &mut row.swapped);
             Field::reference(&row.id, &row.label, children)
@@ -1082,7 +1064,7 @@ fn corner_section<'a>(rows: &'a mut [CornerRow], can_add: bool) -> Field<'a> {
 fn apply_corner_rows(app: &mut SolveApp, corners: &mut Vec<FlangeCorner>, rows: Vec<CornerRow>) {
     for row in rows {
         let mut corner = row.corner;
-        if row.swapped && corner.kind == 1 {
+        if row.swapped && corner.kind != 0 {
             corner.sources.swap(0, 1);
         }
         if row.hovered {
@@ -1090,7 +1072,7 @@ fn apply_corner_rows(app: &mut SolveApp, corners: &mut Vec<FlangeCorner>, rows: 
         }
         if let Some(saved) = row.saved.and_then(|index| corners.get_mut(index)) {
             *saved = corner;
-        } else if (corner.kind != corner_kind_index(CornerJoinKind::default()) || !corner.gap.trim().is_empty()) && corners.len() < 2000 {
+        } else if (corner.kind != 0 || !corner.gap.trim().is_empty()) && corners.len() < 2000 {
             corners.push(corner);
         }
     }
@@ -1686,7 +1668,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 render(host, [Field::hint("sm_convert_thin_hint", &hint)]);
             }
         }
-        Sm::Recognize { rule, new_rule, measured } => {
+        Sm::Recognize { rule, new_rule, keep_radii, measured } => {
             // Read again when the body, the Surface Face or the Skip Faces change.
             let key = picked_body(inputs).map(|name| (name, items(inputs, 1).face_points().first().copied(), items(inputs, 2).face_points()));
             if let Some(key) = key
@@ -1704,6 +1686,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 }
                 None => {}
             }
+            // Under the modeled radii it keeps, so it stays in view in a low window.
+            render(
+                host,
+                [Field::toggle("sm_rec_keep_radii", "sheet.recognize.keep_radii", keep_radii).with_help(tr!("sheet.recognize.keep_radii_hint"))],
+            );
             rule_combo(app, host, "sm_rec_rule", rule);
             enter |= render(host, [Field::expr("sm_rec_new_rule", "New Rule", new_rule, solidcraft_ui_text::tr_label("none: the rule above"))]);
         }
@@ -2156,8 +2143,8 @@ fn flange_edges_segmented(inputs: &[SelInput], own: &[(Vec3, String, String)], s
             let mut segs = Vec::with_capacity(list.len());
             for (m, row) in list.iter().enumerate() {
                 let fraction = |k: &str, text: &str| -> Result<f64, String> {
-                    let x =
-                        text.trim().parse::<f64>().map_err(|_| format!("edge {} segment {}: {k} must be a fraction of the edge", n + 1, m + 1))?;
+                    let x = crate::ui_kit::parse_number(text)
+                        .ok_or_else(|| format!("edge {} segment {}: {k} must be a fraction of the edge", n + 1, m + 1))?;
                     if !(0.0..=1.0).contains(&x) {
                         return Err(format!("edge {} segment {}: {k} must be a fraction from 0 to 1", n + 1, m + 1));
                     }
@@ -2244,7 +2231,7 @@ fn add_segment(list: &mut Vec<SegmentRow>) {
         return;
     }
     let i = list.len() - 1;
-    let (Some(from), Some(to)) = (list[i - 1].from.trim().parse::<f64>().ok(), list[i - 1].to.trim().parse::<f64>().ok()) else {
+    let (Some(from), Some(to)) = (crate::ui_kit::parse_number(&list[i - 1].from), crate::ui_kit::parse_number(&list[i - 1].to)) else {
         return;
     };
     let mid = from + (to - from) / 2.0;
@@ -2273,7 +2260,7 @@ fn remove_segment(list: &mut Vec<SegmentRow>, m: usize) {
         list.clear();
         return;
     }
-    let fraction = |text: &str| text.trim().parse::<f64>().ok().filter(|x| x.is_finite() && (0.0..=1.0).contains(x));
+    let fraction = |text: &str| crate::ui_kit::parse_number(text).filter(|x| (0.0..=1.0).contains(x));
     // The relief of the row removed describes the junction at its own end; the row before it takes
     // that end, so it takes the relief too, as it is: `None` clears the stale one it carried.
     // Removing the first stretch leaves no row that ends where it did, so its relief goes.
@@ -2643,8 +2630,12 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                 _ => return Err("select the bend line (a sketch line) first".into()),
             }
             put(&mut p, &[("radius", radius)]);
-            if let Some(Sel::Face { point, .. }) = items(inputs, 1).first() {
+            if let Some(Sel::Face { point, body, .. }) = items(inputs, 1).first() {
                 p["fixed"] = pt(*point);
+                // The face says which sheet as well, where there are several.
+                if !body.is_empty() && (s.model.state().surface_sheets.len() > 1 || extra.contains_key("body")) {
+                    p["body"] = json!(body);
+                }
             } else {
                 // No face picked: the fold's or jog's own side, where it has one.
                 match *stays {
@@ -2705,7 +2696,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             }
             (if *refold { "sheet.refold" } else { "sheet.unfold" }, p)
         }
-        Sm::Recognize { rule, new_rule, .. } => {
+        Sm::Recognize { rule, new_rule, keep_radii, .. } => {
             let Some(body) = picked_body(inputs) else {
                 return Err("select the body to recognize first".into());
             };
@@ -2728,6 +2719,9 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                     }
                 }
                 name => p["new_rule"] = json!(name),
+            }
+            if *keep_radii {
+                p["keep_radii"] = json!(true);
             }
             ("sheet.recognize", p)
         }
@@ -2825,7 +2819,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             }
             let form = Sm::CornerJoin {
                 flipped: false,
-                kind: corner_kind_index(corner.kind),
+                kind: CORNER_KINDS.iter().position(|kind| *kind == corner.kind).unwrap_or(0),
                 overlap: corner.overlap.as_ref().map(ToString::to_string).unwrap_or_default(),
                 gap: corner.gap.as_ref().map(ToString::to_string).unwrap_or_default(),
                 saved: Some([corner.covering.clone(), corner.covered.clone()]),
@@ -2973,7 +2967,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                     .iter()
                     .map(|corner| FlangeCorner {
                         sources: [corner.covering.clone(), corner.covered.clone()],
-                        kind: corner_kind_index(corner.kind),
+                        kind: CORNER_KINDS.iter().position(|kind| *kind == corner.kind).unwrap_or(0),
                         overlap: corner.overlap.as_ref().map(ToString::to_string).unwrap_or_default(),
                         gap: corner.gap.as_ref().map(ToString::to_string).unwrap_or_default(),
                     })
@@ -3149,7 +3143,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             let k = Sm::Convert { rule: rule_index(rule), side, thin: None, keep_body: *keep_body };
             return Some((Kind::Sheet(k), ins, extra));
         }
-        FeatureKind::SheetRecognize { body, face, skip, bends, rule } => {
+        FeatureKind::SheetRecognize { body, face, skip, bends, rule, keep_radii } => {
             let mut ins = recognize_inputs();
             if let Some(i) = ins.first_mut() {
                 i.items = vec![Sel::Body { name: body.to_string() }];
@@ -3163,7 +3157,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             if let Some(i) = ins.get_mut(3) {
                 i.items = bends.iter().filter_map(|p| edge_sel(s, p.0)).collect();
             }
-            let k = Sm::Recognize { rule: rule_index(rule), new_rule: String::new(), measured: None };
+            let k = Sm::Recognize { rule: rule_index(rule), new_rule: String::new(), keep_radii: *keep_radii, measured: None };
             return Some((Kind::Sheet(k), ins, extra));
         }
         FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body } => {

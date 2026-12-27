@@ -244,6 +244,94 @@ fn an_edit_shows_the_offsets_of_a_located_member() {
     assert_eq!(c[0].1["params"]["locate"], json!([0.0, -70.0]), "{}", c[0].1);
 }
 
+/// A file can hold a `locate` beside a member's `offset` (0.70.0 saves one): the member is built from
+/// its `locate`, and an edit of only its name leaves it there, alone and in groups.
+#[test]
+fn renaming_a_member_saved_with_a_locate_and_an_offset_leaves_it_in_place() {
+    fn add_locate(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                o.values_mut().for_each(add_locate);
+                if o.contains_key("offset") && o.contains_key("anchor") {
+                    o.insert("locate".into(), json!([0, -30]));
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(add_locate),
+            _ => {}
+        }
+    }
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    for grouped in [false, true] {
+        let mut app = frame_app();
+        let lines = frame_lines(&app);
+        let member_params = if grouped {
+            let groups = json!([
+                {"lines": [&lines[0]], "anchor": "bottom", "offset": [0, 50]},
+                {"lines": [&lines[1]], "anchor": "bottom", "offset": [0, 50]}
+            ]);
+            json!({"sketch": "Frame", "profile": tube, "groups": groups})
+        } else {
+            json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "offset": [0, 50]})
+        };
+        app.run("frame.member", member_params).unwrap();
+        let mut file: Value = serde_json::from_str(&app.session.doc.to_json()).unwrap();
+        add_locate(&mut file);
+        app.session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&file.to_string()).unwrap());
+        app.session.refresh();
+        let boxes = |app: &mut SolveApp| {
+            let r = app.session.execute("inspect.measure", &json!({})).unwrap();
+            r["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| [b["bbox"]["min"][2].as_f64().unwrap(), b["bbox"]["max"][2].as_f64().unwrap()])
+                .collect::<Vec<_>>()
+        };
+        let before = boxes(&mut app);
+        assert!(before.iter().all(|z| (z[0] - 10.0).abs() < 1e-6 && (z[1] - 50.0).abs() < 1e-6), "built from its `locate`: {before:?}");
+        let f = app.session.doc.features.last().unwrap().id;
+        let mut e = edit_dialog(&app, f, None).unwrap();
+        assert_eq!(member(&mut e).offset[1], "10 mm", "the dialog shows where it is");
+        member(&mut e).name = "Rail".into();
+        let c = apply_commands(&app, &e).unwrap();
+        run_all(&mut app, c);
+        assert_eq!(boxes(&mut app), before, "grouped: {grouped}");
+    }
+}
+
+/// A member saved with `offset` opens with it in Offset A and B, in each group, and an edit of
+/// another value keeps it as an offset. Typing an offset over a `locate` saves an offset.
+#[test]
+fn an_edit_keeps_a_saved_offset_and_a_typed_one_replaces_a_located_point() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    let groups = json!([
+        {"lines": [&lines[0]], "anchor": "bottom", "offset": [0, 50.1234567891]},
+        {"lines": [&lines[1]], "anchor": "top", "offset": [5, 0]}
+    ]);
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "groups": groups})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    assert!(member(&mut e).offset[1].starts_with("50.12"), "{:?}", member(&mut e).offset);
+    member(&mut e).name = "Rail".into();
+    let c = apply_commands(&app, &e).unwrap();
+    let sent = &c[0].1["params"]["groups"];
+    assert_eq!((&sent[0]["offset"], &sent[1]["offset"]), (&json!([0.0, 50.1234567891]), &json!([5.0, 0.0])), "{sent}");
+    assert!(sent[0].get("locate").is_none() && sent[1].get("locate").is_none(), "{sent}");
+    run_all(&mut app, c);
+
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "locate": [0, -70]})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    member(&mut e).offset[1] = "30 mm".into();
+    let c = apply_commands(&app, &e).unwrap();
+    let sent = &c[0].1["params"];
+    assert_eq!(sent["offset"], json!([0.0, 30.0]), "{sent}");
+    assert!(sent.get("locate").is_none(), "{sent}");
+    run_all(&mut app, c);
+}
+
 /// A parameter a profile dimension names, changed while the dialog is open, moves the anchors: the
 /// offsets stay as they were and `locate` is worked out again from them, as OK would.
 #[test]
@@ -264,7 +352,7 @@ fn a_parameter_change_while_open_works_locate_out_again() {
 }
 
 /// A `locate` the engine takes can be farther from the anchor than any one coordinate may be: an
-/// unchanged edit keeps it, and only a `locate` past the largest profile is refused.
+/// unchanged edit keeps it. A saved `offset` as far goes through an edit too; a larger one is refused.
 #[test]
 fn an_edit_keeps_a_located_point_far_from_its_anchor() {
     let mut app = frame_app();
@@ -275,8 +363,15 @@ fn an_edit_keeps_a_located_point_far_from_its_anchor() {
     assert_eq!(member(&mut e).offset, ["0 mm".to_string(), "-10020 mm".to_string()]);
     let c = apply_commands(&app, &e).unwrap();
     assert_eq!(c[0].1["params"]["locate"], json!([0.0, 10000.0]), "{}", c[0].1);
-    member(&mut e).offset[1] = "-20000 mm".into();
+    member(&mut e).offset[1] = "-20001 mm".into();
     assert!(apply_commands(&app, &e).is_err());
+
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "offset": [15000, 0]})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    member(&mut e).name = "Rail".into();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["offset"], json!([15000.0, 0.0]), "{}", c[0].1);
 }
 
 /// Without lines there is nothing to place; lines and the section in one sketch are refused.
@@ -754,10 +849,12 @@ fn post_harness() -> crate::scenario::Harness {
 fn post_side(app: &SolveApp) -> (Sel, Value) {
     let st = app.session.model.state();
     let b = st.body("Post").unwrap();
-    let i = (0..b.body.face_count())
-        .find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().x > 0.999 && (pl.origin.x - 20.0).abs() < 1e-6))
+    // Its outer side towards +x, wherever the post stands.
+    let (i, x) = (0..b.body.face_count())
+        .filter_map(|i| b.body.planar_face(i).filter(|pl| pl.normal().x > 0.999).map(|pl| (i, pl.origin.x)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
         .unwrap();
-    let point = cad_values::Vec3::new(20.0, 0.0, 150.0);
+    let point = cad_values::Vec3::new(x, 0.0, 150.0);
     (Sel::Face { body: "Post".into(), index: i, point }, json!({"face": point, "body": "Post", "index": i}))
 }
 
@@ -1034,6 +1131,161 @@ fn rotate_member_edit_keeps_its_member() {
     assert_eq!(rotate(&mut e).angle, "45 deg");
 }
 
+/// [`post_app`] with two lines beside its 40 x 40 post: `right` at x = 60 and `below` at y = -70.
+fn post_lines_app() -> (SolveApp, u64) {
+    let mut app = post_app();
+    app.run("sketch.create", json!({"plane": "XY", "name": "Beside"})).unwrap();
+    app.run("sketch.line", json!({"points": [[60, -50], [60, 50]], "ids": ["right"]})).unwrap();
+    app.run("sketch.line", json!({"points": [[-50, -70], [50, -70]], "ids": ["below"]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = sketch_id(&app, "Beside");
+    (app, sketch)
+}
+
+fn post_corners(app: &SolveApp) -> [f64; 4] {
+    let b = app.session.model.state().body("Post").unwrap().mesh().bounds();
+    [b.min.x, b.min.y, b.max.x, b.max.y]
+}
+
+fn near4(a: [f64; 4], b: [f64; 4]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// Line 1 and Line 2 fill in the moves, which follow the Angle, and OK lays the post against both lines; an edited move
+/// wins; clearing the lines puts the member back.
+#[test]
+fn rotate_member_lines_fill_the_moves() {
+    let (mut app, sketch) = post_lines_app();
+    let (side, face) = post_side(&app);
+    let line = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) };
+    app.start("frame.rotate_member");
+    let mut d = app.dialog.clone().unwrap();
+    d.inputs[0].items = vec![side];
+    d.inputs[2].items = vec![line("right")];
+    d.inputs[3].items = vec![line("below")];
+    sync(&app, &mut d);
+    let mut sizes: Vec<f64> = rotate(&mut d).moves.iter().map(|m| m.trim_end_matches(" mm").parse::<f64>().unwrap().abs()).collect();
+    sizes.sort_by(f64::total_cmp);
+    assert!((sizes[0] - 40.0).abs() < 1e-6 && (sizes[1] - 50.0).abs() < 1e-6, "{sizes:?}");
+    let flat = rotate(&mut d).moves.clone();
+    rotate(&mut d).angle = "30 deg".into();
+    sync(&app, &mut d);
+    assert_ne!(rotate(&mut d).moves, flat, "the moves follow the Angle");
+    let c = apply_commands(&app, &d).unwrap();
+    let lines = |id: &str| json!({"sketch": sketch, "curve": id});
+    assert_eq!(c[0].1, json!({"face": face, "angle": "30 deg", "line_1": lines("right"), "line_2": lines("below")}));
+    let mut cleared = d.clone();
+    cleared.inputs[2].items.clear();
+    cleared.inputs[3].items.clear();
+    sync(&app, &mut cleared);
+    assert_eq!(rotate(&mut cleared).moves, ["0 mm", "0 mm"]);
+    let mut edited = d.clone();
+    rotate(&mut edited).moves = ["7 mm".into(), "0 mm".into()];
+    sync(&app, &mut edited);
+    assert_eq!(apply_commands(&app, &edited).unwrap()[0].1, json!({"face": face, "angle": "30 deg", "move_across": "7 mm"}));
+    run_all(&mut app, c);
+    let wide = 40.0 * (30f64.to_radians().det_cos() + 30f64.to_radians().det_sin());
+    assert!(near4(post_corners(&app), [60.0 - wide, -70.0, 60.0, wide - 70.0]), "{:?}", post_corners(&app));
+}
+
+/// A typed move stays when the Angle changes, 0 included, and is what OK sends, until another line is picked.
+#[test]
+fn rotate_member_keeps_a_typed_move_when_the_angle_changes() {
+    let (mut app, sketch) = post_lines_app();
+    let (side, face) = post_side(&app);
+    let line = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) };
+    app.start("frame.rotate_member");
+    let mut d = app.dialog.clone().unwrap();
+    d.inputs[0].items = vec![side];
+    d.inputs[2].items = vec![line("right")];
+    d.inputs[3].items = vec![line("below")];
+    sync(&app, &mut d);
+    rotate(&mut d).moves[0] = "0 mm".into();
+    let typed = rotate(&mut d).moves.clone();
+    for angle in ["30 deg", "45 deg"] {
+        rotate(&mut d).angle = angle.into();
+        sync(&app, &mut d);
+        assert_eq!(rotate(&mut d).moves, typed);
+        assert_eq!(apply_commands(&app, &d).unwrap()[0].1, json!({"face": face, "angle": angle, "move_up": typed[1]}));
+    }
+    d.inputs[3].items.clear();
+    sync(&app, &mut d);
+    assert_ne!(rotate(&mut d).moves, typed, "another pick works them out again");
+}
+
+/// Lines that can't be touched go with OK, so the command says why, until a move is typed instead.
+#[test]
+fn rotate_member_takes_typed_moves_after_refused_lines() {
+    let (mut app, sketch) = post_lines_app();
+    let (side, face) = post_side(&app);
+    let line = Sel::SketchCurve { id: "right".into(), sketch: Some(sketch) };
+    app.start("frame.rotate_member");
+    let mut d = app.dialog.clone().unwrap();
+    d.inputs[0].items = vec![side];
+    d.inputs[2].items = vec![line.clone()];
+    d.inputs[3].items = vec![line];
+    sync(&app, &mut d);
+    let sent = apply_commands(&app, &d).unwrap();
+    let e = app.run(&sent[0].0, sent[0].1.clone()).unwrap_err().to_string();
+    assert!(e.contains("parallel"), "{e}");
+    rotate(&mut d).moves[0] = "7 mm".into();
+    sync(&app, &mut d);
+    assert_eq!(apply_commands(&app, &d).unwrap()[0].1, json!({"face": face, "angle": "0 deg", "move_across": "7 mm"}));
+}
+
+/// Editing a step with a later one for the same member: the boxes show what OK saves, and go back to the step's own
+/// moves without lines.
+#[test]
+fn rotate_member_edit_leaves_out_the_later_steps() {
+    let (mut app, sketch) = post_lines_app();
+    let (_, face) = post_side(&app);
+    app.run("frame.rotate_member", json!({"face": face, "angle": "0 deg", "move_across": "3 mm", "move_up": "4 mm"})).unwrap();
+    let first = app.session.doc.features.last().unwrap().id;
+    let (_, face) = post_side(&app);
+    app.run("frame.rotate_member", json!({"face": face, "angle": "0 deg", "move_across": "11 mm", "move_up": "-9 mm"})).unwrap();
+    let mut e = edit_dialog(&app, first, None).unwrap();
+    let own = rotate(&mut e).moves.clone();
+    assert_eq!(own, ["3 mm", "4 mm"]);
+    e.inputs[2].items = vec![Sel::SketchCurve { id: "right".into(), sketch: Some(sketch) }];
+    sync(&app, &mut e);
+    let shown = rotate(&mut e).moves.clone();
+    assert_ne!(shown, own);
+    let c = apply_commands(&app, &e).unwrap();
+    assert!(!c[0].1.to_string().contains("move_across"), "the lines go, not the boxes: {c:?}");
+    e.inputs[2].items.clear();
+    sync(&app, &mut e);
+    assert_eq!(rotate(&mut e).moves, own);
+    run_all(&mut app, c);
+    assert_eq!(rotate(&mut edit_dialog(&app, first, None).unwrap()).moves, shown);
+}
+
+/// Edit Feature shows the step's moves and keeps them on OK; lines picked then are touched from where the member
+/// stood without the step, as the command works them out.
+#[test]
+fn rotate_member_edit_keeps_and_reworks_its_moves() {
+    let (mut app, sketch) = post_lines_app();
+    let (_, face) = post_side(&app);
+    let line = |id: &str| json!({"sketch": sketch, "curve": id});
+    app.run("frame.rotate_member", json!({"face": face, "angle": "0 deg", "line_1": line("right"), "line_2": line("below")})).unwrap();
+    let stood = post_corners(&app);
+    assert!(near4(stood, [20.0, -70.0, 60.0, -30.0]), "{stood:?}");
+    let f = app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::FrameMemberTurn { .. })).unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    sync(&app, &mut e);
+    assert_ne!(rotate(&mut e).moves, ["0 mm", "0 mm"], "the step's own moves");
+    let c = apply_commands(&app, &e).unwrap();
+    run_all(&mut app, c);
+    assert!(near4(post_corners(&app), stood), "{:?}", post_corners(&app));
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    e.inputs[2].items = vec![Sel::SketchCurve { id: "right".into(), sketch: Some(sketch) }];
+    sync(&app, &mut e);
+    let c = apply_commands(&app, &e).unwrap();
+    let shown = rotate(&mut e).moves.clone();
+    run_all(&mut app, c);
+    assert!(near4(post_corners(&app), [20.0, -20.0, 60.0, 20.0]), "{:?}", post_corners(&app));
+    assert_eq!(rotate(&mut edit_dialog(&app, f, None).unwrap()).moves, shown, "what was shown is what was saved");
+}
+
 /// Editing a top-level step while another component is active: Parallel To still works the angle
 /// out, in the step's own component as `timeline.redefine` runs it.
 #[test]
@@ -1079,7 +1331,7 @@ fn rotate_member_parallel_to_fills_the_angle() {
 #[test]
 fn rotate_member_dial_sets_the_angle() {
     let mut h = post_harness();
-    h.app.preferences.nav = "openscad".into();
+    h.app.preferences.navigation.nav = "openscad".into();
     h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
     h.app.start("frame.rotate_member");
     h.frames(3);
@@ -2374,12 +2626,27 @@ fn gaps_under(h: &crate::scenario::Harness, y: f64) -> Vec<bool> {
         .collect()
 }
 
+/// The frame's own Coped box: the topmost box labelled Coped, as the Corner Overrides rows (each with a Coped of its
+/// own) come under the frame's rows. Its centre, and whether it is greyed.
+fn frame_coped(h: &crate::scenario::Harness) -> ([f64; 2], bool) {
+    let tree = h.output.accesskit_update.as_ref().unwrap();
+    let mut boxes: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some("Coped"))
+        .filter_map(|(_, n)| Some((n.bounds()?, n.is_disabled())))
+        .collect();
+    boxes.sort_by(|a, b| a.0.y0.total_cmp(&b.0.y0));
+    let (b, disabled) = *boxes.first().unwrap_or_else(|| panic!("no Coped box"));
+    ([f64::midpoint(b.x0, b.x1), f64::midpoint(b.y0, b.y1)], disabled)
+}
+
 /// Gap (#17854) is a row of its own under Fit Ends and Coped: typed, it goes into the command as `gap`; 0 or empty
 /// sends nothing; under None it is greyed and sends nothing. An edit brings it back.
 #[test]
 fn the_gap_field_is_sent() {
     let (mut h, _) = overrides_dialog("butt");
-    let [_, cy] = h.widget("Coped").unwrap();
+    let ([_, cy], _) = frame_coped(&h);
     assert_eq!(gaps_under(&h, cy), [false], "one enabled Gap under Coped");
     let sent = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("gap").cloned();
     assert_eq!(sent(&h), None, "Gap starts empty: nothing sent");
@@ -2390,7 +2657,7 @@ fn the_gap_field_is_sent() {
     member(h.app.dialog.as_mut().unwrap()).gap = "3 mm".into();
     member(h.app.dialog.as_mut().unwrap()).corner = corner_type("none");
     h.frames(2);
-    let [_, cy] = h.widget("Coped").unwrap();
+    let ([_, cy], _) = frame_coped(&h);
     assert_eq!(gaps_under(&h, cy), [true], "Gap is greyed under None");
     assert_eq!(sent(&h), None, "under None no gap is sent");
     member(h.app.dialog.as_mut().unwrap()).corner = corner_type("butt");
@@ -2444,6 +2711,58 @@ fn an_override_row_sends_its_gap_and_kind() {
     h.frames(2);
     let [_, y] = h.widget("Corner 1").unwrap();
     assert!(gaps_under(&h, y).is_empty(), "the overlap row has no Gap");
+}
+
+/// A Corner Overrides row's Coped copes that one butt: a row with a Coped of its own sends it, even one equal to
+/// the frame's (a design saved so keeps that corner as it is when the frame's Coped changes), a row left alone sends
+/// nothing and follows the frame, and Edit Feature shows each again.
+#[test]
+fn an_override_row_copes_its_own_butt() {
+    let (mut h, _) = overrides_dialog("butt");
+    let m = member(h.app.dialog.as_mut().unwrap());
+    assert!(!m.coped);
+    m.overrides[0].coped = Some(true);
+    m.overrides[1].coped = Some(false);
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["corners"][0]["coped"], json!(true), "{}", c[0].1);
+    assert_eq!(c[0].1["corners"][1]["coped"], json!(false), "its own, though the frame's too: {}", c[0].1);
+    h.app.dialog = None;
+    run_all(&mut h.app, c);
+    let f = h.app.session.doc.features.last().unwrap().id;
+    let FeatureKind::FrameMember { corners, .. } = &h.app.session.doc.feature(f).unwrap().kind else { panic!() };
+    assert_eq!(corners.iter().map(|c| c.coped).collect::<Vec<_>>(), [Some(true), Some(false)]);
+    let mut e = edit_dialog(&h.app, f, None).unwrap();
+    assert_eq!(member(&mut e).overrides.iter().map(|o| o.coped).collect::<Vec<_>>(), [Some(true), Some(false)]);
+}
+
+/// A corner's Coped ticked on a frame that isn't coped is its own; ticked off again it is the frame's once more, so
+/// it follows the frame when the frame's Coped is ticked, and OK sends no Coped for it.
+#[test]
+fn a_corner_ticked_back_to_the_frames_coped_follows_the_frame() {
+    let (mut h, _) = overrides_dialog("butt");
+    // One corner, so its card is in the window.
+    h.app.dialog.as_mut().unwrap().inputs[2].items.truncate(1);
+    h.frames(2);
+    let ([x, y], _) = frame_coped(&h);
+    let corner = |h: &crate::scenario::Harness| {
+        let [_, card] = h.widget("Corner 1").unwrap();
+        let mut boxes: Vec<[f64; 2]> = h.widgets("Coped").into_iter().filter(|&[bx, by]| by > card && [bx, by] != [x, y]).collect();
+        boxes.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        *boxes.first().unwrap_or_else(|| panic!("no Coped under Corner 1"))
+    };
+    let click = |h: &mut crate::scenario::Harness, [cx, cy]: [f64; 2]| {
+        h.call("ui.click", json!({"x": cx, "y": cy}));
+        h.frames(2);
+    };
+    let at = corner(&h);
+    click(&mut h, at);
+    assert_eq!(member(h.app.dialog.as_mut().unwrap()).overrides[0].coped, Some(true), "ticked: its own");
+    let at = corner(&h);
+    click(&mut h, at);
+    assert_eq!(member(h.app.dialog.as_mut().unwrap()).overrides[0].coped, None, "ticked off: the frame's again");
+    member(h.app.dialog.as_mut().unwrap()).coped = true;
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(c[0].1["corners"][0].get("coped").is_none(), "{}", c[0].1);
 }
 
 /// The Butt frame on the rectangle with an override at (0, 0) saved in today's order and one at (600, 400) saved
@@ -2680,6 +2999,61 @@ fn overrides_dialog(corner: &str) -> (crate::scenario::Harness, [Sel; 2]) {
     (h, picks)
 }
 
+/// With two or more corners picked, "All n corners" rows above the corners' own rows give them one type, gap and
+/// Coped at once; what they set goes into the command as each corner's own, a Coped equal to the frame's as the frame's.
+#[test]
+fn several_corners_are_set_at_once() {
+    let (mut h, picks) = overrides_dialog("mitre");
+    assert!(h.widget("All 2 corners").is_some(), "the rows for every corner are shown");
+    let m = member(h.app.dialog.as_mut().unwrap());
+    set_corners(m, &picks, Some(corner_type("butt")), Some("3 mm"), Some(true));
+    assert!(m.overrides.iter().all(|o| o.corner == corner_type("butt") && o.gap == "3 mm" && o.coped == Some(true)));
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    for k in 0..2 {
+        let row = &c[0].1["corners"][k];
+        assert_eq!((row["kind"].as_str(), row["gap"].as_str(), row["coped"].as_bool()), (Some("butt"), Some("3 mm"), Some(true)), "{}", c[0].1);
+    }
+    // Set back to the frame's Coped, the corners follow the frame again.
+    let m = member(h.app.dialog.as_mut().unwrap());
+    set_corners(m, &picks, None, None, Some(false));
+    assert!(m.overrides.iter().all(|o| o.coped.is_none()), "the frame's: {:?}", m.overrides.iter().map(|o| o.coped).collect::<Vec<_>>());
+    // A mitre can't be coped, so it saves no Coped; the butt beside it does.
+    set_corners(m, &picks[..1], Some(corner_type("mitre")), None, None);
+    set_corners(m, &picks, None, None, Some(true));
+    let coped = |m: &Member, pick: &Sel| m.overrides.iter().find(|o| o.pick == *pick).unwrap().coped;
+    assert_eq!((coped(m, &picks[0]), coped(m, &picks[1])), (None, Some(true)), "the mitre, then the butt");
+    // One corner alone has only its own rows.
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[2].items.truncate(1);
+    h.frames(2);
+    assert!(h.widget("All 1 corners").is_none() && h.widget("All 2 corners").is_none());
+}
+
+/// With a mitre among the corners picked, the card's Coped shows and sets the butt's alone: clicked, it stays ticked
+/// and the butt is coped; clicked again, it is clear and the butt follows the frame.
+#[test]
+fn the_coped_of_several_corners_leaves_a_mitre_out() {
+    let (mut h, picks) = overrides_dialog("butt");
+    let m = member(h.app.dialog.as_mut().unwrap());
+    m.overrides.iter_mut().find(|o| o.pick == picks[0]).unwrap().corner = corner_type("mitre");
+    h.frames(2);
+    let ([x, y], _) = frame_coped(&h);
+    let tick = |h: &crate::scenario::Harness| {
+        let [_, card] = h.widget("All 2 corners").unwrap();
+        let mut boxes: Vec<[f64; 2]> = h.widgets("Coped").into_iter().filter(|&[bx, by]| by > card && [bx, by] != [x, y]).collect();
+        boxes.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        *boxes.first().unwrap_or_else(|| panic!("no Coped under All 2 corners"))
+    };
+    for want in [Some(true), None] {
+        let [cx, cy] = tick(&h);
+        h.call("ui.click", json!({"x": cx, "y": cy}));
+        h.frames(2);
+        let m = member(h.app.dialog.as_mut().unwrap());
+        let coped = |pick: &Sel| m.overrides.iter().find(|o| o.pick == *pick).unwrap().coped;
+        assert_eq!((coped(&picks[0]), coped(&picks[1])), (None, want), "the mitre, then the butt");
+    }
+}
+
 /// A corner taken out of Corner Overrides forgets its own type and flip: picked again, it starts
 /// as the feature's type, unflipped.
 #[test]
@@ -2756,28 +3130,23 @@ fn removing_an_earlier_corner_preserves_the_surviving_cards_disclosure() {
 
 /// Corner Type offers Auto, None, Mitre and Butt, and an override row None, Mitre and Butt: Coped (#17854) is a tick
 /// box of its own on the Fit Ends to Earlier Frames row, to the right of that box, unticked at the start and greyed
-/// under None.
+/// under None. Each override row has a Coped row of its own, under its Gap.
 #[test]
 fn coped_is_a_tick_box_beside_fit_ends() {
     assert_eq!(CORNER_TYPES.map(|c| c.0)[..], ["auto", "none", "mitre", "butt"]);
     let (mut h, _) = overrides_dialog("butt");
     assert!(!member(h.app.dialog.as_mut().unwrap()).coped);
     h.frames(2);
-    // The Coped box: its centre, and whether it is greyed.
-    let coped = |h: &crate::scenario::Harness| {
-        let tree = h.output.accesskit_update.as_ref().unwrap();
-        let boxes: Vec<_> =
-            tree.nodes.iter().filter(|(_, n)| n.label() == Some("Coped")).filter_map(|(_, n)| Some((n.bounds()?, n.is_disabled()))).collect();
-        assert_eq!(boxes.len(), 1, "one Coped: {boxes:?}");
-        let (b, disabled) = boxes[0];
-        ([f64::midpoint(b.x0, b.x1), f64::midpoint(b.y0, b.y1)], disabled)
-    };
+    let coped = frame_coped;
     let fit = h.widgets("Fit Ends to Earlier Frames");
     let ([x, y], disabled) = coped(&h);
     assert!(!disabled, "Coped is enabled under Butt");
     assert!(fit.len() >= 2 && fit.iter().all(|f| (f[1] - y).abs() < 2.0 && f[0] < x), "Coped at {x}, {y}: Fit Ends at {fit:?}");
-    // No override row offers Coped.
-    assert!(h.widget_near("Coped", "Corner 1").is_none_or(|[cx, cy]| (cx, cy) == (x, y)));
+    // Each override card offers its own Coped, under the card's header.
+    let boxes = h.widgets("Coped");
+    let [_, card] = h.widget("Corner 1").unwrap();
+    assert_eq!(boxes.len(), 4, "the frame's Coped, All 2 corners' and one per corner: {boxes:?}");
+    assert!(boxes.iter().any(|&[bx, by]| by > card && [bx, by] != [x, y]), "Corner 1's own Coped under {card}: {boxes:?}");
     member(h.app.dialog.as_mut().unwrap()).corner = corner_type("none");
     h.frames(2);
     assert!(coped(&h).1, "Coped is greyed under None");
@@ -3127,6 +3496,33 @@ fn groups_send_the_frames_corners_and_finishing_once() {
     assert_eq!(p["fit_ends"], true);
     run_all(&mut app, commands);
     assert_eq!(body_names(&app).len(), 2);
+}
+
+/// A corner where a line of each group ends is taken as an override under Auto, as OK reads it
+/// over every group's lines, though only one group's lines are shown.
+#[test]
+fn a_corner_between_two_groups_is_taken_while_one_group_is_shown() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let frame = sketch_id(&app, "Frame");
+    // The rectangle's corner where its first two lines meet: the one a frame of just those two takes.
+    let both = dialog_on(&mut app, &lines[..2]);
+    let mut flat = both.clone();
+    let Kind::Frame(m) = &mut flat.kind else { panic!("not a frame member") };
+    m.corner = corner_type("auto");
+    let m = m.clone();
+    let corner = [(0.0, 0.0), (600.0, 0.0), (600.0, 400.0), (0.0, 400.0)]
+        .into_iter()
+        .map(|(x, y)| Sel::ExternalSketchPoint { sketch: frame, id: point_at(&app, x, y) })
+        .find(|c| refused_corner(&app.session, &m, &flat.inputs, c).is_none())
+        .expect("the two lines meet at a corner");
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    let Kind::Frame(m) = &mut d.kind else { panic!("not a frame member") };
+    m.corner = corner_type("auto");
+    m.add_group(&mut d.inputs);
+    d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: frame, id: lines[1].clone() }];
+    let Kind::Frame(m) = &d.kind else { panic!("not a frame member") };
+    assert_eq!(refused_corner(&app.session, m, &d.inputs, &corner), None, "the corner of a line of each group");
 }
 
 fn trim(d: &mut Dialog) -> &mut Trim {

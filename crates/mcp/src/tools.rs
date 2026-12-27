@@ -13,6 +13,7 @@ use solidcraft_mcp_server::{Effect, object, string, tool};
 
 use crate::backend::{Backend, STILL_RUNNING};
 use crate::options::Options;
+use crate::own_steps::{self, OwnSteps};
 
 /// Most commands in one `batch` call.
 const MAX_BATCH: usize = 10_000;
@@ -284,7 +285,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              If the steps must run one at a time, this server must recognize every command in a rollback batch. \
              The reply names the failing step (index from 0), its error, \
              every result before it, whether the design really went back (rolled_back), the steps whose changes are in the \
-             design (applied) and those never sent (not_run). Steps that all go through but leave a feature failing \
+             design (applied) and those never sent (not_run). With rollback_refused or restore_error the design did not go back, \
+             or that is not known: inspect it before sending the batch again. Steps that all go through but leave a feature failing \
              that did not fail before the batch (a parameter change can) make an error that names it first (failing); \
              the design stays as built (a dry run is still rolled back). The usual way to build a part: sketch, draw, dimension, \
              finish, extrude, fillet… in one call. A long one (a polyline of hundreds of points) can be written to a JSON \
@@ -293,7 +295,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              needed; a mismatch is flagged as an error naming it, and the design is kept as built (unless `dry_run: true`). \
              With `dry_run: true`, every step runs normally (so measure and inspect steps see the edits, and `expect` checks \
              the simulated result) and then all document, model and undo/redo history changes are unconditionally rolled back \
-             (`dry_run: true`, `rolled_back: true`); commands with disk or external side effects (such as `save` and `export`), \
+             (`dry_run: true`, `rolled_back: true`), unless someone else changed the design meanwhile (`restore_error`); commands with disk or external side effects (such as `save` and `export`), \
              application layout steps and `rollback: false` are refused before anything runs.",
             object(
                 json!({
@@ -306,7 +308,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                      `solidcraft-cli run` takes and `solidcraft-cli script` writes), read by this server within the folders the \
                      agent may use; the steps run as if they had been sent here"),
                     "rollback": {"type": "boolean", "description": "Undo completed steps when one fails (default true)"},
-                    "dry_run": {"type": "boolean", "description": "Run all steps normally (including measure/inspect and `expect`), then unconditionally roll back all document, model and undo/redo history changes so the session is unchanged (`dry_run: true`, `rolled_back: true`). Refuses disk-writing/external steps such as save and export, layout steps and `rollback: false` before anything runs (default false)"},
+                    "dry_run": {"type": "boolean", "description": "Run all steps normally (including measure/inspect and `expect`), then unconditionally roll back all document, model and undo/redo history changes so the session is unchanged (`dry_run: true`, `rolled_back: true`), unless someone else changed the design meanwhile (`restore_error`). Refuses disk-writing/external steps such as save and export, layout steps and `rollback: false` before anything runs (default false)"},
                     "report": {"type": "boolean", "description": "Add `report` to the reply: what the batch changed, measured before and after (also with `dry_run: true`, where it is built before the rollback): `bodies` {added, removed, renamed, changed: per body the volume, mass, centre of mass, bounding box, area and face count that moved by more than a relative 1e-9 (an absolute 1e-9 floor), with `turned_or_mirrored: true` when volume, area and face count are unchanged and the inertia tensor's invariants are kept but the tensor or the centre of mass seen from the box's middle changed: second moments cannot tell a mirror from a turn, and a body symmetric under it is not caught; material moved inside a body is not flagged}, `features` and `joints` {`newly_in_error` (conflicts and errors, with their reasons), `no_longer_in_error`, `reason_changed`}, `changed` and `unavailable` (what could not be read). A name made by another feature is a removed and an added body. Costs one measure and one `component.properties` of every body before and one after (the second is skipped when the design's revision did not move). Without it the reply is as before (default false)"},
                     "coalesce_parameters": {"type": "boolean", "description": "Set each run of consecutive plain parameter edits (parameters.change or set_parameter with a name and a value, or changes) together, rebuilding the design once for the run instead of once per edit; a run that is refused goes step by step, naming the refused step. Other steps still see the design up to date. Each step keeps its own result; the run is one undo step (default false)"},
                     "timings": {"type": "boolean", "description": "Add `timings`: [{index, command, ms}] for every step run (the failing one included) and `total_ms` (default false). With `delta`, each row also has `delta_ms`, the time the step's delta took"},
@@ -328,11 +330,12 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "source": string("The TypeScript program"),
-                    "dry_run": {"type": "boolean", "description": "Measure every step, then put the design back; no files written (default false)"},
+                    "dry_run": {"type": "boolean", "description": "Measure every step, then put the design back unless someone else changed it meanwhile (rollback_refused); no files written (default false)"},
                     "rollback": {"type": "boolean", "description": "Go back to the start when the script fails (default true)"},
                     "deltas": {"type": "boolean", "description": "A delta per step (default true)"},
                     "allow_invalid": {"type": "boolean", "description": "Carry on past a step that leaves the design invalid (default false)"},
                     "report": {"type": "boolean", "description": "Add batch's `report` of what changed (default false)"},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600000, "description": "Stop the script after this many milliseconds, the time in its commands included; a command that is running then finishes first (default 120000)"},
                 }),
                 &["source"],
             ),
@@ -462,6 +465,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              `warning` for `cpu`). `view` first turns the camera to a standard view or a saved named view (view.save), \
              `camera` to any camera (as view.apply). \
              `grid: false` and `axes: false` leave the ground grid (on Z 0) and the origin's axes out of a model render. \
+             `threads: true` draws the marks of cosmetic threads in a headless render; connected to the app, a model render draws \
+             them unless `threads` is false. \
              `labels: \"bodies\"` adds names or numbered callouts to a model render and reports the labelled, unlabelled and hidden bodies. \
              A model render shows the bodies the design shows, as browser.visibility and browser.opacity set them; \
              `isolate`, `hide` and `opacity` change that for this one picture only (the design, what it shows and its undo history stay as they are): \
@@ -473,15 +478,17 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "view": string(
                         "Standard view (iso, home, front, back, top, bottom, left, right, fit) or the name of a saved named view (default: keep the current one; headless starts at iso)"
                     ),
-                    "camera": {"type": "object", "description": "Look from this camera instead: {target: [x,y,z], yaw, pitch, distance, fov?} (radians, mm; as view.save and view.apply)"},
-                    "fit": {"type": "boolean", "description": "true: frame the whole model, keeping the direction (after `camera`, a saved view or home; as view \"fit\"). A standard view already frames it, and a headless render starts framed"},
+                    "camera": screenshot_camera_schema(),
+                    "fit": {"type": "boolean", "description": "true: frame the whole model, or with `isolate` or `hide` the bodies this picture shows, keeping the direction (after `camera`, a saved view or home; as view \"fit\"). A standard view already frames it, and a headless render starts framed"},
                     "path": string("Also keep the PNG at this path"),
                     "width": {"type": "integer", "description": "Render width in pixels (model renders; default 960)"},
                     "height": {"type": "integer", "description": "Render height in pixels (model renders; default 600)"},
                     "source": {"type": "string", "enum": ["window", "model"], "description": "window = app screenshot, model = model render"},
                     "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error"},
                     "axes": {"type": "boolean", "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden"},
+                    "threads": {"type": "boolean", "description": "Draw the marks of cosmetic threads. Model renders only: default false headless, true when connected (as the app draws them); with `threads` a connected screenshot is a model render, and source \"window\" is an error"},
                     "labels": {"type": "string", "enum": ["bodies"], "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error"},
+                    "transparent": {"type": "boolean", "description": "true: no background, clear pixels around the model (as `solidcraft-cli snapshot --transparent`). Implies source \"model\"; source \"window\" and `labels` are errors"},
                     "isolate": {"type": "array", "description": "This picture only: show just these, as browser.visibility with isolate: true: body names, or occurrence paths ([ids]), not both. Implies source \"model\"", "items": {}},
                     "hide": {"type": "array", "description": "This picture only: leave these out, as browser.visibility with visible: false: body (or other Browser item) names and occurrence paths ([ids]). Applied after `isolate`. Implies source \"model\"", "items": {}},
                     "opacity": {"type": "array", "description": "This picture only: draw these see-through, each entry as browser.opacity's parameters, e.g. [{percent: 25, bodies: [\"Shell\"]}] (paths: [[ids]] for placements; 0 leaves them out). Implies source \"model\"", "items": {"type": "object"}},
@@ -584,8 +591,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Export",
             "Export bodies to STEP (.step/.stp), IGES (.iges/.igs), 3MF (.3mf), binary STL (.stl), ASCII STL (format stla), OBJ or GLB (.glb: binary glTF \
              in metres with Y up, with each body's colours, metallic, roughness and opacity, render-setup Glass as glTF transmission, and each \
-             occurrence a named node holding its part's bodies) or OpenUSD (.usda text, .usdc or .usd binary, .usdz package: in metres with Z up, \
-             each body, named, as its exact B-rep and its mesh, with its looks' colour, opacity, metallic and roughness, \
+             occurrence a named node holding its part's bodies) or OpenUSD (.usda text, .usdc or .usd binary, .usdz package: in metres \
+             with Z up, or meshes only with Y up with purpose distribution, as a .usdz for an iPhone needs; each body, named, as its exact B-rep and its mesh, with its looks' colour, opacity, metallic and roughness, \
              and the assembly as prims named after the occurrences, a part placed twice written once) or Rhino (.3dm, Rhino 8: \
              each body where the design shows it, as its exact shape, named and in its colour, when every face is planar and every \
              edge straight, else as its mesh, without its name or colour; warnings say what the file left out; FreeCAD .FCStd cannot be written yet). \
@@ -602,10 +609,10 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "path": string("Output file"),
-                    "format": {"type": "string", "enum": ["step", "stp", "iges", "igs", "3mf", "3mf-tagged", "stl", "stla", "obj", "glb", "usd", "usda", "usdc", "usdz", "3dm", "urdf", "mjcf", "sdf"]},
+                    "format": {"type": "string", "enum": ["step", "stp", "iges", "igs", "3mf", "3mf-tagged", "stl", "stla", "obj", "osd", "glb", "usd", "usda", "usdc", "usdz", "3dm", "urdf", "mjcf", "sdf"]},
                     "bodies": {"type": "array", "items": {"type": "string"}, "description": "Body names (default: all; not with urdf or mjcf)"},
                     "writer": {"type": "string", "enum": ["solidcraft", "cadmpeg"], "description": "STEP and IGES only: SolidCraft's own writer (default), or cadmpeg's, which writes STEP AP242 with the components and colours but no solid names, and IGES 5.3 with each body where the design shows it; refused for other formats"},
-                    "quality": {"type": "string", "enum": ["standard", "fine", "finest"], "description": "stl, stla, obj, 3mf, glb, usd, 3dm, urdf and sdf: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size (default standard)"},
+                    "quality": {"type": "string", "enum": ["standard", "fine", "finest"], "description": "stl, stla, obj, osd, 3mf, glb, usd, 3dm, urdf and sdf: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size (default standard)"},
                     "chord": {"type": "number", "minimum": 0.001, "maximum": 1000, "description": "Instead of quality, for the same formats: one chord tolerance for every body, in mm; coarser gives fewer triangles (a simulator's limit on triangles per mesh file). Refused with quality"},
                     "lay_on_print_faces": {"type": "boolean", "description": "stl, stla and 3mf: write each body that has a print face (body.print_face) laid on it, as a slicer export lays it; the reply's print_faces names the bodies laid (default false: as they lie in the design)"},
                     "mesh_prefix": string("urdf: put before each mesh file name (default: none, so relative to the .urdf)"),
@@ -617,14 +624,22 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "images": {"type": "boolean", "description": "urdf and usd: also write each picture shown on the model as a textured visual; usd writes it only in a .usdz package (default false)"},
                     "physics": {"type": "boolean", "description": "usd: also write the joints, grounded parts and each component's mass as OpenUSD physics, for a simulator (default false)"},
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
-                    "purpose": {"type": "string", "enum": ["interchange", "distribution"], "description": "usd: what the file is for: interchange (exact shapes beside meshes, for CAD) or distribution (meshes only with the pictures shown on the model, for viewers and game engines); exact_brep and images override it (default interchange)"},
+                    "purpose": {"type": "string", "enum": ["interchange", "distribution"], "description": "usd: what the file is for: interchange (exact shapes beside meshes, for CAD) or distribution (meshes only with the pictures shown on the model, a grey material on each body with no colour and Y up, for viewers such as AR Quick Look on an iPhone, and game engines; Z up with physics); exact_brep and images override it (default interchange)"},
                     "exact_brep": {"type": "boolean", "description": "usd: write each body's exact shape beside its mesh (default: true for interchange, false for distribution)"},
+                    "self_collision": {"type": "boolean", "description": "usd physics: whether an articulation's links collide with each other (default: not written, the simulator decides)"},
+                    "floating_base": {"type": "boolean", "description": "usd physics: leave grounded parts free, not fixed to the world; the articulation stays rooted there (default false)"},
+                    "physics_scene": {"type": "boolean", "description": "usd physics: write a physics scene (default true)"},
+                    "couplings": {"type": "string", "enum": ["joints", "mimic"], "description": "usd physics: motion links as PhysX gear and rack-and-pinion joints beside the articulation (joints, the default) or as mimic constraints on the driven joints, which Newton and Isaac Sim read (mimic)"},
+                    "follower_margin": {"type": "number", "minimum": 0, "maximum": 360, "description": "usd physics with couplings: mimic: how far past its driver's range a driven joint without limits may move, degrees (mm for a slider) (default 0)"},
+                    "link_names": {"type": "string", "enum": ["occurrence", "component"], "description": "usd: name each part placed once after its component (component) or as the design names the placement (occurrence, the default)"},
                     "tendons": {"anyOf": [{"type": "boolean"}, {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}], "description": "mjcf: the cable routes written as spatial tendons through a site at each anchor: true for every route, or a list of route names (default: none)"},
                     "mimic": {"type": "boolean", "description": "urdf: write <mimic> for motion links (default false)"},
-                    "name": string("sdf: the model's name (default: the folder's name)"),
+                    "name": string("sdf: the model's name (default: the folder's name); usd: the root prim's name (default: the design's name)"),
                     "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true; false with kinematics); false gives it the bodies' mass"},
                     "gravity": {"type": "boolean", "description": "sdf: false writes <gravity>false</gravity> on every link, so Gazebo does not pull them down (default true)"},
-                    "model_uris": {"type": "boolean", "description": "sdf: name files as model://<folder>/<file> (default false: relative to model.sdf)"},
+                    "mesh_uris": {"type": "string", "enum": ["relative", "model", "file", "both"], "description": "sdf: how model.sdf names its meshes and images: relative to model.sdf (default), model://<folder>/<file> for Gazebo, file:// and the model folder's full path for RViz, or both (model.sdf with model://, model_file_uris.sdf with file://)"},
+                    "model_uris": {"type": "boolean", "description": "sdf, older: true is mesh_uris: model, false relative; refused when it disagrees with mesh_uris"},
+                    "simple_collisions": {"type": "boolean", "description": "sdf with kinematics: each closed body whose collision shape is Automatic collides as the box, cylinder or sphere that fits it best (default false: as its mesh)"},
                     "expand_linked": {"type": "boolean", "description": "urdf, mjcf and sdf: read the designs linked components name and put their links, joints, motion links, joint dynamics and mass overrides in the robot, each element named behind its placement path, instead of one welded block each (default false; a design that cannot be read stays welded, its reason in the reply's report; sdf: implies kinematics)"},
                     "pose": {"type": "string", "enum": ["current", "reference"], "description": "urdf, mjcf and sdf: the joint values the file is written at: current (default) or reference, every joint at its zero moved into its limits (a urdf has no starting pose: both give the same file)"},
                     "kinematics": {"type": "boolean", "description": "sdf: write every link and joint of the assembly with limits and dynamics instead of one link, as File > Export SDF Model does: a link per placement, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links (default false; static then defaults to false)"},
@@ -985,7 +1000,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "open",
             "Open a design",
-            "Open a .sc design file (or a .solidcraft one from an earlier release), a STEP file (.step/.stp: a new design whose bodies come from the file, as an \
+            "Open a .sc design file (or a .solidcraft one from an earlier release), a STEP file (.step/.stp, or packed as .stpZ or .step.gz: a new design whose bodies come from the file, as an \
              Import base feature in a component named after the file; an assembly's parts become nested components) or a \
              mesh (.3mf/.stl/.obj/.glb/.gltf: mesh bodies in such a component; a glTF file's nodes become nested components and its \
              materials appearances) or a KiCad board (.kicad_pcb, or the project's .kicad_pro: a new design with the board as a solid, its copper, \
@@ -1005,7 +1020,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              folders is refused with the folder named, and the user allows it with `--allow-path`.",
             object(
                 open_properties(json!({
-                    "path": string("Path to a .sc (or .solidcraft), .step/.stp, .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
+                    "path": string("Path to a .sc (or .solidcraft), .step/.stp (or packed: .stpZ, .step.gz), .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
                     "up": {"type": "string", "enum": ["z", "y"], "description": "STEP, glTF and OpenUSD only. z keeps the file's axes; y: the file has Y up, so its bodies are turned to stand Z up. Default: z for STEP, y for glTF, the stage's own up axis for OpenUSD"},
                     "geometry": {"type": "string", "enum": ["meshes", "exact"], "description": "OpenUSD only. meshes (default): its meshes as mesh bodies; exact: its exact B-rep where it has one as B-rep bodies of an Import feature, and only its meshes with no B-rep as mesh bodies"},
                     "new_tab": {"type": "boolean", "description": "Open the file in a tab of its own, after the active one, and show it, even when the active design is empty, so the design that was open stays open. Desktop app only. Default: false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced"},
@@ -1046,7 +1061,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "skill": string("Skill name, such as solidcraft-modeling or solidcraft-conjure"),
-                    "file": {"type": "string", "description": "Document of that skill (defaults to reference.md, or SKILL.md when the skill has none)", "default": "reference.md"},
+                    "file": {"type": "string", "description": "Document of that skill (defaults to reference.md, or SKILL.md when the skill has none)"},
                 }),
                 &["skill"],
             ),
@@ -1114,7 +1129,8 @@ fn inspect_design_tool(opts: Options) -> Value {
             "Inspect the design",
             "The whole design: user parameters (expression, value, errors), the timeline (features with type, suppressed, \
          rolled back, error, warning, timing), bodies (volume, area, centre of mass, bounding box, face/edge/vertex \
-         counts), sketches (curves with ids and coordinates, points, constraints, profiles, degrees of freedom, solve \
+         counts, and `visible`: false for a body hidden itself, by a placement above it, by its folder or by an Isolate), \
+         sketches (curves with ids and coordinates, points, constraints, profiles, degrees of freedom, solve \
          status), assembly joints (what each origin is attached to: occurrence, the feature, face, edge or sketch \
          curve its face names refer to, whether it resolves and why not; `execute` `joint.inspect {joint}` gives one; with \
          `joints: \"summary\"` the rigid joints holding an imported assembly's contents are only counted, per component, in \
@@ -1142,7 +1158,8 @@ fn inspect_design_tool(opts: Options) -> Value {
         "Inspect the design",
         "The whole design: user parameters (expression, value, errors), the timeline (features with type, suppressed, \
          rolled back, error, warning, timing), bodies (volume, area, centre of mass, bounding box, face/edge/vertex \
-         counts), sketches, the active sketch, selection and undo depth. Sketches are summarised by default (id, name, \
+         counts, and `visible`: false for a body hidden itself, by a placement above it, by its folder or by an Isolate), \
+         sketches, the active sketch, selection and undo depth. Sketches are summarised by default (id, name, \
          plane, counts of points, curves, constraints and profiles, degrees of freedom, solve status); their full contents \
          (curves with ids and coordinates, points, constraints, profiles) only for the sketches named in `sketches`, or \
          all with `sketches: true` (large: a 720-point sketch is some 200 KB). Assembly joints: what each origin is \
@@ -1397,6 +1414,10 @@ impl Backend for DocumentScopedBackend<'_> {
 
     fn param_check(&self) -> solidcraft_engine::schema::ParamCheck {
         self.inner.param_check()
+    }
+
+    fn last_revisions(&self) -> crate::backend::Revisions {
+        self.inner.last_revisions()
     }
 
     fn app_options(&mut self) -> Result<Option<Value>, String> {
@@ -2034,24 +2055,19 @@ fn with_expectation(b: &mut dyn Backend, reply: Value, expect: Option<Expect>, o
     attach_expectation(reply, expectation, false, opts)
 }
 
-/// Strict pre-flight rejection for MCP-specific invalid parameter shapes. Never fuzzes or rewrites
-/// inputs — only rejects with a clear suggestion.
-fn strict_mcp_precheck(command: &str, params: &Value) -> Result<(), String> {
-    let Some(obj) = params.as_object() else { return Ok(()) };
-    if command == "document.activate" && obj.contains_key("index") && !obj.contains_key("document") && !obj.contains_key("tab_id") {
-        return Err(
-            "invalid parameters for `document.activate`: use `document` (document_id, file path, or title) or `tab_id` (1-based tab id), not `index`"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 /// Enrich strict command errors with canonical parameter/command suggestions (zero input fuzzing).
-fn enrich_command_error(command: &str, params: &Value, error: String) -> String {
+pub(crate) fn enrich_command_error(command: &str, params: &Value, error: String) -> String {
     let obj = params.as_object();
     match command {
+        "document.activate" if error.contains("unknown key `index`") || error.contains("unknown field `index`") => {
+            return format!("{error}; use `document_id` (an open design's id from `document.list`, `document.revision`, or `file.new`), not `index`");
+        }
         "appearance.assign" => {
+            if !error.contains("preset name string") && obj.and_then(|o| o.get("appearance")).is_some_and(|v| !v.is_null() && !v.is_string()) {
+                return format!(
+                    "{error}; `appearance` must be a preset name string, not an object — pass `color`, `opacity`, and `pbr` ({{\"metallic\": ..., \"roughness\": ..., \"dielectric_ior\": 1.5}}) as top-level keys"
+                );
+            }
             if error.contains("give `bodies`, `faces` or `components`") && obj.is_some_and(|o| o.contains_key("body")) {
                 return format!("{error} (use `bodies: [\"<name>\"]` to target a whole body; `body` only disambiguates `faces`)");
             }
@@ -2077,7 +2093,7 @@ fn enrich_command_error(command: &str, params: &Value, error: String) -> String 
         {
             return format!("{error}; use `base: [x, y, z]` for the cylinder's bottom center in mm (and `operation: \"join\"|\"new\"|\"cut\"`)");
         }
-        "solid.box" if error.contains("unknown key `size`") => {
+        "solid.box" if error.contains("unknown key `size`") || (error.contains("`length`") && obj.is_some_and(|o| o.contains_key("size"))) => {
             return format!(
                 "{error}; use `length`, `width`, `height` (not `size`), placed by `corner: [x, y, z]` (minimum corner, default origin) or `center: [x, y, z]` (centroid)"
             );
@@ -2085,8 +2101,10 @@ fn enrich_command_error(command: &str, params: &Value, error: String) -> String 
         "solid.box" if error.contains("`center` must be a point") => {
             return format!("{error} (3D centroid in mm, e.g. `center: [0, 0, 5]`, not booleans)");
         }
-        "sketch.constraint.horizontal" | "sketch.constraint.vertical"
-            if error.contains("unknown key `entity`") || error.contains("unknown key `entities`") =>
+        "sketch.constraint.horizontal" | "sketch.constraint.vertical" | "sketch.constraint.horizontal_vertical"
+            if error.contains("unknown key `entity`")
+                || error.contains("unknown key `entities`")
+                || (error.contains("`line`") && obj.is_some_and(|o| o.contains_key("entity") || o.contains_key("entities"))) =>
         {
             return format!("{error}; pass `line: \"<curve_id>\"` or `points: [\"p1\", \"p2\"]`, not `entity`");
         }
@@ -2131,12 +2149,16 @@ fn enrich_missing_body_error(b: &mut dyn Backend, error: String) -> String {
         format!("{error} (the design currently has no bodies)")
     } else {
         let shown: Vec<String> = names.iter().take(10).map(|n| format!("`{n}`")).collect();
-        format!("{error} (existing bodies: {})", shown.join(", "))
+        let more = names.len().saturating_sub(10);
+        if more > 0 {
+            format!("{error} (existing bodies: {}, +{more} more)", shown.join(", "))
+        } else {
+            format!("{error} (existing bodies: {})", shown.join(", "))
+        }
     }
 }
 
 pub(crate) fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
-    strict_mcp_precheck(command, &params)?;
     b.call("engine.execute", json!({"command": command, "params": params}))
         .map_err(|error| enrich_command_error(command, &params, command_error(command, error)))
 }
@@ -2155,7 +2177,7 @@ fn command_error(command: &str, error: String) -> String {
     // An id that is exactly a registered tool name confuses the two namespaces: name the
     // distinction and its recovery instead of offering unrelated closest-command suggestions.
     if raw_id == command.trim() && is_tool_name(id) {
-        return tool_name_error(id);
+        return tool_name_error(raw_id, id);
     }
     let packed = raw_id != command.trim();
     let normalize = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect::<String>();
@@ -2188,11 +2210,17 @@ fn command_error(command: &str, error: String) -> String {
                 && words.iter().any(|w| w.eq_ignore_ascii_case("feature") || w.eq_ignore_ascii_case("timeline"))
                 && words.iter().any(|w| w.eq_ignore_ascii_case("update") || w.eq_ignore_ascii_case("edit") || w.eq_ignore_ascii_case("modify")))
                 || (spec.id == "appearance.assign"
-                    && words
-                        .iter()
-                        .any(|w| w.eq_ignore_ascii_case("material") || w.eq_ignore_ascii_case("appearance") || w.eq_ignore_ascii_case("color"))
+                    && (words.iter().any(|w| w.eq_ignore_ascii_case("appearance"))
+                        || (words.iter().any(|w| w.eq_ignore_ascii_case("color"))
+                            && !words.iter().any(|w| w.eq_ignore_ascii_case("sketch") || w.eq_ignore_ascii_case("component"))))
+                    && words.iter().any(|w| w.eq_ignore_ascii_case("set") || w.eq_ignore_ascii_case("assign") || w.eq_ignore_ascii_case("apply")))
+                || (spec.id == "material.assign"
+                    && words.iter().any(|w| w.eq_ignore_ascii_case("material"))
                     && words.iter().any(|w| w.eq_ignore_ascii_case("set") || w.eq_ignore_ascii_case("assign") || w.eq_ignore_ascii_case("apply")))
                 || (spec.id == "solid.combine"
+                    && !words
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case("sketch") || w.eq_ignore_ascii_case("surface") || w.eq_ignore_ascii_case("curve"))
                     && words.iter().any(|w| {
                         w.eq_ignore_ascii_case("fuse")
                             || w.eq_ignore_ascii_case("union")
@@ -2200,7 +2228,7 @@ fn command_error(command: &str, error: String) -> String {
                             || w.eq_ignore_ascii_case("subtract")
                             || w.eq_ignore_ascii_case("intersect")
                     }))
-                || (spec.id == "body.move"
+                || (spec.id == "solid.move"
                     && words.iter().any(|w| w.eq_ignore_ascii_case("translate") || w.eq_ignore_ascii_case("move"))
                     && words.iter().any(|w| w.eq_ignore_ascii_case("solid") || w.eq_ignore_ascii_case("body")));
             let alternative = solidcraft_engine::cmd::command_verb_alternative(id, spec.id) || cad_synonym;
@@ -2239,13 +2267,13 @@ fn is_tool_name(name: &str) -> bool {
 /// The reply when a rejected command id is exactly a tool name: the recovery belongs to the
 /// tool namespace, not to a typo's closest-command suggestions. A tool that stands for one
 /// engine command (`undo` is `edit.undo`) names that command id.
-fn tool_name_error(id: &str) -> String {
-    match solidcraft_engine::agent_tools::tool_command(id) {
+fn tool_name_error(requested: &str, tool: &str) -> String {
+    match solidcraft_engine::agent_tools::tool_command(tool) {
         Some(command) => format!(
-            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Its engine command id is `{command}` (describe_command {{\"id\": \"{command}\"}} gives its parameters), or call the `{id}` tool itself."
+            "unknown command `{requested}`: `{tool}` is an MCP tool, not an engine command id. Its engine command id is `{command}` (describe_command {{\"id\": \"{command}\"}} gives its parameters), or call the `{tool}` tool itself."
         ),
         None => format!(
-            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
+            "unknown command `{requested}`: `{tool}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
         ),
     }
 }
@@ -2253,10 +2281,19 @@ fn tool_name_error(id: &str) -> String {
 /// A `describe_command` rejection of an unknown id gets the same namespace hint or closest-command
 /// suggestions as `execute` (`command_error`), formatted with `did you mean`.
 fn describe_error(id: &str, error: String) -> String {
-    if error.starts_with(&format!("unknown command `{id}`")) {
+    let prefix = format!("unknown command `{id}`");
+    if error.starts_with(&prefix) {
         let enriched = command_error(id, error);
-        if let Some((head, rest)) = enriched.split_once("; closest: ") {
-            return format!("{head} (did you mean {rest}?)");
+        if let Some(after) = enriched.strip_prefix(&prefix)
+            && let Some(rest) = after.strip_prefix("; closest: ")
+        {
+            return match rest.split_once("; ") {
+                Some((hints, tail)) => {
+                    let tail = if tail.starts_with("command ids have no parameters") { "pass only the command id in `id`" } else { tail };
+                    format!("{prefix} (did you mean {hints}?); {tail}")
+                }
+                None => format!("{prefix} (did you mean {rest}?)"),
+            };
         }
         return enriched;
     }
@@ -2276,6 +2313,24 @@ fn command_distance(a: &str, b: &str) -> usize {
         }
     }
     row.last().copied().unwrap_or(a.len())
+}
+
+/// The `camera` of `screenshot`: the keys of `view.apply`'s camera (the engine's
+/// `apply_camera_schema`, which `find_commands` gives in full), described in one sentence, as
+/// the tool listing has room for. `view.apply` checks the camera.
+fn screenshot_camera_schema() -> Value {
+    let point = json!({"type": "array", "items": {"type": "number"}});
+    let number = json!({"type": "number"});
+    json!({
+        "type": "object",
+        "description": "Look from this camera instead of `view`: {eye, target, up?} in world mm, \
+            or {target, yaw, pitch, distance} in radians, not degrees (yaw 0 looks along +Y, π/2 along +X; pitch π/2 is Top); \
+            fov? radians, 0 orthographic",
+        "properties": {"eye": {"description": "The point the camera looks from in world mm."}, "target": point, "up": point,
+            "yaw": number, "pitch": number, "distance": number, "fov": number, "roll": number},
+        "if": {"required": ["target", "yaw", "pitch", "distance"]},
+        "else": {"properties": {"eye": point}},
+    })
 }
 
 /// The properties of the `open` tool: `own`, and the KiCad board options, which are `doc.open`'s
@@ -2378,21 +2433,8 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             let full_schemas = a.get("schemas").and_then(Value::as_bool).unwrap_or(false);
             // The engine rejects the requested id inside its own error, so the tool-name
             // hint must inspect the `id`, not the outer `engine.describe` command `exec` sees.
-            let mut reply = exec(b, "engine.describe", json!({"command": id})).map_err(|e| describe_error(id, e))?;
-            if !full_schemas
-                && let Some(spec) = solidcraft_engine::find_command(id)
-                && let Some(obj) = reply.as_object_mut()
-            {
-                let sig_entry = crate::find::entry(spec, false);
-                if let Some(sig_in) = sig_entry.get("input") {
-                    obj.insert("input".into(), sig_in.clone());
-                }
-                if let Some(sig_types) = sig_entry.get("types") {
-                    obj.insert("types".into(), sig_types.clone());
-                }
-                obj.remove("output");
-            }
-            Ok(reply)
+            let reply = exec(b, "engine.describe", json!({"command": id})).map_err(|e| describe_error(id, e))?;
+            Ok(if full_schemas { reply } else { compact_describe(id, reply) })
         }
         "execute" => {
             let id = str_arg(a, "command").ok_or("`command` is required")?;
@@ -2449,7 +2491,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                 if cosine(normal, normal).is_none() {
                     return Err("normal must be a nonzero vector".into());
                 }
-                let faces = exec(b, "model.faces", p.clone())?;
+                let faces = exec(b, "model.faces", p.clone()).map_err(|e| enrich_missing_body_error(b, e))?;
                 result["faces"] = faces["faces"]
                     .as_array()
                     .into_iter()
@@ -2459,7 +2501,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     .collect::<Vec<Value>>()
                     .into();
             } else if str_arg(a, "faces") == Some("all") {
-                let faces = exec(b, "model.faces", p.clone())?;
+                let faces = exec(b, "model.faces", p.clone()).map_err(|e| enrich_missing_body_error(b, e))?;
                 result["faces"] = faces["faces"].clone();
             }
             if let Some(filter) = length_filter {
@@ -2477,7 +2519,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                 if min > max {
                     return Err("min_length must not exceed max_length".into());
                 }
-                let edges = exec(b, "model.edges", p)?;
+                let edges = exec(b, "model.edges", p).map_err(|e| enrich_missing_body_error(b, e))?;
                 result["edges"] = edges["edges"]
                     .as_array()
                     .into_iter()
@@ -2522,10 +2564,18 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "name",
                     "static",
                     "gravity",
+                    "mesh_uris",
                     "model_uris",
+                    "simple_collisions",
                     "expand_linked",
                     "pose",
                     "kinematics",
+                    "floating_base",
+                    "physics_scene",
+                    "couplings",
+                    "follower_margin",
+                    "link_names",
+                    "self_collision",
                     "tendons",
                 ],
             ),
@@ -2776,10 +2826,30 @@ fn pending(b: &mut dyn Backend) -> Result<Value, String> {
     Ok(json!({"pending": what, "done": false, "running_s": p.get("running_s"), "note": "still running: call pending again to keep waiting"}))
 }
 
+/// Replace raw JSON Schemas in an `engine.describe` reply with a compact typed signature unless
+/// the caller opted into `schemas: true`.
+fn compact_describe(id: &str, mut reply: Value) -> Value {
+    if let Some(spec) = solidcraft_engine::find_command(id)
+        && let Some(obj) = reply.as_object_mut()
+    {
+        let sig_entry = crate::find::entry(spec, false);
+        if let Some(sig_in) = sig_entry.get("input") {
+            obj.insert("input".into(), sig_in.clone());
+        }
+        if let Some(sig_types) = sig_entry.get("types") {
+            obj.insert("types".into(), sig_types.clone());
+        }
+        obj.remove("output");
+    }
+    reply
+}
+
 /// How a tool step's result is cut down to what the tool itself would reply.
 enum Narrow {
     /// A `list_commands` step's catalog, narrowed as the tool narrows it.
     Commands(CommandQuery),
+    /// A `describe_command` step's reply, compacted unless `schemas: true`.
+    Describe(String),
     /// A `measure {summary: true}` step's reply, as `measure_summary` shapes it.
     MeasureSummary,
 }
@@ -2788,6 +2858,7 @@ impl Narrow {
     fn apply(&self, v: Value) -> Value {
         match self {
             Narrow::Commands(q) => q.apply(v),
+            Narrow::Describe(id) => compact_describe(id, v),
             Narrow::MeasureSummary => measure_summary(v),
         }
     }
@@ -2836,9 +2907,8 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             return Err("unknown key `args` in a step: pass command parameters under `params`, not `args`".into());
         }
         if matches!(k.as_str(), "feature" | "feature_id") {
-            let k: String = k.chars().take(64).collect();
             return Err(format!(
-                "unknown key `{k}` in a step: a step is {{command, params}}. To edit an existing feature in the timeline, use {{\"command\": \"timeline.edit\", \"params\": {{\"feature\": <id or name>, \"set\": {{...}}}}}}"
+                "unknown key `{k}` in a step: a step is {{command, params}}, its parameters go in `params` (e.g. {{\"command\": \"timeline.edit\", \"params\": {{\"feature\": <id or name>, \"set\": {{...}}}}}} or {{\"command\": \"timeline.inspect\", \"params\": {{\"feature\": <id or name>}}}})"
             ));
         }
         let k: String = k.chars().take(64).collect();
@@ -2858,7 +2928,11 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             p["expression"] = parameter_value(a)?;
             mapped("parameters.change", p)
         }
-        "describe_command" => mapped("engine.describe", json!({"command": str_arg(a, "id").ok_or("a `describe_command` step needs params {id}")?})),
+        "describe_command" => {
+            let id = str_arg(a, "id").ok_or("a `describe_command` step needs params {id}")?;
+            let full_schemas = a.get("schemas").and_then(Value::as_bool).unwrap_or(false);
+            Ok(("engine.describe".into(), json!({"command": id}), (!full_schemas).then(|| Narrow::Describe(id.to_string()))))
+        }
         "execute" => {
             let inner = str_arg(a, "command").ok_or("an `execute` step needs params {command, params}")?;
             if !inner.contains('.') && TOOL_STEPS.contains(&inner) {
@@ -2922,10 +2996,18 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "name",
                     "static",
                     "gravity",
+                    "mesh_uris",
                     "model_uris",
+                    "simple_collisions",
                     "expand_linked",
                     "pose",
                     "kinematics",
+                    "floating_base",
+                    "physics_scene",
+                    "couplings",
+                    "follower_margin",
+                    "link_names",
+                    "self_collision",
                     "tendons",
                 ],
             ),
@@ -3244,13 +3326,13 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
     if a.contains_key("commands") {
         return Err("give `commands` or `path`, not both".into());
     }
-    let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {e}"))?;
+    let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {}", vfs::reason(path, &e)))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let script: Value = serde_json::from_str(text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
     let steps = match script {
         Value::Array(steps) => steps,
         Value::Object(mut o) => match o.remove("commands") {
-            Some(Value::Array(steps)) => steps,
+            Some(Value::Array(steps)) => as_the_script_runs(&o, steps),
             _ => return Err(format!("script file `{path}`: no `commands` array")),
         },
         _ => return Err(format!("script file `{path}`: steps must be an array or {{\"commands\": [...]}}")),
@@ -3259,6 +3341,27 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
         return Err(format!("script file `{path}` has no steps"));
     }
     Ok(Some(steps))
+}
+
+/// A script file's steps as the script runs them: a `timeline.add` step gets the design format the
+/// script's `about` names (`solidcraft_engine::script_step_params`, #34235), as it does when
+/// `solidcraft-cli run` or `engine.script` replays the file. Every other step is left as written.
+fn as_the_script_runs(script: &Map<String, Value>, steps: Vec<Value>) -> Vec<Value> {
+    let Some(about) = script.get("about") else { return steps };
+    let script = json!({"about": about});
+    steps
+        .into_iter()
+        .map(|mut step| {
+            if let Ok(params) = solidcraft_engine::script_step_params(&script, &step)
+                && !params.is_null()
+                && step.get("params") != Some(&params)
+                && let Some(o) = step.as_object_mut()
+            {
+                o.insert("params".into(), params);
+            }
+            step
+        })
+        .collect()
 }
 
 /// `set_parameter`'s new value: `value` or `expression` (the parameters.change name), one of
@@ -3280,6 +3383,51 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
     b.call("document.inspect", json!({})).ok().and_then(|d| d["undo"].as_u64())
 }
 
+/// Go back to checkpoint `id`, also when the client's cancel is what ends the call (#39579). The
+/// app is told to cancel whatever this client has running, on a connection of its own: coming
+/// late, that takes the way back itself, which then changed nothing. One cancel is sent, so it is
+/// asked once more; and waiting for it no longer looks at the call's cancel flag.
+///
+/// With `expected`, only while the design is still at that revision ([`OwnSteps`]).
+pub(crate) fn restore(b: &mut dyn Backend, id: u64, expected: Option<u64>) -> Result<Value, String> {
+    b.set_cancel_flag(None);
+    let mut params = json!({"checkpoint": id});
+    if let Some(revision) = expected {
+        params["expected_revision"] = json!(revision);
+    }
+    match exec(b, "edit.restore_checkpoint", params.clone()) {
+        Err(e) if e.contains("(control.cancel)") => exec(b, "edit.restore_checkpoint", params),
+        back => back,
+    }
+}
+
+/// Take the checkpoint a tool itself goes back to: a held one, so it takes no place of the 16
+/// checkpoints the caller can keep, pushes out none of any kind, and is pushed out by none of those
+/// taken while the tool runs (#40374). `edit.checkpoint`'s reply. `steps`: those that run before it
+/// goes back, where they are known.
+fn own_checkpoint(b: &mut dyn Backend, steps: &[Value]) -> Result<Value, String> {
+    let mut taken = exec(b, "edit.checkpoint", json!({"internal": true, "held": true}));
+    // An older app that checks parameters strictly refuses a key it does not know and took none: it
+    // is asked for an internal one, then for an ordinary one.
+    for params in [json!({"internal": true}), json!({})] {
+        if taken.as_ref().is_err_and(|e| e.contains("`held`") || e.contains("`internal`")) {
+            taken = exec(b, "edit.checkpoint", params);
+        }
+    }
+    let taken = taken?;
+    // An older app keeps it among the internal ones, 16 of them: with enough steps that take one to
+    // push it out, or the one Conjure took before it, an ordinary one, as such a batch always took.
+    let internal = |step: &&Value| {
+        let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).and_then(solidcraft_engine::find_command).map(|spec| spec.id);
+        id == Some("edit.checkpoint") && step["params"]["internal"] == json!(true)
+    };
+    if taken["held"] != json!(true) && steps.iter().filter(internal).count() >= 15 {
+        forget_checkpoint(b, taken["checkpoint"].as_u64());
+        return exec(b, "edit.checkpoint", json!({}));
+    }
+    Ok(taken)
+}
+
 /// How a failed batch goes back to where it started.
 pub(crate) enum Undo {
     /// An engine checkpoint: the design, active sketch and undo history exactly as they were.
@@ -3291,24 +3439,26 @@ pub(crate) enum Undo {
 }
 
 impl Undo {
-    pub(crate) fn begin(b: &mut dyn Backend) -> Undo {
-        match exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
-            Some(id) => Undo::Checkpoint(id),
-            None => undo_depth(b).map_or(Undo::None, Undo::Depth),
+    /// `steps`: those of the batch, where they are known before it runs.
+    pub(crate) fn begin(b: &mut dyn Backend, steps: &[Value]) -> (Undo, OwnSteps) {
+        match own_checkpoint(b, steps).ok().and_then(|v| v["checkpoint"].as_u64()) {
+            Some(id) => (Undo::Checkpoint(id), OwnSteps::begin(b)),
+            None => (undo_depth(b).map_or(Undo::None, Undo::Depth), OwnSteps::default()),
         }
     }
 
     /// Go back: whether the design really is back where the batch started, and the number of
     /// steps undone. A failed rollback says so rather than reporting the flag the caller asked
-    /// for (#3242).
-    pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
+    /// for (#3242). The third part is why a rollback was refused: somebody else changed the design
+    /// meanwhile ([`OwnSteps`]).
+    pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize, own: &OwnSteps) -> (bool, u64, Option<String>) {
         match self {
-            Undo::Checkpoint(id) => match exec(b, "edit.restore_checkpoint", json!({"checkpoint": id})) {
-                Ok(_) => (true, steps as u64),
-                Err(_) => (false, 0),
+            Undo::Checkpoint(id) => match own.go_back(b, id) {
+                Ok(()) => (true, steps as u64, None),
+                Err(e) => (false, 0, own_steps::explained(&e).then_some(e)),
             },
             Undo::Depth(before) => {
-                let Some(after) = undo_depth(b) else { return (false, 0) };
+                let Some(after) = undo_depth(b) else { return (false, 0, None) };
                 let mut undone = 0u64;
                 for _ in before..after {
                     if exec(b, "edit.undo", json!({})).is_err() {
@@ -3316,10 +3466,10 @@ impl Undo {
                     }
                     undone += 1;
                 }
-                (undone == after.saturating_sub(before), undone)
+                (undone == after.saturating_sub(before), undone, None)
             }
             // Nothing remembered the design; only a first step that failed left nothing behind.
-            Undo::None => (steps == 0, 0),
+            Undo::None => (steps == 0, 0, None),
         }
     }
 
@@ -3390,6 +3540,8 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "file.send_to_slicer"
             | "file.open_in_easyprint"
             | "component.extract"
+            | "component.save_part"
+            | "component.split_all"
             | "doc.recovery_discard"
             | "drawing.export"
             | "drawing.print"
@@ -3397,6 +3549,11 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "drawing.template.save"
             | "frame.export_cope_dxf"
             | "library.export"
+            | "library.entry.favorite"
+            | "library.places.add"
+            | "library.places.remove"
+            | "library.places.set"
+            | "appearance.favorite"
             | "motion.export"
             | "motion.export_animation"
             | "render.export"
@@ -3406,6 +3563,7 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "plugin.install"
             | "plugin.remove"
             | "plugin.revoke"
+            | "view.quick_measure"
             | "settings.profile.save"
             | "settings.profile.apply"
             | "settings.profile.rename"
@@ -3430,7 +3588,7 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
     None
 }
 
-fn forget_checkpoint(b: &mut dyn Backend, checkpoint_id: Option<u64>) {
+pub(crate) fn forget_checkpoint(b: &mut dyn Backend, checkpoint_id: Option<u64>) {
     if let Some(id) = checkpoint_id {
         let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
     }
@@ -3442,6 +3600,7 @@ fn forget_checkpoint(b: &mut dyn Backend, checkpoint_id: Option<u64>) {
 fn finish_dry_run(
     b: &mut dyn Backend,
     checkpoint_id: u64,
+    own: &OwnSteps,
     mut reply: Value,
     step_failed: bool,
     expect: Option<&Expect>,
@@ -3461,12 +3620,12 @@ fn finish_dry_run(
     let discarded = reply.as_object_mut().and_then(|o| o.remove("discarded")).and_then(|v| v.as_bool()) == Some(true);
     let back = if discarded {
         forget_checkpoint(b, Some(checkpoint_id));
-        Ok(Value::Null)
+        Ok(())
     } else {
-        exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id}))
+        own.go_back(b, checkpoint_id)
     };
     match back {
-        Ok(_) => {
+        Ok(()) => {
             if let Some(o) = reply.as_object_mut() {
                 o.insert("dry_run".into(), json!(true));
                 o.insert("rolled_back".into(), json!(true));
@@ -3491,6 +3650,8 @@ fn finish_dry_run(
             if let Some(exp) = expectation {
                 reply["expectation"] = exp;
             }
+            // The steps are still in the design: not what a dry run was asked to do.
+            reply["ok"] = json!(false);
             reply["dry_run"] = json!(true);
             reply["rolled_back"] = json!(false);
             reply["restore_error"] = json!(restore_error);
@@ -3878,10 +4039,15 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
+    // What the steps leave, for a rollback that takes back no one else's change.
+    let mut own = OwnSteps::default();
     let dry_checkpoint = if dry_run {
-        match exec(b, "edit.checkpoint", json!({})) {
+        match own_checkpoint(b, steps) {
             Ok(v) => match v["checkpoint"].as_u64() {
-                Some(id) => Some(id),
+                Some(id) => {
+                    own = OwnSteps::begin(b);
+                    Some(id)
+                }
                 None => {
                     return BatchOutcome::err(json!(
                         "batch: `dry_run: true` requires edit.checkpoint to roll back the design, but the backend returned no checkpoint id"
@@ -3945,7 +4111,7 @@ fn batch_run(
                 }
                 return match dry_checkpoint {
                     // The app names the features its batch left failing (`failing`) itself.
-                    Some(id) => finish_dry_run(b, id, reply, is_err, expect, before.as_ref(), None),
+                    Some(id) => finish_dry_run(b, id, &OwnSteps::default(), reply, is_err, expect, before.as_ref(), None),
                     None => {
                         let mut reply = reply;
                         if !is_err {
@@ -4013,7 +4179,14 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
-    let start = if dry_checkpoint.is_none() && rollback { Undo::begin(b) } else { Undo::None };
+    // From here the steps go one by one, so someone else can change the design between them.
+    let start = if dry_checkpoint.is_none() && rollback {
+        let (start, from) = Undo::begin(b, steps);
+        own = from;
+        start
+    } else {
+        Undo::None
+    };
     // Every feature's error before the first step, to name the features the batch leaves failing.
     // (An app that runs the whole batch names them itself.) Not when a step opens, starts or
     // switches to another design: feature ids say nothing across designs.
@@ -4034,11 +4207,12 @@ fn batch_run(
             solidcraft_engine::batch_params::BatchRun::Params { steps: indices, changes } => {
                 if ctx.is_cancelled() {
                     let at = indices.first().copied().unwrap_or(results.len());
-                    return cancel_batch(b, start, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, at);
+                    return cancel_batch(b, start, &own, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, at);
                 }
                 let watch = step_deltas.then(|| step_before(b, &mut last));
                 let combined = solidcraft_engine::batch_params::combined_params(&changes);
                 let (r, took) = timing::time(profile, || exec(b, "parameters.change", combined.clone()));
+                own.ran(b, "parameters.change", r.is_ok());
                 match r {
                     Ok(v) => {
                         if timed {
@@ -4066,7 +4240,7 @@ fn batch_run(
         };
         for i in singles {
             if ctx.is_cancelled() {
-                return cancel_batch(b, start, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, i);
+                return cancel_batch(b, start, &own, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, i);
             }
             let Some(step) = steps.get(i) else { continue };
             let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str);
@@ -4077,6 +4251,9 @@ fn batch_run(
                 Some(id) => exec(b, id, params.clone()),
                 None => Err("missing `command`".to_string()),
             });
+            if let Some(id) = command {
+                own.ran(b, id, r.is_ok());
+            }
             if timed {
                 rows.push(took.to_json(i, command.unwrap_or_default()));
             }
@@ -4126,9 +4303,9 @@ fn batch_run(
                             "not_run": (i + 1..steps.len()).collect::<Vec<_>>(),
                             "results": results,
                         });
-                        return finish_dry_run(b, id, with_timings(reply, timed, rows, clock.ms()), true, None, None, None);
+                        return finish_dry_run(b, id, &own, with_timings(reply, timed, rows, clock.ms()), true, None, None, None);
                     }
-                    let (went_back, undone) = start.rollback(b, i);
+                    let (went_back, undone, refused) = start.rollback(b, i, &own);
                     // Only a rollback asked for is reported as one.
                     let rolled_back = rollback && went_back;
                     let mut failed = json!({"index": i, "command": command, "error": e});
@@ -4139,7 +4316,7 @@ fn batch_run(
                         failed["still_running"] = json!(true);
                         applied.push(i);
                     }
-                    let reply = json!({
+                    let mut reply = json!({
                         "ok": false,
                         "completed": i,
                         "failed": failed,
@@ -4149,6 +4326,9 @@ fn batch_run(
                         "not_run": (i + 1..steps.len()).collect::<Vec<_>>(),
                         "results": results,
                     });
+                    if let Some(why) = refused {
+                        reply["rollback_refused"] = json!(why);
+                    }
                     return BatchOutcome::err(with_timings(reply, timed, rows, clock.ms()));
                 }
             }
@@ -4156,7 +4336,7 @@ fn batch_run(
     }
     let mut reply = with_timings(json!({"ok": true, "completed": results.len(), "results": results}), timed, rows, clock.ms());
     if let Some(id) = dry_checkpoint {
-        return finish_dry_run(b, id, reply, false, expect, before.as_ref(), failures.as_ref());
+        return finish_dry_run(b, id, &own, reply, false, expect, before.as_ref(), failures.as_ref());
     }
     if let Some(failures) = &failures {
         note_failing(b, failures, &mut reply);
@@ -4219,6 +4399,7 @@ fn note_delta_ms(timed: bool, rows: &mut [Value], ms: f64) {
 fn cancel_batch(
     b: &mut dyn Backend,
     start: Undo,
+    own: &OwnSteps,
     dry_checkpoint: Option<u64>,
     rollback: bool,
     timed: bool,
@@ -4242,12 +4423,12 @@ fn cancel_batch(
             "not_run": (at..steps.len()).collect::<Vec<_>>(),
             "results": results,
         });
-        return finish_dry_run(b, id, with_timings(reply, timed, rows, total_ms), true, None, None, None);
+        return finish_dry_run(b, id, own, with_timings(reply, timed, rows, total_ms), true, None, None, None);
     }
-    let (went_back, undone) = start.rollback(b, completed);
+    let (went_back, undone, refused) = start.rollback(b, completed, own);
     let rolled_back = rollback && went_back;
     let applied: Vec<usize> = if rolled_back { Vec::new() } else { (0..completed).collect() };
-    let reply = json!({
+    let mut reply = json!({
         "ok": false,
         "cancelled": true,
         "completed": completed,
@@ -4258,6 +4439,9 @@ fn cancel_batch(
         "not_run": (at..steps.len()).collect::<Vec<_>>(),
         "results": results,
     });
+    if let Some(why) = refused {
+        reply["rollback_refused"] = json!(why);
+    }
     BatchOutcome::err(with_timings(reply, timed, rows, total_ms))
 }
 
@@ -4579,13 +4763,12 @@ fn check_parameters(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) 
     if let Err(e) = known_parameters(b, &changes) {
         return text_result(&Value::String(e), true, opts);
     }
-    let Some(id) = exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) else {
+    let Some(id) = own_checkpoint(b, &[]).ok().and_then(|v| v["checkpoint"].as_u64()) else {
         let e = "check_parameters: this app has no edit.checkpoint to put the design back with; use set_parameter and measure, and set the values back yourself";
         return text_result(&json!(e), true, opts);
     };
     let outcome = try_parameters(b, &changes, &reports, &narrow);
-    let restore = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id}));
-    match (outcome, restore) {
+    match (outcome, restore(b, id, None)) {
         (Ok(mut reply), Ok(_)) => {
             reply["restored"] = json!(true);
             text_result(&reply, false, opts)
@@ -4881,20 +5064,56 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
     }
 }
 
+/// Reading back a file the app writes for this server. An app a server follows without
+/// `--allow-path` judges the write with its open design's folder, which this server does not know
+/// (`Backend::design_path`), so for the reads made through this the file counts too (#39798). Its
+/// folder does not, and a server with `--allow-path` keeps to its own folders.
+///
+/// Where the path leads is taken before the app is asked to write, and only a file there counts: a
+/// link put in its place afterwards is refused, not followed. Read only what the app confirmed.
+pub(crate) struct ReadBack(Option<std::path::PathBuf>);
+
+impl ReadBack {
+    pub(crate) fn before_writing(b: &dyn Backend, path: &str) -> ReadBack {
+        let scope = vfs::current_scope().filter(|s| !b.in_process() && s.follows_open_design());
+        ReadBack(scope.and_then(|s| vfs::destination(path).filter(|file| !s.contains(file))))
+    }
+
+    /// Whether the file is read only because the app wrote it: this server's own folders did not
+    /// hold it before the app was asked. Never judged again, as the path may lead elsewhere since.
+    pub(crate) fn needed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn run<T>(&self, read: impl FnOnce() -> T) -> T {
+        match (vfs::current_scope(), &self.0) {
+            (Some(scope), Some(file)) => vfs::scoped(Some(scope.with_file_to_read(file)), read),
+            _ => read(),
+        }
+    }
+}
+
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
     // Reject degree-valued FOV upfront with a clear radians suggestion instead of a generic camera failure.
     if let Some(fov) = a.get("camera").and_then(|c| c.get("fov")).and_then(Value::as_f64)
         && (!fov.is_finite() || !(0.0..std::f64::consts::PI).contains(&fov))
     {
-        return Err("screenshot: camera `fov` must be in radians between 0 (orthographic) and π (e.g. 0.56 rad ≈ 32°), not degrees".into());
+        return Err(format!(
+            "screenshot: camera `fov` is {fov}, but must be a number of radians from 0 up to, but not including, π (0 is orthographic; e.g. 0.56 rad ≈ 32°), not degrees"
+        ));
     }
-    // Guides and labels shape a model render; the window shows what it shows.
-    let guides: Vec<(&str, bool)> = ["grid", "axes"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
+    // Guides, thread marks and labels shape a model render; the window shows what it shows.
+    let guides: Vec<(&str, bool)> =
+        ["grid", "axes", "threads"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
     let labels = match a.get("labels").filter(|v| !v.is_null()) {
         Some(v) if v.as_str() == Some("bodies") => true,
         Some(_) => return Err("screenshot: `labels` must be \"bodies\"".into()),
         None => false,
     };
+    let transparent = a.get("transparent").and_then(Value::as_bool).unwrap_or(false);
+    if transparent && labels {
+        return Err("screenshot: `transparent` and `labels` cannot be used together".into());
+    }
     let targeted_document = a.get("document").is_some_and(|v| !v.is_null());
     // Bodies hidden, isolated or faded in this picture only: a model render of a copy.
     let shown: Vec<(&str, Value)> =
@@ -4902,14 +5121,17 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     let window = match str_arg(a, "source") {
         Some("model") => false,
         Some("window") if labels => return Err("screenshot: `labels` applies to model renders; use source \"model\"".into()),
+        Some("window") if transparent => return Err("screenshot: `transparent` applies to model renders; use source \"model\"".into()),
         Some("window") if !shown.is_empty() => {
             return Err("screenshot: `hide`, `isolate` and `opacity` apply to model renders; use source \"model\"".into());
         }
         Some("window") if !guides.is_empty() => {
-            return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
+            return Err(
+                "screenshot: `grid`, `axes` and `threads` apply to model renders; use source \"model\" (the window shows what it shows)".into()
+            );
         }
         Some("window") => true,
-        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels && shown.is_empty(),
+        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels && !transparent && shown.is_empty(),
     };
     if labels && !b.supports_body_labels()? {
         return Err(crate::backend::BODY_LABELS_NOT_ADVERTISED.into());
@@ -4944,6 +5166,7 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         let dir = crate::scratch_dir().unwrap_or_else(vfs::temp_dir);
         dir.join(format!("shot-{n}.png")).to_string_lossy().to_string()
     });
+    let back = ReadBack::before_writing(b, &path);
     let size = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d).clamp(16, 4096);
     let render = |b: &mut dyn Backend| {
         let mut params = json!({"path": path, "width": size("width", 960), "height": size("height", 600)});
@@ -4953,8 +5176,15 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         if labels {
             params["labels"] = json!("bodies");
         }
+        if transparent {
+            params["transparent"] = json!(true);
+        }
         for (k, v) in &shown {
             params[*k] = v.clone();
+        }
+        // The view was fitted to the design; this picture shows other bodies than it does.
+        if !shown.is_empty() && (a.get("fit").and_then(Value::as_bool) == Some(true) || str_arg(a, "view") == Some("fit")) {
+            params["fit"] = json!(true);
         }
         b.call("ui.render", params)
     };
@@ -4977,7 +5207,19 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     } else {
         (render(b)?, "model")
     };
-    let read = vfs::read(&path, MAX_IMAGE_BYTES).map_err(|e| format!("{path}: {e} (is the app on another machine?)"));
+    let read = back
+        .run(|| vfs::read(&path, MAX_IMAGE_BYTES))
+        .map_err(|e| format!("{path}: {e} (is the app on another machine?)"))
+        // The path may name another file here than it does for an app on another machine, so
+        // outside this server's folders only a picture is handed over. In them the app may have
+        // written another format, by the file's extension.
+        .and_then(|picture| {
+            if picture.starts_with(b"\x89PNG") || !back.needed() {
+                Ok(picture)
+            } else {
+                Err(format!("{path}: not a PNG picture (is the app on another machine?)"))
+            }
+        });
     if keep.is_none() {
         let _ = vfs::remove(&path);
     }

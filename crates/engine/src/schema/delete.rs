@@ -102,6 +102,7 @@ impl JsonSchema for SelectionItems {
         let point = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
         let text = json!({"type": "string"});
         let count = json!({"type": "integer", "minimum": 0});
+        let opt_count = json!({"type": ["integer", "null"], "minimum": 0});
         // One object per kind of item: `type` and the keys it needs.
         let item = |kind: &str, keys: &[(&str, &Value)], optional: &[(&str, &Value)]| {
             let mut properties = serde_json::Map::new();
@@ -128,10 +129,11 @@ impl JsonSchema for SelectionItems {
                 item("joint_origin", &[("name", &text)], &[]),
                 item("edge", &[("body", &text), ("index", &count), ("point", &point)], &[]),
                 item("face", &[("body", &text), ("index", &count), ("point", &point)], &[]),
+                item("cut_face", &[("body", &text), ("plane", &count), ("point", &point)], &[]),
                 item("feature", &[("id", &count)], &[]),
                 item("drawing", &[("drawing", &id), ("object", &id)], &[]),
                 item("sketch_curve", &[("id", &text)], &[("sketch", &count)]),
-                item("sketch_point", &[("id", &text)], &[]),
+                item("sketch_point", &[("id", &text)], &[("sketch", &opt_count)]),
                 item("sketch_midpoint", &[("id", &text)], &[]),
                 item("external_sketch_curve", &[("sketch", &count), ("id", &text)], &[]),
                 item("external_sketch_point", &[("sketch", &count), ("id", &text)], &[]),
@@ -229,6 +231,10 @@ pub struct SelectionDeleteResult {
     /// These sketches are also included by name in `deleted`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emptied_ink_sketches: Vec<u64>,
+    /// The ids of the sketch patterns released because part of them went: the copies left are
+    /// ordinary geometry now. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// The occurrences that went (or would go): the ones asked for, alone while their component
     /// has others, and those a deleted component took with it. Left out when none went.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -290,6 +296,10 @@ pub struct SelectionDeleteResult {
     /// and need attention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datum_features: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the weld annotations that went, with their views or on their
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weld_annotations: Option<Vec<String>>,
     /// A drawing's delete: the ids of the sketches that went with their views.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketches: Option<Vec<String>>,

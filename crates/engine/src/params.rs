@@ -2,6 +2,7 @@
 
 use cad_values::{Vec2, Vec3};
 use serde_json::Value;
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{Expr, FeatureId, PatternAddress, PatternMemberIdentity, PatternMemberKey, PatternStep};
 
 use crate::{EngineError, Result, kernel};
@@ -12,16 +13,75 @@ pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
 
 /// Resolve a reference only when one item matches. Callers retain their own name/id precedence;
 /// a repeated name reports every matching id instead of choosing an arbitrary item.
-pub(crate) fn unique_reference<T>(cmd: &str, kind: &str, key: &str, mut matches: impl Iterator<Item = (u64, T)>) -> Result<Option<T>> {
+pub(crate) fn unique_reference<I: Ord + ToString, T>(
+    cmd: &str,
+    kind: &str,
+    key: &str,
+    mut matches: impl Iterator<Item = (I, T)>,
+) -> Result<Option<T>> {
     let Some((first_id, first)) = matches.next() else { return Ok(None) };
     if let Some((second_id, _)) = matches.next() {
         let mut ids = vec![first_id, second_id];
         ids.extend(matches.map(|(id, _)| id));
         ids.sort_unstable();
-        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        let ids = ids.iter().map(I::to_string).collect::<Vec<_>>().join(", ");
         return Err(bad(cmd, format!("ambiguous {kind} `{key}`; matching IDs: {ids}; use a numeric {kind} ID")));
     }
     Ok(Some(first))
+}
+
+/// The index of the item `key` names, among `items` given as (id, name). A number is an id first
+/// and a name only when no item has that id; a text is a name first and an id only when no item
+/// has that name. A name several items share is refused, naming their ids. `None` when no item
+/// matches, or when `key` is neither a number nor a text.
+pub(crate) fn item_index<'a>(cmd: &str, kind: &str, key: &Value, items: impl Iterator<Item = (ObjectId, &'a str)> + Clone) -> Result<Option<usize>> {
+    let (key, id_first) = match key {
+        Value::Number(n) => (n.to_string(), true),
+        Value::String(x) => (x.clone(), false),
+        _ => return Ok(None),
+    };
+    let by_id = items.clone().position(|(id, _)| id.to_string() == key);
+    if id_first && by_id.is_some() {
+        return Ok(by_id);
+    }
+    let named = items.enumerate().filter(|(_, (_, name))| *name == key).map(|(i, (id, _))| (id, i));
+    Ok(unique_reference(cmd, kind, &key, named)?.or(by_id))
+}
+
+/// Why `v` holds a real number a design file cannot hold (more than
+/// [`solidcraft_doc::format::MAX_REAL`] either way), naming where in `v` it is, or `None` when it
+/// holds none. Whole numbers (ids, paths, counters) are not real numbers and are left. For a saved
+/// reference that a command takes whole: a point in it that is far out is taken, saved into the
+/// feature, and the design then does not open again.
+pub(crate) fn real_beyond_the_file(v: &Value) -> Option<String> {
+    fn walk(v: &Value, at: &mut String) -> Option<String> {
+        match v {
+            Value::Number(n) => n.as_f64().filter(|x| n.is_f64() && !(x.is_finite() && x.abs() <= solidcraft_doc::format::MAX_REAL)).map(|x| {
+                format!(
+                    "`{}` is {x:e}, past what a design file holds ({:e} either way); a design with it would not open again",
+                    at.trim_start_matches('.'),
+                    solidcraft_doc::format::MAX_REAL
+                )
+            }),
+            Value::Array(a) => a.iter().enumerate().find_map(|(i, x)| {
+                let n = at.len();
+                at.push_str(&format!("[{i}]"));
+                let found = walk(x, at);
+                at.truncate(n);
+                found
+            }),
+            Value::Object(o) => o.iter().find_map(|(k, x)| {
+                let n = at.len();
+                at.push('.');
+                at.push_str(k);
+                let found = walk(x, at);
+                at.truncate(n);
+                found
+            }),
+            _ => None,
+        }
+    }
+    walk(v, &mut String::new())
 }
 
 pub fn finite(x: f64) -> Option<f64> {
@@ -41,6 +101,20 @@ pub fn num_any(p: &Value, k: &str) -> Option<f64> {
 
 pub fn str_<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
     p.get(k).and_then(Value::as_str)
+}
+
+/// The scale factors a sketch command accepts: more than 1e-9 and less than 1e6.
+pub fn scale_in_range(k: f64) -> bool {
+    k > 1e-9 && k < 1e6
+}
+
+/// Why a scale factor under `key` was refused: a positive number outside the limits is named as
+/// such, instead of being called "not positive".
+pub fn scale_problem(key: &str, v: Option<&Value>) -> String {
+    match v.and_then(Value::as_f64) {
+        Some(k) if k > 0.0 && k.is_finite() => format!("`{key}` must be between 1e-9 and 1e6 (more than 1e-9, less than 1e6)"),
+        _ => format!("`{key}` must be a positive number"),
+    }
 }
 
 pub fn bool_(p: &Value, k: &str) -> Option<bool> {
@@ -91,7 +165,7 @@ pub fn opt_vec3(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec3>> {
 }
 
 pub fn req_vec2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
-    p.get(k).and_then(vec2).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))
+    p.get(k).and_then(vec2).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y] of numbers (each below 1e9 in size)")))
 }
 
 pub fn req_vec3(cmd: &str, p: &Value, k: &str) -> Result<Vec3> {
@@ -110,7 +184,7 @@ pub fn move3(v: &Value) -> Option<Vec3> {
 
 /// A required move in mm, as [`move2`] reads it.
 pub fn req_move2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
-    p.get(k).and_then(move2).ok_or_else(|| bad(cmd, format!("`{k}` must be a move [x, y]")))
+    p.get(k).and_then(move2).ok_or_else(|| bad(cmd, format!("`{k}` must be a move [x, y] of numbers (each below 1e9 in size)")))
 }
 
 /// A direction in a sketch: `[x, y]` or `{x, y}` of finite numbers. Only which way it points
@@ -370,7 +444,8 @@ pub fn continuity(cmd: &str, v: Option<&Value>, what: &str, by: kernel::Construc
     kernel::built_by(g, by).map_err(|kernel::api::NotBuilt(why)| bad(cmd, format!("{what}: {why}")))
 }
 
-/// Whether any text in `p` is shaped like a definition, `name = expression` (#4071), so the
+/// Whether any text in `p` is shaped like a definition, `name = expression` (#4071) or
+/// `(name = expression) / 2`, so the
 /// design may hold one to store once the command has run (`Document::define_inline`). Looks at
 /// most a bounded number of values deep into hostile input.
 pub fn has_definition(p: &Value) -> bool {
@@ -380,7 +455,11 @@ pub fn has_definition(p: &Value) -> bool {
         }
         *budget -= 1;
         match v {
-            Value::String(s) => s.len() <= 4096 && s.contains('=') && solidcraft_doc::expr::definition(s).is_some(),
+            Value::String(s) => {
+                use solidcraft_doc::expr::{definition, halved_definition};
+                // Also a radius typed as `(name = expression) / 2`, as a diameter is kept (#34233).
+                s.len() <= 4096 && s.contains('=') && (definition(s).is_some() || halved_definition(s).is_some())
+            }
             Value::Array(a) => a.iter().any(|x| walk(x, budget)),
             Value::Object(o) => o.values().any(|x| walk(x, budget)),
             _ => false,
@@ -450,7 +529,7 @@ mod tests {
         // Both refuse unit text; the move's message calls it a move.
         let err = req_move2(CMD, &json!({"t": "1 mm"}), "t").expect_err("unit text is refused");
         assert!(req_vec2(CMD, &json!({"t": "1 mm"}), "t").is_err(), "unit text is refused as a point too");
-        assert!(err.to_string().contains("`t` must be a move [x, y]"), "{err}");
+        assert!(err.to_string().contains("`t` must be a move [x, y] of numbers (each below 1e9 in size)"), "{err}");
     }
 
     #[test]

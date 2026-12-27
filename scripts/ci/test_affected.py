@@ -89,7 +89,7 @@ class Synthetic(unittest.TestCase):
                     self.assertEqual(affected.select(meta, ["apps/top/src/main.rs"]), (False, ["top"]))
                     self.assertEqual(affected.select(meta, ["crates/base/src/lib.rs"]), (False, ["base", "mid", "top"]))
                     self.assertEqual(affected.select(meta, ["docs/book/a.md", "README.md"]), (False, []))
-                    for path in ["Cargo.lock", ".github/workflows/ci.yml", "unknown.txt"]:
+                    for path in ["Cargo.lock", ".github/workflows/ci.yml", ".github/workflows/windows-check.yml", "unknown.txt"]:
                         self.assertEqual(affected.select(meta, [path]), (True, []), path)
 
     def test_windows_metadata_rejects_a_manifest_in_a_sibling_workspace(self):
