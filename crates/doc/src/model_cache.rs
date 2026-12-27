@@ -930,9 +930,10 @@ impl FeatureResult {
     /// the state it left, and a sketch's lost projections), so opening the design takes the
     /// failure as it was instead of running the feature again. A kernel panic is no outcome to
     /// keep (the kernel was replaced after it), and neither a repair's report nor a refusal's list
-    /// of faces is recorded: opening runs those features again, so the list is back.
+    /// of faces is recorded: opening runs those features again, so the list is back. Nor is one a
+    /// later run may word better ([`FeatureResult::unretried`]).
     pub fn failure_saved(&self) -> bool {
-        self.error.is_some() && !self.internal && self.repair.is_none() && self.refused_faces.is_none()
+        self.error.is_some() && !self.internal && !self.unretried && self.repair.is_none() && self.refused_faces.is_none()
     }
 }
 

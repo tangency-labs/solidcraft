@@ -2249,10 +2249,12 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             crate::rigor::worded_by_rigor();
             return Err(refused);
         }
+        // (read now: building face by face may fail in the kernel too, with a code of its own)
+        let code = crate::failure::code_for(&refused);
         match flat_walls(body, thickness, symmetric).map(whole) {
             Some(Err(stopped @ KernelError::Stopped(_))) => Err(stopped),
             Some(Ok(walls)) => Ok(walls),
-            Some(Err(_)) | None => Err(refused),
+            Some(Err(_)) | None => Err(crate::failure::with_code(refused, code)),
         }
     })
 }
