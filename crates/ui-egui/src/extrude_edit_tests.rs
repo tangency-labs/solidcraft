@@ -3406,6 +3406,35 @@ fn extrude_to_object_keeps_a_new_edge_or_vertex_pick_as_a_reference() {
     }
 }
 
+/// The middle of an edge, which the pointer wakes, is no corner: To Object ends at the middle,
+/// not at the edge's nearest corner.
+#[test]
+fn extrude_to_object_ends_at_the_middle_of_an_edge() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::snap::{SnapKind, SnapPoint};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[30,0,0],"length":10,"width":10,"height":24,"body_name":"Target"})).unwrap();
+    let mut h = make_in(h, json!({"to":[35,0,24]}));
+    open(&mut h);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = d.inputs.iter().position(|i| i.label == "To Object").unwrap();
+    let middle = Vec3::new(30.0, 0.0, 12.0);
+    let edge = Sel::Edge { body: "Target".into(), index: 0, point: middle };
+    h.app.viewport.snapped = vec![(edge, SnapPoint { at: middle, kind: SnapKind::Middle, body: "Target".into() })];
+    let hit = crate::viewport::Hit::Vertex { body: "Target".into(), point: middle };
+    let pick = h.app.dialog.as_ref().unwrap().candidate_on(&h.app.session, &hit, None).unwrap();
+    crate::viewport::dialog_pick(&mut h.app, &hit, pick);
+    let sent = crate::dialogs::extrude_object_point(h.app.dialog.as_ref().unwrap(), "To Object").unwrap();
+    assert_eq!(sent, json!([30.0, 0.0, 12.0]));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    // The target's 10 x 10 x 24 mm and the extrusion's 10 x 10 x 12 mm.
+    let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 3600.0).abs() < 1e-6, "{volume}");
+}
+
 /// An extrude To Next opens with To Next chosen and keeps it on OK; choosing Distance takes it off.
 #[test]
 fn extent_type_to_next_is_kept_on_an_edit() {

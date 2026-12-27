@@ -10452,8 +10452,11 @@ pub(crate) fn extrude_object_reference(d: &Dialog, label: &str) -> Option<(solid
     Some((reference, at))
 }
 
-/// Keep where a curve was explicitly picked, without saving dialog state in the command.
-pub(crate) fn note_extrude_object_pick(d: &mut Dialog, target: usize, hit: &Hit, sel: &Sel) {
+/// Keep where a curve was explicitly picked, without saving dialog state in the command. Only a
+/// body's own corner is kept as a vertex: the middle of an edge or a centre, which the pointer
+/// also wakes, is no vertex and stays the place it was picked, so it ends the extrusion there
+/// and not at the nearest corner.
+pub(crate) fn note_extrude_object_pick(app: &SolveApp, d: &mut Dialog, target: usize, hit: &Hit, sel: &Sel) {
     if !matches!(d.kind, Kind::Extrude { .. }) {
         return;
     }
@@ -10469,9 +10472,12 @@ pub(crate) fn note_extrude_object_pick(d: &mut Dialog, target: usize, hit: &Hit,
     }
     if let (Hit::Vertex { .. }, Sel::Vertex { body, point }) = (hit, sel) {
         use solidcraft_engine::doc::{ObjectRef, construct::GeoRef};
+        use solidcraft_engine::snap::SnapKind;
         let reference = if body.is_empty() && *point == Vec3::ZERO {
             Some(GeoRef::Origin)
-        } else if !body.is_empty() {
+        } else if !body.is_empty()
+            && crate::snap_wake::snapped(app, *point).is_none_or(|(_, snap)| matches!(snap.kind, SnapKind::End | SnapKind::Vertex))
+        {
             Some(GeoRef::Vertex { at: *point, edges: None })
         } else {
             None
