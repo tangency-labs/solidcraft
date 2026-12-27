@@ -26642,6 +26642,159 @@ fn a_flat_moved_out_past_one_side_hole_leaves_the_room_of_another_it_crosses_emp
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// (#33705) A plate with a pocket, a side hole from end to end a fraction of a degree off the
+/// pocket's wall that parts its top in two, and a second one beside them. Both parts of the top
+/// moved out by 0.8 close the second hole. From the lowest line of the first one its wall goes up
+/// to both sides, and the place where it changes side was halved without end at some angles: the
+/// move took over 5 minutes.
+///
+/// The expected volume is that of the same plate drawn at the new height.
+#[test]
+fn a_flat_moved_out_past_a_hole_all_but_along_a_pocket_s_wall_comes_to_an_end() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = |height: f64, degrees: f64| {
+        let b = cut(
+            make_box([0.0; 3], [30.0, 20.0, height]).unwrap(),
+            make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap(),
+        );
+        // from (10.025, 10), `degrees` off the y axis
+        let along = x_cylinder(-15.0, 0.0, 9.51265688, 1.3976, 30.0);
+        let angle = PI / 2.0 - degrees * PI / 180.0;
+        let turn = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], angle).unwrap();
+        along.transform(&turn).unwrap();
+        let to = crate::affine::translation([10.025, 10.0, 0.0]).unwrap();
+        along.transform(&to).unwrap();
+        cut(cut(b, along), x_cylinder(-5.0, 17.5, 9.359505, 1.0, 9.0))
+    };
+    let mut wrong = Vec::new();
+    for degrees in [0.065, -0.1, 0.3] {
+        let b = plate(10.0, degrees);
+        let o = order(&b);
+        let top: Vec<usize> = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            (0..o.faces.len())
+                .filter(|&i| {
+                    let e = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                    e.min().z > 10.0 - 1e-6
+                })
+                .collect()
+        };
+        assert_eq!(top.len(), 2, "{degrees} degrees: both parts of the top");
+        let want = volume(&plate(10.7989, degrees));
+        let moved = offset_faces_with(&b, &o, &top, 0.7989, Contract::Proved);
+        if moved.is_err()
+            || rel(volume(&b), want) > 1e-9
+            || !b.check(crate::CheckLevel::All).unwrap().is_valid()
+        {
+            wrong.push(format!(
+                "{degrees} degrees: {moved:?}, {}, expected {want}",
+                volume(&b)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// (#33705, review) Plates with a side hole over a wall that is still there at both sides of it,
+/// and a second hole beside them. The first hole takes the wall's top edge, so the wall ends in it.
+/// Moved out past both holes, the top comes back over the first one with the wall as it is beside
+/// the hole. The wall ends at an edge there, and does not come back past it: on a step at the
+/// step's floor, on a keyed groove at the groove's upper flank. In a pocket whose slanted end runs
+/// below its floor, the floor ends at the slanted end, and what comes free is behind it. Each was
+/// refused, though the general move builds it.
+///
+/// The expected volume is that of the same plate drawn at the new height.
+#[test]
+fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let y_cylinder = |x: f64, z: f64, r: f64| {
+        let b = x_cylinder(-5.0, -x, z, r, 30.0);
+        let turn = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], PI / 2.0).unwrap();
+        b.transform(&turn).unwrap();
+        b
+    };
+    // a box turned `degrees` about the line y through (`x`, `z`)
+    let turned = |low: [f64; 3], size: [f64; 3], [x, z]: [f64; 2], degrees: f64| {
+        let b = make_box(low, size).unwrap();
+        let turn = degrees * PI / 180.0;
+        b.transform(&crate::affine::rotation([x, 0.0, z], [0.0, 1.0, 0.0], turn).unwrap())
+            .unwrap();
+        b
+    };
+    let step = |plate: Body| {
+        let b = cut(
+            plate,
+            make_box([28.1999, 0.0, 9.1399], [6.0, 20.0, 60.0]).unwrap(),
+        );
+        let b = cut(b, y_cylinder(29.9624086, 9.88449188, 1.7087));
+        cut(b, x_cylinder(-5.0, 17.5, 9.6, 1.0, 9.0))
+    };
+    let groove = |plate: Body| {
+        let side = 3.2026280333501114;
+        let low = [29.579448423324944, -5.0, 7.045134563324944];
+        let key = turned(low, [side, 30.0, side], [31.18076244, 8.64644858], 45.0);
+        cut(cut(plate, key), x_cylinder(-5.0, 17.5, 9.534825, 1.0, 9.0))
+    };
+    let pocket = |plate: Body| {
+        let b = cut(
+            plate,
+            make_box([13.5, 5.0, 4.0], [6.5, 10.0, 60.0]).unwrap(),
+        );
+        let b = cut(
+            b,
+            turned([10.0, 5.0, 4.0], [6.0, 10.0, 60.0], [10.0, 10.0], 20.0),
+        );
+        let b = cut(b, y_cylinder(10.48855365, 9.7032191, 1.4365));
+        cut(b, x_cylinder(-5.0, 17.5, 9.42759, 1.0, 12.0))
+    };
+    type Cuts<'a> = &'a dyn Fn(Body) -> Body;
+    let cases: [(&str, Cuts<'_>, f64); 3] = [
+        ("a step", &step, 2.3646),
+        ("a keyed groove", &groove, 1.1885),
+        ("a pocket", &pocket, 0.9502),
+    ];
+    let mut wrong = Vec::new();
+    for (name, cuts, d) in cases {
+        let plate = |height: f64| cuts(make_box([0.0; 3], [30.0, 20.0, height]).unwrap());
+        let want = volume(&plate(10.0 + d));
+        let b = plate(10.0);
+        let o = order(&b);
+        // every piece of the top
+        let top: Vec<usize> = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            (0..o.faces.len())
+                .filter(|&i| {
+                    let e = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                    e.min().z > 10.0 - 1e-6
+                })
+                .collect()
+        };
+        let moved = offset_faces_with(&b, &o, &top, d, Contract::Proved);
+        if moved.is_err()
+            || rel(volume(&b), want) > 1e-9
+            || !b.check(crate::CheckLevel::All).unwrap().is_valid()
+        {
+            wrong.push(format!(
+                "{name}: {moved:?}, {}, expected {want}",
+                volume(&b)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// (#33705, review) A cross-shaped plate, its corners rounded to six decimals. A side hole from
 /// end to end parts its top between two sides that are parallel but for that rounding, and a
 /// blind hole in a third side closes when the top moves out. The two sides were run on to where
