@@ -76,17 +76,15 @@ pub fn runs_into(
     any.then_some(all)
 }
 
-/// Whether two members leaving one point along `a` and `b` lie on either side of a third running
-/// through it along `through`.
+/// How far a member's section, given by its corners, reaches from the line it runs along, from `p`
+/// along `d`: 0 for a line with no direction.
 #[must_use]
-pub fn either_side(a: Vec3, b: Vec3, through: Vec3) -> bool {
-    let Some(u) = through.normalized() else {
-        return false;
-    };
-    let square = |v: Vec3| (v - u * v.dot(u)).normalized();
-    square(a)
-        .zip(square(b))
-        .is_some_and(|(a, b)| a.dot(b) < -0.5)
+pub fn stands_off((p, d): (Vec3, Vec3), section: &[Vec3]) -> f64 {
+    let Some(d) = d.normalized() else { return 0.0 };
+    section
+        .iter()
+        .map(|q| (*q - p).cross(d).len())
+        .fold(0.0, f64::max)
 }
 
 #[cfg(test)]
@@ -158,11 +156,9 @@ mod tests {
     }
 
     #[test]
-    fn two_members_lie_on_either_side_of_a_third() {
-        let up = Vec3::new(1.0, 3.0, 0.0);
-        assert!(either_side(up, Vec3::new(2.0, -1.0, 0.0), Vec3::X));
-        assert!(!either_side(up, Vec3::Y, Vec3::X));
-        assert!(!either_side(up, Vec3::Z, Vec3::X), "square to each other");
-        assert!(!either_side(up, Vec3::X, Vec3::X), "along it");
+    fn a_section_stands_off_its_line_by_its_farthest_corner() {
+        let section = square(Vec3::new(10.0, 500.0, 20.0), Vec3::X, Vec3::Z);
+        assert_eq!(stands_off((Vec3::ZERO, Vec3::Y * 7.0), &section), 50.0);
+        assert_eq!(stands_off((Vec3::ZERO, Vec3::ZERO), &section), 0.0);
     }
 }

@@ -3041,6 +3041,67 @@ fn an_end_reaches_the_offset_tube_where_that_one_is() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Two posts at an offset tube: each stops at that tube where it meets it, and at the other post where that one passes
+/// the tube by. `reach`: how far down the upper post comes; none: only that they don't overlap.
+#[test]
+fn two_posts_at_an_offset_tube_never_overlap() {
+    let up = ("b", [300.0, 0.0], [300.0, 200.0]);
+    let down = ("c", [300.0, 0.0], [300.0, -300.0]);
+    let rail = |to: f64| ("a", [0.0, 0.0], [to, 0.0]);
+    type Case<'a> = (&'a str, [f64; 2], Vec<(&'a str, [f64; 2], [f64; 2])>, Option<f64>);
+    let cases: [Case; 6] = [
+        ("a shallow brace above the tube", [-100.0, 0.0], vec![rail(600.0), up, ("c", [300.0, 0.0], [700.0, -50.0])], None),
+        ("a brace past the tube's end", [-60.0, 0.0], vec![rail(310.0), up, ("c", [300.0, 0.0], [700.0, -100.0])], None),
+        ("the tube ends there", [-60.0, 0.0], vec![rail(300.0), up, down], Some(-40.0)),
+        ("offset both ways", [-60.0, 10.0], vec![rail(600.0), up, down], Some(-40.0)),
+        ("a longer post beside it", [-60.0, 0.0], vec![rail(600.0), up, down, ("d", [300.0, 0.0], [500.0, 200.0])], Some(8.2843)),
+        ("two below", [-60.0, 0.0], vec![rail(600.0), up, down, ("d", [300.0, 0.0], [500.0, -200.0])], Some(-40.0)),
+    ];
+    let mut wrong = Vec::new();
+    for (name, off, lines, reach) in &cases {
+        for corner in ["auto", "butt"] {
+            let (tubes, over) = offset_corner(corner, 40.0, *off, lines);
+            let low = tubes.iter().filter(|t| (t.1[1] - 200.0).abs() < 0.1 && (t.1[0] - 320.0).abs() < 0.1).map(|t| t.0[1]).next();
+            if tubes.len() != lines.len() || over.abs() > 1e-3 || reach.is_some_and(|r| low.is_none_or(|l| (l - r).abs() > 0.1)) {
+                wrong.push(format!("{name} {corner}: down to {low:?}, not {reach:?}, overlap {over}, {tubes:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Removing a tube from a pasted frame keeps the names of a tube cut in three by one other, two of its pieces having
+/// one id.
+#[test]
+fn a_pasted_tube_cut_in_three_by_one_other_keeps_its_names() {
+    let mut s = Session::default();
+    let at = [
+        ("R0", [0.0, 0.0, 0.0]),
+        ("R1", [600.0, 0.0, 0.0]),
+        ("B0", [300.0, 15.0, -100.0]),
+        ("B1", [300.0, 15.0, 100.0]),
+        ("C0", [450.0, 60.0, -100.0]),
+        ("C1", [450.0, 60.0, 100.0]),
+    ];
+    points(&mut s, &at);
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 6, "flange": 8, "root_radius": 0});
+    run(&mut s, "frame.member", json!({"pairs": [pair("R0", "R1")], "profile": beam, "body_name": "Rail"}));
+    let braces =
+        json!({"pairs": [pair("B0", "B1"), pair("C0", "C1")], "profile": square_of(10.0), "corner": "auto", "fit_ends": true, "body_name": "B"});
+    let fid = run(&mut s, "frame.member", braces)["feature"].clone();
+    run(&mut s, "timeline.copy", json!({"features": [fid]}));
+    run(&mut s, "timeline.delete", json!({"feature": fid}));
+    let copy = run(&mut s, "timeline.paste", json!({}))["pasted"][0]["id"].as_u64().unwrap();
+    let before = feature_boxes(&mut s, copy);
+    assert_eq!(before.len(), 4, "{before:?}");
+    remove(&mut s, json!([{"feature": copy, "line": "pair2"}]));
+    let after = feature_boxes(&mut s, copy);
+    assert_eq!(after.len(), 3, "{after:?}");
+    for (name, bb) in &after {
+        assert!(before.get(name).is_some_and(|b| near3(b.0, bb.0) && near3(b.1, bb.1)), "{name} was renamed: {before:#?} → {after:#?}");
+    }
+}
+
 /// A pasted frame knows each of its tubes where several cross, the tube that cuts one being another than its lines say:
 /// removing any one leaves the others their names, but for the pieces of a tube that is whole again.
 #[test]
