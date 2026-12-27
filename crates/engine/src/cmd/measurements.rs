@@ -5,9 +5,8 @@
 //! code ([`super::markups::stand`]): by the lasting name, then the point picked, with exact
 //! geometry. It looks in the bodies as their own components have them, so a moved component keeps
 //! its measurements, and then takes the placement it was picked in, so two placements of one
-//! component stay two things. The numbers are `inspect.measure`'s. Nothing is measured until
-//! `measurement.list` asks, so the measurements cost an edit nothing, and it measures again only
-//! what changed or moved ([`MeasuredCache`]).
+//! component stay two things. The numbers are `inspect.measure`'s. Adding or editing a measurement
+//! reads its row. Other design edits leave the work to `measurement.list` ([`MeasuredCache`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -382,9 +381,18 @@ impl MeasuredCache {
 #[derive(PartialEq, Eq, Hash)]
 struct MeasuredKey {
     value: String,
-    /// Each item's kind, point picked (its bits), the index of the face or edge that is now, and its
-    /// body's geometry key.
-    items: Vec<(String, Option<[u64; 3]>, Option<u64>, u64)>,
+    items: Vec<MeasuredPick>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct MeasuredPick {
+    // measure_items removes duplicate picks by world body and index. Two occurrences can
+    // have identical geometry at the same place and still be two different picks.
+    body: String,
+    kind: String,
+    at: Option<[u64; 3]>,
+    index: Option<u64>,
+    geometry: u64,
 }
 
 /// What `kept` found at `items` is remembered by (`None`: it is measured each time). A volume is,
@@ -396,7 +404,7 @@ fn measured_key(scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> Optio
     let of = |(item, found): (&MeasuredItem, &Stand)| {
         let geometry = scene.world.body(&found.row.body)?.geometry_key()?;
         let index = found.pick.as_ref().ok()?.get("index").and_then(Value::as_u64);
-        Some((item.kind.clone(), item.at.map(|p| p.map(f64::to_bits)), index, geometry))
+        Some(MeasuredPick { body: found.row.body.clone(), kind: item.kind.clone(), at: item.at.map(|p| p.map(f64::to_bits)), index, geometry })
     };
     Some(MeasuredKey { value: kept.value.clone(), items: kept.items.iter().zip(items).map(of).collect::<Option<_>>()? })
 }

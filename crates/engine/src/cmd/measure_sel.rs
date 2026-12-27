@@ -1409,7 +1409,9 @@ pub(super) fn measure_items(
             && (m - exact).abs() <= slack
         {
             max = Some(exact);
-            on_mesh.max = on_mesh.center_distance;
+            // A cylinder's radius is exact, but its angular coverage and axial limits came
+            // from the drawing. A later exact_farthest result can still replace this estimate.
+            on_mesh.max = on_mesh.center_distance || [a.shape, b.shape].iter().any(|s| matches!(s, Shape::Round { planar: false, .. }));
         }
         if let (Some((p, q)), Some(d)) = (near, min) {
             out.set_closest(d, p, q);

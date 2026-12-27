@@ -842,6 +842,24 @@ fn a_kept_measurement_finds_its_body_again_when_another_took_its_name() {
     }
 }
 
+#[test]
+fn a_cached_angle_between_coincident_placements_cannot_validate_a_duplicate_edge() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Cube"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":"Part","translate":[0,0,0]}));
+    let world = s.world_state().unwrap();
+    let edge = |i: usize| json!({"type":"edge","body":world.bodies[i].name,"at":[5,0,0]});
+    let good = run(&mut s, "measurement.add", json!({"value":"angle","items":[edge(0),edge(1)]}));
+    assert_eq!(good["exact"], true);
+    assert_eq!(good["deg"].as_f64(), Some(0.0));
+    let same = json!([edge(0), edge(0)]);
+    refusal(&mut s, "measurement.add", json!({"value":"angle","items":same}));
+    refusal(&mut s, "measurement.edit", json!({"measurement":good["id"],"items":same}));
+    assert_eq!(kept(&mut s), [good]);
+}
+
 /// Two placements of one component are two things: each measurement stays with the placement it
 /// was picked in, follows it where it moves, and is lost with it.
 #[test]
@@ -1237,6 +1255,11 @@ fn each_value_of_a_kept_measurement_is_measured_and_says_whether_it_is_exact() {
     }
     let names: Vec<Value> = kept(&mut s).iter().take(5).map(|m| m["name"].clone()).collect();
     assert_eq!(names, ["Distance 1", "Distance 2", "Distance 3", "Distance 4", "Centre distance 1"]);
+
+    // The radii are exact, but the full turns and axial limits come from the display mesh.
+    let max = run(&mut s, "measurement.add", json!({"value": "max_distance", "items": [pin, hole]}));
+    assert_eq!(max["exact"], false, "{max}");
+    assert_eq!(kept(&mut s).last().unwrap()["exact"], false);
 
     // The farthest distance is read off points of the display mesh.
     let r = run(&mut s, "measurement.add", json!({"value": "max_distance", "items": [side, face("Stop", [70.3, 20.0, 5.0])]}));
