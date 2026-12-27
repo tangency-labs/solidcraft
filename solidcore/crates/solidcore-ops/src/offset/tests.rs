@@ -27383,6 +27383,7 @@ fn a_branch_rounded_where_it_leaves_a_cylinder_moves_out_on_every_side() {
 /// as an application keeps it: its straight edges are then unbounded lines, and the walls ruled
 /// from them leaned by up to 1e-9 on a turned sheet, too far to merge into one side.
 #[test]
+#[allow(clippy::disallowed_methods)] // the sheet's placement, not ops geometry
 fn a_turned_step_of_flat_faces_thickens_with_one_face_on_each_side() {
     use crate::sweep::{extrude, Curve, DraftCorner};
     all_fixes();
