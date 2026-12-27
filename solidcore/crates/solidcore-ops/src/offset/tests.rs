@@ -8272,7 +8272,7 @@ fn turned_by(axis: [f64; 3], degrees: f64) -> [[f64; 4]; 4] {
         solidcore_record::Vec3::ZERO,
         solidcore_record::Vec3::ZERO,
         solidcore_record::Vec3::new(x, y, z),
-        degrees.to_radians(),
+        degrees * PI / 180.0,
     )
     .unwrap()
 }
