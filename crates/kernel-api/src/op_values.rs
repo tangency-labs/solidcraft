@@ -9,6 +9,9 @@ use crate::record::brep;
 /// Why a delete grown past the pick (`delete_faces_grown`) deleted faces beyond it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Growth {
+    /// The other pieces of a picked curved face, which the body holds as several faces on one
+    /// surface: a round opened by a later cut and parted along its surface's seam.
+    Continued,
     /// Faces whose every edge borders the pick: a blind hole's floor when its wall is picked.
     Enclosed,
     /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
@@ -282,6 +285,15 @@ pub enum ExtendNote {
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
     TangentFollowsSurface,
+}
+
+/// Where an extended surface has come away from a sheet a side of it lay on (`side_parted`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidePart {
+    /// The point of the side's new stretch farthest from that sheet.
+    pub at: Vec3,
+    /// How far it is from it, the shortest way (mm).
+    pub gap: f64,
 }
 
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
@@ -729,6 +741,18 @@ pub struct Taper {
 pub enum SpaceLoftSection {
     Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
     Space(crate::PointPath),
+}
+
+/// A section of a loft through closed sections, one of them at least a body's edges. `B` is the
+/// kernel's body.
+#[derive(Debug)]
+pub enum ClosedLoftSection<'a, B> {
+    /// A closed chain of `body`'s edges, each picked by a point on it.
+    Edges { body: &'a B, edges: &'a [crate::record::Vec3] },
+    /// A closed chain of sketch curves, and which segments of a planar one are the chord after the
+    /// segment before on one drawn curve the sketch gives only as chords (none given: none). A
+    /// path in space says so itself: a polyline is one drawn curve.
+    Curves { section: &'a SpaceLoftSection, chords: &'a [bool] },
 }
 
 /// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:
