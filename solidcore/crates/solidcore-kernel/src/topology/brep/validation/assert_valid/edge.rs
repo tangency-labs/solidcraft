@@ -550,7 +550,8 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
 
     // radial ordering of the faceuses round a manifold or spine edge
     if tedge::is_manifold(b, e)? || tedge::is_spine(b, e)? {
-        let geo = geo || !radial_faces_clean(k, b, e)?;
+        let geo = geo
+            || !(crate::geom::check_memo::radial_order_apart(k, e) || radial_faces_clean(k, b, e)?);
         rtn &= radial_order(k, b, cx, e, &vertices, &mut binormals, geo)?;
     }
 
@@ -716,7 +717,8 @@ pub(super) fn radial_order_alone(
 /// binormals of `e`'s uses read `e`'s curve, the uses' trims and the faces' surfaces (`e`'s
 /// digest), and where two of them tie, the step into the faces certified past their contact
 /// band ([`super::tangent_sections`]) reads the faces' other boundaries, their edges' curves,
-/// intervals and tolerances and their vertices (the faces' digests). A use without a face
+/// intervals and tolerances and their vertices (the faces' digests). Where none tie, `e`'s
+/// digest is enough ([`crate::geom::check_memo::radial_order_apart`]). A use without a face
 /// counts as not clean.
 fn radial_faces_clean(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
     for &eu in &b.edge(e)?.edgeuses {
@@ -730,8 +732,8 @@ fn radial_faces_clean(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
 
 /// The radial edge-use walk of `SmEdge::AssertValid` (tests 8-11). (not upstream) Without
 /// `geo` the walk runs and tests 8 and 11 with it, and the angle tests 9 and 10, which
-/// passed on the same neighbourhood before ([`radial_faces_clean`]), are skipped with the
-/// binormals they read.
+/// passed on the same neighbourhood before ([`radial_faces_clean`],
+/// [`crate::geom::check_memo::radial_order_apart`]), are skipped with the binormals they read.
 fn radial_order(
     k: &mut Kernel,
     b: &mut Brep,
@@ -912,6 +914,10 @@ fn radial_order(
 
         target = super::super::required(eu1::mate(b, radial)?)?;
         radial = super::super::required(eu1::radial(b, target)?)?;
+    }
+    // (not upstream) no face was stepped into, so the angles came of the binormals alone
+    if geo && !step_off {
+        crate::geom::check_memo::note_radial_order_apart(k, e);
     }
     Ok(rtn)
 }
