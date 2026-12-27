@@ -5016,7 +5016,7 @@ fn a_loft_between_sections_that_share_a_side_has_no_wall_on_it() {
     let narrow = [[-3.0, 0.0], [3.0, 0.0], [1.0, 7.0]];
     let up = FRAC_PI_2;
     // the sections, the degree, the faces and the volume
-    let mut cases: Vec<(String, Vec<Vec<Curve>>, u32, usize, f64)> = Vec::new();
+    let mut cases = Vec::new();
     for degrees in [30.0, 90.0, 150.0] {
         let a = degrees * PI / 180.0;
         cases.push((
