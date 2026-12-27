@@ -104,12 +104,14 @@ fn kind_body(name: &str) -> &'static str {
     }
 }
 
-/// The joint menu and viewport use the same normalized pictograms.
-fn kind_icons(host: &mut impl ToolBody, selected: &mut usize) {
-    let choices = TYPES
+/// The joint menu and viewport use the same normalized pictograms. `visible` lists the TYPES
+/// indices offered: the As-built dialog leaves `symmetric` out (it builds one joint, not the
+/// pair `joint.symmetric` creates).
+fn kind_icons(host: &mut impl ToolBody, selected: &mut usize, visible: &[usize]) {
+    let choices = visible
         .iter()
-        .zip(TYPE_LABELS)
-        .filter_map(|(name, label)| {
+        .filter_map(|&i| {
+            let (name, label) = (TYPES.get(i)?, TYPE_LABELS.get(i)?);
             let symbol = crate::joint_symbols::symbol(JointKind::parse(name)?);
             let label = solidcraft_ui_text::tr_label(label);
             Some(solidcraft_ui_intent::form::SymbolOption {
@@ -2275,9 +2277,16 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
             }
             let mut selected = f.kind;
-            host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
-            kind_icons(host, &mut selected);
-            f.select_kind(selected, &app.session.doc);
+            // The As-built dialog builds one joint, so Symmetric (which needs the third pick and
+            // creates the pair) is not a choice there.
+            let visible: Vec<usize> = (0..TYPES.len()).filter(|&i| !f.as_built || TYPES[i] != "symmetric").collect();
+            let mut shown = visible.iter().position(|&i| i == f.kind).unwrap_or(0);
+            let labels: Vec<&'static str> = visible.iter().map(|&i| TYPE_LABELS[i]).collect();
+            host.show([Field::choice("jt_type", "Type", &mut shown, &labels)]);
+            kind_icons(host, &mut shown, &visible);
+            if let Some(&kind) = visible.get(shown) {
+                f.select_kind(kind, &app.session.doc);
+            }
             if f.editing.is_none() {
                 // Symmetric Joint picks a symmetry reference plane as a third primary row; any
                 // other type drops it (its pick belongs to the type, like the limits drafts).
