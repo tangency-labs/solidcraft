@@ -2169,7 +2169,8 @@ pub fn is_inner_shell_of_tri(
 /// to another face ([`starts_on_sliver`]) answers only where no other ray does, as in
 /// [`crate::topology::topology_traverser::is_inner_shell`]. (Not upstream, solidcraft#41481) So
 /// does a ray that crosses the walls of two touching solids in one place
-/// ([`crosses_touching_shells`]) and says no, or says yes without an `outer`.
+/// ([`crosses_touching_shells`]) and says no, or says yes without an `outer`; it goes before a
+/// sliver's ([`HeldAnswers`]).
 /// Returns [`SM_TRUE`], [`SM_FALSE`] or [`SM_UNSURE`] (no ray decided).
 ///
 /// The random directions and the face samples' dithers come from one generator the call
@@ -2192,33 +2193,55 @@ pub fn is_inner_shell_of_tri(
 /// upstream dereferences null (a wire shell without edge or edge curve, a vertex shell
 /// without vertex, a crossing face without surface or face uses); the errors upstream
 /// does not ignore; an [`SolidError::Unported`] or cancelled call propagates. None but a
-/// cancelled call does once a ray that starts on a sliver has answered: that answer stands.
+/// cancelled call does once a ray has given a held answer: that answer stands.
 pub fn is_inner_shell_of(
     k: &mut Kernel,
     b: &mut Brep,
     id: ShellId,
     outer: Option<ShellId>,
 ) -> Result<i32> {
-    // the first answer of a ray that starts on a sliver, or crosses two solids where they touch
-    let mut doubtful = None;
-    let asked = is_inner_shell_of_holding(k, b, id, outer, &mut doubtful);
-    // a held answer stands where a later face's sample, ray or crossing fails: without the
-    // sliver's rays put last it was the answer, and no later face was asked
-    match (asked, doubtful) {
-        (Ok(SM_UNSURE), Some(held)) => Ok(held),
-        (Err(e), Some(held)) if !e.is_cancelled() => Ok(held),
-        (asked, _) => asked,
+    let mut held = HeldAnswers::default();
+    let asked = is_inner_shell_of_holding(k, b, id, outer, &mut held);
+    held.settle(asked)
+}
+
+/// (Not upstream) The answers of [`is_inner_shell_of`]'s rays that count only where no other ray
+/// answers: the first of each kind.
+#[derive(Debug, Clone, Copy, Default)]
+struct HeldAnswers {
+    /// Of a ray that crosses two solids where they touch, and does not start on a sliver.
+    touching: Option<i32>,
+    /// Of a ray that starts on a sliver.
+    sliver: Option<i32>,
+}
+
+impl HeldAnswers {
+    /// The held answer that counts: a sliver's ray is asked last.
+    fn first(self) -> Option<i32> {
+        self.touching.or(self.sliver)
+    }
+
+    /// The answer of the call whose rays came to `asked`. A held answer stands where the rays ran
+    /// out, and where a later one failed: a call that did not hold it returned it at its ray and
+    /// never fired the later one, so that one's error would refuse bodies that pass without the
+    /// holding. A cancelled call answers nothing.
+    fn settle(self, asked: Result<i32>) -> Result<i32> {
+        match (asked, self.first()) {
+            (Ok(SM_UNSURE), Some(held)) => Ok(held),
+            (Err(e), Some(held)) if !e.is_cancelled() => Ok(held),
+            (asked, _) => asked,
+        }
     }
 }
 
-/// [`is_inner_shell_of`], with the answer of a ray that starts on a sliver left in `doubtful`.
+/// [`is_inner_shell_of`], with the answers that wait for another ray's left in `held`.
 #[allow(clippy::too_many_lines)] // one upstream routine
 fn is_inner_shell_of_holding(
     k: &mut Kernel,
     b: &mut Brep,
     id: ShellId,
     outer: Option<ShellId>,
-    doubtful: &mut Option<i32>,
+    held: &mut HeldAnswers,
 ) -> Result<i32> {
     use crate::curve::curve::Curve;
     use crate::curve::line::{BoundedLineOptions, Line};
@@ -2303,8 +2326,8 @@ fn is_inner_shell_of_holding(
     let cnt = if is_fu_shell { inner_faceuses.len() } else { 1 };
     let mut smp_pv: Vec<Vec3> = Vec::new();
     let mut ii = 0;
-    // (a held answer of a sliver's ray stops nothing: a later face's ray may decide)
-    while ii < cnt && (!found_solution || doubtful.is_some()) {
+    // (a held answer stops nothing: a later face's ray may decide)
+    while ii < cnt && (!found_solution || held.first().is_some()) {
         k.check_cancelled(OP_ISO)?;
         // sPV[0,2,4,...] = point to start ray for each SmpPoint,
         // sPV[1,3,5,...] = direction to run ray for each SmpPoint
@@ -2592,20 +2615,22 @@ fn is_inner_shell_of_holding(
                 (Some(_), None) => false,
             };
             let answer = if inside { SM_TRUE } else { SM_FALSE };
+            let on_sliver = match source {
+                Some(f) => starts_on_sliver(k, b, f, line_pnt, line_vec, tol)?,
+                None => false,
+            };
+            if on_sliver {
+                held.sliver = held.sliver.or(Some(answer));
+                found_solution = false;
+                continue;
+            }
             // (not upstream, solidcraft#41481) a "no" that may come of the crossing lost where two
             // solids touch: it answers only where no other ray does. So does a "yes" to no outer
             // shell, an empty stack, where the shell left is lost and the one entered is left again
             if at_touching_shells && (!inside || outer.is_none()) {
-                *doubtful = doubtful.or(Some(answer));
+                held.touching = held.touching.or(Some(answer));
                 found_solution = false;
                 continue;
-            }
-            if let Some(f) = source {
-                if starts_on_sliver(k, b, f, line_pnt, line_vec, tol)? {
-                    *doubtful = doubtful.or(Some(answer));
-                    found_solution = false;
-                    continue;
-                }
             }
             return Ok(answer);
         }
@@ -2621,6 +2646,41 @@ fn is_inner_shell_of_holding(
 mod tests {
     use super::*;
     use crate::topology::Faceuse;
+
+    /// Answers held for touching solids (no) and for a sliver (yes).
+    const HELD: HeldAnswers = HeldAnswers {
+        touching: Some(SM_FALSE),
+        sliver: Some(SM_TRUE),
+    };
+
+    /// Where every ray was fired and none decided, the held answer counts, the touching solids'
+    /// before the sliver's. A ray that decided goes before both, and with none held the call is
+    /// unsure.
+    #[test]
+    fn a_held_answer_counts_where_the_rays_run_out() {
+        assert_eq!(HELD.settle(Ok(SM_UNSURE)).unwrap(), SM_FALSE);
+        let sliver = HeldAnswers {
+            touching: None,
+            ..HELD
+        };
+        assert_eq!(sliver.settle(Ok(SM_UNSURE)).unwrap(), SM_TRUE);
+        assert_eq!(sliver.settle(Ok(SM_FALSE)).unwrap(), SM_FALSE);
+        assert_eq!(HELD.settle(Ok(SM_TRUE)).unwrap(), SM_TRUE);
+        let none = HeldAnswers::default();
+        assert_eq!(none.settle(Ok(SM_UNSURE)).unwrap(), SM_UNSURE);
+    }
+
+    /// A ray that fails after one gave a held answer was not fired before answers were held, so
+    /// that answer stands. The error goes to the caller where none is held, and a cancellation
+    /// always does.
+    #[test]
+    fn a_held_answer_stands_where_a_later_ray_fails() {
+        let failed = || SolidError::invalid_input("test", "crossing without face");
+        assert_eq!(HELD.settle(Err(failed())).unwrap(), SM_FALSE);
+        assert!(HeldAnswers::default().settle(Err(failed())).is_err());
+        let cancelled = HELD.settle(Err(SolidError::cancelled("test")));
+        assert!(cancelled.unwrap_err().is_cancelled());
+    }
 
     /// A ray of `is_inner_shell_of` decides nothing when a crossing past its start is a
     /// limit root. Its start is the first solution where it is kept (a face use shell's
