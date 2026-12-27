@@ -11589,7 +11589,8 @@ fn ends_of_hill(s: &Session, piece: &str) -> [cad_values::Vec2; 2] {
 /// shapes stop telling and tell again. The piece starts at (30, 0) all the way, and its other end is
 /// at the same share of the length, which is at x = -5, -6.221, -6.559, -6.221 and -5 for y = 16, 8,
 /// 0, -8 and -16. So it is in a design that is saved and opened at each step, after Undo, and once the
-/// source is reversed. Of a spline drawn either way, and of a projection of a projection.
+/// source is reversed. Once the plane is flipped back, at y = -8, it starts at (-30, 0) and ends at
+/// x = 6.221. Of a spline drawn either way, and of a projection of a projection.
 #[test]
 fn a_piece_goes_with_a_flipped_source_while_its_point_is_dragged() {
     let steps = [(16.0, Some(-5.0)), (10.0, None), (9.5, None), (8.0, Some(-6.221)), (0.0, Some(-6.559)), (-0.5, None), (-8.0, Some(-6.221))];
@@ -11616,9 +11617,11 @@ fn a_piece_goes_with_a_flipped_source_while_its_point_is_dragged() {
         }
         run(&mut s, "edit.undo", json!({}));
         is_at(&s, Some(-6.221), "the last step undone");
-        run(&mut s, "sketch.redefine", json!({"sketch": "Station", "plane": "XY", "flip": "y"}));
-        let [start, _] = ends_of_hill(&s, &piece);
+        run(&mut s, "sketch.redefine", json!({"sketch": "Station", "plane": "XY", "flip": false}));
+        assert_eq!(said(&s), Vec::<String>::new(), "flipped back");
+        let [start, cut] = ends_of_hill(&s, &piece);
         assert!(start.dist(cad_values::Vec2::new(-30.0, 0.0)) < 1e-6, "flipped back: {start:?}");
+        assert!((cut.x - 6.221).abs() < 0.01, "flipped back: cut at {cut:?}");
     }
 }
 
