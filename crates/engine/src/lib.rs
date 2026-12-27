@@ -7104,6 +7104,10 @@ impl Session {
                         }
                         if !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
                             cmd::piece_names::warn(&mut v, cmd::piece_names::brought_back(self, &previous_doc));
+                            // Not for a design just opened: its bodies keep the names it shows them by.
+                            if self.replacements == replacements {
+                                cmd::number_past_taken_names(self);
+                            }
                         }
                         self.pin_body_names();
                         self.pin_dropped_link_names();

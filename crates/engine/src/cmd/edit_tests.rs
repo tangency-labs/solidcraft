@@ -7656,6 +7656,101 @@ fn moving_a_body_aside_leaves_a_saved_section_where_it_is() {
     assert_eq!(planes(&s), before);
 }
 
+/// `count` rectangles in one sketch, 12 x 10 mm, 14 x 10 mm and so on, and an Extrude `Ribs` of
+/// the first `picked` by 5 mm that gives the first body the name `Rib`.
+fn ribs(s: &mut Session, count: usize, picked: usize) -> Value {
+    let sketch = run(s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    for k in 0..count {
+        let x = 20.0 * k as f64;
+        run(s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 12.0 + 2.0 * k as f64, 10]}));
+    }
+    let picks: Vec<usize> = (0..picked).collect();
+    run(s, "solid.extrude", json!({"sketch": sketch, "profiles": picks, "distance": 5, "operation": "new", "body_name": "Rib", "name": "Ribs"}))
+}
+
+/// One name for an Extrude of several profiles: the further bodies pass over the name of a body
+/// that is gone and keeps its material (#42559).
+#[test]
+fn a_further_body_of_an_extrude_does_not_start_in_the_material_of_a_body_that_is_gone() {
+    for used_up in [false, true] {
+        let mut s = Session::default();
+        small_box(&mut s, "Base", 100.0);
+        small_box(&mut s, "Rib (2)", 110.0);
+        steel_without_mass(&mut s, "Rib (2)");
+        if used_up {
+            run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Rib (2)"], "operation": "join"}));
+        } else {
+            run(&mut s, "solid.remove", json!({"bodies": ["Rib (2)"]}));
+        }
+        assert_eq!(ribs(&mut s, 3, 3)["created_bodies"], json!(["Rib", "Rib (3)", "Rib (4)"]), "used up {used_up}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        for s in [&mut reopened(&s), &mut s] {
+            // 700 and 800 mm3 at 1.29 g/cm3.
+            for (name, grams) in [("Rib (3)", 0.903), ("Rib (4)", 1.032)] {
+                let (material, mass) = weighed(s, name);
+                assert!(material == "Default" && (mass - grams).abs() < 1e-6, "used up {used_up}: {name} {material}, {mass} g");
+            }
+            assert_no_errors(s);
+        }
+    }
+    // Nothing is kept under the name: it is free.
+    let mut s = Session::default();
+    small_box(&mut s, "Rib (2)", 100.0);
+    run(&mut s, "solid.remove", json!({"bodies": ["Rib (2)"]}));
+    assert_eq!(ribs(&mut s, 2, 2)["created_bodies"], json!(["Rib", "Rib (2)"]));
+}
+
+/// Made with the history rolled back, the further bodies leave a later body its name and material.
+#[test]
+fn a_further_body_made_with_the_history_rolled_back_leaves_a_later_body_its_name() {
+    let mut s = Session::default();
+    small_box(&mut s, "Base", 100.0);
+    small_box(&mut s, "Rib (2)", 120.0);
+    steel_without_mass(&mut s, "Rib (2)");
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    assert_eq!(ribs(&mut s, 2, 2)["created_bodies"], json!(["Rib", "Rib (3)"]));
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    assert_eq!(weighed(&mut s, "Rib (2)"), ("Steel".to_string(), 0.0));
+    assert_eq!(weighed(&mut s, "Rib (3)").0, "Default");
+}
+
+/// So does the body of a profile added later, picked or drawn, next to a body that is there or gone.
+#[test]
+fn the_body_of_an_added_profile_does_not_take_the_name_of_another_body() {
+    for gone in [false, true] {
+        for drawn in [false, true] {
+            let case = format!("gone {gone}, drawn {drawn}");
+            let mut s = Session::default();
+            small_box(&mut s, "Base", 100.0);
+            if drawn {
+                let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [12, 10]}));
+                run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": 5, "operation": "new", "body_name": "Rib", "name": "Ribs"}));
+            } else {
+                ribs(&mut s, 2, 1);
+            }
+            small_box(&mut s, "Rib (2)", 120.0);
+            steel_without_mass(&mut s, "Rib (2)");
+            if gone {
+                run(&mut s, "solid.remove", json!({"bodies": ["Rib (2)"]}));
+            }
+            if drawn {
+                run(&mut s, "sketch.edit", json!({"sketch": "Sketch1"}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [34, 10]}));
+                run(&mut s, "sketch.finish", json!({}));
+            } else {
+                run(&mut s, "timeline.edit", json!({"feature": "Ribs", "set": {"profiles": [0, 1]}}));
+            }
+            assert_eq!(weighed(&mut s, "Rib (3)").0, "Default", "{case}");
+            if !gone {
+                assert_eq!(weighed(&mut s, "Rib (2)"), ("Steel".to_string(), 0.0), "{case}");
+            }
+            assert_no_errors(&s);
+        }
+    }
+}
+
 /// Several bodies renamed at once: they pass over a name whose body can't move aside, and take it
 /// where it can.
 #[test]
