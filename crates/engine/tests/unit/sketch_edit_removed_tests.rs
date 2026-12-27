@@ -263,3 +263,39 @@ fn an_import_that_skips_a_body_does_not_clear_its_removal() {
     assert!(!s.body_visible("Gone"));
     run(&mut s, "sketch.finish", json!({}));
 }
+
+/// #39211: a new sketch at a marker rolled back by hand shows every body that is there, also one a
+/// later Combine uses up or a later Remove deletes, and still does after a command in it and in a
+/// copy of the session that opens it again. Edit Sketch on it once it is finished hides the body, as on any
+/// sketch before the removal.
+#[test]
+fn a_new_sketch_at_a_rolled_back_marker_shows_every_body_there() {
+    let combine = ("solid.combine", json!({"target": "Kept", "tools": ["Gone"], "operation": "join", "keep_tools": false}));
+    let remove = ("solid.remove", json!({"bodies": ["Gone"]}));
+    for (command, params) in [combine, remove] {
+        let mut s = crate::session();
+        block(&mut s, "Kept", 0.0);
+        block(&mut s, "Gone", 20.0);
+        let there = s.doc.features.len();
+        run(&mut s, command, params);
+        assert!(s.model.state().body("Gone").is_none(), "{command} takes it away");
+        run(&mut s, "timeline.roll_to", json!({"position": there}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "30 mm", "name": "New"}));
+        for step in ["just made", "drawn in"] {
+            for body in ["Kept", "Gone"] {
+                assert!(s.body_visible(body) && !s.body_removed_later(body), "{command}, {step}: {body}");
+                let listed = inspected(&mut s, body);
+                assert_eq!(listed["visible"], json!(true), "{command}, {step}: {listed}");
+                assert!(listed.get("removed_later").is_none(), "{command}, {step}: {listed}");
+            }
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+        }
+        let mut copy = s.scratch();
+        run(&mut copy, "sketch.edit", json!({"sketch": "New"}));
+        assert!(copy.body_visible("Gone"), "{command}: a copy opens the new sketch again");
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(s.body_visible("Gone"), "{command}: finished");
+        run(&mut s, "sketch.edit", json!({"sketch": "New"}));
+        assert!(s.body_removed_later("Gone"), "{command}: Edit Sketch");
+    }
+}

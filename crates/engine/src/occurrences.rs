@@ -1896,10 +1896,12 @@ impl Session {
     /// sketch and removed after it is part of the shown model again; it stays out of the view,
     /// as it does once the timeline runs to the end. Nothing else changes: the model, its state
     /// and every command still see the history as it was rolled to. A body the sketch is
-    /// built on (the face it sits on, an edge it projects) stays.
+    /// built on (the face it sits on, an edge it projects) stays. So does every body while a new
+    /// sketch is made at a marker rolled back by hand: that is the design the user went back to
+    /// (#39211).
     pub fn body_removed_later(&self, name: &str) -> bool {
         let (Some(sketch), Some(marker)) = (self.active_sketch, self.doc.marker) else { return false };
-        if marker >= self.doc.features.len() {
+        if marker >= self.doc.features.len() || self.sketch_entry.as_ref().is_some_and(|entry| entry.sketch == sketch && entry.created) {
             return false;
         }
         let Ok(mut cache) = self.removed_later_cache.lock() else { return false };
