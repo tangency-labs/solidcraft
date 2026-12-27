@@ -25856,6 +25856,31 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         let cone = crate::make_cone([10.0, 6.0, 2.0], 0.5, end, h - 2.0).unwrap();
         high(h, Some(cone))
     };
+    // a pocket, a rib on its far side, and a hole that comes in through the near side and ends in
+    // line with the far one
+    let behind = |h: f64, rib: Body| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        cut(join(b, rib), y_cylinder([15.0, 9.5], 1.0, 14.0))
+    };
+    let square = |h: f64| behind(h, make_box([14.5, 13.0, 1.0], [1.0, 2.0, h - 1.0]).unwrap());
+    let round = |h: f64| behind(h, make_cylinder([15.0, 14.0, 1.0], 0.5, h - 1.0).unwrap());
+    // a round post on the far side, and a wider hole that ends in it
+    let ended = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.0, 14.0, 1.0], 2.0, h - 1.0).unwrap());
+        cut(b, y_cylinder([15.0, 9.5], 2.5, 13.0))
+    };
+    // a pocket, and a hole along its side at x = 5 that ends in line with it and has taken all of
+    // that side
+    let edged = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 7.0], [15.0, 8.0, 60.0]).unwrap());
+        let side = 2.4 * 2f64.sqrt();
+        let corner = [4.6 - 0.5 * side, -5.0, 8.5 - 0.5 * side];
+        cut(b, leaning(corner, [side, 19.0, side], [4.6, 8.5], 45.0))
+    };
     // the edge between the hole and the wall below it rounded
     let rounded = |h: f64| {
         let b = block([30.0, 20.0, h]);
@@ -25888,7 +25913,7 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         offset_faces_with(b, &o, &top, d, Contract::Proved).map(|_| volume(b))
     };
     let mut wrong = Vec::new();
-    let shapes: [(&str, Shape<'_>, &[f64], bool); 24] = [
+    let shapes: [(&str, Shape<'_>, &[f64], bool); 29] = [
         ("ledge", &ledge, &[0.3, 1.0, 1.14, 1.4], true),
         ("leaning back", &back, &[0.5, 0.997, 1.05], true),
         ("tilted", &|h| tilted(h, 31.5, 5.7), &[3.3], true),
@@ -25927,6 +25952,11 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         ("a high post", &|h| high(h, None), &[0.15, 0.3], true),
         ("a nose under a high post", &nosed, &[0.15, 0.3], false),
         ("a cone under a high post", &coned, &[0.15, 0.3], false),
+        ("a rib behind a pocket", &square, &[0.8, 1.0], false),
+        ("a round rib behind a pocket", &round, &[0.8, 1.0], false),
+        ("a hole ends in a post", &ended, &[2.4, 3.0], false),
+        ("a hole ends in a post, under it", &ended, &[0.5, 1.2], true),
+        ("a pocket's side taken, flush", &edged, &[1.5, 2.5], false),
         (
             "tilted, a short way",
             &|h| tilted(h, 31.5, 5.7),
