@@ -76,12 +76,10 @@ fn picks(f: &Feature) -> Option<usize> {
     }
 }
 
-/// Whether each pick of `f` makes a body of its own, `made` in all, in the state `st` it left.
-/// Counted or by pick, its bodies then have the same name slots.
-pub fn each_pick_makes_a_body(st: &ModelState, f: &Feature, made: usize) -> bool {
-    if made < 2 || picks(f) != Some(made) {
-        return false;
-    }
+/// Whether each pick of `f`, which made as many bodies as it has picks ([`Feature::makes_a_body_per_pick`]),
+/// has a body of its own in the state `st` it left. Counted or by pick, its bodies then have the same
+/// name slots.
+pub fn each_pick_makes_a_body(st: &ModelState, f: &Feature) -> bool {
     let Some((sketch, profiles, _)) = profile_picks(f) else { return true };
     let Some(Ok(found)) = st.sketch(sketch).and_then(|ss| crate::profile_refs::profiles_by_pick(ss, profiles)) else { return false };
     found.iter().all(|pick| pick.len() == 1)
@@ -138,15 +136,16 @@ pub(crate) fn of_faces(body: &Body, f: &Feature, made: usize) -> Option<PickSlot
 }
 
 impl Feature {
-    /// Whether this feature can be marked `names_by_pick`: it has several picks that each make a body.
-    pub fn picks_several_bodies(&self) -> bool {
-        !self.names_by_pick && picks(self).is_some_and(|picks| picks > 1)
+    /// Whether this feature is not marked `names_by_pick` and made as many bodies as it has picks,
+    /// several.
+    pub fn makes_a_body_per_pick(&self, made: usize) -> bool {
+        made > 1 && !self.names_by_pick && picks(self) == Some(made)
     }
 
     /// Before an edit gives this feature other picks: while a pick of `old`, the feature before the
     /// edit, makes no body, the names of those it made (`made`, past the empty slots `left_out`)
-    /// are stored one after another, so a body whose place in the list moves keeps its name. Picks
-    /// only added at the end move none.
+    /// are stored one after another, with what was asked for them, so a body whose place in the list
+    /// moves keeps its name. Picks only added at the end move none.
     pub fn close_empty_pick_slots(&mut self, old: &Feature, made: &[String], left_out: &[usize]) {
         if !self.names_by_pick || left_out.is_empty() || made.is_empty() {
             return;
@@ -158,6 +157,9 @@ impl Feature {
             _ => face_picks(old).zip(face_picks(self)).is_some_and(|(was, is)| is.starts_with(was)),
         };
         if !stays {
+            let asked = |slot: usize| old.requested_body_names.get(slot).cloned().unwrap_or_default();
+            let asked: Vec<String> = old.body_name_slots_left_out(made.len(), left_out).into_iter().map(asked).collect();
+            self.requested_body_names = Self::requests(&asked);
             self.body_names = made.to_vec();
             self.names_by_pick = false;
         }

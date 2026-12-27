@@ -221,3 +221,42 @@ fn taking_the_lost_pick_off_the_list_leaves_the_others_their_names() {
     assert_eq!(at(&mut s), two);
     assert_eq!(marked(&s), ["Pins"]);
 }
+
+/// A copy of an Extrude with a pin missing, and of a step on a later pin: the copied step is on the
+/// copy of that pin.
+#[test]
+fn a_pasted_step_stays_on_its_pin_while_another_is_missing() {
+    let mut s = Session::default();
+    let profiles = three_circles(&mut s);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Layout", "profiles": profiles, "distance": 10, "operation": "new", "body_name": "Pin", "name": "Pins"}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Pin (3)"], "translate": [0, 0, 7], "name": "Lift"}));
+    run(&mut s, "sketch.delete", json!({"sketch": "Layout", "entities": ["b"]}));
+    run(&mut s, "timeline.copy", json!({"features": ["Layout", "Pins", "Lift"]}));
+    run(&mut s, "timeline.paste", json!({}));
+    assert_eq!(failing(&s), []);
+    let boxes: Vec<_> = s.model.state().bodies.iter().map(|b| b.body.exact_bounds().unwrap().min).collect();
+    assert_eq!(boxes.len(), 4);
+    // The pins at one end are on the ground and those at the other lifted, the copies as the others.
+    let lifted: Vec<bool> = boxes.iter().map(|low| low.z > 6.9).collect();
+    assert_eq!(lifted, [false, true, false, true], "{boxes:?}");
+}
+
+/// Names given with an edit that takes a lost pick off the list are kept.
+#[test]
+fn names_given_with_new_picks_are_kept() {
+    let mut s = Session::default();
+    let profiles = three_circles(&mut s);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Layout", "profiles": profiles, "distance": 10, "operation": "new", "body_name": "Pin", "name": "Pins"}),
+    );
+    run(&mut s, "sketch.delete", json!({"sketch": "Layout", "entities": ["b"]}));
+    let set = json!({"profiles": [{"point": [0, 0]}, {"point": [40, 0]}], "body_names": ["First", "Last"]});
+    run(&mut s, "timeline.edit", json!({"feature": "Pins", "set": set}));
+    assert_eq!(at(&mut s), are(&[("First", -5.0), ("Last", 35.0)]));
+}

@@ -5355,10 +5355,10 @@ impl Session {
             .doc
             .features
             .iter()
-            .filter(|f| f.picks_several_bodies())
             .filter(|f| {
                 let made = self.made_bodies.get(&f.id).map_or(0, |(_, made, _)| made.len());
-                self.model.result(f.id).is_some_and(|r| r.error.is_none() && solidcraft_doc::each_pick_makes_a_body(&r.state, f, made))
+                f.makes_a_body_per_pick(made)
+                    && self.model.result(f.id).is_some_and(|r| r.error.is_none() && solidcraft_doc::each_pick_makes_a_body(&r.state, f))
             })
             .map(|f| f.id)
             .collect();
@@ -7132,7 +7132,7 @@ impl Session {
                         }
                         self.pin_body_names();
                         // Undo takes the mark back with the command that set it.
-                        if spec.undoable && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                        if saves && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
                             self.name_bodies_by_pick();
                         }
                         self.pin_dropped_link_names();

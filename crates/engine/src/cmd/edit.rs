@@ -3335,7 +3335,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         nf.keep_pattern_names_with_sources(old);
     }
-    if f.names_by_pick && nf.kind != f.kind {
+    // Names given with the edit are those of its picks.
+    if f.names_by_pick && nf.kind != f.kind && set.get("body_names").is_none() {
         let (made, left_out) = names_and_empty_slots(s, id);
         nf.close_empty_pick_slots(&f, &made, &left_out);
     }
@@ -7099,7 +7100,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             slot.keep_pattern_names_with_sources(old_bodies);
         }
-        if old.names_by_pick {
+        if old.names_by_pick && params.get("body_name").is_none() && params.get("body_names").is_none() {
             let (made, left_out) = names_and_empty_slots(s, id);
             slot.close_empty_pick_slots(&old, &made, &left_out);
         }
