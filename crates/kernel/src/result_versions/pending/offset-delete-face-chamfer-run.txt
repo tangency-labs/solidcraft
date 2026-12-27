@@ -1,1 +1,1 @@
-offset: Delete Face takes a chamfer's flat and round strips off together, its walls run on to the face they were cut from; one strip picked alone at a corner closes in a mitre, and no patch is left on a round
+offset: Delete Face takes a chamfer's flat and round strips off together, its walls run on to the face they were cut from; one strip picked alone at a corner closes in a mitre, two at a sharp corner go without a third, and no patch is left on a round

@@ -15,6 +15,7 @@ use std::sync::Arc;
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser_transform;
 mod cage;
+mod cage_check;
 mod combine_preview;
 mod context;
 mod controls;
@@ -27,6 +28,7 @@ mod finish;
 mod interchange;
 mod live_cad;
 mod panel;
+mod point_snap;
 #[cfg(not(target_arch = "wasm32"))]
 mod region_geometry;
 mod selection;
@@ -99,6 +101,7 @@ struct Drag {
     extrude: bool,
     toggle: Option<Element>,
     snap: Option<translation_snap::Gesture>,
+    point_snap: Option<point_snap::Gesture>,
     scale_step: Option<f64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,6 +136,7 @@ struct RepairEntry {
 pub struct State {
     repair_offer: Option<(u64, String)>,
     repair_entry: Option<RepairEntry>,
+    cage_check: cage_check::State,
     combination: combine_preview::State,
     show_combination: bool,
     context: context::State,
@@ -154,6 +158,7 @@ pub struct State {
     region: Option<selection::RegionDrag>,
     region_jobs: selection::RegionJobs,
     translation_snap: translation_snap::State,
+    point_snap: point_snap::State,
     hover: Option<Element>,
     pick: Pick,
     axis: Axis,
@@ -199,6 +204,7 @@ impl Default for State {
         Self {
             repair_offer: None,
             repair_entry: None,
+            cage_check: Default::default(),
             combination: Default::default(),
             show_combination: true,
             context: Default::default(),
@@ -219,6 +225,7 @@ impl Default for State {
             region: None,
             region_jobs: Default::default(),
             translation_snap: Default::default(),
+            point_snap: Default::default(),
             hover: None,
             pick: Pick::All,
             axis: Axis::View,
@@ -425,7 +432,7 @@ pub fn inspect(app: &SolveApp) -> serde_json::Value {
         .collect();
     json!({"active":app.session.forms_prototype.is_some(),"edits":if cage::on(app) { "cage" } else { "surface" },"cage_only":cage::draws_cage(app),"repair_offer":app.forms_prototype.repair_offer,"repair_pending":app.forms_prototype.repair_entry.is_some(),"selected":app.forms_prototype.selected,"elements":elements,
         "edges":edges,"extrusion":extrusion::inspect(app),"transform_job":transform_job::inspect(app),"region_selection":selection::inspect_region(app),"transform_feedback":transform_feedback::inspect(app),
-        "display":live_cad::inspect(app),"diagnostics":diagnostics::inspect(app),"source_curves":curves::inspect(app),"context":context::inspect(app),"tool":tool_panel::inspect(app),
+        "point_snap":point_snap::inspect(app),"display":live_cad::inspect(app),"diagnostics":diagnostics::inspect(app),"source_curves":curves::inspect(app),"context":context::inspect(app),"tool":tool_panel::inspect(app),
         "combination":{"ready":combine_preview::ready(app).is_some(),"busy":combine_preview::busy(app),
             "error":combine_preview::result(app).and_then(|r|r.as_ref().err())},
         "vertices":app.forms_prototype.projected.iter().map(|(i,world,p)|json!({"index":i,"world":[world.x,world.y,world.z],"screen":[p.x,p.y]})).collect::<Vec<_>>()})
@@ -950,6 +957,7 @@ pub(crate) fn view_post(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::vie
     });
     surface::overlay(app, ui, &proj);
     soft_selection::paint(app, ui, &proj);
+    point_snap::paint(app, ui, &proj);
     transform_feedback::paint(app, ui, &proj);
     selection::paint_region(app, ui);
     tool_panel::pointer(app, ui, &proj, input);
@@ -1195,6 +1203,7 @@ fn begin_drag_hit(app: &mut SolveApp, proj: &Proj, pos: Pos2, mods: egui::Modifi
         extrude,
         toggle,
         snap,
+        point_snap: point_snap::pointer(app, extrude),
         scale_step: None,
     });
     selection::pressed(app, hit, mods.shift);
@@ -1318,6 +1327,8 @@ fn triad_dragged(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, t: crate::gizmo
                 return true;
             }
         };
+        let translation = !scale && !shift_extrude && matches!(event.change, crate::gizmo::Change::Translate(_));
+        let point_snap = point_snap::gizmo(app, event.handle, translation);
         let scale_step = match translation_snap::scale_gizmo(app, scale) {
             Ok(step) => step,
             Err(error) => {
@@ -1353,6 +1364,7 @@ fn triad_dragged(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, t: crate::gizmo
             extrude: shift_extrude,
             toggle: None,
             snap,
+            point_snap,
             scale_step,
         });
     }
@@ -1377,17 +1389,22 @@ fn triad_dragged(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, t: crate::gizmo
             crate::gizmo::Change::Rotate { angle, .. } => angle != 0.0,
         };
     }
+    let free = crate::prefs::manipulator_free_held(app, ui.input(|i| i.modifiers));
+    let snapped = match event.change {
+        crate::gizmo::Change::Translate(delta) => point_snap::snap(app, true, delta, proj, free),
+        crate::gizmo::Change::Rotate { .. } => None,
+    };
     if let Some(d) = &app.forms_prototype.gizmo_drag {
-        let free = crate::prefs::manipulator_free_held(app, ui.input(|i| i.modifiers));
-        let change = match event.change {
-            crate::gizmo::Change::Translate(delta) if !d.scale => match translation_snap::apply(d.snap.as_ref(), delta, free) {
+        let change = match (event.change, snapped) {
+            (crate::gizmo::Change::Translate(_), Some(delta)) => crate::gizmo::Change::Translate(delta),
+            (crate::gizmo::Change::Translate(delta), None) if !d.scale => match translation_snap::apply(d.snap.as_ref(), delta, free) {
                 Ok(delta) => crate::gizmo::Change::Translate(delta),
                 Err(error) => {
                     end_failed_snap_gizmo(app, ui.ctx(), id, error);
                     return true;
                 }
             },
-            other => other,
+            (other, _) => other,
         };
         let readout = match translation_snap::apply_scale(d.scale_step, transform_feedback::gizmo_value(change, d, event.handle, &app.cam), free) {
             Ok(readout) => readout,
@@ -1535,7 +1552,11 @@ fn pull_with_modifiers(app: &mut SolveApp, pos: Pos2, mods: egui::Modifiers) {
         return;
     }
     let Some(delta) = displacement(d, pos) else { return };
-    let delta = match translation_snap::apply(d.snap.as_ref(), delta, crate::prefs::manipulator_free_held(app, mods)) {
+    let free = crate::prefs::manipulator_free_held(app, mods);
+    let proj = d.proj;
+    let snapped = point_snap::snap(app, false, delta, &proj, free);
+    let Some(d) = app.forms_prototype.drag.as_ref() else { return };
+    let delta = match snapped.map_or_else(|| translation_snap::apply(d.snap.as_ref(), delta, free), Ok) {
         Ok(delta) => delta,
         Err(error) => {
             transform_feedback::clear(app);
@@ -1543,8 +1564,9 @@ fn pull_with_modifiers(app: &mut SolveApp, pos: Pos2, mods: egui::Modifiers) {
             return;
         }
     };
-    // Do not author a zero-height extrusion or consume a click before the first grid step.
-    if d.snap.is_some() && !d.moved && delta.len() < 1e-12 {
+    // Do not author a zero-height extrusion or consume a click before the first grid step, nor
+    // before a snap to a point lets go of the point the selection already sits on.
+    if (d.snap.is_some() || snapped.is_some()) && !d.moved && delta.len() < 1e-12 {
         return;
     }
     let feedback_basis = d.basis;
@@ -1905,7 +1927,7 @@ mod tests {
     #[test]
     fn forms_viewport_axis_click_switches_to_top() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.home.open = false;
         h.frames(3);
         assert!(!h.app.shell.cards.is_empty());
@@ -3392,6 +3414,416 @@ mod tests {
         assert!(moved.dot(normal).abs() < 1e-9);
         assert!(translation_snap::apply(Some(&snap), Vec3::new(f64::INFINITY, 0.0, 0.0), false).is_err());
         assert!(translation_snap::gizmo(&app, &proj, center, [Vec3::X, Vec3::Y, Vec3::Z], crate::gizmo::Handle::Axis(usize::MAX), true).is_err());
+    }
+
+    /// A 20 mm sheet on XY centred on the origin (points 5 mm apart) beside a 4 mm box whose
+    /// corner is at (11, -2, 0), fitted in an orthographic 900 × 700 view, with Snap to points on.
+    fn point_snap_sheet() -> (SolveApp, Proj) {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let target = json!({"length":4,"width":4,"height":4,"corner":[11,-2,0],"operation":"new","body_name":"Target"});
+        app.session.execute("solid.box", &target).unwrap();
+        app.session.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        fit(&mut app);
+        app.cam.fov = 0.0;
+        app.forms_prototype.pick = Pick::Vertex;
+        app.forms_prototype.point_snap.enabled = true;
+        let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        (app, proj)
+    }
+    fn sheet_point(app: &SolveApp, at: Vec3) -> usize {
+        let vertices = &app.session.forms_prototype.as_ref().unwrap().surface.vertices;
+        vertices.iter().position(|p| p.dist(at) < 1e-9).unwrap_or_else(|| panic!("no sheet point at {at:?}: {vertices:?}"))
+    }
+    #[test]
+    fn point_snap_lands_a_view_plane_drag_exactly_on_a_form_point_or_a_body_corner() {
+        assert!(!point_snap::State::default().enabled, "Snap to points is off until it is turned on");
+        let (mut app, proj) = point_snap_sheet();
+        let centre = sheet_point(&app, Vec3::ZERO);
+        let undo = app.session.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let point = |app: &SolveApp| app.session.forms_prototype.as_ref().unwrap().surface.vertices[centre];
+        // Two pixels right of and one below where a point is on screen: within the reach.
+        let near = |at: Vec3| proj.to_screen(at).unwrap() + egui::vec2(2.0, 1.0);
+        let surface = |app: &SolveApp, id: usize| app.session.forms_prototype.as_ref().unwrap().surface.vertices[id];
+        let (rim, beside) = (sheet_point(&app, Vec3::new(10.0, 0.0, 0.0)), sheet_point(&app, Vec3::new(5.0, 0.0, 0.0)));
+        begin_drag(&mut app, &proj, proj.to_screen(Vec3::ZERO).unwrap(), egui::Modifiers::NONE);
+        assert!(app.forms_prototype.drag.as_ref().unwrap().point_snap.is_some());
+        // Onto the sheet's rim point at (10, 0, 0): exactly there, and marked as a point. It shares
+        // no face with the centre, so the surface solve leaves it where it is.
+        pull(&mut app, near(Vec3::new(10.0, 0.0, 0.0)));
+        assert_eq!(point(&app), Vec3::new(10.0, 0.0, 0.0), "{:?}", app.status);
+        assert!(surface(&app, rim).dist(Vec3::new(10.0, 0.0, 0.0)) < 1e-9, "{:?}", surface(&app, rim));
+        assert_eq!(point_snap::inspect(&app), json!({"at":[10.0,0.0,0.0],"kind":"vertex"}));
+        // The point at (5, 0, 0) shares a face with the centre: the solve that puts the centre's
+        // surface point there moves its cage point 9/4 as far, which takes that neighbour's surface
+        // point along by 4/36 of it, to (6.25, 0, 0). It is no target: the point follows the pointer.
+        pull(&mut app, near(Vec3::new(5.0, 0.0, 0.0)));
+        assert!(point_snap::inspect(&app).is_null(), "snapped to {}, which went on to {:?}", point_snap::inspect(&app), surface(&app, beside));
+        assert!(proj.to_screen(point(&app)).unwrap().distance(near(Vec3::new(5.0, 0.0, 0.0))) < 0.01);
+        // Halfway to the rim no point is in reach: the point follows the pointer in the view plane.
+        let halfway = proj.to_screen(Vec3::new(7.5, 0.0, 0.0)).unwrap();
+        pull(&mut app, halfway);
+        assert!(proj.to_screen(point(&app)).unwrap().distance(halfway) < 0.01);
+        assert!(point_snap::inspect(&app).is_null());
+        // Where the point started is no target: the moving points never snap onto themselves.
+        pull(&mut app, near(Vec3::ZERO));
+        assert!(proj.to_screen(point(&app)).unwrap().distance(near(Vec3::ZERO)) < 0.01);
+        assert!(point_snap::inspect(&app).is_null());
+        // The bypass modifier keeps the drag free beside the point.
+        pull_with_modifiers(&mut app, near(Vec3::new(10.0, 0.0, 0.0)), egui::Modifiers::COMMAND);
+        assert!(proj.to_screen(point(&app)).unwrap().distance(near(Vec3::new(10.0, 0.0, 0.0))) < 0.01);
+        assert_ne!(point(&app), Vec3::new(10.0, 0.0, 0.0));
+        assert!(point_snap::inspect(&app).is_null());
+        // Onto the box's corner, out of the sheet's plane's way: exactly there.
+        pull(&mut app, near(Vec3::new(11.0, -2.0, 0.0)));
+        assert_eq!(point(&app), Vec3::new(11.0, -2.0, 0.0));
+        assert_eq!(point_snap::inspect(&app)["at"], json!([11.0, -2.0, 0.0]));
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64(), Some(undo + 1));
+        app.forms_prototype.drag = None;
+        assert!(point_snap::inspect(&app).is_null());
+
+        // An axis constraint keeps its own snapping: no snap to points.
+        app.forms_prototype.axis = Axis::X;
+        let rim = sheet_point(&app, Vec3::new(10.0, 0.0, 0.0));
+        begin_drag(&mut app, &proj, proj.to_screen(Vec3::new(10.0, 0.0, 0.0)).unwrap(), egui::Modifiers::NONE);
+        assert_eq!(app.forms_prototype.drag.as_ref().unwrap().indices, vec![rim]);
+        assert!(app.forms_prototype.drag.as_ref().unwrap().point_snap.is_none());
+        pull(&mut app, near(Vec3::new(11.0, -2.0, 0.0)));
+        assert!(point_snap::inspect(&app).is_null());
+        // Of the gizmo, only a move on its centre ball snaps to points.
+        assert!(point_snap::gizmo(&app, crate::gizmo::Handle::Ball, true).is_some());
+        assert!(point_snap::gizmo(&app, crate::gizmo::Handle::Ball, false).is_none());
+        assert!(point_snap::gizmo(&app, crate::gizmo::Handle::Axis(0), true).is_none());
+        assert!(point_snap::gizmo(&app, crate::gizmo::Handle::Plane(2), true).is_none());
+        app.forms_prototype.point_snap.enabled = false;
+        assert!(point_snap::gizmo(&app, crate::gizmo::Handle::Ball, true).is_none());
+        app.forms_prototype.axis = Axis::View;
+        assert!(point_snap::pointer(&app, false).is_none());
+    }
+    #[test]
+    fn point_snap_lands_the_gizmo_centre_ball_on_a_body_corner() {
+        let mut h = crate::scenario::Harness::new();
+        let target = json!({"length":4,"width":4,"height":4,"corner":[11,-2,0],"operation":"new","body_name":"Target"});
+        h.app.run("solid.box", target).unwrap();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        h.app.cam.fov = 0.0;
+        let centre = sheet_point(&h.app, Vec3::ZERO);
+        h.app.forms_prototype.elements.insert(Element::Vertex(centre));
+        selection::sync(&mut h.app);
+        h.app.forms_prototype.pick = Pick::Face;
+        h.app.forms_prototype.point_snap.enabled = true;
+        settle(&mut h);
+        let undo = h.app.session.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let start = proj.to_screen(crate::gizmo::handle_point("ball", Vec3::ZERO, 0.0).unwrap()).unwrap();
+        let end = proj.to_screen(Vec3::new(11.0, -2.0, 0.0)).unwrap() + egui::vec2(2.0, 1.0);
+        h.call("ui.drag", json!({"x0":start.x,"y0":start.y,"x1":end.x,"y1":end.y,"steps":8}));
+        crate::test_support::play(&mut h);
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        assert!(form.surface.vertices[centre].dist(Vec3::new(11.0, -2.0, 0.0)) < 1e-9, "{:?} {:?}", form.surface.vertices[centre], h.app.status);
+        assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
+    }
+    /// With Cage chosen, a drag moves the control point: it, not its point on the surface, lands on
+    /// a body's corner or on another control point, and one that shares a face with it stays.
+    #[test]
+    fn point_snap_lands_a_dragged_control_point_in_cage() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        // Wide enough that the middles of its edges are out of reach on screen from its corner.
+        let target = json!({"length":12,"width":12,"height":12,"corner":[60,-2,0],"operation":"new","body_name":"Target"});
+        app.session.execute("solid.box", &target).unwrap();
+        app.session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[2,2,2],"levels":2})).unwrap();
+        app.ui.forms_cage = true;
+        app.forms_prototype.cage_shown = true;
+        fit(&mut app);
+        app.cam.fov = 0.0;
+        app.forms_prototype.pick = Pick::Vertex;
+        app.forms_prototype.point_snap.enabled = true;
+        let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        let (id, from) = outer_control(&app, &proj);
+        let controls = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        let skin = app.session.forms_prototype.as_ref().unwrap().surface.vertices.clone();
+        let screen = |at: Vec3| proj.to_screen(at).unwrap();
+        assert!(screen(from).distance(screen(skin[id])) > 20.0, "the control point stands well off the surface");
+        begin_drag_hit(&mut app, &proj, screen(from), egui::Modifiers::NONE, Element::Vertex(id));
+        assert!(app.forms_prototype.drag.as_ref().unwrap().control);
+        // A shown control point of a face the dragged one is on, alone where it is on screen.
+        let beside = {
+            let form = app.session.forms_prototype.as_ref().unwrap();
+            let faces = form.logical.faces.iter().filter(|face| face.contains(&id));
+            let alone = |v: usize| (0..controls.len()).all(|w| w == v || screen(controls[w]).distance(screen(controls[v])) > 25.0);
+            let shown = |v: &usize| *v != id && alone(*v) && surface::visible(&app, &proj, controls[*v]);
+            faces.flatten().copied().find(shown).unwrap()
+        };
+        let near = controls[beside] - from + proj.cam.basis().0 * 1e-3;
+        let landed = point_snap::snap(&mut app, false, near, &proj, false).unwrap();
+        assert!((from + landed).dist(controls[beside]) < 1e-9, "{landed:?}");
+        // Where a point on the surface is, no control point is: nothing to land on.
+        let off = skin[id] - from;
+        let found = point_snap::snap(&mut app, false, off, &proj, false);
+        assert!(found.is_none_or(|landed| (from + landed).dist(skin[id]) > 1e-3), "{found:?}");
+        // Onto the body's corner: the control point is exactly there, in one undo step, and the
+        // others stay.
+        let (corner, undo) = (Vec3::new(60.0, -2.0, 0.0), undo_steps(&app));
+        pull(&mut app, screen(corner) + egui::vec2(2.0, 1.0));
+        assert_eq!(point_snap::inspect(&app)["at"], json!([60.0, -2.0, 0.0]), "{:?}", app.status);
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        for (v, now) in form.control_positions().into_iter().enumerate() {
+            let expected = if v == id { corner } else { controls[v] };
+            assert!(now.dist(expected) < 1e-9, "control point {v} is at {now:?}, not {expected:?}");
+        }
+        assert!(form.surface.vertices[id].dist(corner) > 1.0, "the surface stays off its control point");
+        assert_eq!(undo_steps(&app), undo + 1);
+    }
+    #[test]
+    fn point_snap_reads_where_the_points_start_even_when_the_first_pull_is_free() {
+        let (mut app, proj) = point_snap_sheet();
+        let centre = sheet_point(&app, Vec3::ZERO);
+        let point = |app: &SolveApp| app.session.forms_prototype.as_ref().unwrap().surface.vertices[centre];
+        let near = |at: Vec3| proj.to_screen(at).unwrap() + egui::vec2(2.0, 1.0);
+        begin_drag(&mut app, &proj, proj.to_screen(Vec3::ZERO).unwrap(), egui::Modifiers::NONE);
+        // The first pull holds the bypass and moves the centre freely to (-2.5, 7.5, 0).
+        let first = proj.to_screen(Vec3::new(-2.5, 7.5, 0.0)).unwrap();
+        pull_with_modifiers(&mut app, first, egui::Modifiers::COMMAND);
+        assert!(proj.to_screen(point(&app)).unwrap().distance(first) < 0.01, "{:?}", app.status);
+        // A move of (13.5, -9.5, 0) from the start would take a point read where the first pull
+        // left the centre onto the box's corner at (11, -2, 0); the centre itself goes to
+        // (13.5, -9.5, 0), which nothing is near. It must not snap.
+        pull(&mut app, near(Vec3::new(13.5, -9.5, 0.0)));
+        assert!(point_snap::inspect(&app).is_null(), "snapped to {} with the centre at {:?}", point_snap::inspect(&app), point(&app));
+        assert!(proj.to_screen(point(&app)).unwrap().distance(near(Vec3::new(13.5, -9.5, 0.0))) < 0.01);
+        // Near the corner itself the centre lands exactly on it.
+        pull(&mut app, near(Vec3::new(11.0, -2.0, 0.0)));
+        assert_eq!(point(&app), Vec3::new(11.0, -2.0, 0.0), "{:?}", app.status);
+    }
+    #[test]
+    fn point_snap_leaves_frozen_points_and_mirrored_copies_that_cannot_land_out() {
+        // A frozen point in the selection stays put, so neither it nor the middle of the
+        // selection is a point that lands.
+        let (mut app, proj) = point_snap_sheet();
+        let near = |at: Vec3| proj.to_screen(at).unwrap() + egui::vec2(2.0, 1.0);
+        let (centre, rim) = (sheet_point(&app, Vec3::ZERO), sheet_point(&app, Vec3::new(-10.0, 5.0, 0.0)));
+        app.session.execute("form.prototype.freeze", &json!({"vertices":[rim]})).unwrap();
+        app.forms_prototype.elements = BTreeSet::from([Element::Vertex(centre), Element::Vertex(rim)]);
+        selection::sync(&mut app);
+        begin_drag(&mut app, &proj, proj.to_screen(Vec3::ZERO).unwrap(), egui::Modifiers::NONE);
+        assert_eq!(app.forms_prototype.drag.as_ref().unwrap().indices.len(), 2);
+        // A move of (21, -7, 0) would take the frozen rim point onto the box's corner at
+        // (11, -2, 0), and the middle of the two, (-5, 2.5, 0), to (16, -4.5, 0); the centre goes
+        // to (21, -7, 0).
+        pull(&mut app, near(Vec3::new(21.0, -7.0, 0.0)));
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        assert!(
+            point_snap::inspect(&app).is_null(),
+            "snapped to {} with the centre at {:?}",
+            point_snap::inspect(&app),
+            form.surface.vertices[centre]
+        );
+        assert_eq!(form.control_positions()[rim], Vec3::new(-10.0, 5.0, 0.0), "the frozen cage point stays");
+
+        // Mirrored about x = 0: the centre lies on the mirror plane, which holds it, so it does not
+        // land where it is pulled; nor do a point and its mirror image moved together, which
+        // meet halfway. A rim point whose image is not selected lands exactly.
+        let drag_to_corner = |selection: &[Vec3], grab: Vec3| {
+            let (mut app, proj) = point_snap_sheet();
+            app.session.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+            let ids: BTreeSet<usize> = selection.iter().map(|&at| sheet_point(&app, at)).collect();
+            let grabbed = sheet_point(&app, grab);
+            app.forms_prototype.elements = ids.iter().map(|&id| Element::Vertex(id)).collect();
+            selection::sync(&mut app);
+            begin_drag(&mut app, &proj, proj.to_screen(grab).unwrap(), egui::Modifiers::NONE);
+            assert_eq!(app.forms_prototype.drag.as_ref().unwrap().indices.iter().copied().collect::<BTreeSet<_>>(), ids);
+            pull(&mut app, proj.to_screen(Vec3::new(11.0, -2.0, 0.0)).unwrap() + egui::vec2(2.0, 1.0));
+            (point_snap::inspect(&app), app.session.forms_prototype.as_ref().unwrap().surface.vertices[grabbed])
+        };
+        let (snapped, at) = drag_to_corner(&[Vec3::ZERO], Vec3::ZERO);
+        assert!(snapped.is_null(), "snapped to {snapped} with the centre at {at:?}");
+        let (snapped, at) = drag_to_corner(&[Vec3::new(-5.0, 5.0, 0.0), Vec3::new(5.0, 5.0, 0.0)], Vec3::new(5.0, 5.0, 0.0));
+        assert!(snapped.is_null(), "snapped to {snapped} with the grabbed point at {at:?}");
+        let (snapped, at) = drag_to_corner(&[Vec3::new(10.0, -5.0, 0.0)], Vec3::new(10.0, -5.0, 0.0));
+        assert!(at.dist(Vec3::new(11.0, -2.0, 0.0)) < 1e-9, "{at:?}");
+        assert_eq!(snapped["at"], json!([11.0, -2.0, 0.0]));
+    }
+    #[test]
+    fn point_snap_never_lands_a_fixed_rim_handle_of_a_form_surface() {
+        // A Form Surface on the top cap (z = 2) of a 3 mm cylinder, seen from above, beside a 4 mm
+        // box whose corner is at (11, -2, 0). The surface solve never moves the rim handles' cage
+        // points, so a selected rim handle, and the middle of a selection holding one, never lands.
+        let surface_form = || {
+            let mut app = SolveApp::new(Default::default(), Default::default());
+            app.session.execute("solid.cylinder", &json!({"radius":3,"height":2,"body_name":"Support"})).unwrap();
+            let body = app.session.model.state().bodies[0].body.clone();
+            let top = (0..body.face_count()).find(|&id| body.planar_face(id).is_some_and(|plane| plane.normal().z > 0.99)).unwrap();
+            let target = json!({"length":4,"width":4,"height":4,"corner":[11,-2,0],"operation":"new","body_name":"Target"});
+            app.session.execute("solid.box", &target).unwrap();
+            app.session.execute("form.surface", &json!({"body":"Support","face":top,"segments":[3,2],"continuity":0})).unwrap();
+            live_cad::install_for_test(&mut app);
+            fit(&mut app);
+            app.cam.fov = 0.0;
+            app.cam.pitch = std::f64::consts::FRAC_PI_2;
+            app.cam.yaw = 0.0;
+            app.forms_prototype.pick = Pick::Vertex;
+            app.forms_prototype.point_snap.enabled = true;
+            let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+            let form = app.session.forms_prototype.as_ref().unwrap();
+            let boundary = form.profile.as_ref().unwrap().boundary();
+            let at = |id: usize| form.surface.vertices[id];
+            // The rim handle furthest towards the box, and the inner point nearest the cap's middle.
+            let middle = boundary.iter().map(|&id| at(id)).fold(Vec3::ZERO, |a, p| a + p) / boundary.len() as f64;
+            let rim = boundary.iter().copied().max_by(|&a, &b| at(a).x.total_cmp(&at(b).x)).unwrap();
+            let inner = (0..form.logical.points.len())
+                .filter(|id| !boundary.contains(id) && form.selectable_control(*id))
+                .min_by(|&a, &b| at(a).dist(middle).total_cmp(&at(b).dist(middle)))
+                .unwrap();
+            let (rim_at, inner_at) = (at(rim), at(inner));
+            app.forms_prototype.elements = BTreeSet::from([Element::Vertex(rim), Element::Vertex(inner)]);
+            selection::sync(&mut app);
+            begin_drag(&mut app, &proj, proj.to_screen(inner_at).unwrap(), egui::Modifiers::NONE);
+            assert_eq!(app.forms_prototype.drag.as_ref().unwrap().indices.iter().copied().collect::<BTreeSet<_>>(), BTreeSet::from([rim, inner]));
+            (app, proj, rim, inner, rim_at, inner_at)
+        };
+        // The middle of the box's vertical edge at (11, -2), at the cap's height: from above it
+        // covers the corners below and above it, and it is the one at the moving points' depth.
+        let target = Vec3::new(11.0, -2.0, 2.0);
+        let near = |proj: &Proj, at: Vec3| proj.to_screen(at).unwrap() + egui::vec2(2.0, 1.0);
+        // Pulled so that the rim handle would reach the target: the inner point and the middle of
+        // the two end up left of the box, near nothing, and the rim handle's cage point stays.
+        // No snap (before the rim handles were left out, it snapped there and only the inner point
+        // moved).
+        let (mut app, proj, rim, inner, rim_at, inner_at) = surface_form();
+        let rim_cage = app.session.forms_prototype.as_ref().unwrap().control_positions()[rim];
+        pull(&mut app, near(&proj, inner_at + (target - rim_at)));
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        assert!(
+            point_snap::inspect(&app).is_null(),
+            "snapped to {} with the rim handle at {:?} and the inner point at {:?}",
+            point_snap::inspect(&app),
+            form.surface.vertices[rim],
+            form.surface.vertices[inner]
+        );
+        assert_eq!(form.control_positions()[rim], rim_cage, "the rim handle's cage point stays");
+        // Pulled so that the inner point reaches the target: it lands there.
+        let (mut app, proj, _, inner, _, inner_at) = surface_form();
+        pull(&mut app, near(&proj, target));
+        assert_eq!(point_snap::inspect(&app)["at"], json!([11.0, -2.0, 2.0]), "{:?}", app.status);
+        let landed = app.session.forms_prototype.as_ref().unwrap().surface.vertices[inner];
+        assert!(landed.dist(target) < 1e-9, "the inner point from {inner_at:?} went to {landed:?}");
+    }
+    #[test]
+    fn point_snap_tries_every_point_of_a_large_selection() {
+        // A whole 32 mm sheet of 17 × 17 points (2 mm apart) dragged, seen from above: the point
+        // with the highest number, a corner, is past the first 256 the drag moves. A 4 mm box
+        // sits off that corner so that the corner alone can reach it: every other point of the
+        // sheet lands on the far side of the box's nearest corner.
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[32,32,1],"segments":[16,16,1],"levels":0})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let cage = form.control_positions();
+        assert_eq!(cage.len(), 289);
+        let corner = (0..cage.len()).rev().find(|&id| cage[id].x.abs() > 15.999 && cage[id].y.abs() > 15.999).unwrap();
+        let (sx, sy) = (cage[corner].x.signum(), cage[corner].y.signum());
+        // The box corner nearest the sheet's corner, 6 mm beyond it on both axes.
+        let target = Vec3::new(sx * 22.0, sy * 22.0, 0.0);
+        let low = |s: f64| if s > 0.0 { 22.0 } else { -26.0 };
+        let box_at = json!({"length":4,"width":4,"height":4,"corner":[low(sx),low(sy),0],"operation":"new","body_name":"Target"});
+        app.session.execute("solid.box", &box_at).unwrap();
+        fit(&mut app);
+        app.cam.fov = 0.0;
+        app.cam.pitch = std::f64::consts::FRAC_PI_2;
+        app.cam.yaw = 0.0;
+        app.forms_prototype.pick = Pick::Vertex;
+        app.forms_prototype.point_snap.enabled = true;
+        let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let ids = 0..form.logical.points.len();
+        app.forms_prototype.elements = ids.map(Element::Vertex).collect();
+        selection::sync(&mut app);
+        let centre = sheet_point(&app, Vec3::ZERO);
+        let from = app.session.forms_prototype.as_ref().unwrap().surface.vertices[corner];
+        begin_drag(&mut app, &proj, proj.to_screen(Vec3::ZERO).unwrap(), egui::Modifiers::NONE);
+        let drag = app.forms_prototype.drag.as_ref().unwrap();
+        assert_eq!(drag.indices.len(), 289);
+        assert!(drag.indices.contains(&centre));
+        assert!(drag.indices.iter().position(|&id| id == corner).unwrap() >= 256, "the corner is past the first 256 moving points");
+        pull(&mut app, proj.to_screen(target - from).unwrap() + egui::vec2(2.0, 1.0));
+        let landed = app.session.forms_prototype.as_ref().unwrap().surface.vertices[corner];
+        assert_eq!(point_snap::inspect(&app)["at"], json!([target.x, target.y, 0.0]), "the corner went to {landed:?}; {:?}", app.status);
+        assert!(landed.dist(target) < 1e-9, "{landed:?}");
+    }
+    #[test]
+    fn point_snap_lands_on_a_sketch_on_another_copy_of_its_part() {
+        // A component holding only a sketch line from (11, -2) to (14, -5) on XY, copied 8 mm up
+        // in Y: the copy's end (11, 6, 0) is drawn, so the sheet's middle lands on it.
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name":"B","grounded":false})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Target"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[11,-2],[14,-5]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        let first = h.app.session.doc.occurrences[0].id;
+        h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[0,8,0]})).unwrap();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        h.app.cam.fov = 0.0;
+        h.app.forms_prototype.pick = Pick::Vertex;
+        h.app.forms_prototype.point_snap.enabled = true;
+        settle(&mut h);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let centre = sheet_point(&h.app, Vec3::ZERO);
+        begin_drag(&mut h.app, &proj, proj.to_screen(Vec3::ZERO).unwrap(), egui::Modifiers::NONE);
+        pull(&mut h.app, proj.to_screen(Vec3::new(11.0, 6.0, 0.0)).unwrap() + egui::vec2(2.0, 1.0));
+        let landed = h.app.session.forms_prototype.as_ref().unwrap().surface.vertices[centre];
+        assert_eq!(point_snap::inspect(&h.app)["at"], json!([11.0, 6.0, 0.0]), "the middle went to {landed:?}; {:?}", h.app.status);
+        assert!(landed.dist(Vec3::new(11.0, 6.0, 0.0)) < 1e-9, "{landed:?}");
+    }
+    #[test]
+    fn point_snap_leaves_curves_the_view_hides_out() {
+        // A construction line from (11, -2) to (14, -5): in a sketch that hides its construction
+        // geometry nothing is drawn there, so the sheet's middle pulled near (11, -2, 0) does not
+        // snap; in one that shows it, the middle lands there.
+        let pulled = |shown: bool| {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create", json!({"plane":"XY","name":"Target"})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[11,-2],[14,-5]],"construction":true})).unwrap();
+            h.app.run("sketch.options", json!({"show_construction":shown})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+            h.app.cam.fov = 0.0;
+            h.app.forms_prototype.pick = Pick::Vertex;
+            h.app.forms_prototype.point_snap.enabled = true;
+            settle(&mut h);
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            let centre = sheet_point(&h.app, Vec3::ZERO);
+            let near = proj.to_screen(Vec3::new(11.0, -2.0, 0.0)).unwrap() + egui::vec2(2.0, 1.0);
+            begin_drag(&mut h.app, &proj, proj.to_screen(Vec3::ZERO).unwrap(), egui::Modifiers::NONE);
+            pull(&mut h.app, near);
+            let at = h.app.session.forms_prototype.as_ref().unwrap().surface.vertices[centre];
+            (point_snap::inspect(&h.app), at, proj.to_screen(at).unwrap().distance(near))
+        };
+        let (snapped, at, off) = pulled(false);
+        assert!(snapped.is_null(), "snapped to {snapped} with the middle at {at:?}");
+        assert!(off < 0.01, "the middle follows the pointer: {off} px off");
+        let (snapped, at, _) = pulled(true);
+        assert_eq!(snapped["at"], json!([11.0, -2.0, 0.0]), "the middle went to {at:?}");
+        assert!(at.dist(Vec3::new(11.0, -2.0, 0.0)) < 1e-9, "{at:?}");
+    }
+    #[test]
+    fn point_snap_lands_on_a_shown_sketch_point() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Target"})).unwrap();
+        h.app.run("sketch.rectangle.center", json!({"center":[13,0],"corner":[11,-2]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        h.app.cam.fov = 0.0;
+        h.app.forms_prototype.pick = Pick::Vertex;
+        h.app.forms_prototype.point_snap.enabled = true;
+        settle(&mut h);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let centre = sheet_point(&h.app, Vec3::ZERO);
+        let undo = h.app.session.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        begin_drag(&mut h.app, &proj, proj.to_screen(Vec3::ZERO).unwrap(), egui::Modifiers::NONE);
+        pull(&mut h.app, proj.to_screen(Vec3::new(11.0, -2.0, 0.0)).unwrap() + egui::vec2(2.0, 1.0));
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.surface.vertices[centre], Vec3::new(11.0, -2.0, 0.0), "{:?}", h.app.status);
+        assert_eq!(point_snap::inspect(&h.app)["at"], json!([11.0, -2.0, 0.0]));
+        assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
     }
     #[test]
     fn scale_snap_steps_gizmo_factors_from_one_and_the_bypass_keeps_them_free() {
