@@ -158,6 +158,23 @@ pub mod form_cage {
         refused("Form smoothing")
     }
 
+    /// Where interpolated points end.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Interpolated {
+        /// Each target's point and where it ends.
+        pub points: Vec<(usize, Vec3)>,
+        /// The largest distance left between a target and its place on the surface, in mm.
+        pub deviation: f64,
+    }
+
+    /// Refused: no kernel interpolates controls.
+    pub fn interpolate<F>(points: &[Vec3], targets: &[(usize, Vec3)], tolerance: f64, limits: F) -> Result<Interpolated>
+    where
+        F: FnMut(&[Vec3]) -> Option<Vec<Vec3>>,
+    {
+        refused("Form interpolation")
+    }
+
     /// Refused: no kernel places the rings of a bridge.
     pub fn bridge_rings(points: &[Vec3], faces: &[Vec<usize>], strands: &[[usize; 2]], segments: usize, blend: f64) -> Result<Vec<Vec3>> {
         refused("Form bridge")
@@ -178,9 +195,19 @@ pub mod form_cage {
         refused("Form radial box")
     }
 
-    /// Refused: no kernel offsets controls.
-    pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> Result<Vec<Vec3>> {
-        refused("Form control offset")
+    /// Refused: no kernel aims a limit offset.
+    pub fn offset_aims(points: &[Vec3], faces: &[Vec<usize>], sharp: &[[usize; 2]], count: usize, distance: f64) -> Result<Vec<Vec3>> {
+        refused("Form limit offset aims")
+    }
+
+    /// Refused: no kernel bounds the aims of a limit offset.
+    pub fn bound_aims(points: &[Vec3], faces: &[Vec<usize>], sharp: &[[usize; 2]], aims: &[Vec3], distance: f64) -> Result<Vec<Vec3>> {
+        refused("Form limit offset aims")
+    }
+
+    /// Refused: no kernel offsets a limit surface.
+    pub fn offset_limit(points: &[Vec3], rows: &[Vec<(usize, f64)>], aims: &[Vec3], distance: f64) -> Result<Vec<Vec3>> {
+        refused("Form limit offset")
     }
 
     /// Refused: no kernel measures whether a face's corners lie on one line.

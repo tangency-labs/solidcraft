@@ -593,6 +593,7 @@ mod tests {
             ("coupling_nut", "M6", None),
             ("washer_large", "M6", None),
             ("washer_extra_large", "M6", None),
+            ("hex_nut_flange", "M6", None),
             ("parallel_pin_unhardened", "2", Some(10.0)),
             ("hex_cap_screw_inch", "1/2-13 UNC", Some(2.0 * 25.4)),
             ("hex_nut_inch", "1/2-13 UNC", None),
