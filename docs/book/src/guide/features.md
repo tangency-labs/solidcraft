@@ -176,6 +176,11 @@ shared body name and does not split the pieces into separate Browser entries. Un
 keep the original bodies separate. Changing the default does not alter operations already saved
 in a design.
 
+**Letters joined with Combine.** A text extruded with New Body makes one body per letter, and a
+Combine keeps the names of the letters you picked. When the text gets longer, the new letters stay
+separate bodies, and the Combine's warning names them. Extrude the text with the operation Join
+instead, and it joins whatever letters the text has.
+
 **A clearance round a Combine cut.** Parts that fit into each other, such as a pin in a hole
 or a slider in a slot, need a small gap. With the operation Cut, Combine's **Offset** grows each
 tool by that much before it cuts; the tool bodies themselves do not change. A negative offset
@@ -799,6 +804,11 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
 - Right-click a cut face and choose **Edit Section View** to move or flip its plane (the others
   stay as they are), or **Turn Off Section View** to take that plane out; the last one turns the
   section off.
+- Click a cut face to select it, together with other faces if you like: the view's corner shows
+  its area and perimeter when it shows measurements, **Measure** takes it, and **Look At** faces
+  it. Each separate piece of the cut is a cut face of its own. It is not a face of the body, so
+  tools that change faces don't take it, and it is let go when its plane moves or is hidden. Cut
+  faces of mesh bodies can't be selected.
 - The browser's **Analysis** folder lists each plane as **Section 1**, **Section 2** and so on,
   by the plane's number. Its eye hides and shows that plane, a double-click edits it, and Delete
   in its menu removes it. The folder's own eye hides the planes on show and brings them back;

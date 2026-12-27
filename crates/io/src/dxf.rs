@@ -31,6 +31,7 @@ impl ParsedDxf {
         if text.len() > MAX_DRAWING_BYTES {
             return Err(IoError::Invalid("the DXF file is too large".into()));
         }
+        let text = without_byte_order_mark(text);
         // A binary DXF is read from its bytes (`dxf_text_from_bytes`); its text alone has lost them.
         if text.starts_with("AutoCAD Binary DXF") {
             return Err(IoError::Invalid("a binary DXF is read from its file, not as text: give its path".into()));
@@ -41,6 +42,12 @@ impl ParsedDxf {
         }
         Ok(parse_pairs(text))
     }
+}
+
+/// A DXF's text without the byte order mark an editor may have put in front. Left on, the first
+/// group code is no number, and the section it opens is lost.
+pub(crate) fn without_byte_order_mark(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 /// One group-code parser: text values1/3 stay raw; other values normalize.
@@ -2020,6 +2027,24 @@ mod tests {
         let selfref = "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nA\n0\nINSERT\n2\nA\n0\nLINE\n10\n0\n20\n0\n11\n1\n21\n0\n0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nA\n0\nENDSEC\n0\nEOF\n";
         assert_eq!(read_dxf(selfref).unwrap().len(), 16);
         assert!(read_dxf("AutoCAD Binary DXF\r\n").is_err());
+    }
+
+    /// A byte order mark in front of the first group code is no part of it: the drawing reads as it
+    /// does without one, its first section and its units included, from a file and as text.
+    #[test]
+    fn a_dxf_with_a_byte_order_mark_keeps_its_first_section() {
+        let entities = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n2\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        let inches = format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n{entities}");
+        for (plain, length) in [(entities, 2.0), (inches.as_str(), 50.8)] {
+            let marked = format!("\u{feff}{plain}");
+            for text in [marked.clone(), dxf_text_from_bytes(marked.as_bytes()).unwrap()] {
+                let lines = read_dxf(&text).unwrap();
+                assert!(matches!(lines[..], [Geom2::Line(a, b)] if a == Vec2::ZERO && b.dist(Vec2::new(length, 0.0)) < 1e-12), "{lines:?}");
+                assert_eq!(read_dxf_file(&text).unwrap().entities().len(), 1);
+                assert_eq!(crate::read_dxf_3d(&text).unwrap(), crate::read_dxf_3d(plain).unwrap());
+                assert_eq!(crate::read_dxf_3d(&text).unwrap().len(), 1);
+            }
+        }
     }
 
     /// The attributes of an inserted block (a title block's values) are named as left out. The
