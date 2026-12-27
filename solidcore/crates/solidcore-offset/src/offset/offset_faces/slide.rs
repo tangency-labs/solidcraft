@@ -180,8 +180,8 @@ fn rolled_on(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<Option<Analyti
             origin,
             axis,
             radius,
-            tan_angle,
-        }) if tan_angle == 0.0 => Some(Analytic::Cylinder {
+            tan_angle: 0.0,
+        }) => Some(Analytic::Cylinder {
             origin,
             axis,
             radius,
