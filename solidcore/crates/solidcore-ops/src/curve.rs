@@ -3370,6 +3370,10 @@ pub fn offset_planar(
     })?
 }
 
+/// How a geodesic reads the knot lines of its surface it starts beside: [`KnotLines::Met`], or for
+/// what a release to 0.75.0 made [`KnotLines::PassedBy`].
+pub use solidcore::curve::geodesic_offset::KnotLines;
+
 /// A curve offset along a surface ([`offset_on_surface`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceOffset {
@@ -3405,11 +3409,20 @@ pub fn offset_on_surface(
     tolerance: f64,
 ) -> Result<SurfaceOffset> {
     let range = own_range(curve).ok_or(Error::Argument)?;
-    offset_on_surface_over(curve, range, sheet, distance, side, tolerance)
+    offset_on_surface_over(
+        curve,
+        range,
+        sheet,
+        distance,
+        side,
+        tolerance,
+        KnotLines::Met,
+    )
 }
 
 /// [`offset_on_surface`] of `curve` over `range` of its record parameter only (a part of it: an
-/// edge's interval on its curve). The offset's own parameter runs over the same range.
+/// edge's interval on its curve), the surface's knot lines beside the curve read as `lines` says.
+/// The offset's own parameter runs over the same range.
 ///
 /// # Errors
 /// As [`offset_on_surface`]; [`Error::Argument`] also for a range that is not an edge interval
@@ -3423,6 +3436,7 @@ pub fn offset_on_surface_over(
     distance: f64,
     side: OffsetSide,
     tolerance: f64,
+    lines: KnotLines,
 ) -> Result<SurfaceOffset> {
     use solidcore::curve::geodesic_offset::{geodesic_offset, Side};
     let positive = |x: f64| x.is_finite() && x > 0.0;
@@ -3465,6 +3479,7 @@ pub fn offset_on_surface_over(
             distance,
             side,
             tolerance,
+            lines,
         ) {
             Ok(o) => o,
             // an overrun reads as the kernel's refusal it always was
@@ -3493,7 +3508,8 @@ pub fn offset_on_surface_over(
 
 /// The ends of [`offset_on_surface_over`]'s offset over `range`, each the end of its own geodesic,
 /// settled to a tenth of `tolerance`, with no curve fitted between them: whether the geodesics
-/// there stay on the surface, however short the range is. (The offset of a very short range has
+/// there (reading knot lines as `lines` says) stay on the surface, however short the range is.
+/// (The offset of a very short range has
 /// its stations nearer each other than they are settled, and can read as folding over itself.)
 ///
 /// # Errors
@@ -3505,6 +3521,7 @@ pub fn offset_ends_on_surface_over(
     distance: f64,
     side: OffsetSide,
     tolerance: f64,
+    lines: KnotLines,
 ) -> Result<[[f64; 3]; 2]> {
     use solidcore::curve::geodesic_offset::{geodesic_end, Side};
     let positive = |x: f64| x.is_finite() && x > 0.0;
@@ -3550,6 +3567,7 @@ pub fn offset_ends_on_surface_over(
                 distance,
                 side,
                 tolerance,
+                lines,
             ) {
                 Ok((p, _)) => *end = [p.x, p.y, p.z],
                 Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),
@@ -3564,7 +3582,8 @@ pub fn offset_ends_on_surface_over(
 /// to `to` (each taken into the tangent plane there) the short way round (the kernel's
 /// [`solidcore::curve::geodesic_offset::geodesic_arc`], its stations doubled until its measured
 /// deviation is within `tolerance`), as a cubic spline on the angle turned from 0. On a plane the
-/// circle's arc. Refused when the measured deviation is still past `tolerance` at the kernel's
+/// circle's arc. Knot lines at the centre are read as `lines` says. Refused when the measured
+/// deviation is still past `tolerance` at the kernel's
 /// most stations.
 ///
 /// # Errors
@@ -3581,6 +3600,7 @@ pub fn geodesic_arc_on(
     to: [f64; 3],
     radius: f64,
     tolerance: f64,
+    lines: KnotLines,
 ) -> Result<SurfaceOffset> {
     use solidcore::curve::geodesic_offset::geodesic_arc;
     let positive = |x: f64| x.is_finite() && x > 0.0;
@@ -3612,6 +3632,7 @@ pub fn geodesic_arc_on(
             v(to),
             radius,
             tolerance,
+            lines,
         ) {
             Ok(a) => a,
             Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),
@@ -3641,7 +3662,8 @@ pub fn geodesic_arc_on(
 /// taken into the tangent plane at `from`), `length` long or up to the side of the surface it
 /// runs out at, as a cubic spline on its own arc length from 0 (the kernel's
 /// [`solidcore::curve::geodesic_offset::geodesic_from`]): the parameter of a point of it is how
-/// far that point lies from `from` along the sheet. Refused when the measured deviation is still
+/// far that point lies from `from` along the sheet. Knot lines there are read as `lines` says.
+/// Refused when the measured deviation is still
 /// past `tolerance` at the kernel's most stations.
 ///
 /// # Errors
@@ -3652,6 +3674,7 @@ pub fn geodesic_toward(
     toward: [f64; 3],
     length: f64,
     tolerance: f64,
+    lines: KnotLines,
 ) -> Result<SurfaceOffset> {
     use solidcore::curve::geodesic_offset::geodesic_from;
     let positive = |x: f64| x.is_finite() && x > 0.0;
@@ -3681,6 +3704,7 @@ pub fn geodesic_toward(
             v(toward) - v(from),
             length,
             tolerance,
+            lines,
         ) {
             Ok(a) => a,
             Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),

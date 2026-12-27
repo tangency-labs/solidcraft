@@ -73,6 +73,7 @@ fn a_line_on_a_plane_offsets_to_the_parallel_line() {
             3.0,
             side,
             1e-6,
+            KnotLines::Met,
         )
         .unwrap();
         assert!(o.worst <= 1e-6, "{o:?}");
@@ -119,6 +120,7 @@ fn a_circle_round_a_cylinder_offsets_to_the_circles_above_and_below() {
             2.0,
             side,
             1e-5,
+            KnotLines::Met,
         )
         .unwrap();
         for p in along(&k, &o.curve) {
@@ -156,6 +158,7 @@ fn the_equator_of_a_sphere_offsets_to_the_latitudes_d_over_r_from_it() {
             3.0,
             side,
             1e-5,
+            KnotLines::Met,
         )
         .unwrap();
         for p in along(&k, &o.curve) {
@@ -184,14 +187,36 @@ fn an_offset_past_the_curves_radius_folds_and_is_refused() {
     let inward = [Side::Left, Side::Right]
         .into_iter()
         .find(|side| {
-            geodesic_offset(&k, &s, &dom, &circle, &ivl, 3.0, *side, 1e-5).is_ok_and(|o| {
+            geodesic_offset(
+                &k,
+                &s,
+                &dom,
+                &circle,
+                &ivl,
+                3.0,
+                *side,
+                1e-5,
+                KnotLines::Met,
+            )
+            .is_ok_and(|o| {
                 along(&k, &o.curve)
                     .iter()
                     .all(|p| (det::hypot(p.x - 10.0, p.y - 5.0) - 1.0).abs() < 1e-4)
             })
         })
         .expect("one side runs inward");
-    let e = geodesic_offset(&k, &s, &dom, &circle, &ivl, 6.0, inward, 1e-5).unwrap_err();
+    let e = geodesic_offset(
+        &k,
+        &s,
+        &dom,
+        &circle,
+        &ivl,
+        6.0,
+        inward,
+        1e-5,
+        KnotLines::Met,
+    )
+    .unwrap_err();
     assert!(e.to_string().contains("folds over itself"), "{e}");
     // told by its kind, for an extension that names it too long
     assert!(matches!(e, GeodesicError::Overrun(Overrun::Folds)), "{e:?}");
@@ -226,7 +251,7 @@ fn a_helix_round_a_cylinder_offsets_to_the_far_side_without_folding() {
     // The side going down leaves the wall below z = 0; the side going up is the closed form.
     let both: Vec<_> = [Side::Left, Side::Right]
         .into_iter()
-        .map(|side| geodesic_offset(&k, &s, &dom, &helix, &ivl, d, side, 1e-5))
+        .map(|side| geodesic_offset(&k, &s, &dom, &helix, &ivl, d, side, 1e-5, KnotLines::Met))
         .collect();
     let up: Vec<&GeodesicOffset> = both.iter().filter_map(|r| r.as_ref().ok()).collect();
     assert_eq!(up.len(), 1, "{both:?}");
@@ -279,7 +304,19 @@ fn a_geodesic_from_the_seam_reads_the_spans_across_it() {
     };
     let offsets: Vec<GeodesicOffset> = [Side::Left, Side::Right]
         .into_iter()
-        .map(|side| geodesic_offset(&k, &s, &dom, &helix, &ivl, 0.2 * 5f64.sqrt(), side, 1e-5))
+        .map(|side| {
+            geodesic_offset(
+                &k,
+                &s,
+                &dom,
+                &helix,
+                &ivl,
+                0.2 * 5f64.sqrt(),
+                side,
+                1e-5,
+                KnotLines::Met,
+            )
+        })
         .collect::<Result<_>>()
         .unwrap();
     let back = offsets.iter().filter(|o| fits(o, tau - 0.7, -1.5)).count();
@@ -290,6 +327,19 @@ fn a_geodesic_from_the_seam_reads_the_spans_across_it() {
     for o in &offsets {
         assert!(o.stations == 17 && o.worst <= 1e-5, "{o:?}");
     }
+}
+
+/// Where a step's way first meets a knot line ([`knot_ahead`]) that is not the one it starts on:
+/// every line but those within [`rounding`] of `x0`, however small a part of the way off.
+fn knot_on_way(
+    x0: f64,
+    x1: f64,
+    reach: f64,
+    knots: &[f64],
+    period: f64,
+) -> Result<Option<(f64, f64)>> {
+    let apart = (0.0, rounding(x0, knots, period));
+    knot_ahead(x0, x1, reach, apart, knots, period)
 }
 
 /// A knot's periodic copies are taken from `x0` on in the direction of travel: from 0 toward
@@ -353,7 +403,18 @@ fn an_offset_winding_too_often_round_a_cylinder_is_refused() {
     });
     let up = through(5, |t| Vec3::new(0.0, 5.0, 2.0 + 6.0 * t));
     let ivl = up.natural_interval();
-    let o = geodesic_offset(&k, &s, &dom, &up, &ivl, 2.0, Side::Left, 1e-5).unwrap();
+    let o = geodesic_offset(
+        &k,
+        &s,
+        &dom,
+        &up,
+        &ivl,
+        2.0,
+        Side::Left,
+        1e-5,
+        KnotLines::Met,
+    )
+    .unwrap();
     for p in along(&k, &o.curve) {
         let turn = (det::atan2(p.y, p.x) - std::f64::consts::FRAC_PI_2).abs();
         assert!(
@@ -361,7 +422,18 @@ fn an_offset_winding_too_often_round_a_cylinder_is_refused() {
             "{p:?}"
         );
     }
-    let e = geodesic_offset(&k, &s, &dom, &up, &ivl, 1e20, Side::Left, 1e-5).unwrap_err();
+    let e = geodesic_offset(
+        &k,
+        &s,
+        &dom,
+        &up,
+        &ivl,
+        1e20,
+        Side::Left,
+        1e-5,
+        KnotLines::Met,
+    )
+    .unwrap_err();
     assert!(
         e.to_string().contains("winding more than 2^20 times"),
         "{e}"
@@ -384,6 +456,7 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
         3.0,
         Side::Left,
         1e-6,
+        KnotLines::Met,
     );
     let right = geodesic_offset(
         &k,
@@ -394,6 +467,7 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
         3.0,
         Side::Right,
         1e-6,
+        KnotLines::Met,
     );
     assert!(
         matches!(
@@ -421,14 +495,25 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
                 &line.natural_interval(),
                 d,
                 Side::Left,
-                tol
+                tol,
+                KnotLines::Met
             ),
             Err(GeodesicError::Kernel(SolidError::InvalidInput { .. }))
         ));
     }
     let point = Extent1d::from_value(0.5);
     assert!(matches!(
-        geodesic_offset(&k, &s, &dom, &line, &point, 1.0, Side::Left, 1e-6),
+        geodesic_offset(
+            &k,
+            &s,
+            &dom,
+            &line,
+            &point,
+            1.0,
+            Side::Left,
+            1e-6,
+            KnotLines::Met
+        ),
         Err(GeodesicError::Kernel(SolidError::InvalidInput { .. }))
     ));
     let refused = geodesic_offset(
@@ -440,6 +525,7 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
         -1.0,
         Side::Left,
         1e-6,
+        KnotLines::Met,
     )
     .unwrap_err();
     assert!(
@@ -518,6 +604,7 @@ fn a_geodesic_from_a_point_is_the_helix_and_stops_at_the_box() {
         Vec3::new(0.0, ca, sa),
         8.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     assert!(g.worst <= 1e-7, "{}", g.worst);
@@ -541,6 +628,7 @@ fn a_geodesic_from_a_point_is_the_helix_and_stops_at_the_box() {
         Vec3::new(0.0, 0.0, 1.0),
         20.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     let ivl = up.curve.natural_interval();
@@ -567,7 +655,8 @@ fn a_geodesic_end_is_the_ruling_end_and_carries_the_tangent() {
             let t = ivl.evaluate(f);
             let on = round.evaluate_point(&k, t).unwrap();
             let th = det::atan2(on.y, on.x);
-            let (p, carried) = geodesic_end(&k, &s, &dom, &round, t, 2.0, side, 1e-7).unwrap();
+            let (p, carried) =
+                geodesic_end(&k, &s, &dom, &round, t, 2.0, side, 1e-7, KnotLines::Met).unwrap();
             assert!((det::hypot(p.x - on.x, p.y - on.y)) <= 1e-7, "{p:?}");
             assert!(((p.z - 5.0).abs() - 2.0).abs() <= 1e-7, "{p:?}");
             let want = Vec3::new(-det::sin(th), det::cos(th), 0.0);
@@ -593,6 +682,7 @@ fn a_geodesic_shorter_than_its_settling_runs_its_length() {
         Vec3::new(0.0, 0.0, 1.0),
         0.001,
         0.02,
+        KnotLines::Met,
     )
     .unwrap();
     let ivl = g.curve.natural_interval();
@@ -616,6 +706,7 @@ fn a_geodesic_a_sliver_from_the_box_stops_at_its_side() {
         Vec3::new(0.0, 0.0, 1.0),
         100_000.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     let ivl = g.curve.natural_interval();
@@ -644,6 +735,7 @@ fn a_side_within_the_margin_comes_before_a_knot_beyond_it() {
         Vec3::new(-sn, c, 1.0),
         100_000.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     let ivl = g.curve.natural_interval();
@@ -674,6 +766,7 @@ fn the_march_polls_cancellation_and_fuel() {
             Vec3::new(0.0, det::cos(a), det::sin(a)),
             8.0,
             1e-7,
+            KnotLines::Met,
         )
     };
     let count = CancelToken::after_polls(u64::MAX);
@@ -710,6 +803,7 @@ fn a_sliver_of_a_huge_length_still_stops_at_the_side() {
         Vec3::new(0.0, 0.0, 1.0),
         1e12,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     let ivl = g.curve.natural_interval();
@@ -740,6 +834,7 @@ fn an_offset_whose_ends_lie_on_the_box_sides_is_not_stopped_there() {
             3.0,
             side,
             1e-6,
+            KnotLines::Met,
         )
         .unwrap_or_else(|e| panic!("{side:?}: {e:?}"));
         let pts = along(&k, &o.curve);
@@ -768,6 +863,7 @@ fn a_geodesic_along_a_side_of_the_box_runs_its_length() {
         Vec3::new(0.0, 1.0, -1e-10),
         8.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     let ivl = g.curve.natural_interval();
@@ -793,8 +889,17 @@ fn a_geodesic_drifting_off_a_side_within_the_settling_is_held_on_it() {
     let b = create_plane(&mut k, Point3::ZERO, 10.0, 10.0).unwrap();
     let (s, dom) = face_of(&b, |_, _| true);
     let from = Vec3::new(5.0, 0.0, 0.0);
-    let g = geodesic_from(&k, &s, &dom, from, Vec3::new(1.0, -0.01, 0.0), 1.0, 0.2)
-        .unwrap_or_else(|e| panic!("{e:?}"));
+    let g = geodesic_from(
+        &k,
+        &s,
+        &dom,
+        from,
+        Vec3::new(1.0, -0.01, 0.0),
+        1.0,
+        0.2,
+        KnotLines::Met,
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
     let ivl = g.curve.natural_interval();
     assert!((ivl.max() - 1.0).abs() <= 1e-12, "{ivl:?}");
     let speed = 1.0 / 1.0001f64.sqrt();
@@ -804,7 +909,16 @@ fn a_geodesic_drifting_off_a_side_within_the_settling_is_held_on_it() {
         let want = Vec3::new(5.0 + speed * at, 0.0, 0.0);
         assert!(p.distance(want) <= 1e-9, "{at}: {p:?} vs {want:?}");
     }
-    let out = geodesic_from(&k, &s, &dom, from, Vec3::new(1.0, -1.0, 0.0), 1.0, 0.2);
+    let out = geodesic_from(
+        &k,
+        &s,
+        &dom,
+        from,
+        Vec3::new(1.0, -1.0, 0.0),
+        1.0,
+        0.2,
+        KnotLines::Met,
+    );
     assert!(
         matches!(&out, Err(GeodesicError::Kernel(e @ SolidError::InvalidInput { .. })) if format!("{e:?}").contains("at its start")),
         "{out:?}"
@@ -1264,6 +1378,7 @@ fn an_arc_about_a_point_on_a_cylinder_is_the_unrolled_circle() {
         Vec3::new(0.0, 1.0, 0.0),
         2.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     assert!(g.worst <= 1e-7, "{}", g.worst);
@@ -1303,6 +1418,7 @@ fn an_arc_about_a_point_on_a_sphere_is_the_small_circle() {
         Vec3::new(0.0, 1.0, 0.0),
         3.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     let x = 10.0 * det::cos(0.3_f64);
@@ -1391,10 +1507,21 @@ fn an_arc_with_no_short_way_round_or_bad_inputs_is_refused() {
     let c = Vec3::new(5.0, 0.0, 5.0);
     let (down, up) = (Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0));
     let round = Vec3::new(0.0, 1.0, 0.0);
-    assert!(geodesic_arc(&k, &s, &dom, c, down, down, 2.0, 1e-7).is_err());
-    assert!(geodesic_arc(&k, &s, &dom, c, down, up, 2.0, 1e-7).is_err());
-    assert!(geodesic_arc(&k, &s, &dom, c, down, round, 0.0, 1e-7).is_err());
-    assert!(geodesic_arc(&k, &s, &dom, c, down, round, 2.0, f64::NAN).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, down, 2.0, 1e-7, KnotLines::Met).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, up, 2.0, 1e-7, KnotLines::Met).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, round, 0.0, 1e-7, KnotLines::Met).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, round, 2.0, f64::NAN, KnotLines::Met).is_err());
     // the normal: no part along the surface
-    assert!(geodesic_arc(&k, &s, &dom, c, Vec3::new(1.0, 0.0, 0.0), round, 2.0, 1e-7).is_err());
+    assert!(geodesic_arc(
+        &k,
+        &s,
+        &dom,
+        c,
+        Vec3::new(1.0, 0.0, 0.0),
+        round,
+        2.0,
+        1e-7,
+        KnotLines::Met
+    )
+    .is_err());
 }

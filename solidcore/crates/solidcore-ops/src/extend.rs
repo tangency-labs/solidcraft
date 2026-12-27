@@ -79,7 +79,7 @@ use solidcore::topology::brep::sheet::{
     merged_faces, one_surface, preserve_side_splits, sheet_of, sheet_on, Pieces,
 };
 use solidcore::topology::brep::side_extend::{extended_side, faces_of};
-use solidcore::topology::brep::trim_extend::corner::corner_distances;
+use solidcore::topology::brep::trim_extend::corner::{corner_distances, Growth};
 use solidcore::topology::brep::trim_extend::curved::{
     extend_trim_at_middle_on_surface, extend_trim_keeping_on_surface, Neighbours,
 };
@@ -502,6 +502,10 @@ pub struct Keeping<'a> {
     /// (`preserve_side_splits`), for a sheet whose edge count or neighbour sewing relies on them
     /// (#34349).
     pub side_splits: bool,
+    /// Whether a curved face's trim grows as releases to 0.75.0 grew it wherever they did, for a
+    /// design made with one ([`Neighbours::geodesics_only`]): what those built stays what it was,
+    /// and only what they refused is grown as any is now.
+    pub geodesics_first: bool,
 }
 
 /// [`extend_sheet_measured`] for a sheet of one face taken from a larger sheet, to be sewn to the
@@ -538,6 +542,7 @@ pub fn extend_sheet_keeping(
                 let keep = Kept {
                     corners: &corners,
                     side_splits: keep.side_splits,
+                    geodesics_first: keep.geodesics_first,
                 };
                 return one_face(k, b, *f, picked, keep, how, distance, measure);
             }
@@ -615,6 +620,8 @@ fn plain(b: Brep) -> (Brep, Option<ExtendNote>) {
 struct Kept<'a> {
     corners: &'a [EdgeId],
     side_splits: bool,
+    /// As [`Keeping::geodesics_first`].
+    geodesics_first: bool,
 }
 
 /// [`extend_sheet`] on a sheet of one face `f`, the distance met where `measure` says, with what
@@ -655,8 +662,19 @@ fn one_face(
             Err(e) if trimmed_within(&e) => {
                 let beside = Neighbours {
                     kept: keep.corners,
-                    all_carried: false,
+                    ..Neighbours::default()
                 };
+                if keep.geodesics_first {
+                    let before = Neighbours {
+                        geodesics_only: true,
+                        ..beside
+                    };
+                    // (its refusal is not the answer: an edge no release extended is not held to
+                    // one, and is told what is refused now)
+                    if let Ok(r) = curved_trim_grown(k, b, f, picked, how, distance, before)? {
+                        return Ok(Ok(plain(r)));
+                    }
+                }
                 return trimmed_side(k, b, f, picked, how, distance, beside);
             }
             Err(e) => return Ok(Err(e)),
@@ -738,6 +756,7 @@ fn all_along(
     let beside = Neighbours {
         kept: keep.corners,
         all_carried: true,
+        geodesics_only: keep.geodesics_first,
     };
     let why = match curved_trim_grown(k, b, f, picked, how, distance, beside) {
         Ok(Ok(r)) => return Ok(Ok(plain(r))),
@@ -746,7 +765,7 @@ fn all_along(
         Err(e) => refused(e),
     };
     let note = Some(middle_only(why));
-    Ok(surface_grown(
+    let grown = surface_grown(
         k,
         b,
         f,
@@ -757,8 +776,18 @@ fn all_along(
         how,
         distance,
         keep.side_splits,
-    )?
-    .map(|r| (r, note)))
+    )?;
+    if grown.is_err() && keep.geodesics_first {
+        // no release built this one either way: as any is grown now
+        let beside = Neighbours {
+            geodesics_only: false,
+            ..beside
+        };
+        if let Ok(r) = curved_trim_grown(k, b, f, picked, how, distance, beside)? {
+            return Ok(Ok(plain(r)));
+        }
+    }
+    Ok(grown.map(|r| (r, note)))
 }
 
 /// [`one_face`] on a curved face trimmed within its surface: its trim grown by the edge's offset
@@ -1241,6 +1270,7 @@ pub fn extend_distances_at_corners(
     edges: &[usize],
     distance: f64,
     how: Continuation,
+    geodesics_first: bool,
 ) -> Result<Vec<f64>> {
     if !(distance.is_finite() && distance > 0.0) || edges.is_empty() {
         return Err(Error::Argument);
@@ -1249,7 +1279,10 @@ pub fn extend_distances_at_corners(
         .iter()
         .map(|&e| order.edges.get(e).copied().ok_or(Error::Argument))
         .collect::<Result<Vec<EdgeId>>>()?;
-    let how = continuity(how);
+    let how = Growth {
+        how: continuity(how),
+        geodesics_first,
+    };
     read_body("extend_distances_at_corners", sheet, |k, b| {
         let faces = brep_p1::faces(b, None)?;
         let mut picks = Vec::new();
@@ -1268,7 +1301,7 @@ pub fn extend_distances_at_corners(
                 return Ok(Err(Error::Argument));
             };
             picks.push((f, e));
-            trimmed.push(grows_its_trim(k, b, f, e, how, distance)?);
+            trimmed.push(grows_its_trim(k, b, f, e, how.how, distance)?);
         }
         Ok(
             match corner_distances(k, b, &picks, &trimmed, distance, how) {
@@ -1943,18 +1976,34 @@ mod tests {
         let top = edge_at(&sheet, &order, [9.84807753012208, 1.7364817766693033, 20.0]);
         for d in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert_eq!(
-                extend_distances_at_corners(&sheet, &order, &[top], d, Continuation::Natural).err(),
+                extend_distances_at_corners(
+                    &sheet,
+                    &order,
+                    &[top],
+                    d,
+                    Continuation::Natural,
+                    false
+                )
+                .err(),
                 Some(Error::Argument),
                 "{d}"
             );
         }
         assert_eq!(
-            extend_distances_at_corners(&sheet, &order, &[], 1.0, Continuation::Natural).err(),
+            extend_distances_at_corners(&sheet, &order, &[], 1.0, Continuation::Natural, false)
+                .err(),
             Some(Error::Argument)
         );
         assert_eq!(
-            extend_distances_at_corners(&sheet, &order, &[top, 99], 1.0, Continuation::Natural)
-                .err(),
+            extend_distances_at_corners(
+                &sheet,
+                &order,
+                &[top, 99],
+                1.0,
+                Continuation::Natural,
+                false
+            )
+            .err(),
             Some(Error::Argument)
         );
     }

@@ -147,7 +147,7 @@ pub(crate) fn extend_sheet_keeping(
         corners.extend(nearest_edge(CALL, sheet, &order, &candidates, p, tol, extend_error)?);
     }
     let how = continued(how);
-    let keep = solidcore_ops::extend::Keeping { corners: &corners, side_splits: keep.side_splits };
+    let keep = solidcore_ops::extend::Keeping { corners: &corners, side_splits: keep.side_splits, geodesics_first: keep.geodesics_first };
     ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_sheet_keeping(sheet, &order, edge, keep, distance, how, measure))
 }
 
@@ -225,7 +225,14 @@ fn nearest_edge(
 /// [`solidcore_ops::extend::extend_distances_at_corners`]. A point near no edge is
 /// [`Error::NoMatch`] (its index); a corner ops cannot solve is [`Error::Unported`] with ops'
 /// reason; a corner it cannot meet to the kernel's stop is [`Error::NotExact`].
-pub(crate) fn extend_distances_at_corners(sheet: &Body, points: &[[f64; 3]], tol: f64, distance: f64, how: Continuation) -> Result<Vec<f64>> {
+pub(crate) fn extend_distances_at_corners(
+    sheet: &Body,
+    points: &[[f64; 3]],
+    tol: f64,
+    distance: f64,
+    how: Continuation,
+    geodesics_first: bool,
+) -> Result<Vec<f64>> {
     const CALL: &str = "smlib_extend_distances_at_corners";
     if points.is_empty()
         || !points.iter().flatten().all(|x| x.is_finite())
@@ -240,7 +247,9 @@ pub(crate) fn extend_distances_at_corners(sheet: &Body, points: &[[f64; 3]], tol
     let all: Vec<usize> = (0..order.edges.len()).collect();
     let edges = nearest_edges(CALL, sheet, &order, &all, points, tol)?;
     let how = continued(how);
-    ops_as(CALL, &[("sheet", sheet)], corner_error, || solidcore_ops::extend::extend_distances_at_corners(sheet, &order, &edges, distance, how))
+    ops_as(CALL, &[("sheet", sheet)], corner_error, || {
+        solidcore_ops::extend::extend_distances_at_corners(sheet, &order, &edges, distance, how, geodesics_first)
+    })
 }
 
 /// The edge of `candidates` nearest each of `points` ([`nearest_edge`]), by its index in `order`;

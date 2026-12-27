@@ -16,11 +16,8 @@
 //!   Runge-Kutta rule from
 //!   `(u, v)` and the parameter direction of `w`, each step cut where it meets one of the
 //!   surface's knot lines (its seam included) so that every step reads one span, where the
-//!   equation is smooth (a rational circle's second derivatives jump at its quarters). A
-//!   parameter within its own rounding of a knot line the geodesic moves towards is on that line
-//!   (a foot dropped on a knot line comes back either side of it): the step from it reads the
-//!   span it runs into, and the line is not met again. Where a step meets a line is searched for
-//!   within that step, so a geodesic running along a line cannot cross it a long way off. The
+//!   equation is smooth (a rational circle's second derivatives jump at its quarters). How a
+//!   line beside a step's start is read, the caller says ([`KnotLines`]). The
 //!   step count doubles from 16 until two
 //!   successive end points lie within a tenth of the tolerance of each other (at most
 //!   [`MAX_STEPS`]). A geodesic crosses a periodic surface's seam; one leaving the surface's
@@ -38,7 +35,8 @@
 //!   [`geodesic_offset_to_quarters`] reads the quarter points of the spans too, by the same rule,
 //!   and where even stations run out goes on in the spans that are off alone (`closer_where_off`):
 //!   beside such a place, or one where the surface itself is less smooth, the fit gains only by the
-//!   square of the spacing, or by the spacing, and the rest of the curve needs none of it.
+//!   square of the spacing, or by the spacing, and the rest of the curve needs none of it. With the
+//!   lines passed by ([`KnotLines::PassedBy`]) no stations are added for the quarter points.
 //!
 //! What holds: at every station the offset passes through the end of the geodesic of length
 //! `distance` (to the integration's tolerance); between stations its distance from the shot
@@ -86,6 +84,9 @@ const FIRST_STATIONS: usize = 17;
 const FIRST_STEPS: usize = 16;
 /// The most steps, cuts at knot lines included, per step asked.
 const MAX_CUTS: usize = 8;
+/// The Newton corrections of a step's length to land on a knot line, where the lines beside a
+/// start are passed by ([`KnotLines::PassedBy`]).
+const PASSED_BY_CUTS: usize = 3;
 /// The Newton corrections of a step's length to land on a knot line, before it is halved in on.
 const NEWTON_CUTS: usize = 8;
 /// The most tries of a step's length to land on a knot line: the corrections, then a halving for
@@ -199,6 +200,23 @@ pub enum Side {
     Right,
 }
 
+/// How a geodesic reads the knot lines of its surface beside a step's start, and how an offset made
+/// of such geodesics is held to its tolerance ([`geodesic_offset_to_quarters`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnotLines {
+    /// A parameter within its own rounding (`rounding`) of a line it moves towards is on that
+    /// line (a foot dropped on a knot line comes back either side of it): the step from it reads
+    /// the span it runs into, and the line is not met again. Every other line is cut at, however
+    /// near, and where a step meets it is searched for within that step, so a geodesic running
+    /// along a line cannot cross it a long way off.
+    Met,
+    /// As releases to 0.75.0 read them, for what was made with one: a line nearer than
+    /// `CUT_MARGIN` of the step is passed by, and the search for where a step meets one can run on
+    /// for all the length left. A geodesic that starts a rounding before a line reads the span
+    /// behind it, and may never settle.
+    PassedBy,
+}
+
 /// A curve offset along a surface ([`geodesic_offset`]).
 #[derive(Clone, Debug)]
 pub struct GeodesicOffset {
@@ -233,9 +251,10 @@ pub fn geodesic_offset(
     distance: f64,
     side: Side,
     tolerance: f64,
+    lines: KnotLines,
 ) -> Result<GeodesicOffset> {
     let shoot = Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?;
-    offset_by(&shoot, interval, Read::Middles, tolerance)
+    offset_by(&shoot.reading(lines), interval, Read::Middles, tolerance)
 }
 
 /// [`geodesic_offset`] measured at the quarter points of every span as well as the middles, and
@@ -256,13 +275,16 @@ pub fn geodesic_offset_to_quarters(
     distance: f64,
     side: Side,
     tolerance: f64,
+    lines: KnotLines,
 ) -> Result<GeodesicOffset> {
     let shoot = Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?;
-    offset_to_quarters(&shoot, interval, tolerance)
+    offset_to_quarters(&shoot.reading(lines), interval, tolerance)
 }
 
 /// [`geodesic_offset_to_quarters`] by `shoot`, made for its curve and its distance (or for the step
-/// the curve moves by instead: [`Shoot::stepping`]).
+/// the curve moves by instead: [`Shoot::stepping`]). Where the knot lines are passed by
+/// ([`KnotLines::PassedBy`]) the quarter points are read and told in [`GeodesicOffset::worst`], but no
+/// stations are added for them: an offset refused by them then is refused still.
 ///
 /// # Errors
 /// As [`geodesic_offset`].
@@ -271,6 +293,13 @@ pub(crate) fn offset_to_quarters(
     interval: &Extent1d,
     tolerance: f64,
 ) -> Result<GeodesicOffset> {
+    if shoot.lines == KnotLines::PassedBy {
+        let mut offset = offset_by(shoot, interval, Read::Middles, tolerance)?;
+        let params = station_params(interval, offset.stations);
+        let between = gap_at_quarters(shoot.k, &offset.curve, &params, |t| Ok(shoot.end_at(t)?.0))?;
+        offset.worst = offset.worst.max(between);
+        return Ok(offset);
+    }
     let even = offset_by(shoot, interval, Read::Quarters, tolerance)?;
     if even.worst <= tolerance {
         return Ok(even);
@@ -542,11 +571,14 @@ pub fn geodesic_end(
     distance: f64,
     side: Side,
     tolerance: f64,
+    lines: KnotLines,
 ) -> Result<(Point3, Vec3)> {
     if !t.is_finite() {
         return Err(invalid("a parameter of the curve finite"));
     }
-    Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?.end_at(t)
+    Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?
+        .reading(lines)
+        .end_at(t)
 }
 
 /// The geodesic of length `length` that leaves `from` (its foot on `surface` over `domain`)
@@ -578,10 +610,26 @@ pub fn geodesic_from(
     direction: Vec3,
     length: f64,
     tolerance: f64,
+    lines: KnotLines,
 ) -> Result<GeodesicOffset> {
-    let shoot = Shoot::new(k, surface, domain, None, length, Side::Left, tolerance)?;
-    let foot = surface
-        .drop_point::<NoObject>(k, from, domain, &DropPointOptions::default())
+    let shoot = Shoot::new(k, surface, domain, None, length, Side::Left, tolerance)?.reading(lines);
+    from_point(&shoot, from, direction, tolerance)
+}
+
+/// [`geodesic_from`] by `shoot`, made for no curve and the length asked.
+///
+/// # Errors
+/// As [`geodesic_from`].
+pub(crate) fn from_point(
+    shoot: &Shoot<'_>,
+    from: Point3,
+    direction: Vec3,
+    tolerance: f64,
+) -> Result<GeodesicOffset> {
+    let (k, length) = (shoot.k, shoot.distance);
+    let foot = shoot
+        .surface
+        .drop_point::<NoObject>(k, from, shoot.domain, &DropPointOptions::default())
         .map_err(GeodesicError::Kernel)?;
     if !foot.success {
         return Err(invalid("a geodesic's start with no foot on the surface"));
@@ -684,7 +732,7 @@ pub fn geodesic_from(
 ///
 /// The rate of the other parameter by `across` is integrated by the classical Runge-Kutta rule, cut at
 /// the knot lines of `across`, in twice as many steps until the end settles as a geodesic's does;
-/// the curve is fitted as a geodesic is ([`geodesic_from`]), on how far `across` has changed, from 0.
+/// the curve is fitted as a geodesic is ([`from_point`]), on how far `across` has changed, from 0.
 /// The knot lines of the other parameter are no cuts: where the surface's second derivatives jump at
 /// one, more steps may be needed to settle than there are, and the curve is refused.
 ///
@@ -843,8 +891,9 @@ pub fn geodesic_arc(
     to: Vec3,
     radius: f64,
     tolerance: f64,
+    lines: KnotLines,
 ) -> Result<GeodesicOffset> {
-    let shoot = Shoot::new(k, surface, domain, None, radius, Side::Left, tolerance)?;
+    let shoot = Shoot::new(k, surface, domain, None, radius, Side::Left, tolerance)?.reading(lines);
     let foot = surface
         .drop_point::<NoObject>(k, center, domain, &DropPointOptions::default())
         .map_err(GeodesicError::Kernel)?;
@@ -969,20 +1018,8 @@ fn rounding(x: f64, knots: &[f64], period: f64) -> f64 {
     whole.min(near)
 }
 
-/// Where a step's way first meets a knot line ([`knot_ahead`]) that is not the one it starts on:
-/// every line but those within [`rounding`] of `x0`, however small a part of the way off.
-fn knot_on_way(
-    x0: f64,
-    x1: f64,
-    reach: f64,
-    knots: &[f64],
-    period: f64,
-) -> Result<Option<(f64, f64)>> {
-    knot_ahead(x0, x1, reach, 0.0, knots, period)
-}
-
 /// The fraction of the way from `x0` to `x1` (more than `least`, up to `reach` times the way)
-/// where the first of `knots` not within [`rounding`] of `x0` lies, and its value there: on a
+/// where the first of `knots` farther than `same` from `x0` lies, and its value there: on a
 /// periodic parameter (`period` more than 0) the knots' copies a whole period on count too, each
 /// knot's copies taken from `x0` on in the direction of travel.
 ///
@@ -993,7 +1030,7 @@ fn knot_ahead(
     x0: f64,
     x1: f64,
     reach: f64,
-    least: f64,
+    (least, same): (f64, f64),
     knots: &[f64],
     period: f64,
 ) -> Result<Option<(f64, f64)>> {
@@ -1002,7 +1039,6 @@ fn knot_ahead(
         return Ok(None);
     }
     let far = x0 + reach * dx;
-    let same = rounding(x0, knots, period);
     let mut best: Option<(f64, f64)> = None;
     let mut take = |at: f64| {
         let f = (at - x0) / dx;
@@ -1150,6 +1186,8 @@ pub(crate) struct Shoot<'a> {
     side: Side,
     /// How close two successive end points must lie for the integration to have settled.
     settle: f64,
+    /// How the knot lines beside a step's start are read.
+    lines: KnotLines,
     /// The step in the surface's parameters that every point of the curve moves by instead of
     /// along its geodesic, if any ([`Shoot::stepping`]).
     step: Option<(f64, f64)>,
@@ -1167,7 +1205,7 @@ struct Derivs {
 
 impl<'a> Shoot<'a> {
     /// The geodesics of `curve`'s offset by `distance` to `side` along `surface` over `domain`,
-    /// each settled to a tenth of `tolerance`.
+    /// each settled to a tenth of `tolerance`, a knot line it starts on met ([`KnotLines::Met`]).
     pub(crate) fn new(
         k: &'a Kernel,
         surface: &'a Surface,
@@ -1237,9 +1275,15 @@ impl<'a> Shoot<'a> {
             distance,
             side,
             settle: tolerance * 0.1,
+            lines: KnotLines::Met,
             step: None,
         };
         Ok(shoot)
+    }
+
+    /// These geodesics, the knot lines beside a step's start read as `lines` says.
+    pub(crate) fn reading(self, lines: KnotLines) -> Self {
+        Self { lines, ..self }
     }
 
     /// These, every point of the curve moved by the one `step` of the surface's parameters rather
@@ -1415,7 +1459,8 @@ impl Shoot<'_> {
     fn rate(&self, s: [f64; 4], from: [f64; 4]) -> Result<Option<[f64; 4]>> {
         let [u, v, a, b] = s;
         let read = |x: f64, x0: f64, velocity: f64, knots: &[f64], period: f64| -> Result<_> {
-            Ok(knot_ahead(x0, x, 1.0, CUT_MARGIN, knots, period)?
+            let same = self.same(x0, knots, period);
+            Ok(knot_ahead(x0, x, 1.0, (CUT_MARGIN, same), knots, period)?
                 .map_or((x, velocity), |(_, at)| (at, x0 - x)))
         };
         let (ue, ua) = read(u, from[0], a, &self.knots.0, self.periods.0)?;
@@ -1529,7 +1574,7 @@ impl Shoot<'_> {
             let hh = h.min(left);
             // a step one of whose stages runs out of the box: an offset's geodesic leaves the
             // surface (refused); one from a point is cut where the state's own direction meets
-            // the box's side (among its knot lines), or a knot before it
+            // the box's side (a knot line), or a knot before it
             let (next, out) = match step(s, hh)? {
                 Some(next) => (next, false),
                 None if !self.stops_at_sides() => return Err(leaves()),
@@ -1541,14 +1586,53 @@ impl Shoot<'_> {
             // where the step meets the first knot line on its way: within the step, whose end is
             // past the line, or up to half of one on
             let reach = (left / hh).min(1.5);
-            let met = match self.first_knot(s, next, reach)? {
-                Some((f, line)) => {
-                    let beyond = f > 1.0;
-                    let far = if beyond { reach * hh } else { hh };
-                    meets(|cut| step(s, cut), line, f * hh, far, beyond)?
-                        .map(|(cut, part)| (cut, part, line))
+            let knot = self.first_knot(s, next, reach)?;
+            let met = match self.lines {
+                KnotLines::Met => match knot {
+                    Some((f, line)) => {
+                        let beyond = f > 1.0;
+                        let far = if beyond { reach * hh } else { hh };
+                        meets(|cut| step(s, cut), line, f * hh, far, beyond)?
+                            .map(|(cut, part)| (cut, part, line))
+                    }
+                    None => None,
+                },
+                KnotLines::PassedBy => {
+                    let mut knot = knot;
+                    if out {
+                        // the side the step runs out across, where it comes before the first
+                        // knot: one nearer than the knots' margin (a sliver of a long step) is
+                        // still cut at, as only a state on the side moving out ends the geodesic
+                        if let Some(side) = self.side_on_way(s, next) {
+                            if knot.is_none_or(|(f, _)| side.0 < f) {
+                                knot = Some(side);
+                            }
+                        }
+                    }
+                    match knot {
+                        Some((f, line)) => {
+                            // Newton's rule on the parameter along the geodesic, its rate the
+                            // state's own (du/ds, dv/ds)
+                            let mut cut = (f * hh).min(left);
+                            let mut part = step(s, cut)?.ok_or_else(leaves)?;
+                            for _ in 0..PASSED_BY_CUTS {
+                                let (Some(x), Some(rate)) =
+                                    (part.get(line.axis), part.get(line.axis + 2))
+                                else {
+                                    break;
+                                };
+                                let fix = (line.at - x) / rate;
+                                if !fix.is_finite() || fix == 0.0 {
+                                    break;
+                                }
+                                cut = (cut + fix).max(0.0).min(left);
+                                part = step(s, cut)?.ok_or_else(leaves)?;
+                            }
+                            Some((cut, part, line))
+                        }
+                        None => None,
+                    }
                 }
-                None => None,
             };
             if let Some((cut, part, line)) = met {
                 s = part;
@@ -1587,9 +1671,21 @@ impl Shoot<'_> {
         Ok((end, (a, b), Some(ran)))
     }
 
+    /// How far apart a parameter at `x` and a knot line may lie and be one: its own rounding
+    /// ([`rounding`]), or nothing where the lines beside a start are passed by.
+    fn same(&self, x: f64, knots: &[f64], period: f64) -> f64 {
+        match self.lines {
+            KnotLines::Met => rounding(x, knots, period),
+            KnotLines::PassedBy => 0.0,
+        }
+    }
+
     /// State `s` with each parameter within its own rounding of a knot line it is moving towards
-    /// put on that line ([`onto_line`]).
+    /// put on that line ([`onto_line`]); as it is where the lines beside a start are passed by.
     fn on_lines(&self, s: [f64; 4]) -> [f64; 4] {
+        if self.lines == KnotLines::PassedBy {
+            return s;
+        }
         let [u, v, a, b] = s;
         [
             onto_line(u, a, &self.knots.0, self.periods.0),
@@ -1599,6 +1695,36 @@ impl Shoot<'_> {
         ]
     }
 
+    /// The fraction of the way from state `s` to state `next` (by the parameters, linearly, at
+    /// most the whole way, more than 0) where it first meets a side of the box that is not a
+    /// periodic seam, moving out across it, and that side: the side a step whose stage ran out of
+    /// the box crosses, however near `s` (the knots' [`CUT_MARGIN`] not applied).
+    fn side_on_way(&self, s: [f64; 4], next: [f64; 4]) -> Option<(f64, Line)> {
+        let [u0, v0, _, _] = s;
+        let [u1, v1, _, _] = next;
+        let side = |axis, x0: f64, x1: f64, ivl: Extent1d, period: f64| -> Option<(f64, Line)> {
+            let dx = x1 - x0;
+            if period > 0.0 || dx == 0.0 || !dx.is_finite() {
+                return None;
+            }
+            let at = if dx > 0.0 { ivl.max() } else { ivl.min() };
+            let f = (at - x0) / dx;
+            let line = Line {
+                axis,
+                from: x0,
+                at,
+                same: 0.0,
+            };
+            (f > 0.0 && f <= 1.0).then_some((f, line))
+        };
+        let u = side(0, u0, u1, self.domain.u_interval(), self.periods.0);
+        let v = side(1, v0, v1, self.domain.v_interval(), self.periods.1);
+        match (u, v) {
+            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// The fraction of the way from state `s` to state `next` (by the parameters, linearly, up
     /// to `reach` times the way) where the first knot line after `s` lies, if any, and that line
     /// (a periodic surface's knot a whole period on as needed); refused as [`knot_ahead`]
@@ -1606,9 +1732,13 @@ impl Shoot<'_> {
     fn first_knot(&self, s: [f64; 4], next: [f64; 4], reach: f64) -> Result<Option<(f64, Line)>> {
         let [u0, v0, _, _] = s;
         let [u1, v1, _, _] = next;
+        let least = match self.lines {
+            KnotLines::Met => 0.0,
+            KnotLines::PassedBy => CUT_MARGIN,
+        };
         let first = |axis, from, to, knots: &[f64], period| -> Result<Option<(f64, Line)>> {
-            let same = rounding(from, knots, period);
-            let met = knot_on_way(from, to, reach, knots, period)?;
+            let same = self.same(from, knots, period);
+            let met = knot_ahead(from, to, reach, (least, same), knots, period)?;
             Ok(met.map(|(f, at)| {
                 let line = Line {
                     axis,

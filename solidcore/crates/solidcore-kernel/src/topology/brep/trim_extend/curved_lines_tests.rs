@@ -292,7 +292,7 @@ fn a_wall_that_keeps_its_corner_is_not_cut_back() {
         for kept in [&[][..], &[wall]] {
             let beside = Neighbours {
                 kept,
-                all_carried: false,
+                ..Neighbours::default()
             };
             let how = Continuity::Natural;
             let out = extend_trim_keeping_on_surface(&mut k, &b, f, edge, 2.0, how, beside);
@@ -323,7 +323,7 @@ fn a_neighbour_whose_corner_is_shared_keeps_it() {
     let (side, rim) = (on.edge(&k, &b, 7.0, 5.0), on.edge(&k, &b, 0.0, 0.0));
     let beside = Neighbours {
         kept: &[rim],
-        all_carried: false,
+        ..Neighbours::default()
     };
     let how = Continuity::Natural;
     let out = extend_trim_keeping_on_surface(&mut k, &b, f, side, 2.0, how, beside);
@@ -473,6 +473,7 @@ fn lines_past_the_built_surface_are_not_followed() {
         distance: 2.0,
         left: winds_left(&k, &b, f, true).expect("its winding"),
         all_carried: false,
+        geodesics_only: false,
         moves: Moves::AllAlong,
         tol: 1e-6,
     };
@@ -512,7 +513,18 @@ fn a_line_past_a_moved_edge_that_cannot_run_on_makes_no_corner() {
             line: true,
         };
         let at = (on.at)(7.0, 10.0);
-        let met = corner(&k, surface, &dom, at, &carry, tip, 4.0, 1e-6).expect("read");
+        let met = corner(
+            &k,
+            surface,
+            &dom,
+            KnotLines::Met,
+            at,
+            &carry,
+            tip,
+            4.0,
+            1e-6,
+        )
+        .expect("read");
         assert_eq!(met.is_some(), meets);
         if let Some(met) = met {
             assert!((met.point - (on.at)(9.0, 10.0)).length() < 2e-6);
@@ -553,9 +565,19 @@ fn a_failed_continuation_beside_a_near_miss_is_passed_on() {
         };
         let [met, beside] = meeting(&k, &carry, &moved, at, 1e-6).expect("read");
         assert!(met.is_none() && beside.is_some());
-        corner(&k, &on.surface, &dom, at, &carry, tip, 4.0, 1e-6)
+        let lines = KnotLines::Met;
+        corner(&k, &on.surface, &dom, lines, at, &carry, tip, 4.0, 1e-6)
     };
-    let failure = geodesic(&k, &on.surface, &dom, end, square, 4.0, 1e-6);
+    let failure = geodesic(
+        &k,
+        &on.surface,
+        &dom,
+        KnotLines::Met,
+        end,
+        square,
+        4.0,
+        1e-6,
+    );
     let failure = failure.map(|_| ()).expect_err("no way along the surface");
     assert_eq!(met(true, square).map(|met| met.is_some()), Err(failure));
     assert!(met(false, square).expect("its near miss").is_some());
@@ -582,7 +604,11 @@ fn a_near_miss_of_the_outline_is_no_crossing() {
             (line([0.0, 0.0], [10.0, 0.0]), true),
             (line([5.0, 3.0], [5.0, stop]), false),
         ];
-        assert_eq!(crosses_itself(&k, &outer, 1e-6), Ok(crossed), "{stop}");
+        assert_eq!(
+            crosses_itself(&k, &outer, true, 1e-6),
+            Ok(crossed),
+            "{stop}"
+        );
     }
 }
 
@@ -1200,8 +1226,8 @@ fn a_whole_cone_s_straight_side_moves_the_distance_all_along() {
     // (the sheet itself: a quarter of the ring, pi / 4 (25 + 15) 10 sqrt 17)
     assert!((was - 100.0 * PI * slant).abs() < 1e-6, "{was}");
     let beside = Neighbours {
-        kept: &[],
         all_carried: true,
+        ..Neighbours::default()
     };
     for p in [Point3::new(20.0, 0.0, 20.0), Point3::new(0.0, 20.0, 20.0)] {
         let e = *b

@@ -30,7 +30,8 @@
 //!      the distance. A line can fail to make a corner where the geodesic does: a small circle
 //!      near a pole never gets the distance away from a meridian, two lines can run together
 //!      before the moved edge, and a line can bend back over the face's own outline.
-//!   3. Any other: along the geodesic leaving its end along its end tangent ([`geodesic_from`]:
+//!   3. Any other: along the geodesic leaving its end along its end tangent
+//!      ([`geodesic_from`](crate::curve::geodesic_offset::geodesic_from):
 //!      on a plane a straight line, as [`super::extend_trim`] carries it; on a cylinder a ruling,
 //!      a circle or a helix), joined to it as one edge ([`one_edge`]), so that the side stays one
 //!      side to pick next.
@@ -69,7 +70,7 @@
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{
-    geodesic_from, offset_to_quarters, GeodesicError, Overrun, Shoot, Side,
+    from_point, offset_to_quarters, GeodesicError, KnotLines, Overrun, Shoot, Side,
 };
 use crate::error::{native_failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -186,6 +187,12 @@ pub struct Neighbours<'a> {
     /// a caller that has another extension for a face this one does not fit so (one that is its
     /// surface's whole box), whose result there stays what it was.
     pub all_carried: bool,
+    /// The trim is grown as releases to 0.75.0 grew it, for a design made with one: both neighbours
+    /// carried on along the geodesics leaving their ends, each by an edge of its own where the two
+    /// are not both straight, and refused where they do not both meet the moved edge in the loop's
+    /// order. Every reading that part was refined in since stays the one it was. Not for
+    /// [`extend_trim_at_middle_on_surface`], which those releases did not have.
+    pub geodesics_only: bool,
 }
 
 /// How a neighbour of the picked edge is carried on (module docs).
@@ -231,6 +238,8 @@ struct Asked<'a> {
     left: bool,
     /// As [`Neighbours::all_carried`].
     all_carried: bool,
+    /// As [`Neighbours::geodesics_only`].
+    geodesics_only: bool,
     /// How the picked edge moves.
     moves: Moves,
     tol: f64,
@@ -287,7 +296,7 @@ impl Trim {
     /// Whether a new curve crosses the outline but at the loop's own corners.
     fn crosses(&self, k: &Kernel, tol: f64) -> Result<bool> {
         if self.carried {
-            crosses_itself(k, &self.outer, tol)
+            crosses_itself(k, &self.outer, true, tol)
         } else {
             ends::crosses(k, &self.outer, tol)
         }
@@ -523,6 +532,7 @@ fn trim_moved(
         distance,
         left,
         all_carried: beside.all_carried,
+        geodesics_only: beside.geodesics_only,
         moves,
         tol,
     };
@@ -530,7 +540,19 @@ fn trim_moved(
         let uses = loops.iter().flatten().filter(|u| u.edge == e).count();
         Ok(uses > 1 || beside.kept.contains(&e) || faces_of(b, e)?.iter().any(|g| *g != f))
     };
-    let mut ways = ways_of(k, &asked, stays)?;
+    // a trim as it was grown before carries each neighbour on by an edge of its own
+    let mut ways = if asked.geodesics_only {
+        [Way::Piece; 2]
+    } else {
+        ways_of(k, &asked, stays)?
+    };
+    let grown = |k: &Kernel, s: &Surface, sides: &[BoxSide], how: Continuity, by: f64| {
+        if asked.geodesics_only {
+            grown_together(k, s, sides, how, by)
+        } else {
+            grown(k, s, sides, how, by)
+        }
+    };
 
     // the sides the grown trim crosses, found on the surface continued as itself
     let probe = grown(
@@ -550,7 +572,13 @@ fn trim_moved(
             // within the box the continued surface is the face's own, bit for bit
             break (base.clone(), trial);
         }
-        let mut crossed = sides_needed(k, &base, &probe, &read, &trial.built(), distance, tol)?;
+        // (a trim as it was grown before is on the surface continued past every side read, needed
+        // or not: which ones they are is part of the surface it made)
+        let mut crossed = if asked.geodesics_only {
+            read.clone()
+        } else {
+            sides_needed(k, &base, &probe, &read, &trial.built(), distance, tol)?
+        };
         // (each round but the last continues one side more: four at most)
         loop {
             // each side crossed continued as far as the probe's
@@ -600,7 +628,13 @@ fn trim_moved(
         }
     };
     // (one that follows a line crosses nothing: `trimmed`)
-    if !trim.on_a_line() && trim.crosses(k, tol)? {
+    let crosses = if asked.geodesics_only {
+        // (read as it was then: a crossing is any place the intersector names)
+        crosses_itself(k, &trim.outer, false, tol)?
+    } else {
+        !trim.on_a_line() && trim.crosses(k, tol)?
+    };
+    if crosses {
         return Err(too_long(ExtendRefusal::CrossesOutline));
     }
 
@@ -789,6 +823,25 @@ fn grown(
         }
     }
     kept_kind(k, s, as_far(k, s, None, sides, how, distance)?)
+}
+
+/// [`grown`] as releases to 0.75.0 continued a surface ([`Neighbours::geodesics_only`]): all of
+/// `sides` together, by `distance` or by the one distance they all reach.
+fn grown_together(
+    k: &Kernel,
+    s: &Surface,
+    sides: &[BoxSide],
+    how: Continuity,
+    distance: f64,
+) -> Result<Surface> {
+    let e = match s.extended_sides(k, sides, how, distance) {
+        Err(SolidError::ExtendRefused {
+            distance: Some(reach),
+            ..
+        }) if reach > 0.0 && reach < distance => s.extended_sides(k, sides, how, reach)?,
+        other => other?,
+    };
+    kept_kind(k, s, e)
 }
 
 /// The sides of `s` across u and those across v in the order [`Surface::extended_sides`] continues
@@ -1067,7 +1120,7 @@ fn sides_late<'a>(
 /// the loop's curves, each with whether it is new, its neighbours carried ([`Trim::carried`]).
 /// (Where a corner is [`settled`] a moved edge can run on tangent into the edge it now meets,
 /// where the intersector also finds points beside the corner: [`ends::crosses`] takes those.)
-fn crosses_itself(k: &Kernel, outer: &[(NewCurve, bool)], tol: f64) -> Result<bool> {
+fn crosses_itself(k: &Kernel, outer: &[(NewCurve, bool)], held: bool, tol: f64) -> Result<bool> {
     let ends = |c: &Curve| -> Result<[Point3; 2]> {
         let ivl = c.natural_interval();
         Ok([
@@ -1093,7 +1146,7 @@ fn crosses_itself(k: &Kernel, outer: &[(NewCurve, bool)], tol: f64) -> Result<bo
                 .filter(|p| ec.iter().any(|q| near(**p, *q)))
                 .copied()
                 .collect();
-            let found = match intersect_curves(k, &a.curve, &c.curve, false) {
+            let found = match intersect_curves(k, &a.curve, &c.curve, !held) {
                 Ok(found) => found,
                 Err(e)
                     if matches!(
@@ -1105,6 +1158,13 @@ fn crosses_itself(k: &Kernel, outer: &[(NewCurve, bool)], tol: f64) -> Result<bo
                 }
                 Err(e) => return Err(e),
             };
+            if !held {
+                let points = found.points.unwrap_or_default();
+                if points.iter().any(|p| !shared.iter().any(|q| near(*p, *q))) {
+                    return Ok(true);
+                }
+                continue;
+            }
             for (&on_a, &on_c) in found.params1.iter().zip(&found.params2) {
                 // where they do meet: the intersector takes two a thousandth apart for meeting
                 let met = (a.curve.evaluate_point(k, on_a)?, on_c, on_a);
@@ -1119,17 +1179,21 @@ fn crosses_itself(k: &Kernel, outer: &[(NewCurve, bool)], tol: f64) -> Result<bo
 }
 
 /// The geodesic from `from` along `d` on `s` (over `dom`), `reach` long, within a tenth of `tol`
-/// ([`geodesic_from`]): on its own arc length from 0.
+/// ([`from_point`]), the knot lines beside it read as `lines` says: on its own arc length from 0.
 fn geodesic(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
+    lines: KnotLines,
     from: Point3,
     d: Vec3,
     reach: f64,
     tol: f64,
 ) -> Result<Curve> {
-    let g = geodesic_from(k, s, dom, from, d, reach, 0.1 * tol).map_err(overran)?;
+    let stop = 0.1 * tol;
+    let g = Shoot::new(k, s, dom, None, reach, Side::Left, stop)
+        .and_then(|shoot| from_point(&shoot.reading(lines), from, d, stop))
+        .map_err(overran)?;
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
     if !(g.worst <= 0.1 * tol) {
         // the geodesic is not within a tenth of the tolerance
@@ -1547,13 +1611,24 @@ fn corner(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
+    lines: KnotLines,
     from: Point3,
     carry: &Carry,
     tip: Tip<'_>,
     reach: f64,
+    as_read: bool,
     tol: f64,
 ) -> Result<Option<Corner>> {
     let line = &carry.curve;
+    // where the neighbour's line meets a curve: each place held to both, or as the intersector
+    // reads them, the first along the line
+    let meeting = |target: &Curve| -> Result<[Option<(Point3, f64, f64)>; 2]> {
+        if as_read {
+            Ok([first_crossing(k, line, target, from, tol)?, None])
+        } else {
+            meeting(k, carry, target, from, tol)
+        }
+    };
     let dropped = line.drop_point(
         k,
         &line.natural_interval(),
@@ -1565,14 +1640,18 @@ fn corner(
     )?;
     // (every corner stands on the neighbour's line, and the moved edge is brought to it)
     let at_end = |along: f64| -> Result<Option<Corner>> {
-        let p = line.evaluate_point(k, along)?;
+        let p = if as_read {
+            tip.end
+        } else {
+            line.evaluate_point(k, along)?
+        };
         let along = carry.up_to(k, along)?;
         Ok(Some(Corner::carried(p, Some(tip.t), along, None)))
     };
     if dropped.success && dropped.distance <= tol && carry.run(dropped.parameter) > tol {
         return at_end(dropped.parameter);
     }
-    let [met, beside] = meeting(k, carry, tip.moved, from, tol)?;
+    let [met, beside] = meeting(tip.moved)?;
     // one passed nearer, just beside the moved edge's end, is the corner on its continuation
     let nearer = |(_, _, b): (Point3, f64, f64), m: f64| carry.run(m) - carry.run(b) > NEAR_MISS;
     if let Some((p, t, along)) = met.filter(|m| !beside.is_some_and(|b| nearer(b, m.2))) {
@@ -1581,14 +1660,14 @@ fn corner(
     }
     let on = match tip.away {
         Some(away) => {
-            let found = geodesic(k, s, dom, tip.end, away, reach, tol);
+            let found = geodesic(k, s, dom, lines, tip.end, away, reach, tol);
             continuation(found, carry.line, beside.is_some())?
         }
         None => None,
     };
     let met = match &on {
         Some(on) => {
-            let [met, _] = meeting(k, carry, on, from, tol)?;
+            let [met, _] = meeting(on)?;
             met.map(|met| (on, met))
         }
         None => None,
@@ -1824,6 +1903,7 @@ fn settled(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
+    lines: KnotLines,
     c: &ends::Corner<'_>,
     tip: Tip<'_>,
     met: Option<Corner>,
@@ -1847,7 +1927,7 @@ fn settled(
             t: Some(tip.t),
             side: ends::Side::Square,
             along: Some(Along {
-                curve: geodesic(k, s, dom, c.at, c.out, distance, tol)?,
+                curve: geodesic(k, s, dom, lines, c.at, c.out, distance, tol)?,
                 away: true,
             }),
             added: None,
@@ -1856,7 +1936,7 @@ fn settled(
         Runs::Into if stays => Err(unsupported(
             "a neighbouring edge another face has the corner of, which the moved edge cuts back",
         )),
-        Runs::Into => on_neighbour(k, s, dom, c, tip, distance, tol),
+        Runs::Into => on_neighbour(k, s, dom, lines, c, tip, distance, tol),
     }
 }
 
@@ -1975,6 +2055,7 @@ fn on_neighbour(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
+    lines: KnotLines,
     c: &ends::Corner<'_>,
     tip: Tip<'_>,
     distance: f64,
@@ -2005,7 +2086,7 @@ fn on_neighbour(
     // through the end itself. A moved edge that runs on itself has its continuation in its own
     // curve, as far as the surface goes: its meetings are those on that curve below
     let on = match tip.away {
-        Some(away) => match geodesic(k, s, dom, tip.end, away, reach, tol) {
+        Some(away) => match geodesic(k, s, dom, lines, tip.end, away, reach, tol) {
             Err(e @ SolidError::NotConverged { .. }) if !at_end => return Err(e),
             found => native_failure(found)?,
         },
@@ -2081,7 +2162,8 @@ fn on_neighbour(
     })
 }
 
-/// `curve` over `ivl` offset `distance` along `s` (over `dom`) to `side`, within a tenth of `tol`
+/// `curve` over `ivl` offset `distance` along `s` (over `dom`) to `side`, the surface's knot lines
+/// beside the curve read as `lines` says, within a tenth of `tol`
 /// ([`offset_to_quarters`]: measured at each span's middle and quarter points against the
 /// geodesics shot there, not proved), and each piece whose distance
 /// from `s` is enclosed ([`moved_edge_gap`]) proved within `tol` of it over its whole length: the
@@ -2104,6 +2186,7 @@ fn offset_by_pieces(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
+    lines: KnotLines,
     curve: &Curve,
     ivl: &Extent1d,
     distance: f64,
@@ -2142,6 +2225,7 @@ fn offset_by_pieces(
         part.trim(k, &mut span, TrimMode::Silent)?;
         let shoot = Shoot::new(k, s, dom, Some(&part), distance, side, 0.1 * tol)
             .map_err(overran)?
+            .reading(lines)
             .stepping(step);
         let off = offset_to_quarters(&shoot, &span, 0.1 * tol).map_err(overran)?;
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
@@ -2211,6 +2295,7 @@ fn moved_edge(
     k: &Kernel,
     on: &Surface,
     dom: &Extent2d,
+    lines: KnotLines,
     asked: &Asked<'_>,
     picked: &Use,
     side: Side,
@@ -2236,7 +2321,7 @@ fn moved_edge(
         }
     };
     let (ivl, of) = (picked.interval, &picked.curve);
-    let curve = offset_by_pieces(k, on, dom, of, &ivl, distance, side, step, tol)?;
+    let curve = offset_by_pieces(k, on, dom, lines, of, &ivl, distance, side, step, tol)?;
     let (start, end, sense) = if picked.same {
         (ivl.min(), ivl.max(), 1.0)
     } else {
@@ -2245,6 +2330,7 @@ fn moved_edge(
     // its ends and its directions there, as the geodesics reach them (not through the offset's fit)
     let shoot = Shoot::new(k, on, dom, Some(of), distance, side, 0.1 * tol)
         .map_err(overran)?
+        .reading(lines)
         .stepping(step);
     let (m0, d0) = shoot.end_at(start).map_err(overran)?;
     let (m1, d1) = shoot.end_at(end).map_err(overran)?;
@@ -2289,6 +2375,7 @@ fn trimmed(
         distance,
         left,
         all_carried,
+        geodesics_only: as_read,
         tol,
         ..
     } = asked;
@@ -2326,6 +2413,12 @@ fn trimmed(
     } else {
         Side::Right
     };
+    let all_carried = all_carried || as_read;
+    let lines = if as_read {
+        KnotLines::PassedBy
+    } else {
+        KnotLines::Met
+    };
     let ivl = picked.interval;
     let MovedEdge {
         curve: moved,
@@ -2333,7 +2426,7 @@ fn trimmed(
         at: [m0, m1],
         away: [away0, away1],
         held,
-    } = moved_edge(k, on, &dom, asked, &picked, side)?;
+    } = moved_edge(k, on, &dom, lines, asked, &picked, side)?;
     let sense = if picked.same { 1.0 } else { -1.0 };
     // a caller that asks for it, or a moved edge met at its middle, takes only neighbours carried on
     let all_carried = all_carried || asked.moves.at_middle();
@@ -2384,16 +2477,16 @@ fn trimmed(
     // that does not
     let meets = |c: &ends::Corner<'_>, tip: Tip<'_>, way: &mut Way| -> Result<Option<Corner>> {
         if let Way::Line(held) = *way {
-            let met = met_on_line(k, on, &dom, base_box, c, held, tip, reach, tol)?;
+            let met = met_on_line(k, on, &dom, lines, base_box, c, held, tip, reach, tol)?;
             if met.is_some() {
                 return Ok(met);
             }
             *way = Way::Geodesic;
         }
         let by_geodesic = || -> Result<Option<Corner>> {
-            let on_way = geodesic(k, on, &dom, c.at, c.carried, reach, tol)?;
+            let on_way = geodesic(k, on, &dom, lines, c.at, c.carried, reach, tol)?;
             let carry = Carry::geodesic(on_way);
-            corner(k, on, &dom, c.at, &carry, tip, reach, tol)
+            corner(k, on, &dom, lines, c.at, &carry, tip, reach, as_read, tol)
         };
         let Some(held) = held else {
             return by_geodesic();
@@ -2412,7 +2505,7 @@ fn trimmed(
             rate: speed,
             line: false,
         };
-        corner(k, on, &dom, c.at, &carry, tip, reach, tol)
+        corner(k, on, &dom, lines, c.at, &carry, tip, reach, as_read, tol)
     };
     // the corners in the loop's order along the moved edge
     let in_order =
@@ -2447,8 +2540,32 @@ fn trimmed(
                 };
                 let [stay0, stay1] = [*way0, *way1].map(|way| way == Way::Piece);
                 (
-                    settled(k, on, &dom, &c0, tip0, a, bend(&c0)?, stay0, distance, tol)?,
-                    settled(k, on, &dom, &c1, tip1, z, bend(&c1)?, stay1, distance, tol)?,
+                    settled(
+                        k,
+                        on,
+                        &dom,
+                        lines,
+                        &c0,
+                        tip0,
+                        a,
+                        bend(&c0)?,
+                        stay0,
+                        distance,
+                        tol,
+                    )?,
+                    settled(
+                        k,
+                        on,
+                        &dom,
+                        lines,
+                        &c1,
+                        tip1,
+                        z,
+                        bend(&c1)?,
+                        stay1,
+                        distance,
+                        tol,
+                    )?,
                 )
             }
         };
@@ -2470,6 +2587,8 @@ fn trimmed(
         let mut added = [None, None];
         for (added, (end, at_max)) in added.iter_mut().zip([(e0, a > z), (e1, z > a)]) {
             match &end.added {
+                // (or as near as it was read to be, a trim as it was grown before)
+                on if as_read => added.clone_from(on),
                 Some(on) => *added = Some(brought(k, on.clone(), true, end.point, tol)?),
                 None => piece = brought(k, piece, at_max, end.point, tol)?,
             }
@@ -2519,7 +2638,8 @@ fn trimmed(
         };
         run.push((moved, true));
         run.extend(added1.iter().map(|c| carried_on(c, OrientType::Same)));
-        if run.len() > 1 {
+        // (a trim as it was grown before leaves them edges of their own)
+        if run.len() > 1 && !as_read {
             let edge = one_edge(k, &run, base, tol)?;
             one.extend(edge.map(|edge| (new_outer.len(), run.len(), edge)));
         }
@@ -2569,7 +2689,7 @@ fn trimmed(
             };
             (old, false)
         }));
-        Ok(!crosses_itself(k, &curves, tol)?)
+        Ok(!crosses_itself(k, &curves, true, tol)?)
     };
 
     // the ways: each line by itself, then the two corners together
@@ -2620,6 +2740,7 @@ fn met_on_line(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
+    lines: KnotLines,
     own: &Extent2d,
     c: &ends::Corner<'_>,
     held: SurfParamType,
@@ -2633,7 +2754,7 @@ fn met_on_line(
     let Some(carry) = Carry::along(k, &line, reach, tol)? else {
         return Ok(None);
     };
-    let Some(mut met) = corner(k, s, dom, c.at, &carry, tip, reach, tol)? else {
+    let Some(mut met) = corner(k, s, dom, lines, c.at, &carry, tip, reach, false, tol)? else {
         return Ok(None);
     };
     if let Some(along) = &met.along {
@@ -3140,7 +3261,18 @@ mod tests {
         let edge = b.edge(top).unwrap();
         let c = edge.curve.clone().unwrap();
         k.context.set_proof_work(Some(ProofWork::new(0)));
-        let got = offset_by_pieces(&k, &s, &dom, &c, &edge.interval, 5.0, Side::Left, None, TOL);
+        let got = offset_by_pieces(
+            &k,
+            &s,
+            &dom,
+            KnotLines::Met,
+            &c,
+            &edge.interval,
+            5.0,
+            Side::Left,
+            None,
+            TOL,
+        );
         assert!(
             matches!(&got, Err(SolidError::OutOfFuel { operation, .. })
                 if *operation == "curve::curve::p2::Curve"),
@@ -3814,7 +3946,18 @@ mod tests {
         let edge = b.edge(top).unwrap();
         let c = edge.curve.clone().unwrap();
         // into the face (on its own box): the pieces' offsets themselves
-        match offset_by_pieces(&k, &s, &dom, &c, &edge.interval, 5.0, Side::Left, None, TOL) {
+        match offset_by_pieces(
+            &k,
+            &s,
+            &dom,
+            KnotLines::Met,
+            &c,
+            &edge.interval,
+            5.0,
+            Side::Left,
+            None,
+            TOL,
+        ) {
             Err(SolidError::Unsupported { reason, .. }) => {
                 assert!(reason.contains("corner within it"), "{reason}");
             }
@@ -4115,8 +4258,19 @@ mod tests {
         let ivl = edge.natural_interval();
         let flat = narrow_bump_sheet(0.0);
         let dom = flat.natural_uv_domain_with_nurb(&k).unwrap();
-        let moved =
-            offset_by_pieces(&k, &flat, &dom, &edge, &ivl, 2.0, Side::Left, None, TOL).unwrap();
+        let moved = offset_by_pieces(
+            &k,
+            &flat,
+            &dom,
+            KnotLines::Met,
+            &edge,
+            &ivl,
+            2.0,
+            Side::Left,
+            None,
+            TOL,
+        )
+        .unwrap();
         let p = moved.evaluate_point(&k, 0.52125).unwrap();
         assert!(p.distance(Point3::new(8.34, 7.0, 0.0)) <= 1e-9, "{p:?}");
         // its gap was enclosed (proved), not taken on the measured gaps alone
@@ -4128,15 +4282,35 @@ mod tests {
         assert!((top.z - 4.0e-5 / 0.9).abs() <= 1e-12, "{top:?}");
         // what was measured passes: the offset through the stations, its gaps at the spans'
         // middles and quarter points within a tenth of the tolerance
-        let off =
-            geodesic_offset_to_quarters(&k, &bumped, &dom, &edge, &ivl, 2.0, Side::Left, 0.1 * TOL)
-                .unwrap();
+        let off = geodesic_offset_to_quarters(
+            &k,
+            &bumped,
+            &dom,
+            &edge,
+            &ivl,
+            2.0,
+            Side::Left,
+            0.1 * TOL,
+            KnotLines::Met,
+        )
+        .unwrap();
         assert!(off.worst <= 0.1 * TOL, "{off:?}");
         // the curve runs 4.4e-5 under the bump
         let under = off.curve.evaluate_point(&k, 0.52125).unwrap();
         assert!(under.distance(top) >= 40.0 * TOL, "{under:?} {top:?}");
         assert!(matches!(
-            offset_by_pieces(&k, &bumped, &dom, &edge, &ivl, 2.0, Side::Left, None, TOL),
+            offset_by_pieces(
+                &k,
+                &bumped,
+                &dom,
+                KnotLines::Met,
+                &edge,
+                &ivl,
+                2.0,
+                Side::Left,
+                None,
+                TOL
+            ),
             Err(SolidError::Unsupported { .. })
         ));
     }
