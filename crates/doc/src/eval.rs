@@ -10264,6 +10264,20 @@ fn mirror_placements_digest(
     h.finish()
 }
 
+/// Hashes the placements stored under the names the parts of the mesh conversion `f` can get: its stored
+/// names and `source`, each also with a number after it. A body `st` has is none of the parts.
+fn hash_part_offsets(doc: &Document, st: &ModelState, f: &Feature, source: &str, h: &mut impl Hasher) {
+    let named = |name: &str, base: &str| {
+        let base = base.trim();
+        !base.is_empty() && (name == base || name.strip_prefix(part_name_start(base)).is_some_and(|rest| rest.is_empty() || rest.starts_with(" (")))
+    };
+    doc.body_offsets
+        .iter()
+        .filter(|(name, _)| std::iter::once(source).chain(f.body_names.iter().map(String::as_str)).any(|base| named(name, base)))
+        .filter(|(name, _)| st.body(name).is_none())
+        .for_each(|entry| serde_json::to_string(&entry).unwrap_or_default().hash(h));
+}
+
 /// What a body pattern's picked placements read: each placement's frame and the component its
 /// copies join, both in the feature's component, and each body's offset.
 fn pattern_placements_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, placements: &[Vec<u64>], bodies: &[crate::BodyName]) -> u64 {
@@ -11114,11 +11128,14 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         }
         // A solid added beside a kept mesh carries the mesh's placement, unless it has its own,
         // as a reduced copy does: both are read.
-        FeatureKind::MeshConvert { body, keep_mesh: true, .. } => {
+        FeatureKind::MeshConvert { body, method, keep_mesh: true, .. } => {
             reads.placed_body(st, body);
             if let Some(st) = st {
                 let name = mesh_convert_copy_name(st, f, body);
                 serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
+                if *method == crate::MeshConvertMethod::Reconstruct {
+                    hash_part_offsets(doc, st, f, &format!("{body} Solid"), &mut h);
+                }
             } else {
                 reads.all = true;
             }
@@ -11130,6 +11147,10 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             if let Some(offset) = offset {
                 hash_placement(offset, &mut h);
                 reads.placed_body(st, body);
+                // A first part with a name of its own takes the placement stored under that.
+                if let Some(st) = st {
+                    hash_part_offsets(doc, st, f, body, &mut h);
+                }
             }
         }
         // A Midsurface carries its source's offset into the sheets it builds, unless a sheet has

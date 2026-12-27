@@ -1537,7 +1537,10 @@ fn reconstruct_beside_a_kept_mesh_adds_a_body_for_every_part() {
     check(&s, 19.);
     check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), 19.);
 
-    // A placement stored for a later part places it, and the mesh's is not added to it.
+    // A placement stored for a later part places it, and the mesh's is not added to it. Stored ones
+    // place bodies in a design with components.
+    run(&mut s, "component.create", json!({"name":"Beside"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
     s.doc_mut().body_offsets.insert("Mesh Solid (2)".into(), solidcraft_doc::rigid(Vec3::new(100., 0., 0.), Vec3::ZERO, Vec3::Z, 0.));
     s.refresh();
     assert_no_errors(&s);
@@ -1567,6 +1570,8 @@ fn a_configuration_that_builds_the_conversion_keeps_its_parts_default_looks() {
     }
     run(&mut s, "config.activate", json!({"row":"Without"}));
     assert_eq!(body_names(&s), ["Mesh"]);
+    // Without their names the parts are new ones when they are built, not those made before.
+    run(&mut s, "timeline.edit", json!({"feature":feature.id,"set":{"body_names":["Mesh","",""]}}));
     run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
     run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
     run(&mut s, "config.activate", json!({"row":"With"}));
