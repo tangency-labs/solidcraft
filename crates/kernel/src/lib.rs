@@ -191,11 +191,11 @@ pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cut_in_turn, cylinder, delete_faces,
     delete_faces_grown, draft, draft_faces, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides,
     face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_sections_to_point, loft_to_point,
-    loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs,
-    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, shell_with_walls, sphere, split_body, split_body_by_faces,
-    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
-    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct, thicken, torus,
-    transform_face, trim_keep, union_all, wedge,
+    loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, mutual_trim_noted, offset_faces, revolve,
+    revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, shell_with_walls, sphere, split_body,
+    split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix,
+    sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct,
+    thicken, torus, transform_face, trim_keep, union_all, wedge,
 };
 
 /// The solid a set of faces stands for ([`face_set_tool`]).
@@ -430,30 +430,6 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
     {
         let _ = overflow;
         FilletOverflowScope
-    }
-}
-/// What [`kept_rounds_scope`] holds: the rounds it named, until it is dropped.
-#[cfg(feature = "solidcore")]
-pub type KeptRoundsScope = solidcraft_kernel_solidcore::KeptRounds;
-/// What [`kept_rounds_scope`] holds (the stub build rolls no round again).
-#[cfg(not(feature = "solidcore"))]
-#[derive(Debug)]
-pub struct KeptRoundsScope;
-
-/// Every Offset Face this thread makes until the returned scope is dropped is told that the
-/// faces `faces` of its body (in the body's face order) are rounds made keeping the far edges of
-/// faces they are bigger than ([`FilletOverflow::KeepEdges`]): one the move rolls again keeps
-/// them where it can (#30685). With none held, the rounds it rolls again roll past.
-#[must_use = "the rounds are named only while the scope is kept"]
-pub fn kept_rounds_scope(faces: Vec<usize>) -> KeptRoundsScope {
-    #[cfg(feature = "solidcore")]
-    {
-        solidcraft_kernel_solidcore::kept_rounds_scope(faces)
-    }
-    #[cfg(not(feature = "solidcore"))]
-    {
-        let _ = faces;
-        KeptRoundsScope
     }
 }
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
