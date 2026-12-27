@@ -1,4 +1,4 @@
-//! `inspect.section_curves`: the exact cut of bodies by planes, checked against closed forms. The
+//! `inspect.section.curves`: the exact cut of bodies by planes, checked against closed forms. The
 //! cut is the kernel's, so those that cut need solidcore (the stub kernel refuses every cut); the
 //! refusals of bad input come before the kernel and run in both builds.
 
@@ -19,7 +19,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 }
 
 fn err(s: &mut Session, p: Value) -> String {
-    s.execute("inspect.section_curves", &p).unwrap_err().to_string()
+    s.execute("inspect.section.curves", &p).unwrap_err().to_string()
 }
 
 #[cfg_attr(not(feature = "solidcore"), allow(dead_code))]
@@ -94,7 +94,7 @@ fn regions(r: &Value) -> &Vec<Value> {
 #[test]
 fn a_plate_with_a_through_hole_gives_one_region_and_one_hole() {
     let mut s = plate();
-    let r = run(&mut s, "inspect.section_curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 2.5}]}));
+    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 2.5}]}));
     let regions = regions(&r);
     assert_eq!(regions.len(), 1, "{r}");
     let region = &regions[0];
@@ -128,7 +128,7 @@ fn a_tilted_cylinder_gives_one_closed_region() {
     let tilt = 30f64.to_radians();
     let r = run(
         &mut s,
-        "inspect.section_curves",
+        "inspect.section.curves",
         json!({"bodies": ["Rod"], "planes": [{"plane": {"origin": [0, 0, 0], "normal": [tilt.det_sin(), 0, tilt.det_cos()]}}]}),
     );
     let regions = regions(&r);
@@ -143,7 +143,7 @@ fn conic_rounds_give_their_exact_area() {
     let mut s = conic_rounds();
     // The part runs 55 mm from XZ along its normal, +Y (the sketch normal is x × y = X × -Z), and
     // the plane's offset is along the same normal: +20 is inside the part.
-    let r = run(&mut s, "inspect.section_curves", json!({"bodies": ["Part"], "planes": [{"plane": "XZ", "offset": 20}]}));
+    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Part"], "planes": [{"plane": "XZ", "offset": 20}]}));
     assert_eq!(regions(&r).len(), 1, "{r}");
     close(regions(&r)[0]["area"].as_f64().unwrap(), 22417.8438, 1e-6);
     assert!(regions(&r)[0]["holes"].as_array().unwrap().is_empty());
@@ -161,7 +161,7 @@ fn conic_rounds_give_their_exact_area() {
 fn a_finer_sample_tolerance_gives_more_points_and_a_polyline_within_it() {
     let mut s = plate();
     let cut = |s: &mut Session, tol: f64| {
-        run(s, "inspect.section_curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 2.5}], "sample_tolerance": tol}))
+        run(s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 2.5}], "sample_tolerance": tol}))
     };
     let (fine, coarse) = (cut(&mut s, 0.001), cut(&mut s, 0.1));
     let count = |r: &Value| -> usize {
@@ -212,7 +212,7 @@ fn a_sample_tolerance_out_of_range_is_refused_by_name() {
 fn the_ends_of_the_sample_tolerance_range_are_accepted() {
     let mut s = plate();
     for ok in [1e-6, 10.0] {
-        run(&mut s, "inspect.section_curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 1}], "sample_tolerance": ok}));
+        run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 1}], "sample_tolerance": ok}));
     }
 }
 
@@ -222,7 +222,7 @@ fn several_planes_give_one_result_each_in_the_order_given() {
     let mut s = plate();
     let r = run(
         &mut s,
-        "inspect.section_curves",
+        "inspect.section.curves",
         json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 4}, {"plane": "XY", "offset": 1}, {"plane": "XY", "offset": 9}]}),
     );
     let planes = r["bodies"][0]["planes"].as_array().unwrap();
@@ -235,7 +235,7 @@ fn several_planes_give_one_result_each_in_the_order_given() {
 #[test]
 fn a_plane_beside_the_body_gives_no_regions_and_no_error() {
     let mut s = plate();
-    let r = run(&mut s, "inspect.section_curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 50}]}));
+    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 50}]}));
     assert!(regions(&r).is_empty(), "{r}");
 }
 
@@ -244,7 +244,7 @@ fn a_plane_beside_the_body_gives_no_regions_and_no_error() {
 fn a_construction_plane_is_read_where_it_stands_now() {
     let mut s = plate();
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 2.5, "name": "Mid"}));
-    let r = run(&mut s, "inspect.section_curves", json!({"bodies": ["Plate"], "planes": [{"plane": "Mid"}]}));
+    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "Mid"}]}));
     close(regions(&r)[0]["area"].as_f64().unwrap(), 800.0 - 9.0 * PI, 1e-9);
 }
 
@@ -297,7 +297,7 @@ fn the_command_changes_nothing() {
     run(&mut s, "inspect.section", json!({"hide": 2}));
     s.mark_saved();
     let (doc, section, hidden, undo) = (s.doc.clone(), s.section.clone(), s.section_hidden.clone(), s.undo.len());
-    run(&mut s, "inspect.section_curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 2.5}, {"plane": "XZ"}]}));
+    run(&mut s, "inspect.section.curves", json!({"bodies": ["Plate"], "planes": [{"plane": "XY", "offset": 2.5}, {"plane": "XZ"}]}));
     assert!(std::sync::Arc::ptr_eq(&doc, &s.doc), "the document was replaced");
     assert_eq!((s.section.clone(), s.section_hidden.clone(), s.undo.len()), (section, hidden, undo));
     assert!(!s.is_dirty());
@@ -311,7 +311,7 @@ fn the_frame_carries_the_planes_real_axes() {
     run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 5, "name": "Front5"}));
     let r = run(
         &mut s,
-        "inspect.section_curves",
+        "inspect.section.curves",
         json!({"bodies": ["Plate"], "planes": [{"plane": "XZ"}, {"plane": "Front5"}, {"plane": {"origin": [0, 0, 2.5], "normal": [1, 2, 2]}}]}),
     );
     let frames: Vec<&Value> = r["bodies"][0]["planes"].as_array().unwrap().iter().map(|p| &p["frame"]).collect();
@@ -342,7 +342,7 @@ fn a_vertex_in_the_plane_goes_back_to_a_vertex_of_the_body() {
     run(&mut s, "solid.box", json!({"corner": [10, 20, 30], "length": 40, "width": 20, "height": 5, "body_name": "Box"}));
     run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 25, "name": "Cut"}));
     let planes = json!([{"plane": "XZ", "offset": 25}, {"plane": "Cut"}, {"plane": {"origin": [0, 25, 0], "normal": [0, 1, 0]}}]);
-    let r = run(&mut s, "inspect.section_curves", json!({"bodies": ["Box"], "planes": planes}));
+    let r = run(&mut s, "inspect.section.curves", json!({"bodies": ["Box"], "planes": planes}));
     for p in r["bodies"][0]["planes"].as_array().unwrap() {
         let (o, x, y) = (v3(&p["frame"]["origin"]), v3(&p["frame"]["x_dir"]), v3(&p["frame"]["y_dir"]));
         assert_eq!(p["regions"].as_array().unwrap().len(), 1, "{p}");

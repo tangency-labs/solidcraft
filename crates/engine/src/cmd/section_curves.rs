@@ -1,4 +1,4 @@
-//! `inspect.section_curves` (#27922): the exact cut of bodies by planes, as closed regions in the
+//! `inspect.section.curves` (#27922): the exact cut of bodies by planes, as closed regions in the
 //! plane's own coordinates. Read only: the section view, the document and the undo stack are not
 //! touched. The cut is the kernel's B-rep one (`plane_section_regions`), not the display mesh's.
 
@@ -24,7 +24,7 @@ const CONTRACT: TypedContract<SectionCurvesParams> = TypedContract::new();
 const JOIN_TOLERANCE: f64 = 1e-6;
 
 pub static COMMANDS: &[CommandSpec] =
-    &[CommandSpec::new("inspect.section_curves", "Section Curves", crate::checked!("inspect.section_curves", section_curves))
+    &[CommandSpec::new("inspect.section.curves", "Section Curves", crate::checked!("inspect.section.curves", section_curves))
         .icon("section")
         .noundo()
         .read_only()
@@ -95,7 +95,7 @@ fn finite_number(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
 }
 
 fn section_curves(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "inspect.section_curves";
+    let cmd = "inspect.section.curves";
     let sample = match finite_number(p, "sample_tolerance", cmd)? {
         None => DEFAULT_SAMPLE_TOLERANCE,
         Some(t) if (SAMPLE_TOLERANCE_RANGE.0..=SAMPLE_TOLERANCE_RANGE.1).contains(&t) => t,

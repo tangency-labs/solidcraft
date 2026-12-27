@@ -1,26 +1,26 @@
 {
   "en": {
-    "cmd.inspect_section_curves": "Section Curves"
+    "cmd.inspect.section.curves": "Section Curves"
   },
   "ar": {
-    "cmd.inspect_section_curves": "منحنيات المقطع"
+    "cmd.inspect.section.curves": "منحنيات المقطع"
   },
   "de": {
-    "cmd.inspect_section_curves": "Schnittkurven"
+    "cmd.inspect.section.curves": "Schnittkurven"
   },
   "fr": {
-    "cmd.inspect_section_curves": "Courbes de section"
+    "cmd.inspect.section.curves": "Courbes de section"
   },
   "he": {
-    "cmd.inspect_section_curves": "עקומות חתך"
+    "cmd.inspect.section.curves": "עקומות חתך"
   },
   "ja": {
-    "cmd.inspect_section_curves": "断面曲線"
+    "cmd.inspect.section.curves": "断面曲線"
   },
   "vi": {
-    "cmd.inspect_section_curves": "Đường cong mặt cắt"
+    "cmd.inspect.section.curves": "Đường cong mặt cắt"
   },
   "zh": {
-    "cmd.inspect_section_curves": "截面曲线"
+    "cmd.inspect.section.curves": "截面曲线"
   }
 }

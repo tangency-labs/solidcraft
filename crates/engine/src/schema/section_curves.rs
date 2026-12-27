@@ -1,4 +1,4 @@
-//! Contract and result types for `inspect.section_curves` (cmd/section_curves.rs, #27922): the
+//! Contract and result types for `inspect.section.curves` (cmd/section_curves.rs, #27922): the
 //! exact cut of bodies by planes, read only.
 //!
 //! The handler reads its parameters from the raw JSON and refuses a wrong value with its own
