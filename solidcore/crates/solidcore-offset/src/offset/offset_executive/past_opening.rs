@@ -372,39 +372,34 @@ pub(super) fn declined(r: Result<Brep>) -> Result<Option<Brep>> {
     }
 }
 
-/// The private cavity of one side (module docs, "What is built"); `None` where it is
-/// refused. The seams of the side's cones, cylinders, spheres and surfaces of revolution are
-/// first turned clear of the features that break their rims, and its seam splits joined
-/// ([`Clearance::Features`], the turn the shell's own retry makes on the whole body,
-/// `shell_with_rim_clearance` in `p2.rs`): the cut gives the side rims on P that the whole
-/// body does not have, and the seams were placed for the whole body. The turn is made every
-/// time, not tried after a refusal: the cut is the event that calls for it. With the whole
-/// body's seams, the inset of the body's side of solidcore#3454's part (a cylinder joined
-/// across a notch's end wall) was refused at walls 0.375 to 0.62 mm ("the offset of face 4
-/// leaves a gap"); with its own it builds. Where a side's inset is refused even so, the
-/// construction declines and the ordinary offset runs. The turned faces are the side's, from
-/// which only the cavity is made, so nothing is turned back.
-pub(super) fn side_cavity(
-    k: &mut Kernel,
-    side: Side,
-    options: ShellOptions,
-) -> Result<Option<Brep>> {
+/// The private cavity of one side (module docs, "What is built"). The seams of the side's
+/// cones, cylinders, spheres and surfaces of revolution are first turned clear of the
+/// features that break their rims, and its seam splits joined ([`Clearance::Features`], the
+/// turn the shell's own retry makes on the whole body, `shell_with_rim_clearance` in
+/// `p2.rs`): the cut gives the side rims on P that the whole body does not have, and the
+/// seams were placed for the whole body. The turn is made every time, not tried after a
+/// refusal: the cut is the event that calls for it. With the whole body's seams, the inset of
+/// the body's side of solidcore#3454's part (a cylinder joined across a notch's end wall) was
+/// refused at walls 0.375 to 0.62 mm ("the offset of face 4 leaves a gap"); with its own it
+/// builds. The turned faces are the side's, from which only the cavity is made, so nothing is
+/// turned back.
+///
+/// # Errors
+///
+/// A refusal of the inset or of the turn, a cancellation or an unported step.
+pub(super) fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Brep> {
     let Side { mut part, open } = side;
     k.check_cancelled(OP)?;
     // privately, as the cut that made the side: a turn is an edit (`p3::edit_brep`), and no
     // application is to see edits of a side that may still be declined
-    match privately(k, |k| {
+    // (a turn that failed leaves its face's seam where it was; the faces are the side's, not
+    // the input's, so the shell's seam report has nowhere to name them)
+    privately(k, |k| {
         seams_clear_of_loops(k, &mut part, &open, Clearance::Features)
-    }) {
-        // a turn that failed leaves its face's seam where it was; the faces are the side's,
-        // not the input's, so the shell's seam report has nowhere to name them
-        Ok(_) => {}
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => return Ok(None),
-    }
-    declined(as_it_came(k, |k| {
+    })?;
+    as_it_came(k, |k| {
         isolated::private_cavity(k, &mut part, options, &open, false, LoopGaps::default())
-    }))
+    })
 }
 
 /// The cavity of the inset shell of `source` (`open` kept, `options` inward) where an
@@ -438,7 +433,7 @@ pub(super) fn cavity(
     };
     let mut united: Option<Brep> = None;
     for side in parts {
-        let Some(mut made) = side_cavity(k, side, options)? else {
+        let Some(mut made) = declined(side_cavity(k, side, options))? else {
             return Ok(None);
         };
         made.refresh_cached_topology();

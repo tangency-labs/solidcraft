@@ -36,8 +36,12 @@
 //! **Where it declines** (`None`: the ordinary offset of the whole body runs). No event is
 //! proved; an open face is not flat, or a face left closed lies on its plane; a face beyond P
 //! comes nearer to it than the wall without standing on O, where the second inset, which does
-//! not know it, could leave a wall thinner than asked; the cut at P leaves no solid; or an
-//! inset or their union is refused.
+//! not know it, could leave a wall thinner than asked.
+//!
+//! **Where it refuses** (an error). Once the event is proved, the cut at P, both insets and
+//! their union have to be made. The ordinary offset keeps two outlines that cross there: of
+//! 703 random pockets with such a rim it shelled none right, and gave 129 a wrong shell
+//! without a word.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
 //! pairs of an open face's edges and by the body's faces.
@@ -47,9 +51,10 @@ use super::clip::{face_hull, projection};
 use super::consumed::{plane, regularize, Plane};
 use super::isolated;
 use super::p2::{OffsetNotifications, ShellOptions};
-use super::past_opening::{as_it_came, declined, on_plane, opening_plane, side, side_cavity, Side};
+use super::past_opening::{as_it_came, on_plane, opening_plane, side, side_cavity, Side};
 use crate::boolean::api_brep::boolean_union;
-use crate::error::Result;
+use crate::error::offset::{OffsetFailure, Unsoundness};
+use crate::error::{Failure, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::thin_features::TANGENT_DEG;
@@ -369,21 +374,31 @@ fn covered(
     Ok(at.map(|at| (at, others)))
 }
 
-/// The inset of `part`, its ribs that the wall fills taken out first
-/// ([`super::consumed::regularize`]); `None` where it is refused or is no solid.
-fn hollow(k: &mut Kernel, part: Side, options: ShellOptions) -> Result<Option<Brep>> {
-    let wall = -options.offset.distance;
-    let part = match regularize(k, &part.part, &part.open, wall) {
-        Ok(Some((filled, open))) => Side { part: filled, open },
-        Ok(None) => part,
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => return Ok(None),
-    };
-    let Some(mut made) = side_cavity(k, part, options)? else {
-        return Ok(None);
-    };
+/// The refusal of a step of the construction that leaves no solid.
+fn no_solid() -> SolidError {
+    let what = Unsoundness::NotManifoldSolid;
+    Failure::new(OP, OffsetFailure::Unsound { what }).into_error()
+}
+
+/// `made`, a step of the construction, where it is a solid.
+fn solid(mut made: Brep) -> Result<Brep> {
     made.refresh_cached_topology();
-    Ok(is_manifold_solid(&made)?.then_some(made))
+    if is_manifold_solid(&made)? {
+        Ok(made)
+    } else {
+        Err(no_solid())
+    }
+}
+
+/// The inset of `part`, its ribs that the wall fills taken out first
+/// ([`super::consumed::regularize`]).
+fn hollow(k: &mut Kernel, part: Side, options: ShellOptions) -> Result<Brep> {
+    let wall = -options.offset.distance;
+    let part = match regularize(k, &part.part, &part.open, wall)? {
+        Some((filled, open)) => Side { part: filled, open },
+        None => part,
+    };
+    solid(side_cavity(k, part, options)?)
 }
 
 /// The cavity of the inset shell of `source` (`open` kept, `options` inward) where the wall
@@ -393,7 +408,8 @@ fn hollow(k: &mut Kernel, part: Side, options: ShellOptions) -> Result<Option<Br
 ///
 /// # Errors
 ///
-/// A cancellation, or an unported step, of any call made; those of the attribute stores.
+/// A step refused once the event is proved (module docs, "Where it refuses"); a cancellation,
+/// or an unported step, of any call made; those of the attribute stores.
 pub(super) fn cavity(
     k: &mut Kernel,
     source: &Brep,
@@ -401,7 +417,7 @@ pub(super) fn cavity(
     options: ShellOptions,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Option<Brep>> {
-    // a query the decision cannot answer declines it, as a refused step below does
+    // a query the decision cannot answer declines it
     let decided = match covered(k, source, open, -options.offset.distance) {
         Ok(decided) => decided,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -410,9 +426,7 @@ pub(super) fn cavity(
     let Some((Opening { plane: p, .. }, others)) = decided else {
         return Ok(None);
     };
-    let Some(mut near) = side(k, source, p, false)? else {
-        return Ok(None);
-    };
+    let mut near = side(k, source, p, false)?.ok_or_else(no_solid)?;
     for f in bp1::faces(&near.part, None)? {
         for other in &others {
             if on_plane(&near.part, f, other.plane, near.part.tolerance())? == Some(true) {
@@ -424,22 +438,11 @@ pub(super) fn cavity(
         part: source.clone_standing_for_self_keeping_definitions()?,
         open: others.into_iter().flat_map(|o| o.faces).collect(),
     };
-    let Some(closed) = hollow(k, whole, options)? else {
-        return Ok(None);
-    };
-    let Some(added) = hollow(k, near, options)? else {
-        return Ok(None);
-    };
-    let Some(mut united) = declined(as_it_came(k, |k| {
+    let closed = hollow(k, whole, options)?;
+    let added = hollow(k, near, options)?;
+    let united = solid(as_it_came(k, |k| {
         privately(k, |k| boolean_union(k, closed, added))
-    }))?
-    else {
-        return Ok(None);
-    };
-    united.refresh_cached_topology();
-    if !is_manifold_solid(&united)? {
-        return Ok(None);
-    }
+    })?)?;
     // adopting writes into the caller's stores: a cancellation stops before it
     k.check_cancelled(OP)?;
     isolated::adopt(united, caller).map(Some)
