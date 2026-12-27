@@ -446,6 +446,7 @@ mod tests {
     fn a_net_s_u_and_v_are_told_apart_or_not_at_all() {
         use super::{NetRuns, net_runs};
         use crate::{NetCounts, NetDirections, NetKnots, NetMadeOn};
+        use cad_geom::det::DetMath;
         use solidcraft_kernel::api::record::Vec3;
         // clamped on [0, 1], with `inner` knots
         let knots = |d: u32, inner: &[f64]| -> Vec<f64> {
@@ -469,7 +470,7 @@ mod tests {
         let square = net(three, three, true, along(x, y));
         let uneven = net(half, quarter, true, along(x, y));
         // u and v 10 degrees apart: half of that is 5
-        let at = |degrees: f64| [degrees.to_radians().cos(), degrees.to_radians().sin()];
+        let at = |degrees: f64| [degrees.to_radians().det_cos(), degrees.to_radians().det_sin()];
         let skew = net(three, three, true, along(x, at(10.0)));
         for (what, then, now, want) in [
             ("the loft as it was", &loft, loft.clone(), as_made),
