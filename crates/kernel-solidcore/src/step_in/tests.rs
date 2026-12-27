@@ -9740,6 +9740,13 @@ fn an_unknown_ap242_edition_is_read_with_a_warning() {
             assert!(imp.warnings.is_empty(), "{id}: {:?}", imp.warnings);
         }
     }
+    // Top-level PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS still reports an E4/2014 contradiction.
+    let pd_line = ours.lines().find(|l| l.contains("=PRODUCT_DEFINITION(")).unwrap();
+    let assoc_line = pd_line.replace("=PRODUCT_DEFINITION(", "=PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS(").replace(");", ",());");
+    let e4_assoc = ours.replace(edition_1, "{ 1 0 10303 442 7 1 4 }").replace(pd_line, &assoc_line);
+    let imp = step_import(&e4_assoc).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.warnings.iter().any(|w| w.contains("APPLICATION_PROTOCOL_DEFINITION") && w.contains("2014")), "{:?}", imp.warnings);
 }
 
 /// A plate 4 µm thick in a file that states 0.01 mm, as exporters do beside geometry far finer:

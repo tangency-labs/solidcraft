@@ -225,7 +225,7 @@ fn protocol_year(ex: &Exchange, definitions: impl Iterator<Item = u64>) -> Optio
             let record = context.records.iter().find(|r| {
                 matches!(
                     r.name.as_str(),
-                    "PRODUCT_DEFINITION_CONTEXT" | "DESIGN_CONTEXT"
+                    "APPLICATION_CONTEXT_ELEMENT" | "PRODUCT_DEFINITION_CONTEXT" | "DESIGN_CONTEXT"
                 )
             })?;
             let app = record.params.get(1)?.as_ref_id()?;
@@ -235,7 +235,7 @@ fn protocol_year(ex: &Exchange, definitions: impl Iterator<Item = u64>) -> Optio
     if contexts.is_empty() {
         return None;
     }
-    let mut protocols = ex.entities.values().filter_map(|entity| {
+    let mut years = ex.entities.values().filter_map(|entity| {
         let p = entity.record("APPLICATION_PROTOCOL_DEFINITION")?;
         let name = p.get(1)?.as_str()?.trim();
         let app = p.get(3)?.as_ref_id()?;
@@ -245,10 +245,10 @@ fn protocol_year(ex: &Exchange, definitions: impl Iterator<Item = u64>) -> Optio
         {
             return None;
         }
-        p.get(2)?.as_i64()
+        Some(p.get(2).and_then(super::p21::Param::as_i64))
     });
-    let first = protocols.next()?;
-    protocols.all(|year| year == first).then_some(first)
+    let first = years.next()??;
+    years.all(|year| year == Some(first)).then_some(first)
 }
 
 fn known(protocol: Protocol) -> Declared {
@@ -509,6 +509,16 @@ mod tests {
         assert!(mismatch.contains("2014") && mismatch.contains("2025"));
         let unanimous = parse(&input.replace(",2025,", ",2014,")).unwrap();
         assert_eq!(warning(&unanimous, &[5, 6]), Some(mismatch.clone()));
+        // One context at 2014 and another with an unset year do not unanimously agree on 2014.
+        let unset_other = parse(&input.replace(",2025,", ",$,")).unwrap();
+        assert_eq!(warning(&unset_other, &[5, 6]), None);
+        // Complex PRODUCT_DEFINITION_CONTEXT stores frame_of_reference in APPLICATION_CONTEXT_ELEMENT.
+        let complex = parse(&input.replace(
+            "#4=PRODUCT_DEFINITION_CONTEXT('',#2,'design');",
+            "#4=(APPLICATION_CONTEXT_ELEMENT('',#2)PRODUCT_DEFINITION_CONTEXT('design'));",
+        ))
+        .unwrap();
+        assert_eq!(warning(&complex, &[5, 6]), None);
         let subtypes = input
             .replace("PRODUCT_DEFINITION_CONTEXT", "DESIGN_CONTEXT")
             .replace(
