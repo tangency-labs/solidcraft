@@ -255,7 +255,7 @@ pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], re
             attempts::run_opt("app.carried_on.concave_overflow_round", || concave_overflow_round(body, *pick, reach, Beside::Read, blend))?.ok_or(e)
         }
         (Err(e), [_, _, ..]) if loop_may_carry(&e) => {
-            attempts::run_opt("app.carried_on.concave_loop_round", || concave_loop_round(body, edges, reach, blend))?.ok_or(e)
+            attempts::run_opt("app.carried_on.concave_loop_round", || concave_loop_round(body, edges, reach, blend, None))?.ok_or(e)
         }
         (plain, _) => plain,
     }
@@ -576,7 +576,12 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 }
                 or_refused(e, || {
                     attempts::run_opt("app.fillet.concave_loop_round", || {
-                        concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn))
+                        let whole = |carried: &Body| crate::blend_smlib::fillet(carried, edges, radius, turn);
+                        let part = |picks: &[Vec3]| match fillet_carrying(body, picks, radius, turn)? {
+                            (b, gone) if gone.is_empty() => Ok(b),
+                            _ => Err(KernelError::Failed("the fillet of a part of the foot takes in whole edges".into())),
+                        };
+                        concave_loop_round(body, edges, radius, whole, Some(&part))
                     })
                 })
                 .map(|b| (b, Vec::new()))
@@ -1098,13 +1103,29 @@ fn loop_may_carry(e: &KernelError) -> bool {
 /// the face ends, carried on square to it. `Ok(None)` where that does not apply or the round
 /// fails on the carried-on body too. Its steps are checked as they are built whatever the
 /// evaluation checks.
-fn concave_loop_round(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_loop(body, picks, reach, blend)).0
+///
+/// A foot as wide as its flat face parts that face into pieces that meet only at points. Then the
+/// foot is rounded part by part with `part`, the round of some of `picks` on `body`, where there is
+/// one ([`solidcore_ops::blend_by_part`], #42380).
+fn concave_loop_round(
+    body: &Body,
+    picks: &[Vec3],
+    reach: f64,
+    blend: impl Fn(&Body) -> Result<Body>,
+    part: Option<&dyn Fn(&[Vec3]) -> Result<Body>>,
+) -> Result<Option<Body>> {
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_loop(body, picks, reach, blend, part)).0
 }
 
 /// [`concave_loop_round`]'s steps: where it applies, the kernel's recipe
 /// ([`solidcore_ops::carry_on_loop`]) on this body's operations.
-fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+fn carried_on_loop(
+    body: &Body,
+    picks: &[Vec3],
+    reach: f64,
+    blend: impl Fn(&Body) -> Result<Body>,
+    part: Option<&dyn Fn(&[Vec3]) -> Result<Body>>,
+) -> Result<Option<Body>> {
     if picks.len() < 2 {
         return Ok(None);
     }
@@ -1119,6 +1140,22 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
     let Ok(Some(plan)) = solidcore_ops::carried_loop_ordered(ops, order, &picked, reach) else { return Ok(None) };
     let rec = Faces::of(body)?;
     let steps = CarryOn { body, faces: Some((&rec, first)), beside: None };
+    let groups = part.and_then(|part| Some((part, solidcore_ops::record_check::edges_by_touching_part(&rec.rec, &plan.faces, &picked)?)));
+    if let Some((part, groups)) = groups {
+        let asked = Traced::asked(body);
+        let round = |group: &[usize]| {
+            let (picks, at): (Vec<Vec3>, Vec<usize>) = picks.iter().zip(&at).filter(|(_, e)| group.contains(e)).map(|(p, &e)| (*p, e)).unzip();
+            asked.blended(&picks, &at, |_| part(&picks))
+        };
+        let made = solidcore_ops::blend_by_part(&steps, &asked, &groups, round);
+        if cancelled() {
+            return Err(crate::watch::cancelled_error("fillet"));
+        }
+        // Deliberate: where the parts can't be joined, the refusal of the whole loop below.
+        if let Ok(Some(b)) = made {
+            return Ok(Some(over_body_alone(b.body, b.from, body, &picked)));
+        }
+    }
     let blend = |carried: &Traced| carried.blended(picks, &at, &blend);
     match solidcore_ops::carry_on_loop(&steps, &Traced::asked(body), &plan, body.size(), blend) {
         Ok(Some(b)) => Ok(Some(over_body_alone(b.body, b.from, body, &picked))),
@@ -4285,7 +4322,7 @@ mod tests {
                 rim.push(Vec3::new(side * (half + r * a.det_cos()), y + r * a.det_sin(), top));
             }
         }
-        let as_foot = concave_loop_round(&body, &rim, 1.5, |b| crate::blend_smlib::fillet(b, &rim, 1.5, FilletTurn::Mitre));
+        let as_foot = concave_loop_round(&body, &rim, 1.5, |b| crate::blend_smlib::fillet(b, &rim, 1.5, FilletTurn::Mitre), None);
         assert!(matches!(as_foot, Ok(None)), "{:?}", as_foot.map(|b| b.is_some()));
         let refused = fillet_removing(&body, &rim, 1.5, FilletTurn::Mitre).map(|_| ());
         assert!(matches!(refused, Err(KernelError::TooLarge(_))), "{refused:?}");

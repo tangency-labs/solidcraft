@@ -956,6 +956,60 @@ pub fn carry_on_loop<O: CarryOnOps>(
     }
 }
 
+/// A round of a closed loop of concave edges round a boss's foot, where the boss is as wide as the
+/// flat face it stands on and parts it into pieces that meet only at the points it touches
+/// (`groups`: the loop's edges by piece, as [`crate::record_check::edges_by_touching_part`] gives
+/// them): `blend` of each group on `body`, each on its own, and the results joined. A round of the
+/// whole loop has no face to roll on where the pieces meet; one group's round ends there square to
+/// its edge, and so does the next one's on the other side, in the same section
+/// (tangency-labs/solidcraft#42380).
+///
+/// `Ok(None)` where a group's round fails or takes material away, and where the joined body is not
+/// one piece with just what the groups' rounds add.
+///
+/// # Errors
+/// The step that failed after the rounds built.
+pub fn blend_by_part<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    groups: &[Vec<usize>],
+    blend: impl Fn(&[usize]) -> Result<O::Body, O::Error>,
+) -> Result<Option<O::Body>, StepFailure<O::Error>> {
+    let what = "measuring the rounds of the foot's parts";
+    let volume = |b: &O::Body| ops.volume(b).map_err(failed(what));
+    let before = volume(body)?;
+    let (mut joined, mut added) = (None::<O::Body>, 0.0);
+    for group in groups {
+        let Ok(part) = blend(group) else {
+            return Ok(None);
+        };
+        let what = "comparing the round of a part of the foot with the body";
+        let lost = ops.boolean(body, &part, CarryOnBool::Cut);
+        if lost.map_err(failed(what))?.is_some() {
+            return Ok(None);
+        }
+        added += volume(&part)? - before;
+        joined = match joined {
+            None => Some(part),
+            Some(b) => {
+                let what = "joining the rounds of the foot's parts";
+                ops.boolean(&b, &part, CarryOnBool::Union)
+                    .map_err(failed(what))?
+            }
+        };
+    }
+    let what = "joining the rounds of the foot's parts";
+    let joined = joined.ok_or_else(nothing(what))?;
+    let joined = ops
+        .closed(joined)
+        .map_err(failed("checking that the result is closed"))?;
+    let one = ops.pieces(&joined).map_err(failed(what))?.len() == 1;
+    // (the volumes are measured to about 1e-9 of the body's)
+    let off = (volume(&joined)? - before - added).abs();
+    let near = off <= 1e-5 * added + 1e-8 * before;
+    Ok((one && added > 0.0 && near).then_some(joined))
+}
+
 /// A concave chamfer whose leg along the walls would stand proud of the outside surface past
 /// the walls' rims, built with the walls carried on (`plan`, as
 /// [`super::fill_past_rim_ordered`] measures it): the groove filled, the box past the outside
