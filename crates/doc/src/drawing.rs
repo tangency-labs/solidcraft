@@ -2002,6 +2002,40 @@ pub(crate) fn with_bodies_renamed(drawing: &Drawing, renames: &[(&str, &str)]) -
     (out != *drawing).then_some(out)
 }
 
+/// `drawing` with the parameters its sheet sketches use renamed by `rename`, which rewrites one
+/// expression, and how many expressions changed. `None` when none does.
+pub(crate) fn with_params_renamed(drawing: &Drawing, old: &str, new: &str, rename: &dyn Fn(&str) -> String) -> Result<Option<(Drawing, usize)>> {
+    let mut changed = Vec::new();
+    for (at, record) in drawing.sketches.iter().enumerate() {
+        if let Some((next, count)) = record.with_params_renamed(old, new, rename)? {
+            changed.push((at, next, count));
+        }
+    }
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let mut out = drawing.clone();
+    let mut n = 0;
+    for (at, next, count) in changed {
+        if let Some(slot) = out.sketches.get_mut(at) {
+            *slot = Arc::new(next);
+            n += count;
+        }
+    }
+    Ok(Some((out, n)))
+}
+
+/// `drawing`, taken from another step of the design's history, with the parameters named as they
+/// are now: `renames` (name to new name), all at once.
+pub fn with_params_as_named(drawing: &Drawing, renames: &std::collections::BTreeMap<String, String>) -> Option<Drawing> {
+    let rename = |e: &str| crate::expr::rename_references(e, &|name| renames.get(name).map(String::as_str));
+    if renames.is_empty() {
+        return None;
+    }
+    // The names were taken by a rename that checked the lengths.
+    with_params_renamed(drawing, "", "", &rename).ok().flatten().map(|(drawing, _)| drawing)
+}
+
 #[cfg(test)]
 #[path = "drawing_tests.rs"]
 mod tests;
