@@ -2445,7 +2445,7 @@ fn a_playing_joint_stands_still_while_its_limits_are_refused() {
     }
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    h.app.session = two_boxes().session;
+    h.app.session = std::mem::take(&mut two_boxes().session);
     h.app.session.selection = vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }];
     h.app.start("joint.as_built");
     form(&mut h).kind = 1;
