@@ -5086,6 +5086,11 @@ pub enum FeatureKind {
         /// (`format/pending/mesh-replace-source.rs`). Off in designs from before it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_mesh: bool,
+        /// Name the faces of a reduced or repaired mesh with a digest of what it was made from too
+        /// (`format/pending/converted-mesh-inputs.rs`). Off in designs from before it, whose names
+        /// have none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        named_by_inputs: bool,
         /// Parts of the mesh that run through each other keep their own faces instead of being
         /// united: the conversion of designs from before format 101, whose features name those
         /// faces (`format/pending/mesh-convert-parts-apart.rs`). Never set on a new conversion.
