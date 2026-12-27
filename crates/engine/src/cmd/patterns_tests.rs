@@ -9920,6 +9920,16 @@ fn a_patterned_stitch_says_where_faces_are_left_at_a_shared_edge() {
     let expected = "Stitch result `A` remains open (boundary edges: 16). 2 edges each lie along an edge that two other faces already share, the first \
                     near (0.000, 0.000, 10.000): an edge joins only two faces, so the faces there are not all joined.";
     assert_eq!(r["warning"], expected, "{r}");
+
+    // One told to divide faces, with a cube among its bodies: no face is divided for the solid, and
+    // the sheets are left as they are without the option, so the same is said of them.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Cube"}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["A", "B", "Cube"], "divide_faces": true, "name": "Stitch2"}));
+    let r = run(&mut s, "solid.pattern.circular", json!({"features": ["Stitch2"], "axis": "Z", "count": 4}));
+    let said = r["warning"].as_str().unwrap_or_default();
+    assert!(said.contains("No face was divided: one of the bodies is a solid") && said.ends_with(expected), "{r}");
 }
 
 /// `mirror-named-stitch-0.64.0.sc` was saved by SolidCraft 0.64.0, built from its tag, from
