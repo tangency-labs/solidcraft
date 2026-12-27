@@ -1326,22 +1326,22 @@ fn an_aligns_move_is_known_only_when_every_placement_makes_it() {
     }
 }
 
-/// A grounded Base (20 x 20 x 10), an Arm (30 x 30 x 10) joined rigidly to its top by a face of the
+/// A grounded Base (20 x 20 x 10), an Arm (30 x 24 x 10) joined rigidly to its top by a face of the
 /// Arm's body, and a peg in the root. The Arm is active. Gives where the Arm's body is.
 fn jointed_arm_and_peg() -> (Harness, Aabb3) {
     let mut h = Harness::new();
-    let mut part = |name: &str, grounded: bool, size: f64, x: f64| {
+    let mut part = |name: &str, grounded: bool, [length, width]: [f64; 2], x: f64| {
         let comp = h.app.run("component.create", json!({"name": name, "grounded": grounded})).unwrap()["component"].as_u64().unwrap();
         h.app
-            .run("solid.box", json!({"length": size, "width": size, "height": 10, "corner": [x, 0, 0], "body_name": format!("{name} block")}))
+            .run("solid.box", json!({"length": length, "width": width, "height": 10, "corner": [x, 0, 0], "body_name": format!("{name} block")}))
             .unwrap();
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         (comp, h.app.session.doc.occurrence_of(comp).unwrap().id)
     };
-    let (_, base) = part("Base", true, 20.0, 0.0);
-    let (arm, arm_occurrence) = part("Arm", false, 30.0, 40.0);
+    let (_, base) = part("Base", true, [20.0, 20.0], 0.0);
+    let (arm, arm_occurrence) = part("Arm", false, [30.0, 24.0], 40.0);
     h.app.run("solid.box", json!({"length": 8, "width": 8, "height": 6, "corner": [100, 0, 0], "body_name": "Peg"})).unwrap();
-    let (a, b) = (json!({"occurrence": base, "face": [10, 10, 10]}), json!({"occurrence": arm_occurrence, "face": [55, 15, 0]}));
+    let (a, b) = (json!({"occurrence": base, "face": [10, 10, 10]}), json!({"occurrence": arm_occurrence, "face": [55, 12, 0]}));
     h.app.run("joint.create", json!({"type": "rigid", "flip": true, "a": a, "b": b})).unwrap();
     h.app.run("component.activate", json!({"component": arm})).unwrap();
     h.app.cam.distance = 200.0;
@@ -1367,8 +1367,8 @@ fn an_aligns_move_ends_where_a_joint_leaves_the_part() {
     assert!((lands[0] - shown.min).length() < 1e-3 && (lands[1] - shown.max).length() < 1e-3, "{lands:?} is not {shown:?}");
 }
 
-/// The From face of a part that a joint puts back is lit on the part, not where the align alone
-/// would have taken it.
+/// The From face of a part that a joint puts back is lit on the part as previewed, not where the
+/// align alone would have taken it. This joint puts the Arm back in its place but leaves it turned.
 #[test]
 fn a_jointed_parts_face_stays_lit_on_the_part() {
     let (mut h, arm) = jointed_arm_and_peg();
@@ -1380,9 +1380,18 @@ fn a_jointed_parts_face_stays_lit_on_the_part() {
     settle_align(&mut h);
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].0, "solid.align");
+    // Where the corners of the picked side are on the previewed part.
+    let p = h.app.session.preview_visible_world(&commands).unwrap();
+    let (before, after) = (p.before.body("Arm block").unwrap().mesh(), p.after.body("Arm block").unwrap().mesh());
+    assert_eq!(before.triangles, after.triangles, "the same mesh, moved");
+    let side = |at: &&Vec3| (at.x - arm.max.x).abs() < 1e-6;
+    let want: Vec<Vec3> = before.positions.iter().zip(&after.positions).filter(|(was, _)| side(was)).map(|(_, now)| *now).collect();
+    assert!(!want.is_empty() && want.iter().any(|at| !side(&at)), "the joint leaves it turned: {want:?}");
     let lit = lit_corners(&h);
     let (from, to): (Vec<&Vec3>, Vec<&Vec3>) = lit.iter().partition(|p| p.x < 90.0);
-    assert!(!from.is_empty() && from.iter().all(|p| (p.x - arm.max.x).abs() < 1e-3), "the Arm's side, where the joint keeps it: {from:?}");
+    let near = |a: &Vec3, b: &Vec3| (*a - *b).length() < 1e-3;
+    assert!(!from.is_empty() && from.iter().all(|p| want.iter().any(|w| near(p, w))), "{from:?} is not on {want:?}");
+    assert!(want.iter().all(|w| from.iter().any(|p| near(p, w))), "all of {want:?}, not only {from:?}");
     assert!(!to.is_empty() && to.iter().all(|p| (p.y - 8.0).abs() < 1e-3), "the peg's side only: {to:?}");
 }
 
