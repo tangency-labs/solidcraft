@@ -1844,15 +1844,33 @@ pub fn point_inside_face(
     point: Point3,
     tolerance: f64,
 ) -> Result<bool> {
+    point_inside_face_edit(k, b.into(), f, point, tolerance)
+}
+
+/// [`point_inside_face`] on a B-rep lent as a [`BrepEdit`] (not upstream): it is written only where
+/// the classification makes a lazy edit ([`point_3d_classify_edit`]).
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_edit`].
+pub fn point_inside_face_edit(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<bool> {
     let mut pc = PointClassification::new(zone_tol3d(k, tolerance));
     let opts = Point3dClassifyOptions::default();
-    let Some(uv) = point_3d_classify_at(k, b, f, point, tolerance, true, &mut pc, opts)? else {
+    let Some(uv) =
+        point_3d_classify_edit(k, b.reborrow(), f, point, tolerance, true, &mut pc, opts)?
+    else {
         return Ok(false);
     };
     if pc.point_class() != PointClassType::Face {
         return Ok(false);
     }
-    let surface = fp2::surface(b, f)?
+    let surface = fp2::surface(&b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
     let Some(nearest) = ignored(surface.evaluate_point(k, uv))? else {
         return Ok(false);
