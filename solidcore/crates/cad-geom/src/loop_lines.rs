@@ -178,6 +178,13 @@ pub fn foot(p: Vec2, line: [Vec2; 2]) -> Option<Vec2> {
     Some(line[0] + along * (p - line[0]).dot(along))
 }
 
+/// `p` moved square to the line through `line[0]` and `line[1]`, as far and to the side that `by`
+/// stands off that line. `None` when the line has no length.
+#[must_use]
+pub fn stood_off_as(p: Vec2, by: Vec2, line: [Vec2; 2]) -> Option<Vec2> {
+    Some(p + (by - foot(by, line)?))
+}
+
 /// Where parallel lines `a` and `b` face each other: a point on `a`, in the middle of the stretch of
 /// `a` that `b` overlaps (`b`'s ends taken square onto `a`), else `a`'s end nearer that of `b`'s; and
 /// its foot on `b`'s line. `None` unless both have length and they are [`parallel`].
@@ -442,6 +449,15 @@ mod tests {
             same_way(Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0))
                 && !same_way(Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0))
         );
+    }
+
+    /// The point (7, -2) takes the 4 up that (3, 4) stands off the x axis, and nothing along it.
+    #[test]
+    fn a_point_stands_off_a_line_as_another_does() {
+        let x_axis = [Vec2::ZERO, Vec2::new(10.0, 0.0)];
+        let (p, by) = (Vec2::new(7.0, -2.0), Vec2::new(3.0, 4.0));
+        assert_eq!(stood_off_as(p, by, x_axis), Some(Vec2::new(7.0, 2.0)));
+        assert_eq!(stood_off_as(p, by, [Vec2::ZERO, Vec2::ZERO]), None);
     }
 
     /// Two lines 20 apart overlapping from x 30 to 60 face each other at x 45; apart along their
