@@ -1877,6 +1877,15 @@ pub use solidcore::sweep::loft_sections::{
     SectionPoint as LoftSectionPoint, ShownConnector as LoftShownConnector,
 };
 
+/// The place of the longest of the pieces of a loft section, which is cut in half where another
+/// section has more: the last of equal ones, `by_rounding` as [`loft_runs`]. `None` for no pieces.
+pub fn longest_loft_piece(
+    lengths: impl Iterator<Item = f64> + Clone,
+    by_rounding: bool,
+) -> Option<usize> {
+    solidcore::sweep::loft_sections::runs::longest(lengths, by_rounding)
+}
+
 /// Loft sections matched by [`match_loft_section_runs`], and the connectors the match shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoftMatch {
@@ -2092,7 +2101,8 @@ fn matched_answer(
 /// drawn pieces with fewer than another has its longest piece halved until the counts match and
 /// joined runs are left to [`loft_runs`]. The matched sections' pieces need not be as many on
 /// every section, their runs are; a shown connector's `vertex` is its run joint (0 the starts,
-/// the number of runs the ends), and the starts and the ends are shown too.
+/// the number of runs the ends), and the starts and the ends are shown too. `by_rounding` as
+/// [`loft_runs`].
 ///
 /// # Errors
 /// [`Error::Argument`] for a section refused (no pieces, a point not finite, axes not a frame).
@@ -2101,6 +2111,7 @@ pub fn match_open_loft_sections(
     joins: &[Vec<bool>],
     connectors: &[Vec<LoftSectionPoint>],
     max_segments: usize,
+    by_rounding: bool,
 ) -> Result<LoftMatched> {
     matched_answer(
         solidcore::sweep::loft_sections::open::match_open_loft_sections(
@@ -2108,6 +2119,7 @@ pub fn match_open_loft_sections(
             joins,
             connectors,
             max_segments,
+            by_rounding,
         ),
     )
 }
@@ -2137,7 +2149,7 @@ pub enum LoftSpaceMatched {
 /// one before it does, cut at the connectors (one point a section: a piece and the fraction of
 /// its own parameter, as [`space_loft_section_point`] gives it), and given the same number of
 /// runs in every strip between them. Each matched piece is exactly part of the given piece it
-/// comes from.
+/// comes from. `by_rounding` as [`loft_runs`].
 ///
 /// # Errors
 /// [`Error::Argument`] for a section refused (no sections, no pieces, a piece that does not
@@ -2147,9 +2159,16 @@ pub fn match_open_space_loft_sections(
     joins: &[Vec<bool>],
     connectors: &[Vec<LoftSectionPoint>],
     max_segments: usize,
+    by_rounding: bool,
 ) -> Result<LoftSpaceMatched> {
     use solidcore::sweep::loft_sections as kl;
-    match kl::open::match_open_space_loft_sections(sections, joins, connectors, max_segments) {
+    match kl::open::match_open_space_loft_sections(
+        sections,
+        joins,
+        connectors,
+        max_segments,
+        by_rounding,
+    ) {
         Ok(m) => Ok(LoftSpaceMatched::Matched(m)),
         Err(e) if kl::too_large(&e) => Ok(LoftSpaceMatched::TooLarge),
         Err(e) => match LoftPointRefusal::of(&e) {
@@ -2173,6 +2192,7 @@ pub fn space_loft_paired_points(
     section: usize,
     point: LoftSectionPoint,
     max_segments: usize,
+    by_rounding: bool,
 ) -> Result<Option<Vec<LoftSectionPoint>>> {
     solidcore::sweep::loft_sections::open::space_paired_points(
         sections,
@@ -2181,6 +2201,7 @@ pub fn space_loft_paired_points(
         section,
         point,
         max_segments,
+        by_rounding,
     )
     .map_err(argument_or_status)
 }
@@ -2325,6 +2346,7 @@ pub fn profile_curve_fraction(
 /// # Errors
 /// [`Error::Argument`] for a section refused or a fraction not in [0, 1]; the kernel's status
 /// for connectors it refuses ([`match_loft_section_runs`] names them).
+#[allow(clippy::too_many_arguments)] // one flag more than the match takes
 pub fn loft_paired_points(
     sections: &[LoftSection],
     joins: &[Vec<bool>],
@@ -2333,6 +2355,7 @@ pub fn loft_paired_points(
     section: usize,
     point: LoftSectionPoint,
     max_segments: usize,
+    by_rounding: bool,
 ) -> Result<Option<Vec<LoftSectionPoint>>> {
     solidcore::sweep::loft_sections::points::paired_points(
         &kernel_sections(sections),
@@ -2342,6 +2365,7 @@ pub fn loft_paired_points(
         section,
         point,
         max_segments,
+        by_rounding,
     )
     .map_err(|e| match e {
         SolidError::InvalidInput { .. } => Error::Argument,
@@ -2406,6 +2430,10 @@ pub use solidcore::sweep::loft_sections::runs::{
 /// tangent across the sections too: each run either side reparametrised exactly, at twice its
 /// degree, to one speed ratio (a joint that cannot be stays as it is).
 ///
+/// With `by_rounding`, what only a rounding tells apart is taken as it falls, as every loft was
+/// before tangency-labs/solidcraft#38790: which of two equally long runs is cut, and whether a run
+/// without weights has some afterwards. Without it, a connector moved by a hair changes neither.
+///
 /// # Errors
 /// [`Error::Argument`] for an empty section, a curve that is not a valid clamped NURBS curve, a
 /// run's joint with no speed on one side, or closed sections with different numbers of runs.
@@ -2413,8 +2441,9 @@ pub fn loft_runs(
     sections: &[LoftRunSection],
     closed: bool,
     tangent_joints: bool,
+    by_rounding: bool,
 ) -> Result<Vec<Vec<LoftRun>>> {
-    solidcore::sweep::loft_sections::runs::loft_runs(sections, closed, tangent_joints)
+    solidcore::sweep::loft_sections::runs::loft_runs(sections, closed, tangent_joints, by_rounding)
         .map_err(argument_or_status)
 }
 
@@ -5591,6 +5620,83 @@ mod tests {
                 .expect("the sides stay apart");
             let got = body.volume(1.0e-3).expect("volume");
             assert!((got - 92_969.0).abs() < 30.0, "{degrees}: {got}");
+        }
+    }
+
+    /// `section`, of lines, with every coordinate typed to the nearest `1 / scale`.
+    fn typed(mut section: Vec<Curve>, scale: f64) -> Vec<Curve> {
+        for curve in &mut section {
+            if let Curve::Line { start, end } = curve {
+                for c in start.iter_mut().chain(end) {
+                    *c = (*c * scale).round() / scale;
+                }
+            }
+        }
+        section
+    }
+
+    /// The groove of the test above turned 17 and 33 degrees, its corners typed as rounded numbers.
+    /// Its floor then turns a little from section to section (0.5 wide and typed to 0.01, by up to
+    /// 0.014 / 0.5, over a degree), and its sides cross as before, by 0.69, far more than any
+    /// rounding here.
+    ///
+    /// The open one, 10, 5 and 5 wide, still builds. With the middle section at parameter 1/2 its
+    /// width has the mean (10 + 4 * 5 + 5) / 6 = 35/6, and the groove, 10 wider at its mouth and 15
+    /// deep, the mean section 15 (35/6 + 5) = 162.5, so V = 60 (60 * 30 - 162.5) = 98250. The
+    /// middle section really lies at the mean share of the corners' ways, 30.104 of 60.104 for the
+    /// at most half of them that move 2.5 aside and 30 of 60 for the rest: at most 0.0005 off 1/2,
+    /// which moves V by less than 1. A corner typed to 10^-n moves by at most 0.71 * 10^-n, and the
+    /// curve through the sections carries at most 5/4 of that; along an outline of less than 210
+    /// that is less than 60 * 210 * 0.71 * 5/4 * 10^-n, or 11200 * 10^-n.
+    #[test]
+    fn a_turned_groove_with_corners_typed_to_a_few_decimals_is_judged_alike() {
+        let groove = |width: f64, degrees: f64, scale: f64| -> Vec<Vec<Curve>> {
+            [(0.0, 10.0), (30.0, width), (60.0, width)]
+                .into_iter()
+                .map(|(x, w)| typed(turned(grooved(x, w, 15.0, 0.0), degrees), scale))
+                .collect()
+        };
+        for degrees in [17.0, 33.0] {
+            for scale in [1.0e2, 1.0e3, 1.0e4, 1.0e6, 1.0e8] {
+                let message = loft(&groove(0.5, degrees, scale), 2, true)
+                    .expect_err("the groove's sides cross")
+                    .to_string();
+                assert!(
+                    message.contains("walls cross"),
+                    "{degrees} {scale}: {message}"
+                );
+                let body = loft(&groove(5.0, degrees, scale), 2, true).expect("an open groove");
+                let got = body.volume(1.0e-3).expect("volume");
+                let within = 1.0 + 11_200.0 / scale;
+                assert!((got - 98_250.0).abs() < within, "{degrees} {scale}: {got}");
+            }
+        }
+    }
+
+    /// The step whose edge turns round with its walls leaving to opposite sides never crosses,
+    /// typed to a few decimals either: 6104 mm³ as in its own test, within the rounding of its
+    /// corners (an outline of 40, as reckoned above: 60 * 40 * 0.71 * 5/4 * 10^-n).
+    #[test]
+    fn a_turned_step_with_corners_typed_to_a_few_decimals_builds() {
+        for scale in [1.0e2, 1.0e3, 1.0e4, 1.0e6] {
+            let sections: Vec<Vec<Curve>> = [(0.0, 8.0, 5.0), (30.0, 12.0, 7.0), (60.0, 8.0, 5.0)]
+                .into_iter()
+                .map(|(x, w, h)| {
+                    let corners = [
+                        [0.0, 0.0],
+                        [10.0, 0.0],
+                        [10.0, h],
+                        [w, h],
+                        [w, 10.0],
+                        [0.0, 10.0],
+                    ];
+                    typed(turned(outline(x, &corners), 17.0), scale)
+                })
+                .collect();
+            let body = loft(&sections, 2, true).expect("a step never crosses itself");
+            let got = body.volume(1.0e-3).expect("volume");
+            let within = 0.01 + 2_130.0 / scale;
+            assert!((got - 6104.0).abs() < within, "{scale}: {got}");
         }
     }
 

@@ -133,7 +133,7 @@
 //! edge. They do not: an edge 1.5e-5 inside the wall is related to the line on the wall beside
 //! it, and the face rises from there to the wall, so by its angle it lies outside a body that it
 //! lies inside. The union kept both faces, four met at that edge, and it was refused. The pair
-//! is one patch within the tolerance, so it is taken as coincident, and both faces are decided
+//! is one patch within the tolerance, so it can be taken as coincident, and both faces decided
 //! together: a union and an intersection drop both, a difference keeps the first body's. The
 //! proof is that of a strip: every edge of either face is a line, so each face lies within the
 //! hull of its corners, all of which lie within the tolerance of the other plane.
@@ -142,6 +142,11 @@
 //! the side of another wall it shares a corner with, 1.1e-5 off it at its other corner. There the
 //! strip rule above, read for one face, and the sector, read for the other, could disagree
 //! (walls of two heights). A union and an intersection keep one copy, a difference none.
+//!
+//! Two planes that cross inside such a pair can also be resolved by the angles at the edges, with
+//! the strip or wedge between them kept, up to the tolerance thick (#32349). So this reading is only
+//! for an operation done again after the first answer did not stand
+//! ([`crate::kernel::ContactReadings::one_patch`]).
 //!
 //! | Rust | What |
 //! |------|------|
@@ -653,39 +658,49 @@ fn bounds_material(b: &Brep, f: FaceId) -> Result<bool> {
     Ok((b.region(up)?.is_void() == 0) != (b.region(down)?.is_void() == 0))
 }
 
-/// Whether every edge of `edges` is a line whose ends lie within `reach` of the plane through
-/// `at` with the unit normal `normal`.
+/// Where every edge of `edges` is a line whose ends lie within `reach` of the plane through `at`
+/// with the unit normal `normal`: whether an end lies off that plane by more than rounding. `None`
+/// for any other edges.
 ///
 /// # Errors
 ///
 /// Those of the queries of the edges and vertices.
-fn lines_along(b: &Brep, edges: &[EdgeId], at: Point3, normal: Vec3, reach: f64) -> Result<bool> {
+fn lines_along(
+    b: &Brep,
+    edges: &[EdgeId],
+    at: Point3,
+    normal: Vec3,
+    reach: f64,
+) -> Result<Option<bool>> {
+    let mut apart = false;
     for &e in edges {
         let line = matches!(
             b.edge(e)?.curve.as_ref().map(Curve::kind),
             Some(CurveKind::Line(_))
         );
         let (true, (Some(s), Some(z))) = (line, edge::start_end_vertices(b, e)?) else {
-            return Ok(false);
+            return Ok(None);
         };
         for v in [s, z] {
             let p = b.vertex(v)?.point;
             let size = p.max_dimension().max(at.max_dimension());
-            if !within_contact_tol((p - at).dot(normal).abs(), reach, size) {
-                return Ok(false);
+            let off = (p - at).dot(normal).abs();
+            if !within_contact_tol(off, reach, size) {
+                return Ok(None);
             }
+            apart |= !within_contact_tol(off, 0.0, size);
         }
     }
-    Ok(true)
+    Ok(Some(apart))
 }
 
 /// The face of `opposite`, one at its edge `mate`, that the plane face `f` of `source` touches
 /// along a strip (the module's "Two plane faces touching along a strip"), and whether the two
 /// bound their bodies on the same side: every edge of either face is related to an edge of the
 /// other, and both lie within the intersection tolerance of each other's plane. Two that face
-/// each other and that the coincidence rule reads as one surface are left to the sector. `None`
-/// where there is none. `mated` gives the edge of `opposite` that an edge of `source` is related
-/// to.
+/// each other and that the coincidence rule reads as one surface are left to the sector, and so are
+/// two on the same side that lie in one plane. `None` where there is none. `mated` gives the edge of
+/// `opposite` that an edge of `source` is related to.
 ///
 /// # Errors
 ///
@@ -713,16 +728,25 @@ pub(crate) fn touching_strip(
             continue;
         }
         let theirs = face4::edges(opposite, g, None, false, None)?;
-        if theirs.len() == edges.len()
-            && edges
+        if theirs.len() != edges.len()
+            || !edges
                 .iter()
                 .all(|&e| mated(e).is_some_and(|m| theirs.contains(&m)))
-            && lines_along(source, &edges, at, normal, reach)?
-            && lines_along(opposite, &theirs, origin, own, reach)?
-            && bounds_material(source, f)?
-            && bounds_material(opposite, g)?
-            && (same_side || faces_on_other_surfaces(k, source, f, opposite, g)?)
         {
+            continue;
+        }
+        let (Some(apart), Some(theirs_apart)) = (
+            lines_along(source, &edges, at, normal, reach)?,
+            lines_along(opposite, &theirs, origin, own, reach)?,
+        ) else {
+            continue;
+        };
+        let in_doubt = if same_side {
+            apart || theirs_apart
+        } else {
+            faces_on_other_surfaces(k, source, f, opposite, g)?
+        };
+        if in_doubt && bounds_material(source, f)? && bounds_material(opposite, g)? {
             return Ok(Some((g, same_side)));
         }
     }

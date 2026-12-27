@@ -2110,6 +2110,17 @@ pub fn body_distance(_a: &DistanceShape, _b: &DistanceShape, _limit: f64) -> Res
     refused("the distance between bodies")
 }
 
+/// Stub of the bounded gap query between placed B-rep bodies.
+pub fn solid_gap_at(
+    _a: (&Body, &[[f64; 4]; 4]),
+    _b: (&Body, &[[f64; 4]; 4]),
+    _precision: f64,
+    _cutoff: f64,
+    _remaining: &mut usize,
+) -> Result<solidcraft_kernel_api::body_values::BodyGap> {
+    refused("the gap between solids")
+}
+
 /// [`body_distance`] once its mesh query has found `m` (`DistanceShape::mesh_closest`).
 ///
 /// # Errors
@@ -2426,6 +2437,14 @@ pub fn plane_section_regions(_body: &Body, _plane: &Plane, _tolerance: f64) -> R
     refused("plane section")
 }
 
+/// The regions where `plane` cuts `body`, kept to what every one of `half_spaces` keeps.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn plane_section_regions_within(_body: &Body, _plane: &Plane, _half_spaces: &[(Vec3, Vec3)], _tolerance: f64) -> Result<Vec<Region2>> {
+    refused("plane section")
+}
+
 /// The regions where `plane` cuts `body`, measured.
 ///
 /// # Errors
@@ -2602,6 +2621,20 @@ impl Body {
     /// # Errors
     /// None in the stub build.
     pub fn with_rounds_of(self, _before: &Body, _edges: Vec<(usize, f64)>, _turn: crate::FilletTurn) -> Result<Body> {
+        Ok(self)
+    }
+
+    /// The body a move carried this one's rounds from: none known, in the stub build.
+    #[must_use]
+    pub fn rounds_moved_from(&self) -> Option<(&Body, [[f64; 4]; 4])> {
+        None
+    }
+
+    /// The same body: the stub knows no rounds to carry with a move.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_rounds_moved_from(self, _from: &Body, _matrix: [[f64; 4]; 4]) -> Result<Body> {
         Ok(self)
     }
 
