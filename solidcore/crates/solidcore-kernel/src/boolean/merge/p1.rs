@@ -278,7 +278,9 @@ pub fn finish_face_coincidence(
 /// only when their surfaces are. Plane, cone (a cylinder is a cone of semi-angle 0),
 /// sphere and torus pairs are decided from their definitions within the larger face
 /// tolerance ([`crate::surface::surface::p2::Surface::same_analytic_surface`]), two planes and every other kind keep
-/// the sector's answer.
+/// the sector's answer. A plane and a cylinder that stay together only along a strip keep it too,
+/// unless the operation is done again with such pairs apart
+/// ([`crate::kernel::ContactReadings::along_all_over`], tangency-labs/solidcraft#41541).
 ///
 /// # Errors
 ///
@@ -301,6 +303,16 @@ pub fn faces_coincide(
     // The larger face tolerance, and the two faces together: where the surfaces must agree.
     let (tol, region) =
         crate::query::face::p1::surface_comparison_extent(k, brep, face, other, other_face)?;
+    // A flat side a hair inside a bore stays by its wall along a strip only.
+    let along = crate::boolean::wall_strips::plane_lies_along_wall(
+        k,
+        (brep, face),
+        (other, other_face),
+        tol,
+    )?;
+    if along == Some(false) {
+        return Ok(k.contact_readings().coincides_in_part());
+    }
     // Two quadrics of one kind part where the sector cannot see: decided from their
     // definitions. The sector decides the rest: two planes (their gap is what its step-off
     // measures), two different kinds (tangent, they can stay within the tolerance over a
