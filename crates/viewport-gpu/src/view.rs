@@ -5927,11 +5927,6 @@ impl Renderer {
         match &cb.moving {
             Some(mv) => {
                 res.pic.moving.sort_glass(queue, local_direction(&mv.transform, cb.back));
-                queue.write_buffer(
-                    &res.moving_uniform,
-                    0,
-                    &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform, res.screen_scale(cb)),
-                );
                 res.pic.moving_on = true;
             }
             // The drag is over: its buffers go.
@@ -5978,6 +5973,15 @@ impl Renderer {
         // supersampling gain too small, or the device's refusal) is known only once it is asked
         // for. A frame drawn straight into the window's pass leaves nothing out.
         let own = res.own_frame(device, encoder, cb, see_through);
+        // Written once the frame's size is known: a refused one is asked for again smaller.
+        let scale = screen_scale(cb.size_px, own);
+        if let Some(mv) = &cb.moving {
+            queue.write_buffer(
+                &res.moving_uniform,
+                0,
+                &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform, scale),
+            );
+        }
         // While the view moves, the placements the last frame drawn hid are left out: only with
         // the pyramid that frame built (`frames` counts the frames drawn so far), for the picture
         // it was built from, and by a frame drawn into a frame of its own.
@@ -6031,16 +6035,7 @@ impl Renderer {
         queue.write_buffer(
             &res.uniform,
             0,
-            &uniform_bytes_placing(
-                cb,
-                cb.size_px[0],
-                cb.size_px[1],
-                res.linear_out,
-                res.target.reversed_depth(),
-                res.slope_gain,
-                IDENTITY,
-                res.screen_scale(cb),
-            ),
+            &uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain, IDENTITY, scale),
         );
         if let Some(a) = &cb.access
             && a.version != res.access_version
@@ -7049,16 +7044,6 @@ impl Renderer {
     /// [`Renderer::own_frame`] and [`Renderer::draw_own_frame`] in one go: `false` when the frame
     /// cannot be drawn into one of its own (too small a gain, a zero-sized viewport, a refusal),
     /// and is drawn as usual.
-    /// Viewport pixels per pixel of the frame `cb` is drawn at: below 1 where it is drawn
-    /// larger ([`Renderer::own_frame`]), above 1 where smaller.
-    fn screen_scale(&self, cb: &Frame) -> f32 {
-        if cb.ssaa == 1.0 {
-            return 1.0;
-        }
-        supersampled_within(cb.size_px, cb.ssaa, self.max_texture, self.target.samples, self.frame_budget)
-            .map_or(1.0, |[w, _]| cb.size_px[0] / w.max(1) as f32)
-    }
-
     fn supersample(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, cb: &Frame, see_through: bool) -> bool {
         let Some(size) = self.own_frame(device, encoder, cb, see_through) else { return false };
         self.draw_own_frame(encoder, cb, size, see_through);
@@ -7187,6 +7172,16 @@ pub fn clip_hatches(hatch: &[usize]) -> [usize; MAX_SECTION_PLANES] {
         *slot = *h;
     }
     out
+}
+
+/// Viewport pixels per drawn pixel, for a viewport of `size` drawn into a frame of its own of `own`
+/// pixels ([`Renderer::own_frame`]): below 1 where that is larger, above 1 where it is smaller, and
+/// 1 where there is none and it is drawn straight into the window's pass.
+fn screen_scale(size: [f32; 2], own: Option<[u32; 2]>) -> f32 {
+    match own {
+        Some([w, _]) if w >= 1 && w != size[0].round() as u32 => size[0] / w as f32,
+        _ => 1.0,
+    }
 }
 
 /// Uniform bytes for a frame.
@@ -7450,6 +7445,16 @@ mod tests {
         assert_eq!(renderer.pic_slot, 0);
         assert!(renderer.pic.model.key.is_none() && renderer.pic.ss_key.is_none() && renderer.parked.is_empty());
         assert_eq!(renderer.product.key, Some(90));
+    }
+
+    #[test]
+    fn screen_scale_follows_the_frame_that_was_made() {
+        assert_eq!(screen_scale([64.0, 64.0], Some([128, 128])), 0.5);
+        // A refused frame asked for again at a smaller size.
+        assert_eq!(screen_scale([64.0, 64.0], Some([96, 96])), 64.0 / 96.0);
+        // No frame of its own: drawn straight into the window's pass.
+        assert_eq!(screen_scale([64.0, 64.0], None), 1.0);
+        assert_eq!(screen_scale([64.4, 64.0], Some([64, 64])), 1.0);
     }
 
     /// The device refuses a block's index buffer (past its buffer size limit, standing in for a
