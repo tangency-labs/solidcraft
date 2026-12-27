@@ -791,7 +791,7 @@ fn restore_exact(
     }
     // A closed curve that is the loop from end to end stays the one piece it was drawn as.
     let part_of_one = matches!(&runs[..], [Run::Exact { t0, t1, .. }] if *t0 > 0.0 || *t1 < 1.0);
-    let whole_loop = |segs: Vec<Seg2>| if part_of_one { halved_where_narrow(segs) } else { segs };
+    let whole_loop = |segs: Vec<Seg2>| if part_of_one { cut_where_narrow(segs) } else { segs };
     let Some((by_chords, at)) = corners else {
         return (whole_loop(runs.into_iter().flat_map(|r| r.into_segs(false)).collect()), Vec::new());
     };
@@ -987,14 +987,21 @@ impl Run {
 }
 
 /// How narrow a loop made of one piece of a curve may be where it meets itself before it goes on as
-/// two pieces: 10.1° (radians). One closed wall over it turns back there by the rest of a half
+/// several pieces: 10.1° (radians). One closed wall over it turns back there by the rest of a half
 /// turn, and SMLib's check refuses a wall that turns back by more than 170°
 /// (`Bad NonMonotonic CPts`), extruded, revolved or lofted.
 const NARROW_CLOSE: f64 = 0.176_278_254_451_427_1;
 
-/// `segs`, the loop a part of a curve makes from its crossing back to it, in two halves where it
-/// meets itself more narrowly than [`NARROW_CLOSE`]: the same curve, for two walls.
-fn halved_where_narrow(segs: Vec<Seg2>) -> Vec<Seg2> {
+/// Where on it a narrow loop is cut ([`cut_where_narrow`]). Not half-way: two walls from the crossing
+/// to the loop's far end run side by side, in a thin loop so close together that the kernel makes a
+/// body its own check refuses (`Bad Gap`, #42200). The kernel joins the pieces of one
+/// curve again and breaks such a run at the piece in its middle (`broken_at_seams`), so the first
+/// cut is the one between the two walls.
+const NARROW_CUTS: [f64; 2] = [0.4, 0.7];
+
+/// `segs`, the loop a part of a curve makes from its crossing back to it, cut at [`NARROW_CUTS`]
+/// where it meets itself more narrowly than [`NARROW_CLOSE`]: the same curve, for two walls.
+fn cut_where_narrow(segs: Vec<Seg2>) -> Vec<Seg2> {
     let [seg] = segs[..] else { return segs };
     if matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. }) || seg.start().dist(seg.end()) > MERGE_TOL {
         return segs;
@@ -1003,8 +1010,8 @@ fn halved_where_narrow(segs: Vec<Seg2>) -> Vec<Seg2> {
     if between.min(TAU - between) > NARROW_CLOSE {
         return segs;
     }
-    let (first, second) = seg.split_at(0.5);
-    vec![first, second]
+    let [first, second] = NARROW_CUTS;
+    vec![seg.part(0.0, first), seg.part(first, second), seg.part(second, 1.0)]
 }
 
 /// The part of `seg` between parameters `t0` and `t1`.
@@ -5300,13 +5307,13 @@ mod tests {
         }
     }
 
-    /// A loop that meets itself more narrowly than 10.1° is two pieces of the curve, and one just
+    /// A loop that meets itself more narrowly than 10.1° is three pieces of the curve, and one just
     /// wider is one: over one closed piece, SMLib's check refuses the wall. The curves are
     /// x = 40 (t^3 - t) and y = k (1/4 - t^2) with t from -1.1 to 1.1, which cross themselves at
     /// t = 1 and -1 at the angle 2 atan(40 / k). The loop has an area of 8/15 of 40 k.
     #[test]
-    fn a_loop_that_closes_narrowly_is_two_pieces() {
-        for (degrees, pieces) in [(1.5_f64, 2), (5.0, 2), (9.4, 2), (10.0, 2), (10.2, 1), (15.0, 1), (60.0, 1)] {
+    fn a_loop_that_closes_narrowly_is_three_pieces() {
+        for (degrees, pieces) in [(1.5_f64, 3), (5.0, 3), (9.4, 3), (10.0, 3), (10.2, 1), (15.0, 1), (60.0, 1)] {
             let k = 40.0 / (degrees * 0.5).to_radians().det_tan();
             // Bézier points of the cubic from t = -1.1 to 1.1: x is odd and y even about t = 0.
             let (end, edge) = (40.0 * (1.331 - 1.1), k * (0.25 - 1.21));
