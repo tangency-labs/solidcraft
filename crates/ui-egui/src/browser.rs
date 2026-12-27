@@ -467,8 +467,9 @@ pub struct TreeState {
     pub picked_components: Vec<u64>,
     /// The last folder label clicked, for V; independent of the geometry selection.
     picked_folder: Option<FolderPick>,
-    /// The saved view whose row was clicked last, for F2; it lasts as a folder pick does.
-    picked_view: Option<String>,
+    /// The saved view, named selection or saved section whose row was clicked last, for F2; it
+    /// lasts as a folder pick does.
+    picked_named: Option<crate::context_menu::RenameWhat>,
     /// Canvases picked in the tree.
     pub picked_canvases: Vec<ObjectId>,
     /// Joints picked in the tree (a hidden one shows highlighted while it is picked).
@@ -675,7 +676,7 @@ impl TreeState {
 
     pub(crate) fn clear_folder_pick(&mut self) {
         self.picked_folder = None;
-        self.picked_view = None;
+        self.picked_named = None;
     }
 
     /// Open a row. A placement's row is noted open in `expanded` as well, because it starts
@@ -699,6 +700,11 @@ impl TreeState {
 
     fn remember(&mut self, key: &str) {
         self.content.current_mut().remember(key);
+        self.name_row(key);
+    }
+
+    /// Note a row's key by its identity in the panel, for a Shift range that names it.
+    pub(crate) fn name_row(&mut self, key: &str) {
         self.node_keys.entry(node_id(key)).or_insert_with(|| key.to_owned());
     }
 }
@@ -1276,18 +1282,26 @@ pub(crate) fn picked_group(app: &SolveApp) -> Option<ObjectId> {
     find_group(app, ObjectId::numbered(id)).map(|g| g.id)
 }
 
-/// The saved view whose row was clicked last, while that pick holds and the view exists: F2
-/// renames it.
-pub(crate) fn picked_view(app: &SolveApp) -> Option<String> {
-    let name = app.tree.picked_view.as_ref()?;
-    app.session.doc.named_views.iter().any(|v| v.name == *name).then(|| name.clone())
+/// The saved view, named selection or saved section whose row was clicked last, while that pick
+/// holds and it exists: F2 renames it.
+pub(crate) fn picked_named(app: &SolveApp) -> Option<crate::context_menu::RenameWhat> {
+    use crate::context_menu::RenameWhat;
+    let what = app.tree.picked_named.as_ref()?;
+    let doc = &app.session.doc;
+    let exists = match what {
+        RenameWhat::View(name) => doc.named_views.iter().any(|v| v.name == *name),
+        RenameWhat::Selection(name) => doc.named_selections.iter().any(|s| s.name == *name),
+        RenameWhat::SavedSection(name) => doc.saved_sections.iter().any(|s| s.name == *name),
+        _ => false,
+    };
+    exists.then(|| what.clone())
 }
 
-/// A saved view picked for F2 that was renamed from `old` to `new` stays picked under its new
-/// name, so F2 still renames it.
-pub(crate) fn follow_renamed_view(app: &mut SolveApp, old: &str, new: &str) {
-    if let Some(pick) = app.tree.picked_view.as_mut().filter(|pick| pick.as_str() == old) {
-        *pick = new.to_owned();
+/// A row picked for F2 that was renamed from `old` to `new` stays picked under its new name, so
+/// F2 still renames it.
+pub(crate) fn follow_renamed_row(app: &mut SolveApp, old: &crate::context_menu::RenameWhat, new: crate::context_menu::RenameWhat) {
+    if app.tree.picked_named.as_ref() == Some(old) {
+        app.tree.picked_named = Some(new);
     }
 }
 
@@ -1619,7 +1633,7 @@ pub(crate) fn present(
         .shrink(shrink)
         .events_per_row(true)
         // Not while the app's own name editor is open: it needs Enter, F2 and the arrows itself.
-        .keyboard(app.preferences.browser_arrow_keys && app.menu.rename.is_none())
+        .keyboard(app.preferences.navigation.browser_arrow_keys && app.menu.rename.is_none())
         // With a form open (Redefine Sketch Plane's too), Enter is its OK, as after a pick in the
         // view: a row clicked into it is not opened, which would drop the form. The arrows still
         // move through the rows.
@@ -1697,6 +1711,13 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) -> bool
         }
     }
     true
+}
+
+/// The joints whose rows these are, in the rows' order: the design's Joints folder keys a row
+/// `joint:<id>`, a placement's `<folder>/joint:<id>` ([`TreeState::name_row`]).
+pub(crate) fn joints_of_rows(app: &SolveApp, rows: &[NodeId]) -> Vec<u64> {
+    let key = |row: &NodeId| app.tree.node_keys.get(row);
+    rows.iter().filter_map(key).filter_map(|k| k.rsplit('/').next()?.strip_prefix("joint:")?.parse().ok()).collect()
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
@@ -2044,7 +2065,7 @@ impl Lit {
                 // A picked face, edge or vertex lights the feature it belongs to (see
                 // `browser::features`), not the whole body as if the body were selected; its body
                 // keeps a faint bar. The origin's vertex belongs to no body.
-                Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
+                Sel::Face { body, .. } | Sel::CutFace { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
                     if !body.is_empty() {
                         holding.insert(Thing::Body(body.clone()));
                     }
@@ -2081,7 +2102,9 @@ impl Lit {
             selected.insert(thing);
         }
         let hovered = match &app.viewport.hover {
-            Some(Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => Some(Thing::Body(body.clone())),
+            Some(Hit::Face { body, .. } | Hit::CutFace { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => {
+                Some(Thing::Body(body.clone()))
+            }
             Some(
                 Hit::SketchPoint { sketch, .. }
                 | Hit::PlacedSketchPoint { sketch, .. }
@@ -3390,6 +3413,7 @@ fn occurrence_rows_inner(
         d.takes_components() || crate::dialogs_align::frames::picking(d) && matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. })
     });
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
+    let takes_components = takes_components || app.dialog.as_ref().is_some_and(crate::dialogs_align::cumulative::picking_frame);
     if r.radio {
         let _ = app.run("component.activate", params);
     } else if r.double && !takes_components && !app.session.doc.parts.contains_key(&placement.component) {
@@ -3823,6 +3847,12 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
         {
             d.pick(&app.session, sel);
         } else if r.clicked || (r.secondary.is_some() && !selected) {
+            if r.clicked
+                && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_align::cumulative::picking_frame(d))
+            {
+                d.pick(&app.session, sel);
+                continue;
+            }
             if !matches!(r.how, Some(How::Toggle | How::RangeAdd(_))) {
                 app.tree.picked_canvases.clear();
                 app.tree.picked_joints.clear();
@@ -3886,7 +3916,7 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
         } else if r.double {
             restore_view(app, &name);
         } else if r.clicked {
-            app.tree.picked_view = Some(name.clone());
+            app.tree.picked_named = Some(crate::context_menu::RenameWhat::View(name.clone()));
         }
         inline_rename(app, rows.ui(), r.name_at(), &name);
         if let Some(p) = r.secondary {
@@ -3936,6 +3966,9 @@ fn named_selection_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, a
             let _ = app.run("named_selection.update", json!({ "selection": name }));
         } else if r.slow_rename {
             start_inline_rename(app, crate::context_menu::RenameWhat::Selection(name.clone()), r.name_at());
+        }
+        if r.clicked {
+            app.tree.picked_named = Some(crate::context_menu::RenameWhat::Selection(name.clone()));
         }
         inline_rename(app, rows.ui(), r.name_at(), &name);
         if let Some(p) = r.secondary {
@@ -4106,7 +4139,7 @@ pub fn named_selection_items(app: &SolveApp, name: &str) -> Vec<Item> {
             .with(json!({ "selection": name }))
             .on_if(something),
         Item::sep(),
-        Item::action("ui.rename", "Rename", "rename").with(json!({ "selection": name })),
+        Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "selection": name })),
         Item::action("named_selection.delete", "Delete", "delete").with(json!({ "selection": name })),
     ]
 }
@@ -4807,6 +4840,18 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     for name in saved {
         let shown = saved_section_shown(app, &name);
         let key = format!("saved_section:{name}");
+        let stale = app
+            .session
+            .doc
+            .saved_sections
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.planes.iter().filter_map(|p| p.attachment.as_ref()).find(|a| a.stale))
+            .map(|a| crate::ui_kit::StatusTip {
+                head: app.session.section_support_label(&a.support),
+                warning: Some(tr!("section.stale").into()),
+                ..Default::default()
+            });
         let r = node_row(
             rows,
             Spec { key: &key, ..Default::default() },
@@ -4818,6 +4863,8 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
                 name: true,
                 rename: true,
                 dim: !shown || !folder_shown,
+                status: stale.as_ref().map(|_| Status::Warning),
+                status_tip: stale.as_ref(),
                 ..Default::default()
             },
         );
@@ -4827,6 +4874,9 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
             start_inline_rename(app, crate::context_menu::RenameWhat::SavedSection(name.clone()), r.name_at());
         } else if r.double {
             crate::dialogs::edit_saved_section(app, &name);
+        }
+        if r.clicked {
+            app.tree.picked_named = Some(crate::context_menu::RenameWhat::SavedSection(name.clone()));
         }
         inline_rename(app, rows.ui(), r.name_at(), &name);
         if let Some(p) = r.secondary {
@@ -4902,7 +4952,7 @@ pub fn saved_section_items(app: &SolveApp, name: &str) -> Vec<Item> {
     vec![
         Item::action("ui.editSavedSection", "Edit Section Analysis", "section").with(json!({ "section": name })),
         Item::sep(),
-        Item::action("ui.rename", "Rename", "rename").with(json!({ "section": name })),
+        Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "section": name })),
         Item::action("ui.deleteSavedSection", "Delete", "delete").with(json!({ "section": name })),
         Item::sep(),
         Item::action("ui.savedSectionVisible", "Show/Hide", "eye").key("V").with(json!({ "section": name, "visible": !shown })),
@@ -5349,7 +5399,8 @@ struct Entry {
     target: Option<Target>,
     /// Bodies lit when the row is hovered.
     bodies: Vec<String>,
-    /// A body whose import found flaws in its part: the row's warning mark says what they are.
+    /// A body whose import found flaws in its part: the row's tooltip says what they are, and its
+    /// warning mark that some remain.
     defect: Option<crate::ui_kit::StatusTip>,
 }
 
@@ -6088,7 +6139,7 @@ fn entry_row(
             badges,
             mark,
             emphasis,
-            status: e.defect.as_ref().map(|_| Status::Warning),
+            status: e.defect.as_ref().and_then(|tip| tip.warning.as_ref()).map(|_| Status::Warning),
             status_tip: e.defect.as_ref(),
             ..Default::default()
         },
@@ -6652,12 +6703,24 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 /// commands that add no undo step still ask: some end a mode that moved parts (Finish Assemble)
 /// or write the shown model out (Save, the exports).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
+    app.session.has_uncaptured_positions() && changes_or_writes(what) && app.tree.capture_prompt.is_none()
+}
+
+/// [`needs_capture`] with a dragged part's release still computing applied first: the design does
+/// not have its move yet, and a file saved without the question would not hold it.
+pub(crate) fn asks_capture(app: &mut SolveApp, what: &str) -> bool {
+    if changes_or_writes(what) {
+        crate::joint_drag::land(app);
+    }
+    needs_capture(app, what)
+}
+
+fn changes_or_writes(what: &str) -> bool {
     let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
         spec.effect == solidcraft_engine::plugin::Effect::Read
             || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
     });
-    app.session.has_uncaptured_positions()
-        && !reads
+    !reads
         && !matches!(
             what,
             "component.capture_position"
@@ -6681,7 +6744,6 @@ pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
                 | "edit.undo"
                 | "edit.redo"
         )
-        && app.tree.capture_prompt.is_none()
 }
 
 /// Answer the Capture Position question: `capture`, `revert` or `cancel`. The waiting command
