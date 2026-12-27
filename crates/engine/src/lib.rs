@@ -7103,6 +7103,19 @@ impl Session {
                         if !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
                             cmd::piece_names::warn(&mut v, cmd::piece_names::brought_back(self, &previous_doc));
                         }
+                        // A drawing's dimensions, balloons and hidden parts follow a part moved into
+                        // another component and a body moved to another part (#41888), in the same
+                        // step. Undo and redo have done so already (`go_to`).
+                        if self.replacements == replacements && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                            let followed = self.doc.drawings_following_moves(&previous_doc);
+                            if !followed.is_empty() {
+                                let unfollowed = self.doc.clone();
+                                for drawing in followed {
+                                    self.doc_mut().put_drawing(drawing);
+                                }
+                                self.refresh_render(&unfollowed);
+                            }
+                        }
                         self.pin_body_names();
                         self.pin_dropped_link_names();
                         self.settle_cap_names();

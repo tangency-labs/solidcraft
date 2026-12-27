@@ -98,6 +98,7 @@ pub mod image;
 pub mod length_format;
 pub mod line_maths;
 pub mod measure;
+mod moved;
 mod newer;
 pub mod note;
 pub mod projection_symbol;
@@ -1828,41 +1829,46 @@ impl Drawing {
     /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
     /// rename.
     pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
-        use dimension::{AngleLine, CentreEnd, DimensionKind as K, ModelLine, ModelPoint};
-        use note::{Anchor, Branch};
-        fn name(body: &mut String, renames: &std::collections::HashMap<&str, &str>) {
+        self.each_body(&mut |body, _| {
             if let Some(&new) = renames.get(body.as_str()) {
                 *body = new.to_string();
             }
-        }
-        fn point(p: &mut ModelPoint, renames: &std::collections::HashMap<&str, &str>) {
+        });
+    }
+
+    /// Calls `f` with the body of every saved model reference, and the path of placements it is read
+    /// through, where the reference has one: a flat pattern's body has none.
+    fn each_body(&mut self, f: &mut dyn FnMut(&mut String, Option<&mut Vec<u64>>)) {
+        use dimension::{AngleLine, CentreEnd, DimensionKind as K, ModelLine, ModelPoint};
+        use note::{Anchor, Branch};
+        fn point(p: &mut ModelPoint, f: &mut dyn FnMut(&mut String, Option<&mut Vec<u64>>)) {
             match p {
-                ModelPoint::Body(p) => name(&mut p.body, renames),
+                ModelPoint::Body(p) => f(&mut p.body, Some(&mut p.path)),
                 ModelPoint::Intersection(p) => {
                     for line in [&mut p.intersection.a, &mut p.intersection.b] {
                         match line {
-                            ModelLine::Edge(e) => name(&mut e.body, renames),
-                            ModelLine::Axis(f) => name(&mut f.body, renames),
+                            ModelLine::Edge(e) => f(&mut e.body, Some(&mut e.path)),
+                            ModelLine::Axis(face) => f(&mut face.body, Some(&mut face.path)),
                         }
                     }
                 }
                 // A centre annotation names no body: its own references are renamed with it.
                 ModelPoint::Centre(_) => {}
-                ModelPoint::Crossing(p) => name(&mut p.crossing.edge.body, renames),
+                ModelPoint::Crossing(p) => f(&mut p.crossing.edge.body, Some(&mut p.crossing.edge.path)),
             }
         }
-        fn anchor(a: &mut Anchor, renames: &std::collections::HashMap<&str, &str>) {
+        fn anchor(a: &mut Anchor, f: &mut dyn FnMut(&mut String, Option<&mut Vec<u64>>)) {
             match a {
-                Anchor::Edge { edge, .. } => name(&mut edge.body, renames),
-                Anchor::Corner { point: p, .. } => point(p, renames),
+                Anchor::Edge { edge, .. } => f(&mut edge.body, Some(&mut edge.path)),
+                Anchor::Corner { point: p, .. } => point(p, f),
                 // A centre annotation follows the rename with the annotation.
                 Anchor::Sheet(_) | Anchor::View(_) | Anchor::Centre { .. } => {}
             }
         }
-        fn controls(c: &mut gdt::Controls, renames: &std::collections::HashMap<&str, &str>) {
+        fn controls(c: &mut gdt::Controls, f: &mut dyn FnMut(&mut String, Option<&mut Vec<u64>>)) {
             match c {
-                gdt::Controls::Edge { edge, .. } | gdt::Controls::Axis(gdt::AxisPick::Edge { edge, .. }) => name(&mut edge.body, renames),
-                gdt::Controls::Face { face, .. } | gdt::Controls::Axis(gdt::AxisPick::Face { face, .. }) => name(&mut face.body, renames),
+                gdt::Controls::Edge { edge, .. } | gdt::Controls::Axis(gdt::AxisPick::Edge { edge, .. }) => f(&mut edge.body, Some(&mut edge.path)),
+                gdt::Controls::Face { face, .. } | gdt::Controls::Axis(gdt::AxisPick::Face { face, .. }) => f(&mut face.body, Some(&mut face.path)),
                 gdt::Controls::Dimension(_) => {}
             }
         }
@@ -1870,40 +1876,42 @@ impl Drawing {
             let v = Arc::make_mut(view);
             if let Some(marks) = &mut v.centre_marks {
                 for e in &mut marks.exclude {
-                    name(&mut e.body, renames);
+                    f(&mut e.body, Some(&mut e.path));
                 }
             }
         }
         for d in &mut self.dimensions {
             match &mut Arc::make_mut(d).kind {
                 K::Linear { a, b, .. } => {
-                    point(a, renames);
-                    point(b, renames);
+                    point(a, f);
+                    point(b, f);
                 }
-                K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, renames),
+                K::Length { edge, .. } | K::Radial { edge, .. } => f(&mut edge.body, Some(&mut edge.path)),
                 K::Angle { a, b, .. } => {
-                    name(a.body_mut(), renames);
-                    name(b.body_mut(), renames);
+                    for arm in [a, b] {
+                        let (body, path) = arm.body_and_path_mut();
+                        f(body, Some(path));
+                    }
                 }
                 K::Chain { points, .. } => {
                     for p in points {
-                        point(p, renames);
+                        point(p, f);
                     }
                 }
                 K::Baseline { origin, targets, .. } | K::Ordinate { origin, targets, .. } => {
-                    point(origin, renames);
+                    point(origin, f);
                     for p in targets {
-                        point(p, renames);
+                        point(p, f);
                     }
                 }
-                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } | K::Torus { face } => name(&mut face.body, renames),
+                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } | K::Torus { face } => f(&mut face.body, Some(&mut face.path)),
                 K::Faces { a, b, .. } => {
-                    name(&mut a.body, renames);
-                    name(&mut b.body, renames);
+                    f(&mut a.body, Some(&mut a.path));
+                    f(&mut b.body, Some(&mut b.path));
                 }
                 K::Silhouettes { a, b, .. } => {
-                    name(&mut a.face.body, renames);
-                    name(&mut b.face.body, renames);
+                    f(&mut a.face.body, Some(&mut a.face.path));
+                    f(&mut b.face.body, Some(&mut b.face.path));
                 }
                 // Its circle's holes follow the rename with the circle.
                 K::Pitch { .. } => {}
@@ -1911,8 +1919,8 @@ impl Drawing {
                 K::Centres { a, b, .. } => {
                     for end in [a, b] {
                         match end {
-                            CentreEnd::Point(p) => point(p, renames),
-                            CentreEnd::Edge(edge) => name(&mut edge.body, renames),
+                            CentreEnd::Point(p) => point(p, f),
+                            CentreEnd::Edge(edge) => f(&mut edge.body, Some(&mut edge.path)),
                             _ => {}
                         }
                     }
@@ -1920,62 +1928,63 @@ impl Drawing {
                 K::CentreAngle { a, b, .. } => {
                     for line in [a, b] {
                         if let AngleLine::Edge(edge) | AngleLine::Radius { hole: edge, .. } = line {
-                            name(&mut edge.body, renames);
+                            f(&mut edge.body, Some(&mut edge.path));
                         }
                     }
                 }
-                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => name(body, renames),
+                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => f(body, None),
             }
         }
         for b in self.balloons.iter_mut() {
-            name(&mut Arc::make_mut(b).edge.body, renames);
+            let edge = &mut Arc::make_mut(b).edge;
+            f(&mut edge.body, Some(&mut edge.path));
         }
         for m in self.centre_marks.iter_mut() {
             let m = Arc::make_mut(m);
-            name(&mut m.edge.body, renames);
+            f(&mut m.edge.body, Some(&mut m.edge.path));
             if let Some(along) = &mut m.along {
-                name(&mut along.body, renames);
+                f(&mut along.body, Some(&mut along.path));
             }
         }
         for c in self.centre_circles.iter_mut() {
             for hole in &mut Arc::make_mut(c).holes {
-                name(&mut hole.body, renames);
+                f(&mut hole.body, Some(&mut hole.path));
             }
         }
         for l in self.centre_lines.iter_mut() {
             match &mut Arc::make_mut(l).runs {
                 centre_line::LineEnds::Points { a, b } => {
-                    point(a, renames);
-                    point(b, renames);
+                    point(a, f);
+                    point(b, f);
                 }
                 centre_line::LineEnds::Between { a, b } => {
-                    name(&mut a.body, renames);
-                    name(&mut b.body, renames);
+                    f(&mut a.body, Some(&mut a.path));
+                    f(&mut b.body, Some(&mut b.path));
                 }
             }
         }
         for n in self.notes.iter_mut() {
             let n = Arc::make_mut(n);
-            anchor(&mut n.anchor, renames);
+            anchor(&mut n.anchor, f);
             for b in &mut n.branches {
                 match b {
-                    Branch::Edge(e) => name(&mut e.body, renames),
-                    Branch::Corner(p) => point(p, renames),
+                    Branch::Edge(e) => f(&mut e.body, Some(&mut e.path)),
+                    Branch::Corner(p) => point(p, f),
                     Branch::Centre(_) => {}
                 }
             }
         }
         for s in self.placed_symbols.iter_mut() {
-            anchor(&mut Arc::make_mut(s).anchor, renames);
+            anchor(&mut Arc::make_mut(s).anchor, f);
         }
-        for f in self.feature_frames.iter_mut() {
-            controls(&mut Arc::make_mut(f).controls, renames);
+        for frame in self.feature_frames.iter_mut() {
+            controls(&mut Arc::make_mut(frame).controls, f);
         }
         for d in self.datum_features.iter_mut() {
-            controls(&mut Arc::make_mut(d).controls, renames);
+            controls(&mut Arc::make_mut(d).controls, f);
         }
         for w in self.weld_annotations.iter_mut() {
-            controls(&mut Arc::make_mut(w).controls, renames);
+            controls(&mut Arc::make_mut(w).controls, f);
         }
     }
 }

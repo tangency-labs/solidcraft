@@ -147,11 +147,11 @@ impl AngleArm {
         }
     }
 
-    /// Its body's name, for a rename of the body.
-    pub fn body_mut(&mut self) -> &mut String {
+    /// Its body's name and path, for a rename of the body or a move of its part.
+    pub fn body_and_path_mut(&mut self) -> (&mut String, &mut Vec<u64>) {
         match self {
-            AngleArm::Edge(edge) => &mut edge.body,
-            AngleArm::Axis(line) => &mut line.axis.body,
+            AngleArm::Edge(edge) => (&mut edge.body, &mut edge.path),
+            AngleArm::Axis(line) => (&mut line.axis.body, &mut line.axis.path),
         }
     }
 }

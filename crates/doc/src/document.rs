@@ -9817,10 +9817,10 @@ impl Document {
                 renames.insert(old, new);
             }
         }
-        if renames.is_empty() {
-            return None;
-        }
-        crate::drawing::with_bodies_renamed(drawing, &renames.into_iter().collect::<Vec<_>>())
+        // The paths first, while the bodies still have the names they have here.
+        let placed = self.drawing_as_placed_in(drawing, other, &|name| renames.get(name).copied().unwrap_or(name).to_string());
+        let renamed = crate::drawing::with_bodies_renamed(placed.as_ref().unwrap_or(drawing), &renames.into_iter().collect::<Vec<_>>());
+        renamed.or(placed)
     }
 
     /// The single body rename (old name, new name) that turns `previous` into this design,
