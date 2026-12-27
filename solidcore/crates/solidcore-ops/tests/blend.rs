@@ -44618,16 +44618,10 @@ fn a_loft_s_whole_foot_chamfered_keeps_its_setback_on_every_edge() {
     }
 }
 
-/// #41144: a curved blade that leans, on a round bar: the foot of a side and the foot of an end,
-/// chamfered in one step, add what they add one by one, and the piece round the upright edge
-/// between them. Round a square corner that piece is `d^3 / 3`; here the walls lean. With one
-/// offset for the side's foot the two added 19% less than one by one.
-#[test]
-fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone() {
-    use solidcore_ops::sweep::loft;
-    use solidcore_ops::{boolean::boolean, BooleanOp};
-    all_fixes();
-    // four corners [x, z] of a section at a distance y along the bar
+/// A curved blade that leans, lofted through four corners at y = 10, 14 and 18, standing in the
+/// plane z = 0 (#41144).
+fn leaning_blade() -> Body {
+    // four corners [x, z] of a section at a distance y along the blade
     let section = |y: f64, corners: [[f64; 2]; 4]| -> Vec<Curve> {
         let at = |i: usize| [corners[i % 4][0], y, corners[i % 4][1]];
         (0..4)
@@ -44637,7 +44631,7 @@ fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone(
             })
             .collect()
     };
-    let blade = loft(
+    solidcore_ops::sweep::loft(
         &[
             section(10.0, [[2.7, -3.0], [-0.1, -3.0], [-2.6, 24.0], [0.2, 24.0]]),
             section(14.0, [[2.5, -3.0], [-0.3, -3.0], [9.4, 18.0], [12.2, 18.0]]),
@@ -44646,19 +44640,24 @@ fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone(
         2,
         true,
     )
-    .unwrap();
-    // the bar's axis runs along y, its top at z = 0
-    let bar = make_cylinder([0.0, 0.0, -5.0], 25.0, 60.0).unwrap();
-    bar.transform(&[
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 0.0, -1.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, -25.0, 1.0],
-    ])
-    .unwrap();
-    let part = boolean(bar, blade, BooleanOp::Union).unwrap().unwrap();
-    // the feet by their middles: of the end at y = 10, and of the two sides
-    let on_bar = |p: &[f64; 3]| (p[0].hypot(p[2] + 25.0) - 25.0).abs() < 1e-5;
+    .unwrap()
+}
+
+/// The foot of each side of [`leaning_blade`] on `hub` and the foot of the end at `end_y`,
+/// chamfered in one step by each of `sizes`, add what they add one by one, and the piece round
+/// the upright edge between them. Round a square corner that piece is `d^3 / 3`; here the walls
+/// lean. `on_hub`: whether a point is on the hub's face.
+fn feet_of_a_leaning_blade_add_up(
+    hub: Body,
+    on_hub: impl Fn(&[f64; 3]) -> bool,
+    end_y: f64,
+    sizes: &[f64],
+) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let part = boolean(hub, leaning_blade(), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    // the feet by their middles: of the two ends, and of the two sides
     let feet: Vec<(usize, f64)> = part
         .edge_samples(&part.own_order(), &[0.0, 0.3, 0.5, 1.0])
         .unwrap()
@@ -44667,15 +44666,15 @@ fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone(
         .filter(|(_, s)| {
             s.len() == 4
                 && s.iter()
-                    .all(|p| on_bar(p) && p[1] > 9.99 && p[1] < 18.01 && p[0].abs() < 12.0)
+                    .all(|p| on_hub(p) && p[1] > 9.99 && p[1] < 18.01 && p[0].abs() < 12.0)
         })
         .map(|(e, s)| (e, s[2][1]))
         .collect();
     assert_eq!(feet.len(), 4, "{feet:?}");
-    let end = feet.iter().find(|f| f.1 < 10.01).unwrap().0;
+    let end = feet.iter().find(|f| (f.1 - end_y).abs() < 0.01).unwrap().0;
     let sides = feet.iter().filter(|f| f.1 > 10.01 && f.1 < 17.99);
     let before = volume(&part);
-    for d in [0.0375, 0.3] {
+    for &d in sizes {
         let added = |edges: &[usize]| {
             let made = chamfered_copy(&part, edges, d).unwrap();
             assert!(made.check(CheckLevel::All).unwrap().is_valid());
@@ -44689,6 +44688,42 @@ fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone(
                 "side {side}, {d}: {corner} round the corner, {square} round a square one"
             );
         }
+    }
+}
+
+/// #41144: a curved blade that leans, on a round bar: with one offset for the side's foot the
+/// feet of a side and an end, chamfered in one step, added 19% less than one by one.
+#[test]
+fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone() {
+    all_fixes();
+    // the bar's axis runs along y, its top at z = 0
+    let bar = make_cylinder([0.0, 0.0, -5.0], 25.0, 60.0).unwrap();
+    bar.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, -25.0, 1.0],
+    ])
+    .unwrap();
+    let on_bar = |p: &[f64; 3]| (p[0].hypot(p[2] + 25.0) - 25.0).abs() < 1e-5;
+    feet_of_a_leaning_blade_add_up(bar, on_bar, 10.0, &[0.0375, 0.3]);
+}
+
+/// #41144: the same blade on a flat plate. The side's chamfer meets the end's plane a hair
+/// inside the upright edge, and the line between the two chamfers started a hair past the
+/// side's chamfer, off the plane: a kink, for which the pair was made again with one offset
+/// for the side's foot, at the wrong size.
+#[test]
+fn two_feet_of_a_leaning_curved_blade_on_a_plate_add_what_they_do_alone() {
+    all_fixes();
+    for end_y in [10.0, 18.0] {
+        let plate = make_box([-20.0, -5.0, -12.0], [40.0, 50.0, 12.0]).unwrap();
+        feet_of_a_leaning_blade_add_up(
+            plate,
+            |p| p[2].abs() < 1e-5,
+            end_y,
+            &[0.02, 0.0375, 0.05, 0.06, 0.3],
+        );
     }
 }
 
@@ -45466,6 +45501,157 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(r, Err(Error::Cancelled));
     assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
     assert_eq!(volume(&b), before, "cancelled, yet changed");
+}
+
+/// #15082: a chamfer ends on a taller wall whose round meets its edge's face tangentially, and
+/// runs under that round for longer than the straight edge it starts on.
+///
+/// The body: a plate 4 tall, x 0..30, y from l - 8 to 40 with l = 15 - `straight`, its corner
+/// at x = 0 rounded to 8 about (8, l); on it a wall 8 tall, x 0..30, y 10..40, its corner rounded
+/// to 5 about (5, 15). So the floor left at z = 4 has its edge along y = l - 8, round the 8, and
+/// `straight` along x = 0 up to (0, 15), where the wall's round starts tangent to x = 0.
+/// At the distance s in from the edge x = 0 the wall's round is at y = 15 - sqrt(10 s - s^2),
+/// past the straight edge's far end where that is under l, from s = 5 - sqrt(25 - `straight`^2):
+/// 0.4174 for 2 mm of straight edge and 0.1010 for 1 mm. A chamfer wider than that was refused:
+/// the end curve on the wall leaves the straight edge's chamfer for the arc's.
+///
+/// The volume: a chamfer of d takes d - s off at the distance s in from the edge, over the floor
+/// only, so the integral over s in 0..d of (d - s) times the length on the floor of the curve s
+/// in from the edge. That length is 22 along y = l - 8, plus, with r = 8 - s, the arc r (pi/2 - phi)
+/// about (8, l) and what is left of the straight. Up to the s where the wall's round reaches
+/// y = l, the straight has `straight` - sqrt(10 s - s^2) and phi = 0; past it none, and phi is
+/// where the arc's point (8 - r cos phi, l - r sin phi) is 5 from (5, 15):
+/// 6 r cos phi - 2 `straight` r sin phi = m^2 + r^2 - 25, m^2 = 9 + `straight`^2.
+/// That gives, in mm^3: 1.597117 for 0.3, 3.565049 for 0.45 and 17.191876 for 1 on 2 mm of
+/// straight edge, and 16.615670 for 1 on 1 mm.
+///
+/// A chamfer of 5 has no room: the side face it runs down is the plate's, 4 tall.
+#[test]
+fn a_chamfer_running_under_a_round_wall_past_its_straight_edge_builds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+    // a block x 0..30, y `y0`..40 from z up by `tall`, its corner at (0, y0) rounded to `r`
+    let rounded_block = |y0: f64, r: f64, z: f64, tall: f64| {
+        let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+            start: [a[0], a[1], z],
+            end: [b[0], b[1], z],
+        };
+        let profile = [
+            line([r, y0], [30.0, y0]),
+            line([30.0, y0], [30.0, 40.0]),
+            line([30.0, 40.0], [0.0, 40.0]),
+            line([0.0, 40.0], [0.0, y0 + r]),
+            Curve::Arc {
+                center: [r, y0 + r, z],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: PI,
+                end: 1.5 * PI,
+            },
+        ];
+        extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            tall,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let taken_off = |straight: f64, d: f64| {
+        let reach = |s: f64| (10.0 * s - s * s).max(0.0).sqrt();
+        let on_floor = |s: f64| {
+            let r = 8.0 - s;
+            let left = straight - reach(s);
+            if left >= 0.0 {
+                return 22.0 + left + r * PI / 2.0;
+            }
+            let m2 = 9.0 + straight * straight;
+            let phi =
+                det::acos((m2 + r * r - 25.0) / (2.0 * r * m2.sqrt())) - det::atan2(straight, 3.0);
+            22.0 + r * (PI / 2.0 - phi)
+        };
+        // Simpson in w = sqrt(s), in which the integrand is smooth at 0, on each side of the
+        // s where the wall's round reaches the arc
+        let f = |w: f64| 2.0 * w * (d - w * w) * on_floor(w * w);
+        let kink = (5.0 - (25.0 - straight * straight).sqrt()).min(d).sqrt();
+        let steps = 2000_u32;
+        let mut sum = 0.0;
+        for (a, b) in [(0.0, kink), (kink, d.sqrt())] {
+            let h = (b - a) / f64::from(steps);
+            for i in 0..=steps {
+                let weight = if i == 0 || i == steps {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                sum += h / 3.0 * weight * f(a + h * f64::from(i));
+            }
+        }
+        sum
+    };
+    let part = |straight: f64| {
+        let plate = rounded_block(7.0 - straight, 8.0, 0.0, 4.0);
+        let wall = rounded_block(10.0, 5.0, 4.0, 8.0);
+        boolean(plate, wall, BooleanOp::Union).unwrap().unwrap()
+    };
+    // under the round for less than the straight edge, then past its end: just past it, and
+    // by 1 and 2 mm
+    for (straight, d, about) in [
+        (2.0, 0.3, 1.597_117),
+        (2.0, 0.45, 3.565_049),
+        (2.0, 1.0, 17.191_876),
+        (1.0, 1.0, 16.615_670),
+    ] {
+        let want = taken_off(straight, d);
+        assert!((want - about).abs() < 1e-6, "{straight} {d}: {want}");
+        let body = part(straight);
+        let before = volume(&body);
+        let picked = edge_at(&body, [20.0, 7.0 - straight, 4.0]);
+        let chain = tangent_chain(&body, None, &[picked], &[], PI / 360.0).unwrap();
+        assert_eq!(
+            chain.members.len(),
+            3,
+            "{straight} {d}: {:?}",
+            chain.members
+        );
+        blend(
+            &body,
+            Blend::Chamfer,
+            &chain.members,
+            &[d],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{straight} {d}: {e}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{straight} {d}: {}", report.text);
+        assert_eq!(body.solid_count().unwrap(), 1, "{straight} {d}");
+        let removed = before - volume(&body);
+        assert!(
+            (removed - want).abs() < 1e-6,
+            "{straight} {d}: {removed} against {want}"
+        );
+    }
+    let body = part(2.0);
+    let before = volume(&body);
+    let picked = edge_at(&body, [20.0, 5.0, 4.0]);
+    let chain = tangent_chain(&body, None, &[picked], &[], PI / 360.0).unwrap();
+    let refused = blend(
+        &body,
+        Blend::Chamfer,
+        &chain.members,
+        &[5.0],
+        &[],
+        Corners::Filled,
+    );
+    assert!(refused.is_err(), "a chamfer past the side face was built");
+    assert!((volume(&body) - before).abs() < 1e-9);
 }
 
 /// #32353: a pocket's floor rounded `r` where its upright edges are rounded `eps` wider. At each
