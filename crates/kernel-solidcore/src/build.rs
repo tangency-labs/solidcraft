@@ -112,9 +112,7 @@ pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
 }
 
 fn extrude_with(plane: &Plane, regions: &[Region2], start: f64, end: f64, one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>) -> Result<Vec<Body>> {
-    extrusion_plans(plane, regions, start, end, one_curve, |x| {
-        crate::smlib_sweeps::extrude(plane, &x.pieces, Some(x.region), x.from, x.distance, 1.0, None)
-    })
+    extrusion_plans(plane, regions, start, end, one_curve, |x| x.build(plane))
 }
 
 /// One region of an extrusion as the kernel sweeps it: its pieces (lines continuing one another
@@ -125,6 +123,35 @@ pub(crate) struct ExtrusionPlan<'a> {
     pub region: &'a Region2,
     pub from: f64,
     pub distance: f64,
+}
+
+impl ExtrusionPlan<'_> {
+    pub(crate) fn build(&self, plane: &Plane) -> Result<Body> {
+        crate::smlib_sweeps::extrude(plane, &self.pieces, Some(self.region), self.from, self.distance, 1.0, None)
+    }
+
+    /// Whether the sweep [`Self::build`] makes keeps to the numbers the kernel's sweep takes:
+    /// its distance under the sweep's largest coordinate, and every point of the profile, at the
+    /// sweep's start and at its end, and every arc's radius and start angle, within the limits
+    /// its curves are checked against (`solidcore_ops::sweep::MAX_COORD`). A plan outside them
+    /// is refused when it is built; a caller that answers without building it (a probe whose
+    /// box shows it misses a body) builds it instead, for that refusal.
+    pub(crate) fn within_sweep_limits(&self, plane: &Plane) -> bool {
+        let most = solidcore_ops::sweep::MAX_COORD;
+        let coordinate_ok = |p: Vec3| [p.x, p.y, p.z].iter().all(|x| x.is_finite() && x.abs() <= most);
+        let ends = [plane.offset(self.from), plane.offset(self.from + self.distance)];
+        let at = |q: Vec2| ends.iter().all(|end| coordinate_ok(end.to_world(q)));
+        let seg_ok = |s: &Seg2| match *s {
+            Seg2::Line { a, b } => at(a) && at(b),
+            Seg2::Arc { center, radius, start, .. } => at(center) && radius < most && start.abs() <= 1e6,
+            Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].into_iter().all(at),
+            Seg2::Conic { a, apex, b, .. } => [a, apex, b].into_iter().all(at),
+            Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p.iter().take(usize::from(n) + 1).copied().all(at),
+        };
+        self.distance.is_finite()
+            && self.distance < most
+            && std::iter::once(&self.region.outer).chain(&self.region.holes).flat_map(|l| &l.segs).all(seg_ok)
+    }
 }
 
 /// What an extrusion refuses before it looks at its regions: the plane's frame, its offsets and
@@ -1517,10 +1544,10 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
     let (reversed, numbered, loops, first) = loft_start(sections, joins, pins)?;
     let runs = joins.is_some();
     let mut pieces = loft_pieces_of(&loops);
-    let mut all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs)?;
+    let mut all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs, shape.homogeneous_spacing)?;
     if all.iter().map(Vec::len).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
         pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins, pins)?);
-        all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs)?;
+        all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs, shape.homogeneous_spacing)?;
     }
     // Ends above g0 leave their sections square (or along the walls' draft), as without rails:
     // solidcore conditions them on the skin through the sections and the rails' stations, so

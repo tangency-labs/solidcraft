@@ -563,28 +563,35 @@ pub fn uneven_halves(s: &Seg2) -> Option<(Seg2, Seg2)> {
 /// lie further apart, where all of its controls lie within `gap` of its start, as then no part's
 /// ends lie apart either, and for a line or an arc.
 pub fn opened(s: &Seg2, gap: f64) -> Vec<Seg2> {
+    opened_between(s, gap).into_iter().map(|(p, _)| p).collect()
+}
+
+/// [`opened`], each piece with the parameters of `s` it runs between.
+pub fn opened_between(s: &Seg2, gap: f64) -> Vec<(Seg2, (f64, f64))> {
     let mut out = Vec::new();
-    let mut todo = vec![*s];
+    let mut todo = vec![(*s, (0.0, 1.0))];
     // `C(t) = C(0)` has at most `n` roots, both ends among them, so an exact curve passes its end
     // at most `n - 2` times inside itself. A split that falls on such a pass leaves two closed
     // parts, any other none, so at most a split at each and one in each closed part between. The
     // cap is for a curve that only comes within `gap` of its end, which no root count bounds.
     let mut splits = 2 * MAX_BEZIER_DEGREE;
-    while let Some(piece) = todo.pop() {
+    while let Some((piece, (from, to))) = todo.pop() {
         match closed_halves(&piece, gap).filter(|_| splits > 0) {
-            Some((before, after)) => {
+            Some((before, after, t)) => {
                 splits -= 1;
-                todo.push(after);
-                todo.push(before);
+                let mid = from + (to - from) * t;
+                todo.push((after, (mid, to)));
+                todo.push((before, (from, mid)));
             }
-            None => out.push(piece),
+            None => out.push((piece, (from, to))),
         }
     }
     out
 }
 
-/// The two parts [`opened`] splits `s` into, or `None` where it stays whole.
-fn closed_halves(s: &Seg2, gap: f64) -> Option<(Seg2, Seg2)> {
+/// The two parts [`opened`] splits `s` into and the parameter it splits it at, or `None` where it
+/// stays whole.
+fn closed_halves(s: &Seg2, gap: f64) -> Option<(Seg2, Seg2, f64)> {
     let (first, last) = (s.start(), s.end());
     let far = |q: &Vec2| q.dist(first) > gap;
     let away = match s {
@@ -599,18 +606,20 @@ fn closed_halves(s: &Seg2, gap: f64) -> Option<(Seg2, Seg2)> {
         return None;
     }
     let Seg2::Rational { n, ref p, ref w } = *s else {
-        return Some(s.split_half());
+        let (a, b) = s.split_half();
+        return Some((a, b, 0.5));
     };
     let k = degree(n);
     let r = crate::det::powf(w.first()? / w.get(k)?, 1.0 / k as f64);
-    let (mut a, mut b) = split_at(n, p, w, r / (1.0 + r))?;
+    let t = r / (1.0 + r);
+    let (mut a, mut b) = split_at(n, p, w, t)?;
     if let Seg2::Rational { p, .. } = &mut a {
         *p.first_mut()? = first;
     }
     if let Seg2::Rational { p, .. } = &mut b {
         *p.get_mut(k)? = last;
     }
-    Some((a, b))
+    Some((a, b, t))
 }
 
 /// The length of rational piece `s` from its start to its parameter `t` (held to 0…1): that of
@@ -1377,6 +1386,11 @@ mod tests {
             };
             assert_eq!((a.start(), b.end()), (s.start(), s.end()));
             assert_eq!(a.end(), b.start());
+            let [(_, (from, mid)), (_, (on, to))] = opened_between(&s, 1e-6)[..] else {
+                panic!("two pieces of {s:?}")
+            };
+            assert_eq!((from, mid, to), (0.0, on, 1.0));
+            assert!((mid - t).abs() < 1e-12, "{mid} against {t}");
             assert!(a.end().dist(Vec2::new(0.0, 120.0 / 7.0)) < 1e-9, "{a:?}");
             for i in 0..=8 {
                 let u = f64::from(i) / 8.0;

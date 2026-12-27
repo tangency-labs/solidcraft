@@ -3308,6 +3308,18 @@ fn a_spline_with_its_own_knots_is_its_spans_exactly() {
     let [Seg2::Conic { w: cw, .. }] = quarter.segs(&arc, 2).unwrap()[..] else { panic!("conic") };
     assert!((cw - w).abs() < 1e-12);
     assert!((quarter.point(&arc, 2, 0.5).unwrap().len() - 2.0).abs() < 1e-12);
+    // Chords follow every knot span, however short: here the middle one, a millionth of the domain, is
+    // a loop 40 mm high that even steps over the whole domain step over.
+    let short = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.500_001, 0.500_001, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 1.0, 3.0, 1.0, 2.0, 1.0] };
+    let loops = [v(0.0, 0.0), v(5.0, 1.0), v(10.0, 0.0), v(15.0, 40.0), v(20.0, 0.0), v(25.0, 1.0), v(30.0, 0.0)];
+    let top = short.point(&loops, 2, 0.500_000_5).unwrap();
+    assert!((top.y - 30.0).abs() < 1e-3, "{top:?}");
+    assert!((0..=1000).all(|i| short.point(&loops, 2, f64::from(i) / 1000.0).unwrap().y < 1.0), "stepped over");
+    let (points, left) = short.chords(&loops, 2, 0.01).unwrap();
+    assert!(left > 0.0 && left <= 0.01, "{left}");
+    let high = points.iter().map(|p| p.y).fold(0.0, f64::max);
+    assert!((high - 30.0).abs() < 0.01, "{high}");
+    assert!(points.first().unwrap().dist(loops[0]) < 1e-12 && points.last().unwrap().dist(loops[6]) < 1e-12);
     // Knots that don't fit: the wrong count, not clamped, decreasing, not finite, an interior knot
     // past the degree, a weight that isn't positive; and knots on a fit spline.
     let bad = [
@@ -3329,6 +3341,7 @@ fn a_spline_with_its_own_knots_is_its_spans_exactly() {
             "{i}"
         );
         assert!(k.point(&ctrl, 3, 0.5).is_none() && k.segs(&ctrl, 3).is_none() && k.polyline(&ctrl, 3).is_empty(), "{i}");
+        assert!(k.chords(&ctrl, 3, 0.01).is_none(), "{i}");
     }
     let fourfold = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0, 3.0], weights: Vec::new() };
     assert!(fourfold.check(8, 3).is_err());
@@ -3503,6 +3516,57 @@ fn a_weighted_span_through_its_own_end_is_two_pieces_a_round() {
     assert!(pieces.windows(2).all(|w| w[0].end().dist(w[1].start()) < 1e-14), "{pieces:?}");
     assert!(pieces[1].end().dist(v(0.0, 0.0)) < 1e-14, "{pieces:?}");
     assert_eq!((pieces[0].start(), pieces[3].end()), (ctrl[0], ctrl[5]));
+}
+
+/// #34064, with the pieces `sketch.inspect` gives of a profile (#27924): the cubic of
+/// `a_weighted_span_that_crosses_itself_bounds_its_loop_and_the_region_beside_it`, its ends joined by a
+/// line, passes (15, 8) at `t = (1 ∓ √(23/27)) / 2`. Its round is one piece from the one parameter to the
+/// other, though it is two segments of the region, and the region beside it has the spline's two
+/// ends. A closed drop whose end weights are 1 and 8, two pieces split at t = 1/3, is one piece from 0 to 1.
+#[test]
+fn the_pieces_of_a_weighted_spline_have_its_own_parameters() {
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let drawn = |ctrl: [Vec2; 4], weights: Vec<f64>| {
+        let mut sk = Sketch::new();
+        let pts: Vec<usize> = ctrl.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+        let (first, last) = (pts[0], pts[3]);
+        let nurbs = Some(Nurbs { knots: knots.clone(), weights });
+        sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs, handles: Vec::new() }, Some("s1")).unwrap();
+        if ctrl[0] != ctrl[3] {
+            sk.add_line_pts(last, first, Some("l1")).unwrap();
+        }
+        sk
+    };
+    let of_the_spline = |sk: &Sketch, p: &Profile| -> Vec<(Vec2, Vec2, [f64; 2])> {
+        let mut all: Vec<_> = p.outer_pieces(sk).unwrap().into_iter().filter(|q| q.curve == "s1").map(|q| (q.start, q.end, q.params)).collect();
+        // the way the spline runs
+        for q in all.iter_mut().filter(|q| q.2[0] > q.2[1]) {
+            *q = (q.1, q.0, [q.2[1], q.2[0]]);
+        }
+        all.sort_by(|a, b| a.2[0].total_cmp(&b.2[0]));
+        all
+    };
+
+    let eye = drawn([v(0.0, 0.0), v(80.0, 40.0), v(-50.0, 40.0), v(30.0, 0.0)], vec![1.0, 2.0, 2.0, 1.0]);
+    let (s, at) = (0.5 * (1.0 - (23.0f64 / 27.0).sqrt()), v(15.0, 8.0));
+    let profiles = by_area(&eye);
+    let [beside, round] = &profiles[..] else { panic!("{} profiles", profiles.len()) };
+    let is = |got: &[(Vec2, Vec2, [f64; 2])], want: &[(Vec2, Vec2, [f64; 2])]| {
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!(g.0.dist(w.0) < 1e-5 && g.1.dist(w.1) < 1e-5, "{got:?}");
+            assert!((g.2[0] - w.2[0]).abs() < 1e-6 && (g.2[1] - w.2[1]).abs() < 1e-6, "{got:?}");
+        }
+    };
+    is(&of_the_spline(&eye, round), &[(at, at, [s, 1.0 - s])]);
+    is(&of_the_spline(&eye, beside), &[(v(0.0, 0.0), at, [0.0, s]), (at, v(30.0, 0.0), [1.0 - s, 1.0])]);
+
+    let o = v(0.0, 0.0);
+    let drop = drawn([o, v(20.0, 20.0), v(-20.0, 20.0), o], vec![1.0, 2.0, 4.0, 8.0]);
+    let profiles = find_profiles(&drop);
+    let [whole] = &profiles[..] else { panic!("{} profiles", profiles.len()) };
+    assert_eq!(whole.region.outer.segs.len(), 2);
+    is(&of_the_spline(&drop, whole), &[(o, o, [0.0, 1.0])]);
 }
 
 /// The product of two polynomials given by their coefficients, lowest first.

@@ -1188,14 +1188,6 @@ is closed along the edge's line to the piece whose loop lies in the material (#3
 the boss's far side is still refused. Test: `blend_room.rs`
 `a_round_reaching_over_a_boss_across_the_front_edge_builds`.
 
-Where the end face E of a convex blend's open end meets another face in a valley under the blend, E
-continued lies in the body past the valley, under that face. The blend is then built on past every
-face its section reaches there and trimmed at its crease with each, as past a ridge, where E
-continued lies outside the body. A face the edge's direction runs along (within half a
-degree), or enters the body through, is a wall that stands on the end: E cuts the blend under it.
-Tests: `blend_room.rs` `an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it`,
-`an_upright_edge_s_round_stops_under_an_upright_step_and_runs_up_a_drafted_one`.
-
 For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
 contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.
 The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
@@ -1255,6 +1247,15 @@ its section past the narrow side, kept at the far circle or rolled past it and t
 floor, turned a whole turn about the axis and cut from the part (`blend::rim_run_out`). Every
 face is a turn of the section's pieces (a torus, a cone, the floor), so the result is exact. Test:
 `blend_room.rs` `a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`.
+
+What stands on a face within the band of such a blend (a pin on the low step's top) keeps the
+material under it, so that it does not come loose: its sides run on to the blend's face
+(`blend.rs` `leaving_what_stands`, in solidcore-ops). A pin whose flat and round sides all run one
+way that leans is carried on along that way (`blend::run_out::leaning_columns`), as far as the first
+place it comes out of what the blend takes. One that this leaves loose, or whose sides do not run
+one way (a tapered pin), stands on a column square to the face instead. Tests: `blend_room.rs`
+`what_stands_on_a_low_step_within_a_wide_blend_stays_joined`,
+`what_leans_on_a_low_step_within_a_wide_blend_goes_on_along_its_lean`.
 
 A convex round along a straight edge between planes can end on a plane that no single face covers:
 under a slab that stands on part of a block's top, the slab's underside covers one part of the end

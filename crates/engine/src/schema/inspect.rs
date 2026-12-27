@@ -2170,6 +2170,25 @@ pub struct SketchConstraint {
     pub kind: Map<String, Value>,
 }
 
+/// One trimmed boundary piece of a profile loop, in the loop's direction of travel.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ProfilePiece {
+    /// The sketch curve this piece lies on.
+    pub curve: String,
+    /// Start point `[x, y]` in the sketch's plane (mm).
+    pub start: [f64; 2],
+    /// End point `[x, y]` in the sketch's plane (mm).
+    pub end: [f64; 2],
+    /// Normalized parameter range `[t_start, t_end]` on the curve:
+    /// lines, arcs and conics run in `[0.0, 1.0]` along the curve's stored direction; circles start
+    /// at angle `0` (`center + [radius, 0]`) and run counter-clockwise to `1.0`; ellipses and
+    /// multi-span splines use `(segment + u) / segment_count` (a weighted span that ends where it
+    /// starts is two segments, or more where it crosses itself there); free-form curves without exact
+    /// spans use arc-length fraction in `[0.0, 1.0]`. A piece crossing the seam of a closed curve continues
+    /// past `1.0`; `t_start > t_end` means the loop traverses the curve backwards.
+    pub params: [f64; 2],
+}
+
 /// A region the sketch closes.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SketchProfile {
@@ -2181,6 +2200,10 @@ pub struct SketchProfile {
     pub curves: Vec<String>,
     /// The curves of each hole's loop.
     pub holes: Vec<Vec<String>>,
+    /// The trimmed boundary pieces of its outer loop, in counter-clockwise loop order.
+    pub outer_pieces: Vec<ProfilePiece>,
+    /// The trimmed boundary pieces of each hole's loop, in clockwise loop order (aligned with `holes`).
+    pub hole_pieces: Vec<Vec<ProfilePiece>>,
 }
 
 /// A 3D curve a sketch carries.

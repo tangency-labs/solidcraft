@@ -1,5 +1,5 @@
 //! A weighted control spline's span that is no conic is an exact rational piece of a sketch's
-//! profile (#34064), one wall of what is made from it. 0.74.0 and older drew each span as 24
+//! profile (#34064), one wall of what is made from it. 0.75.0 and older drew each span as 24
 //! chords, 24 flat walls, which later features of such a design name (a fillet on
 //! `F5:side:s1#6|F5:top`, a sketch on `F5:side:s1#6`). The one wall has no place for a pick on a
 //! piece's own edge or plane, so this step marks every such spline an older design saved
