@@ -413,3 +413,137 @@ fn a_step_level_with_a_step_across_the_corner_moves() {
     let list = [wrong.join("\n"), refused.join("\n")].join("\n");
     assert!(wrong.is_empty() && right >= 232, "{sums}\n{list}");
 }
+
+/// Each wall in turn moved out or in and back by as much, where both ends of the corner have a
+/// crease and where one has: the part is as it was, with as many faces.
+///
+/// After the first move a short edge stands at each creased end, and the move back closes it to
+/// a point. The wall closes one at each end, which was refused as an edge that vanishes
+/// (tangency-labs/solidcraft#39955).
+#[test]
+fn a_wall_moved_beside_creases_goes_back() {
+    let flat = [0.0, 0.0];
+    let ends = [
+        ([0.4, -0.2], [-0.2, 0.7]),
+        ([-0.3, 0.1], [0.25, 0.45]),
+        ([0.0, 0.5], [-0.4, 0.0]),
+        (flat, [0.3, -0.4]),
+        ([-0.5, 0.25], flat),
+    ];
+    let mut wrong = Vec::new();
+    for slope in [-0.5_f64, 0.5] {
+        let length = (1.0 + slope * slope).sqrt();
+        let out = [[0.0, -1.0], [slope / length, -1.0 / length]];
+        for (lower, upper) in ends {
+            let start = part(slope, lower, upper);
+            let faces = start.to_record().unwrap().0.faces.len();
+            for d in [-1.5, -0.3, 0.3, 3.0] {
+                for (wall, [x, y]) in out.into_iter().enumerate() {
+                    let what = format!("slope {slope}, {lower:?} {upper:?}, wall {wall} by {d}");
+                    let b = start.copy().unwrap();
+                    let at = [[5.0, 0.0, 20.0], [35.0, 15.0 * slope, 20.0]];
+                    let [px, py, pz] = at.into_iter().nth(wall).unwrap();
+                    let moved = [px + d * x, py + d * y, pz];
+                    let mut done = Ok(());
+                    for (at, by) in [([px, py, pz], d), (moved, -d)] {
+                        let order = b.to_record().unwrap().1;
+                        let f = b.face_at(&order, at, 1e-3).unwrap().expect("a wall");
+                        done = done.and_then(|()| offset_faces(&b, &order, &[f], by));
+                    }
+                    if let Err(e) = done {
+                        wrong.push(format!("{what}: {e}"));
+                        continue;
+                    }
+                    let report = b.check(CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{what}: {}", report.text);
+                    let got = b.volume(1e-10).unwrap();
+                    let want = by_hand(slope, lower, upper, [0.0; 2]);
+                    let left = b.to_record().unwrap().0.faces.len();
+                    if (got - want).abs() > 1e-8 * want || left != faces {
+                        wrong.push(format!(
+                            "{what}: {got} and {left} faces, not {want} and {faces}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A part cut 18.4 high out of a block of 1000: its wall is a small piece of the plane it lies
+/// on, of which the search for room behind the wall found one point, beside an edge, and moving
+/// the wall back in after it had moved out 0.827 was refused for want of room
+/// (tangency-labs/solidcraft#39955).
+///
+/// The lower face falls by half of the way past the crease, so the volume is the plan's area
+/// times the height, and half the first moment of the plan's piece past the crease.
+#[test]
+fn a_wall_that_is_a_small_piece_of_its_plane_goes_back() {
+    let top = 18.448_392_965_707_612;
+    let along = [0.961_799_568_742_818_8, -0.273_754_615_606_984_4];
+    let plan = [
+        [-17.432_492_503_388_04, 0.0],
+        [0.0, 0.0],
+        [33.132_722_541_690_17, -20.523_647_087_161_37],
+        [33.646_674_145_920_56, 44.113_496_572_961_33],
+        [-17.067_069_384_602_384, 44.113_496_572_961_33],
+    ];
+    let block = prism(&Plane::XY, &plan, -500.0, 500.0);
+    let upright = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(along[0], along[1], 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let side = [
+        [-250.0, 0.0],
+        [0.0, 0.0],
+        [250.0, -125.0],
+        [250.0, top],
+        [-250.0, top],
+    ];
+    let b = boolean(
+        block,
+        prism(&upright, &side, -350.0, 350.0),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+
+    // a polygon's area, and its first moment over the way past the crease
+    let past = |p: [f64; 2]| p[0] * along[0] + p[1] * along[1];
+    let sums = |points: &[[f64; 2]]| {
+        let next = points.iter().cycle().skip(1);
+        points
+            .iter()
+            .zip(next)
+            .fold([0.0; 2], |[area, moment], (&p, &q)| {
+                let twice = p[0] * q[1] - q[0] * p[1];
+                [
+                    area + twice / 2.0,
+                    moment + twice * (past(p) + past(q)) / 6.0,
+                ]
+            })
+    };
+    let mut beyond = Vec::new();
+    for (&p, &q) in plan.iter().zip(plan.iter().cycle().skip(1)) {
+        let (a, b) = (past(p), past(q));
+        if a >= 0.0 {
+            beyond.push(p);
+        }
+        if a * b < 0.0 {
+            let t = a / (a - b);
+            beyond.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+        }
+    }
+    let want = sums(&plan)[0] * top + sums(&beyond)[1] / 2.0;
+    for (y, d) in [(0.0, 0.827), (-0.827, -0.827)] {
+        let order = b.to_record().unwrap().1;
+        let f = b.face_at(&order, [-8.7, y, 9.2], 1e-3).unwrap();
+        offset_faces(&b, &order, &[f.expect("the wall")], d).unwrap();
+    }
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let got = b.volume(1e-10).unwrap();
+    assert!((got - want).abs() < 1e-8 * want, "{got}, not {want}");
+}

@@ -980,8 +980,8 @@ impl OffsetExecutive {
         Ok(())
     }
 
-    /// (#1126) A closed edge must close on both sides across the same original edge.
-    /// Each face closes only that edge and both faces retain at least three edges.
+    /// (#1126) A closed edge must close on both sides across the same original edge, once
+    /// on each ([`closed_back_across`]), and both faces retain at least three edges.
     ///
     /// # Errors
     ///
@@ -2261,11 +2261,13 @@ impl OffsetExecutive {
 }
 
 /// (#1126) The offset face across from `face` that closed `face`'s closed edge with it:
-/// the one offset face whose original face is `across`, where it closed exactly one edge,
-/// on the same original `edge`, across onto `this_orig` (`face`'s original face), and
-/// `face` closed only this one. Two faces whose originals share two edges, each closing a
-/// different one, closed no edge between them. `original_of` maps an offset face to its
-/// original face.
+/// the one offset face whose original face is `across`, where it closed the same original
+/// `edge` exactly once, across onto `this_orig` (`face`'s original face), and `face` closed it
+/// exactly once. Two faces whose originals share two edges, each closing a different one,
+/// closed no edge between them. Either face may have closed others: a wall moved back to a
+/// corner closes one at each end of the corner where both ends are folded there
+/// (tangency-labs/solidcraft#39955), and each of those is matched by itself. `original_of` maps
+/// an offset face to its original face.
 ///
 /// # Errors
 ///
@@ -2277,18 +2279,21 @@ fn closed_back_across(
     this_orig: FaceId,
     original_of: impl Fn(FaceId) -> Result<Option<FaceId>>,
 ) -> Result<Option<FaceId>> {
-    // the closed edges of the offset face across, and that face
-    let mut across_closed = Vec::new();
+    let (mut own, mut back) = (0_usize, Vec::new());
     for &(other, other_across) in closed_edges {
-        if other != face && original_of(other)? == Some(across) {
-            across_closed.push((other, other_across));
+        let Some((_, onto)) = other_across.filter(|&(e, _)| e == edge) else {
+            continue;
+        };
+        if other == face {
+            own += 1;
+        } else if original_of(other)? == Some(across) {
+            back.push((other, onto));
         }
     }
-    let once = closed_edges.iter().filter(|&&(f, _)| f == face).count() == 1;
-    let [(other, Some((back_edge, back)))] = across_closed[..] else {
+    let [(other, onto)] = back[..] else {
         return Ok(None);
     };
-    Ok((once && back_edge == edge && back == this_orig).then_some(other))
+    Ok((own == 1 && onto == this_orig).then_some(other))
 }
 
 /// Whether offset face `f` closed to nothing: `IsDegenerate`, or (not upstream) a flat face that
