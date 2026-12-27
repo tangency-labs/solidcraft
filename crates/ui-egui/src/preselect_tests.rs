@@ -3281,6 +3281,7 @@ fn thread_size_suggestion_follows_picks_without_overwriting_manual_sizes() {
     let past_coarse = thread_face(&app, "Body3");
     let planar = crate::dialogs::face_sel(&app.session, Vec3::new(0.0, 0.0, 10.0)).unwrap();
     let mut d = start(&mut app, vec![], "solid.thread");
+    // The size follows the first face: a flat face is not taken, and leaves it as it is.
     for (pick, expected) in [
         (small.clone(), "M8"),
         (large.clone(), "M20"),
@@ -3290,12 +3291,18 @@ fn thread_size_suggestion_follows_picks_without_overwriting_manual_sizes() {
         // automatically, and the next face replaces it.
         (past_coarse, "M100x6"),
         (small.clone(), "M8"),
-        (planar, ""),
+        (planar, "M8"),
     ] {
-        d.pick(&app.session, pick);
+        if d.inputs[0].items != [pick.clone()] {
+            let (held, flat) = (d.inputs[0].items.clone(), crate::dialogs_thread::flat_face(&app.session, &pick));
+            for face in held.into_iter().filter(|_| !flat).chain([pick]) {
+                d.pick(&app.session, face);
+            }
+        }
+        assert_eq!(d.inputs[0].items.len(), 1);
         assert!(matches!(&d.kind, Kind::Thread { designation, .. } if designation == expected), "{:?}", d.kind);
     }
-    d.take_box(&app.session, vec![], false);
+    d.pick(&app.session, small.clone());
     assert!(matches!(&d.kind, Kind::Thread { designation, .. } if designation.is_empty()));
     d.take_box(&app.session, vec![small], false);
     assert!(matches!(&d.kind, Kind::Thread { designation, .. } if designation == "M8"));
@@ -3321,7 +3328,6 @@ fn threads_on_different_selected_diameters_keep_each_faces_automatic_size() {
         let selection = if preselect_both { vec![small.clone(), large.clone()] } else { vec![small.clone()] };
         let mut d = start(&mut app, selection, "solid.thread");
         if !preselect_both {
-            assert!(!d.inputs[0].multi);
             assert_eq!(d.inputs[0].items, vec![small.clone()]);
             d.take_box(&app.session, vec![large.clone()], true);
         }

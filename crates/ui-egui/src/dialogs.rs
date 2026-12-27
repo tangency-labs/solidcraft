@@ -2239,12 +2239,6 @@ impl Dialog {
         } else {
             preselection
         };
-        if matches!(d.kind, Kind::Thread { .. })
-            && preselection.iter().filter(|sel| fits(FACES, sel)).take(2).count() > 1
-            && let Some(input) = d.inputs.first_mut()
-        {
-            input.multi = true;
-        }
         // Split Face's tool takes the 3D curves selected, all of them (#22414). Curves selected in
         // the sketch the command finished hold no sketch id yet: they are all taken, and named and
         // kept to one if planar once the dialog knows that sketch (`name_finished_sketch`).
@@ -2296,6 +2290,10 @@ impl Dialog {
             let sel = as_edge.as_ref().unwrap_or(sel);
             // A face or edge of a body hidden since it was picked can't be seen: not taken (#38788).
             if matches!(sel, Sel::Face { body, .. } | Sel::Edge { body, .. } if !s.body_visible(body)) {
+                continue;
+            }
+            // As a click there: no thread goes on a flat face.
+            if matches!(d.kind, Kind::Thread { .. }) && crate::dialogs_thread::flat_face(s, sel) {
                 continue;
             }
             // Align takes picked geometry as From, then To: what moves follows the From pick.
@@ -3740,6 +3738,10 @@ impl Dialog {
         }
         self.awaiting_pick = false;
         self.pick_refused = None;
+        if self.active == 0 && matches!(self.kind, Kind::Thread { .. }) && crate::dialogs_thread::flat_face(s, &sel) {
+            self.pick_refused = Some(crate::dialogs_thread::FACES_TIP);
+            return;
+        }
         if matches!(self.kind, Kind::Section { .. }) {
             section::pick(s, self, sel);
             return;
@@ -3968,9 +3970,9 @@ impl Dialog {
         crate::dialogs_assembly::resolve_alignment_order(s, self, None);
     }
 
-    /// Thread's faces turn grouped, so faces add up: a box with the add key (Ctrl/Shift), or an
-    /// add pick of another face ([`Dialog::add_thread_face`]). The face already in is regrouped
-    /// as a grouped pick takes it, with the other pieces of its surface.
+    /// The faces of a Thread saved to take one face turn grouped, so faces add up: a box with the
+    /// add key (Ctrl/Shift), or an add pick of another face ([`Dialog::add_thread_face`]). The face
+    /// already in is regrouped as a grouped pick takes it, with the other pieces of its surface.
     fn group_thread_faces(&mut self, s: &Session) {
         if self.active != 0 || !matches!(self.kind, Kind::Thread { .. }) {
             return;
@@ -4001,8 +4003,9 @@ impl Dialog {
         self.add_thread_face(s, sel);
     }
 
-    /// A pick made with the add key (Ctrl/Shift) into Thread's faces, before it is taken: a face
-    /// other than the one in adds to it, so one Thread threads both (#29692). A plain pick
+    /// A pick made with the add key (Ctrl/Shift) into the faces of a Thread saved to take one face,
+    /// before it is taken: a face other than the one in adds to it, so one Thread threads both
+    /// (#29692). A new Thread's faces add up from the first click (#14689). There a plain pick
     /// replaces the face; so does an add pick of the first face or of the face already in, which
     /// keeps a single-face thread, and a pick the input refuses changes nothing.
     pub(crate) fn add_thread_face(&mut self, s: &Session, sel: &Sel) {
@@ -4050,6 +4053,8 @@ impl Dialog {
             // A marquee over members in Trim/Extend's To takes the members, not each edge's line.
             Kind::FrameTrim(_) if self.active == 1 => crate::dialogs_frame::trim_window(s, sels),
             Kind::SketchModify(_) => sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect(),
+            // A box over a plate's holes takes their walls, not the plate's flat faces.
+            Kind::Thread { .. } if self.active == 0 => sels.into_iter().filter(|x| !crate::dialogs_thread::flat_face(s, x)).collect(),
             _ => sels,
         };
         // A marquee that takes nothing leaves the picks as they are (#27315): a click whose

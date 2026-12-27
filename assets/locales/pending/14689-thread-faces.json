@@ -1,0 +1,8 @@
+{
+  "en": { "thread.faces_tip": "The round faces to thread: click each hole or shaft in turn, and one Thread does them all. Click a face again to take it out. Flat faces are not taken." },
+  "ar": { "thread.faces_tip": "الأوجه الدائرية المراد تسنينها: انقر على كل ثقب أو عمود بالتتابع، وتنفذها كلها ميزة سن لولبي واحدة. انقر على الوجه مرة أخرى لإزالته. لا تُقبل الأوجه المستوية." },
+  "he": { "thread.faces_tip": "הפאות העגולות להברגה: יש ללחוץ על כל קדח או ציר בזה אחר זה, ותכונת הברגה אחת תבצע את כולם. לחיצה נוספת על פאה מסירה אותה. פאות מישוריות אינן נבחרות." },
+  "ja": { "thread.faces_tip": "ねじを付ける円筒面: 穴や軸を順にクリックすると、1 つのねじでまとめて付けます。面をもう一度クリックすると外れます。平らな面は選択されません。" },
+  "vi": { "thread.faces_tip": "Các mặt trụ cần tạo ren: nhấp lần lượt từng lỗ hoặc trục, một Ren sẽ làm tất cả. Nhấp lại vào một mặt để bỏ mặt đó. Mặt phẳng không được chọn." },
+  "zh": { "thread.faces_tip": "要加螺纹的圆柱面：依次单击每个孔或轴，一个螺纹特征即可全部完成。再次单击某个面可将其移除。不接受平面。" }
+}
