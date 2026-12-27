@@ -95,34 +95,46 @@ struct FlatDatum<'a> {
 
 fn zone(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ZoneParams = crate::schema::read(ZONE, p)?;
-    let id = request.frame;
-    let doc = s.design_document();
-    let (plane, frame) = doc.annotations.frame(id).ok_or_else(|| bad(ZONE, format!("no feature control frame {id}")))?;
-    let path = request.occurrence.map(|path| path.0);
-    if let Some(path) = &path {
-        match doc.path_placement(path) {
-            Some((component, _)) if component == plane.component => {}
-            Some((component, _)) => {
-                return Err(bad(
-                    ZONE,
-                    format!("that occurrence places component {component}, and the frame belongs to component {}", plane.component),
-                ));
+    serde_json::to_value(s.annotation_zone(request)?).map_err(EngineError::from)
+}
+
+impl Session {
+    /// The read-only result of `annotation.zone`, shared with the tolerance frame preview.
+    pub fn annotation_zone(&self, request: ZoneParams) -> Result<ZoneResult> {
+        let id = request.frame;
+        let doc = self.design_document();
+        let (plane, frame) = doc.annotations.frame(id).ok_or_else(|| bad(ZONE, format!("no feature control frame {id}")))?;
+        let path = request.occurrence.map(|path| path.0);
+        if let Some(path) = &path {
+            match doc.path_placement(path) {
+                Some((component, _)) if component == plane.component => {}
+                Some((component, _)) => {
+                    return Err(bad(
+                        ZONE,
+                        format!("that occurrence places component {component}, and the frame belongs to component {}", plane.component),
+                    ));
+                }
+                None => return Err(bad(ZONE, "that occurrence path is not in the design")),
             }
-            None => return Err(bad(ZONE, "that occurrence path is not in the design")),
         }
+        let picked = match &frame.controls {
+            ModelControls::Face { face, .. } if doc.body_component(&face.body, face.origin_feature) == plane.component => Some(&face.path),
+            _ => None,
+        };
+        let place = Place {
+            doc: &doc,
+            model: &self.model,
+            component: plane.component,
+            path: path.as_ref().or(picked).map(Vec::as_slice),
+            asked: path.is_some(),
+        };
+        let (status, why, zone) = match place.describe(frame) {
+            Ok(zone) => ("ok", None, Some(zone)),
+            Err(none) => (none.status, Some(none.why), None),
+        };
+        let datums = frame.datums.iter().map(|d| d.identifier.clone()).collect();
+        Ok(ZoneResult { frame: id, status: status.into(), why, datums, zone })
     }
-    let picked = match &frame.controls {
-        ModelControls::Face { face, .. } if doc.body_component(&face.body, face.origin_feature) == plane.component => Some(&face.path),
-        _ => None,
-    };
-    let place =
-        Place { doc: &doc, model: &s.model, component: plane.component, path: path.as_ref().or(picked).map(Vec::as_slice), asked: path.is_some() };
-    let (status, why, zone) = match place.describe(frame) {
-        Ok(zone) => ("ok", None, Some(zone)),
-        Err(none) => (none.status, Some(none.why), None),
-    };
-    let datums = frame.datums.iter().map(|d| d.identifier.clone()).collect();
-    serde_json::to_value(ZoneResult { frame: id, status: status.into(), why, datums, zone }).map_err(EngineError::from)
 }
 
 impl Place<'_> {
