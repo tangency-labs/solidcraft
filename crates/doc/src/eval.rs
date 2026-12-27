@@ -28,7 +28,7 @@ use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
 use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::api::record::brep::part::Contact;
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
-use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
+use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles, find_profiles_without_closing_lines};
 
 use crate::drawing::cutting_line::CuttingLine;
 use crate::expr::{self, Kind, Value};
@@ -882,6 +882,13 @@ impl ModelBody {
             list.truncate(EDGES_KEPT);
         }
         found
+    }
+
+    /// Edge `index`'s midpoint and length on its exact curve, never on the polyline
+    /// [`ModelBody::edge_measures`] falls back on: `None` where the kernel gives no exact curve or no
+    /// measure.
+    pub fn exact_edge_measure(&self, index: usize) -> Option<(Vec3, f64)> {
+        exact_mid_and_length(&self.body, index)
     }
 
     /// A box around the body without meshing it ([`Body::outline_bounds`]), worked out once.
@@ -2559,6 +2566,7 @@ impl GrownFaces {
     pub fn notice(&self) -> String {
         let n = self.faces.len();
         let why = match (self.growth, n) {
+            (kernel::Growth::Continued, _) => "the rest of the same curved face",
             (kernel::Growth::Enclosed, 1) => "the face closed in by the pick",
             (kernel::Growth::Enclosed, _) => "the faces closed in by the pick",
             (kernel::Growth::Lump, _) => "the rest of this boss or pocket",
@@ -3176,10 +3184,12 @@ fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::Path
 /// an open one), and with several sketch curves each curve's side by its number (`in:2`, a piece
 /// inside the second; `out`, outside every closed one). `None` for every other face, and for a
 /// piece whose side the tool can't tell: it is told apart by the faces around it, as before.
-fn split_piece_roles(split: &kernel::Body, from: &[usize], picked: &[usize], tool: &kernel::SplitTool) -> Vec<Option<String>> {
+/// With them the faces that were not picked and the pieces the tool parts from them all the same
+/// ([`parted_along_edges`]).
+fn split_piece_roles(split: &kernel::Body, from: &[usize], picked: &[usize], tool: &kernel::SplitTool) -> (Vec<Option<String>>, Vec<[usize; 2]>) {
     let pieces: Vec<usize> = (0..from.len()).filter(|i| from.get(*i).is_some_and(|f| picked.contains(f))).collect();
     let mut roles = vec![None; from.len()];
-    let Ok(sides) = kernel::split_piece_sides(split, &pieces, tool) else { return roles };
+    let Ok(sides) = kernel::split_piece_sides(split, &pieces, tool) else { return (roles, Vec::new()) };
     let many = sides.fields.len() > 1;
     for (face, of) in pieces.iter().zip(&sides.sides) {
         let mut parts: Vec<String> = Vec::new();
@@ -3207,7 +3217,51 @@ fn split_piece_roles(split: &kernel::Body, from: &[usize], picked: &[usize], too
             *slot = Some(if parts.is_empty() { "out".to_string() } else { parts.join(".") });
         }
     }
-    roles
+    (roles, parted_along_edges(split, from, &pieces, &sides.along))
+}
+
+/// The faces of `split` that are no piece of a picked face, each with the pieces (`pieces`, `from`
+/// the face each came from) the tool parts from it by running along the edge they already met at
+/// (`along`, ascending): the pieces there, and those of the same face reached only through them.
+/// A piece that also meets the face at an edge the tool does not run along is not parted from it,
+/// nor is one reached through such a piece: only the cut the split made lies between.
+fn parted_along_edges(split: &kernel::Body, from: &[usize], pieces: &[usize], along: &[usize]) -> Vec<[usize; 2]> {
+    use std::collections::BTreeSet;
+    if along.is_empty() {
+        return Vec::new();
+    }
+    let topology = split.topology();
+    // The faces each edge joins, and whether the tool runs along it.
+    let mut met: Vec<(usize, usize, bool)> = Vec::new();
+    for e in 0..topology.edge_count() {
+        if let &[a, b] = topology.edge_faces(e).as_slice() {
+            let on = along.binary_search(&e).is_ok();
+            met.push((a, b, on));
+            met.push((b, a, on));
+        }
+    }
+    let beside = |face: usize, on: bool| met.iter().filter(move |(a, _, along)| *a == face && *along == on).map(|(_, b, _)| *b);
+    let others: BTreeSet<usize> = met.iter().filter(|(a, _, on)| *on && !pieces.contains(a)).map(|(a, _, _)| *a).collect();
+    let mut parted = Vec::new();
+    for other in others {
+        let sources: BTreeSet<usize> = beside(other, true).filter_map(|piece| from.get(piece).copied()).collect();
+        for source in sources {
+            let group: BTreeSet<usize> = pieces.iter().copied().filter(|p| from.get(*p) == Some(&source)).collect();
+            let mut joined: BTreeSet<usize> = beside(other, false).filter(|p| group.contains(p)).collect();
+            let cut_off: BTreeSet<usize> = beside(other, true).filter(|p| group.contains(p) && !joined.contains(p)).collect();
+            let mut queue: Vec<usize> = joined.iter().copied().collect();
+            while let Some(piece) = queue.pop() {
+                let next = met.iter().filter(|(a, _, _)| *a == piece).map(|(_, b, _)| *b);
+                for p in next.filter(|p| group.contains(p) && !cut_off.contains(p)) {
+                    if joined.insert(p) {
+                        queue.push(p);
+                    }
+                }
+            }
+            parted.extend(group.difference(&joined).map(|piece| [other, *piece]));
+        }
+    }
+    parted
 }
 
 /// The key [`ModelState::stamp`] gives body `name` that a feature evaluated with cache key `key`
@@ -5323,6 +5377,12 @@ pub(crate) fn copier_after(doc: &Document, at: usize) -> bool {
 /// Whether copying `features` copies a Fillet or a Chamfer, also one that a copied Pattern or
 /// Mirror among them copies.
 fn copies_blend(doc: &Document, features: &[FeatureId]) -> bool {
+    copies_kind(doc, features, |kind| matches!(kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }))
+}
+
+/// Whether copying `features` copies a feature `wanted` holds for, also one that a copied Pattern
+/// or Mirror among them copies.
+fn copies_kind(doc: &Document, features: &[FeatureId], wanted: impl Fn(&FeatureKind) -> bool) -> bool {
     let mut left = features.to_vec();
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = left.pop() {
@@ -5330,7 +5390,7 @@ fn copies_blend(doc: &Document, features: &[FeatureId]) -> bool {
             continue;
         }
         match doc.feature(id.0).map(|f| &f.kind) {
-            Some(FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) => return true,
+            Some(kind) if wanted(kind) => return true,
             Some(FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }) => left.extend(features.iter().copied()),
             _ => {}
         }
@@ -5374,6 +5434,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Copies of a fillet or chamfer rebuild once on open: development builds before this one
         // skipped a copy whose edges did not match (#27935), and that cached result is not this one.
         "patterned-blend-nearest-edges-27935".hash(&mut h);
+    }
+    if let FeatureKind::Pattern { features, bodies, join: false, .. } | FeatureKind::Mirror { features, bodies, .. } = &f.kind
+        && bodies.is_empty()
+        && copies_kind(doc, features, |kind| matches!(kind, FeatureKind::Rib { new_body: true, .. }))
+    {
+        // Copies of a separate rib or web saved before #38232 could overlap each other: they
+        // rebuild once.
+        "separate-rib-copies-apart-38232".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Shell { .. }) {
         // Saved shells must rebuild once: disconnected walls now become separate bodies.
@@ -8625,7 +8693,8 @@ impl EvalKey {
 }
 
 /// What the naming depth adds to a feature's keys: nothing up to the limit, past which the bodies
-/// it makes name their faces by position. Every body before it counts, so features it reads
+/// it makes take no name from geometry, and one without an exact history names its faces by
+/// position. Every body before it counts, so features it reads
 /// nothing of put it past the limit: a result named one way is not kept where the design
 /// evaluated afresh names it the other, and the references to it find other faces or none (#20956).
 fn depth_digest(st: &ModelState) -> u64 {
@@ -21517,8 +21586,8 @@ fn blend_raw(
             let d2 = val(vals, distance2, Kind::Length)?;
             (kernel::fillet_two_distances(&mb.body, edges, [r, d2], *flip)?, input)
         }
-        // A curvature-continuous fillet's corners are G2 patches, whatever `corner` says: SMLib's
-        // own corner patch is only tangent to its rounds.
+        // A curvature-continuous fillet's corners are G2, whatever `corner` says: the kernel's
+        // G2 corners refuse a corner rather than leave one only tangent to its rounds.
         FeatureKind::Fillet { style: crate::FilletStyle::Curvature, setbacks, .. } => {
             let mut corners = Vec::with_capacity(setbacks.len());
             for c in setbacks {
@@ -24303,7 +24372,14 @@ pub fn revolve_axis_profiles(ss: &mut SolvedSketch, sketch: crate::SketchId, axi
     // private sketch so Extrude and other consumers still exclude construction geometry.
     // Only when the sketch has no closed profile without it: a sketch that already has
     // profiles keeps its saved profile numbers, so existing designs revolve as before.
-    if ss.profiles.is_empty()
+    // Profiles that a construction line or centerline closes don't count as such: they are
+    // offered to every feature, and with them an outline that another helper line closes would
+    // be turned as well.
+    let helpers: std::collections::HashSet<&str> =
+        ss.sketch.curves.iter().filter(|c| c.construction || c.centerline).map(|c| c.id.as_str()).collect();
+    let by_helper = |p: &Profile| p.outer_curves.iter().chain(p.hole_curves.iter().flatten()).any(|id| helpers.contains(id.as_str()));
+    let none_drawn = ss.profiles.iter().all(by_helper);
+    if none_drawn
         && let AxisRef::SketchLine { curve, sketch: owner } = axis
         && owner.is_none_or(|owner| owner == sketch.0)
         && let Some(line) = ss.sketch.curves.iter_mut().find(|c| c.id == *curve)
@@ -24313,7 +24389,10 @@ pub fn revolve_axis_profiles(ss: &mut SolvedSketch, sketch: crate::SketchId, axi
     {
         line.centerline = false;
         line.construction = false;
-        ss.profiles = find_profiles(&ss.sketch);
+        let by_axis = find_profiles_without_closing_lines(&ss.sketch);
+        if !by_axis.is_empty() {
+            ss.profiles = by_axis;
+        }
     }
 }
 
@@ -35081,6 +35160,10 @@ fn replay_planned(
             } else {
                 Vec::new()
             };
+            // The copies stay bodies of their own, so no two may hold the same material. Copies the
+            // pattern joins are united whole.
+            let separate = *new_body && !matches!(f.kind, FeatureKind::Pattern { join: true, .. });
+            let mut earlier = Vec::new();
             let mut why_buried = None;
             for placement in placements {
                 if *new_body && !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
@@ -35106,7 +35189,16 @@ fn replay_planned(
                         None
                     };
                     // Each copy's faces are named as the rib's, with the instance.
-                    copies.push(Traced { lineage: t.lineage.map(|l| l.copied_from(src.id, placement.instance, source)), body: t.body, recipe: None });
+                    let copy = Traced { lineage: t.lineage.map(|l| l.copied_from(src.id, placement.instance, source)), body: t.body, recipe: None };
+                    copies.push(if separate {
+                        let bounds = more::exact_box(&copy.body);
+                        let beside = more::rib_copy_beside(copy.clone(), &bounds, &earlier)?;
+                        // A copy cut by this one is not a copy of the same instance.
+                        earlier.push((bounds, copy.uncopied()));
+                        beside
+                    } else {
+                        copy
+                    });
                 }
             }
             // With the original buried too there is no wall anywhere: refused.
@@ -35287,6 +35379,9 @@ fn replay_planned(
                 apply_traced_with(doc, st, &named, copies, op, &targets, &[], &name_slots, &output_seeds, cut_slots)?;
             }
         }
+        if matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) {
+            more::round_rib_roots(vals, st, src, inputs.named_from)?;
+        }
         if let Some((shown, before, count, copies)) = miss_check {
             // A copy whose tool left a wall in a target took material: the cut says so itself
             // (#18396: asking the kernel about every copy was half of a design's rebuild). The
@@ -35418,7 +35513,13 @@ fn replay_planned(
     // starting on the boss) names, though the later source means the original's (#11792).
     // A hole placed from edges names those edges too (#16799): the second hole's edge names
     // mean the original's edges, which the first hole's copy has already cut into.
-    let named_from = plan.iter().any(|(src, _, _)| src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())).then(|| st.clone());
+    // A rib's root fillet also needs to tell the original wall's faces from the supporting part.
+    let named_from = plan
+        .iter()
+        .any(|(src, _, _)| {
+            matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) || src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())
+        })
+        .then(|| st.clone());
     // The copies of one hole source are cut before the next source's are placed, and the bodies cut
     // so far have no face names until this feature ends: a bore is known by the model before it.
     let uncopied = (plan.len() > 1 && plan.iter().any(|(src, _, _)| matches!(src.kind, FeatureKind::Hole { .. }))).then(|| st.clone());
@@ -40764,8 +40865,8 @@ fn eval_feature_kind(
                         at.join(", ")
                     ));
                 }
-                let pieces = split_piece_roles(&nb, &from, &picked, &split_tool);
-                let nb = Traced::step(nb, &[&mb.traced()]).with_pieces(pieces);
+                let (pieces, parted) = split_piece_roles(&nb, &from, &picked, &split_tool);
+                let nb = Traced::step(nb, &[&mb.traced()]).with_pieces(pieces).with_parted(parted);
                 results.push((i, mb.remade(nb)));
             }
             for (i, body) in results {
