@@ -454,96 +454,174 @@ incremental = true
 [profile.web-release]
 inherits = "release"
 opt-level = "s"
+# Fewer CGUs per crate cuts intra-crate generic/drop-glue duplication from the 16 CGUs inherited
+# from `release` without blowing up peak `rustc` RAM on large crates (`solidcraft-engine`).
+codegen-units = 2
 # No line tables: wasm-bindgen and wasm-opt drop them, so the shipped files never had them, and
 # the web build installs no crash hook that would read them. Without them the wasm the linker
 # writes is 304 MB instead of 1.08 GB, and the link needs about 5 GB less memory.
 debug = false
 
+# Default third-party and excluded crates (cadmpeg-*, serde_json, serde, rhai, pgp, ron, naga,
+# wgpu, oxc_*, resvg, cold solidcore-* glue/IO crates) to maximum size optimization. Hot math,
+# kernel, sketch, render and UI crates override below.
+[profile.web-release.package."*"]
+opt-level = "z"
+
+# Hot geometry, sketch solver and rendering crates kept at opt-level = 3.
+# `solidcore`, `solidcraft-kernel`, `solidcraft-sketch`, and `solidcraft-render` are verified by
+# `xtask/src/web_offline.rs`.
 [profile.web-release.package.solidcore]
-opt-level = 3
-[profile.web-release.package.solidcore-kernel]
-opt-level = 3
-[profile.web-release.package.solidcore-sweep]
-opt-level = 3
-[profile.web-release.package.solidcore-blend]
-opt-level = 3
-[profile.web-release.package.solidcore-offset]
-opt-level = 3
-[profile.web-release.package.solidcore-deform]
-opt-level = 3
-[profile.web-release.package.solidcore-forms]
-opt-level = 3
-[profile.web-release.package.solidcore-faceted]
-opt-level = 3
-[profile.web-release.package.solidcore-hlr]
-opt-level = 3
-[profile.web-release.package.solidcore-develop]
-opt-level = 3
-[profile.web-release.package.solidcore-threads]
-opt-level = 3
-[profile.web-release.package.solidcore-local]
-opt-level = 3
-[profile.web-release.package.solidcore-meshfit]
-opt-level = 3
-[profile.web-release.package.solidcore-cadir]
-opt-level = 3
-[profile.web-release.package.solidcore-convert]
-opt-level = 3
-[profile.web-release.package.solidcore-ops]
-opt-level = 3
-[profile.web-release.package.solidcore-record]
-opt-level = 3
-[profile.web-release.package.solidcore-step]
-opt-level = 3
-[profile.web-release.package.solidcore-tess]
 opt-level = 3
 [profile.web-release.package.solidcraft-kernel]
 opt-level = 3
-[profile.web-release.package.solidcraft-kernel-solidcore]
-opt-level = 3
-# The feature crates that hold geometry maths.
-[profile.web-release.package.solidcraft-feature-sheet-metal]
-opt-level = 3
-[profile.web-release.package.solidcraft-feature-cam]
-opt-level = 3
-[profile.web-release.package.solidcraft-feature-forms]
-opt-level = 3
-[profile.web-release.package.solidcraft-feature-cell-grid]
-opt-level = 3
-[profile.web-release.package.solidcraft-feature-contact]
-opt-level = 3
-[profile.web-release.package.solidcraft-feature-drawing]
-opt-level = 3
-[profile.web-release.package.solidcraft-feature-fabrication]
-opt-level = 3
-[profile.web-release.package.solidcraft-feature-frames]
-opt-level = 3
-[profile.web-release.package.solidcraft-feature-holes]
-opt-level = 3
-[profile.web-release.package.solidcraft-feature-plastic]
-opt-level = 3
-[profile.web-release.package.solidcraft-feature-shaft-spline]
-opt-level = 3
-[profile.web-release.package.solidcraft-feature-weld]
-opt-level = 3
-[profile.web-release.package.solidcraft-feature-mesh-fit]
-opt-level = 3
-[profile.web-release.package.solidcraft-geom]
-opt-level = 3
-[profile.web-release.package.solidcraft-math]
-opt-level = 3
-[profile.web-release.package.solidcraft-smlib]
+[profile.web-release.package.solidcraft-sketch]
 opt-level = 3
 [profile.web-release.package.solidcraft-render]
 opt-level = 3
-[profile.web-release.package.solidcraft-sketch]
-opt-level = 3
-[profile.web-release.package.egui]
-opt-level = 3
-[profile.web-release.package.epaint]
-opt-level = 3
-[profile.web-release.package.emath]
-opt-level = 3
+
+# `solidcore-kernel` and `solidcore-blend` at opt-level = 2 keep full vectorization/GVN/LICM
+# while cutting -O3 loop unrolling and over-inlining (keeping all 361 `solidcraft_bench` cases
+# bit-exact and well within <10% of all-O3).
+[profile.web-release.package.solidcore-kernel]
+opt-level = 2
+[profile.web-release.package.solidcore-blend]
+opt-level = 2
+
+# Medium-hot geometry helpers and core data structures kept at `"s"`.
+# Remaining outer solidcore modelling crates (`solidcore-offset`, `solidcore-sweep`,
+# `solidcore-tess`, etc.) and UI crates (`egui`, `epaint`, `emath`) inherit `package."*": "z"`.
+[profile.web-release.package.solidcore-nurbs]
+opt-level = "s"
+[profile.web-release.package.solidcore-numerics]
+opt-level = "s"
+[profile.web-release.package.cad-geom]
+opt-level = "s"
+[profile.web-release.package.cad-mesh]
+opt-level = "s"
+[profile.web-release.package.robust]
+opt-level = "s"
+[profile.web-release.package.hashbrown]
+opt-level = "s"
+[profile.web-release.package.smallvec]
+opt-level = "s"
+[profile.web-release.package.spade]
+opt-level = "s"
+
+# Cold workspace crates (command dispatch, serialization, UI chrome, IO, adapter glue, non-inner-loop
+# features) optimized aggressively for size (`"z"`).
+[profile.web-release.package.solidcraft-engine]
+opt-level = "z"
+[profile.web-release.package.solidcraft-engine-app]
+opt-level = "z"
+[profile.web-release.package.solidcraft-engine-cam]
+opt-level = "z"
+[profile.web-release.package.solidcraft-doc]
+opt-level = "z"
+[profile.web-release.package.solidcraft-ui-egui]
+opt-level = "z"
+[profile.web-release.package.solidcraft-ui-kit]
+opt-level = "z"
+[profile.web-release.package.solidcraft-ui-text]
+opt-level = "z"
+[profile.web-release.package.solidcraft-ui-registry]
+opt-level = "z"
+[profile.web-release.package.solidcraft-ui-intent]
+opt-level = "z"
+[profile.web-release.package.solidcraft-kernel-solidcore]
+opt-level = "z"
+[profile.web-release.package.solidcraft-io]
+opt-level = "z"
+[profile.web-release.package.solidcraft-cadmpeg]
+opt-level = "z"
+[profile.web-release.package.solidcraft-exchange]
+opt-level = "z"
+[profile.web-release.package.solidcraft-format]
+opt-level = "z"
+[profile.web-release.package.solidcraft-control]
+opt-level = "z"
+[profile.web-release.package.solidcraft-control-egui]
+opt-level = "z"
+[profile.web-release.package.solidcraft-views]
+opt-level = "z"
+[profile.web-release.package.solidcraft-viewport]
+opt-level = "z"
+[profile.web-release.package.solidcraft-viewport-egui]
+opt-level = "z"
+[profile.web-release.package.solidcraft-viewport-gpu]
+opt-level = "z"
+[profile.web-release.package.solidcraft-window-gpu]
+opt-level = "z"
+[profile.web-release.package.solidcraft-panel-layout]
+opt-level = "z"
+[profile.web-release.package.solidcraft-look]
+opt-level = "z"
+[profile.web-release.package.solidcraft-theme]
+opt-level = "z"
+[profile.web-release.package.solidcraft-color]
+opt-level = "z"
+[profile.web-release.package.solidcraft-display-units]
+opt-level = "z"
+[profile.web-release.package.solidcraft-icon-svg]
+opt-level = "z"
+[profile.web-release.package.solidcraft-bookmarks]
+opt-level = "z"
+[profile.web-release.package.solidcraft-design-preview]
+opt-level = "z"
+[profile.web-release.package.craft-script]
+opt-level = "z"
+[profile.web-release.package.craft-plugin]
+opt-level = "z"
+[profile.web-release.package.craft-plugin-wasm]
+opt-level = "z"
+[profile.web-release.package.solidcraft-dynamics]
+opt-level = "z"
+[profile.web-release.package.solidcraft-geom]
+opt-level = "z"
+[profile.web-release.package.solidcraft-gpu]
+opt-level = "z"
+[profile.web-release.package.solidcraft-image-orientation]
+opt-level = "z"
+[profile.web-release.package.solidcraft-kernel-api]
+opt-level = "z"
+[profile.web-release.package.solidcraft-kernel-services]
+opt-level = "z"
+[profile.web-release.package.solidcraft-profile]
+opt-level = "z"
+[profile.web-release.package.solidcraft-smlib]
+opt-level = "z"
+[profile.web-release.package.solidcraft-weld-curved]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-cam]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-cell-grid]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-contact]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-sheet-metal]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-weld]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-drawing]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-holes]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-forms]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-frames]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-mesh-fit]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-route]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-fabrication]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-plastic]
+opt-level = "z"
+[profile.web-release.package.solidcraft-feature-shaft-spline]
+opt-level = "z"
+[profile.web-release.package.solidcraft-web]
+opt-level = "z"
 
 # Vendored crates with SolidCraft fixes (see vendor/README.md and ATTRIBUTION.md).
 [patch.crates-io]
