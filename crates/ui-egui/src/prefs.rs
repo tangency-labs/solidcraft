@@ -5127,6 +5127,9 @@ fn prepare_preferences(
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
     }
+    if !accepted::viewport_even_light(&new) {
+        return Err("`viewport_even_light` must be 50…150".into());
+    }
     if !accepted::hover_edge_width(&new) {
         return Err("`hover_edge_width` must be 1…6".into());
     }

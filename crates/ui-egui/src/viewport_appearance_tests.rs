@@ -1199,6 +1199,8 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 10.0], "the classic look");
     crate::prefs::set(&mut app, &json!({"viewport_look": "even", "viewport_even_light": 120})).unwrap();
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, f32::from(16 + 120 * 256u16)], "the even light, as bright as set");
+    let refused = crate::prefs::set(&mut app, &json!({"viewport_even_light": 200})).unwrap_err();
+    assert!(refused.contains("50…150"), "{refused}");
     crate::prefs::set(&mut app, &json!({"viewport_look": "studio"})).unwrap();
     crate::prefs::set(&mut app, &json!({"viewport_material_finish": false})).unwrap();
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
