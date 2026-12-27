@@ -539,7 +539,8 @@ mod smlib {
         let within = |evaluations: u64| {
             crate::smlib_boolean::limit_second_tries(evaluations);
             let tries = crate::smlib_boolean::tries();
-            let made = crate::boolean(&slab, &block, BoolOp::Union);
+            let step = crate::validation::Validation::EachStep;
+            let (made, _) = crate::validation::validating(step, || crate::boolean(&slab, &block, BoolOp::Union));
             crate::smlib_boolean::limit_second_tries(u64::MAX);
             (made, crate::smlib_boolean::tries() - tries)
         };

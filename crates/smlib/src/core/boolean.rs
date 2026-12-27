@@ -59,8 +59,8 @@ pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&
     call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points, reach))
 }
 
-/// [`ops::union_copies`] of `a` and `b` within [`crate::stop::SECOND_TRY_EVALUATIONS`], for a join that has left
-/// the solid open once: `None` past them.
+/// [`ops::union_copies`] of `a` and `b` within [`crate::stop::SECOND_TRY_EVALUATIONS`], for a join
+/// that has left the solid open once: `None` past them.
 fn repeated(a: &Body, b: &Body) -> Option<solidcore_ops::Result<Option<Body>>> {
     let (made, spent) = crate::stop::within_evaluations(crate::stop::SECOND_TRY_EVALUATIONS, || match crate::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, || ops::union_copies(a, b)),
