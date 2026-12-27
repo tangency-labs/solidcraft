@@ -1965,6 +1965,83 @@ fn a_projection_saved_past_an_old_sweep_s_coplanar_strip_is_found_again() {
 }
 
 #[test]
+fn drawing_on_another_sketch_endpoint_or_midpoint_projects_and_stays_linked() {
+    let mut s = Session::default();
+    let ref_sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Reference"}))["sketch"].as_u64().unwrap();
+    let ref_line = ids(&run(&mut s, "sketch.line", json!({"points": [[5, 0], [45, 0]], "infer": false}))["curves"])[0].clone();
+    let ref_info = inspect(&mut s);
+    let ref_start = ref_info["curves"].as_array().unwrap().iter().find(|c| c["id"] == ref_line).unwrap()["start"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    let working_sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Working"}))["sketch"].as_u64().unwrap();
+    let start_snap = format!("sketch:{ref_sketch}:p:{ref_start}");
+    let mid_snap = format!("sketch:{ref_sketch}:mid:{ref_line}");
+    let drawn = run(&mut s, "sketch.line", json!({"points": [start_snap, [5, 20]], "infer": false}));
+    let drawn_id = ids(&drawn["curves"])[0].clone();
+    let si = inspect(&mut s);
+    let drawn_start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == drawn_id).unwrap()["start"].clone();
+    let p_start = si["points"].as_array().unwrap().iter().find(|p| p["id"] == drawn_start).unwrap();
+    assert!(p_start["link"].is_string(), "endpoint snap creates a linked projected point: {p_start}");
+    assert_eq!(p_start["fixed"], true);
+
+    let mid_line = run(&mut s, "sketch.line", json!({"points": [mid_snap, [25, 20]], "infer": false}));
+    let mid_line_id = ids(&mid_line["curves"])[0].clone();
+    let si = inspect(&mut s);
+    let mid_start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == mid_line_id).unwrap()["start"].clone();
+    let mid_idx = si["points"].as_array().unwrap().iter().position(|p| p["id"] == mid_start).unwrap();
+    assert!(
+        si["constraints"].as_array().unwrap().iter().any(|c| c["type"] == "midpoint" && c["p"] == mid_idx),
+        "midpoint snap constrains the new line start to the projected line's midpoint: {si}"
+    );
+    let links_before = si["links"].as_array().unwrap().len();
+    // Reusing the same snaps reuses the existing projection links instead of failing or duplicating.
+    run(&mut s, "sketch.line", json!({"points": [start_snap, mid_snap], "infer": false}));
+    let si_after = inspect(&mut s);
+    assert_eq!(si_after["links"].as_array().unwrap().len(), links_before);
+    // Moving the source line updates both the snapped endpoint and midpoint in Working.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.edit", json!({"sketch": ref_sketch}));
+    let ref_end = inspect(&mut s)["curves"].as_array().unwrap().iter().find(|c| c["id"] == ref_line).unwrap()["end"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.move_point", json!({"point": ref_start, "to": [15, 0]}));
+    run(&mut s, "sketch.move_point", json!({"point": ref_end, "to": [55, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let st = s.model.state();
+    let sk = &st.sketch(working_sketch).unwrap().sketch;
+    let p_start = sk.points.iter().find(|p| Some(p.id.as_str()) == drawn_start.as_str()).unwrap();
+    let p_mid = sk.points.iter().find(|p| Some(p.id.as_str()) == mid_start.as_str()).unwrap();
+    assert!((p_start.pos.x - 15.0).abs() < 1e-6, "endpoint follows source: {p_start:?}");
+    assert!((p_mid.pos.x - 35.0).abs() < 1e-6, "midpoint follows source: {p_mid:?}");
+
+    // A Center Rectangle placed on the middle of a 100 mm line in another sketch must keep a
+    // single profile: the newly projected midpoint line is marked construction so it does not
+    // split the rectangle.
+    let mut s2 = Session::default();
+    let base = run(&mut s2, "sketch.create", json!({"plane": "XY", "name": "Base"}))["sketch"].as_u64().unwrap();
+    let span = ids(&run(&mut s2, "sketch.line", json!({"points": [[-50, 0], [50, 0]], "infer": false}))["curves"])[0].clone();
+    run(&mut s2, "sketch.finish", json!({}));
+    run(&mut s2, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
+    run(&mut s2, "sketch.rectangle.center", json!({"center": format!("sketch:{base}:mid:{span}"), "corner": [10, 6]}));
+    let ri = inspect(&mut s2);
+    assert_eq!(ri["profiles"].as_array().unwrap().len(), 1, "center rectangle on midpoint keeps 1 profile: {ri}");
+    let link_id = ri["links"].as_array().unwrap()[0]["id"].as_str().unwrap();
+    let proj_curve = ri["curves"].as_array().unwrap().iter().find(|c| c["link"] == link_id).unwrap();
+    assert_eq!(proj_curve["construction"], true, "midpoint helper projection is construction: {proj_curve}");
+
+    // A line the user already projected as normal stays normal when snapped to its midpoint.
+    let mut s3 = Session::default();
+    let src = run(&mut s3, "sketch.create", json!({"plane": "XY", "name": "Src"}))["sketch"].as_u64().unwrap();
+    let src_line = ids(&run(&mut s3, "sketch.line", json!({"points": [[-50, 0], [50, 0]], "infer": false}))["curves"])[0].clone();
+    run(&mut s3, "sketch.finish", json!({}));
+    run(&mut s3, "sketch.create", json!({"plane": "XY", "name": "Dst"}));
+    run(&mut s3, "sketch.project", json!({"refs": [{"sketch": src, "curve": src_line}]}));
+    run(&mut s3, "sketch.line", json!({"points": [format!("sketch:{src}:mid:{src_line}"), [0, 15]], "infer": false}));
+    let di = inspect(&mut s3);
+    let link_id = di["links"].as_array().unwrap()[0]["id"].as_str().unwrap();
+    let proj_curve = di["curves"].as_array().unwrap().iter().find(|c| c["link"] == link_id).unwrap();
+    assert_eq!(proj_curve["construction"], false, "existing normal projection stays normal: {proj_curve}");
+}
+
+#[test]
 fn drawing_on_a_model_vertex_projects_it() {
     let mut s = Session::default();
     box_part(&mut s);
@@ -3058,6 +3135,45 @@ fn intersection_curve_of_a_picked_flat_face_or_fillet_is_that_face_alone() {
     }
 }
 
+/// `intersection-curve-bore-near-edge-0.72.0.sc`: a ring, bore radius 100, with an Intersection
+/// Curve of the bore, picked at (60, 80, 10), and the line y = 60. SolidCraft 0.72.0 saved it after
+/// the ring went from 20 to 10.1 thick, with the curve on the ring's top (#40364). The pick is still
+/// on the bore, 60² + 80² = 100², so the curve is the bore's two upright lines at x = ±80, from
+/// z = 0 to the ring's thickness: as the design opens, and at 20 again.
+#[test]
+fn an_intersection_curve_saved_by_0_72_0_on_the_wrong_side_of_an_edge_opens_on_the_picked_bore() {
+    use solidcraft_kernel::api::eval::CurveEval as _;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/intersection-curve-bore-near-edge-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let on_the_bore = |s: &Session, thickness: f64| {
+        let st = s.model.state();
+        let sk = &st.sketch(s.doc.find_feature("Crossing").unwrap().id).unwrap().sketch;
+        assert!(sk.links.iter().all(|l| !l.lost), "no link lost");
+        assert_eq!(sk.wires.len(), 2, "two lines at {thickness}");
+        let mut sides = Vec::new();
+        for w in &sk.wires {
+            // One straight piece, read from its exact curve as features after the sketch read it.
+            let [piece] = w.exact.as_slice() else { panic!("one piece at {thickness}: {}", w.exact.len()) };
+            let curve = solidcraft_kernel::record_curve(&piece.curve).unwrap();
+            let [t0, t1] = piece.interval;
+            let at: Vec<_> = (0..=8).map(|k| curve.point(t0 + (t1 - t0) * f64::from(k) / 8.).unwrap()).collect();
+            let x = if at[0].x > 0. { 80. } else { -80. };
+            assert!(at.iter().all(|p| (p.x - x).abs() < 1e-6 && (p.y - 60.).abs() < 1e-6), "off the bore at {thickness}: {at:?}");
+            let up = at[0].z < at[8].z;
+            assert!(at.windows(2).all(|p| (p[0].z < p[1].z) == up), "one way along at {thickness}: {at:?}");
+            let (lo, hi) = (at[0].z.min(at[8].z), at[0].z.max(at[8].z));
+            assert!(lo.abs() < 1e-6 && (hi - thickness).abs() < 1e-6, "the bore's whole height at {thickness}: {lo}..{hi}");
+            sides.push(x);
+        }
+        sides.sort_by(f64::total_cmp);
+        assert_eq!(sides, [-80., 80.], "one line on each side");
+    };
+    on_the_bore(&s, 10.1);
+    run(&mut s, "parameters.change", json!({"name": "thickness", "expression": "20 mm"}));
+    on_the_bore(&s, 20.);
+}
+
 #[test]
 fn intersection_curve_of_two_sketch_curves_is_one_curve_at_any_scale() {
     // The pieces are joined within the kernel's own tolerance, so a tiny part still gives one
@@ -3103,6 +3219,50 @@ fn intersection_curve_of_a_solids_spline_wall_and_a_sketch_curve() {
     let pts: Vec<_> = st.sketch(on).unwrap().sketch.wires.iter().flat_map(|w| w.pts.iter().copied()).collect();
     let (lo, hi) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| (l.min(p.x), h.max(p.x)));
     assert!(lo < 0.5 && hi > 51.5, "curve against the solid's spline wall: x {lo}..{hi}");
+}
+
+/// #37151: a web trimmed so that it ends on a base sheet meets it along its foot, from (-40, 0, 0) to
+/// (40, 0, 0), whichever is picked first; the web first was refused ("projects to nothing"). When the
+/// web's sketch is edited to end at x = 30 the link is solved again: the same curve, by its id, now
+/// ends there.
+#[test]
+fn intersection_curve_of_a_web_that_ends_on_a_base_in_either_order() {
+    use cad_values::Vec3;
+
+    for (a, b) in [("Web", "Base"), ("Base", "Web")] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "B"}));
+        let foot = ids(&run(&mut s, "sketch.line", json!({"points": [[-50, 0], [50, 0]]}))["curves"])[0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "B", "curves": [foot], "distance": 100, "body_name": "Base", "direction": "symmetric"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        let line = ids(&run(&mut s, "sketch.line", json!({"points": [[-40, 0], [40, 0]]}))["curves"])[0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": [line], "distance": 60, "body_name": "Web", "direction": "symmetric"}));
+        run(&mut s, "surface.trim", json!({"body": "Web", "tool": {"body": "Base"}, "keep": [0, 0, 25]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let id = s.active_sketch.unwrap();
+        let made = ids(&run(&mut s, "sketch.intersection_curve", json!({"a": {"body": a}, "b": {"body": b}}))["wires"]);
+        assert_eq!(made.len(), 1, "{a} then {b}: {made:?}");
+        run(&mut s, "sketch.finish", json!({}));
+
+        let check = |s: &Session, x_to: f64| {
+            let st = s.model.state();
+            let sk = &st.sketch(id).unwrap().sketch;
+            assert!(sk.links.iter().all(|l| !l.lost), "{a} then {b}: the link is kept");
+            assert_eq!(sk.wires.iter().map(|w| w.id.clone()).collect::<Vec<_>>(), made, "{a} then {b}: the curve's id");
+            let pts = &sk.wires[0].pts;
+            let (p, q) = (pts[0], pts[pts.len() - 1]);
+            let (from, to) = (Vec3::new(-40.0, 0.0, 0.0), Vec3::new(x_to, 0.0, 0.0));
+            let off = p.dist(from).max(q.dist(to)).min(p.dist(to).max(q.dist(from)));
+            assert!(off < 1e-5, "{a} then {b}: {p:?} to {q:?}");
+        };
+        check(&s, 40.0);
+        run(&mut s, "sketch.edit", json!({"sketch": "W"}));
+        run(&mut s, "sketch.move_point", json!({"point": format!("{line}.end"), "to": [30, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        check(&s, 30.0);
+    }
 }
 
 #[test]
