@@ -2469,6 +2469,23 @@ impl Dialog {
                         Vec::new()
                     }
                     (Kind::Measure { .. }, _) => vec![crate::viewport::measurement_selection(s, sel)],
+                    (
+                        Kind::SketchModify(
+                            crate::sketch_modify_ui::Mod::PatternRect { .. }
+                            | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                            | crate::sketch_modify_ui::Mod::Move { .. }
+                            | crate::sketch_modify_ui::Mod::Transform { .. }
+                            | crate::sketch_modify_ui::Mod::Scale { .. }
+                            | crate::sketch_modify_ui::Mod::Mirror,
+                        ),
+                        _,
+                    ) if inp.multi => {
+                        if inp.items.iter().any(|y| selection::same_item(y, sel)) {
+                            Vec::new()
+                        } else {
+                            crate::sketch_group_tree::whole_groups(s, crate::viewport::grouped_selection(s, sel))
+                        }
+                    }
                     _ if inp.multi => crate::viewport::grouped_selection(s, sel),
                     _ => vec![sel.clone()],
                 };
@@ -3886,6 +3903,19 @@ impl Dialog {
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
         let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
+        let whole_sketch_entities = self.active == 0
+            && matches!(
+                self.kind,
+                Kind::SketchModify(
+                    crate::sketch_modify_ui::Mod::Scale { .. }
+                        | crate::sketch_modify_ui::Mod::Mirror
+                        | crate::sketch_modify_ui::Mod::Move { .. }
+                        | crate::sketch_modify_ui::Mod::Transform { .. }
+                        | crate::sketch_modify_ui::Mod::PatternRect { .. }
+                        | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                )
+            );
+        let single = if whole_sketch_entities { crate::sketch_group_tree::whole_groups(s, single) } else { single };
         // Tangent chain: an edge brings the edges that continue it smoothly.
         let picked = if is_fillet
             && self.sheet_corners
@@ -4055,6 +4085,17 @@ impl Dialog {
             }
             // A marquee over members in Trim/Extend's To takes the members, not each edge's line.
             Kind::FrameTrim(_) if self.active == 1 => crate::dialogs_frame::trim_window(s, sels),
+            Kind::SketchModify(
+                crate::sketch_modify_ui::Mod::PatternRect { .. }
+                | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                | crate::sketch_modify_ui::Mod::Move { .. }
+                | crate::sketch_modify_ui::Mod::Transform { .. }
+                | crate::sketch_modify_ui::Mod::Scale { .. }
+                | crate::sketch_modify_ui::Mod::Mirror,
+            ) if self.active == 0 => {
+                let in_sketch: Vec<Sel> = sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect();
+                crate::sketch_group_tree::whole_groups(s, in_sketch)
+            }
             Kind::SketchModify(_) => sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect(),
             _ => sels,
         };
@@ -6705,7 +6746,7 @@ impl PickEvents {
             }
             None => {}
         }
-        outcome.activate || outcome.clear
+        (outcome.activate || outcome.clear) && !outcome.by_keyboard
     }
 }
 
@@ -6779,8 +6820,12 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
 
 /// Only one field may look active at a time (#10066): while any control in this dialog (or a
 /// text editor, including a canvas value box) holds the keyboard, no pick field draws its accent
-/// ring, and clicking a pick field takes the keyboard back.
+/// ring, and clicking a pick field takes the keyboard back. A pick field holding it is no other
+/// control: the active one keeps its look (#39320).
 pub(crate) fn keyboard_elsewhere(ui: &egui::Ui) -> bool {
+    if crate::ui_kit::pick_field_has_focus(ui.ctx()) {
+        return false;
+    }
     crate::ui_kit::editor_has_focus(ui.ctx())
         || ui.ctx().memory(|m| m.focused()).is_some_and(|id| ui.ctx().read_response(id).is_some_and(|r| r.layer_id == ui.layer_id()))
 }
