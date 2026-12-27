@@ -11,10 +11,6 @@
 mod airfoil;
 pub mod at_work;
 pub mod blend;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[allow(dead_code)]
-#[path = "../build.rs"]
-mod build_script;
 pub mod catalog;
 mod design;
 pub mod design_lock;
@@ -384,6 +380,22 @@ pub fn source_commit() -> &'static str {
 /// The commit [`set_source_commit`] recorded, if the program set one.
 pub fn source_commit_set() -> Option<&'static str> {
     SOURCE_COMMIT.get().copied()
+}
+
+static EVALUATION_SOURCE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Records the digest of the source that computes models, for [`evaluation_source`] and the model
+/// and import caches' key. Each program stamps it in its own build script and calls this when it
+/// starts, so an edit to a modelling crate or the root manifest rebuilds the program, not this
+/// crate and every crate above it. The first call wins.
+pub fn set_evaluation_source(source: &'static str) {
+    let _ = EVALUATION_SOURCE.set(source);
+}
+
+/// The evaluation source digest recorded by [`set_evaluation_source`]: `"unknown"` when no
+/// program set one (a test, an example, or a build whose source could not be hashed).
+pub fn evaluation_source() -> &'static str {
+    EVALUATION_SOURCE.get().copied().unwrap_or("unknown")
 }
 
 /// Design file extension: new designs, autosaves and recovery files are written as `.sc`.
@@ -2201,7 +2213,8 @@ pub fn export_named_step(
 }
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
-/// datums and geometric tolerances as AP242 semantic PMI (RFC 0025 S3), and face names when
+/// datums, geometric tolerances and dimensions, and the sketch dimensions `sketches`
+/// ([`solidcraft_doc::Document::sketch_pmi`]), as AP242 semantic PMI (RFC 0025 S3), and face names when
 /// `names` has any or `persistent` asks for them (as [`export_named_step`]). What could not be
 /// written is listed in the report, never dropped silently.
 #[allow(clippy::too_many_arguments)]
@@ -2214,6 +2227,7 @@ pub fn export_step_with_pmi(
     meta: &Metadata,
     edition: Ap242Edition,
     annotations: &solidcraft_doc::annotations::Annotations,
+    sketches: &[solidcraft_doc::sketch_pmi::SketchPmi],
     units: &str,
 ) -> Result<(Vec<u8>, Vec<String>, PmiReport)> {
     let none = StepFaceNames::new();
@@ -2221,7 +2235,7 @@ pub fn export_step_with_pmi(
         Some(names) => Some((names, persistent)),
         None => persistent.then_some((&none, true)),
     };
-    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, Some((annotations, units)))?;
+    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, Some((annotations, sketches, units)))?;
     Ok((bytes, notes, report.unwrap_or_default()))
 }
 
@@ -2231,7 +2245,7 @@ fn export_step_bodies(
     meta: &Metadata,
     edition: Ap242Edition,
     names: Option<(&StepFaceNames, bool)>,
-    pmi: Option<(&solidcraft_doc::annotations::Annotations, &str)>,
+    pmi: Option<(&solidcraft_doc::annotations::Annotations, &[solidcraft_doc::sketch_pmi::SketchPmi], &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, mut notes) = exact_bodies(selected, "STEP")?;
     let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
@@ -2270,8 +2284,8 @@ fn export_step_bodies(
         }
     }
     let (pmi, report) = match pmi {
-        Some((annotations, units)) => {
-            let (pmi, report) = step_pmi::step_pmi(annotations, units, &bodies);
+        Some((annotations, sketches, units)) => {
+            let (pmi, report) = step_pmi::step_pmi(annotations, sketches, units, &bodies);
             (pmi, Some(report))
         }
         None => (solidcraft_kernel::StepPmi::default(), None),

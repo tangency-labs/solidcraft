@@ -454,8 +454,8 @@ solidcraft-cli mcp --all-tools
 
 - Every command a script can name is a function taking one object of parameters, with an optional second object of step options (`{expect: {volume_mm3?, tol?, bodies?, bbox?}}`). `cmd(id, params, options?)` reaches any command by id. A command error throws a `CommandError` (`command`, `error.message`) the script may catch.
 - Each command runs as a `batch` step runs: the same parameter check, the same refusals (no tab changes, layout changes or checkpoints inside a script), the same `engine.execute`. Each step that keeps an undo step gets a delta (`deltas: false` turns them off).
-- **Checked:** the run stops at the first wrong step: an uncaught command error, a step whose expectation does not hold, `expect({...})` that does not hold, or a step that leaves the design invalid (a feature that fails now and did not before, a body that no longer encloses a volume; `allow_invalid: true` carries on). Expectations and invalid steps can't be caught by the script. The reply names the step in `failed_step` (step, line, command, why, measured and expected), gives `error` with the line and `source_line`, and `output` with what the script had printed, and the design goes back to the checkpoint taken before the script (`rollback: false` keeps what ran).
-- `dry_run: true` runs and measures every step, returns `steps`, and always goes back. It refuses every command outside the open design (files, documents, app settings, plugins), so it never writes a file.
+- **Checked:** the run stops at the first wrong step: an uncaught command error, a step whose expectation does not hold, `expect({...})` that does not hold, or a step that leaves the design invalid (a feature that fails now and did not before, a body that no longer encloses a volume; `allow_invalid: true` carries on). Expectations and invalid steps can't be caught by the script. The reply names the step in `failed_step` (step, line, command, why, measured and expected), gives `error` with the line and `source_line`, and `output` with what the script had printed, and the design goes back to the checkpoint taken before the script (`rollback: false` keeps what ran), unless someone else changed the design meanwhile (`rollback_refused` says so).
+- `dry_run: true` runs and measures every step, returns `steps`, and goes back, unless someone else changed the design meanwhile. It refuses every command outside the open design (files, documents, app settings, plugins), so it never writes a file.
 - The sandbox has no file, network, process, module loader, clock or `Math.random`. `Math.sin` and the other transcendental functions are solidcore's deterministic ones. `**` is refused, since it would run the platform's `pow`: write `Math.pow`. Limits: an operation budget (deterministic), 256 MB of heap, a 1 MB stack, 20,000 command calls and two minutes; a limit or a cancelled request ends the run with `type: "limit"` or `"cancelled"` and rolls back.
 - `engine.script_types {commands?: [ids or families]}` returns the TypeScript declarations (`.d.ts`) of the functions, generated from the same registry: each command's input schema as its parameter type and its output schema as its result type.
 - The bundled skill `solidcraft-modeling` has a guide with tested examples: `skill_reference {"skill": "solidcraft-modeling", "file": "code-mode.md"}`.
@@ -1141,6 +1141,18 @@ step. It restores the design (including drawings), the active sketch, the open d
 undo history. A checkpoint that a step takes stays after a successful batch. A rollback uses it
 up. An older app without checkpoints undoes as many steps as the batch added to its undo history.
 
+Someone may change the same design in the app's window while a `batch` or a `run_script` sends its
+steps one by one. Going back would remove that change too, so the design then stays as it is: the
+steps that ran remain in it, and the reply says `rolled_back: false` with the reason in
+`rollback_refused` (a `batch` with `dry_run: true` gives it in `restore_error`). Inspect the design before sending the
+steps again. The same field says so when the app did not confirm that the design went back, for
+example because the connection was lost. The server sees someone else's change
+from the `revisions` in the app's replies ([control-protocol.md](control-protocol.md)). Hiding or
+showing a body counts as a change, and so does the app's own rebuild of a design saved by another
+version, when it ends meanwhile. With an app that does not say them, and after a step whose reply did
+not come, a rollback goes back without this check. A change made during a step the app answers without
+them (a plugin run, a file loaded) is not seen either.
+
 Connected to the desktop app, rollback applies within one design tab. With rollback enabled,
 the server refuses `open` (`doc.open`), `file.import`, `document.activate`, `view.next_tab`,
 `view.previous_tab`, and `file.new` (or `new_design`) with `new_tab: true` before any steps run.
@@ -1197,8 +1209,8 @@ whose `requestId` does not match an active or queued request are ignored.
 Before committing a multi-step edit—such as fillets, shelling, or boolean cuts—test it in a single
 `batch` call with `dry_run: true`, `verbose: false`, and an `expect` check. Every step runs
 normally so `measure`, `inspect.clearance`, `inspect.interference`, and `expect` evaluate the
-simulated model, and SolidCraft then unconditionally restores its checkpoint, leaving the design
-and undo history untouched:
+simulated model, and SolidCraft then restores its checkpoint, leaving the design and undo history
+untouched (unless someone else changed the design meanwhile: `restore_error` says so):
 
 ```json
 {

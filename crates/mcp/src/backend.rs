@@ -37,6 +37,20 @@ impl DesignState {
     }
 }
 
+/// What the reply to the last command said of the design's revision (`revisions` beside `ok`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Revisions {
+    /// The design's revision right before and right after the command ran. No `before` when the
+    /// command was sent twice: its own first run may be what changed the design.
+    Said { before: Option<u64>, after: u64 },
+    /// A reply without them, from an app before the field or for a command it answers elsewhere;
+    /// or a command refused here, never sent.
+    Unsaid,
+    /// No reply: the app may still be running the command.
+    #[default]
+    NoReply,
+}
+
 /// Outcome error from calling `engine.batch`: distinguishes an explicit `{"ok": false}`
 /// reply (or pre-send unrun refusal) from a lost connection / bad reply where the app may have run.
 pub enum BatchCallError {
@@ -155,6 +169,11 @@ pub trait Backend {
     /// changes for MCP resource notifications. Returns `None` when unavailable.
     fn design_state(&mut self) -> Option<DesignState> {
         None
+    }
+    /// The design's revisions around the last [`Backend::call`], as the app said them with its
+    /// reply. Nothing is known of a session in this process, which no one else edits.
+    fn last_revisions(&self) -> Revisions {
+        Revisions::NoReply
     }
     /// Whether ending this process would lose work held here: a design with changes not saved,
     /// or a render still running (`solidcraft_mcp_server::Tools::holds_work`). A bridge to the app
