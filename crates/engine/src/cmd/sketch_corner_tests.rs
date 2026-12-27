@@ -2192,7 +2192,7 @@ fn a_retired_pattern_copy_takes_its_fillet_with_it() {
 /// Every line and arc end in the sketch meets exactly one other: each outline is closed.
 fn closed_outlines(sketch: &solidcraft_sketch::Sketch) {
     let mut ends = Vec::new();
-    for c in &sketch.curves {
+    for c in sketch.curves.iter().filter(|c| !c.construction) {
         if let CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } = c.kind {
             ends.extend([sketch.point(a).unwrap(), sketch.point(b).unwrap()]);
         }
@@ -2417,4 +2417,59 @@ fn moving_only_the_lines_of_a_rounded_original_takes_its_round_along() {
             }
         }
     }
+}
+
+/// A changed seed list makes every copy anew: a rounded copy goes with its round, which must not
+/// be left behind as loose geometry, and the new copies are sharp (#34813).
+#[test]
+fn a_changed_seed_list_takes_a_copys_round_with_the_old_copy() {
+    for (cmd, params) in
+        [("sketch.fillet", json!({"points":["p2"],"radius":2})), ("sketch.chamfer.equal_distance", json!({"points":["p2"],"distance":2}))]
+    {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points":[[60,-8],[90,0],[60,8],[60,-8]],"ids":["al0","al1","al2"]}));
+        let pattern = json!({"entities":["al0","al1","al2"],"count":3,"spacing":"100 mm","dir":[1,0]});
+        let made = run(&mut s, "sketch.pattern.rectangular", pattern.clone());
+        let corner: Vec<_> = sk(&s).points.iter().filter(|p| p.pos.dist(Vec2::new(190.0, 0.0)) < 1e-6).map(|p| p.id.clone()).collect();
+        assert_eq!(corner.len(), 1, "{corner:?}");
+        let mut params = params;
+        params["points"] = json!([corner[0]]);
+        let cut = curves(&run(&mut s, cmd, params))[0].clone();
+        run(&mut s, "sketch.circle.center", json!({"center":[68,0],"radius":2,"id":"hole"}));
+        let mut changed = pattern;
+        changed["pattern"] = made["pattern"].clone();
+        changed["entities"] = json!(["al0", "al1", "al2", "hole"]);
+        run(&mut s, "sketch.pattern.rectangular", changed);
+        assert!(solved(&s));
+        let sketch = sk(&s);
+        assert!(sketch.curve_index(&cut).is_none(), "{cmd}: the old copy's round is removed");
+        assert_eq!(sketch.curves.len(), 12, "{cmd}: three triangles, each with its hole");
+        closed_outlines(&sketch);
+    }
+}
+
+/// A closed group keeps the shape of a pattern in it, the round of a copy included: it moves and
+/// scales with everything else in the group, and the pattern stays.
+#[test]
+fn a_group_with_a_rounded_pattern_copy_moves_and_scales_as_one() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[60,-8],[90,0],[60,8],[60,-8]],"ids":["al0","al1","al2"]}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities":["al0","al1","al2"],"count":3,"spacing":"100 mm","dir":[1,0]}));
+    let corner: Vec<_> = sk(&s).points.iter().filter(|p| p.pos.dist(Vec2::new(190.0, 0.0)) < 1e-6).map(|p| p.id.clone()).collect();
+    assert_eq!(corner.len(), 1, "{corner:?}");
+    run(&mut s, "sketch.fillet", json!({"points":[corner[0]],"radius":2}));
+    let (was, all) = (area(&s), sk(&s).curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+    run(&mut s, "sketch.group.make", json!({"curves":all,"scale":"free"}));
+    let check = |s: &Session, expected: f64, step: &str| {
+        assert!(solved(s), "{step}");
+        let sketch = sk(s);
+        assert_eq!(sketch.patterns.len(), 1, "{step}: the pattern is kept");
+        closed_outlines(&sketch);
+        assert!((area(s) - expected).abs() < 1e-5, "{step}: {} is not {expected}", area(s));
+    };
+    check(&s, was, "grouped");
+    run(&mut s, "sketch.move", json!({"entities":["al0"],"translate":[3,2]}));
+    check(&s, was, "moved");
+    run(&mut s, "sketch.scale", json!({"entities":["al0"],"base":[60,0],"factor":0.8}));
+    check(&s, was * 0.64, "scaled");
 }

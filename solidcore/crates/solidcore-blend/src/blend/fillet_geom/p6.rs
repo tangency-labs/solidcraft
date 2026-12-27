@@ -283,6 +283,8 @@ fn first_uv<O: SolutionObject>(solutions: &SolutionArray<O>, op: &'static str) -
 /// (the side edge's) is a line, both points lie on its line within the edge's tolerance,
 /// and both lie at or past the same end of the edge, one past it, where their drops would
 /// both clamp to that end; `None` otherwise (the points drop onto the edge as upstream does).
+/// With `into_body` ([`rail_end_inside_body`]) also when only one of them lies past an end: its
+/// drop alone would clamp, and leave the end patch's loop open from there to the rail's end.
 fn continued_line_segment(
     k: &Kernel,
     target: &Brep,
@@ -290,6 +292,7 @@ fn continued_line_segment(
     curve: &Curve,
     start: Point3,
     end: Point3,
+    into_body: bool,
 ) -> Result<Option<Curve>> {
     // every test below accepts only on a positive, finite result
     if ![start.x, start.y, start.z, end.x, end.y, end.z]
@@ -301,10 +304,12 @@ fn continued_line_segment(
     let Some(orig) = target.edge(orig_edge)?.curve.as_ref() else {
         return Ok(None);
     };
-    if !orig.is_kind_of(crate::curve::curve::p2::LINE_TYPE) {
+    let tol = edge::tolerance(target, orig_edge)?;
+    let straight = orig.is_kind_of(crate::curve::curve::p2::LINE_TYPE)
+        || (into_body && is_straight(k, orig, tol)?);
+    if !straight {
         return Ok(None);
     }
-    let tol = edge::tolerance(target, orig_edge)?;
     let ivl = edge::interval(target, orig_edge)?;
     let a = curve.evaluate_point(k, ivl.min())?;
     let b = curve.evaluate_point(k, ivl.max())?;
@@ -329,10 +334,98 @@ fn continued_line_segment(
     let past_high = ts.iter().all(|&t| t >= 1.0 - reach) && ts.iter().any(|&t| t > 1.0 + reach);
     let past_low = ts.iter().all(|&t| t <= reach) && ts.iter().any(|&t| t < -reach);
     let span = (end - start).length();
-    if !(past_high || past_low) || !span.is_finite() || span <= tol {
+    let on_edge = |t: f64| t >= -reach && t <= 1.0 + reach;
+    let one_past = into_body && on_edge(ts[0]) != on_edge(ts[1]);
+    if !(past_high || past_low || one_past) || !span.is_finite() || span <= tol {
         return Ok(None);
     }
     Ok(Some(Curve::from(Line::from_points(start, end, 3))))
+}
+
+/// Whether an edge's curve is straight, whatever kind holds it: an extrusion's edges and an
+/// imported part's can be B-splines along a line. Within a thousandth of the edge's tolerance, as
+/// a vertex between two edges of one line is told.
+fn is_straight(k: &Kernel, curve: &Curve, tol: f64) -> Result<bool> {
+    Ok(curve.is_kind_of(crate::curve::curve::p2::LINE_TYPE)
+        || curve.is_linear(k, tol / 1000.0, false)?.linear)
+}
+
+/// Not upstream (SolidCraft #39694): whether the rail end `fv` of a concave blend's End at `corner`
+/// lies inside the body on the line of its straight side edge carried on past the edge's far end.
+/// The rail's face stops short of the end face's plane there: a wall (a plate across the end of a
+/// base) stands on the face and on the side edge, and the rail and the end patch's edge run on into
+/// it. The blend adds material, so what lies inside the wall is merged with it.
+///
+/// `false` where the end is past the edge by no more than a loop's gap closes
+/// ([`crate::topology::brep::p7::LOOP_GAP_ZONES`] of the body's tolerance, and the rounding of
+/// coordinates of the side edge's size), which needs no continuation; where the stretch from the
+/// edge's end to the rail's crosses the open (a slot beside the End); and where it runs on the
+/// body's boundary (a hole nicks the wall the rail lies on, and the rail ends on that wall over the
+/// nick's top), as the rail there is on its face still.
+///
+/// # Errors
+/// Those of the topology queries, the concavity test and the classification.
+pub(crate) fn rail_end_inside_body(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    fv: VertexId,
+) -> Result<bool> {
+    let record = pseudo.fillet_vertex(fv)?;
+    let (true, PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side_eu))) = (
+        record.is_processed(),
+        record.point_class(),
+        record.point_class_object(),
+    ) else {
+        return Ok(false);
+    };
+    let point = pseudo.vertex_point(fv)?;
+    let Some(side_edge) = eu1::edge(target, side_eu)? else {
+        return Ok(false);
+    };
+    let Some(curve) = target.edge(side_edge)?.curve.as_ref() else {
+        return Ok(false);
+    };
+    if !is_straight(k, curve, edge::tolerance(target, side_edge)?)? {
+        return Ok(false);
+    }
+    let ivl = edge::interval(target, side_edge)?;
+    let a = curve.evaluate_point(k, ivl.min())?;
+    let b = curve.evaluate_point(k, ivl.max())?;
+    let along = b - a;
+    let len2 = along.dot(along);
+    let t = (point - a).dot(along) / len2;
+    let stop = if t < 0.0 { a } else { b };
+    let past = point.distance(stop);
+    let size = [a, b, point].iter().fold(0.0f64, |m, p| {
+        m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+    });
+    let closes = crate::topology::brep::p7::LOOP_GAP_ZONES * target.tolerance()
+        + crate::nurbs::math::gamma(16) * size;
+    // a direction, a gap or a tolerance that is not finite judges nothing
+    if !t.is_finite()
+        || (0.0..=1.0).contains(&t)
+        || !past.is_finite()
+        || !closes.is_finite()
+        || past <= closes
+    {
+        return Ok(false);
+    }
+    let Some(&fil_eu) = corner.solver_eus.as_ref().and_then(|eus| eus.first()) else {
+        return Ok(false);
+    };
+    let Some(fil_edge) = eu1::edge(target, fil_eu)? else {
+        return Ok(false);
+    };
+    if !crate::blend::fillet_solver::p5::edge_bounds_material(target, fil_edge)?
+        || !crate::blend::fillet_solver::p5::is_concave_edge(k, target, fil_edge)?
+    {
+        return Ok(false);
+    }
+    let middle = stop + (point - stop) * 0.5;
+    let inside = crate::blend::band_islands::in_material(k, target, &[middle, point])?;
+    Ok(inside.iter().all(|&i| i == Some(true)))
 }
 
 /// `SmCurve::DropPoint(ivl, pnt, NULL, dTol, NULL, bSuccess, dParam, dDist)` with the
@@ -1156,7 +1249,7 @@ impl FilletBrep {
             .ok_or_else(|| broken_link(OP_ON_EDGE, SIDE_EDGE_NO_CURVE))?;
         let new_3d_curve = copy_as_b_spline(k, orig_curve)?
             .ok_or_else(|| side_edge_not_b_spline(orig_edge, orig_curve, SM_ERR_NULL_POINTER))?;
-        self.finish_edge_on_edge(k, e, target, new_3d_curve, false, false)
+        self.finish_edge_on_edge(k, e, target, new_3d_curve, false, false, false)
     }
 
     /// [`Self::calc_edge_on_edge`] of an edge of a corner at `corner_vertex` (the fork's
@@ -1182,6 +1275,7 @@ impl FilletBrep {
         corner_vertex: Option<VertexId>,
         tangency_tol_radians: f64,
         roll_over: bool,
+        into_body: bool,
     ) -> Result<()> {
         let (start_fv, end_fv) = self.edge_end_vertices(e, OP_ON_EDGE)?;
         let orig_edge = self
@@ -1348,7 +1442,7 @@ impl FilletBrep {
             joined = true;
             break;
         }
-        self.finish_edge_on_edge(k, e, target, new_3d_curve, joined, !roll_over)
+        self.finish_edge_on_edge(k, e, target, new_3d_curve, joined, !roll_over, into_body)
     }
 
     /// The rest of `CalcEdgeOnEdge` after the curve's copy: the trim between the end
@@ -1364,6 +1458,7 @@ impl FilletBrep {
         mut new_3d_curve: Curve,
         joined: bool,
         continue_line: bool,
+        into_body: bool,
     ) -> Result<()> {
         // get filletEdge vertices
         let (start_fv, end_fv) = self.edge_end_vertices(e, OP_ON_EDGE)?;
@@ -1382,6 +1477,7 @@ impl FilletBrep {
                 &new_3d_curve,
                 self.vertex_point(start_fv)?,
                 self.vertex_point(end_fv)?,
+                into_body,
             )? {
                 set_rail_curve(self.brep_mut(), e, line)?;
                 return Ok(());
@@ -2993,6 +3089,30 @@ impl FilletBrep {
         Ok(nearest)
     }
 
+    /// Whether the fillet B-rep edge recorded for any rail of `geom` is mated to an edge of the
+    /// target.
+    ///
+    /// # Errors
+    ///
+    /// Those of the rail lookups.
+    fn any_rail_mated(
+        &self,
+        geom: &super::p1::FilletGeom,
+        env: &TrimOriginalSurfacesEnv<'_>,
+    ) -> Result<bool> {
+        let rails = (0..2).filter_map(|side| geom.rail(side));
+        let others = geom.other_rails1.iter().chain(&geom.other_rails2).copied();
+        for rail in rails.chain(others) {
+            let rail = self.fillet_edge(rail)?;
+            if rail.fillet_edge_type() == FilletEdgeType::Rail
+                && rail.fillet_brep_edge1.and_then(env.brep_mate).is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn trim_original_surfaces_resolved<'s>(
         &self,
@@ -3021,6 +3141,7 @@ impl FilletBrep {
 
         let mut del_faces: Vec<FaceId> = Vec::new();
         let mut collected_faces: Vec<FaceId> = Vec::new();
+        let pieces_wanted = !self.any_rail_mated(geom, env)?;
 
         // For both Fillet sides (both rails):
         for ii in 0..2usize {
@@ -3042,6 +3163,7 @@ impl FilletBrep {
             let splt_faces = self.fillet_edge(main_rail)?.split_faces().to_vec();
 
             // for every rail on this fillet side - usually 1 sometimes more
+            let mut rail_edges = Vec::new();
             for rail in all_rails {
                 let rail_rec = self.fillet_edge(rail)?;
 
@@ -3054,7 +3176,13 @@ impl FilletBrep {
                 let Some(fb_edge) = rail_rec.fillet_brep_edge1 else {
                     continue;
                 };
-
+                if pieces_wanted {
+                    rail_edges.extend(mated_rail_pieces(k, fillet_brep, fb_edge, env)?);
+                } else {
+                    rail_edges.push(fb_edge);
+                }
+            }
+            for fb_edge in rail_edges {
                 // Get mated m_pTargetBrep->Edge for this m_pFilletBrep->Edge
                 let mut brep_edge = (env.brep_mate)(fb_edge);
 
@@ -3402,6 +3530,78 @@ impl FilletBrep {
         }
         Ok(())
     }
+}
+
+/// Not upstream: the pieces mated to an edge of the target of the rail whose recorded fillet
+/// B-rep edge is `recorded`: that edge and the free edges that carry it straight on past each
+/// split.
+///
+/// A fillet that runs on past the body at both its ends (a chamfer larger than the rounds its
+/// edge ends on) has each rail split twice, where it leaves the body. The rail's record stays
+/// with one piece, which one follows the way the edge runs, and a piece past the body is mated
+/// to nothing. Where that befell both rails the trim found no face to take off, the fillet's
+/// faces were dropped as unused, and the body came back whole as if blended; its mirror image
+/// was cut.
+///
+/// # Errors
+///
+/// Those of the edge lookups and the curve evaluations.
+fn mated_rail_pieces(
+    k: &Kernel,
+    fillet_brep: &Brep,
+    recorded: EdgeId,
+    env: &TrimOriginalSurfacesEnv<'_>,
+) -> Result<Vec<EdgeId>> {
+    let mut run = vec![recorded];
+    let mut next = 0;
+    while let Some(&piece) = run.get(next) {
+        next += 1;
+        for v in edge::vertices(fillet_brep, piece, None)?
+            .into_iter()
+            .flatten()
+        {
+            let Some(back) = direction_leaving(k, fillet_brep, piece, v)? else {
+                continue;
+            };
+            for on in crate::topology::vertex::edges(fillet_brep, v, None)? {
+                if run.contains(&on) || edge::faces(fillet_brep, on, None)?.len() != 1 {
+                    continue;
+                }
+                // the pieces of one curve leave their split opposite ways
+                if direction_leaving(k, fillet_brep, on, v)?
+                    .is_some_and(|ahead| (ahead + back).length() <= EFF_ZERO_SQRT)
+                {
+                    run.push(on);
+                }
+            }
+        }
+    }
+    run.retain(|&piece| (env.brep_mate)(piece).is_some());
+    Ok(run)
+}
+
+/// The unit direction in which edge `e` leaves its vertex `v`; `None` without a curve, at a
+/// vertex that is not its end, or where its derivative vanishes.
+///
+/// # Errors
+///
+/// Those of the edge lookups and the curve evaluation.
+fn direction_leaving(k: &Kernel, b: &Brep, e: EdgeId, v: VertexId) -> Result<Option<Vec3>> {
+    let Some(curve) = b.edge(e)?.curve.as_ref() else {
+        return Ok(None);
+    };
+    let (start, end) = edge::start_end_vertices(b, e)?;
+    let interval = edge::interval(b, e)?;
+    let (t, sign) = if start == Some(v) {
+        (interval.min(), 1.0)
+    } else if end == Some(v) {
+        (interval.max(), -1.0)
+    } else {
+        return Ok(None);
+    };
+    let (_, d) = evaluate_tangent(k, curve, t, OP_TRIM)?;
+    let length = d.length();
+    Ok((length > EFF_ZERO).then(|| d * (sign / length)))
 }
 
 /// The fillet B-rep face that holds geometry `geom`'s fillet surface (`GetFilletSurface()`
