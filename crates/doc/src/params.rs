@@ -2576,7 +2576,7 @@ impl Document {
             }
         }
         // Part numbers built from an expression (#26038).
-        let part_number = |m: &crate::Metadata| m.text(crate::metadata::PART_NUMBER_EXPRESSION).map(|e| crate::text_params::references(e));
+        let part_number = |m: &crate::Metadata| m.text(crate::metadata::PART_NUMBER_EXPRESSION).map(crate::text_params::references);
         if let Some(names) = part_number(&self.metadata) {
             visit(names, &|| ParamUser::PartNumber { component: 0, name: "the design".into() });
         }

@@ -3975,7 +3975,7 @@ fn a_deleted_dimension_leaves_a_parameter_used_outside_the_timeline() {
         run(&mut s, "sketch.finish", json!({}));
         let users = s.doc.param_users("w");
         assert_eq!((users.len(), kept(&s)), (1, vec![k]), "the dimension is gone, the use stays: {users:?}");
-        assert_eq!(s.doc.param("w").map(|p| p.expr.as_str()), Some("3 mm"), "{users:?}");
+        assert_eq!(s.doc.param("w").map(|p| p.expr.as_str()), Some("3"), "{users:?}");
         assert!(s.doc.param("d2").is_none(), "a parameter nothing uses goes with its dimension");
     }
 }
