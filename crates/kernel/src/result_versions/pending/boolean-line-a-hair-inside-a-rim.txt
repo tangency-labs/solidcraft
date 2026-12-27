@@ -1,0 +1,1 @@
+boolean: a plane along a cone's axis a hair inside the cone's rim meets the rim and the plane's edge at one touch, so a hexagonal prism less a cone ring that chamfers its corners cuts at every axis origin (#36333); and a vertex tolerance the boolean's update raises has room for the rounding of its gap

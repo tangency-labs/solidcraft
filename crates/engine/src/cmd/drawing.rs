@@ -102,14 +102,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         "drawing: id or name (one only one drawing has) → deleted: its id; closed when it was open (one undo step of the model)",
     ),
     CommandSpec::new("drawing.inspect", "Inspect Drawing", inspect).in_drawing().icon("inspect").noundo().doc_only().params(
-        "→ {id, name, profile (the effective drafting profile, or null if unreadable), profile_differs_from_library: {saved_version, library_version} or null, profile_note: why the saved profile is unreadable, or null, units, projection, updates: automatic or deferred, language, font, line_group, tangent_edges: hide or show (what its views follow unless one chooses), length_format: \"decimal\" or {fractional_inch: {denominator}}, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, margins: {left_mm, right_mm, top_mm, bottom_mm} and filing_margin (both null without a border), title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), title_block_overrides, dpi, line_group (its own, or null for the drawing's), terminator (how its dimension lines and leaders end, or null for a filled arrow), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id: what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], placed_symbols: [each as saved: {id, symbol, anchor, at, scale, angle in radians, answers?}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
+        "→ {id, name, profile (the effective drafting profile, or null if unreadable), profile_differs_from_library: {saved_version, library_version} or null, profile_note: why the saved profile is unreadable, or null, units, projection, updates: automatic or deferred, language, font, line_group, tangent_edges: hide or show (what its views follow unless one chooses), length_format: \"decimal\" or {fractional_inch: {denominator}}, alternate_unit: {unit, decimals, place} or null, dates: how its revision dates show, as drawing.set takes it, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, margins: {left_mm, right_mm, top_mm, bottom_mm} and filing_margin (both null without a border), title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), title_block_overrides ({cell: the text typed over it, or {message: id} for a built-in template's words, as the title block's labels}), dpi, line_group (its own, or null for the drawing's), terminator (how its dimension lines and leaders end, or null for a filled arrow), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id: what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], placed_symbols: [each as saved: {id, symbol, anchor, at, scale, angle in radians, answers?}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
     ),
     CommandSpec::new("drawing.set", "Drawing Settings", crate::checked!("drawing.set", set))
         .in_drawing()
         .icon("settings")
         .doc_only()
         .contract(&SET_CONTRACT)
-        .params("name?, profile?: a built-in drafting profile id or complete profile record, copied to this drawing and used to format its dimensions. language?: a BCP 47 tag, units?: \"follow_model\" or one length unit such as \"mm\", projection?: first or third (angle), which every projected view follows, updates?: automatic, or deferred: its views follow a changed model only on drawing.update, font?: the font family its text is set in, by name, never a file (\"\": the built-in font). text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: 3.5); a dimension may still set a height of its own. line_group?: the ISO 128 line group its lines are drawn in, by its wide line: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2; a sheet or a view may choose another. tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly (a view's own choice wins). revision_numbering?: {start: 0 or 1}, the number new revisions count from: rows already there stay as typed. view_letters_reuse?: whether a deleted view's letter is given again (true, the default) or never (false). length_format?: how a dimension writes a length: decimal (the default), or fractional_inch, as 1 3/8 where the drawing's unit is the inch; fraction_denominator?: 2, 4, 8, 16 (the default), 32 or 64, what fractional_inch rounds to. One undo step."),
+        .params("name?, profile?: a built-in drafting profile id or complete profile record, copied to this drawing and used to format its dimensions. language?: a BCP 47 tag; a drawing saved before the words SolidCraft gives a sheet followed it prints them as it did until its language or profile is set, units?: \"follow_model\" or one length unit such as \"mm\", projection?: first or third (angle), which every projected view follows, updates?: automatic, or deferred: its views follow a changed model only on drawing.update, font?: the font family its text is set in, by name, never a file (\"\": the built-in font). text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: 3.5); a dimension may still set a height of its own. line_group?: the ISO 128 line group its lines are drawn in, by its wide line: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2; a sheet or a view may choose another. tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly (a view's own choice wins). revision_numbering?: {start: 0 or 1}, the number new revisions count from: rows already there stay as typed. view_letters_reuse?: whether a deleted view's letter is given again (true, the default) or never (false). length_format?: how a dimension writes a length: decimal (the default), or fractional_inch, as 1 3/8 where the drawing's unit is the inch; fraction_denominator?: 2, 4, 8, 16 (the default), 32 or 64, what fractional_inch rounds to. alternate_unit?: the second unit its dimensions' lengths show (#22084): {unit: a length unit such as in or mm, decimals: 0 to 8, place: brackets (after the first value, as 25 [0.984 in]) or below (on a line under it)}, or null for none (the default). dates?: how its revision dates show: iso (2026-12-21, what a new drawing has), day_month_year_slash (21/12/2026), month_day_year_slash (12/21/2026) or day_month_year_dot (21.12.2026), a day typed in that format stored as ISO and other text as typed; or computer, what a drawing saved before formats has: every date as typed, those the app fills in written as the computer's region writes them. One undo step."),
     CommandSpec::new("drawing.properties", "Drawing Properties", properties).in_drawing().icon("settings").noundo().doc_only().params(
         "→ metadata: the drawing's properties as saved (other tools' keys too); properties: project, part_number, revision, author, organization, description, material, finish and license, each its text or null. The design properties' rules (document.metadata).",
     ),
@@ -458,13 +458,15 @@ pub(crate) fn resolve_view_label(s: &Session, cmd: &str, given: &str) -> Result<
     if let Some(view) = ids::decode(given).and_then(|id| d.view(id)) {
         return Ok(view.id);
     }
+    // Its label's words as the sheet prints them.
+    let words: &dyn Fn(&solidcraft_geom::cell::PaperText) -> std::borrow::Cow<'_, str> = &|text| crate::paper_words::resolve(&d.language, text);
     // Check every text form together: a name must not hide another view's label.
     let matches: Vec<_> = d
         .views
         .iter()
         .filter(|view| {
             view.saved_name().is_some_and(|name| name.trim() == given)
-                || view.called().is_some_and(|label| label.trim() == given)
+                || view.called(words).is_some_and(|label| label.trim() == given)
                 || view_label(d, view).trim() == given
         })
         .collect();
@@ -478,7 +480,7 @@ pub(crate) fn resolve_view_label(s: &Session, cmd: &str, given: &str) -> Result<
         .iter()
         .take(8)
         .map(|view| {
-            let label = view.saved_name().map(str::to_string).or_else(|| view.called()).unwrap_or_else(|| view_label(d, view));
+            let label = view.saved_name().map(str::to_string).or_else(|| view.called(words)).unwrap_or_else(|| view_label(d, view));
             format!("{label} ({})", ids::encode(view.id))
         })
         .collect();
@@ -633,7 +635,8 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
         let size = sheet.sheet.size_mm().map_err(|e| bad(cmd, e.to_string()))?;
         let cells = title_block_cells(s, &mut tree, d, at)?;
         texts.extend(cells.iter().filter_map(|cell| cell["text"].as_str()).map(str::to_string));
-        texts.extend(sheet.title_block.iter().flat_map(|block| &block.cells).filter_map(|cell| cell.label.as_ref()).map(|label| label.text.clone()));
+        let labels = sheet.title_block.iter().flat_map(|block| &block.cells).filter_map(|cell| cell.label.as_ref());
+        texts.extend(labels.map(|label| crate::paper_words::resolve(&d.language, &label.text).into_owned()));
         let mut listed = json!({
             "id": ids::encode(sheet.id),
             "name": sheet.name,
@@ -674,6 +677,8 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
         "tangent_edges": d.tangent_edges.unwrap_or_default(),
         "view_letters": d.view_letters,
         "length_format": d.length_format,
+        "alternate_unit": d.alternate_unit,
+        "dates": d.dates,
         "font_note": solidcraft_sketch::paper_font_note(&solidcraft_sketch::font_dirs(), &d.font),
         "font_fallbacks": solidcraft_sketch::paper_fallback_notes(&solidcraft_sketch::font_dirs(), &d.font, &d.language, texts.iter().map(String::as_str)),
         "properties": d.properties,
@@ -741,13 +746,16 @@ fn title_block_cells(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -
         None => None,
     };
     let notes = block
-        .map(|(block, placed)| title_block_text::lay(block, &placed, &PaperFonts::new(&d.font, &d.language, true), &shown).notes)
+        .map(|(block, placed)| {
+            title_block_text::lay(block, &placed, &PaperFonts::new(&d.font, &d.language, true), &shown, &d.language, d.dates, d.prints_as_saved).notes
+        })
         .unwrap_or_default();
     let note = |note: &Note| match note {
         Note::Fit(Warning::Chars { count, max }) => json!({"fit": "chars", "count": count, "max": max}),
         Note::Fit(Warning::Height) => json!({"fit": "height"}),
         Note::Fit(Warning::Width) => json!({"fit": "width"}),
         Note::Fit(Warning::Clipped) => json!({"fit": "clipped"}),
+        Note::Fit(Warning::TooLong) => json!({"fit": "too_long"}),
         Note::Refused(why) => json!({"refused": why}),
     };
     let cell = |shown: &CellText| {
@@ -771,12 +779,14 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(profile) = request.profile {
             d.drafting_profile = Some(profile.0);
             d.use_profile_zones();
+            d.prints_as_saved = false;
         }
         if let Some(name) = request.name {
             d.name = name;
         }
         if let Some(language) = request.language {
             d.language = language;
+            d.prints_as_saved = false;
         }
         if let Some(units) = request.units {
             d.units = units;
@@ -807,6 +817,12 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if request.length_format.is_some() || request.fraction_denominator.is_some() {
             d.length_format = length_format(cmd, d.length_format, request.length_format.as_deref(), request.fraction_denominator)?;
+        }
+        if let Some(unit) = &request.alternate_unit {
+            d.alternate_unit = unit.as_ref().map(|unit| unit.0.clone());
+        }
+        if let Some(dates) = request.dates {
+            d.dates = dates;
         }
         Ok(())
     })?;
