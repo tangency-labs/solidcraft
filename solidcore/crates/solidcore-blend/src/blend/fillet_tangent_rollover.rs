@@ -31,15 +31,18 @@
 //! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge`, `band_within_plane_face`, `RolledBand` (private) | none (solidcore-native) |
 //! | [`rolled_edge_point`] | none (solidcore-native) |
 //! | `section_seeds`, `SectionSeed` (crate) | none (solidcore-native) |
-//! | `planar_section`, `PlanarSection` (crate) | none (solidcore-native) |
+//! | `planar_section`, `planar_section_of_stretch`, `PlanarSection` (crate) | none (solidcore-native) |
+//! | `straight_stretch`, `section_along` (private) | none (solidcore-native) |
 //!
 //! Deviations: none of upstream's; there is no recursion.
 //!
 //! [`FilletSolver::process_full_roll_over`]: crate::blend::fillet_solver::p1::FilletSolver::process_full_roll_over
 
 use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSolver};
+use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -254,14 +257,78 @@ pub(crate) fn planar_section(
     faces: [FaceId; 2],
     offsets: [f64; 2],
 ) -> Result<Option<PlanarSection>> {
-    let tol = target.tolerance();
     let Some(curve) = edge::curve(target, filleted)?.cloned() else {
         return Ok(None);
     };
-    let Some((_, vector)) = curve.is_line(k, 3, CURVE_TOL)? else {
+    match curve.is_line(k, 3, CURVE_TOL)? {
+        Some((_, along)) => section_along(k, target, filleted, &curve, along, faces, offsets),
+        None => Ok(None),
+    }
+}
+
+/// [`planar_section`] of an edge that is a straight stretch of a curve that is no line. A round
+/// of a bent wall's upright leaves the wall's foot on one curve (a line, an arc and a line), and
+/// each edge of the foot is its own stretch of it: straight within the body's tolerance, which
+/// holds the rounding of a part far from the origin too, though the curve is not. `None` also
+/// where the whole curve is a line, whose section [`planar_section`] gives.
+///
+/// # Errors
+///
+/// Those of [`planar_section`].
+pub(crate) fn planar_section_of_stretch(
+    k: &Kernel,
+    target: &Brep,
+    filleted: EdgeId,
+    faces: [FaceId; 2],
+    offsets: [f64; 2],
+) -> Result<Option<PlanarSection>> {
+    let Some(curve) = edge::curve(target, filleted)?.cloned() else {
         return Ok(None);
     };
-    let Ok(d) = vector.unitize() else {
+    if curve.is_line(k, 3, CURVE_TOL)?.is_some() {
+        return Ok(None);
+    }
+    match straight_stretch(
+        &curve,
+        &edge::interval(target, filleted)?,
+        target.tolerance(),
+    ) {
+        Some(along) => section_along(k, target, filleted, &curve, along, faces, offsets),
+        None => Ok(None),
+    }
+}
+
+/// The vector between the ends of `curve`'s stretch over `interval` where the whole stretch is
+/// proved to lie within `tol` of the line through them: every point of a hull that holds it
+/// does, with that point's own error ([`Curve::piece_hull_points`]). `None` where it does not,
+/// where the ends are no farther apart than `tol`, and for a curve without such a hull.
+fn straight_stretch(curve: &Curve, interval: &Extent1d, tol: f64) -> Option<Vec3> {
+    let hull = curve.piece_hull_points(interval)?;
+    let (&(first, _), &(last, _)) = (hull.first()?, hull.last()?);
+    let along = last - first;
+    let length = along.length();
+    if length.is_nan() || length <= tol {
+        return None;
+    }
+    let u = along / length;
+    hull.iter()
+        .all(|&(p, error)| (p - first).cross(u).length() + error <= tol)
+        .then_some(along)
+}
+
+/// [`planar_section`] across the middle of the edge `filleted`, on `curve` and straight along
+/// `along`.
+fn section_along(
+    k: &Kernel,
+    target: &Brep,
+    filleted: EdgeId,
+    curve: &Curve,
+    along: Vec3,
+    faces: [FaceId; 2],
+    offsets: [f64; 2],
+) -> Result<Option<PlanarSection>> {
+    let tol = target.tolerance();
+    let Ok(d) = along.unitize() else {
         return Ok(None);
     };
     let ivl = edge::interval(target, filleted)?;
@@ -312,6 +379,58 @@ pub(crate) fn planar_section(
         n2,
         centre,
     }))
+}
+
+/// The ball's contact on the plane `own` (its face and signed offset) in the round's section
+/// `section`, where the other rail rolled over a smooth far edge of its face `from` onto the face
+/// `onto`, `rolled` being `([from, onto], offset)` with the offset signed by `onto`'s surface
+/// normal. The ball touches the plane and `onto` then, not the two planes beside the filleted
+/// edge, so its contact on the plane lies elsewhere than [`PlanarSection::contact`]'s.
+///
+/// The centre is where the offset profiles of the plane and of `onto` (a plane or a circular
+/// cylinder parallel to the edge, [`prismatic_profile`]) meet. A line and a circle meet in two
+/// points, mirror images across the line square to the plane through the circle's centre. As the
+/// radius grows the ball leaves the rolled-over edge and rolls on `onto` toward that mirror, where
+/// the two points become one and no larger ball fits. So it never passes the mirror, and its
+/// centre is the point on the rolled-over edge's side: the section's origin is put on that edge,
+/// and [`offset_meet`] takes the point nearer the origin.
+///
+/// `None` where `onto` is another surface, `from` and `onto` share no smooth edge, or the offset
+/// profiles don't meet.
+///
+/// # Errors
+///
+/// Those of [`rolled_edge_point`] and [`prismatic_profile`].
+pub(crate) fn contact_beside_rolled_rail(
+    k: &Kernel,
+    target: &mut Brep,
+    section: &PlanarSection,
+    own: (FaceId, f64),
+    rolled: ([FaceId; 2], f64),
+    tangency_tol_rad: f64,
+) -> Result<Option<Point3>> {
+    let tol = target.tolerance();
+    let (face, offset) = own;
+    let ([from, onto], rolled_offset) = rolled;
+    let PlanarSection { m, d, x, y, .. } = *section;
+    let Some(origin) = rolled_edge_point(k, target, from, onto, m, tangency_tol_rad)? else {
+        return Ok(None);
+    };
+    let frame = [d, x, y];
+    let Some(plane) = prismatic_profile(k, target, face, m, origin, frame, tol)? else {
+        return Ok(None);
+    };
+    let Some(beyond) = prismatic_profile(k, target, onto, origin, origin, frame, tol)? else {
+        return Ok(None);
+    };
+    let meet = offset_lines_meet(plane.offset(offset), beyond.offset(rolled_offset))
+        .or_else(|| offset_meet([plane, beyond], [offset, rolled_offset], tol));
+    let Some((centre, _)) = meet else {
+        return Ok(None);
+    };
+    Ok(plane
+        .contact(offset, centre)
+        .map(|c| origin + x * c.0 + y * c.1))
 }
 
 /// A face's section square to a straight edge along `d`, in the section's frame (its origin the
