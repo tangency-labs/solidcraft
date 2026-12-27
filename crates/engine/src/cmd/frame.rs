@@ -60,7 +60,7 @@ const MULTI_TRIM_CONTRACT: TypedContract<MultiTrimParams> = TypedContract::new()
 /// The profile parameter, as every frame command documents it.
 macro_rules! profile_doc {
     () => {
-        "profile: {kind: bar|round_bar|rect_tube|round_tube|angle|channel|i_beam, …its dimensions: each a number in the design's units or a length expression over its parameters (\"tube_wall\", \"2 in\"); a channel's flange_slope is an angle (a number of degrees)} (frame.profile.list gives each kind's dimensions and an example; dimensions left out take defaults from the profile's size) | {size: a standard steel size by name, such as \"RSC 203x89\", \"PFC 200x90x30\", \"RSA 50x50x5\", \"SHS 100x100x5\", \"RHS 200x100x6.3\" or \"CHS 42.4x3.2\" (frame.profile.list lists them), alone: it brings its dimensions}"
+        "profile: {kind: bar|round_bar|rect_tube|round_tube|angle|channel|i_beam, …its dimensions: each a number in the design's units or a length expression over its parameters (\"tube_wall\", \"2 in\"); a channel's flange_slope is an angle (a number of degrees)} (frame.profile.list gives each kind's dimensions and an example; dimensions left out take defaults from the profile's size) | {size: a standard steel size by name, such as \"RSC 203x89\", \"PFC 200x90x30\", \"RSA 50x50x5\", \"SHS 100x100x5\", \"RHS 200x100x6.3\", \"CHS 42.4x3.2\", \"IPE 200\", \"HEA 200\" (or \"HE 200 A\") or \"UPN 200\" (frame.profile.list lists them), alone: it brings its dimensions}"
     };
 }
 
@@ -110,7 +110,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<ProfileListResult>)
-        .params("family?: RSC|PFC|RSA|SHS|RHS|CHS (list only that family's sizes). Returns kinds: [{kind, label, required, optional, example}]: the built-in profiles, each SolidCraft's own parametric definition; and sizes: [{family, kind, standard, source, names, additional?}]: the standard steel sizes by name, each family with the published table its dimensions come from (frame.profile.properties with {profile: {size}} gives a size's dimensions and section)"),
+        .params("family?: RSC|PFC|RSA|SHS|RHS|CHS|IPE|HEA|HEB|HEM|UPE|UPN (list only that family's sizes). Returns kinds: [{kind, label, required, optional, example}]: the built-in profiles, each SolidCraft's own parametric definition; and sizes: [{family, kind, standard, source, names, additional?}]: the standard steel sizes by name, each family with the published table its dimensions come from (frame.profile.properties with {profile: {size}} gives a size's dimensions and section)"),
     CommandSpec::new("frame.profile.properties", "Profile Properties", crate::checked!("frame.profile.properties", properties))
         .icon("measure")
         .noundo()
@@ -268,7 +268,7 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(
             v.as_str()
                 .and_then(|f| Family::ALL.into_iter().find(|x| x.prefix() == f))
-                .ok_or_else(|| bad(cmd, "`family` must be RSC, PFC, RSA, SHS, RHS or CHS"))?,
+                .ok_or_else(|| bad(cmd, format!("`family` must be {}", Family::listed())))?,
         ),
     };
     let kinds = frame::profile_kinds().iter().map(ProfileKindInfo::from).collect();

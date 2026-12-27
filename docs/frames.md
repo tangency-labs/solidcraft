@@ -872,9 +872,10 @@ flange's inside length, between the web and the toe, as their tables give it.
 
 `{"size": "RSC 203x89"}` is a profile too: the named size with the dimensions its standard
 publishes, given alone (a size with dimensions is refused). Spacing, case and `×` don't matter,
-a channel's mass may follow (`RSC 203x89x30`), `EA` or `L` name equal angles, and a square named
-as an RHS is found as the SHS it is. The design saves the size's dimensions beside its name, so it
-keeps its section whatever later tables say, and members are named after the size.
+a channel's mass may follow (`RSC 203x89x30`), `EA` or `L` name equal angles, `HE 200 A` (as
+EN 10365 writes it) names `HEA 200`, and a square named as an RHS is found as the SHS it is. The
+design saves the size's dimensions beside its name, so it keeps its section whatever later tables
+say, and members are named after the size.
 
 | Family | Kind | Standard | Example |
 |---|---|---|---|
@@ -883,6 +884,16 @@ keeps its section whatever later tables say, and members are named after the siz
 | RSA | `angle` | BS EN 10056-1 equal angles | `RSA 50x50x5` |
 | SHS, RHS | `rect_tube`, corners 1.5 × wall outside and 1 × wall inside | BS EN 10210-2 hot-finished | `SHS 100x100x5`, `RHS 200x100x6.3` (depth × width) |
 | CHS | `round_tube` | BS EN 10210-2 hot-finished | `CHS 42.4x3.2` |
+| IPE, HEA, HEB, HEM | `i_beam` | EN 10365 parallel flange I and H sections | `IPE 200`, `HEA 200` or `HE 200 A` |
+| UPE | `channel` | EN 10365 parallel flange channels | `UPE 200` |
+| UPN | `channel`, 8 % flange slope (4.5739°) up to UPN 300, 5 % (2.8624°) above | EN 10365 taper flange channels | `UPN 200` |
+
+The European sizes are named by their designation, not their depth: an `HEA 200` is 190 mm deep
+and an `HEM 200` 220 mm. A UPN's `flange` is a channel's own, the thickness at the middle of the
+flange's inside length. The tables give the 8 % sizes' thickness half the flange width from the
+back of the web instead, so `frame.profile.properties` shows a UPN 200's flange as 11.16 mm, not
+the table's 11.5: the same section, measured 4.25 mm further out. The 5 % sizes' tables give it
+where a channel does.
 
 `frame.profile.list` lists every size by name with the table its dimensions were read from; each
 size's built section is within 0.5 % of the area that table gives.

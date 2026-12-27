@@ -1,6 +1,6 @@
-//! Named standard steel sections (`RSC 203x89`, `SHS 100x100x5`…): the sizes a member can be
-//! made of by name. Each is a built-in [`Profile`] with the standard's published dimensions, in
-//! millimetres and degrees, so picking a size never means typing them.
+//! Named standard steel sections (`RSC 203x89`, `IPE 200`, `SHS 100x100x5`…): the sizes a member
+//! can be made of by name. Each is a built-in [`Profile`] with the standard's published
+//! dimensions, in millimetres and degrees, so picking a size never means typing them.
 //!
 //! The dimensions are facts from openly published tables, with the source of each family in
 //! [`Family::source`]; no other CAD product's library is used. Each entry also keeps the table's
@@ -14,6 +14,14 @@
 //! - SHS, RHS and CHS: hot-finished hollow sections of BS EN 10210-2. Square and rectangular ones
 //!   have corner radii of 1.5 × the wall outside and 1.0 × the wall inside, as that standard
 //!   gives them for working out section properties.
+//! - IPE, HEA, HEB and HEM: parallel flange I and H sections of EN 10365, named by their
+//!   designation, not their depth (an `HEA 200` is 190 mm deep). EN 10365 writes the H sections
+//!   `HE 200 A`, which names `HEA 200` too.
+//! - UPE: parallel flange channels of EN 10365.
+//! - UPN: taper flange channels of EN 10365. The inner faces of the flanges slope at 8 % up to
+//!   UPN 300 and at 5 % above. The tables give the 8 % sizes' flange thickness half the flange
+//!   width from the back of the web, and the 5 % sizes' at the middle of the flange's inside
+//!   length: the sizes hold the first converted to the second, which is a channel's own.
 
 use super::Profile;
 
@@ -30,10 +38,29 @@ pub enum Family {
     Shs,
     Rhs,
     Chs,
+    Ipe,
+    Hea,
+    Heb,
+    Hem,
+    Upe,
+    Upn,
 }
 
 impl Family {
-    pub const ALL: [Family; 6] = [Family::Rsc, Family::Pfc, Family::Rsa, Family::Shs, Family::Rhs, Family::Chs];
+    pub const ALL: [Family; 12] = [
+        Family::Rsc,
+        Family::Pfc,
+        Family::Rsa,
+        Family::Shs,
+        Family::Rhs,
+        Family::Chs,
+        Family::Ipe,
+        Family::Hea,
+        Family::Heb,
+        Family::Hem,
+        Family::Upe,
+        Family::Upn,
+    ];
 
     /// The letters a size's name starts with.
     pub fn prefix(self) -> &'static str {
@@ -44,6 +71,21 @@ impl Family {
             Family::Shs => "SHS",
             Family::Rhs => "RHS",
             Family::Chs => "CHS",
+            Family::Ipe => "IPE",
+            Family::Hea => "HEA",
+            Family::Heb => "HEB",
+            Family::Hem => "HEM",
+            Family::Upe => "UPE",
+            Family::Upn => "UPN",
+        }
+    }
+
+    /// Every family's letters, as a message lists them: `RSC, PFC, … or UPN`.
+    pub fn listed() -> String {
+        let all: Vec<&str> = Family::ALL.iter().map(|f| f.prefix()).collect();
+        match all.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+            _ => all.concat(),
         }
     }
 
@@ -56,10 +98,17 @@ impl Family {
             Family::Shs => "BS EN 10210-2, hot-finished square hollow sections",
             Family::Rhs => "BS EN 10210-2, hot-finished rectangular hollow sections",
             Family::Chs => "BS EN 10210-2, hot-finished circular hollow sections",
+            Family::Ipe => "EN 10365:2017, IPE parallel flange I sections",
+            Family::Hea => "EN 10365:2017, HE A wide flange H sections",
+            Family::Heb => "EN 10365:2017, HE B wide flange H sections",
+            Family::Hem => "EN 10365:2017, HE M wide flange H sections",
+            Family::Upe => "EN 10365:2017, UPE parallel flange channels",
+            Family::Upn => "EN 10365:2017, UPN taper flange channels",
         }
     }
 
-    /// Where the family's dimensions were read (2026-11-12).
+    /// Where the family's dimensions were read: the British tables on 2026-11-12, the European
+    /// ones on 2026-12-27.
     pub fn source(self) -> &'static str {
         match self {
             Family::Rsc => {
@@ -80,6 +129,14 @@ impl Family {
             Family::Chs => {
                 "Steel for Life Blue Book, hot-finished CHS: steelforlifebluebook.co.uk/hfchs/ec3-ukna/section-properties-dimensions-properties"
             }
+            Family::Ipe => "STAD technical data, IPE (dimensions, root radius, area): stad.fr/en/sections-products-ranges-ipe",
+            Family::Hea | Family::Heb | Family::Hem => {
+                "STAD technical data, HE A, HE B and HE M (dimensions, root radius, area): stad.fr/en/sections-products-ranges-he"
+            }
+            Family::Upe => "STAD technical data, UPE (dimensions, root radius, area): stad.fr/en/sections-products-ranges-upe",
+            Family::Upn => {
+                "ArcelorMittal Orange Book, taper flange channels UPN (dimensions, root and toe radii, area): orangebook.arcelormittal.com/node/265"
+            }
         }
     }
 
@@ -93,6 +150,12 @@ impl Family {
             "SHS" => Some(Family::Shs),
             "RHS" => Some(Family::Rhs),
             "CHS" => Some(Family::Chs),
+            "IPE" => Some(Family::Ipe),
+            "HEA" => Some(Family::Hea),
+            "HEB" => Some(Family::Heb),
+            "HEM" => Some(Family::Hem),
+            "UPE" => Some(Family::Upe),
+            "UPN" => Some(Family::Upn),
             _ => None,
         }
     }
@@ -169,14 +232,44 @@ pub fn standard_sizes() -> Vec<StandardSize> {
     for &(d, t, a) in CHS {
         out.push(size(Family::Chs, vec![d, t], None, Profile::RoundTube { diameter: d, wall: t }, a, false));
     }
+    // Named by their designation alone (`IPE 200`, `HEA 200`), as EN 10365 names them.
+    for (family, table) in [(Family::Ipe, IPE), (Family::Hea, HEA), (Family::Heb, HEB), (Family::Hem, HEM)] {
+        for &(n, h, b, tw, tf, r, a) in table {
+            let profile = Profile::IBeam { height: h, width: b, web: tw, flange: tf, root_radius: Some(r) };
+            out.push(size(family, vec![n], None, profile, a, false));
+        }
+    }
+    for &(n, h, b, tw, tf, r, a) in UPE {
+        let profile =
+            Profile::Channel { height: h, width: b, web: tw, flange: tf, root_radius: Some(r), toe_radius: Some(0.0), flange_slope: Some(0.0) };
+        out.push(size(Family::Upe, vec![n], None, profile, a, false));
+    }
+    for &(n, h, b, tw, tf, r1, r2, a) in UPN {
+        let (slope, flange) = upn_flange(n, tw, tf);
+        let profile =
+            Profile::Channel { height: h, width: b, web: tw, flange, root_radius: Some(r1), toe_radius: Some(r2), flange_slope: Some(slope) };
+        out.push(size(Family::Upn, vec![n], None, profile, a, false));
+    }
     out
+}
+
+/// A UPN's flange slope (degrees) and its channel's `flange`, from its designation `n` and its
+/// table's web `tw` and flange `tf`. EN 10365 slopes the flanges at 8 % up to UPN 300 and at 5 %
+/// above. The 8 % sizes' tables give the flange thickness half the flange width from the back of
+/// the web; a channel's `flange` is the thickness at the middle of the flange's inside length,
+/// `tw / 2` further from the web, where the slope has thinned it by 8 % of that. The 5 % sizes'
+/// tables give the thickness there already. Only that reading gives the published areas: the
+/// other way round, UPN 200 is 1.4 % heavy and UPN 320 0.8 % light.
+fn upn_flange(n: f64, tw: f64, tf: f64) -> (f64, f64) {
+    if n <= 300.0 { (UPN_FLANGE_SLOPE, tf - 0.08 * tw / 2.0) } else { (UPN_DEEP_FLANGE_SLOPE, tf) }
 }
 
 /// The longest size name looked up, in bytes.
 const MAX_NAME: usize = 64;
 
 /// A name's family letters and its numbers: `rsc 203 × 89`, `RSC203x89` and `RSC 203x89x30` all
-/// read as RSC with 203 and 89 (and 30).
+/// read as RSC with 203 and 89 (and 30). An H section's series may follow its number, as EN 10365
+/// writes it: `HE 200 A` reads as HEA with 200.
 fn parse(name: &str) -> Option<(String, Vec<f64>)> {
     if name.len() > MAX_NAME {
         return None;
@@ -184,8 +277,12 @@ fn parse(name: &str) -> Option<(String, Vec<f64>)> {
     let t: String = name.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase().replace(['×', '*'], "X");
     let split = t.find(|c: char| c.is_ascii_digit())?;
     let (prefix, rest) = t.split_at(split);
+    let (prefix, rest) = match ['A', 'B', 'M'].into_iter().find_map(|s| rest.strip_suffix(s).map(|number| (s, number))) {
+        Some((series, number)) if prefix == "HE" => (format!("HE{series}"), number),
+        _ => (prefix.to_string(), rest),
+    };
     let numbers = rest.split('X').map(|v| v.parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Option<Vec<_>>>()?;
-    Some((prefix.to_string(), numbers))
+    Some((prefix, numbers))
 }
 
 fn same(a: &[f64], b: &[f64]) -> bool {
@@ -202,8 +299,8 @@ impl StandardSize {
 }
 
 /// The standard size `name` names, whatever its spacing, case or `×`: `RSC 203x89`,
-/// `rsc203x89`, `PFC 200x90` or `PFC 200x90x30`, `EA 50x50x5` for `RSA 50x50x5`. A square
-/// section named as an RHS is found as the SHS it is (`RHS 100x100x5`).
+/// `rsc203x89`, `PFC 200x90` or `PFC 200x90x30`, `EA 50x50x5` for `RSA 50x50x5`, `HE 200 A` for
+/// `HEA 200`. A square section named as an RHS is found as the SHS it is (`RHS 100x100x5`).
 pub fn find(name: &str) -> Option<StandardSize> {
     let (prefix, numbers) = parse(name)?;
     let mut family = Family::from_prefix(&prefix)?;
@@ -215,6 +312,10 @@ pub fn find(name: &str) -> Option<StandardSize> {
 
 /// The flange slope of a BS 4-1 taper flange channel, degrees.
 pub const RSC_FLANGE_SLOPE: f64 = 5.0;
+/// The flange slope of a UPN up to UPN 300, degrees: 8 % (its tangent is 0.08).
+pub const UPN_FLANGE_SLOPE: f64 = 4.573_921_259_900_861;
+/// The flange slope of a UPN deeper than UPN 300, degrees: 5 % (its tangent is 0.05).
+pub const UPN_DEEP_FLANGE_SLOPE: f64 = 2.862_405_226_111_748;
 
 /// BS 4-1:1993 taper flange channels: (depth × width, mass kg/m, D, B, web, flange, root radius, toe radius, area cm²).
 const RSC: &[(&str, &str, f64, f64, f64, f64, f64, f64, f64)] = &[
@@ -604,4 +705,145 @@ const CHS: &[(f64, f64, f64)] = &[
     (219.1, 12.5, 81.1),
     (219.1, 14.2, 91.4),
     (219.1, 16.0, 102.0),
+];
+/// EN 10365 IPE sections: (designation, h, b, web, flange, root radius, area cm²).
+const IPE: &[(f64, f64, f64, f64, f64, f64, f64)] = &[
+    (80.0, 80.0, 46.0, 3.8, 5.2, 5.0, 7.64),
+    (100.0, 100.0, 55.0, 4.1, 5.7, 7.0, 10.32),
+    (120.0, 120.0, 64.0, 4.4, 6.3, 7.0, 13.21),
+    (140.0, 140.0, 73.0, 4.7, 6.9, 7.0, 16.43),
+    (160.0, 160.0, 82.0, 5.0, 7.4, 9.0, 20.09),
+    (180.0, 180.0, 91.0, 5.3, 8.0, 9.0, 23.95),
+    (200.0, 200.0, 100.0, 5.6, 8.5, 12.0, 28.48),
+    (220.0, 220.0, 110.0, 5.9, 9.2, 12.0, 33.37),
+    (240.0, 240.0, 120.0, 6.2, 9.8, 15.0, 39.12),
+    (270.0, 270.0, 135.0, 6.6, 10.2, 15.0, 45.95),
+    (300.0, 300.0, 150.0, 7.1, 10.7, 15.0, 53.81),
+    (330.0, 330.0, 160.0, 7.5, 11.5, 18.0, 62.61),
+    (360.0, 360.0, 170.0, 8.0, 12.7, 18.0, 72.73),
+    (400.0, 400.0, 180.0, 8.6, 13.5, 21.0, 84.47),
+    (450.0, 450.0, 190.0, 9.4, 14.6, 21.0, 98.82),
+    (500.0, 500.0, 200.0, 10.2, 16.0, 21.0, 115.52),
+    (550.0, 550.0, 210.0, 11.1, 17.2, 24.0, 134.42),
+    (600.0, 600.0, 220.0, 12.0, 19.0, 24.0, 155.99),
+];
+/// EN 10365 HE A sections: (designation, h, b, web, flange, root radius, area cm²).
+const HEA: &[(f64, f64, f64, f64, f64, f64, f64)] = &[
+    (100.0, 96.0, 100.0, 5.0, 8.0, 12.0, 21.24),
+    (120.0, 114.0, 120.0, 5.0, 8.0, 12.0, 25.34),
+    (140.0, 133.0, 140.0, 5.5, 8.5, 12.0, 31.42),
+    (160.0, 152.0, 160.0, 6.0, 9.0, 15.0, 38.77),
+    (180.0, 171.0, 180.0, 6.0, 9.5, 15.0, 45.25),
+    (200.0, 190.0, 200.0, 6.5, 10.0, 18.0, 53.83),
+    (220.0, 210.0, 220.0, 7.0, 11.0, 18.0, 64.34),
+    (240.0, 230.0, 240.0, 7.5, 12.0, 21.0, 76.84),
+    (260.0, 250.0, 260.0, 7.5, 12.5, 24.0, 86.82),
+    (280.0, 270.0, 280.0, 8.0, 13.0, 24.0, 97.27),
+    (300.0, 290.0, 300.0, 8.5, 14.0, 27.0, 112.53),
+    (320.0, 310.0, 300.0, 9.0, 15.5, 27.0, 124.37),
+    (340.0, 330.0, 300.0, 9.5, 16.5, 27.0, 133.48),
+    (360.0, 350.0, 300.0, 10.0, 17.5, 27.0, 142.76),
+    (400.0, 390.0, 300.0, 11.0, 19.0, 27.0, 158.98),
+    (450.0, 440.0, 300.0, 11.5, 21.0, 27.0, 178.03),
+    (500.0, 490.0, 300.0, 12.0, 23.0, 27.0, 197.54),
+    (550.0, 540.0, 300.0, 12.5, 24.0, 27.0, 211.76),
+    (600.0, 590.0, 300.0, 13.0, 25.0, 27.0, 226.46),
+    (650.0, 640.0, 300.0, 13.5, 26.0, 27.0, 241.64),
+    (700.0, 690.0, 300.0, 14.5, 27.0, 27.0, 260.48),
+    (800.0, 790.0, 300.0, 15.0, 28.0, 30.0, 285.83),
+    (900.0, 890.0, 300.0, 16.0, 30.0, 30.0, 320.53),
+    (1000.0, 990.0, 300.0, 16.5, 31.0, 30.0, 346.85),
+];
+/// EN 10365 HE B sections: (designation, h, b, web, flange, root radius, area cm²).
+const HEB: &[(f64, f64, f64, f64, f64, f64, f64)] = &[
+    (100.0, 100.0, 100.0, 6.0, 10.0, 12.0, 26.04),
+    (120.0, 120.0, 120.0, 6.5, 11.0, 12.0, 34.01),
+    (140.0, 140.0, 140.0, 7.0, 12.0, 12.0, 42.96),
+    (160.0, 160.0, 160.0, 8.0, 13.0, 15.0, 54.25),
+    (180.0, 180.0, 180.0, 8.5, 14.0, 15.0, 65.25),
+    (200.0, 200.0, 200.0, 9.0, 15.0, 18.0, 78.08),
+    (220.0, 220.0, 220.0, 9.5, 16.0, 18.0, 91.04),
+    (240.0, 240.0, 240.0, 10.0, 17.0, 21.0, 105.99),
+    (260.0, 260.0, 260.0, 10.0, 17.5, 24.0, 118.45),
+    (280.0, 280.0, 280.0, 10.5, 18.0, 24.0, 131.37),
+    (300.0, 300.0, 300.0, 11.0, 19.0, 27.0, 149.08),
+    (320.0, 320.0, 300.0, 11.5, 20.5, 27.0, 161.35),
+    (340.0, 340.0, 300.0, 12.0, 21.5, 27.0, 170.9),
+    (360.0, 360.0, 300.0, 12.5, 22.5, 27.0, 180.64),
+    (400.0, 400.0, 300.0, 13.5, 24.0, 27.0, 197.78),
+    (450.0, 450.0, 300.0, 14.0, 26.0, 27.0, 217.98),
+    (500.0, 500.0, 300.0, 14.5, 28.0, 27.0, 238.64),
+    (550.0, 550.0, 300.0, 15.0, 29.0, 27.0, 254.06),
+    (600.0, 600.0, 300.0, 15.5, 30.0, 27.0, 269.96),
+    (650.0, 650.0, 300.0, 16.0, 31.0, 27.0, 286.34),
+    (700.0, 700.0, 300.0, 17.0, 32.0, 27.0, 306.38),
+    (800.0, 800.0, 300.0, 17.5, 33.0, 30.0, 334.18),
+    (900.0, 900.0, 300.0, 18.5, 35.0, 30.0, 371.28),
+    (1000.0, 1000.0, 300.0, 19.0, 36.0, 30.0, 400.05),
+];
+/// EN 10365 HE M sections: (designation, h, b, web, flange, root radius, area cm²).
+const HEM: &[(f64, f64, f64, f64, f64, f64, f64)] = &[
+    (100.0, 120.0, 106.0, 12.0, 20.0, 12.0, 53.24),
+    (120.0, 140.0, 126.0, 12.5, 21.0, 12.0, 66.41),
+    (140.0, 160.0, 146.0, 13.0, 22.0, 12.0, 80.56),
+    (160.0, 180.0, 166.0, 14.0, 23.0, 15.0, 97.05),
+    (180.0, 200.0, 186.0, 14.5, 24.0, 15.0, 113.25),
+    (200.0, 220.0, 206.0, 15.0, 25.0, 18.0, 131.28),
+    (220.0, 240.0, 226.0, 15.5, 26.0, 18.0, 149.44),
+    (240.0, 270.0, 248.0, 18.0, 32.0, 21.0, 199.59),
+    (260.0, 290.0, 268.0, 18.0, 32.5, 24.0, 219.65),
+    (280.0, 310.0, 288.0, 18.5, 33.0, 24.0, 240.17),
+    (300.0, 340.0, 310.0, 21.0, 39.0, 27.0, 303.08),
+    (320.0, 359.0, 309.0, 21.0, 40.0, 27.0, 312.05),
+    (340.0, 377.0, 309.0, 21.0, 40.0, 27.0, 315.83),
+    (360.0, 395.0, 308.0, 21.0, 40.0, 27.0, 318.81),
+    (400.0, 432.0, 307.0, 21.0, 40.0, 27.0, 325.78),
+    (450.0, 478.0, 307.0, 21.0, 40.0, 27.0, 335.44),
+    (500.0, 524.0, 306.0, 21.0, 40.0, 27.0, 344.3),
+    (550.0, 572.0, 306.0, 21.0, 40.0, 27.0, 354.38),
+    (600.0, 620.0, 305.0, 21.0, 40.0, 27.0, 363.66),
+    (650.0, 668.0, 305.0, 21.0, 40.0, 27.0, 373.74),
+    (700.0, 716.0, 304.0, 21.0, 40.0, 27.0, 383.02),
+    (800.0, 814.0, 303.0, 21.0, 40.0, 30.0, 404.27),
+    (900.0, 910.0, 302.0, 21.0, 40.0, 30.0, 423.63),
+    (1000.0, 1008.0, 302.0, 21.0, 40.0, 30.0, 444.21),
+];
+/// EN 10365 UPE parallel flange channels: (designation, h, b, web, flange, root radius, area cm²).
+const UPE: &[(f64, f64, f64, f64, f64, f64, f64)] = &[
+    (80.0, 80.0, 50.0, 4.0, 7.0, 10.0, 10.1),
+    (100.0, 100.0, 55.0, 4.5, 7.5, 10.0, 12.5),
+    (120.0, 120.0, 60.0, 5.0, 8.0, 12.0, 15.4),
+    (140.0, 140.0, 65.0, 5.0, 9.0, 12.0, 18.4),
+    (160.0, 160.0, 70.0, 5.5, 9.5, 12.0, 21.7),
+    (180.0, 180.0, 75.0, 5.5, 10.5, 12.0, 25.1),
+    (200.0, 200.0, 80.0, 6.0, 11.0, 13.0, 29.0),
+    (220.0, 220.0, 85.0, 6.5, 12.0, 13.0, 33.9),
+    (240.0, 240.0, 90.0, 7.0, 12.5, 15.0, 38.5),
+    (270.0, 270.0, 95.0, 7.5, 13.5, 15.0, 44.8),
+    (300.0, 300.0, 100.0, 9.5, 15.0, 15.0, 56.6),
+    (330.0, 330.0, 105.0, 11.0, 16.0, 18.0, 67.8),
+    (360.0, 360.0, 110.0, 12.0, 17.0, 18.0, 77.9),
+    (400.0, 400.0, 115.0, 13.5, 18.0, 18.0, 91.9),
+];
+/// EN 10365 UPN taper flange channels: (designation, h, b, web, flange as the table gives it,
+/// root radius, toe radius, area cm²). [`upn_flange`] gives a channel's flange and slope.
+const UPN: &[(f64, f64, f64, f64, f64, f64, f64, f64)] = &[
+    (400.0, 400.0, 110.0, 14.0, 18.0, 18.0, 9.0, 91.5),
+    (380.0, 380.0, 102.0, 13.5, 16.0, 16.0, 8.0, 80.4),
+    (350.0, 350.0, 100.0, 14.0, 16.0, 16.0, 8.0, 77.3),
+    (320.0, 320.0, 100.0, 14.0, 17.5, 17.5, 9.0, 75.8),
+    (300.0, 300.0, 100.0, 10.0, 16.0, 16.0, 8.0, 58.8),
+    (280.0, 280.0, 95.0, 10.0, 15.0, 15.0, 7.5, 53.3),
+    (260.0, 260.0, 90.0, 10.0, 14.0, 14.0, 7.0, 48.3),
+    (240.0, 240.0, 85.0, 9.5, 13.0, 13.0, 6.5, 42.3),
+    (220.0, 220.0, 80.0, 9.0, 12.5, 12.5, 6.5, 37.4),
+    (200.0, 200.0, 75.0, 8.5, 11.5, 11.5, 6.0, 32.2),
+    (180.0, 180.0, 70.0, 8.0, 11.0, 11.0, 5.5, 28.0),
+    (160.0, 160.0, 65.0, 7.5, 10.5, 10.5, 5.5, 24.0),
+    (140.0, 140.0, 60.0, 7.0, 10.0, 10.0, 5.0, 20.4),
+    (120.0, 120.0, 55.0, 7.0, 9.0, 9.0, 4.5, 17.0),
+    (100.0, 100.0, 50.0, 6.0, 8.5, 8.5, 4.5, 13.5),
+    (80.0, 80.0, 45.0, 6.0, 8.0, 8.0, 4.0, 11.0),
+    (65.0, 65.0, 42.0, 5.5, 7.5, 7.5, 4.0, 9.0),
+    (50.0, 50.0, 38.0, 5.0, 7.0, 7.0, 3.5, 7.1),
 ];
