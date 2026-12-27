@@ -31,7 +31,7 @@ use super::CommandSpec;
 use crate::drawing_dimension_paper::{path_over, shares_area};
 use crate::drawing_scene::{SheetObject, SheetScene, Status as ViewStatus, TableState, ViewState};
 use crate::drawing_table_paper::parts_of;
-use crate::drawing_view::Room;
+use crate::drawing_view::{Room, turned_into};
 use crate::params::bad;
 use crate::schema::drawing_check::{
     CheckParams, CheckResult, CheckedKind, CheckedObject, Coverage, CoverageState, Finding, FindingKind, KindCount, SheetRecords, StateCount,
@@ -178,7 +178,7 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
             .iter()
             .filter(|(peer, other)| {
                 let shared = boundary.intersection(other).size();
-                peer != view && shared.x > EPS && shared.y > EPS
+                peer != view && !turned_into(d, *view, *peer) && shared.x > EPS && shared.y > EPS
             })
             .map(|(peer, _)| ids::encode(*peer))
             .collect();
@@ -194,7 +194,9 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
         let Some(&home) = own.get(&group.object) else { continue };
         let over: Vec<_> = views
             .iter()
-            .filter(|(view, boundary)| *view != home && group.items.iter().any(|item| drawn_over(item, &shown.scene.fonts, boundary)))
+            .filter(|(view, boundary)| {
+                *view != home && !turned_into(d, *view, home) && group.items.iter().any(|item| drawn_over(item, &shown.scene.fonts, boundary))
+            })
             .map(|(view, _)| ids::encode(*view))
             .collect();
         if !over.is_empty() {

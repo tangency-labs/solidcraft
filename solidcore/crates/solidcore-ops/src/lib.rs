@@ -140,6 +140,8 @@ pub use solidcore::attempts;
 pub use solidcore::eval::ray_spline;
 #[doc(hidden)]
 pub use solidcore::eval::ray_tensor;
+/// A display mesh thinned face by face within a bounded error.
+pub use solidcore::feature_simplify;
 /// The controls of a cage made symmetric, on the record's points.
 pub use solidcore::form_symmetry;
 pub mod record_check;
@@ -295,6 +297,7 @@ pub use check::CheckReport;
 pub use contact::bodies_touch_along_line;
 pub use contact::flush_contact_points;
 pub use contact::Gap;
+pub use contact::TouchingFace;
 pub use error::EdgeCloses;
 pub use error::Error;
 pub use error::ErrorClass;
