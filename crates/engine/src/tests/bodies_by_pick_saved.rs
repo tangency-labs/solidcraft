@@ -78,7 +78,7 @@ fn a_design_with_a_body_missing_since_0_74_0_keeps_its_names() {
 
     // An edit of each leaves the names, and the later steps on the bodies they lifted.
     for pad in ["PinPad", "PadPad"] {
-        run(&mut s, "timeline.edit", json!({"feature": pad, "set": {"distance": "9 mm"}}));
+        run(&mut s, "timeline.edit", json!({"feature": pad, "set": {"extent.distance": "9 mm"}}));
     }
     assert_eq!(marked(&s), ["PostPad"]);
     assert_eq!(failing(&s), []);
