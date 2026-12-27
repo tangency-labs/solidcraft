@@ -582,6 +582,30 @@ mod tests {
         }
     }
 
+    /// The same C, and a facing sheet narrower than the lip's edge: 10 high, z = 5 to 15, from x = 22 to
+    /// `end`. The lip still goes up to x = 22 over its whole height: 1440 (940 with the upper lip of 15)
+    /// and the facing sheet, 10 x (`end` - 22).
+    #[test]
+    fn a_gap_closes_up_to_a_sheet_narrower_than_the_edge() {
+        for end in [22.5, 26.0, 40.0, 80.0] {
+            for (lip, want) in [(40.0, 1440.0), (15.0, 940.0)] {
+                let c = walls(&[&[(20.0, 0.0), (0.0, 0.0), (0.0, 10.0), (lip, 10.0)]]);
+                let foot = Seg2::Line { a: Vec2::new(22.0, 0.0), b: Vec2::new(end, 0.0) };
+                let facing = crate::extrude_sheet(&Plane::XY, &[vec![foot]], 5.0, 15.0).unwrap();
+                let both = crate::stitch(&[&c, &facing], 0.0).unwrap();
+                assert_eq!(both.face_count(), 4);
+                for mode in [ExtendMode::Natural, ExtendMode::Tangent] {
+                    let what = format!("to {end}, lip {lip}, {mode:?}");
+                    let out = up_to(&both, &[Vec3::new(20.0, 0.0, 10.0)], Vec3::new(22.0, 0.0, 5.0), mode, 0.0);
+                    let out = out.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let want = want + 10.0 * (end - 22.0);
+                    assert!(rel(area(&out), want) < 1e-9, "{what}: {} for {want}", area(&out));
+                    assert_eq!(out.face_count(), 4, "{what}");
+                }
+            }
+        }
+    }
+
     /// A flat comb: a back of 50 x 5 with three teeth 5 wide, up to y = 10, 10 and 20, 375. The two short
     /// ones up to y = 15 grow by 5 x 5 each: 425, the long one whole. Both cuts are on the one face.
     #[test]
