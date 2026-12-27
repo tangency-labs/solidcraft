@@ -328,7 +328,8 @@ struct Cold {
     /// When `left` ends for the list being built. Asked before each design, as the thread that stops the build
     /// ([`ColdPictures::time_up`]) can come late.
     until: Option<std::time::Instant>,
-    /// A design was read for its card in this launch: the ones after it have only the rest of the time.
+    /// A design was read for its card in this launch, or another window's was waited for: the ones after it have only the
+    /// rest of the time.
     shared: bool,
     mark: Option<Mark>,
 }
@@ -369,7 +370,8 @@ enum Open {
     /// Designs before it had used a part of the time, and the rest was not enough: it does not count. The next launch, where
     /// those have their pictures, begins with this one.
     ShortOfTime,
-    /// The renderer failed on its picture: it counts as a build that did not finish ([`TRIES`]).
+    /// The renderer failed on its picture, or its file can't be read just now: it counts as a build that did not finish
+    /// ([`TRIES`]).
     NotDrawn,
 }
 
@@ -510,7 +512,10 @@ impl ColdPictures {
         if self.closing() || cold.time_is_up() {
             return Err(NotBuilt::Done);
         }
-        cold.mark = mark.map(Mark::write).transpose()?.flatten();
+        let mark = mark.map(Mark::write).transpose();
+        // The wait for the other window is not this design's time to be built (#36829 review).
+        cold.shared |= matches!(mark, Err(NotBuilt::Elsewhere));
+        cold.mark = mark?.flatten();
         Ok(())
     }
 
@@ -527,7 +532,7 @@ impl ColdPictures {
         begins
     }
 
-    /// The renderer failed on the picture of the design started last.
+    /// The renderer failed on the picture of the design started last, or its file can't be read just now.
     fn not_drawn(&self) {
         if let Some(mark) = &mut self.lock().mark {
             mark.open.get_or_insert(Open::NotDrawn);
@@ -538,7 +543,12 @@ impl ColdPictures {
     /// time, or that the closing app cut off, leaves the mark as it was ([`Mark::take_back`]). Done under the lock, so [`Self::close`] is not done before it is.
     fn built(&self, picture: bool) {
         let mut cold = self.lock();
+        let time_is_up = cold.time_is_up();
         let Some(mut mark) = cold.mark.take() else { return };
+        // The build can end before the thread that stops it has said that its time is up ([`Self::time_up`]).
+        if time_is_up && !mark.whole {
+            mark.open.get_or_insert(Open::ShortOfTime);
+        }
         if picture {
             mark.delete();
         } else if !mark.begun || self.closing() && !mark.answers {
@@ -923,7 +933,7 @@ fn make_begun(key: &str, stop: &std::sync::Arc<solidcraft_engine::doc::progress:
 
 /// [`make`], with no picture once `stopped` says so: a build stopped part way is not the design,
 /// and its picture must not be cached as the design's. `begin` is asked right before a design is read, and `not_drawn` told
-/// that the renderer failed on its picture.
+/// that the renderer failed on its picture, or that its file can't be read just now.
 #[cfg_attr(target_arch = "wasm32", expect(unused_variables, reason = "the web keeps no mark of a design"))]
 fn make_unless(key: &str, stopped: &dyn Fn() -> bool, begin: &dyn Fn() -> bool, not_drawn: &dyn Fn()) -> Made {
     let sample = key.strip_prefix("sample:").and_then(|i| i.parse::<usize>().ok());
@@ -951,7 +961,15 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool, begin: &dyn Fn() -> bool, 
         // Nor is a file over the largest size to open, before its reading has begun: that size can be raised, so the
         // refusal says nothing of the design.
         None if too_big_for_a_picture(key) || past_the_size_limit(key) => false,
-        None => begin() && s.execute("doc.open", &serde_json::json!({ "path": key })).is_ok(),
+        None => {
+            let read = begin() && s.execute("doc.open", &serde_json::json!({ "path": key })).is_ok();
+            // A file that can't be read at all just now (its drive is away, another program has it) says nothing of the design.
+            #[cfg(not(target_arch = "wasm32"))]
+            if !read && std::fs::File::open(key).is_err() {
+                not_drawn();
+            }
+            read
+        }
     };
     if !built || stopped() {
         return (key.to_string(), None, None);
@@ -1048,10 +1066,11 @@ fn start_jobs(h: &mut HomeState) {
 }
 
 /// Whether a design just drawn will not be built again. One stopped while its picture was being kept has none for the next
-/// launch, though this one shows it: its mark stays, or it would use up the time of every launch.
+/// launch, though this one shows it: its mark stays, or it would use up the time of every launch. A file in the picture's
+/// place that is not one, from before, is none either ([`cached`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn needs_no_mark(key: &str, stop: &solidcraft_engine::doc::progress::Progress) -> bool {
-    !stop.is_cancelled() || cache_path(key).is_some_and(|kept| kept.is_file())
+    !stop.is_cancelled() || cached(key).is_some()
 }
 
 /// The answer for a recent design that is not built: the picture it has by now, as another window may have made or
@@ -2777,6 +2796,60 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A design built after a wait for another window has not had the launch's whole time (#36829 review), so running out
+    /// of it says nothing of the design. Before, the wait was not counted, and the design was never tried again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_wait_for_another_window_is_not_the_designs_own_time() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-waited-{}", std::process::id()));
+        let mark = dir.join("waited.none");
+        let [other, cold] = [ColdPictures::default(), ColdPictures::default()].map(std::sync::Arc::new);
+        assert!(other.start(Some(mark.clone())).is_ok() && other.begin());
+        assert_eq!(cold.start(Some(mark.clone())), Err(NotBuilt::Elsewhere));
+        assert!(other.close().recv_timeout(std::time::Duration::from_secs(60)).is_err(), "the other window closes");
+        assert!(cold.start(Some(mark.clone())).is_ok() && cold.begin());
+        cold.time_up(&solidcraft_engine::doc::progress::Progress::default());
+        cold.built(false);
+        assert!(!mark.exists(), "it is tried at the next launch");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A build with the rest of the time that ends after it, but before the thread that stops it has said so, is cut off
+    /// all the same (#36829 review). Before, its mark became the answer. A design that had all of the time answers.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_build_that_ends_before_the_late_stop_is_judged_by_the_time() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-late-stop-end-{}", std::process::id()));
+        for (name, shared) in [("rest.none", true), ("whole.none", false)] {
+            let mark = dir.join(name);
+            let cold = ColdPictures::default();
+            cold.lock().shared = shared;
+            assert!(cold.start(Some(mark.clone())).is_ok() && cold.begin());
+            cold.lock().until = Some(std::time::Instant::now());
+            cold.built(false);
+            assert_eq!(std::fs::metadata(&mark).map(|m| m.len()).ok(), (!shared).then_some(TRIES), "{name}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A file that can't be read when its card is drawn says nothing of the design (#36829 review), while one that is read and
+    /// is no design does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_that_cant_be_read_just_now_is_no_answer() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [away, broken] = ["away.sc", "broken.sc"].map(|n| dir.join(n));
+        std::fs::write(&broken, b"no design").unwrap();
+        for (path, told) in [(away, true), (broken, false)] {
+            let said = std::cell::Cell::new(false);
+            let made = make_unless(path.to_str().unwrap(), &|| false, &|| true, &|| said.set(true));
+            assert!(made.1.is_none());
+            assert_eq!(said.get(), told, "{}", path.display());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A picture the renderer failed on says nothing about its design (#36829 review): that is tried once more, as after a
     /// build that did not finish, and a second failure is the answer. Before, the first one was.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2808,7 +2881,9 @@ mod tests {
         stop.cancel();
         assert!(!needs_no_mark(&keys[0], &stop));
         std::fs::create_dir_all(&own).unwrap();
-        std::fs::write(cache_path(&keys[0]).unwrap(), b"picture").unwrap();
+        std::fs::write(cache_path(&keys[0]).unwrap(), b"no picture").unwrap();
+        assert!(!needs_no_mark(&keys[0], &stop), "the next launch can't read what is there");
+        std::fs::write(cache_path(&keys[0]).unwrap(), SAMPLE_PICTURES[0]).unwrap();
         assert!(needs_no_mark(&keys[0], &stop));
         std::fs::remove_dir_all(&own).unwrap();
         std::fs::remove_file(&keys[0]).unwrap();
