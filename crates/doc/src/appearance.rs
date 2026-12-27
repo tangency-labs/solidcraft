@@ -986,6 +986,9 @@ pub fn faces_within(b: &crate::ModelBody, p: Vec3, tolerance: f64) -> Vec<usize>
 
 /// The face of `b` nearest `p` and how far it is, however far.
 pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
+    if !b.body.is_mesh() {
+        return b.body.nearest_face(p);
+    }
     let m = b.mesh();
     let mut best: Option<(f64, u32)> = None;
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {

@@ -2467,6 +2467,164 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
     assert_eq!(plate_faces.len(), 7);
 }
 
+/// A tolerant imported-style rim need not lie on either of the surfaces it joins. The exact
+/// cylinder still fits the record: its radius-r, height-h faces and pcurves are unchanged,
+/// while the closed rim is moved radially and axially by g. Its tube covers sqrt(2) g and
+/// its end vertex's ball covers the same gap. Thus V = integral_0^h pi r^2 dz = pi r^2 h,
+/// independent of g. Interior face points and picks must use those trimmed surfaces.
+#[test]
+fn tolerant_closed_rims_keep_exact_face_points_and_picks() {
+    all_fixes();
+    for (radius, height) in [(3.0, 8.0), (6.0, 11.0)] {
+        // Millimetres: 0.002 mm is two micrometres.
+        for gap in [0.0, 2e-3] {
+            for turned in [false, true] {
+                let case = format!("r={radius}, h={height}, gap={gap}, turned={turned}");
+                let primitive = make_cylinder([0.0; 3], radius, height).unwrap();
+                let (mut record, _) = primitive.to_record().unwrap();
+                let rim = record
+                    .edges
+                    .iter()
+                    .position(|edge| {
+                        edge.vertices[0] == edge.vertices[1]
+                            && matches!(&edge.curve, Curve::Circle { frame, .. }
+                                if (frame.origin[2] - height).abs() < 1e-9)
+                    })
+                    .unwrap();
+                let incident: std::collections::BTreeSet<usize> = record.edges[rim]
+                    .uses
+                    .iter()
+                    .map(|u| u.face as usize)
+                    .collect();
+                assert_eq!(incident.len(), 2, "{case}");
+
+                // Keep the rim's own spline parameterisation, which the existing pcurves use.
+                // Drop only its circle label: imported closed splines need no analytic label.
+                let mut curve = record.edges[rim].nurbs.take().unwrap();
+                let scale = (radius + gap) / radius;
+                match &mut curve {
+                    Curve::Spline { points, .. } => {
+                        for p in points {
+                            p[0] *= scale;
+                            p[1] *= scale;
+                            p[2] += gap;
+                        }
+                    }
+                    Curve::RationalSpline { homogeneous, .. } => {
+                        for h in homogeneous {
+                            h[0] *= scale;
+                            h[1] *= scale;
+                            h[2] += gap * h[3];
+                        }
+                    }
+                    other => panic!("a cylinder rim needs its spline form: {other:?}"),
+                }
+                record.edges[rim].curve = curve;
+                if gap > 0.0 {
+                    // Record tolerances are intersection tolerances; the kernel's zones are
+                    // half of them. The edge's 0.004 mm zone covers sqrt(2) g. The vertex's
+                    // 0.006 mm zone covers twice that endpoint gap, as the vertex check needs.
+                    record.edges[rim].tolerance = 8e-3;
+                    for vertex in record.edges[rim].vertices {
+                        record.vertices[vertex as usize].tolerance = 12e-3;
+                    }
+                    assert!(12e-3 < 1000.0 * record.tolerance);
+                }
+                // The supports' exact cylinder is a witness for these stated zones; preserve
+                // the data rather than healing its displaced curve back onto the supports.
+                let (body, order) = Body::from_record(&record, true).unwrap();
+                let pose = |[x, y, z]| if turned { [z, y, -x] } else { [x, y, z] };
+                if turned {
+                    body.transform(&[
+                        [0.0, 0.0, -1.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ])
+                    .unwrap();
+                }
+                let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {report}");
+                for &face in &incident {
+                    let distance = body.edge_face_largest_gap(&order, rim, face).unwrap();
+                    assert!(distance + 1e-9 >= gap, "{case}: gap {distance}");
+                    assert!(
+                        distance <= 2.0_f64.sqrt() * gap + 1e-9,
+                        "{case}: gap {distance}"
+                    );
+                }
+                let volume = body.mass_properties(1e-8).unwrap().volume;
+                assert!(
+                    near(volume, PI * radius * radius * height, 1e-8),
+                    "{case}: {volume}"
+                );
+
+                let known = [pose([0.0, 0.0, height]), pose([0.0, radius, height / 2.0])];
+                let picked: std::collections::BTreeSet<usize> = known
+                    .into_iter()
+                    .map(|p| body.face_at(&order, p, 1e-8).unwrap().unwrap())
+                    .collect();
+                assert_eq!(picked, incident, "{case}: fixed interior picks");
+                for face in incident {
+                    let point = body.face_internal_point(&order, face).unwrap();
+                    assert!(point.iter().all(|x| x.is_finite()), "{case}: {point:?}");
+                    assert_eq!(
+                        body.face_at(&order, point, 1e-8).unwrap(),
+                        Some(face),
+                        "{case}"
+                    );
+                    let distances = body.face_distances_within(&order, &[point], 1e-8).unwrap();
+                    assert!(
+                        distances[face][0].is_some_and(|d| d <= 1e-8),
+                        "{case}: {distances:?}"
+                    );
+                    assert!(
+                        distances.iter().enumerate().all(|(other, row)| {
+                            other == face || row[0].is_none_or(|d| d > 1e-8)
+                        }),
+                        "{case}: the point must be inside one face: {point:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A face's support is not its trimmed region: the axis crosses both planes of this annulus
+/// through their holes, where there is no face. The remaining ring has V = pi (R^2-r^2) h.
+#[test]
+fn exact_face_picks_leave_annular_cap_holes_empty() {
+    all_fixes();
+    let outer = make_cylinder([0.0; 3], 5.0, 3.0).unwrap();
+    let bore = make_cylinder([0.0, 0.0, -1.0], 2.0, 5.0).unwrap();
+    let ring = solidcore_ops::boolean::boolean(outer, bore, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let order = ring.own_order();
+    let holes = [[0.0; 3], [0.0, 0.0, 3.0]];
+    let distances = ring.face_distances_within(&order, &holes, 1e-8).unwrap();
+    assert!(
+        distances
+            .iter()
+            .flatten()
+            .all(|d| d.is_none_or(|d| d > 1e-8)),
+        "{distances:?}"
+    );
+    for p in holes {
+        assert_eq!(ring.face_at(&order, p, 1e-8).unwrap(), None);
+    }
+    for face in 0..order.faces.len() {
+        let p = ring.face_internal_point(&order, face).unwrap();
+        assert!(p[0] * p[0] + p[1] * p[1] >= 4.0 - 1e-8, "{p:?}");
+        assert_eq!(ring.face_at(&order, p, 1e-8).unwrap(), Some(face));
+    }
+    assert!(near(
+        ring.mass_properties(1e-8).unwrap().volume,
+        PI * (25.0 - 4.0) * 3.0,
+        1e-8
+    ));
+}
+
 /// Each record face of `b` as the pull-side facts take it: planes and cylinders as their
 /// analytic surfaces, anything else as none.
 fn analytic_surfaces(

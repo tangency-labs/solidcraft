@@ -1945,25 +1945,32 @@ fn roomiest(m: &Mesh, only: Option<usize>) -> Vec<Option<(f64, Vec3)>> {
     best
 }
 
-/// The spot of face `index` of `b` from its roomiest triangle: the triangle's incentre, so a point
-/// that lies on the face however it is shaped (the centroid of a plate with a hole is in the hole,
-/// that of a half cylinder inside the cylinder) and well away from its edges, so a pick there finds
-/// this face. On a face of an analytic surface the point is moved onto the surface itself (a facet
-/// of a curved face lies inside it by its sag), as far as that stays well inside the triangle.
+/// A point inside the exact trimmed face. Its display triangulation may be absent or coarse;
+/// neither determines whether the face exists. Mesh bodies retain their facet's roomiest triangle.
 fn spot(b: &ModelBody, index: usize, roomiest: Option<(f64, Vec3)>) -> Option<FaceSpot> {
+    if !b.body.is_mesh() {
+        let point = b.body.point_inside_face(index).ok().filter(|p| p.is_finite())?;
+        return Some(FaceSpot { point, surface: solidcraft_kernel::face_surface(&b.body, index) });
+    }
     let (radius, centre) = roomiest?;
     let surface = solidcraft_kernel::face_surface(&b.body, index);
     let point = surface.and_then(|s| s.nearest(centre)).filter(|q| q.dist(centre) <= radius * 0.5).unwrap_or(centre);
     Some(FaceSpot { point, surface })
 }
 
-/// [`face_spot`] of every face of a body (`None`: the face has no triangles), in one pass.
+/// [`face_spot`] of every face of a body, in canonical order.
 pub fn face_spots(b: &ModelBody) -> Vec<Option<FaceSpot>> {
+    if !b.body.is_mesh() {
+        return (0..b.body.face_count()).map(|i| spot(b, i, None)).collect();
+    }
     roomiest(&b.mesh(), None).into_iter().enumerate().map(|(i, best)| spot(b, i, best)).collect()
 }
 
-/// Where face `index` of `b` is (`None`: it has no triangles).
+/// Where face `index` of `b` is (`None`: the kernel cannot find an interior point).
 pub fn face_spot(b: &ModelBody, index: usize) -> Option<FaceSpot> {
+    if !b.body.is_mesh() {
+        return spot(b, index, None);
+    }
     spot(b, index, roomiest(&b.mesh(), Some(index)).get(index).copied().flatten())
 }
 

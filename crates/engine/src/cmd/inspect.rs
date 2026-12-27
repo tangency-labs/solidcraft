@@ -1265,8 +1265,8 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
         .iter()
         .map(|f| {
             let spot = spots.get(f.index).copied().flatten();
-            // The spot already asked the kernel for the face's analytic surface; a face with no
-            // spot (no triangles) asks it here.
+            // The spot already asked the kernel for the face's analytic surface; a face whose
+            // interior query failed asks it here.
             let found = match spot {
                 Some(x) => x.surface,
                 None => solidcraft_kernel::face_surface(&b.body, f.index),

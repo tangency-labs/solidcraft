@@ -6,6 +6,43 @@ use solidcraft_sketch::{ConstraintKind, Sketch};
 
 use crate::ids::ObjectId;
 use crate::*;
+
+/// Face points and stored picks belong to the B-rep, including faces the display planner
+/// leaves out. A holed cap must never acquire its centroid in the hole as its pick point.
+#[test]
+fn face_points_and_saved_picks_do_not_need_display_triangles() {
+    let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 9.0).unwrap();
+    let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(18.0, 18.0, 5.0)).unwrap();
+    let drill = solidcraft_kernel::cylinder(Vec3::new(9.0, 9.0, -1.0), Vec3::Z, 2.0, 7.0).unwrap();
+    let plate = solidcraft_kernel::boolean(&block, &drill, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    for body in [cylinder, plate] {
+        let original = ModelBody::new("Part".into(), body, 1);
+        let without_triangles = original.clone().with_reference_mesh_for_test(Default::default());
+        let before = crate::naming::face_spots(&original);
+        let after = crate::naming::face_spots(&without_triangles);
+        assert_eq!(after.len(), original.body.face_count());
+        for (face, (before, after)) in before.iter().zip(&after).enumerate() {
+            let before = before.as_ref().expect("an exact interior point");
+            let after = after.as_ref().expect("an interior point without display triangles");
+            assert_eq!(before.point, after.point);
+            assert_eq!(crate::naming::face_spot(&without_triangles, face).unwrap().point, after.point);
+            assert!(original.body.point_lies_on_face(face, after.point, 1e-8).unwrap().is_some());
+            assert_eq!(crate::appearance::face_index_at(&without_triangles, before.point), Some(face));
+        }
+        // Removing the triangles changes neither the representation nor any geometric quantity.
+        assert_eq!(measure(&without_triangles.body).unwrap().volume, measure(&original.body).unwrap().volume);
+    }
+
+    // These are ordinary legacy picks, rather than points made by the new interior query.
+    let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 9.0).unwrap();
+    let original = ModelBody::new("Part".into(), body, 1);
+    let missing = original.clone().with_reference_mesh_for_test(Default::default());
+    for pick in [Vec3::new(4.0, 0.0, 3.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 9.0)] {
+        let face = original.body.face_at_point(pick).unwrap().unwrap();
+        assert_eq!(crate::appearance::face_index_at(&missing, pick), Some(face));
+    }
+}
+
 #[cfg(test)]
 mod weld_tests {
     use super::*;
