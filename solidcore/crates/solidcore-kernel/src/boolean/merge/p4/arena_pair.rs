@@ -320,7 +320,7 @@ impl ArenaPair<'_> {
         point: Point3,
         tolerance: f64,
     ) -> crate::Result<bool> {
-        let Some(other) = other.filter(|o| o.kind == K_FACE) else {
+        let Some(other) = other.filter(|o| h_kind(*o) == K_FACE) else {
             return Ok(false);
         };
         let mut normals = Vec::new();
@@ -1190,8 +1190,8 @@ impl ProtoBrep<H> for ArenaPair<'_> {
                 // Not in an open sheet, as a body with a face taken out and those beside it run on
                 // to meet (Delete Face): their edges cross other faces that are cut away after.
                 let touches_itself = !slit_sibling
-                    && topo.kind == K_FACE
-                    && found.kind != K_FACE
+                    && h_kind(topo) == K_FACE
+                    && h_kind(found) != K_FACE
                     && other_class == PointClassType::Face
                     && self.has_no_open_edge(topo)?
                     && self.faces_cross_at(k, topo, other, point, tolerance)?;

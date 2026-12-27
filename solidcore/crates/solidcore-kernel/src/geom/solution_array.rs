@@ -579,10 +579,10 @@ impl PartialEq for OperandObject {
         match (*self, *other) {
             (Self::Curve(a, ia), Self::Curve(b, ib)) => a == b && ia == ib,
             (Self::Surface(a, da), Self::Surface(b, db)) => a == b && da == db,
-            (Self::CurveTag(a, ia), Self::CurveTag(b, ib)) => a == b && ia == ib,
-            (Self::SurfaceTag(a, da), Self::SurfaceTag(b, db)) => a == b && da == db,
+            (Self::CurveTag(a, _), Self::CurveTag(b, _))
+            | (Self::SurfaceTag(a, _), Self::SurfaceTag(b, _))
+            | (Self::Keyed { key: a, .. }, Self::Keyed { key: b, .. }) => a == b,
             (Self::Tagged(a, ka), Self::Tagged(b, kb)) => a == b && ka == kb,
-            (Self::Keyed { key: a, .. }, Self::Keyed { key: b, .. }) => a == b,
             _ => false,
         }
     }
@@ -634,16 +634,12 @@ impl Ord for OperandObject {
                 (Self::Surface(a, da), Self::Surface(b, db)) => {
                     a.cmp(&b).then_with(|| cmp_dom(da, db))
                 }
-                (Self::CurveTag(a, ia), Self::CurveTag(b, ib)) => {
-                    a.cmp(&b).then_with(|| cmp_ivl(ia, ib))
-                }
-                (Self::SurfaceTag(a, da), Self::SurfaceTag(b, db)) => {
-                    a.cmp(&b).then_with(|| cmp_dom(da, db))
-                }
+                (Self::CurveTag(a, _), Self::CurveTag(b, _))
+                | (Self::SurfaceTag(a, _), Self::SurfaceTag(b, _))
+                | (Self::Keyed { key: a, .. }, Self::Keyed { key: b, .. }) => a.cmp(&b),
                 (Self::Tagged(a, ka), Self::Tagged(b, kb)) => {
                     a.cmp(&b).then_with(|| kind_rank(ka).cmp(&kind_rank(kb)))
                 }
-                (Self::Keyed { key: a, .. }, Self::Keyed { key: b, .. }) => a.cmp(&b),
                 _ => core::cmp::Ordering::Equal,
             })
     }

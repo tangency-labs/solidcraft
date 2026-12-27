@@ -1801,9 +1801,11 @@ fn run_with_erased(
     inputs: Inputs<'_>,
     before: bool,
     f: &mut dyn FnMut(&mut Kernel) -> solidcore::Result<Option<Error>>,
+    discard: &mut dyn FnMut(),
 ) -> Result<()> {
     struct ErasedWork<'a> {
         f: &'a mut dyn FnMut(&mut Kernel) -> solidcore::Result<Option<Error>>,
+        discard: &'a mut dyn FnMut(),
         refusal: Option<Error>,
     }
     impl Work for ErasedWork<'_> {
@@ -1816,9 +1818,14 @@ fn run_with_erased(
         }
         fn discard(&mut self) {
             self.refusal = None;
+            (self.discard)();
         }
     }
-    let mut work = ErasedWork { f, refusal: None };
+    let mut work = ErasedWork {
+        f,
+        discard,
+        refusal: None,
+    };
     run_work(call, inputs, before, &mut work)
 }
 
@@ -2134,57 +2141,71 @@ pub fn with_body<T: Answer>(
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
     let mut f = Some(f);
-    let mut out = None;
-    with_body_erased(call, body, &mut |k, br| {
-        let Some(f) = f.take() else {
-            return Err(session_invoked_twice("solidcore_ops::session::with_body"));
-        };
-        let v = f(k, br)?;
-        let refusal = v.refusal();
-        out = Some(v);
-        Ok(refusal)
-    })?;
-    out.ok_or_else(|| session_missing_value(call))
+    let out = Cell::new(None);
+    with_body_erased(
+        call,
+        body,
+        &mut |k, br| {
+            let Some(f) = f.take() else {
+                return Err(session_invoked_twice("solidcore_ops::session::with_body"));
+            };
+            let v = f(k, br)?;
+            let refusal = v.refusal();
+            out.set(Some(v));
+            Ok(refusal)
+        },
+        &mut || {
+            let _ = out.take();
+        },
+    )?;
+    out.into_inner().ok_or_else(|| session_missing_value(call))
 }
 
 fn with_body_erased(
     call: &'static str,
     body: &Body,
     f: &mut dyn FnMut(&mut Kernel, &mut Brep) -> solidcore::Result<Option<Error>>,
+    discard: &mut dyn FnMut(),
 ) -> Result<()> {
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
     let mut stale = false;
-    let r = run_with_erased(call, &[("brep", body)], false, &mut |k| {
-        let mut b = body.lock();
-        // (not upstream) a retry that must find the body as its failed attempt left it
-        // ([`crate::body::expecting_unchanged`]) keeps nothing on a body changed since
-        let edits = b.edits();
-        stale = crate::body::changed_since_expected(body, edits);
-        // the kernel puts the body back on a refusal or a panic; the panic is caught again
-        // here only to release the body before it goes on
-        let log_before = k.blend_face_log.clone();
-        let mut committed = false;
-        let r = catch_unwind(AssertUnwindSafe(|| {
-            b.with_rollback(
-                |br| f(k, br),
-                |result| {
-                    committed = kept_erased(result) && !stale;
-                    committed
-                },
-            )
-        }));
-        if !committed || r.is_err() {
-            k.blend_face_log = log_before;
-            // put back as it was: as it was counted
-            b.reset_edits(edits);
-        } else {
-            crate::body::expected_change_kept(body);
-        }
-        drop(b);
-        r.unwrap_or_else(|p| resume_unwind(p))
-    });
+    let r = run_with_erased(
+        call,
+        &[("brep", body)],
+        false,
+        &mut |k| {
+            let mut b = body.lock();
+            // (not upstream) a retry that must find the body as its failed attempt left it
+            // ([`crate::body::expecting_unchanged`]) keeps nothing on a body changed since
+            let edits = b.edits();
+            stale = crate::body::changed_since_expected(body, edits);
+            // the kernel puts the body back on a refusal or a panic; the panic is caught again
+            // here only to release the body before it goes on
+            let log_before = k.blend_face_log.clone();
+            let mut committed = false;
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                b.with_rollback(
+                    |br| f(k, br),
+                    |result| {
+                        committed = kept_erased(result) && !stale;
+                        committed
+                    },
+                )
+            }));
+            if !committed || r.is_err() {
+                k.blend_face_log = log_before;
+                // put back as it was: as it was counted
+                b.reset_edits(edits);
+            } else {
+                crate::body::expected_change_kept(body);
+            }
+            drop(b);
+            r.unwrap_or_else(|p| resume_unwind(p))
+        },
+        discard,
+    );
     if stale {
         return Err(Error::ChangedMeanwhile);
     }
@@ -2214,20 +2235,28 @@ pub(crate) fn with_body_proof<T: Answer>(
     ) -> solidcore::Result<T>,
 ) -> Result<T> {
     let mut f = Some(f);
-    let mut out = None;
-    with_body_proof_erased(call, body, &mut |k, br, proof, made| {
-        let Some(f) = f.take() else {
-            return Err(SolidError::invalid_input(
-                "solidcore_ops::session::with_body_proof",
-                "session closure invoked more than once",
-            ));
-        };
-        let v = f(k, br, proof, made)?;
-        let refusal = v.refusal();
-        out = Some(v);
-        Ok(refusal)
-    })?;
-    out.ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
+    let out = Cell::new(None);
+    with_body_proof_erased(
+        call,
+        body,
+        &mut |k, br, proof, made| {
+            let Some(f) = f.take() else {
+                return Err(SolidError::invalid_input(
+                    "solidcore_ops::session::with_body_proof",
+                    "session closure invoked more than once",
+                ));
+            };
+            let v = f(k, br, proof, made)?;
+            let refusal = v.refusal();
+            out.set(Some(v));
+            Ok(refusal)
+        },
+        &mut || {
+            let _ = out.take();
+        },
+    )?;
+    out.into_inner()
+        .ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
 }
 
 #[allow(clippy::type_complexity)]
@@ -2240,42 +2269,49 @@ fn with_body_proof_erased(
         crate::body::Proof,
         &mut crate::body::Proof,
     ) -> solidcore::Result<Option<Error>>,
+    discard: &mut dyn FnMut(),
 ) -> Result<()> {
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
     let mut stale = false;
-    let r = run_with_erased(call, &[("brep", body)], false, &mut |k| {
-        let mut b = body.lock();
-        // (not upstream) as [`with_body`]: a retry keeps nothing on a body changed since its attempt
-        let edits = b.edits();
-        stale = crate::body::changed_since_expected(body, edits);
-        let (brep, proof) = b.take_proof();
-        let mut made = crate::body::Proof::default();
-        let log_before = k.blend_face_log.clone();
-        // (#27064) a ring offset counts itself; an edit not kept made no ring
-        let rings_before = k.work_counters.cylinder_rings();
-        let mut committed = false;
-        let r = catch_unwind(AssertUnwindSafe(|| {
-            brep.with_rollback(
-                |br| f(k, br, proof, &mut made),
-                |result| {
-                    committed = kept_erased(result) && !stale;
-                    committed
-                },
-            )
-        }));
-        if !committed || r.is_err() {
-            k.blend_face_log = log_before;
-            k.work_counters.set_cylinder_rings(rings_before);
-            b.reset_edits(edits);
-        } else {
-            b.keep_proof(made);
-            crate::body::expected_change_kept(body);
-        }
-        drop(b);
-        r.unwrap_or_else(|p| resume_unwind(p))
-    });
+    let r = run_with_erased(
+        call,
+        &[("brep", body)],
+        false,
+        &mut |k| {
+            let mut b = body.lock();
+            // (not upstream) as [`with_body`]: a retry keeps nothing on a body changed since its attempt
+            let edits = b.edits();
+            stale = crate::body::changed_since_expected(body, edits);
+            let (brep, proof) = b.take_proof();
+            let mut made = crate::body::Proof::default();
+            let log_before = k.blend_face_log.clone();
+            // (#27064) a ring offset counts itself; an edit not kept made no ring
+            let rings_before = k.work_counters.cylinder_rings();
+            let mut committed = false;
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                brep.with_rollback(
+                    |br| f(k, br, proof, &mut made),
+                    |result| {
+                        committed = kept_erased(result) && !stale;
+                        committed
+                    },
+                )
+            }));
+            if !committed || r.is_err() {
+                k.blend_face_log = log_before;
+                k.work_counters.set_cylinder_rings(rings_before);
+                b.reset_edits(edits);
+            } else {
+                b.keep_proof(made);
+                crate::body::expected_change_kept(body);
+            }
+            drop(b);
+            r.unwrap_or_else(|p| resume_unwind(p))
+        },
+        discard,
+    );
     if stale {
         return Err(Error::ChangedMeanwhile);
     }
@@ -2303,20 +2339,28 @@ pub(crate) fn with_body_rays<T: Answer>(
     ) -> solidcore::Result<T>,
 ) -> Result<T> {
     let mut f = Some(f);
-    let mut out = None;
-    with_body_rays_erased(call, body, &mut |k, br, rays| {
-        let Some(f) = f.take() else {
-            return Err(SolidError::invalid_input(
-                "solidcore_ops::session::with_body_rays",
-                "session closure invoked more than once",
-            ));
-        };
-        let v = f(k, br, rays)?;
-        let refusal = v.refusal();
-        out = Some(v);
-        Ok(refusal)
-    })?;
-    out.ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
+    let out = Cell::new(None);
+    with_body_rays_erased(
+        call,
+        body,
+        &mut |k, br, rays| {
+            let Some(f) = f.take() else {
+                return Err(SolidError::invalid_input(
+                    "solidcore_ops::session::with_body_rays",
+                    "session closure invoked more than once",
+                ));
+            };
+            let v = f(k, br, rays)?;
+            let refusal = v.refusal();
+            out.set(Some(v));
+            Ok(refusal)
+        },
+        &mut || {
+            let _ = out.take();
+        },
+    )?;
+    out.into_inner()
+        .ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
 }
 
 #[allow(clippy::type_complexity)]
@@ -2328,30 +2372,37 @@ fn with_body_rays_erased(
         BrepEdit<'_>,
         &mut Option<crate::body::RayCache>,
     ) -> solidcore::Result<Option<Error>>,
+    discard: &mut dyn FnMut(),
 ) -> Result<()> {
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_with_erased(call, &[("brep", body)], false, &mut |k| {
-        let mut b = body.lock();
-        let (brep, rays) = b.for_rays();
-        let log_before = k.blend_face_log.clone();
-        let mut committed = false;
-        let r = catch_unwind(AssertUnwindSafe(|| {
-            brep.with_rollback_on_write(
-                |br| f(k, br, rays),
-                |result| {
-                    committed = kept_erased(result);
-                    committed
-                },
-            )
-        }));
-        if !committed || r.is_err() {
-            k.blend_face_log = log_before;
-        }
-        drop(b);
-        r.unwrap_or_else(|p| resume_unwind(p))
-    })
+    run_with_erased(
+        call,
+        &[("brep", body)],
+        false,
+        &mut |k| {
+            let mut b = body.lock();
+            let (brep, rays) = b.for_rays();
+            let log_before = k.blend_face_log.clone();
+            let mut committed = false;
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                brep.with_rollback_on_write(
+                    |br| f(k, br, rays),
+                    |result| {
+                        committed = kept_erased(result);
+                        committed
+                    },
+                )
+            }));
+            if !committed || r.is_err() {
+                k.blend_face_log = log_before;
+            }
+            drop(b);
+            r.unwrap_or_else(|p| resume_unwind(p))
+        },
+        discard,
+    )
 }
 
 /// Whether [`with_body`] keeps the edit that answered `r`: an answer that is no refusal, of a
@@ -2389,8 +2440,8 @@ pub(crate) fn read_else_edit<T: Answer>(
 ) -> Result<T> {
     let mut read = Some(read);
     let mut edit = Some(edit);
-    let mut read_out = None;
-    let mut edit_out = None;
+    let read_out = Cell::new(None);
+    let edit_out = Cell::new(None);
     read_else_edit_erased(
         call,
         body,
@@ -2404,7 +2455,7 @@ pub(crate) fn read_else_edit<T: Answer>(
             match read(k, br)? {
                 Some(v) => {
                     let refusal = v.refusal();
-                    read_out = Some(v);
+                    read_out.set(Some(v));
                     Ok(Some(refusal))
                 }
                 None => Ok(None),
@@ -2419,12 +2470,17 @@ pub(crate) fn read_else_edit<T: Answer>(
             };
             let v = edit(k, br)?;
             let refusal = v.refusal();
-            edit_out = Some(v);
+            edit_out.set(Some(v));
             Ok(refusal)
+        },
+        &mut || {
+            let _ = read_out.take();
+            let _ = edit_out.take();
         },
     )?;
     read_out
-        .or(edit_out)
+        .into_inner()
+        .or_else(|| edit_out.into_inner())
         .ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
 }
 
@@ -2434,19 +2490,26 @@ fn read_else_edit_erased(
     body: &Body,
     read: &mut dyn FnMut(&mut Kernel, &Brep) -> solidcore::Result<Option<Option<Error>>>,
     edit: &mut dyn FnMut(&mut Kernel, &mut Brep) -> solidcore::Result<Option<Error>>,
+    discard: &mut dyn FnMut(),
 ) -> Result<()> {
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_with_erased(call, &[("brep", body)], false, &mut |k| {
-        let mut b = body.lock();
-        let r = catch_unwind(AssertUnwindSafe(|| match read(k, &b)? {
-            Some(refusal) => Ok(refusal),
-            None => b.with_rollback(|br| edit(k, br), kept_erased),
-        }));
-        drop(b);
-        r.unwrap_or_else(|p| resume_unwind(p))
-    })
+    run_with_erased(
+        call,
+        &[("brep", body)],
+        false,
+        &mut |k| {
+            let mut b = body.lock();
+            let r = catch_unwind(AssertUnwindSafe(|| match read(k, &b)? {
+                Some(refusal) => Ok(refusal),
+                None => b.with_rollback(|br| edit(k, br), kept_erased),
+            }));
+            drop(b);
+            r.unwrap_or_else(|p| resume_unwind(p))
+        },
+        discard,
+    )
 }
 
 /// Runs `f`, which only reads `body`, on the kernel. The body is read under its guard, released
@@ -2473,33 +2536,46 @@ pub(crate) fn read_held<T: Answer>(
     f: impl FnOnce(&mut Kernel, &crate::body::BodyGuard<'_>) -> solidcore::Result<T>,
 ) -> Result<T> {
     let mut f = Some(f);
-    let mut out = None;
-    read_held_erased(call, body, &mut |k, b| {
-        let Some(f) = f.take() else {
-            return Err(SolidError::invalid_input(
-                "solidcore_ops::session::read_held",
-                "session closure invoked more than once",
-            ));
-        };
-        let v = f(k, b)?;
-        let refusal = v.refusal();
-        out = Some(v);
-        Ok(refusal)
-    })?;
-    out.ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
+    let out = Cell::new(None);
+    read_held_erased(
+        call,
+        body,
+        &mut |k, b| {
+            let Some(f) = f.take() else {
+                return Err(SolidError::invalid_input(
+                    "solidcore_ops::session::read_held",
+                    "session closure invoked more than once",
+                ));
+            };
+            let v = f(k, b)?;
+            let refusal = v.refusal();
+            out.set(Some(v));
+            Ok(refusal)
+        },
+        &mut || {
+            let _ = out.take();
+        },
+    )?;
+    out.into_inner()
+        .ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
 }
 
 fn read_held_erased(
     call: &'static str,
     body: &Body,
     f: &mut dyn FnMut(&mut Kernel, &crate::body::BodyGuard<'_>) -> solidcore::Result<Option<Error>>,
+    discard: &mut dyn FnMut(),
 ) -> Result<()> {
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_with_erased(call, &[("brep", body)], false, &mut |k| {
-        read_locked(body, |b| f(k, b))
-    })
+    run_with_erased(
+        call,
+        &[("brep", body)],
+        false,
+        &mut |k| read_locked(body, |b| f(k, b)),
+        discard,
+    )
 }
 
 /// Reads a body within a running kernel call. Release the unchanged body before sending
@@ -2522,37 +2598,52 @@ pub fn measure_body<T: Answer>(
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
     let mut f = Some(f);
-    let mut out = None;
-    measure_body_erased(call, body, &mut |k, copy| {
-        let Some(f) = f.take() else {
-            return Err(SolidError::invalid_input(
-                "solidcore_ops::session::measure_body",
-                "session closure invoked more than once",
-            ));
-        };
-        let v = f(k, copy)?;
-        let refusal = v.refusal();
-        out = Some(v);
-        Ok(refusal)
-    })?;
-    out.ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
+    let out = Cell::new(None);
+    measure_body_erased(
+        call,
+        body,
+        &mut |k, copy| {
+            let Some(f) = f.take() else {
+                return Err(SolidError::invalid_input(
+                    "solidcore_ops::session::measure_body",
+                    "session closure invoked more than once",
+                ));
+            };
+            let v = f(k, copy)?;
+            let refusal = v.refusal();
+            out.set(Some(v));
+            Ok(refusal)
+        },
+        &mut || {
+            let _ = out.take();
+        },
+    )?;
+    out.into_inner()
+        .ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
 }
 
 fn measure_body_erased(
     call: &'static str,
     body: &Body,
     f: &mut dyn FnMut(&mut Kernel, &mut Brep) -> solidcore::Result<Option<Error>>,
+    discard: &mut dyn FnMut(),
 ) -> Result<()> {
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_with_erased(call, &[("brep", body)], false, &mut |k| {
-        let b = body.lock();
-        let copy = catch_unwind(AssertUnwindSafe(|| brep_copy(k, &b)));
-        drop(b);
-        let mut copy = copy.unwrap_or_else(|p| resume_unwind(p))?;
-        f(k, &mut copy)
-    })
+    run_with_erased(
+        call,
+        &[("brep", body)],
+        false,
+        &mut |k| {
+            let b = body.lock();
+            let copy = catch_unwind(AssertUnwindSafe(|| brep_copy(k, &b)));
+            drop(b);
+            let mut copy = copy.unwrap_or_else(|p| resume_unwind(p))?;
+            f(k, &mut copy)
+        },
+        discard,
+    )
 }
 
 /// [`measure_body`] of a body nobody else reads, which it takes: `f` runs on the body's own
@@ -2569,36 +2660,51 @@ pub(crate) fn measure_body_taken<T: Answer>(
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
     let mut f = Some(f);
-    let mut out = None;
-    measure_body_taken_erased(call, body, &mut |k, br| {
-        let Some(f) = f.take() else {
-            return Err(SolidError::invalid_input(
-                "solidcore_ops::session::measure_body_taken",
-                "session closure invoked more than once",
-            ));
-        };
-        let v = f(k, br)?;
-        let refusal = v.refusal();
-        out = Some(v);
-        Ok(refusal)
-    })?;
-    out.ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
+    let out = Cell::new(None);
+    measure_body_taken_erased(
+        call,
+        body,
+        &mut |k, br| {
+            let Some(f) = f.take() else {
+                return Err(SolidError::invalid_input(
+                    "solidcore_ops::session::measure_body_taken",
+                    "session closure invoked more than once",
+                ));
+            };
+            let v = f(k, br)?;
+            let refusal = v.refusal();
+            out.set(Some(v));
+            Ok(refusal)
+        },
+        &mut || {
+            let _ = out.take();
+        },
+    )?;
+    out.into_inner()
+        .ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
 }
 
 fn measure_body_taken_erased(
     call: &'static str,
     body: Body,
     f: &mut dyn FnMut(&mut Kernel, &mut Brep) -> solidcore::Result<Option<Error>>,
+    discard: &mut dyn FnMut(),
 ) -> Result<()> {
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    let r = run_with_erased(call, &[("brep", &body)], false, &mut |k| {
-        let mut b = body.lock();
-        let r = catch_unwind(AssertUnwindSafe(|| f(k, &mut b)));
-        drop(b);
-        r.unwrap_or_else(|p| resume_unwind(p))
-    });
+    let r = run_with_erased(
+        call,
+        &[("brep", &body)],
+        false,
+        &mut |k| {
+            let mut b = body.lock();
+            let r = catch_unwind(AssertUnwindSafe(|| f(k, &mut b)));
+            drop(b);
+            r.unwrap_or_else(|p| resume_unwind(p))
+        },
+        discard,
+    );
     // the body goes with the call: nothing reads what the measure left on it
     drop(body);
     r
@@ -2615,20 +2721,28 @@ pub(crate) fn measure_body_mapped<T: Answer>(
     f: impl FnOnce(&mut Kernel, &mut Brep, &CopyBrepMap<EntityRef>) -> solidcore::Result<T>,
 ) -> Result<T> {
     let mut f = Some(f);
-    let mut out = None;
-    measure_body_mapped_erased(call, body, &mut |k, copy, map| {
-        let Some(f) = f.take() else {
-            return Err(SolidError::invalid_input(
-                "solidcore_ops::session::measure_body_mapped",
-                "session closure invoked more than once",
-            ));
-        };
-        let v = f(k, copy, map)?;
-        let refusal = v.refusal();
-        out = Some(v);
-        Ok(refusal)
-    })?;
-    out.ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
+    let out = Cell::new(None);
+    measure_body_mapped_erased(
+        call,
+        body,
+        &mut |k, copy, map| {
+            let Some(f) = f.take() else {
+                return Err(SolidError::invalid_input(
+                    "solidcore_ops::session::measure_body_mapped",
+                    "session closure invoked more than once",
+                ));
+            };
+            let v = f(k, copy, map)?;
+            let refusal = v.refusal();
+            out.set(Some(v));
+            Ok(refusal)
+        },
+        &mut || {
+            let _ = out.take();
+        },
+    )?;
+    out.into_inner()
+        .ok_or_else(|| Error::Internal(format!("{call}: session returned without a value")))
 }
 
 #[allow(clippy::type_complexity)]
@@ -2640,17 +2754,24 @@ fn measure_body_mapped_erased(
         &mut Brep,
         &CopyBrepMap<EntityRef>,
     ) -> solidcore::Result<Option<Error>>,
+    discard: &mut dyn FnMut(),
 ) -> Result<()> {
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_with_erased(call, &[("brep", body)], false, &mut |k| {
-        let b = body.lock();
-        let copy = catch_unwind(AssertUnwindSafe(|| brep_copy_mapped(k, &b)));
-        drop(b);
-        let (mut copy, map) = copy.unwrap_or_else(|p| resume_unwind(p))?;
-        f(k, &mut copy, &map)
-    })
+    run_with_erased(
+        call,
+        &[("brep", body)],
+        false,
+        &mut |k| {
+            let b = body.lock();
+            let copy = catch_unwind(AssertUnwindSafe(|| brep_copy_mapped(k, &b)));
+            drop(b);
+            let (mut copy, map) = copy.unwrap_or_else(|p| resume_unwind(p))?;
+            f(k, &mut copy, &map)
+        },
+        discard,
+    )
 }
 
 fn unfinished(call: &'static str) -> Error {

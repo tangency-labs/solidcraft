@@ -1656,6 +1656,7 @@ impl Surface {
         requested: SolutionRequested,
         solutions: &mut SolutionArray<O>,
     ) -> Result<()> {
+        solutions.reset();
         let mut erased = SolutionArray::new();
         let res = self.global_point_solve_in(
             k,
@@ -1696,6 +1697,7 @@ impl Surface {
         requested: SolutionRequested,
         solutions: &mut SolutionArray<O>,
     ) -> Result<()> {
+        solutions.reset();
         let mut erased = SolutionArray::new();
         let res = self.global_point_solve_in(
             k,

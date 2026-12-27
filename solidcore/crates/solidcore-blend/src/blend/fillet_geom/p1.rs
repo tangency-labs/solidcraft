@@ -2018,13 +2018,14 @@ impl FilletBrep {
         let ivl = curve_3d.natural_interval();
 
         // get FilletSurface/OrigBrepCurve intersection marking this FilletVertex Position3d
+        let uv_domain = fillet_surface.natural_uv_domain_with_nurb(k)?;
         let solutions = fillet_surface.global_curve_intersect(
             k,
             [
                 cliff_curve_handle(curve_3d),
-                cliff_surface_handle(fillet_surface),
+                cliff_surface_handle_with_domain(fillet_surface, uv_domain),
             ],
-            &fillet_surface.natural_uv_domain_with_nurb(k)?,
+            &uv_domain,
             curve_3d,
             &ivl,
             this_approx_tol_3d,
@@ -2864,9 +2865,16 @@ pub(crate) fn cliff_curve_handle(c: &Curve) -> crate::geom::solution_array::Oper
 
 pub(crate) fn cliff_surface_handle(s: &Surface) -> crate::geom::solution_array::OperandObject {
     // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
+    cliff_surface_handle_with_domain(s, s.natural_uv_domain_if_built())
+}
+
+pub(crate) fn cliff_surface_handle_with_domain(
+    s: &Surface,
+    domain: Extent2d,
+) -> crate::geom::solution_array::OperandObject {
     crate::geom::solution_array::OperandObject::SurfaceTag(
         std::ptr::from_ref(s) as usize as u64,
-        s.natural_uv_domain_if_built(),
+        domain,
     )
 }
 

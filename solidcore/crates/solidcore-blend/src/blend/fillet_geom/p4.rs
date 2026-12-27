@@ -284,13 +284,14 @@ pub(crate) fn rail_crossings_in(
     interval: &Extent1d,
     tol: f64,
 ) -> Result<Vec<(f64, Point3)>> {
+    let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
     let solutions = surface.global_curve_intersect(
         k,
         [
             super::p1::cliff_curve_handle(rail),
-            super::p1::cliff_surface_handle(surface),
+            super::p1::cliff_surface_handle_with_domain(surface, uv_domain),
         ],
-        &surface.natural_uv_domain_with_nurb(k)?,
+        &uv_domain,
         rail,
         interval,
         tol,
