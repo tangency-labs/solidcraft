@@ -198,14 +198,13 @@ fn end_face(asm: &mut Assembly, shared: &mut Shared, end: &End, shell: usize) ->
     let (a, b) = asm.ends(&end.across).ok_or_else(|| fail("edge"))?;
     let (from, to) = (asm.point(a).ok_or_else(|| fail("vertex"))?, asm.point(b).ok_or_else(|| fail("vertex"))?);
     // The end face takes the place of the strip that went, so it runs the edge the same way.
-    let Some((_, normal)) = cad_geom::loop_flatten::newell_plane(&[from, to, end.peak]) else { return Ok(None) };
-    let along = to - from;
-    let (normal, x_axis) = (Vec3::from(normal), along * (1.0 / along.length()));
-    let y_axis = normal.cross(x_axis);
+    let Ok(plane) = solidcore_ops::datum::plane_through_points(arr(from), arr(to), arr(end.peak)) else { return Ok(None) };
+    let square = solidcore_ops::cylinder_circle::square_axes(plane.x, arr(end.peak - from), plane.normal);
+    let Some((u_axis, v_axis)) = square else { return Ok(None) };
     let across = if end.stays { AUse { given: None, ..end.across.clone() } } else { shared.line(asm, from, to)? };
     let outline = vec![across, shared.line(asm, to, end.peak)?, shared.line(asm, end.peak, from)?];
     Ok(Some(AFace {
-        surface: Surface::Plane { origin: arr(from), u_axis: arr(x_axis), v_axis: arr(y_axis) },
+        surface: Surface::Plane { origin: plane.origin, u_axis, v_axis },
         nurbs: None,
         natural_out: true,
         loops: vec![outline],
