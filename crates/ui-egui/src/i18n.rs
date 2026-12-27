@@ -49,7 +49,7 @@ static FINNISH: Catalog = Catalog::numbered("fi", "Suomi", json!("fi"), include_
 static FRENCH: Catalog = Catalog::numbered("fr", "Français", json!("fr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fr.tbl.z")));
 static GALICIAN: Catalog = Catalog::numbered("gl", "Galego", json!("gl"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/gl.tbl.z")));
 static HEBREW: Catalog = Catalog::numbered("he", "עברית", json!("he"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.tbl.z")))
-    .with_readin(include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.reading.tbl.z")));
+    .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.reading.tbl.z")));
 static HINDI: Catalog = Catalog::numbered("hi", "हिन्दी", json!("hi"), HINDI_TABLE);
 static CROATIAN: Catalog = Catalog::numbered("hr", "Hrvatski", json!("hr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hr.tbl.z")));
 static HUNGARIAN: Catalog = Catalog::numbered("hu", "Magyar", json!("hu"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hu.tbl.z")));
