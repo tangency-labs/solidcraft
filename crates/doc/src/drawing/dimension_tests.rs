@@ -98,6 +98,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             from_model: None,
             text_height: None,
             length_format: None,
+            alternate_unit: None,
             first_end: None,
             second_end: None,
             extension_from_point: false,
@@ -510,6 +511,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         from_model: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         extension_from_point: false,
@@ -557,6 +559,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         from_model: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         extension_from_point: false,
@@ -620,6 +623,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         from_model: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         extension_from_point: false,
@@ -686,6 +690,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         from_model: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         extension_from_point: false,
@@ -743,6 +748,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             from_model: None,
             text_height: None,
             length_format: None,
+            alternate_unit: None,
             first_end: None,
             second_end: None,
             extension_from_point: false,
@@ -772,7 +778,7 @@ fn an_inch_length_shows_the_decimals_it_asks_for() {
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 1), "1.5");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 2), "1.50");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 3), "1.500");
-    assert_eq!(reading_label(LabelKind::Diameter, inch_and_a_half, "in", 1), "Ø1.5");
+    assert_eq!(reading_label(LabelKind::Diameter, inch_and_a_half, "in", 1), "⌀1.5");
     assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 2), "3.15");
     assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 4), "3.1496");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 0), "38");
@@ -799,7 +805,7 @@ fn a_half_way_value_rounds_to_even_whatever_its_conversion_left() {
     ] {
         assert_eq!(reading_label(LabelKind::Length, inches * 25.4, "in", places), expected, "{inches} in at {places} places");
     }
-    assert_eq!(reading_label(LabelKind::Diameter, 9.525, "in", 2), "Ø0.38");
+    assert_eq!(reading_label(LabelKind::Diameter, 9.525, "in", 2), "⌀0.38");
     assert_eq!(reading_label(LabelKind::Radius, 0.375 * 25.4, "inch", 2), "R0.38");
     assert_eq!(reading_label(LabelKind::Length, -0.375 * 25.4, "in", 2), "-0.38", "a hyphen-minus, as before");
     assert_eq!(reading_label(LabelKind::Length, 1.015, "mm", 2), "1.02");
@@ -833,9 +839,9 @@ fn fractional_inches_apply_to_inch_lengths_only() {
     let inch_and_three_eighths = 34.925;
     assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "in", 3, sixteenths), "1 3/8");
     assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "inch", 0, sixteenths), "1 3/8", "the decimals are not used");
-    assert_eq!(reading_label_in(LabelKind::Diameter, 12.7, "in", 2, sixteenths), "Ø1/2");
+    assert_eq!(reading_label_in(LabelKind::Diameter, 12.7, "in", 2, sixteenths), "⌀1/2");
     assert_eq!(reading_label_in(LabelKind::Radius, 25.4, "in", 2, sixteenths), "R1");
-    assert_eq!(reading_label_in(LabelKind::SphericalDiameter, 19.05, "in", 2, FractionalInch { denominator: 4 }), "SØ3/4");
+    assert_eq!(reading_label_in(LabelKind::SphericalDiameter, 19.05, "in", 2, FractionalInch { denominator: 4 }), "S⌀3/4");
     // Everything else is the decimal it was.
     for (kind, value, units, decimals) in [
         (LabelKind::Length, inch_and_three_eighths, "mm", 2),
@@ -858,12 +864,12 @@ fn fractional_inches_apply_to_inch_lengths_only() {
     );
 }
 
-/// A sphere's size reads SØ or SR, the diameter sign as a diameter's (ISO 129-1).
+/// A sphere's size reads S⌀ or SR, the diameter sign as a diameter's (ISO 129-1).
 #[test]
 fn a_spheres_label_is_sr_or_s_diameter() {
-    assert_eq!(reading_label(LabelKind::SphericalDiameter, 20.0, "mm", 2), "SØ20.00");
+    assert_eq!(reading_label(LabelKind::SphericalDiameter, 20.0, "mm", 2), "S⌀20.00");
     assert_eq!(reading_label(LabelKind::SphericalRadius, 10.0, "mm", 1), "SR10.0");
-    assert_eq!(reading_label(LabelKind::Diameter, 20.0, "mm", 0), "Ø20", "unchanged");
+    assert_eq!(reading_label(LabelKind::Diameter, 20.0, "mm", 0), "⌀20", "unchanged");
 }
 
 /// A length reads its sign, with a hyphen-minus as the drawing's other numbers (#15539), but one
@@ -903,6 +909,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         from_model: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         extension_from_point: false,
@@ -1189,7 +1196,7 @@ fn faces_lie_on_one_cone_by_its_apex_axis_and_half_angle() {
 /// drawing's text is carried over.
 #[test]
 fn a_text_template_fills_its_value_and_keeps_literal_braces() {
-    assert_eq!(text_shown("2× {value} THRU", Some("Ø6.00")), "2× Ø6.00 THRU");
+    assert_eq!(text_shown("2× {value} THRU", Some("⌀6.00")), "2× ⌀6.00 THRU");
     assert_eq!(text_shown("{value}", Some("6.00")), "6.00");
     assert_eq!(text_shown("{value} / {value}", Some("6")), "6 / 6");
     assert_eq!(text_shown("2× {value}", None), "2× ?", "nothing measured to show");
@@ -1253,6 +1260,53 @@ fn dimension_face(body: &ModelBody, index: usize) -> ModelFace {
     // Model dimensions already have a saved face name when they reach the measurement code.
     let name = face_names(body)[index].clone();
     ModelFace { body: body.name.clone(), origin_feature: body.feature, name, path: Vec::new() }
+}
+
+/// A cylinder's two end discs, each written as a radius revolved about the axis with the disc's own
+/// plane as its net, are flat faces (#36626). The ends of a cylinder of radius 5 from z 0 to z 8 have
+/// their middles on the axis there, and face out of the material: down at z 0 and up at z 8,
+/// whichever way the revolution runs (`forward`).
+#[test]
+fn a_disc_written_as_a_flat_revolution_is_a_flat_face_that_faces_out() {
+    use solidcraft_kernel::api::record::brep::Surface;
+    for (frame, forward) in dimension_frames().into_iter().flat_map(|frame| [(frame, true), (frame, false)]) {
+        let (doc, _, mut b) = dimension_cylinder(false, frame);
+        let mut record = b.body.try_record().unwrap().clone();
+        let mut discs = Vec::new();
+        for (index, face) in record.faces.iter_mut().enumerate() {
+            let Surface::Plane { origin, u_axis, v_axis } = &face.surface else { continue };
+            let (origin, u_axis, v_axis) = (Vec3::from(*origin), Vec3::from(*u_axis), Vec3::from(*v_axis));
+            let [[u0, u1], [v0, v1]] = face.domain;
+            // The plane as a net over the face's domain, in the same (u, v): its trims stay as they are.
+            let at = |u: f64, v: f64| -> [f64; 3] { (origin + u_axis * u + v_axis * v).into() };
+            face.nurbs = Some(Surface::Spline {
+                u_knots: vec![u0, u0, u1, u1],
+                v_knots: vec![v0, v0, v1, v1],
+                points: vec![vec![at(u0, v0), at(u0, v1)], vec![at(u1, v0), at(u1, v1)]],
+            });
+            let centre = [0.0, 0.0, origin.z];
+            face.surface = Surface::PlacedRevolution {
+                profile: Box::new(Curve::Line { start: centre, end: [5.0, 0.0, origin.z] }),
+                origin: centre,
+                axis: [0.0, 0.0, 1.0],
+                matrix: crate::IDENTITY,
+                forward,
+            };
+            discs.push((index, origin.z));
+        }
+        assert_eq!(discs.len(), 2, "a cylinder has two flat ends");
+        b.body = solidcraft_kernel::Body::from_record(record).unwrap();
+        let model = Model::showing(&doc, Arc::new(crate::ModelState::default().with_bodies(vec![b.clone()])));
+        for &(index, z) in &discs {
+            let out = if z < 4.0 { -Vec3::Z } else { Vec3::Z };
+            let flat = doc.flat_face(&model, &dimension_face(&b, index)).unwrap().expect("a disc is flat");
+            assert!(flat.normal.dist(apply_vector(&frame, out)) < 1e-9, "z {z}, forward {forward}: {flat:?}");
+            assert!(flat.middle.dist(apply_point(&frame, Vec3::new(0.0, 0.0, z))) < 1e-5, "z {z}, forward {forward}: {flat:?}");
+        }
+        // The round side isn't flat.
+        let side = (0..b.body.face_count()).find(|i| discs.iter().all(|(disc, _)| disc != i)).unwrap();
+        assert_eq!(doc.flat_face(&model, &dimension_face(&b, side)).unwrap(), None);
+    }
 }
 
 fn dimension_points(found: &Found, value: f64, expected: &[Vec3]) {
@@ -1611,6 +1665,14 @@ fn a_midpoint_saves_and_a_newer_point_is_set_aside_and_kept() {
     assert!(check_point(&middle(body_corner(&["a", "b"]))).is_err(), "a midpoint is of one edge");
     assert!(check_point(&middle(BodyPoint { centre: true, ..body_corner(&["a"]) })).is_err(), "a centre isn't a midpoint");
 
+    let slot = |point: BodyPoint| ModelPoint::Body(BodyPoint { end_of_first: Some(EdgeEnd::SlotCentre), ..point });
+    let ends = slot(body_corner(&["F1:a|F1:top", "F1:b|F1:top"]));
+    let saved = serde_json::to_value(&ends).unwrap();
+    assert_eq!(saved["end_of_first"], "slot_centre", "{saved}");
+    assert_eq!(serde_json::from_value::<ModelPoint>(saved).unwrap(), ends);
+    check_point(&ends).unwrap();
+    assert!(check_point(&slot(body_corner(&["a"]))).is_err(), "a slot's centre is of its two round ends");
+
     let (mut d, [linear, length, angle]) = measured();
     let i = d.dimension_index(linear).unwrap();
     if let DimensionKind::Linear { b, .. } = &mut Arc::make_mut(&mut d.dimensions[i]).kind {
@@ -1824,6 +1886,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         second_end: None,
         extension_from_point: false,
         length_format: None,
+        alternate_unit: None,
     })]);
     d.validate().unwrap();
     let dim_id = ids::encode(id);
@@ -1865,6 +1928,734 @@ fn a_cones_apex_is_the_end_of_its_seam_alone() {
         .collect();
     assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
     assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
+}
+
+/// A second unit (#22084) writes a length again from its unrounded value: in brackets after the
+/// number (a text of the dimension's own carries both where it shows the number), or on a line under
+/// the whole text. Never the first unit again; the drawing's decimal mark; a length before its
+/// origin that reads as zero reads 0; nothing for a value no unit writes.
+#[test]
+fn a_second_unit_writes_the_length_again_after_or_under_it() {
+    use crate::display_units::DecimalMarker;
+    use AlternatePlacement::{Below, Brackets};
+    let inch = |place| AlternateUnit { unit: "in".into(), decimals: 3, place };
+    let point = NumberFormat::default();
+    let second = |mm, units, unit: &AlternateUnit, rules: &NumberFormat| second_value(mm, units, unit, rules).map(|s| s.number.text);
+    let after = second_value(25.0, "mm", &inch(Brackets), &point).unwrap();
+    assert_eq!((after.number.text.as_str(), after.unit), ("0.984", "in"));
+    assert_eq!(with_second_value(Some("25".into()), "25", None, &after).as_deref(), Some("25 [0.984 in]"));
+    assert_eq!(with_second_value(Some("⌀25".into()), "⌀25", None, &after).as_deref(), Some("⌀25 [0.984 in]"), "the sign stays on the first");
+    let template = Some("4X {value} THRU");
+    assert_eq!(with_second_value(Some("4X 25 THRU".into()), "25", template, &after).as_deref(), Some("4X 25 [0.984 in] THRU"));
+    let below = second_value(25.0, "mm", &inch(Below), &point).unwrap();
+    assert_eq!(with_second_value(Some("4X 25 THRU".into()), "25", template, &below).as_deref(), Some("4X 25 THRU\n0.984 in"));
+    assert_eq!(with_second_value(None, "25", None, &below), None, "no text, no line under it");
+    // From the unrounded length: 25.4 mm reads 25 at no decimals, but its inch is exactly 1.
+    assert_eq!(second(25.4, "mm", &inch(Brackets), &point).as_deref(), Some("1.000"));
+    let mm = AlternateUnit { unit: "mm".into(), decimals: 1, place: Brackets };
+    assert_eq!(second(25.4, "in", &mm, &point).as_deref(), Some("25.4"), "millimetres under inches");
+    for (first, unit) in [("mm", &mm), ("in", &inch(Brackets)), ("inch", &inch(Brackets))] {
+        assert_eq!(second(25.4, first, unit, &point), None, "{first}: never the first unit again");
+    }
+    let comma = NumberFormat { marker: DecimalMarker::Comma, ..point };
+    assert_eq!(second(25.0, "mm", &inch(Brackets), &comma).as_deref(), Some("0,984"), "the drawing's decimal mark");
+    assert_eq!(second(-0.0001, "mm", &inch(Brackets), &point).as_deref(), Some("0.000"), "at the origin, not -0");
+    assert!(second(-25.4, "mm", &inch(Brackets), &point).is_some_and(|text| text.ends_with("1.000") && text != "1.000"), "before it");
+    for value in [f64::NAN, f64::INFINITY] {
+        assert_eq!(second(value, "mm", &inch(Brackets), &point), None, "{value}");
+    }
+}
+
+/// A drawing's second unit and a dimension's own choice (#22084) are saved only when set and read
+/// back: the dimension's is none or a unit of its own, and without one it takes the drawing's. A
+/// unit that isn't a length, too many decimals or an unknown place is refused.
+#[test]
+fn a_second_unit_is_saved_only_when_set() {
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    let mut v = file(&d);
+    assert!(v.get("alternate_unit").is_none() && dim(&mut v, &id).get("alternate_unit").is_none(), "none, unsaved");
+    let inch = AlternateUnit { unit: "in".into(), decimals: 3, place: AlternatePlacement::Brackets };
+    let mut set = d.clone();
+    set.alternate_unit = Some(inch.clone());
+    let v = file(&set);
+    assert_eq!(v["alternate_unit"], json!({"unit": "in", "decimals": 3, "place": "brackets"}));
+    let read = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(read, set);
+    assert_eq!(read.dimension(added[0]).and_then(|own| own.second_unit(&read)), Some(&inch), "the drawing's");
+    let millimetres = AlternateUnit { unit: "mm".into(), decimals: 1, place: AlternatePlacement::Below };
+    for (choice, saved, shown) in [
+        (SecondUnit::None, json!("none"), None),
+        (SecondUnit::Unit(millimetres.clone()), json!({"unit": {"unit": "mm", "decimals": 1, "place": "below"}}), Some(&millimetres)),
+    ] {
+        let mut own = set.clone();
+        let at = own.dimension_index(added[0]).unwrap();
+        Arc::make_mut(&mut own.dimensions[at]).alternate_unit = Some(choice.clone());
+        let mut v = file(&own);
+        assert_eq!(dim(&mut v, &id)["alternate_unit"], saved);
+        let read = Drawing::from_json(&v.to_string()).unwrap();
+        let read_one = read.dimension(added[0]).unwrap();
+        assert_eq!((read_one.alternate_unit.as_ref(), read_one.second_unit(&read)), (Some(&choice), shown));
+    }
+    let why = refused(&d, |v| v["alternate_unit"] = json!({"unit": "kg", "decimals": 2, "place": "brackets"}));
+    assert!(why.contains("second unit"), "{why}");
+    let why = refused(&d, |v| dim(v, &id)["alternate_unit"] = json!({"unit": {"unit": "in", "decimals": 9, "place": "below"}}));
+    assert!(why.contains("second unit"), "{why}");
+    for hostile in [
+        json!({"unit": " in", "decimals": 2, "place": "brackets"}),
+        json!({"unit": "in", "decimals": 2, "place": "left"}),
+        json!({"unit": "in", "decimals": 2}),
+        json!({"unit": "in", "decimals": 2, "place": "below", "colour": 1}),
+        json!("in"),
+    ] {
+        assert_ne!(refused(&d, |v| v["alternate_unit"] = hostile.clone()), "read", "{hostile}");
+    }
+    for hostile in [json!("drawing"), json!({"unit": "in"}), json!({"inch": {"unit": "in", "decimals": 2, "place": "below"}}), json!(3)] {
+        assert_ne!(refused(&d, |v| dim(v, &id)["alternate_unit"] = hostile.clone()), "read", "{hostile}");
+    }
+}
+
+/// A tolerance's limits in the second unit (#22084) are rounded inward at its decimals, so they never
+/// reach past the first unit's: the upper limit down, the lower up, and a limit already on a step
+/// stays there. Too few decimals to show any of the range show none.
+#[test]
+fn a_second_unit_rounds_a_tolerance_inward() {
+    let unit = |name: &str, decimals| AlternateUnit { unit: name.into(), decimals, place: AlternatePlacement::Brackets };
+    let point = NumberFormat::default();
+    let limits = |lower, upper, units, alternate: &AlternateUnit| second_limits(lower, upper, units, alternate, &point).map(|s| s.number.text);
+    // 25 ±0.1 mm is 0.98031 to 0.98819 in: inward, 0.981 to 0.988.
+    assert_eq!(limits(24.9, 25.1, "mm", &unit("in", 3)).as_deref(), Some("0.988/0.981"));
+    assert_eq!(limits(25.4, 25.654, "mm", &unit("in", 3)).as_deref(), Some("1.010/1.000"), "on a step, kept");
+    assert_eq!(limits(25.0, 25.01, "mm", &unit("in", 2)), None, "0.98425 to 0.98465 shows nothing at 2 decimals");
+    assert_eq!(limits(25.0, 25.0, "mm", &unit("in", 2)), None, "a zero range off a step");
+    assert_eq!(limits(25.4, 25.4, "mm", &unit("in", 2)).as_deref(), Some("1.00/1.00"), "a zero range on one");
+    assert_eq!(limits(24.9, 25.1, "mm", &unit("mm", 2)), None, "never the first unit");
+    assert_eq!(limits(f64::NAN, 25.1, "mm", &unit("in", 3)), None);
+    // A long length at many decimals: on a step still, and never a step further out.
+    assert_eq!(limits(1000.0, 1000.1, "mm", &unit("cm", 8)).as_deref(), Some("100.01000000/100.00000000"));
+    assert_eq!(limits(1000.0 + 1e-7, 1000.1 - 1e-7, "mm", &unit("cm", 7)).as_deref(), Some("100.0099999/100.0000001"));
+    // The limits are the printed length's: 25.44 mm ±0.1 at one decimal prints 25.4 ±0.1, so 25.5 mm is the most,
+    // 1.0039 in, not the 25.54 mm of the length measured.
+    let (drawing, added) = measured();
+    let mut d = drawing.dimension(added[0]).unwrap().clone();
+    let mut printed = |mm, units, decimals, by, format, other: &AlternateUnit| {
+        d.decimals = decimals;
+        d.tolerance = Some(DimensionTolerance::PlusMinus { plus: by, minus: by });
+        let (lower, upper) = limits_shown_mm(&d, mm, units, format, &point).unwrap();
+        limits(lower, upper, units, other)
+    };
+    assert_eq!(printed(25.44, "mm", 1, 0.1, LengthFormat::Decimal, &unit("in", 3)).as_deref(), Some("1.003/0.997"));
+    // A fraction of an inch as it prints too: 25.9 mm is 1 in to the sixteenth, so 1 1/16 in, 26.9875 mm, is the most.
+    let sixteenths = LengthFormat::FractionalInch { denominator: 16 };
+    assert_eq!(printed(25.9, "in", 3, 25.4 / 16.0, sixteenths, &unit("mm", 1)).as_deref(), Some("26.9/23.9"));
+    let shown = second_limits(24.9, 25.1, "mm", &unit("in", 3), &point).unwrap();
+    let mut text = "25 ±0.1".to_owned();
+    shown.push_to(&mut text);
+    assert_eq!(text, "25 ±0.1 [0.988/0.981 in]");
+}
+
+/// A printed length is read back as it was rounded, to a decimal or a fraction of an inch: a tolerance's
+/// second unit limits are the printed number's (#22084).
+#[test]
+fn a_printed_length_reads_back_as_it_was_rounded() {
+    let point = NumberFormat::default();
+    let decimal = |mm, units, decimals| length_shown_mm(mm, units, decimals, LengthFormat::Decimal, &point);
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a}, not {b}");
+    near(decimal(25.44, "mm", 1), 25.4);
+    near(decimal(25.44, "mm", 2), 25.44);
+    near(decimal(25.44, "in", 2), 25.4);
+    near(decimal(-0.04, "mm", 1), 0.0);
+    near(length_shown_mm(25.9, "in", 3, LengthFormat::FractionalInch { denominator: 16 }, &point), 25.4);
+    assert!(decimal(f64::NAN, "mm", 1).is_nan());
+}
+
+/// The second unit's limits never allow more than the printed text does (#22084), and are the widest that
+/// do at their decimals. Read off the paper: every number is parsed from the text as it prints, and compared as
+/// whole numbers, with no floating point between them. Lengths of either sign, millimetres to inches and back,
+/// decimals and fractions, tolerances of both forms with deviations of either sign.
+#[test]
+fn a_second_units_limits_stay_inside_the_printed_ones() {
+    // A text's number in 1e-12ths, `-3 15/16` too.
+    let read = |text: &str| -> i128 {
+        let one = 1_000_000_000_000i128;
+        let text = text.trim().trim_start_matches('+').replace('\u{2212}', "-");
+        let (sign, text) = text.strip_prefix('-').map_or((1, text.as_str()), |rest| (-1, rest));
+        let decimal = |text: &str| -> i128 {
+            let (whole, places) = text.split_once('.').unwrap_or((text, ""));
+            whole.parse::<i128>().unwrap() * one + format!("{places:0<12}").parse::<i128>().unwrap()
+        };
+        let part = |text: &str| -> i128 {
+            let Some((up, down)) = text.split_once('/') else { return decimal(text) };
+            let (up, down) = (up.parse::<i128>().unwrap() * one, down.parse::<i128>().unwrap());
+            assert_eq!(up % down, 0, "{text}");
+            up / down
+        };
+        sign * text.split(' ').map(part).sum::<i128>()
+    };
+    let mut seed = 0x2208_4a11_0fe5_0001u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (drawing, added) = measured();
+    let mut d = drawing.dimension(added[0]).unwrap().clone();
+    let point = NumberFormat::default();
+    // The most steps to a limit that its own floating point surely tells apart.
+    const COUNTED: i128 = 1_000_000_000_000;
+    let (mut compared, mut empty) = (0, 0);
+    for case in 0..20_000 {
+        // A number up to `most`, with up to `places` decimals, so that many land on a step.
+        let mut number = |most: u64, places: u32| {
+            let scale = 10u64.pow(next() as u32 % (places + 1));
+            let sign = if next() % 2 == 0 { 1.0 } else { -1.0 };
+            sign * (next() % (most * scale + 1)) as f64 / scale as f64
+        };
+        // Typed in millimetres or in inches, whichever the drawing is in.
+        let typed_in = [1.0, 25.4][case % 2];
+        let value = number([1, 40, 3000][case % 3], 9) * typed_in;
+        let [plus, minus] = [number(1, 5), number(1, 5)].map(|by| by * typed_in);
+        let (plus, minus) = match case % 5 {
+            0 => (plus.abs(), plus.abs()),
+            1 | 2 => (plus.abs(), minus.abs()),
+            _ => (plus.max(-minus), minus.max(-plus)),
+        };
+        d.decimals = (next() % 7) as u8;
+        let limits = case % 7 == 0;
+        d.tolerance = Some(if limits {
+            DimensionTolerance::Limits { upper: value + plus, lower: value - minus }
+        } else {
+            DimensionTolerance::PlusMinus { plus, minus }
+        });
+        // No drawing holds a tolerance with nothing between its limits.
+        if d.tolerance.as_ref().unwrap().validate(false).is_err() {
+            continue;
+        }
+        let units = ["mm", "in"][(case / 2) % 2];
+        let format = if units == "in" && case % 11 == 0 { LengthFormat::FractionalInch { denominator: 64 } } else { LengthFormat::Decimal };
+        let other = AlternateUnit { unit: ["in", "mm"][(case / 2) % 2].into(), decimals: (next() % 9) as u8, place: AlternatePlacement::Brackets };
+
+        let shown = profiled_label(LabelKind::Length, value, units, d.decimals, format, point);
+        let measured = Measured { value, foreshortened: false };
+        let (text, ..) = resolve_display(&d, Some(measured), Some(LabelKind::Length), Some(&shown), units, format);
+        let text = text.unwrap();
+        // What the paper allows, the lower limit first.
+        let (low, high) = if limits {
+            let (upper, lower) = text.split_once('/').unwrap();
+            (read(lower), read(upper))
+        } else {
+            let by = text.strip_prefix(shown.as_str()).unwrap();
+            let (upper, lower) = match by.split_once('\u{b1}') {
+                Some((_, both)) => (read(both), -read(both)),
+                None => by.split_once('/').map(|(upper, lower)| (read(upper), read(lower))).unwrap(),
+            };
+            (read(&shown) + lower, read(&shown) + upper)
+        };
+        // 25.4 mm is one inch exactly: both sides as whole numbers of the same thing.
+        let (first, second) = if units == "mm" { (10, 254) } else { (254, 10) };
+        let (lower, upper) = limits_shown_mm(&d, value, units, format, &point).unwrap();
+        let step = 10i128.pow(12 - u32::from(other.decimals));
+        let Some(limits) = second_limits(lower, upper, units, &other, &point) else {
+            // Nothing prints only when no step is inside.
+            let steps_up_to = |limit: i128| (limit * first).div_euclid(second * step);
+            let told = |limit: i128| (limit * first).abs() < second * step * COUNTED;
+            assert!(
+                steps_up_to(high) * second * step < low * first || !(told(low) && told(high)),
+                "case {case}: {text} has a step at {} decimals",
+                other.decimals
+            );
+            empty += 1;
+            continue;
+        };
+        let (upper, lower) = limits.number.text.split_once('/').unwrap();
+        let (upper, lower) = (read(upper) * second, read(lower) * second);
+        let (low, high, step) = (low * first, high * first, step * second);
+        let said = || format!("case {case}: {text} {units} [{} {}]", limits.number.text, limits.unit);
+        assert!(low <= lower && lower <= upper && upper <= high, "{} reaches outside", said());
+        // The widest, but where the steps are more than a number here can tell apart: a step tighter there.
+        let told = lower.abs().max(upper.abs()) < step * COUNTED;
+        assert!((lower - step < low && upper + step > high) || !told, "{} leaves out a step", said());
+        compared += 1;
+    }
+    assert!(compared > 10_000 && empty > 500, "{compared} compared, {empty} with nothing to show");
+}
+
+/// A pitch circle dimension saves its circle by id, and `diameter` only when true, and reads back as
+/// saved; a drawing without one saves byte for byte as before. Its circle deleted, it still reads
+/// (lost, not damaged); its circle on another view is refused. The drawing's text for new ones is
+/// saved only when it isn't the default `{value} PCD`, goes into a template, and keeps the rules of
+/// a dimension's own text; a dimension placed before keeps its own copy.
+#[test]
+fn a_pitch_dimension_saves_its_circle_by_id_and_whether_it_is_a_diameter() {
+    use crate::drawing::centre_circle::{CentreCircle, DEFAULT_PITCH_TEXT};
+    use crate::drawing::template;
+    use crate::{Document, Model};
+
+    let (mut d, _) = measured();
+    let before = d.to_json().unwrap();
+    assert!(!before.contains("pitch"), "{before}");
+    assert_eq!(Drawing::from_json(&before).unwrap().to_json().unwrap(), before, "an older drawing saves as it was");
+
+    let mut id_source = IdSource::seeded(SEED + 2);
+    let view = d.views[0].id;
+    let circle = d.allocate_id(&mut id_source).unwrap();
+    let holes = ["F4:hole|F1:front", "F5:hole|F1:front", "F6:hole|F1:front"].map(edge).to_vec();
+    d.add_centre_circles([Arc::new(CentreCircle { id: circle, view, holes, overshoot_mm: 2.0 })]);
+    let id = d.allocate_id(&mut id_source).unwrap();
+    d.add_dimensions([Arc::new(Dimension {
+        id,
+        view,
+        kind: DimensionKind::Pitch { circle, diameter: true },
+        offset_mm: 5.0,
+        text: TextPlace::Centred,
+        decimals: 2,
+        override_text: Some(d.pitch_text().into()),
+        tolerance: None,
+        role: Default::default(),
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        length_format: None,
+        alternate_unit: None,
+        first_end: None,
+        second_end: None,
+        extension_from_point: false,
+    })]);
+    d.validate().unwrap();
+    let (circle_id, pitch_id) = (ids::encode(circle), ids::encode(id));
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &pitch_id)["kind"], json!({"pitch": {"circle": circle_id, "diameter": true}}));
+    assert_eq!(dim(&mut v, &pitch_id)["override_text"], "{value} PCD");
+    assert_eq!(v.get("pitch_text"), None, "the default text is saved as nothing");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    dim(&mut v, &pitch_id)["kind"]["pitch"].as_object_mut().unwrap().remove("diameter");
+    let radius = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(radius.dimension(id).map(|r| &r.kind), Some(&DimensionKind::Pitch { circle, diameter: false }));
+    assert_eq!(dim(&mut file(&radius), &pitch_id)["kind"]["pitch"].get("diameter"), None, "a radius, not written");
+
+    let mut deleted = d.clone();
+    deleted.centre_circles.retain(|c| c.id != circle);
+    deleted.validate().unwrap();
+    assert_eq!(Drawing::from_json(&deleted.to_json().unwrap()).unwrap(), deleted, "a deleted circle leaves it lost, not damaged");
+    let lost = Document::default().resolve_dimensions(&Model::default(), &deleted, &[id]).unwrap();
+    assert_eq!(lost[0].status, Status::lost(format!("pitch circle `{circle_id}` no longer exists")));
+    assert_eq!((lost[0].number.as_deref(), lost[0].label), (None, None), "nothing measured to show");
+
+    let other = d.allocate_id(&mut id_source).unwrap();
+    d.add_views([Arc::new(View { id: other, place: ViewPlace::At([300.0, 150.0]), ..(*d.views[0]).clone() })]);
+    d.validate().unwrap();
+    let elsewhere = format!("damaged drawing: dimension {pitch_id}: pitch circle {circle_id} is on another view");
+    let circle_record = |v: &mut Value| v["centre_circles"].as_array_mut().unwrap()[0]["view"] = json!(ids::encode(other));
+    assert_eq!(refused(&d, circle_record), elsewhere);
+    assert!(refused(&d, |v| dim(v, &pitch_id)["kind"]["pitch"]["circle"] = json!("view")).starts_with("damaged drawing: "));
+
+    d.set_pitch_text("{value} B.C.");
+    let mut v = file(&d);
+    assert_eq!(v["pitch_text"], "{value} B.C.");
+    assert_eq!(dim(&mut v, &pitch_id)["override_text"], "{value} PCD", "a dimension placed before keeps its own text");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().pitch_text(), "{value} B.C.");
+    assert_eq!(template::from_drawing(&d).unwrap().pitch_text(), "{value} B.C.", "the template keeps it");
+    let sized = "damaged drawing: the text of a new pitch circle dimension is 1 to 1024 bytes";
+    assert_eq!(refused(&d, |v| v["pitch_text"] = json!("")), sized);
+    assert_eq!(refused(&d, |v| v["pitch_text"] = json!("x".repeat(MAX_TEXT_BYTES + 1))), sized);
+    assert!(refused(&d, |v| v["pitch_text"] = json!("{count} PCD")).contains("`{count}` is not something a dimension's text can show"));
+    d.set_pitch_text(DEFAULT_PITCH_TEXT);
+    assert_eq!(d.pitch_text, None, "back to the default: saved as nothing");
+}
+
+/// A dimension between centres saves each end by what it is, centre annotations by id, and reads
+/// back as saved; an older drawing saves as before. An end deleted since leaves it lost, by the end's
+/// id; an end on another view, a line end that is neither `a` nor `b`, one end named twice, or a
+/// direction other than square to a line is refused.
+#[test]
+fn a_centres_dimension_saves_its_ends_by_id_and_refuses_a_slanted_line() {
+    use crate::drawing::centre_line::{CentreLine, LineEnds};
+    use crate::drawing::centre_mark::CentreMark;
+    use crate::{Document, Model};
+
+    let (mut d, _) = measured();
+    let before = d.to_json().unwrap();
+    assert!(!before.contains("centres"), "{before}");
+
+    let mut id_source = IdSource::seeded(SEED + 3);
+    let view = d.views[0].id;
+    let mark = d.allocate_id(&mut id_source).unwrap();
+    d.add_centre_marks([Arc::new(CentreMark {
+        id: mark,
+        view,
+        edge: edge("F4:hole|F1:front"),
+        overshoot_mm: 2.0,
+        end_overshoot_mm: None,
+        along: None,
+    })]);
+    let line = d.allocate_id(&mut id_source).unwrap();
+    let hole = |name: &str| ModelPoint::Body(BodyPoint { centre: true, ..body_corner(&[name]) });
+    let runs = LineEnds::Points { a: hole("F5:hole|F1:front"), b: hole("F6:hole|F1:front") };
+    d.add_centre_lines([Arc::new(CentreLine { id: line, view, runs, overshoot_mm: 2.0, end_overshoot_mm: None })]);
+    let id = d.allocate_id(&mut id_source).unwrap();
+    let kind = DimensionKind::Centres {
+        a: CentreEnd::Mark(mark),
+        b: CentreEnd::Line(line),
+        direction: LinearDirection::Aligned,
+        reading: Reading::Projected,
+    };
+    d.add_dimensions([Arc::new(Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 5.0,
+        text: TextPlace::Centred,
+        decimals: 2,
+        override_text: None,
+        tolerance: None,
+        role: Default::default(),
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        length_format: None,
+        alternate_unit: None,
+        first_end: None,
+        second_end: None,
+        extension_from_point: false,
+    })]);
+    d.validate().unwrap();
+    let (mark_id, line_id, centres_id) = (ids::encode(mark), ids::encode(line), ids::encode(id));
+    let mut v = file(&d);
+    let saved = json!({"centres": {"a": {"mark": mark_id}, "b": {"line": line_id}, "direction": "aligned", "reading": "projected"}});
+    assert_eq!(dim(&mut v, &centres_id)["kind"], saved);
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    dim(&mut v, &centres_id)["kind"]["centres"]["b"] = json!({"line_end": {"line": line_id, "end": 1}});
+    let to_end = Drawing::from_json(&v.to_string()).unwrap();
+    let DimensionKind::Centres { b, .. } = &to_end.dimension(id).unwrap().kind else { panic!("a dimension between centres") };
+    assert_eq!(b, &CentreEnd::LineEnd { line, end: 1 });
+    assert!(b.references().is_empty(), "an annotation's references are its own");
+    assert_eq!(CentreEnd::Point(hole("F5:hole|F1:front")).references().len(), 1);
+
+    let mut deleted = d.clone();
+    deleted.centre_marks.retain(|m| m.id != mark);
+    deleted.validate().unwrap();
+    let lost = Document::default().resolve_dimensions(&Model::default(), &deleted, &[id]).unwrap();
+    assert_eq!(lost[0].status, Status::lost(format!("centre mark `{mark_id}` no longer exists")));
+
+    let damaged = |why: &str| format!("damaged drawing: dimension {centres_id}: {why}");
+    let slanted = "a distance to a line is measured square to it as the view shows it: `aligned` and `projected`";
+    assert_eq!(refused(&d, |v| dim(v, &centres_id)["kind"]["centres"]["direction"] = json!("horizontal")), damaged(slanted));
+    assert_eq!(refused(&d, |v| dim(v, &centres_id)["kind"]["centres"]["reading"] = json!("true")), damaged(slanted));
+    let twice = |v: &mut Value| dim(v, &centres_id)["kind"]["centres"]["b"] = json!({"mark": mark_id});
+    assert_eq!(refused(&d, twice), damaged("it names one end twice"));
+    let third = |v: &mut Value| dim(v, &centres_id)["kind"]["centres"]["b"] = json!({"line_end": {"line": line_id, "end": 2}});
+    assert_eq!(refused(&d, third), damaged("a centre line's end is 0 (`a`) or 1 (`b`)"));
+    let other = d.allocate_id(&mut id_source).unwrap();
+    d.add_views([Arc::new(View { id: other, place: ViewPlace::At([300.0, 150.0]), ..(*d.views[0]).clone() })]);
+    d.validate().unwrap();
+    let moved = |v: &mut Value| v["centre_marks"].as_array_mut().unwrap()[0]["view"] = json!(ids::encode(other));
+    assert_eq!(refused(&d, moved), damaged(&format!("centre mark {mark_id} is on another view")));
+    assert!(check_centres(&CentreEnd::Mark(mark), &CentreEnd::Circle(line), LinearDirection::Horizontal, Reading::Projected).is_ok());
+}
+/// A chain's point can be a centre annotation (#32487), saved by id as a distance between centres
+/// saves the same end, and read back as saved; the chain measures that annotation. As a linear
+/// dimension's corner, or with its mark on another view, the drawing refuses it.
+#[test]
+fn a_chain_saves_a_centre_point_by_id_and_a_linear_corner_refuses_one() {
+    use crate::drawing::centre_mark::CentreMark;
+    use crate::model_ref::CentrePoint;
+
+    let (mut d, _) = measured();
+    let mut id_source = IdSource::seeded(SEED + 4);
+    let view = d.views[0].id;
+    let mark = d.allocate_id(&mut id_source).unwrap();
+    let edge = edge("F4:hole|F1:front");
+    d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge, overshoot_mm: 2.0, end_overshoot_mm: None, along: None })]);
+    let hole = |name: &str| ModelPoint::Body(BodyPoint { centre: true, ..body_corner(&[name]) });
+    let points = vec![ModelPoint::Centre(CentrePoint::Mark(mark)), hole("F5:hole|F1:front"), hole("F6:hole|F1:front")];
+    let kind = DimensionKind::Chain { points, direction: LinearDirection::Horizontal };
+    assert_eq!(kind.centre_annotations(), [mark], "the chain measures the mark");
+    let id = d.allocate_id(&mut id_source).unwrap();
+    let record = Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 5.0,
+        text: TextPlace::Centred,
+        decimals: 2,
+        override_text: None,
+        tolerance: None,
+        role: Default::default(),
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        length_format: None,
+        alternate_unit: None,
+        first_end: None,
+        second_end: None,
+        extension_from_point: false,
+    };
+    d.add_dimensions([Arc::new(record)]);
+    d.validate().unwrap();
+    let (mark_id, chain_id) = (ids::encode(mark), ids::encode(id));
+    let mut v = file(&d);
+    let saved = dim(&mut v, &chain_id)["kind"]["chain"]["points"].clone();
+    assert_eq!(saved[0], json!({"mark": mark_id}), "{saved}");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+
+    let damaged = |why: &str| format!("damaged drawing: dimension {chain_id}: {why}");
+    let linear = json!({"linear": {"a": {"mark": mark_id}, "b": saved[1], "direction": "aligned", "reading": "projected"}});
+    let as_corner = |v: &mut Value| dim(v, &chain_id)["kind"] = linear.clone();
+    let why = "a centre annotation is a point of a chain or a set only: between two centres, use a `centres` dimension";
+    assert_eq!(refused(&d, as_corner), damaged(why));
+    let other = d.allocate_id(&mut id_source).unwrap();
+    d.add_views([Arc::new(View { id: other, place: ViewPlace::At([300.0, 150.0]), ..(*d.views[0]).clone() })]);
+    let moved = |v: &mut Value| v["centre_marks"].as_array_mut().unwrap()[0]["view"] = json!(ids::encode(other));
+    assert_eq!(refused(&d, moved), damaged(&format!("centre mark {mark_id} is on another view")));
+}
+
+/// An angle between centre lines saves each line by what it is, a radius by its circle's id and its
+/// hole, and reads back as saved. A radius whose circle no longer goes through its hole is lost,
+/// naming the hole. Round the other side of two radii it saves as the reflex angle; radii of two
+/// circles and one line twice are refused.
+#[test]
+fn a_centre_angle_saves_its_radii_by_circle_and_hole() {
+    use crate::drawing::centre_circle::CentreCircle;
+    use crate::{Document, Model};
+
+    let (mut d, _) = measured();
+    let mut id_source = IdSource::seeded(SEED + 4);
+    let view = d.views[0].id;
+    let holes = ["F4:hole|F1:front", "F5:hole|F1:front", "F6:hole|F1:front", "F7:hole|F1:front"].map(edge).to_vec();
+    let circle = d.allocate_id(&mut id_source).unwrap();
+    d.add_centre_circles([Arc::new(CentreCircle { id: circle, view, holes: holes.clone(), overshoot_mm: 2.0 })]);
+    let id = d.allocate_id(&mut id_source).unwrap();
+    let radius = |hole: usize| AngleLine::Radius { circle, hole: holes[hole].clone() };
+    let kind = DimensionKind::CentreAngle { a: radius(0), b: radius(1), reading: Reading::Projected, other_side: false };
+    d.add_dimensions([Arc::new(Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 10.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        tolerance: None,
+        role: Default::default(),
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        length_format: None,
+        alternate_unit: None,
+        first_end: None,
+        second_end: None,
+        extension_from_point: false,
+    })]);
+    d.validate().unwrap();
+    let (circle_id, angle_id) = (ids::encode(circle), ids::encode(id));
+    let mut v = file(&d);
+    let saved = dim(&mut v, &angle_id)["kind"]["centre_angle"].clone();
+    assert_eq!(saved["a"]["radius"]["circle"], json!(circle_id), "{saved}");
+    assert_eq!(saved["b"]["radius"]["hole"], file(&d)["centre_circles"][0]["holes"][1], "{saved}");
+    assert_eq!(saved.get("other_side"), None, "written only when true");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    assert!(d.dimension(id).unwrap().kind.is_angle(), "it reads in degrees");
+    assert!(at_pitch_centre(&radius(0), &radius(1)) && !at_pitch_centre(&radius(0), &AngleLine::Edge(holes[2].clone())));
+
+    let mut fewer = d.clone();
+    let mut through = (*fewer.centre_circles[0]).clone();
+    through.holes.remove(0);
+    fewer.centre_circles.retain(|c| c.id != circle);
+    fewer.add_centre_circles([Arc::new(through)]);
+    fewer.validate().unwrap();
+    let lost = Document::default().resolve_dimensions(&Model::default(), &fewer, &[id]).unwrap();
+    assert_eq!(lost[0].status, Status::lost(format!("pitch circle `{circle_id}` no longer goes through hole `F4:hole|F1:front`")));
+
+    let damaged = |why: &str| format!("damaged drawing: dimension {angle_id}: {why}");
+    let mut reflex = file(&d);
+    dim(&mut reflex, &angle_id)["kind"]["centre_angle"]["other_side"] = json!(true);
+    assert!(Drawing::from_json(&reflex.to_string()).is_ok(), "round the other side of the centre: the reflex angle");
+    let twice = |v: &mut Value| {
+        let a = dim(v, &angle_id)["kind"]["centre_angle"]["a"].clone();
+        dim(v, &angle_id)["kind"]["centre_angle"]["b"] = a;
+    };
+    assert_eq!(refused(&d, twice), damaged("it names one line twice"));
+    let second = d.allocate_id(&mut id_source).unwrap();
+    d.add_centre_circles([Arc::new(CentreCircle { id: second, view, holes: holes.clone(), overshoot_mm: 2.0 })]);
+    d.validate().unwrap();
+    let apart = |v: &mut Value| dim(v, &angle_id)["kind"]["centre_angle"]["b"]["radius"]["circle"] = json!(ids::encode(second));
+    assert_eq!(refused(&d, apart), damaged("an angle between radii is at the centre of one pitch circle"));
+}
+
+/// Regression for #34767: a slot-shaped plate (280 x 35 x 4) chamfered through its full 4 mm
+/// thickness turns both round ends into cones whose bottom circular edges bound the 280 mm overall
+/// width. `overall_kind` must measure 280 mm on both the top and front views, as well as when one
+/// end is flat and the other is a full-depth chamfered cone.
+#[test]
+fn overall_dimension_measures_full_depth_chamfered_cone_ends() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let slot = cad_values::Loop2 {
+        segs: vec![
+            cad_values::Seg2::Line { a: Vec2::new(17.5, 0.0), b: Vec2::new(262.5, 0.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(262.5, 17.5), radius: 17.5, start: -FRAC_PI_2, sweep: PI },
+            cad_values::Seg2::Line { a: Vec2::new(262.5, 35.0), b: Vec2::new(17.5, 35.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(17.5, 17.5), radius: 17.5, start: FRAC_PI_2, sweep: PI },
+        ],
+    };
+    let region = cad_values::Region2 { outer: slot, holes: vec![] };
+    let plate = solidcraft_kernel::extrude(&Plane::XY, std::slice::from_ref(&region), 0.0, 4.0).unwrap().pop().unwrap();
+    let picks = [Vec3::new(140.0, 0.0, 4.0), Vec3::new(140.0, 35.0, 4.0), Vec3::new(0.0, 17.5, 4.0), Vec3::new(280.0, 17.5, 4.0)];
+    let chamfered = solidcraft_kernel::chamfer(&plate, &picks, 4.0).unwrap();
+
+    for frame in dimension_frames() {
+        let mut doc = Document::new("test");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "17.5".into(),
+                    height: "4".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), chamfered.clone(), feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        doc.body_offsets.insert(BODY.into(), frame);
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+
+        let top = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Y)).unwrap();
+        let front = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Z)).unwrap();
+        for (name, basis) in [("top", top), ("front", front)] {
+            let DimensionKind::Faces { a, b, direction } =
+                doc.overall_kind(&model, BODY, &[], &basis, false).unwrap_or_else(|e| panic!("{name}: {e}"))
+            else {
+                panic!("{name}: expected a face-to-face overall dimension");
+            };
+            let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+            assert!((got.measured.value - 280.0).abs() < 1e-6, "{name}: measured {:?}", got.measured);
+        }
+    }
+
+    // One flat end at x = 0 and one full-depth chamfered cone end reaching x = 280.
+    let d_shape = cad_values::Loop2 {
+        segs: vec![
+            cad_values::Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(262.5, 0.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(262.5, 17.5), radius: 17.5, start: -FRAC_PI_2, sweep: PI },
+            cad_values::Seg2::Line { a: Vec2::new(262.5, 35.0), b: Vec2::new(0.0, 35.0) },
+            cad_values::Seg2::Line { a: Vec2::new(0.0, 35.0), b: Vec2::new(0.0, 0.0) },
+        ],
+    };
+    let d_plate = solidcraft_kernel::extrude(&Plane::XY, &[cad_values::Region2 { outer: d_shape, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+    let d_chamfered = solidcraft_kernel::chamfer(&d_plate, &[Vec3::new(280.0, 17.5, 4.0)], 4.0).unwrap();
+    {
+        let mut doc = Document::new("d_shape");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "17.5".into(),
+                    height: "4".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), d_chamfered, feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+        for (name, basis) in [("top", Plane::XY), ("front", Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap())] {
+            let DimensionKind::Faces { a, b, direction } =
+                doc.overall_kind(&model, BODY, &[], &basis, false).unwrap_or_else(|e| panic!("d_shape {name}: {e}"))
+            else {
+                panic!("d_shape {name}: expected Faces");
+            };
+            let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+            assert!((got.measured.value - 280.0).abs() < 1e-6, "d_shape {name}: {:?}", got.measured);
+        }
+    }
+
+    // Kinked right end arc through (262.5, 0), (280.178, 17.5), (262.5, 35) meeting the straight
+    // sides at a slight kink.
+    let kink_r = (17.5 * 17.5 + 17.678 * 17.678) / (2.0 * 17.678);
+    let kink_cx = 280.178 - kink_r;
+    let kink_start = (-17.5_f64).det_atan2(262.5 - kink_cx);
+    let kink_end = 17.5_f64.det_atan2(262.5 - kink_cx);
+    let kink_slot = cad_values::Loop2 {
+        segs: vec![
+            cad_values::Seg2::Line { a: Vec2::new(17.5, 0.0), b: Vec2::new(262.5, 0.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(kink_cx, 17.5), radius: kink_r, start: kink_start, sweep: kink_end - kink_start },
+            cad_values::Seg2::Line { a: Vec2::new(262.5, 35.0), b: Vec2::new(17.5, 35.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(17.5, 17.5), radius: 17.5, start: FRAC_PI_2, sweep: PI },
+        ],
+    };
+    let kink_plate =
+        solidcraft_kernel::extrude(&Plane::XY, &[cad_values::Region2 { outer: kink_slot, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+    let kink_chamfered = solidcraft_kernel::chamfer(
+        &kink_plate,
+        &[Vec3::new(140.0, 0.0, 4.0), Vec3::new(140.0, 35.0, 4.0), Vec3::new(0.0, 17.5, 4.0), Vec3::new(280.178, 17.5, 4.0)],
+        4.0,
+    )
+    .unwrap();
+    {
+        let mut doc = Document::new("kink");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "17.5".into(),
+                    height: "4".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), kink_chamfered, feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+        for (name, basis) in [("top", Plane::XY), ("front", Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap())] {
+            let DimensionKind::Faces { a, b, direction } =
+                doc.overall_kind(&model, BODY, &[], &basis, false).unwrap_or_else(|e| panic!("kink {name}: {e}"))
+            else {
+                panic!("kink {name}: expected Faces");
+            };
+            let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+            assert!((got.measured.value - 280.178).abs() < 1e-6, "kink {name}: {:?}", got.measured);
+        }
+    }
+
+    // An internal countersink cone (cavity) must be refused as a face bound.
+    let block = solidcraft_kernel::box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+    let countersink = less(block, cone_solid(2.0, 8.0, 10.0));
+    {
+        let mut doc = Document::new("cavity");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "8".into(),
+                    height: "10".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), countersink, feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        let cone_idx = curved_of(&b).iter().position(|c| matches!(c, Some(Curved::Cone(_)))).unwrap();
+        let cone_face = dimension_face(&b, cone_idx);
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+        assert!(matches!(Lookup::new(&doc, &model).bound(&cone_face), Err(Status::Unmeasurable(_))));
+    }
 }
 
 /// An angle's line (#33251) is saved as an angle's edge always was, bare, or as `{"axis": face}`

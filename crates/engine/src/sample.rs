@@ -51,11 +51,14 @@ pub fn samples() -> Vec<Sample> {
     ]
 }
 
+/// The base's two corners by the hem are cut back 8 along the side flanges and 6 along the hem, so
+/// that the hem ends clear of their bends, which start 4 mm (radius and thickness) from the edge.
 fn bracket() -> Value {
+    let base = [[8, 0], [120, 0], [120, 60], [8, 60], [8, 54], [0, 54], [0, 6], [8, 6]];
     json!({"commands": [
         {"command": "sheet.manage_rules", "params": {"name": "Steel 2mm", "thickness": "2 mm", "bend_radius": "Thickness", "active": true}},
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Base"}},
-        {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [120, 60]}},
+        {"command": "sketch.line", "params": {"points": base, "closed": true}},
         {"command": "sketch.finish", "params": {}},
         {"command": "sheet.flange", "params": {"sketch": "Base"}},
         {"command": "sheet.flange", "params": {"edges": [[60, 0, 2], [60, 60, 2]], "height": 30}},
@@ -326,5 +329,16 @@ mod tests {
         }
         std::panic::set_hook(prev);
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// The bracket's hem used to run on beside the bends of both side flanges (#36248).
+    #[test]
+    fn the_sheet_metal_bracket_opens_without_a_warning() {
+        let bracket = super::samples().into_iter().find(|s| s.name == "Sheet Metal Bracket").unwrap();
+        let mut session = crate::Session::default();
+        session.run_script(&(bracket.script)()).unwrap();
+        for r in &session.model.results {
+            assert!(r.error.is_none() && r.warning.is_none(), "{r:?}");
+        }
     }
 }

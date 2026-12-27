@@ -7,7 +7,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// "points 0, 4 and 7", for a message; a long list is cut after eight.
-fn named(points: &[usize]) -> String {
+pub(super) fn named(points: &[usize]) -> String {
     let mut names: Vec<_> = points.iter().take(8).map(ToString::to_string).collect();
     if points.len() > 8 {
         names.push(format!("{} more", points.len() - 8));
@@ -390,20 +390,39 @@ impl Cage {
     /// others are absent from the map, so a frozen one counts as removed.
     pub fn weld_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
+        let set = self.weld_selection(selected)?;
+        let center = self.weld_centre(&set)?;
+        self.weld_groups_with_map(&[(set, center)])
+    }
+    pub(super) fn weld_selection(&self, selected: &[usize]) -> Result<BTreeSet<usize>> {
         let set: BTreeSet<_> = selected.iter().copied().collect();
         if set.len() < 2 || set.len() != selected.len() {
             return Err(bad("weld requires at least two distinct vertices"));
         }
-        let first = *set.first().ok_or_else(|| bad("empty weld"))?;
+        Ok(set)
+    }
+    /// Where welded points meet: their centroid.
+    pub(super) fn weld_centre(&self, set: &BTreeSet<usize>) -> Result<Vec3> {
         let controls = set.iter().map(|&id| self.point(id)).collect::<Result<Vec<_>>>()?;
-        let center = solidcraft_kernel::form_services::form_subdivision::centroid(controls.into_iter()).map_err(|e| bad(&e.to_string()))?;
+        solidcraft_kernel::form_services::form_subdivision::centroid(controls.into_iter()).map_err(|e| bad(&e.to_string()))
+    }
+    /// Weld each group of points, which share none, into its lowest point, put where the group says.
+    pub(super) fn weld_groups_with_map(&self, groups: &[(BTreeSet<usize>, Vec3)]) -> Result<(Self, BTreeMap<usize, usize>)> {
         let mut out = self.clone();
-        out.points[first] = center;
+        let mut kept = BTreeMap::new();
+        for (set, center) in groups {
+            let first = *set.first().ok_or_else(|| bad("empty weld"))?;
+            *out.points.get_mut(first).ok_or_else(|| bad("missing weld vertex"))? = *center;
+            for &id in set {
+                if kept.insert(id, first).is_some() {
+                    return Err(bad("weld groups share a vertex"));
+                }
+            }
+        }
+        let representative = |id: usize| kept.get(&id).copied().unwrap_or(id);
         for f in &mut out.faces {
             for v in f.iter_mut() {
-                if set.contains(v) {
-                    *v = first;
-                }
+                *v = representative(*v);
             }
             f.dedup();
             if f.first() == f.last() {
@@ -411,7 +430,6 @@ impl Cage {
             }
         }
         out.faces.retain(|f| f.len() >= 3);
-        let representative = |id| if set.contains(&id) { first } else { id };
         let mut edge_weights = BTreeMap::<_, f64>::new();
         for crease in &self.edge_creases {
             let [a, b] = crease.edge.map(representative);
@@ -459,6 +477,40 @@ impl Cage {
         out.copy_creases(self, &duplicates);
         out.finish_edit_with_map()
     }
+    /// Where Thicken puts the copied skin's controls: each one's limit point `distance` off the
+    /// sheet's limit surface, along the surface's normal there, so the wall is as thick as asked
+    /// wherever the skins run side by side, also where the sheet is curved. Moving the controls
+    /// themselves by `distance` left a curved wall thinner: 9.8 % on a tube of eight sides. On a
+    /// sharp crease the limit point goes `distance` off both sides up to a fold of 120°, and
+    /// twice `distance` along the bisector beside a sharper one (`offset_aims`). Where no
+    /// controls give every aim (a closed box of one face a side in the Form), the controls kept
+    /// miss by at most twice the least miss reached, everywhere in the Form: close, not exact.
+    fn limit_offset(&self, distance: f64) -> Result<Vec<Vec3>> {
+        use solidcraft_kernel::form_services::form_cage;
+        let aims = self.limit_aims(distance)?;
+        let rows = self.net().limit_rows(&self.topology()?)?;
+        form_cage::offset_limit(&self.points, &rows, &aims, distance).map_err(|error| bad(&error.to_string()))
+    }
+    /// Where each control's limit point is aimed: its step from the sheet's limit point.
+    fn limit_aims(&self, distance: f64) -> Result<Vec<Vec3>> {
+        use solidcraft_kernel::form_services::form_cage;
+        // Each control's normal is sampled on the faces around it two levels finer, within the
+        // evaluation budget for every sheet Thicken takes (at most half the editable faces).
+        const NORMAL_LEVELS: usize = 2;
+        self.refined_budget_at(NORMAL_LEVELS, NORMAL_LEVELS, super::MAX_EVAL_FACES)?;
+        let mut fine = self.clone();
+        for _ in 0..NORMAL_LEVELS {
+            fine = fine.step()?;
+        }
+        let sharp: Vec<[usize; 2]> = fine.edge_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| c.edge).collect();
+        let aims = form_cage::offset_aims(&fine.limit_vertices()?, &fine.faces, &sharp, self.points.len(), distance)
+            .map_err(|error| bad(&error.to_string()))?;
+        // Kept within what the cage allows: an aim leaning far off both the aim taken on the cage
+        // and the cage normal takes the aim on the cage, and a mitre is shortened on the inside of
+        // a fold whose faces are narrow.
+        let creased: Vec<[usize; 2]> = self.edge_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| c.edge).collect();
+        form_cage::bound_aims(&self.points, &self.faces, &creased, &aims, distance).map_err(|error| bad(&error.to_string()))
+    }
     pub fn thicken(&self, distance: f64, sharp: bool) -> Result<Self> {
         self.validate()?;
         if self.faces.iter().any(|f| f.len() != 4) {
@@ -475,8 +527,7 @@ impl Cage {
         if self.points.len().saturating_mul(2) > super::MAX_POINTS || self.faces.len().saturating_mul(2) + walls > super::MAX_FACES {
             return Err(bad("thickened cage exceeds the editing budget"));
         }
-        let moved = solidcraft_kernel::form_services::form_cage::offset_controls(&self.points, &self.faces, distance)
-            .map_err(|error| bad(&error.to_string()))?;
+        let moved = self.limit_offset(distance)?;
         let mut out = self.clone();
         let n = self.points.len();
         out.vertex_creases.extend(self.vertex_creases.iter().map(|c| super::VertexCrease { vertex: c.vertex + n, sharpness: c.sharpness }));
@@ -507,9 +558,26 @@ impl Cage {
                 rims.insert(key(a + n, b + n));
             }
         }
+        let mut meeting: BTreeMap<usize, Vec<f64>> = rims.iter().flat_map(|&(a, b)| [a, b]).filter(|&v| v < n).map(|v| (v, Vec::new())).collect();
         if sharp {
             out.edge_creases.retain(|c| !rims.contains(&key(c.edge[0], c.edge[1])));
             out.edge_creases.extend(rims.into_iter().map(|(a, b)| super::EdgeCrease { edge: [a, b], sharpness: 10.0 }));
+        }
+        // Where three creases meet at a rim point, it is a corner of both skins, and the wall's
+        // edge to its copy is as sharp as the third of them; a sharp point is a corner by itself,
+        // so it counts as three. Left smooth, that edge is drawn towards the walls beside it;
+        // where the rim bends at the point that is along the edge itself, and the wall folds.
+        let edges = out.edge_creases.iter().flat_map(|c| c.edge.map(|v| (v, c.sharpness)));
+        for (v, sharpness) in edges.chain(self.vertex_creases.iter().flat_map(|c| [(c.vertex, c.sharpness); 3])) {
+            if let Some(creases) = meeting.get_mut(&v) {
+                creases.push(sharpness);
+            }
+        }
+        for (v, mut creases) in meeting {
+            creases.sort_by(|a, b| b.total_cmp(a));
+            if let Some(&sharpness) = creases.get(2) {
+                out.edge_creases.push(super::EdgeCrease { edge: [v, v + n], sharpness });
+            }
         }
         out.finish_edit()
     }
@@ -1333,6 +1401,342 @@ mod tests {
         let edge = [cage.faces[0][0], cage.faces[0][1]];
         let error = cage.weld_openings(&opposite, edge, edge).unwrap_err();
         assert!(error.to_string().contains("identical controls"));
+        // Same-winding duplicate plane is also refused instead of folding crosswise.
+        let same_error = cage.weld_openings(&cage, edge, edge).unwrap_err();
+        assert!(same_error.to_string().contains("identical controls"));
+    }
+
+    /// #40506: welding two equal openings that run the same way round (e.g. a 40 × 40 mm Form Face
+    /// under an open 40 × 40 × 20 mm Box) pairs each corner with its matching partner and flips
+    /// the welded component of `other`, instead of crossing corners onto x = 0.
+    #[test]
+    fn boundary_weld_pairs_same_winding_openings_without_crossing_corners() {
+        use cad_values::Vec3;
+        let face = Parameters { kind: "plane".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let full_box = Parameters { kind: "box".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let bottom = full_box.faces.iter().position(|f| f.iter().all(|&v| full_box.points[v].z < 0.0)).expect("bottom face of box");
+        let mut open_box = full_box.delete_faces(&[bottom]).unwrap();
+        for p in &mut open_box.points {
+            p.z += 13.0;
+        }
+        let edge_of = |c: &super::super::Cage| {
+            let r = c.boundary_loops().unwrap().remove(0);
+            [r[0], r[1]]
+        };
+        // Both orders: box welding face, and face welding box.
+        for (first, second) in [(&open_box, &face), (&face, &open_box)] {
+            let welded = first.weld_openings(second, edge_of(first), edge_of(second)).unwrap();
+            assert_eq!((welded.points.len(), welded.faces.len()), (8, 6));
+            assert!(welded.boundary_loops().unwrap().is_empty());
+            // Seam corners sit at (±20, ±20, 1.5), never collapsed onto x = 0 or y = 0.
+            let seam_pts: Vec<Vec3> = welded.points.iter().copied().filter(|p| (p.z - 1.5).abs() < 1e-9).collect();
+            assert_eq!(seam_pts.len(), 4, "{seam_pts:?}");
+            for p in &seam_pts {
+                assert!((p.x.abs() - 20.0).abs() < 1e-9, "seam x collapsed: {p:?}");
+                assert!((p.y.abs() - 20.0).abs() < 1e-9, "seam y collapsed: {p:?}");
+            }
+        }
+        // An unrelated disconnected component in `other` keeps its own original winding.
+        let mut detached = face.clone();
+        for p in &mut detached.points {
+            p.x += 100.0;
+        }
+        let other = face.disjoint_union(&detached).unwrap();
+        let seed = edge_of(&face);
+        let welded = open_box.weld_openings(&other, edge_of(&open_box), seed).unwrap();
+        assert_eq!(welded.faces.len(), 7);
+        let kept_face = welded.faces.iter().find(|f| f.iter().all(|&v| welded.points[v].x > 50.0)).expect("detached face");
+        let orig_pts: Vec<Vec3> = detached.faces[0].iter().map(|&v| detached.points[v]).collect();
+        let kept_pts: Vec<Vec3> = kept_face.iter().map(|&v| welded.points[v]).collect();
+        assert_eq!(kept_pts, orig_pts, "disconnected component must not be flipped");
+    }
+    /// Two open boxes set as an elbow both face outwards, so neither is turned over, although their
+    /// corners are nearer unreversed below 90 degrees. The boxes mirror each other in x = 0, so the
+    /// seam corners lie on it, at 20 sin(angle / 2) to each side of the middle.
+    #[test]
+    fn boundary_weld_of_a_sharp_elbow_keeps_both_boxes_the_right_way_round() {
+        use cad_values::Vec3;
+        for degrees in [80.0_f64, 60.0] {
+            let (s, c) = cad_geom::det::sin_cos((degrees / 2.0).to_radians());
+            let open_box = |side: f64| {
+                let whole =
+                    Parameters { kind: "box".into(), dimensions: [40.0, 30.0, 60.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+                let end = whole.faces.iter().position(|f| f.iter().all(|&v| whole.points[v].z < 0.0)).unwrap();
+                let mut cage = whole.delete_faces(&[end]).unwrap();
+                for p in &mut cage.points {
+                    // The open end's middle at (side, 0, 0), the box running away along (side s, 0, c).
+                    let (x, z) = (p.x, p.z + 30.0);
+                    *p = Vec3::new(side + c * x + side * s * z, p.y, c * z - side * s * x);
+                }
+                cage
+            };
+            let (first, second) = (open_box(1.0), open_box(-1.0));
+            let edge_of = |cage: &super::super::Cage| {
+                let ring = cage.boundary_loops().unwrap().remove(0);
+                [ring[0], ring[1]]
+            };
+            let welded = first.weld_openings(&second, edge_of(&first), edge_of(&second)).unwrap();
+            assert_eq!((welded.points.len(), welded.faces.len()), (12, 10));
+            assert!(welded.boundary_loops().unwrap().is_empty());
+            for (y, z) in [(-15.0, -20.0 * s), (-15.0, 20.0 * s), (15.0, -20.0 * s), (15.0, 20.0 * s)] {
+                assert!(welded.points.iter().any(|&p| (p - Vec3::new(0.0, y, z)).len() < 1e-9), "{degrees}: no seam corner at {y}, {z}");
+            }
+            // Each half is 30 thick over the quad of its two seam corners and its two far corners,
+            // whose area is half the cross product of its diagonals.
+            let (d1, d2) = ((1.0 + 60.0 * s + 20.0 * c, 60.0 * c - 40.0 * s), (1.0 + 60.0 * s - 20.0 * c, 60.0 * c + 40.0 * s));
+            let want = 2.0 * 30.0 * (d1.0 * d2.1 - d1.1 * d2.0).abs() / 2.0;
+            let got: f64 = welded
+                .faces
+                .iter()
+                .map(|f| {
+                    let p = |i: usize| welded.points[f[i]];
+                    (p(0).dot(p(1).cross(p(2))) + p(0).dot(p(2).cross(p(3)))) / 6.0
+                })
+                .sum();
+            assert!((got - want).abs() < 1e-6 * want, "{degrees}: cage volume {got}, want {want}");
+        }
+    }
+    /// A flat Face has no inside: wound like the box above it and tilted 20 degrees, it is still
+    /// turned over and closes the box without crossing the seam.
+    #[test]
+    fn boundary_weld_turns_a_tilted_flat_face_over() {
+        use cad_values::Vec3;
+        let whole = Parameters { kind: "box".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let bottom = whole.faces.iter().position(|f| f.iter().all(|&v| whole.points[v].z < 0.0)).unwrap();
+        let open_box = whole.delete_faces(&[bottom]).unwrap();
+        let mut face = Parameters { kind: "plane".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let (s, c) = cad_geom::det::sin_cos(20.0_f64.to_radians());
+        for p in &mut face.points {
+            *p = Vec3::new(c * p.x, p.y, s * p.x - 20.0);
+        }
+        let edge_of = |cage: &super::super::Cage| {
+            let ring = cage.boundary_loops().unwrap().remove(0);
+            [ring[0], ring[1]]
+        };
+        for (first, second) in [(&open_box, &face), (&face, &open_box)] {
+            let welded = first.weld_openings(second, edge_of(first), edge_of(second)).unwrap();
+            assert!(welded.boundary_loops().unwrap().is_empty());
+            for (x, y) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                let corner = Vec3::new(x * (10.0 + 10.0 * c), y * 20.0, x * 10.0 * s - 15.0);
+                assert!(welded.points.iter().any(|&p| (p - corner).len() < 1e-9), "no seam corner at {corner:?}: {:?}", welded.points);
+            }
+        }
+    }
+    /// A 2 mm box (8 points, 6 faces) cut around its top face: `a` is the top face (4 points),
+    /// `b` the open box (8 points, 5 faces), their rims at the same places.
+    fn top_and_open_box() -> (super::super::Cage, super::super::Cage, super::super::Cage) {
+        let cage = Parameters { segments: [1; 3], dimensions: [2.0; 3], ..Default::default() }.build().unwrap();
+        let face = &cage.faces[0];
+        let seam: Vec<_> = face.iter().copied().zip(face.iter().copied().cycle().skip(1)).take(4).map(|(a, b)| [a, b]).collect();
+        let [a, b] = cage.split_seam(&seam).unwrap();
+        assert_eq!([a.points.len(), b.points.len(), a.faces.len(), b.faces.len()], [4, 8, 1, 5]);
+        (cage, a, b)
+    }
+    #[test]
+    fn weld_within_joins_rim_points_closer_than_the_distance_and_only_those() {
+        use super::super::topology_tools::WeldCount;
+        use cad_values::Vec3;
+        let (cage, a, b) = top_and_open_box();
+        let both = a.disjoint_union(&b).unwrap();
+        assert_eq!((both.points.len(), both.boundary_loops().unwrap().len()), (12, 2));
+        // The four pairs of rim points join; the box's four bottom corners lie inside the surface.
+        let (welded, map, count) = both.weld_within_with_map(&[], 0.01).unwrap();
+        assert_eq!(count, WeldCount { points: 8, into: 4 });
+        assert_eq!((welded.points.len(), welded.faces.len(), map.len()), (8, 6, 8));
+        assert!(welded.boundary_loops().unwrap().is_empty());
+        let mut expected: Vec<_> = cage.points.iter().map(|p| <[f64; 3]>::from(*p)).collect();
+        let mut got: Vec<_> = welded.points.iter().map(|p| <[f64; 3]>::from(*p)).collect();
+        expected.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        got.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        assert_eq!(got, expected);
+        // Picked points limit it: one edge's two pairs, 4 points into 2, leave one rim of 3 + 3 edges.
+        let rim = both.boundary_loops().unwrap().remove(0);
+        let mut picked = Vec::new();
+        for &p in &rim[..2] {
+            picked.extend((0..both.points.len()).filter(|&id| both.points[id] == both.points[p]));
+        }
+        assert_eq!(picked.len(), 4);
+        let (edge, _, count) = both.weld_within_with_map(&picked, 0.01).unwrap();
+        assert_eq!(count, WeldCount { points: 4, into: 2 });
+        assert_eq!((edge.points.len(), edge.faces.len()), (10, 6));
+        assert_eq!(edge.boundary_loops().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), [6]);
+        // The top lifted 0.5 mm: nothing within 0.4 mm, all four pairs at 0.5 mm, met halfway.
+        let mut lifted = a.clone();
+        lifted.points.iter_mut().for_each(|p| *p += Vec3::Z * 0.5);
+        let apart = lifted.disjoint_union(&b).unwrap();
+        let error = apart.weld_within_with_map(&[], 0.4).unwrap_err().0;
+        assert_eq!(error, "no two points on open rims, other than points of one face, lie within 0.4 mm of each other");
+        let error = apart.weld_within_with_map(&[0, 4, 5], 0.4).unwrap_err().0;
+        assert_eq!(error, "no two of the picked points on open rims, other than points of one face, lie within 0.4 mm of each other");
+        let (met, _, count) = apart.weld_within_with_map(&[], 0.5).unwrap();
+        assert_eq!(count, WeldCount { points: 8, into: 4 });
+        assert!(a.points.iter().all(|&p| met.points.contains(&(p + Vec3::Z * 0.25))));
+        for distance in [0.0, -1.0, f64::NAN, 10_001.0] {
+            let error = both.weld_within_with_map(&[], distance).unwrap_err().0;
+            assert_eq!(error, "the weld distance must be greater than 0 and at most 10000 mm", "{distance}");
+        }
+        assert_eq!(both.weld_within_with_map(&[12], 0.01).unwrap_err().0, "there is no point 12 to weld");
+    }
+    #[test]
+    fn weld_within_refuses_what_would_not_leave_a_valid_cage() {
+        use super::super::Cage;
+        use cad_values::Vec3;
+        let (_, a, b) = top_and_open_box();
+        let both = a.disjoint_union(&b).unwrap();
+        // One pair alone: the two pieces would touch at a single point.
+        let rim = &both.boundary_loops().unwrap()[0];
+        let partner = (0..both.points.len()).find(|&id| id != rim[0] && both.points[id] == both.points[rim[0]]).unwrap();
+        let error = both.weld_within_with_map(&[rim[0], partner], 0.01).unwrap_err().0;
+        assert!(error.starts_with("welding the points within 0.01 mm would not leave a valid cage (unused or nonmanifold vertex)"), "{error}");
+        // Within 2.5 mm each rim point also reaches the other piece's points beside its partner (2 mm
+        // away), so two corners of the top face would join each other.
+        let error = both.weld_within_with_map(&[], 2.5).unwrap_err().0;
+        assert!(
+            error.starts_with("welding within 2.5 mm would join points ") && error.ends_with(", which lie on one face; set a smaller distance"),
+            "{error}"
+        );
+        // The top face turned over: its rim runs the same way as the open box's, so no seam forms.
+        let mut flipped = a.clone();
+        flipped.faces[0].reverse();
+        let error = flipped.disjoint_union(&b).unwrap().weld_within_with_map(&[], 0.01).unwrap_err().0;
+        assert!(error.contains("would not leave a valid cage (nonmanifold edge or inconsistent winding)"), "{error}");
+        // A quad whose corner sits on the inner point of a 2 x 2 grid: that point is inside the
+        // surface, so nothing is welded.
+        let grid = Parameters { kind: "face".into(), dimensions: [10.0, 10.0, 1.0], segments: [2, 2, 1], ..Default::default() }.build().unwrap();
+        let rim: Vec<_> = grid.boundary_loops().unwrap().concat();
+        let inner = (0..grid.points.len()).find(|id| !rim.contains(id)).unwrap();
+        let c = grid.points[inner];
+        let quad = Cage { points: vec![c, c + Vec3::X, c + Vec3::X + Vec3::Z, c + Vec3::Z], faces: vec![vec![0, 1, 2, 3]], ..Default::default() };
+        let error = grid.disjoint_union(&quad).unwrap().weld_within_with_map(&[], 0.01).unwrap_err().0;
+        assert_eq!(error, "no two points on open rims, other than points of one face, lie within 0.01 mm of each other");
+        // Within 6 mm the grid's rim points reach only their neighbours 5 mm along the rim, each
+        // of one face with them (the next rim points are 7.07 mm away), so nothing is welded.
+        let error = grid.weld_within_with_map(&[], 6.0).unwrap_err().0;
+        assert_eq!(error, "no two points on open rims, other than points of one face, lie within 6 mm of each other");
+    }
+    #[test]
+    fn weld_of_another_form_within_a_distance_joins_its_rim_points_to_this_one() {
+        use super::super::topology_tools::WeldCount;
+        use cad_values::Vec3;
+        let (cage, a, b) = top_and_open_box();
+        let (welded, map, count) = b.weld_rims_within(&a, 0.01).unwrap();
+        assert_eq!(count, WeldCount { points: 8, into: 4 });
+        assert!((0..8).all(|id| map.get(&id) == Some(&id)), "{map:?}");
+        assert_eq!((welded.points.len(), welded.faces.len()), (8, 6));
+        assert!(welded.boundary_loops().unwrap().is_empty());
+        assert!(welded.points.iter().all(|p| cage.points.contains(p)));
+        // This Form's points keep their numbers; the other's welded points are gone.
+        assert_eq!(welded.points[..8], b.points[..]);
+        let mut far = a.clone();
+        far.points.iter_mut().for_each(|p| *p += Vec3::Z * 5.0);
+        let error = b.weld_rims_within(&far, 0.01).unwrap_err().0;
+        assert_eq!(error, "no rim point of the other Form lies within 0.01 mm of a rim point of this Form");
+        // Rims of this Form that meet each other stay as they are: only the other Form's points join.
+        let both = a.disjoint_union(&b).unwrap();
+        let error = both.weld_rims_within(&far, 0.01).unwrap_err().0;
+        assert_eq!(error, "no rim point of the other Form lies within 0.01 mm of a rim point of this Form");
+        // Within 2.5 mm a top corner reaches two open-box points of one face.
+        let error = b.weld_rims_within(&a, 2.5).unwrap_err().0;
+        assert!(
+            error.starts_with("welding within 2.5 mm would join points ") && error.ends_with(", which lie on one face; set a smaller distance"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn weld_within_takes_a_gap_typed_exactly_as_it_is() {
+        use super::super::topology_tools::WeldCount;
+        // The open box's rim at z 0.1 and the top at z 0.4: in binary the gap comes out as
+        // 0.30000000000000004, and still a typed 0.3 takes it.
+        let (_, mut a, mut b) = top_and_open_box();
+        let top = b.points.iter().map(|p| p.z).fold(f64::MIN, f64::max);
+        b.points.iter_mut().for_each(|p| p.z = if p.z == top { 0.1 } else { -1.9 });
+        a.points.iter_mut().for_each(|p| p.z = 0.4);
+        let (welded, _, count) = b.weld_rims_within(&a, 0.3).unwrap();
+        assert_eq!(count, WeldCount { points: 8, into: 4 });
+        assert!(welded.boundary_loops().unwrap().is_empty());
+    }
+    #[test]
+    fn weld_of_another_form_is_not_refused_for_many_points_of_this_form_close_together() {
+        use super::super::{Cage, topology_tools::WeldCount};
+        use cad_values::Vec3;
+        // This Form: a 200 mm quad and, about 150 mm from its right edge, a grille of 9 x 7 cells
+        // of 0.5 mm with every second cell of every second row left open, 4 x 3 holes. All its
+        // 80 points lie on rims, within 4.5 x 3.5 mm, inside one cube of side 10 / sqrt 3 mm.
+        let mut this = Cage::default();
+        this.points.extend([Vec3::new(150.0, 0.0, 0.0), Vec3::new(350.0, 0.0, 0.0), Vec3::new(350.0, 200.0, 0.0), Vec3::new(150.0, 200.0, 0.0)]);
+        this.faces.push(vec![0, 1, 2, 3]);
+        let at = |i: usize, j: usize| 4 + j * 10 + i;
+        for j in 0..8 {
+            for i in 0..10 {
+                this.points.push(Vec3::new(0.1 + 0.5 * i as f64, 0.1 + 0.5 * j as f64, 0.0));
+            }
+        }
+        for j in 0..7 {
+            for i in 0..9 {
+                if i % 2 == 0 || j % 2 == 0 {
+                    this.faces.push(vec![at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
+                }
+            }
+        }
+        assert_eq!((this.points.len(), this.faces.len(), this.boundary_loops().unwrap().len()), (84, 52, 14));
+        // The other Form: a quad 8 mm right of the big one, its left edge against the seam.
+        let other = Cage {
+            points: vec![Vec3::new(358.0, 0.0, 0.0), Vec3::new(458.0, 0.0, 0.0), Vec3::new(458.0, 200.0, 0.0), Vec3::new(358.0, 200.0, 0.0)],
+            faces: vec![vec![0, 1, 2, 3]],
+            ..Default::default()
+        };
+        let (welded, _, count) = this.weld_rims_within(&other, 10.0).unwrap();
+        assert_eq!(count, WeldCount { points: 4, into: 2 });
+        assert_eq!((welded.points.len(), welded.faces.len()), (86, 53));
+    }
+    #[test]
+    fn weld_within_refuses_to_put_two_points_of_one_face_at_the_same_place() {
+        // A box 4 x 20 x 10 mm of 2 x 1 x 1 segments with both top faces deleted: one rim of six
+        // points, three on each end, 2 mm apart. Within 5 mm the two outer points of an end (4 mm
+        // apart, of no face together) join midway, where the end's middle point already lies, so
+        // both end faces would get an edge of no length.
+        let cage = Parameters { segments: [2, 1, 1], dimensions: [4.0, 20.0, 10.0], ..Default::default() }.build().unwrap();
+        let top = cage.points.iter().map(|p| p.z).fold(f64::MIN, f64::max);
+        let tops: Vec<_> = (0..cage.faces.len()).filter(|&f| cage.faces[f].iter().all(|&v| cage.points[v].z == top)).collect();
+        assert_eq!(tops.len(), 2);
+        let open = cage.delete_faces(&tops).unwrap();
+        assert_eq!(open.boundary_loops().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), [6]);
+        let error = open.weld_within_with_map(&[], 5.0).unwrap_err().0;
+        assert_eq!(error, "welding within 5 mm would put two points of one face at the same place; set a smaller distance");
+        // The same box moved 0.1 mm along x: the joined point lands a rounding step beside the
+        // middle point, and that is still the same place.
+        let mut moved = open.clone();
+        moved.points.iter_mut().for_each(|p| p.x += 0.1);
+        let error = moved.weld_within_with_map(&[], 5.0).unwrap_err().0;
+        assert_eq!(error, "welding within 5 mm would put two points of one face at the same place; set a smaller distance");
+        // Within 3 mm the outer points find only the middle ones, each of one face with them.
+        let error = open.weld_within_with_map(&[], 3.0).unwrap_err().0;
+        assert_eq!(error, "no two points on open rims, other than points of one face, lie within 3 mm of each other");
+    }
+    #[test]
+    fn weld_within_refuses_more_points_than_one_point_can_take_at_once() {
+        use super::super::Cage;
+        use cad_values::Vec3;
+        // n separate 1 mm quads with one corner each at the origin: welding all n corners would
+        // give the origin 2n edges.
+        let fan = |n: usize| {
+            let mut cage = Cage::default();
+            for q in 0..n {
+                let turn = q as f64 / n as f64 * std::f64::consts::TAU;
+                let (u, v) = (Vec3::new(cad_geom::det::cos(turn), cad_geom::det::sin(turn), 0.0), Vec3::Z);
+                let base = cage.points.len();
+                cage.points.extend([Vec3::ZERO, u, u + v, v]);
+                cage.faces.push(vec![base, base + 1, base + 2, base + 3]);
+            }
+            cage
+        };
+        // 65 corners in one place are more than the limit of 64 points in one small cube.
+        let error = fan(65).weld_within_with_map(&[], 0.01).unwrap_err().0;
+        assert_eq!(error, "too many points lie within 0.01 mm of one another; set a smaller distance");
+        // 64 pass that limit and are welded, and the cage check refuses the fan of quads that
+        // meet only at that point.
+        let error = fan(64).weld_within_with_map(&[], 0.01).unwrap_err().0;
+        assert!(error.starts_with("welding the points within 0.01 mm would not leave a valid cage ("), "{error}");
     }
     #[test]
     fn ring_insertion_keeps_quads_and_transfers_sharpness_to_split_edges() {
@@ -1444,6 +1848,495 @@ mod tests {
         assert_eq!(positions(&restored), positions(&cage));
     }
     #[test]
+    fn thickened_curved_sheets_keep_the_wall_asked_on_the_limit_surface() {
+        // An open tube of eight sides: the cylinder without its caps. Its skins are B-spline
+        // circles; at each control the limit point is (previous + 4 × own + next) / 6 around it,
+        // so moving the controls out by 2 moved the limit only 2 (2 + cos 45°) / 3 = 1.8047.
+        let cylinder = Parameters { kind: "cylinder".into(), dimensions: [40.0; 3], segments: [1, 4, 1], ..Default::default() }.build().unwrap();
+        let caps: Vec<usize> =
+            (0..cylinder.faces.len()).filter(|&f| cylinder.faces[f].iter().all(|&v| (cylinder.points[v].z.abs() - 20.0).abs() < 1e-9)).collect();
+        let tube = cylinder.delete_faces(&caps).unwrap();
+        let n = tube.points.len();
+        let rim: BTreeSet<usize> = tube.boundary_loops().unwrap().into_iter().flatten().collect();
+        let radius = |p: Vec3| (p.x * p.x + p.y * p.y).sqrt();
+        for (distance, sharp) in [(2.0, true), (-2.0, true), (2.0, false), (-2.0, false)] {
+            let limit = tube.thicken(distance, sharp).unwrap().limit_vertices().unwrap();
+            for i in 0..n {
+                // Smooth rims round the join: only the controls off the rim keep the wall there.
+                if sharp || !rim.contains(&i) {
+                    let wall = radius(limit[i + n]) - radius(limit[i]);
+                    // The solve stops once every limit point is within a millionth of the distance.
+                    assert!((wall - distance).abs() < 1e-5, "{distance} {sharp}: wall {wall} at control {i}");
+                }
+            }
+        }
+        // A sheet bent round a cylinder of radius 30 about Y, as wide as 2 rad, in seven columns
+        // of controls. Away from its two straight rims (two columns in from each) the limit is
+        // round about that axis and its normal points away from it, so the wall is the step in
+        // radius: 1.9675 before, as thin as on the tube for the same reason.
+        let mut sheet = Parameters { kind: "face".into(), dimensions: [60.0, 40.0, 1.0], segments: [6, 4, 1], ..Default::default() }.build().unwrap();
+        let middle: Vec<bool> = sheet.points.iter().map(|p| p.x.abs() < 15.0).collect();
+        for p in &mut sheet.points {
+            let angle = p.x / 30.0;
+            *p = Vec3::new(30.0 * angle.det_sin(), p.y, 30.0 * angle.det_cos());
+        }
+        let n = sheet.points.len();
+        let around = |p: Vec3| (p.x * p.x + p.z * p.z).sqrt();
+        for distance in [2.0, -2.0] {
+            let limit = sheet.thicken(distance, true).unwrap().limit_vertices().unwrap();
+            for i in (0..n).filter(|&i| middle[i]) {
+                let wall = around(limit[i + n]) - around(limit[i]);
+                assert!((wall - distance).abs() < 1e-3, "{distance}: wall {wall} at control {i}");
+            }
+        }
+    }
+    /// Each control's step from the sheet's limit point to the copy's, in the thickened Form.
+    fn limit_steps(sheet: &Cage, distance: f64) -> Vec<Vec3> {
+        let limit = sheet.thicken(distance, true).unwrap().limit_vertices().unwrap();
+        let n = sheet.points.len();
+        (0..n).map(|i| limit[i + n] - limit[i]).collect()
+    }
+    /// Every control's limit point steps `distance`, as a control off any crease does (its aim
+    /// is the normal times the distance, and the solve lands it within 1e-6 of the distance).
+    fn assert_limit_steps(sheet: &Cage, distance: f64) {
+        for (i, step) in limit_steps(sheet, distance).into_iter().enumerate() {
+            assert!((step.length() - distance.abs()).abs() < 1e-5, "{distance}: step {} at control {i}", step.length());
+        }
+    }
+    #[test]
+    fn limit_rows_give_the_limit_points_at_every_kind_of_crease() {
+        // A wavy sheet with a semi-sharp column, a fully sharp half row ending inside (a dart),
+        // a fully sharp row crossing it (a corner of three sharp edges) and a semi-sharp point.
+        let mut sheet = Parameters { kind: "face".into(), dimensions: [60.0, 40.0, 1.0], segments: [6, 4, 1], ..Default::default() }.build().unwrap();
+        for p in &mut sheet.points {
+            p.z = 4.0 * (p.x / 13.0).det_sin() * (p.y / 9.0).det_cos();
+        }
+        let at =
+            |x: f64, y: f64| (0..sheet.points.len()).find(|&i| (sheet.points[i].x - x).abs() < 1e-9 && (sheet.points[i].y - y).abs() < 1e-9).unwrap();
+        let semi: Vec<[usize; 2]> = [-20.0, -10.0, 0.0, 10.0].iter().map(|&y| [at(0.0, y), at(0.0, y + 10.0)]).collect();
+        let dart: Vec<[usize; 2]> = [-30.0, -20.0, -10.0].iter().map(|&x| [at(x, 0.0), at(x + 10.0, 0.0)]).collect();
+        let row: Vec<[usize; 2]> = [-30.0, -20.0, -10.0, 0.0, 10.0, 20.0].iter().map(|&x| [at(x, 10.0), at(x + 10.0, 10.0)]).collect();
+        let cage = sheet
+            .with_creases(&semi, &[], 2.5)
+            .unwrap()
+            .with_creases(&dart, &[], 10.0)
+            .unwrap()
+            .with_creases(&row, &[], 10.0)
+            .unwrap()
+            .with_creases(&[], &[at(20.0, -10.0)], 1.5)
+            .unwrap();
+        let rows = cage.net().limit_rows(&cage.topology().unwrap()).unwrap();
+        for (i, (row, limit)) in rows.iter().zip(cage.limit_vertices().unwrap()).enumerate() {
+            let made = row.iter().fold(Vec3::ZERO, |sum, &(j, w)| sum + cage.points[j] * w);
+            assert!(made.dist(limit) < 1e-9, "point {i}: {made:?} for {limit:?}");
+        }
+    }
+    #[test]
+    fn a_flat_plate_thickens_by_exactly_the_distance() {
+        let plate = Parameters { kind: "face".into(), segments: [3; 3], dimensions: [30.0; 3], ..Default::default() }.build().unwrap();
+        for distance in [0.1, -0.7, 2.5] {
+            let thick = plate.thicken(distance, false).unwrap();
+            for (copy, source) in thick.points[plate.points.len()..].iter().zip(&plate.points) {
+                assert_eq!(*copy, *source + Vec3::Z * distance);
+            }
+        }
+    }
+    #[test]
+    fn the_copy_steps_along_the_surface_normal_not_the_cage_normal() {
+        // An unevenly divided curved sheet. Off its rim every control has four edges and no
+        // crease, so the surface there is the uniform bicubic B-spline's, whose tangents at a
+        // control are exact: (1, 4, 1) / 6 across, times the central difference along.
+        let xs = [-30.0, -24.0, -10.0, -4.0, 8.0, 12.0, 30.0];
+        let ys = [-20.0, -14.0, 0.0, 6.0, 20.0];
+        let mut points = Vec::new();
+        for &y in &ys {
+            for &x in &xs {
+                points.push(Vec3::new(x, y, 8.0 * (x / 11.0).det_sin() * (y / 13.0).det_cos()));
+            }
+        }
+        let faces = (0..4).flat_map(|j| (0..6).map(move |i| vec![j * 7 + i, j * 7 + i + 1, (j + 1) * 7 + i + 1, (j + 1) * 7 + i])).collect();
+        let sheet = Cage { points, faces, ..Default::default() };
+        let cage_normals = crate::pull::point_normals(&sheet.points, &sheet.faces).unwrap();
+        let steps = limit_steps(&sheet, 2.0);
+        let (mut aimed, mut leaning) = (0.0_f64, 0.0_f64);
+        let degrees = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).det_acos().to_degrees();
+        for j in 1..4 {
+            for i in 1..6 {
+                // The control at (i, j) and its ring: p(a, b) at (i + a - 1, j + b - 1).
+                let p = |a: usize, b: usize| sheet.points[(j + b - 1) * 7 + i + a - 1];
+                let along_x = (p(2, 0) - p(0, 0)) + (p(2, 1) - p(0, 1)) * 4.0 + (p(2, 2) - p(0, 2));
+                let along_y = (p(0, 2) - p(0, 0)) + (p(1, 2) - p(1, 0)) * 4.0 + (p(2, 2) - p(2, 0));
+                let normal = along_x.cross(along_y).normalized().unwrap();
+                let k = j * 7 + i;
+                aimed = aimed.max(degrees(steps[k] / 2.0, normal));
+                leaning = leaning.max(degrees(cage_normals[k].unwrap(), normal));
+            }
+        }
+        // About 0.55° at most from the normals two levels finer, against 5.7° from the cage's.
+        assert!(aimed < 1.5, "{aimed}° off the surface's normal");
+        assert!(leaning > 5.0, "the cage normals lean only {leaning}°");
+    }
+    #[test]
+    fn a_sheet_round_a_point_of_two_edges_thickens() {
+        // A bent sheet of 3 x 3 faces whose middle face is four faces round a point of two edges
+        // (two more of three): the limit map's least eigenvalue is about 0.037 there, so its
+        // misses shrink slowly.
+        let mut points = Vec::new();
+        for y in [-15.0, -5.0, 5.0, 15.0] {
+            for x in [0.0, 1.0, 2.0, 3.0_f64] {
+                points.push(Vec3::new(10.0 * x - 15.0, y, 2.0 * (x - 1.5) * (x - 1.5)));
+            }
+        }
+        let mut faces: Vec<Vec<usize>> = Vec::new();
+        for j in 0..3 {
+            for i in 0..3 {
+                if (i, j) != (1, 1) {
+                    faces.push(vec![j * 4 + i, j * 4 + i + 1, (j + 1) * 4 + i + 1, (j + 1) * 4 + i]);
+                }
+            }
+        }
+        let [d1, x, d2, y] = [5, 6, 10, 9];
+        let middle = (points[d1] + points[x] + points[d2] + points[y]) * 0.25;
+        let (a, b, v) = (16, 17, 18);
+        points.extend([middle + (points[x] - middle) * 0.5, middle + (points[y] - middle) * 0.5, middle]);
+        faces.extend([vec![a, d1, x, d2], vec![b, d2, y, d1], vec![b, d1, a, v], vec![a, d2, b, v]]);
+        let sheet = Cage { points, faces, ..Default::default() };
+        sheet.validate().unwrap();
+        assert_limit_steps(&sheet, 2.0);
+    }
+    #[test]
+    fn an_open_box_of_one_face_a_side_thickens() {
+        let cage = Parameters { kind: "box".into(), segments: [1; 3], dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
+        let top = (0..cage.faces.len()).find(|&f| cage.faces[f].iter().all(|&v| cage.points[v].z > 19.0)).unwrap();
+        let open = cage.delete_faces(&[top]).unwrap();
+        assert_limit_steps(&open, 2.0);
+        assert_limit_steps(&open, -2.0);
+    }
+    #[test]
+    fn a_sheet_with_a_semi_sharp_crease_thickens() {
+        let mut sheet = Parameters { kind: "face".into(), dimensions: [60.0, 40.0, 1.0], segments: [6, 4, 1], ..Default::default() }.build().unwrap();
+        for p in &mut sheet.points {
+            let angle = p.x / 30.0;
+            *p = Vec3::new(30.0 * angle.det_sin(), p.y, 30.0 * angle.det_cos());
+        }
+        let column: Vec<usize> = (0..sheet.points.len()).filter(|&i| sheet.points[i].x.abs() < 1e-9).collect();
+        let edges: Vec<[usize; 2]> = sheet.edges().unwrap().into_iter().filter(|e| e.iter().all(|v| column.contains(v))).collect();
+        assert_eq!(edges.len(), 4);
+        let creased = sheet.with_creases(&edges, &[], 2.5).unwrap();
+        assert_limit_steps(&creased, 2.0);
+    }
+    /// A sheet folded 90° at a sharp crease along Y: flat at z = 0 for x from -3 × `left` to the
+    /// crease at x = 0, then standing at x = 0 up to z = 3 × `up`, in rows 10 mm apart.
+    fn folded(left: f64, up: f64) -> Cage {
+        let mut points = Vec::new();
+        for y in [0.0, 10.0, 20.0, 30.0] {
+            for k in [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0_f64] {
+                points.push(if k <= 0.0 { Vec3::new(left * k, y, 0.0) } else { Vec3::new(0.0, y, up * k) });
+            }
+        }
+        let faces = (0..3).flat_map(|j| (0..6).map(move |i| vec![j * 7 + i, j * 7 + i + 1, (j + 1) * 7 + i + 1, (j + 1) * 7 + i])).collect();
+        let cage = Cage { points, faces, ..Default::default() };
+        cage.with_creases(&[[3, 10], [10, 17], [17, 24]], &[], 10.0).unwrap()
+    }
+    #[test]
+    fn both_flat_sides_of_a_sharp_fold_keep_the_wall() {
+        // The flat side's faces run +X then +Y, its normal +Z; the standing side's +Z then +Y,
+        // its normal -X. Each side's limit surface is its plane, so the copy's must be that plane
+        // moved by the thickness: z = d where x <= 0 on the flat side and the crease, x = -d where
+        // z >= 0 on the standing side and the crease. Inside the fold with 1 mm faces standing (2
+        // mm), the crease's mitre would step 2 mm up them, so it is shortened and the wall there
+        // is not exact; outside it is.
+        for (left, up, distances) in [(10.0, 10.0, &[2.0, -2.0][..]), (10.0, 1.0, &[-2.0][..])] {
+            let sheet = folded(left, up);
+            let n = sheet.points.len();
+            for &distance in distances {
+                let limit = sheet.thicken(distance, true).unwrap().limit_vertices().unwrap();
+                for i in 0..n {
+                    let column = i % 7;
+                    let copy = limit[i + n];
+                    if column <= 3 {
+                        assert!((copy.z - distance).abs() < 1e-9, "{left}/{up} {distance}: z {} at control {i}", copy.z);
+                    }
+                    if column >= 3 {
+                        assert!((copy.x + distance).abs() < 1e-9, "{left}/{up} {distance}: x {} at control {i}", copy.x);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn inside_a_sharp_fold_the_copy_does_not_fold_over_where_its_faces_are_narrow() {
+        // 90° fold, 10 mm faces, 10 mm thick on the inside: the full mitre would step the crease
+        // 10 mm along each side and the flat side's copy would fold back over itself (from 8 mm
+        // on); shortened to step 7.5 mm, its points stay in order along the flat side.
+        let sheet = folded(10.0, 10.0);
+        let n = sheet.points.len();
+        let thick = sheet.thicken(10.0, true).unwrap();
+        let copy = Cage { points: thick.points[n..].to_vec(), ..sheet.clone() };
+        let (source, copy) = (sheet.refined(2).unwrap().limit_vertices().unwrap(), copy.refined(2).unwrap().limit_vertices().unwrap());
+        let mut row: Vec<usize> =
+            (0..source.len()).filter(|&i| source[i].z.abs() < 1e-9 && (source[i].y - 10.0).abs() < 1e-9 && source[i].x < 1e-9).collect();
+        row.sort_by(|&a, &b| source[a].x.total_cmp(&source[b].x));
+        assert!(row.len() > 8);
+        for pair in row.windows(2) {
+            assert!(copy[pair[1]].x > copy[pair[0]].x, "the copy folds over at x {}", source[pair[1]].x);
+        }
+    }
+    /// The farthest the limit surface of `copy` (a sheet of `sheet`'s faces), off its rim, is from
+    /// the thickness `distance` off `sheet`'s: each refined limit point of the copy against the
+    /// triangles of the sheet's limit surface refined three times.
+    fn worst_wall(sheet: &Cage, copy: &[Vec3], distance: f64) -> f64 {
+        let fine = sheet.refined(3).unwrap();
+        let surface = fine.limit_vertices().unwrap();
+        let triangles: Vec<[Vec3; 3]> =
+            fine.faces.iter().flat_map(|f| [[surface[f[0]], surface[f[1]], surface[f[2]]], [surface[f[0]], surface[f[2]], surface[f[3]]]]).collect();
+        let copy = Cage { points: copy.to_vec(), ..sheet.clone() }.refined(2).unwrap();
+        let rim: BTreeSet<usize> = copy.boundary_loops().unwrap().concat().into_iter().collect();
+        let limit = copy.limit_vertices().unwrap();
+        (0..limit.len())
+            .filter(|i| !rim.contains(i))
+            .map(|i| {
+                let near = |[a, b, c]: [Vec3; 3]| limit[i].dist(cad_geom::simplify::closest_on_triangle(limit[i], a, b, c));
+                (triangles.iter().fold(f64::INFINITY, |d, &t| d.min(near(t))) - distance.abs()).abs()
+            })
+            .fold(0.0, f64::max)
+    }
+    /// A sheet of 4 x 4 faces 10 mm wide, bent to z = `bend` (x - 20)², with its corner at the
+    /// origin dragged in by `drag` along x and y.
+    fn dragged(bend: f64, drag: f64) -> Cage {
+        moved(bend, 0, Vec3::new(drag, drag, 0.0))
+    }
+    /// The sheet of [`dragged`] with its column at x = 20 fully sharp and that column's rim end,
+    /// at (20, 0), moved by `by`.
+    fn creased(bend: f64, by: Vec3) -> Cage {
+        let column: Vec<[usize; 2]> = (0..4).map(|j| [j * 5 + 2, (j + 1) * 5 + 2]).collect();
+        moved(bend, 2, by).with_creases(&column, &[], 10.0).unwrap()
+    }
+    fn moved(bend: f64, point: usize, by: Vec3) -> Cage {
+        let mut points = Vec::new();
+        for j in 0..5 {
+            for i in 0..5 {
+                let x = 10.0 * i as f64;
+                points.push(Vec3::new(x, 10.0 * j as f64, bend * (x - 20.0) * (x - 20.0)));
+            }
+        }
+        points[point] += by;
+        let faces = (0..4).flat_map(|j| (0..4).map(move |i| vec![j * 5 + i, j * 5 + i + 1, (j + 1) * 5 + i + 1, (j + 1) * 5 + i])).collect();
+        Cage { points, faces, ..Default::default() }
+    }
+    #[test]
+    fn a_rim_corner_dragged_in_moves_its_copy_as_the_released_thicken_did() {
+        // Flat: from a drag of about 7 mm the limit surface folds beside the corner and its
+        // normal there points down; the corner then moves along its cage normal, so the copy is
+        // the sheet moved by the thickness, to the bit.
+        for distance in [2.0, -2.0] {
+            let flat = dragged(0.0, 7.5);
+            let thick = flat.thicken(distance, true).unwrap();
+            for (copy, source) in thick.points[flat.points.len()..].iter().zip(&flat.points) {
+                assert_eq!(*copy, *source + Vec3::Z * distance);
+            }
+        }
+        // Slightly bent: no farther off the thickness than moving every control along its cage
+        // normal (the released Thicken) leaves it.
+        let bent = dragged(0.002, 7.5);
+        let normals = crate::pull::point_normals(&bent.points, &bent.faces).unwrap();
+        let released: Vec<Vec3> = bent.points.iter().zip(&normals).map(|(p, n)| *p + n.unwrap() * 2.0).collect();
+        let n = bent.points.len();
+        let (now, before) = (worst_wall(&bent, &bent.thicken(2.0, true).unwrap().points[n..], 2.0), worst_wall(&bent, &released, 2.0));
+        assert!(now <= before + 1e-3, "{now} off the thickness, released {before}");
+    }
+    #[test]
+    fn the_rim_end_of_a_crease_dragged_moves_its_copy_as_the_released_thicken_did() {
+        // Flat, the crease's end moved 12 mm along it: the limit surface folds beside it, and its
+        // aim leans far off the cage's (here +Z on both sides of the crease), so it takes that one
+        // and the copy is the sheet moved by the thickness, to the bit.
+        for distance in [2.0, -2.0] {
+            let flat = creased(0.0, Vec3::new(0.0, 12.0, 0.0));
+            let thick = flat.thicken(distance, true).unwrap();
+            for (copy, source) in thick.points[flat.points.len()..].iter().zip(&flat.points) {
+                assert_eq!(*copy, *source + Vec3::Z * distance);
+            }
+        }
+        // Slightly bent, the end dragged in by 7 mm along x and y: no farther off the thickness
+        // than moving every control along its cage normal leaves it.
+        for distance in [2.0, -2.0] {
+            let bent = creased(0.002, Vec3::new(7.0, 7.0, 0.0));
+            let normals = crate::pull::point_normals(&bent.points, &bent.faces).unwrap();
+            let released: Vec<Vec3> = bent.points.iter().zip(&normals).map(|(p, n)| *p + n.unwrap() * distance).collect();
+            let n = bent.points.len();
+            let now = worst_wall(&bent, &bent.thicken(distance, true).unwrap().points[n..], distance);
+            let before = worst_wall(&bent, &released, distance);
+            assert!(now <= before + 1e-3, "{distance}: {now} off the thickness, released {before}");
+        }
+    }
+    #[test]
+    fn a_sheet_of_tiny_faces_thickens_as_the_released_thicken_did() {
+        // 3 x 3 faces 0.05 µm wide, flat and with a sharp crease along x = 0.05 µm, 0.01 µm
+        // thick. Twice subdivided, the faces at a rim corner have a vector area of 3e-10, below the
+        // 1e-9 a unit vector takes; on the cage, 5e-9, so the released Thicken took the sheet. The
+        // copy is the sheet moved by the thickness, to the bit.
+        let size = 5e-5;
+        for creased in [false, true] {
+            let points = (0..4).flat_map(|j| (0..4).map(move |i| Vec3::new(size * i as f64, size * j as f64, 0.0))).collect();
+            let faces = (0..3).flat_map(|j| (0..3).map(move |i| vec![j * 4 + i, j * 4 + i + 1, (j + 1) * 4 + i + 1, (j + 1) * 4 + i])).collect();
+            let mut sheet = Cage { points, faces, ..Default::default() };
+            if creased {
+                sheet = sheet.with_creases(&[[1, 5], [5, 9], [9, 13]], &[], 10.0).unwrap();
+            }
+            assert!(crate::pull::point_normals(&sheet.points, &sheet.faces).unwrap().iter().all(Option::is_some));
+            let thick = sheet.thicken(1e-5, true).unwrap();
+            for (copy, source) in thick.points[16..].iter().zip(&sheet.points) {
+                assert_eq!(*copy, *source + Vec3::Z * 1e-5, "creased {creased}");
+            }
+        }
+    }
+    #[test]
+    fn a_crease_point_dragged_off_a_wavy_sheet_keeps_the_aims_its_neighbours_had() {
+        // A wavy sheet of 4 x 4 faces with columns 10, 3, 10 and 3 mm wide and rows 10, 5, 10 and
+        // 3 mm, sharp along x = 10 from the rim to the last row, the crease's second point dragged
+        // by (4.4, -7.6, 1.1). The cage's own mitre at the crease's rim end leans far off, but its
+        // aim does not lean off its cage normal and is kept: the wall is no farther off the
+        // thickness than with every control moved along its cage normal.
+        let (xs, ys) = ([0.0, 10.0, 13.0, 23.0, 26.0], [0.0, 10.0, 15.0, 25.0, 28.0_f64]);
+        let mut points: Vec<Vec3> =
+            ys.iter().flat_map(|&y| xs.map(|x: f64| Vec3::new(x, y, 2.0 * (x / 7.0).det_sin() * (y / 9.0).det_cos()))).collect();
+        points[6] += Vec3::new(4.4, -7.6, 1.1);
+        let faces = (0..4).flat_map(|j| (0..4).map(move |i| vec![j * 5 + i, j * 5 + i + 1, (j + 1) * 5 + i + 1, (j + 1) * 5 + i])).collect();
+        let sheet = Cage { points, faces, ..Default::default() }.with_creases(&[[1, 6], [6, 11], [11, 16]], &[], 10.0).unwrap();
+        for distance in [2.0, -2.0] {
+            let normals = crate::pull::point_normals(&sheet.points, &sheet.faces).unwrap();
+            let released: Vec<Vec3> = sheet.points.iter().zip(&normals).map(|(p, n)| *p + n.unwrap() * distance).collect();
+            let n = sheet.points.len();
+            let now = worst_wall(&sheet, &sheet.thicken(distance, true).unwrap().points[n..], distance);
+            let before = worst_wall(&sheet, &released, distance);
+            assert!(now <= before + 1e-3, "{distance}: {now} off the thickness, released {before}");
+        }
+    }
+    #[test]
+    fn a_crease_that_reaches_the_rim_goes_through_the_thickened_wall() {
+        // A roof of two faces, 10 mm each way, its ridge 5 mm up and sharp from rim to rim: the
+        // rim bends at both ends of the ridge. With sharp rims the wall's edge from each end to
+        // its copy is as sharp as the ridge, so it is the straight line between the two: of the
+        // wall subdivided twice, 2² + 1 limit points lie on it. Left smooth it bowed towards the
+        // walls beside it, here along itself, and no point between its ends lay on the line.
+        let points = [0.0, 10.0].into_iter().flat_map(|y| [(0.0, 0.0), (10.0, 5.0), (20.0, 0.0)].map(|(x, z)| Vec3::new(x, y, z))).collect();
+        let roof = Cage { points, faces: vec![vec![0, 1, 4, 3], vec![1, 2, 5, 4]], ..Default::default() };
+        for (sharpness, distance) in [(10.0, 1.0), (10.0, -1.0), (4.0, 1.0)] {
+            let thick = roof.with_creases(&[[1, 4]], &[], sharpness).unwrap().thicken(distance, true).unwrap();
+            for end in [1, 4] {
+                let wall = thick.edge_creases.iter().find(|c| key(c.edge[0], c.edge[1]) == (end, end + 6));
+                assert_eq!(wall.map(|c| c.sharpness), Some(sharpness), "{sharpness} {distance}: end {end}");
+            }
+            assert_eq!(thick.edge_creases.len(), 4 + 12, "the ridge, its copy, the two wall edges and both rims of six edges");
+            if sharpness < 10.0 {
+                continue;
+            }
+            let (from, to) = (thick.points[1], thick.points[7]);
+            let along = to - from;
+            let on_edge = |p: Vec3| {
+                let t = (p - from).dot(along) / along.dot(along);
+                (-1e-9..=1.0 + 1e-9).contains(&t) && p.dist(from + along * t) < 1e-9
+            };
+            let limit = thick.refined(2).unwrap().limit_vertices().unwrap();
+            assert_eq!(limit.into_iter().filter(|&p| on_edge(p)).count(), 5, "{distance}");
+        }
+        // Soft rims leave the wall as it was, unless the sheet's own rim is creased beside the end.
+        let soft = roof.with_creases(&[[1, 4]], &[], 10.0).unwrap();
+        assert_eq!(soft.thicken(1.0, false).unwrap().edge_creases.len(), 2);
+        let wall = |cage: &Cage, distance, sharp| {
+            let thick = cage.thicken(distance, sharp).unwrap();
+            thick.edge_creases.iter().filter(|c| c.edge[1] == c.edge[0] + 6).map(|c| (c.edge[0], c.sharpness)).collect::<Vec<_>>()
+        };
+        let rim = soft.with_creases(&[[0, 1], [1, 2]], &[], 3.0).unwrap();
+        assert_eq!(wall(&rim, 1.0, false), [(1, 3.0)]);
+        // A sharp point is a corner without the ridge, on a soft rim too; one crease of the rim is not.
+        let point = roof.with_creases(&[], &[1], 5.0).unwrap();
+        assert_eq!(wall(&point, -1.0, true), [(1, 5.0)]);
+        assert_eq!(wall(&point, -1.0, false), [(1, 5.0)]);
+        assert_eq!(wall(&roof.with_creases(&[[0, 1]], &[], 3.0).unwrap(), 1.0, true), []);
+    }
+    #[test]
+    fn a_fold_past_120_degrees_keeps_its_crease_twice_the_wall_off() {
+        // The sheet folded at a sharp crease along Y so that its normals part by 150°: flat at
+        // z = 0 (normal +Z) for x <= 0, then leaning 60° back over it (normal (-1/2, 0, -√3/2)).
+        // Each side's controls aim at that side's normal times the distance, those on the crease
+        // at twice the distance along the bisector, so 2·d·cos 75° = 0.52·d off each side.
+        let (s, c) = (std::f64::consts::FRAC_PI_3.det_sin(), std::f64::consts::FRAC_PI_3.det_cos());
+        let mut points = Vec::new();
+        for y in [0.0, 10.0, 20.0, 30.0] {
+            for k in [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0_f64] {
+                points.push(if k <= 0.0 { Vec3::new(10.0 * k, y, 0.0) } else { Vec3::new(-10.0 * k * s, y, 10.0 * k * c) });
+            }
+        }
+        let faces = (0..3).flat_map(|j| (0..6).map(move |i| vec![j * 7 + i, j * 7 + i + 1, (j + 1) * 7 + i + 1, (j + 1) * 7 + i])).collect();
+        let sheet = Cage { points, faces, ..Default::default() }.with_creases(&[[3, 10], [10, 17], [17, 24]], &[], 10.0).unwrap();
+        let (flat, leaning) = (Vec3::Z, Vec3::new(-c, 0.0, -s));
+        let bisector = (flat + leaning).normalized().unwrap();
+        for distance in [2.0, -2.0] {
+            for (i, step) in limit_steps(&sheet, distance).into_iter().enumerate() {
+                let aim = match i % 7 {
+                    0..=2 => flat * distance,
+                    3 => bisector * 2.0 * distance,
+                    _ => leaning * distance,
+                };
+                assert!(step.dist(aim) < 1e-5, "{distance}: step {step:?} at control {i}, aimed {aim:?}");
+            }
+        }
+    }
+    #[test]
+    fn a_closed_box_beside_a_sheet_keeps_the_best_wall_it_reaches() {
+        // A box of one face a side with one face cut loose as a sheet and the hole filled: the
+        // closed box's limit map misses a mode (eigenvalue 0), so once a corner is moved its aims
+        // can't all be met. Thicken still completes, its miss no larger than that of moving the
+        // controls along their cage normals, and the controls stay near.
+        let cube = Parameters { kind: "box".into(), segments: [1; 3], dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
+        let loose = cube.unweld(&[0]).unwrap();
+        let used = |cage: &Cage, v: usize| cage.faces.iter().filter(|f| f.contains(&v)).count();
+        let hole = loose.boundary_loops().unwrap().into_iter().find(|ring| used(&loose, ring[0]) > 1).unwrap();
+        let filled = loose.fill_hole(hole[0]).unwrap();
+        let corner = (0..filled.points.len()).find(|&v| used(&filled, v) == 3).unwrap();
+        for shift in [Vec3::X, Vec3::new(5.0, 3.0, 2.0)] {
+            let mut sheet = filled.clone();
+            sheet.points[corner] += shift;
+            let distance = 2.0;
+            let n = sheet.points.len();
+            let aims = sheet.limit_aims(distance).unwrap();
+            let thick = sheet.thicken(distance, true).unwrap();
+            // Main's offset: each control along the unit sum of its faces' vector areas.
+            let mut plain = thick.clone();
+            for v in 0..n {
+                let area = sheet.faces.iter().filter(|f| f.contains(&v)).fold(Vec3::ZERO, |sum, f| {
+                    let p = |k: usize| sheet.points[f[k]];
+                    sum + (p(2) - p(0)).cross(p(3) - p(1))
+                });
+                plain.points[v + n] = sheet.points[v] + area.normalized().unwrap() * distance;
+            }
+            let miss = |cage: &Cage| {
+                let limit = cage.limit_vertices().unwrap();
+                (0..n).map(|i| (limit[i + n] - limit[i]).dist(aims[i])).fold(0.0_f64, f64::max)
+            };
+            let (kept, main) = (miss(&thick), miss(&plain));
+            assert!(kept > 1e-5, "{shift:?}: the box met every aim ({kept}), so it does not stall");
+            assert!(kept <= main, "{shift:?}: miss {kept} against {main} moving along the cage normals");
+            for v in 0..n {
+                let moved = thick.points[v + n].dist(sheet.points[v]);
+                assert!(moved < 4.0 * distance, "{shift:?}: control {v} moved {moved}");
+            }
+        }
+    }
+    #[test]
+    fn a_mirrored_curved_sheet_thickens_mirrored() {
+        use super::super::symmetry::Symmetry;
+        let mut sheet = Parameters { kind: "face".into(), dimensions: [60.0, 40.0, 1.0], segments: [6, 4, 1], ..Default::default() }.build().unwrap();
+        for p in &mut sheet.points {
+            *p = Vec3::new(p.x, p.y, 0.01 * p.x * p.x + 0.004 * p.y * p.y * p.y / 20.0);
+        }
+        let mirrored = Symmetry::new(&sheet, 0).unwrap();
+        mirrored.validate(&sheet).unwrap();
+        let thick = sheet.thicken(2.0, true).unwrap();
+        Symmetry::new(&thick, 0).unwrap().validate(&thick).unwrap();
+    }
+    #[test]
     fn sharp_thickening_preserves_the_two_skins_and_duplicates_source_creases() {
         let cage = Parameters { kind: "face".into(), segments: [2; 3], dimensions: [10.0; 3], ..Default::default() }.build().unwrap();
         let sharp = cage.thicken(2.0, true).unwrap();
@@ -1457,7 +2350,7 @@ mod tests {
         let crease = cage.edges().unwrap()[0];
         let cage = cage.with_creases(&[crease], &[0], 1.5).unwrap();
         let thick = cage.thicken(-2.0, false).unwrap();
-        assert_eq!(thick.edge_creases.len(), 2);
+        assert_eq!(thick.edge_creases.len(), 3, "the crease, its copy and the wall's edge at the sharp point");
         assert_eq!(thick.vertex_creases.len(), 2);
         assert!(thick.edge_creases.iter().all(|c| c.sharpness == 1.5));
         assert_eq!(thick.limit_vertices().unwrap().iter().map(|p| p.z).fold(f64::INFINITY, f64::min), -2.0);
@@ -2096,5 +2989,173 @@ mod tests {
             "points 0 and 2 would be joined by two separate edges; keep at least one more loop between them"
         );
         assert_eq!(sheet.delete_edges(&seams[..1], &[]).unwrap().boundary_loops().unwrap().len(), 2);
+    }
+
+    /// A flat sheet of `segments` faces of 10 mm about the origin. Its faces run anticlockwise seen from
+    /// +Z: (s, t), (s + 1, t), (s + 1, t + 1), (s, t + 1), numbered row by row from -X -Y.
+    fn sheet(segments: [usize; 2]) -> Cage {
+        let [nx, ny] = segments;
+        Parameters { kind: "face".into(), segments: [nx, ny, 1], dimensions: [10.0 * nx as f64, 10.0 * ny as f64, 1.0], ..Default::default() }
+            .build()
+            .unwrap()
+    }
+    /// The id of the point of `cage` at `(x, y)`.
+    fn at(cage: &Cage, x: f64, y: f64) -> usize {
+        // A third of 30 mm is not exact in binary, so the points are found to within a nanometre.
+        cage.points.iter().position(|p| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9).unwrap()
+    }
+
+    #[test]
+    fn a_face_by_points_closes_a_missing_quad_whichever_way_round_it_is_picked() {
+        // A sheet of 3 × 3 without its middle face: picking the four corners of the gap gives the full sheet.
+        let full = sheet([3, 3]);
+        let holed = full.delete_faces(&[4]).unwrap();
+        assert_eq!(holed.points, full.points, "the gap's corners are kept by the faces around it");
+        let corners = [at(&holed, -5.0, -5.0), at(&holed, 5.0, -5.0), at(&holed, 5.0, 5.0), at(&holed, -5.0, 5.0)];
+        let mut clockwise = corners;
+        clockwise.reverse();
+        let mut turned = corners;
+        turned.rotate_left(2);
+        for picks in [corners, clockwise, turned] {
+            let closed = holed.add_face(&picks).unwrap();
+            assert_eq!(closed.points, full.points, "{picks:?}");
+            assert_eq!(face_cycles(&closed), face_cycles(&full), "{picks:?}: the new face runs like its neighbours");
+            assert_eq!(closed.boundary_loops().unwrap().len(), 1);
+        }
+        // A strip of three faces without the middle one is two sheets: one face joins them again.
+        let strip = sheet([3, 1]);
+        let apart = strip.delete_faces(&[1]).unwrap();
+        assert_eq!(apart.boundary_loops().unwrap().len(), 2);
+        let gap = [at(&apart, -5.0, -5.0), at(&apart, 5.0, -5.0), at(&apart, 5.0, 5.0), at(&apart, -5.0, 5.0)];
+        for picks in [gap, [gap[3], gap[2], gap[1], gap[0]]] {
+            let joined = apart.add_face(&picks).unwrap();
+            assert_eq!(face_cycles(&joined), face_cycles(&strip), "{picks:?}");
+            assert_eq!(joined.boundary_loops().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_face_by_three_points_fills_a_notch_at_the_rim_with_a_triangle() {
+        // A sheet of 2 × 2 without its face at x, y in 0..10: the corner (10, 10) goes with it, and the
+        // notch has three points left. The triangle runs (0, 0), (10, 0), (0, 10) like the sheet.
+        let notched = sheet([2, 2]).delete_faces(&[3]).unwrap();
+        assert_eq!(notched.points.len(), 8);
+        let (middle, right, top) = (at(&notched, 0.0, 0.0), at(&notched, 10.0, 0.0), at(&notched, 0.0, 10.0));
+        let mut expected = notched.clone();
+        expected.faces.push(vec![middle, right, top]);
+        for picks in [[middle, right, top], [top, right, middle], [right, middle, top]] {
+            let filled = notched.add_face(&picks).unwrap();
+            assert_eq!(face_cycles(&filled), face_cycles(&expected), "{picks:?}");
+            assert_eq!(filled.boundary_loops().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), [7]);
+        }
+    }
+
+    #[test]
+    fn a_face_by_points_is_refused_in_words_where_the_form_would_break() {
+        let full = sheet([3, 3]);
+        let p = |x: f64, y: f64| at(&full, x, y);
+        let (a, b, c, d) = (p(-5.0, -5.0), p(5.0, -5.0), p(5.0, 5.0), p(-5.0, 5.0));
+        assert_eq!(refusal(full.add_face(&[a, b])), "a new face takes 3 or 4 points, not 2");
+        assert_eq!(refusal(full.add_face(&[a, b, c, d, p(15.0, 15.0)])), "a new face takes 3 or 4 points, not 5");
+        assert_eq!(refusal(full.add_face(&[a, a, b])), "pick distinct existing points of the cage");
+        assert_eq!(refusal(full.add_face(&[a, b, full.points.len()])), "pick distinct existing points of the cage");
+        assert_eq!(refusal(full.add_face(&[c, b, a, d])), format!("points {c}, {b}, {a} and {d} are already the corners of face 4"));
+        assert_eq!(refusal(full.add_face(&[a, b, c])), format!("points {a}, {b} and {c} are corners of face 4, so the new face would lie on it"));
+        // a-b lies between faces 1 and 4.
+        assert_eq!(
+            refusal(full.add_face(&[a, b, p(15.0, 15.0)])),
+            format!("edge {a}-{b} already has a face on both sides; a third face there would make the Form non-manifold")
+        );
+        // Three rim points of the sheet without its middle face, none of them neighbours.
+        let holed = full.delete_faces(&[4]).unwrap();
+        assert_eq!(
+            refusal(holed.add_face(&[p(-15.0, -15.0), p(15.0, -15.0), p(15.0, 15.0)])),
+            "the new face shares no edge with the Form, so it would touch it only at points; pick neighbouring points along an open edge"
+        );
+        // Two sheets apart: a triangle on the left sheet's edge whose third point is a rim point of the right one.
+        let apart = sheet([3, 1]).delete_faces(&[1]).unwrap();
+        let q = |x: f64, y: f64| at(&apart, x, y);
+        assert_eq!(
+            refusal(apart.add_face(&[q(-5.0, -5.0), q(5.0, -5.0), q(-5.0, 5.0)])),
+            format!(
+                "the new face would touch the Form at point {} without sharing an edge there, which would leave that point non-manifold",
+                q(5.0, -5.0)
+            )
+        );
+        // Two squares side by side, the right one turned over: a face between them cannot run against both.
+        let square = |x: f64| [Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 0.0), Vec3::new(x, 10.0, 0.0)];
+        let turned = Cage { points: [square(0.0), square(20.0)].concat(), faces: vec![vec![0, 1, 2, 3], vec![7, 6, 5, 4]], ..Default::default() };
+        let against = |c: usize, d: usize, a: usize, b: usize| {
+            format!(
+                "the new face cannot run along both edges {c}-{d} and {a}-{b}: either its points are not picked in order around it, or the faces beside those edges face opposite ways"
+            )
+        };
+        assert_eq!(refusal(turned.add_face(&[1, 4, 7, 2])), against(4, 7, 2, 1));
+        // Picked crosswise between the same squares, the face fits both neighbours (its sides 7-4 and 2-1 run
+        // the other way in faces 1 and 0, as shared edges do), so it is built as picked: a crossed face, whose
+        // sides 1-7 and 4-2 are the diagonals of the gap between the squares.
+        assert_eq!(turned.add_face(&[1, 7, 4, 2]).unwrap().faces.last(), Some(&vec![1, 7, 4, 2]));
+        // The gap's corners picked crosswise: its side c-b runs with face 5, but d-a against face 3.
+        assert_eq!(refusal(holed.add_face(&[a, c, b, d])), against(c, b, d, a));
+        // On a sheet of 2 × 2, (-10, 0), (-10, -10), (0, -10) and (10, -10) take two rim edges of face 0
+        // as sides, so the face would lie folded back over face 0.
+        let small = sheet([2, 2]);
+        let s = |x: f64, y: f64| at(&small, x, y);
+        assert_eq!(
+            refusal(small.add_face(&[s(-10.0, 0.0), s(-10.0, -10.0), s(0.0, -10.0), s(10.0, -10.0)])),
+            "the new face would fold back over face 0: it shares two of its edges"
+        );
+        // Three and four rim points in a row give a face without area.
+        let strip = sheet([3, 1]);
+        let r = |x: f64| at(&strip, x, -5.0);
+        let row = [r(-15.0), r(-5.0), r(5.0), r(15.0)];
+        assert_eq!(
+            refusal(strip.add_face(&row[..3])),
+            format!("points {}, {} and {} lie on one line, so the new face would have no area", row[0], row[1], row[2])
+        );
+        assert_eq!(
+            refusal(strip.add_face(&[row[1], row[3], row[0], row[2]])),
+            format!("points {}, {}, {} and {} lie on one line, so the new face would have no area", row[1], row[3], row[0], row[2])
+        );
+        // The right square the same way round as the left one: the face fits.
+        let alike = Cage { faces: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]], ..turned };
+        assert_eq!(alike.add_face(&[1, 4, 7, 2]).unwrap().faces.last(), Some(&vec![1, 4, 7, 2]));
+        assert_eq!(alike.add_face(&[2, 7, 4, 1]).unwrap().faces.last(), Some(&vec![1, 4, 7, 2]));
+    }
+
+    #[test]
+    fn a_face_by_points_on_a_mirrored_cage_adds_its_mirror_image_too() {
+        use super::super::symmetry::Symmetry;
+        // A sheet of 4 × 3 about x = 0 without the middle face of each side's rim: the face on the left adds
+        // the one on the right, and the sheet is whole again.
+        let full = sheet([4, 3]);
+        let notched = full.delete_faces(&[4, 7]).unwrap();
+        let symmetry = Symmetry::new(&notched, 0).unwrap();
+        let left = [at(&notched, -20.0, -5.0), at(&notched, -10.0, -5.0), at(&notched, -10.0, 5.0), at(&notched, -20.0, 5.0)];
+        for picks in [left, [left[2], left[1], left[0], left[3]]] {
+            let whole = notched.add_mirrored_face(&picks, &symmetry).unwrap();
+            assert_eq!(face_cycles(&whole), face_cycles(&full), "{picks:?}");
+        }
+        // The middle face of a sheet of 3 × 3 is its own mirror image: it is added once.
+        let full = sheet([3, 3]);
+        let holed = full.delete_faces(&[4]).unwrap();
+        let symmetry = Symmetry::new(&holed, 0).unwrap();
+        let middle = [at(&holed, -5.0, -5.0), at(&holed, 5.0, -5.0), at(&holed, 5.0, 5.0), at(&holed, -5.0, 5.0)];
+        assert_eq!(face_cycles(&holed.add_mirrored_face(&middle, &symmetry).unwrap()), face_cycles(&full));
+        // A sheet of 4 × 2 without its two upper middle faces. The quad from (-10, 10) down to (0, 0) and on
+        // to (10, 0) fits alone, but its mirror image would give the edge (0, 0)-(10, 0) a third face.
+        let notched = sheet([4, 2]).delete_faces(&[5, 6]).unwrap();
+        let symmetry = Symmetry::new(&notched, 0).unwrap();
+        let r = |x: f64, y: f64| at(&notched, x, y);
+        let picks = [r(-10.0, 10.0), r(-10.0, 0.0), r(0.0, 0.0), r(10.0, 0.0)];
+        assert!(notched.add_face(&picks).is_ok());
+        assert_eq!(
+            refusal(notched.add_mirrored_face(&picks, &symmetry)),
+            format!(
+                "the mirror image of the new face: edge {}-{} already has a face on both sides; a third face there would make the Form non-manifold",
+                r(10.0, 0.0),
+                r(0.0, 0.0)
+            )
+        );
     }
 }
