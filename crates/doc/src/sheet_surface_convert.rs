@@ -15,7 +15,8 @@
 //! (`SheetFaces::Sheet`): its larger side, every face of which has its other side one thickness
 //! behind it, the shell's or the plate's own recesses kept. The sheet
 //! is the rule's, as the tooling makes it: the rule's thickness, taken into the material from
-//! that side whatever the body's, and its bends at the rule's radius. A cylinder modelled between
+//! that side whatever the body's, and its bends at the rule's radius (or, where the user keeps
+//! them, each modelled bend at its own). A cylinder modelled between
 //! two planes, its inside radius short of `ROLL_FROM` (10^0.7, about 5) thicknesses, is a bend at
 //! the planes' virtual sharp; any other cylinder or cone is a roll that keeps its modeled radius,
 //! joined by seams where the sheet runs on smoothly. Those thicknesses are the body's own where
@@ -186,8 +187,6 @@ pub struct SurfaceConversion {
     pub recesses: Vec<crate::Recess>,
     /// Each bend modelled with its radius: its joint and the inside radius the body has there.
     pub modelled_radii: Vec<(usize, f64)>,
-    /// The rule's bend radius, every bend's.
-    pub rule_radius: f64,
     /// The widest gap (mm) the rule can have at the body's corners where two flanges stand apart
     /// and close, without cutting the body's flanges back: the least over those corners, where the
     /// body's flanges lie within it of the corner's mitre line (see [`solidcraft_feature_sheet_metal::flat::rip_gap_limit`]). None where
@@ -1344,7 +1343,8 @@ pub enum SheetFaces<'a> {
     /// Recognize: every face of one side of a body that is sheet metal already (a shell, a plate,
     /// an imported part), the side of the face at `face` or else of the body's largest face, less
     /// the faces at `skip`. Every face of that side has its other side one thickness behind it.
-    Sheet { face: Option<Vec3>, skip: &'a [Vec3] },
+    /// `keep_radii`: each bend modelled with its radius keeps it, in place of the rule's.
+    Sheet { face: Option<Vec3>, skip: &'a [Vec3], keep_radii: bool },
 }
 
 /// What Recognize reads of a body that is sheet metal already (#6748), before any rule applies:
@@ -1380,7 +1380,16 @@ pub fn measure_sheet_to_recognize(mb: &ModelBody, face: Option<Vec3>, skip: &[Ve
 
 fn measure_sheet(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat, require_all: bool) -> Result<SheetMeasure> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
-    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, require_all)? {
+    match read_surfaces(
+        plain.as_ref().map_or(mb, |(p, _)| p),
+        None,
+        &[],
+        SheetFaces::Sheet { face, skip, keep_radii: false },
+        &[],
+        false,
+        to_world,
+        require_all,
+    )? {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
     }
@@ -1393,7 +1402,7 @@ fn measure_sheet(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &c
 pub fn recognized_gap(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], rule: ConvertRule, to_world: &crate::Mat) -> Option<f64> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
     let source = plain.as_ref().map_or(mb, |(p, _)| p);
-    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, true) {
+    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip, keep_radii: false }, &[], false, to_world, true) {
         Ok(Reading::Converted(c)) => c.own_gap,
         _ => None,
     }
@@ -1505,6 +1514,7 @@ fn read_surfaces(
     // rims, and its recesses, which it keeps. Convert reads none of these: every face it takes is a
     // panel, and a recess is an engraving only where the user picks its faces to engrave.
     let recognizing = matches!(faces, SheetFaces::Sheet { .. });
+    let keep_radii = matches!(faces, SheetFaces::Sheet { keep_radii: true, .. });
     if recognizing && !engrave.is_empty() {
         return err("Recognize keeps a body's recesses as they are: faces to engrave are Convert's");
     }
@@ -2980,7 +2990,8 @@ fn read_surfaces(
         edges.push(mid);
     }
 
-    // Each modelled bend, at its sharp, with the rule's radius; the joint and the radius it was
+    // Each modelled bend, at its sharp, with the rule's radius, or its own where the user keeps
+    // them (a sharp inside corner has none to keep); the joint and the radius it was
     // modelled with are kept, to read the body as it is (see `SurfaceConversion::as_modelled`).
     let mut modelled_radii: Vec<(usize, f64)> = Vec::new();
     // Each modelled bend's joint.
@@ -3021,7 +3032,7 @@ fn read_surfaces(
         let len = s0.dist(s1);
         let bend = Bend {
             angle: na.dot(*nb).clamp(-1.0, 1.0).det_acos(),
-            radius: rule.bend_radius,
+            radius: if keep_radii && m.inside > tol && (m.inside - rule.bend_radius).abs() > tol { m.inside } else { rule.bend_radius },
             toward_material,
             datum: Datum::Sharp,
             length: len,
@@ -3183,7 +3194,8 @@ fn read_surfaces(
         notes.insert(0, format!("the body is {own:.3} mm thick: the sheet is the rule's {t:.3} mm"));
     }
     for (j, inside) in &modelled_radii {
-        if (inside - rule.bend_radius).abs() > tol {
+        let Some(Joint { kind: JointKind::Bend(bend), .. }) = model.joints.get(*j) else { continue };
+        if (inside - bend.radius).abs() > tol {
             let p = edges.get(*j).copied().unwrap_or_default();
             notes.push(format!("the corner at {} modelled R {inside:.3} bends at the rule's R {:.3}", at(p), rule.bend_radius));
         }
@@ -3318,7 +3330,6 @@ fn read_surfaces(
         own_thickness: own,
         recesses,
         modelled_radii,
-        rule_radius: rule.bend_radius,
         own_gap,
         cut_corners,
         pieces: std::sync::OnceLock::new(),
@@ -6572,8 +6583,16 @@ mod tests {
             let mb = ModelBody::new("Cone".into(), body, 1);
             let mid = (0.5 * rad).min(1.0);
             let pick = Vec3::new(45.0 * mid.det_cos(), 45.0 * mid.det_sin(), 20.0);
-            let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: Some(pick), skip: &[] }, &[], false, &IDENTITY)
-                .unwrap_or_else(|e| panic!("convert_surfaces {deg}°: {e}"));
+            let conv = convert_surfaces(
+                &mb,
+                &|_| Ok(rule),
+                &[],
+                SheetFaces::Sheet { face: Some(pick), skip: &[], keep_radii: false },
+                &[],
+                false,
+                &IDENTITY,
+            )
+            .unwrap_or_else(|e| panic!("convert_surfaces {deg}°: {e}"));
             let (sheet, solid) =
                 SurfaceSheet::converted("Cone", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap_or_else(|e| panic!("converted {deg}°: {e}"));
             assert!(solid.validity().is_empty(), "{deg}°: {:?}", solid.validity());
@@ -6665,7 +6684,8 @@ mod tests {
 
         // Recognize mode (`SheetFaces::Sheet`): exercises `behinds`, adjacency tables, and hole-vs-bend-band filter.
         let recognized =
-            convert_surfaces(&mb, &|_| Ok(rule), &bend_pick, SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY).unwrap();
+            convert_surfaces(&mb, &|_| Ok(rule), &bend_pick, SheetFaces::Sheet { face: None, skip: &[], keep_radii: false }, &[], false, &IDENTITY)
+                .unwrap();
         assert_eq!(recognized.own_thickness, Some(2.0));
         assert!((recognized.thickness - 2.0).abs() < 1e-9);
         assert_eq!(recognized.sheet.panels.len(), 2);
