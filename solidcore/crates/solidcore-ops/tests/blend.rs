@@ -40144,9 +40144,9 @@ mod round_into_wall {
     }
 
     /// Two blocks 10 tall joined end to end along x: the first x 0..20, y 0..20, and the second
-    /// x 20..40 with its front set back by `d` at the joint and leaning back from there, at
-    /// (40, `back`). The first block's end shows as a step `d` wide, a wall standing on the
-    /// second's front and leaning over it.
+    /// x 20..40 with its front set back by `d` at the joint and running from there to
+    /// (40, `back`), in front of the first block's front where `back` is negative. The first
+    /// block's end shows as a step `d` wide, a leaning wall standing on the second's front.
     fn stepped_fronts(d: f64, back: f64) -> Body {
         let prism = |corners: [[f64; 2]; 4]| {
             let sides: Vec<Curve> = (0..4)
@@ -40180,13 +40180,12 @@ mod round_into_wall {
 
     /// Both top front edges of [`stepped_fronts`] blended at once, the step 0.0001 or 0.0003 wide
     /// and the second front leaning out 10 degrees. The blend is refused beside the step and built
-    /// into the walls, the step a leaning wall on the second front: its column, the slab under
-    /// that front behind the step's plane, holds the end of the first block's edge too, and
-    /// the material given back there left that edge sharp at its end, the blend reported as
-    /// built. It is refused as too large at the first block's edge instead, the part left as
+    /// into the walls, the step a leaning wall on the second front: the material given back
+    /// beside the step held the end of the first block's edge as it was before, so that edge
+    /// was left sharp at its end and the blend reported as built. It is refused as too large at the first block's edge instead, the part left as
     /// it was. A build that blends both edges whole is as right: its section along each edge,
     /// `(1 - pi / 4) r^2` for a round and `s^2 / 2` for a chamfer, times
-    /// `20 + 20 / cos(10 deg)`. With the step 0.001 wide and a lean of 5 degrees, rounded 0.5,
+    /// `20 + 20 / cos(lean)`. With the step 0.001 wide and a lean of 5 degrees, rounded 0.5,
     /// the blend's first try builds a body that is not valid and only its try at a looser
     /// tolerance comes to the walls, which left the edge sharp as well: there the first try's
     /// refusal stands, which names no edge.
