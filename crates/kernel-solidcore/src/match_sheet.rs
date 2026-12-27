@@ -147,6 +147,9 @@ pub(crate) fn put_back(body: &Body, target: &Body, face: usize, sheet: &Body, tu
 /// rebuilt face alone, and it is what a feature saved after the match was made on. A shell that closed
 /// has its side from what it encloses and keeps it.
 ///
+/// A net edit keeps the same rule by leaving SMLib out (`backend::nets::taken_back`): its faces and
+/// edges are the input's. A sewing is SMLib's own work, so here the swap is undone after it.
+///
 /// The faces and edges are as the sewing left them, so its own check's verdict stands.
 fn as_made(out: &Body, face: usize, sheet: &Body, operands: &[&Body]) -> Result<Option<Body>> {
     let changed = |why: &str| KernelError::Failed(why.into());
