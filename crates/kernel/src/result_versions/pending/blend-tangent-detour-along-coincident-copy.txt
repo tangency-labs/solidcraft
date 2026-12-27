@@ -1,0 +1,1 @@
+blend: the cuts and joins that finish a wide chamfer or round: where a curved face runs smoothly onto a flat, cylindrical or conical face that both bodies share, the cut takes the shared edge instead of a curve that strays off it (#17597)
