@@ -1177,3 +1177,101 @@ pub fn fill_past_rim<O: CarryOnOps>(
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Bodies along a line, a cell of volume 1 at each whole number.
+    struct Cells;
+    type Cell = BTreeSet<i32>;
+    type Answer<T> = Result<T, &'static str>;
+
+    fn cells(from: i32, to: i32) -> Cell {
+        (from..to).collect()
+    }
+
+    impl CarryOnOps for Cells {
+        type Body = Cell;
+        type Error = &'static str;
+        fn boolean(&self, a: &Cell, b: &Cell, op: CarryOnBool) -> Answer<Option<Cell>> {
+            let made: Cell = match op {
+                CarryOnBool::Union => a | b,
+                CarryOnBool::Cut => a - b,
+                CarryOnBool::Intersect => a & b,
+            };
+            Ok((!made.is_empty()).then_some(made))
+        }
+        fn pieces(&self, b: &Cell) -> Answer<Vec<Cell>> {
+            let starts = b.iter().filter(|&&c| !b.contains(&(c - 1)));
+            Ok(starts.map(|&c| Cell::from([c])).collect())
+        }
+        fn volume(&self, b: &Cell) -> Answer<f64> {
+            Ok(b.len() as f64)
+        }
+        fn closed(&self, b: Cell) -> Answer<Cell> {
+            Ok(b)
+        }
+        fn extrude(&self, _: &Plane, _: &[Region2], _: f64, _: f64) -> Answer<Vec<Cell>> {
+            Err("not a step of this recipe")
+        }
+        fn cylinder(&self, _: Vec3, _: Vec3, _: f64, _: f64) -> Answer<Cell> {
+            Err("not a step of this recipe")
+        }
+        fn box_solid(&self, _: Vec3, _: Vec3) -> Answer<Cell> {
+            Err("not a step of this recipe")
+        }
+        fn closing(
+            &self,
+            _: &[Lids],
+            _: impl FnOnce() -> Answer<Option<Cell>>,
+        ) -> Answer<Option<Cell>> {
+            Err("not a step of this recipe")
+        }
+        fn raised(&self, _: &CarriedFace) -> Answer<Raised> {
+            Err("not a step of this recipe")
+        }
+        fn face_sheet(&self, _: &CarriedFace) -> Answer<(Cell, Raised)> {
+            Err("not a step of this recipe")
+        }
+        fn faces_sheet(&self, _: &[usize]) -> Answer<Cell> {
+            Err("not a step of this recipe")
+        }
+        fn thicken_both_sides(&self, _: &Cell, _: f64) -> Answer<Cell> {
+            Err("not a step of this recipe")
+        }
+        fn exact_bounds(&self, _: &Cell) -> Answer<Aabb3> {
+            Err("not a step of this recipe")
+        }
+        fn keeps_features(&self, _: &Cell) -> Answer<bool> {
+            Err("not a step of this recipe")
+        }
+        fn rolled_off_other_face(&self, _: &CarriedFace, _: &Cell, _: &Cell) -> Answer<bool> {
+            Err("not a step of this recipe")
+        }
+        fn carried_face_survives(&self, _: &CarriedFace, _: &Cell, _: bool) -> Answer<bool> {
+            Err("not a step of this recipe")
+        }
+    }
+
+    /// The rounds of the parts of a foot are joined where each only adds material and the sum is
+    /// one piece with all of it (#42380): not where one takes some away, fails, adds none beside
+    /// another that adds none, shares some with another or leaves a piece apart.
+    #[test]
+    fn rounds_of_a_foots_parts_are_joined_only_where_they_add_up() {
+        let body = cells(0, 10);
+        let made = |parts: [Option<Cell>; 2]| {
+            let round = |group: &[usize]| parts[group[0]].clone().ok_or("the round failed");
+            blend_by_part(&Cells, &body, &[vec![0], vec![1]], round).unwrap()
+        };
+        let low = Some(cells(-2, 10));
+        assert_eq!(made([low.clone(), Some(cells(0, 13))]), Some(cells(-2, 13)));
+        assert_eq!(made([low.clone(), Some(cells(1, 13))]), None, "cuts");
+        assert_eq!(made([low.clone(), None]), None, "fails");
+        assert_eq!(made([Some(body.clone()), Some(body.clone())]), None, "none");
+        assert_eq!(made([low.clone(), Some(cells(-1, 13))]), None, "shared");
+        let apart = &body | &cells(12, 13);
+        assert_eq!(made([low, Some(apart)]), None, "a piece apart");
+    }
+}

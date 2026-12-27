@@ -4328,6 +4328,38 @@ mod tests {
         assert!(matches!(refused, Err(KernelError::TooLarge(_))), "{refused:?}");
     }
 
+    /// The foot of a boss as wide as the flat between two rounded edges is rounded side by side
+    /// (#42380). Cancelled at any point of it, the fillet is cancelled: never the refusal of the
+    /// whole foot, nor a body with one side rounded.
+    #[test]
+    fn a_foot_rounded_side_by_side_can_be_cancelled_at_any_point() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct After(AtomicUsize, usize);
+        impl crate::watch::Watch for After {
+            fn cancelled(&self) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed) >= self.1
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(60.0, 80.0, 20.0)).unwrap();
+        let plate = fillet(&plate, &[Vec3::new(60.0, 40.0, 20.0), Vec3::new(0.0, 40.0, 20.0)], 5.0).unwrap();
+        let boss = crate::cylinder(Vec3::new(30.0, 40.0, 20.0), Vec3::Z, 25.0, 15.0).unwrap();
+        let body = crate::boolean(&plate, &boss, crate::BoolOp::Union).unwrap().unwrap();
+        let foot = [Vec3::new(30.0, 65.0, 20.0), Vec3::new(30.0, 15.0, 20.0)];
+        let round = |after: usize| {
+            let watch = std::sync::Arc::new(After(AtomicUsize::new(0), after));
+            let made = crate::watch::watching(watch.clone(), || fillet(&body, &foot, 2.0));
+            (made.map(|b| b.face_count()), watch.0.load(Ordering::Relaxed))
+        };
+        let (whole, asked) = round(usize::MAX);
+        assert!(whole.is_ok() && asked > 0, "{whole:?}, asked {asked} times");
+        for eighth in 0..8 {
+            let after = asked * eighth / 8;
+            let (made, _) = round(after);
+            assert!(made.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "after {after} of {asked}: {made:?}");
+        }
+    }
+
     /// solidcraft#39492: the foot of a wall that leans over the floor by 112.714 degrees, rounded by
     /// 5.346 over a hole of radius 0.932 square through the wall, 2.179 up it. The wall is carried on
     /// for it, after the floor filled the hole behind the wall; what that first blend had over the

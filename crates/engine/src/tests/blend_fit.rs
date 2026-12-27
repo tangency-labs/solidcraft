@@ -569,9 +569,10 @@ fn edge_contact_round_between_curved_ends() {
 /// #42380: a boss exactly as wide as the flat between a plate's two rounded or chamfered long edges
 /// parts that flat into two pieces that meet only at the two points it touches. A round at its foot
 /// rolls over the edges beside the flat there. Finished on the flat alone it was 4 to 13 % off with
-/// nothing said: it is refused, or has the volume a ball rolled round the foot leaves. By hand: the
-/// space under that ball, by quadrature round the boss (`right`, mm³, for the radii 1, 2 and 4). A
-/// boss a hundredth of a mm narrower touches neither edge, and its round of 2 builds.
+/// nothing said. Between two rounds the foot is rounded on each side of the boss and the two are
+/// joined; between two chamfers it is refused. By hand: the space under a ball rolled round the
+/// foot, by quadrature round the boss (`right`, mm³, for the radii 1, 2 and 4). A boss a hundredth
+/// of a mm narrower touches neither edge, and its round of 2 builds.
 #[test]
 fn a_round_at_the_foot_of_a_boss_as_wide_as_the_flat_is_right_or_refused() {
     let foot = |command: &str, size: &str, r: f64, radius: f64| {
@@ -583,15 +584,69 @@ fn a_round_at_the_foot_of_a_boss_as_wide_as_the_flat_is_right_or_refused() {
         let made = s.execute("solid.fillet", &json!({"body": "A", "edges": [[30, 40.0 + radius, 20]], "radius": r}));
         made.map(|_| volume(&mut s) - before).map_err(|e| e.to_string())
     };
-    for (command, size, right) in [("solid.fillet", "radius", [33.16, 129.43, 493.6]), ("solid.chamfer", "distance", [30.33, 116.47, 441.3])] {
-        for (r, right) in [1.0, 2.0, 4.0].into_iter().zip(right) {
-            if let Ok(added) = foot(command, size, r, 25.0) {
-                assert!(rel(added, right) < 1e-3, "{command}, round {r}: {added} for {right}");
-            }
-        }
+    for (r, right) in [(1.0, 33.171), (2.0, 129.4552), (4.0, 493.699)] {
+        let added = foot("solid.fillet", "radius", r, 25.0).unwrap();
+        assert!(rel(added, right) < 1e-5, "round {r}: {added} for {right}");
+        let refused = foot("solid.chamfer", "distance", r, 25.0);
+        assert!(refused.is_err(), "beside chamfers, round {r}: {refused:?}");
     }
     let narrower = foot("solid.fillet", "radius", 2.0, 24.99).unwrap();
-    assert!(rel(narrower, 129.43) < 5e-3, "{narrower}");
+    assert!(rel(narrower, 129.4552) < 5e-3, "{narrower}");
+}
+
+/// #42380: the rounds on the two sides of a boss as wide as its flat have names of their own, and
+/// every face the part had keeps its name. A later feature on the round of one side stays on that
+/// side when the boss's height changes: an offset by 0.5 of each round, the front one's middle
+/// towards y = 0 and the back one's towards y = 80, each the same before and after. A round too
+/// large for the boss's height is refused and leaves the part as it was.
+#[test]
+fn each_side_of_a_foot_as_wide_as_the_flat_keeps_its_faces_when_the_boss_changes() {
+    let names = |s: &mut Session| -> Vec<String> {
+        let faces = run(s, "model.faces", json!({"body": "A"}));
+        faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect()
+    };
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 80, "height": 20, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.fillet", json!({"body": "A", "edges": [[60, 40, 20], [0, 40, 20]], "radius": 5}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 40, 20], "radius": 25, "height": 15, "operation": "join", "targets": ["A"], "name": "Boss"}));
+    let (before, plain) = (names(&mut s), volume(&mut s));
+    let refused = s.execute("solid.fillet", &json!({"body": "A", "edges": [[30, 65, 20]], "radius": 40}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!((names(&mut s), volume(&mut s)), (before.clone(), plain), "after the refusal");
+
+    run(&mut s, "solid.fillet", json!({"body": "A", "edges": [[30, 65, 20]], "radius": 2, "name": "Foot"}));
+    let rounded = names(&mut s);
+    for name in &before {
+        assert!(rounded.contains(name), "{name} in {rounded:?}");
+    }
+    let distinct: std::collections::BTreeSet<&String> = rounded.iter().collect();
+    assert_eq!(distinct.len(), rounded.len(), "{rounded:?}");
+
+    let low = 2.0 - 2f64.sqrt();
+    let out = 25.0 + low;
+    for (name, y) in [("Front", 40.0 - out), ("Back", 40.0 + out)] {
+        run(&mut s, "surface.offset", json!({"faces": [[30, y, 20.0 + low]], "distance": 0.5, "body_name": name, "name": name}));
+    }
+    let places = |s: &Session| {
+        ["Front", "Back"].map(|n| {
+            let state = s.model.state();
+            let b = state.body(n).unwrap().body.exact_bounds().unwrap();
+            [b.min.y, b.max.y, b.min.z, b.max.z]
+        })
+    };
+    let first = places(&s);
+    assert!(first[0][1] < 40.0 && first[1][0] > 40.0, "{first:?}");
+    run(&mut s, "timeline.edit", json!({"feature": "Boss", "set": {"height": 25}}));
+    for name in ["Foot", "Front", "Back"] {
+        assert_eq!(feature_error(&s, name), None, "{name}");
+    }
+    assert_eq!(names(&mut s), rounded, "names after the boss's height changed");
+    for (was, is) in first.as_flattened().iter().zip(places(&s).as_flattened()) {
+        assert!((was - is).abs() < 1e-6, "{first:?} then {:?}", places(&s));
+    }
+    let grown = plain + 129.4552 + 625.0 * PI * 10.0;
+    let got = solidcraft_kernel::measure(&s.model.state().body("A").unwrap().body).unwrap().volume;
+    assert!(rel(got, grown) < 1e-6, "{got} for {grown}");
 }
 
 /// the round is cut by an opening in the floor, as the ordinary round is, not added over
