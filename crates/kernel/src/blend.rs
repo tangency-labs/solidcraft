@@ -2619,7 +2619,7 @@ fn directions_by_up(body: &Body, edges: &[Vec3], flip: bool, normals: bool) -> O
 /// edge ran up, as solidcore's upright edges do, so the same shape gives the same chamfer however
 /// it was made. A level edge keeps the way it runs.
 fn runs_down(brep: &scx_brep::Brep, e: EdgeId) -> bool {
-    brep.edge(e).is_some_and(|e| e.start().point().z - e.end().point().z > solidcraft_geom::LINEAR_TOL)
+    brep.edge(e).is_some_and(|e| e.start().point().z > e.end().point().z + solidcraft_geom::LINEAR_TOL)
 }
 
 /// The outward unit normal of `face`, one of the two faces of the edge `e`, at the middle of the
