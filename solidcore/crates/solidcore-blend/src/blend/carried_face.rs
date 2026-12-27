@@ -1531,8 +1531,8 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
 
 /// Whether something stands in `bore`, or covers it in part, where it comes out of the other flat face
 /// beside the edge, read `just` in front of that face. A blend open all along the bore would be open
-/// over that too. (A bore that ends higher, in a boss on that face, is closed there from side to
-/// side: nothing of the blend is left out.)
+/// over that too. What covers the bore there from side to side leaves no outline within it and is not
+/// told: the blend then stays open over that as well.
 ///
 /// # Errors
 /// A cancellation. Where the body can't be read there, the bore counts as covered: that keeps it shut,
