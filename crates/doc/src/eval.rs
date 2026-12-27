@@ -43501,7 +43501,10 @@ fn eval_feature_kind(
                 });
                 let body = was.map_or(body, |was| &was.body);
                 let imported = kernel::rigor::with_fast_blend_faces(body.clone().with_import_certificate(&digest, f.id)?);
-                let b = crate::lineage::linked_tool_from(imported, f.id, carried, source);
+                let b = match b.face_numbers.as_ref().filter(|_| was.is_none()) {
+                    Some(numbers) => crate::lineage::imported_tool(imported, f.id, carried, source, numbers),
+                    None => crate::lineage::linked_tool_from(imported, f.id, carried, source),
+                };
                 for record in f.link_threads.get(k).into_iter().flatten() {
                     if !record.axis_point.is_finite()
                         || !record.start.is_finite()

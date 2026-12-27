@@ -2061,6 +2061,18 @@ pub fn carried_face_names(part: &ModelState, imported: &[solidcraft_kernel::Impo
         let names = face_names(b);
         hits.into_iter().map(|h| h.and_then(|i| names.get(i).cloned()).unwrap_or_default()).collect()
     };
+    // By the number the import names each face by.
+    let carry = |read: &solidcraft_kernel::ImportedBody| -> Vec<String> {
+        let names = carry(read);
+        let Some(numbers) = read.face_numbers.as_ref().filter(|n| n.len() == names.len()) else { return names };
+        let mut listed = vec![String::new(); names.len()];
+        for (name, &number) in names.into_iter().zip(numbers) {
+            if let Some(slot) = listed.get_mut(number) {
+                *slot = name;
+            }
+        }
+        listed
+    };
     if imported.len() <= 1 {
         return imported.iter().map(carry).collect();
     }

@@ -46,6 +46,7 @@ mod ahead;
 mod extend;
 mod exterior_voids;
 mod frames;
+mod hollows;
 mod reseam;
 pub(crate) mod seams;
 mod slivers;
@@ -263,6 +264,11 @@ pub struct Solid {
     /// order rather than prove it again; whether each void lies inside the outer shell is still
     /// the modelling check's to say.
     pub enclosing_shell_first: bool,
+    /// Where each record face's shell stands among the body's shells as the file lists them, where
+    /// the record has them in another order: a hollow of a surface model comes after every solid's
+    /// outer shell. Within a shell the faces are in the file's order. Empty where the record has
+    /// the shells as the file does.
+    pub shell_as_listed: Vec<u32>,
 }
 
 /// What a body's shells make ([`Assembly::finish`]).
@@ -2188,8 +2194,51 @@ impl<'t> Assembly<'t> {
                 vertex.tolerance = vertex.tolerance.max(loose);
             }
         }
+        // A surface model's closed shells are each read as a solid; one that is a hollow of
+        // another is made one now that the record is whole. The rest is as it was if the record
+        // with the hollow in it does not hold.
+        let mut shell_as_listed = Vec::new();
+        if kind == Kind::Model
+            && let Some(part) = hollows::with_hollows(&brep)?
+            && solidcore_ops::record_check::validate_file(&part.brep, self.source_bytes).is_ok()
+        {
+            let faces: Option<Vec<_>> = part.faces.iter().map(|&f| face_origin.get(f as usize).copied()).collect();
+            let edges: Option<Vec<_>> = match edge_origin.is_empty() {
+                true => Some(Vec::new()),
+                false => part.edges.iter().map(|&e| edge_origin.get(e as usize).copied()).collect(),
+            };
+            if let (Some(faces), Some(edges)) = (faces, edges) {
+                if !part.faces.is_sorted() {
+                    let mut listed = vec![0; brep.faces.len()];
+                    for (s, shell) in brep.shells.iter().enumerate() {
+                        let Shell::Faces { faces, .. } = shell else { continue };
+                        for side in faces {
+                            if let Some(slot) = listed.get_mut(side.face as usize) {
+                                *slot = index(s)?;
+                            }
+                        }
+                    }
+                    shell_as_listed = part.faces.iter().filter_map(|&f| listed.get(f as usize).copied()).collect();
+                }
+                let turned: HashSet<u32> = turned_faces.iter().copied().collect();
+                turned_faces = part.faces.iter().enumerate().filter(|(_, f)| turned.contains(f)).map(|(i, _)| index(i)).collect::<R<Vec<_>>>()?;
+                (brep, face_origin, edge_origin) = (part.brep, faces, edges);
+            }
+        }
         let enclosing_shell_first = kind == Kind::Voids && sides_known && brep.shells.len() > 1;
-        Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
+        Ok(Solid {
+            item,
+            name,
+            product: None,
+            brep,
+            face_origin,
+            edge_origin,
+            sheet,
+            notes,
+            turned: turned_faces,
+            enclosing_shell_first,
+            shell_as_listed,
+        })
     }
 
     /// Leaves out the voids of a solid with voids that enclose no volume: a shell after the first
