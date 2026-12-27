@@ -15,6 +15,7 @@ use std::sync::Arc;
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser_transform;
 mod cage;
+mod cage_check;
 mod combine_preview;
 mod context;
 mod controls;
@@ -135,6 +136,7 @@ struct RepairEntry {
 pub struct State {
     repair_offer: Option<(u64, String)>,
     repair_entry: Option<RepairEntry>,
+    cage_check: cage_check::State,
     combination: combine_preview::State,
     show_combination: bool,
     context: context::State,
@@ -202,6 +204,7 @@ impl Default for State {
         Self {
             repair_offer: None,
             repair_entry: None,
+            cage_check: Default::default(),
             combination: Default::default(),
             show_combination: true,
             context: Default::default(),
@@ -1924,7 +1927,7 @@ mod tests {
     #[test]
     fn forms_viewport_axis_click_switches_to_top() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.home.open = false;
         h.frames(3);
         assert!(!h.app.shell.cards.is_empty());

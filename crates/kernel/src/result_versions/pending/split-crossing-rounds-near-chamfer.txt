@@ -1,1 +1,0 @@
-split: vertex gluing and delete_edge preserve multi-edge face surfaces and shared UV domains (#37090)
