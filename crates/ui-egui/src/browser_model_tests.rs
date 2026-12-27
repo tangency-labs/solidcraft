@@ -233,7 +233,7 @@ fn a_pick_in_the_viewport_leaves_the_rows_when_the_option_is_off() {
     let face = Sel::Face { body: second.clone(), index: 0, point: cad_values::Vec3::new(55.0, 5.0, 10.0) };
     for pick in [face, Sel::Occurrence { path: vec![copy] }] {
         crate::viewport::select(&mut h.app, Some(pick.clone()), false, false);
-        assert_eq!(h.app.session.selection, [pick.clone()], "picked all the same");
+        assert_eq!(h.app.session.selection, std::slice::from_ref(&pick), "picked all the same");
         assert!(h.app.tree.reveal.is_none() && h.app.tree.reveal_occurrence.is_none(), "nothing to scroll to: {pick:?}");
         h.frames(3);
         assert_eq!(drawn(&h), rows, "the rows stay as they were: {pick:?}");
