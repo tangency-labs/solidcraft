@@ -163,6 +163,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::geom::solution_array::{SolutionArray, SolutionObject};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -3944,24 +3945,11 @@ impl FilletBrep {
                         SolutionRequested::All,
                         &opts,
                     )?;
-                    let n = sols.len();
-                    let first = sols
-                        .get(0)
-                        .ok_or_else(|| defect(OP_TRIM, RAIL_END_NO_SOLUTION))?;
-                    param2 = first.start.parameters[0];
-                    if n > 1 {
-                        let mut best = first.start.solution_value;
-                        for s in sols.as_slice().iter().skip(1) {
-                            // Check only those beyond dParam1
-                            if s.start.parameters[0] > param1 && s.start.solution_value <= best {
-                                param2 = s.start.parameters[0];
-                                best = s.start.solution_value;
-                            }
-                        }
-                    }
-                    if let Some([_, end]) = one_pass {
-                        param2 = end;
-                    }
+                    param2 = match one_pass {
+                        Some([_, end]) => end,
+                        None => rail_end_beyond(&sols, param1)
+                            .ok_or_else(|| defect(OP_TRIM, RAIL_END_NO_SOLUTION))?,
+                    };
 
                     // fork 7d79866: no end span shorter than the zone tolerance
                     let mut from_start = Extent1d::default();
@@ -4606,9 +4594,29 @@ fn solver_edge_middle(k: &Kernel, solver: &FilletSolver, target: &Brep) -> Resul
     Ok(Some(curve.evaluate_point(k, ivl.evaluate(0.5))?))
 }
 
+/// `TrimRailCurves`' choice among the end vertex's solutions `sols` on a rail whose start is at
+/// `start`: the first, or the nearest of the later ones beyond `start` that is no farther than
+/// it. `None` where there is no solution.
+fn rail_end_beyond<O>(sols: &SolutionArray<O>, start: f64) -> Option<f64>
+where
+    O: SolutionObject,
+{
+    let (first, later) = sols.as_slice().split_first()?;
+    let mut end = first.start.parameters[0];
+    let mut best = first.start.solution_value;
+    for s in later {
+        // Check only those beyond dParam1
+        if s.start.parameters[0] > start && s.start.solution_value <= best {
+            end = s.start.parameters[0];
+            best = s.start.solution_value;
+        }
+    }
+    Some(end)
+}
+
 /// Not upstream (solidcraft#41697): the parameters on `rail` of its two ends (`ends`, start then
-/// end), where the start found by its point alone (`start`) lies past every place the rail
-/// passes the end, or the end's nearest place lies before it.
+/// end), where the end found by its point alone ([`rail_end_beyond`]) lies before the start found
+/// so (`start`).
 ///
 /// A rail is built on past both ends of its edge, and along the edge of a face that closes on
 /// itself it runs round again. Where the face closes in a sharp corner the round ends at that
@@ -4634,9 +4642,8 @@ fn rail_ends_on_one_pass(
     app_tol: f64,
 ) -> Result<Option<[f64; 2]>> {
     let opts = rail_solve_options(rail);
-    // the places the rail passes `p`, nearest first as solved
-    let places = |p: Point3| -> Result<Vec<f64>> {
-        let solved = rail.global_point_solve(
+    let solve = |p: Point3| {
+        rail.global_point_solve(
             k,
             ivl,
             SolverOperation::Minimize,
@@ -4644,7 +4651,10 @@ fn rail_ends_on_one_pass(
             app_tol,
             SolutionRequested::All,
             &opts,
-        )?;
+        )
+    };
+    // the places of `solved` where the rail passes `p`
+    let places = |solved: &SolutionArray<_>, p: Point3| -> Result<Vec<f64>> {
         let mut at = Vec::new();
         for s in solved.as_slice() {
             let t = s.start.parameters[0];
@@ -4655,11 +4665,13 @@ fn rail_ends_on_one_pass(
         Ok(at)
     };
     let [start_pnt, end_pnt] = ends;
-    let to = places(end_pnt)?;
-    if to.iter().all(|&t| t > start) {
+    let ends_found = solve(end_pnt)?;
+    // (written to go on only for an end before the start: a NaN keeps the ends as found)
+    if !rail_end_beyond(&ends_found, start).is_some_and(|end| end < start) {
         return Ok(None);
     }
-    let from = places(start_pnt)?;
+    let to = places(&ends_found, end_pnt)?;
+    let from = places(&solve(start_pnt)?, start_pnt)?;
     if from.len() < 2 && to.len() < 2 {
         return Ok(None);
     }
