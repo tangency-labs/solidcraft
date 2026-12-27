@@ -293,6 +293,18 @@ fn a_curve_drawn_over_the_other_arm_of_a_u_is_refused() {
     }
 }
 
+/// Both arms of a U picked at once: the line y = 50 is past the left one's edge and 10 short of the right one's.
+/// The right arm would have to be cut back from 60 to 50, no part of it past its edge: refused, whether the line is
+/// drawn over both arms or over the left one alone.
+#[test]
+fn a_curve_past_one_picked_edge_and_short_of_another_is_refused() {
+    let picks = [at(10.0, 40.0, 0.0), at(50.0, 60.0, 0.0)];
+    for to in [60.0, 20.0] {
+        let refused = up_to(&a_u(), &picks, &[line(at(0.0, 50.0, 0.0), at(to, 50.0, 0.0))], ExtendMode::Natural).map(|(b, n)| (area(&b), n));
+        assert!(matches!(&refused, Err(KernelError::Invalid(_))), "to {to}: {refused:?}");
+    }
+}
+
 /// Bad input is refused with its reason: no curve, pieces that don't join, a point that is not finite, and
 /// an Angle extension. Two ends a ten-thousandth of a mm apart are no joint, and the gap is given.
 #[test]
@@ -353,6 +365,60 @@ fn a_tube_open_along_one_side_goes_up_to_curves_on_it() {
     let want = 10.0 * 1.5 * PI * 26.0;
     assert!(rel(area(&up), want) < 1e-3, "{} vs {want}", area(&up)); // (measured on meshes)
     assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// A cylinder of 270° keeps all it was: up to the upright line 10° or 60° past its end, and from its start
+/// back to -10°, it is one strip of four edges of 10 · 280° · 20 = 977.384 or 10 · 330° · 20 = 1151.917, its
+/// other edge where it was. Tangent it runs flat from (0, -10), so up to the line x = 5 it gains 5 · 20: the
+/// plane of that line's sweep meets the cylinder as it was too, at 60°. 10 · 270° · 20 + 100 = 1042.478.
+#[test]
+fn a_cylinder_of_270_degrees_keeps_its_other_edge() {
+    let c = cylinder(1.5 * PI);
+    let round = |deg: f64, z: f64| at(10.0 * deg.to_radians().det_cos(), 10.0 * deg.to_radians().det_sin(), z);
+    let upright = |x: f64, y: f64| line(at(x, y, -1.0), at(x, y, 21.0));
+    let on_it = |deg: f64| upright(round(deg, 0.0).x, round(deg, 0.0).y);
+    let (whole, natural) = (200.0 * 1.5 * PI, ExtendMode::Natural);
+    for (what, from, other, curve, mode, gain) in [
+        ("270 + 10", 270.0, 0.0, on_it(280.0), natural, 200.0 * 10f64.to_radians()),
+        ("270 + 60", 270.0, 0.0, on_it(330.0), natural, 200.0 * 60f64.to_radians()),
+        ("back to -10", 0.0, 270.0, on_it(-10.0), natural, 200.0 * 10f64.to_radians()),
+        ("flat", 270.0, 0.0, upright(5.0, -10.0), ExtendMode::Tangent, 100.0),
+    ] {
+        let (out, notes) = up_to(&c, &[round(from, 10.0)], &[curve], mode).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(rel(area(&out), whole + gain) < 1e-3, "{what}: {} vs {}", area(&out), whole + gain); // (measured on meshes)
+        assert!(notes.is_empty(), "{what}: {notes:?}");
+        for z in [0.0, 10.0, 20.0] {
+            assert!(!out.faces_within(round(other, z), 1e-6).unwrap().is_empty(), "{what}: its other edge at {z}");
+        }
+        if mode == natural {
+            assert_eq!((out.face_count(), out.edge_count()), (1, 4), "{what}");
+        }
+    }
+}
+
+/// A closed tube, 20 high, up to the slanted ellipse z = 26 + 0.3 x round it: 6 higher in the mean, 20 π · 26, up
+/// to 29 at x = 10 and 23 at x = -10. Up to the circle round it at half its height, which would cut it, it is refused.
+#[test]
+fn a_closed_tube_goes_up_to_a_slanted_curve_round_it() {
+    let tube = cylinder(TAU);
+    // The ellipse as four conics: a quarter's control point is the sum of its ends' offsets from the centre.
+    let p = |x: f64, y: f64, w: f64| HPoint { x: x * w, y: y * w, z: (26.0 + 0.3 * x) * w, w };
+    let quarters = [(10.0, 0.0), (0.0, 10.0), (-10.0, 0.0), (0.0, -10.0), (10.0, 0.0)];
+    let ellipse: Vec<PathSeg> = quarters
+        .iter()
+        .zip(quarters.iter().skip(1))
+        .map(|((ax, ay), (bx, by))| [p(*ax, *ay, 1.0), p(ax + bx, ay + by, 0.5f64.sqrt()), p(*bx, *by, 1.0)])
+        .map(|c| PathSeg::Bezier(crate::point_path::SpaceBezier::new(&c).unwrap()))
+        .collect();
+    let (out, notes) = up_to(&tube, &[at(0.0, 10.0, 20.0)], &[ellipse], ExtendMode::Natural).unwrap();
+    assert!(rel(area(&out), 520.0 * PI) < 1e-3, "{}", area(&out)); // (measured on meshes)
+    assert!(notes.is_empty(), "{notes:?}");
+    for q in [at(10.0, 0.0, 0.0), at(-10.0, 0.0, 0.0), at(10.0, 0.0, 29.0), at(-10.0, 0.0, 23.0)] {
+        assert!(!out.faces_within(q, 1e-5).unwrap().is_empty(), "{q:?}");
+    }
+    let half = vec![arc(at(10.0, 0.0, 10.0), at(0.0, 0.0, 10.0), PI), arc(at(-10.0, 0.0, 10.0), at(0.0, 0.0, 10.0), PI)];
+    let refused = up_to(&tube, &[at(0.0, 10.0, 20.0)], &[half], ExtendMode::Natural).map(|(b, n)| (area(&b), n));
+    assert!(matches!(&refused, Err(KernelError::Invalid(m)) if m.contains("crosses the sheet itself")), "{refused:?}");
 }
 
 /// The strip from 120° to 270° up to the line at 300°: its own edge at 120° lies in the plane of the line's sweep,
