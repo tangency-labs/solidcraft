@@ -1010,3 +1010,70 @@ fn faces_0_74_0_moved_on_a_thicken_still_move() {
         assert!(rel(now, between(0.0, 3.0, 30.0)) < 1e-6, "{now}");
     });
 }
+
+/// The area of each sheet and the area and volume of each solid of the design, by name.
+fn sizes(s: &mut Session) -> Vec<(String, f64, Option<f64>)> {
+    let m = run(s, "inspect.measure", json!({}));
+    let of = |b: &Value| (b["name"].as_str().unwrap().to_owned(), b["area_mm2"].as_f64().unwrap(), b["volume_mm3"].as_f64());
+    m["bodies"].as_array().unwrap().iter().map(of).collect()
+}
+
+/// `offset-thicken-shell-0.75.0.sc`, saved by the SolidCraft 0.75.0 release (`solidcraft-cli run
+/// --save`): a spline loft ("Skin") with its Surface Offset by 2 ("Off"), then trimmed round by a
+/// tube, offset by 1.5 ("Round Off") and thickened by 1 ("Plate"); another such loft thickened by 2
+/// and shelled 0.2 thick ("Block"); an arch wall thickened by 2, its far face moved out 0.5 by
+/// Offset Face ("Moved").
+///
+/// Every command that makes an offset gives the saved areas and volumes again to 1e-9: rebuilt on
+/// open, recomputed, built from the design alone, and with the first offset's distance changed and
+/// changed back, by Undo and by hand.
+#[test]
+fn offsets_0_75_0_saved_are_built_again_to_the_last_digits() {
+    following_designs(|| {
+        let mut s = opened("offset-thicken-shell-0.75.0.sc");
+        sampled(&s);
+        // as 0.75.0 measures them
+        let saved = [
+            ("Skin", 274.640169947146, None),
+            ("Off", 1022.9332871641659, None),
+            ("Rod", 2261.946710584651, None),
+            ("Round Off", 278.69086155052713, None),
+            ("Plate", 613.5196848191449, Some(276.279227835856)),
+            ("Thin Skin", 1032.6375973221147, None),
+            ("Block", 4477.234569156263, Some(446.42798816311404)),
+            ("Arch Wall", 467.87120086621223, None),
+            ("Moved", 1004.0169642148536, Some(985.4041637591891)),
+        ];
+        let stand = |s: &mut Session, when: &str| {
+            builds(s);
+            let now = sizes(s);
+            assert_eq!(now.len(), saved.len(), "{when}: {now:?}");
+            for ((name, area, volume), (body, was, held)) in now.iter().zip(saved) {
+                assert_eq!(name, body, "{when}");
+                assert!(rel(*area, was) <= 1e-9, "{when}: {body}'s area is {area}, saved {was}");
+                assert_eq!(volume.is_some(), held.is_some(), "{when}: {body}");
+                if let (Some(v), Some(held)) = (volume, held) {
+                    assert!(rel(*v, held) <= 1e-9, "{when}: {body}'s volume is {v}, saved {held}");
+                }
+            }
+        };
+        stand(&mut s, "opened");
+        rebuilt_the_same(&mut s);
+        run(&mut s, "timeline.compute_all", json!({}));
+        stand(&mut s, "recomputed");
+        let mut fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        stand(&mut fresh, "from the design alone");
+        let distance = |s: &mut Session, to: &str| {
+            run(s, "parameters.change", json!({"name": "d1", "expression": to}));
+        };
+        distance(&mut s, "2.25");
+        builds(&s);
+        let further = area(&mut s, "Off");
+        assert!(rel(further, 1022.9332871641659) > 1e-3, "{further}");
+        run(&mut s, "edit.undo", json!({}));
+        stand(&mut s, "undone");
+        distance(&mut s, "2.25");
+        distance(&mut s, "2");
+        stand(&mut s, "changed back");
+    });
+}

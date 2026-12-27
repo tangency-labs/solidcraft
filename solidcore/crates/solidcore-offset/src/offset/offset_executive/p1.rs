@@ -1971,10 +1971,10 @@ impl OffsetExecutive {
                 // dense fits with spans of 1e-7 whose turns the body check refuses as cusps
                 // (solidcore#3551, T-5010 and T-5017's thinner walls). That holds for any trim, not
                 // only an iso line: the net and the offset share their parameters, so a trim's
-                // `(u, v)` names the same place on both, within the net's bound. Every use's trim
-                // is carried, a use that runs against its edge as one that runs with it: the
-                // former's trim is held by its mate ([`held_uv_trims`]; solidcraft#32919).
-                let kept = held_uv_trims(brep, f)?;
+                // `(u, v)` names the same place on both, within the net's bound. A sheet offset's
+                // face carries every use's trim; the shell's, the thicken's and a moved face carry
+                // those they always did ([`held_uv_trims`]; solidcraft#32919).
+                let kept = held_uv_trims(brep, f, uncertifiable)?;
                 // swap the approx surface for the exact offset surface
                 crate::topology::brep::p2::replace_surface(
                     kernel,
@@ -6777,13 +6777,30 @@ fn without_sliver_ends(
 /// The UV trims of the uses of face `f`'s loops, each with the use whose slot holds it. A mated
 /// pair keeps its trim on its [`OrientType::Same`] member (`SetUVTrimCurve`), so a use that runs
 /// against its edge has its trim on its mate, on the face's other face use ([`eu::uv_trim_curve`]
-/// reads either). Reading only the use's own slot (as before solidcraft#32919) left those uses
-/// with nothing to carry, and the swap dropped the edges' curves onto the net again for them: a
-/// dense fit off the iso line by 1.5e-7 on a certified net, after which an offset of the offset
-/// put a corner 15 mm off its loop.
-fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
+/// reads either).
+///
+/// Under [`Uncertifiable::KeepImplicit`] (a sheet offset that keeps its definitions,
+/// solidcraft#32919) every use's trim is given, a reversed one's from its mate. Without it the
+/// swap drops the edge's curve onto the net again for that use: a dense fit off the iso line by
+/// 1.5e-7 on a certified net, after which an offset of the offset put a corner 15 mm off its loop.
+///
+/// Under [`Uncertifiable::Refuse`] (the shell's, the thicken's and a local operation's faces) only
+/// a use's own slot is read, as in every release: the trims the swap makes for the others are part
+/// of the results saved designs hold. Carried, they moved the area of a plate of 17.0888488 mm²
+/// saved by 0.69.0 by 5.2e-7 mm² on opening.
+fn held_uv_trims(
+    brep: &Brep,
+    f: FaceId,
+    uncertifiable: Uncertifiable,
+) -> Result<Vec<(EdgeuseId, Curve)>> {
     let mut held: Vec<(EdgeuseId, Curve)> = Vec::new();
     for u in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
+        if uncertifiable == Uncertifiable::Refuse {
+            if let Some(c) = brep.edgeuse(u)?.uv_trim_curve.as_ref() {
+                held.push((u, c.clone()));
+            }
+            continue;
+        }
         if let (Some(c), Some(slot)) = eu::uv_trim_curve(brep, u)? {
             if held.iter().all(|&(s, _)| s != slot) {
                 held.push((slot, c.clone()));
@@ -8422,11 +8439,13 @@ mod tests {
         assert!(!has_interior_c0_knot(&kernel, &plane(0.0)).unwrap());
     }
 
-    /// #32919: the trims the swap carries are every use's, a use that runs against its edge as
-    /// one that runs with it. A mated pair holds its trim on its `Same` member, which for the
-    /// former is its mate, on the face's other face use: the use's own slot shows nothing.
+    /// #32919: the trims a sheet offset's swap carries are every use's, a use that runs against its
+    /// edge as one that runs with it. A mated pair holds its trim on its `Same` member, which for
+    /// the former is its mate, on the face's other face use: the use's own slot shows nothing. The
+    /// shell's and the thicken's swap (`Refuse`) carries the trims in the uses' own slots and no
+    /// other, as every release did, so what a saved design holds is built again.
     #[test]
-    fn held_uv_trims_has_every_uses_trim_a_reversed_ones_on_its_mate() {
+    fn held_uv_trims_has_every_uses_trim_for_a_sheet_offset_and_the_own_ones_for_the_others() {
         let mut kernel = Kernel::default();
         let mut brep = crate::primitive::api_primitives::create_box(
             &mut kernel,
@@ -8441,8 +8460,10 @@ mod tests {
             crate::topology::face::p3::create_uv_trim_curves(&kernel, &mut brep, f, true, None)
                 .unwrap();
             let uses = crate::topology::face::p4::upward_edgeuses(&brep, f, false, None).unwrap();
-            let held = held_uv_trims(&brep, f).unwrap();
+            let held = held_uv_trims(&brep, f, Uncertifiable::KeepImplicit).unwrap();
+            let own = held_uv_trims(&brep, f, Uncertifiable::Refuse).unwrap();
             assert_eq!(held.len(), uses.len(), "{f:?}: one trim per use");
+            let mut its_own = 0;
             for u in uses {
                 let (trim, slot) = eu::uv_trim_curve(&brep, u).unwrap();
                 let slot = slot.unwrap();
@@ -8451,10 +8472,13 @@ mod tests {
                     held.iter().any(|(s, _)| *s == slot),
                     "{f:?}: {u:?}'s trim is held"
                 );
+                assert_eq!(own.iter().any(|(s, _)| *s == u), slot == u, "{f:?}: {u:?}");
                 if slot != u {
                     on_mates += 1;
                 }
+                its_own += usize::from(slot == u);
             }
+            assert_eq!(own.len(), its_own, "{f:?}: no trim of a mate's");
         }
         // each edge's two faces run it opposite ways, so some uses run against their edges
         assert!(on_mates > 0, "no use's trim is on its mate");
