@@ -13,6 +13,8 @@ use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_doc::Mat;
 use solidcraft_doc::drawing::thread_lines::ThreadStroke;
 use solidcraft_geom::drawing_view::ViewFrame;
+use solidcraft_geom::paper::cubic_pieces::cubic_pieces;
+use solidcraft_geom::paper::grid::CURVE_ERROR_MM;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::{Dashes, Grid, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, MAX_SIDE_MM, ObjectKind};
 use solidcraft_geom::prelude::*;
@@ -38,6 +40,9 @@ pub const MIN_MODEL_CHORD_MM: f64 = 0.0001;
 /// Largest coordinate and radius a view-local paper arc may have so it still passes
 /// [`solidcraft_geom::paper::check_path`] once placed anywhere on a sheet (`±MAX_SIDE_MM`).
 const MAX_VIEW_ARC_MM: f64 = MAX_COORDINATE_MM - MAX_SIDE_MM;
+/// The records past which a view's circles seen at an angle go on its sheet as curves instead of
+/// chords ([`sheet_lines`], #38735): a quarter of what the sheet holds, so four views fit on it.
+const CURVES_PAST_RECORDS: usize = MAX_RECORDS / 4;
 
 /// Whether `seg` is a circular arc whose centre and radius fit inside the paper scene's coordinate
 /// bound at every valid sheet placement (non-arc segments always return true). An arc past this
@@ -45,6 +50,12 @@ const MAX_VIEW_ARC_MM: f64 = MAX_COORDINATE_MM - MAX_SIDE_MM;
 /// detail view) is drawn as chords instead (#34580).
 pub(crate) fn paper_arc_fits(seg: &Seg2) -> bool {
     !matches!(seg, Seg2::Arc { .. }) || seg.check(MAX_VIEW_ARC_MM).is_ok()
+}
+
+/// Whether the sheet takes the conic `seg` as it is, wherever its view stands: its points fit inside
+/// the paper scene's coordinate bound, and it becomes few enough cubics when the sheet is written.
+pub(super) fn paper_conic_fits(seg: &Seg2) -> bool {
+    seg.check(MAX_VIEW_ARC_MM).is_ok() && cubic_pieces(seg, CURVE_ERROR_MM).is_ok()
 }
 
 /// Deepest halving when flattening an oversized paper arc into chords (4096 chords max).
@@ -95,6 +106,9 @@ pub struct Piece {
     pub visibility: Visibility,
     /// Paper millimetres, end to end.
     pub path: Vec<Seg2>,
+    /// `path` with each ellipse or other conic left as the exact curve its chords follow, when that
+    /// takes fewer segments: what [`sheet_lines`] draws of a view of many.
+    pub(crate) curves: Option<Vec<Seg2>>,
     /// How closely `path` follows the true projected curve, on paper.
     pub accuracy: CurveAccuracy,
 }
@@ -389,10 +403,13 @@ fn meshed(
                 .map(|(part, whole)| (frame.seg_to_paper(&part), whole))
                 .filter(|(seg, _)| paper_arc_fits(seg))
             {
-                Some((seg, whole)) => Piece { visibility, path: vec![seg], accuracy: if whole { CurveAccuracy::Analytic } else { sampled } },
+                Some((seg, whole)) => {
+                    Piece { visibility, path: vec![seg], curves: None, accuracy: if whole { CurveAccuracy::Analytic } else { sampled } }
+                }
                 None => Piece {
                     visibility,
                     path: points.windows(2).filter_map(|w| Some(frame.seg_to_paper(&Seg2::Line { a: *w.first()?, b: *w.get(1)? }))).collect(),
+                    curves: None,
                     accuracy: sampled,
                 },
             }
@@ -440,9 +457,27 @@ pub fn paper_group(lines: &Lines, object: u64, group: LineGroup) -> Group {
 /// parts' visible ones as thin lines, then the model's as visible lines; each with its threads after
 /// it: root lines thin, limit lines as the part's edges.
 pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<usize>>) {
+    painted_lines(lines, object, group, false)
+}
+
+/// [`paper_lines`] for a sheet, whose views share the paper scene's [`MAX_RECORDS`]. A circle seen at
+/// an angle is about 20 chords a half turn, so a perforated part's isometric view took a sheet's
+/// records by itself (#38735). A view of more than [`CURVES_PAST_RECORDS`] draws each such circle as
+/// the exact curves it is ([`Piece::curves`]); a smaller view stays as it is, byte for byte.
+pub(crate) fn sheet_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<usize>>) {
+    let drawn = paper_lines(lines, object, group);
+    if drawn.0.records() <= CURVES_PAST_RECORDS {
+        return drawn;
+    }
+    painted_lines(lines, object, group, true)
+}
+
+/// [`paper_lines`], each piece by its [`Piece::curves`] where it has them when `curves` says so.
+fn painted_lines(lines: &Lines, object: u64, group: LineGroup, curves: bool) -> (Group, Vec<Option<usize>>) {
     let drawn = |piece: &Piece, width_mm: f64| {
         let hidden = piece.visibility == Visibility::Hidden;
-        stroke(piece, width_mm, hidden.then(|| LineKind::Hidden.dashes_mm(group)).flatten().map(|d| d.to_vec()))
+        let path = piece.curves.as_ref().filter(|_| curves).unwrap_or(&piece.path);
+        stroke(path, width_mm, hidden.then(|| LineKind::Hidden.dashes_mm(group)).flatten().map(|d| d.to_vec()))
     };
     let strokes = |reference: bool, visibility: Visibility, width_mm: f64| {
         let pieces = lines.lines.iter().enumerate().filter(move |(_, line)| line.reference == reference);
@@ -484,7 +519,7 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
         let pieces = lines.threads.iter().filter(move |t| t.reference == reference).flat_map(|t| &t.pieces);
         pieces.filter(move |p| p.visibility == visibility).filter_map(move |p| {
             let width_mm = if p.stroke == ThreadStroke::Limit { width_mm } else { thin_mm.min(width_mm) };
-            Some((drawn(&Piece { visibility, path: vec![p.seg], accuracy: CurveAccuracy::Analytic }, width_mm)?, None))
+            Some((drawn(&Piece { visibility, path: vec![p.seg], curves: None, accuracy: CurveAccuracy::Analytic }, width_mm)?, None))
         })
     };
     let painted = |reference: bool, visibility: Visibility, width_mm: f64| {
@@ -548,14 +583,15 @@ pub(crate) fn centred(lengths_mm: Vec<f64>, length_mm: f64) -> Dashes {
 /// ([`chain_dashes_mm`]). No piece is hidden: an overlay draws none.
 pub fn phantom_items(lines: &Lines, group: LineGroup) -> Vec<Item> {
     let pieces = lines.lines.iter().flat_map(|line| &line.pieces).filter(|piece| piece.visibility == Visibility::Visible);
-    pieces.filter_map(|piece| stroke(piece, LineKind::Thin.width_mm(group), Some(chain_dashes_mm(2, group)))).collect()
+    pieces.filter_map(|piece| stroke(&piece.path, LineKind::Thin.width_mm(group), Some(chain_dashes_mm(2, group)))).collect()
 }
 
-/// `piece` as one stroke `width_mm` wide, dashed `dashes` from its start: closed when it ends where
-/// it starts; nothing when it has no length to draw or is too short to show ([`omit_short_stroke`]).
-fn stroke(piece: &Piece, width_mm: f64, dashes: Option<Vec<f64>>) -> Option<Item> {
-    let path: Vec<Seg2> = piece.path.iter().copied().filter_map(drawable).collect();
-    if omit_short_stroke(&piece.path, &path) {
+/// `raw`, a piece's path, as one stroke `width_mm` wide, dashed `dashes` from its start: closed when
+/// it ends where it starts; nothing when it has no length to draw or is too short to show
+/// ([`omit_short_stroke`]).
+fn stroke(raw: &[Seg2], width_mm: f64, dashes: Option<Vec<f64>>) -> Option<Item> {
+    let path: Vec<Seg2> = raw.iter().copied().filter_map(drawable).collect();
+    if omit_short_stroke(raw, &path) {
         return None;
     }
     let ends_meet = path.first().zip(path.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= EPS);
@@ -830,7 +866,7 @@ mod tests {
     }
 
     fn piece(visibility: Visibility, path: Vec<Seg2>) -> Piece {
-        Piece { visibility, path, accuracy: CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 } }
+        Piece { visibility, path, curves: None, accuracy: CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 } }
     }
 
     /// Each visible piece is one stroke of the view's kind, 0.5 mm wide; a whole circle and a run
@@ -1051,6 +1087,24 @@ mod tests {
         // thin), the model's line, the model's thread (root thin, limit as edges).
         assert_eq!(drawn, [(0.35, true), (0.35, true), (0.35, false), (0.35, false), (0.7, false), (0.35, false), (0.7, false)]);
         assert_eq!(drew, [None, None, None, None, Some(0), None, None]);
+    }
+
+    /// A view of few records draws its chords on the sheet as it does alone; past a quarter of the
+    /// sheet's records, each piece that has curves draws those, each stroke still naming its line.
+    #[test]
+    fn a_view_of_many_records_draws_its_curves_on_the_sheet() {
+        let ellipse = Seg2::Conic { a: Vec2::new(5.0, 0.0), apex: Vec2::new(5.0, 3.0), b: Vec2::new(0.0, 3.0), w: std::f64::consts::FRAC_1_SQRT_2 };
+        // Ten chords of it: 11 records a stroke, or 2 as the curve.
+        let at = |i: usize| ellipse.point_at(i as f64 / 10.0);
+        let chords: Vec<Seg2> = (0..10).map(|i| Seg2::Line { a: at(i), b: at(i + 1) }).collect();
+        let rim = Piece { curves: Some(vec![ellipse]), ..piece(Visibility::Visible, chords) };
+        let of = |n: usize| lines_of(vec![rim.clone(); n]);
+        let few = of((CURVES_PAST_RECORDS - 1) / 11);
+        assert_eq!(sheet_lines(&few, 7, LineGroup::DEFAULT), paper_lines(&few, 7, LineGroup::DEFAULT));
+        let n = CURVES_PAST_RECORDS / 11 + 1;
+        let (group, drew) = sheet_lines(&of(n), 7, LineGroup::DEFAULT);
+        assert_eq!((group.records(), drew), (1 + 2 * n, vec![Some(0); n]));
+        assert!(group.items.iter().all(|item| matches!(item, Item::Stroke { path, closed: false, .. } if *path == [ellipse])));
     }
 
     /// A view's group past the paper scene's 100,000 records is caught by the scene's own check.
