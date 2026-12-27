@@ -33,9 +33,6 @@ pub struct NarrowSide {
 /// shorter than their tolerance (`EdgeId::index`, as the check names them), `most` the largest
 /// tolerance the kernel may hold for it, mm.
 ///
-/// Where one of them is more than a 990th of the body's tolerance over, the body's is raised to that
-/// (the check's limit is 1000, `SmBrep` test #59), and every edge's and vertex's below it with it.
-///
 /// # Errors
 /// The kernel's (a dangling entity in `order`, a cancel, no fuel).
 pub fn widened(
@@ -50,12 +47,9 @@ pub fn widened(
     }
     let found = read_body("narrow_sides::widened", body, |k, b| {
         let named = |e: solidcore::topology::EdgeId| refused.contains(&e.index());
-        kernel::narrow_sides(k, b, &named, most).map(|sides| {
-            let least = kernel::least_body_tolerance(&sides);
-            Some((sides, least))
-        })
+        kernel::narrow_sides(k, b, &named, most).map(Some)
     })?;
-    let Some((found, least)) = found.filter(|(sides, _)| !sides.is_empty()) else {
+    let Some(found) = found.filter(|sides| !sides.is_empty()) else {
         return Ok(None);
     };
     let mut out = record.clone();
@@ -83,13 +77,6 @@ pub fn widened(
         });
     }
     sides.sort_by_key(|s| s.face);
-    out.tolerance = out.tolerance.max(kernel::stated(least));
-    let least = out.tolerance;
-    for t in (out.edges.iter_mut().map(|e| &mut e.tolerance))
-        .chain(out.vertices.iter_mut().map(|v| &mut v.tolerance))
-    {
-        *t = t.max(least);
-    }
     Ok(Some((out, sides)))
 }
 

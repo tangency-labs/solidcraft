@@ -34,6 +34,10 @@ const GAP_SHARE: f64 = 0.5;
 /// changes nothing.
 const GAP_FLOOR: f64 = 5e-3;
 
+/// The most an edge's tolerance may be to its body's: the check refuses 1000 times
+/// (`SmBrep` test #59), here with a hundredth of room.
+const MOST_TO_THE_BODY: f64 = 0.99 * LARGE_SMALL_SIZE_RATIO;
+
 /// A side that can become one edge once the edges at its corners hold what they need.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NarrowSide {
@@ -61,9 +65,10 @@ pub struct NarrowSide {
 /// tolerance the first holds; the ends of the other two farther apart than that. Each edge at a corner
 /// needs twice the sum of its own proved gap and how far a corner moves ([`GAP_SHARE`]), and the two
 /// long ones, which become one, the larger of theirs. A side is left out where a gap is not proved,
-/// where a tolerance would pass `most`, or where it would reach another vertex, the side's other end or
-/// the whole of an edge that is not one of its ends; so a part no larger than a few times such a
-/// tolerance has none. What the tubes reach along their length is [`stay_clear`]'s to tell.
+/// where a tolerance would pass `most` or [`MOST_TO_THE_BODY`], or where it would reach another vertex,
+/// the side's other end or the whole of an edge that is not one of its ends; so a part no larger than a
+/// few times such a tolerance has none. What the tubes reach along their length is [`stay_clear`]'s to
+/// tell.
 ///
 /// # Errors
 ///
@@ -74,6 +79,7 @@ pub fn narrow_sides(
     refused: &dyn Fn(EdgeId) -> bool,
     most: f64,
 ) -> Result<Vec<NarrowSide>> {
+    let most = most.min(MOST_TO_THE_BODY * b.tolerance());
     let mut out = Vec::new();
     let vertices = p1::vertices(b, None)?;
     for f in p1::faces(b, None)? {
@@ -93,14 +99,6 @@ pub fn narrow_sides(
         }
     }
     Ok(out)
-}
-
-/// The least tolerance of a body that holds `sides`, mm: the check refuses an edge whose tolerance is
-/// 1000 times the body's or more (`SmBrep` test #59), here with a hundredth of room.
-#[must_use]
-pub fn least_body_tolerance(sides: &[NarrowSide]) -> f64 {
-    let widest = sides.iter().fold(0.0, |t: f64, s| t.max(s.tolerance));
-    widest / (0.99 * LARGE_SMALL_SIZE_RATIO)
 }
 
 /// A tolerance the kernel holds, as a record states it: the kernel takes half of a record's.

@@ -15459,7 +15459,7 @@ fn healed_import(text: &str) -> (Vec<ImportedBody>, Vec<ImportIssue>) {
 #[test]
 fn a_part_with_a_narrow_side_off_its_top_comes_in_healed() {
     // The last side is 1.4 gaps wide (0.0113 mm, 0.008 mm): the check refuses one under two.
-    let blocks = [(3e-3, 1e-2, 1e-3), (3e-3, 1e-2, 5e-3), (8e-4, 2e-3, 5e-3), (8e-4, 1e-2, 1e-3), (3e-3, 1e-2, 1e-5), (8e-3, 8e-3, 1e-3)];
+    let blocks = [(3e-3, 1e-2, 1e-3), (3e-3, 1e-2, 5e-3), (8e-4, 2e-3, 5e-3), (8e-4, 1e-2, 1e-3), (8e-3, 8e-3, 1e-3)];
     for (leg, off, accuracy) in blocks {
         let text = block_with_a_narrow_side_off_its_top(leg, off, accuracy);
         let read = {
@@ -15480,9 +15480,8 @@ fn a_part_with_a_narrow_side_off_its_top_comes_in_healed() {
         let record = body.record();
         let widest = record.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
         assert!(widest <= 8.0 * off * (1.0 + 1e-6), "{leg} {off} {accuracy}: {widest}");
-        let least = read.tolerance.max(widest / 990.0);
-        assert!(record.tolerance <= least * (1.0 + 1e-9), "{leg} {off} {accuracy}: {} from {}", record.tolerance, read.tolerance);
-        let as_read = read.edges.iter().map(|e| e.tolerance).fold(f64::INFINITY, f64::min).max(least);
+        assert_eq!(record.tolerance, read.tolerance, "{leg} {off} {accuracy}");
+        let as_read = read.edges.iter().map(|e| e.tolerance).fold(f64::INFINITY, f64::min);
         assert!(
             record.edges.iter().filter(|e| e.tolerance > as_read * (1.0 + 1e-9)).count() <= 5,
             "{leg} {off} {accuracy}: {:?}",
@@ -15505,14 +15504,16 @@ fn a_part_healed_of_a_narrow_side_takes_a_cut() {
     }
 }
 
-/// A gap that would take more than 0.1 mm of tolerance to cover stays as it was read: the part comes in
-/// with its narrow side, and the import still says it needs repair.
+/// A gap that would take more than 0.1 mm of tolerance to cover, or over 990 times what the file states,
+/// stays as it was read: the part comes in with its narrow side, and still needs repair.
 #[test]
 fn a_part_whose_gap_is_too_wide_for_a_tolerance_still_needs_repair() {
-    let (bodies, issues) = healed_import(&block_with_a_narrow_side_off_its_top(3e-3, 3e-2, 1e-3));
-    assert!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), "{issues:?}");
-    assert!(issues.iter().all(|i| !i.detail.contains("made one edge")), "{issues:?}");
-    assert_eq!(bodies[0].body.face_count(), 7);
+    for (off, accuracy) in [(3e-2, 1e-3), (1e-2, 1e-5)] {
+        let (bodies, issues) = healed_import(&block_with_a_narrow_side_off_its_top(3e-3, off, accuracy));
+        assert!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), "{off} {accuracy}: {issues:?}");
+        assert!(issues.iter().all(|i| !i.detail.contains("made one edge")), "{off} {accuracy}: {issues:?}");
+        assert_eq!(bodies[0].body.face_count(), 7, "{off} {accuracy}");
+    }
 }
 
 /// A narrow side whose edges lie on their faces, or off them by less than half its width, passes the
