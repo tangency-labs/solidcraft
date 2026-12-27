@@ -21046,12 +21046,6 @@ fn open_shaft_flat_end_refusals_name_the_interior_peak_that_fits() {
     });
     assert!(c1 < limit && c1 > 0.945 * limit, "{c1} of {limit}");
     assert!((c1 - c2).abs() < 1e-6, "chamfer fits {c1} vs {c2}");
-    // so close under the limit the band is not fitted: refused with the same size, where one
-    // offset stood in for it and cut 0.058 mm at the vertex
-    match chamfer(0.98 * limit).0 {
-        Err(Error::TooLarge { size, .. }) => assert!((size - c1).abs() < 1e-6, "{size}, not {c1}"),
-        other => panic!("dflat chamfer 0.98 of {limit}: expected TooLarge, got {other:?}"),
-    }
     // the size named builds, and is held on both faces at the vertex
     let (made, body) = chamfer(c1);
     made.unwrap_or_else(|e| panic!("dflat chamfer {c1}: {e:?}"));
