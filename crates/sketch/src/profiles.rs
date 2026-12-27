@@ -8043,6 +8043,52 @@ mod tests {
         }
     }
 
+    /// The pieces of a spline that crosses itself (#41751): each region's pieces join end to end, their
+    /// parameters give their ends back on the curve, and the regions cover the curve once. A loop that
+    /// closes narrowly is two segments of its region (`halved_where_narrow`) and still one piece.
+    #[test]
+    fn profile_pieces_cover_a_spline_that_crosses_itself_once() {
+        let k = 40.0 / 2.5_f64.to_radians().det_tan();
+        let narrow = {
+            let (end, edge) = (40.0 * (1.331 - 1.1), k * (0.25 - 1.21));
+            let (inner, top) = (end - 2.2 / 3.0 * 40.0 * (3.0 * 1.21 - 1.0), edge + 2.2 / 3.0 * k * 2.2);
+            vec![(-end, edge), (-inner, top), (inner, top), (end, edge)]
+        };
+        for (name, points, loop_segs) in [("wide", vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)], 1), ("5 degrees", narrow, 2)] {
+            for turned in [false, true] {
+                let mut points = points.clone();
+                if turned {
+                    points.reverse();
+                }
+                let sk = with_double_points(std::slice::from_ref(&points), &[vec![points[3], points[0]]]);
+                let spline = sk.exact_segs(0).unwrap()[0];
+                let profiles = find_profiles(&sk);
+                assert_eq!(profiles.len(), 2, "{name}, turned: {turned}");
+                let (mut covered, mut of_loop) = (Vec::new(), Vec::new());
+                for p in &profiles {
+                    assert_eq!(p.outer_seg_sources.len(), p.region.outer.segs.len());
+                    let pieces = p.outer_pieces(&sk).unwrap();
+                    assert_piece_loop_closed(&pieces);
+                    for piece in pieces.iter().filter(|piece| piece.curve == sk.curves[0].id) {
+                        for (end, t) in [(piece.start, piece.params[0]), (piece.end, piece.params[1])] {
+                            assert!(spline.point_at(t).dist(end) < 1e-4, "{name}, turned: {turned}: {piece:?}");
+                        }
+                        covered.push([piece.params[0].min(piece.params[1]), piece.params[0].max(piece.params[1])]);
+                    }
+                    if let [only] = &pieces[..] {
+                        assert!(only.start.dist(only.end) < 1e-6, "{only:?}");
+                        of_loop.push(p.region.outer.segs.len());
+                    }
+                }
+                assert_eq!(of_loop, [loop_segs], "{name}, turned: {turned}");
+                covered.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                assert_eq!(covered.len(), 3, "before, round and after the loop: {covered:?}");
+                assert!(covered[0][0].abs() < 1e-9 && (covered[2][1] - 1.0).abs() < 1e-9, "{covered:?}");
+                assert!(covered.windows(2).all(|w| (w[0][1] - w[1][0]).abs() < 1e-6), "{covered:?}");
+            }
+        }
+    }
+
     /// A side drawn twice, a hair apart, is walked by its pieces and its corners are settled in
     /// all loops together ([`Turns::ByPieces`], #38165): each segment still has its source, and
     /// the parameters of each piece give its ends back on its curve.

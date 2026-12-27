@@ -1030,6 +1030,43 @@ fn a_sketch_whose_spline_crosses_itself_extrudes_both_regions() {
     }
 }
 
+/// `sketch.inspect` of the sketch of #41751 gives each region's boundary as trimmed pieces: they join end
+/// to end, the loop is one piece from the crossing back to it, and the two regions have the spline
+/// once between them. It crosses itself where t (1 - t) = 1/14 in x = 240 t - 630 t^2 + 420 t^3 and
+/// y = 120 t (1 - t), at (15, 60/7).
+#[test]
+fn inspecting_a_spline_that_crosses_itself_gives_the_pieces_of_both_regions() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [80, 40], [-50, 40], [30, 0]], "degree": 3}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [0, 0]], "ids": ["base"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let said = run(&mut s, "sketch.inspect", json!({"sketch": "S"}));
+    let regions = said["profiles"].as_array().expect("profiles");
+    assert_eq!(regions.len(), 2, "{said}");
+    let pair = |v: &Value| [v[0].as_f64().unwrap(), v[1].as_f64().unwrap()];
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5;
+    let mut spline = Vec::new();
+    for region in regions {
+        let pieces = region["outer_pieces"].as_array().expect("pieces");
+        assert!(!pieces.is_empty(), "{region}");
+        for (piece, next) in pieces.iter().zip(pieces.iter().cycle().skip(1)) {
+            assert!(near(pair(&piece["end"]), pair(&next["start"])), "{piece} and {next}");
+            if piece["curve"] != "base" {
+                let [from, to] = pair(&piece["params"]);
+                spline.push([from.min(to), from.max(to)]);
+            }
+        }
+        if let [only] = &pieces[..] {
+            assert!(near(pair(&only["start"]), [15.0, 60.0 / 7.0]), "{only}");
+        }
+    }
+    spline.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let half = (5.0_f64 / 28.0).sqrt();
+    let want = [[0.0, 0.5 - half], [0.5 - half, 0.5 + half], [0.5 + half, 1.0]];
+    assert!(spline.len() == 3 && spline.iter().zip(want).all(|(g, w)| near(*g, w)), "{spline:?}, wanted {want:?}");
+}
+
 /// Designs the SolidCraft 0.74.0 release CLI saved with the sketch of #41751, when it had only the
 /// loop, as chords (3621.931912 mm³, 341 faces). They open as saved and say what came out
 /// differently; Undo shows them rebuilt:
