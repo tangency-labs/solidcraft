@@ -3877,6 +3877,12 @@ impl FilletBrep {
 
                     // clean up dT value from 3.000000001 to 3.0
                     t = clean_up_noise(t);
+                    // Not upstream (solidcraft#41977): a rail that starts where it closes
+                    // starts at its interval's start; the same point at the interval's end
+                    // leaves it no length
+                    if t > param && at_point_rail_closes(k, &rail_curve, &trim_ivl, t, app_tol)? {
+                        t = trim_ivl.min();
+                    }
 
                     // fork 7d79866: no end span shorter than the zone tolerance
                     let rail_tol = held_curve_zone_tol_3d(k, self.brep(), Some(rail))?;
@@ -3935,6 +3941,17 @@ impl FilletBrep {
                                 best = s.start.solution_value;
                             }
                         }
+                    }
+
+                    // Not upstream (solidcraft#41977): the same for a rail that ends where it
+                    // closes. That point is found at both ends of the interval, and which of
+                    // the two lies nearer is rounding.
+                    if v0_processed
+                        && param2 < param1
+                        && param2 < param
+                        && at_point_rail_closes(k, &rail_curve, &trim_ivl, param2, app_tol)?
+                    {
+                        param2 = trim_ivl.max();
                     }
 
                     // fork 7d79866: no end span shorter than the zone tolerance
@@ -4559,6 +4576,28 @@ fn user_surface(
         .surface
         .clone()
         .map(|s| crate::intersect::surface_intersector::p1::UserSurface(std::sync::Arc::new(s))))
+}
+
+/// Whether the rail at `t` lies at the point where the rail closes: at both ends of `ivl`,
+/// within `tol`. An open rail closes nowhere.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn at_point_rail_closes(
+    k: &Kernel,
+    rail: &Curve,
+    ivl: &Extent1d,
+    t: f64,
+    tol: f64,
+) -> Result<bool> {
+    let at = rail.evaluate_point(k, t)?;
+    for end in [ivl.min(), ivl.max()] {
+        if rail.evaluate_point(k, end)?.distance(at) > tol {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Not upstream (#32353): where a rail of the fillet surface `across.0` ends for a vertex found

@@ -44659,6 +44659,61 @@ fn a_closed_rim_of_one_edge_keeps_its_chamfer_setbacks_everywhere() {
     }
 }
 
+/// solidcraft#41977: a ring (12 and 3 mm) with a box cut out beside x = 0, the curved rim of the
+/// flat this leaves at x = -13.5 (or 13.5) chamfered 1.8 mm. The ring's seam z = 0 parts the
+/// rim into two edges, and the chamfer's line on the ring closes on itself where they meet: that
+/// point is both the start and the end of the line, and rounding chose one. At 1.8 mm the line
+/// was then trimmed to nothing and the chamfer refused, while 1.7 and 1.9 mm built.
+///
+/// In the plane z = 0 the ring is a circle of radius 15 and the flat a line 13.5 from its
+/// centre. A setback d from where the circle's tangent meets the line puts the foot on the ring
+/// at the angle a off the X axis with `15 cos a - d sin a = 13.5`, and the foot on the flat d
+/// below the tangent's meeting `(15 - 13.5 cos a) / sin a`. The two parts mirror each other.
+///
+/// All along the rim both feet lie d from the line where the tangent planes at them meet, square
+/// to it: with the ring's outward unit normal `(l, m, n)` at its foot, that foot stands
+/// `d (m^2 + n^2)^(1/2)` off the flat, and the flat's foot is `d (1 - |l|)` in from under it.
+/// The material between the straight lines joining the feet, the flat and the ring, past the
+/// notch's wall y = 2, is 4.6637 by quadrature.
+#[test]
+fn a_chamfer_whose_line_closes_where_a_ring_s_seam_parts_the_rim_builds() {
+    use solidcore_ops::{boolean::boolean, make_torus, BooleanOp};
+
+    all_fixes();
+    let d = 1.8_f64;
+    let a = det::acos(13.5 / (225.0 + d * d).sqrt()) - det::atan2(d, 15.0);
+    let (sin, cos) = (det::sin(a), det::cos(a));
+    // the rim's height at y = 5
+    let rise = (9.0 - det::powi((13.5_f64 * 13.5 + 25.0).sqrt() - 12.0, 2)).sqrt();
+    let taken = [(-1.0, -13.5), (1.0, 2.5)].map(|(side, corner)| {
+        let ring = make_torus([0.0; 3], 12.0, 3.0).unwrap();
+        let notch = make_box([corner, 2.0, -5.0], [11.0, 15.0, 10.0]).unwrap();
+        let body = boolean(ring, notch, BooleanOp::Subtract).unwrap().unwrap();
+        let pick = edge_at(&body, [side * 13.5, 5.0, rise]);
+        let rim = tangent_chain(&body, None, &[pick], &[], 2.0 * PI / 180.0)
+            .unwrap()
+            .members;
+        assert_eq!(rim.len(), 2);
+        let whole = volume(&body);
+        let sizes = [d; 2];
+        let result = blend(&body, Blend::Chamfer, &rim, &sizes, &[], Corners::Filled);
+        assert!(result.is_ok(), "side {side}: {result:?}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+        for foot in [
+            [side * 15.0 * cos, 15.0 * sin, 0.0],
+            [side * 13.5, (15.0 - 13.5 * cos) / sin - d, 0.0],
+        ] {
+            assert!(vertex_lies_at(&body, foot), "side {side}: {foot:?}");
+        }
+        whole - volume(&body)
+    });
+    assert!(
+        rel(taken[0], 4.6637) < 1e-4 && rel(taken[0], taken[1]) < 1e-6,
+        "{taken:?}"
+    );
+}
+
 /// A cancel while the chamfer through a bore is cut stands: the chamfer returns `Cancelled` and
 /// nothing polls the token after the poll that cancelled it (the executives are not run after
 /// the cone's cut was cancelled). The poll to cancel at is half of those the whole chamfer

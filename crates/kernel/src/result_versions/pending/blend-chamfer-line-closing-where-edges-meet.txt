@@ -1,0 +1,1 @@
+blend: a chamfer whose line on a face closes on itself where two of its edges meet, such as on a ring at its seam, keeps its size all along, where it was refused or, at some sizes, came out up to three times too large (#41977)
