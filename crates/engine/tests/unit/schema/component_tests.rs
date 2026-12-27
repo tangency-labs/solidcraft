@@ -5,7 +5,7 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    ActivateParams, ActivateResult, CapturePositionParams, CapturePositionResult, CopyParams, CopyResult, CreateParams, CreateResult,
+    About, ActivateParams, ActivateResult, CapturePositionParams, CapturePositionResult, CopyParams, CopyResult, CreateParams, CreateResult,
     CycleColorParams, CycleColorResult, DeleteParams, DeleteResult, DragParams, DragResult, EditInPlaceParams, FinishEditParams, FromBodiesParams,
     FromBodiesResult, GroundParams, GroundResult, HistoryVisibilityParams, HistoryVisibilityResult, ListParams, ListResult, MirrorComponentsParams,
     MirrorComponentsResult, MoveBodiesParams, MoveBodiesResult, MoveFeaturesParams, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult,
@@ -25,12 +25,15 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<OccurrenceAlignParams>(),
         &[
+            "angle",
             "capture",
             "coaxial",
             "flip",
             "from",
             "from_face",
+            "from_frame",
             "from_plane",
+            "match_axes",
             "move_grounded",
             "occurrence",
             "occurrences",
@@ -38,6 +41,7 @@ fn schemas_and_the_key_check_agree() {
             "paths",
             "to",
             "to_face",
+            "to_frame",
             "to_plane",
         ],
     );
@@ -50,7 +54,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ListParams>(), &["bodies", "compact"]);
     assert_keys(input_schema_for::<PropertiesParams>(), &["about", "component", "descendants"]);
     assert_keys(input_schema_for::<RenameParams>(), &["component", "name"]);
-    assert_keys(input_schema_for::<DeleteParams>(), &["component"]);
+    assert_keys(input_schema_for::<DeleteParams>(), &["component", "components"]);
     assert_keys(input_schema_for::<UnlockParams>(), &["component"]);
     assert_keys(input_schema_for::<HistoryVisibilityParams>(), &["component"]);
     assert_keys(input_schema_for::<CycleColorParams>(), &["component"]);
@@ -137,6 +141,13 @@ fn strict_keeps_todays_errors() {
         ("component.delete", json!({})),
         ("component.delete", json!({"component": false})),
         ("component.delete", json!({"component": 0})),
+        ("component.delete", json!({"components": null})),
+        ("component.delete", json!({"components": []})),
+        ("component.delete", json!({"components": "Part"})),
+        ("component.delete", json!({"components": [true]})),
+        ("component.delete", json!({"components": [0]})),
+        ("component.delete", json!({"components": ["no such part"]})),
+        ("component.delete", json!({"component": 0, "components": [0]})),
         ("component.unlock", json!({})),
         ("component.unlock", json!({"component": [0]})),
         ("component.unlock", json!({"component": 0})),
@@ -230,7 +241,17 @@ fn the_schemas_take_what_the_handlers_read() {
     // `conforms` doesn't read patterns: pin the text that keeps blank names out.
     let rename = input_schema_for::<RenameParams>();
     assert_eq!(rename.as_value()["$defs"]["ComponentName"]["pattern"], crate::schema::types::not_blank_pattern());
-    takes(input_schema_for::<DeleteParams>(), &[(json!({"component": 2}), true), (json!({}), false)]);
+    takes(
+        input_schema_for::<DeleteParams>(),
+        &[
+            (json!({"component": 2}), true),
+            (json!({"components": [2, "Arm"]}), true),
+            (json!({}), false),
+            (json!({"components": []}), false),
+            (json!({"components": "Arm"}), false),
+            (json!({"component": 2, "components": ["Arm"]}), false),
+        ],
+    );
     takes(input_schema_for::<UnlockParams>(), &[(json!({"component": "rig"}), true), (json!({}), false)]);
     takes(
         input_schema_for::<HistoryVisibilityParams>(),
@@ -286,6 +307,36 @@ fn the_check_reads_keys_as_the_handlers_do() {
     assert_eq!(issues("component.from_bodies", json!({"bodies": ["a", "a"]})), ["bodies must list 1..1000 distinct existing definition bodies"]);
     assert_eq!(issues("component.properties", json!({"about": [1]})), ["`about` must be a point [x, y, z] in mm"]);
     assert_eq!(issues("component.properties", json!({"about": null})), none);
+    // An axis or a point to pick (#10998), refused as the command itself refuses it.
+    for about in [
+        json!({"axis": {"edge": [20, 0, 0]}}),
+        json!({"axis": {"edge": [20, 0, 0], "body": "Block (Block:2)"}}),
+        json!({"axis": {"type": "face", "at": [1, 2, 3], "name": "F1:side"}}),
+        json!({"axis": "Hinge"}),
+        json!({"axis": {"origin": ["r", 0, 0], "dir": [0, 0, 1]}}),
+        json!({"axis": {"sketch": "Line", "curve": "l1"}}),
+        json!({"point": {"vertex": [0, 0, 0], "body": "Block"}}),
+        json!({"point": {"construct_point": "Middle"}}),
+        json!({"point": "Middle"}),
+        json!({"point": {"x": 1, "y": 2, "z": 3}}),
+    ] {
+        assert_eq!(issues("component.properties", json!({"about": about})), none, "{about}");
+        assert_eq!(issues("occurrence.properties", json!({"occurrence": 1, "about": about})), none, "{about}");
+        let schema = input_schema_for::<About>();
+        assert!(conforms(schema.as_value(), schema.as_value(), &about), "{about}");
+    }
+    for (about, why) in [
+        (json!({"frame": "CS1"}), "`about` must be a point [x, y, z] in mm, {\"axis\": …} or {\"point\": …}"),
+        (json!({"axis": "X", "point": [0, 0, 0]}), "`about` takes `axis` or `point`, not both"),
+        (json!({"axis": {"dir": [0, 0, 0]}}), "axis needs a non-zero `dir`"),
+    ] {
+        assert_eq!(issues("component.properties", json!({"about": about})), [why], "{about}");
+    }
+    for about in [json!({"axis": 7}), json!({"axis": {"vertex": [0, 0, 0]}}), json!({"point": {"edge": [0, 0, 0]}}), json!({"point": 7})] {
+        assert_eq!(issues("component.properties", json!({"about": about})).len(), 1, "{about}");
+        let schema = input_schema_for::<About>();
+        assert!(!conforms(schema.as_value(), schema.as_value(), &about), "{about}");
+    }
     assert_eq!(issues("component.properties", json!({"descendants": null})), ["`descendants` must be a boolean"]);
     assert_eq!(issues("component.properties", json!({"component": null})), ["`component` must be a component id or name"]);
     assert_eq!(issues("component.hide_history", json!({"component": false})), ["`component` must be a component id or name"]);
@@ -543,6 +594,9 @@ fn replies_match_the_output_schemas_of_the_component_commands() {
         json!({"component": "root", "about": [10, 0, 0]}),
         json!({"about": {"x": 1, "y": 2, "z": 3}, "descendants": true}),
         json!({"about": null}),
+        json!({"component": "root", "about": {"axis": "Z"}}),
+        json!({"component": "root", "about": {"axis": {"origin": [1, 2, 3], "dir": [0, 1, 0]}}}),
+        json!({"component": "root", "about": {"point": [1, 2, 3]}}),
         json!({"component": "Top"}),
     ] {
         let measured = run("component.properties", p.clone());
@@ -1340,6 +1394,8 @@ fn replies_match_the_output_schemas_of_the_occurrence_commands() {
         json!({"occurrence": pl, "about": [1, 2, 3]}),
         json!({"occurrence": plate_name, "about": {"x": 1, "y": 2, "z": 3}, "descendants": true}),
         json!({"occurrence": base_at, "about": null}),
+        json!({"occurrence": pl, "about": {"axis": "X"}}),
+        json!({"occurrence": pl, "about": {"point": {"type": "origin"}}}),
     ] {
         let measured = run("occurrence.properties", p.clone());
         matches(output_schema_for::<OccurrencePropertiesResult>(), "occurrence.properties", &measured);

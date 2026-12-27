@@ -289,6 +289,12 @@ pub fn project(
     hint: Option<[f64; 2]>,
     accept: f64,
 ) -> Option<[f64; 2]> {
+    if let EvalSurface::Nurbs(n) = s {
+        // The spline keeps one grid, over its own domain: a restricted domain gets its own.
+        if *dom == domain(s) {
+            return project_with(s, dom, n.starts(), p, hint, accept);
+        }
+    }
     project_with(s, dom, &Starts::default(), p, hint, accept)
 }
 
@@ -324,6 +330,36 @@ pub fn project_with(
         return None;
     }
     let grid = starts.of(s, dom);
+    if grid.is_empty() {
+        return best.filter(|(_, d)| *d <= accept).map(|(uv, _)| uv);
+    }
+    let by_distance = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    // Fast path: when `accept.is_finite()`, try the single closest grid point first (exact same
+    // tie-break as sorting `near`) so the common case where the nearest start converges avoids
+    // allocating and partially sorting up to `MAX_STARTS` entries.
+    let mut tried_first: Option<usize> = None;
+    if accept.is_finite() {
+        let mut first_best: Option<(f64, usize)> = None;
+        for (i, (q, _)) in grid.iter().enumerate() {
+            let cand = ((*q - p).len2(), i);
+            if first_best.is_none_or(|cur| by_distance(&cand, &cur).is_lt()) {
+                first_best = Some(cand);
+            }
+        }
+        if let Some((_, idx)) = first_best {
+            tried_first = Some(idx);
+            if let Some((_, start)) = grid.get(idx) {
+                if let Some((uv, d)) = newton(s, dom, p, *start) {
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some((uv, d));
+                    }
+                }
+                if best.is_some_and(|(_, d)| d <= accept) {
+                    return best.map(|(uv, _)| uv);
+                }
+            }
+        }
+    }
     // The nearest starts first (in grid order where equally near), until one converges within
     // `accept`: where turns of a surface pass close to each other (a thread's root band a tenth
     // of a millimetre from the next turn's), the nearest few can all lie on the wrong turn.
@@ -332,16 +368,18 @@ pub fn project_with(
         .enumerate()
         .map(|(i, (q, _))| ((*q - p).len2(), i))
         .collect();
-    let by_distance = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
     if near.len() > NEWTON_STARTS {
         near.select_nth_unstable_by(NEWTON_STARTS, by_distance);
         near.truncate(NEWTON_STARTS);
     }
     near.sort_by(by_distance);
-    for start in near
-        .iter()
-        .filter_map(|(_, i)| grid.get(*i).map(|(_, uv)| uv))
-    {
+    for (_, i) in &near {
+        if tried_first == Some(*i) {
+            continue;
+        }
+        let Some((_, start)) = grid.get(*i) else {
+            continue;
+        };
         if let Some((uv, d)) = newton(s, dom, p, *start) {
             if best.is_none_or(|(_, bd)| d < bd) {
                 best = Some((uv, d));
@@ -721,5 +759,77 @@ mod tests {
         let tau = std::f64::consts::TAU;
         assert!((unwrap(0.1, tau - 0.1, Some(tau)) - (tau + 0.1)).abs() < 1e-12);
         assert_eq!(unwrap(0.1, 6.0, None), 0.1);
+    }
+
+    #[test]
+    fn project_cached_nurbs_starts_and_nearest_fast_path_match_fresh() {
+        // Bi-quadratic curved NURBS patch: verify cached `Nurbs::starts()` + single-nearest
+        // fast path in `project_with` produce bit-identical UV to fresh `Starts::default()`.
+        let knots = [
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ];
+        let mut ctrl = Vec::with_capacity(9);
+        for iv in 0..3 {
+            let v = f64::from(iv) * 0.5;
+            for iu in 0..3 {
+                let u = f64::from(iu) * 0.5;
+                let z = 0.4 * (u - 0.5) * (u - 0.5) - 0.3 * (v - 0.5) * (v - 0.5) + 0.15 * u * v;
+                ctrl.push([u * 10.0, v * 10.0, z * 10.0, 1.0]);
+            }
+        }
+        let s = EvalSurface::nurbs([2, 2], knots, [3, 3], ctrl);
+        let dom = domain(&s);
+        for &(u, v, dz) in &[
+            (0.12, 0.87, 0.0),
+            (0.53, 0.41, 1e-5),
+            (0.95, 0.05, -2e-4),
+            (0.31, 0.69, 0.25),
+        ] {
+            let (base, _, _) = s.derivs(u, v).expect("evaluates");
+            let p = Vec3::new(base.x, base.y, base.z + dz);
+            for accept in [1e-3, 1e-6, f64::INFINITY] {
+                let via_cached = project(&s, &dom, p, None, accept);
+                let fresh_starts = Starts::default();
+                let via_fresh = project_with(&s, &dom, &fresh_starts, p, None, accept);
+                assert_eq!(
+                    via_cached.map(|q| [q[0].to_bits(), q[1].to_bits()]),
+                    via_fresh.map(|q| [q[0].to_bits(), q[1].to_bits()]),
+                    "mismatch at ({u}, {v}, dz={dz}, accept={accept})"
+                );
+            }
+        }
+    }
+
+    /// The spline's kept grid covers its own domain only: a projection over a corner of it
+    /// first must not leave a later whole-domain projection with that corner's starts.
+    #[test]
+    fn a_restricted_projection_does_not_narrow_the_kept_grid() {
+        let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let ctrl = vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [0.0, 10.0, 0.0, 1.0],
+            [10.0, 10.0, 5.0, 1.0],
+        ];
+        let s = EvalSurface::nurbs([1, 1], knots, [2, 2], ctrl);
+        let full = domain(&s);
+        let corner = Domain {
+            range: [Some((0.0, 0.0)), Some((0.0, 0.0))],
+            period: full.period,
+        };
+        let kept =
+            |s: &EvalSurface| matches!(s, EvalSurface::Nurbs(n) if n.starts().0.get().is_some());
+        let off = Vec3::new(3.0, 4.0, 1.0);
+        let _ = project(&s, &corner, off, None, 1e-12);
+        assert!(
+            !kept(&s),
+            "a corner's grid is not kept for the whole spline"
+        );
+        let (far, _, _) = s.derivs(0.9, 0.8).expect("evaluates");
+        let fresh = project_with(&s, &full, &Starts::default(), far, None, 1e-9);
+        assert!(fresh.is_some());
+        assert_eq!(project(&s, &full, far, None, 1e-9), fresh);
+        assert!(kept(&s), "the whole domain's grid is kept");
     }
 }

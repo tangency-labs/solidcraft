@@ -1,1 +1,0 @@
-offset: a chamfer between a cone and a flat put back by Move or Offset Faces has its distances measured on the cone (blend-chamfer-size-beside-a-cone); the offset put-back shares the crate (#38176)

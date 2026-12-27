@@ -47,9 +47,10 @@ use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::BrepQuery;
 use crate::query::face::p2::{
-    curve_on_classify, curve_on_classify_mut, point_classify, CurveOnClassifyBrep,
-    CurveOnClassifyObjects, FaceBrep, PointClassifyOptions,
+    curve_on_classify, curve_on_classify_mut, point_classify, point_classify_by_index,
+    CurveOnClassifyBrep, CurveOnClassifyObjects, FaceBrep, FaceClassifyIndex, PointClassifyOptions,
 };
+use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
 use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
 use crate::topology::brep::p1 as bp1;
@@ -345,6 +346,51 @@ impl ArenaPair<'_> {
     fn brep_r(&self, h: H) -> crate::Result<&Brep> {
         self.brep(h)
             .ok_or_else(|| invalid("handle names an absent B-rep"))
+    }
+
+    /// Whether face `f` and `other`, a face of the other operand, pass through each other at
+    /// `point`, on both within `tolerance`: their normals there are more than the angle of
+    /// coincident tangents apart ([`COINCIDENT_TANGENT_SINE`]). `false` where they touch, and
+    /// where `other` is no face or either has no normal at the point.
+    fn faces_cross_at(
+        &mut self,
+        k: &Kernel,
+        f: H,
+        other: Option<H>,
+        point: Point3,
+        tolerance: f64,
+    ) -> crate::Result<bool> {
+        let Some(other) = other.filter(|o| o.kind == K_FACE) else {
+            return Ok(false);
+        };
+        let mut normals = Vec::new();
+        for h in [f, other] {
+            let b = self.brep_m(h)?;
+            let Some(u) = b.face(fid(h))?.faceuse else {
+                return Ok(false);
+            };
+            match crate::query::api_queries::face_normal_at_point(k, b, fid(h), point, tolerance, u)
+            {
+                Ok(Some(n)) => normals.push(n.value),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                _ => return Ok(false),
+            }
+        }
+        let &[n, m] = normals.as_slice() else {
+            return Ok(false);
+        };
+        Ok(n.cross(m).length() > COINCIDENT_TANGENT_SINE)
+    }
+
+    /// Whether the B-rep of `h` has no edge with a face on one side only: it is no open sheet.
+    fn has_no_open_edge(&self, h: H) -> crate::Result<bool> {
+        let b = self.brep_r(h)?;
+        for &e in b.edge_list() {
+            if ed::is_lamina(b, e)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn brep_m(&mut self, h: H) -> crate::Result<&mut Brep> {
@@ -916,6 +962,22 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         uv: Point2,
         source_tolerance: f64,
     ) -> crate::Result<PointClassType> {
+        self.face_point_classify_uv_by(k, face, uv, source_tolerance, None)
+    }
+    fn face_classify_index(&self, k: &Kernel, face: H) -> Option<FaceClassifyIndex> {
+        if face.kind != K_FACE {
+            return None;
+        }
+        FaceClassifyIndex::new(k, self.brep_r(face).ok()?, fid(face), false)
+    }
+    fn face_point_classify_uv_by(
+        &mut self,
+        k: &Kernel,
+        face: H,
+        uv: Point2,
+        source_tolerance: f64,
+        index: Option<&FaceClassifyIndex>,
+    ) -> crate::Result<PointClassType> {
         if face.kind != K_FACE {
             return Err(invalid("not a face handle"));
         }
@@ -923,9 +985,9 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         b.face(fid(face))
             .map_err(|_| invalid("unknown face handle"))?;
         let mut output = PointClassification::new(source_tolerance);
-        let result = point_classify(
+        let result = point_classify_by_index(
             k,
-            b,
+            b.into(),
             fid(face),
             uv,
             &mut output,
@@ -935,6 +997,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
                 use_uv_classification: true,
                 ..PointClassifyOptions::default()
             },
+            index,
         );
         if let Err(error) = result {
             if error.is_unported_or_cancelled() {
@@ -1107,23 +1170,70 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         k: &Kernel,
         topo: H,
         found: Option<H>,
+        other: Option<H>,
+        other_class: PointClassType,
         point: Point3,
         tolerance: f64,
     ) -> crate::Result<Option<PointClassification<H>>> {
         use crate::topology::proto_topology::p1::proto::are_connected;
-        // Only an object of another shell: on the source's own shell the whole B-rep's
-        // classification is upstream's and stays.
+        // Reclassify on the source when the whole B-rep's classification landed on another
+        // shell (#34101), or across a back-to-back slit on the same shell (#33496).
+        // Otherwise the whole B-rep's classification is upstream's and stays.
         let Some(found) = found else {
             return Ok(None);
         };
+        let mut is_same_shell = false;
         if found.b == topo.b {
             let found_shells = self.topo_shells(found)?;
             let topo_shells = self.topo_shells(topo)?;
-            if found_shells.is_empty()
+            let same_shell = found_shells.is_empty()
                 || topo_shells.is_empty()
-                || topo_shells.iter().any(|s| found_shells.contains(s))
-            {
-                return Ok(None);
+                || topo_shells.iter().any(|s| found_shells.contains(s));
+            is_same_shell = same_shell;
+            if same_shell {
+                if are_connected(self, Some(topo), Some(found))? {
+                    return Ok(None);
+                }
+                let b = self.brep_r(found)?;
+                let topo_faces = match topo.kind {
+                    K_FACE => vec![fid(topo)],
+                    K_EDGE => ed::faces(b, eid(topo), None)?,
+                    _ => Vec::new(),
+                };
+                let found_faces = match found.kind {
+                    K_FACE => vec![fid(found)],
+                    K_EDGE => ed::faces(b, eid(found), None)?,
+                    K_VERTEX => vx::faces(b, vid(found))?,
+                    _ => Vec::new(),
+                };
+                let mut slit_sibling = false;
+                'slit: for &tf in &topo_faces {
+                    for &ff in &found_faces {
+                        if crate::boolean::merge::coincident_edges::faces_back_to_back_coincident(
+                            k, b, tf, ff,
+                        )? {
+                            slit_sibling = true;
+                            break 'slit;
+                        }
+                    }
+                }
+                // (tangency-labs/solidcraft#40935) nor where a face passes through an edge or
+                // vertex of others of its own shell with no edge of its own there: the solid
+                // touches itself (a hole's flat floor on the wall of a bore), and a curve in
+                // that face has its split point in the face. Only where the other operand's face
+                // crosses it there: a second floor that touches the bore along the same line
+                // parts nothing, and its vertex would be left in the bore's face.
+                // Not in an open sheet, as a body with a face taken out and those beside it run on
+                // to meet (Delete Face): their edges cross other faces that are cut away after.
+                let touches_itself = !slit_sibling
+                    && topo.kind == K_FACE
+                    && found.kind != K_FACE
+                    && other_class == PointClassType::Face
+                    && self.has_no_open_edge(topo)?
+                    && self.faces_cross_at(k, topo, other, point, tolerance)?;
+                if !slit_sibling && !touches_itself {
+                    return Ok(None);
+                }
             }
         }
         let faces = match topo.kind {
@@ -1131,6 +1241,14 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             K_EDGE => ProtoTopology::edge_faces(self, topo)?,
             _ => return Err(invalid("not a face or edge handle")),
         };
+        // On a same-shell back-to-back slit, overriding a partner-side vertex with a face
+        // interior creates a vertex loopuse inside `topo` and glues it to that corner vertex.
+        // Only allow that when the other operand crosses `point` through a face interior
+        // (so real imprinted edges connect to the vertex); when the other operand only grazes
+        // `point` along an edge or vertex, deleting the grazing imprint edge later leaves an
+        // orphaned vertex loopuse inside `topo` (#33496).
+        let allow_face_interior =
+            !is_same_shell || found.kind != K_VERTEX || other_class == PointClassType::Face;
         // An edge's point is classified on each face of the edge in turn: the first that
         // finds the edge or one of its ends.
         for face in faces {
@@ -1138,7 +1256,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             self.face_point_3d_classify(k, face, point, tolerance, true, &mut pc, None)?;
             let on = match pc.point_class() {
                 PointClassType::Vertex | PointClassType::Edge => true,
-                PointClassType::Face => topo.kind == K_FACE,
+                PointClassType::Face => allow_face_interior && topo.kind == K_FACE,
                 _ => false,
             };
             if on && are_connected(&*self, Some(topo), pc.object())? {
@@ -1681,6 +1799,22 @@ impl IntersectorBrep<H> for ArenaPair<'_> {
             .into_iter()
             .map(|e| hd(face.b, K_EDGE, e.index()))
             .collect())
+    }
+    fn face_edges_kept(&self, k: &Kernel, face: H) -> crate::Result<Vec<H>> {
+        let kept = match self.brep(face) {
+            Some(b) if face.kind == K_FACE => {
+                crate::query::face::outline_memo::outline(k, b, fid(face))
+            }
+            _ => None,
+        };
+        match kept {
+            Some(outline) => Ok(outline
+                .edges()
+                .iter()
+                .map(|e| hd(face.b, K_EDGE, e.index()))
+                .collect()),
+            None => self.face_edges(face),
+        }
     }
     fn edge_primary_edgeuse_orientation(&self, edge: H) -> crate::Result<Option<OrientType>> {
         let b = self.brep_r(edge)?;
@@ -2648,6 +2782,15 @@ impl crate::topology::proto_topology::p3::BrepGlue<H> for ArenaPair<'_> {
     /// `SmBrep::DeleteEdge` of `brep`, as [`IntersectorBrep::brep_delete_edge`].
     fn delete_edge(&mut self, k: &mut Kernel, brep: H, edge: H) -> crate::Result<()> {
         IntersectorBrep::brep_delete_edge(self, k, brep, edge)
+    }
+
+    fn collapse_closed_edge(&mut self, k: &mut Kernel, brep: H, edge: H) -> crate::Result<()> {
+        if brep.kind != K_BREP || edge.b != brep.b {
+            return Err(invalid("edge is not in the B-rep"));
+        }
+        self.with_edit_env(brep, |b, env| {
+            crate::topology::brep::p3::collapse_closed_edge(k, b, env, eid(edge))
+        })
     }
 }
 

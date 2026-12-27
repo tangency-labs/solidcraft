@@ -5,7 +5,7 @@ use super::*;
 fn holds(s: &mut Session, when: &str, volume: f64, faces: u64) {
     let m = run(s, "inspect.measure", json!({}));
     let bodies = m["bodies"].as_array().unwrap();
-    assert!(bodies.len() == 1 && bodies[0]["name"] == "Q" && bodies[0]["faces"] == faces, "{when}: {m}");
+    assert!(bodies.len() == 1 && bodies[0]["name"] == "Q" && bodies[0]["closed"] == true && bodies[0]["faces"] == faces, "{when}: {m}");
     assert!(rel(bodies[0]["volume_mm3"].as_f64().unwrap(), volume) < 1e-9, "{when}: {m}");
 }
 
@@ -17,20 +17,20 @@ fn opened(name: &str, volume: f64, faces: u64) -> (Session, String) {
     run(&mut s, "doc.open", json!({"path": path}));
     holds(&mut s, "shown as saved", volume, faces);
     let said = s.settle_recheck(true).join(" ");
-    holds(&mut s, "kept as saved", volume, faces);
     (s, said)
 }
 
 /// #37955: a tapered prism with all nine edges of its end rounded by 1 mm, saved by SolidCraft
 /// 0.70.0 with 21 faces and then cut by a box inside it. The same solid now has 19 faces.
 ///
-/// The design opens as saved, the note says that Q came out differently, and Undo shows the 19 faces.
+/// The design opens as saved. Only the division of the surface changes, so the recheck uses the
+/// rebuilt solid without reporting a change to Q.
 #[test]
 fn a_tapered_chain_0_70_0_rounded_into_21_faces_opens_as_saved() {
     let volume = 20354.69928;
     let (mut s, said) = opened("21-faces", volume, 21);
-    assert!(said.contains("Q came out differently"), "{said}");
-    run(&mut s, "edit.undo", json!({}));
+    assert!(!said.contains("came out differently") && !said.contains("can't be rebuilt"), "{said}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", volume, 19);
 }
 
@@ -41,8 +41,10 @@ fn a_tapered_chain_0_70_0_rounded_into_21_faces_opens_as_saved() {
 /// and the round says why it can't be built.
 #[test]
 fn a_tapered_chain_0_70_0_rounded_and_now_refused_opens_as_saved() {
-    let (s, said) = opened("refused", 39170.25702, 23);
+    let volume = 39170.25702;
+    let (mut s, said) = opened("refused", volume, 23);
     assert!(said.contains("Q came out differently"), "{said}");
+    holds(&mut s, "kept as saved", volume, 23);
     let round = s.model.results.iter().find(|r| r.name == "Fillet3").expect("the round");
     let why = format!("{:?} {:?}", round.error, round.warning);
     assert!(why.contains("larger than the faces beside its edges allow"), "{why}");

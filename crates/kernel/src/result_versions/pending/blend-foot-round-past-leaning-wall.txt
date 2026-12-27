@@ -1,1 +1,0 @@
-blend: a concave round whose contact line passes a sharp rim of a curved face is trimmed by the wall past the rim where a flat wall leans over the rounded edge, where the round passes a round rim by less than a hundredth of the crease's length, or where the round's box reaches past a conical wall's apex, no longer refused

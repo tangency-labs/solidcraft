@@ -1596,11 +1596,76 @@ fn point_3d_classify_edit_cached(
     opts: Point3dClassifyOptions<'_>,
     point_cache: Option<&super::p2::FacePointCache>,
 ) -> Result<Option<Point2>> {
-    let uv_domain = fp2::uv_domain(&b, f)?;
     // HANG-29: refuse coordinates the point classification cannot handle
+    // (nothing below is read before it but the face's domain, whose lookup fails first)
+    fp2::uv_domain(&b, f)?;
     if !point_cache.is_some_and(|c| c.coords_verified_fresh(&b)) {
         crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
     }
+    point_3d_classify_with(
+        k,
+        b.reborrow(),
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        point_cache,
+        None,
+    )
+}
+
+/// [`point_3d_classify_edit`] of a face whose coordinates the caller has checked
+/// ([`crate::query::face::p3::check_face_coordinates`]), with the caller's `index` of the
+/// loops `opts` asks for: for a run of classifications of one face, which the check and the
+/// loops' walks would each go over in full at every point.
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_edit`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn point_3d_classify_checked(
+    k: &Kernel,
+    b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    index: Option<&super::p2::FaceClassifyIndex>,
+) -> Result<Option<Point2>> {
+    point_3d_classify_with(
+        k,
+        b,
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        None,
+        index,
+    )
+}
+
+/// The body of [`point_3d_classify_edit`] after its coordinate check, with what the caller
+/// keeps of the face: a `point_cache` or an `index`.
+#[allow(clippy::too_many_arguments)]
+fn point_3d_classify_with(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    point_cache: Option<&super::p2::FacePointCache>,
+    index: Option<&super::p2::FaceClassifyIndex>,
+) -> Result<Option<Point2>> {
+    let uv_domain = fp2::uv_domain(&b, f)?;
 
     // init output - SM_PC_UNKNOWN is used for OUTSIDE the face's trim boundary
     pc.set_class_object(PointClassType::Unknown, None);
@@ -1698,6 +1763,7 @@ fn point_3d_classify_edit_cached(
         },
         None,
         point_cache,
+        index,
     )?;
 
     // PointClassify set the gap to that of the surface point; use the distance between
@@ -2038,15 +2104,19 @@ mod tests {
     /// surface's own box. On the old ray box (the loose one) a pick ray at z = 0.5 is culled.
     #[test]
     fn the_ray_box_holds_a_linear_face_that_bulges_between_interior_knots() {
+        use crate::geom::object::Shape;
         use crate::geom::tol::USE_DEFAULT;
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::query::api_queries::{mirror_face_boxes, mirror_image_off_faces};
+        use crate::query::brep::{BrepQuery, LiveBrepObjects};
         use crate::surface::surface::Surface;
         use crate::topology::brep::p2::ArenaNotifyState;
         use crate::topology::brep::p3::new_brep;
         use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
         use crate::topology::brep_cache::{arena_identity, CacheObject};
         use crate::topology::topology_traverser::Marks;
+        use crate::topology::BrepId;
         let point =
             |i: u32, j: u32, z: f64| CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z, 1.0);
         let rows: Vec<Vec<CPoint>> = (0..3u32)
@@ -2097,6 +2167,25 @@ mod tests {
                 .all(|(i, &c)| ray.min_at(i) <= c && c <= ray.max_at(i)),
             "{ray:?}"
         );
+        // #34228 review: the same face in the mirror check, with a reach of 0.05. The top of the
+        // bulge (0.5, 0.5, 1) is on the face, outside its loose box: not proved off. So is
+        // (0.5, 0.5, 1.8), which the control net's box (z to 2) holds and the face does not
+        // reach: the solve's far answer is not used outside the loose box. (0.5, 0.5, 5) is
+        // outside both boxes: proved off.
+        let id = BrepId::from_index(0);
+        let boxes = [mirror_face_boxes(&k, &b, face).unwrap()];
+        let shapes = [Some(
+            Shape::new(&mut k, &(id, &b), &[], &[(id, face)], &[], &[]).unwrap(),
+        )];
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let objects = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
+        for (z, off) in [(1.0, false), (1.8, false), (5.0, true)] {
+            let point = Point3::new(0.5, 0.5, z);
+            let proved =
+                mirror_image_off_faces(&k, &[(id, face)], &boxes, &shapes, &objects, point, 0.05);
+            assert_eq!(proved.unwrap(), off, "z = {z}");
+        }
     }
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;

@@ -182,6 +182,88 @@ fn mirror_a_hole_and_its_previous_mirror() {
     assert!((volume - (36000.0 - 160.0 * std::f64::consts::PI)).abs() < 1e-6, "{report}");
 }
 
+/// The block of #36915, 40 × 34 × 20: `Bore`, 3 mm wide and 22 deep from the face y = 0 at
+/// x = -10, and `Wide`, a hole 5 mm wide and 10 deep drilled into it from the same face.
+fn hole_in_a_bore() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, 0, 0], "length": 40, "width": 34, "height": 20, "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [-10, 10], "diameter": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": -22, "operation": "cut", "name": "Bore"}));
+    run(&mut s, "solid.hole", json!({"position": [-10, 0, 10], "direction": [0, 1, 0], "diameter": 5, "depth": 10, "name": "Wide"}));
+    s
+}
+
+fn total_volume(s: &mut Session) -> f64 {
+    run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+/// What the bore takes, π · 1.5² · 22, and what the hole takes round it, π · (2.5² - 1.5²) · 10.
+const BORE: f64 = 49.5 * std::f64::consts::PI;
+const WIDE_ROUND_BORE: f64 = 40.0 * std::f64::consts::PI;
+
+/// #36915: a hole drilled into a bore starts at the face, over the bore's mouth. Its copy over the
+/// copied bore starts there too, not on the bore's floor: with both features in one Mirror or
+/// Pattern or in two, and with the block moved in between.
+#[test]
+fn a_copied_hole_drilled_into_a_bore_starts_at_the_face() {
+    let want = 27200.0 - 2.0 * (BORE + WIDE_ROUND_BORE);
+    let check = |s: &mut Session, what: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{what}: {:?}", s.model.results);
+        let got = total_volume(s);
+        assert!((got - want).abs() < 1e-6, "{what}: {got}, not {want}");
+    };
+    let mut s = hole_in_a_bore();
+    run(&mut s, "solid.mirror", json!({"features": ["Bore", "Wide"], "plane": "YZ"}));
+    check(&mut s, "one mirror");
+    let mut s = hole_in_a_bore();
+    run(&mut s, "solid.mirror", json!({"features": ["Bore"], "plane": "YZ"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Wide"], "plane": "YZ"}));
+    check(&mut s, "two mirrors");
+    let mut s = hole_in_a_bore();
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Bore", "Wide"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}));
+    check(&mut s, "pattern");
+    let mut s = hole_in_a_bore();
+    run(&mut s, "solid.move", json!({"bodies": ["P"], "translate": [0, 3, 7]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Bore", "Wide"], "plane": "YZ"}));
+    check(&mut s, "moved block");
+}
+
+/// A hole that starts on the material is still copied onto the surface at each copy (#36915 changes
+/// only a hole that started over an opening): over a pocket 4 deep, its copy starts on the floor.
+#[test]
+fn a_copy_of_a_hole_on_a_plain_face_still_starts_on_a_pockets_floor() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [35, 5, 16], "length": 10, "width": 10, "height": 4, "operation": "cut"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 20], "diameter": 4, "depth": 6, "name": "Plain"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Plain"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+    let want = 24000.0 - 400.0 - 2.0 * std::f64::consts::PI * 4.0 * 6.0;
+    let got = total_volume(&mut s);
+    assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+}
+
+/// `mirrored-hole-in-bore-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the block of
+/// [`hole_in_a_bore`] with both features in one Mirror, whose copied hole that release drilled from
+/// the floor of the copied bore, y = 22 to 32 (#36915). Opened now, the block is kept as saved and
+/// the user is told that it came out differently; Undo shows the copy at the face.
+#[test]
+fn a_mirrored_hole_in_a_bore_saved_by_0_69_0_is_kept_and_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirrored-hole-in-bore-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    let saved = 27200.0 - 2.0 * BORE - WIDE_ROUND_BORE - 62.5 * std::f64::consts::PI;
+    let kept = total_volume(&mut s);
+    assert!((kept - saved).abs() < 1e-6, "kept as saved: {kept}, not {saved}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = total_volume(&mut s);
+    let want = 27200.0 - 2.0 * (BORE + WIDE_ROUND_BORE);
+    assert!((rebuilt - want).abs() < 1e-6, "rebuilt: {rebuilt}, not {want}");
+}
+
 /// Refs #6307: a blind hole mirrored across YZ, then the hole and that mirror mirrored across YZ
 /// again. Each copy lands on the other hole, so both stay 6 mm deep: a 60 x 60 x 20 block loses
 /// 2 x pi x 2^2 x 6 = 48 pi mm^3 (not 96 pi, the volume of two 12 mm deep holes).
@@ -1033,6 +1115,271 @@ fn an_offset_face_naming_its_body_is_mirrored_where_that_body_is_now() {
     assert!((m.bbox.min.x - 18.0).abs() < 1e-6 && (m.bbox.max.x - 122.0).abs() < 1e-6, "{:?}", m.bbox);
 }
 
+#[test]
+fn joined_mirror_saved_piece_survives_merging_and_rebuild() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [2, 0, 0], "length": 2, "width": 4, "height": 3, "body_name": "Block", "name": "Seed"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": "YZ", "combine": true, "name": "Twin"}));
+    assert!(s.model.state().body("Block (2)").is_some());
+    run(&mut s, "solid.offset_face", json!({"body": "Block (2)", "faces": [[-4, 2, 1]], "distance": 1, "name": "Grow"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Block (2)"], "operation": "join", "name": "Together"}));
+    // The seed now crosses the mirror plane. Its union with its reflection spans
+    // x = -3..3, y = 0..4, z = 0..3. Growing the left wall by 1 adds 12 mm³.
+    run(&mut s, "timeline.edit", json!({"feature": "Seed", "set": {"corner": [-1, 0, 0], "length": "4"}}));
+    for _ in 0..2 {
+        // Cold replay must resolve the saved copy name too, without rewriting it.
+        s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut s, "timeline.compute_all", json!({}));
+        for name in ["Twin", "Grow", "Together"] {
+            let feature = s.doc.features.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(s.model.result(feature.id).unwrap().error, None, "{name}");
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.body("Block").unwrap().body;
+        assert!(body.is_manifold_solid().unwrap());
+        let measured = solidcraft_kernel::measure(body).unwrap();
+        assert!((measured.volume - 84.0).abs() < 1e-6, "{}", measured.volume);
+    }
+}
+
+/// A box beside the YZ plane, joined with its mirror image as two pieces, `Block` and `Block (2)`.
+fn two_piece_mirror(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [2, 0, 0], "length": 2, "width": 4, "height": 3, "body_name": "Block", "name": "Seed"}));
+    run(s, "solid.mirror", json!({"bodies": ["Block"], "plane": "YZ", "combine": true, "name": "Twin"}));
+    assert!(s.model.state().body("Block (2)").is_some());
+}
+
+/// Widen the seed across the mirror plane: the union then spans x = -3..3, y = 0..4, z = 0..3.
+fn merge_the_pieces(s: &mut Session) {
+    run(s, "timeline.edit", json!({"feature": "Seed", "set": {"corner": [-1, 0, 0], "length": "4"}}));
+}
+
+fn assert_one_block(s: &Session, volume: f64) {
+    for f in &s.doc.features {
+        assert_eq!(s.model.result(f.id).unwrap().error, None, "{}", f.name);
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Block").unwrap().body;
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert!((measured.volume - volume).abs() < 1e-6, "{}", measured.volume);
+}
+
+#[test]
+fn a_tool_feature_still_joins_after_the_named_mirror_piece_merges() {
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    // 1 mm cube that stands 1 mm above the widened block, so it adds 1 mm³ to 6 x 4 x 3 = 72.
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, 2], "length": 1, "width": 1, "height": 2, "operation": "new", "body_name": "Peg", "name": "PegBox"}),
+    );
+    run(
+        &mut s,
+        "solid.combine",
+        json!({"target": "Block", "tools": ["Block (2)"], "tool_features": ["PegBox"], "operation": "join", "name": "Together"}),
+    );
+    merge_the_pieces(&mut s);
+    assert_one_block(&s, 73.0);
+}
+
+#[test]
+fn a_replayed_mirror_still_knows_the_piece_it_merged() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 1, "width": 1, "height": 1, "body_name": "Post", "name": "PostBox"}));
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.offset_face", json!({"body": "Block (2)", "faces": [[-4, 2, 1]], "distance": 1, "name": "Grow"}));
+    merge_the_pieces(&mut s);
+    // The mirror does not read the post: its cached change is replayed. Then Grow is rebuilt.
+    run(&mut s, "timeline.edit", json!({"feature": "PostBox", "set": {"length": "2"}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Grow", "set": {"distance": "2"}}));
+    for f in &s.doc.features {
+        assert_eq!(s.model.result(f.id).unwrap().error, None, "{}", f.name);
+    }
+    // 6 x 4 x 3 = 72, and the 4 x 3 wall pushed 2 mm adds 24.
+    let state = s.model.state();
+    let body = &state.body("Block").unwrap().body;
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert!((measured.volume - 96.0).abs() < 1e-6, "{}", measured.volume);
+}
+
+#[test]
+fn a_mirror_listing_a_body_twice_records_the_piece_it_merged() {
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Block (2)"], "operation": "join", "name": "Together"}));
+    // The command refuses a body listed twice; a saved design can hold one.
+    let mut doc = (*s.doc).clone();
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::Mirror { bodies, .. } = &mut f.kind {
+            let again = bodies.first().cloned();
+            bodies.extend(again);
+        }
+    }
+    let mut s = Session::new(doc);
+    merge_the_pieces(&mut s);
+    // The one block of 6 x 4 x 3, which `Together` finds in one piece already.
+    assert_one_block(&s, 72.0);
+}
+
+/// Every feature of `s` builds, and its body `name` holds `volume`.
+fn assert_builds(s: &Session, name: &str, volume: f64) {
+    for f in &s.doc.features {
+        assert_eq!(s.model.result(f.id).unwrap().error, None, "{}", f.name);
+    }
+    let state = s.model.state();
+    let body = &state.body(name).unwrap().body;
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert!((measured.volume - volume).abs() < 1e-6, "{name}: {}", measured.volume);
+}
+
+#[test]
+fn a_sketch_on_a_mirrored_piece_keeps_its_face_when_the_piece_merges() {
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    // The wall at x = -4 of the piece, which is at x = -3 once the pieces merge.
+    run(&mut s, "sketch.create", json!({"plane": {"face": [-4, 2, 1]}, "project_edges": false, "name": "OnWall"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1, 1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "OnWall", "distance": 2, "operation": "new", "body_name": "Post"}));
+    merge_the_pieces(&mut s);
+    // 1 x 1 mm, 2 mm out from the wall: x = -5..-3, never out of the wall across the plane.
+    assert_builds(&s, "Post", 2.0);
+    let state = s.model.state();
+    let post = solidcraft_kernel::measure(&state.body("Post").unwrap().body).unwrap();
+    assert!((post.centroid.x + 4.0).abs() < 1e-6, "{:?}", post.centroid);
+}
+
+#[test]
+fn an_extrude_that_names_a_mirrored_piece_works_on_the_body_it_merged_into() {
+    // 0.5 x 1 mm in the piece before and after: x = -2.75..-2.25, y = 1..2, from z = 0.
+    // Cut 3 mm deep it takes 1.5 of the 72 mm³; joined 4 mm high it stands 1 mm out, 0.5 mm³.
+    for (operation, distance, volume) in [("cut", 3, 70.5), ("join", 4, 72.5)] {
+        let mut s = Session::default();
+        two_piece_mirror(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-2.75, 1], "p1": [-2.25, 2]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Flat", "distance": distance, "operation": operation, "targets": ["Block (2)"]}));
+        merge_the_pieces(&mut s);
+        assert_one_block(&s, volume);
+    }
+}
+
+#[test]
+fn a_fillet_on_a_mirrored_piece_rounds_the_body_it_merged_into() {
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.fillet", json!({"body": "Block (2)", "edges": [[-4, 0, 1.5]], "radius": 1}));
+    merge_the_pieces(&mut s);
+    // A 1 mm round along the 3 mm edge takes 3 (1 - pi / 4) of the 72 mm³.
+    assert_one_block(&s, 72.0 - 3.0 * (1.0 - std::f64::consts::FRAC_PI_4));
+}
+
+#[test]
+fn a_body_listed_beside_its_merged_piece_is_scaled_and_moved_once() {
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.scale", json!({"bodies": ["Block", "Block (2)"], "factor": 2}));
+    merge_the_pieces(&mut s);
+    // 72 mm³ twice as large each way once, not twice: 72 x 8.
+    assert_one_block(&s, 576.0);
+
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.move", json!({"bodies": ["Block", "Block (2)"], "translate": [0, 0, 10]}));
+    merge_the_pieces(&mut s);
+    assert_one_block(&s, 72.0);
+    // z = 0..3 has its middle at 1.5, and one move puts it 10 mm higher.
+    let state = s.model.state();
+    let whole = solidcraft_kernel::measure(&state.body("Block").unwrap().body).unwrap();
+    assert!((whole.centroid.z - 11.5).abs() < 1e-6, "{:?}", whole.centroid);
+}
+
+#[test]
+fn removing_a_mirrored_piece_never_removes_the_body_it_merged_into() {
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.remove", json!({"bodies": ["Block (2)"], "name": "Gone"}));
+    merge_the_pieces(&mut s);
+    assert!(s.model.state().body("Block").is_some());
+}
+
+/// The order of steps in #19104: a joined mirror, Offset Face on the piece, a sketch on a cap
+/// of the source, and an extrude from it. Offset Face now works on the source, and moves another
+/// face than the sketch's.
+#[test]
+fn a_sketch_on_the_source_keeps_its_cap_after_an_offset_face_on_the_merged_piece() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 2], "length": 4, "width": 2, "height": 3, "body_name": "Block", "name": "Seed"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": "XY", "combine": true, "name": "Twin"}));
+    run(&mut s, "solid.offset_face", json!({"body": "Block (2)", "faces": [[2, 1, -5]], "distance": 1, "name": "Grow"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [2, 1, 5]}, "project_edges": false, "name": "OnCap"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1, 1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "OnCap", "distance": 1, "operation": "new", "body_name": "Post"}));
+    // The seed is z = -1..3 now, one block of z = -3..3 with its image, and Grow adds 1 mm below.
+    run(&mut s, "timeline.edit", json!({"feature": "Seed", "set": {"corner": [0, 0, -1], "height": "4"}}));
+    assert_builds(&s, "Block", 4.0 * 2.0 * 7.0);
+    // 1 x 1 x 1 mm on the cap, which is at z = 3.
+    assert_builds(&s, "Post", 1.0);
+    let state = s.model.state();
+    let post = solidcraft_kernel::measure(&state.body("Post").unwrap().body).unwrap();
+    assert!((post.centroid.z - 3.5).abs() < 1e-6, "{:?}", post.centroid);
+}
+
+/// The design of #19104: a round bar joined with its mirror image, an Offset Face on a round wall,
+/// a sketch on the source's cap, and a cut and a new body from it. The bar's length changes after
+/// the sketch is drawn, so only the cap's own mark finds it, not the place it was in.
+///
+/// Where the two bars cross at an angle, the wall moved by 0.01 mm leaves two slivers of
+/// 0.0001 mm² level with the image's cap. They carry its mark, so they were joined to it, and where
+/// that failed every cap lost its mark and the sketch its face.
+#[test]
+fn a_sketch_on_a_round_cap_keeps_it_when_a_round_wall_is_offset() {
+    // Two bars of radius 4 on one axis, and two of radius 2.5 crossing at the mirror plane. The
+    // pick is on the wall that moves. The cap is at `cap`, facing along `normal`, and moves by
+    // `further` along it when the bar's length becomes `longer`.
+    let level = json!({"plane": "XY", "offset": -1, "name": "S"});
+    let slanted = json!({"plane": {"origin": [0, 0, 0], "x_dir": [0.6, -0.8, 0], "y_dir": [0, 0, 1]}, "name": "S"});
+    let up = json!({"sketch": "S", "distance": 3, "operation": "new", "body_name": "Block", "name": "Seed"});
+    let both = json!({"sketch": "S", "distance": 6, "direction": "symmetric", "convention": "total_distance", "operation": "new", "body_name": "Block", "name": "Seed"});
+    for (sketch, centre, radius, seed, mirror, wall, by, cap, normal, longer, further) in [
+        (level, [0.0, 0.0], 4.0, up, "XY", [4.0, 0.0, 1.5], 1.0, Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, 1.0), "4", 1.0),
+        (slanted, [-6.0, 6.0], 2.5, both, "YZ", [3.6, 4.8, 8.5], 0.01, Vec3::new(-6.0, 3.0, 6.0), Vec3::new(-0.8, -0.6, 0.0), "6.5", 0.25),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", sketch);
+        run(&mut s, "sketch.circle.center", json!({"center": centre, "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", seed);
+        run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": mirror, "combine": true, "name": "Twin"}));
+        run(&mut s, "solid.offset_face", json!({"body": "Block", "faces": [wall], "distance": by, "name": "Grow"}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Grow", "suppressed": true}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [cap.x, cap.y, cap.z]}, "project_edges": false, "name": "OnCap"}));
+        // 1 x 1 mm in the middle of the cap.
+        let corner = |out: f64| centre.map(|c| c + out);
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": corner(-0.5), "p1": corner(0.5)}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "OnCap", "distance": -0.4, "operation": "cut", "name": "Pocket"}));
+        run(&mut s, "solid.extrude", json!({"sketch": "OnCap", "distance": 1, "operation": "new", "body_name": "Post"}));
+        run(&mut s, "timeline.edit", json!({"feature": "Seed", "set": {"extent.distance": longer}}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Grow", "suppressed": false}));
+        // 1 x 1 x 1 mm out from the cap where it is now.
+        assert_builds(&s, "Post", 1.0);
+        let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+        let post = solidcraft_kernel::measure(&s.model.state().body("Post").unwrap().body).unwrap();
+        assert!(((post.centroid - cap).dot(normal) - further - 0.5).abs() < 1e-6, "{:?}", post.centroid);
+        // The pocket takes 1 x 1 x 0.4 mm.
+        let cut = block(&s);
+        run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+        let whole = block(&s);
+        assert!((whole - cut - 0.4).abs() < 1e-6, "{whole} less the pocket is {cut}");
+    }
+}
+
 /// #32727: a Mirror of a Mirror of a body Pattern whose seed alone is moved between the two
 /// Mirrors must copy where the inner Mirror placed its bodies, not where the seed is now.
 /// Seed box at x = 5..15 (centre 10), body Pattern copy at +20 (x = 25..35, centre 30), inner
@@ -1123,4 +1470,178 @@ fn a_nested_mirror_after_a_seed_move_saved_by_0_65_0_says_it_came_out_differentl
     run(&mut opened, "edit.undo", json!({}));
     let rebuilt = outer_centres(&opened);
     assert!((rebuilt[0] - 10.0).abs() < 1e-6 && (rebuilt[1] - 30.0).abs() < 1e-6, "after Undo, outer copies sit at [10, 30]: {rebuilt:?}");
+}
+
+/// #39643: an untargeted hole or cut carries its Pattern and Mirror copies by the body it
+/// actually cut, even when a second untouched body in the design was not moved.
+#[test]
+fn untargeted_hole_and_cut_copies_follow_the_moved_body_with_a_second_body_present() {
+    let setup = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 200, 0], "length": 20, "width": 20, "height": 10, "body_name": "Second", "operation": "new_body"}),
+        );
+        run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "name": "H"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [-50, 0, 0]}));
+        s
+    };
+
+    // Rectangular Pattern: hole is at X = -30 after the Move, so the copy lands at X = 0 (not 50).
+    let mut pat = setup();
+    run(&mut pat, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+    assert_eq!(hole_centres(&mut pat), vec![[-30.0, 20.0], [0.0, 20.0]]);
+
+    // Mirror over YZ: hole is at X = -30 after the Move, so the copy lands at X = +30 (not -20).
+    let mut mir = setup();
+    run(&mut mir, "solid.mirror", json!({"features": ["H"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut mir), vec![[-30.0, 20.0], [30.0, 20.0]]);
+
+    // Renaming the moved plate keeps the touched-body record aligned so the mirrored copy still
+    // lands at X = +30.
+    let mut renamed = setup();
+    run(&mut renamed, "body.rename", json!({"body": "Plate", "name": "Lid"}));
+    run(&mut renamed, "solid.mirror", json!({"features": ["H"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut renamed), vec![[-30.0, 20.0], [30.0, 20.0]]);
+
+    // Untargeted box cut on Plate with Second unmoved: mirrored copy lands at X = +25..+35 (on
+    // Plate at [-50, 50]), removing 2000 mm³ total instead of landing at X = -35..-25.
+    let mut box_cut = Session::default();
+    run(&mut box_cut, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(
+        &mut box_cut,
+        "solid.box",
+        json!({"corner": [0, 200, 0], "length": 20, "width": 20, "height": 10, "body_name": "Second", "operation": "new_body"}),
+    );
+    run(&mut box_cut, "solid.box", json!({"corner": [15, 15, 0], "length": 10, "width": 10, "height": 10, "operation": "cut", "name": "Slot"}));
+    run(&mut box_cut, "solid.move", json!({"bodies": ["Plate"], "translate": [-50, 0, 0]}));
+    run(&mut box_cut, "solid.mirror", json!({"features": ["Slot"], "plane": "YZ"}));
+    let plate = box_cut.model.state().body("Plate").unwrap().body.clone();
+    let vol = solidcraft_kernel::measure(&plate).unwrap().volume;
+    assert!((vol - 38_000.0).abs() < 1e-3, "expected Plate volume 38000 after two 1000 mm³ cuts, got {vol}");
+    // With the original slot at [-35, -25] and its YZ mirror at [+25, +35], the plate is symmetric in X.
+    let cx = solidcraft_kernel::measure(&plate).unwrap().centroid.x;
+    assert!(cx.abs() < 1e-6, "expected Plate symmetric about X=0, got centroid x={cx}");
+
+    // Nested Mirror of an untargeted hole with Second unmoved: inner Mirror puts a hole at X = -20
+    // on Plate (x = -150..150); moving Plate by -50 puts the two holes at -70 and -30 (Plate now
+    // spans x = -200..100); outer Mirror over YZ copies the inner Mirror's copy to X = +70.
+    let mut nested = Session::default();
+    run(&mut nested, "solid.box", json!({"corner": [-150, 0, 0], "length": 300, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(
+        &mut nested,
+        "solid.box",
+        json!({"corner": [0, 200, 0], "length": 20, "width": 20, "height": 10, "body_name": "Second", "operation": "new_body"}),
+    );
+    run(&mut nested, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "name": "H"}));
+    run(&mut nested, "solid.mirror", json!({"features": ["H"], "plane": "YZ", "name": "Inner"}));
+    run(&mut nested, "solid.move", json!({"bodies": ["Plate"], "translate": [-50, 0, 0]}));
+    run(&mut nested, "solid.mirror", json!({"features": ["Inner"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut nested), vec![[-70.0, 20.0], [-30.0, 20.0], [70.0, 20.0]]);
+
+    // A hole that cuts two stacked plates (with a third untouched body beside them): moving both
+    // cut plates together carries the copy; moving only one cut plate leaves no shared motion.
+    let two_plates = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 10, "body_name": "Top"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 0, -10], "length": 100, "width": 40, "height": 10, "body_name": "Bottom", "operation": "new_body"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 200, 0], "length": 20, "width": 20, "height": 10, "body_name": "Third", "operation": "new_body"}),
+        );
+        run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 20, "name": "Through"}));
+        s
+    };
+    let mut both_moved = two_plates();
+    run(&mut both_moved, "solid.move", json!({"bodies": ["Top", "Bottom"], "translate": [-50, 0, 0]}));
+    run(&mut both_moved, "solid.mirror", json!({"features": ["Through"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut both_moved), vec![[-30.0, 20.0], [-30.0, 20.0], [30.0, 20.0], [30.0, 20.0]]);
+
+    let mut one_moved = two_plates();
+    run(&mut one_moved, "solid.move", json!({"bodies": ["Top"], "translate": [-50, 0, 0]}));
+    run(&mut one_moved, "solid.mirror", json!({"features": ["Through"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut one_moved), vec![[-30.0, 20.0], [-20.0, 20.0], [20.0, 20.0]]);
+
+    // Inner Mirror combining an untargeted hole on A with a separate hole on B (both untargeted
+    // and explicitly targeted): moving only A (-50) carries A's outer copy over X = 10 to +90
+    // (2*10 - (-70)), while B's outer copy stays with B at +40 (2*10 - (-20)).
+    for target_b in [false, true] {
+        let mut mixed = Session::default();
+        run(&mut mixed, "solid.box", json!({"corner": [-150, 0, 0], "length": 300, "width": 40, "height": 10, "body_name": "A"}));
+        run(
+            &mut mixed,
+            "solid.box",
+            json!({"corner": [-150, 100, 0], "length": 300, "width": 40, "height": 10, "body_name": "B", "operation": "new_body"}),
+        );
+        run(&mut mixed, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "name": "HA"}));
+        let hb_params = if target_b {
+            json!({"position": [20, 120, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "name": "HB", "participants": ["B"]})
+        } else {
+            json!({"position": [20, 120, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "name": "HB"})
+        };
+        run(&mut mixed, "solid.hole", hb_params);
+        run(&mut mixed, "solid.mirror", json!({"features": ["HA", "HB"], "plane": "YZ", "name": "Inner"}));
+        run(&mut mixed, "solid.move", json!({"bodies": ["A"], "translate": [-50, 0, 0]}));
+        run(&mut mixed, "solid.mirror", json!({"features": ["Inner"], "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+        let all = hole_centres(&mut mixed);
+        let on_a: Vec<[f64; 2]> = all.iter().copied().filter(|c| c[1] == 20.0).collect();
+        let on_b: Vec<[f64; 2]> = all.iter().copied().filter(|c| c[1] == 120.0).collect();
+        assert_eq!(on_a, vec![[-70.0, 20.0], [-30.0, 20.0], [90.0, 20.0]], "target_b={target_b}");
+        assert_eq!(on_b, vec![[-20.0, 120.0], [20.0, 120.0], [40.0, 120.0]], "target_b={target_b}");
+    }
+}
+
+/// #39643: the hole's copies follow the plate it is in whenever the second body was made: after the
+/// hole, before or after the Move (0.71.0 had these right), or first in the design, before the plate
+/// (0.71.0 left the copies where the hole was drawn).
+#[test]
+fn copies_of_a_hole_follow_its_plate_whenever_the_second_body_is_made() {
+    let plate = ("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 10, "body_name": "Plate", "operation": "new_body"}));
+    let second =
+        ("solid.box", json!({"corner": [0, 200, 0], "length": 20, "width": 20, "height": 10, "body_name": "Second", "operation": "new_body"}));
+    let hole = ("solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "name": "H"}));
+    let shift = ("solid.move", json!({"bodies": ["Plate"], "translate": [-50, 0, 0]}));
+    let orders = [
+        ("after the hole", [&plate, &hole, &second, &shift]),
+        ("after the move", [&plate, &hole, &shift, &second]),
+        ("first", [&second, &plate, &hole, &shift]),
+    ];
+    let mirror = ("solid.mirror", json!({"features": ["H"], "plane": "YZ"}), 30.0);
+    let pattern = ("solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}), 0.0);
+    for (made, order) in orders {
+        for (command, params, copy) in [&mirror, &pattern] {
+            let mut s = Session::default();
+            for (command, params) in order {
+                run(&mut s, command, params.clone());
+            }
+            run(&mut s, command, params.clone());
+            assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [*copy, 20.0]], "second body made {made}, {command}");
+        }
+    }
+}
+
+/// `mirror-after-one-body-moved-0.71.0.sc` was saved by the 0.71.0 release from the design of
+/// #39643: a plate with an untargeted hole at x = 20, a second body, the plate alone moved by
+/// -50, the hole mirrored over YZ. 0.71.0 put the copy at x = -20, next to the hole. The design
+/// opens as saved, the rebuild says the plate came out differently, and Undo shows the copy at
+/// x = 30.
+#[test]
+fn a_hole_mirrored_after_its_plate_alone_moved_saved_by_0_71_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-after-one-body-moved-0.71.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = hole_centres(&mut opened);
+    assert_eq!(saved, vec![[-30.0, 20.0], [-20.0, 20.0]], "shown as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert_eq!(hole_centres(&mut opened), saved, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(hole_centres(&mut opened), vec![[-30.0, 20.0], [30.0, 20.0]]);
 }

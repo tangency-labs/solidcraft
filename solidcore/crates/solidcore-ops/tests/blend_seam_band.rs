@@ -1355,8 +1355,8 @@ fn a_chamfer_on_a_slanted_flat_has_one_size_wherever_the_seam_is() {
         );
     };
     for seam in [
-        15.0, 20.0, 28.0, 35.128, 60.0, 150.0, 185.0, 190.0, 205.0, 215.0, 230.0, 252.0, 275.0,
-        295.0, 315.0, 335.0, 350.0,
+        4.5, 5.0, 5.5, 15.0, 20.0, 28.0, 35.128, 60.0, 150.0, 185.0, 190.0, 205.0, 215.0, 230.0,
+        252.0, 275.0, 295.0, 315.0, 335.0, 350.0, 352.5, 353.0, 353.5,
     ] {
         for at in edges {
             check(
@@ -1369,6 +1369,49 @@ fn a_chamfer_on_a_slanted_flat_has_one_size_wherever_the_seam_is() {
         chamfered(35.128, edges[0], true),
         "both pieces of the split edge",
     );
+}
+
+/// solidcraft#37468: a chamfer of 0.147 on the slanted edge of a cylinder r 20.64, 35.36 tall, with
+/// everything past the plane x = 2.618 - 10.508 z / 35.36 cut off, has one size wherever the seam
+/// is. The section at the edge's lower end does not lie on both faces, so its solve moved off to
+/// another station of the edge, 11 along the rim for a chamfer of 0.147, and the chamfer's end was
+/// looked for from there: it was not found with the seam at -84 to 12 degrees, and the chamfer
+/// was made with one offset for all of the edge, 5 % too large.
+///
+/// To first order it takes `size^2 / 2` times the sine of the angle between the faces, along the
+/// edge: 0.3921. The faces curve in under the chamfer, by some `size / r` of it, 1 %.
+#[test]
+fn a_small_chamfer_on_a_steep_flat_has_one_size_wherever_the_seam_is() {
+    all_fixes();
+    let (r, h, x0) = (20.64_f64, 35.36, 2.618);
+    let slope = 10.508 / h;
+    let part = |seam: f64| {
+        let stock = seam_at(make_cylinder([0.0; 3], r, h).unwrap(), seam);
+        // the half space x >= 0 leant about +Y so that +X is the flat's normal (1, 0, slope), and
+        // moved along that normal onto the flat
+        let tool = make_box([0.0, -50.0, -150.0], [150.0, 100.0, 300.0]).unwrap();
+        let lean = rotation([0.0; 3], [0.0, 1.0, 0.0], -slope.atan()).unwrap();
+        let along = x0 / (1.0 + slope * slope);
+        let onto = translation([along, 0.0, along * slope]).unwrap();
+        tool.transform(&then(&lean, &onto).unwrap()).unwrap();
+        boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let z = 0.37 * h;
+    let x = x0 - slope * z;
+    for seam in [
+        180.0, -88.0, -84.0, -60.0, -40.0, 0.0, 8.0, 12.0, 16.0, 60.0,
+    ] {
+        let b = part(seam);
+        let whole = volume(&b);
+        let picks = [edge_within(&b, [x, (r * r - x * x).sqrt(), z], 1e-2)];
+        let got = blended_counts(&b, Blend::Chamfer, 0.147, &picks)
+            .unwrap_or_else(|e| panic!("seam at {seam}: {e}"));
+        let taken = whole - got.0;
+        assert!(
+            (taken - 0.3921).abs() < 0.004,
+            "seam at {seam}: {taken} taken"
+        );
+    }
 }
 
 /// The socket of solidcraft#21939: a 10 x 5 x 10 block at (-5, 0, 0), a channel r 0.9 cut 6 up
@@ -1425,4 +1468,160 @@ fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
             reference.0
         );
     }
+}
+
+/// A 60 x 40 x 40 block about the X axis with a bore r 8 along it, its seam at `seam` degrees
+/// from +Y toward +Z, and a hole r `hole` along +Z from the bore's axis at x = 30 out through the
+/// block's top.
+fn crossed_bore(hole: f64, seam: f64) -> Body {
+    let sub = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let block = make_box([0.0, -20.0, -20.0], [60.0, 40.0, 40.0]).unwrap();
+    let bore = seam_at(make_cylinder([0.0; 3], 8.0, 60.0).unwrap(), seam);
+    // x to +Y, y to +Z, z to +X: a rotation
+    bore.transform(&[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let across = seam_at(make_cylinder([0.0; 3], hole, 20.0).unwrap(), 35.128);
+    across
+        .transform(&translation([30.0, 0.0, 0.0]).unwrap())
+        .unwrap();
+    sub(sub(block, bore), across)
+}
+
+/// The angles in degrees from +Y toward +Z of the middles of the seam edges of [`crossed_bore`]'s
+/// bore.
+fn bore_seams(b: &Body) -> Vec<f64> {
+    let (k, mut brep) = kernel_copy(b);
+    let mut at = Vec::new();
+    for e in brep.edge_list().to_vec() {
+        if edge::faces(&brep, e, None).unwrap().len() != 1
+            || !edge::is_seam(&k, &mut brep, e).unwrap()
+        {
+            continue;
+        }
+        let interval = brep.edge(e).unwrap().interval;
+        let m = edge::curve(&brep, e)
+            .unwrap()
+            .unwrap()
+            .evaluate_point(&k, 0.5 * (interval.min() + interval.max()))
+            .unwrap();
+        if (m.y.hypot(m.z) - 8.0).abs() < 1e-6 {
+            at.push(m.z.atan2(m.y).to_degrees());
+        }
+    }
+    at
+}
+
+/// What a round of `size` takes off the mouth of a hole r `hole` that meets a bore r `bore`
+/// square, axis to axis. The ball's centre runs where the two cylinders `size` larger cross. The
+/// volume is the flux of (x, 0, 0), x along the hole, through what bounds it: none through the
+/// hole's wall, and through the round and the strip of the bore under it the integral of x over
+/// the plane square to the hole.
+fn off_crossed_mouth(bore: f64, hole: f64, size: f64) -> f64 {
+    // the round's point at `turn` about the hole and `part` of the way from the hole's wall to
+    // the bore's, as [along the hole, along the bore, across both]
+    let round = |turn: f64, part: f64| -> [f64; 3] {
+        let (sin, cos) = turn.sin_cos();
+        let (z, y) = ((hole + size) * cos, (hole + size) * sin);
+        let x = ((bore + size).powi(2) - y * y).sqrt();
+        let to_hole = [0.0, -cos, -sin];
+        let to_bore = [-x / (bore + size), 0.0, -y / (bore + size)];
+        let between = (to_hole[2] * to_bore[2]).acos();
+        let [a, b] = [(1.0 - part) * between, part * between].map(|t| t.sin() / between.sin());
+        [
+            x + size * (a * to_hole[0] + b * to_bore[0]),
+            z + size * (a * to_hole[1] + b * to_bore[1]),
+            y + size * (a * to_hole[2] + b * to_bore[2]),
+        ]
+    };
+    // the bore's strip under it, between the same two rims
+    let strip = |turn: f64, part: f64| -> [f64; 3] {
+        let ([_, z0, y0], [_, z1, y1]) = (round(turn, 0.0), round(turn, 1.0));
+        let (z, y) = (z0 + part * (z1 - z0), y0 + part * (y1 - y0));
+        [(bore * bore - y * y).sqrt(), z, y]
+    };
+    let flux = |at: &dyn Fn(f64, f64) -> [f64; 3]| {
+        // whole turns by equal steps, the parts by Simpson
+        let (turns, parts, h) = (240, 200, 1e-5);
+        let mut sum = 0.0;
+        for i in 0..turns {
+            let turn = f64::from(i) / f64::from(turns) * std::f64::consts::TAU;
+            for j in 0..=parts {
+                let part = f64::from(j) / f64::from(parts);
+                let weight = match j {
+                    0 => 1.0,
+                    j if j == parts => 1.0,
+                    j if j % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                let slope = |[_, z0, y0]: [f64; 3], [_, z1, y1]: [f64; 3]| {
+                    [(z1 - z0) / (2.0 * h), (y1 - y0) / (2.0 * h)]
+                };
+                let [zt, yt] = slope(at(turn - h, part), at(turn + h, part));
+                let [zp, yp] = slope(at(turn, part - h), at(turn, part + h));
+                sum += weight * at(turn, part)[0] * (zp * yt - yp * zt);
+            }
+        }
+        sum * std::f64::consts::TAU / f64::from(turns) / (3.0 * f64::from(parts))
+    };
+    flux(&round) - flux(&strip)
+}
+
+/// A hole that opens into a crossing bore, its mouth rounded so far that the round's rail on the
+/// bore passes the bore's seam, which the mouth itself does not reach (solidcraft#40888: 3 on a
+/// hole r 6 in a bore r 8 was refused as not a closed solid, 2.95 built). The rail reaches
+/// asin((`hole` + size) / (8 + size)) either side of the hole's axis, 54.9 degrees at 3; the seam
+/// of SolidCraft's cylinders is 35.128 degrees from +Y, 54.872 from it. The pass with the seam
+/// turned away built, and the seam was put back on a face reversed since. The volume is
+/// [`off_crossed_mouth`]'s, and the bore's seam is back on its ruling.
+#[test]
+fn a_mouth_in_a_bore_rounded_past_the_bore_s_seam_builds() {
+    all_fixes();
+    let mut failed = Vec::new();
+    for (hole, size, seam) in [
+        (6.0, 2.95, 35.128),
+        (6.0, 3.0, 35.128),
+        (6.0, 3.0, 38.0),
+        (6.0, 5.0, 35.128),
+        (6.5, 3.0, 35.128),
+    ] {
+        let b = crossed_bore(hole, seam);
+        let before = volume(&b);
+        let at = [30.0, hole, (64.0 - hole * hole).sqrt()];
+        let want = off_crossed_mouth(8.0, hole, size);
+        match blended(&b, Blend::Round, size, at) {
+            Ok((after, _)) if (before - after - want).abs() > 1e-5 => failed.push(format!(
+                "hole {hole}, round {size}, seam {seam}: {} off for {want}",
+                before - after
+            )),
+            Ok(_) => {
+                let back = bore_seams(&b);
+                if back.is_empty() || back.iter().any(|a| (a - seam).abs() > 1e-6) {
+                    failed.push(format!("hole {hole}, round {size}: seam at {back:?}"));
+                }
+            }
+            Err(e) => failed.push(format!("hole {hole}, round {size}, seam {seam}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The chamfer past that seam ([`a_mouth_in_a_bore_rounded_past_the_bore_s_seam_builds`]) is the
+/// one the same part gives with the seam on the bore's far side.
+#[test]
+fn a_mouth_in_a_bore_chamfered_past_the_bore_s_seam_equals_its_twin() {
+    all_fixes();
+    let at = [30.0, 6.0, 28.0_f64.sqrt()];
+    let off = |seam: f64| {
+        let b = crossed_bore(6.0, seam);
+        let before = volume(&b);
+        blended(&b, Blend::Chamfer, 2.0, at).map(|(after, _)| before - after)
+    };
+    let twin = off(-90.0).unwrap_or_else(|e| panic!("the twin (seam at -90) builds: {e}"));
+    let got = off(35.128).unwrap_or_else(|e| panic!("seam at 35.128: {e}"));
+    assert!((got - twin).abs() < 1e-5, "{got} against the twin's {twin}");
 }
