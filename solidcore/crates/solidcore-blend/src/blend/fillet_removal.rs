@@ -497,6 +497,8 @@ pub struct FilletRemoval {
     /// Not upstream (tangency-labs/solidcraft#34108): the End of a round built across a
     /// notch ([`SplitEnd`]), where the fillet face has five edges.
     split_end: Option<SplitEnd>,
+    /// Not upstream (#34108): see [`FilletRemoval::set_split_ends`].
+    split_ends: bool,
 }
 
 /// Not upstream (tangency-labs/solidcraft#34108): an end of the fillet face made of two
@@ -545,6 +547,7 @@ impl FilletRemoval {
             exact_only: false,
             not_exact: false,
             split_end: None,
+            split_ends: true,
         }
     }
 
@@ -557,6 +560,13 @@ impl FilletRemoval {
     /// default (upstream's removal); [`delete_fillet_face`] never sets it.
     pub fn set_exact_only(&mut self, exact_only: bool) {
         self.exact_only = exact_only;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#34108): whether a round whose End was built across
+    /// a notch, a face of five edges, comes off (the default), or is refused as upstream refuses
+    /// every face that is not four-sided. For a caller with another way to take it off.
+    pub fn set_split_ends(&mut self, split_ends: bool) {
+        self.split_ends = split_ends;
     }
 
     /// Not upstream (WR-606, `NotExact`): an exact-only removal failed because a
@@ -875,7 +885,7 @@ impl FilletRemoval {
         // Assumption: GetEdges() returns Edges ordered around the Loop.
         let edges = crate::topology::face::p4::edges(b, self.face_to_delete, None, false, None)?;
         // Not upstream (#34108): an End built across a notch, five edges
-        if edges.len() == 5 {
+        if edges.len() == 5 && self.split_ends {
             self.collect_split_end(k, b, &edges)?;
             return self.collect_fillet_faces_and_corners(k, b);
         }
