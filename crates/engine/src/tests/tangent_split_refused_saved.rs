@@ -208,3 +208,29 @@ fn pieces_of_an_edited_board_inside_a_kept_copy_are_shown() {
     assert!(shown.len() == 4 && shown.iter().zip(want).all(|(got, want)| rel(got.0, want) < 1e-7), "{shown:?} against {want:?}");
     assert_eq!((shown[2].1.as_str(), shown[3].1.as_str()), ("B (2)", "M"));
 }
+
+/// #39054: two boards, B of 700 and E of 200 x 60 x 7, that 0.70.0 refused to split, each by its own Split
+/// Body with the circle of [`a_split_by_a_touching_circle_0_69_0_refused_is_built`]. One is made shorter
+/// before the rebuild has ended: it is shown in its three pieces, at the new length. The other is kept as
+/// saved and has none of its own pieces beside it. A board's pieces are as long as it is, so their volumes
+/// go with its length.
+#[test]
+fn an_edited_board_leaves_no_pieces_beside_another_board() {
+    let of = |length: f64| (12627.3569559311 * length / 700.0, length * 60.0 * 7.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-refused-on-two-boards-0.70.0.sc");
+    for (step, length, cut, whole, saved) in [("Box1", 350.0, "B", "E", 200.0), ("Box2", 100.0, "E", "B", 700.0)] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!(s.rechecking(), "the rebuild has not ended");
+        run(&mut s, "timeline.edit", json!({"feature": step, "set": {"length": length.to_string()}}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains(&format!("so {cut} is shown as rebuilt")) && said.contains(&format!("{whole} came out differently")), "{said}");
+        let shown = volumes(&mut s);
+        let (sliver, all) = of(length);
+        let mut want = [(sliver, cut), (sliver, cut), (all - 2.0 * sliver, cut), (of(saved).1, whole)];
+        want.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let same = shown.len() == want.len() && shown.iter().zip(want).all(|(got, want)| got.1.starts_with(want.1) && rel(got.0, want.0) < 1e-7);
+        assert!(same, "{step}: {shown:?} against {want:?}");
+        assert!(!said.contains(&format!("{whole} (1)")) && !said.contains(&format!("{whole} (2)")), "{step}: {said}");
+    }
+}
