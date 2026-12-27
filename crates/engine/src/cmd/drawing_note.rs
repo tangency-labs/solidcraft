@@ -115,7 +115,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let record = s.drawing(ADD)?.clone();
     let anchor = anchor(s, &record, request.anchor, request.at_edge, ADD)?;
-    let branches = request.branches.iter().map(|pick| branch(s, &record, anchor.view(), pick, ADD)).collect::<Result<Vec<_>>>()?;
+    let rebuilt = anchor.view().filter(|_| !request.branches.is_empty()).and_then(|view| picked_design(s, &record, view));
+    let on = rebuilt.as_ref().unwrap_or(s);
+    let branches = request.branches.iter().map(|pick| branch(on, &record, anchor.view(), pick, ADD)).collect::<Result<Vec<_>>>()?;
     let align = Some(request.align.unwrap_or(HAlign::Left));
     let mut note = Note {
         id: 0,
@@ -149,19 +151,38 @@ pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge:
         AnchorParam::Sheet(named) => Anchor::Sheet(crate::drawing_scene::sheet_id(record, &named, cmd)?),
         AnchorParam::View(view) => Anchor::View(on_view(view.resolve(s, cmd)?)?),
         AnchorParam::Edge { view, edge: picked } => {
-            let edge = s.doc.edge_reference(&s.model, &picked.pick, &picked.path).map_err(|why| bad(cmd, why.to_string()))?;
-            let along = super::drawing_balloon::leader_along(s, &edge, &picked.pick, at_edge, cmd)?;
-            Anchor::Edge { view: on_view(view.resolve(s, cmd)?)?, edge, along }
+            let view = on_view(view.resolve(s, cmd)?)?;
+            let rebuilt = picked_design(s, record, view);
+            let on = rebuilt.as_ref().unwrap_or(s);
+            let edge = on.doc.edge_reference(&on.model, &picked.pick, &picked.path).map_err(|why| bad(cmd, why.to_string()))?;
+            let along = super::drawing_balloon::leader_along(on, &edge, &picked.pick, at_edge, cmd)?;
+            Anchor::Edge { view, edge, along }
         }
-        AnchorParam::Corner { view, corner } => Anchor::Corner {
-            view: on_view(view.resolve(s, cmd)?)?,
-            point: s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map_err(|why| bad(cmd, why.to_string()))?,
-        },
+        AnchorParam::Corner { view, corner } => {
+            let view = on_view(view.resolve(s, cmd)?)?;
+            let rebuilt = picked_design(s, record, view);
+            let on = rebuilt.as_ref().unwrap_or(s);
+            let point = on.doc.corner_reference(&on.model, &corner.pick, &corner.path).map_err(|why| bad(cmd, why.to_string()))?;
+            Anchor::Corner { view, point }
+        }
         AnchorParam::Centre { view, centre } => {
             let view = on_view(view.resolve(s, cmd)?)?;
             Anchor::Centre { view, on: centre_annotation(record, Some(view), &centre, cmd)? }
         }
     })
+}
+
+/// The design a pick on view `view` of `record` is named on, when the view draws a part rebuilt
+/// with values of its own, which numbers its edges its own way: a copy put in the view's
+/// configuration. None for a view that draws the design's own parts, and for one whose copy can't
+/// be made, which draws nothing to pick.
+pub(super) fn picked_design(s: &Session, record: &Drawing, view: u64) -> Option<Session> {
+    let view = record.resolve_view(view).ok()?;
+    let choice = crate::drawing_view::ViewSessions::new(s).choice(&view);
+    if !choice.evaluates() {
+        return None;
+    }
+    crate::drawing_view::copy_for(s, &choice).ok().map(|copy| copy.session)
 }
 
 /// Refuses a note whose intersection anchor or branch cannot be measured in its view (for example,
@@ -269,12 +290,13 @@ pub(super) fn refuse_format(note: &Note, cmd: &str) -> Result<()> {
 }
 
 /// `pick` as a branch of a note on view `view` of `record`, saved as an anchor's edge, corner or
-/// centre annotation is.
-fn branch(s: &Session, record: &Drawing, view: Option<u64>, pick: &BranchParam, cmd: &str) -> Result<Branch> {
+/// centre annotation is: an edge or a corner named on `on`, the design the view draws
+/// ([`picked_design`]).
+fn branch(on: &Session, record: &Drawing, view: Option<u64>, pick: &BranchParam, cmd: &str) -> Result<Branch> {
     let named = |why: DocError| bad(cmd, why.to_string());
     match pick {
-        BranchParam::Edge(edge) => s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map(Branch::Edge).map_err(named),
-        BranchParam::Corner(corner) => s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map(Branch::Corner).map_err(named),
+        BranchParam::Edge(edge) => on.doc.edge_reference(&on.model, &edge.pick, &edge.path).map(Branch::Edge).map_err(named),
+        BranchParam::Corner(corner) => on.doc.corner_reference(&on.model, &corner.pick, &corner.path).map(Branch::Corner).map_err(named),
         BranchParam::Centre(centre) => centre_annotation(record, view, centre, cmd).map(Branch::Centre),
     }
 }
@@ -295,7 +317,9 @@ fn new_branches(s: &Session, id: u64, set: BranchesSet) -> Result<Vec<Branch>> {
         ByNumber::Twice => bad(EDIT, "`branches.remove` names each branch once"),
         ByNumber::Count(why) => bad(EDIT, why.to_string()),
     })?;
-    let added = set.add.iter().map(|pick| branch(s, record, note.anchor.view(), pick, EDIT)).collect::<Result<Vec<_>>>()?;
+    let rebuilt = note.anchor.view().filter(|_| !set.add.is_empty()).and_then(|view| picked_design(s, record, view));
+    let on = rebuilt.as_ref().unwrap_or(s);
+    let added = set.add.iter().map(|pick| branch(on, record, note.anchor.view(), pick, EDIT)).collect::<Result<Vec<_>>>()?;
     if let Some(view) = note.anchor.view() {
         check_drawn(s, record, view, added.iter().flat_map(Branch::references), EDIT)?;
     }
@@ -311,7 +335,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     let d = s.drawing(cmd)?;
     let note = d.notes.by_id(id).ok_or_else(|| bad(cmd, format!("the drawing has no note {}", ids::encode(id))))?;
-    let resolved = crate::drawing_view::ViewSessions::new(s)
+    let mut views = crate::drawing_view::ViewSessions::new(s);
+    let resolved = views
         .read_on(d, &[(id, note.anchor.view().unwrap_or_default())], solidcraft_doc::Document::resolve_notes)
         .map_err(|e| bad(cmd, e.to_string()))?;
     let r = resolved.into_iter().next().ok_or_else(|| bad(cmd, format!("note {} wasn't read", ids::encode(id))))?;
@@ -319,8 +344,8 @@ pub(super) fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     let read = |values: &Values| (values.text(&note.content), fields(values, &note.content));
     let at = d.sheet_of(&note.anchor).ok_or_else(|| bad(cmd, format!("note {} is on no sheet", ids::encode(id))))?;
     let (text, fields) = crate::title_block_text::with_values(s, &mut Tree::new(&s.doc, &state), d, at, std::iter::once(&note.content), read);
-    // A hardware callout says what its hole's record says now.
-    let text = crate::drawing_hardware_callout::text(s, d, note).unwrap_or(text);
+    // A hardware callout says what its hole's record says now, on the design its view draws.
+    let text = crate::drawing_hardware_callout::text(views.of_view(d, note.anchor.view().unwrap_or_default()), d, note).unwrap_or(text);
     // Before `status_words` takes the status: the layout reads the whole reading.
     let (layout, layout_why) = layout_on_sheet(s, d, note, &r, &text, at);
     let (status, why, candidates) = status_words(r.anchor.status);

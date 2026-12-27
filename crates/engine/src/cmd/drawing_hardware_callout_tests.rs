@@ -592,3 +592,26 @@ fn a_callout_names_its_hardware_in_the_drawings_language() {
         assert_eq!(inspect(&mut s, note)["text"], text, "{language}, saved before");
     }
 }
+
+/// A view of the configuration that has the nuts, while the design is in one that leaves a nut
+/// out: a callout of that nut is read on what the view shows, when added and when inspected.
+#[test]
+fn a_callout_on_a_view_of_another_configuration_reads_that_configurations_hardware() {
+    let (mut s, [first, _], _) = nuts();
+    let name = s.doc.feature(first).unwrap().name.clone();
+    with_the_model(&mut s, |s| {
+        run(s, "config.configure", json!({"features": [name]}));
+        run(s, "config.row", json!({"name": "Bare", "values": {format!("suppress:{name}"): true}}));
+        run(s, "config.activate", json!({"row": "Bare"}));
+    });
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let p = json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [100, 100], "configuration": "Default"});
+    let front = run(&mut s, "drawing.view.base", p)["view"].clone();
+    let reply = run(&mut s, ADD, json!({"view": front, "feature": first, "at": [10, 10]}));
+    assert_eq!(reply["text"], "2× FLUSH NUT M5", "{reply}");
+    assert_eq!(reply["status"], "ok", "{reply}");
+    let at: Vec<f64> = reply["point"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!((at[0] - 20.0).abs() < 1e-6 && (at[1] - 30.0).abs() < 1e-6, "the hole's centre: {reply}");
+    let read = inspect(&mut s, note_id(&reply));
+    assert_eq!((&read["text"], &read["status"]), (&reply["text"], &reply["status"]), "{read}");
+}
