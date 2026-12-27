@@ -127,6 +127,7 @@ pub use edit::convert_blend_refusal;
 pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
+mod export_curves;
 mod export_stamp;
 mod extrude_component;
 mod face;
@@ -848,6 +849,10 @@ impl CommandSpec {
             && self.contract.is_some_and(|c| c.allowed_keys().contains("sketch"))
         {
             return Ok(());
+        }
+        // Look At on a plane of the section, named in the call, needs nothing selected.
+        if self.id == "view.normal_to" && p.get("section").is_some_and(|v| !v.is_null()) {
+            return mode::gate(s, self);
         }
         self.allowed(s)
     }

@@ -198,6 +198,21 @@ impl super::Net<'_> {
         let sharp_vertices: BTreeSet<_> = self.vertex_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| c.vertex).collect();
         let edge_values: BTreeMap<_, _> = self.edge_creases.iter().map(|c| (super::key(c.edge[0], c.edge[1]), c.sharpness)).collect();
         let vertex_values: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
+        // The creases at each point, in their order, for its corner fan.
+        let mut edge_creases_at = vec![Vec::new(); points.len()];
+        for (i, crease) in self.edge_creases.iter().enumerate() {
+            for &v in &crease.edge {
+                if let Some(list) = edge_creases_at.get_mut(v).filter(|list: &&mut Vec<usize>| list.last() != Some(&i)) {
+                    list.push(i);
+                }
+            }
+        }
+        let mut vertex_creases_at = vec![Vec::new(); points.len()];
+        for (i, crease) in self.vertex_creases.iter().enumerate() {
+            if let Some(list) = vertex_creases_at.get_mut(crease.vertex) {
+                list.push(i);
+            }
+        }
         let mut out = Vec::with_capacity(points.len());
         for (v, &p) in points.iter().enumerate() {
             let edges = topology.incident.get(v).ok_or_else(|| bad("invalid vertex"))?;
@@ -227,7 +242,11 @@ impl super::Net<'_> {
                 }
             }
             if has_finite || positive_edges == 1 {
-                out.push(self.corner_limit(points, v)?);
+                // The faces on `v` are those of its edges, in index order as `corner_fan` takes them.
+                let round: Vec<usize> = faces.iter().copied().collect();
+                let none = Vec::new();
+                let fan = self.fan_of(points, v, &round, edge_creases_at.get(v).unwrap_or(&none), vertex_creases_at.get(v).unwrap_or(&none))?;
+                out.push(corner_limit(fan)?);
                 continue;
             }
             if sharp_neighbors.len() > 2 || sharp_vertices.contains(&v) {
@@ -253,47 +272,99 @@ impl super::Net<'_> {
         Ok(out)
     }
 
+    /// The limit points of an all-quad net as a linear map of its controls: for each point, the
+    /// controls round it (those of the faces it is on: [`Self::limit_vertices`] reads no other)
+    /// with their weights. Read off [`Self::limit_vertices`] itself with unit controls, so the
+    /// masks stay in one place: the controls are coloured so that no point has two of one colour
+    /// round it, and each evaluation sets three colours at once, one in each coordinate (a limit
+    /// point's x is made of the controls' x alone). Nine colours on a grid numbered row by row,
+    /// so three evaluations; at least 129 round a point of 64 edges.
+    pub(super) fn limit_rows(&self, topology: &super::Topology) -> Result<Vec<Vec<(usize, f64)>>> {
+        let mut round = vec![BTreeSet::new(); self.points];
+        for face in self.faces {
+            for &v in face {
+                round.get_mut(v).ok_or_else(|| bad("invalid vertex"))?.extend(face.iter().copied());
+            }
+        }
+        let mut colour = vec![usize::MAX; self.points];
+        let mut colours = 0;
+        for (j, near) in round.iter().enumerate() {
+            let taken: BTreeSet<usize> = near.iter().flat_map(|&v| round[v].iter().map(|&k| colour[k])).collect();
+            let free = (0..).find(|c| !taken.contains(c)).unwrap_or(colours);
+            colour[j] = free;
+            colours = colours.max(free + 1);
+        }
+        let mut rows: Vec<Vec<(usize, f64)>> = round.iter().map(|r| Vec::with_capacity(r.len())).collect();
+        for first in (0..colours).step_by(3) {
+            let unit = |c: usize, k: usize| if c == first + k { 1.0 } else { 0.0 };
+            let probe: Vec<Vec3> = colour.iter().map(|&c| Vec3::new(unit(c, 0), unit(c, 1), unit(c, 2))).collect();
+            let limit = self.limit_vertices(&probe, topology)?;
+            for ((row, near), at) in rows.iter_mut().zip(&round).zip(&limit) {
+                for &j in near {
+                    let weight = match colour[j].checked_sub(first) {
+                        Some(0) => at.x,
+                        Some(1) => at.y,
+                        Some(2) => at.z,
+                        _ => continue,
+                    };
+                    if weight != 0.0 {
+                        row.push((j, weight));
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     // Refining only the incident fan preserves exactly the next incident fan: its
     // vertices are the old corner, radial edge points and incident face centres.
     // Outer vertices are discarded before their artificial boundary rules can reach it.
     fn corner_fan(&self, points: &[Vec3], vertex: usize) -> Result<(Cage, usize)> {
+        let faces: Vec<usize> = (0..self.faces.len()).filter(|&f| self.faces[f].contains(&vertex)).collect();
+        let edges: Vec<usize> = (0..self.edge_creases.len()).filter(|&i| self.edge_creases[i].edge.contains(&vertex)).collect();
+        let vertices: Vec<usize> = (0..self.vertex_creases.len()).filter(|&i| self.vertex_creases[i].vertex == vertex).collect();
+        self.fan_of(points, vertex, &faces, &edges, &vertices)
+    }
+    /// [`Self::corner_fan`] of `vertex` from the faces on it and the edge and point creases at
+    /// it, each given as indices in their order.
+    fn fan_of(&self, points: &[Vec3], vertex: usize, faces: &[usize], edges: &[usize], vertices: &[usize]) -> Result<(Cage, usize)> {
         at(points, vertex)?;
-        let faces: Vec<_> = self.faces.iter().filter(|f| f.contains(&vertex)).cloned().collect();
-        let used: BTreeSet<_> = faces.iter().flatten().copied().collect();
+        let faces: Vec<&Vec<usize>> = faces.iter().map(|&f| self.faces.get(f).ok_or_else(|| bad("invalid face"))).collect::<Result<_>>()?;
+        let used: BTreeSet<_> = faces.iter().copied().flatten().copied().collect();
         if used.len() > 256 || faces.is_empty() {
             return Err(bad("corner fan budget exceeded"));
         }
         let ids: BTreeMap<_, _> = used.iter().enumerate().map(|(i, &v)| (v, i)).collect();
         let points = used.into_iter().map(|v| at(points, v)).collect::<Result<Vec<_>>>()?;
-        let faces = faces.into_iter().map(|f| f.into_iter().map(|v| ids[&v]).collect()).collect();
-        let edge_creases = self
-            .edge_creases
+        let faces = faces.into_iter().map(|f| f.iter().map(|v| ids[v]).collect()).collect();
+        let edge_creases = edges
             .iter()
-            .filter(|e| e.edge.contains(&vertex))
+            .filter_map(|&i| self.edge_creases.get(i))
             .map(|e| super::EdgeCrease { edge: e.edge.map(|v| ids[&v]), sharpness: e.sharpness })
             .collect();
-        let vertex_creases = self
-            .vertex_creases
+        let vertex_creases = vertices
             .iter()
-            .filter(|v| v.vertex == vertex)
+            .filter_map(|&i| self.vertex_creases.get(i))
             .map(|v| super::VertexCrease { vertex: ids[&vertex], sharpness: v.sharpness })
             .collect();
         Ok((Cage { points, faces, edge_creases, vertex_creases }, ids[&vertex]))
     }
-    fn corner_limit(&self, points: &[Vec3], vertex: usize) -> Result<Vec3> {
-        let (mut fan, mut index) = self.corner_fan(points, vertex)?;
-        let mut previous = fan.point(index)?;
-        for step in 0..96 {
-            let next = fan.step()?;
-            let point = next.point(index)?;
-            if step > 12 && converged_limit(point, previous) {
-                return Ok(point);
-            }
-            (fan, index) = next.net().corner_fan(&next.points, index)?;
-            previous = point;
+}
+
+/// The limit of a corner fan's point (`(fan, index)`), refining only the fan round it until it
+/// settles.
+fn corner_limit((mut fan, mut index): (Cage, usize)) -> Result<Vec3> {
+    let mut previous = fan.point(index)?;
+    for step in 0..96 {
+        let next = fan.step()?;
+        let point = next.point(index)?;
+        if step > 12 && converged_limit(point, previous) {
+            return Ok(point);
         }
-        Err(bad("crease corner limit did not converge within its evaluation budget"))
+        (fan, index) = next.net().corner_fan(&next.points, index)?;
+        previous = point;
     }
+    Err(bad("crease corner limit did not converge within its evaluation budget"))
 }
 
 impl Cage {
@@ -642,6 +713,52 @@ pub(crate) fn edge_charts(
 #[cfg(test)]
 mod tests {
     use solidcraft_geom::prelude::*;
+
+    #[test]
+    fn corner_limits_from_a_points_own_faces_equal_those_from_the_whole_cage() {
+        // `limit_vertices` hands each semi-sharp point's faces and creases to its corner fan;
+        // `corner_fan` finds them by scanning the whole cage. The limits must be the same bits.
+        use super::super::{Cage, primitives::Parameters};
+        use cad_geom::det::DetMath;
+        let mut wavy = Parameters { kind: "face".into(), dimensions: [60.0, 40.0, 1.0], segments: [6, 4, 1], ..Default::default() }.build().unwrap();
+        for p in &mut wavy.points {
+            p.z = 4.0 * (p.x / 13.0).det_sin() * (p.y / 9.0).det_cos();
+        }
+        let at =
+            |x: f64, y: f64| (0..wavy.points.len()).find(|&i| (wavy.points[i].x - x).abs() < 1e-9 && (wavy.points[i].y - y).abs() < 1e-9).unwrap();
+        let semi: Vec<[usize; 2]> = [-20.0, -10.0, 0.0, 10.0].iter().map(|&y| [at(0.0, y), at(0.0, y + 10.0)]).collect();
+        let dart: Vec<[usize; 2]> = [-30.0, -20.0, -10.0].iter().map(|&x| [at(x, 0.0), at(x + 10.0, 0.0)]).collect();
+        let point = at(20.0, -10.0);
+        let wavy = wavy.with_creases(&semi, &[], 2.5).unwrap().with_creases(&dart, &[], 10.0).unwrap().with_creases(&[], &[point], 1.5).unwrap();
+        let cube = Parameters::default().build().unwrap();
+        let cube = cube.with_creases(&cube.edges().unwrap(), &[0], 2.5).unwrap();
+        let mut sheet = Parameters { kind: "face".into(), dimensions: [60.0, 60.0, 1.0], segments: [6, 6, 1], ..Default::default() }.build().unwrap();
+        for p in &mut sheet.points {
+            p.z = 6.0 * (p.x / 17.0).det_sin() * (p.y / 23.0).det_cos();
+        }
+        let rim: Vec<usize> = sheet.boundary_loops().unwrap().concat();
+        let inner: Vec<[usize; 2]> = sheet.edges().unwrap().into_iter().filter(|e| !e.iter().all(|v| rim.contains(v))).collect();
+        let sheet = sheet.with_creases(&inner, &[], 5.0).unwrap();
+        let cages: Vec<Cage> = vec![wavy.clone(), wavy.step().unwrap(), cube.clone(), cube.step().unwrap(), sheet.clone(), sheet.step().unwrap()];
+        let mut compared = 0;
+        for cage in &cages {
+            let limit = cage.limit_vertices().unwrap();
+            let net = cage.net();
+            for (v, &reached) in limit.iter().enumerate() {
+                let finite = |s: f64| s > 0.0 && s < 10.0;
+                if !cage.edge_creases.iter().any(|c| c.edge.contains(&v) && finite(c.sharpness))
+                    && !cage.vertex_creases.iter().any(|c| c.vertex == v && finite(c.sharpness))
+                {
+                    continue;
+                }
+                let scanned = super::corner_limit(net.corner_fan(&cage.points, v).unwrap()).unwrap();
+                let bits = |p: cad_values::Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+                assert_eq!(bits(reached), bits(scanned), "point {v}");
+                compared += 1;
+            }
+        }
+        assert!(compared > 100, "only {compared} semi-sharp points compared");
+    }
 
     #[test]
     fn a_form_fit_budget_error_names_a_tolerance_that_passes() {
