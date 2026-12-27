@@ -34,8 +34,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = SilhouetteResult {
         width: out.width,
         height: out.height,
-        mm_per_px: round4(out.mm_per_px),
-        box_mm: [[round4(out.lo[0]), round4(out.lo[1])], [round4(out.hi[0]), round4(out.hi[1])]],
+        mm_per_px: round9(out.mm_per_px),
+        box_mm: [[round9(out.lo[0]), round9(out.lo[1])], [round9(out.hi[0]), round9(out.hi[1])]],
         right: [clean(out.right.x), clean(out.right.y), clean(out.right.z)],
         up: [clean(out.up.x), clean(out.up.y), clean(out.up.z)],
         projection: if out.perspective { SilhouetteProjection::Perspective } else { SilhouetteProjection::Parallel },
@@ -276,8 +276,10 @@ pub(crate) fn spans(row: &[bool]) -> Vec<[usize; 2]> {
     out
 }
 
-fn round4(value: f64) -> f64 {
-    if value.abs() < 1e12 { (value * 10_000.0).round() / 10_000.0 } else { value }
+/// Nine decimals: fine enough that `width * mm_per_px` still gives the size of a part of a few
+/// microns, and still hides float noise such as 29.999999999999993.
+fn round9(value: f64) -> f64 {
+    if value.abs() < 1e6 { (value * 1e9).round() / 1e9 } else { value }
 }
 
 fn clean(value: f64) -> f64 {
