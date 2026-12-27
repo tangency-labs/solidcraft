@@ -1377,28 +1377,90 @@ fn run_merge_boolean_with_driver(
         // are one wall where both faces reach. Where a boolean of such walls is refused (their
         // rims can stand farther apart than the merge closes), it runs once more with the walls
         // apart, and that answer stands: no boolean is lost to taking them as one.
-        let second = match leaning_walls_try(k, &brep1, &brep2, &driver) {
+        let leaning = match leaning_walls_try(k, &brep1, &brep2, &driver) {
+            Err(error) if stopped(&error) => return Err(error),
+            prepared => prepared.unwrap_or(None),
+        };
+        // (not upstream) before that, where a grown corner stands beside an edge of the other
+        // operand, with that corner tightened to the gap between them, so that what is built this
+        // way stays the same
+        let corner = match grown_corner_try(k, &brep1, &brep2, &driver) {
             Err(error) if stopped(&error) => return Err(error),
             prepared => prepared.unwrap_or(None),
         };
         let first =
             merge_boolean_past_loose_vertices(k, brep1, brep2, operation, options, method, driver);
-        match (first, second) {
-            (Err(error), Some((brep1, brep2, driver))) if !stopped(&error) => {
+        let Err(error) = first else {
+            return first;
+        };
+        if let (true, Some((mut brep1, mut brep2, driver))) =
+            (merged_vertex_reaches(&error), corner)
+        {
+            k.check_cancelled(OP_BOOLEAN)?;
+            let again = match crate::boolean::operand_tolerances::tighten_grown_corners(
+                k, &mut brep1, &mut brep2,
+            ) {
+                Ok(false) => None,
+                Ok(true) => Some(merge_boolean_with_driver_in(
+                    k, brep1, brep2, operation, options, method, driver,
+                )),
+                Err(e) => Some(Err(e)),
+            };
+            match again {
+                Some(Err(again)) if !stopped(&again) => {}
+                Some(built_or_stopped) => return built_or_stopped,
+                None => {}
+            }
+        }
+        if let Some((brep1, brep2, driver)) = leaning {
+            if !stopped(&error) {
                 k.check_cancelled(OP_BOOLEAN)?;
-                k.with_leaning_walls_apart(|k| {
+                return k.with_leaning_walls_apart(|k| {
                     merge_boolean_past_loose_vertices(
                         k, brep1, brep2, operation, options, method, driver,
                     )
-                })
+                });
             }
-            (first, _) => first,
         }
+        Err(error)
     })
 }
 
-/// Copies of two operands and of the driver, for a second try of a boolean.
-type Again = (Brep, Brep, crate::boolean::merge::p3::DependencyMerge);
+/// Copies of two operands and of the driver, for another try of a boolean.
+type Retry = (Brep, Brep, crate::boolean::merge::p3::DependencyMerge);
+
+fn retry_copies(
+    brep1: &Brep,
+    brep2: &Brep,
+    driver: crate::boolean::merge::p3::DependencyMerge,
+) -> Result<Retry> {
+    Ok((
+        brep1.clone_standing_for_self_keeping_definitions()?,
+        brep2.clone_standing_for_self_keeping_definitions()?,
+        driver,
+    ))
+}
+
+/// Copies for the try with [`crate::boolean::operand_tolerances::tighten_grown_corners`];
+/// `None` where it has no corner to tighten.
+///
+/// # Errors
+///
+/// Those of the corner search and of the copies.
+fn grown_corner_try(
+    k: &Kernel,
+    brep1: &Brep,
+    brep2: &Brep,
+    driver: &crate::boolean::merge::p3::DependencyMerge,
+) -> Result<Option<Retry>> {
+    let Some(again) = driver.unstarted_copy() else {
+        return Ok(None);
+    };
+    if !crate::boolean::operand_tolerances::has_grown_corner(k, brep1, brep2)? {
+        return Ok(None);
+    }
+    retry_copies(brep1, brep2, again).map(Some)
+}
 
 /// Copies of `breps` for a second try of their boolean with
 /// [`Kernel::with_leaning_walls_apart`]; `None` when no face of one shares a leaning wall with a
@@ -1426,7 +1488,7 @@ fn leaning_walls_try(
     brep1: &Brep,
     brep2: &Brep,
     driver: &crate::boolean::merge::p3::DependencyMerge,
-) -> Result<Option<Again>> {
+) -> Result<Option<Retry>> {
     let Some(again) = driver.unstarted_copy() else {
         return Ok(None);
     };
@@ -1486,7 +1548,7 @@ fn second_try(
     brep1: &Brep,
     brep2: &Brep,
     driver: &crate::boolean::merge::p3::DependencyMerge,
-) -> Result<Option<Again>> {
+) -> Result<Option<Retry>> {
     use crate::intersect::curve_class::p5::has_loose_vertex;
 
     let Some(again) = driver.unstarted_copy() else {
@@ -1495,11 +1557,7 @@ fn second_try(
     if !has_loose_vertex(k, brep1)? && !has_loose_vertex(k, brep2)? {
         return Ok(None);
     }
-    Ok(Some((
-        brep1.clone_standing_for_self_keeping_definitions()?,
-        brep2.clone_standing_for_self_keeping_definitions()?,
-        again,
-    )))
+    retry_copies(brep1, brep2, again).map(Some)
 }
 
 /// Whether `error`, or an error it comes from, is a cancellation or a spent work limit: no

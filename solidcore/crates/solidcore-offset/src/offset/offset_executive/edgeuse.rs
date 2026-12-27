@@ -1227,18 +1227,6 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         Ok(eu3::evaluate_binormal(k, b, u, middle, false, &options)?.binormal)
     }
 
-    fn edgeuse_end_binormal(&mut self, k: &Kernel, u: Handle, vertex: Handle) -> Result<Vec3> {
-        let (arena, u) = u.edgeuse()?;
-        let (of, vertex) = vertex.vertex()?;
-        let b = self.brep_mut(arena);
-        let e = eu::edge(b, u)?
-            .ok_or_else(|| SolidError::invalid_input(OP, "edge use without edge"))?;
-        let at_start = of == arena && edge::start_vertex(b, e)? == Some(vertex);
-        let end = edge::interval(b, e)?.evaluate(if at_start { 0.0 } else { 1.0 });
-        let options = eu3::BinormalOptions::default();
-        Ok(eu3::evaluate_binormal(k, b, u, end, false, &options)?.binormal)
-    }
-
     fn edgeuse_normalized_evaluate(
         &mut self,
         k: &Kernel,
@@ -1607,6 +1595,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn is_parted(&self, edge: Handle) -> bool {
+        match edge.object {
+            Object::Topology(Arena::Original, EntityRef::Edge(e)) => {
+                self.inner.parted_edges.contains(&e)
+            }
+            _ => false,
+        }
+    }
+
     fn note_periodic_pending(&mut self) {
         self.inner.periodic_pending = true;
     }
@@ -1646,12 +1643,6 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         ) = (original.object, vertex.object)
         {
             self.inner.dropped_ends.insert((u, v));
-        }
-    }
-
-    fn note_creases(&mut self, vertex: Handle, convex: bool) {
-        if let Object::Topology(Arena::Original, EntityRef::Vertex(v)) = vertex.object {
-            self.inner.creases_at.insert(v, convex);
         }
     }
 
@@ -1827,6 +1818,50 @@ pub(super) fn build(
         mark_type,
     )?;
     backend.take_output(made)
+}
+
+/// Not upstream (solidcraft#39735): [`OffsetGeometryCreation::insets_part`] of the edge of
+/// `edgeuse` and `other`, whose offsets are `offsets`.
+///
+/// # Errors
+///
+/// Those of [`OffsetGeometryCreation::insets_part`].
+pub(super) fn insets_part(
+    kernel: &Kernel,
+    executive: &mut OffsetExecutive,
+    original: &mut Brep,
+    offset: &mut Brep,
+    [edgeuse, other]: [EdgeuseId; 2],
+    offsets: [EdgeuseId; 2],
+    notifications: CapNotifications<'_>,
+) -> Result<bool> {
+    let creator = executive.geometry_creator();
+    let mut backend = EdgeBrep {
+        kernel,
+        original,
+        offset,
+        curves: Vec::new(),
+        surfaces: Vec::new(),
+        records: notifications.records,
+        attributes: notifications.attributes,
+        context: notifications.context,
+        original_key_of: notifications.original_key_of,
+        offset_key_of: notifications.offset_key_of,
+        marks: MarkSource::Records,
+    };
+    let mut exec = Executive {
+        inner: executive,
+        original_key_of: notifications.original_key_of,
+        offset_key_of: notifications.offset_key_of,
+        made: BTreeMap::new(),
+    };
+    creator.insets_part(
+        kernel,
+        &mut backend,
+        &mut exec,
+        [edgeuse, other].map(|u| Handle::topology(Arena::Original, EntityRef::Edgeuse(u))),
+        offsets.map(|u| Handle::topology(Arena::Offset, EntityRef::Edgeuse(u))),
+    )
 }
 
 /// A mate [`work_out_mates_ahead`] works out: the two offset faces, in mate order, and
