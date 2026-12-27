@@ -2104,12 +2104,24 @@ impl JsonSchema for GeoRefParam {
         // The reader takes the first form that fits, in the order below; the `not`s keep a later
         // form from taking an object an earlier one refuses.
         let earlier = |keys: &[&str]| json!({"anyOf": keys.iter().map(|k| json!({"required": [k]})).collect::<Vec<_>>()});
+        // An edge is read once there is no saved reference and no face, and refused with another
+        // `snap` than the middle, whatever else is given.
+        let read_before = json!([
+            {"required": ["type"]},
+            {"properties": {"face": point}, "required": ["face"]},
+            {"properties": {"snap": {"enum": ["middle"]}}}
+        ]);
         json_schema!({
-            "description": "Geometry to build from, the first of these forms that fits: a reference as saved ({\"type\": …}, as timeline.inspect gives one back); a point in mm on a face, edge or vertex of a body ({\"face\": [x, y, z]}, {\"edge\": …} or {\"vertex\": …}), kept by its persistent name; a sketch's point or curve ({\"sketch\": id or name, \"point\" or \"curve\": its id}); a fixed point {\"point\": [x, y, z]}; a plane {\"plane\": …}; an axis {\"axis\": X, Y, Z or a construction axis's name}; a construction point {\"construct_point\": name}; or a plane's name.",
+            "description": "Geometry to build from, the first of these forms that fits: a reference as saved ({\"type\": …}, as timeline.inspect gives one back); a point in mm on a face, edge or vertex of a body ({\"face\": [x, y, z]}, {\"edge\": …} or {\"vertex\": …}), kept by its persistent name; the middle of an edge ({\"edge\": [x, y, z], \"snap\": \"middle\"}), which follows the edge; a sketch's point or curve ({\"sketch\": id or name, \"point\" or \"curve\": its id}); a fixed point {\"point\": [x, y, z]}; a plane {\"plane\": …}; an axis {\"axis\": X, Y, Z or a construction axis's name}; a construction point {\"construct_point\": name}; or a plane's name.",
             "anyOf": [
                 {"type": "object", "properties": {"type": {"enum": SAVED_REFS}}, "required": ["type"]},
                 picked_at("face", &point),
-                picked_at("edge", &point),
+                {
+                    "type": "object",
+                    "properties": {"edge": point, "snap": {"enum": ["middle"]}},
+                    "required": ["edge"],
+                    "not": {"required": ["type"]}
+                },
                 picked_at("vertex", &point),
                 {
                     "type": "object",
@@ -2123,7 +2135,8 @@ impl JsonSchema for GeoRefParam {
                 {"type": "object", "properties": {"axis": text}, "required": ["axis"], "not": earlier(&["type", "sketch", "plane"])},
                 {"type": "object", "properties": {"construct_point": text}, "required": ["construct_point"], "not": earlier(&["type", "sketch", "plane"])},
                 text
-            ]
+            ],
+            "not": {"type": "object", "properties": {"edge": point}, "required": ["edge", "snap"], "not": {"anyOf": read_before}}
         })
     }
 }

@@ -1,14 +1,14 @@
 //! SOLID ▸ CONSTRUCT: construction axes, points and the planes built from model geometry.
 //!
-//! References are given as `{face: [x,y,z]}`, `{edge: [x,y,z]}`, `{vertex: [x,y,z]}`,
-//! `{point: [x,y,z]}`, `{plane: XY|name|{origin, normal}}`, `{axis: X|Y|Z|name}`,
+//! References are given as `{face: [x,y,z]}`, `{edge: [x,y,z]}` (with `snap: "middle"` for the
+//! middle of the edge), `{vertex: [x,y,z]}`, `{point: [x,y,z]}`, `{plane: XY|name|{origin, normal}}`, `{axis: X|Y|Z|name}`,
 //! `{construct_point: name}`, `{sketch, point}` or `{sketch, curve}`, or as a tagged
 //! `GeoRef` (`{"type": "edge", "at": …}`). Picked faces and edges are stored with their
 //! persistent names.
 
 use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
+use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef, SnapAt};
 use solidcraft_doc::{FeatureKind, PlaneRef};
 
 use super::CommandSpec;
@@ -24,8 +24,7 @@ use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
-pub(crate) const REF: &str =
-    "{face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}";
+pub(crate) const REF: &str = "{face|edge|vertex|point: [x,y,z]} | {edge: [x,y,z], snap: middle} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}";
 
 const AXIS_THROUGH_CYLINDER_CONTRACT: TypedContract<AxisThroughCylinderParams> = TypedContract::new();
 const AXIS_NORMAL_TO_FACE_CONTRACT: TypedContract<AxisNormalToFaceParams> = TypedContract::new();
@@ -241,6 +240,8 @@ pub(crate) enum GeoForm<'a> {
     Saved(GeoRef),
     Face(Vec3),
     Edge(Vec3),
+    /// `{edge: …, snap: "middle"}`: the middle of the edge.
+    EdgeMiddle(Vec3),
     Vertex(Vec3),
     /// `{sketch, point|curve}`: the sketch as given, and the point or curve, when one is given.
     Sketch {
@@ -264,7 +265,7 @@ pub(crate) enum SketchPart<'a> {
 
 /// Why [`geo_form`] refuses a reference.
 pub(crate) enum GeoFormError {
-    /// A saved form serde refuses, with its message.
+    /// A saved form serde refuses, or a `snap` an edge doesn't have, with the message.
     Saved(String),
     /// None of the forms.
     Unknown,
@@ -321,7 +322,11 @@ pub(crate) fn geo_form(v: &Value) -> std::result::Result<GeoForm<'_>, GeoFormErr
     } else if let Some(at) = p3("face") {
         GeoForm::Face(at)
     } else if let Some(at) = p3("edge") {
-        GeoForm::Edge(at)
+        match v.get("snap") {
+            None => GeoForm::Edge(at),
+            Some(snap) if snap == "middle" => GeoForm::EdgeMiddle(at),
+            Some(_) => return Err(GeoFormError::Saved("an edge's `snap` must be \"middle\"".into())),
+        }
     } else if let Some(at) = p3("vertex") {
         GeoForm::Vertex(at)
     } else if let Some(sketch) = v.get("sketch") {
@@ -366,6 +371,7 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
         Ok(GeoForm::Saved(g)) => g,
         Ok(GeoForm::Face(at)) => GeoRef::Face { at, name: None, body: None },
         Ok(GeoForm::Edge(at)) => GeoRef::Edge { at, name: None },
+        Ok(GeoForm::EdgeMiddle(at)) => GeoRef::Snap { of: Box::new(GeoRef::Edge { at, name: None }), kind: SnapAt::Middle, at, end: None },
         Ok(GeoForm::Vertex(at)) => GeoRef::Vertex { at, edges: None },
         Ok(GeoForm::Sketch { sketch, part }) => {
             let sketch = sketch_id(s, Some(sketch), cmd, what)?;
@@ -433,11 +439,16 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
         return Err(bad(cmd, format!("faces of several bodies meet at `{what}` ({}): name one with `body`", g.face_bodies(st).join(", "))));
     }
     // A construction's picks are read where the design places the bodies (`frames::pending_pick_frame`).
+    // A point of an edge or a face, such as its middle, goes there with the edge or the face.
+    let picked = match &g {
+        GeoRef::Snap { of, .. } => of.as_ref(),
+        g => g,
+    };
     if cmd.starts_with("construct.")
-        && let GeoRef::Face { at, .. } | GeoRef::Edge { at, .. } | GeoRef::Vertex { at, .. } = &mut g
+        && let GeoRef::Face { at, .. } | GeoRef::Edge { at, .. } | GeoRef::Vertex { at, .. } = picked
         && let Some(m) = crate::frames::pending_pick_frame(s, *at)
     {
-        *at = solidcraft_doc::apply_point(&m, *at);
+        g.map_points(&mut |p| *p = solidcraft_doc::apply_point(&m, *p), &mut |_| {});
     }
     Ok(g)
 }
