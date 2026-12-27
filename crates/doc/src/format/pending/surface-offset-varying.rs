@@ -14,5 +14,10 @@
 //! `distance`), the `picks` and the `settings` they go with, the sheet among them as `body`: the id
 //! of the feature that made it and its place among that feature's bodies, then that feature's
 //! component where it isn't the root. Where an older build changed any of them, or that field is gone, this build drops `varying` with a warning, and the feature builds as
-//! that build showed it. It is not in `distances_saved_with` (`surface-offset-face-distances.rs`):
+//! that build showed it.
+//! `inputs` beside them has the design's `units` and the parameter `names` of the sizes in `then`, as
+//! `distances_saved_with` has them for `face_distances`: a feature with a size that is another length in
+//! the units a release changed the design to loses `varying` in the same way, and the names come back
+//! where nothing else has them. They are the feature's last inputs, after `face_distances`.
+//! It is not in `distances_saved_with` (`surface-offset-face-distances.rs`):
 //! a build that reads `face_distances` and not `varying` writes that anew after its own edit.

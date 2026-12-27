@@ -4069,6 +4069,18 @@ fn given_picks_are_matched_to_the_saved_ones_by_point() {
     let more = [vec![c], vec![b; 5001]].concat();
     let want: Vec<Option<usize>> = std::iter::once(Some(5000)).chain((0..5000).map(Some)).chain([None]).collect();
     assert_eq!(from(&more, &many, &[IDENTITY]), want);
+    // 3,000 picks and 3,000 saved ones, no two at one point and all within 1e-9 of each other, so that
+    // each given one is nearest the same saved one: the k-th nearest takes the k-th saved one, in the
+    // time of at most some 9,000 searches among them (27 million distances), not of the 9 billion of a search
+    // again for each given one whenever a saved one is taken
+    let close = |y: &dyn Fn(f64) -> f64| (0..3000).map(|k| v(1.0, y(f64::from(k)), 20.0)).collect::<Vec<_>>();
+    let (saved, given) = (close(&|k| k * 1e-13), close(&|k| -1e-10 - k * 1e-18));
+    let started = std::time::Instant::now();
+    let found = from(&given, &saved, &[IDENTITY]);
+    assert_eq!(found, (0..3000).map(Some).collect::<Vec<_>>());
+    let found = from(&given.iter().rev().copied().collect::<Vec<_>>(), &saved, &[IDENTITY]);
+    assert_eq!(found, (0..3000).rev().map(Some).collect::<Vec<_>>());
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
     // shown 1 mm along x, `a` is where `b` is saved: the frame most are found in holds for all,
     // and the first one where they tie
     let mut along = IDENTITY;

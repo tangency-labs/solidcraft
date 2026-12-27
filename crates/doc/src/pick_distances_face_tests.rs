@@ -35,7 +35,8 @@ fn through_an_older_build(edit: impl Fn(&mut Value)) -> Document {
 fn distances_of_picks_are_saved_with_what_they_go_with() {
     let d = each();
     let file = saved(&d);
-    let note = json!({"distance": "5", "picks": [[10.0, 0.0, 5.0], [20.0, 10.0, 5.0]]});
+    let names = &d.features[0].param_names[1..];
+    let note = json!({"distance": "5", "picks": [[10.0, 0.0, 5.0], [20.0, 10.0, 5.0]], "sheet": "L", "inputs": {"units": "mm", "names": names}});
     assert_eq!(file["features"][0]["distances_saved_with"], note);
     let opened = through_an_older_build(|_| {});
     assert_eq!(opened.features[0].kind, d.features[0].kind);
@@ -98,6 +99,63 @@ fn distances_an_older_build_left_alone_are_kept() {
         assert_eq!(face_distances.len(), 2, "{what}");
         assert!(opened.load_warnings.is_empty(), "{what}: {:?}", opened.load_warnings);
     }
+}
+
+/// Distances of a design in inches, 2 mm and `second`, its units made millimetres by an older build,
+/// which writes the old unit into the lengths it reads and leaves these as they were written. They are
+/// kept where each is as long as before: with a unit, a bare number (saved in millimetres whatever the
+/// units), and a parameter that says inches. A sum and a parameter that is only a number were 6.35 mm and
+/// 101.6 mm and would be 0.25 mm and 4 mm: the list is dropped, with a warning.
+#[test]
+fn distances_that_read_otherwise_in_new_units_are_dropped_with_a_warning() {
+    for (second, unit, kept) in
+        [("6 mm", "", true), ("1/4 in", "", true), ("4", "", true), ("w", "in", true), ("1/4", "", false), ("w", "", false), ("w / 2 + 1", "", false)]
+    {
+        let mut d = each();
+        d.units = "in".into();
+        d.set_param("w", "4", Some(unit), None).unwrap();
+        if let FeatureKind::SurfaceOffset { distance, face_distances, .. } = &mut d.features[0].kind {
+            *distance = "2 mm".into();
+            *face_distances = vec!["2 mm".into(), second.into()];
+        }
+        let mut file = saved(&d);
+        file["units"] = json!("mm");
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        let FeatureKind::SurfaceOffset { face_distances, .. } = &opened.features[0].kind else { panic!("{second}") };
+        assert_eq!(face_distances.len(), if kept { 2 } else { 0 }, "{second} {unit}");
+        let dropped = opened.load_warnings.iter().any(|said| said.starts_with("Each: changed in an older SolidCraft") && said.contains("(2 mm, "));
+        assert_eq!((opened.load_warnings.len(), dropped), if kept { (0, false) } else { (1, true) }, "{second} {unit}: {:?}", opened.load_warnings);
+    }
+}
+
+/// An older build knows two names of a Surface Offset, its distance's and its tolerance's, and saves
+/// those. They are the first here too, so the tolerance's stays its own, and the names of the faces'
+/// distances come back, also where the order of the timeline and the lowest free names (d1 and up) would give
+/// others. Once that build gave `z` to another input, that one keeps it and the distance gets a new name.
+#[test]
+fn the_distances_an_older_build_saved_no_names_for_get_theirs_back() {
+    let names = |d: &Document| d.features.iter().map(|f| f.param_names.clone()).collect::<Vec<_>>();
+    let mut d = each();
+    if let FeatureKind::SurfaceOffset { tolerance, .. } = &mut d.features[0].kind {
+        *tolerance = Some("0.02".into());
+    }
+    let labels: Vec<_> = d.features[0].kind.inputs().into_iter().map(|(label, _, _)| label).collect();
+    assert_eq!(labels, ["Distance", "Tolerance", "Face distance", "Face distance"]);
+    let second = d.add_feature(d.features[0].kind.clone(), Some("Second")).unwrap();
+    d.features[0].param_names = ["a", "t", "y", "z"].map(String::from).to_vec();
+    d.feature_mut(second).unwrap().param_names = ["b", "u", "w", "x"].map(String::from).to_vec();
+    let mut file = saved(&d);
+    file["features"][0]["param_names"] = json!(["a", "t"]);
+    file["features"][1]["param_names"] = json!(["b", "u"]);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
+    assert_eq!(names(&opened), names(&d));
+
+    file["features"][1]["param_names"] = json!(["b", "z"]);
+    let opened = names(&Document::from_json(&file.to_string()).unwrap());
+    assert_eq!(opened[1], ["b", "z", "w", "x"]);
+    assert_eq!(opened[0][..3], ["a", "t", "y"]);
+    assert!(!["", "a", "b", "t", "w", "x", "y", "z"].contains(&opened[0][3].as_str()), "{opened:?}");
 }
 
 /// Distances of a feature whose settings aren't a new one's say which they go with: with whole
@@ -174,6 +232,63 @@ fn dropped_distances_do_not_come_back_with_a_newer_builds_file() {
     assert!(["face_distances", "distances_saved_with"].iter().all(|k| !back.contains_key(*k)), "{back:?}");
 }
 
+/// An older build that gives the offset another sheet, with faces at the same points, moves every face of
+/// that one by the one distance: the list was for the other sheet's faces, and is dropped with a
+/// warning. The same sheet under a new name, or in another part, keeps it.
+#[test]
+fn distances_an_older_build_took_to_another_sheet_are_dropped() {
+    let mut d = Document::new("Shells");
+    for sheet in ["L", "M"] {
+        let made = d.add_feature(serde_json::from_value(json!({"type": "patch"})).unwrap(), Some(sheet)).unwrap();
+        d.feature_mut(made).unwrap().body_names = vec![sheet.into()];
+    }
+    d.add_feature(each().features[0].kind.clone(), Some("Each")).unwrap();
+    let mut file = saved(&d);
+    file["components"] = json!([{"id": 1, "name": "Part"}]);
+    assert_eq!(file["features"][2]["distances_saved_with"]["sheet"], json!([d.features[0].id, 0]));
+    let through = |edit: fn(&mut Value)| {
+        let mut file = file.clone();
+        edit(&mut file);
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        let FeatureKind::SurfaceOffset { face_distances, .. } = &opened.features[2].kind else { panic!("an offset") };
+        (face_distances.len(), opened.load_warnings.join(" "))
+    };
+    assert_eq!(through(|_| {}), (2, String::new()));
+    let renamed = through(|file| {
+        file["features"][0]["body_names"] = json!(["Shell"]);
+        file["features"][2]["body"] = json!("Shell");
+    });
+    assert_eq!(renamed, (2, String::new()));
+    assert_eq!(through(|file| file["features"][0]["component"] = json!(1)), (2, String::new()));
+    let (left, said) = through(|file| file["features"][2]["body"] = json!("M"));
+    assert!(left == 0 && said.contains("Each: changed in an older SolidCraft") && said.contains("(5 mm, 10 mm)"), "{said}");
+}
+
+/// Dropped, the faces' distances take their parameter names with them, and the distance and the tolerance
+/// keep theirs: in a design, and in a feature given on its own, whose names are then those of the inputs
+/// it has left, first to last.
+#[test]
+fn dropped_distances_leave_the_tolerance_its_name() {
+    let mut d = each();
+    if let FeatureKind::SurfaceOffset { tolerance, .. } = &mut d.features[0].kind {
+        *tolerance = Some("0.02".into());
+    }
+    d.features[0].param_names = ["dist", "tol", "one", "two"].map(String::from).to_vec();
+    let mut file = saved(&d);
+    file["features"][0]["distance"] = json!("7");
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert_eq!(opened.features[0].param_names, ["dist", "tol"]);
+    assert_eq!(opened.features[0].kind.inputs()[1].0, "Tolerance");
+
+    let mut f = file["features"][0].clone();
+    let saved_with = serde_json::from_value(f.as_object_mut().unwrap().remove("distances_saved_with").unwrap()).unwrap();
+    let mut feature: crate::Feature = serde_json::from_value(f).unwrap();
+    assert!(crate::settle_recorded(&mut feature, Some(saved_with), None).is_some());
+    let mut other = Document::new("Other");
+    other.insert_feature(feature, Vec::new()).unwrap();
+    assert_eq!(other.features[0].param_names, ["dist", "tol"]);
+}
+
 /// A Surface Offset given on its own (`timeline.add`), as its file has it, keeps its distances in
 /// any design; one an older build made 7, gave other picks or made take whole chains loses them
 /// and says which.
@@ -247,8 +362,12 @@ fn distances_that_vary_go_with_their_picks_too() {
         let mut file = saved(&d);
         let picks = json!([[10.0, 0.0, 5.0], [20.0, 10.0, 5.0]]);
         let distances = if of_one_pick { json!(["5", "10"]) } else { json!(["5"]) };
-        assert_eq!(file["features"][0]["varying_saved_with"], json!({"distances": distances, "picks": picks, "settings": {"body": "L"}}));
-        let note = of_one_pick.then(|| json!({"distance": "5", "picks": picks}));
+        let names = &d.features[0].param_names;
+        let (own, next) = names[1..].split_at(names.len() - 2);
+        let inputs = |names: &[String]| json!({"units": "mm", "names": names});
+        let varies = json!({"distances": distances, "picks": picks, "settings": {"body": "L"}, "inputs": inputs(next)});
+        assert_eq!(file["features"][0]["varying_saved_with"], varies);
+        let note = of_one_pick.then(|| json!({"distance": "5", "picks": picks, "sheet": "L", "inputs": inputs(own)}));
         assert_eq!(file["features"][0].get("distances_saved_with"), note.as_ref());
         let opened = Document::from_json(&file.to_string()).unwrap();
         assert_eq!(opened.features[0].kind, d.features[0].kind);
@@ -350,9 +469,9 @@ fn distances_that_vary_given_on_their_own_are_kept_or_said_to_be_dropped() {
 
 /// The places of a distance that varies are in the frame of its sheet, and the file says which that is
 /// by its maker, with the part it is in, as for a varying thickness. An older build that moves the
-/// sheet to another part changes that frame, and one that gives the feature another sheet leaves the
-/// places on none: they are dropped with a warning, and the distances per face stay. A new name for the
-/// sheet leaves it the same one.
+/// sheet to another part changes that frame: they are dropped with a warning, and the distances per face
+/// stay. One that gives the feature another sheet leaves both on none, and both are dropped. A new name for
+/// the sheet leaves it the same one.
 #[test]
 fn distances_that_vary_are_saved_with_the_sheet_they_are_on() {
     let mut d = Document::new("Shells");
@@ -362,26 +481,73 @@ fn distances_that_vary_are_saved_with_the_sheet_they_are_on() {
     let mut file = saved(&d);
     file["components"] = json!([{"id": 1, "name": "Part"}]);
     assert_eq!(file["features"][1]["varying_saved_with"]["settings"], json!({"body": [sheet, 0]}));
-    let edits: [(&str, fn(&mut Value), usize); 4] = [
-        ("nothing", |_| {}, 1),
+    let edits: [(&str, fn(&mut Value), [usize; 2]); 4] = [
+        ("nothing", |_| {}, [2, 1]),
         (
             "a new name",
             |f| {
                 f[0]["body_names"] = json!(["Top"]);
                 f[1]["body"] = json!("Top");
             },
-            1,
+            [2, 1],
         ),
-        ("the sheet in another part", |f| f[0]["component"] = json!(1), 0),
-        ("another sheet", |f| f[1]["body"] = json!("Other"), 0),
+        ("the sheet in another part", |f| f[0]["component"] = json!(1), [2, 0]),
+        ("another sheet", |f| f[1]["body"] = json!("Other"), [0, 0]),
     ];
     for (what, edit, left) in edits {
         let mut file = file.clone();
         edit(&mut file["features"]);
         let opened = Document::from_json(&file.to_string()).unwrap();
         let FeatureKind::SurfaceOffset { face_distances, varying, .. } = &opened.features[1].kind else { panic!("{what}") };
-        assert_eq!((face_distances.len(), varying.len()), (2, left), "{what}");
-        assert_eq!(opened.load_warnings.len(), 1 - left, "{what}: {:?}", opened.load_warnings);
+        assert_eq!([face_distances.len(), varying.len()], left, "{what}");
+        assert_eq!(opened.load_warnings.len(), 1 - left[1], "{what}: {:?}", opened.load_warnings);
+    }
+}
+
+/// Distances per face, 2 mm and 6 mm to `end`, of a design in inches that is then in millimetres. Its
+/// units changed by a build that reads one distance, `1/4` at the end is another length: all are dropped,
+/// as that build showed it. By one that reads those per face, which writes their note anew in
+/// millimetres, the varying one alone is. With a unit both stay.
+#[test]
+fn distances_that_vary_and_read_otherwise_in_new_units_are_dropped() {
+    for (end, reads_each, left) in [("1/4 in", false, [2, 1]), ("1/4", false, [0, 0]), ("1/4 in", true, [2, 1]), ("1/4", true, [2, 0])] {
+        let mut d = varying(true);
+        d.units = "in".into();
+        if let FeatureKind::SurfaceOffset { distance, face_distances, varying, .. } = &mut d.features[0].kind {
+            *distance = "2 mm".into();
+            *face_distances = vec!["2 mm".into(), "6 mm".into()];
+            varying[0].places.then[0].size = end.into();
+        }
+        let mut file = saved(&d);
+        file["units"] = json!("mm");
+        if reads_each {
+            file["features"][0]["distances_saved_with"]["inputs"]["units"] = json!("mm");
+        }
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        let FeatureKind::SurfaceOffset { face_distances, varying, .. } = &opened.features[0].kind else { panic!("{end}") };
+        assert_eq!([face_distances.len(), varying.len()], left, "{end}, {reads_each}");
+        assert_eq!(opened.load_warnings.len(), 1 - left[1], "{end}, {reads_each}: {:?}", opened.load_warnings);
+    }
+}
+
+/// The names of a Surface Offset's inputs are saved up to where the build reads them: its distance and
+/// tolerance, or also its distances per face. The others come back, the varying one's last.
+#[test]
+fn distances_that_vary_get_their_names_back() {
+    let mut d = varying(true);
+    if let FeatureKind::SurfaceOffset { tolerance, .. } = &mut d.features[0].kind {
+        *tolerance = Some("0.02".into());
+    }
+    let labels: Vec<_> = d.features[0].kind.inputs().into_iter().map(|(label, _, _)| label).collect();
+    assert_eq!(labels, ["Distance", "Tolerance", "Face distance", "Face distance", "Size at next place"]);
+    let names = ["a", "t", "x", "y", "z"];
+    d.features[0].param_names = names.map(String::from).to_vec();
+    for read in [2, 4, 5] {
+        let mut file = saved(&d);
+        file["features"][0]["param_names"] = json!(names[..read]);
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        assert!(opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
+        assert_eq!(opened.features[0].param_names, names, "{read}");
     }
 }
 

@@ -13,8 +13,16 @@
 //! So a design's file says what they go with, the one distance, the picks and those settings
 //! ([`SavedWith`]), and they are read only with the same. Otherwise they are dropped with a
 //! warning, and the feature builds as the build that changed it showed it. In an open design the
-//! note is never there (`None`): it is written as the design is saved ([`features_in_file`]) and
+//! note is never there (`None`): it is written as the design is saved ([`in_file`]) and
 //! taken out as it is read ([`settle`]), so no edit here has to keep it up.
+//!
+//! That build also changes a design around sizes it can't read without touching their feature. It
+//! writes the old unit into the lengths it reads when the design's units change, and not into
+//! these (`1/4` would turn from inches into millimetres); and it saves no parameter names for them,
+//! so that names an expression uses would be given out anew, to another size. The note has the units and
+//! the names ([`SavedInputs`]): sizes that read otherwise in the design's units of now are dropped
+//! too, and those kept get their names back where nothing else has taken them. They are the last of
+//! their feature's inputs, or that build would give their names to the inputs after them.
 //!
 //! Distances per face and those that vary across a face came in different versions, so a Surface
 //! Offset's that vary say on their own what they go with ([`VaryingSavedWith`]): every face's
@@ -33,16 +41,17 @@
 //! Offset has one sheet, and its places move with its picks
 //! ([`FeatureKind::transform_geometry_with_bodies`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use cad_geom::constraint::values::distinct_points;
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use solidcraft_kernel::OffsetCorners;
 
-use crate::expr::is_bare_number;
-use crate::{BodyName, Expr, Feature, FeatureKind, Mat, Position};
+use crate::expr::{Kind, is_bare_number};
+use crate::{BodyName, Document, Expr, Feature, FeatureKind, Mat, Position};
 
 /// The one distance, the picks and the settings that a feature's other distances were saved with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -55,6 +64,22 @@ pub struct SavedWith {
     /// with any distances (which side of the sheet, a tolerance) is not here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Value>,
+    /// The one sheet the picks are on, as [`picked_sheet`] tells it: the same points may be on another one
+    /// that the feature was given instead. `None` where nothing says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<Value>,
+    /// `None` in a file that doesn't say: its distances are taken as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<SavedInputs>,
+}
+
+/// How a feature's other distances were read as inputs when they were saved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedInputs {
+    /// The design's units.
+    pub units: String,
+    /// The distances' parameter names, in the order of the inputs.
+    pub names: Vec<String>,
 }
 
 /// Nothing of it is the feature's: no input, reference or pick to walk.
@@ -69,6 +94,9 @@ pub struct VaryingSavedWith {
     pub picks: Vec<Position>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Value>,
+    /// Of the sizes at their further places. As in [`SavedWith`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<SavedInputs>,
 }
 
 /// Nothing of it is the feature's: no input, reference or pick to walk.
@@ -97,15 +125,20 @@ struct Own<'a> {
     picks: Vec<Vec3>,
     /// [`SavedWith::settings`], as they are now.
     settings: BTreeMap<String, Value>,
+    /// [`SavedWith::sheet`], as it is now.
+    sheet: Option<Value>,
     /// Whether the feature goes by a distance at all (an extension that goes up to a target doesn't).
     by_distance: bool,
+    /// How many of the feature's inputs are its other distances: the last ones, but for the sizes of
+    /// those that vary beside them ([`varying_sizes`]).
+    sizes: usize,
     saved_with: Option<&'a SavedWith>,
 }
 
 /// `None` for a feature with one distance. `earlier`: the features before it in the design.
 fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
     match &feature.kind {
-        FeatureKind::Thicken { bodies, body_features, thickness, varying: Some(_), places_on, distances_saved_with, .. } => {
+        FeatureKind::Thicken { bodies, body_features, thickness, varying: Some(places), places_on, distances_saved_with, .. } => {
             // The places are in the frame of one of these sheets: an older build leaves them as they
             // are when it gives the feature other sheets, or moves a sheet to another part, whose
             // frame it is in from then on.
@@ -118,16 +151,23 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
                 distance: thickness,
                 picks: Vec::new(),
                 settings: settings.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(),
+                // (its sheets are among the settings)
+                sheet: None,
                 by_distance: true,
+                sizes: places.then.len(),
                 saved_with: distances_saved_with.as_ref(),
             })
         }
-        FeatureKind::SurfaceOffset { faces, distance, face_distances, distances_saved_with, chain, corners, .. } if !face_distances.is_empty() => {
+        FeatureKind::SurfaceOffset { faces, body, distance, face_distances, distances_saved_with, chain, corners, .. }
+            if !face_distances.is_empty() =>
+        {
             Some(Own {
                 distance,
                 picks: crate::plain(faces),
                 settings: offset_settings(*chain, *corners),
+                sheet: Some(picked_sheet(body.as_ref().map_or("", |body| body.0.as_str()), earlier)),
                 by_distance: true,
+                sizes: face_distances.len(),
                 saved_with: distances_saved_with.as_ref(),
             })
         }
@@ -157,6 +197,7 @@ fn varying_with(kind: &FeatureKind, earlier: &[Feature]) -> Option<VaryingSavedW
         distances: if face_distances.is_empty() { vec![distance.clone()] } else { face_distances.clone() },
         picks: crate::plain(faces).into_iter().map(Position).collect(),
         settings,
+        inputs: None,
     })
 }
 
@@ -182,6 +223,16 @@ fn same_picks(saved: &[Position], now: &[Position]) -> bool {
 fn sheet_id(name: &str, earlier: &[Feature]) -> Value {
     let maker = earlier.iter().rev().find_map(|f| Some((f.id, f.body_names.iter().position(|made| made == name)?, f.component)));
     maker.map_or_else(|| json!(name), |(id, place, part)| if part == 0 { json!([id, place]) } else { json!([id, place, part]) })
+}
+
+/// The sheet that picks are on, as [`sheet_id`] tells it, in whichever component: they are points on it,
+/// and the same ones where it only went to another part.
+fn picked_sheet(name: &str, earlier: &[Feature]) -> Value {
+    let mut id = sheet_id(name, earlier);
+    if let Some(id) = id.as_array_mut() {
+        id.truncate(2);
+    }
+    id
 }
 
 /// The sheet whose own frame the places of a size that varies are in, where `kind` keeps them on one
@@ -290,6 +341,13 @@ fn take(kind: &mut FeatureKind, all: bool) {
     }
 }
 
+/// Write `note` into `kind`, where it is of a kind that has distances of its picks' own.
+fn put_note(kind: &mut FeatureKind, note: SavedWith) {
+    if let FeatureKind::Thicken { distances_saved_with, .. } | FeatureKind::SurfaceOffset { distances_saved_with, .. } = kind {
+        *distances_saved_with = Some(note);
+    }
+}
+
 /// A length as a message names it: a stored bare number is millimetres, whatever the design's units.
 fn shown(e: &Expr) -> String {
     let e = e.trim();
@@ -297,8 +355,15 @@ fn shown(e: &Expr) -> String {
 }
 
 impl Own<'_> {
-    fn note(&self) -> SavedWith {
-        SavedWith { distance: self.distance.clone(), picks: self.picks.iter().copied().map(Position).collect(), settings: self.settings.clone() }
+    /// The note of `feature`, whose distances these are, in a design in `units`.
+    fn note(&self, feature: &Feature, units: &str) -> SavedWith {
+        SavedWith {
+            distance: self.distance.clone(),
+            picks: self.picks.iter().copied().map(Position).collect(),
+            settings: self.settings.clone(),
+            sheet: self.sheet.clone(),
+            inputs: Some(saved_inputs(feature, self.sizes, varying_sizes(&feature.kind), units)),
+        }
     }
 
     /// Whether the feature is still what its distances were saved with (one saved without a note
@@ -307,6 +372,7 @@ impl Own<'_> {
         self.saved_with.is_none_or(|was| {
             self.by_distance
                 && was.settings == self.settings
+                && (was.sheet.is_none() || was.sheet == self.sheet)
                 && shown(&was.distance) == shown(self.distance)
                 && was.picks.len() == self.picks.len()
                 && was.picks.iter().zip(&self.picks).all(|(a, b)| !distinct_points(a.0, *b, SAME_PICK))
@@ -314,39 +380,142 @@ impl Own<'_> {
     }
 }
 
+/// How many of the last inputs of `kind` are sizes of distances that vary beside other distances of
+/// its picks' own: the ones after those.
+fn varying_sizes(kind: &FeatureKind) -> usize {
+    let FeatureKind::SurfaceOffset { varying, .. } = kind else { return 0 };
+    varying.iter().fold(0, |count, v| count.saturating_add(v.places.then.len()))
+}
+
+/// [`SavedInputs`] of `feature`, the last `sizes` of its inputs but `after`, in a design in `units`.
+fn saved_inputs(feature: &Feature, sizes: usize, after: usize, units: &str) -> SavedInputs {
+    let end = feature.kind.inputs().len().saturating_sub(after);
+    let name = |at: usize| feature.param_names.get(at).cloned().unwrap_or_default();
+    SavedInputs { units: units.to_owned(), names: (end.saturating_sub(sizes)..end).map(name).collect() }
+}
+
+/// What `kind`, just read, says its distances were read with, and those of them that vary beside
+/// other ones: a build that reads the first and not the second writes the first anew.
+fn inputs_said(kind: &FeatureKind) -> [Option<SavedInputs>; 2] {
+    match kind {
+        FeatureKind::Thicken { distances_saved_with, .. } => [distances_saved_with.as_ref().and_then(|note| note.inputs.clone()), None],
+        FeatureKind::SurfaceOffset { distances_saved_with, varying_saved_with, .. } => {
+            [distances_saved_with.as_ref().and_then(|note| note.inputs.clone()), varying_saved_with.as_ref().and_then(|note| note.inputs.clone())]
+        }
+        _ => [None, None],
+    }
+}
+
 /// Settle the features of a design just read: the note of each taken out, and its distances but the
 /// one with it when they are not the feature's any more. What to say of those dropped.
-pub(crate) fn settle(features: &mut [Feature]) -> Vec<String> {
+pub(crate) fn settle(design: &mut Document) -> Vec<String> {
     let mut said = Vec::new();
-    for i in 0..features.len() {
-        let (earlier, rest) = features.split_at_mut(i);
+    // of the features whose distances are kept, by their place in the timeline, and the same of those
+    // that vary beside them
+    let (mut kept, mut kept_varying): (Vec<(usize, SavedInputs)>, Vec<(usize, SavedInputs)>) = (Vec::new(), Vec::new());
+    for i in 0..design.features.len() {
+        let (earlier, rest) = design.features.split_at_mut(i);
         let Some(feature) = rest.first_mut() else { continue };
+        let [inputs, varying_inputs] = inputs_said(&feature.kind);
         said.extend(settle_one(feature, earlier).map(|dropped| format!("{}: {dropped}", feature.name)));
+        if own(feature, earlier).is_some() {
+            kept.extend(inputs.map(|inputs| (i, inputs)));
+        }
+        if varying_sizes(&feature.kind) > 0 {
+            kept_varying.extend(varying_inputs.map(|inputs| (i, inputs)));
+        }
+    }
+    name_as_saved(design, &kept, varying_sizes);
+    name_as_saved(design, &kept_varying, |_| 0);
+    for i in read_otherwise(design, &kept) {
+        if let Some(feature) = design.features.get_mut(i) {
+            let dropped = drop_sizes(&mut feature.kind);
+            said.push(format!("{}: {dropped}", feature.name));
+        }
+    }
+    for i in read_otherwise(design, &kept_varying) {
+        if let Some(feature) = design.features.get_mut(i).filter(|feature| varying_sizes(&feature.kind) > 0) {
+            let dropped = drop_varying(&mut feature.kind);
+            said.push(format!("{}: {dropped}", feature.name));
+        }
     }
     said
+}
+
+/// Give the distances of `kept` the parameter names they were saved with back, where an older build
+/// left them out and nothing else has them now. One whose name is taken gets a new one with the
+/// design's other inputs ([`Document::name_all_feature_inputs`]). They are the last inputs of their
+/// feature but `after` more.
+fn name_as_saved(design: &mut Document, kept: &[(usize, SavedInputs)], after: fn(&FeatureKind) -> usize) {
+    if kept.is_empty() {
+        return;
+    }
+    let mut taken: HashSet<String> = design.taken_names().chain(design.driven_names()).map(str::to_owned).collect();
+    for (i, saved) in kept {
+        let Some(feature) = design.features.get_mut(*i) else { continue };
+        let end = feature.kind.inputs().len().saturating_sub(after(&feature.kind));
+        let Some(first) = end.checked_sub(saved.names.len()) else { continue };
+        if feature.param_names.len() < end {
+            feature.param_names.resize(end, String::new());
+        }
+        for (slot, name) in feature.param_names.iter_mut().skip(first).zip(&saved.names) {
+            if slot.is_empty() && taken.insert(name.clone()) {
+                slot.clone_from(name);
+            }
+        }
+    }
+}
+
+/// The features of `kept` with a length that isn't the same in the design's units as in the ones it
+/// was saved in. An older build that changed the units left the lengths it reads as long as they were.
+fn read_otherwise(design: &Document, kept: &[(usize, SavedInputs)]) -> Vec<usize> {
+    let elsewhere = |saved: &SavedInputs| saved.units != design.units;
+    // (one save writes every note, so they all say the same units)
+    let Some((_, first)) = kept.iter().find(|(_, saved)| elsewhere(saved)) else { return Vec::new() };
+    let mut then = design.clone();
+    then.units.clone_from(&first.units);
+    let (read_now, read_then) = (design.length_reader(), then.length_reader());
+    let same = |e: &str| match (read_now(e), read_then(e)) {
+        (Some(now), Some(then)) => (now - then).abs() <= 1e-9 * then.abs().max(1.0),
+        (now, then) => now == then,
+    };
+    let reads_the_same = |i: usize| {
+        let inputs = design.features.get(i).map(|feature| feature.kind.inputs()).unwrap_or_default();
+        inputs.iter().filter(|(_, _, kind)| *kind == Kind::Length).all(|(_, e, _)| same(e))
+    };
+    kept.iter().filter(|(i, saved)| elsewhere(saved) && !reads_the_same(*i)).map(|(i, _)| *i).collect()
 }
 
 /// [`settle`] one feature, `earlier` the features before it.
 fn settle_one(feature: &mut Feature, earlier: &[Feature]) -> Option<String> {
     let stale = own(feature, earlier).is_some_and(|own| !own.as_saved());
-    if !stale && varying_is_stale(&feature.kind, earlier) {
-        let sizes = sizes_it_had(&feature.kind);
-        take(&mut feature.kind, false);
-        if let FeatureKind::SurfaceOffset { varying, .. } = &mut feature.kind {
-            varying.clear();
-        }
-        return Some(format!(
-            "changed in an older SolidCraft, which reads no distance that varies across a face: {sizes} are dropped, and it builds as that version built it"
-        ));
+    if stale {
+        return Some(drop_sizes(&mut feature.kind));
     }
-    let said = stale.then(|| {
-        let sizes = sizes_it_had(&feature.kind);
-        format!(
-            "changed in an older SolidCraft, which reads one size for the whole feature: {sizes} are dropped, and it builds as that version built it"
-        )
-    });
-    take(&mut feature.kind, stale);
-    said
+    if varying_is_stale(&feature.kind, earlier) {
+        return Some(drop_varying(&mut feature.kind));
+    }
+    take(&mut feature.kind, false);
+    None
+}
+
+/// Drop the distances of a Surface Offset that vary, and the notes. What to say of it.
+fn drop_varying(kind: &mut FeatureKind) -> String {
+    let sizes = sizes_it_had(kind);
+    take(kind, false);
+    if let FeatureKind::SurfaceOffset { varying, .. } = kind {
+        varying.clear();
+    }
+    format!(
+        "changed in an older SolidCraft, which reads no distance that varies across a face: {sizes} are dropped, and it builds as that version built it"
+    )
+}
+
+/// Drop the distances of `kind` but the one, and their note. What to say of it.
+fn drop_sizes(kind: &mut FeatureKind) -> String {
+    let sizes = sizes_it_had(kind);
+    take(kind, true);
+    format!("changed in an older SolidCraft, which reads one size for the whole feature: {sizes} are dropped, and it builds as that version built it")
 }
 
 /// "the sizes it had (1 mm, 3 mm)", the first [`NAMED`] of them.
@@ -373,7 +542,7 @@ pub fn settle_recorded(feature: &mut Feature, saved_with: Option<SavedWith>, var
     // A Surface Offset's picks and places are points on its sheet, which goes by its name in any design.
     let sheet = sheet_of_places(&feature.kind).map(|sheet| sheet_id(&sheet.0, &[]));
     if let FeatureKind::SurfaceOffset { distances_saved_with, varying_saved_with: with, .. } = &mut feature.kind {
-        *distances_saved_with = saved_with;
+        *distances_saved_with = saved_with.map(|with| SavedWith { sheet: None, ..with });
         *with = varying_saved_with;
         if let (Some(with), Some(sheet)) = (with, sheet) {
             with.settings.insert(SHEET.to_owned(), sheet);
@@ -422,42 +591,31 @@ pub(crate) fn leave_out_dropped(raw: &mut Map<String, Value>, known: &Map<String
     }
 }
 
-/// A design's features as its file holds them, each with distances of its picks' own saying what
-/// they go with. Every writer of a design's file goes through here: a feature written as it stands
-/// in an open design has no note, and a file without one is taken at its word.
-pub fn features_in_file(features: &[Feature]) -> impl Iterator<Item = FeatureInFile<'_>> {
-    features.iter().enumerate().map(|(i, feature)| FeatureInFile { feature, earlier: features.get(..i).unwrap_or_default() })
-}
-
-/// `Document::features` as a file holds them ([`features_in_file`]).
-pub(crate) fn serialize_features<S: Serializer>(features: &[Feature], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(features_in_file(features))
-}
-
-/// A feature that serializes as a design's file holds it ([`features_in_file`]).
-pub struct FeatureInFile<'a> {
-    pub feature: &'a Feature,
-    earlier: &'a [Feature],
-}
-
-impl Serialize for FeatureInFile<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let note = own(self.feature, self.earlier).map(|own| own.note());
-        let varying_note = varying_with(&self.feature.kind, self.earlier);
-        if note.is_none() && varying_note.is_none() {
-            return self.feature.serialize(serializer);
-        }
-        let mut noted = self.feature.clone();
-        match &mut noted.kind {
-            FeatureKind::Thicken { distances_saved_with, .. } => *distances_saved_with = note,
-            FeatureKind::SurfaceOffset { distances_saved_with, varying_saved_with, .. } => {
-                *distances_saved_with = note;
-                *varying_saved_with = varying_note;
-            }
-            _ => {}
-        }
-        noted.serialize(serializer)
+/// `design` as its file holds it: each feature with distances of its picks' own says what they go
+/// with. [`Document`] serializes as this, and a writer that puts the features into a file itself
+/// takes them from here: a feature written as it stands in an open design has no note, and a file
+/// without one is taken at its word.
+pub fn in_file(design: &Document) -> Cow<'_, Document> {
+    if kinds(&design.features).is_empty() {
+        return Cow::Borrowed(design);
     }
+    let mut noted = design.clone();
+    for i in 0..noted.features.len() {
+        let (earlier, rest) = noted.features.split_at_mut(i);
+        let Some(feature) = rest.first_mut() else { continue };
+        let note = own(feature, earlier).map(|own| own.note(feature, &design.units));
+        let varying = varying_with(&feature.kind, earlier).map(|with| {
+            let inputs = saved_inputs(feature, varying_sizes(&feature.kind), 0, &design.units);
+            VaryingSavedWith { inputs: Some(inputs), ..with }
+        });
+        if let Some(note) = note {
+            put_note(&mut feature.kind, note);
+        }
+        if let FeatureKind::SurfaceOffset { varying_saved_with, .. } = &mut feature.kind {
+            *varying_saved_with = varying;
+        }
+    }
+    Cow::Owned(noted)
 }
 
 #[cfg(test)]

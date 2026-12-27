@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/surface-offset-varying-units-0.74.0.sc` | SolidCraft contributors | made for the test of #34045, not from anyone's model: a flat sheet offset three times by a varying distance and a box, its units changed and saved by the SolidCraft 0.74.0 release CLI | MIT OR Apache-2.0 |

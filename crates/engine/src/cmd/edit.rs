@@ -2683,10 +2683,17 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A Surface Offset given a new `distance` alone moves every face by it (#34044): its list of
     // distances per face goes, and those that vary (#34045), as a `timeline.redefine` with a new
     // distance drops them. A new list of distances alone leaves none that vary either.
-    if let FeatureKind::SurfaceOffset { face_distances, varying, .. } = &f.kind
+    // The one it has, written as another length (`2 mm` for a stored `2`), changes nothing.
+    if let FeatureKind::SurfaceOffset { distance, face_distances, varying, .. } = &f.kind
         && let Some(m) = set.as_object_mut()
     {
         let changed = |m: &serde_json::Map<String, Value>, key: &str| m.get(key).is_some_and(|given| Some(given) != before.get(key));
+        // (a field set here is as the design has it: a bare number is millimetres in any units)
+        let as_stored = |e: &str| if solidcraft_doc::expr::is_bare_number(e) { format!("{e} mm") } else { e.to_owned() };
+        let given = m.get("distance").and_then(Value::as_str).map(as_stored);
+        if !m.contains_key("face_distances") && given.is_some_and(|given| super::varying_size::is_stored_length(s, Some(&json!(given)), distance)) {
+            m.insert("distance".into(), json!(distance));
+        }
         let distance_alone = changed(m, "distance") && !m.contains_key("face_distances");
         if distance_alone && !face_distances.is_empty() {
             m.insert("face_distances".into(), Value::Array(Vec::new()));
@@ -7375,6 +7382,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
         doc.collision_shapes = s.doc.collision_shapes.clone();
         doc.massless_bodies = s.doc.massless_bodies.clone();
+        doc.body_masses = s.doc.body_masses.clone();
     }
     s.pending_moves = trial.pending_moves;
     // The trial's joint solve moves a shown view's placements with the parts (`joints.rs`).

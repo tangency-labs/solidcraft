@@ -2385,6 +2385,111 @@ mod tests {
         is(&opened, right, "rebuilt");
     }
 
+    /// A radius 10, 20 high tube, `Tube`, and what the point `at` on its top rim makes of it, `Made`.
+    fn made_from_a_tubes_rim(tool: &str, at: Value) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "distance": 20, "body_name": "Tube"}));
+        match tool {
+            "ruled" => {
+                run(&mut s, "surface.ruled", json!({"body": "Tube", "edges": at, "distance": 5, "mode": "normal", "body_name": "Made"}));
+            }
+            "sweep" => {
+                run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "L"}));
+                run(&mut s, "sketch.line", json!({"points": [[10, 20], [15, 20]], "ids": ["out"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.sweep", json!({"sketch": "L", "curves": ["out"], "path_body": "Tube", "path_edges": at, "body_name": "Made"}));
+            }
+            "patch" => {
+                run(&mut s, "surface.patch", json!({"body": "Tube", "edges": at, "body_name": "Made"}));
+            }
+            "pipe" => {
+                run(&mut s, "solid.pipe", json!({"path_body": "Tube", "path_edges": at, "diameter": 2, "operation": "new", "body_name": "Made"}));
+            }
+            _ => {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "T"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+                run(&mut s, "sketch.finish", json!({}));
+                if tool == "loft" {
+                    let sections = json!([{"body": "Tube", "edges": at}, {"sketch": "T"}]);
+                    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Made"}));
+                } else {
+                    run(&mut s, "surface.extrude", json!({"sketch": "T", "distance": 20, "body_name": "Upper"}));
+                    let (from, to) = (json!({"body": "Tube", "edges": at}), json!({"body": "Upper", "edges": [[10, 0, 40]]}));
+                    run(&mut s, "surface.blend", json!({"from": from, "to": to, "continuity": [tool, tool], "body_name": "Made"}));
+                }
+            }
+        }
+        s
+    }
+
+    /// #38869: [10, 0, 20] is on a tube's top rim, and its seam ends there. The rim is taken, as at
+    /// [-10, 0, 20] on its other side: a ring from radius 10 to 15, 125π, from a strip 5 wide square to
+    /// the wall and from a radial line of 5 swept round it; the wall on to a like circle 20 above,
+    /// 2π·10·20 = 400π, from a loft and a blend (each fitted through stations on the circles); and the
+    /// disc, 100π, from a patch.
+    #[test]
+    fn a_point_where_a_tubes_seam_meets_its_rim_takes_the_rim() {
+        use std::f64::consts::PI;
+        let tools =
+            [("ruled", 125.0, 1e-6), ("sweep", 125.0, 1e-6), ("loft", 400.0, 1e-3), ("g0", 400.0, 1e-5), ("g1", 400.0, 1e-5), ("patch", 100.0, 1e-6)];
+        for (tool, want, within) in tools {
+            for x in [10, -10] {
+                let got = area(&made_from_a_tubes_rim(tool, json!([[x, 0, 20]])), "Made") / PI;
+                assert!((got / want - 1.0).abs() < within, "{tool} at x = {x}: {got}π, not {want}π");
+            }
+        }
+    }
+
+    /// #38869: a point along the seam still takes it, and so does its end picked with such a point, and so
+    /// do its two ends picked together: a strip 5 wide and 20 high. A pipe of radius 1 along it is 20π. One
+    /// end given twice is the rim still, a ring of 125π.
+    #[test]
+    fn a_point_along_a_tubes_seam_takes_the_seam() {
+        let seam = [
+            json!([[10, 0, 10]]),
+            json!([[10, 0, 10], [10, 0, 20]]),
+            json!([[10, 0, 20], [10, 0, 10]]),
+            json!([[10, 0, 20], [10, 0, 0]]),
+            json!([[10, 0, 0], [10, 0, 20]]),
+        ];
+        for at in seam {
+            for tool in ["ruled", "sweep"] {
+                let got = area(&made_from_a_tubes_rim(tool, at.clone()), "Made");
+                assert!((got - 100.0).abs() < 1e-6, "{tool} {at}: {got}");
+            }
+            let got = volume(&made_from_a_tubes_rim("pipe", at.clone()), "Made") / std::f64::consts::PI;
+            assert!((got - 20.0).abs() < 1e-6, "pipe {at}: {got}π");
+        }
+        for tool in ["ruled", "sweep"] {
+            let got = area(&made_from_a_tubes_rim(tool, json!([[10, 0, 20], [10, 0, 20]])), "Made") / std::f64::consts::PI;
+            assert!((got - 125.0).abs() < 1e-6, "{tool}, one end twice: {got}π");
+        }
+    }
+
+    /// #38869: `ruled-seam-instead-of-rim-0.72.0.sc`, a radius 10 tube 20 high with a Ruled Surface
+    /// 5 wide picked where its seam meets the top rim, was saved by 0.72.0 as a strip along the seam,
+    /// 5 × 20. It opens as it was saved, says that it came out differently, and Undo shows it rebuilt:
+    /// the ring round the rim, π·(15² − 10²).
+    #[test]
+    fn a_ruled_surface_saved_by_0_72_0_that_took_the_seam_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-seam-instead-of-rim-0.72.0.sc");
+        let is = |s: &Session, want: f64, when: &str| {
+            let got = area(s, "Made");
+            assert!((got / want - 1.0).abs() < 1e-6, "{when}: {got}, not {want}");
+        };
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        is(&opened, 100.0, "shown as it was saved at first");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Made came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+        is(&opened, 100.0, "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+        is(&opened, 125.0 * std::f64::consts::PI, "rebuilt");
+    }
+
     /// A lofted sheet trimmed at x = 40 and x = 160 and offset by 2 (#38551). The offset is a
     /// spline over the trimmed part's parameter box only, so extending its x = 40 edge continues
     /// it past that side, and the top section's line, carried on to the new corner, leaves the
@@ -10024,6 +10129,13 @@ mod tests {
             json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": [2, 4], "corners": "apart", "body_name": "Apart"}),
         );
         assert_eq!(shells(&t, "Apart"), 2);
+        // 3.3 and 1.1*3, which differ by rounding alone (3.3000000000000003), are one distance: one sheet
+        // of 20 × 10 and a quarter cylinder r 13.3, 200 + 66.5π; so are they for two picks on one chain
+        for (name, chain) in [("Rounded", false), ("Chained", true)] {
+            let params = json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": ["3.3", "1.1*3"], "chain": chain, "body_name": name});
+            run(&mut t, "surface.offset", params);
+            assert!((area(&t, name) - 200.0 - 66.5 * std::f64::consts::PI).abs() < 1e-6 && shells(&t, name) == 1, "{}", area(&t, name));
+        }
         // with `chain` each of those picks is both faces, which can't take two distances, joined
         // or apart: refused by name, never moved by one after the other
         for corners in ["extended", "apart"] {
@@ -10047,6 +10159,8 @@ mod tests {
         run(&mut c, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
         run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": "2"}}));
         assert!((bbox(&c, "O").max.x - 24.0).abs() < 1e-9, "unchanged: {:?}", bbox(&c, "O"));
+        run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": "0.2 cm"}}));
+        assert!((area(&c, "O") - 460.0).abs() < 1e-9 && (bbox(&c, "O").max.x - 24.0).abs() < 1e-9, "the same length: {:?}", bbox(&c, "O"));
         run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": 1}}));
         let b = bbox(&c, "O");
         assert!((area(&c, "O") - 420.0).abs() < 1e-9 && (b.min.y + 1.0).abs() < 1e-9 && (b.max.x - 21.0).abs() < 1e-9, "{b:?}");
@@ -10123,6 +10237,40 @@ mod tests {
             let id = put_back.doc.find_feature(name).unwrap().id;
             let error = put_back.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone());
             assert!(error.as_ref().is_some_and(|e| e.contains(why)), "{name}: {error:?}");
+        }
+    }
+
+    /// `surface-offset-each-units-0.74.0.sc`: a design in inches with the L of
+    /// `offset_surface_takes_a_distance_per_face`, 10 · (40 + d1 + d2) at d1 and d2, offset three times,
+    /// and a 5 × 5 mm box `d5 + 10 mm` long. The 0.74.0 release CLI, which reads only the first distance,
+    /// changed its units to millimetres and saved it.
+    /// - `Quarter`, 2 mm and `1/4`: that was 6.35 mm and is 0.25 mm in the new units (422.5 mm²). Its list
+    ///   is dropped, with a warning, and both faces are moved by 2 mm as in that release: 440 mm².
+    /// - `First`, 1 mm and 3 mm (440 mm²), and `Second`, 2 mm and 6 mm (480 mm²), say their units and
+    ///   stay. That release saved the names of their distance and tolerance alone. `Second` is the
+    ///   earlier one in the timeline and would now get d4 and d5, the lowest free names, and the box be
+    ///   6 + 10 mm long (400 mm³). Each has its own back: 3 + 10 mm, 325 mm³.
+    #[test]
+    fn distances_per_face_keep_their_size_and_name_after_0_74_0_changed_the_units() {
+        for windowed in [false, true] {
+            let (s, opened) = opened_as_designed("surface-offset-each-units-0.74.0.sc", windowed);
+            for (name, want) in [("Quarter", 440.0), ("First", 440.0), ("Second", 480.0)] {
+                assert!((area(&s, name) - want).abs() < 1e-9, "{name}: {} for {want}", area(&s, name));
+            }
+            assert!((volume(&s, "Box") - 325.0).abs() < 1e-9, "{}", volume(&s, "Box"));
+            let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let saved: Value = serde_json::from_reader(archive.by_name("document.json").unwrap()).unwrap();
+            for (name, names) in
+                [("Quarter", json!(["d10"])), ("First", json!(["d2", "d3", "d4", "d5"])), ("Second", json!(["d6", "d7", "d8", "d9"]))]
+            {
+                let f = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap();
+                assert_eq!(f["param_names"], names, "{f}");
+                let kept = name != "Quarter";
+                assert_eq!((f.get("face_distances").is_some(), f.get("distances_saved_with").is_some()), (kept, kept), "{f}");
+                let warned = opened["warnings"].to_string().contains(&format!("{name}: changed in an older SolidCraft"));
+                assert_eq!(warned, !kept, "{name}: {opened}");
+            }
         }
     }
 
@@ -10758,6 +10906,35 @@ mod tests {
             }
             assert!((area(&s, "O") - want).abs() < 1e-6, "{distance:?}: {} for {want}", area(&s, "O"));
             assert!((bbox(&s, "O").min.y + y).abs() < 1e-9, "{distance:?}: {:?}", bbox(&s, "O"));
+        }
+    }
+
+    /// `surface-offset-varying-units-0.74.0.sc`: a design in inches with a 20 × 10 mm sheet offset three
+    /// times by a distance that goes from a at x = 0 to b at x = 20, so that it leans, 10 · √(20² + (b − a)²),
+    /// and a 5 × 5 mm box `d3 + 10 mm` long. The 0.74.0 release CLI, which reads only the first size, changed
+    /// its units to millimetres and saved it.
+    /// - `Quarter`, 2 mm to `1/4`: that was 6.35 mm and is 0.25 mm in the new units. It is dropped, with a
+    ///   warning, and the sheet is moved by 2 mm as in that release: 200 mm².
+    /// - `First`, 1 mm to 3 mm, and `Second`, 2 mm to 6 mm, say their units and stay. That release saved no
+    ///   names for their second sizes, d3 and d5. `Second` is the earlier one in the timeline and would now
+    ///   get d3, the lowest free name, and the box be 6 + 10 mm long (400 mm³). Each has its own back:
+    ///   3 + 10 mm, 325 mm³.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn varying_offset_distances_keep_their_size_and_name_after_0_74_0_changed_the_units() {
+        for windowed in [false, true] {
+            let (s, opened) = opened_as_designed("surface-offset-varying-units-0.74.0.sc", windowed);
+            for (name, rise) in [("Quarter", 0.0), ("First", 2.0), ("Second", 4.0)] {
+                let want = leaning(20.0, rise) / 4.0;
+                assert!((area(&s, name) - want).abs() < 1e-6, "{name}: {} for {want}", area(&s, name));
+            }
+            assert!((volume(&s, "Box") - 325.0).abs() < 1e-6, "{}", volume(&s, "Box"));
+            for (name, names) in [("Quarter", json!(["d6"])), ("First", json!(["d2", "d3"])), ("Second", json!(["d4", "d5"]))] {
+                let f = feature_in_file(&s, name);
+                assert_eq!(f["param_names"], names, "{f}");
+                let warned = opened["warnings"].to_string().contains(&format!("{name}: changed in an older SolidCraft"));
+                assert_eq!((f.get("varying").is_some(), warned), (name != "Quarter", name == "Quarter"), "{name}: {opened}");
+            }
         }
     }
 

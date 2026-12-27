@@ -601,6 +601,8 @@ thread_local! {
     pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many pairs of bodies had their volumes measured with every corner, edge and face in place.
     static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many points of a face's rim were measured against another face's ([`folded`]).
+    static RIM_POINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many features the last rebuild taken on this thread evaluated here (tests read it).
     static TAKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -679,19 +681,30 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
 
 /// Points inside face `face` of `body`, exactly: up to 13 points spread between its centre and
 /// its edges' points (a quarter, half and three quarters along each), put on its surface and
-/// kept when they lie on the face itself; its edges' points when none does.
-fn face_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> Vec<[f64; 3]> {
-    let inside = inside_points(body, face, edges_of, tol);
+/// kept when they lie on the face itself; its edges' points when none does. `query` is `body` made
+/// ready for exact queries.
+fn face_points(
+    body: &solidcraft_kernel::Body,
+    query: &solidcraft_kernel::query::Query,
+    face: usize,
+    edges_of: &[Vec<usize>],
+    tol: f64,
+) -> Vec<[f64; 3]> {
+    let inside = inside_points(body, query, face, edges_of, tol);
     if inside.is_empty() { edges_of.get(face).into_iter().flatten().flat_map(|e| edge_points(body, *e)).collect() } else { inside }
 }
 
 /// [`face_points`], none when none of the points spread over the face lies on it.
-fn inside_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> Vec<[f64; 3]> {
-    on_surface(body, face, edges_of, true)
-        .into_iter()
-        .filter_map(|p| body.point_lies_on_face(face, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), tol).ok().flatten())
-        .map(|p| [p.x, p.y, p.z])
-        .collect()
+///
+/// Asked of `query`: `Body::point_lies_on_face` copies the whole body for each point (#41830).
+fn inside_points(
+    body: &solidcraft_kernel::Body,
+    query: &solidcraft_kernel::query::Query,
+    face: usize,
+    edges_of: &[Vec<usize>],
+    tol: f64,
+) -> Vec<[f64; 3]> {
+    on_surface(body, face, edges_of, true).into_iter().filter(|p| query.face_contains(face, (*p).into(), tol)).collect()
 }
 
 /// Points spread over face `face`'s surface, exactly: the centre of its edges' points and points
@@ -898,7 +911,7 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
             if elsewhere {
                 continue;
             }
-            if let Some(p) = face_points(from, i, from_edges, tol).into_iter().find(|p| !to.holds(*p, tol)) {
+            if let Some(p) = face_points(from, &from_on.query, i, from_edges, tol).into_iter().find(|p| !to.holds(*p, tol)) {
                 return Some(format!("its face through ({:.3}, {:.3}, {:.3}) moved or changed shape", p[0], p[1], p[2]));
             }
         }
@@ -927,28 +940,26 @@ fn folded(a: &Target, b: &Target, (edges_a, edges_b): (&[Vec<usize>], &[Vec<usiz
     (0..a.members).filter(|i| !analytic(a.body, *i)).find_map(|i| {
         let marks = a.samples.get(i).filter(|marks| !marks.is_empty())?;
         let m = b.near(*marks.last()?).into_iter().find(|m| flat_side(b.body, *m).is_some_and(|flat| flat.holds(marks, near)))?;
-        // The one face in the other's place: this one's points are in that one, and their rims are
+        // The one face in the other's place: their rims are one, and this one's points are in that
         // one. (Whether a folded face holds a point beside its fold can't be asked.)
-        let spread = face_points(a.body, i, edges_a, tol);
         let rims = [edges_a.get(i)?, edges_b.get(m)?];
-        let points = |body: &solidcraft_kernel::Body, k: usize| -> Vec<Vec<[f64; 3]>> { rims[k].iter().map(|e| edge_points(body, *e)).collect() };
-        let (rim_a, rim_b) = (points(a.body, 0), points(b.body, 1));
-        // How far a point is from the other's rim. A solve that fails cannot tell, and gives the tolerance.
-        let off = |body: &solidcraft_kernel::Body, rim: &[usize], p: &[f64; 3]| {
-            body.closest_to_point(&[], rim, *p).ok().flatten().map_or(tol, |c| c.distance)
+        let rim_a: Vec<Vec<[f64; 3]>> = rims[0].iter().map(|e| edge_points(a.body, *e)).collect();
+        // How far a point is from the other's rim. A rim with no edge that is read cannot tell, and gives the tolerance.
+        let off = |on: &Target, rim: &[usize], p: &[f64; 3]| {
+            #[cfg(test)]
+            RIM_POINTS.with(|n| n.set(n.get() + 1));
+            rim.iter().filter_map(|e| on.query.edge_distance(*e, v(*p), SNUG)).min_by(f64::total_cmp).unwrap_or(tol)
         };
-        let apart = rim_a
-            .iter()
-            .flatten()
-            .map(|p| off(b.body, rims[1], p))
-            .chain(rim_b.iter().flatten().map(|p| off(a.body, rims[0], p)))
-            .fold(BASE_TOL, f64::max);
-        if apart > near || !spread.iter().all(|p| b.query.face_contains(m, v(*p), near)) {
-            return None;
-        }
+        // The flat face's rim first, read and measured no further than the first point that is off:
+        // the flat side round many small faces has the edges of them all, and is none of them (#41830).
+        let of_b = rims[1].iter().flat_map(|e| edge_points(b.body, *e)).map(|p| off(a, rims[0], &p));
+        let of_a = rim_a.iter().flatten().map(|p| off(b, rims[1], p));
+        let apart = of_b.chain(of_a).try_fold(BASE_TOL, |most, d| (d <= near).then_some(most.max(d)))?;
         let (area_a, area_b) = (a.body.face_area(i).ok()??, b.body.face_area(m).ok()??);
         let rounding = 1e-5 * area_a.max(area_b);
-        if (area_a - area_b).abs() <= rounding {
+        if (area_a - area_b).abs() <= rounding
+            || !face_points(a.body, &a.query, i, edges_a, tol).iter().all(|p| b.query.face_contains(m, v(*p), near))
+        {
             return None;
         }
         // An edge's length by its points at a quarter, half and three quarters of it.
@@ -984,7 +995,7 @@ fn bulged(a: &Target, (b, edges_b): (&Target, &[Vec<usize>]), tol: f64) -> bool 
         if flat.is_empty() {
             return false;
         }
-        let inside = inside_points(b.body, f, edges_b, close);
+        let inside = inside_points(b.body, &b.query, f, edges_b, close);
         let covers = |m: usize| !inside.is_empty() && inside.iter().all(|p| a.query.face_contains(m, (*p).into(), close + BASE_TOL));
         let Some((_, was)) = flat.into_iter().find(|(m, _)| covers(*m)) else { return false };
         let Ok(net) = solidcraft_kernel::nets::face_net(b.body, f, solidcraft_kernel::nets::MAX_NET_POINTS) else { return false };
@@ -1005,7 +1016,7 @@ pub(super) fn same_faces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Bod
     }
     let tol = body_tolerance(a).max(body_tolerance(b));
     let edges = face_edges(a);
-    let query = solidcraft_kernel::query::Query::of(b);
+    let (own, query) = (solidcraft_kernel::query::Query::of(a), solidcraft_kernel::query::Query::of(b));
     // Only a face whose box holds a point is asked about it: the exact query is the slow part.
     let boxes = b.face_boxes().filter(|boxes| boxes.len() == b.face_count());
     let reach = tol + BASE_TOL;
@@ -1021,7 +1032,7 @@ pub(super) fn same_faces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Bod
             if wanted.get(i) != Some(&true) {
                 return None;
             }
-            let points = face_points(a, i, &edges, tol);
+            let points = face_points(a, &own, i, &edges, tol);
             let held = |m: usize| points.iter().filter(|p| near(m, **p) && query.face_contains(m, v(p), reach)).count();
             let mut best = (0, None);
             for m in 0..b.face_count() {
@@ -1042,9 +1053,9 @@ pub(super) fn lies_in(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) 
     if a.is_mesh() || b.is_mesh() {
         return false;
     }
-    let (tol, edges) = (body_tolerance(a), face_edges(a));
+    let (tol, edges, query) = (body_tolerance(a), face_edges(a), solidcraft_kernel::query::Query::of(a));
     let points: Vec<_> = (0..a.face_count())
-        .flat_map(|i| face_points(a, i, &edges, tol))
+        .flat_map(|i| face_points(a, &query, i, &edges, tol))
         .map(|p| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]))
         .collect();
     !points.is_empty() && b.classify_points(&points).is_ok_and(|at| at.iter().all(|c| !matches!(c, solidcraft_kernel::PointClass::Outside)))
@@ -2883,7 +2894,7 @@ impl Session {
 mod tests {
     use serde_json::json;
 
-    use super::{PROBES, SOLVES, TAKING, difference};
+    use super::{PROBES, RIM_POINTS, SOLVES, TAKING, difference};
     use crate::Session;
     use std::sync::Arc;
 
@@ -3926,6 +3937,34 @@ mod tests {
         for (x, y) in [(was, lower), (lower, was)] {
             let why = difference(x, Some(y)).expect("a dome of another height");
             assert!(why.starts_with("its face through"), "{why}");
+        }
+    }
+
+    /// #41830: a plate with 64 pads, each one spline face domed a little, all their edges in the
+    /// plate's flat top, saved with the pads in the opposite order. The top is beside every pad and
+    /// is none of them: a point or two of its rim says so. Every point of it, the edges of all the
+    /// pads, was measured against each pad, which took half a minute here and over ten on an
+    /// imported part.
+    #[test]
+    fn domed_pads_in_a_flat_side_are_told_from_it_by_a_few_points() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-64-domed-pads-reordered-0.71.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let saved = s.model.state();
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty(), "{said:?}");
+        let rebuilt = s.model.state();
+        let [was, now] = [&saved, &rebuilt].map(|state| state.body("Plate").unwrap());
+        let pads = |b: &solidcraft_kernel::Body| (0..b.face_count()).filter(|i| !super::analytic(b, *i)).count();
+        assert_eq!((pads(&was.body), pads(&now.body)), (64, 64));
+        let [moved, _] = super::other_surfaces(&was.body, &now.body, super::SNUG, super::SNUG);
+        assert!(moved.len() >= 60, "the pads come back in another order: {}", moved.len());
+        for (x, y) in [(was, now), (now, was)] {
+            RIM_POINTS.with(|n| n.set(0));
+            assert_eq!(difference(x, Some(y)), None);
+            // Each body's 64 pads, beside the other's top: 260 edges, three points each.
+            let asked = RIM_POINTS.with(std::cell::Cell::get);
+            assert!((128..=3 * 128).contains(&asked), "{asked} rim points measured");
         }
     }
 
