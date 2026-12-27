@@ -49,8 +49,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, HookTurns,
-    KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, Grazes,
+    HookTurns, KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings,
+    UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -276,7 +277,7 @@ pub fn second_try() -> bool {
 /// on its loose edge ([`settling_splits`], tangency-labs/solidcraft#36678): inside every later try
 /// they made a refusal of a ball's cut six times as long. Puts the thread's own state back after
 /// it, also when `f` panics.
-fn trying_again<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn trying_again<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -287,9 +288,10 @@ fn trying_again<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Whether this thread is in a later try of an operation ([`trying_again`]).
+/// Whether this thread is in a later try of an operation: one of [`trying_again`], or the second
+/// of [`settling_grazes`].
 pub(crate) fn later_try() -> bool {
-    TRYING_AGAIN.with(Cell::get)
+    TRYING_AGAIN.with(Cell::get) || grazes().are_shared()
 }
 
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
@@ -586,7 +588,8 @@ pub fn settling_poles<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> 
     }
     let poles = PoleReadings::default();
     let first = reading_poles(poles.clone(), &mut attempt);
-    if poles.beside() == 0 || stands(&first) {
+    // (not inside the second try of [`settling_grazes`]: one second try starts no other)
+    if poles.beside() == 0 || grazes().are_shared() || stands(&first) {
         return first;
     }
     drop(first);
@@ -716,6 +719,80 @@ pub(crate) fn ball_reading() -> BallReading {
     BALLS.with(Cell::get)
 }
 
+/// How this thread's calls hold an edge's two crossings of a face it grazes ([`Grazes`]).
+fn grazes() -> Grazes {
+    GRAZES.with(|g| g.borrow().clone())
+}
+
+/// Runs `f` with this thread's calls holding an edge's two crossings of a face it grazes as
+/// `grazes` says ([`Grazes`]), putting back the thread's own after it, also when `f` panics.
+pub(crate) fn holding_grazes<R>(grazes: Grazes, f: impl FnOnce() -> R) -> R {
+    struct Restore(Grazes);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GRAZES.with(|g| g.replace(std::mem::take(&mut self.0)));
+        }
+    }
+    let _restore = Restore(GRAZES.with(|g| g.replace(grazes)));
+    f()
+}
+
+/// `attempt`, an operation whose booleans may fail because an edge that grazes a face crosses it
+/// twice a few thousandths of a millimetre apart ([`Grazes`], tangency-labs/solidcraft#37299).
+/// Where two such crossings were kept apart that one vertex could hold, and the first answer does
+/// not stand (`stands`) or is `disproved`, the operation runs once more with a vertex for both. The
+/// second answer is returned only where it stands and `holds`; else the first is, with its
+/// failure's words and code for [`take_failure_detail`] and [`take_failure_code`], or the refusal
+/// `disproved` gave of it: an answer proved wrong is never returned.
+///
+/// `disproved` and `holds` are what the caller knows of an answer without the operation. They
+/// differ where nothing can be told: the first answer is then kept, the second is not.
+/// `stands` and `disproved` are asked of an answer only where two crossings were kept apart so.
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+/// In a later try of the operation ([`trying_again`]) `attempt` runs once, as it is.
+pub fn settling_grazes<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    disproved: impl Fn(&T) -> Option<T>,
+    holds: impl Fn(&T) -> bool,
+) -> T {
+    // (nor in a later try of another kind: one second try starts no other)
+    if grazes().are_shared() || TRYING_AGAIN.with(Cell::get) {
+        return attempt();
+    }
+    let (mut first, apart) = noting_grazes(&mut attempt);
+    if !apart {
+        return first;
+    }
+    if stands(&first) {
+        match disproved(&first) {
+            Some(refusal) => first = refusal,
+            None => return first,
+        }
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let second = holding_grazes(Grazes::shared(), &mut attempt);
+    if stands(&second) && holds(&second) {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// What `attempt` gives, and whether an edge's two crossings of a face were kept apart in it that
+/// one vertex could hold ([`Grazes`]): its answer may then be wrong however well it checks
+/// ([`settling_grazes`]).
+pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
+    let grazes = if grazes().are_shared() {
+        Grazes::shared()
+    } else {
+        Grazes::default()
+    };
+    let made = holding_grazes(grazes.clone(), attempt);
+    (made, grazes.kept_apart())
+}
+
 /// [`settling_contacts`] for an operation whose booleans may also fail, or come apart, because an
 /// edge was split at a vertex exactly the tolerance off it ([`ContactReadings::strict`],
 /// tangency-labs/solidcraft#27209). An answer with such a split can stand and still have come
@@ -794,7 +871,8 @@ pub fn settling_splits_held<T>(
             return unsplit;
         }
     }
-    if left_edge.get() && !stood && !TRYING_AGAIN.with(Cell::get) {
+    // (nor inside the second try of [`settling_grazes`]: one second try starts no other)
+    if left_edge.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
         let (on_edge, stands) = again(ContactReadings::on_loose_edges);
         if stands {
             return on_edge;
@@ -922,7 +1000,7 @@ where
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let (fixes, certify) = (current_fixes(), certifies());
-    let contacts = CONTACTS.with(|c| c.borrow().clone());
+    let (contacts, grazes) = (CONTACTS.with(|c| c.borrow().clone()), grazes());
     let (fuel, token) = (crate::fuel::current(), crate::cancel::current());
     let run_loop = || loop {
         if stop.load(Ordering::Acquire) {
@@ -947,9 +1025,11 @@ where
         with_thread_fixes(fixes, || {
             certifying(certify, || {
                 reading_contacts(contacts.clone(), || {
-                    crate::fuel::within(fuel, || match &token {
-                        Some(t) => crate::cancel::within(t, run_loop),
-                        None => run_loop(),
+                    holding_grazes(grazes.clone(), || {
+                        crate::fuel::within(fuel, || match &token {
+                            Some(t) => crate::cancel::within(t, run_loop),
+                            None => run_loop(),
+                        });
                     });
                 });
             });
@@ -1234,6 +1314,8 @@ thread_local! {
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
+    /// How this thread's calls hold an edge's two crossings of a face it grazes ([`Grazes`]).
+    static GRAZES: std::cell::RefCell<Grazes> = std::cell::RefCell::new(Grazes::default());
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
@@ -1693,7 +1775,7 @@ fn run_work(
     k.certify_geometry = certifies();
     k.trying_size = TRYING_SIZES.with(Cell::get);
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
-    k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
+    k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone().with_grazes(&grazes())));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = match fuel_limit {
