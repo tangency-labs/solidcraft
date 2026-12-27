@@ -956,6 +956,7 @@ impl FilletCorner {
             earlier_pass_faces,
             constant_offsets,
             solver_of,
+            false,
             None,
         )
     }
@@ -965,7 +966,8 @@ impl FilletCorner {
     /// ([`MIXED_CORNER_OF_FOUR_EDGES`]) where that vertex is the blend corner's Roll-over
     /// ([`crate::blend::blend_corner::rollover::classify_roll_over`]; not upstream, #10876).
     /// The refusal is the same either way: the Roll-over is built by the caller, in two
-    /// passes.
+    /// passes. With `runs_out` the one round that ends at the vertex runs out there
+    /// ([`round_can_run_out`], #42055).
     ///
     /// # Errors
     ///
@@ -978,6 +980,7 @@ impl FilletCorner {
         earlier_pass_faces: &[FaceId],
         constant_offsets: impl Fn(EdgeuseId) -> bool,
         solver_of: impl Fn(EdgeuseId) -> Result<&'solver FilletSolver>,
+        runs_out: bool,
         mut roll_overs: Option<&mut Vec<crate::blend::blend_corner::rollover::RollOver>>,
     ) -> Result<Option<Self>> {
         // get number of edgeuses connected to this vertex to be filleted
@@ -1172,7 +1175,9 @@ impl FilletCorner {
                     // The fork's (WR-697, 53c47b8): one blend ending at the vertex is the
                     // blend corner's End, its kind chosen here; the three kinds are the
                     // degenerate, open and Nx1 corners' constructions, moved unchanged
-                    if check_nx1_degeneracy(k, b, vertex, eu0)? {
+                    // Not upstream (#42055): so is a round that rides a face's rim to the point
+                    // it narrows to (`runs_out`)
+                    if runs_out || check_nx1_degeneracy(k, b, vertex, eu0)? {
                         Some(blend_corner(
                             FilletCornerKind::Degenerate,
                             BlendCornerEvent::End,
@@ -3266,6 +3271,29 @@ fn face_closing_tangent(
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+/// Not upstream (#42055): whether the one round of constant size on the edge of `eu`, which leaves
+/// its vertex, can run out there: the edge is concave and a face beside it narrows to a point at
+/// the vertex ([`face_closes_to_a_point`]), so its ball can roll on that face's rim down to the
+/// point. A sheet's edge bounds no material and has no such round.
+///
+/// # Errors
+///
+/// Those of the topology queries, the convexity test and [`face_closes_to_a_point`].
+pub fn round_can_run_out(
+    k: &Kernel,
+    b: &mut Brep,
+    eu: EdgeuseId,
+    tangency_tol_radians: f64,
+) -> Result<bool> {
+    use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
+    let Some(e) = eu1::edge(b, eu)? else {
+        return Ok(false);
+    };
+    Ok(edge_bounds_material(b, e)?
+        && is_concave_edge(k, b, e)?
+        && face_closes_to_a_point(k, b, &[eu], tangency_tol_radians)?)
 }
 
 /// Not upstream (#16404): whether a face around the vertex closes to a cusp between a blended

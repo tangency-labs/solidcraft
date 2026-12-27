@@ -49,7 +49,7 @@ use crate::error::{Failure, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::intersect::point_class::PointClassification;
-use crate::intersect::surface_intersector::p1::TsectPnt;
+use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::knots::Side;
 use crate::surface::surface::p4::NoObject;
@@ -551,8 +551,9 @@ fn ride_refused() -> SolidError {
 /// `count` intervals) is at `index` belongs to a run off the face that rides an edge, as the
 /// rails' judgement takes one (`rails_fit.rs`, [`edge_ride`]): the run is the interval at
 /// `index` (off the face), or the one after it (the rail leaves at its end) or before it (the
-/// rail comes back at its start); it is neither the first interval nor the last, and it leaves
-/// and comes back across `side`.
+/// rail comes back at its start). It leaves and comes back across `side`, one of the edges ridden
+/// `partway`; or it goes on to an end of the rail from `side`, the rim ridden to that end's vertex
+/// (`ends`, #42055), through any points of the face's boundary it touches from outside.
 ///
 /// # Errors
 /// Those of the classification's intervals.
@@ -561,7 +562,9 @@ fn rides_run(
     index: usize,
     count: usize,
     side: EdgeId,
-) -> Result<bool> {
+    partway: &[EdgeId],
+    ends: &[Option<(EdgeId, VertexId)>; 2],
+) -> Result<Option<RiddenRun>> {
     let off = |i: usize| -> Result<bool> {
         Ok(i < count && cc.at(i)?.mid.point_class() == PointClassType::Unknown)
     };
@@ -572,11 +575,8 @@ fn rides_run(
     } else if index > 0 && off(index - 1)? {
         index - 1
     } else {
-        return Ok(false);
+        return Ok(None);
     };
-    if run == 0 || run + 1 >= count {
-        return Ok(false);
-    }
     let edge_of = |pc: &PointClassification<FilletClassObject>| -> Result<Option<EdgeId>> {
         if pc.point_class() != PointClassType::Edge {
             return Ok(None);
@@ -589,9 +589,46 @@ fn rides_run(
             None => None,
         })
     };
-    let interval = cc.at(run)?;
-    Ok(edge_of(&interval.start)? == Some(side) && edge_of(&interval.end)? == Some(side))
+    let (mut first, mut last) = (run, run);
+    while first > 0 && off(first - 1)? {
+        first -= 1;
+    }
+    while off(last + 1)? {
+        last += 1;
+    }
+    let [at_start, at_end] = *ends;
+    let to_the_point = |ridden: Option<(EdgeId, VertexId)>| {
+        ridden
+            .filter(|&(rim, _)| rim == side)
+            .map(|(_, at)| RiddenRun::ToThePoint(at))
+    };
+    Ok(match (first == 0, last + 1 >= count) {
+        (true, false) if edge_of(&cc.at(last)?.end)? == Some(side) => to_the_point(at_start),
+        (false, true) if edge_of(&cc.at(first)?.start)? == Some(side) => to_the_point(at_end),
+        (false, false) => {
+            let interval = cc.at(run)?;
+            (partway.contains(&side)
+                && edge_of(&interval.start)? == Some(side)
+                && edge_of(&interval.end)? == Some(side))
+            .then_some(RiddenRun::Partway)
+        }
+        _ => None,
+    })
 }
+
+/// How a run off the face rides an edge ([`rides_run`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RiddenRun {
+    /// It leaves the face and comes back across the edge (#16948).
+    Partway,
+    /// It goes on along the face's rim to the vertex the face narrows to (#42055).
+    ToThePoint(VertexId),
+}
+
+/// The part of the solver's tolerance a ride that runs out at a point is traced to: the balls of
+/// traces to the whole of it were up to three times it off the rim (`tangent_rollover`,
+/// `a_round_on_a_concave_edge_runs_out_where_the_slope_narrows_to_a_point`).
+const RUN_OUT_TRACE: f64 = 0.1;
 
 /// An end of a riding piece's rail has no vertex use in its geometry.
 const RIDE_END_USE: &str = "an end of the rail of a piece that rides an edge has no vertex use \
@@ -1147,6 +1184,63 @@ impl Recovery<'_> {
         Ok(())
     }
 
+    /// Not upstream (#42055): where geometry `geom`, whose rail `which` rides the rim of a face
+    /// that narrows to a point, ends at that point (its last end, `at_end`, or its first), the
+    /// round runs out there: its ball touches the other face and the rim at the vertex itself. The
+    /// corner holds that ball by its parameters on the two faces ([`FilletVertexType::OnVertex`]).
+    /// On the riding side they are now those of the ball's centre on the rim's pipe. Whether the
+    /// end is one; any other is left as it is.
+    ///
+    /// # Errors
+    /// `SM_ERR_NULL_POINTER` for a missing rail, vertex use or offset surface; those of the
+    /// evaluation and the drop; a ride refused where the centre has no foot on the pipe.
+    fn ride_out(&mut self, geom: FilletGeomId, at_end: bool, which: usize) -> Result<bool> {
+        let mut runs_out = false;
+        for side in 0..2 {
+            let rail = caller(
+                self.fillets.geom(geom)?.rail(side),
+                Solver::FilletGeomWithoutRail {
+                    fillet_geom: geom,
+                    side,
+                },
+            )?;
+            let vertex = if at_end {
+                self.end(rail)?
+            } else {
+                self.start(rail)?
+            };
+            if self.fillets.fillet_vertex(vertex)?.fillet_vertex_type()
+                != FilletVertexType::OnVertex
+            {
+                continue;
+            }
+            runs_out = true;
+            for vu in self.fillets.brep().vertex(vertex)?.vertexuses.clone() {
+                let mut section = self.fillets.fillet_vertexuse(vu)?.tsect_pnt().clone();
+                let other: Surface = offset_required(self.solver.solver().surface(1 - which)?)?
+                    .surface
+                    .surface
+                    .clone()
+                    .into();
+                let centre = other.evaluate_point(self.k, crossing_uv(&section, 1 - which)?)?;
+                let pipe = offset_required(self.solver.solver().surface(which)?)?
+                    .surface
+                    .base_surface();
+                let within = pipe.natural_uv_domain_with_nurb(self.k)?;
+                let foot = pipe_foot(self.k, pipe, &within, centre)?.ok_or_else(ride_refused)?;
+                *section.uv_pos_mut(if which == 0 {
+                    SrfIndex::First
+                } else {
+                    SrfIndex::Second
+                }) = foot;
+                self.fillets
+                    .fillet_vertexuse_mut(vu)?
+                    .set_tsect_pnt(&section);
+            }
+        }
+        Ok(runs_out)
+    }
+
     /// Not upstream (#16948): whether the balls of geometry `geom`, whose rail `which` rides
     /// `side` from the face `rolled_off` to the face `beyond`, are held by that edge as traced.
     /// Checked at nine points spread evenly inside the other rail ([`RIDE_CHECKS`]), not between
@@ -1292,12 +1386,7 @@ impl Recovery<'_> {
         // the radius that fits) works on them, not on the edge's pipe
         let saved = self.solver.solver().offsets_data()?;
         let saved_rolled_edges = self.solver.solver().rolled_edges;
-        let rides = self
-            .solver
-            .solver()
-            .ridden_edges
-            .iter()
-            .any(|e| !e.is_empty());
+        let rides = self.solver.solver().rides_an_edge();
         let walked = self.segments(id, adjusted, ops);
         if rides && walked.is_err() {
             self.solver.solver_mut().set_offsets_data(&saved)?;
@@ -1395,13 +1484,23 @@ impl Recovery<'_> {
                 // sharp convex edge, which no wall carried on trims, rides it: it rolls over
                 // that edge as over a tangent one, onto the edge's pipe ([`edge_ride`]), where
                 // the rails' judgement took it (`FilletSolver::ridden_edges`)
-                let ride = match hit.edge {
-                    Some(side)
-                        if get(&self.solver.solver().ridden_edges, which)?.contains(&side)
-                            && !hit.tangent
-                            && !hit.trim
-                            && rides_run(&cc, rail.index, rail.count, side)? =>
-                    {
+                let ridden_run = match hit.edge {
+                    Some(side) if !hit.tangent && !hit.trim => {
+                        let base = self.solver.solver();
+                        rides_run(
+                            &cc,
+                            rail.index,
+                            rail.count,
+                            side,
+                            get(&base.ridden_edges, which)?,
+                            get(&base.ridden_ends, which)?,
+                        )?
+                        .map(|run| (side, run))
+                    }
+                    _ => None,
+                };
+                let ride = match ridden_run {
+                    Some((side, run)) => {
                         let original_face = caller(
                             self.fillets.fillet_edge(rail.edge)?.original_face(),
                             Solver::RailWithoutFace { rail: rail.edge },
@@ -1413,9 +1512,13 @@ impl Recovery<'_> {
                             original_face,
                             side,
                             which,
+                            match run {
+                                RiddenRun::Partway => None,
+                                RiddenRun::ToThePoint(at) => Some(at),
+                            },
                         )?
                     }
-                    _ => None,
+                    None => None,
                 };
                 if let (Some(side), Some(_)) = (hit.edge, ride.as_ref()) {
                     hit.tangent = true;
@@ -1997,12 +2100,47 @@ impl Recovery<'_> {
                         direction = values.get(1).copied();
                     }
                 }
+                let mut runs_out = false;
+                if let Some((which, ..)) = rode_over {
+                    for (at_end, ends_there) in [(false, first), (true, last)] {
+                        if !(ends_there && self.ride_out(current_geom, at_end, which)?) {
+                            continue;
+                        }
+                        runs_out = true;
+                        if !at_end {
+                            // the two offsets touch at the point, and their crossing leaves it on
+                            // either side of the edge at equal angles: the trace takes the side
+                            // the ball's foot on the other face goes to
+                            let foot = caller(
+                                self.fillets.geom(current_geom)?.rail(1 - which),
+                                Solver::FilletGeomWithoutRail {
+                                    fillet_geom: current_geom,
+                                    side: 1 - which,
+                                },
+                            )?;
+                            direction = Some(
+                                self.fillets.vertex_point(self.end(foot)?)?
+                                    - self.fillets.vertex_point(self.start(foot)?)?,
+                            );
+                        }
+                    }
+                }
                 let ends = self.end_sections(current_geom)?;
-                if ends.iter().all(Option::is_none) {
+                // Not upstream (#42055): the trace keeps each contact line to the tolerance and
+                // not the ball between them, whose centre `ride_carried` holds to it. Along a rim
+                // to a point the two lines close up on each other and say ever less of the ball,
+                // so that piece is traced finer
+                let tolerance = self.solver.solver().approx_tol_3d;
+                if runs_out {
+                    self.solver.solver_mut().approx_tol_3d = tolerance * RUN_OUT_TRACE;
+                }
+                let traced = if ends.iter().all(Option::is_none) {
                     ops.recalc(self, current_geom, analytic, direction)
                 } else {
                     ops.recalc_through(self, current_geom, analytic, direction, &ends)
-                }?;
+                };
+                self.solver.solver_mut().approx_tol_3d = tolerance;
+                traced?;
                 for &vertex in &end_vertices {
                     ops.end_vertex(self, vertex, current_geom)?;
                 }
@@ -2026,6 +2164,14 @@ impl Recovery<'_> {
                     if !self.ride_carried(current_geom, which, side, rolled_off, beyond)? {
                         return Err(ride_refused());
                     }
+                    let rail = caller(
+                        self.fillets.geom(current_geom)?.rail(which),
+                        Solver::FilletGeomWithoutRail {
+                            fillet_geom: current_geom,
+                            side: which,
+                        },
+                    )?;
+                    self.fillets.fillet_edge_mut(rail)?.rides_edge = true;
                 }
             }
             if last {

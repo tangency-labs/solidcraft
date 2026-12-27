@@ -638,6 +638,9 @@ struct SessionObjects<'target> {
     /// face beside a blended edge closing to a point
     /// ([`crate::blend::fillet_corner::p3::face_closes_to_a_point`]).
     narrowing_vertex: Option<crate::math::Point3>,
+    /// Not upstream (#42055): whether the round that ends at [`Self::narrowing_vertex`] can run out
+    /// there where it is small enough (`fillet_corner::p3::round_can_run_out`).
+    narrowing_run_out: bool,
     /// Not upstream (T-5710): where the face closing at [`Self::narrowing_vertex`] lies between
     /// two walls that touch along a line through it, the widest that face is beside the blend
     /// ([`crate::blend::fillet_corner::p3::walls_touch_beside_closing_face`]).
@@ -2466,6 +2469,7 @@ impl<'target> FilletSession<'target> {
                 roll_over_ends: Vec::new(),
                 rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
+                narrowing_run_out: false,
                 narrowing_walls_gap: None,
                 auto_turn_asked: false,
                 met_a_turn: false,
@@ -3241,6 +3245,7 @@ impl<'target> FilletSession<'target> {
             roll_overs,
             roll_over_ends,
             narrowing_vertex,
+            narrowing_run_out,
             narrowing_walls_gap,
             auto_turn_asked,
             met_a_turn,
@@ -3258,6 +3263,7 @@ impl<'target> FilletSession<'target> {
         let mut completed_corners = 0;
         let mut unclassified_roll_over = false;
         let mut roll_over_refusal = None;
+        let mut left_a_run_out = false;
         let created = {
             let mut create = |k: &Kernel,
                               executive: &FilletExecutive<FilletObject>,
@@ -3335,6 +3341,43 @@ impl<'target> FilletSession<'target> {
                         scale.radius,
                     )?;
                 }
+                // Not upstream (#42055): a lone round whose face narrows to a point at the vertex can
+                // run out there on the face's rim, which is a ride: taken where the caller asks
+                // for rides, noted where it does not. A test that cannot be made finds none
+                let (mut runs_out, mut can_run_out) = (false, false);
+                if let [edgeuse] = edgeuses[..] {
+                    let object =
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(edgeuse));
+                    let tangency = match executive.fillet_solver_of_edgeuse(object) {
+                        Some(FilletObject::Solver(id)) => {
+                            match solvers.get(id.0 as usize).and_then(Option::as_ref) {
+                                Some(SolverObject::ConstantRadius(s)) => {
+                                    let base = s.solver();
+                                    base.fsg
+                                        .as_ref()
+                                        .is_some_and(|g| {
+                                            g.fillet_surface_generator_type()
+                                                == FilletSurfaceGeneratorType::Circular
+                                        })
+                                        .then_some(base.tangency_tolerance)
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(tangency) = tangency {
+                        can_run_out = match crate::blend::fillet_corner::p3::round_can_run_out(
+                            k, target, edgeuse, tangency,
+                        ) {
+                            Ok(can) => can,
+                            Err(e) if e.is_cancelled() => return Err(e),
+                            Err(_) => false,
+                        };
+                        runs_out = can_run_out && executive.ride_edges;
+                        left_a_run_out |= can_run_out && !executive.ride_edges;
+                    }
+                }
                 let noted_before = roll_overs.len();
                 let made = FilletCorner::create_noting_roll_overs(
                     k,
@@ -3388,6 +3431,7 @@ impl<'target> FilletSession<'target> {
                             .map(SolverObject::base)
                             .ok_or_else(|| invalid("corner solver is not live"))
                     },
+                    runs_out,
                     roll_over_classify.then_some(&mut *roll_overs),
                 );
                 let mut made = match made {
@@ -3420,7 +3464,8 @@ impl<'target> FilletSession<'target> {
                 // touches, #1390, whose corner is unsupported). Nothing is refused for the note,
                 // so a blend that builds is not refused for it. A round that runs out at the
                 // vertex (the degenerate corner) has no width there and builds, so it is not
-                // read.
+                // read, but for one that rides the face's rim there, which can be too big for it
+                // (#42055).
                 // Where every edge of the vertex is blended, the corner is the NxN patch
                 // between the blends' crossings on its faces (#32171: a pocket's rim touching
                 // the plate's side edge, both rounded). On a face that closes to a point the
@@ -3438,7 +3483,7 @@ impl<'target> FilletSession<'target> {
                     || (narrowing_vertex.is_none()
                         && !made
                             .as_ref()
-                            .is_some_and(|c| c.kind == FilletCornerKind::Degenerate))
+                            .is_some_and(|c| c.kind == FilletCornerKind::Degenerate && !runs_out))
                 {
                     // the tightest tangency tolerance of the vertex's solvers, as the corner
                     // takes it
@@ -3470,6 +3515,7 @@ impl<'target> FilletSession<'target> {
                         };
                     if closes {
                         *narrowing_vertex = crate::topology::vertex::point(target, vertex).ok();
+                        *narrowing_run_out = can_run_out;
                         // two walls touching along a line pinch that face: how wide it gets
                         // beside the blend, for the refusal's remedy (a walk the test cannot
                         // make notes nothing)
@@ -3844,6 +3890,7 @@ impl<'target> FilletSession<'target> {
                     error_info,
                 )
         };
+        self.executive.left_edge_ride |= left_a_run_out;
         // A partial list must never authorize splitting the blend: a corner not classified
         // as a Roll-over still needs its original refusal, including at an edge's far end.
         if unclassified_roll_over || completed_corners != expected_corners {
@@ -4311,6 +4358,13 @@ impl<'target> FilletSession<'target> {
         self.objects.narrowing_vertex
     }
 
+    /// Not upstream (#42055): whether a round small enough can run out at
+    /// [`Self::narrowing_vertex`], riding an edge ([`Self::set_ride_edges`]).
+    #[must_use]
+    pub fn narrowing_can_run_out(&self) -> bool {
+        self.objects.narrowing_run_out
+    }
+
     /// Not upstream (T-5710): where the face closing to a point at [`Self::narrowing_vertex`]
     /// lies between two walls that touch along a line through that vertex, the widest that face
     /// is beside the blend (the far ends of its two edges from the other edge); `None` otherwise.
@@ -4449,7 +4503,8 @@ impl<'target> FilletSession<'target> {
     /// (`fillet_solver/p5/edge_ride.rs`), instead of being refused as running off its face. Off
     /// by default: a caller turns it on to build again a round that was refused
     /// ([`Self::left_an_edge_ride`]), so every round that builds without it keeps its result.
-    /// Set it before [`Self::do_filleting`].
+    /// Set it before [`Self::create_corners`]: a round that rides a face's rim to the point that
+    /// face narrows to has its own corner there (#42055).
     pub fn set_ride_edges(&mut self, on: bool) {
         self.executive.ride_edges = on;
     }

@@ -1086,19 +1086,21 @@ mod imp {
                 // Not a size a smaller radius fixes: the face has no width there at all.
                 // Two walls touching along a line pinch the face: the remedy is in the model,
                 // with the face's width beside the edge to say how near they are.
-                SmError::FaceClosesToPoint { at, walls_gap: Some(gap) } => {
+                SmError::FaceClosesToPoint { at, walls_gap: Some(gap), can_run_out } => {
+                    let any = if can_run_out { "this" } else { "any" };
                     let at = at.map(|[x, y, z]| format!(" through ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
                     KernelError::Invalid(format!(
                         "the {what} cannot be built: the walls on either side of a face beside its edge touch only along a line{at}, \
-                         so that face narrows to a point there (it is at most {gap:.3} mm wide beside the edge) and no {what} of any size \
+                         so that face narrows to a point there (it is at most {gap:.3} mm wide beside the edge) and no {what} of {any} size \
                          fits there; make the walls overlap there, or move them apart by more than twice the {what}'s size"
                     ))
                 }
-                SmError::FaceClosesToPoint { at, walls_gap: None } => {
+                SmError::FaceClosesToPoint { at, walls_gap: None, can_run_out } => {
+                    let any = if can_run_out { "this" } else { "any" };
                     let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
                     KernelError::Invalid(format!(
                         "the {what} cannot be built: a face beside its edge narrows to a point{at}, where the edge touches another edge \
-                         of that face tangentially, so no {what} of any size fits there"
+                         of that face tangentially, so no {what} of {any} size fits there"
                     ))
                 }
                 SmError::NoRoom => KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow")),

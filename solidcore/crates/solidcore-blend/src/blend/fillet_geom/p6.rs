@@ -3080,13 +3080,15 @@ impl FilletBrep {
                 let Some(fb_edge) = rail_rec.fillet_brep_edge1 else {
                     continue;
                 };
+                let rides = rail_rec.rides_edge;
                 if pieces_wanted {
-                    rail_edges.extend(mated_rail_pieces(k, fillet_brep, fb_edge, env)?);
+                    let pieces = mated_rail_pieces(k, fillet_brep, fb_edge, env)?;
+                    rail_edges.extend(pieces.into_iter().map(|piece| (piece, rides)));
                 } else {
-                    rail_edges.push(fb_edge);
+                    rail_edges.push((fb_edge, rides));
                 }
             }
-            for fb_edge in rail_edges {
+            for (fb_edge, rides) in rail_edges {
                 // Get mated m_pTargetBrep->Edge for this m_pFilletBrep->Edge
                 let mut brep_edge = (env.brep_mate)(fb_edge);
 
@@ -3162,6 +3164,13 @@ impl FilletBrep {
                     if !kept.contains(&f) {
                         kept.push(f);
                     }
+                }
+
+                // Not upstream (#42055): along an edge the ball rides, it touches the rail's face
+                // at the edge only, so that face stays whole. What goes there is the strip of the
+                // face the rail rode off, reached from the rail on it
+                if rides {
+                    continue;
                 }
 
                 // get Orig m_pTargetBrep->Faces connected to the mated Orig

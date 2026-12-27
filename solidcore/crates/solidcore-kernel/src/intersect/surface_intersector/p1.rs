@@ -541,6 +541,17 @@ impl TsectPnt {
         self.curve_pv[1]
     }
 
+    /// Not upstream (#42055): whether the two surfaces touch at the point, where a curve they
+    /// cross along, traced through `from`, reaches it. The cross product of their normals is
+    /// rounding noise there, so the point's own direction says nothing. (On a curve the surfaces
+    /// touch along, `from` lies on the touch as well and the points have their direction from the
+    /// curvatures.)
+    #[must_use]
+    pub fn is_touch_reached_from(&self, from: &Self) -> bool {
+        self.tangent_plane_angle_rad <= EFF_ZERO_SQRT
+            && from.tangent_plane_angle_rad > EFF_ZERO_SQRT
+    }
+
     /// `CrvDeriv()`, mutable.
     pub fn crv_deriv_mut(&mut self) -> &mut Vec3 {
         &mut self.curve_pv[1]
@@ -2517,6 +2528,21 @@ pub fn is_point_on_tsect_curve(
     next: &TsectPnt,
     approx_tol_3d: f64,
 ) -> Result<bool> {
+    is_point_on_span(k, point_to_test, prev, next, approx_tol_3d, false)
+}
+
+/// [`is_point_on_tsect_curve`]. Not upstream (#42055): `reached` where the point is the trace's
+/// given end and the surfaces touch there ([`TsectPnt::is_touch_reached_from`]). It then has no
+/// direction to compare, and it is reached where it lies at the span's far end; at its near end
+/// the span has only left it.
+pub(super) fn is_point_on_span(
+    k: &Kernel,
+    point_to_test: &TsectPnt,
+    prev: &TsectPnt,
+    next: &TsectPnt,
+    approx_tol_3d: f64,
+    reached: bool,
+) -> Result<bool> {
     let mut tol = approx_tol_3d;
 
     // get max surfNorm/surfNorm angle at XSectCurve Segment endPoints
@@ -2624,7 +2650,7 @@ pub fn is_point_on_tsect_curve(
             // crPointToTest has a direction: check that too.  [B401]
             let pv = herm_3d.evaluate(t, 1, true)?;
             let tangent = pv.get(1).copied().unwrap_or(Vec3::ZERO);
-            if point_to_test.crv_deriv().dot(tangent) < 0.0 {
+            if (reached && t > guess) || point_to_test.crv_deriv().dot(tangent) < 0.0 {
                 return Ok(true);
             }
         }

@@ -128,8 +128,9 @@ pub enum Error {
     /// reason and the vertex's point, where it notes them.
     CornerUnsupported { why: Option<String>, at: Option<[f64; 3]> },
     /// A blend whose edge touches another edge of a face beside it tangentially at `at`, where
-    /// that face narrows to a point, so no blend of any size fits there (#16404).
-    FaceClosesToPoint { at: Option<[f64; 3]>, walls_gap: Option<f64> },
+    /// that face narrows to a point, so no blend of any size fits there (#16404), or none of this size where
+    /// a smaller round `can_run_out` at the point (#42055).
+    FaceClosesToPoint { at: Option<[f64; 3]>, walls_gap: Option<f64>, can_run_out: bool },
     /// A swept turn ([`Turn::Swept`]) solidcore does not build at the corner `at`: `room` where
     /// no radius builds it (a sharp concave side edge between the rounds, solidcore's `NoRoom`),
     /// else not supported there (`CornerUnsupported`: unequal or variable rounds, a corner of
@@ -324,7 +325,8 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
-            Error::FaceClosesToPoint { at, walls_gap } => {
+            Error::FaceClosesToPoint { at, walls_gap, can_run_out } => {
+                let any = if *can_run_out { "this" } else { "any" };
                 if let Some(gap) = walls_gap {
                     write!(f, "the walls on either side of a face beside the blend's edge touch only along a line")?;
                     if let Some([x, y, z]) = at {
@@ -332,7 +334,7 @@ impl std::fmt::Display for Error {
                     }
                     return write!(
                         f,
-                        ", so that face narrows to a point there (it is at most {gap:.3} mm wide beside the edge) and no blend of any size fits there; \
+                        ", so that face narrows to a point there (it is at most {gap:.3} mm wide beside the edge) and no blend of {any} size fits there; \
                          make the walls overlap there, or move them apart by more than twice the blend's size"
                     );
                 }
@@ -340,7 +342,7 @@ impl std::fmt::Display for Error {
                 if let Some([x, y, z]) = at {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
-                write!(f, ", where the edge touches another edge of that face tangentially, so no blend of any size fits there")
+                write!(f, ", where the edge touches another edge of that face tangentially, so no blend of {any} size fits there")
             }
             Error::TurnRefused { why, at, .. } => {
                 write!(f, "the swept corner is not built")?;

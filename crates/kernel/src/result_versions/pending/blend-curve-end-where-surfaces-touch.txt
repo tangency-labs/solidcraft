@@ -1,0 +1,1 @@
+blend: a curve that ends where its two surfaces touch ends in the direction it arrives in, not in one taken from rounding (#42055)

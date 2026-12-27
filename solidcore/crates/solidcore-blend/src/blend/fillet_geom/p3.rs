@@ -1230,7 +1230,7 @@ impl FilletBrep {
         // goes on tangentially into an edge that is not rounded is refused by that
         // (`1207-fillet-bar-top-edge-after-boss-arc-round-partial-chain`), and with the edge's
         // length it would end in a step there
-        let rides = solver.solver().ridden_edges.iter().any(|e| !e.is_empty());
+        let rides = solver.solver().rides_an_edge();
         let scale = match edge_ivl {
             Some(on_edge) if rides && !ivl.is_bounded() => on_edge.length(),
             _ => ivl.length(),

@@ -1254,6 +1254,7 @@ impl FilletSolver {
         let mut end_rim_passed = false;
         let rides_edges = context.rides_edges();
         let mut ridden_edges = [Vec::new(), Vec::new()];
+        let mut ridden_ends = [[None; 2]; 2];
         let mut could_ride_edge = false;
         let trims_concave_overflow = context.trims_concave_overflow();
         let runs_on_past_gaps = context.runs_on_past_gaps();
@@ -1408,6 +1409,45 @@ impl FilletSolver {
                     } else {
                         (&ivl.start, ivl.interval.min())
                     };
+                    // Not upstream (#42055): a face that narrows to a point at an end of the edge
+                    // gets too narrow for the ball before it: the ball rolls on the face's rim
+                    // from there, and the round runs out at the point
+                    if !closed_rail && ((j == 0) != (j_last + 1 == n)) {
+                        let across = match (leave.point_class(), leave.object()) {
+                            (PointClassType::Edge, Some(o)) => match o.target_entity()? {
+                                EntityRef::Edge(e) => Some(e),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        // the vertex the round ends at, at this end of the rail
+                        let end = usize::from(j != 0);
+                        let (start, stop) = edge::start_end_vertices(fillets.brep(), rail)?;
+                        let corner = match if end == 0 { start } else { stop } {
+                            Some(v) => fillets.fillet_vertex(v)?.fillet_corner(),
+                            None => None,
+                        };
+                        let to = match corner {
+                            Some(c) => context.corners().corner(c)?.filleted_vertex(),
+                            None => None,
+                        };
+                        if let (Some(rim), Some(to)) = (across, to) {
+                            if !rides_edges {
+                                could_ride_edge |=
+                                    ride_beyond(&*solver, k, target, face, rim, Some(to))?
+                                        .is_some();
+                            } else if edge_ride(&*solver, k, target, face, rim, ii, Some(to))?
+                                .is_some()
+                            {
+                                if let Some(ridden) =
+                                    ridden_ends.get_mut(ii).and_then(|ends| ends.get_mut(end))
+                                {
+                                    *ridden = Some((rim, to));
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     // this run leaves past one end and comes back past the other
                     let mut wraps = false;
                     if closed_rail {
@@ -1808,8 +1848,11 @@ impl FilletSolver {
                             {
                                 if !rides_edges {
                                     could_ride_edge |=
-                                        ride_beyond(&*solver, k, target, face, out)?.is_some();
-                                } else if edge_ride(&*solver, k, target, face, out, ii)?.is_some() {
+                                        ride_beyond(&*solver, k, target, face, out, None)?
+                                            .is_some();
+                                } else if edge_ride(&*solver, k, target, face, out, ii, None)?
+                                    .is_some()
+                                {
                                     if let Some(ridden) = ridden_edges.get_mut(ii) {
                                         ridden.push(out);
                                     }
@@ -1911,9 +1954,11 @@ impl FilletSolver {
                 }
             }
         }
-        let rides_edge = ridden_edges.iter().any(|e| !e.is_empty());
+        let rides_edge = ridden_edges.iter().any(|e| !e.is_empty())
+            || ridden_ends.iter().flatten().any(Option::is_some);
         if rides_edges {
             solver.solver_mut().ridden_edges = ridden_edges;
+            solver.solver_mut().ridden_ends = ridden_ends;
         }
         Ok((
             RailsFit {

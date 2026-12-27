@@ -211,6 +211,10 @@ pub enum Error {
         /// walls pinch it to nothing at the line, so no size fits, and the remedy is in the
         /// model (make the walls overlap, or part them).
         walls_gap: Option<f64>,
+        /// Whether a round small enough can run out at the point on the rim of that face
+        /// ([`EdgeOverflow::RideEdges`](crate::EdgeOverflow::RideEdges)): then the refusal is of
+        /// this size, not of any.
+        can_run_out: bool,
     },
     /// A dome the kernel refuses, and why (a non-planar face, holes, a non-star outline, a
     /// height not positive and finite, a spherical dome on a face that is not a circle, a
@@ -2320,7 +2324,12 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
-            Error::FaceClosesToPoint { at, walls_gap } => {
+            Error::FaceClosesToPoint {
+                at,
+                walls_gap,
+                can_run_out,
+            } => {
+                let any = if *can_run_out { "this" } else { "any" };
                 if let Some(gap) = walls_gap {
                     write!(f, "the walls on either side of a face beside the blend's edge touch only along a line")?;
                     if let Some([x, y, z]) = at {
@@ -2328,7 +2337,7 @@ impl std::fmt::Display for Error {
                     }
                     return write!(
                         f,
-                        ", so that face narrows to a point there (it is at most {} wide beside the edge) and no blend of any size fits there; \
+                        ", so that face narrows to a point there (it is at most {} wide beside the edge) and no blend of {any} size fits there; \
                          make the walls overlap there, or move them apart by more than twice the blend's size",
                         Length(*gap)
                     );
@@ -2337,7 +2346,7 @@ impl std::fmt::Display for Error {
                 if let Some([x, y, z]) = at {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
-                write!(f, ", where the edge touches another edge of that face tangentially, so no blend of any size fits there")
+                write!(f, ", where the edge touches another edge of that face tangentially, so no blend of {any} size fits there")
             }
             Error::StripEdgeLeftSharp { at } => {
                 write!(f, "the edge")?;
@@ -3999,6 +4008,7 @@ mod remedy_tests {
                 Error::FaceClosesToPoint {
                     at: Some(p),
                     walls_gap: None,
+                    can_run_out: true,
                 },
                 None,
             ),
@@ -4006,6 +4016,7 @@ mod remedy_tests {
                 Error::FaceClosesToPoint {
                     at: Some(p),
                     walls_gap: Some(0.15),
+                    can_run_out: false,
                 },
                 None,
             ),

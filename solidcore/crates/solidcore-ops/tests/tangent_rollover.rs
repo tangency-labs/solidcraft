@@ -10247,3 +10247,278 @@ mod seam_beside_a_slanted_end {
         }
     }
 }
+
+/// A wall on a ledge at z = 60, its end sloping up from the ledge along the line y = 57 with the
+/// given `steep`ness (rise over run). The wall's round side, of [`SLOPE_RIM`] in plan, runs
+/// tangentially into that line at x = 40, so the slope narrows to a point there. With `both` the
+/// other end of the line, at x = -20, is the same mirrored; without, the wall ends square at x = 0.
+/// The first side's centre is moved by `off` along x and stays as far from (40, 57) as from
+/// (20, 40): the side still runs between them, and meets the line `off / SLOPE_RIM` from tangent.
+fn slope_to_a_point(steep: f64, both: bool, off: f64) -> Body {
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_ops::sweep::{extrude, Curve as Path, DraftCorner};
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    let v = Vec2::new;
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line {
+        a: v(a[0], a[1]),
+        b: v(b[0], b[1]),
+    };
+    // the arc from (20, 40) to the line's end, and its angle
+    let start = det::atan2(40.0 - 57.0 + SLOPE_RIM, -20.0);
+    let arc = |x: f64, start: f64, sweep: f64| Seg2::Arc {
+        center: v(x, 57.0 - SLOPE_RIM),
+        radius: SLOPE_RIM,
+        start,
+        sweep,
+    };
+    let mut segs = vec![
+        line([40.0, 57.0], [90.0, 57.0]),
+        line([90.0, 57.0], [90.0, 70.0]),
+    ];
+    if both {
+        segs.extend([
+            line([90.0, 70.0], [-70.0, 70.0]),
+            line([-70.0, 70.0], [-70.0, 57.0]),
+            line([-70.0, 57.0], [-20.0, 57.0]),
+            // down to (0, 40), where the angle mirrors `start`
+            arc(-20.0, PI / 2.0, PI / 2.0 - start),
+            line([0.0, 40.0], [20.0, 40.0]),
+        ]);
+    } else {
+        segs.extend([
+            line([90.0, 70.0], [0.0, 70.0]),
+            line([0.0, 70.0], [0.0, 40.0]),
+            line([0.0, 40.0], [20.0, 40.0]),
+        ]);
+    }
+    if off == 0.0 {
+        segs.push(arc(40.0, start, PI / 2.0 - start));
+    } else {
+        // on the line of equal distance, through (30, 48.5) and square to (20, 17)
+        let center = v(40.0 + off, 48.5 - (10.0 + off) * 20.0 / 17.0);
+        let [from, to] = [[20.0, 40.0], [40.0, 57.0]]
+            .map(|[x, y]: [f64; 2]| det::atan2(y - center.y, x - center.x));
+        segs.push(Seg2::Arc {
+            center,
+            radius: det::hypot(40.0 - center.x, 57.0 - center.y),
+            start: from,
+            sweep: to - from,
+        });
+    }
+    let outline = Region2 {
+        outer: Loop2 { segs },
+        holes: vec![],
+    };
+    let wall = extrude_planar_regions(&Plane::XY, &[outline], 0.0, 200.0).unwrap();
+    let ring = [
+        [17.0, 60.0 + 40.0 * steep],
+        [57.0, 60.0],
+        [80.0, 60.0],
+        [80.0, 210.0],
+        [17.0, 210.0],
+    ];
+    let above: Vec<Path> = (0..5)
+        .map(|i| {
+            let ([y0, z0], [y1, z1]) = (ring[i], ring[(i + 1) % 5]);
+            Path::Line {
+                start: [-80.0, y0, z0],
+                end: [-80.0, y1, z1],
+            }
+        })
+        .collect();
+    let along = [1.0, 0.0, 0.0];
+    let above = extrude(&above, along, 180.0, 0.0, DraftCorner::default(), true).unwrap();
+    boolean(wall, above, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The radius of [`slope_to_a_point`]'s round side: tangent to y = 57 at x = 40, through (20, 40).
+const SLOPE_RIM: f64 = 689.0 / 34.0;
+
+/// What a round of radius `r` adds along [`slope_to_a_point`]'s line, by the ball itself.
+///
+/// The round rolls on both faces while the slope is as wide as its contact, `r tan(a / 2) cos a`
+/// in plan for a slope of angle `a`: a constant section `r^2 (tan(a / 2) - a / 2)`. From there to
+/// the point the ball touches the ledge and the rim. At the rim's point `p`, `h` above the ledge
+/// and with tangent `t`, its centre is `p + (u, v, r - h)` with `u^2 + v^2 = 2 r h - h^2` (at `r`
+/// from the rim, `r` above the ledge) and square to `t`. The surface it leaves is the arcs from
+/// `p` to the ball's foot on the ledge; what is under them, less the slope's own strip between
+/// the line and the rim (`steep d^2 / 2` a unit length, `d` its width), is added. Trapezia in both
+/// directions, halved once and extrapolated.
+#[allow(clippy::disallowed_methods)] // the test's own derivation
+fn added_to_a_point(steep: f64, both: bool, r: f64) -> f64 {
+    let a = steep.atan();
+    let width = r * (a / 2.0).tan() * a.cos();
+    let drop = SLOPE_RIM - width;
+    // how far from the point the ball leaves the slope
+    let reach = (SLOPE_RIM * SLOPE_RIM - drop * drop).sqrt();
+    let patch = |n: usize, m: usize| -> f64 {
+        let point = |i: usize, j: usize| -> [f64; 3] {
+            // `s` from the point, clear of it: the arc there is a point
+            let s = reach * (n - i) as f64 / n as f64;
+            let run = (SLOPE_RIM * SLOPE_RIM - s * s).sqrt();
+            let (d, turn) = (SLOPE_RIM - run, s / run);
+            let h = steep * d;
+            let lean = steep * turn * (r - h);
+            let (q, b) = (1.0 + turn * turn, turn * lean);
+            let v = (b
+                + (b * b - q * (lean * lean - (2.0 * r * h - h * h)))
+                    .max(0.0)
+                    .sqrt())
+                / q;
+            let u = lean - turn * v;
+            let from = [-u, -v, h - r];
+            let angle = ((r - h) / r).clamp(-1.0, 1.0).acos();
+            let f = j as f64 / m as f64;
+            let (w0, w1) = if angle < 1e-9 {
+                (1.0 - f, f)
+            } else {
+                (
+                    ((1.0 - f) * angle).sin() / angle.sin(),
+                    (f * angle).sin() / angle.sin(),
+                )
+            };
+            [
+                40.0 - s + u + w0 * from[0],
+                57.0 - d + v + w0 * from[1],
+                r + w0 * from[2] - w1 * r,
+            ]
+        };
+        let mut sum = 0.0;
+        for i in 0..n {
+            for j in 0..m {
+                let q = [
+                    point(i, j),
+                    point(i + 1, j),
+                    point(i + 1, j + 1),
+                    point(i, j + 1),
+                ];
+                for [p0, p1, p2] in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                    let plan =
+                        (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+                    sum += plan / 2.0 * (p0[2] + p1[2] + p2[2]) / 3.0;
+                }
+            }
+            let s = reach * (i as f64 + 0.5) / n as f64;
+            let d = SLOPE_RIM - (SLOPE_RIM * SLOPE_RIM - s * s).sqrt();
+            sum -= steep * d * d / 2.0 * reach / n as f64;
+        }
+        sum
+    };
+    let tip = (4.0 * patch(400, 40) - patch(200, 20)) / 3.0;
+    let section = r * r * ((a / 2.0).tan() - a / 2.0);
+    if both {
+        section * (60.0 - 2.0 * reach) + 2.0 * tip
+    } else {
+        section * (40.0 - reach) + tip
+    }
+}
+
+#[test]
+fn a_round_on_a_concave_edge_runs_out_where_the_slope_narrows_to_a_point() {
+    fixes();
+    let round = |b: &Body, r: f64, edge_overflow| {
+        let e = edge_at(b, [10.0, 57.0, 60.0]);
+        let options = BlendOptions {
+            edge_overflow,
+            ..BlendOptions::default()
+        };
+        blend_with(b, Blend::Round, &[e], &[r], &[], Corners::Filled, options)
+    };
+    // the last four sides meet the line a rounding of a drawn arc from tangent, or more: the two
+    // surfaces the ball rolls on touch at the point, and their normals name no direction there
+    for (steep, both, r, off) in [
+        (1.0, false, 0.2, 0.0),
+        (1.0, false, 4.0, 0.0),
+        (1.0, false, 14.0, 0.0),
+        (2.5, false, 3.0, 0.0),
+        (0.4, true, 4.0, 0.0),
+        (0.2, true, 0.65, 0.0),
+        (2.5, true, 6.0, 0.0),
+        (1.0, false, 1.5, 1e-9),
+        (1.0, false, 4.0, -1e-9),
+        (1.0, false, 3.0, 1e-8),
+        (2.5, false, 2.0, -1e-6),
+    ] {
+        let case = format!("steep {steep} both {both} r {r} off {off}");
+        let b = slope_to_a_point(steep, both, off);
+        let before = b.volume(1e-10).unwrap();
+        let [faces, edges, vertices] = b.counts().unwrap();
+        round(&b, r, EdgeOverflow::RideEdges).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+        let added = b.volume(1e-10).unwrap() - before;
+        let want = added_to_a_point(steep, both, r);
+        assert!(
+            (added / want - 1.0).abs() < 5e-5,
+            "{case}: {added}, want {want}"
+        );
+        // one face along the slope and one along the rim to each point, which stays one vertex.
+        // Each of those two starts at a new vertex on the rim and one on the ledge, joined by
+        // their shared edge, and has an edge on the ledge. The rim's rest is its other side. A
+        // square end's vertex becomes two, with the section's edge between them
+        let made = if both { [3, 7, 4] } else { [2, 5, 3] };
+        assert_eq!(
+            b.counts().unwrap(),
+            [faces + made[0], edges + made[1], vertices + made[2]],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_round_too_big_for_the_rim_of_a_slope_that_narrows_to_a_point_is_refused() {
+    fixes();
+    // the rim at the point, seen square to it, is a circle of `SLOPE_RIM / sqrt(1 + steep^2)`
+    // = 14.33: a ball bigger than that touches it in more than one place
+    for (r, edge_overflow) in [
+        (15.0, EdgeOverflow::RideEdges),
+        // and no round fits all along the slope itself
+        (4.0, EdgeOverflow::KeepEdges),
+    ] {
+        let b = slope_to_a_point(1.0, false, 0.0);
+        let before = b.volume(1e-10).unwrap();
+        let e = edge_at(&b, [10.0, 57.0, 60.0]);
+        let options = BlendOptions {
+            edge_overflow,
+            ..BlendOptions::default()
+        };
+        let got = blend_with(&b, Blend::Round, &[e], &[r], &[], Corners::Filled, options);
+        // a smaller one fits, so the refusal is of this size
+        assert!(
+            matches!(
+                got,
+                Err(Error::FaceClosesToPoint {
+                    can_run_out: true,
+                    ..
+                })
+            ),
+            "r {r}: {:?}",
+            got.err()
+        );
+        assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
+        // no chamfer rolls on the rim: none of any size fits
+        let options = BlendOptions {
+            edge_overflow,
+            ..BlendOptions::default()
+        };
+        let got = blend_with(
+            &b,
+            Blend::Chamfer,
+            &[e],
+            &[1.0],
+            &[],
+            Corners::Filled,
+            options,
+        );
+        assert!(
+            matches!(
+                got,
+                Err(Error::FaceClosesToPoint {
+                    can_run_out: false,
+                    ..
+                })
+            ),
+            "chamfer: {:?}",
+            got.err()
+        );
+    }
+}

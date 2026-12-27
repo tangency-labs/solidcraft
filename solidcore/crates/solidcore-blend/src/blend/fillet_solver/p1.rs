@@ -784,6 +784,11 @@ pub struct FilletSolver {
     /// took them (`RailsFit::rides_edge`), where its caller asks for rides. The rollover recovery
     /// rides these and no other.
     pub ridden_edges: [Vec<EdgeId>; 2],
+    /// Not upstream (#42055): by rail and end of the rail (its start, its end), the rim the rail
+    /// rides up to that end, and the vertex where the face narrows to a point and the round runs
+    /// out. Judged and
+    /// ridden as [`Self::ridden_edges`] are.
+    pub ridden_ends: [[Option<(EdgeId, VertexId)>; 2]; 2],
     /// Not upstream (solidcore-native): whether the solver's edge is a piece of an edge split
     /// where its ball's contact crosses a tangent seam ([`crate::blend::contact_crossings`]),
     /// in the session that builds those pieces (`FilletSession::set_seam_split`). Only there
@@ -825,6 +830,14 @@ pub enum RailEndNames {
 }
 
 impl FilletSolver {
+    /// Not upstream (#16948, #42055): whether a rail rides an edge, partway or up to an end
+    /// ([`Self::ridden_edges`], [`Self::ridden_ends`]).
+    #[must_use]
+    pub fn rides_an_edge(&self) -> bool {
+        self.ridden_edges.iter().any(|e| !e.is_empty())
+            || self.ridden_ends.iter().flatten().any(Option::is_some)
+    }
+
     /// `SmFilletSolver_TYPE` (`GetType`).
     pub const TYPE: i64 = FILLET_SOLVER_TYPE;
 
@@ -944,6 +957,7 @@ impl FilletSolver {
         Self {
             rolled_edges: [None, None],
             ridden_edges: [Vec::new(), Vec::new()],
+            ridden_ends: [[None; 2]; 2],
             seam_split: false,
             edgeuses: [None, None],
             executive: None,

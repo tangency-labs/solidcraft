@@ -13,6 +13,12 @@
 //! pipe (`recovery.rs`, `rides_run`, `ride_end`) and checks nine balls of it against the faces'
 //! fan after the trace (`ride_carried`).
 //!
+//! A face that narrows to a point at an end of the edge gets too narrow for the ball before the
+//! point (#42055). The run off it goes on to that end, and the ball rides the face's rim from
+//! where the rail meets it to the point ([`narrows_to_a_point`]), whatever the face beyond is: the
+//! ball's contacts on the two faces meet at the point, so the round runs out there and no wall
+//! trims it (`recovery.rs`, `ride_out`).
+//!
 //! A round rides only where its caller asks (`FilletSession::set_ride_edges`): the caller builds
 //! it so after the round was refused, so a round that builds another way keeps its result. The
 //! refused session says whether a rail could have ridden (`FilletSession::left_an_edge_ride`).
@@ -20,7 +26,7 @@
 //!
 //! | Rust | Upstream |
 //! |------|----------|
-//! | [`edge_ride`], [`EdgeRide`], [`ride_beyond`] | none |
+//! | [`edge_ride`], [`EdgeRide`], [`ride_beyond`], [`narrows_to_a_point`] | none |
 //!
 //! Deviations: none of upstream's; there is no recursion.
 
@@ -32,7 +38,8 @@ use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_standard_solver::p1::FilletSurfaceGeneratorType;
 use crate::error::Result;
 use crate::kernel::Kernel;
-use crate::topology::{edge, edgeuse::p1 as eu, Brep, EdgeId, FaceId};
+use crate::math::{Vec3, EFF_ZERO};
+use crate::topology::{edge, edgeuse::p1 as eu, Brep, EdgeId, FaceId, VertexId};
 
 /// The support a rail rides an edge on, and the face beyond the edge.
 pub(in crate::blend::fillet_solver) struct EdgeRide {
@@ -47,8 +54,9 @@ pub(in crate::blend::fillet_solver) struct EdgeRide {
 /// `face` across it: for a constant round of circular section whose own edge is concave (it adds
 /// material), across a side edge that bounds material, is convex and not tangent, between `face`
 /// and one other face that does not carry on as a plane, cylinder or cone
-/// ([`ContinuedWall::of`]). `None` otherwise. Whether the edge has a pipe the ball can roll on is
-/// [`edge_ride`]'s.
+/// ([`ContinuedWall::of`]), or whatever that face is where the ride goes on to the vertex `to` and
+/// `face` narrows to a point there ([`narrows_to_a_point`]). `None` otherwise. Whether the edge has
+/// a pipe the ball can roll on is [`edge_ride`]'s.
 ///
 /// # Errors
 /// Those of the topology queries, the convexity and tangency tests and the wall's reading.
@@ -58,6 +66,7 @@ pub(in crate::blend::fillet_solver) fn ride_beyond(
     target: &mut Brep,
     face: FaceId,
     side: EdgeId,
+    to: Option<VertexId>,
 ) -> Result<Option<FaceId>> {
     let base = solver.solver();
     let circular = base
@@ -90,9 +99,59 @@ pub(in crate::blend::fillet_solver) fn ride_beyond(
         [a, b] if *b == face && *a != face => *a,
         _ => return Ok(None),
     };
+    // (#42055) where the face narrows to a point between the two, the round runs out there and
+    // rolls onto nothing beyond
+    if let Some(at) = to {
+        return Ok(narrows_to_a_point(solver, k, target, [own, side], at)?.then_some(beyond));
+    }
     Ok(ContinuedWall::of(k, target, beyond)?
         .is_none()
         .then_some(beyond))
+}
+
+/// Not upstream (#42055): whether edges `own` and `side` leave the vertex `at` along one tangent, to
+/// `solver`'s tangency tolerance, so the face between them narrows to a point there. Not where
+/// one of them does not end at `at`.
+///
+/// # Errors
+/// Those of the edges' vertices, curves and evaluations.
+pub(super) fn narrows_to_a_point(
+    solver: &dyn FilletSolverOps,
+    k: &Kernel,
+    target: &Brep,
+    [own, side]: [EdgeId; 2],
+    at: VertexId,
+) -> Result<bool> {
+    // the tangents leaving the vertex, at each end of an edge there
+    let leaving = |e: EdgeId| -> Result<Vec<Vec3>> {
+        let Some(curve) = edge::curve(target, e)? else {
+            return Ok(Vec::new());
+        };
+        let ivl = edge::interval(target, e)?;
+        let (start, end) = edge::start_end_vertices(target, e)?;
+        let mut out = Vec::new();
+        for (vertex, t, sense) in [(start, ivl.min(), 1.0), (end, ivl.max(), -1.0)] {
+            if vertex != Some(at) {
+                continue;
+            }
+            // from inside the edge: its curve may turn at a knot at the end
+            let values = curve.evaluate(k, t, 1, sense < 0.0, false)?;
+            if let Some(&along) = values.get(1).filter(|v| v.length() > EFF_ZERO) {
+                out.push(along * sense);
+            }
+        }
+        Ok(out)
+    };
+    let tangency = solver.solver().tangency_tolerance;
+    let beside = leaving(side)?;
+    for along in leaving(own)? {
+        for other in &beside {
+            if along.angle_between(*other)? < tangency {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// What `solver`'s rail `which`, on `face`, rides where it leaves `face` across `side`
@@ -108,8 +167,9 @@ pub(in crate::blend::fillet_solver) fn edge_ride(
     face: FaceId,
     side: EdgeId,
     which: usize,
+    to: Option<VertexId>,
 ) -> Result<Option<EdgeRide>> {
-    let Some(beyond) = ride_beyond(solver, k, target, face, side)? else {
+    let Some(beyond) = ride_beyond(solver, k, target, face, side, to)? else {
         return Ok(None);
     };
     let Some(slot) = solver.solver().surface(which)? else {

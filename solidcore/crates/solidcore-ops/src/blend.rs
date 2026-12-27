@@ -972,7 +972,8 @@ fn blend_failure(
 
 /// Not upstream (#16404): a failure that gives no other reason (an unsupported corner or step,
 /// a step of the executive failing, a bare status) where the corners step found a face beside a blended edge closing to a point
-/// is that face: no blend of any size fits there. A refusal that names its own reason (a blend
+/// is that face: no blend of any size fits there, or none of this size where a round can run
+/// out (#42055). A refusal that names its own reason (a blend
 /// too large, no room, a setback too short, or the picked chain's Mixed corner) keeps it.
 fn narrowed(s: &FilletSession<'_>, error: Error) -> Error {
     // The picked chain's zero-width cusp (#22151) takes precedence over a face
@@ -997,6 +998,7 @@ fn narrowed(s: &FilletSession<'_>, error: Error) -> Error {
             Error::FaceClosesToPoint {
                 at: Some([p.x, p.y, p.z]),
                 walls_gap: s.narrowing_walls_gap(),
+                can_run_out: s.narrowing_can_run_out(),
             }
         }
         _ => error,
@@ -2277,6 +2279,7 @@ fn pass_on(
             RollOverStep::No | RollOverStep::Classify => Vec::new(),
         });
         s.set_seam_split(p.seam_split);
+        s.set_ride_edges(p.trim.ride_edges);
         let mut step = prepared
             .and_then(|()| s.create_corners(k, None))
             .map(|()| Ok(Vec::new()));
@@ -2305,7 +2308,6 @@ fn pass_on(
         s.set_mark_corner_patches(p.patches);
         s.set_concave_overflow_trim(p.trim.on);
         s.set_end_rim_trim(END_RIMS.with(std::cell::Cell::get) == EndRims::Trimmed);
-        s.set_ride_edges(p.trim.ride_edges);
         let call = SessionCall {
             corner,
             patches: p.patches,

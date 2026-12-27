@@ -41244,6 +41244,7 @@ fn a_round_beside_two_walls_touching_along_a_line_names_the_touch_and_the_gap() 
         let Error::FaceClosesToPoint {
             at: Some(at),
             walls_gap: Some(g),
+            ..
         } = e
         else {
             panic!("not the walls' touch: {e:?}");

@@ -915,6 +915,9 @@ pub struct FilletEdge {
     pub fillet_brep_edge1: Option<EdgeId>,
     /// `m_pFilletBrepEdge2`: a second fillet B-rep edge, when this edge was split.
     pub fillet_brep_edge2: Option<EdgeId>,
+    /// Not upstream (#42055): this rail rides a sharp edge of its original face. The ball
+    /// touches that face at the edge only, so no part of the face lies under the blend.
+    pub rides_edge: bool,
 }
 
 impl FilletEdge {
@@ -934,6 +937,7 @@ impl FilletEdge {
             status: FilStatus::Unprocessed,
             fillet_brep_edge1: None,
             fillet_brep_edge2: None,
+            rides_edge: false,
         }
     }
 

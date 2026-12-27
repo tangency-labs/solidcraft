@@ -108,6 +108,7 @@ use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::Curve;
 use crate::curve::hermite_curve::HermiteCurve;
 use crate::error::intersect::IntersectFailure;
+use crate::error::surface::SurfaceFailure;
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::axis2_placement::axes_are_orthonormal;
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
@@ -4712,12 +4713,18 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
     // If we are given an ending point - check it
     if let Some(ep) = v.intersector().end_point {
         let p1 = need_prev()?;
-        if is_point_on_tsect_curve(
+        let (from, along, touch) = {
+            let last = v.intersector().point(p1)?;
+            let touch = v.intersector().point(ep)?.is_touch_reached_from(last);
+            (last.crv_pos(), last.crv_deriv(), touch)
+        };
+        if super::p1::is_point_on_span(
             k,
             v.intersector().point(ep)?,
             v.intersector().point(p1)?,
             v.intersector().point(next)?,
             tol,
+            touch,
         )? {
             let mut on_seam = false;
             if v.intersector().curve_points.first() == Some(&p1) {
@@ -4732,6 +4739,30 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                 }
             }
             if !on_seam && snap_trace_point(v, k, p1, next, ep, None)? {
+                if touch
+                    && v.intersector().point(next)?.point_type == IntersectionPointType::Crossing
+                {
+                    // Not upstream (#42055): the snap works the tangent out again from the
+                    // surfaces, which touch there: at a point taken for a crossing it is
+                    // rounding noise (a singularity has the direction of a branch and keeps
+                    // it). The end takes the tangent of the circle that leaves the last point
+                    // along the trace and passes through the end. At a corner where a surface's
+                    // first derivatives are parallel a direction has no parameters of its own:
+                    // the end keeps the snap's (#37321)
+                    let stored = v.intersector_mut().point_mut(next)?;
+                    let chord = stored.crv_pos() - from;
+                    let square = chord.length_squared();
+                    if square > 0.0 {
+                        let mut turned = stored.clone();
+                        *turned.crv_deriv_mut() = chord * (2.0 * chord.dot(along) / square) - along;
+                        match super::p2::drop_crv_deriv(&mut turned) {
+                            Ok(()) => *stored = turned,
+                            Err(e)
+                                if e.surface_failure() == Some(&SurfaceFailure::SingularPoint) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
                 return Ok(Some(true));
             }
         }
