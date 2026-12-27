@@ -1303,9 +1303,14 @@ fn end_on_seams(
             let z = if at_seam(last) { beside(last)? } else { None };
             if let (Some(a), Some(z)) = (a, z) {
                 let within = a.1.max(z.1) + exact + 2.0 * worst;
-                if let Some((piece, up)) =
-                    piece_of_seam(k, &seam, &c.curve, [a.0, z.0], within, 0.1 * tol)?
-                {
+                if let Some((piece, up)) = piece_of_seam(
+                    k,
+                    &seam,
+                    &c.curve,
+                    [a.0, z.0],
+                    within,
+                    [0.1 * exact, 0.1 * tol],
+                )? {
                     c.curve = piece;
                     if !up {
                         c.orientation = match c.orientation {
@@ -1333,15 +1338,16 @@ fn end_on_seams(
 /// from end to end ([`curves_alongside_gap_bound`]), or runs through the point a closed seam
 /// starts at.
 ///
-/// That point is at both ends of a closed seam: an end of `c` at the one it runs away from, by no
-/// more than `over` along the seam, is at the other.
+/// That point is at both ends of a closed seam. An end of `c` nearer it than `near` along the seam
+/// is at it, and one at the end of the seam that `c` cannot run on from, by no more than `over`, is
+/// at the other.
 fn piece_of_seam(
     k: &Kernel,
     seam: &Curve,
     c: &Curve,
     ends: [f64; 2],
     within: f64,
-    over: f64,
+    [near, over]: [f64; 2],
 ) -> Result<Option<(Curve, bool)>> {
     let [mut a, mut z] = ends;
     let whole = seam.natural_interval();
@@ -1357,10 +1363,10 @@ fn piece_of_seam(
     if (seam.evaluate_point(k, whole.max())? - start).length() <= over {
         let (low, high) = (whole.min(), whole.max());
         let (from, to) = if up { (low, high) } else { (high, low) };
-        if (to - a).abs() * at_a.length() <= over {
+        if (to - a).abs() * at_a.length() <= over || (from - a).abs() * at_a.length() <= near {
             a = from;
         }
-        if (from - z).abs() * at_z <= over {
+        if (from - z).abs() * at_z <= over || (to - z).abs() * at_z <= near {
             z = to;
         }
     }
@@ -2549,7 +2555,7 @@ mod tests {
     }
 
     /// Past the seam a loose body's side is on it by as much as the surface is read on a side of
-    /// its box, 1e-4 of the parameter: a round tube of radius 10 at the tolerance 0.1 moved 0.001
+    /// its box, 1e-4 of the parameter: a round tube of radius 10 at the tolerance 0.1 moved 1.5e-5
     /// past ends on the seam, `200 pi 200 / 180`. Moved 0.01 past it is not cut short: refused.
     #[test]
     fn a_loose_side_a_little_past_the_seam_ends_there() {
@@ -2559,10 +2565,10 @@ mod tests {
             let e = edge_at(&k, &b, round(10.0, side, 10.0));
             let to_seam = 10.0 * 40.0_f64.to_radians();
             let mut out =
-                extend_trim_on_surface(&mut k, &b, f, e, to_seam + 1e-3, Continuity::Natural)
+                extend_trim_on_surface(&mut k, &b, f, e, to_seam + 1.5e-5, Continuity::Natural)
                     .unwrap();
             let (got, want) = (area(&k, &mut out), 200.0 * 200.0_f64.to_radians());
-            assert!((got - want).abs() < 1e-4, "{a0} to {a1}: {got} vs {want}");
+            assert!((got - want).abs() < 1e-5, "{a0} to {a1}: {got} vs {want}");
             let past =
                 extend_trim_on_surface(&mut k, &b, f, e, to_seam + 0.01, Continuity::Natural);
             assert!(past.is_err(), "{a0} to {a1}");
@@ -2643,7 +2649,7 @@ mod tests {
                     ends.reverse();
                 }
                 let c = Curve::from(BSplineCurve::from_data(3, 4, 6, 1, &points, &knots).unwrap());
-                let on = piece_of_seam(&k, &seam, &c, ends, 1e-5, 1e-6).unwrap();
+                let on = piece_of_seam(&k, &seam, &c, ends, 1e-5, [1e-6; 2]).unwrap();
                 assert_eq!(
                     on.map(|(_, up)| up),
                     (bump == 0.0).then_some(!back),
@@ -2657,7 +2663,7 @@ mod tests {
         let ring = arc(0.0, 360.0);
         let ivl = ring.natural_interval();
         let ends = [ivl.evaluate(0.75), ivl.min()];
-        let (piece, up) = piece_of_seam(&k, &ring, &arc(270.0, 360.0), ends, 1e-5, 1e-6)
+        let (piece, up) = piece_of_seam(&k, &ring, &arc(270.0, 360.0), ends, 1e-5, [1e-6; 2])
             .unwrap()
             .expect("the last quarter");
         assert!(up);
@@ -2670,7 +2676,7 @@ mod tests {
         );
         // the first quarter's end is no end of the last one
         let ends = [ivl.evaluate(0.75), ivl.evaluate(0.25)];
-        let none = piece_of_seam(&k, &ring, &arc(270.0, 360.0), ends, 1e-5, 1e-6).unwrap();
+        let none = piece_of_seam(&k, &ring, &arc(270.0, 360.0), ends, 1e-5, [1e-6; 2]).unwrap();
         assert!(none.is_none());
     }
 
