@@ -295,7 +295,7 @@ use crate::geom::tol::{
     approx_tol3d, are_same, scaled_zero2, within_contact_tol, zone_tol_3d_of_curve,
 };
 use crate::intersect::point_class::{ClassGeometry, ClassObject};
-use crate::kernel::{Kernel, NodeEnds};
+use crate::kernel::{HookTurns, Kernel, NodeEnds};
 use crate::math::det;
 use crate::math::{
     max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQRT, PI,
@@ -3211,6 +3211,18 @@ fn join_through_tangent_points(
             break;
         }
         let Some((a, b)) = join else {
+            // Only in a shell's first try (`settling_node_ends` in solidcore-ops, which begins with
+            // these two readings). A refused shell is made again with the ends at such a point
+            // drawn or turned otherwise, or by the rules for a touching wall, which can end an
+            // edge there on a half of its own: those tries keep every piece, so what they build
+            // stays.
+            let readings = k.contact_readings();
+            if k.touching_wall_rules()
+                || readings.node_ends() != NodeEnds::Straight
+                || readings.hook_turns() != HookTurns::ByControlPoint
+            {
+                return Ok(());
+            }
             let mut twice = None;
             for [a, b] in rivals {
                 for [piece, on] in [[b, a], [a, b]] {
@@ -7856,6 +7868,36 @@ impl OffsetGeometryCreation {
             let mut cut = found_at
                 .is_some_and(|ix| face_solutions.iter().any(|&(lo, hi)| lo <= ix && ix < hi));
 
+            // Not upstream (solidcraft#37302): a neighbour's offset that all but touches this
+            // edge's face there cuts the curve more than once near the vertex (the rims of two
+            // sides of a loft that meet tangentially at its opening cross three times within a
+            // wall of each other). The corner is where the edge between the two faces ends, so
+            // once that edge is mated the cut at its end is taken, not the one nearest the old
+            // vertex: the rims ended at another cut than the edge did, and the corner's vertex
+            // needed a tolerance the check refuses.
+            let several = found_at.and_then(|ix| {
+                let &(lo, hi) = face_solutions
+                    .iter()
+                    .find(|&&(lo, hi)| lo <= ix && ix < hi)?;
+                (hi - lo > 1 && !found_twin).then_some(lo..hi)
+            });
+            if let Some(cuts) = several {
+                let mut open_cuts = Vec::new();
+                for sol in cuts.filter_map(|ix| solutions.get(ix)) {
+                    let t = sol.start.param(0)?;
+                    if !at_first(t)? && !first_again(t)? {
+                        open_cuts.push((t, curve_of(brep, curve_3d)?.evaluate_point(k, t)?));
+                    }
+                }
+                let ends = Self::mated_ends(k, brep, &*executive, base_edge, base_vertex)?;
+                let at_end = open_cuts
+                    .iter()
+                    .find(|(_, point)| ends.iter().any(|&end| distance(end, *point) <= same_tol));
+                if let Some(&(t, _)) = at_end {
+                    found_param = t;
+                }
+            }
+
             // Four-face vertex splitting (WR-666, the fork's
             // tangency-labs/smlib@2e1bb8c): where more than three faces meet at the vertex,
             // the faces on either side of the edge's ends there are different faces, and
@@ -9091,6 +9133,41 @@ impl OffsetGeometryCreation {
             }
         }
         Ok(())
+    }
+
+    /// Both ends of the offset of every edge at `vertex`, but `edge`, that is mated already.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries and of the evaluations.
+    fn mated_ends<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        edge: O,
+        vertex: O,
+    ) -> Result<Vec<Point3>> {
+        let mut ends = Vec::new();
+        for other in brep.vertex_edges(vertex)? {
+            if other == edge {
+                continue;
+            }
+            for eu in brep.edge_edgeuses(other)? {
+                if !executive.has_mated_edgeuse(eu) {
+                    continue;
+                }
+                let Some(offset) = executive.offset_edgeuse(eu) else {
+                    continue;
+                };
+                for t in [0.0, 1.0] {
+                    ends.push(edgeuse_normalized_evaluate(
+                        k, brep, offset, t, false, false, true,
+                    )?);
+                }
+                break;
+            }
+        }
+        Ok(ends)
     }
 
     /// Distance from `base_vertex` to the nearer original endpoint of `across`, the
@@ -13239,6 +13316,7 @@ fn runs_round_same_side<O: ClassObject + SolutionObject>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::ContactReadings;
     use crate::nurbs::math::CPoint;
 
     /// The quadratic `UV(t) = (t, -d - (t - 1/2)^2)` on `[0, 1]`, as a Bezier curve.
@@ -14276,7 +14354,9 @@ mod tests {
     /// `x = 0` through the same point is not taken for a copy.
     #[test]
     fn a_half_marched_twice_does_not_keep_a_branch_from_being_joined() {
-        let k = Kernel::default();
+        let mut k = Kernel::default();
+        let first_try = || ContactReadings::default().turning(HookTurns::ByControlPoint);
+        k.set_contact_readings(first_try());
         let p = Point3::new;
         let bilinear = |z: [f64; 4]| {
             let [a, b, c, d] = z;
@@ -14324,6 +14404,7 @@ mod tests {
                     ssi.deviations.push(0.0);
                 }
                 let tangency = 0.5_f64.to_radians();
+                let as_marched = ssi.clone();
                 join_through_tangent_points(&k, &mut ssi, [&saddle, &plane], 1e-6, tangency)
                     .unwrap();
                 assert_eq!(ssi.curves_3d.len(), 2, "{pieces:?}");
@@ -14338,6 +14419,14 @@ mod tests {
                         "{pieces:?}: {a:?} {b:?}"
                     );
                 }
+
+                // the tries after a refused one keep every piece of that branch
+                k.set_contact_readings(ContactReadings::drawing(NodeEnds::Paired));
+                let mut again = as_marched;
+                join_through_tangent_points(&k, &mut again, [&saddle, &plane], 1e-6, tangency)
+                    .unwrap();
+                assert!(again.curves_3d.len() > 2, "{pieces:?}");
+                k.set_contact_readings(first_try());
             }
         }
     }
