@@ -2,7 +2,7 @@
 //! centre, the Cylinder and Cone by the centre of their base, the Sphere and Torus by their
 //! centre, as X, Y and Z fields that take expressions and units like the size fields. A point
 //! picked in the view (a vertex, a point on an edge or face, the origin, a point of a shown
-//! sketch) fills the fields of the Box, Sphere and Torus; one selected before the window opens
+//! sketch or a place on its lines) fills the fields of the Box, Sphere and Torus; one selected before the window opens
 //! places them there (#9403).
 //!
 //! The placement lives in the dialog's extra parameters under the command's own key (`corner`,
@@ -17,7 +17,7 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::dialogs::tool_body::{ToolBody, render};
-use crate::selection::{EDGES, EXTERNAL_POINTS, FACES, ORIGIN, POINTS, SNAP_POINTS, SelInput, VERTICES};
+use crate::selection::{CURVE_PLACES, EDGES, EXTERNAL_POINTS, FACES, ORIGIN, POINTS, SNAP_POINTS, SelInput, VERTICES};
 use crate::tool_form::Field;
 use solidcraft_engine::Sel;
 
@@ -38,12 +38,13 @@ const BOX_PLACEMENTS: [&str; 2] = ["Corner", "Center"];
 /// The selection inputs of a primitive's dialog: the Box and Wedge take a point for their corner
 /// (or centre for Box), the Sphere and Torus for their centre. It takes the points of every shown
 /// sketch, each with its sketch (#9403), and hovering an edge or face wakes its snap points (a
-/// hole's centre, an edge's middle, a face's centre) to pick (#11230).
+/// hole's centre, an edge's middle, a face's centre) to pick (#11230). A click along a sketch line
+/// takes that place on it (#37017).
 pub(crate) fn inputs(cmd: &str) -> Vec<SelInput> {
     match cmd {
         "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge" => {
             vec![
-                SelInput::new("Point", VERTICES | EDGES | FACES | ORIGIN | POINTS | EXTERNAL_POINTS | SNAP_POINTS, false)
+                SelInput::new("Point", VERTICES | EDGES | FACES | ORIGIN | POINTS | EXTERNAL_POINTS | SNAP_POINTS | CURVE_PLACES, false)
                     .tip("dialog.primitive_point_tip"),
             ]
         }
@@ -130,13 +131,17 @@ fn coord(s: &Session, v: f64) -> String {
 }
 
 /// Where a pick is in the world: a vertex, or a point on an edge or face, where it was picked; a
-/// sketch point where its sketch puts it (one without a sketch is the open sketch's).
+/// sketch point where its sketch puts it. One picked across sketches names its sketch in its id,
+/// `<sketch>:<point>`; one without a sketch is the open sketch's.
 pub(crate) fn world_point(s: &Session, sel: &Sel) -> Option<Vec3> {
     let (sketch, id) = match sel {
         Sel::Vertex { point, .. } | Sel::Face { point, .. } | Sel::Edge { point, .. } => return Some(*point),
         Sel::PlacedSketchPoint { sketch, id, path } => return s.world_state().ok()?.placed_sketch_point(*sketch, path, id).map(|(p, _)| p),
-        Sel::ExternalSketchPoint { sketch, id } => (*sketch, id),
-        Sel::SketchPoint { id } => (s.active_sketch?, id),
+        Sel::ExternalSketchPoint { sketch, id } => (*sketch, id.as_str()),
+        Sel::SketchPoint { id } => match id.split_once(':') {
+            Some((sketch, point)) => (sketch.parse().ok()?, point),
+            None => (s.active_sketch?, id.as_str()),
+        },
         _ => return None,
     };
     let st = s.world_state().ok()?;

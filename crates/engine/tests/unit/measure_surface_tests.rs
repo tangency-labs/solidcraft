@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::Vec3Geom;
 use std::f64::consts::TAU;
 
 use serde_json::Value;
@@ -462,4 +463,216 @@ fn natural_extension_around_a_cylinder_preserves_its_radius_and_height() {
     let face = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Cylinder { radius, .. } if (radius - 10.0).abs() < 1e-6));
     let r = measure(&mut s, vec![face]);
     assert!(close(&r["items"][0]["radius"], 10.0, 1e-6), "{r}");
+}
+
+fn extend_to_wave(points: Value, mode: &str, up_to: Value) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "F", "body_name": "Sheet"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": -5, "name": "W"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["s1"], "distance": 10, "body_name": "Wave"}));
+    run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 20, 0]], "mode": mode, "up_to": up_to}));
+    s
+}
+
+/// The first trial reaches the troughs at both ends and the middle but can miss both crests.
+#[test]
+fn surface_extend_reaches_both_crests_of_a_wavy_face() {
+    // Equal chords give uniform knots. For unit height and span, the natural cubic's
+    // second derivatives at the five interior knots are (57, -72, 75, -72, 57) / 13.
+    // Integrating the four middle spans gives 2 + 1/13 above the trough, in span units.
+    for high in [24, 26, 30, 40] {
+        let points = [[-10, high], [0, 21], [10, high], [20, 21], [30, high], [40, 21], [50, high]];
+        let area = |mode: &str, up_to: Value| {
+            let mut s = extend_to_wave(json!(points), mode, up_to);
+            let r = run(&mut s, "inspect.measure", json!({"bodies": ["Sheet"]}));
+            r["bodies"][0]["area_mm2"].as_f64().unwrap()
+        };
+        let want = 40.0 * 21.0 + 10.0 * (27.0 / 13.0) * f64::from(high - 21);
+        let body = area("natural", json!({"body": "Wave"}));
+        assert!((body - want).abs() < 1e-6, "high={high} body={body} expected={want}");
+        for mode in ["natural", "tangent", "curvature", "law"] {
+            let face = area(mode, json!({"body": "Wave", "point": [0, 21, 0]}));
+            // Law cuts a separate ruled strip. Compare its integrated area to within 0.0001 mm²,
+            // which preserves both decimal places for all four heights.
+            let tol = if mode == "law" { 1e-4 } else { 1e-6 };
+            assert!((face - body).abs() < tol, "{mode} high={high} face={face} body={body}");
+        }
+        let law = area("law", json!({"body": "Wave"}));
+        assert!((law - body).abs() < 1e-4, "high={high} law={law} body={body}");
+    }
+}
+
+#[test]
+fn surface_extend_law_cuts_back_to_all_five_spline_crests() {
+    let points: Vec<_> = (-1..=11).map(|i| [4 * i, if i % 2 == 0 { 21 } else { 60 }]).collect();
+    let mut s = extend_to_wave(json!(points), "law", json!({"body": "Wave", "point": [0, 21, 0]}));
+    let r = run(&mut s, "inspect.measure", json!({"bodies": ["Sheet"]}));
+    let area = r["bodies"][0]["area_mm2"].as_f64().unwrap();
+    // For unit spans and height, the natural cubic has M0 = M12 = 0 and
+    // M(i-1) + 4 Mi + M(i+1) = ±12, starting positive at the first trough.
+    // Summing 1/2 - (Mi + M(i+1))/24 over the ten inner spans gives 13719/2702.
+    let want = 40.0 * 21.0 + 4.0 * 39.0 * (13719.0 / 2702.0);
+    assert!((area - want).abs() < 1e-4, "area={area} expected={want}");
+}
+
+/// The loft bends in both directions. Lengthening its curvature extension changes
+/// the strip itself, so a complete cut can have less area than a partial one.
+#[test]
+fn surface_extend_curvature_reaches_a_single_crest_on_a_loft() {
+    let mut s = crate::session();
+    let z = |x: f64, y: f64| 2.0 * ((x * 0.13).det_sin() + (y * 0.21 + TAU / 4.0).det_sin());
+    let mut sections = Vec::new();
+    for j in 0..5 {
+        let y = 5.0 * f64::from(j);
+        let points: Vec<_> = (0..5)
+            .map(|i| {
+                let x = 10.0 * f64::from(i);
+                [x, -z(x, y)]
+            })
+            .collect();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": y, "name": format!("S{j}")}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+        sections.push(json!({"sketch": format!("S{j}"), "curves": ["s1"]}));
+    }
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet"}));
+    let points: Vec<_> = (-2..=9).map(|i| [7.0 * f64::from(i), if i == 3 { 23.54 } else { 21.5 }]).collect();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": -60, "name": "W"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["s1"], "distance": 120, "body_name": "Wave"}));
+    run(
+        &mut s,
+        "surface.extend",
+        json!({
+            "body": "Sheet", "edges": [[20, 20, z(20.0, 20.0)]], "mode": "curvature", "up_to": {"body": "Wave", "point": [0, 21.5, 0]}
+        }),
+    );
+    let r = run(&mut s, "inspect.measure", json!({"bodies": ["Sheet"]}));
+    let b = &r["bodies"][0];
+    assert!(close(&b["bbox"]["max"][1], 23.54, 1e-5), "{b}");
+    // Reference area from the complete cut on ab8797ba40, rounded to 0.001 mm².
+    assert!(close(&b["area_mm2"], 932.186, 0.0005), "{b}");
+}
+
+/// When a target face is narrower than a doubly curved loft's edge, the curvature
+/// cut follows the face's surface past its borders.
+#[test]
+fn surface_extend_curvature_reaches_a_narrow_leaning_wall_on_a_loft() {
+    let mut s = crate::session();
+    let z = |x: f64, y: f64| 2.0 * ((x * 0.13).det_sin() + (y * 0.21 + TAU / 4.0).det_sin());
+    let mut sections = Vec::new();
+    for j in 0..5 {
+        let y = 5.0 * f64::from(j);
+        let points: Vec<_> = (0..5)
+            .map(|i| {
+                let x = 10.0 * f64::from(i);
+                [x, -z(x, y)]
+            })
+            .collect();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": y, "name": format!("S{j}")}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+        sections.push(json!({"sketch": format!("S{j}"), "curves": ["s1"]}));
+    }
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet"}));
+    let edge = [20.0, 0.0, z(20.0, 0.0)];
+    let o = [edge[0], edge[1] - 5.0, edge[2]];
+    let len = (1.0f64 + 0.2 * 0.2).sqrt();
+    let v = [0.0, -0.2 / len, 1.0 / len];
+    let from = [o[0] - 6.0 * v[0], o[1] - 6.0 * v[1], o[2] - 6.0 * v[2]];
+    let y_dir = [0.0, 1.0 / len, 0.2 / len];
+    run(&mut s, "sketch.create", json!({"plane": {"origin": from, "x_dir": [1.0, 0.0, 0.0], "y_dir": y_dir}, "name": "W"}));
+    run(&mut s, "sketch.line", json!({"points": [[-2.0, 0.0], [2.0, 0.0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["l1"], "distance": 12.0, "body_name": "Wall"}));
+    run(
+        &mut s,
+        "surface.extend",
+        json!({
+            "body": "Sheet", "edges": [edge], "mode": "curvature", "up_to": {"body": "Wall", "point": o}
+        }),
+    );
+    let r = run(&mut s, "inspect.measure", json!({"bodies": ["Sheet"]}));
+    // Reference area from the complete cut on ab8797ba40, rounded to 0.001 mm².
+    assert!(close(&r["bodies"][0]["area_mm2"], 1_036.008, 0.0005), "{r}");
+}
+
+#[test]
+fn surface_extend_keeps_a_smooth_wave_as_one_edge() {
+    let points: Vec<_> = (0..=40).map(|i| [f64::from(i), 23.0 + 2.0 * (f64::from(i) * 0.4).det_sin()]).collect();
+    for mode in ["natural", "tangent", "curvature", "law"] {
+        let s = extend_to_wave(json!(points), mode, json!({"body": "Wave", "point": [0, 23, 0]}));
+        // Law sews on a separate strip, retaining the original four edges plus three new ones.
+        let edges = s.model.state().body("Sheet").unwrap().body.edge_count();
+        assert_eq!(edges, if mode == "law" { 7 } else { 4 }, "{mode}");
+    }
+}
+
+/// A point is farthest from a whole body where the body's exact edges and faces are, not the
+/// vertices of its display mesh (#34560): the reply's `max`. The point (20, 10, 20) is 30 from the
+/// centre of a ball of radius 10, so 40 from its far side; the mesh put it at 39.991. From the
+/// other bodies, by hand: a post's far rim, a cone's, a ring's far side (from its core circle, and
+/// the tube's radius), a block's corner. A construction point, a vertex and a point cloud's point
+/// read the same, from either end.
+#[test]
+fn a_point_measures_to_the_exact_farthest_point_of_a_whole_body() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-measure-farthest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let scan = dir.join("scan.xyz");
+    std::fs::write(&scan, "20 10 20\n21 10 20\n").unwrap();
+    let mut s = crate::session();
+    run(&mut s, "pointcloud.insert", json!({"path": scan.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let new = |mut p: Value, name: &str| {
+        p["operation"] = json!("new");
+        p["body_name"] = json!(name);
+        p
+    };
+    run(&mut s, "solid.sphere", new(json!({"radius": 10, "center": [0, 0, 0]}), "Ball"));
+    run(&mut s, "solid.cylinder", new(json!({"radius": 10, "height": 40, "base": [50, 50, 0]}), "Post"));
+    run(&mut s, "solid.cone", new(json!({"radius": 10, "top_radius": 4, "height": 12, "base": [50, 50, 100]}), "Cone"));
+    run(&mut s, "solid.torus", new(json!({"major": 20, "minor": 5, "center": [-10, -30, 5]}), "Ring"));
+    run(&mut s, "solid.box", new(json!({"corner": [100, 0, 0], "length": 10, "width": 20, "height": 30}), "Slab"));
+    run(&mut s, "solid.box", new(json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1}), "Block"));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 20, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 10, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "PZ"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "Q"}));
+    let q = Vec3::new(20.0, 10.0, 20.0);
+    let cloud = s.doc.point_clouds.first().unwrap().id;
+    let points = [
+        json!({"type": "construction_point", "name": "Q"}),
+        json!({"type": "vertex", "body": "Block", "point": [20, 10, 20]}),
+        json!({"type": "point_cloud_point", "cloud": cloud, "index": 0, "point": [20, 10, 20]}),
+    ];
+    // Across the ring's axis the point is 30 and 40 over, 50, and 15 up: its core circle's far
+    // side is 70 across.
+    let far = [
+        ("Ball", 40.0),
+        ("Post", (60.0_f64 * 60.0 + 20.0 * 20.0).sqrt()),
+        ("Cone", (60.0_f64 * 60.0 + 80.0 * 80.0).sqrt().max((54.0_f64 * 54.0 + 92.0 * 92.0).sqrt())),
+        ("Ring", (70.0_f64 * 70.0 + 15.0 * 15.0).sqrt() + 5.0),
+        ("Slab", (90.0_f64 * 90.0 + 10.0 * 10.0 + 20.0 * 20.0).sqrt()),
+    ];
+    for (body, want) in far {
+        for point in &points {
+            let body = json!({"type": "body", "name": body});
+            for (items, at) in [(vec![point.clone(), body.clone()], "max_from"), (vec![body.clone(), point.clone()], "max_to")] {
+                let r = measure(&mut s, items);
+                assert!(close(&r["max"], want, 1e-9), "{want}: {r}");
+                let end = |key: &str| serde_json::from_value::<Vec3>(r[key].clone()).unwrap();
+                assert!(end(at).dist(q) < 1e-9, "{r}");
+                assert!((end("max_from").dist(end("max_to")) - want).abs() < 1e-9, "{r}");
+            }
+        }
+    }
+    // The far side of the ball is a third of the way out behind its centre.
+    let r = measure(&mut s, vec![points[0].clone(), json!({"type": "body", "name": "Ball"})]);
+    assert!(serde_json::from_value::<Vec3>(r["max_to"].clone()).unwrap().dist(q * (-1.0 / 3.0)) < 1e-6, "{r}");
 }

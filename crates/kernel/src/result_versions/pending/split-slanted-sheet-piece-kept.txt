@@ -1,0 +1,1 @@
+split: a piece of a bent sheet split at a slant keeps the shape the split gave it, where its sheet squares the end off (#38785)

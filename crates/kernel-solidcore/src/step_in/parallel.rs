@@ -12,6 +12,9 @@ pub(super) struct Job {
     /// Where the body goes (its instance's placement in the assembly).
     pub placement: M4,
     pub check_mesh: bool,
+    /// The import's one solid, with cores to spare: its read may share its own work out
+    /// ([`smlib_part`]). Off where solids are shared out between the workers already.
+    pub alone: bool,
 }
 
 /// What a job places: a solid item to read from the file (and orient), or a part an earlier
@@ -380,7 +383,7 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
                 (Arc::new(part), Some(read))
             } else {
                 let read = || {
-                    smlib_part_mode(ex, *item, *units, closed_surface_models).or_else(|refused| {
+                    smlib_part_mode(ex, *item, *units, closed_surface_models, job.alone).or_else(|refused| {
                         if solidcore_ops::cancel::is_cancelled() {
                             return Err(refused);
                         }
@@ -449,7 +452,7 @@ pub(super) enum Healed {
 /// faces) replaced. Otherwise [`Healed`] says why not. `own` is SMLib's check of `part.body`
 /// when the import already ran it ([`crate::tolerance_heal::heal_given_check`]; `None`: the heal
 /// runs it when it needs it).
-pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) -> Healed {
+pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>, ahead: Option<crate::tolerance_heal::OpsHeal>) -> Healed {
     let mut current_body = part.body.clone();
     let mut current_origin = part.face_origin.clone();
     let mut current_source: Vec<usize> = (0..part.face_origin.len()).collect();
@@ -457,7 +460,8 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
     let mut latest_check: Option<crate::CheckFailure> = own.cloned();
     let mut any_kept = false;
 
-    match crate::tolerance_heal::heal_given_check(&current_body, own) {
+    let mut cusps = None;
+    match crate::tolerance_heal::heal_given_check_ahead(&current_body, own, ahead, &mut cusps) {
         Ok(Some((body, heal))) => {
             let Some(origin) = heal.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
                 return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
@@ -477,7 +481,7 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
     }
 
     if !any_kept || latest_check.is_some() {
-        match crate::tolerance_heal::heal_curve_cusps_given_check(&current_body, latest_check.as_ref()) {
+        match crate::tolerance_heal::heal_curve_cusps_given_check_ahead(&current_body, latest_check.as_ref(), cusps.take()) {
             Ok(Some((body, cusp))) => {
                 let Some(origin) = cusp.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
                     return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
@@ -584,12 +588,47 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     Ok(moved)
 }
 
+/// The read's second read run on a kernel thread of its own, under the import's stop
+/// ([`crate::par::join_beside`]).
+struct OnKernelThread;
+
+impl solidcore_step::topology::Beside for OnKernelThread {
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+        crate::par::join_beside(here, there);
+    }
+
+    /// One after another where the stop counts its polls (polls on several threads would count
+    /// in another order), else on kernel threads ([`crate::par::map_on_threads`]).
+    fn each(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
+        if solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls()) {
+            (0..count).for_each(work);
+            return;
+        }
+        let items: Vec<usize> = (0..count).collect();
+        crate::par::map_on_threads(&items, READ_THREADS, |&i| work(i));
+    }
+}
+
+/// Whether a solid's read shares its own work out ([`OnKernelThread`]): the import's one solid
+/// ([`Job::alone`]), with workers to spare, under a stop that does not count its polls.
+pub(super) fn reads_beside(alone: bool) -> bool {
+    alone && workers() >= 2 && !solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls())
+}
+
+/// The most threads a read makes its faces' trims on ([`OnKernelThread::each`]).
+const READ_THREADS: usize = 8;
+
 /// A solid item read with the STEP reader into its schema 4 record, then into SMLib as given,
 /// and brought back as a body: the part SMLib made of the file. A solid the reader or SMLib
 /// refuses fails with the reason ([`surface_part`] then imports what it can of it).
+///
+/// `alone`: the import's one solid, with cores to spare ([`Job::alone`]): its second read and its
+/// faces' trims are then worked out together on kernel threads ([`OnKernelThread`]); else, and
+/// where the stop counts its polls, one after another as before, so nothing is worked out ahead
+/// that no core is free for.
 #[cfg(test)]
-pub(super) fn smlib_part(ex: &Exchange, item: u64, units: Units) -> std::result::Result<(Part, Vec<Note>), Failure> {
-    smlib_part_mode(ex, item, units, true)
+pub(super) fn smlib_part(ex: &Exchange, item: u64, units: Units, alone: bool) -> std::result::Result<(Part, Vec<Note>), Failure> {
+    smlib_part_mode(ex, item, units, true, alone)
 }
 
 /// [`smlib_part`] choosing whether closed-shell `SHELL_BASED_SURFACE_MODEL` entities stay closed
@@ -600,10 +639,15 @@ pub(super) fn smlib_part_mode(
     item: u64,
     units: Units,
     closed_surface_models: bool,
+    alone: bool,
 ) -> std::result::Result<(Part, Vec<Note>), Failure> {
     let _span = solidcraft_profile::span("import", "step.read_solid").arg("item", format_args!("#{item}"));
-    let mut solid = solidcore_step::topology::read_solid_with(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims)
-        .map_err(|msg| Failure { read: true, msg })?;
+    let mut solid = if !reads_beside(alone) {
+        solidcore_step::topology::read_solid_with(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims)
+    } else {
+        solidcore_step::topology::read_solid_with_beside(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims, &OnKernelThread)
+    }
+    .map_err(|msg| Failure { read: true, msg })?;
     drop(_span);
     if !closed_surface_models
         && solid.sheet
@@ -706,8 +750,9 @@ fn renumbered() -> Failure {
 /// The body SMLib makes of `record` as given, and the record's face each of its faces is.
 fn smlib_body(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
-    let (brep, smlib_order) = crate::native::smlib_record_ordered_with(record, enclosing_first).map_err(failed)?;
+    let brep = crate::native::import_record(record, enclosing_first).map_err(failed)?;
     let (mut canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    let smlib_order = crate::native::exported_numbering(record, &canonical, &body_order);
     // The kernel may answer with a tolerance past the most a record may carry, which would refuse the
     // whole part for one loose vertex.
     let raised = canonical.vertices.iter_mut().map(|v| &mut v.tolerance).chain(canonical.edges.iter_mut().map(|e| &mut e.tolerance));
@@ -857,6 +902,7 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
             && let Ok(part) = stitched_part(&pieces, faces.len(), &refused.msg)
             && part.closed
         {
+            notes.extend(carried_on(&faces, &part.face_origin));
             return Ok((part, notes));
         }
         if (left_out.is_empty() && !open_shell) || left_out.len() >= faces.len() || rounds >= MAX_LEFT_OUT_ROUNDS {
@@ -904,7 +950,15 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         log::debug!(target: "step", "item #{item}: its faces not stitched ({e})");
         refused
     })?;
+    notes.extend(carried_on(&faces, &part.face_origin));
     Ok((part, notes))
+}
+
+/// The note for the splines carried on in the faces `returned`, of those read one by one, an edge
+/// two faces share counted once.
+fn carried_on(faces: &[solidcore_step::topology::FaceRead], returned: &[u64]) -> Option<Note> {
+    let carried: Vec<(u64, f64)> = faces.iter().filter(|f| returned.contains(&f.face)).flat_map(|f| f.carried.iter().copied()).collect();
+    solidcore_step::topology::carried_note(&carried).map(Note::Repaired)
 }
 
 /// A refusal of SMLib's that names a face of the record it was given by its index there
@@ -939,7 +993,7 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
     }
     let tol = 10.0 * pieces.iter().map(|(_, b)| b.tolerance()).fold(0.0, f64::max);
     let bodies: Vec<&Body> = pieces.iter().map(|(_, b)| b).collect();
-    let body = crate::surfaces::stitch(&bodies, tol)?;
+    let body = crate::surfaces::stitch_imported(&bodies, tol)?;
     // Each stitched face is the one face of the piece it was sewn from.
     let history = body.history().ok_or_else(|| KernelError::Failed("the stitch kept no history".into()))?;
     let face_origin = history
@@ -1051,7 +1105,7 @@ impl Queue {
         } else {
             Source::LegacyItem { item: p.item, units: p.units }
         };
-        let job = Job { source, placement, check_mesh: true };
+        let job = Job { source, placement, check_mesh: true, alone: false };
         let (send, receive) = std::sync::mpsc::channel();
         self.pending.insert(p.item, receive);
         batch.push(QueuedJob { weight, order: plan_idx, item: p.item, job, reply: send });

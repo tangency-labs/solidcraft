@@ -993,6 +993,41 @@ fn components_copied_in_another_design_paste_as_independent_copies() {
     assert_eq!(app.session.doc.components.len(), 1, "the original stays as it was");
 }
 
+/// Paste New leaves behind a joint to a part that was not copied: the status line says so (the
+/// command's reply did, and the window dropped it).
+#[test]
+fn paste_new_says_which_joint_was_not_copied() {
+    let mut app = plain_app();
+    let a = app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    app.run("solid.box", json!({"length":2,"width":2,"height":2,"body_name":"Cube"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let b = app.run("component.create", json!({"name":"Base"})).unwrap()["occurrence"].as_u64().unwrap();
+    app.run("solid.box", json!({"length":2,"width":2,"height":2,"corner":[0,0,5],"body_name":"Plate"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    app.run("joint.as_built", json!({"type":"rigid","a":b,"b":a,"name":"Bolted"})).unwrap();
+    select(&mut app, json!({"type": "occurrence", "path": [a]}));
+    assert!(super::copy(&mut app));
+    assert!(super::paste_as(&mut app, None, true));
+    assert_eq!(app.session.doc.assembly.joints.len(), 1, "the joint is not copied");
+    let status = app.status.as_ref().expect("a status").0.clone();
+    assert!(status.starts_with("Pasted a new copy of Part"), "{status}");
+    assert!(status.contains("Skipped joint `Bolted`"), "{status}");
+}
+
+/// Paste of copied features leaves a body transfer out: that is said too.
+#[test]
+fn paste_of_features_says_a_body_transfer_was_not_pasted() {
+    let mut app = plain_app();
+    app.run("solid.box", json!({"length":2,"width":2,"height":2,"name":"Base","body_name":"Cube"})).unwrap();
+    app.run("component.create", json!({"name":"Part", "activate": false})).unwrap();
+    app.run("component.move_bodies", json!({"bodies":["Cube"], "component":"Part"})).unwrap();
+    let transfer = app.session.doc.features.last().unwrap().name.clone();
+    app.run("timeline.copy", json!({"features": ["Base", transfer]})).unwrap();
+    app.run("timeline.paste", json!({"translate": [20, 0, 0]})).unwrap();
+    let status = app.status.as_ref().expect("a status").0.clone();
+    assert_eq!(status, format!("{transfer} is a body transfer and was not pasted"));
+}
+
 /// The status of a copied component names its paste keys the way the platform names them:
 /// Cmd on a Mac, Ctrl elsewhere (the shared chord label, not a literal Ctrl).
 #[test]
@@ -1460,4 +1495,22 @@ fn clipboard_shortcut_between_two_escapes_does_not_finish_sketch() {
     h.app.run("select.clear", json!({})).unwrap();
     press(&mut h, 16.1, esc);
     assert!(h.app.session.active_sketch.is_none(), "two consecutive Escapes after Ctrl+V must finish the sketch");
+}
+
+/// #37194: Copy with a face selected copies nothing, and its message names the tool that copies a
+/// face, which the Edit menu reaches too. With nothing selected it still asks for something to
+/// copy, and the menu's Copy stays grey.
+#[test]
+fn copying_a_face_points_to_offset_surface() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    for (items, offered, message) in [
+        (json!([{"type": "face", "body": "Block", "point": [20, 15, 20]}]), true, tr!("clipboard.copy_face").to_string()),
+        (json!([]), false, tr!("clipboard.select_to_copy").to_string()),
+    ] {
+        h.app.run("select.set", json!({ "items": items })).unwrap();
+        assert_eq!(super::edit_menu(&h.app, &h.ctx).copy, offered, "{items}: the Edit menu");
+        assert!(!super::copy(&mut h.app), "{items}: nothing is copied");
+        assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains(&message)), "{items}: {:?}", h.app.status);
+    }
 }
