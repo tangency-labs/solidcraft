@@ -18,6 +18,10 @@
 //! wall, and that is either a moved face, which has the body behind it and not before it, or a
 //! face near the space swept, which there is none of. Anything else is left as it is, for the
 //! caller to move in another way.
+//!
+//! What is near is read off the faces' boxes. Those along x, y and z hold much that a part standing
+//! askew has no face in, so where they overlap the boxes along the move decide
+//! ([`clear_in_its_own_frame`]): how the part is turned does not matter.
 
 use super::{
     face_across, face_edges, holes, identify_along, rises_from, IdentifyFilletOptions, OP,
@@ -39,6 +43,7 @@ use crate::surface::side::BoxSide;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::{brep_ref, replace_surface, OldSurface};
 use crate::topology::brep::p3::with_kernel_callbacks;
+use crate::topology::brep::p5::transform;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 use std::collections::BTreeSet;
 
@@ -81,7 +86,10 @@ pub fn slide_out_with_fillets(
         return Ok(false);
     }
     let moving = with_inside_fillets(k, b, picked, tol)?;
-    if moving.len() < 2 || !clear(k, b, &moving, along, reach, tol)? {
+    if moving.len() < 2
+        || !(clear(k, b, &moving, along, reach, tol)?
+            || clear_in_its_own_frame(k, b, &moving, along, reach, tol)?)
+    {
         return Ok(false);
     }
     let Some(slide) = planned(k, b, &moving, along, reach, tol)? else {
@@ -172,6 +180,49 @@ fn clear(
         }
     }
     Ok(true)
+}
+
+/// [`clear`] asked of a copy of `b` turned so that the move goes along z and the longest straight
+/// edge of the flat, the first of `moving`, along x, any way round where it has none
+/// (solidcraft#42096). On a part standing askew the boxes along x, y and z of a flat and of a
+/// slot's floor 1 mm under it overlap; these do not.
+/// `false` where all that already lies along the axes: the answer would be the one [`clear`] gave.
+fn clear_in_its_own_frame(
+    k: &mut Kernel,
+    b: &Brep,
+    moving: &[FaceId],
+    along: Vec3,
+    reach: f64,
+    tol: f64,
+) -> Result<bool> {
+    let Some(&flat) = moving.first() else {
+        return Ok(false);
+    };
+    let mut side = Vec3::ZERO;
+    for e in face_edges(b, flat)? {
+        let (Some(curve), (Some(start), Some(end))) =
+            (edge::curve(b, e)?, edge::start_end_vertices(b, e)?)
+        else {
+            continue;
+        };
+        let span = vertex::point(b, end)? - vertex::point(b, start)?;
+        if span.length() > side.length() && curve.is_linear(k, tol, false)?.linear {
+            side = span;
+        }
+    }
+    let on_an_axis = |v: Vec3| v.x.abs().max(v.y.abs()).max(v.z.abs()) >= 1.0;
+    let own = if side.length() > tol {
+        let x = along.normal_in_plane(side).unitize()?;
+        Axis2Placement::new(Vec3::ZERO, x, along.cross(x))
+    } else {
+        Axis2Placement::from_plane(along, 0.0)
+    };
+    if on_an_axis(along) && on_an_axis(own.x_axis()) {
+        return Ok(false);
+    }
+    let mut turned = b.clone_for_trial()?;
+    transform(k, &mut turned, &own.invert(), None, false)?;
+    clear(k, &turned, moving, Vec3::Z, reach, tol)
 }
 
 /// The new geometry of the faces `moving` moved `reach` along the unit vector `along`, and of the
