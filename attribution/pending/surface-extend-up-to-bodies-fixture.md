@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/surface-extend-up-to-bodies-0.75.0.sc` | SolidCraft | made for the test, not from anyone's model: flat and cylindrical sheets extended up to blocks and a plane, one stitched to a square, saved with SolidCraft 0.75.0 | MIT OR Apache-2.0 |
