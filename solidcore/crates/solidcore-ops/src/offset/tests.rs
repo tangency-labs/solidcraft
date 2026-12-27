@@ -8596,6 +8596,17 @@ fn moved_right_or_refused(what: &str, b: &Body, at: [f64; 3], by: f64, want: f64
     built
 }
 
+/// A cone `radius` wide at `top` and `deep` down to its point, as a drill leaves it. [`crate::make_cone`]
+/// makes one with its point up: half a turn about x.
+fn point_down(top: [f64; 3], radius: f64, deep: f64) -> Body {
+    let cone = crate::make_cone([0.0; 3], radius, 0.0, deep).unwrap();
+    let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], PI).unwrap();
+    cone.transform(&turn).unwrap();
+    cone.transform(&crate::affine::translation(top).unwrap())
+        .unwrap();
+    cone
+}
+
 /// solidcraft#39584, review: holes in the top that end on the way of the move, beside the rod. Past its
 /// floor such a hole is gone, or the move is refused. The prism with the hole's outline went on down
 /// past the floor and left a plug standing on the new top, 2047.641 of 2022.508 for a round hole 3 deep.
@@ -8628,7 +8639,7 @@ fn a_top_moved_in_past_a_rod_and_the_end_of_a_hole_leaves_no_plug() {
             .unwrap();
         cut(round(2.0, 2.0, 12.0), wedge)
     };
-    let point = crate::make_cone([10.0, 12.0, 6.8], 0.0, 2.0, 1.2).unwrap();
+    let point = point_down([10.0, 12.0, 8.0], 2.0, 1.2);
     let square = |from: f64, high: f64| make_box([8.0, 10.0, from], [4.0, 4.0, high]).unwrap();
     let cases = [
         ("3 deep", vec![round(2.0, 7.0, 5.0)], block),
@@ -8724,7 +8735,7 @@ fn a_top_moved_in_past_a_rod_beside_a_conical_hole_is_right_or_refused() {
     let block = 2000.0 + 20.0 * disc_segment(3.0, 2.5);
     // 3 wide in radius at the top, 1 at the bottom; blind, its point 4 deep
     let through_cone = crate::make_cone([10.0, 12.0, 0.0], 1.0, 3.0, 10.0).unwrap();
-    let blind = crate::make_cone([10.0, 12.0, 6.0], 0.0, 2.0, 4.0).unwrap();
+    let blind = point_down([10.0, 12.0, 10.0], 2.0, 4.0);
     let left = PI * 5.0 * (1.0 + 2.0 + 4.0) / 3.0;
     for (what, tool, want) in [
         ("through", through_cone, block - left),
