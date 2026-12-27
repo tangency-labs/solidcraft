@@ -109,6 +109,8 @@ impl Locks {
 /// An Open waiting for the answer to "open elsewhere".
 pub struct LockPrompt {
     request: Request,
+    /// The design it opens: the request's file, or the one that drawing file draws.
+    design: String,
     lock: Lock,
 }
 
@@ -179,22 +181,28 @@ pub fn close(app: &mut SolveApp) {
     }
 }
 
-/// Before an interactive Open of a design: when another SolidCraft has it open, hold the request
-/// and ask (`None`); otherwise hand it back to be opened. Insert Design only reads the file, and a
-/// read-only open (`solidcraft --read-only`) never writes it, so neither asks.
+/// Before an interactive Open of a design, or of a drawing file, which opens the design it draws:
+/// when another SolidCraft has that design open, hold the request and ask (`None`); otherwise hand
+/// it back to be opened. Insert Design only reads the file, and a read-only open
+/// (`solidcraft --read-only`) never writes it, so neither asks.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn check_open(app: &mut SolveApp, request: Request) -> Option<Request> {
     if app.locks.is_none()
         || request.reply.is_some()
         || request.kind == crate::file_load::Kind::InsertDesign
         || request.options.get("read_only").and_then(serde_json::Value::as_bool) == Some(true)
-        || !solidcraft_engine::io::is_design_path(&request.path)
     {
         return Some(request);
     }
-    match design_lock::held_elsewhere(std::path::Path::new(&request.path), design_lock::now_secs()) {
+    let design = if solidcraft_engine::io::is_drawing_path(&request.path) {
+        solidcraft_engine::cmd::drawing_file::design_of(&request.path)
+    } else {
+        Some(request.path.clone()).filter(|path| solidcraft_engine::io::is_design_path(path))
+    };
+    let Some(design) = design else { return Some(request) };
+    match design_lock::held_elsewhere(std::path::Path::new(&design), design_lock::now_secs()) {
         Some(lock) => {
-            app.lock_prompts.push(LockPrompt { request, lock });
+            app.lock_prompts.push(LockPrompt { request, design, lock });
             None
         }
         None => Some(request),
@@ -215,7 +223,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 
 fn show_lock_prompt(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(prompt) = app.lock_prompts.first() else { return };
-    let name = file_name(&prompt.request.path);
+    let name = file_name(&prompt.design);
     let lock = &prompt.lock;
     let who = if lock.user.is_empty() { lock.host.clone() } else { format!("{} ({})", lock.host, lock.user) };
     let title = tr!("document.open_elsewhere", name = &name);
@@ -287,7 +295,11 @@ fn show_disk_prompt(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.disk_prompt {
         return;
     }
-    let name = app.session.path.as_deref().map(file_name).unwrap_or_default();
+    let name = if app.disk_prompt_files.is_empty() {
+        app.session.path.as_deref().map(file_name).unwrap_or_default()
+    } else {
+        app.disk_prompt_files.iter().map(|file| file_name(file)).collect::<Vec<_>>().join(", ")
+    };
     let title = tr!("document.changed_on_disk", name = &name);
     let detail = tr!("document.changed_on_disk_detail", name = &name);
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_changed_on_disk"), "status_warning", &title)
@@ -313,12 +325,19 @@ fn show_disk_prompt(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// Ask before a Save replaces `files`, which another program or computer changed.
+pub(crate) fn ask_disk(app: &mut SolveApp, files: Vec<String>) {
+    app.disk_prompt = true;
+    app.disk_prompt_files = files;
+}
+
 /// Act on the "changed on disk" answer. A Save answering "save changes?" on close or quit goes on
 /// from here as it would have from the Save.
 pub fn answer_disk(app: &mut SolveApp, answer: DiskAnswer) {
     if !std::mem::take(&mut app.disk_prompt) {
         return;
     }
+    app.disk_prompt_files.clear();
     match answer {
         DiskAnswer::SaveCopy => crate::toolbar::save_copy(app),
         DiskAnswer::Overwrite => {

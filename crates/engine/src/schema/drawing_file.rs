@@ -41,6 +41,10 @@ pub struct SaveFileParams {
     /// The drawing, by id or name (`drawing.list`). Default: the drawing open.
     #[serde(default)]
     pub drawing: Option<String>,
+    /// Replace the file the drawing is kept in already even though another program or computer
+    /// changed it since it was opened or saved; without it that is refused.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
 }
 
 /// What `drawing.save_file` returns.

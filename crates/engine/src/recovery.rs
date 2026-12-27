@@ -99,14 +99,17 @@ pub struct Entry {
     pub features: usize,
 }
 
-/// How the design may be saved over its file, kept beside the entry in `<id>.json`: the file as
-/// the app last read or wrote it, and whether it opened it read-only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// How the design may be saved over its file, kept beside the entry in `<id>.json`: the file and
+/// its drawing files as the app last read or wrote them, and whether it opened it read-only.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Saving {
     #[serde(default)]
     pub(crate) disk: Option<FileStamp>,
     #[serde(default)]
     pub(crate) read_only: bool,
+    /// [`Session::drawing_disks`].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) drawings: std::collections::BTreeMap<u64, FileStamp>,
 }
 
 /// `<id>.json` as written.
@@ -609,7 +612,7 @@ impl SavedSource {
 
 impl Saving {
     fn of(s: &Session) -> Saving {
-        Saving { disk: s.disk, read_only: s.read_only }
+        Saving { disk: s.disk, read_only: s.read_only, drawings: s.drawing_disks.clone() }
     }
 }
 
