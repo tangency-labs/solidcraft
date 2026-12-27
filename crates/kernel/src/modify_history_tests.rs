@@ -2287,6 +2287,24 @@ mod scx_offset_ops {
         assert!(said.contains("not supported yet: offset faces: the outline of a face would cross itself"), "{said}");
     }
 
+    /// A round that can't follow an offset is refused in plain words with the number of the face they mean
+    /// (scx PF9234, behaviour decision 206): the round another one stops square at, or the round itself.
+    #[test]
+    fn an_offset_that_a_round_cannot_follow_names_its_face() {
+        use scx_offset::BlendWhy as W;
+        let b = box_solid(Vec3::ZERO, Vec3::new(20.0, 30.0, 40.0)).unwrap();
+        let (face, at) = (b.face_id(1).unwrap(), b.face_id(4).unwrap());
+        for (why, words) in [
+            (W::StopsAt { at }, "a round stops square at face 5, a round of another radius"),
+            (W::Chain, "face 2 meets other rounds in a way that can't be made again"),
+            (W::WhichEdge, "face 2 meets other rounds in one point"),
+        ] {
+            let e = scx_offset::OffsetError::Unsupported(scx_offset::OffsetUnsupported::Blend { face, why });
+            let said = crate::offset_backend::refused_on(Some(&b), "shell", Some(2.0), e).to_string();
+            assert!(said.contains("not supported yet: shell: ") && said.contains(words), "{said}");
+        }
+    }
+
     /// An offset scx makes by moving the faces is refused in the move's own words, not only as "the
     /// faces could not be put on their offsets".
     #[test]

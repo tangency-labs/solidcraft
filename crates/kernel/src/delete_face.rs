@@ -511,6 +511,17 @@ fn refused(body: &Body, e: LocalError) -> KernelError {
         LocalError::Refused(LocalRefusal::Delete(DeleteRefusal::LaterRoundCorner { face, by })) => corner_patch_refusal(body, by, face),
         LocalError::Refused(why) => fail(format!("{why:?}")),
         LocalError::Stopped => KernelError::Failed("Delete Face: cancelled".into()),
+        // scx PF9761: a chamfer across a round's end takes its flat end with it only where both faces
+        // beside the flat cover it.
+        LocalError::Unsupported(scx_local::LocalCause::Delete(scx_local::DeleteUnsupported::BevelEndStays { face, by })) => {
+            let named =
+                |f: FaceId| body.face_index(f).map_or_else(|| "a face".to_owned(), |f| format!("face {}", solidcraft_values::numbering::shown(f)));
+            fail(format!(
+                "{} is the flat end of the chamfer {}, and the faces beside it don't reach over it once the chamfer is gone. Pick the flat too, or take the chamfer off in the timeline",
+                named(face),
+                named(by)
+            ))
+        }
         LocalError::Unsupported(why) => KernelError::Failed(format!("Delete Face: not supported yet: {why:?}")),
         e => KernelError::Failed(format!("Delete Face: {e}")),
     }

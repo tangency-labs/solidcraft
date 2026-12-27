@@ -25,7 +25,7 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: OffsetError) -> KernelErro
 /// [`refused`] for an operation on `b`: a face scx names is said by its number in `b`'s face
 /// order, counted from 1 (behaviour decision 98); without `b`, or where `b` has no such face, it
 /// is "a face".
-fn refused_on(b: Option<&Body>, op: &str, wall: Option<f64>, e: OffsetError) -> KernelError {
+pub(crate) fn refused_on(b: Option<&Body>, op: &str, wall: Option<f64>, e: OffsetError) -> KernelError {
     let mm = crate::blend::trimmed_mm;
     match e {
         // The walls just meet: thinner they stay apart, thicker they cross and merge.
@@ -129,8 +129,41 @@ fn refused_on(b: Option<&Body>, op: &str, wall: Option<f64>, e: OffsetError) -> 
             let (said, at) = topology_words(b, cause);
             KernelError::Failed(format!("not supported yet: {op}: {said}")).at(at)
         }
+        // A round that stops square at another (scx PF9234), and rounds that meet in one point: which
+        // face it is, in plain words.
+        OffsetError::Unsupported(why @ OffsetUnsupported::Blend { face, .. }) => {
+            let (said, face) = blend_words(b, face, &why);
+            let site = crate::failure::location::Site { face: b.and_then(|b| b.face_index(face)), body: b.cloned(), ..Default::default() };
+            KernelError::Failed(format!("not supported yet: {op}: {said}")).at(site)
+        }
         OffsetError::Unsupported(why) => KernelError::Failed(format!("not supported yet: {op}: {why}")),
         e => KernelError::Failed(format!("{op}: {e}")),
+    }
+}
+
+/// Why the blend `face` can't follow the offset, in the user's words, with the face they name.
+fn blend_words(b: Option<&Body>, face: FaceId, why: &OffsetUnsupported) -> (String, FaceId) {
+    use scx_offset::BlendWhy;
+    match why {
+        OffsetUnsupported::Blend { why: BlendWhy::StopsAt { at }, .. } => (
+            format!(
+                "a round stops square at {}, a round of another radius, and the wall that grows from both is not built: give the two one radius, or offset before rounding",
+                face_named(b, *at)
+            ),
+            *at,
+        ),
+        OffsetUnsupported::Blend { why: BlendWhy::Chain, .. } => (
+            format!("{} meets other rounds in a way that can't be made again after the edit: edit the part before rounding it", face_named(b, face)),
+            face,
+        ),
+        OffsetUnsupported::Blend { why: BlendWhy::WhichEdge, .. } => (
+            format!(
+                "{} meets other rounds in one point, and which of them each new edge there belongs to can't be told: edit the part before rounding it",
+                face_named(b, face)
+            ),
+            face,
+        ),
+        why => (why.to_string(), face),
     }
 }
 
