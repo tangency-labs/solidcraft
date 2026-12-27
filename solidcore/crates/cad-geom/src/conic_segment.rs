@@ -1,0 +1,278 @@
+//! The area moments of a conic segment: the region between a conic arc (a rational quadratic
+//! Bézier with end weights 1) and its chord, exact to rounding, whatever the weight.
+//!
+//! A section's area moments are boundary integrals (Green's theorem), and a quadrature rule
+//! with even steps of the parameter does not converge on a conic of large weight: the arc
+//! leaves its ends in a stretch of the parameter about `1 / w` long and spends the rest at its
+//! middle control point. Nothing here samples the arc. Three facts of the geometry give the
+//! moments instead.
+//!
+//! - **Halving.** Split at its parameter's middle, a conic of weight `w` gives two conics of
+//!   weight `sqrt((1 + w) / 2)`, and the triangle between their chords and the whole chord
+//!   (G. Farin, *Curves and Surfaces for CAGD*, 5th ed., ch. 12; E. T. Y. Lee, "The rational
+//!   Bézier representation for conics", 1987). The weight comes down fast from either side of 1. The
+//!   conic is halved until each piece's `q = (w - 1) / (w + 1)` is at most [`Q_MAX`] in size:
+//!   at most [`MAX_LEVELS`] times for any finite weight above -1.
+//! - **One shape.** A rational Bézier is affinely invariant, so every piece is the image of one
+//!   canonical segment of its weight: the arc from `(-1, 0)` to `(1, 0)` with control `(0, 1)`
+//!   and the chord between them. The map from it to a piece is `(u, v) -> m + u e + v g`, with
+//!   `m` the middle of the chord, `e` half the chord and `g` from `m` to the control point. A
+//!   moment of the piece is a polynomial in the canonical segment's moments `A0`, `Y1 = ∫v`,
+//!   `X2 = ∫u²` and `Y2 = ∫v²` (it is symmetric about `u = 0`, so `∫u = ∫uv = 0`), times the
+//!   map's determinant.
+//! - **Series.** The canonical arc is the conic `u² + (1/w² - 1) v² + 2v = 1`, so the segment
+//!   is `|u| <= X(v)` for `0 <= v <= h = w / (1 + w)`, with `X(hs)² = (1 - s)(1 - qs)`. Its
+//!   moments are Euler integrals `I(j, a) = ∫₀¹ s^j (1 - s)^a (1 - qs)^a ds`, hypergeometric
+//!   series in `q` (M. Abramowitz, I. A. Stegun, *Handbook of Mathematical Functions*, 15.3.1),
+//!   summed to [`TERMS`] terms: `A0 = 2h I(0, 1/2)`, `Y1 = 2h² I(1, 1/2)`,
+//!   `X2 = (2/3) h I(0, 3/2)`, `Y2 = 2h³ I(2, 1/2)`.
+//!
+//! Not upstream. Deviations: none. No recursion: at most [`MAX_LEVELS`] halvings, so at most
+//! `2^MAX_LEVELS` pieces.
+
+use cad_values::Vec2;
+
+use crate::vec_geom::Vec2Geom as _;
+
+/// The largest `|q| = |w - 1| / (w + 1)` a piece is summed at, without halving it again. Each
+/// term of the series is at most `|q|` times the one before (see [`euler_integral`]), so the
+/// sum is at least `(1 - 2|q|) / (1 - |q|)` of its first term, and what [`TERMS`] terms leave
+/// out is at most `|q|^TERMS / (1 - 2|q|)` of the sum.
+pub const Q_MAX: f64 = 0.125;
+
+/// The terms of each series: `8^-18 / (1 - 2/8)` is below `2^-53`, the unit of rounding, so the
+/// series is exact to rounding at [`Q_MAX`].
+pub const TERMS: u32 = 18;
+
+/// The most halvings: [`Q_MAX`] is reached after 10 from the largest finite weight
+/// (`f64::MAX` gives 1.2505 after them) and after at most 3 from any weight in `(-1, 1)`.
+pub const MAX_LEVELS: usize = 10;
+
+/// The signed area moments of the region between the conic arc from `a` to `b` (control point
+/// `apex`, weight `w`, end weights 1) and its chord: the integrals over the loop that runs along
+/// the arc from `a` to `b` and back along the chord, `[area, ∫x dA, ∫y dA, ∫x² dA, ∫y² dA,
+/// ∫xy dA]`, each positive when that loop runs counter-clockwise (by Green's theorem, what the
+/// loop's boundary integrals give). Added to the chord's own boundary integrals from `a` to `b`,
+/// they are the arc's. Exact to rounding for any weight above -1 (a weight in `(-1, 0)` is the
+/// rest of the conic, beyond the chord); not finite for a weight that is not finite or not above
+/// -1, where the arc runs through infinity.
+#[must_use]
+pub fn moments(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> [f64; 6] {
+    let not_finite = [f64::NAN; 6];
+    if !(w.is_finite() && w > -1.0) {
+        return not_finite;
+    }
+    let mut out = [0.0; 6];
+    let mut pieces = vec![[a, apex, b]];
+    let mut weight = w;
+    for _ in 0..MAX_LEVELS {
+        if q_of(weight).abs() <= Q_MAX {
+            break;
+        }
+        // De Casteljau at one half on the homogeneous points (a, 1), (w apex, w), (b, 1), each
+        // point divided by its weight; `w / s` first, so that the largest weight can't overflow.
+        let s = 1.0 + weight;
+        let pull = weight / s;
+        let mut halves = Vec::new();
+        for [a, apex, b] in pieces {
+            let mid = (a + b) / (2.0 * s) + apex * pull;
+            add(&mut out, triangle(a, mid, b));
+            halves.push([a, a / s + apex * pull, mid]);
+            halves.push([mid, apex * pull + b / s, b]);
+        }
+        pieces = halves;
+        weight = (0.5 * s).sqrt();
+    }
+    if q_of(weight).abs() > Q_MAX {
+        return not_finite;
+    }
+    let canonical = canonical(weight);
+    for [a, apex, b] in pieces {
+        add(&mut out, mapped(canonical, a, apex, b));
+    }
+    out
+}
+
+/// `q = (w - 1) / (w + 1)`: 0 for a parabola, below 0 for an ellipse, above 0 for a hyperbola.
+fn q_of(w: f64) -> f64 {
+    (w - 1.0) / (w + 1.0)
+}
+
+fn add(out: &mut [f64; 6], m: [f64; 6]) {
+    for (acc, v) in out.iter_mut().zip(m) {
+        *acc += v;
+    }
+}
+
+/// The signed moments of the triangle `p0, p1, p2` (positive counter-clockwise), in closed form.
+fn triangle(p0: Vec2, p1: Vec2, p2: Vec2) -> [f64; 6] {
+    let area = 0.5 * (p1 - p0).cross(p2 - p0);
+    let ([x0, x1, x2], [y0, y1, y2]) = ([p0.x, p1.x, p2.x], [p0.y, p1.y, p2.y]);
+    let (sx, sy) = (x0 + x1 + x2, y0 + y1 + y2);
+    [
+        area,
+        area * sx / 3.0,
+        area * sy / 3.0,
+        area * (x0 * x0 + x1 * x1 + x2 * x2 + x0 * x1 + x1 * x2 + x2 * x0) / 6.0,
+        area * (y0 * y0 + y1 * y1 + y2 * y2 + y0 * y1 + y1 * y2 + y2 * y0) / 6.0,
+        area * (x0 * y0 + x1 * y1 + x2 * y2 + sx * sy) / 12.0,
+    ]
+}
+
+/// The canonical segment's `[A0, Y1, X2, Y2]` for weight `w` (with `|q| <=` [`Q_MAX`]).
+/// With `r = 1 + q = 2h`: `A0 = r I(0, 1/2)`, `Y1 = r²/2 I(1, 1/2)`, `X2 = r/3 I(0, 3/2)`,
+/// `Y2 = r³/4 I(2, 1/2)`. Each series starts at its value for the parabola, a Beta function:
+/// `B(1, 3/2) = 2/3`, `B(2, 3/2) = 4/15`, `B(3, 3/2) = 16/105`, `B(1, 5/2) = 2/5`.
+fn canonical(w: f64) -> [f64; 4] {
+    let q = q_of(w);
+    let r = 2.0 * w / (1.0 + w);
+    [
+        r * euler_integral(0.0, 0.5, 2.0 / 3.0, q),
+        0.5 * r * r * euler_integral(1.0, 0.5, 4.0 / 15.0, q),
+        r / 3.0 * euler_integral(0.0, 1.5, 0.4, q),
+        0.25 * r * r * r * euler_integral(2.0, 0.5, 16.0 / 105.0, q),
+    ]
+}
+
+/// `I(j, a) = ∫₀¹ s^j (1 - s)^a (1 - qs)^a ds` for `a` of 1/2 or 3/2, from its first term
+/// `first = B(j + 1, a + 1)`: the binomial series of `(1 - qs)^a` integrated term by term. Term
+/// `n + 1` is term `n` times `-q (a - n) / (n + 1) · (j + n + 1) / (j + n + a + 2)`, at most `|q|`
+/// in size (`|a - n| <= n + 1` but for `a = 3/2, n = 0`, where the second factor is at most
+/// `1/3.5` with `j = 0`).
+fn euler_integral(j: f64, a: f64, first: f64, q: f64) -> f64 {
+    let (mut term, mut sum) = (first, 0.0);
+    for n in 0..TERMS {
+        sum += term;
+        let n = f64::from(n);
+        term *= -q * (a - n) / (n + 1.0) * (j + n + 1.0) / (j + n + a + 2.0);
+    }
+    sum
+}
+
+/// The signed moments of the segment of the conic piece `a, apex, b` whose canonical moments
+/// are `[A0, Y1, X2, Y2]`. The map `(u, v) -> m + u e + v g` takes the canonical segment to it;
+/// its loop (along the arc, back along the chord) runs clockwise in the canonical plane, so
+/// each moment is `-det(e, g)` times the canonical segment's integral of the moment's
+/// polynomial through the map.
+fn mapped([a0, y1, x2, y2]: [f64; 4], a: Vec2, apex: Vec2, b: Vec2) -> [f64; 6] {
+    let m = (a + b) * 0.5;
+    let e = (b - a) * 0.5;
+    let g = apex - m;
+    let d = -e.cross(g);
+    [
+        d * a0,
+        d * (m.x * a0 + g.x * y1),
+        d * (m.y * a0 + g.y * y1),
+        d * (m.x * m.x * a0 + 2.0 * m.x * g.x * y1 + e.x * e.x * x2 + g.x * g.x * y2),
+        d * (m.y * m.y * a0 + 2.0 * m.y * g.y * y1 + e.y * e.y * x2 + g.y * g.y * y2),
+        d * (m.x * m.y * a0 + (m.x * g.y + m.y * g.x) * y1 + e.x * e.y * x2 + g.x * g.y * y2),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::det;
+    use std::f64::consts::{FRAC_1_SQRT_2, PI};
+
+    fn v(x: f64, y: f64) -> Vec2 {
+        Vec2::new(x, y)
+    }
+
+    /// Each moment within `tol` of `expected`'s size (its largest).
+    fn near(got: [f64; 6], expected: [f64; 6], tol: f64) {
+        let scale = expected.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        for (g, e) in got.iter().zip(expected) {
+            assert!((g - e).abs() <= tol * scale, "{got:?} against {expected:?}");
+        }
+    }
+
+    /// The parabola `v = (1 - u²) / 2` (weight 1) over its chord from `(-1, 0)` to `(1, 0)`:
+    /// area `∫(1 - u²)/2 du = 2/3`; `∫v = ∫(1 - u²)²/8 du = 2/15`; `∫u² = ∫u²(1 - u²)/2 du = 2/15`;
+    /// `∫v² = ∫(1 - u²)³/24 du = 4/105`. The loop runs over the top and back: clockwise.
+    #[test]
+    fn a_parabola_segment_has_its_rational_moments() {
+        let m = moments(v(-1.0, 0.0), v(0.0, 1.0), v(1.0, 0.0), 1.0);
+        near(
+            m,
+            [-2.0 / 3.0, 0.0, -2.0 / 15.0, -2.0 / 15.0, -4.0 / 105.0, 0.0],
+            1e-15,
+        );
+    }
+
+    /// A quarter circle of radius `r` from `(r, 0)` to `(0, r)` is the conic of weight `1/√2` with
+    /// control `(r, r)`. Its segment is the quarter disc less the triangle `(0, 0), (r, 0), (0, r)`:
+    /// area `r²(π/4 - 1/2)`; `∫x = ∫y = r³/3 - r³/6`; `∫x² = ∫y² = πr⁴/16 - r⁴/12`;
+    /// `∫xy = r⁴/8 - r⁴/24`. The loop runs counter-clockwise. Weight `-1/√2` is the rest of the
+    /// circle beyond the chord, run clockwise: the disc (area `πr²`, `∫x² = πr⁴/4`, the others 0)
+    /// less the quarter circle's segment, negated.
+    #[test]
+    fn a_quarter_circle_segment_and_the_rest_of_its_circle_have_their_closed_forms() {
+        let r = 3.0_f64;
+        let (r2, r3, r4) = (r * r, r * r * r, r * r * r * r);
+        let quarter = [
+            r2 * (PI / 4.0 - 0.5),
+            r3 / 6.0,
+            r3 / 6.0,
+            PI * r4 / 16.0 - r4 / 12.0,
+            PI * r4 / 16.0 - r4 / 12.0,
+            r4 / 12.0,
+        ];
+        near(
+            moments(v(r, 0.0), v(r, r), v(0.0, r), FRAC_1_SQRT_2),
+            quarter,
+            1e-14,
+        );
+        let disc = [PI * r2, 0.0, 0.0, PI * r4 / 4.0, PI * r4 / 4.0, 0.0];
+        let rest = std::array::from_fn(|i| quarter[i] - disc[i]);
+        near(
+            moments(v(r, 0.0), v(r, r), v(0.0, r), -FRAC_1_SQRT_2),
+            rest,
+            1e-14,
+        );
+    }
+
+    /// The hyperbola `u² - v² = 1` from `(c, -s)` to `(c, s)` (`c = cosh φ`, `s = sinh φ`) is the conic
+    /// of weight `c` with control `(1/c, 0)`, where the tangents at its ends meet. Its segment is
+    /// `sqrt(1 + v²) <= u <= c`, `|v| <= s`, with `∫sqrt(1 + v²) dv = (v sqrt(1 + v²) + asinh v) / 2`
+    /// and its like for `v² sqrt(1 + v²)` and `(1 + v²)^(3/2)`:
+    /// area `sc - φ`; `∫u = ∫(s² - v²)/2 dv = 2s³/3`; `∫u² = (2sc³ - (sc(2s² + 5) + 3φ)/4) / 3`;
+    /// `∫v² = 2cs³/3 - (sc(2s² + 1) - φ)/4`; `∫v = ∫uv = 0`. The loop runs clockwise. At weight
+    /// 10⁶ even steps of the parameter miss nearly all of the arc.
+    #[test]
+    fn a_heavy_hyperbola_segment_has_its_closed_form_moments() {
+        for c in [2.0_f64, 100.0, 1e6] {
+            let s = det::sqrt(c * c - 1.0);
+            let phi = det::acosh(c);
+            let expected = [
+                -(s * c - phi),
+                -(2.0 * s * s * s / 3.0),
+                0.0,
+                -(2.0 * s * c * c * c - (s * c * (2.0 * s * s + 5.0) + 3.0 * phi) / 4.0) / 3.0,
+                -(2.0 * c * s * s * s / 3.0 - (s * c * (2.0 * s * s + 1.0) - phi) / 4.0),
+                0.0,
+            ];
+            near(
+                moments(v(c, -s), v(1.0 / c, 0.0), v(c, s), c),
+                expected,
+                1e-12,
+            );
+        }
+    }
+
+    /// Halving never meets a weight it can't bring to [`Q_MAX`]: the largest and the smallest
+    /// give finite moments; a weight of -1 or below, or one that is not finite, gives none.
+    #[test]
+    fn extreme_weights_give_finite_moments_and_weights_through_infinity_none() {
+        let (a, apex, b) = (v(0.0, 0.0), v(20.0, 18.0), v(40.0, 0.0));
+        for w in [f64::MAX, 1e12, f64::MIN_POSITIVE, 0.0, -0.999_999] {
+            assert!(moments(a, apex, b, w).iter().all(|m| m.is_finite()), "{w}");
+        }
+        // The weight's limits: the triangle over the controls (area 360) and the chord (none).
+        assert!((moments(a, apex, b, 1e12)[0] + 360.0).abs() < 1e-6);
+        assert!(moments(a, apex, b, 0.0)[0].abs() < 1e-12);
+        for w in [-1.0, -2.0, f64::INFINITY, f64::NAN] {
+            assert!(moments(a, apex, b, w).iter().all(|m| m.is_nan()), "{w}");
+        }
+    }
+}

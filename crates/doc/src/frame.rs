@@ -963,10 +963,21 @@ const GL5: [(f64, f64); 5] = [
 ];
 
 /// The boundary integrals of one loop, as it runs (counter-clockwise positive): area, ∫x dA,
-/// ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA, by Green's theorem.
+/// ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA, by Green's theorem. A conic is its chord and the segment
+/// between them, whose moments are exact at any weight ([`cad_geom::conic_segment::moments`]):
+/// even steps of its parameter miss most of the arc of a conic of large weight.
 fn loop_moments(l: &Loop2) -> [f64; 6] {
     let mut m = [0.0; 6];
     for seg in &l.segs {
+        let seg = match *seg {
+            Seg2::Conic { a, apex, b, w } => {
+                for (acc, v) in m.iter_mut().zip(cad_geom::conic_segment::moments(a, apex, b, w)) {
+                    *acc += v;
+                }
+                Seg2::Line { a, b }
+            }
+            other => other,
+        };
         let pieces = match seg {
             Seg2::Line { .. } => 1,
             _ => 16,

@@ -358,6 +358,47 @@ fn anchors_of_an_off_centre_region() {
     close(c.y, 15.0, "centroid y");
 }
 
+/// A sketch profile bounded by a heavy conic (#42082): from (0, 0) to (40, 0), control (20, 18),
+/// weight `w > 1`, closed by its chord. It is a hyperbola's segment, `sqrt(1 + v²) <= u <= c` with
+/// `c = cosh φ = w`, `s = sinh φ`, under `x = 20 + 20 v / s`, `y = k (c - u)`, `k = 18 c / s²`
+/// (the hyperbola's ends `(c, ∓s)` go to the chord's, and `(1/c, 0)`, where its tangents meet, to
+/// the control point). The segment has area `sc - φ`, `∫u = 2s³/3`,
+/// `∫u² = (2sc³ - (sc(2s² + 5) + 3φ)/4)/3` and `∫v² = 2cs³/3 - (sc(2s² + 1) - φ)/4`
+/// (`cad_geom::conic_segment`'s tests derive them), so the profile has area `(20k/s)(sc - φ)`, its
+/// centroid at x 20 and y `k (c - ū)`, `Ixx = (20/s) k³ (∫u² - A ū²)`, `Iyy = (20/s)³ k ∫v²`, `Ixy = 0`.
+/// As `w` grows it tends to the triangle under the control points: centroid y 6, `Ixx` 6480 and
+/// `Iyy` 24000. With even steps of the parameter, `w = 100` gave Ixx 5268.7 for 6461.9.
+#[test]
+fn a_profile_bounded_by_a_heavy_conic_has_its_exact_section_and_centroid() {
+    for w in [2.0, 30.0, 100.0, 1e6] {
+        let r = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(40.0, 0.0) },
+                    Seg2::Conic { a: Vec2::new(40.0, 0.0), apex: Vec2::new(20.0, 18.0), b: Vec2::new(0.0, 0.0), w },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let (c, s) = (w, (w * w - 1.0).sqrt());
+        let phi = cad_geom::det::acosh(c);
+        let area = s * c - phi;
+        let u_bar = 2.0 * s * s * s / 3.0 / area;
+        let u2 = (2.0 * s * c * c * c - (s * c * (2.0 * s * s + 5.0) + 3.0 * phi) / 4.0) / 3.0;
+        let v2 = 2.0 * c * s * s * s / 3.0 - (s * c * (2.0 * s * s + 1.0) - phi) / 4.0;
+        let k = 18.0 * c / (s * s);
+        let sec = section(&r);
+        close(sec.area, 20.0 * k / s * area, &format!("area at {w}"));
+        close(sec.centroid[0], 20.0, &format!("centroid x at {w}"));
+        close(sec.centroid[1], k * (c - u_bar), &format!("centroid y at {w}"));
+        close(sec.ixx, 20.0 / s * k * k * k * (u2 - area * u_bar * u_bar), &format!("Ixx at {w}"));
+        close(sec.iyy, 20.0 * 20.0 * 20.0 / (s * s * s) * k * v2, &format!("Iyy at {w}"));
+        close(sec.ixy, 0.0, &format!("Ixy at {w}"));
+        let at = anchor_point(std::slice::from_ref(&r), Anchor::Centroid);
+        close(at.y, k * (c - u_bar), &format!("anchor at the centroid at {w}"));
+    }
+}
+
 #[test]
 fn default_radii_shrink_to_fit_thick_sections() {
     // Each of these failed with the defaults at their usual size (#4003 review).
