@@ -1702,3 +1702,48 @@ Each entry says:
 - **Now:** the import says how many scans or point clouds it left out, and a file of scans alone is refused saying that.
 - **Decided:** this port, 2026-12-27.
 - **Tests:** kernel `a_scan_is_not_imported_and_said`.
+
+### 200. A section solidcore gave as several splines keeps them, or their places, under an offset
+- **The case:** a leaning cylinder's intersection with a sketch, saved from solidcore 0.73.0, is two splines, and an offset was made from the two. scx reads the section as one ellipse.
+- **Before (this port, repin c36):** the sketch failed with "trimmed chain offset source vanished", and so did what was built on it. The saved body was kept.
+- **Now:** where an offset needs such curves, splines that still lie on the ellipse (within 0.00001 mm) stay as they were saved, and the design comes out as it was. Where the body has since changed, the ellipse is parted where the two met, each part exact and under its old name, and the offset is made again.
+- **Decided:** this port, 2026-12-27 (parity).
+- **Tests:** sketch `an_offset_keeps_a_section_of_two_splines_that_is_read_as_one_ellipse`; engine `an_offset_of_a_section_saved_by_0_73_0_keeps_its_splines`.
+
+### 201. A region picked with a hole that solidcore gave as several curves is found with the hole in one piece
+- **The case:** as decision 196, but the section's curves are the hole of the picked region, not its outline.
+- **Before:** the extrusion failed with "unknown complete source profile".
+- **Now:** the region with the same outline and holes is taken, where exactly one of its holes was several curves, none of them is left, and the hole is now the one curve of a body's section. Anything else that differs is refused as before.
+- **Decided:** this port, 2026-12-27 (parity).
+- **Tests:** engine `a_region_picked_with_a_hole_of_two_splines_is_found_with_the_ellipse`.
+
+### 202. Thicken says where it left a corner open between two sheets
+- **The case:** two sheets of one body meet at an angle but don't quite touch, and are thickened by half the thickness either way. solidcore thickens them together and fills the corner.
+- **The trouble:** scx doesn't thicken sheets together across such a gap yet, so each gets a wall of its own and the outside of the corner is left with a notch (1031.377 mm³ where 1036.004 is right), without a word.
+- **Now:** the feature says that the sheets don't touch at that edge and the corner has a notch.
+- **Until:** scx thickens the sheets together; then the corner is filled and nothing is said.
+- **Decided:** this port, 2026-12-27.
+- **Tests:** kernel `thicken_across_an_open_corner_says_that_it_left_a_notch`.
+
+### 203. The farthest distance from a point to a body says when it is approximate
+- **The case:** Measure on a point and a whole body gives the farthest distance too. SolidCraft on solidcore finds it on the exact faces. scx has no such search yet (PF10448), so it is read from the display mesh.
+- **Before:** nothing said so: 39.988 mm for a ball whose far side is 40 mm away.
+- **Now:** the reply has `max_exact: false` and a `max_note` that says why, as the closest distance has `closest_exact` and `closest_note`.
+- **Until:** scx has the search; then the distance is exact and nothing is said.
+- **Decided:** this port, 2026-12-27.
+- **Tests:** engine `a_farthest_distance_read_from_the_display_mesh_says_so`.
+
+### 204. A blend that fails at a loose imported edge names the edge from a smaller gap on
+- **The case:** a STEP file leaves an edge off its faces, and a fillet or chamfer on it, or beside it, fails. SolidCraft names the edge and says what to change in the file.
+- **Before:** the note was given from the gap at which solidcore's blends began to fail, 130 times the file's accuracy or 4% of the blend's size. scx works to 0.00001 mm and fails from 1.5 times that on a rim, so its refusals came without the reason. Where scx built the blend and only the check at the end of the feature refused it, the reason was missing too.
+- **Now:** the edge is named from 1.2 times the part's accuracy on, whatever the size, and also where it is the check that refuses.
+- **Decided:** this port, 2026-12-27.
+- **Tests:** kernel `a_blend_on_a_loose_imported_edge_is_built_or_names_the_edge_at_every_gap_and_size`, `a_blend_that_fails_beside_a_loose_imported_edge_names_that_edge`.
+
+### 205. An Edit Face refuses a face an earlier feature turned over, on scx too
+- **The case:** one point of a surface's control net was moved by Edit Face, and then a Reverse Normal, or a Stitch that turns the face over, was put before it in the timeline.
+- **The trouble:** scx turns a face over by running its surface the other way, which renumbers the net's points. The edit went to the point that has the old number now, without a word: a point at x = 1.39 of a 25 mm wide sheet was raised at x = 23.61 instead.
+- **Now:** as in SolidCraft on solidcore, the edit says that its face was reversed and asks to be made again. The edit saves its surface's parameter box, and scx negates one side of that box when it turns a face over.
+- **Not told:** an edit saved before this, which has no box, and a surface whose parameters run from a negative to the same positive number.
+- **Decided:** this port, 2026-12-27 (parity).
+- **Tests:** engine `an_edit_face_says_what_an_earlier_feature_did_to_its_face`; doc `a_surface_with_one_interval_negated_was_turned_over`.
