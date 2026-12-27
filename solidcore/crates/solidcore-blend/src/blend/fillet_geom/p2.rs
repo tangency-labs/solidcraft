@@ -1399,6 +1399,19 @@ fn point_on_plane_solve(
     Ok((found, tsect))
 }
 
+/// The parameters of the solver's `side` edge use on its face at the edge's `param`.
+fn rim_uv(
+    k: &Kernel,
+    target: &mut Brep,
+    fs: &FilletSolver,
+    side: usize,
+    param: f64,
+) -> Result<Point2> {
+    let side_eu = solver_edgeuse(fs, side, OP_JOIN)?;
+    let options = BinormalOptions::default();
+    Ok(evaluate_binormal(k, target, side_eu, param, false, &options)?.uv)
+}
+
 /// The two contact points in the order of the shared section's vertices. The
 /// continued plane is evaluated beyond the cliff rim, and a curved support keeps
 /// the same extension that its solver used.
@@ -5901,6 +5914,25 @@ impl FilletBrep {
                     foot
                 };
                 *slot = foot;
+            }
+            // (#36323) a ball whose centre lies beyond the axis of coaxial supports: its own feet.
+            // A step of its radius from the vertex can pass a cone's apex, and the solve then goes
+            // round the cone, or to the ball touching it on the axis's other side.
+            if seam_rail.is_none() {
+                let vertex_uvs = [
+                    rim_uv(k, target, solvers.solver(sid)?, 0, param)?,
+                    rim_uv(k, target, solvers.solver(sid)?, 1, param)?,
+                ];
+                let rim = curve.evaluate_point(k, param)?;
+                if let Some(feet) = crate::blend::fillet_solver::p2::beyond_axis_feet(
+                    solvers.solver_ops_mut(sid)?,
+                    k,
+                    target,
+                    rim,
+                    vertex_uvs,
+                )? {
+                    uvs = feet;
+                }
             }
 
             let (vu, tsect) = self.rail_end_tsect(v, Some(g), None, OP)?;

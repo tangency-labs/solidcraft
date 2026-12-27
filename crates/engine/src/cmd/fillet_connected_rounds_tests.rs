@@ -3042,6 +3042,66 @@ fn corner_rounds_on_a_drafted_box_saved_by_0_69_0_say_they_came_out_differently(
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
 
+/// #36323: a pin with a cone joined on, and the same shape cut out of a block of 24 x 24 x 30: a
+/// cone of 12 on a radius of 5, and one of 45 degrees on a radius of 3, where a second ball fits,
+/// touching the cone on the far side of the axis. The parts' seams meet the rim apart,
+/// so the rim is two edges. The volumes are a revolved arc's closed form, as `conical_pin_volume`
+/// in solidcore's `wr696_ball_regular` test.
+#[test]
+fn a_round_wider_than_a_joined_pin_or_a_drilled_hole_builds_from_either_edge_of_the_rim() {
+    for (a, h, tip, radius, pin) in [
+        (5.0, 10.0, 12.0, 20.0, 1_068.856_657),
+        (5.0, 10.0, 12.0, 7.5, 1_095.061_927),
+        (3.0, 8.0, 3.0, 4.5, 246.997_981),
+        (3.0, 8.0, 3.0, 3.3, 250.344_971),
+    ] {
+        for x in [-a, a] {
+            for fit in ["exact", "reduce"] {
+                let mut s = Session::default();
+                run(&mut s, "solid.cylinder", json!({"base":[0,0,0],"axis":[0,0,1],"radius":a,"height":h,"body_name":"Pin"}));
+                run(
+                    &mut s,
+                    "solid.cone",
+                    json!({"base":[0,0,h],"axis":[0,0,1],"radius":a,"top_radius":0,"height":tip,"operation":"join","targets":["Pin"]}),
+                );
+                let mut params = json!({"body":"Pin","edges":[[x,0,h]],"radius":radius});
+                if fit == "reduce" {
+                    params["fit"] = json!(fit);
+                }
+                run(&mut s, "solid.fillet", params);
+                let v = total_volume(&mut s);
+                assert!((v - pin).abs() < 1e-4, "r{radius} at {x}, {fit}: {v} vs {pin}");
+            }
+
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner":[-12,-12,0],"length":24,"width":24,"height":30,"body_name":"Block"}));
+            run(&mut s, "solid.cylinder", json!({"base":[0,0,30],"axis":[0,0,-1],"radius":a,"height":h,"operation":"cut","targets":["Block"]}));
+            run(
+                &mut s,
+                "solid.cone",
+                json!({"base":[0,0,30.0 - h],"axis":[0,0,-1],"radius":a,"top_radius":0,"height":tip,"operation":"cut","targets":["Block"]}),
+            );
+            run(&mut s, "solid.fillet", json!({"body":"Block","edges":[[x,0,30.0 - h]],"radius":radius}));
+            let (v, block) = (total_volume(&mut s), 24. * 24. * 30. - pin);
+            assert!((v - block).abs() < 1e-4, "hole, r{radius} at {x}: {v} vs {block}");
+        }
+    }
+}
+
+/// #36323: a hole of radius 3 with a tip of 45 degrees takes a round of its own radius, as in 0.75.0:
+/// the ball's centre is on the axis, neither short of it nor beyond. 12 x 12 x 19 less the hole's
+/// closed form.
+#[test]
+fn a_drilled_hole_takes_a_round_of_its_own_radius() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[-6,-6,0],"length":12,"width":12,"height":19,"body_name":"Block"}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,19],"axis":[0,0,-1],"radius":3,"height":8,"operation":"cut","targets":["Block"]}));
+    run(&mut s, "solid.cone", json!({"base":[0,0,11],"axis":[0,0,-1],"radius":3,"top_radius":0,"height":3,"operation":"cut","targets":["Block"]}));
+    run(&mut s, "solid.fillet", json!({"body":"Block","edges":[[3,0,11]],"radius":3}));
+    let (v, want) = (total_volume(&mut s), 12. * 12. * 19. - 251.038_753);
+    assert!((v - want).abs() < 1e-4, "{v} vs {want}");
+}
+
 /// #36578: a curvature-continuous round at the feet of two bosses, r 8 and r 3 with their axes
 /// 6 apart, just under the size that reaches past the smaller one. The intersection of the round
 /// with the small boss runs almost along the plate at its end: a trace that turned a corner on a

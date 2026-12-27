@@ -512,6 +512,79 @@ fn class_section(class: &ExactBlend, centre: Point3) -> Result<(Point3, Point3, 
     Ok((c, foot(face0, 0)?, foot(face1, 1)?))
 }
 
+/// Not upstream (#36323): the feet, as parameters of the two base surfaces, of a constant ball
+/// wider than its coaxial cylinder and cone (or two cones) in the half-plane of `rim`, a point of
+/// the filleted edge at `uv` on them, where the ball's centre lies beyond their axis. Two balls of
+/// the radius then touch both supports in the plane through the axis and `rim`, one with both feet
+/// on `rim`'s side and one with its feet on either side, so a solve from the rim can reach the
+/// wrong one: it starts at these feet instead. They are the exact class's ([`class_section`]).
+/// `None` for any other round.
+///
+/// # Errors
+///
+/// Those of the classification and of the drops onto the supports.
+pub(crate) fn beyond_axis_feet(
+    ops: &mut dyn FilletSolverOps,
+    k: &Kernel,
+    b: &Brep,
+    rim: Point3,
+    uv: [Point2; 2],
+) -> Result<Option<[Point2; 2]>> {
+    use crate::blend::fillet_exact::{circle_spine_meridian, classify_exact_blend};
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    use crate::surface::surface::SurfaceKind;
+
+    let solver = ops.solver();
+    let circular = solver.fsg.as_ref().is_some_and(|fsg| {
+        fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+    });
+    if !circular || solver.rolled_faces.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    let (Some(s0), Some(s1)) = (solver.surface(0)?, solver.surface(1)?) else {
+        return Ok(None);
+    };
+    let bases = [
+        s0.surface.base_surface().clone(),
+        s1.surface.base_surface().clone(),
+    ];
+    // (a cylinder is a cone that does not lean; two cylinders have no such round)
+    if !matches!(
+        (bases[0].kind(), bases[1].kind()),
+        (SurfaceKind::Cone(_), SurfaceKind::Cone(_))
+    ) || ops.offset_radii_can_change()?
+    {
+        return Ok(None);
+    }
+    let mut at_rim = TsectPnt::new();
+    *at_rim.uv_pos_mut(SrfIndex::First) = uv[0];
+    *at_rim.uv_pos_mut(SrfIndex::Second) = uv[1];
+    let class = classify_exact_blend(ops, k, b, &at_rim)?;
+    let on_axis = ops.solver().approx_tol_3d;
+    if !circle_spine_meridian(&class, rim).is_some_and(|station| station.x < -on_axis) {
+        return Ok(None);
+    }
+    let off = rim - class.point;
+    let across = off - class.dir * off.dot(class.dir);
+    // the centre's side of the axis is the one across from the rim
+    let (_, p0, p1) = class_section(&class, rim - across * 2.0)?;
+    let mut feet = uv;
+    for ((base, foot), slot) in bases.iter().zip([p0, p1]).zip(&mut feet) {
+        let domain = base.natural_uv_domain_with_nurb(k)?;
+        let options = DropPointOptions {
+            guess_uv: Some(*slot),
+            ..DropPointOptions::default()
+        };
+        let dropped = base.drop_point::<NoObject>(k, foot, &domain, &options)?;
+        if !dropped.success {
+            return Ok(None);
+        }
+        *slot = super::p1::period_name_nearest(k, base, dropped.result_uv, *slot)?;
+    }
+    Ok(Some(feet))
+}
+
 /// Not upstream (#17263): whether a section, at `uv` on each rail's offset surface, lies past
 /// either face, on its extension: a `uv` outside its offset surface's base domain, the
 /// predicate the offset surface evaluates its extension by.

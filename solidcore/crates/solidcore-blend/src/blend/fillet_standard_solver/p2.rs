@@ -639,6 +639,48 @@ pub(crate) fn edge_support_guess(
     Ok(Some(g))
 }
 
+/// Not upstream (#36323): the point whose nearest point on the filleted edge starts the other
+/// rail's foot, for the ball of centre `centre` that touches `surface1` at `uv`: the centre, but its
+/// foot on `surface1` where the centre lies beyond the axis `surface1` and `base2` share. The edge
+/// is nearest such a centre half a turn away, from where the solve reaches the foot under another
+/// turn's name or, on a wide cone, the ball touching it on the axis's other side.
+///
+/// # Errors
+///
+/// Those of the evaluation.
+fn point_on_foot_side(
+    k: &Kernel,
+    surface1: &OffsetSurface,
+    base2: &Surface,
+    uv: Point2,
+    centre: Point3,
+    tol: f64,
+) -> Result<Point3> {
+    use crate::surface::surface::SurfaceKind;
+
+    let base1 = surface1.base_surface();
+    // (a cylinder is a cone that does not lean)
+    let (SurfaceKind::Cone(cone1), SurfaceKind::Cone(cone2)) = (base1.kind(), base2.kind()) else {
+        return Ok(centre);
+    };
+    let (frame1, frame2) = (cone1.canonical().origin, cone2.canonical().origin);
+    let (origin, axis) = (frame1.origin(), frame1.z_axis());
+    let across = |v: Vec3| v - axis * v.dot(axis);
+    if axis.cross(frame2.z_axis()).length() > EFF_ZERO
+        || across(frame2.origin() - origin).length() > tol
+    {
+        return Ok(centre);
+    }
+    let off = across(centre - origin);
+    // (a ball as wide as the cylinder has its centre on the axis, on neither side of it)
+    if off.length() <= tol {
+        return Ok(centre);
+    }
+    let foot = base1.evaluate_point(k, uv)?;
+    let beyond = across(foot - origin).dot(off) < 0.0;
+    Ok(if beyond { foot } else { centre })
+}
+
 /// [`constant_radius_load_initial_values`] inside the temporary change.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
@@ -722,11 +764,12 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
                 .as_ref()
                 .ok_or_else(|| SolidError::invalid_input(OP, "edge without curve"))?;
             let ivl = e.interval;
+            let from = point_on_foot_side(k, surface1, base2, uv, pnt, fs.solver.approx_tol_3d)?;
             let sols = curve.global_point_solve(
                 k,
                 &ivl,
                 SolverOperation::Minimize,
-                pnt,
+                from,
                 fs.solver.approx_tol_3d,
                 SolutionRequested::Single,
                 &GlobalPointSolveOptions::<ObjectHandle>::default(),

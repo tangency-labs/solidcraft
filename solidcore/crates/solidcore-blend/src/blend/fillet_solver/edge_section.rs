@@ -85,6 +85,11 @@ pub(crate) fn edge_section(
         }
         *g = drop.result_uv;
     }
+    // (#36323) a ball beyond the axis of coaxial supports: from its own feet, not the rim, which
+    // lies as near a second ball that touches one support on the axis's other side
+    if let Some(feet) = super::p2::beyond_axis_feet(ops, k, brep, point, guess)? {
+        guess = feet;
+    }
     let [g0, g1] = guess;
     let mut section = TsectPnt::new();
     let found = ops.point_on_plane_solve(

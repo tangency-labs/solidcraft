@@ -69,9 +69,13 @@ struct Refusal {
 
 fn round(k: &mut Kernel, b: &mut Brep, at: Point3, r: f64) -> Result<(), Refusal> {
     let e = pick(k, b, at);
+    round_edges(k, b, &[e], r)
+}
+
+fn round_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId], r: f64) -> Result<(), Refusal> {
     let mut session = FilletSession::new(k, b).unwrap();
     session
-        .prepare_constant_radius_edges(k, &[e], r, 1, 2, 0.0)
+        .prepare_constant_radius_edges(k, edges, r, 1, 2, 0.0)
         .unwrap();
     session.do_fillet(k).map_err(|_| {
         let info = session.error_info();
@@ -80,7 +84,7 @@ fn round(k: &mut Kernel, b: &mut Brep, at: Point3, r: f64) -> Result<(), Refusal
             reason: info.no_room_reason(),
             fit: session
                 .fit_size()
-                .map(|f| (f.size, f.kind, f.edge == Some(e))),
+                .map(|f| (f.size, f.kind, f.edge.is_some_and(|e| edges.contains(&e)))),
         }
     })
 }
@@ -212,6 +216,114 @@ fn conical_pin_rounds_wider_than_the_cylinder_keep_the_correct_torus_sheet() {
             "r{radius}, turned {turned}: {got} vs {want}"
         );
         assert!(got < before);
+        assert_pin_round_rebuilds(&k, &b);
+    }
+}
+
+/// The same pin joined from a cylinder and a cone: their seams meet the rim apart, so the rim is two
+/// edges and the round two pieces, which share a section at each seam.
+#[test]
+fn a_pin_joined_from_a_cylinder_and_a_cone_takes_the_round_of_a_turned_one() {
+    for radius in [20.0, 7.5] {
+        for turn in [0.6, -0.6, 2.5] {
+            for other_first in [false, true] {
+                let mut k = kernel();
+                let pin = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+                let pts = [
+                    Point3::new(0.0, 0.0, 10.0),
+                    Point3::new(5.0, 0.0, 10.0),
+                    Point3::new(0.0, 0.0, 22.0),
+                ];
+                let curves: Vec<Curve> = (0..3)
+                    .map(|i| {
+                        Curve::from(
+                            BSplineCurve::create_line_segment(3, pts[i], pts[(i + 1) % 3]).unwrap(),
+                        )
+                    })
+                    .collect();
+                let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+                let mut tip =
+                    create_rotational_sweep(&mut k, &refs, Point3::ZERO, Point3::Z, 360.0, false)
+                        .unwrap();
+                let (s, c) = (det::sin(turn), det::cos(turn));
+                let m = [
+                    [c, s, 0.0, 0.0],
+                    [-s, c, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ];
+                transform_matrix(&mut k, &mut tip, &m, true).unwrap();
+                let mut b = boolean_union(&mut k, pin, tip).unwrap();
+                let mut rim: Vec<EdgeId> = Vec::new();
+                for i in 0..12 {
+                    let a = 0.1 + f64::from(i) * std::f64::consts::PI / 6.0;
+                    let at = Point3::new(5.0 * det::cos(a), 5.0 * det::sin(a), 10.0);
+                    let e = pick(&k, &b, at);
+                    if !rim.contains(&e) {
+                        rim.push(e);
+                    }
+                }
+                assert_eq!(rim.len(), 2, "turn {turn}");
+                if other_first {
+                    rim.reverse();
+                }
+                round_edges(&mut k, &mut b, &rim, radius)
+                    .map_err(|r| format!("r{radius}, turn {turn}: {}", r.comment))
+                    .unwrap();
+                assert!(is_manifold_solid(&b).unwrap());
+                let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+                assert!(
+                    check.is_valid(),
+                    "r{radius}, turn {turn}: {:?}",
+                    check.lines()
+                );
+                let want = conical_pin_volume(1.0, radius);
+                let got = volume(&k, &mut b);
+                assert!(
+                    (got - want).abs() <= 1e-8 * want,
+                    "r{radius}, turn {turn}: {got} vs {want}"
+                );
+            }
+        }
+    }
+}
+
+/// A drilled hole of radius 5 in a block of radius 12 and height 30, 10 deep to its cone and 22 to
+/// its tip: the pin above, upside down, taken out. The round between its wall and its cone adds what
+/// the pin's takes off, so the hole left is [`conical_pin_volume`]: 144 pi 30 less that.
+#[test]
+fn a_drilled_hole_takes_a_round_wider_than_itself_at_its_cone() {
+    for radius in [20.0, 6.5] {
+        let mut k = kernel();
+        let pts = [
+            Point3::ZERO,
+            Point3::new(12.0, 0.0, 0.0),
+            Point3::new(12.0, 0.0, 30.0),
+            Point3::new(5.0, 0.0, 30.0),
+            Point3::new(5.0, 0.0, 20.0),
+            Point3::new(0.0, 0.0, 8.0),
+        ];
+        let curves: Vec<Curve> = (0..6)
+            .map(|i| {
+                Curve::from(BSplineCurve::create_line_segment(3, pts[i], pts[(i + 1) % 6]).unwrap())
+            })
+            .collect();
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let mut b =
+            create_rotational_sweep(&mut k, &refs, Point3::ZERO, Point3::Z, 360.0, false).unwrap();
+        round(&mut k, &mut b, Point3::new(-5.0, 0.0, 20.0), radius)
+            .map_err(|r| r.comment)
+            .unwrap();
+        assert!(is_manifold_solid(&b).unwrap());
+        let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(check.is_valid(), "r{radius}: {:?}", check.lines());
+        assert_eq!(b.faces().ids().count(), 6);
+        let want = 4320.0 * std::f64::consts::PI - conical_pin_volume(1.0, radius);
+        let got = volume(&k, &mut b);
+        assert!(
+            (got - want).abs() <= 1e-8 * want,
+            "r{radius}: {got} vs {want}"
+        );
         assert_pin_round_rebuilds(&k, &b);
     }
 }
