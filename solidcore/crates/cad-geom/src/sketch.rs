@@ -250,6 +250,25 @@ pub fn seg_end_tangent(s: &Seg2) -> Vec2 {
     }
 }
 
+/// Which way a path turns that runs along `from`'s segment to the parameter given with it and goes
+/// on along `to`'s from its own: positive to the left (counter-clockwise), negative to the right,
+/// zero where it goes straight on, straight back, or a segment has no direction there. Only the
+/// sign is a measure: the size goes by the segments' own speeds.
+#[must_use]
+pub fn turn_between(from: (&Seg2, f64), to: (&Seg2, f64)) -> f64 {
+    let along = |(s, t): (&Seg2, f64)| {
+        if t <= 0.0 {
+            seg_start_tangent(s)
+        } else if t >= 1.0 {
+            seg_end_tangent(s)
+        } else {
+            crate::profile::Seg2Geom::derivative(s, t)
+        }
+    };
+    let (a, b) = (along(from), along(to));
+    a.x * b.y - a.y * b.x
+}
+
 /// How far a closed outline turns at each segment's start, and along each segment (radians),
 /// positive towards its inside: at a convex corner or along a boss's arc, whichever way round the
 /// outline runs. An arc turns by its sweep; any other curve by the angle between its end
@@ -1394,6 +1413,42 @@ pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Up the middle of a line running right: left is up and right is down, back along it is no
+    /// turn. An arc is read where the path leaves it, and a curve whose last two controls lie on
+    /// each other by its end direction.
+    #[test]
+    fn a_path_turns_the_way_its_second_segment_leaves_the_first() {
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+        };
+        let right = line((0.0, 0.0), (4.0, 0.0));
+        let (up, down) = (line((2.0, -1.0), (2.0, 3.0)), line((2.0, 1.0), (2.0, -3.0)));
+        assert!(turn_between((&right, 0.5), (&up, 0.25)) > 0.0);
+        assert!(turn_between((&right, 0.5), (&down, 0.25)) < 0.0);
+        assert!(turn_between((&up, 0.25), (&right, 0.5)) < 0.0);
+        assert_eq!(turn_between((&right, 1.0), (&right, 0.0)), 0.0);
+        // The half circle over the x axis from (1, 0): up at its start, left at its top, down at
+        // its end.
+        let arc = Seg2::Arc {
+            center: Vec2::new(0.0, 0.0),
+            radius: 1.0,
+            start: 0.0,
+            sweep: std::f64::consts::PI,
+        };
+        assert!(turn_between((&arc, 0.0), (&right, 0.0)) < 0.0);
+        assert!(turn_between((&arc, 0.5), (&up, 0.0)) < 0.0);
+        assert!(turn_between((&arc, 1.0), (&right, 0.0)) > 0.0);
+        let (p0, p3) = (Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0));
+        let stops = Seg2::Cubic {
+            p0,
+            p1: Vec2::new(1.0, 0.0),
+            p2: p3,
+            p3,
+        };
+        assert!(turn_between((&stops, 1.0), (&up, 0.0)) > 0.0);
+    }
 
     /// A line 5 from a circle's centre touches a circle of radius 5 at the centre's foot, also
     /// with the radius a rounding error off, and misses or cuts one of radius 4.9 or 5.1.

@@ -5693,6 +5693,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved hems predating one beside a contour flange's bend stopping where the bend starts
         // (#29606) rebuild once, so a design that comes out differently says so.
         "hem-stops-at-bend-29606".hash(&mut h);
+        // So do hems predating two that meet at a corner with a short edge keeping their legs.
+        "hems-keep-legs-at-a-short-edge".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetContour { .. }) {
         // Saved contour flanges predating a chain that runs the same way in whatever order its

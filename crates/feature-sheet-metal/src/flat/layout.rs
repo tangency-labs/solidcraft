@@ -6,7 +6,7 @@
 //! breadth-first walk over the joints, each joint followed once, and every subdivision
 //! ([`roots`], [`span_crossings`]) runs on an explicit stack with a budget.
 use cad_geom::det::DetMath;
-use cad_geom::sketch::{outline_bends, outline_turns, turns_in_within};
+use cad_geom::sketch::{outline_bends, outline_turns, turn_between, turns_in_within};
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -980,8 +980,8 @@ fn join(a: &mut Stretch, b: &mut Stretch, far: f64, twice: bool) {
     // the rip's end, as the top of a wall that reaches a little past a slanted rip does) crosses
     // the stretch after it near its start.
     let (on_a, on_b) = (segs(a), segs(b));
-    let sticks_out = last.end_tangent().cross(first.start_tangent()) > 0.0;
-    let turn = |c: &(usize, f64, usize, f64, Vec2)| on_a.get(c.0).zip(on_b.get(c.2)).map_or(0.0, |(x, y)| x.derivative(c.1).cross(y.derivative(c.3)));
+    let sticks_out = turn_between((&last, 1.0), (&first, 0.0)) > 0.0;
+    let turn = |c: &(usize, f64, usize, f64, Vec2)| on_a.get(c.0).zip(on_b.get(c.2)).map_or(0.0, |(x, y)| turn_between((x, c.1), (y, c.3)));
     let here = |c: &(usize, f64, usize, f64, Vec2)| match turn(c) {
         _ if !twice => true,
         t if sticks_out && t != 0.0 => t > 0.0,

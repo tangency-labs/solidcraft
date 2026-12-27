@@ -14933,13 +14933,13 @@ fn hems_at_a_corner_with_a_short_edge_build_with_their_mitre() {
     }
 }
 
-/// `sheet-hems-at-a-short-edge-0.74.0.sc` is the last part above, saved by the released SolidCraft
-/// 0.74.0, which built it without all but a sliver of the two hems' legs and said nothing. It opens
+/// `sheet-hems-at-a-short-edge-0.75.0.sc` is the last part above, saved by SolidCraft 0.75.0, which
+/// built it without all but a sliver of the two hems' legs and said nothing. It opens
 /// as it was saved, says that it came out differently, and Undo shows it with both legs, of the
 /// volume worked out by hand.
 #[test]
 fn hems_saved_without_their_legs_open_as_saved_and_say_so() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-hems-at-a-short-edge-0.74.0.sc");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-hems-at-a-short-edge-0.75.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let saved = volume(&mut s);
