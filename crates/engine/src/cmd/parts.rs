@@ -6248,6 +6248,7 @@ mod tests {
     /// last size.
     #[test]
     fn no_feature_of_a_library_part_counts_as_added() {
+        use super::{FAMILIES, ThreadMode, added_features, family_sizes, shape};
         for (family, _, _) in FAMILIES {
             let sizes = family_sizes(family);
             for size in [sizes.first(), sizes.last()].into_iter().flatten().map(|row| &row["size"]) {
