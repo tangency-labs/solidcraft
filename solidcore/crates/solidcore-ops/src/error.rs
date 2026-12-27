@@ -229,6 +229,13 @@ pub enum Error {
         /// The middle of the edge that would be left sharp.
         at: Option<[f64; 3]>,
     },
+    /// A round of an end edge of a narrow strip whose two long edges are rounded with it, where
+    /// their rounds take the strip away and leave some of what the end edge's own round would
+    /// take: that end edge.
+    StripEndLeftOver {
+        /// The middle of the end edge.
+        at: Option<[f64; 3]>,
+    },
     /// Chamfers of the two long edges of a narrow strip that would take away all the material a
     /// boss stands on.
     ChamferUnderBoss {
@@ -633,10 +640,13 @@ pub enum Error {
     /// the edge closes: its slope along the edge at the start differs from its slope at the end
     /// (the kernel's `BlendRefusal::LawCornerWhereItCloses`, #24765). The round's two ends at
     /// the edge's one vertex are two circles of one ball, which a round closing on itself joins
-    /// only where they nearly coincide. Given in place of the round's own failure to build (a
-    /// generic kernel failure, [`Error::BlendFailed`], or a result that is not a solid) because
-    /// the law has that corner, not as a proof that the corner caused it: the failure is kept as
-    /// `cause`. A law with one slope at both ends has no such corner.
+    /// only where they nearly coincide. A circular rim is then built from another place on it (the
+    /// kernel's `closed_rim`, #29647); this is for an edge that does not build so either. Given
+    /// in place of the round's own failure to build (a generic kernel failure,
+    /// [`Error::BlendFailed`], or a result that is not a solid) because the law has that corner,
+    /// not as a proof that the corner caused it: the failure is kept as `cause`, a circular rim's
+    /// second one where that is an [`Error::BlendFailed`]. A law with one slope at both ends has
+    /// no such corner.
     LawCornerWhereItCloses {
         /// The closed edge's index.
         edge: usize,
@@ -924,6 +934,7 @@ impl Error {
             Error::CornerUnsupported { .. } => "CornerUnsupported",
             Error::FaceClosesToPoint { .. } => "FaceClosesToPoint",
             Error::StripEdgeLeftSharp { .. } => "StripEdgeLeftSharp",
+            Error::StripEndLeftOver { .. } => "StripEndLeftOver",
             Error::ChamferUnderBoss { .. } => "ChamferUnderBoss",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
@@ -1094,6 +1105,7 @@ impl Error {
             // names no measure yet; a revolve's turn: another angle, which the refusal names, or
             // a whole turn
             Error::StripEdgeLeftSharp { .. }
+            | Error::StripEndLeftOver { .. }
             | Error::ChamferUnderBoss { .. }
             | Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
@@ -2086,6 +2098,12 @@ pub enum RoomReason {
     /// The round's end misses the edge it should end on: a contact line runs past where its
     /// face meets the face the round ends on (an opening cut beside the round's end).
     EndOverflowsSideEdge,
+    /// A round over both floor edges of a groove would fill a hole in the floor, or in a side
+    /// below its contact line.
+    HoleInBand,
+    /// A round over both floor edges of a groove would bury a boss on the floor, or on a side
+    /// below its contact line.
+    BossInBand,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -2143,6 +2161,12 @@ impl RoomReason {
             }
             RoomReason::EndOverflowsSideEdge => {
                 "the round runs past the edge where it should end, into an opening beside its end"
+            }
+            RoomReason::HoleInBand => {
+                "the round would remove the hole inside its band, which it cannot keep yet: round it smaller, or make the hole after the round"
+            }
+            RoomReason::BossInBand => {
+                "the round would remove the boss inside its band, which it cannot keep yet: round it smaller, or make the boss after the round"
             }
         }
     }
@@ -2349,6 +2373,13 @@ impl std::fmt::Display for Error {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 write!(f, " cannot be rounded together with the edge across the narrow face beside it: the other round would leave it sharp; leave this edge out, or use a smaller radius")
+            }
+            Error::StripEndLeftOver { at } => {
+                write!(f, "the edge")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, " cannot be rounded together with the long edges of the narrow face it ends: their rounds take that face away and leave a piece of this edge sharp; leave this edge out, or use a smaller radius")
             }
             Error::ChamferUnderBoss { at } => {
                 write!(f, "the chamfer would take away all the material under the boss")?;
@@ -4009,6 +4040,7 @@ mod remedy_tests {
                 None,
             ),
             (Error::StripEdgeLeftSharp { at: Some(p) }, SOME_SIZE),
+            (Error::StripEndLeftOver { at: Some(p) }, SOME_SIZE),
             (Error::ChamferUnderBoss { at: Some(p) }, SOME_SIZE),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),

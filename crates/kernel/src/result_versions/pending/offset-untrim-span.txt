@@ -1,0 +1,1 @@
+offset: Extend to bounds keeps rounded outer trim bounds inside the surface's parameter domain (#41740)
