@@ -130,7 +130,7 @@ impl Document {
     /// gives a body's name there. `None` when none of its paths changes. A drawing of another design's
     /// file (`drawing.create`'s linked source) is left alone: its paths are that design's, and an id of it
     /// can be one of this design's too.
-    pub(super) fn drawing_as_placed_in(&self, drawing: &Drawing, other: &Document, named: &dyn Fn(&str) -> String) -> Option<Drawing> {
+    pub(crate) fn drawing_as_placed_in(&self, drawing: &Drawing, other: &Document, named: &dyn Fn(&str) -> String) -> Option<Drawing> {
         if !self.places_otherwise(other) || drawing.sources.iter().any(|source| source.path.is_some()) {
             return None;
         }
