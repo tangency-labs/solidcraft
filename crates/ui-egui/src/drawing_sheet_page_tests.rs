@@ -1967,6 +1967,41 @@ fn a_view_waiting_for_its_first_lines_says_projecting() {
     assert_eq!(h.app.session.evaluation_count(), evaluations, "placing and drawing the views evaluates the model no further");
 }
 
+/// #41094: a deferred drawing with no lines (as after opening its file) works on none, so its views
+/// say Needs update where they stand, not Projecting…, until the drawing is updated.
+#[test]
+fn a_deferred_drawing_without_lines_says_it_needs_an_update() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    h.app.run("drawing.create", json!({"standard_views": true})).unwrap();
+    h.app.run("drawing.set", json!({"updates": "deferred"})).unwrap();
+    settle(&mut h);
+    let texts = |h: &mut Harness| {
+        h.frame();
+        let mut texts = Vec::new();
+        for shape in &h.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                texts.push(text.galley.text().to_owned());
+            }
+        }
+        texts
+    };
+    let said = |texts: &[String], word: &str| texts.iter().filter(|t| t.contains(word)).count();
+    let shown = page(&mut h);
+    assert_eq!((shown["waiting_views"].as_array().map(Vec::len), &shown["waiting_for_update"]), (Some(4), &json!(true)), "{shown}");
+    let words = texts(&mut h);
+    assert_eq!((said(&words, "Needs update"), said(&words, "Projecting")), (4, 0), "{words:?}");
+
+    h.app.run("drawing.update", json!({})).unwrap();
+    settle(&mut h);
+    let shown = page(&mut h);
+    assert_eq!((&shown["waiting_views"], &shown["waiting_for_update"]), (&json!([]), &json!(false)), "{shown}");
+    let words = texts(&mut h);
+    assert_eq!((said(&words, "Needs update"), said(&words, "Projecting")), (0, 0), "{words:?}");
+}
+
 #[test]
 fn dimension_tool_places_text_below_the_paper() {
     let (mut h, front) = plate_sheet();
@@ -4944,9 +4979,18 @@ fn the_frame_tool_offers_runout_on_a_diameter_dimension() {
     assert_eq!(frames, [(Controls::Dimension(dimension), Characteristic::CircularRunout)]);
 }
 
+/// Adds a fillet symbol to the plate's front view, its arrow on the front top edge.
+fn add_weld_symbol(h: &mut Harness, view: &str, at: [f64; 2]) -> u64 {
+    let side = json!({"kind": "fillet", "size": {"kind": "leg", "mm": 5}, "length_mm": null, "intermittent": null, "contour": null});
+    let weld = json!({"arrow_side": side, "other_side": null, "all_round": false, "field": false, "tail": null});
+    let params = json!({"view": view, "controls": {"edge": [50, 0, 20]}, "at": at, "weld": weld});
+    let added = h.app.run("drawing.manual_weld.add", params).unwrap();
+    solidcraft_engine::doc::ids::decode(added["weld"].as_str().unwrap()).unwrap()
+}
+
 /// Everything placed on a sheet drags by itself as a note does, by the drag a sketch dimension's
-/// text drags by: a GD&T feature control frame and datum feature (their leaders still end on the
-/// edge they control), a revision table (its anchor kept), a revision tag and a view's label. Each
+/// text drags by: a GD&T feature control frame, a datum feature and a weld symbol (their leaders
+/// still end on the edge they control), a revision table (its anchor kept), a revision tag and a view's label. Each
 /// lights up under the pointer, follows it in one undo step, and the undo puts it back.
 #[test]
 fn every_placed_annotation_drags_like_a_note() {
@@ -4957,6 +5001,7 @@ fn every_placed_annotation_drags_like_a_note() {
     let datum = decode(&datum, "datum");
     let frame = json!({"view": front, "controls": {"edge": [50, 0, 20]}, "at": [40, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
     let frame = decode(&h.app.run("drawing.gdt.frame.add", frame).unwrap(), "frame");
+    let weld = add_weld_symbol(&mut h, &front, [-60.0, 40.0]);
     let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
     let table = decode(&h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap(), "table");
     let row = h.app.run("drawing.revision.add", json!({"set": {}})).unwrap()["row"].clone();
@@ -4969,6 +5014,7 @@ fn every_placed_annotation_drags_like_a_note() {
     type Place2 = fn(&Drawing, u64) -> [f64; 2];
     let datum_at: Place2 = |d, id| d.datum_feature(id).unwrap().at;
     let frame_at: Place2 = |d, id| d.feature_frame(id).unwrap().at;
+    let weld_at: Place2 = |d, id| d.weld_annotation(id).unwrap().at;
     let tag_at: Place2 = |d, id| d.revisions.tags().iter().find(|tag| tag.id == id).unwrap().at;
     let table_at: Place2 = |d, id| match d.tables.by_id(id).unwrap().place {
         Place::Anchor { offset_mm, .. } => offset_mm,
@@ -4979,6 +5025,7 @@ fn every_placed_annotation_drags_like_a_note() {
     for (object, kind, at) in [
         (frame, ObjectKind::FeatureFrame, frame_at),
         (datum, ObjectKind::DatumFeature, datum_at),
+        (weld, ObjectKind::WeldAnnotation, weld_at),
         (table, ObjectKind::RevisionTable, table_at),
         (tag, ObjectKind::RevisionTag, tag_at),
     ] {
@@ -5635,12 +5682,13 @@ fn esc_during_a_dimension_drag_puts_its_ink_back_without_tessellating() {
 /// before (#30731). Moving a view also moves the views lined up with it and what sits on it, and a
 /// view lined up with its parent keeps to its free axis. On the last frame of the drag, each thing
 /// the preview shows goes as far as the release then moves it: the front view with a note (the right
-/// view follows it up and down, the front view's dimension goes with it), and the right view with a
-/// note (along its free axis only, the front view and its dimension staying).
+/// view follows it up and down, the front view's dimension and weld symbol go with it), and the right view with a
+/// note (along its free axis only, the front view and what sits on it staying).
 #[test]
 fn a_drag_of_a_view_and_a_note_shows_each_thing_where_the_move_puts_it() {
     use solidcraft_engine::doc::drawing::Drawing;
     let (mut h, front) = plate_sheet();
+    let weld = add_weld_symbol(&mut h, &front, [-60.0, 40.0]);
     let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
     let decode = |v: &Value| solidcraft_engine::doc::ids::decode(v["note"].as_str().unwrap()).unwrap();
     let note = decode(&h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap());
@@ -5672,7 +5720,9 @@ fn a_drag_of_a_view_and_a_note_shows_each_thing_where_the_move_puts_it() {
         for v in [front, right] {
             assert!(near(shift(v), went(v)), "{what}: view {v} shown going {:?}, moved {:?}", shift(v), went(v));
         }
-        assert!(near(shift(dimension), went(front)), "{what}: the front view's dimension goes with it: {:?}", shift(dimension));
+        for on_front in [dimension, weld] {
+            assert!(near(shift(on_front), went(front)), "{what}: {on_front} goes with the front view: {:?}", shift(on_front));
+        }
         let note_went = Vec2::from(after.notes.by_id(note).unwrap().at) - Vec2::from(before.notes.by_id(note).unwrap().at);
         assert!(near(shift(note), Some(note_went)), "{what}: the note shown going {:?}, moved {note_went:?}", shift(note));
         h.app.run("edit.undo", json!({})).unwrap();
