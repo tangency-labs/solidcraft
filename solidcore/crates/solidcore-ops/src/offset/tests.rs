@@ -16876,6 +16876,26 @@ fn shell_keeps_a_thin_boss_over_a_pockets_edge_solid() {
     check_boss_over_a_pocket(2.0, 1.0, 2.0, 8.0, 6.0);
 }
 
+/// One whose hollow would be a few tolerances high is not left solid without a word: the shell
+/// has that hollow, or it is refused.
+#[test]
+fn shell_does_not_drop_a_very_low_hollow_of_a_boss_over_an_edge() {
+    let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let pocket = make_box([20.0, 15.0, 8.0], [20.0, 10.0, 22.0]).unwrap();
+    let cut = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let boss = turned_cylinder([30.0, 24.0, 19.0], 2.5, 3.00005);
+    let joined = crate::boolean::union_copies(&cut, &boss).unwrap().unwrap();
+    let (b, o) = Body::from_record(&joined.to_record().unwrap().0, true).unwrap();
+    let outside = volume(&b);
+    let open = through(&b, &o, [30.0, 0.0, 10.0]);
+    if shell(&b, &o, &[open], -1.5).is_ok() {
+        let want = outside - (57.0 * 38.5 * 17.0 - 23.0 * 13.0 * 12.0) - PI * 0.00005;
+        assert!((volume(&b) - want).abs() < 1e-5, "{} vs {want}", volume(&b));
+    }
+}
+
 /// A boss two walls high whose side's offset reaches the block's hollow, which then rises into
 /// it: with its axis 1 past the pocket's edge, the part of the circle of radius 2 past y = 27, from
 /// z = 18 up to 21. The shell does not build that yet, and it must not leave the boss solid.

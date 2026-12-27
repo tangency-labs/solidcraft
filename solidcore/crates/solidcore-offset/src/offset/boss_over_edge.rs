@@ -22,8 +22,8 @@
 //!
 //! **Where it declines** (`None`: the refusal stands). A cap or the side meets anything but
 //! `A`, `B` and each other; the boss has a part in the opening; its hollow reaches one of the
-//! two offsets (the hollows join, or touch), or is only a few tolerances wide or high; another face is not shown to stay out of its
-//! cylinder; or a step does not build.
+//! two offsets (the hollows join, or touch), or is only a few tolerances wide or high; another
+//! face is not shown to stay out of its cylinder; or a step does not build.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
 //! body's faces.
@@ -93,18 +93,19 @@ impl Boss {
     }
 
     /// Its hollow for `wall`; the outer `None` where that reaches the offset of one of the
-    /// planes the boss stands on, or is too thin to cut out ([`CLEAR`]). Two caps nearer than two walls change places: no hollow is
-    /// left between them, but the body's own rises to the upper one where the side's offset
-    /// reaches it, so what lies between them has to stay clear all the same.
+    /// planes the boss stands on, or is too thin to cut out ([`CLEAR`]). Two caps nearer than
+    /// two walls change places: no hollow is left between them, but the body's own rises to the
+    /// upper one where the side's offset reaches it, so what lies between them has to stay
+    /// clear all the same.
     fn hollow(&self, wall: f64, tolerance: f64) -> Option<Hollow> {
         let clear = CLEAR * tolerance;
         let (radius, height) = (self.radius - wall, self.height - 2.0 * wall);
         let thin = |size: f64| size > tolerance && size <= clear;
-        if thin(radius) || thin(height) {
-            return None;
-        }
         if radius <= tolerance {
             return Some(None);
+        }
+        if thin(radius) || thin(height) {
+            return None;
         }
         let base = self.base + self.axis * wall;
         let apart = self
