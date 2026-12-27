@@ -984,11 +984,10 @@ pub fn faces_within(b: &crate::ModelBody, p: Vec3, tolerance: f64) -> Vec<usize>
     (0..b.body.face_count()).filter(|&face| b.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some()).collect()
 }
 
-/// The face of `b` nearest `p` and how far it is, however far. A face that holds `p` exactly comes
-/// first. A click's point lies on a display triangle instead, inside a convex wall by the
-/// triangle's sag, so the exact far side of a thin wall can be nearer it: a point on a triangle
-/// names that triangle's face, at no less than the body's tolerance. Any other point names the
-/// nearest exact face.
+/// The face of `b` nearest `p` and how far it is, however far. A click's point lies on a display
+/// triangle, inside a convex wall by the triangle's sag, so the exact far side of a thin wall can
+/// be nearer it or even hold it: the triangle under the point comes first and names its face, at
+/// no less than the body's tolerance. Any other point names the nearest exact face.
 pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
     let on_triangles = || {
         let m = b.mesh();
@@ -1008,7 +1007,7 @@ pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
     let exact = b.body.nearest_face(p);
     let tolerance = b.body.tolerance();
     // No triangle lies as far off its face as a pick may, so a point further off is no click.
-    if exact.is_some_and(|(d, _)| d <= tolerance || d > pick_tolerance(b)) {
+    if exact.is_some_and(|(d, _)| d > pick_tolerance(b)) {
         return exact;
     }
     let rounding = 1e-9 * (b.body.size() + p.length());
