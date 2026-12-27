@@ -58,10 +58,16 @@ pub(crate) fn chamfer_into_square_walls(body: &Body, edges: &[Vec3], distance: f
 /// Each edge rounded at its own radius ([`crate::fillet_each`]), turning at side edges as `turn`
 /// says.
 pub(crate) fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
+    fillet_each_removing(body, edges, radii, turn).map(|(b, _)| b)
+}
+
+/// [`fillet_each`], with the picks whose edges a larger, overflowing round removed whole.
+pub(crate) fn fillet_each_removing(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     if radii.len() != edges.len() {
         return Err(KernelError::Invalid("one radius per edge".into()));
     }
-    imp::blend(body, "fillet", Kind::Round(turn), edges, radii)
+    let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, radii, false)?;
+    Ok((b, gone(edges, dropped)))
 }
 
 /// A constant-radius round whose corners at `setbacks` (a point at each corner's vertex, and the

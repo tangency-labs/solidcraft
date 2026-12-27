@@ -786,6 +786,21 @@ pub fn fillet_max_each(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: Fille
     refused("fillet max each")
 }
 
+/// `fillet_max_each`, with the picks whose edges a larger, overflowing round removed whole at the
+/// radii used: they are gone, so they are not rounded.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_max_each_removing(
+    _body: &Body,
+    _edges: &[Vec3],
+    _radius: f64,
+    _turn: FilletTurn,
+    _hint: Option<f64>,
+) -> Result<Option<(Vec<f64>, Body, Vec<Vec3>)>> {
+    refused("fillet max each removing")
+}
+
 /// Two equal rounds on the edges of a step that use up its riser, built as a pair where
 /// [`fillet_removing`] refuses them.
 ///
