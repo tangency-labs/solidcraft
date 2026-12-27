@@ -78,6 +78,32 @@ pub fn member_pivot(doc: &Document, st: &ModelState, member: &Member) -> Result<
     crate::eval::frame_member::member_pivot(doc, &doc.evaluation_values(), source, st, &member.line)
 }
 
+/// How far `member` stands from where its Frame Member laid it, along its profile's x and y before its turn (mm),
+/// once it is turned to `angle` (radians) and moved from where it is now until its outside just touches `lines`
+/// (each a point on it and its direction, in the member's component's frame as [`member_axis`] is): one line or two,
+/// seen along the member, each touched from the side the member's centre is on.
+pub fn member_touching(
+    doc: &Document,
+    st: &ModelState,
+    member: &Member,
+    angle: f64,
+    lines: &[(cad_values::Vec3, cad_values::Vec3)],
+) -> Result<[f64; 2]> {
+    let source = doc.feature(member.feature.0).ok_or_else(|| invalid("the member's feature no longer exists"))?;
+    let vals = doc.evaluation_values();
+    let (plane, regions, centre) = crate::eval::frame_member::member_stand(doc, &vals, source, st, &member.line)?;
+    let now = crate::frame::member_moves(doc, &vals, member.feature).remove(&member.line).map_or([0.0; 2], |(_, now)| now);
+    // The Frame Member's own turn for the line adds to the step's.
+    let own = match &source.kind {
+        crate::FeatureKind::FrameMember { turns, .. } => turns.get(&member.line).copied().unwrap_or(0.0).to_radians(),
+        _ => 0.0,
+    };
+    let outline: Vec<_> = regions.into_iter().flat_map(|r| r.outer.segs).collect();
+    let seen: Vec<_> = lines.iter().map(|(p, d)| (plane.to_local(*p), plane.to_local(*p + *d))).collect();
+    let by = solidcraft_feature_frames::touch::touch_move(&outline, centre, own + angle, &seen).map_err(|e| invalid(e.to_string()))?;
+    Ok([now[0] + by.x, now[1] + by.y])
+}
+
 /// A point inside planar face `index` of `body`, decided on the face by the kernel: its first
 /// edge's middle, moved a little across the edge onto whichever side the face lies. Each failed
 /// round tries a quarter as far, for a narrow face. The kernel's frame on the face's normal and
