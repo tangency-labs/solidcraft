@@ -262,14 +262,18 @@ fn crossing_in_touch(
                     drop(curve, interval, far)?,
                     drop(other, &edge.interval, end)?,
                 ];
-                // (a drop onto a later bend of a curve is no beginning of it)
-                let begin = [
-                    (curve.evaluate_point(k, from[0].parameter)?, end),
-                    (other.evaluate_point(k, from[1].parameter)?, far),
+                // (a drop onto a later bend of a curve is no beginning of it; and the bound below
+                // holds both stretches only where they begin within the tolerance of each other,
+                // as they end)
+                let begins = [
+                    curve.evaluate_point(k, from[0].parameter)?,
+                    other.evaluate_point(k, from[1].parameter)?,
                 ];
-                if from.iter().any(|d| !d.success)
-                    || begin.iter().any(|(p, end)| p.distance(*end) > common)
-                {
+                let begun = from.iter().all(|d| d.success)
+                    && begins[0].distance(end) <= common
+                    && begins[1].distance(far) <= common
+                    && begins[0].distance(begins[1]) <= tolerance;
+                if !begun {
                     continue;
                 }
                 let [mine, theirs] = [(from[0].parameter, at), (from[1].parameter, to.parameter)]
@@ -422,6 +426,22 @@ mod tests {
         let (a, z) = (Point3::X * 3.5, Point3::Y * 3.5);
         let chord = line(a, a + (z - a) * 2.0);
         assert!(!crossing(&chord, &arc, z, 1e-5) && !crossing(&arc, &chord, z, 1e-5));
+    }
+
+    /// Two lines 21 degrees apart that cross 2.7e-5 on. The one starts `h` over the other, which
+    /// began before it: within the tolerance the crossing is their touch, past it it stays,
+    /// whichever of the two is asked. The other line's stretch alone is within 0.93 `h`.
+    #[test]
+    fn both_stretches_begin_within_the_tolerance() {
+        let (cos, tan) = (0.932_324, 0.387_874);
+        for (h, touch) in [(0.9e-5, true), (1.047e-5, false)] {
+            let start = Point3::Y * h;
+            let down = line(start, start + Point3::new(1.0, -tan, 0.0) * cos);
+            let level = line(Point3::X * -1e-5, Point3::X);
+            let met = Point3::X * (h / tan);
+            assert_eq!(crossing(&down, &level, met, 2e-5), touch, "{h:e}");
+            assert_eq!(crossing(&level, &down, met, 2e-5), touch, "{h:e}");
+        }
     }
 
     /// Two edges that lie on each other over a stretch share it: it is no touch.
