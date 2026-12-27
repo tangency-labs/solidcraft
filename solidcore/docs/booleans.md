@@ -311,7 +311,7 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   the start is outside that one, and which of the two is taken as the hit is their order or rounding.
   So where the hit reads as empty space and the body has two solids or more, each other solid with a
   boundary within the body's tolerance of the hit is asked too, by its boundary of lowest dimension
-  there, and the start lies in the one that says so (`solid_touching_at_hit`, solidcraft#41481). One
+  there, and the start lies in the one that says so (`solid_touching_at_hit`). One
   met along its face can't say; the next ray is then fired, and the first answer kept for a point no
   ray settles (`every_solid_that_touches_another_is_hollowed`).
 
