@@ -38967,6 +38967,213 @@ mod round_into_wall {
         }
     }
 
+    /// Two blocks 10 tall joined end to end along x: the first x 0..20, y 0..20, and the second
+    /// x 20..40 with its front set back by `d` at the joint and leaning back from there, at
+    /// (40, `back`). The first block's end shows as a step `d` wide, a wall standing on the
+    /// second's front and leaning over it.
+    fn stepped_fronts(d: f64, back: f64) -> Body {
+        let prism = |corners: [[f64; 2]; 4]| {
+            let sides: Vec<Curve> = (0..4)
+                .map(|i| Curve::Line {
+                    start: [corners[i][0], corners[i][1], 0.0],
+                    end: [corners[(i + 1) % 4][0], corners[(i + 1) % 4][1], 0.0],
+                })
+                .collect();
+            extrude(
+                &sides,
+                [0.0, 0.0, 1.0],
+                10.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        };
+        let first = prism([[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]);
+        let second = prism([[20.0, d], [40.0, back], [40.0, 20.0], [20.0, 20.0]]);
+        boolean(first, second, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// The top front edges of [`stepped_fronts`], the first block's and the second's.
+    fn top_fronts(b: &Body, d: f64, back: f64) -> [usize; 2] {
+        [
+            edge_at(b, [10.0, 0.0, 10.0]),
+            edge_at(b, [30.0, (d + back) / 2.0, 10.0]),
+        ]
+    }
+
+    /// Both top front edges of [`stepped_fronts`] blended at once, the step 0.0001 wide and the
+    /// second front leaning back 10 degrees. The blend is refused beside the step and built
+    /// into the walls, the step a leaning wall on the second front: its column, the slab under
+    /// that front behind the step's plane, holds the end of the first block's edge too, and
+    /// the material given back there left that edge sharp at its end, the blend reported as
+    /// built. It is refused as too large at the first block's edge instead, the part left as
+    /// it was. A build that blends both edges whole is as right: its section along each edge,
+    /// `(1 - pi / 4) r^2` for a round and `s^2 / 2` for a chamfer, times
+    /// `20 + 20 / cos(10 deg)`. With the step 0.001 wide and a lean of 2 degrees, rounded 1,
+    /// the blend's first try builds a body that is not valid and only its try at a looser
+    /// tolerance comes to the walls, which left the edge sharp as well: there the first try's
+    /// refusal stands, which names no edge.
+    #[test]
+    fn an_edge_left_sharp_by_a_leaning_step_s_column_is_refused_at_that_edge() {
+        all_fixes();
+        for (d, lean, kind, size, section, named) in [
+            (
+                1e-4,
+                10.0_f64,
+                Blend::Round,
+                2.0,
+                (1.0 - PI / 4.0) * 4.0,
+                true,
+            ),
+            (1e-4, 10.0, Blend::Chamfer, 0.5, 0.125, true),
+            (1e-3, 2.0, Blend::Round, 1.0, 1.0 - PI / 4.0, false),
+        ] {
+            let back = d + 20.0 * det::tan(lean.to_radians());
+            let length = 20.0 + (400.0 + (back - d) * (back - d)).sqrt();
+            let b = stepped_fronts(d, back);
+            let before = volume(&b);
+            let picks = top_fronts(&b, d, back);
+            let built = blend(&b, kind, &picks, &[size; 2], &[], Corners::Filled);
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{kind:?} {size}"
+            );
+            match built {
+                Ok(_) => {
+                    let (got, expect) = (before - volume(&b), section * length);
+                    assert!(
+                        rel(got, expect) < 1e-7,
+                        "{kind:?} {size}: took {got}, both edges whole {expect}"
+                    );
+                }
+                Err(Error::TooLarge { at: Some(at), .. }) => {
+                    assert_eq!(volume(&b), before, "{kind:?} {size}");
+                    assert!(
+                        at[0] > 0.0 && at[0] < 20.0 && at[1].abs() < 1e-9 && at[2] == 10.0,
+                        "{kind:?} {size}: at {at:?}, not on the first block's top front edge"
+                    );
+                }
+                Err(Error::NotSolidBecause { .. }) if !named => {
+                    assert_eq!(volume(&b), before, "{kind:?} {size}");
+                }
+                Err(e) => panic!("{kind:?} {size}: {e:?}"),
+            }
+        }
+    }
+
+    /// A plate 40 x 30 x 10 with a block on its top 0.36 from the front edge: a rectangle 8 x 6
+    /// with corners rounded 1, turned 15 degrees about (15, 0.1), 5 tall, its walls leaning 3
+    /// degrees out over the plate. The top front edge is rounded 1, which runs under the
+    /// block's foot. The edge lies within the box of the block's column but on none of its
+    /// feet, and the material given back left 2.76 mm of it sharp beside the block (5.906
+    /// taken), the round reported as built. It is refused as too large at that edge, the part
+    /// left as it was. A build that rounds the edge whole is as right: `(1 - pi / 4) 40` less
+    /// the plate's material kept under the foot, the round's depth `1 - sqrt(1 - (1 - y)^2)`
+    /// summed over the foot within y < 1, 0.0685 by quadrature (the lean not modelled, below
+    /// 0.01): 8.5156.
+    #[test]
+    fn an_edge_left_sharp_beside_a_leaning_block_s_foot_is_refused_at_that_edge() {
+        all_fixes();
+        let (sin, cos) = det::sin_cos(15.0_f64.to_radians());
+        let at = |x: f64, y: f64| [15.0 + cos * x - sin * y, 0.1 + sin * x + cos * y, 10.0];
+        let side = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+            start: at(a[0], a[1]),
+            end: at(b[0], b[1]),
+        };
+        let corner = |c: [f64; 2], quarter: f64| Curve::Arc {
+            center: at(c[0], c[1]),
+            axis: [0.0, 0.0, 1.0],
+            reference: [cos, sin, 0.0],
+            radius: 1.0,
+            start: (quarter - 1.0) * PI / 2.0,
+            end: quarter * PI / 2.0,
+        };
+        let foot = [
+            side([1.0, 0.0], [7.0, 0.0]),
+            corner([7.0, 1.0], 0.0),
+            side([8.0, 1.0], [8.0, 5.0]),
+            corner([7.0, 5.0], 1.0),
+            side([7.0, 6.0], [1.0, 6.0]),
+            corner([1.0, 5.0], 2.0),
+            side([0.0, 5.0], [0.0, 1.0]),
+            corner([1.0, 1.0], 3.0),
+        ];
+        let block = extrude(
+            &foot,
+            [0.0, 0.0, 1.0],
+            5.0,
+            -(3.0_f64.to_radians()),
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let plate = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+        let b = boolean(plate, block, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&b);
+        let pick = edge_at(&b, [20.0, 0.0, 10.0]);
+        let built = blend(&b, Blend::Round, &[pick], &[1.0], &[], Corners::Filled);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        match built {
+            Ok(_) => {
+                let got = before - volume(&b);
+                assert!((got - 8.5156).abs() < 0.06, "took {got}");
+            }
+            Err(Error::TooLarge { at: Some(at), .. }) => {
+                assert_eq!(volume(&b), before);
+                assert!(
+                    at[0] > 0.0 && at[0] < 40.0 && at[1].abs() < 1e-9 && at[2] == 10.0,
+                    "at {at:?}, not on the plate's top front edge"
+                );
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    /// A plate 40 x 40 x 8 with a pocket of radius 7.7 from above down to z = 2.5 and a
+    /// countersink through its floor, radius 7.5 there and 5 at z = 0, and a pin of radius 2
+    /// on the underside at (7.5, 0), 3 long. Both rims of the countersink are rounded 1: the
+    /// upper round runs into the pocket's wall 0.2 from the rim, the lower one under the pin.
+    /// The pin's column holds the lower rim's round, and the material given back left that rim
+    /// sharp there, the round reported as built. It is refused as too large at a rim, the part
+    /// left as it was. A build that rounds both rims whole is as right: the part,
+    /// `12800 - 5.5 pi 7.7^2 - 2.5 pi (5^2 + 5 * 7.5 + 7.5^2) / 3 + 12 pi` = 11502.3547, less
+    /// 0.9368 at the upper rim (the round inside radius 7.7) and 44.3371 at the lower (the
+    /// round outside the pin), both by quadrature of the section: 11457.0807.
+    #[test]
+    fn a_countersink_s_rims_between_a_pocket_wall_and_a_pin_are_rounded_whole_or_refused() {
+        all_fixes();
+        let cut = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+        let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 8.0]).unwrap();
+        let pocket = make_cylinder([0.0, 0.0, 2.5], 7.7, 8.0).unwrap();
+        let sink = make_cone([0.0; 3], 5.0, 7.5, 2.5).unwrap();
+        let pin = make_cylinder([7.5, 0.0, -3.0], 2.0, 3.0).unwrap();
+        let b = boolean(cut(cut(plate, pocket), sink), pin, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        assert!((before - 11502.3547).abs() < 1e-3, "{before}");
+        let picks = [edge_at(&b, [-7.5, 0.0, 2.5]), edge_at(&b, [-5.0, 0.0, 0.0])];
+        let built = blend(&b, Blend::Round, &picks, &[1.0; 2], &[], Corners::Filled);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        match built {
+            Ok(_) => {
+                let got = volume(&b);
+                assert!((got - 11457.0807).abs() < 0.03, "left {got}");
+            }
+            Err(Error::TooLarge { at: Some(at), .. }) => {
+                assert_eq!(volume(&b), before);
+                let radius = at[0].hypot(at[1]);
+                assert!(
+                    ((radius - 7.5).abs() < 1e-6 && (at[2] - 2.5).abs() < 1e-9)
+                        || ((radius - 5.0).abs() < 1e-6 && at[2].abs() < 1e-9),
+                    "at {at:?}, on neither rim"
+                );
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
     /// The bore's radius and the ledge's level of [`lune_ledge`].
     const HOLE: f64 = 10.0;
     const LEDGE: f64 = 3.0;

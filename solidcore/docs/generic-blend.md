@@ -919,7 +919,11 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   nothing, the round is built with the columns of the faces whose feet all close into loops,
   alone, as before either kind was planned (not for a round refused as having no room, which
   was not built then); only where those give nothing too does a refusal stand, the kernel's
-  beside a run of planes, too large beside a cylinder's foot. One such vertex is built in the
+  beside a run of planes, too large beside a cylinder's foot. A column can hold a
+  picked edge within it too (the next edge along, past a low step that leans), and the
+  part given back there would undo its round. Where a sharp edge of the body built still runs
+  along a picked edge, nothing is built: the round is refused as too large at that edge.
+  One such vertex is built in the
   kernel: two plane faces that only
   touch there, sharing no edge (a flat cut tangent to a cone's top rim), with two rounded edges
   on each, all four of one radius, convex, leaving the vertex along the planes' common line.
