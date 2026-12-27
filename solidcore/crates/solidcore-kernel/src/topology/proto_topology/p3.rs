@@ -162,7 +162,7 @@ use crate::geom::geom_utility::p1::{circle_coplanar_circle_intersect_in_contact,
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{coincidence_reach_3d, contact_tol_3d, xsect_tol_3d_from_zones, zone_tol3d};
-use crate::intersect::curve_class::p3::curve_runs_along;
+use crate::intersect::curve_class::p3::curve_runs_along_strictly;
 use crate::intersect::curve_class::p5::ExtractOptions;
 use crate::intersect::curve_class::{ClassificationInit, CurveClassification, CurveInterval};
 use crate::intersect::point_class::{
@@ -3838,8 +3838,8 @@ fn edge_pair<O: ClassObject>(a: Option<O>, b: Option<O>) -> Option<(O, O)> {
 
 /// Whether the whole of `curve` over its interval is proved within `reach` of a stretch of
 /// `other` over its interval, the one between the points closest to the curve's two ends:
-/// [`curve_runs_along`], a bound from control points with their rounding, never samples. A
-/// curve too far away, or one the bound cannot settle, is not beside. A point within `near` of
+/// [`curve_runs_along_strictly`], a bound from control points with their rounding, never samples.
+/// A curve too far away, or one the bound cannot settle, is not beside. A point within `near` of
 /// an end of `other` is that end.
 ///
 /// # Errors
@@ -3865,7 +3865,7 @@ fn runs_beside(
         return Ok(false);
     }
     let stretch = Extent1d::from_min_max(min2(a, b), max2(a, b));
-    match curve_runs_along(k, curve, interval, other, &stretch, reach) {
+    match curve_runs_along_strictly(k, curve, interval, other, &stretch, reach) {
         Err(e) if !e.is_unported_or_cancelled() => Ok(false),
         settled => settled,
     }
@@ -6713,6 +6713,48 @@ mod tests {
                 reversed
             )));
         }
+    }
+
+    /// The bound is the reach itself, for two circles in one plane too, which
+    /// `curve_runs_along` lets pass it by the coordinates' resolution: a boss's arc whose two ends
+    /// lie within the reach of a round edge, and whose middle passes it by less than that, is not
+    /// beside the edge; the arc drawn in by a millionth of a millimetre is.
+    #[test]
+    fn an_arc_past_the_reach_by_a_rounding_between_its_ends_is_not_beside() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::intersect::curve_class::p3::curve_runs_along;
+        let k = Kernel::default();
+        let all = Extent1d::from_raw(0.0, 360.0);
+        let circle = |centre: Vec3, x: Vec3, y: Vec3, radius: f64| {
+            let options = EllipseOptions::default();
+            Curve::from(Ellipse::new_circle(&k, centre, x, y, all, radius, &options).unwrap())
+        };
+        let (c, s) = (0.8178681931579774, 0.5754056122601738);
+        let boss = |cx: f64| {
+            let (x, y) = (Vec3::new(c, s, 0.0), Vec3::new(-s, c, 0.0));
+            circle(Vec3::new(cx, 0.0, 0.0), x, y, 0.07000000000000013)
+        };
+        let (x, y) = (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0));
+        let edge = circle(Vec3::new(0.0, 0.0, 0.0), x, y, 2.4);
+        let reach = 2.0e-5;
+        let past = boss(2.33002);
+        // the arc's middle is the boss's point farthest from the edge's centre
+        let beyond = Vec3::new(3.0, 0.0, 0.0);
+        let (middle, _) = closest_on(&k, &past, &all, beyond, reach).unwrap().unwrap();
+        let arc = Extent1d::from_raw(middle - 0.0016, middle + 0.0016);
+        let end = |t: f64| {
+            let p = past.evaluate_point(&k, t).unwrap();
+            let (at, gap) = closest_on(&k, &edge, &all, p, reach).unwrap().unwrap();
+            assert!(gap <= reach, "{gap:e}");
+            at
+        };
+        let (a, b) = (end(arc.min()), end(arc.max()));
+        let stretch = Extent1d::from_min_max(min2(a, b), max2(a, b));
+        assert!(curve_runs_along(&k, &past, &arc, &edge, &stretch, reach).unwrap());
+        let beside =
+            |curve: &Curve| runs_beside(&k, (curve, &arc), (&edge, &all), reach, reach).unwrap();
+        assert!(!beside(&past));
+        assert!(beside(&boss(2.33002 - 1.0e-6)));
     }
 
     /// Proto edges in a chain or a ring are the ones no other reaches; a chain that another
