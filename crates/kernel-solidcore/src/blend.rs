@@ -861,13 +861,13 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
 /// Carrying the face on instead ends the round where the face's outline does, which leaves a ledge
 /// along that edge (solidcraft#40807), so this is tried before that. `Ok(None)` where neither face of
 /// the edge has a hole or a boss on it, and where the round is refused this way too or loses one.
-fn round_with_features_kept(steps: &CarryOn<'_>, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+fn round_with_features_kept(steps: &CarryOn<'_>, blend: impl Fn(&Traced) -> Result<Traced>) -> Result<Option<Body>> {
     let Some((rec, e)) = steps.faces else { return Ok(None) };
     let holed = |f: u32| rec.rec.faces.get(f as usize).is_some_and(|f| f.loops.len() > 1);
     if !rec.faces_of(e).into_iter().any(holed) {
         return Ok(None);
     }
-    let made = solidcore_ops::with_features_kept(|| blend(steps.body)).and_then(|b| closed(steps.body, b));
+    let made = solidcore_ops::with_features_kept(|| blend(&Traced::asked(steps.body))).and_then(|b| solidcore_ops::CarryOnOps::closed(steps, b));
     if cancelled() {
         return Err(crate::watch::cancelled_error("blend"));
     }
@@ -877,7 +877,7 @@ fn round_with_features_kept(steps: &CarryOn<'_>, blend: impl Fn(&Body) -> Result
     if let Some(beside) = &steps.beside {
         beside.lost.set(None);
     }
-    Ok(kept.then_some(made))
+    Ok(kept.then_some(made.body))
 }
 
 /// [`concave_overflow_round`]'s steps: where it applies, the kernel's recipe
