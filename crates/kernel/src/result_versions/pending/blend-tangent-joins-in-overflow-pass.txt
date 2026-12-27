@@ -1,0 +1,1 @@
+blend: Keep fitting tangent joins together when a round overflows its end face; separating them could cap a drafted notch rim across its contact-line transition and refuse a round that fits.

@@ -84,9 +84,10 @@ impl FilletSession<'_> {
     /// `GetMitredEdges` (the fork's, tangency-labs/smlib `9ba2b12`, WR-634): when
     /// `do_fillet` stopped with
     /// [`crate::blend::fillet_geom::p1::FilletErrorType::OverflowFirst`], the target edges
-    /// of each two blends mitred at a face's concave corner (an Nx2 corner whose
-    /// `IsMitre` is set), two by two in corner order; empty otherwise (preparing the edges
-    /// clears them). Mitres at such corners come from
+    /// of coupled blends, two by two in corner order; empty otherwise (preparing the
+    /// edges clears them). Besides mitres and tight bridges, this includes tangent
+    /// joins whose rail sheets both fit: splitting them can insert a cap across the
+    /// contact-line transition. Mitres at such corners come from
     /// the mixed-convexity mitre (WR-642) or a corner set to bevel.
     #[must_use]
     pub fn mitred_edges(&self) -> Vec<EdgeId> {

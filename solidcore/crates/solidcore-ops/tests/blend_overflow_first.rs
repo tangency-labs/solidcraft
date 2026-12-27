@@ -750,3 +750,217 @@ fn both_pieces_of_an_edge_a_leaning_slot_cuts_are_rounded_together() {
         );
     }
 }
+
+/// Native-list edge picks, without a record conversion that could reorder the edges.
+fn notch_rim_edges(b: &Body, points: &[[f64; 3]]) -> Vec<usize> {
+    let k = Kernel::default();
+    let held = b.lock();
+    points
+        .iter()
+        .map(|p| {
+            let p = Vec3::new(p[0], p[1], p[2]);
+            held.edge_list()
+                .iter()
+                .enumerate()
+                .map(|(i, &e)| {
+                    (
+                        i,
+                        edge_closest_point(&k, &held, e, p)
+                            .unwrap()
+                            .closest
+                            .distance,
+                    )
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap()
+                .0
+        })
+        .collect()
+}
+
+/// The report's 160 x 100 x 60 block, rounded through-notch, optional two-wall draft,
+/// and shallow chamfer. All choices are made from exact edge/face queries.
+#[allow(clippy::disallowed_methods)] // test geometry and independently derived picks
+fn notch_at_shallow_chamfer(drafted: bool) -> Body {
+    use solidcore_ops::blend::{chamfer_sides_facing, ChamferSecond};
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let block = solidcore_ops::make_box([0.0; 3], [160.0, 100.0, 60.0]).unwrap();
+    let tool = solidcore_ops::make_box([50.0, 60.0, -5.0], [60.0, 60.0, 80.0]).unwrap();
+    let b = solidcore_ops::boolean::boolean(block, tool, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let upright = notch_rim_edges(&b, &[[50.0, 60.0, 30.0], [110.0, 60.0, 30.0]]);
+    blend(&b, Blend::Round, &upright, &[15.0], &[], Corners::Filled).unwrap();
+    let rounded = 816_000.0 + 27_000.0 * (1.0 - std::f64::consts::PI / 4.0);
+    assert!((b.volume(1e-8).unwrap() - rounded).abs() < 1e-3);
+    if drafted {
+        let order = b.own_order();
+        let faces: Vec<usize> = [[80.0, 60.0, 30.0], [50.0, 90.0, 30.0]]
+            .iter()
+            .map(|p| {
+                (0..order.faces.len())
+                    .find(|&i| {
+                        b.face_distances(&order, i, &[*p]).unwrap()[0].is_some_and(|d| d < 1e-8)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        solidcore_ops::offset::draft(
+            &b,
+            &order,
+            &faces,
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            2.0_f64.to_radians(),
+        )
+        .unwrap();
+    }
+    let edge = notch_rim_edges(&b, &[[25.0, 100.0, 60.0]]);
+    chamfer_sides_facing(
+        &b,
+        &edge,
+        10.0,
+        ChamferSecond::Angle(20.0_f64.to_radians()),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap();
+    b
+}
+
+/// Check both the overflow partition and its final solid. The partition assertion also
+/// fails on the undrafted neighbour without the fix, although its old cap happened to fit.
+#[allow(clippy::disallowed_methods)] // test geometry and independently derived picks
+fn check_notch_rim(drafted: bool, mirrored: bool) {
+    use solidcore::blend::fillet_executive::session::FilletSession;
+    use solidcore::blend::fillet_geom::p1::FilletErrorType;
+
+    let b = notch_at_shallow_chamfer(drafted);
+    if mirrored {
+        b.transform(&[
+            [-1.0, 0.0, 0.0, 160.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    }
+    let shift = if drafted {
+        60.0 * 2.0_f64.to_radians().tan()
+    } else {
+        0.0
+    };
+    // One point on each of the five spans; the arc picks need only be nearer their
+    // arcs than their neighbouring straight spans. Reverse the reflected pick order.
+    let mut points = [
+        [80.0, 60.0 - shift, 60.0],
+        [54.0 - shift, 64.0 - shift, 60.0],
+        [106.0, 64.0 - shift, 60.0],
+        [50.0 - shift, 82.0, 60.0],
+        [110.0, 85.0, 60.0],
+    ];
+    if mirrored {
+        for p in &mut points {
+            p[0] = 160.0 - p[0];
+        }
+    }
+    let mut edges = notch_rim_edges(&b, &points);
+    if mirrored {
+        edges.reverse();
+    }
+    assert_eq!(
+        edges
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        5
+    );
+    let (copy, copy_order) = b.copy_with_order(&b.own_order()).unwrap();
+    {
+        let mut k = Kernel::default();
+        k.fixes = solidcraft_fixes::solidcraft_fixes();
+        let mut held = copy.lock();
+        let picked: Vec<_> = edges.iter().map(|&i| copy_order.edges[i]).collect();
+        let mut s = FilletSession::new(&mut k, &mut held).unwrap();
+        s.set_overflow_first(true);
+        s.prepare_constant_radius_edges(&mut k, &picked, 5.0, 1, 1, 1.0)
+            .unwrap();
+        assert!(s.do_fillet(&mut k).is_err());
+        assert_eq!(s.error_info().code, FilletErrorType::OverflowFirst as i32);
+        assert_eq!(s.overflow_edges().len(), 1);
+        let coupled = s.mitred_edges();
+        assert_eq!(coupled.len(), 8, "the four tangent joins stay in one pass");
+        assert!(picked.iter().all(|e| coupled.contains(e)));
+    }
+    let made = blend(&b, Blend::Round, &edges, &[5.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false; 5]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let expected = if drafted {
+        813_892.035_952_651
+    } else {
+        820_220.741_246_373
+    };
+    let v = b.volume(1e-8).unwrap();
+    assert!((v - expected).abs() < 1e-3, "{v} vs {expected}");
+}
+
+/// The drafted notch of SolidCraft #42252. Independent volume derivation (mm):
+/// put `H=60`, `R=15`, `r=5`, `s=sin(2deg)`, `c=cos(2deg)`, `t=s/c`,
+/// `a=50-H*t`, `b=60-H*t`, `k=(1-s)/c`, `q=tan(20deg)`, `D=10*q`.
+/// The sharp notch section is `(60+t*z)*(40+t*z)`. Projecting the two cylindrical
+/// corner sectors onto a horizontal plane restores areas
+/// `AL=R²*(1-sqrt(1+2*t²)*acos(s²)/2)` and `AR=R²*(1-pi/4)/c`.
+/// Thus the drafted body is `816000-180000*t-72000*t²+H*(AL+AR)`.
+/// The chamfer removes `a*50*q+t*1000*q²/6`, leaving 814545.219076396.
+///
+/// For the rim, integrate the flux of `(0,0,z-H)` over the replaced wall patches
+/// and the new rolling-ball envelope. This avoids treating tilted cylinders as tori.
+/// The centre curve is at `z=H-r`; its circular section is
+/// `m+r*(cos(theta)*Nh+sin(theta)*Z)`, where `Nh` is the horizontal wall normal.
+/// Put `A(v)=sqrt(1-v²)-pi/4+asin(v)/2-v*sqrt(1-v²)/2`,
+/// `B(v)=1/6-v²/2+v³/3`, `C(v)=(1-v)²/2`.
+/// Integrating the envelope from `theta=asin(v)` to `pi/2` gives `A` and `B`;
+/// integrating the old wall from its contact height to `H` gives `C`.
+/// The straight top lengths are `L=(100-b-R*c,95-a-R*c,100-b-R/c)`;
+/// their centre lengths are `Lc=(L0-r*s*k,L1-r*s*k,L2-r*t)`.
+/// Their loss is `r²*sum(Lc*A(v))`, `v=(s,s,0)`, less
+/// `t*((L0+L1)*d²/2-2*t*d³/3)`, `d=r*(1-s)`: 435.373981208.
+/// On the left arc, `phi=0..pi/2`, `beta=t*(cos(phi)+sin(phi))`,
+/// `f=(1+2*t²)/(1+beta²)^(3/2)`; on the right, `phi=pi/2..pi`,
+/// `beta=t*sin(phi)`, `f=(1+t²)/(1+beta²)^(3/2)`.
+/// Here `v=beta/sqrt(1+beta²)` and `R*f` is the horizontal ellipse's curvature
+/// radius. The arcs' loss is the integral of
+/// `r²*((R+r)*f*A(v)-r*B(v)-beta*R*f*C(v))`: 252.724940651.
+/// Finally the chamfer already removed the overlap
+/// `J=integral(0..D,(t*w+r*k-sqrt(r²-(r-w)²))*(10-w/q) dw)`
+/// = 34.915798114. Hence `V=814545.219076396-435.373981208-252.724940651+J`
+/// = 813892.035952651. These are mathematical integrals, not measured expectations.
+/// Without coupling the straight overflow round is capped at the original smooth
+/// vertex; its wall contact lies across the tilted cylinder seam and is refused.
+#[test]
+fn a_drafted_notch_rim_keeps_its_tangent_joins_through_an_overflow() {
+    check_notch_rim(true, false);
+}
+
+/// Reflecting `x` to `160-x` preserves every integral in the preceding derivation.
+/// Reversing the picks exchanges solver/rail order. The uncoupled reflected join has
+/// the same off-face cap, and the partition assertion fails before any build.
+#[test]
+fn a_reflected_drafted_notch_rim_keeps_its_joins_with_reversed_picks() {
+    check_notch_rim(true, true);
+}
+
+/// With zero draft the preceding integrals reduce to the closed form:
+/// `V0=816000+27000*(1-pi/4)-2500*tan(20deg)=820884.324002603`;
+/// `L=80+15*pi`, rim loss `L*r²*(1-pi/4)+(pi/2)*r³*(5/3-pi/2)-J`,
+/// `r=5`, `D=10*tan(20deg)`,
+/// `J=integral(0..D,(r-sqrt(r²-(r-w)²))*(10-w/tan(20deg)) dw)`
+/// = 37.266846683361. Therefore `V=820220.741246373`.
+/// This neighbour already built: its volume must stay the same. Without the fix
+/// its partition assertion fails because the four tangent joins are not coupled.
+#[test]
+fn an_undrafted_notch_rim_keeps_its_volume_when_its_joins_stay_together() {
+    check_notch_rim(false, false);
+}

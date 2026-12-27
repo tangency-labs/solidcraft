@@ -3082,16 +3082,17 @@ pub trait SolverGeometryAccess<O: ClassObject + SolutionObject + Ord> {
         );
         Ok(false)
     }
-    /// The fork's mitred-pair test of the overflow-first stop (WR-634,
-    /// tangency-labs/smlib@9ba2b12): for an Nx2 corner whose `IsMitre` is set, the edges
-    /// of its two filleted edge uses (`GetFilletedEdgeuses`), in order; `None` for any
-    /// other corner (and a null one). Only an accessor with live corners can tell; the
-    /// default finds none.
+    /// Edges that the overflow-first pass must keep together: mitres, tight joins,
+    /// and tangent joins whose two rail sheets fit. Splitting a tangent join inserts
+    /// a cap through the original vertex, which need not contain the contact-line
+    /// transition on inclined supports. `fitting` holds the target edges whose rails
+    /// fit in the joint classification; an unfit neighbour retains its own overflow
+    /// construction instead of being forced into the first pass.
     ///
     /// # Errors
-    /// Those of `GetFilletedEdgeuses` and the edge lookups.
-    fn geometry_mitred_corner_edges(&self, corner: O) -> Result<Option<(O, O)>> {
-        let _ = corner;
+    /// Those of the corner's filleted edge uses and the edge lookups.
+    fn geometry_coupled_corner_edges(&self, corner: O, fitting: &[O]) -> Result<Option<(O, O)>> {
+        let _ = (corner, fitting);
         Ok(None)
     }
     /// Not upstream (#20314): the target edges `corner` blends (those of its filleted edge
@@ -3646,6 +3647,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let mut rolls_over = false;
         let mut wraps = false;
         let mut overflowing = Vec::new();
+        let mut fitting = Vec::new();
         let mut overflow_end_pairs = Vec::new();
         // #20314: the overflowing rounds that are plain cliffs (they take material off, their
         // overflow neither bounded by a continued cliff nor a concave crash)
@@ -3654,6 +3656,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         while let Some(solver) = self.solvers.get(index).copied() {
             index += 1;
             let judged = access.geometry_rails_fit_judged(k, solver, self)?;
+            if judged.fit && !judged.rolls_over {
+                if let Some(edge) = access.geometry_overflow_edge(solver)? {
+                    fitting.push(edge);
+                }
+            }
             let continued = !judged.continued_cliffs.is_empty();
             self.passed_end_rim |= judged.end_rim_passed;
             if judged.concave_overflow_trim {
@@ -3799,14 +3806,16 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
             self.overflow_edges = overflowing;
             self.overflow_end_pairs = overflow_end_pairs;
-            // The fork's (tangency-labs/smlib@9ba2b12): two blends mitred at a face's
-            // concave corner meet in their mitre, each run on past the corner: one corner
-            // of the two, built with both, whichever overflows.
+            // Keep shared joins in one pass. A tangent join's contact lines can meet
+            // away from the original vertex: separating its rounds would insert an
+            // artificial smooth-end cap before the neighbouring round is built.
             self.mitred_edges.clear();
             let mut index = 0;
             while let Some(corner) = self.corners.get(index).copied() {
                 index += 1;
-                if let Some((first, second)) = access.geometry_mitred_corner_edges(corner)? {
+                if let Some((first, second)) =
+                    access.geometry_coupled_corner_edges(corner, &fitting)?
+                {
                     self.mitred_edges.push(first);
                     self.mitred_edges.push(second);
                 }
