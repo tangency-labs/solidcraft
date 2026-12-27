@@ -895,10 +895,22 @@ given larger than the room for it.
 
 - `frame.profile.list` `{family?}`: every kind, its dimensions and a working example; and the
   standard sizes by name, family by family.
-- `frame.profile.properties` `{profile, density?}`: the section, worked out exactly from its lines
-  and arcs: `area` (mm²), `centroid` (mm from the bounding box centre), `ixx`, `iyy`, `ixy` (mm⁴
-  about the centroid), `width`, `height`; with `density` (kg/m³), `mass_per_m` (kg/m); `size` when
-  the profile is a standard size.
+- `frame.profile.properties` `{profile | profile_sketch, profiles?, exact_regions?, density?}`: the
+  section, worked out from its own lines, arcs, ellipses and splines before there is a member:
+  `area` (mm²), `centroid` (mm, from the bounding box centre), `ixx` = ∫ y² dA, `iyy` = ∫ x² dA and
+  `ixy` = ∫ x·y dA (mm⁴), `width`, `height`; with `density` (kg/m³), `mass_per_m` (kg/m); `size` when
+  the profile is a standard size. The second moments of area are about axes through the centroid,
+  parallel to the profile's x and y.
+  - `profile_sketch` takes a sketch's closed profile with its holes in place of `profile`, picked as
+    `frame.member` picks it. Its `centroid` is measured from the sketch's origin, and its axes are the
+    sketch's own x and y, which `axes` gives in world coordinates (`centroid`, `x_axis`, `y_axis`).
+    `profiles` in the reply lists the profiles it is made of, by index as `sketch.inspect` lists
+    them.
+  - A sketch of several separate pieces is refused with the `profiles` that picks each, its area and
+    its centroid; one with no closed profile, with where it is open. An outline that crosses itself
+    is named, with the curves that cross. Where a spline crosses itself within one of its spans, or
+    has weights that no conic has, the outline follows it in short straight pieces, and `warning`
+    says so.
 - `frame.profile.insert` `{profile, at?, anchor?, angle?, fixed?, sketch?}`: draws the profile into
   the sketch being edited, its `anchor` point (`center`, `centroid`, or a corner or edge middle of
   the bounding box such as `bottom_left`) on `at`, turned by `angle` radians. The curves are locked
@@ -907,6 +919,7 @@ given larger than the room for it.
 
 ```json
 {"command": "frame.profile.insert", "params": {"profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}, "at": [0, 0], "anchor": "bottom_left"}}
+{"command": "frame.profile.properties", "params": {"profile_sketch": "45x45 section", "density": 2700}}
 ```
 
 ## Gussets

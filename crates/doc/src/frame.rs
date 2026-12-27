@@ -15,6 +15,7 @@
 //! clockwise, as [`Region2`] expects.
 
 use cad_geom::det::DetMath;
+use cad_geom::section_moments::section_moments;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
@@ -369,7 +370,7 @@ impl crate::walk::Walk for ProfileSpec {
 pub use crate::eval::frame_member::{
     LaterPieces, SectionView, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing, is_member_line,
     is_member_wire, is_straight_curve, located_point, member_line_ids, member_moves, member_names, member_of_body, member_parts, member_segments,
-    member_turns, members_cross, members_of_bodies, overlap_parent, section_view,
+    member_turns, members_cross, members_of_bodies, overlap_parent, section_view, sketch_section,
 };
 pub use crate::frame_corners::{CornerOverride, CornerType, MAX_GAP, MemberRef, checked_gap, read_coped};
 pub use crate::frame_plate::{PlateHoles, PlateMember, PlateShape, plate_member, plate_region};
@@ -953,47 +954,6 @@ pub fn rounded_polygon(pts: &[Vec2], radii: &[f64]) -> Result<Loop2> {
     Ok(Loop2 { segs })
 }
 
-/// Gauss–Legendre nodes and weights on [0, 1] (5 points).
-const GL5: [(f64, f64); 5] = [
-    (0.046_910_077_030_668, 0.118_463_442_528_094_5),
-    (0.230_765_344_947_158_5, 0.239_314_335_249_683_2),
-    (0.5, 0.284_444_444_444_444_4),
-    (0.769_234_655_052_841_5, 0.239_314_335_249_683_2),
-    (0.953_089_922_969_332, 0.118_463_442_528_094_5),
-];
-
-/// The boundary integrals of one loop, as it runs (counter-clockwise positive): area, ∫x dA,
-/// ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA, by Green's theorem.
-fn loop_moments(l: &Loop2) -> [f64; 6] {
-    let mut m = [0.0; 6];
-    for seg in &l.segs {
-        let pieces = match seg {
-            Seg2::Line { .. } => 1,
-            _ => 16,
-        };
-        for k in 0..pieces {
-            let h = 1.0 / pieces as f64;
-            for (x, wt) in GL5 {
-                let t = (k as f64 + x) * h;
-                let (p, dp) = (seg.point_at(t), seg.derivative(t));
-                let w = wt * h;
-                let terms = [
-                    p.x * dp.y,
-                    0.5 * p.x * p.x * dp.y,
-                    -0.5 * p.y * p.y * dp.x,
-                    p.x * p.x * p.x * dp.y / 3.0,
-                    -p.y * p.y * p.y * dp.x / 3.0,
-                    0.5 * p.x * p.x * p.y * dp.y,
-                ];
-                for (acc, v) in m.iter_mut().zip(terms) {
-                    *acc += w * v;
-                }
-            }
-        }
-    }
-    m
-}
-
 /// Points of `l` that include its extremes along x and y: every segment's ends, and where an arc
 /// passes a quarter turn. Free-form segments add the polyline points within 1 µm.
 fn extreme_points(l: &Loop2) -> Vec<Vec2> {
@@ -1022,23 +982,15 @@ fn extreme_points(l: &Loop2) -> Vec<Vec2> {
     out
 }
 
-/// The section properties of `region` (outer loop and holes, whichever way each runs).
+/// The section properties of `region` (outer loop and holes, whichever way each runs), from its own
+/// curves ([`section_moments`]): the one calculation behind the built-in profiles, a sketch's
+/// profile and an anchor on the centroid. All zero for a region with no area.
 pub fn section(region: &Region2) -> Section {
-    let mut m = loop_moments(&region.outer.ccw());
-    for hole in &region.holes {
-        for (acc, v) in m.iter_mut().zip(loop_moments(&hole.ccw())) {
-            *acc -= v;
-        }
-    }
-    let [a, sx, sy, jyy, jxx, jxy] = m;
-    let (cx, cy) = if a.abs() > 1e-300 { (sx / a, sy / a) } else { (0.0, 0.0) };
-    let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
-    for p in extreme_points(&region.outer) {
-        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
-        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
-    }
-    let (width, height) = if lo.x <= hi.x { (hi.x - lo.x, hi.y - lo.y) } else { (0.0, 0.0) };
-    Section { area: a, centroid: [cx, cy], ixx: jxx - a * cy * cy, iyy: jyy - a * cx * cx, ixy: jxy - a * cx * cy, width, height }
+    let bounds = region.bounds();
+    let size = if bounds.is_empty() { Vec2::ZERO } else { bounds.size() };
+    let (area, centroid, [ixx, iyy, ixy]) =
+        section_moments(region).map_or((0.0, Vec2::ZERO, [0.0; 3]), |m| (m.area, m.centroid, [m.ixx, m.iyy, m.ixy]));
+    Section { area, centroid: centroid.into(), ixx, iyy, ixy, width: size.x, height: size.y }
 }
 
 /// Where `anchor` is on the profile made of `regions`, in the profile's own coordinates.

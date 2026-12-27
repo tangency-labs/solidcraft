@@ -2100,7 +2100,7 @@ fn length_shown(doc: &Document, v: f64, as_mm: impl FnOnce() -> String) -> Strin
     }
 }
 
-/// A sketch coordinate for a message: one a hair below zero reads 0, not -0.
+/// A coordinate in mm as [`show_mm`] writes it, one a hair below zero as 0, not -0.
 pub(crate) fn show_coordinate(v: f64) -> String {
     if v.abs() < 5e-7 { "0".to_string() } else { show_mm(v) }
 }

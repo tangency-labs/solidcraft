@@ -1446,7 +1446,7 @@ fn newton_closest(seg: &Seg2, p: Vec2, mut t: f64, mut lo: f64, mut hi: f64) -> 
     t
 }
 /// ∫₀¹ f(t) dt by composite Gauss–Legendre (16 pieces of 5 points).
-fn integrate(seg: &Seg2, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
+pub(crate) fn integrate(seg: &Seg2, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
     let n = 16;
     let mut sum = 0.0;
     for k in 0..n {

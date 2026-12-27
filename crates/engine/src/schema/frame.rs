@@ -14,6 +14,7 @@
 //! never reads `profiles` or `exact_regions`, which pick among a section sketch's profiles; with
 //! `profile_sketch` it never reads `profile`. Given both, or neither, it refuses the call before
 //! it reads anything about the section, so none of the three is read then either.
+//! `frame.profile.properties` takes its section by the same keys and the same rule.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -322,40 +323,104 @@ fn profile_required(schema: &mut Schema) {
     require(schema, "profile");
 }
 
-/// Work out a built-in profile's section: its area, centroid and second moments, about axes
-/// through the centroid, parallel to the profile's x and y.
+/// The schema of a section's keys: one of `profile` and `profile_sketch`, not both.
+fn one_section() -> Value {
+    let only = |key: &str, other: &str| json!({"required": [key], "not": {"required": [other]}});
+    json!([only("profile", "profile_sketch"), only("profile_sketch", "profile")])
+}
+
+/// Leave only the keys of a section that its handler reads (see the module docs). A key counts as
+/// given when it is there, `null` included, as the handlers test it.
+fn read_section_keys(keys: &mut Map<String, Value>) {
+    let unread: &[&str] = match (keys.contains_key("profile"), keys.contains_key("profile_sketch")) {
+        // A built-in profile: the sketch's profile picks are never read.
+        (true, false) => &["profiles", "exact_regions"],
+        (false, true) => &[],
+        // Both or neither: the handler refuses before it reads any of them.
+        _ => &["profile", "profile_sketch", "profiles", "exact_regions"],
+    };
+    for key in unread {
+        keys.remove(*key);
+    }
+}
+
+fn section_required(schema: &mut Schema) {
+    schema.insert("anyOf".into(), one_section());
+}
+
+/// Work out a section before there is a member, a path or a body: its area, centroid and second
+/// moments of area, about axes through the centroid. The section is a built-in `profile` or the
+/// profiles of a `profile_sketch`, one of them, as `frame.member` takes it. The axes are parallel
+/// to the profile's x and y, or to the sketch's own x and y.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = profile_required)]
-pub struct ProfilePropertiesParams {
-    // Optional in the type and required in the schema (`profile_required`).
-    /// The profile, as `frame.profile.list` describes the kinds.
+#[schemars(deny_unknown_fields, transform = section_required)]
+pub struct ProfilePropertiesKeys {
+    // Optional in the type and one of them required in the schema (`section_required`).
+    /// The section as a built-in profile, as `frame.profile.list` describes the kinds. Give it or
+    /// `profile_sketch`, not both.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfileParam")]
     pub profile: Option<ProfileParam>,
+    /// The section as a sketch: its closed profiles with their holes, in the sketch's own x and y.
+    /// Give it or `profile`, not both.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchRef")]
+    pub profile_sketch: Option<SketchRef>,
+    /// With `profile_sketch`: which of its profiles are the section, as `solid.extrude` takes
+    /// them. Default: its material, nested loops alternating, so two circles make a tube. The
+    /// section must be one piece: with several, the error lists what to give here for each. Not
+    /// used with `profile`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ProfilesParam")]
+    pub profiles: Option<ProfilesParam>,
+    /// With `profile_sketch`: each index or point pick in `profiles` is exactly the region it
+    /// names, where it would otherwise take the whole drawn profile a face's projected outline
+    /// cuts into regions. Default: false. Not used with `profile`.
+    #[serde(default)]
+    pub exact_regions: Option<bool>,
     /// The material's density, which adds `mass_per_m`. Default: none, and no `mass_per_m`.
     #[serde(default)]
     pub density: Option<Density>,
 }
 
-/// A profile's section, as `frame.profile.properties` and `frame.profile.insert` report it.
-/// Lengths are in mm, areas in mm² and second moments in mm⁴.
+/// `frame.profile.properties`'s parameters: [`ProfilePropertiesKeys`], reading the section's keys
+/// only as the handler does (see the module docs).
+#[derive(Debug)]
+pub struct ProfilePropertiesParams(pub ProfilePropertiesKeys);
+
+impl<'de> Deserialize<'de> for ProfilePropertiesParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut value = Value::deserialize(d)?;
+        if let Some(keys) = value.as_object_mut() {
+            read_section_keys(keys);
+        }
+        serde_path_to_error::deserialize(&value).map(ProfilePropertiesParams).map_err(|e| D::Error::custom(located(&e)))
+    }
+}
+
+impl JsonSchema for ProfilePropertiesParams {
+    fn schema_name() -> Cow<'static, str> {
+        "ProfilePropertiesParams".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        ProfilePropertiesKeys::json_schema(generator)
+    }
+}
+
+/// A section's figures: lengths in mm, areas in mm² and second moments of area in mm⁴, those about
+/// axes through the centroid, parallel to the x and y the section is drawn in.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct ProfileSection {
-    /// The profile with every default filled in.
-    pub profile: ProfileOut,
-    /// The standard size it is, by name, when it was given as one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size: Option<String>,
+pub struct SectionFigures {
     /// The section's area, mm².
     pub area: f64,
-    /// The centroid [x, y], mm, in the profile's own plane (x across, y up) from the centre of its
-    /// bounding box.
+    /// The centroid [x, y], mm, in the section's own plane: from the centre of its bounding box for
+    /// a built-in profile (x across, y up), from the sketch's origin for a sketch.
     pub centroid: [f64; 2],
     /// ∫ y² dA about the centroid: bending about the x axis, mm⁴.
     pub ixx: f64,
     /// ∫ x² dA about the centroid: bending about the y axis, mm⁴.
     pub iyy: f64,
-    /// ∫ x·y dA about the centroid, mm⁴.
+    /// ∫ x·y dA about the centroid, mm⁴: with this sign, not its negative.
     pub ixy: f64,
     /// The bounding box's width, mm.
     pub width: f64,
@@ -366,11 +431,60 @@ pub struct ProfileSection {
     pub mass_per_m: Option<f64>,
 }
 
+/// A built-in profile's section, as `frame.profile.properties` and `frame.profile.insert` report
+/// it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ProfileSection {
+    /// The profile with every default filled in.
+    pub profile: ProfileOut,
+    /// The standard size it is, by name, when it was given as one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(flatten)]
+    pub figures: SectionFigures,
+}
+
+/// The axes a sketch section's second moments are about, in world coordinates.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SectionAxes {
+    /// The section's centroid, mm: both axes run through it.
+    pub centroid: [f64; 3],
+    /// The direction of the x axis, the sketch's own x: `ixx` is about it.
+    pub x_axis: [f64; 3],
+    /// The direction of the y axis, the sketch's own y: `iyy` is about it.
+    pub y_axis: [f64; 3],
+}
+
+/// A sketch's section, as `frame.profile.properties` reports it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SketchSection {
+    /// The sketch, by id.
+    pub profile_sketch: u64,
+    /// The sketch's profiles the section is made of, by index, as `sketch.inspect` lists them.
+    pub profiles: Vec<usize>,
+    pub axes: SectionAxes,
+    #[serde(flatten)]
+    pub figures: SectionFigures,
+    /// What to check: an outline that crosses itself, whose every region was taken; a spline that
+    /// crosses itself; or an outline that follows a spline in short straight pieces, so that the
+    /// figures are close and not exact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// The section `frame.profile.properties` worked out: a built-in profile's or a sketch's.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SectionResult {
+    Profile(ProfileSection),
+    Sketch(SketchSection),
+}
+
 /// What `frame.profile.properties` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ProfilePropertiesResult {
     #[serde(flatten)]
-    pub section: ProfileSection,
+    pub section: SectionResult,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1213,12 +1327,11 @@ impl JsonSchema for NextPair {
 /// `sketch` or `pairs` (or both), and one of `profile` and `profile_sketch`, not both, as the
 /// schema says; the type leaves them to the handler's messages.
 fn member_required(schema: &mut Schema) {
-    let only = |key: &str, other: &str| json!({"required": [key], "not": {"required": [other]}});
     schema.insert(
         "allOf".into(),
         json!([
             {"anyOf": [{"required": ["sketch"]}, {"required": ["pairs"]}]},
-            {"anyOf": [only("profile", "profile_sketch"), only("profile_sketch", "profile")]},
+            {"anyOf": one_section()},
             // With groups, placement keys live inside each group, never beside them.
             {"anyOf": [
                 {"properties": {"groups": {"type": "null"}}},
@@ -1387,21 +1500,7 @@ impl<'de> Deserialize<'de> for FrameMemberParams {
                 return Err(D::Error::custom(whole(format!("give `{key}` in each of `groups`, not beside them"))));
             }
 
-            // A key counts as given when it is there, `null` included, as the handler tests it.
-            match (keys.contains_key("profile"), keys.contains_key("profile_sketch")) {
-                // A built-in profile: the sketch's profile picks are never read.
-                (true, false) => {
-                    keys.remove("profiles");
-                    keys.remove("exact_regions");
-                }
-                (false, true) => {}
-                // Both or neither: the handler refuses before it reads any of them.
-                _ => {
-                    for key in ["profile", "profile_sketch", "profiles", "exact_regions"] {
-                        keys.remove(key);
-                    }
-                }
-            }
+            read_section_keys(keys);
         }
         serde_path_to_error::deserialize(&value).map(FrameMemberParams).map_err(|e| D::Error::custom(located(&e)))
     }

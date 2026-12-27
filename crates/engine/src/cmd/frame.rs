@@ -1,8 +1,8 @@
 //! Frames and weldments (#4003). `frame.member` lays structural members along the lines of a frame
 //! sketch and between pairs of points (#15705), their cross-section a built-in profile, a
 //! standard size or a profile sketch. `frame.profile.list` lists the built-in profiles and the
-//! standard sizes, `frame.profile.properties` works out a profile's section, and
-//! `frame.profile.insert` draws one into a sketch.
+//! standard sizes, `frame.profile.properties` works out the section of a profile or of a profile
+//! sketch, and `frame.profile.insert` draws a profile into a sketch.
 //! `frame.remove_member` takes tubes out of a Frame Member (#15705), and `frame.multi_trim` sets, changes or removes
 //! one of its corner overrides (#17854).
 //! `frame.trim` trims or extends members to other members, planes and planar faces.
@@ -30,8 +30,8 @@ use crate::schema::features::FeatureResult;
 use crate::schema::frame::{
     CORNER_ENTRY, CopeDxfParams, CopeDxfResult, CopeParams, CreatedIds, FrameMemberParams, MemberFeatureDeleted, MultiTrimParams,
     ProfileInsertParams, ProfileInsertResult, ProfileKindInfo, ProfileListParams, ProfileListResult, ProfileOut, ProfilePropertiesParams,
-    ProfilePropertiesResult, ProfileSection, RemoveMemberParams, RemoveMemberResult, SizeFamilyInfo, TRIM_KIND, TrimParams, UP_MESSAGE, corner_entry,
-    removed_members, trim_kind, trim_members,
+    ProfilePropertiesResult, ProfileSection, RemoveMemberParams, RemoveMemberResult, SectionAxes, SectionFigures, SectionResult, SizeFamilyInfo,
+    SketchSection, TRIM_KIND, TrimParams, UP_MESSAGE, corner_entry, removed_members, trim_kind, trim_members,
 };
 use crate::schema::frame_plate::{BoltPattern, PlateOutline, PlateParams};
 use crate::schema::{TypedContract, output_schema_for};
@@ -114,12 +114,11 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("frame.profile.properties", "Profile Properties", crate::checked!("frame.profile.properties", properties))
         .icon("measure")
         .noundo()
-        .doc_only()
         .contract(&PROPERTIES_CONTRACT)
         .output(output_schema_for::<ProfilePropertiesResult>)
         .params(concat!(
         profile_doc!(),
-        "; density?: kg/m³ (adds mass_per_m, kg/m). Returns profile (every default filled in), area (mm²), centroid [x,y] (mm, from the bounding box centre), ixx, iyy, ixy (mm⁴ about the centroid), width, height"
+        "; or profile_sketch: a sketch (id or name) whose closed profile is the section, in place of profile, read as frame.member reads it with no path, member or body needed yet; profiles?: picks as solid.extrude takes them (default: its material, nested loops alternating, so two circles make a tube); exact_regions?: bool; density?: kg/m³ (adds mass_per_m, kg/m). Returns area (mm²), centroid [x,y] (mm, from the bounding box centre of a built-in profile or from the sketch's origin), ixx = ∫y² dA, iyy = ∫x² dA and ixy = ∫xy dA (mm⁴, about axes through the centroid parallel to the profile's or the sketch's x and y), width, height; for a built-in profile also profile (every default filled in); for a sketch profile_sketch, profiles (the indices of the profiles it is made of), axes {centroid, x_axis, y_axis} (those axes in world coordinates) and a warning when its outline crosses itself or follows a spline only closely. A sketch whose material is several separate pieces is refused with the `profiles` that picks each"
     )),
     CommandSpec::new("frame.profile.insert", "Insert Profile", crate::checked!("frame.profile.insert", insert))
         .icon("import")
@@ -292,13 +291,9 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
     frame_reply(cmd, ProfileListResult { kinds, sizes, param_warnings: Vec::new() })
 }
 
-/// The profile's section as the commands report it.
-fn section(cmd: &str, profile: &Profile, size: Option<String>, density: Option<f64>) -> Result<ProfileSection> {
-    let region = profile.region().map_err(|e| bad(cmd, e.to_string()))?;
-    let s = frame::section(&region);
-    Ok(ProfileSection {
-        profile: ProfileOut(profile.filled()),
-        size,
+/// The figures of a section as the commands report them.
+fn figures(s: &frame::Section, density: Option<f64>) -> SectionFigures {
+    SectionFigures {
         area: s.area,
         centroid: s.centroid,
         ixx: s.ixx,
@@ -308,21 +303,57 @@ fn section(cmd: &str, profile: &Profile, size: Option<String>, density: Option<f
         height: s.height,
         // mm² × 1e-6 m²/mm² × kg/m³ = kg/m.
         mass_per_m: density.map(|rho| s.area * 1e-6 * rho),
-    })
+    }
+}
+
+/// The profile's section as the commands report it.
+fn section(cmd: &str, profile: &Profile, size: Option<String>, density: Option<f64>) -> Result<ProfileSection> {
+    let region = profile.region().map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(ProfileSection { profile: ProfileOut(profile.filled()), size, figures: figures(&frame::section(&region), density) })
 }
 
 fn properties(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.profile.properties";
-    let (profile, size) = profile(s, cmd, p)?;
-    let density = match p.get("density") {
-        None | Some(Value::Null) => None,
-        Some(_) => Some(
-            num(p, "density")
-                .filter(|d| *d > 0.0 && *d <= 1e6)
-                .ok_or_else(|| bad(cmd, "`density` must be a positive number of kg/m³ (at most 1e6)"))?,
-        ),
+    let density = || match p.get("density") {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => num(p, "density")
+            .filter(|d| *d > 0.0 && *d <= 1e6)
+            .map(Some)
+            .ok_or_else(|| bad(cmd, "`density` must be a positive number of kg/m³ (at most 1e6)")),
     };
-    frame_reply(cmd, ProfilePropertiesResult { section: section(cmd, &profile, size, density)?, param_warnings: Vec::new() })
+    let section = match (p.get("profile"), p.get("profile_sketch")) {
+        (Some(_), None) => {
+            let (profile, size) = profile(s, cmd, p)?;
+            SectionResult::Profile(section(cmd, &profile, size, density()?)?)
+        }
+        (None, Some(v)) => SectionResult::Sketch(sketch_section(s, cmd, p, v, density()?)?),
+        (None, None) => {
+            return Err(bad(
+                cmd,
+                "`profile` is required (frame.profile.list gives the kinds), or `profile_sketch`, a sketch whose profile is the section",
+            ));
+        }
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `profile` (a built-in profile) or `profile_sketch` (a sketch), one of them")),
+    };
+    frame_reply(cmd, ProfilePropertiesResult { section, param_warnings: Vec::new() })
+}
+
+/// The section `frame.member` would make of the sketch `v` names and the call's `profiles`, before
+/// there is a member. Its axes are the sketch's, given where the sketch is in the world.
+fn sketch_section(s: &Session, cmd: &str, p: &Value, v: &Value, density: Option<f64>) -> Result<SketchSection> {
+    let id = sketch_id(s, Some(v), cmd, "profile_sketch")?;
+    let picked = super::features::kept_profiles(s, p, id, cmd)?;
+    let st = s.model.state();
+    let (region, profiles) = frame::sketch_section(&s.doc, &st, SketchId(id), &picked).map_err(|e| bad(cmd, e.to_string()))?;
+    let found = frame::section(&region);
+    if found.area <= 0.0 {
+        return Err(bad(cmd, "the section has no area that can be worked out"));
+    }
+    let warning = st.sketch(id).map(|ss| solidcraft_doc::crossing_section_notes(ss, &picked, &profiles).join("; ")).filter(|w| !w.is_empty());
+    let world = s.world_state()?;
+    let plane = world.sketch(id).or_else(|| st.sketch(id)).map(|ss| ss.plane).ok_or_else(|| bad(cmd, format!("no sketch `{id}`")))?;
+    let axes = SectionAxes { centroid: plane.to_world(found.centroid.into()).into(), x_axis: plane.x.into(), y_axis: plane.y.into() };
+    Ok(SketchSection { profile_sketch: id, profiles, axes, figures: figures(&found, density), warning })
 }
 
 fn insert(s: &mut Session, p: &Value) -> Result<Value> {
