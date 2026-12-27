@@ -1199,6 +1199,14 @@ is closed along the edge's line to the piece whose loop lies in the material (#3
 the boss's far side is still refused. Test: `blend_room.rs`
 `a_round_reaching_over_a_boss_across_the_front_edge_builds`.
 
+Where the end face E of a convex blend's open end meets another face in a valley under the blend, E
+continued lies in the body past the valley, under that face. The blend is then built on past every
+face its section reaches there and trimmed at its crease with each, as past a ridge, where E
+continued lies outside the body. A face the edge's direction runs along (within half a
+degree), or enters the body through, is a wall that stands on the end: E cuts the blend under it.
+Tests: `blend_room.rs` `an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it`,
+`an_upright_edge_s_round_stops_under_an_upright_step_and_runs_up_a_drafted_one`.
+
 For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
 contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.
 The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
@@ -1297,6 +1305,14 @@ body, at such an end is refused naming a size that stays on the face. Tests: `ta
 `a_window_chamfer_past_its_filled_corners_builds_as_if_the_ceiling_went_on`,
 `a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on`.
 
+A cylindrical or conical wall the blend ends on is continued the same way, along its axis: a round
+ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. The
+wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
+blend wider than the notch comes back to the face it left, and is not ended on the wall this way. Nor is
+any end of a blend that would run on past such a notch, along an edge nobody picked: it ends flat at both.
+Tests: `blend_room.rs` `a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor`,
+`a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it`.
+
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified
 manifold edges locally concave at those parameters; whole-edge samples cannot establish this
@@ -1326,6 +1342,14 @@ of floor narrower than the tolerance, is built the same way: the sliver is consu
 chamfer's edge on the continued wall is split at the sliver's two ends. Test: `blend_room.rs`
 `a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall`.
 Other concave hanging-cliff overflows, rounds among them, remain refused. Convex overflow still moves the sharp edge.
+
+A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
+groove), so large that the ball touching both sides clears the strip, uses the strip up: it is
+the round of the part with the strip taken out and the sides extended to meet behind it, where
+the contact lines are on the sides, nothing comes into a side between its floor edge and its
+contact line (a hole, a boss, a slot, another edge), the end faces are flat and square to the
+edges, and the result holds the whole of the part (`blend::consume`, solidcraft#22150). A round
+too large for such a groove that would cover a hole or a boss is refused naming it.
 
 ### 3.5 Refusals name the size that fits
 
@@ -1383,6 +1407,19 @@ Each cause is decided from its own geometry, before the construction that it wou
   same face, so the centres stand at least the radii's difference apart whatever the faces' angle:
   a law refused has its balls apart, and one whose radii differ by less than the tolerance is
   traced as any other. This refusal names no size: what builds is a law whose two ends agree.
+- **A closed edge's law turning where the edge closes.** A law of one radius but two slopes at a
+  closed edge's vertex (1 to 2 and back to 1) gives the round two ends there that are two circles
+  of one ball, a corner that the closed Join, in one section, does not build. The vertex is only
+  where the wall's seam ends, so on a circular rim whose wall is a surface of revolution the seam
+  is turned until the vertex lies where the law is smooth, the law is read on from there, the
+  corner is built as any inside the edge, and the seam goes back to its ruling
+  (`blend/closed_rim.rs`). This runs only after the round failed as it closes, so what built
+  before keeps its result. Not every such rim builds so yet: a hole's rim, the inner rim of a half
+  torus, a revolved spline wall's rim, and some rims of cylinders and revolved arcs are still
+  refused (#29647). A law with no corner inside the edge is not turned: it runs along the
+  rim's length, and with a corner inside it would run in the edge's parameter. It and any other
+  closed edge keep the refusal
+  (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 
