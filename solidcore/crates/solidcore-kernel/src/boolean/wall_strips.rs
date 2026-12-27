@@ -162,7 +162,6 @@ use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTo
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::p1 as bp1;
 use crate::topology::face::{self, p4 as face4};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -217,12 +216,7 @@ struct Boundary {
 /// exist on `opposite` (PR #35423).
 fn has_solid_region(b: &Brep) -> Result<bool> {
     let infinite = b.infinite_region();
-    for r in bp1::regions(b, None)? {
-        if Some(r) != infinite && b.region(r)?.is_void() == 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    b.any_region(|id, r| Some(id) != infinite && r.is_void() == 0)
 }
 
 /// Where face `f` of `source` is a strip of a wall of `opposite` (the module's proof): the
@@ -256,7 +250,7 @@ pub(crate) fn strip_witness(
     // not parallel, or not crossing within twice the intersection tolerance, costs no edge
     // evaluation); the band is read exactly below
     let mut walls = Vec::new();
-    for g in bp1::faces(opposite, None)? {
+    for &g in opposite.face_list() {
         k.check_cancelled("boolean::wall_strips::strip_witness")?;
         let Some(wall) = cylinder(opposite, g)? else {
             continue;
@@ -446,7 +440,7 @@ fn crossed_cylinder_lens_witness(
         return Ok(None);
     }
     let mut candidates = Vec::new();
-    for g in bp1::faces(opposite, None)? {
+    for &g in opposite.face_list() {
         k.check_cancelled(OP_CROSSED_CYLINDER)?;
         let Some(wall) = cylinder(opposite, g)? else {
             continue;
@@ -592,6 +586,22 @@ fn lens_boundary_hull(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<Poin
     Ok((!points.is_empty()).then_some(points))
 }
 
+/// A plane face's plane: a point of it and its unit normal, on either side of the material;
+/// `None` for a face on another surface.
+///
+/// # Errors
+///
+/// Those of reading the face.
+fn plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+    let Some(SurfaceKind::Plane(plane)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(None);
+    };
+    let normal = plane.evaluate_normal();
+    let length = normal.length();
+    // (a NaN length is no direction)
+    Ok((length > 0.0).then(|| (plane.position().origin(), normal * (1.0 / length))))
+}
+
 /// A plane face's plane: a point of it and its unit normal out of the material (the face
 /// use's orientation applied); `None` for a face on another surface or without a face use.
 ///
@@ -599,21 +609,16 @@ fn lens_boundary_hull(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<Poin
 ///
 /// Those of reading the face and its face use.
 fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
-    let Some(SurfaceKind::Plane(plane)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+    let Some((origin, normal)) = plane(b, f)? else {
         return Ok(None);
     };
     let Some(fu) = face::p2::outer_faceuse(b, f)? else {
         return Ok(None);
     };
-    let normal = plane.evaluate_normal();
-    let length = normal.length();
-    if length.is_nan() || length <= 0.0 {
-        return Ok(None);
-    }
     let same =
         b.faceuse(fu)?.orientation == crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Same;
     let sense = if same { 1.0 } else { -1.0 };
-    Ok(Some((plane.position().origin(), normal * (sense / length))))
+    Ok(Some((origin, normal * sense)))
 }
 
 /// Where face `f` of `source` is a plane strip along a plane face of `opposite` that it crosses
@@ -662,7 +667,16 @@ fn plane_strip_witness(
         .iter()
         .fold(0.0_f64, |m, p| m.max(p.max_dimension()));
     let own_box = crate::query::api_queries::face_bounding_box(k, source, f, false)?;
-    for g in bp1::faces(opposite, None)? {
+    for &g in opposite.face_list() {
+        // a parallel or a square plane, on whichever side its material is: told before the
+        // sides are read, since most of the planes of two bodies are one of these
+        let Some((_, unsided)) = plane(opposite, g)? else {
+            continue;
+        };
+        if own.cross(unsided).length() <= PARALLEL || own.dot(unsided) == 0.0 {
+            continue;
+        }
+        k.work_counters.add_strip_face_pair();
         let Some((origin, normal)) = outward_plane(opposite, g)? else {
             continue;
         };
@@ -671,7 +685,7 @@ fn plane_strip_witness(
         // the strip, a real overlap; two faces facing each other are bodies touching along a
         // sliver within the tolerance (docs/booleans.md §5, near-coincident strips), which
         // stays a contact
-        if own.cross(normal).length() <= PARALLEL || own.dot(normal) <= 0.0 {
+        if own.dot(normal) <= 0.0 {
             continue;
         }
         // the planes part across the two faces by more than the intersection tolerance: two
@@ -966,7 +980,14 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
     let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
     let contact = contact_tol_3d(k);
     let own_axis = meridian(source, f, None, reach)?;
-    for g in bp1::faces(opposite, None)? {
+    let own_straight = straight_meridian(source, f)?;
+    for &g in opposite.face_list() {
+        // two lines cross in one circle at most; told from the kinds of the surfaces first,
+        // since nearly every pair of faces of two bodies is one of these
+        if own_straight && straight_meridian(opposite, g)? {
+            continue;
+        }
+        k.work_counters.add_strip_face_pair();
         // the axis is the first of the two faces' own (a cone's, a cylinder's or a torus's)
         let pair = match own_axis {
             Some((origin, axis, own)) => meridian(opposite, g, Some((origin, axis)), reach)?
@@ -980,10 +1001,6 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
         let Some((origin, axis, own, other)) = pair else {
             continue;
         };
-        // two lines cross in one circle at most
-        if matches!((own, other), (Meridian::Line { .. }, Meridian::Line { .. })) {
-            continue;
-        }
         let about = (origin, axis);
         let ours = bands(k, source, f, about, &own)?;
         if ours.is_empty() {
@@ -1227,6 +1244,18 @@ fn cylinder(b: &Brep, f: FaceId) -> Result<Option<Cylinder>> {
     }))
 }
 
+/// Whether face `f`'s surface can only have a [`Meridian::Line`]: a plane, a cone or a cylinder.
+///
+/// # Errors
+///
+/// Those of reading the face.
+fn straight_meridian(b: &Brep, f: FaceId) -> Result<bool> {
+    Ok(matches!(
+        b.face(f)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_) | SurfaceKind::Cone(_))
+    ))
+}
+
 /// The curve endpoints and middles of face `f`'s edges, the endpoint pairs of its rulings, and
 /// the midpoints of its cross-section arcs, where every edge is a ruling of `own` (a line along
 /// its axis) or a cross section of it (a circle on it), and there is at least one ruling and one
@@ -1337,6 +1366,7 @@ mod tests {
     use crate::primitive::api_primitives as api;
     use crate::primitive::api_primitives::create_cylinder;
     use crate::topology::brep::mirror::transform_matrix;
+    use crate::topology::brep::p1 as bp1;
     use crate::topology::brep::p2::is_manifold_solid;
     use crate::topology::brep::validation::{check_brep, CheckLevel};
 
