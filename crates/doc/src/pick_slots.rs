@@ -170,8 +170,15 @@ impl Feature {
             let lost = left_out.iter().any(|slot| self.body_names.get(*slot).is_some_and(|name| !name.is_empty()));
             if lost && self.body_names.iter().enumerate().skip(1).all(was) {
                 for names in [&mut self.body_names, &mut self.requested_body_names] {
+                    let first = names.first().cloned();
                     let filled = std::mem::take(names).into_iter().enumerate().filter(|(slot, _)| !left_out.contains(slot));
                     *names = filled.map(|(_, name)| name).collect();
+                    // The changed name is for the first body there is.
+                    match (names.first_mut(), first) {
+                        (Some(name), Some(first)) => *name = first,
+                        (None, first) => names.extend(first),
+                        _ => {}
+                    }
                 }
                 self.names_by_pick = false;
             }

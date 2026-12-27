@@ -287,3 +287,27 @@ fn a_new_name_in_the_edit_window_leaves_the_lost_name_out() {
         run(&mut s, "edit.undo", json!({}));
     }
 }
+
+/// With the first pin lost, a name given for the first body goes to the first pin there is.
+#[test]
+fn a_new_first_name_goes_to_the_first_pin_left() {
+    for (picks, names, want) in
+        [(vec![20, 40], json!(["Pin (2)", "Pin (3)"]), vec![("First", 15.0), ("Pin (3)", 35.0)]), (vec![40], Value::Null, vec![("First", 35.0)])]
+    {
+        let mut s = Session::default();
+        let profiles = three_circles(&mut s);
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "Layout", "profiles": profiles, "distance": 10, "operation": "new", "body_name": "Pin", "name": "Pins"}),
+        );
+        run(&mut s, "sketch.delete", json!({"sketch": "Layout", "entities": ["a"]}));
+        let picks: Vec<Value> = picks.iter().map(|x| json!({"point": [x, 0]})).collect();
+        let mut params = json!({"sketch": "Layout", "profiles": picks, "distance": 10, "operation": "new", "body_name": "First"});
+        if !names.is_null() {
+            params["body_names"] = names;
+        }
+        run(&mut s, "timeline.redefine", json!({"feature": "Pins", "command": "solid.extrude", "params": params}));
+        assert_eq!(at(&mut s), are(&want));
+    }
+}
