@@ -965,10 +965,11 @@ impl Shoot<'_> {
                 let at = knot_at(x, velocity * h, knots, period).unwrap_or(x);
                 return Ok((at, velocity));
             }
-            Ok(knot_on_way(x0, x, 1.0, knots, period)?
-                .map_or((x, velocity), |(_, at)| {
+            Ok(
+                knot_on_way(x0, x, 1.0, knots, period)?.map_or((x, velocity), |(_, at)| {
                     (base_knot(at, knots, period), x0 - x)
-                }))
+                }),
+            )
         };
         let (ue, ua) = read(u, from[0], a, &self.knots.0, self.periods.0)?;
         let (ve, vb) = read(v, from[1], b, &self.knots.1, self.periods.1)?;
