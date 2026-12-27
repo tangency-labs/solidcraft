@@ -1248,6 +1248,15 @@ floor, turned a whole turn about the axis and cut from the part (`blend::rim_run
 face is a turn of the section's pieces (a torus, a cone, the floor), so the result is exact. Test:
 `blend_room.rs` `a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`.
 
+What stands on a face within the band of such a blend (a pin on the low step's top) keeps the
+material under it, so that it does not come loose: its sides run on to the blend's face
+(`blend.rs` `leaving_what_stands`, in solidcore-ops). A pin whose flat and round sides all run one
+way that leans is carried on along that way (`blend::run_out::leaning_columns`), as far as the first
+place it comes out of what the blend takes. One that this leaves loose, or whose sides do not run
+one way (a tapered pin), stands on a column square to the face instead. Tests: `blend_room.rs`
+`what_stands_on_a_low_step_within_a_wide_blend_stays_joined`,
+`what_leans_on_a_low_step_within_a_wide_blend_goes_on_along_its_lean`.
+
 A convex round along a straight edge between planes can end on a plane that no single face covers:
 under a slab that stands on part of a block's top, the slab's underside covers one part of the end
 and the block's top the other, in the same plane and facing the other way. Where the executives,
@@ -1324,6 +1333,14 @@ chamfer's edge on the continued wall is split at the sliver's two ends. Test: `b
 `a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall`.
 Other concave hanging-cliff overflows, rounds among them, remain refused. Convex overflow still moves the sharp edge.
 
+A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
+groove), so large that the ball touching both sides clears the strip, uses the strip up: it is
+the round of the part with the strip taken out and the sides extended to meet behind it, where
+the contact lines are on the sides, nothing comes into a side between its floor edge and its
+contact line (a hole, a boss, a slot, another edge), the end faces are flat and square to the
+edges, and the result holds the whole of the part (`blend::consume`, solidcraft#22150). A round
+too large for such a groove that would cover a hole or a boss is refused naming it.
+
 ### 3.5 Refusals name the size that fits
 
 ![Left: offsets of a concave face collapse at its curvature radius. Right: a ball in a slot fits up to half the width.](generic-blend/refusal-size.svg)
@@ -1380,6 +1397,19 @@ Each cause is decided from its own geometry, before the construction that it wou
   same face, so the centres stand at least the radii's difference apart whatever the faces' angle:
   a law refused has its balls apart, and one whose radii differ by less than the tolerance is
   traced as any other. This refusal names no size: what builds is a law whose two ends agree.
+- **A closed edge's law turning where the edge closes.** A law of one radius but two slopes at a
+  closed edge's vertex (1 to 2 and back to 1) gives the round two ends there that are two circles
+  of one ball, a corner that the closed Join, in one section, does not build. The vertex is only
+  where the wall's seam ends, so on a circular rim whose wall is a surface of revolution the seam
+  is turned until the vertex lies where the law is smooth, the law is read on from there, the
+  corner is built as any inside the edge, and the seam goes back to its ruling
+  (`blend/closed_rim.rs`). This runs only after the round failed as it closes, so what built
+  before keeps its result. Not every such rim builds so yet: a hole's rim, the inner rim of a half
+  torus, a revolved spline wall's rim, and some rims of cylinders and revolved arcs are still
+  refused (#29647). A law with no corner inside the edge is not turned: it runs along the
+  rim's length, and with a corner inside it would run in the edge's parameter. It and any other
+  closed edge keep the refusal
+  (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 

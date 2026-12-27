@@ -473,7 +473,18 @@ struct Reader {
     pub(super) closed_surface_models: bool,
 }
 
+/// Whether a file of `solid_items` solids read by `workers` workers has one solid with workers
+/// to spare for its own read: solids of a file of several already share the workers out.
+fn alone(workers: usize, solid_items: usize) -> bool {
+    workers > 1 && solid_items == 1
+}
+
 impl Reader {
+    /// The file's one solid, with workers to spare for its own read ([`parallel::Job::alone`]).
+    fn alone(&self) -> bool {
+        alone(self.workers, self.solid_items)
+    }
+
     fn new(ex: Arc<Exchange>, workers: usize) -> Self {
         Self {
             ex,
@@ -1369,7 +1380,7 @@ impl Reader {
                 }
             };
             sources.push((i, item, placement, Some(jobs.len())));
-            jobs.push(parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item) });
+            jobs.push(parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item), alone: self.alone() });
         }
         // A persistent queue can supply each result just as it is published. Without one,
         // prepare this window together so its independent parts still share the workers.
@@ -1404,7 +1415,10 @@ impl Reader {
                             None => continue,
                         },
                     };
-                    parallel::prepare(&ex, &parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item) })
+                    parallel::prepare(
+                        &ex,
+                        &parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item), alone: self.alone() },
+                    )
                 }
             };
             let Some(e) = ex.get(item) else { continue };
@@ -2348,16 +2362,18 @@ fn step_import_selection_with_workers(
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    LiveReading::with_selection_mode_options(
-        text,
-        workers.max(1),
-        cfg!(target_arch = "wasm32"),
-        body_index,
-        Some(key),
-        stored,
-        closed_surface_models,
-    )?
-    .finish_shared()
+    crate::validation::reading(|| {
+        LiveReading::with_selection_mode_options(
+            text,
+            workers.max(1),
+            cfg!(target_arch = "wasm32"),
+            body_index,
+            Some(key),
+            stored,
+            closed_surface_models,
+        )?
+        .finish_shared()
+    })
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).

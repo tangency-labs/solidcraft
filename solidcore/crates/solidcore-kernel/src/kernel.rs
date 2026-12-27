@@ -378,6 +378,8 @@ pub enum CornerEnds {
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
+    /// ([`Self::crossing_short_lines`])
+    short_lines: bool,
     node_ends: NodeEnds,
     poles: PoleReadings,
     hook_turns: HookTurns,
@@ -810,6 +812,44 @@ impl ContactReadings {
     }
 }
 
+/// Whether a line no longer than twice an edge's reach that leaves the edge crosses it, though the
+/// whole of it lies within that reach, and so counts as running along it (not upstream,
+/// tangency-labs/solidcraft#29806), and whether there was such a line.
+impl ContactReadings {
+    /// These readings with such a line crossing the edge. They note into the same record.
+    #[must_use]
+    pub fn crossing_short_lines(&self) -> Self {
+        Self {
+            short_lines: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a line crosses the edge ([`Self::crossing_short_lines`]).
+    #[must_use]
+    pub const fn crosses_short_lines(&self) -> bool {
+        self.short_lines
+    }
+
+    /// Notes that such a line was taken as running along its edge.
+    pub fn note_short_line(&self) {
+        self.keep(Note::ShortLine);
+    }
+
+    /// Forgets such lines, for the next operation that notes into the same record.
+    pub fn forget_short_lines(&self) {
+        self.given
+            .fetch_and(!(Note::ShortLine as u32), Ordering::Relaxed);
+    }
+
+    /// Whether such a line was taken as running along its edge, so an operation that failed
+    /// may succeed with it crossing the edge.
+    #[must_use]
+    pub fn had_short_line(&self) -> bool {
+        self.has(Note::ShortLine)
+    }
+}
+
 /// Whether a vertex of one body exactly the tolerance off an edge of the other may split that
 /// edge (not upstream, tangency-labs/solidcraft#27209), and whether one did.
 impl ContactReadings {
@@ -1160,6 +1200,36 @@ impl ShortWalls {
     /// called.
     pub fn leave_alone(&self, leave: bool) -> bool {
         self.left_alone.set(leave);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#39735): whether an inset closes an inside edge whose two
+/// faces' insets part (no longer cross, or only touch) with the round a ball of the wall's radius
+/// leaves there, and whether it met such an edge. Only a shell asks for it: one refused after
+/// such an edge was met is made again with those edges round.
+#[derive(Debug, Default)]
+pub struct PartedEdges {
+    rounded: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl PartedEdges {
+    /// Whether such edges are closed with a round.
+    #[must_use]
+    pub fn rounded(&self) -> bool {
+        self.rounded.get()
+    }
+
+    /// Notes that one was met.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Closes them with a round from here on, or not. Whether one was met since this was last
+    /// called.
+    pub fn set_rounded(&self, rounded: bool) -> bool {
+        self.rounded.set(rounded);
         self.met.replace(false)
     }
 }
@@ -3452,9 +3522,8 @@ impl CancelToken {
     /// another order, so such work runs on one thread.
     #[must_use]
     pub fn counts_polls(&self) -> bool {
-        self.polls.is_some()
-            || self.observer.is_some()
-            || self.also.as_deref().is_some_and(CancelToken::counts_polls)
+        std::iter::successors(Some(self), |token| token.also.as_deref())
+            .any(|token| token.polls.is_some() || token.observer.is_some())
     }
 
     /// Not upstream: how many times this token has been polled since it was made or last
@@ -3751,6 +3820,8 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Whether an inset closes the inside edges its faces' insets part along with a round.
+    pub parted_edges: PartedEdges,
     /// Not upstream (tangency-labs/solidcraft#35983): how a shell's inset takes the faces through
     /// the end of a ball's zone that are not tangent to the ball.
     pub zone_crossings: ZoneCrossings,
@@ -3978,6 +4049,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
@@ -4126,6 +4198,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),

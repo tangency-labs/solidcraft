@@ -132,7 +132,7 @@ pub(super) fn convert(f: &Feature, st: &mut ModelState, warning: &mut Option<Str
 
 /// `SurfaceRebuild`: the faces of `body` at the feature's picks rebuilt in place.
 pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let FeatureKind::SurfaceRebuild { body, faces, degree, spans, tolerance, continuity } = &f.kind else {
+    let FeatureKind::SurfaceRebuild { body, faces, degree, spans, tolerance, continuity, keeps_directions } = &f.kind else {
         return Err(DocError::Invalid("Rebuild Surface: not a rebuild".into()));
     };
     let tol = val(vals, tolerance, Kind::Length)?;
@@ -144,7 +144,7 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
     }
     let (i, mb, picked) = picked_faces(st, body, faces, "Rebuild Surface", "rebuild")?;
     let edits = rebuild_edits(&picked, *degree, *spans);
-    let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(*continuity) };
+    let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(*continuity), keep_directions: *keeps_directions };
     let (rebuilt, report) = kernel::nets::edit_nets(&mb.body, &edits, &limits).map_err(refused)?;
     let points = |n: [usize; 2]| n[0].saturating_mul(n[1]);
     let larger = report.faces.iter().filter(|e| points(e.after.count) > points(e.before.count)).count();
@@ -494,7 +494,7 @@ pub(super) fn eval_knots(
         (Some(knots), None) => NetEdit::InsertKnots { knots },
         (knots, _) => NetEdit::RemoveKnots { knots },
     };
-    let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(continuity) };
+    let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(continuity), keep_directions: true };
     let (edited, report) = match kernel::nets::edit_nets(&mb.body, &[FaceEdit { face: fi, edit }], &limits) {
         Ok(made) => made,
         Err(NetEditRefused::NoneRemovable { face, net }) => {
