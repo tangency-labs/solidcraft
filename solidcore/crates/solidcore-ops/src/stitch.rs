@@ -1245,8 +1245,8 @@ mod tests {
         for (o, u, v, [du, dv]) in sides {
             let p = Plane::new(
                 Point3::new(o[0], o[1], o[2]),
-                solidcore::Vec3::new(u[0], u[1], u[2]),
-                solidcore::Vec3::new(v[0], v[1], v[2]),
+                Vec3::new(u[0], u[1], u[2]),
+                Vec3::new(v[0], v[1], v[2]),
                 Vec2::new(1.0, 1.0),
                 &Extent2d::from_bounds(0.0, 0.0, du, dv),
             );
@@ -1340,8 +1340,8 @@ mod tests {
             let mut g = b.lock();
             let p = Plane::new(
                 Point3::new(3.0, 3.0, 10.0),
-                solidcore::Vec3::new(1.0, 0.0, 0.0),
-                solidcore::Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
                 Vec2::new(1.0, 1.0),
                 &Extent2d::from_bounds(0.0, 0.0, 4.0, 4.0),
             );
@@ -1678,8 +1678,8 @@ mod tests {
         let mut k = Kernel::default();
         let p = Plane::new(
             Point3::new(0.0, 0.0, 0.0),
-            solidcore::Vec3::new(1.0, 0.0, 0.0),
-            solidcore::Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
             Vec2::new(1.0, 1.0),
             &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
         );
