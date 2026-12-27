@@ -1033,11 +1033,20 @@ fn extreme_points(l: &Loop2) -> Vec<Vec2> {
     out
 }
 
+/// The moments of the region loop `l` encloses, whichever way it runs: its boundary integrals taken
+/// counter-clockwise ([`cad_geom::profile::Loop2Geom::ccw`]), and turned over where their own area says that was
+/// clockwise after all. `ccw` goes by the loop's area with even steps of each curve's parameter, which
+/// can have the wrong sign for a thin loop along a conic of large weight; the area here is exact.
+fn enclosed_moments(l: &Loop2) -> [f64; 6] {
+    let m = loop_moments(&l.ccw());
+    if m[0] < 0.0 { m.map(|v| -v) } else { m }
+}
+
 /// The section properties of `region` (outer loop and holes, whichever way each runs).
 pub fn section(region: &Region2) -> Section {
-    let mut m = loop_moments(&region.outer.ccw());
+    let mut m = enclosed_moments(&region.outer);
     for hole in &region.holes {
-        for (acc, v) in m.iter_mut().zip(loop_moments(&hole.ccw())) {
+        for (acc, v) in m.iter_mut().zip(enclosed_moments(hole)) {
             *acc -= v;
         }
     }

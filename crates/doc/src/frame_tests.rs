@@ -358,16 +358,30 @@ fn anchors_of_an_off_centre_region() {
     close(c.y, 15.0, "centroid y");
 }
 
-/// A sketch profile bounded by a heavy conic (#42082): from (0, 0) to (40, 0), control (20, 18),
-/// weight `w > 1`, closed by its chord. It is a hyperbola's segment, `sqrt(1 + v²) <= u <= c` with
-/// `c = cosh φ = w`, `s = sinh φ`, under `x = 20 + 20 v / s`, `y = k (c - u)`, `k = 18 c / s²`
-/// (the hyperbola's ends `(c, ∓s)` go to the chord's, and `(1/c, 0)`, where its tangents meet, to
-/// the control point). The segment has area `sc - φ`, `∫u = 2s³/3`,
-/// `∫u² = (2sc³ - (sc(2s² + 5) + 3φ)/4)/3` and `∫v² = 2cs³/3 - (sc(2s² + 1) - φ)/4`
-/// (`cad_geom::conic_segment`'s tests derive them), so the profile has area `(20k/s)(sc - φ)`, its
-/// centroid at x 20 and y `k (c - ū)`, `Ixx = (20/s) k³ (∫u² - A ū²)`, `Iyy = (20/s)³ k ∫v²`, `Ixy = 0`.
-/// As `w` grows it tends to the triangle under the control points: centroid y 6, `Ixx` 6480 and
-/// `Iyy` 24000. With even steps of the parameter, `w = 100` gave Ixx 5268.7 for 6461.9.
+/// The section of the region between the conic from (0, 0) to (40, 0) with control (20, 18) and
+/// weight `w > 1` and its chord: `(area, centroid y, Ixx, Iyy)` about its centroid, whose x is 20 by
+/// symmetry. It is a hyperbola's segment, `sqrt(1 + v²) <= u <= c` with `c = cosh φ = w`,
+/// `s = sinh φ`, under `x = 20 + 20 v / s`, `y = k (c - u)`, `k = 18 c / s²` (the hyperbola's ends
+/// `(c, ∓s)` go to the chord's, and `(1/c, 0)`, where its tangents meet, to the control point). The
+/// segment has area `sc - φ`, `∫u = 2s³/3`, `∫u² = (2sc³ - (sc(2s² + 5) + 3φ)/4)/3` and
+/// `∫v² = 2cs³/3 - (sc(2s² + 1) - φ)/4` (`cad_geom::conic_segment`'s tests derive them), so the region
+/// has area `(20k/s)(sc - φ)`, centroid y `k (c - ū)`, `Ixx = (20/s) k³ (∫u² - A ū²)` and
+/// `Iyy = (20/s)³ k ∫v²`.
+fn heavy_conic_segment(w: f64) -> (f64, f64, f64, f64) {
+    let (c, s) = (w, (w * w - 1.0).sqrt());
+    let phi = cad_geom::det::acosh(c);
+    let area = s * c - phi;
+    let u_bar = 2.0 * s * s * s / 3.0 / area;
+    let u2 = (2.0 * s * c * c * c - (s * c * (2.0 * s * s + 5.0) + 3.0 * phi) / 4.0) / 3.0;
+    let v2 = 2.0 * c * s * s * s / 3.0 - (s * c * (2.0 * s * s + 1.0) - phi) / 4.0;
+    let k = 18.0 * c / (s * s);
+    (20.0 * k / s * area, k * (c - u_bar), 20.0 / s * k * k * k * (u2 - area * u_bar * u_bar), 20.0 * 20.0 * 20.0 / (s * s * s) * k * v2)
+}
+
+/// A sketch profile bounded by a heavy conic (#42082), closed by its chord: the section of
+/// [`heavy_conic_segment`]. As `w` grows it tends to the triangle under the control points: centroid
+/// y 6, `Ixx` 6480 and `Iyy` 24000. With even steps of the parameter, `w = 100` gave Ixx 5268.7 for
+/// 6461.9.
 #[test]
 fn a_profile_bounded_by_a_heavy_conic_has_its_exact_section_and_centroid() {
     for w in [2.0, 30.0, 100.0, 1e6] {
@@ -380,22 +394,62 @@ fn a_profile_bounded_by_a_heavy_conic_has_its_exact_section_and_centroid() {
             },
             holes: Vec::new(),
         };
-        let (c, s) = (w, (w * w - 1.0).sqrt());
-        let phi = cad_geom::det::acosh(c);
-        let area = s * c - phi;
-        let u_bar = 2.0 * s * s * s / 3.0 / area;
-        let u2 = (2.0 * s * c * c * c - (s * c * (2.0 * s * s + 5.0) + 3.0 * phi) / 4.0) / 3.0;
-        let v2 = 2.0 * c * s * s * s / 3.0 - (s * c * (2.0 * s * s + 1.0) - phi) / 4.0;
-        let k = 18.0 * c / (s * s);
+        let (area, y, ixx, iyy) = heavy_conic_segment(w);
         let sec = section(&r);
-        close(sec.area, 20.0 * k / s * area, &format!("area at {w}"));
+        close(sec.area, area, &format!("area at {w}"));
         close(sec.centroid[0], 20.0, &format!("centroid x at {w}"));
-        close(sec.centroid[1], k * (c - u_bar), &format!("centroid y at {w}"));
-        close(sec.ixx, 20.0 / s * k * k * k * (u2 - area * u_bar * u_bar), &format!("Ixx at {w}"));
-        close(sec.iyy, 20.0 * 20.0 * 20.0 / (s * s * s) * k * v2, &format!("Iyy at {w}"));
+        close(sec.centroid[1], y, &format!("centroid y at {w}"));
+        close(sec.ixx, ixx, &format!("Ixx at {w}"));
+        close(sec.iyy, iyy, &format!("Iyy at {w}"));
         close(sec.ixy, 0.0, &format!("Ixy at {w}"));
         let at = anchor_point(std::slice::from_ref(&r), Anchor::Centroid);
-        close(at.y, k * (c - u_bar), &format!("anchor at the centroid at {w}"));
+        close(at.y, y, &format!("anchor at the centroid at {w}"));
+    }
+}
+
+/// A thin loop along that conic at weight 100: the conic, then the lines from (40, 0) to (20, 17.5)
+/// and back to (0, 0), under it all along. It is [`heavy_conic_segment`] less the triangle (0, 0),
+/// (20, 17.5), (40, 0): area 350, centroid y 17.5/3, Ixx `40 · 17.5³ / 36` and Iyy `17.5 · 40³ / 48`
+/// about it. So its area is 9.845, its centroid y the difference of the first moments over it, Ixx
+/// the difference by the parallel-axis theorem and Iyy the plain difference (both centroids at
+/// x 20). Its area with even steps of the conic's parameter has the wrong sign either way round
+/// (about 3.1 for -9.8), so the loop was taken the wrong way round: a negative area, and an anchor
+/// at the box's middle. In the rectangle from (-10, -10) to (50, 30) (area 2400, centroid (20, 10),
+/// Ixx `60 · 40³ / 12`, Iyy `40 · 60³ / 12`) it is a hole, which was added instead of taken away.
+#[test]
+fn a_thin_loop_along_a_heavy_conic_has_its_section_either_way_round_and_as_a_hole() {
+    let (area_s, y_s, ixx_s, iyy_s) = heavy_conic_segment(100.0);
+    let (area_t, y_t) = (350.0, 17.5 / 3.0);
+    let (ixx_t, iyy_t) = (40.0 * 17.5 * 17.5 * 17.5 / 36.0, 17.5 * 40.0 * 40.0 * 40.0 / 48.0);
+    let area = area_s - area_t;
+    let y = (area_s * y_s - area_t * y_t) / area;
+    let ixx = ixx_s + area_s * (y_s - y) * (y_s - y) - ixx_t - area_t * (y_t - y) * (y_t - y);
+    let iyy = iyy_s - iyy_t;
+    let (o, apex, b, peak) = (Vec2::new(0.0, 0.0), Vec2::new(20.0, 18.0), Vec2::new(40.0, 0.0), Vec2::new(20.0, 17.5));
+    let clockwise = Loop2 { segs: vec![Seg2::Conic { a: o, apex, b, w: 100.0 }, Seg2::Line { a: b, b: peak }, Seg2::Line { a: peak, b: o }] };
+    let anticlockwise = clockwise.reversed();
+    for (l, way) in [(clockwise, "clockwise"), (anticlockwise, "anticlockwise")] {
+        let r = Region2 { outer: l.clone(), holes: Vec::new() };
+        let sec = section(&r);
+        close(sec.area, area, &format!("area run {way}"));
+        close(sec.centroid[0], 20.0, &format!("centroid x run {way}"));
+        close(sec.centroid[1], y, &format!("centroid y run {way}"));
+        close(sec.ixx, ixx, &format!("Ixx run {way}"));
+        close(sec.iyy, iyy, &format!("Iyy run {way}"));
+        let at = anchor_point(std::slice::from_ref(&r), Anchor::Centroid);
+        close(at.x, 20.0, &format!("anchor x run {way}"));
+        close(at.y, y, &format!("anchor y run {way}"));
+        let corners = [Vec2::new(-10.0, -10.0), Vec2::new(50.0, -10.0), Vec2::new(50.0, 30.0), Vec2::new(-10.0, 30.0)];
+        let plate = Region2 { outer: Loop2::polygon(&corners), holes: vec![l] };
+        let sec = section(&plate);
+        let left = 2400.0 - area;
+        let cy = (2400.0 * 10.0 - area * y) / left;
+        close(sec.area, left, &format!("area with the hole run {way}"));
+        close(sec.centroid[0], 20.0, &format!("centroid x with the hole run {way}"));
+        close(sec.centroid[1], cy, &format!("centroid y with the hole run {way}"));
+        let ixx_plate = 60.0 * 40.0 * 40.0 * 40.0 / 12.0 + 2400.0 * (10.0 - cy) * (10.0 - cy);
+        close(sec.ixx, ixx_plate - ixx - area * (y - cy) * (y - cy), &format!("Ixx with the hole run {way}"));
+        close(sec.iyy, 40.0 * 60.0 * 60.0 * 60.0 / 12.0 - iyy, &format!("Iyy with the hole run {way}"));
     }
 }
 

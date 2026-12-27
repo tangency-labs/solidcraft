@@ -179,11 +179,16 @@ mod tests {
         Vec2::new(x, y)
     }
 
-    /// Each moment within `tol` of `expected`'s size (its largest).
-    fn near(got: [f64; 6], expected: [f64; 6], tol: f64) {
-        let scale = expected.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-        for (g, e) in got.iter().zip(expected) {
-            assert!((g - e).abs() <= tol * scale, "{got:?} against {expected:?}");
+    /// Each moment that isn't 0 within `tol` of itself; one that is 0 within `tol` of the size a
+    /// moment of its kind has here: the area times `size` (the figure's extent) for a first moment,
+    /// times `size²` for a second.
+    fn near(got: [f64; 6], expected: [f64; 6], tol: f64, size: f64) {
+        let area = expected[0].abs();
+        let (first, second) = (area * size, area * size * size);
+        let kind = [area, first, first, second, second, second];
+        for ((g, e), k) in got.iter().zip(expected).zip(kind) {
+            let bound = if e == 0.0 { k } else { e.abs() };
+            assert!((g - e).abs() <= tol * bound, "{got:?} against {expected:?}");
         }
     }
 
@@ -197,6 +202,7 @@ mod tests {
             m,
             [-2.0 / 3.0, 0.0, -2.0 / 15.0, -2.0 / 15.0, -4.0 / 105.0, 0.0],
             1e-15,
+            1.0,
         );
     }
 
@@ -222,6 +228,7 @@ mod tests {
             moments(v(r, 0.0), v(r, r), v(0.0, r), FRAC_1_SQRT_2),
             quarter,
             1e-14,
+            r,
         );
         let disc = [PI * r2, 0.0, 0.0, PI * r4 / 4.0, PI * r4 / 4.0, 0.0];
         let rest = std::array::from_fn(|i| quarter[i] - disc[i]);
@@ -229,6 +236,7 @@ mod tests {
             moments(v(r, 0.0), v(r, r), v(0.0, r), -FRAC_1_SQRT_2),
             rest,
             1e-14,
+            r,
         );
     }
 
@@ -256,6 +264,7 @@ mod tests {
                 moments(v(c, -s), v(1.0 / c, 0.0), v(c, s), c),
                 expected,
                 1e-12,
+                c,
             );
         }
     }
