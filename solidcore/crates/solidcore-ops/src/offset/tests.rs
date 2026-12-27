@@ -18882,6 +18882,91 @@ fn a_circle_to_long_rectangle_loft_sheet_thickens_into_a_solid() {
     }
 }
 
+/// The top of an extruded annular sector, with both radial ends still attached.
+/// The offset end planes cut each continued circular rim at the same points on
+/// several turns. Even a closed wall can contain extra turns of the inner rim.
+#[test]
+#[allow(clippy::disallowed_methods)] // Test fixture coordinates and independent closed-form volume.
+fn thicken_ring_sector_with_both_ends() {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    all_fixes();
+    for (inner, outer, height, degrees, t, turn, x, y) in [
+        (25.0, 80.0, 25.0, 120.0, 1.0, 0.0, 0.0, 0.0),
+        (25.0, 80.0, 25.0, 120.0, 0.8, 0.0, 0.0, 0.0),
+        (25.0, 80.0, 25.0, 180.0, 2.0, 0.0, 0.0, 0.0),
+        (30.0, 50.0, 20.0, 160.0, 2.0, 0.0, 0.0, 0.0),
+        (30.0, 50.0, 20.0, 180.0, 2.0, 0.0, 0.0, 0.0),
+        (13.0, 21.0, 6.0, 295.0, 0.8, 0.0, 0.0, 0.0),
+        (150.0, 280.0, 50.0, 240.0, -0.8, 37.0, 0.0, 0.0),
+        (25.0, 80.0, 25.0, 120.0, -1.0, 37.0, 100.0, -60.0),
+    ] {
+        let start = turn * PI / 180.0;
+        let sweep = degrees * PI / 180.0;
+        let end = start + sweep;
+        let center = Vec2::new(x, y);
+        let at = |r: f64, a: f64| Vec2::new(x + r * det::cos(a), y + r * det::sin(a));
+        let segs = vec![
+            Seg2::Arc {
+                center,
+                radius: outer,
+                start,
+                sweep,
+            },
+            Seg2::Line {
+                a: at(outer, end),
+                b: at(inner, end),
+            },
+            Seg2::Arc {
+                center,
+                radius: inner,
+                start: end,
+                sweep: -sweep,
+            },
+            Seg2::Line {
+                a: at(inner, start),
+                b: at(outer, start),
+            },
+        ];
+        let region = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let prism =
+            crate::prism::extrude_planar_regions(&Plane::XY, &[region], 0.0, height).unwrap();
+        let o = order(&prism);
+        let pick = |r, z| {
+            let p = at(r, start + sweep / 2.0);
+            prism.face_at(&o, [p.x, p.y, z], 1e-5).unwrap().unwrap()
+        };
+        let drop = [
+            pick((inner + outer) / 2.0, 0.0),
+            pick(inner, height / 2.0),
+            pick(outer, height / 2.0),
+        ];
+        let sheet = crate::trim::remove_faces(&prism, &o, &drop).unwrap();
+        let case = format!("{inner}/{outer}, {degrees} degrees, {t} mm");
+        thicken(&sheet, t, false).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert!(sheet.is_manifold_solid().unwrap(), "{case}");
+        let report = sheet.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+
+        // At offset d the ends have area 2 (R-r)(h+d). The top gains a strip at
+        // each end between the two circles. For one radius the contribution of
+        // both strips to volume is 2 integral_0^t (t-u) sqrt(r²-u²) du.
+        let strips = |r: f64| {
+            let q = det::sqrt(r * r - t * t);
+            r * r * t * det::asin(t / r) - (r - q) * (r - q) * (2.0 * r + q) / 3.0
+        };
+        let top = (outer * outer - inner * inner) * sweep / 2.0;
+        let want = (t * (top + (outer - inner) * (2.0 * height + t)) + strips(outer)
+            - strips(inner))
+        .abs();
+        let got = volume(&sheet);
+        assert!(rel(got, want) < 1e-5, "{case}: {got} vs {want}");
+    }
+}
+
 /// The sheet of flat walls between two polylines of as many points, ruled from `low` to `high`.
 fn flat_walls(low: &[[f64; 3]], high: &[[f64; 3]]) -> Body {
     let section = |points: &[[f64; 3]]| {

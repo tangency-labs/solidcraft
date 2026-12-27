@@ -2157,6 +2157,22 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
 
         // continue here after deciding whether to combine current and last solutions
         let curr = solutions.get_at(ii)?;
+        // A continued curve may pass the same surface point once per turn.
+        // As in curve/curve intersection, keep distinct visits when the curve
+        // leaves the point in between. A trim needs the parameter of each visit.
+        if do_combine
+            && !curr_was_range
+            && crate::curve::curve::p8::goes_away_between(
+                k,
+                curve,
+                &curve.natural_interval(),
+                p(&last_end, 0)?,
+                p(&curr.start, 0)?,
+                tol,
+            )?
+        {
+            do_combine = false;
+        }
         if do_combine {
             if curr.solution_type == SolutionType::RangeOfValues {
                 // Expand rLastSol interval to cover rCurrSol interval
@@ -2798,6 +2814,44 @@ mod tests {
         let first = sols.get_at(0).unwrap();
         assert_eq!(first.end.parameters[0], 0.110);
         assert_eq!(sols.get_at(1).unwrap().start.parameters[0], 0.500);
+    }
+
+    /// A folded polyline passes through the centre of the plane twice, at
+    /// parameters 0.5 and 2.5. Only the duplicate at the first crossing merges.
+    #[test]
+    fn separate_passes_through_one_surface_point_keep_both_parameters() {
+        let n = NurbCurve::new(
+            vec![
+                CPoint::new(0.0, 0.5, -1.0, NOW),
+                CPoint::new(1.0, 0.5, 1.0, NOW),
+                CPoint::new(0.0, 0.5, 1.0, NOW),
+                CPoint::new(1.0, 0.5, -1.0, NOW),
+            ],
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0],
+        )
+        .unwrap();
+        let curve = Curve::from(BSplineCurve::from_nurb(n, 3, false));
+        let mut sols = SolutionArray::new();
+        for t in [0.5, 0.5, 2.5] {
+            let mut point = point_at(0.5);
+            point.start.parameters[0] = t;
+            sols.add(&point);
+        }
+        global_curve_intersect_combine_solutions(
+            &Kernel::default(),
+            &plane(),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+            &curve,
+            &curve.natural_interval(),
+            1e-6,
+            &CombineContext::default(),
+            &mut sols,
+        )
+        .unwrap();
+        assert_eq!(sols.len(), 2);
+        assert_eq!(sols.get_at(0).unwrap().start.param(0).unwrap(), 0.5);
+        assert_eq!(sols.get_at(1).unwrap().start.param(0).unwrap(), 2.5);
     }
 
     /// Two points of one contact (the same line parameter, a line through the plane square

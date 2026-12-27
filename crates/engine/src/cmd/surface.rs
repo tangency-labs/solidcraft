@@ -15495,6 +15495,137 @@ mod tests {
         close(volume(&s, "T"), 400.0 + 5.0 * PI * (5.0 * 3.0_f64.sqrt() / 2.0 + 0.25));
     }
 
+    fn ring_sector_sheet([inner, outer, height]: [f64; 3], degrees: f64, turn: f64, center: [f64; 2], free_start: bool) -> Session {
+        let mut s = Session::default();
+        // Keep the six decimal places of the sketch that gave a closed, multi-turn wall.
+        let at = |radius: f64, angle: f64| {
+            let a = (turn + angle).to_radians();
+            let [x, y] = center;
+            [x + radius * a.det_cos(), y + radius * a.det_sin()].map(|v| (v * 1e6).round() / 1e6)
+        };
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        for r in [outer, inner] {
+            run(&mut s, "sketch.arc.center_point", json!({"center": center, "start": at(r, 0.0), "end": at(r, degrees), "clockwise": false}));
+        }
+        run(&mut s, "sketch.line", json!({"points": [at(outer, degrees), at(inner, degrees)]}));
+        run(&mut s, "sketch.line", json!({"points": [at(inner, 0.0), at(outer, 0.0)]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": height, "operation": "new", "body_name": "A"}));
+        let pick = |radius, z| {
+            let [x, y] = at(radius, degrees / 2.0);
+            [x, y, z]
+        };
+        let mut faces = vec![pick((inner + outer) / 2.0, 0.0), pick(inner, height / 2.0), pick(outer, height / 2.0)];
+        if free_start {
+            let [x, y] = at((inner + outer) / 2.0, 0.0);
+            faces.push([x, y, height / 2.0]);
+        }
+        run(&mut s, "face.delete", json!({"body": "A", "faces": faces, "heal": false}));
+        s
+    }
+
+    /// A top sector with its two radial ends. At offset d each end has area (R-r)(h+d).
+    /// The top gains two strips of width sqrt(R²-u²) - sqrt(r²-u²), integrated from u=0
+    /// to d. The volumes below integrate those three areas from zero to the signed thickness.
+    #[test]
+    fn thicken_ring_sector_with_both_ends() {
+        for (inner, outer, height, degrees, thickness, turn, center, want) in [
+            (25.0, 80.0, 25.0, 120.0, 1.0, 0.0, [0.0; 2], 8907.568150),
+            (25.0, 80.0, 25.0, 120.0, 0.8, 0.0, [0.0; 2], 7108.453625),
+            (25.0, 80.0, 25.0, 180.0, 2.0, 0.0, [0.0; 2], 24082.734274),
+            (30.0, 50.0, 20.0, 160.0, 2.0, 0.0, [0.0; 2], 6228.060678),
+            (30.0, 50.0, 20.0, 180.0, 2.0, 0.0, [0.0; 2], 6786.566039),
+            (13.0, 21.0, 6.0, 295.0, 0.8, 0.0, [0.0; 2], 647.221878),
+            (150.0, 280.0, 50.0, 240.0, -2.0, 0.0, [0.0; 2], 259113.368320),
+            (150.0, 280.0, 50.0, 240.0, -2.0, 37.0, [0.0; 2], 259113.368320),
+            (150.0, 280.0, 50.0, 240.0, -0.8, 0.0, [0.0; 2], 103894.948873),
+            (150.0, 280.0, 50.0, 240.0, -0.8, 37.0, [0.0; 2], 103894.948873),
+            (150.0, 280.0, 50.0, 240.0, 0.8, 0.0, [0.0; 2], 104227.749085),
+            (150.0, 280.0, 50.0, 240.0, 0.8, 37.0, [0.0; 2], 104227.749085),
+            (150.0, 280.0, 50.0, 240.0, 2.0, 0.0, [0.0; 2], 261193.376575),
+            (150.0, 280.0, 50.0, 240.0, 2.0, 37.0, [0.0; 2], 261193.376575),
+            (25.0, 80.0, 25.0, 120.0, -1.0, 37.0, [100.0, -60.0], 8687.563566),
+        ] {
+            let mut s = ring_sector_sheet([inner, outer, height], degrees, turn, center, false);
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 3);
+            run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": thickness, "body_name": "T"}));
+            let got = volume(&s, "T");
+            assert!((got - want).abs() < want * 1e-5, "{inner}/{outer}, {degrees}°, {thickness} mm: {got} vs {want}");
+        }
+    }
+
+    /// Only the far end has a wall. Its inner cut advances asin(t/r), more than half
+    /// the gap in both cases. The volume has just one end and one strip at each radius.
+    #[test]
+    fn thicken_ring_sector_past_half_the_gap() {
+        for (size, degrees, thickness, want) in [([10.0, 30.0, 20.0], 315.0, 4.0, 10717.187753), ([5.0, 15.0, 10.0], 345.0, 0.98, 697.704973)] {
+            let mut s = ring_sector_sheet(size, degrees, 0.0, [0.0; 2], true);
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 2);
+            run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": thickness, "body_name": "T"}));
+            let got = volume(&s, "T");
+            assert!((got - want).abs() < want * 1e-5, "{degrees}°: {got} vs {want}");
+        }
+    }
+
+    /// The two inner cuts nearly meet. A fraction of the NURBS parameter span
+    /// does not give that fraction of the angle. Check both ends on each radius
+    /// against the intersection of the circle and the translated radial line.
+    #[test]
+    fn thicken_ring_sector_just_before_the_inner_ends_meet() {
+        let mut s = ring_sector_sheet([40.0, 60.0, 20.0], 315.0, 0.0, [0.0; 2], false);
+        let t = 15.017;
+        run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": t, "body_name": "T"}));
+        let state = s.world_state().unwrap();
+        let body = &state.body("T").unwrap().body;
+        for r in [40.0_f64, 60.0] {
+            let q = (r * r - t * t).sqrt();
+            let c = std::f64::consts::FRAC_1_SQRT_2;
+            for [x, y] in [[q, -t], [(q + t) * c, (t - q) * c]] {
+                assert!(
+                    (0..body.vertex_count())
+                        .filter_map(|i| body.vertex_point(i))
+                        .any(|v| { (v.x - x).abs() < 1e-5 && (v.y - y).abs() < 1e-5 && (v.z - (20.0 + t)).abs() < 1e-5 }),
+                    "missing cut at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thicken_ring_sector_symmetrically_after_turning() {
+        let mut s = ring_sector_sheet([6.8, 9.0, 9.63], 218.48, 67.0, [0.0; 2], false);
+        run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": 2.04, "symmetric": true, "body_name": "T"}));
+        // Symmetric Thicken offsets by -1.02 first, then builds a wall of 2.04
+        // on that sheet. Preserve the volume of the original successful build.
+        let got = volume(&s, "T");
+        assert!((got - 220.36).abs() < 0.005, "{got}");
+    }
+
+    #[test]
+    fn thicken_half_an_elliptical_ring_with_both_ends() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        for (a, b) in [(60, 40), (30, 20)] {
+            run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [a, 0], "minor_radius": b, "axes": false}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [{"point": [0, 30]}], "distance": 20, "operation": "new", "body_name": "A"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        for pair in [[-80, 0], [-80, -60], [80, -60], [80, 0], [-80, 0]].windows(2) {
+            run(&mut s, "sketch.line", json!({"points": pair}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "W", "distance": 20, "operation": "cut", "targets": ["A"]}));
+        let faces = [[0, 20, 10], [0, 40, 10], [0, 30, 0]];
+        run(&mut s, "face.delete", json!({"body": "A", "faces": faces, "heal": false}));
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 3);
+        run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": 2, "body_name": "T"}));
+        // The same two strips as for the circle, with width a sqrt(1 - u²/b²)
+        // for each ellipse. The half-annulus alone contributes 1800π.
+        let got = volume(&s, "T");
+        assert!((got - 8294.916864).abs() < 0.1, "{got}");
+    }
+
     /// A Thicken that cuts or joins a solid in another component meets it where it is shown, as
     /// an extrude's tool does. The block is modelled at x -7…3 (10 × 10 × 5, z -5…0) in a part
     /// moved 7 mm along x, so it is shown under the root's 10 × 10 sheet. Thickened 2 mm down
