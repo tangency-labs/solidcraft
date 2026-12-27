@@ -1914,8 +1914,15 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 
 /// Notes that the trace could not go on from its last point `at`
 /// ([`SurfaceIntersector::trace_broke_off`]), unless that lies on a side of a domain, where it ends.
+/// Its parameters are held against the domains themselves: a derived intersector's point need not
+/// be classified against them ([`TsectPnt::is_bounded`]).
 fn note_broken_off(si: &mut SurfaceIntersector<'_>, at: TsectId) -> Result<()> {
-    if !si.point(at)?.is_bounded() {
+    let point = si.point(at)?;
+    let on_side = [SrfIndex::First, SrfIndex::Second]
+        .into_iter()
+        .zip(si.uv_domains.iter().zip(si.trace_uv_tolerances()))
+        .any(|(s, (domain, tol))| domain.is_point_on_boundary(point.uv_pos(s), tol).0);
+    if !on_side {
         si.trace_broke_off = true;
     }
     Ok(())
