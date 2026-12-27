@@ -539,7 +539,8 @@ fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
         adopt_analysis(live, analysis, limits);
         return Ok(());
     }
-    if live.selection != computed.selection || live.selection_all_bodies != computed.selection_all_bodies {
+    if live.selection != computed.selection || live.selection_all_bodies != computed.selection_all_bodies || live.face_spots != computed.face_spots {
+        live.face_spots = computed.face_spots;
         live.selection = computed.selection;
         live.selection_all_bodies = computed.selection_all_bodies;
         live.refresh_display();

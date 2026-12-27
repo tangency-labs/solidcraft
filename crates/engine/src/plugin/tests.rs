@@ -2429,6 +2429,15 @@ mod native {
         assert_eq!(s.execute("plugin.run", &pick).unwrap()["result"]["selected"], 1);
         assert_eq!(s.selection, vec![crate::Sel::Body { name: "Block".into() }]);
 
+        // A plugin can change just the meaning of an otherwise identical face pick.
+        let face = args(json!([{"type":"face","body":"Block","index":0}]));
+        s.execute("plugin.run", &face).unwrap();
+        let spot = s.selection[0].clone();
+        assert!(s.is_face_spot(&spot));
+        s.execute("plugin.run", &args(json!([spot]))).unwrap();
+        assert_eq!(s.selection, [spot.clone()]);
+        assert!(!s.is_face_spot(&spot));
+
         // Select All can hold every body with an empty list of named picks.
         s.clear_selection();
         s.selection_all_bodies = true;

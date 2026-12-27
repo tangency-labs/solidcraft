@@ -283,9 +283,10 @@ to panning, even during the same gesture. Shift does not snap this gesture to st
 orbit gestures do nothing on flat 2D pages. Other presets keep their existing scroll behaviour.
 Shift+middle orbits freely in **Fusion (Middle pan, Shift orbit)** and **Inventor (Middle pan, Ctrl zoom)**.
 
-Pick a point on a curved face and press **Ctrl+8** to look straight at the surface there.
-Pick the wall of a cylinder for a side view or its circular rim for an end view.
-If a face alone has no clear direction, pick a point on it.
+Select a cylindrical fillet and press **Ctrl+8** (**Look At**). The view faces the
+middle of the bend wherever you clicked. On a complete cylinder or another curved
+surface, the view follows the normal at the original click. Select a circular rim
+for an end view. If the selection has no unique direction, the view stays put.
 
 Select a straight model edge and press **Ctrl+8** (**Look At**) to look along it at the
 picked point. A circle or arc faces you with its centre in view, or with the arc alone

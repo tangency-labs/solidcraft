@@ -761,6 +761,9 @@ impl Session {
                 *set = opacity.into();
             }
         }
+        // Remap in one pass so even a swap of two names keeps the right
+        // face-only selections. A generated point is never a mouse hit.
+        self.face_spots = self.face_spots.drain().map(|(body, index, point)| (names.get(&body).cloned().unwrap_or(body), index, point)).collect();
         for sel in &mut self.selection {
             let name = match sel {
                 Sel::Body { name } => name,

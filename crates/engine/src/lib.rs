@@ -4136,7 +4136,8 @@ impl Session {
         self.face_spots.extend(items.iter().filter_map(Sel::face_spot_key));
     }
 
-    pub(crate) fn is_face_spot(&self, item: &Sel) -> bool {
+    /// Whether this point represents a whole face rather than a click on it.
+    pub fn is_face_spot(&self, item: &Sel) -> bool {
         !self.face_spots.is_empty() && item.face_spot_key().is_some_and(|key| self.face_spots.contains(&key))
     }
 

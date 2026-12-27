@@ -83,7 +83,7 @@ fn items_of(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Value>> {
             .selection
             .iter()
             .filter(|x| matches!(x, Sel::Occurrence { .. } | Sel::Body { .. } | Sel::Face { .. } | Sel::Edge { .. } | Sel::Feature { .. }))
-            .filter_map(|x| serde_json::to_value(x).ok())
+            .map(|x| s.selection_input(x))
             .collect(),
     };
     if items.is_empty() {
@@ -180,8 +180,14 @@ fn completed(s: &Session, it: Value, cmd: &str) -> Result<Value> {
     if !partial {
         return Ok(it);
     }
+    let whole_face = it["type"] == "face" && it.get("point").is_none();
     let sel = super::edit::selection_item(s, it).map_err(|e| bad(cmd, e.to_string()))?;
-    serde_json::to_value(sel).map_err(|e| bad(cmd, e.to_string()))
+    let mut saved = serde_json::to_value(sel).map_err(|e| bad(cmd, e.to_string()))?;
+    // The point still locates the persistent name after an edit. It is not a click.
+    if whole_face {
+        saved["whole_face"] = Value::Bool(true);
+    }
+    Ok(saved)
 }
 
 /// Each body, face and edge kept with the feature that made its body (`made_by`), so applying
@@ -251,6 +257,9 @@ fn found(state: &solidcraft_doc::ModelState, mut it: Value) -> Option<Value> {
         // A point that picks this face again: once the face has moved off the saved point, its
         // nearest point is on an edge, which the face beside it shares.
         let (index, point) = solidcraft_doc::naming::face_pick_on_body(state, &body_name, name, near)?;
+        if it["whole_face"] == true {
+            return Some(json!({"type": "face", "body": body_name, "index": index}));
+        }
         Some(json!({"type": "face", "body": body_name, "index": index, "point": point}))
     } else {
         let point = solidcraft_doc::naming::find_edge(b, name, near).ok()?;
