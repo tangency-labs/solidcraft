@@ -962,6 +962,9 @@ impl Sketch {
                 _ => Vec2::new(0.0, 0.0),
             };
             let n = pieces.len();
+            // An outline of construction curves alone may have left out a construction arc; any other
+            // arc of construction between two of its curves has nothing to do with it.
+            let construction = offset.sources.iter().all(|(id, _)| find(id).and_then(|i| self.curves.get(i)).is_some_and(|c| c.construction));
             // A short line the offset left out when it was made, because the copies of the
             // pieces beside it met before its own copy started (#32535), is still drawn between
             // two sources that no longer touch. While it stays run over, the pieces beside it
@@ -980,7 +983,8 @@ impl Sketch {
                     && self.curves.iter().any(|curve| {
                         let CurveKind::Arc { c, a, b } = curve.kind else { return false };
                         let ccw = near(a, e) && near(b, s);
-                        (ccw || (near(a, s) && near(b, e)))
+                        (construction || !curve.construction)
+                            && (ccw || (near(a, s) && near(b, e)))
                             && self.point(c).is_some_and(|c| cad_geom::sketch::arc_copy_radius(c.dist(e), ccw, offset.distance).is_some())
                     });
                 if arc_has_room {
@@ -1045,7 +1049,7 @@ impl Sketch {
                 // both crossings are as far from the corner and rounding chose one. The pieces
                 // overlap there: they meet where both are cut short, not where both run on and
                 // cross into a loop.
-                let cut_short = |p: Vec2| cad_geom::sketch::both_cut_short(p, (x.2, along(i, x, x.2)), (y.1, along(j, y, y.1)));
+                let cut_short = |p: Vec2| (p - x.2).dot(along(i, x, x.2)) < 0.0 && (p - y.1).dot(along(j, y, y.1)) > 0.0;
                 match found.as_slice() {
                     [p, q, ..] if (q.dist(guess) - p.dist(guess)).abs() <= 1e-9 * (1.0 + p.dist(*q)) && !cut_short(*p) && cut_short(*q) => {
                         Ok((*q, *q))

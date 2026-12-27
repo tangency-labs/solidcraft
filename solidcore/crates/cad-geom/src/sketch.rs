@@ -1219,12 +1219,28 @@ pub fn arc_copy_radius(radius: f64, ccw: bool, distance: f64) -> Option<f64> {
     (copy > 1e-9).then_some(copy)
 }
 
-/// Whether two pieces that cross at `at` are both cut short there: the first before its `end`,
-/// which it reaches running along `ahead`, and the second after its `start`, which it leaves
-/// running along `onward`. Pieces that would have to run on to meet are not.
-pub fn both_cut_short(at: Vec2, (end, ahead): (Vec2, Vec2), (start, onward): (Vec2, Vec2)) -> bool {
+/// How far along the segment from `a` to `b` the point `at` lies: 0 at `a`, 1 at `b`, below or
+/// above them beyond the ends. `None` for a segment without a length.
+pub fn along_segment(a: Vec2, b: Vec2, at: Vec2) -> Option<f64> {
     use crate::vec_geom::Vec2Geom;
-    Vec2Geom::dot(at - end, ahead) < 0.0 && Vec2Geom::dot(at - start, onward) > 0.0
+    let run = b - a;
+    let len2 = Vec2Geom::dot(run, run);
+    (len2 > 0.0).then(|| Vec2Geom::dot(at - a, run) / len2)
+}
+
+/// How far along the arc about `centre` from `start` to `end`, walked anticlockwise when `ccw`, a
+/// point `at` of its circle lies: 0 at `start`, 1 at `end`, above 1 for one the arc doesn't
+/// reach. `None` for an arc without a sweep.
+pub fn along_arc(centre: Vec2, (start, end): (Vec2, Vec2), ccw: bool, at: Vec2) -> Option<f64> {
+    use crate::det::DetMath;
+    let angle = |p: Vec2| (p - centre).y.det_atan2((p - centre).x);
+    let from = angle(start);
+    let swept = |p: Vec2| {
+        let turn = angle(p) - from;
+        (if ccw { turn } else { -turn }).rem_euclid(std::f64::consts::TAU)
+    };
+    let sweep = swept(end);
+    (sweep > 0.0).then(|| swept(at) / sweep)
 }
 
 /// The middles of a box's cells, `along` of them its longer way and `across` its shorter.
@@ -2066,15 +2082,28 @@ mod tests {
         assert_eq!(arc_copy_radius(3.0, false, -4.0), None);
     }
 
-    /// A piece along +x to (5, 0) and one along +y from (3, -2) cross at (3, 0), before the first
-    /// ends and after the second starts. Ending at (2, 0), the first would have to run on.
+    /// Along the segment from (2, 0) to (6, 0): (3, 0) lies a quarter of the way, (1, 0) before it.
+    /// Along the quarter circle from (1, 0) to (0, 1): 45 degrees is half way, and the point at
+    /// -45 degrees isn't on it, whichever way it is walked.
     #[test]
-    fn a_crossing_cuts_both_pieces_short_or_makes_one_run_on() {
+    fn a_point_lies_a_share_of_the_way_along_a_segment_or_an_arc() {
         let v = Vec2::new;
-        let (x, y) = (v(1.0, 0.0), v(0.0, 1.0));
-        let at = v(3.0, 0.0);
-        assert!(both_cut_short(at, (v(5.0, 0.0), x), (v(3.0, -2.0), y)));
-        assert!(!both_cut_short(at, (v(2.0, 0.0), x), (v(3.0, -2.0), y)));
-        assert!(!both_cut_short(at, (v(5.0, 0.0), x), (v(3.0, 1.0), y)));
+        assert_eq!(
+            along_segment(v(2.0, 0.0), v(6.0, 0.0), v(3.0, 0.0)),
+            Some(0.25)
+        );
+        assert_eq!(
+            along_segment(v(2.0, 0.0), v(6.0, 0.0), v(1.0, 0.0)),
+            Some(-0.25)
+        );
+        assert_eq!(along_segment(v(2.0, 0.0), v(2.0, 0.0), v(1.0, 0.0)), None);
+        let (o, x, y) = (v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0));
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        for (ends, ccw) in [((x, y), true), ((y, x), false)] {
+            let on = along_arc(o, ends, ccw, v(half, half)).unwrap();
+            assert!((on - 0.5).abs() < 1e-12, "{on}");
+            assert!(along_arc(o, ends, ccw, v(half, -half)).unwrap() > 1.0);
+        }
+        assert_eq!(along_arc(o, (x, x), true, y), None);
     }
 }

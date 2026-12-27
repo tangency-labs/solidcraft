@@ -6799,6 +6799,59 @@ fn offset_turns_a_fillet_it_uses_up_into_a_corner() {
     assert_eq!(sketch(&s).curves.len(), before);
 }
 
+/// #11251: the copies beside a used-up fillet have to cross between their own ends. An arc about
+/// (6, 0) with radius 5 runs clockwise to (1, 0), a fillet of 1 mm from there to (0, 1), and a line on
+/// to (-10, 1). At 2 mm the copies' supports cross at (6 - sqrt(48), -1), 0.1436 rad before the arc's
+/// end. An arc of 0.3 rad reaches it and is cut there; one of 0.05 rad starts after it, and joined
+/// there its copy would run nearly all the way round: that offset is refused.
+#[test]
+fn offset_joins_an_arc_beside_a_used_up_fillet_only_within_its_sweep() {
+    let chain = |sweep: f64| {
+        let mut s = new_sketch();
+        let far = [6.0 - 5.0 * sweep.det_cos(), -5.0 * sweep.det_sin()];
+        run(&mut s, "sketch.arc.center_point", json!({"center": [6, 0], "start": [1, 0], "end": far}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [1, 0], "end": [0, 1]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 1], [-10, 1]]}));
+        s
+    };
+    let offset = json!({"curves": ["l1"], "distance": 2, "side": [-5, 0.5], "chain": true});
+    let mut s = chain(0.05);
+    let e = s.execute("sketch.offset", &offset).unwrap_err().to_string();
+    assert!(e.contains("collapses an arc"), "{e}");
+    assert_eq!(sketch(&s).curves.len(), 3);
+
+    let mut s = chain(0.3);
+    let made = ids(&run(&mut s, "sketch.offset", offset)["curves"]);
+    let sk = sketch(&s);
+    let corner = Vec2::new(6.0 - 48f64.sqrt(), -1.0);
+    let ends: Vec<[Vec2; 2]> = made
+        .iter()
+        .map(|id| match sk.curves[sk.curve_index(id).unwrap()].kind {
+            CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } => [sk.point(a).unwrap(), sk.point(b).unwrap()],
+            ref other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert!(ends.iter().all(|e| e.iter().any(|p| p.dist(corner) < 1e-9)), "{ends:?}");
+    // The arc's far end stays 7 mm from its centre on the same ray.
+    let far = Vec2::new(6.0 - 7.0 * 0.3f64.det_cos(), -7.0 * 0.3f64.det_sin());
+    assert!(ends.iter().flatten().any(|p| p.dist(far) < 1e-9), "{ends:?}");
+}
+
+/// #11251, #32535: a construction arc between the ends of a short line the offset left out is not
+/// the curve it left out. It would have room for a copy, but the offset stays as it is.
+#[test]
+fn offset_minds_no_construction_arc_across_a_line_it_left_out() {
+    for ends in [[[61.2, 48.0], [62.0, 47.2]], [[62.0, 47.2], [61.2, 48.0]]] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[62, 0], [62, 47.2], [61.2, 48], [0, 48]]}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 4.5, "side": [30, 20], "chain": true}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [70, 56], "start": ends[0], "end": ends[1], "construction": true}));
+        let mut sk = sketch(&s).clone();
+        assert!(sk.refresh_offsets().is_ok(), "{:?}", sk.refresh_offsets());
+    }
+}
+
 /// An outline with a neck: an inward offset wider than half the neck would pinch it into two,
 /// which one outline can't be. The offset is refused, and the sketch keeps what it had, where
 /// it used to be drawn as a loop back over itself (found by fuzzing). Narrower, it is made; an

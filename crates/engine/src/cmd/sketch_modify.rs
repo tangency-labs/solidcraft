@@ -5750,8 +5750,8 @@ type Walk = (Vec<(usize, bool)>, Vec<(String, bool)>);
 /// The walked chain without the arcs its offset at `d` uses up (#11251), and the sources beside
 /// them. A fillet whose radius is no larger than the distance has no copy; the copies of the two
 /// curves it joins cross before either gets to it, so they meet there in a corner. An arc stays,
-/// and the offset is refused as before, where a curve beside it has no copy either or the two
-/// don't cross that way, and where too little of the chain would be left.
+/// and the offset is refused as before, where a curve beside it has no copy either, where the
+/// two copies don't cross between their own ends, and where too little of the chain would be left.
 fn without_used_up_arcs(sk: &Sketch, order: &[(usize, bool)], sources: &[(String, bool)], closed: bool, d: f64) -> (Walk, Vec<String>) {
     let whole = || ((order.to_vec(), sources.to_vec()), Vec::new());
     let n = order.len();
@@ -5759,38 +5759,48 @@ fn without_used_up_arcs(sk: &Sketch, order: &[(usize, bool)], sources: &[(String
         return whole();
     }
     let pieces: Vec<Option<Piece>> = order.iter().map(|(c, f)| offset_piece(sk, *c, *f, d)).collect();
-    // Where a copy starts and ends, and the way it runs at each.
-    let runs = |p: &Piece| match p {
-        Piece::Line(a, b) => Some(((*a, *b - *a), (*b, *b - *a))),
-        Piece::Arc(_, c, _, s, e, ccw) => {
-            let along = |p: Vec2| if *ccw { (p - *c).perp() } else { (*c - p).perp() };
-            Some(((*s, along(*s)), (*e, along(*e))))
-        }
+    let ends = |p: &Piece| match p {
+        Piece::Line(a, b) => Some((*a, *b)),
+        Piece::Arc(_, _, _, s, e, _) => Some((*s, *e)),
         Piece::Free(_) => None,
     };
-    let used_up = |k: usize| -> Option<(usize, usize)> {
+    // How far along a copy a point lies: 0 where it starts, 1 where it ends.
+    let along = |p: &Piece, at: Vec2| match p {
+        Piece::Line(a, b) => cad_geom::sketch::along_segment(*a, *b, at),
+        Piece::Arc(_, c, _, s, e, ccw) => cad_geom::sketch::along_arc(*c, (*s, *e), *ccw, at),
+        Piece::Free(_) => None,
+    };
+    // For an arc without a copy, the pieces before and after it and how far along each they cross.
+    let used_up = |k: usize| -> Option<[(usize, f64); 2]> {
         let arc = order.get(k).and_then(|(c, _)| sk.curves.get(*c)).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }));
         if !arc || pieces.get(k)?.is_some() || (!closed && (k == 0 || k + 1 == n)) {
             return None;
         }
         let (i, j) = ((k + n - 1) % n, (k + 1) % n);
-        let (x, y) = (pieces.get(i)?.as_ref()?, pieces.get(j)?.as_ref()?);
-        let (end, start) = (runs(x)?.1, runs(y)?.0);
-        // A distance of just the radius: the two copies end where the round had its centre.
-        if end.0.dist(start.0) < TOL * 10.0 {
-            return (i != j).then_some((i, j));
+        if i == j {
+            return None;
         }
-        let guess = (end.0 + start.0) * 0.5;
+        let (x, y) = (pieces.get(i)?.as_ref()?, pieces.get(j)?.as_ref()?);
+        let (end, start) = (ends(x)?.1, ends(y)?.0);
+        // A distance of just the radius: the two copies end where the round had its centre.
+        if end.dist(start) < TOL * 10.0 {
+            return Some([(i, 1.0), (j, 0.0)]);
+        }
+        let guess = (end + start) * 0.5;
         let at = intersections(&piece_shape(x), &piece_shape(y)).into_iter().min_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)))?;
-        (i != j && cad_geom::sketch::both_cut_short(at, end, start)).then_some((i, j))
+        let (last, first) = (along(x, at)?, along(y, at)?);
+        ((0.0..=1.0).contains(&last) && (0.0..=1.0).contains(&first)).then_some([(i, last), (j, first)])
     };
-    let gone: Vec<Option<(usize, usize)>> = (0..n).map(used_up).collect();
+    let gone: Vec<Option<[(usize, f64); 2]>> = (0..n).map(used_up).collect();
+    // A piece cut at both ends has to have something left between the cuts.
+    let cut = |k: usize, side: usize| gone.iter().flatten().filter_map(|g| g.get(side)).find(|(i, _)| *i == k).map(|(_, t)| *t);
+    let eaten = (0..n).any(|k| matches!((cut(k, 1), cut(k, 0)), (Some(first), Some(last)) if first >= last));
     let kept: Walk = order.iter().zip(sources).zip(&gone).filter(|(_, gone)| gone.is_none()).map(|((o, s), _)| (*o, s.clone())).unzip();
     // A closed outline keeps three pieces, an open chain two.
-    if kept.0.len() < if closed { 3 } else { 2 } {
+    if eaten || kept.0.len() < if closed { 3 } else { 2 } {
         return whole();
     }
-    let beside = gone.iter().flatten().flat_map(|(i, j)| [*i, *j]).filter_map(|i| sources.get(i).map(|s| s.0.clone())).collect();
+    let beside = gone.iter().flatten().flatten().filter_map(|(i, _)| sources.get(*i).map(|s| s.0.clone())).collect();
     (kept, beside)
 }
 
