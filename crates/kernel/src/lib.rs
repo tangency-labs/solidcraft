@@ -353,6 +353,31 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
     }
 }
 
+/// What [`refused_rounds_scope`] holds: this thread's rounds share one allowance until it is
+/// dropped.
+#[cfg(feature = "solidcore")]
+pub type RefusedRoundsScope = solidcraft_kernel_solidcore::RefusedRoundsScope;
+/// What [`refused_rounds_scope`] holds (the stub build makes no fillet).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct RefusedRoundsScope;
+
+/// Until the returned scope is dropped, every round this thread makes shares one allowance for
+/// building a refused round again with a finer skin where it narrows to a point. Held over one
+/// feature, whose round is tried by several routes: without it each gets the whole allowance, and
+/// a refusal takes that many times as long. A scope within another shares its.
+#[must_use = "the allowance is shared only while the scope is kept"]
+pub fn refused_rounds_scope() -> RefusedRoundsScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::refused_rounds_scope()
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        RefusedRoundsScope
+    }
+}
+
 /// What [`chamfer_corner_scope`] holds: this thread's chamfers close their corners as it says
 /// until it is dropped.
 #[cfg(feature = "solidcore")]

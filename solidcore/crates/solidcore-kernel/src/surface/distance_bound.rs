@@ -616,7 +616,9 @@ pub fn pieces_about(
     if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
         return Err(SolidError::invalid_input(OP, "point not finite"));
     }
-    BezierPatches::of(k, surf)?.pieces_about(uv_box, p)
+    let poll = || k.check_cancelled(OP);
+    poll()?;
+    BezierPatches::of_with_poll(k, surf, poll)?.pieces_about_with_poll(uv_box, p, poll)
 }
 
 /// A surface's NURBS form decomposed into its Bézier patches once, with what every piece made
@@ -997,11 +999,22 @@ fn knots_of(patch: &crate::nurbs::srf_basic::Surface) -> Result<[f64; 4]> {
 /// The rectangle in the surface's parameters of `part` (`[a0, a1, b0, b1]` of `[0, 1]^2`) of the
 /// patch over `knots` (`[u0, u1, v0, v1]`).
 fn rectangle([u0, u1, v0, v1]: [f64; 4], [a0, a1, b0, b1]: [f64; 4]) -> [f64; 4] {
+    // A whole span must keep its exact knot limits. Reconstructing
+    // the end as lo + (hi - lo) can leave a gap or overlap at a join.
+    let at = |lo: f64, hi: f64, t: f64| {
+        if t == 1. {
+            hi
+        } else if t == 0. {
+            lo
+        } else {
+            lo + t * (hi - lo)
+        }
+    };
     [
-        u0 + a0 * (u1 - u0),
-        u0 + a1 * (u1 - u0),
-        v0 + b0 * (v1 - v0),
-        v0 + b1 * (v1 - v0),
+        at(u0, u1, a0),
+        at(u0, u1, a1),
+        at(v0, v1, b0),
+        at(v0, v1, b1),
     ]
 }
 

@@ -578,6 +578,8 @@ fn eval_component_chain(
         let mut repair = None;
         let _ = kernel::result_versions::take_used();
         let t0 = now();
+        // one allowance for the refused rounds of one feature, as in the timeline's own loop
+        let _refused_rounds = kernel::refused_rounds_scope();
         let run_step = || {
             let r = kernel::guard(&f.name, || {
                 let _val_guard = EvalValidationGuard::new(validation);

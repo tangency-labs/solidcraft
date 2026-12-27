@@ -75,7 +75,7 @@ mod quadric;
 pub(in crate::offset) use opening::{opening_crossing, smooth_openings, Held};
 
 const OP: &str = "offset::offset_executive::reach::extension_reach";
-const LOCAL_OP: &str = "offset::offset_executive::reach::local_extension_reach";
+pub(super) const LOCAL_OP: &str = "offset::offset_executive::reach::local_extension_reach";
 
 /// The number of intervals each edge is sampled at for its sector angle.
 const EDGE_SAMPLES: u32 = 8;
@@ -2635,6 +2635,15 @@ fn euclidean(piece: &Piece) -> Option<Vec<(Vec3, f64)>> {
 /// error each coefficient may carry; `None` for an edge with no curve, a curve with no
 /// exact NURB (a line, conic or B-spline has one), or a 2D one.
 fn edge_pieces(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<Vec<Piece>>> {
+    edge_pieces_about(b, e, None)
+}
+
+/// [`edge_pieces`], from the point of `frame` where one is given ([`curve_pieces`]).
+fn edge_pieces_about(
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    frame: Option<(&Kernel, Vec3)>,
+) -> Result<Option<Vec<Piece>>> {
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(None);
     };
@@ -2653,7 +2662,7 @@ fn edge_pieces(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<Vec<Piece>
     let Some(nurb) = nurb else {
         return Ok(None);
     };
-    curve_pieces(nurb, edge::interval(b, e)?, None)
+    curve_pieces(nurb, edge::interval(b, e)?, frame)
 }
 
 fn curve_pieces(
@@ -5485,7 +5494,7 @@ fn kept_rail_corner(
             };
             for piece in pieces {
                 k.check_cancelled(LOCAL_OP)?;
-                if let Some(reach) = rail_piece_crossing(piece, plane, p, support) {
+                if let Some((reach, _)) = rail_piece_crossing(piece, plane, p, Some(support)) {
                     nearest = Some(nearest.map_or(reach, |old: f64| old.min(reach)));
                 }
             }
@@ -5494,14 +5503,211 @@ fn kept_rail_corner(
     Ok(nearest)
 }
 
+/// Two kept splines with a common edge at the vertex, a round's fitted skin and the wall it
+/// touches (solidcore#3750). They stay, so the edge stays, and a plane moved into the body meets
+/// both where it crosses the edge. Touching along it, the two and the plane have no crossing of
+/// three surfaces to prove ([`net::plane_and_nets_meet`]): how near their normals come is the
+/// skin's rounding. The bound is the distance of the plane's crossing inside the edge's own
+/// interval, and the edge's tolerance, within which it lies on both. `None` where the plane
+/// doesn't cut the edge's end off ([`cut_end`]).
+fn kept_edge_corner(
+    k: &Kernel,
+    b: &Brep,
+    at: &Corner,
+    p: Vec3,
+    (f, g): (FaceId, FaceId),
+    plane: Tangent,
+) -> Result<Option<f64>> {
+    let mut nearest: Option<f64> = None;
+    for e in vertex_edges_between(b, at.vertex, f, g)? {
+        let within = edge::tolerance(b, e)?.max(at.tolerance);
+        if let Some(cut) = edge_cut(k, b, e, p, plane, within)? {
+            let reach = round_up(cut.reach + within);
+            nearest = Some(nearest.map_or(reach, |old| old.min(reach)));
+        }
+    }
+    Ok(nearest)
+}
+
+/// Where a moved plane cuts the end of an edge off ([`cut_end`]).
+#[derive(Debug, Clone, Copy)]
+struct EndCut {
+    /// How far from the old end, at most.
+    reach: f64,
+    /// Between which two places along the edge: the number of its piece, and the part of it.
+    place: [f64; 2],
+    /// Whether the end is where the edge's curve starts.
+    at_start: bool,
+}
+
+/// [`cut_end`] on edge `e`, whose end at `p` lies on it within `within`.
+fn edge_cut(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    p: Vec3,
+    plane: Tangent,
+    within: f64,
+) -> Result<Option<EndCut>> {
+    k.check_cancelled(LOCAL_OP)?;
+    Ok(
+        edge_pieces_about(b, e, Some((k, p)))?
+            .and_then(|pieces| cut_end(&pieces, p, plane, within)),
+    )
+}
+
+/// Where `plane` cuts off the end at `p` of the curve in `pieces`, which are about `p`. The end
+/// is cut off, not carried on, where the curve runs from it towards the plane and passes it once:
+/// no control point lies further back than `within` behind the end, and along the curve they
+/// change once from this side of the plane to the other (a Bézier piece crosses a plane at most as
+/// often as its control points do). A curve that first runs away from the plane and bends back to
+/// it (a face moved outward) isn't cut: its end has to be carried on. `None` there, and where a
+/// side isn't proved.
+fn cut_end(pieces: &[Piece], p: Vec3, plane: Tangent, within: f64) -> Option<EndCut> {
+    let normal = Dv::constant(plane.raw);
+    let length = normal.dot(normal).v.sqrt();
+    let offset = Dv::constant(plane.point).sub(Dv::constant(p)).dot(normal).v;
+    let ahead = if offset.lo > 0.0 {
+        true
+    } else if offset.hi < 0.0 {
+        false
+    } else {
+        return None;
+    };
+    let mut points = Vec::new();
+    for piece in pieces {
+        points.extend(euclidean(piece)?);
+    }
+    let far = |&(point, _): &(Vec3, f64)| point.dot(point);
+    let at_start = far(points.first()?) < far(points.last()?);
+    if !at_start {
+        points.reverse();
+    }
+    let (mut at_plane, mut passed) = (false, false);
+    for &(point, error) in &points {
+        let height = Dv::constant(point).dot(normal).v;
+        let slack = (Ivl::from(error) * length).hi;
+        let behind = (Ivl::from(within) * length).lo;
+        let left = height - offset;
+        let (back, short, past) = if ahead {
+            (
+                height.lo - slack < -behind,
+                left.hi < -slack,
+                left.lo > slack,
+            )
+        } else {
+            (
+                height.hi + slack > behind,
+                left.lo > slack,
+                left.hi < -slack,
+            )
+        };
+        // (one that may lie on the plane is where the curve passes it)
+        if back || (at_plane && short) || (passed && !past) {
+            return None;
+        }
+        at_plane = at_plane || !short;
+        passed = past;
+    }
+    if !passed {
+        return None;
+    }
+    let mut found = None;
+    for (i, piece) in (0_u32..).zip(pieces) {
+        if let Some((reach, part)) = rail_piece_crossing(piece.clone(), plane, p, None) {
+            let place = part.map(|t| f64::from(i) + t);
+            found = Some(EndCut {
+                reach,
+                place,
+                at_start,
+            });
+        }
+    }
+    found
+}
+
+/// The edges of `b` a local operation only makes shorter: both faces of each keep their surfaces
+/// (`keeps`), and each end stays, or lies on one moved face, whose new surface is a plane that
+/// cuts it off ([`cut_end`]). At least one end moves; where both do, the cuts keep the ends'
+/// order. Such an edge needs no surface carried on past its ends: what is left of it is on both
+/// faces as it stands.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the edge's curve; a cancel.
+pub(super) fn shortened_edges(
+    k: &Kernel,
+    b: &Brep,
+    moved: &[(FaceId, &Surface)],
+    keeps: &dyn Fn(FaceId) -> bool,
+) -> Result<Vec<crate::topology::EdgeId>> {
+    use crate::topology::vertex;
+    let mut planes = Vec::new();
+    for &(face, surface) in moved {
+        if let Some(Exact::Plane(plane)) = exact_class(k, surface, b.tolerance())? {
+            planes.push((face, plane));
+        }
+    }
+    let mut found = Vec::new();
+    'edges: for e in crate::topology::brep::p1::edges(b, None)? {
+        let faces = edge::faces(b, e, None)?;
+        if !matches!(faces.as_slice(), [f, g] if f != g && keeps(*f) && keeps(*g)) {
+            continue;
+        }
+        let (Some(start), Some(end)) = edge::start_end_vertices(b, e)? else {
+            continue;
+        };
+        if start == end {
+            continue;
+        }
+        let mut cuts = Vec::new();
+        for v in [start, end] {
+            let mut on: Vec<FaceId> = vertex::faces(b, v)?;
+            on.retain(|&f| !keeps(f));
+            on.dedup();
+            let plane = match on.as_slice() {
+                [] => continue,
+                [face] => planes.iter().find(|(f, _)| f == face),
+                _ => None,
+            };
+            let Some(&(_, plane)) = plane else {
+                continue 'edges;
+            };
+            let within = edge::tolerance(b, e)?.max(vertex::tolerance(b, v)?);
+            let Some(cut) = edge_cut(k, b, e, vertex::point(b, v)?, plane, within)? else {
+                continue 'edges;
+            };
+            cuts.push(cut);
+        }
+        if cuts_in_order(&cuts) {
+            found.push(e);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether an edge with `cuts` keeps something between them: one cut, or one at each end, that at
+/// the curve's start the first along it.
+fn cuts_in_order(cuts: &[EndCut]) -> bool {
+    match cuts {
+        [_] => true,
+        [a, b] if a.at_start != b.at_start => {
+            let (first, last) = if a.at_start { (a, b) } else { (b, a) };
+            first.place[1] < last.place[0]
+        }
+        _ => false,
+    }
+}
+
 /// Opposite endpoint signs prove a point of the trimmed Bézier piece lies on the
-/// moved plane. Keep a bracket by halving, and bound its distance by the convex hull.
+/// moved plane. Keep a bracket by halving, and bound its distance by the convex hull. With the
+/// distance, the bracket: between which parts of the piece the point lies.
 fn rail_piece_crossing(
     mut piece: Piece,
     plane: Tangent,
     p: Vec3,
-    support: &Implicit,
-) -> Option<f64> {
+    support: Option<&Implicit>,
+) -> Option<(f64, [f64; 2])> {
     let normal = Dv::constant(plane.raw);
     let normal_length = normal.dot(normal).v.sqrt();
     let origin = Dv::constant(plane.point).sub(Dv::constant(p));
@@ -5528,6 +5734,7 @@ fn rail_piece_crossing(
         .map(|x| x.abs())
         .fold(0.0, f64::max);
     let split_rounding = certified::gamma(piece.cp.len().saturating_mul(3)) * size;
+    let mut part = [0.0, 1.0];
     for _ in 0..MAX_HALVINGS {
         let (left, right) = split_at(&piece.cp, 0.5);
         let err = round_up(piece.err + split_rounding);
@@ -5539,10 +5746,12 @@ fn rail_piece_crossing(
         let Some(middle) = euclidean(&left).and_then(|points| side(points.last()?)) else {
             break;
         };
-        piece = if middle == first {
-            Piece { cp: right, ..left }
+        let [from, to] = part;
+        let half = 0.5 * (from + to);
+        (piece, part) = if middle == first {
+            (Piece { cp: right, ..left }, [half, to])
         } else {
-            left
+            (left, [from, half])
         };
     }
     let points = euclidean(&piece)?;
@@ -5556,7 +5765,7 @@ fn rail_piece_crossing(
     // The implicit cone equation also contains the opposite nappe.
     let [x, y, z] = bounds;
     let bounds = [x + Ivl::from(p.x), y + Ivl::from(p.y), z + Ivl::from(p.z)];
-    if !quadric::on_nappe(support, bounds) {
+    if support.is_some_and(|support| !quadric::on_nappe(support, bounds)) {
         return None;
     }
     let reach = points
@@ -5565,7 +5774,7 @@ fn rail_piece_crossing(
             round_up(net::length_bound([point.x, point.y, point.z].map(Ivl::from)) + error)
         })
         .reduce(f64::max)?;
-    reach.is_finite().then_some(reach)
+    reach.is_finite().then_some((reach, part))
 }
 
 /// Where the line of a kept straight edge ([`StraightEdge`]) meets the plane `(o, ν)`,
@@ -5804,7 +6013,8 @@ fn kept_straight_edge_corner(
 /// nets, and two quadrics meet a net ([`net::plane_quadric_and_net_meet`],
 /// [`net::plane_and_nets_meet`], [`net::quadrics_and_net_meet`]), each at a point proved
 /// the same way. When only the plane moves across the kept edge shared by the quadric
-/// and the net, its lifted UV trim can bound the corner ([`kept_rail_corner`]). Two quadrics that
+/// and the net, its lifted UV trim can bound the corner ([`kept_rail_corner`]), and between two
+/// kept nets that touch, the edge itself ([`kept_edge_corner`]). Two quadrics that
 /// are one surface or parallel (a thread's root cylinder in half-turn pieces) meet a net
 /// in no one point, and the edges' meetings stand.
 ///
@@ -7559,6 +7769,23 @@ fn corner(
                         }
                         nearest
                     };
+                    // or touching along an edge they keep, inside it
+                    let meeting = if meeting.is_some() || others.len() != 2 {
+                        meeting
+                    } else {
+                        let kept: Vec<FaceId> = [at.own, Some(*fc), Some(*fd)]
+                            .into_iter()
+                            .zip(three)
+                            .filter(|(face, s)| matches!(s, Exact::Net(_)) && !is_moved(*face))
+                            .filter_map(|(face, _)| face)
+                            .collect();
+                        let meeting = match kept.as_slice() {
+                            &[f, g] => kept_edge_corner(k, b, at, p, (f, g), x)?,
+                            _ => None,
+                        };
+                        found.on_kept_edge |= meeting.is_some();
+                        meeting
+                    };
                     Some(meeting.ok_or_else(refuse)?)
                 }
                 // a quadric and two nets that run on into each other (solidcraft#11377: a
@@ -7848,6 +8075,9 @@ pub struct LocalReach {
     /// ([`quadric::Radical::crosses`]): they meet at an angle, even where the faces were
     /// tangent in the input.
     pub crossing: Vec<crate::topology::EdgeId>,
+    /// Whether a corner's meeting was only found on an edge its faces keep
+    /// ([`kept_edge_corner`]).
+    pub on_kept_edge: bool,
 }
 
 /// Every face at `vertex` other than `own` (each once): its edge neighbours at the vertex
@@ -7888,6 +8118,63 @@ mod tests {
     use crate::surface::surface::SurfaceKind;
     use crate::topology::brep::p1 as bp1;
     use crate::topology::EdgeId;
+
+    /// (solidcore#3750) A plane cuts an edge's end off only where the edge runs to it from that
+    /// end and passes it once; and two cuts leave something only in the ends' order. The edge runs
+    /// from the origin over 10, a quadratic given by the heights of its three control points.
+    #[test]
+    fn a_plane_cuts_an_end_off_only_where_the_edge_runs_to_it() {
+        let pieces = |low: f64, h: f64, top: f64, about: f64| {
+            vec![Piece {
+                cp: [(0.0, low), (5.0, h), (10.0, top)]
+                    .map(|(x, z)| [x, 0.0, z - about, 1.0])
+                    .to_vec(),
+                err: 0.0,
+                depth: 0,
+            }]
+        };
+        let plane = |z: f64| Tangent {
+            point: Vec3::new(3.0, 4.0, z),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            raw: Vec3::new(0.0, 0.0, 2.0),
+        };
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        // straight up: cut at z = 1.2, a fifth along, sqrt(2^2 + 1.2^2) away
+        let straight = pieces(0.0, 3.0, 6.0, 0.0);
+        let cut = cut_end(&straight, origin, plane(1.2), 1e-6).unwrap();
+        assert!(cut.at_start);
+        assert!((cut.reach - 5.44_f64.sqrt()).abs() < 1e-9, "{}", cut.reach);
+        assert!((cut.place[0] - 0.2).abs() < 1e-9 && (cut.place[1] - 0.2).abs() < 1e-9);
+        // the plane behind the end, on it, or past the other end
+        for z in [-1.5, 0.0, 7.0] {
+            assert!(cut_end(&straight, origin, plane(z), 1e-6).is_none(), "{z}");
+        }
+        // an edge that first runs down and bends back up through the plane: carried on, not cut
+        let back = pieces(0.0, -4.0, 6.0, 0.0);
+        assert!(cut_end(&back, origin, plane(1.5), 1e-6).is_none());
+        // (by less than the edge's tolerance it may)
+        let nearly = pieces(0.0, -1e-7, 6.0, 0.0);
+        assert!(cut_end(&nearly, origin, plane(1.5), 1e-6).is_some());
+        // one that passes the plane and comes back, and one that passes it three times
+        let over = pieces(0.0, 10.0, 1.0, 0.0);
+        assert!(cut_end(&over, origin, plane(2.0), 1e-6).is_none());
+        let mut wave = pieces(0.0, 9.0, 1.0, 0.0);
+        wave.extend(pieces(1.0, 0.5, 6.0, 0.0));
+        assert!(cut_end(&wave, origin, plane(2.0), 1e-6).is_none());
+        // both ends moved: from the bottom to 1.2, from the top to 4.6, 1.2 or 1
+        let top = Vec3::new(10.0, 0.0, 6.0);
+        let mut from_top = straight.clone();
+        for c in &mut from_top[0].cp {
+            c[0] -= 10.0;
+            c[2] -= 6.0;
+        }
+        for (z, left) in [(4.6, true), (1.2, false), (1.0, false)] {
+            let other = cut_end(&from_top, top, plane(z), 1e-6).unwrap();
+            assert!(!other.at_start);
+            assert_eq!(cuts_in_order(&[cut, other]), left, "{z}");
+            assert_eq!(cuts_in_order(&[other, cut]), left, "{z}");
+        }
+    }
 
     #[test]
     fn a_translated_rail_encloses_the_inserted_knot() {

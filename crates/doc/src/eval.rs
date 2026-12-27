@@ -14196,6 +14196,8 @@ impl Model {
                         // is the result, whether the check ran in line or beside the features after.
                         let mut check_refusal = refused.clone().filter(|_| retry_refused);
                         let mut at = start_at;
+                        // the fast run and its certified run are one feature's round
+                        let _refused_rounds = kernel::refused_rounds_scope();
                         loop {
                             // A fast run's refusal is dropped for the certified run: it need not be
                             // worded beyond its cause (kernel::rigor::CertifiedRetry).

@@ -1499,6 +1499,13 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn only_shortens(&self, original: Handle) -> bool {
+        match original.object {
+            Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self.inner.only_shortens(u),
+            _ => false,
+        }
+    }
+
     fn crosses_at(&self, original: Handle) -> bool {
         match original.object {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => {
@@ -1858,8 +1865,9 @@ pub(super) fn work_out_mates_ahead(
         let mut mates = Vec::new();
         for &(edgeuse, radial) in pairs {
             // (a kept edge's mate returns before it intersects: `EdgeuseOffset` in
-            // offset_geometry_creation.rs; every use of a kept edge is kept)
-            if exec.keeps_edgeuse(edgeuse) {
+            // offset_geometry_creation.rs; every use of a kept edge is kept;
+            // nor does the mate of one that is only made shorter)
+            if exec.keeps_edgeuse(edgeuse) || exec.only_shortens(edgeuse) {
                 continue;
             }
             let (Some(off1), Some(off2)) =

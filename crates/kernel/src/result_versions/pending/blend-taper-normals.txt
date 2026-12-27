@@ -1,0 +1,1 @@
+blend: check both rail normals between sections and use the limiting circle weight at a constant-radius tip

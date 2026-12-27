@@ -1,0 +1,1 @@
+blend: rails with equal knot counts at different knots are synchronised before sections are placed (#35014)

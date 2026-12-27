@@ -1880,6 +1880,44 @@ pub(crate) fn local_operation_for_thread(
     notifications: &mut OffsetNotifications<'_>,
     rounded_seam_joined: bool,
 ) -> Result<bool> {
+    let kept_edge = Cell::new(Some(false));
+    let again = surfaces.clone();
+    match tried(
+        k,
+        b,
+        faces,
+        surfaces,
+        notifications,
+        rounded_seam_joined,
+        &kept_edge,
+    ) {
+        // (solidcore#3750) a move that got past its reach only on an edge that stays, and was
+        // refused later, is tried and refused as it was before that reach was taken
+        Err(e) if kept_edge.take() == Some(true) && !e.is_unported_or_cancelled() => tried(
+            k,
+            b,
+            faces,
+            again,
+            notifications,
+            rounded_seam_joined,
+            &kept_edge,
+        ),
+        done => done,
+    }
+}
+
+/// The tries of [`local_operation_for_thread`]. The first may take a reach found on an edge that
+/// stays ([`OffsetExecutive::reach_kept_edges`]) where `kept_edge` is not `None`; one that did and
+/// was refused is the last, and `kept_edge` is then `Some(true)`.
+fn tried(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<Surface>,
+    notifications: &mut OffsetNotifications<'_>,
+    rounded_seam_joined: bool,
+    kept_edge: &Cell<Option<bool>>,
+) -> Result<bool> {
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
             OP,
@@ -1914,10 +1952,12 @@ pub(crate) fn local_operation_for_thread(
         attempt: Attempt::BluntEndsExact(&blunt_end),
         rounded_seam_joined,
         closed_a_recess: &closed_a_recess,
+        kept_edge,
     };
     let before = surfaces.clone();
     let last = surfaces.clone();
     let first = match attempted(k, b, faces, surfaces, notifications, how) {
+        Err(e) if kept_edge.get() == Some(true) => return Err(e),
         Err(e) if blunt_end.get() && !e.is_cancelled() => {
             let how = How {
                 attempt: Attempt::AsGiven,
@@ -2036,6 +2076,9 @@ struct How<'a> {
     /// Set by an attempt as given: whether it closed a recess the move leaves behind, and so may
     /// have failed for that.
     closed_a_recess: &'a Cell<bool>,
+    /// Whether [`Attempt::BluntEndsExact`] took a reach found on an edge that stays; `None` where
+    /// it may not.
+    kept_edge: &'a Cell<Option<bool>>,
 }
 
 /// What one run of a local operation came to.
@@ -2461,6 +2504,9 @@ fn local_operation_on(
     executive.set_eliminated_bands(&bands);
     if matches!(how.attempt, Attempt::BluntEndsExact(_)) {
         executive.set_exact_blunt_ends();
+        if how.kept_edge.get().is_some() {
+            executive.reach_kept_edges();
+        }
     }
     // the shell faces get copied without being offset: none
     executive.set_shell_faces(&[]);
@@ -2490,6 +2536,9 @@ fn local_operation_on(
         .map_err(|e| closed_band_refusal(e, &bands, &closes_at));
     if let Attempt::BluntEndsExact(made) = how.attempt {
         made.set(executive.blunt_end_made());
+        if how.kept_edge.get().is_some() {
+            how.kept_edge.set(Some(executive.reached_on_kept_edge()));
+        }
     }
     if matches!(how.attempt, Attempt::BluntEndsExact(_) | Attempt::AsGiven) {
         how.closed_a_recess.set(executive.closed_a_recess());

@@ -326,6 +326,14 @@ pub struct OffsetExecutive {
     /// Not upstream: the original face uses of a local operation whose face keeps its
     /// surface and every edge and vertex unchanged ([`Self::keep_unmoved_edges`]).
     pub(super) kept_faceuses: BTreeSet<FaceuseId>,
+    /// Not upstream (solidcore#3750): whether a face's reach in a local operation was only found
+    /// on an edge its neighbours keep ([`super::reach::LocalReach::on_kept_edge`]), and the uses
+    /// of the original edges the operation only makes shorter, sought where it was
+    /// ([`Self::find_shortened_edges`]).
+    reached_on_kept_edge: bool,
+    shortened_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (solidcore#3750): whether such a reach is taken ([`Self::reach_kept_edges`]).
+    reaches_kept_edges: bool,
     /// Not upstream: the uses of the original edges of a local operation where the two new
     /// surfaces cross ([`super::reach::LocalReach::crossing`]), tangent in the input or not,
     /// and of an inset shell's edges where a wall tangent to an open face has an offset that
@@ -625,6 +633,9 @@ impl OffsetExecutive {
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
+            reached_on_kept_edge: false,
+            shortened_edgeuses: BTreeSet::new(),
+            reaches_kept_edges: false,
             crossing_edgeuses: BTreeSet::new(),
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
@@ -816,6 +827,8 @@ impl OffsetExecutive {
         self.moved_faces = moved.to_vec();
         self.carries_round = super::reach::Rounds::default();
         self.edge_bounds.clear();
+        self.reached_on_kept_edge = false;
+        self.shortened_edgeuses.clear();
     }
 
     /// Not upstream (#36429): reads off `original`, the body before the operation, whether the
@@ -834,6 +847,19 @@ impl OffsetExecutive {
     /// to its rounding as that torus, not as the net.
     pub fn read_tori(&mut self) {
         self.reads_tori = true;
+    }
+
+    /// Not upstream (solidcore#3750): a local operation's face may reach to where the moved face
+    /// crosses an edge its neighbours keep ([`super::reach::LocalReach::on_kept_edge`]), where
+    /// nothing else bounds the reach; without this it is refused.
+    pub fn reach_kept_edges(&mut self) {
+        self.reaches_kept_edges = true;
+    }
+
+    /// Not upstream (solidcore#3750): whether the last operation took such a reach.
+    #[must_use]
+    pub fn reached_on_kept_edge(&self) -> bool {
+        self.reached_on_kept_edge
     }
 
     /// Not upstream (#37284): the revolved arcs that stay and are not proved tori run on straight
@@ -922,6 +948,42 @@ impl OffsetExecutive {
                 .extend([primary, mate].into_iter().flatten());
         }
         Ok(())
+    }
+
+    /// Not upstream (solidcore#3750): in a local operation that a round touching its wall
+    /// refused before ([`super::reach::LocalReach::on_kept_edge`]), records the edges it only
+    /// makes shorter ([`super::reach::shortened_edges`]). Their offsets are the faces' own curves
+    /// cut at the new ends ([`Self::only_shortens`]): the surfaces of two faces that touch part
+    /// past the edge, and where they are met again their curve is loose or bends.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`super::reach::shortened_edges`].
+    pub(super) fn find_shortened_edges(&mut self, kernel: &Kernel, original: &Brep) -> Result<()> {
+        self.shortened_edgeuses.clear();
+        if self.operation != OffsetOperation::LocalOperation || !self.reached_on_kept_edge {
+            return Ok(());
+        }
+        let moved: Vec<(FaceId, &Surface)> = self
+            .local_faces
+            .iter()
+            .zip(&self.local_surfaces)
+            .filter(|(f, _)| self.moved_faces.contains(f))
+            .map(|(f, s)| (*f, s))
+            .collect();
+        let keeps = |f| self.keeps_surface(f);
+        let mut uses = BTreeSet::new();
+        for e in super::reach::shortened_edges(kernel, original, &moved, &keeps)? {
+            uses.extend(edge::edgeuses(original, e, None, None)?);
+        }
+        self.shortened_edgeuses = uses;
+        Ok(())
+    }
+
+    /// Not upstream: whether the local operation only makes the edge of original edge use
+    /// `edgeuse` shorter ([`Self::find_shortened_edges`]).
+    pub(super) fn only_shortens(&self, edgeuse: EdgeuseId) -> bool {
+        self.shortened_edgeuses.contains(&edgeuse)
     }
 
     /// Not upstream: whether every face at vertex `v` of `original` keeps its surface in a local
@@ -1341,6 +1403,13 @@ impl OffsetExecutive {
             for &e in found.iter().flat_map(|r| &r.crossing) {
                 self.crossing_edgeuses
                     .extend(edge::edgeuses(original, e, None, None)?);
+            }
+            if found.as_ref().is_some_and(|r| r.on_kept_edge) {
+                if !self.reaches_kept_edges {
+                    let reason = OffsetFailure::ReachUncertified { face };
+                    return Err(Failure::new(super::reach::LOCAL_OP, reason).into_error());
+                }
+                self.reached_on_kept_edge = true;
             }
             // A new edge must cross each neighbouring surface's boundary, not sit on it:
             // the mate and the intersection identify points within the body's tolerance,

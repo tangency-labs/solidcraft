@@ -71,6 +71,8 @@
 //!   `N = (min du + 1)(min dv + 1)` terms, each two coefficients scaled by four exact
 //!   binomials, multiplied, and divided by a product of two, so within `gamma_(N + 8)` of the
 //!   product of the two largest coefficients (the binomial weights sum to one, Vandermonde);
+//!   for a product degree beyond the exactly representable rows, use
+//!   [`product_rounding`] to count the rounded binomials as well;
 //!   the inputs' errors `ea`, `eb` add `ea |b| + |a| eb + ea eb`;
 //! - a degree elevation is a product with ones; a sum `a + x b`, `gamma_2 (|a| + |x| |b|)`;
 //! - the final quotients and roots, `gamma_8` of the bound.
@@ -92,7 +94,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::{Point3, EFF_ZERO};
 use crate::nurbs::math::gamma;
-use crate::offset::construction::bernstein::{Bernstein2, Binomials};
+use crate::offset::construction::bernstein::{product_rounding, Bernstein2, Binomials};
 use crate::query::distance_bound::{pieces_about, BezierPatches, Piece};
 use crate::surface::surface::Surface;
 use crate::{Result, SolidError};
@@ -308,6 +310,18 @@ struct Poly {
     e: f64,
 }
 
+/// The largest entry through row 56 is C(56,28) = 7648690600760440,
+/// below 2^53. The squared distance to a reflected centre can exceed that
+/// degree even for quintic input. Include the rounding in Pascal's triangle
+/// in that case, as for the other Bernstein certificates.
+fn product_gamma(du: usize, dv: usize, terms: usize) -> f64 {
+    gamma(if du.max(dv) <= 56 {
+        terms + 8
+    } else {
+        product_rounding(du, dv)
+    })
+}
+
 impl Poly {
     fn largest(&self) -> f64 {
         self.p.max_abs_coefficient()
@@ -325,7 +339,10 @@ impl Poly {
         let ((au, av), (bu, bv)) = (self.p.degrees(), o.p.degrees());
         let terms = (au.min(bu) + 1) * (av.min(bv) + 1);
         let (ma, mb) = (self.largest(), o.largest());
-        let e = gamma(terms + 8) * ma * mb + self.e * mb + ma * o.e + self.e * o.e;
+        let e = product_gamma(au + bu, av + bv, terms) * ma * mb
+            + self.e * mb
+            + ma * o.e
+            + self.e * o.e;
         Ok(Self {
             p: self.p.mul(&o.p, bi)?,
             e,
@@ -340,7 +357,7 @@ impl Poly {
         let terms = (su.min(du.saturating_sub(su)) + 1) * (sv.min(dv.saturating_sub(sv)) + 1);
         Ok(Self {
             p: self.p.elevate(du, dv, bi)?,
-            e: self.e + gamma(terms + 8) * self.largest(),
+            e: self.e + product_gamma(du, dv, terms) * self.largest(),
         })
     }
 
@@ -420,9 +437,90 @@ fn quotient_range(n: &Poly, d: &Poly, bi: &Binomials) -> Result<Option<(f64, f64
     Ok((lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
 }
 
+/// Extend only outside the natural domain. The evaluator may skip a
+/// very short terminal knot span there. Inside the domain that span
+/// still owns its interval, so do not replace it with its neighbour.
+fn extension(
+    spine: &[Piece],
+    curve: &crate::nurbs::crv_basic::Curve,
+    edge: f64,
+    end: f64,
+    tolerance: f64,
+) -> Result<Option<Piece>> {
+    let i = curve
+        .knot_vector()?
+        .find_span(curve.degree(), end, crate::nurbs::knots::Side::Left)?;
+    let Some(&[a, b]) = curve.knots().get(i..=i + 1) else {
+        return Ok(None);
+    };
+    let Some(mut piece) = spine.iter().find(|p| p.uv[0] == a && p.uv[1] == b).cloned() else {
+        return Ok(None);
+    };
+    if !continue_end(&mut piece, end, end < edge, tolerance) {
+        return Ok(None);
+    }
+    let (lo, hi) = (edge.min(end), edge.max(end));
+    let restricted = over_radius_span(&piece, lo, hi);
+    piece.err = restricted.iter().map(|p| p.e).fold(0., f64::max);
+    piece.h = restricted.map(|p| p.p);
+    piece.uv[0] = lo;
+    piece.uv[1] = hi;
+    Ok(Some(piece))
+}
+
+/// Continue the polynomial chosen by the knot evaluator.
+/// The corresponding half of a de Casteljau split
+/// outside [0,1] gives that same continuation in homogeneous form.
+/// Each step can amplify errors by |1-t| + |t|. Include the two
+/// differences and division forming t and the four operations per
+/// interpolation, also bounding the perturbation of both weights.
+fn continue_end(piece: &mut Piece, end: f64, left: bool, tolerance: f64) -> bool {
+    let [a, b, _, _] = piece.uv;
+    let t = (end - a) / (b - a);
+    if !t.is_finite() || !(b - a).is_normal() || !(end - a).is_normal() {
+        return false;
+    }
+    let degree = piece.h[0].degrees().0;
+    let scale = piece
+        .h
+        .iter()
+        .map(Bernstein2::max_abs_coefficient)
+        .fold(0.0, f64::max);
+    let growth = next_up(next_up((1.0 - t).abs()) + t.abs());
+    let mut error = next_up(piece.err + gamma(16 * (degree + 1)) * (scale + piece.err));
+    for _ in 0..degree {
+        error = next_up(error * growth);
+    }
+    if !error.is_finite() {
+        return false;
+    }
+    for p in &mut piece.h {
+        let (before, after) = p.split_u(t);
+        *p = if left { after } else { before };
+    }
+    piece.err = error;
+    if left {
+        piece.uv[0] = end;
+    } else {
+        piece.uv[1] = end;
+    }
+    // Even the numerator uncertainty alone must fit the positional
+    // budget after dividing by the smallest certified weight.
+    let weight = next_down(piece.h[3].min_coefficient() - error);
+    error < next_down(tolerance * weight)
+        && piece
+            .h
+            .iter()
+            .all(|p| p.coefficients().iter().all(|x| x.is_finite()))
+}
+
 /// Encloses the radius about the stored centre curve at the same longitudinal
 /// parameter over the skin's full natural domain. This checks the NURBS fit
 /// against the traced spine, including the portions used for trimming.
+///
+/// # Errors
+/// Returns a terminal certification failure when the coefficient enclosure or
+/// centre continuation is unsupported. Propagates other NURBS and kernel errors.
 pub(crate) fn round_within_radius(
     k: &Kernel,
     skin: &crate::nurbs::b_spline_surface::BSplineSurface,
@@ -430,8 +528,83 @@ pub(crate) fn round_within_radius(
     radius: f64,
     tolerance: f64,
 ) -> Result<bool> {
+    radius_about(k, skin, centre, None, radius, tolerance)
+}
+
+/// Enclose the radius about the centre reflected across each section's chord.
+/// The common spans of the centre and the two rails are checked without
+/// continuing either rail. A span past either rail is unproved.
+///
+/// # Errors
+/// As [`round_within_radius`].
+pub(crate) fn mirrored_round_within_radius(
+    k: &Kernel,
+    skin: &crate::nurbs::b_spline_surface::BSplineSurface,
+    centre: &crate::nurbs::b_spline_curve::BSplineCurve,
+    rails: [&crate::nurbs::b_spline_curve::BSplineCurve; 2],
+    radius: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    radius_about(k, skin, centre, Some(rails), radius, tolerance)
+}
+
+/// The pieces about `origin` of `curve` as a tensor net constant in `v` over
+/// `[v0, v1]`, in increasing `u`; `None` without a NURB. The net keeps the
+/// curve's own control points and knots, without fitting or reparameterising it.
+fn constant_in_v(
+    k: &Kernel,
+    curve: &crate::nurbs::b_spline_curve::BSplineCurve,
+    [v0, v1]: [f64; 2],
+    origin: Point3,
+) -> Result<Option<Vec<Piece>>> {
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::srf_basic::Surface as Net;
+    k.check_cancelled(OP)?;
+    let Some(nurb) = curve.gw_nurb() else {
+        return Ok(None);
+    };
+    // For an unclamped net the outer knots need not delimit the
+    // evaluator's first and last parameter spans.
+    let knots = nurb.knots();
+    if knots.get(nurb.degree()) != knots.first()
+        || knots.iter().rev().nth(nurb.degree()) != knots.last()
+    {
+        return Ok(None);
+    }
+    let net = Net::new(
+        nurb.cpts()
+            .iter()
+            .map(|&p| {
+                k.check_cancelled(OP)?;
+                Ok(vec![p, p])
+            })
+            .collect::<Result<Vec<_>>>()?,
+        nurb.degree(),
+        1,
+        nurb.knots().to_vec(),
+        vec![v0, v0, v1, v1],
+    )?;
+    // Do not run knot repair on either net. Even a small parameter
+    // change on an end span changes the polynomial being continued.
+    let (mut pieces, _) = pieces_about(
+        k,
+        &Surface::from(BSplineSurface::from_nurb(net, true)),
+        None,
+        origin,
+    )?;
+    pieces.sort_by(|a, b| a.uv[0].total_cmp(&b.uv[0]));
+    Ok(Some(pieces))
+}
+
+fn radius_about(
+    k: &Kernel,
+    skin: &crate::nurbs::b_spline_surface::BSplineSurface,
+    centre: &crate::nurbs::b_spline_curve::BSplineCurve,
+    rails: Option<[&crate::nurbs::b_spline_curve::BSplineCurve; 2]>,
+    radius: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::SurfParamType;
     if !(tolerance > 0.0 && radius > tolerance && radius.is_finite()) {
         return Ok(false);
     }
@@ -440,36 +613,58 @@ pub(crate) fn round_within_radius(
     };
     let extent = skin.natural_uv_domain();
     let span = centre.natural_interval();
-    if extent.min().x < span.min() || extent.max().x > span.max() {
-        return Ok(false);
+    let uncertified = || -> Result<SolidError> {
+        Ok(SolidError::blend(
+            "blend::fillet_intersector::skin_bound::round_within_radius",
+            crate::error::blend::BlendFailure::NotCertified {
+                halvings: 0,
+                stations: skin.knots(SurfParamType::U, None)?.0.len(),
+            },
+        ))
+    };
+    let (lo, hi) = (extent.min().x, extent.max().x);
+    if !centre.is_out_of_bounds_enabled() && (lo < span.min() || hi > span.max()) {
+        return Err(uncertified()?);
     }
-    // A tensor net constant in v represents the centre in its original u
-    // parameters, without fitting or reparameterising it.
-    let net = Net::new(
-        curve.cpts().iter().map(|&p| vec![p, p]).collect(),
-        curve.degree(),
-        1,
-        curve.knots().to_vec(),
-        vec![
-            extent.min().y,
-            extent.min().y,
-            extent.max().y,
-            extent.max().y,
-        ],
-    )?;
+    let v_range = [extent.min().y, extent.max().y];
     let origin = centre.evaluate_point(span.min())?;
-    let (skin, _) = pieces_about(k, &Surface::from(skin.copy()), None, origin)?;
-    let (mut spine, _) = pieces_about(
-        k,
-        &Surface::from(BSplineSurface::from_nurb(net, false)),
-        None,
-        origin,
-    )?;
-    spine.sort_by(|a, b| a.uv[1].total_cmp(&b.uv[1]));
+    // Refining the skin cannot improve an enclosure of the fixed
+    // centre or either rail. Keep cancellation and kernel errors intact.
+    let enclose = |curve| match constant_in_v(k, curve, v_range, origin) {
+        Err(SolidError::Unsupported { .. }) => Err(uncertified()?),
+        answer => answer,
+    };
+    let Some(mut spine) = enclose(centre)? else {
+        return Ok(false);
+    };
+    if lo < span.min() {
+        let Some(piece) = extension(&spine, curve, span.min(), lo, tolerance)? else {
+            return Err(uncertified()?);
+        };
+        spine.insert(0, piece);
+    }
+    if hi > span.max() {
+        let Some(piece) = extension(&spine, curve, span.max(), hi, tolerance)? else {
+            return Err(uncertified()?);
+        };
+        spine.push(piece);
+    }
+    let rails = match rails {
+        None => None,
+        Some([first, second]) => match (enclose(first)?, enclose(second)?) {
+            (Some(first), Some(second)) => Some([first, second]),
+            _ => return Ok(false),
+        },
+    };
+    k.check_cancelled(OP)?;
+    let skin = match pieces_about(k, &Surface::from(skin.clone_exact()), None, origin) {
+        Ok((pieces, _)) => pieces,
+        Err(SolidError::Unsupported { .. }) => return Err(uncertified()?),
+        Err(e) => return Err(e),
+    };
     let lower = next_up(radius - tolerance);
     let upper = next_down(radius + tolerance);
-    let limit_lo = next_up(lower * lower);
-    let limit_hi = next_down(upper * upper);
+    let band = (next_up(lower * lower), next_down(upper * upper));
     let bi = Binomials::new();
     let mut pairs = 0;
     for patch in &skin {
@@ -480,28 +675,28 @@ pub(crate) fn round_within_radius(
             .iter()
             .skip(spine.partition_point(|p| p.uv[1] <= start))
         {
+            k.check_cancelled(OP)?;
             if axis.uv[0] >= end {
                 break;
             }
             let lo = start.max(axis.uv[0]);
             let hi = end.min(axis.uv[1]);
-            pairs += 1;
-            if lo > covered || hi <= lo || pairs > crate::query::distance_bound::MAX_PATCHES {
+            if lo > covered || hi <= lo {
                 return Ok(false);
             }
-            let [x, y, z, w] = over_radius_span(patch, lo, hi);
-            let [a, b, c, d] = over_radius_span(axis, lo, hi);
-            let weight = w.mul(&d, &bi)?;
-            let square = |p: &Poly, q: &Poly| -> Result<Poly> {
-                let delta = p.mul(&d, &bi)?.add_scaled(&w.mul(q, &bi)?, -1.0, &bi)?;
-                delta.mul(&delta, &bi)
+            let inside = match &rails {
+                None => {
+                    pairs += 1;
+                    if pairs > crate::query::distance_bound::MAX_PATCHES {
+                        return Ok(false);
+                    }
+                    in_band(patch, [lo, hi], &over_radius_span(axis, lo, hi), band, &bi)?
+                }
+                Some(rails) => {
+                    reflected_in_band(k, patch, axis, rails, [lo, hi], band, &mut pairs, &bi)?
+                }
             };
-            let distance = square(&x, &a)?
-                .add_scaled(&square(&y, &b)?, 1.0, &bi)?
-                .add_scaled(&square(&z, &c)?, 1.0, &bi)?;
-            if !quotient_range(&distance, &weight.mul(&weight, &bi)?, &bi)?
-                .is_some_and(|(min, max)| min >= limit_lo && max <= limit_hi)
-            {
+            if !inside {
                 return Ok(false);
             }
             covered = hi;
@@ -511,6 +706,123 @@ pub(crate) fn round_within_radius(
         }
     }
     Ok(!skin.is_empty())
+}
+
+/// Whether the skin `patch` over `[lo, hi]` keeps its squared distance from the
+/// axis, whose homogeneous form there is `[a, b, c, d]`, inside `[limit_lo, limit_hi]`.
+fn in_band(
+    patch: &Piece,
+    [lo, hi]: [f64; 2],
+    [a, b, c, d]: &[Poly; 4],
+    (limit_lo, limit_hi): (f64, f64),
+    bi: &Binomials,
+) -> Result<bool> {
+    let [x, y, z, w] = over_radius_span(patch, lo, hi);
+    let weight = w.mul(d, bi)?;
+    let square = |p: &Poly, q: &Poly| -> Result<Poly> {
+        let delta = p.mul(d, bi)?.add_scaled(&w.mul(q, bi)?, -1.0, bi)?;
+        delta.mul(&delta, bi)
+    };
+    let distance = square(&x, a)?
+        .add_scaled(&square(&y, b)?, 1.0, bi)?
+        .add_scaled(&square(&z, c)?, 1.0, bi)?;
+    Ok(quotient_range(&distance, &weight.mul(&weight, bi)?, bi)?
+        .is_some_and(|(min, max)| min >= limit_lo && max <= limit_hi))
+}
+
+/// [`in_band`] about the reflected centre over `[lo, hi]`, `c` the centre's piece: on
+/// each span where one piece of each rail holds. A span no rail piece holds is not
+/// proved. `pairs` counts the spans against the same limit as the centre's.
+#[allow(clippy::too_many_arguments)]
+fn reflected_in_band(
+    k: &Kernel,
+    patch: &Piece,
+    centre: &Piece,
+    [first, second]: &[Vec<Piece>; 2],
+    [lo, hi]: [f64; 2],
+    band: (f64, f64),
+    pairs: &mut usize,
+    bi: &Binomials,
+) -> Result<bool> {
+    let mut at = lo;
+    while at < hi {
+        k.check_cancelled(OP)?;
+        let (Some(p1), Some(p2)) = (holding(first, at), holding(second, at)) else {
+            return Ok(false);
+        };
+        let to = hi.min(p1.uv[1]).min(p2.uv[1]);
+        *pairs += 1;
+        if *pairs > crate::query::distance_bound::MAX_PATCHES {
+            return Ok(false);
+        }
+        // The reflected denominator is aw*cw*|b*aw-a*bw|².
+        // The final comparison squares its product with the skin weight.
+        // A degree beyond the polynomial budget cannot certify the band.
+        let [w, c, a, b] = [patch, centre, p1, p2].map(|p| p.h[3].degrees());
+        if [(w.0, c.0, a.0, b.0), (w.1, c.1, a.1, b.1)]
+            .into_iter()
+            .any(|(w, c, a, b)| {
+                2 * (w + a + c + 2 * (a + b)) > crate::offset::construction::bernstein::MAX_DEGREE
+            })
+        {
+            return Ok(false);
+        }
+        let axis = reflected(
+            &over_radius_span(centre, at, to),
+            &over_radius_span(p1, at, to),
+            &over_radius_span(p2, at, to),
+            bi,
+        )?;
+        if !in_band(patch, [at, to], &axis, band, bi)? {
+            return Ok(false);
+        }
+        at = to;
+    }
+    Ok(true)
+}
+
+/// The piece of `rail` (in increasing `u`) that holds `at` and runs on past it.
+fn holding(rail: &[Piece], at: f64) -> Option<&Piece> {
+    rail.get(rail.partition_point(|p| p.uv[1] <= at))
+        .filter(|p| p.uv[0] <= at)
+}
+
+/// Reflect `c` about the line through the two rails. The point on the
+/// chord nearest to `c` need not be its midpoint after editing the ends.
+/// With d = b - a and u = c - a the reflected point is
+/// `a - u + 2 d (u · d)/(d · d)`. Keep the denominator for the
+/// enclosure: a chord that vanishes cannot certify the reflection.
+fn reflected(
+    [cx, cy, cz, cw]: &[Poly; 4],
+    [ax, ay, az, aw]: &[Poly; 4],
+    [bx, by, bz, bw]: &[Poly; 4],
+    bi: &Binomials,
+) -> Result<[Poly; 4]> {
+    // Homogeneous numerators over aw*bw and aw*cw respectively.
+    let delta = |a: &Poly, b: &Poly, w: &Poly| b.mul(aw, bi)?.add_scaled(&a.mul(w, bi)?, -1., bi);
+    let d = [delta(ax, bx, bw)?, delta(ay, by, bw)?, delta(az, bz, bw)?];
+    let u = [delta(ax, cx, cw)?, delta(ay, cy, cw)?, delta(az, cz, cw)?];
+    let [dx, dy, dz] = &d;
+    let dot = |[x, y, z]: &[Poly; 3]| {
+        dx.mul(x, bi)?
+            .add_scaled(&dy.mul(y, bi)?, 1., bi)?
+            .add_scaled(&dz.mul(z, bi)?, 1., bi)
+    };
+    let length2 = dot(&d)?;
+    let along = dot(&u)?;
+    let coordinate = |a: &Poly, u: &Poly, d: &Poly| {
+        a.mul(cw, bi)?
+            .add_scaled(u, -1., bi)?
+            .mul(&length2, bi)?
+            .add_scaled(&d.mul(&along, bi)?, 2., bi)
+    };
+    let [ux, uy, uz] = &u;
+    Ok([
+        coordinate(ax, ux, dx)?,
+        coordinate(ay, uy, dy)?,
+        coordinate(az, uz, dz)?,
+        aw.mul(cw, bi)?.mul(&length2, bi)?,
+    ])
 }
 
 /// Restriction to the common knot span. The two ratios used by de Casteljau
@@ -1151,6 +1463,180 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn radius_fit_continues_the_end_spans_only_when_defined() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::surface::surface::SurfaceKind;
+        let k = Kernel::default();
+        let tube = bulged_tube(0.5, 0.0);
+        let SurfaceKind::BSpline(surface) = tube.kind() else {
+            panic!("the tube has a B-spline net");
+        };
+        let check = |axis: &BSplineCurve| round_within_radius(&k, surface, axis, 0.5, 4e-5);
+        // Continuing both ends of a quadratic with x=t recovers the tube axis.
+        // A bowed axis shares its two endpoints but cannot certify this tube.
+        for lift in [0., 0.01] {
+            let curve = Curve::new(
+                vec![
+                    CPoint::new(0.25, 0., 0., NOW),
+                    CPoint::new(0.5, lift, 0., NOW),
+                    CPoint::new(0.75, 0., 0., NOW),
+                ],
+                2,
+                vec![0.25, 0.25, 0.25, 0.75, 0.75, 0.75],
+            )
+            .unwrap();
+            let mut axis = BSplineCurve::from_gw_nurb(3, &curve);
+            axis.set_out_of_bounds_enabled(false);
+            assert!(check(&axis).is_err_and(|e| e.is_not_certified()));
+            axis.set_out_of_bounds_enabled(true);
+            assert_eq!(check(&axis).unwrap(), lift == 0.);
+        }
+        // A knot need not round-trip through a + (b - a). The stored
+        // parameter limits still identify the polynomial to continue.
+        for (a, b) in [(0.3, 0.9), (0.1, 0.7)] {
+            let line = Curve::new(
+                vec![CPoint::new(a, 0., 0., NOW), CPoint::new(b, 0., 0., NOW)],
+                1,
+                vec![a, a, b, b],
+            )
+            .unwrap();
+            let mut axis = BSplineCurve::from_nurb(line, 3, true);
+            axis.set_out_of_bounds_enabled(true);
+            assert!(check(&axis).unwrap());
+        }
+        // A tiny last span amplifies the uncertainty past the radial
+        // budget. Further rail subdivision cannot change this.
+        let short = 0.5 - 1e-10;
+        let tiny = Curve::new(
+            vec![
+                CPoint::new(0., 0., 0., NOW),
+                CPoint::new(short, 0., 0., NOW),
+                CPoint::new(0.5, 0., 0., NOW),
+            ],
+            1,
+            vec![0., 0., short, 0.5, 0.5],
+        )
+        .unwrap();
+        let mut axis = BSplineCurve::from_nurb(tiny, 3, true);
+        axis.set_out_of_bounds_enabled(true);
+        assert!(
+            round_within_radius(&k, surface, &axis, 0.5, 1e-5).is_err_and(|e| e.is_not_certified())
+        );
+        // Positive weights on the stored span, but W vanishes at t=1.
+        let pole = Curve::new(
+            vec![CPoint::new(0., 0., 0., 1.), CPoint::new(0.25, 0., 0., 0.5)],
+            1,
+            vec![0., 0., 0.5, 0.5],
+        )
+        .unwrap();
+        let mut axis = BSplineCurve::from_gw_nurb(3, &pole);
+        axis.set_out_of_bounds_enabled(true);
+        assert!(check(&axis).is_err_and(|e| e.is_not_certified()));
+        // The coefficient enclosure alone can be inconclusive before
+        // extension starts. Refining the skin cannot improve the axis.
+        let x = 18_014_398_509_481_984.;
+        for end in [0.5, 1.0] {
+            let shifted = Curve::new(
+                vec![
+                    CPoint::new(x, 0., 0., 1.),
+                    CPoint::new(x * 0.5, 0., 0., 0.5),
+                ],
+                1,
+                vec![0., 0., end, end],
+            )
+            .unwrap();
+            let mut axis = BSplineCurve::from_gw_nurb(3, &shifted);
+            axis.set_out_of_bounds_enabled(true);
+            assert!(matches!(
+                constant_in_v(&k, &axis, [0., 1.], Point3::new(x, 0., 0.)),
+                Err(SolidError::Unsupported { .. })
+            ));
+            assert!(check(&axis).is_err_and(|e| e.is_not_certified()));
+        }
+    }
+
+    #[test]
+    fn continuation_uses_the_span_selected_by_the_point_evaluator() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Net;
+        let k = Kernel::default();
+        // A whole interval must keep its exact knot limits on both
+        // the skin and its axis, even if a + (b - a) rounds past b.
+        let (a, b) = (0.3, 0.9);
+        let curve = Curve::new(
+            [a, b].map(|x| CPoint::new(x, 0., 0., NOW)).to_vec(),
+            1,
+            vec![a, a, b, b],
+        )
+        .unwrap();
+        let axis = BSplineCurve::from_nurb(curve, 3, true);
+        let net = Net::new(
+            [a, b]
+                .into_iter()
+                .map(|x| vec![CPoint::new(x, 1., 0., NOW), CPoint::new(x, 1., 0.001, NOW)])
+                .collect(),
+            1,
+            1,
+            vec![a, a, b, b],
+            vec![0., 0., 1., 1.],
+        )
+        .unwrap();
+        let skin = BSplineSurface::from_nurb(net, true);
+        assert!(round_within_radius(&k, &skin, &axis, 1., 4e-5).unwrap());
+        for (dt, expected) in [
+            (crate::math::det::powi(2., -41), 0.),
+            (crate::math::det::powi(2., -38), 2.),
+        ] {
+            let (a, b) = (1. - 2. * dt, 1. - dt);
+            for left in [false, true] {
+                let orient = |mut knots: Vec<f64>| {
+                    if left {
+                        knots.reverse();
+                        for u in &mut knots {
+                            *u = 1. - *u;
+                        }
+                    }
+                    knots
+                };
+                let xs = |x| if left { [x, 0., 0.] } else { [0., 0., x] };
+
+                let curve = Curve::new(
+                    xs(1.).map(|x| CPoint::new(x, 0., 0., NOW)).to_vec(),
+                    1,
+                    orient(vec![0., 0., a, b, b]),
+                )
+                .unwrap();
+                let mut axis = BSplineCurve::from_nurb(curve, 3, true);
+                axis.set_out_of_bounds_enabled(true);
+                assert_eq!(
+                    axis.evaluate_point(if left { 0. } else { 1. }).unwrap().x,
+                    expected
+                );
+                // The strip follows the last polynomial to x=2. At the short
+                // end the evaluator continues the preceding span at x=0.
+                let net = Net::new(
+                    xs(2.)
+                        .into_iter()
+                        .map(|x| vec![CPoint::new(x, 1., 0., NOW), CPoint::new(x, 1., 0.001, NOW)])
+                        .collect(),
+                    1,
+                    1,
+                    orient(vec![0., 0., a, 1., 1.]),
+                    vec![0., 0., 1., 1.],
+                )
+                .unwrap();
+                let skin = BSplineSurface::from_nurb(net, true);
+                let result = round_within_radius(&k, &skin, &axis, 1., 4e-5);
+                assert_eq!(result.unwrap(), expected == 2.);
+            }
+        }
+    }
+
+    #[test]
     fn radius_fit_checks_between_sections_and_at_spine_knots() {
         use crate::nurbs::b_spline_curve::BSplineCurve;
         use crate::nurbs::crv_basic::Curve;
@@ -1181,6 +1667,160 @@ pub(super) mod tests {
                 inside
             );
         }
+    }
+
+    #[test]
+    fn squaring_a_high_degree_span_includes_binomial_rounding() {
+        // A reflected quintic construction can reach degree 70 in the squared distance.
+        let span = Poly {
+            p: Bernstein2::new(35, 0, vec![1.0; 36]).unwrap(),
+            e: 0.0,
+        };
+        let square = span.mul(&span, &Binomials::new()).unwrap();
+        assert!(square.e >= gamma(product_rounding(70, 0)));
+    }
+
+    #[test]
+    fn reflection_uses_the_line_of_the_weighted_rails() {
+        let point = |x: f64, y: f64, w: f64| {
+            [w * x, w * y, 0., w].map(|v| Poly {
+                p: Bernstein2::constant(v),
+                e: 0.,
+            })
+        };
+        // Reflect (1,3) across y=1. The perpendicular foot is not
+        // the midpoint of the chord from (0,1) to (4,1).
+        let centre = point(1., 3., 2.);
+        let first = point(0., 1., 3.);
+        let second = point(4., 1., 5.);
+        let bi = Binomials::new();
+        for (a, b) in [(&first, &second), (&second, &first)] {
+            let [x, y, z, w] = reflected(&centre, a, b, &bi).unwrap();
+            for (p, value) in [(&x, 1.), (&y, -1.), (&z, 0.)] {
+                let (lo, hi) = quotient_range(p, &w, &bi).unwrap().unwrap();
+                assert!(lo <= value && value <= hi);
+            }
+        }
+        let [x, _, _, w] = reflected(&centre, &first, &first, &bi).unwrap();
+        assert!(quotient_range(&x, &w, &bi).unwrap().is_none());
+    }
+
+    #[test]
+    fn cancelled_rail_stops_before_bezier_preparation() {
+        use crate::nurbs::{
+            b_spline_curve::BSplineCurve,
+            crv_basic::Curve,
+            math::{CPoint, NOW},
+        };
+        let net = Curve::new(
+            vec![CPoint::new(0., 0., 0., NOW), CPoint::new(1., 0., 0., NOW)],
+            1,
+            vec![0., 0., 1., 1.],
+        )
+        .unwrap();
+        let rail = BSplineCurve::from_gw_nurb(3, &net);
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        let mut k = Kernel::default();
+        k.set_cancel_token(token);
+        assert!(constant_in_v(&k, &rail, [0., 1.], Point3::new(0., 0., 0.))
+            .is_err_and(|e| e.is_cancelled()));
+        // The entry poll succeeds. Scanning the patch net must
+        // still notice a later cancellation.
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(2));
+        assert!(
+            pieces_about(&k, &bulged_tube(0.5, 0.), None, Point3::new(0., 0., 0.))
+                .is_err_and(|e| e.is_cancelled())
+        );
+    }
+
+    #[test]
+    fn a_mirrored_product_past_the_degree_budget_stays_unproved() {
+        use crate::nurbs::{
+            b_spline_curve::BSplineCurve,
+            crv_basic::Curve,
+            math::{CPoint, NOW},
+        };
+        use crate::surface::surface::SurfaceKind;
+        let tube = bulged_tube(0.5, 0.);
+        let SurfaceKind::BSpline(surface) = tube.kind() else {
+            panic!("fixture")
+        };
+        // A cubic skin and three degree-d lines require degree
+        // 2(3 + 6d). The same quarter tube straddles the degree limit.
+        for (degree, expected) in [(10_u16, true), (11, false)] {
+            let line = |y, z| {
+                let net = Curve::new(
+                    (0..=degree)
+                        .map(|i| CPoint::new(f64::from(i) / f64::from(degree), y, z, NOW))
+                        .collect(),
+                    usize::from(degree),
+                    [
+                        vec![0.; usize::from(degree) + 1],
+                        vec![1.; usize::from(degree) + 1],
+                    ]
+                    .concat(),
+                )
+                .unwrap();
+                BSplineCurve::from_gw_nurb(3, &net)
+            };
+            let verified = mirrored_round_within_radius(
+                &Kernel::default(),
+                surface,
+                &line(0.5, 0.5),
+                [&line(0., 0.5), &line(0.5, 0.)],
+                0.5,
+                4e-5,
+            );
+            assert_eq!(verified.unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn mirrored_radius_is_enclosed_about_the_reflected_centre() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::surface::surface::SurfaceKind;
+        // The line (x, y, z) over x in [0, end], with a knot at `knot`.
+        let line = |y: f64, z: f64, knot: f64, end: f64| {
+            let net = Curve::new(
+                vec![
+                    CPoint::new(0.0, y, z, NOW),
+                    CPoint::new(knot, y, z, NOW),
+                    CPoint::new(end, y, z, NOW),
+                ],
+                1,
+                vec![0.0, 0.0, knot, end, end],
+            )
+            .unwrap();
+            BSplineCurve::from_gw_nurb(3, &net)
+        };
+        let k = Kernel::default();
+        // The quarter tube about the x axis is the quarter circle about
+        // (x, 1/2, 1/2) between the same rails, reflected across their chord.
+        // The three curves break at different knots.
+        let centre = line(0.5, 0.5, 0.8, 1.0);
+        let (first, second) = (line(0.0, 0.5, 0.3, 1.0), line(0.5, 0.0, 0.6, 1.0));
+        for (bump, inside) in [(0.0, true), (0.004, false)] {
+            let tube = bulged_tube(0.5, bump);
+            let SurfaceKind::BSpline(surface) = tube.kind() else {
+                panic!("the tube has a B-spline net");
+            };
+            let mirrored =
+                mirrored_round_within_radius(&k, surface, &centre, [&first, &second], 0.5, 4e-5);
+            assert_eq!(mirrored.unwrap(), inside);
+            assert!(!round_within_radius(&k, surface, &centre, 0.5, 4e-5).unwrap());
+        }
+        // A rail that stops short of the skin proves nothing past its end.
+        let tube = bulged_tube(0.5, 0.0);
+        let SurfaceKind::BSpline(surface) = tube.kind() else {
+            panic!("the tube has a B-spline net");
+        };
+        let short = line(0.5, 0.0, 0.25, 0.5);
+        let mirrored =
+            mirrored_round_within_radius(&k, surface, &centre, [&first, &short], 0.5, 4e-5);
+        assert!(!mirrored.unwrap());
     }
 
     fn ball(x: f64, r: f64) -> Ball {
