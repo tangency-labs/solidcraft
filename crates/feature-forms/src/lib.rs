@@ -10,6 +10,7 @@ pub mod chain_curve;
 pub mod edit;
 pub mod fitting;
 pub mod hierarchy;
+pub mod inset;
 pub mod interpolate;
 pub mod make_symmetric;
 pub mod matching;

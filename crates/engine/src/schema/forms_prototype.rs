@@ -779,6 +779,12 @@ pub struct Topology {
     /// Weld within a distance, in mm: every two points on open rims at most this far apart join
     /// (only the picked `vertices` when there are any), instead of the picked points into one.
     pub within: Option<f64>,
+    /// Inset faces: the width of the border, as a share of the cage edges it goes along, above 0.
+    /// Give this or `distance` in mm.
+    pub fraction: Option<f64>,
+    /// Inset faces: a border for each face on its own, instead of one around neighbouring faces.
+    #[serde(default)]
+    pub each: bool,
 }
 fn full_blend() -> f64 {
     1.0

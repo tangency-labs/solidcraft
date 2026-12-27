@@ -723,6 +723,18 @@ exports ignore it.
 - **In SolidCraft:** **Identification Color** (`appearance.identification_color`) assigns the colour.
   **Component Colors** (`inspect.colored_components`) shows or hides it in the view.
 
+### inset faces
+
+A Form edit that puts a border of four-sided faces inside the selected cage faces, so that a
+smaller area stays in the middle.
+
+- **In SolidCraft:** `form.prototype.topology` with `tool: "inset_faces"`, `faces`, and `distance` or
+  `fraction`; Edit Form › Topology tools › Inset faces.
+- **Don't use:** offset, shell, or Inset Surface (that one makes a smaller surface body).
+- **Elsewhere:** inset, face inset.
+- **For translators:** the border lies inside the outline of the faces. This is not an offset: nothing
+  is raised, lowered or cut out.
+
 ### interleaved grooves
 
 The count of separate helical grooves a thread has wound side by side at an even spacing, each turn

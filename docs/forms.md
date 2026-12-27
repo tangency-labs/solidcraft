@@ -214,8 +214,8 @@ and segments, or **CAD diagnostics** to run a CAD check or the cage check.
    When the body check refuses the CAD body, the Form is fitted once more at a
    fifth of the CAD tolerance, and that body is used if it passes.
 
-The topology section includes Fill Hole, Erase and Fill, Bridge, Collapse,
-Weld, Unweld, Thicken, creases and uniform subdivision. Fill Hole offers
+The topology section includes Inset faces, Fill Hole, Erase and Fill, Bridge,
+Collapse, Weld, Unweld, Thicken, creases and uniform subdivision. Fill Hole offers
 Automatic, Single quad, Minimal quads and Reduced star on base cages. Single
 quad requires a four-edge opening. On a refined Form, select a rim edge or
 point and use Automatic to restore a deleted region and its sculpted detail.
@@ -260,6 +260,32 @@ frozen, though the surface at them changes. Add face takes a Form without local
 refinement, dissolved seams, Match or Form Surface. Apply keeps one Undo step.
 Scripts use `form.prototype.topology` with `tool: "add_face"` and the points,
 in order, as `vertices`.
+
+**Inset faces** puts a border of four-sided faces inside the selected faces, so that
+a smaller area stays in the middle: the place for a port, a boss or an opening, or a
+start for Extrude faces. **Width** goes in along the cage edges, as a share of them
+(25 % by default) or as a length such as `3 mm`.
+
+- Selected faces that share an edge are one area and get one border around them all.
+  With **Each face on its own** every face gets its own border.
+- The selected faces keep their numbers and become the smaller ones in the middle.
+  No point of the Form moves; the border's faces and inner points are new.
+- At a point of the outline the new point goes along the cage edge that leads
+  inwards, the middle one of several. At a corner it goes into the face there, the
+  width in from both sides. Where the outline turns outwards, between two edges
+  that lead inwards, it goes along the creased one, or into the face between them.
+  The Form's open boundary counts as outline too.
+- The width must leave room: less than the whole cage edge, or half of it where
+  two new points move toward each other. The message names the limit. Just below it
+  a face can still fold over where three, five or more edges meet.
+- Creases on the outline stay there. A crease that crosses it runs on over the
+  border.
+
+With symmetry on, the mirror image or the turned copies of the selected faces are
+inset too. Inset faces takes a Form without local refinement, dissolved seams, Match
+or Form Surface. Apply keeps one Undo step. Scripts use `form.prototype.topology` with
+`tool: "inset_faces"`, `faces`, `distance` in mm or `fraction` for a share, and
+`each`.
 
 Bridge joins two openings of one Form with rows of four-sided faces. Select
 an edge or a point on each opening. **Segments** (1 to 64) is the number of
@@ -875,7 +901,7 @@ A tool that would move or remove a frozen point, such as Delete of its face, a
 Weld that merges it, Make symmetric or Make circular where it has to move it or
 a dimension change, is refused and names the point. Tools that leave it in place
 keep it frozen, also when they renumber the points: Delete of another face,
-Extrude, Insert Edge, Bridge and Add face. Thicken cannot move a frozen point,
+Extrude, Insert Edge, Bridge, Add face and Inset faces. Thicken cannot move a frozen point,
 because it leaves the points of the sheet where they are and builds the second
 skin from new ones. Make symmetric also freezes the mirror partners of the
 frozen points, and Make circular all their turned copies. Unweld keeps each

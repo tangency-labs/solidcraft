@@ -158,6 +158,45 @@ pub mod form_cage {
         refused("Form smoothing")
     }
 
+    /// Where an inner point of an inset goes from the point on the outline it starts at.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum InsetWay {
+        /// Along the cage edge to this point.
+        Along(usize),
+        /// Into the four-sided face whose corner the point is: the corners after, opposite and before it.
+        Into([usize; 3]),
+    }
+
+    /// One inner point of an inset.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct InsetCut {
+        /// The point of the cage it starts at.
+        pub point: usize,
+        /// Where it goes from there.
+        pub way: InsetWay,
+    }
+
+    /// How far each inner point of an inset goes in.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum InsetWidth {
+        /// This share of every edge it moves along.
+        Share(f64),
+        /// This far along every edge it moves along, in mm.
+        Length(f64),
+    }
+
+    /// A width that leaves no room.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct NoRoom {
+        /// The width that would close the narrowest place.
+        pub limit: f64,
+    }
+
+    /// Refused: no kernel insets the faces of a cage.
+    pub fn inset_points(points: &[Vec3], cuts: &[InsetCut], width: InsetWidth) -> Result<std::result::Result<Vec<Vec3>, NoRoom>> {
+        refused("Form inset")
+    }
+
     /// Where interpolated points end.
     #[derive(Clone, Debug, PartialEq)]
     pub struct Interpolated {
