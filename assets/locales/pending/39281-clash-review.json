@@ -1,0 +1,47 @@
+{
+  "en": {
+    "cmd.assembly_clash_review_list": "List Clash Decisions",
+    "cmd.assembly_clash_review_save_check": "Save Clash Check",
+    "cmd.assembly_clash_review_set": "Decide on Clash"
+  },
+  "ar": {
+    "cmd.assembly_clash_review_list": "سرد قرارات التداخل",
+    "cmd.assembly_clash_review_save_check": "حفظ فحص التداخل",
+    "cmd.assembly_clash_review_set": "اتخاذ قرار بشأن التداخل"
+  },
+  "de": {
+    "cmd.assembly_clash_review_list": "Entscheidungen zu Kollisionen auflisten",
+    "cmd.assembly_clash_review_save_check": "Kollisionsprüfung speichern",
+    "cmd.assembly_clash_review_set": "Über Kollision entscheiden"
+  },
+  "fr": {
+    "cmd.assembly_clash_review_list": "Lister les décisions sur les interférences",
+    "cmd.assembly_clash_review_save_check": "Enregistrer le contrôle des interférences",
+    "cmd.assembly_clash_review_set": "Décider d’une interférence"
+  },
+  "he": {
+    "cmd.assembly_clash_review_list": "רשימת החלטות על התנגשויות",
+    "cmd.assembly_clash_review_save_check": "שמירת בדיקת ההתנגשויות",
+    "cmd.assembly_clash_review_set": "החלטה על התנגשות"
+  },
+  "ja": {
+    "cmd.assembly_clash_review_list": "干渉の判断の一覧",
+    "cmd.assembly_clash_review_save_check": "干渉チェックを保存",
+    "cmd.assembly_clash_review_set": "干渉を判断"
+  },
+  "ko": {
+    "cmd.assembly_clash_review_list": "간섭 결정 목록",
+    "cmd.assembly_clash_review_save_check": "간섭 검사 저장",
+    "cmd.assembly_clash_review_set": "간섭 결정"
+  },
+  "vi": {
+    "cmd.assembly_clash_review_list": "Liệt kê quyết định về va chạm",
+    "cmd.assembly_clash_review_save_check": "Lưu lần kiểm tra va chạm",
+    "cmd.assembly_clash_review_set": "Quyết định về va chạm"
+  },
+  "zh": {
+    "cmd.assembly_clash_review_list": "列出干涉决定",
+    "cmd.assembly_clash_review_save_check": "保存干涉检查",
+    "cmd.assembly_clash_review_set": "对干涉作出决定"
+  }
+}
