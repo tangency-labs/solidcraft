@@ -3775,9 +3775,10 @@ pub(super) fn stopped(e: &DocError) -> bool {
 /// result. Where both are refused, the first refusal is the answer, with the failure code it had
 /// ([`kernel::failure::code_for`]), which the second one's calls take the place of. An end that is no
 /// answer about the input is passed on from either: work that was stopped ([`stopped`]), and an
-/// internal failure of the kernel, which a second way that builds would hide (#35649 review).
+/// internal failure of the kernel or a refusal whose code says it is a defect
+/// ([`kernel::ends_the_search`]), which a second way that builds would hide (#35649 review).
 pub(super) fn or_again<T>(first: Result<T>, again: impl FnOnce() -> Result<T>) -> Result<T> {
-    let no_answer = |e: &DocError| stopped(e) || matches!(e, DocError::Kernel(kernel::KernelError::Internal(_)));
+    let no_answer = |e: &DocError| stopped(e) || matches!(e, DocError::Kernel(e) if kernel::ends_the_search(e));
     let refused = match first {
         Err(refused) if !no_answer(&refused) => refused,
         answer => return answer,
@@ -4308,7 +4309,13 @@ mod tests {
     #[test]
     fn a_second_way_keeps_the_first_refusal_and_its_code() {
         use kernel::KernelError as E;
-        let code = |call: &str| kernel::failure::ErrorCode { call: call.into(), kind: 5, operation: format!("{call}::cut"), class: "refused".into() };
+        let classed = |call: &str, class: &str| kernel::failure::ErrorCode {
+            call: call.into(),
+            kind: 5,
+            operation: format!("{call}::cut"),
+            class: class.into(),
+        };
+        let code = |call: &str| classed(call, "refused");
         let refused = |call: &str| Err::<u8, _>(DocError::Kernel(kernel::failure::with_code(E::Failed(format!("{call} refused")), Some(code(call)))));
 
         let Err(DocError::Kernel(both)) = or_again(refused("flush"), || refused("pushed")) else { panic!("both ways are refused") };
@@ -4320,6 +4327,19 @@ mod tests {
             assert!(matches!(&first, Err(DocError::Kernel(e)) if *e == ended), "{first:?}");
             let second = or_again(refused("flush"), || Err(DocError::Kernel(ended.clone())));
             assert!(matches!(&second, Err(DocError::Kernel(e)) if *e == ended), "{second:?}");
+        }
+
+        // a defect of the kernel worded as a refusal: its code says so, and stays with it
+        let defect = |call: &str| {
+            Err::<u8, _>(DocError::Kernel(kernel::failure::with_code(E::Failed(format!("{call} failed")), Some(classed(call, "defect")))))
+        };
+        for (ended, call) in [
+            (or_again(defect("flush"), || panic!("no second way after a defect")), "flush"),
+            (or_again(refused("flush"), || defect("pushed")), "pushed"),
+        ] {
+            let Err(DocError::Kernel(e)) = ended else { panic!("{ended:?}") };
+            assert_eq!(e, E::Failed(format!("{call} failed")));
+            assert_eq!(kernel::failure::code_for(&e), Some(classed(call, "defect")));
         }
 
         assert!(matches!(or_again(refused("flush"), || Ok(2)), Ok(2)));

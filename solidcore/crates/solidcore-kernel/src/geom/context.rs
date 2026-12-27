@@ -86,7 +86,7 @@
 
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    Arc, Mutex, OnceLock, Weak,
+    Arc, Mutex, OnceLock, PoisonError, Weak,
 };
 
 use crate::error::{Result, SolidError};
@@ -540,14 +540,45 @@ struct HeldCalls {
     /// Which of its observers' queues this was, counted as they began. An outer edit's queue is set
     /// aside after that of an edit inside it, though its calls were made first (#34749 review).
     since: u64,
-    observers: Weak<()>,
+    observers: Weak<Observers>,
     events: Vec<CallbackEvent>,
+}
+
+/// What tells one identity domain's observers from others. Held calls for them that are left in a
+/// context they have gone from wait here, so that they are found wherever a lease has the
+/// observers by then (#35649 review).
+#[derive(Debug, Default)]
+struct Observers {
+    /// Whether `left` holds any: asked at every call, so without the lock.
+    waiting: AtomicBool,
+    left: Mutex<Vec<HeldCalls>>,
+}
+
+impl Observers {
+    fn has_left(&self) -> bool {
+        self.waiting.load(Ordering::Acquire)
+    }
+
+    fn leave(&self, held: HeldCalls) {
+        let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        left.push(held);
+        self.waiting.store(true, Ordering::Release);
+    }
+
+    fn take_left(&self) -> Vec<HeldCalls> {
+        if !self.has_left() {
+            return Vec::new();
+        }
+        let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        self.waiting.store(false, Ordering::Release);
+        std::mem::take(&mut *left)
+    }
 }
 
 /// Observers that a lease given back replaced while calls made for them were still held.
 #[derive(Debug)]
 struct ReplacedObservers {
-    tag: Arc<()>,
+    tag: Arc<Observers>,
     user: BoxedCallback,
     sys: BoxedCallback,
 }
@@ -559,7 +590,7 @@ pub(crate) struct CandidateScope {
     outer: Option<Vec<CallbackEvent>>,
     outer_edit: Option<WaitsFor>,
     /// The observers of `outer` ([`IdentityDomain::observers`]).
-    outer_observers: Weak<()>,
+    outer_observers: Weak<Observers>,
     edit: Arc<HeldEdit>,
     checkpoint: Option<MetadataCheckpoint>,
 }
@@ -714,7 +745,7 @@ struct IdentityDomain {
     token: Arc<DomainToken>,
     /// Tells the domain's observers from others, and lives as long as they do: unlike `token`, no
     /// object keeps it.
-    observers: Arc<()>,
+    observers: Arc<Observers>,
     /// How many queues of held calls began for those observers ([`HeldCalls::since`]).
     queues_begun: u64,
     geometry_issued: Arc<AtomicU64>,
@@ -729,7 +760,7 @@ impl IdentityDomain {
     fn new() -> Self {
         Self {
             token: Arc::new(DomainToken(())),
-            observers: Arc::new(()),
+            observers: Arc::default(),
             queues_begun: 0,
             geometry_issued: Arc::new(AtomicU64::new(0)),
             breps_issued: 0,
@@ -1239,8 +1270,17 @@ impl Context {
     /// taken in that edit brought it, and nothing here learns of the end. Asked before the next call
     /// is held, so that one of later work does not wait for, or go with, an edit that is over
     /// (#39522 review). Pinned by `a_queue_whose_trial_ended_elsewhere_is_settled_at_the_next_call`.
+    ///
+    /// Calls left with the observers by a context they have gone from go first too, once their edit
+    /// has ended (#35649 review).
     fn settle_ended(&mut self) {
-        let ended = |at: &WaitsFor| !matches!(HeldEdit::standing(&at.edit), Standing::Open(_));
+        let over = |edit: &Arc<HeldEdit>| !matches!(HeldEdit::standing(edit), Standing::Open(_));
+        let own = Arc::as_ptr(&self.identities.observers);
+        let due = |held: &HeldCalls| held.observers.as_ptr() == own && over(&held.edit);
+        if self.identities.observers.has_left() || self.late_notifications.iter().any(due) {
+            self.settle_late();
+        }
+        let ended = |at: &WaitsFor| over(&at.edit);
         if !self.pending_edit.as_ref().is_some_and(ended) {
             return;
         }
@@ -1333,7 +1373,7 @@ impl Context {
 
     /// Sets the calls held here aside for `observers`, which they were made for: the observers here
     /// are others now, and only calls made for them go on into the queue of the running edit.
-    fn set_pending_aside(&mut self, observers: Weak<()>) {
+    fn set_pending_aside(&mut self, observers: Weak<Observers>) {
         let Some(WaitsFor { edit, since }) = self.pending_edit.take() else {
             return;
         };
@@ -1356,14 +1396,22 @@ impl Context {
     /// calls of the edit that runs here, or on their own for another edit or for observers that a
     /// lease still has. An edit that only began later has no say in it (#34749 review). Each observer
     /// is told its calls in the order they were made. Pinned by
-    /// `an_observer_replaced_inside_an_inner_edit_is_told_its_calls_in_order`.
+    /// `an_observer_replaced_inside_an_inner_edit_is_told_its_calls_in_order` and
+    /// `calls_of_an_enclosing_edit_follow_a_lease_taken_inside_another`.
     fn settle_late(&mut self) {
-        if self.late_notifications.is_empty() && self.replaced_observers.is_empty() {
+        if self.late_notifications.is_empty()
+            && self.replaced_observers.is_empty()
+            && !self.identities.observers.has_left()
+        {
             return;
         }
         let here = Arc::downgrade(&self.identities.observers);
         let mine = |held: &HeldCalls| held.observers.ptr_eq(&here);
         let mut late = std::mem::take(&mut self.late_notifications);
+        late.extend(self.identities.observers.take_left());
+        for by in &self.replaced_observers {
+            late.extend(by.tag.take_left());
+        }
         late.sort_by_key(|held| held.since);
         for mut held in late {
             match HeldEdit::standing(&held.edit) {
@@ -1377,7 +1425,7 @@ impl Context {
                         }
                         _ => {
                             held.edit = open;
-                            self.late_notifications.push(held);
+                            self.keep_waiting(held);
                         }
                     }
                 }
@@ -1390,12 +1438,12 @@ impl Context {
                     let its_own = |by: &&mut ReplacedObservers| {
                         held.observers.ptr_eq(&Arc::downgrade(&by.tag))
                     };
-                    if let Some(by) = self.replaced_observers.iter_mut().find(its_own) {
-                        for event in &held.events {
-                            event.tell(by.user.as_deref_mut(), by.sys.as_deref_mut());
-                        }
-                    } else if held.observers.strong_count() > 0 {
-                        self.late_notifications.push(held);
+                    let Some(by) = self.replaced_observers.iter_mut().find(its_own) else {
+                        self.keep_waiting(held);
+                        continue;
+                    };
+                    for event in &held.events {
+                        event.tell(by.user.as_deref_mut(), by.sys.as_deref_mut());
                     }
                 }
             }
@@ -1403,6 +1451,25 @@ impl Context {
         // held calls, and the calls of an edit further out, keep a weak hold on their observers
         self.replaced_observers
             .retain(|by| Arc::weak_count(&by.tag) > 0);
+    }
+
+    /// Keeps `held` for later: here where its observers are, else with the observers themselves. A
+    /// lease given back to another context has taken them there, and nothing would bring calls kept
+    /// here to them (#35649 review). Dropped where the observers are gone.
+    fn keep_waiting(&mut self, held: HeldCalls) {
+        let Some(observers) = held.observers.upgrade() else {
+            return;
+        };
+        let here = Arc::ptr_eq(&observers, &self.identities.observers)
+            || self
+                .replaced_observers
+                .iter()
+                .any(|by| Arc::ptr_eq(&by.tag, &observers));
+        if here {
+            self.late_notifications.push(held);
+        } else {
+            observers.leave(held);
+        }
     }
 
     /// Run an atomic edit with its usual identity domain, topology records and attributes.
@@ -2863,6 +2930,48 @@ mod tests {
                 want,
                 "trial kept {kept}, the next call in an edit {in_an_edit}"
             );
+        }
+    }
+
+    /// (solidcraft#35649 review) An observer lent to a context is taken back inside an inner edit there,
+    /// and both edits are kept. The outer edit's call stayed in that context, which the observer had
+    /// left: it is told with the rest, in the order they were made, whether the lease is given back
+    /// before the edits end or after. Where the outer edit is refused neither call is told.
+    #[test]
+    fn calls_of_an_enclosing_edit_follow_a_lease_taken_inside_another() {
+        for (kept, back_first) in [(true, false), (true, true), (false, false), (false, true)] {
+            let [log, own] = [(); 2].map(|()| Arc::new(Mutex::new(Vec::new())));
+            let (mut from, mut to) = (Kernel::default(), Kernel::default());
+            from.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(log.clone()))));
+            to.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(own.clone()))));
+            relay_event(&mut from.context, 1);
+            let lease = from.context.take_notify_lease().unwrap();
+            let outer = to.context.open_candidate();
+            to.context.restore_notify_lease(lease).unwrap();
+            relay_event(&mut to.context, 2);
+            let inner = to.context.open_candidate();
+            relay_event(&mut to.context, 3);
+            let mut lease = Some(to.context.take_notify_lease().unwrap());
+            if back_first {
+                let lease = lease.take().unwrap();
+                from.context.restore_notify_lease(lease).unwrap();
+            }
+            to.context.close_candidate(inner, true);
+            to.context.close_candidate(outer, kept);
+            if let Some(lease) = lease {
+                from.context.restore_notify_lease(lease).unwrap();
+            }
+            relay_event(&mut from.context, 4);
+            let want: &[u64] = if kept { &[1, 2, 3, 4] } else { &[1, 4] };
+            let want: Vec<ObjectKey> = want.iter().copied().map(ObjectKey).collect();
+            assert_eq!(
+                *log.lock().unwrap(),
+                want,
+                "outer kept {kept}, given back first {back_first}"
+            );
+            assert!(own.lock().unwrap().is_empty(), "its own had no call");
         }
     }
 

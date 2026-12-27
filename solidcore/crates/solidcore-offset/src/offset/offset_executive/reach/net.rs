@@ -3851,15 +3851,11 @@ impl Net {
             else {
                 continue;
             };
-            // the plane moved back by the offset, whichever way the net's normal runs
-            let back = |way: f64| super::Tangent {
-                point: plane.point - plane.normal * (way * d),
-                ..plane
-            };
             let below = |way: f64| {
                 polygon.iter().all(|&[x, y, z, w]| {
-                    w > 0.0
-                        && super::plane_distance(Vec3::new(x / w, y / w, z / w), back(way)) <= half
+                    let at = Vec3::new(x / w, y / w, z / w);
+                    // the plane moved back by the offset, whichever way the net's normal runs
+                    w > 0.0 && super::moved_plane_distance(at, plane, -(way * d)) <= half
                 })
             };
             let Some(way) = [1.0, -1.0].into_iter().find(|&way| below(way)) else {

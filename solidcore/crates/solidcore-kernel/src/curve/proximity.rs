@@ -897,6 +897,19 @@ fn connected_over(curve: &Curve, a: f64, b: f64) -> Result<bool> {
     }
 }
 
+/// (#35649 review) Whether the pieces of `curve` are read with its knots as they are stored. Knots
+/// nearer than the kernel's zero are read as one, and then the short stretch between them, which
+/// may run any way, is in no piece: a cone of the pieces' tangents does not hold it.
+fn reads_stored_knots(curve: &Curve) -> Result<bool> {
+    match form(curve) {
+        Some(Form::Line(_)) => Ok(true),
+        Some(Form::Spline(c, _)) => Ok(crate::curve::length_bound::raw_knots_exact(
+            c.nurb_ref()?.knots(),
+        )),
+        None => Ok(false),
+    }
+}
+
 impl Curve {
     /// Proves that two native curves have no common point. Each parameter rectangle
     /// is discarded only when outward native hull boxes separate it on a coordinate axis.
@@ -1089,7 +1102,8 @@ impl Curve {
     /// in which any two of their points are seen from that point: a point of `other` a distance `d`
     /// from it lies at least `d` times that sine from this curve. `None` where a stretch has no
     /// cone, or the two cones meet, or a stretch jumps: the cone holds the direction from one of
-    /// its points to another only where the curve runs between them. `None` too where a stretch has
+    /// its points to another only where the curve runs between them. `None` where knots lie too close
+    /// to be read apart ([`reads_stored_knots`]), and `None` too where a stretch has
     /// more than [`MAX_PIECES`] spans, so that one question has a bounded cost: ask for a shorter one.
     ///
     /// Pinned by `a_leaving_angle_reads_no_more_than_its_share_of_spans`.
@@ -1106,6 +1120,9 @@ impl Curve {
     ) -> Result<Option<f64>> {
         k.check_cancelled(OP_LEAVING)?;
         if !(connected_over(self, a, b)? && connected_over(other, c, d)?) {
+            return Ok(None);
+        }
+        if !(reads_stored_knots(self)? && reads_stored_knots(other)?) {
             return Ok(None);
         }
         let Some(own) = self.tangent_cone_within(a, b, Some(k))? else {
@@ -2470,12 +2487,13 @@ mod tests {
         ));
         let along = line.natural_interval();
         let along = ([along.min(), along.max()], true);
-        let two_pieces = |second_from: [f64; 2]| {
+        let pieces_at = |second_from: [f64; 2], knot: f64| {
             let points = [[0.0, 0.0], [0.0, 1.0], second_from, [1.0, 10.0]];
             let points = points.map(|[x, y]| CPoint::new(x, y, 0.0, 1.0));
-            let knots = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
+            let knots = [0.0, 0.0, 0.5, knot, 1.0, 1.0];
             Curve::from(BSplineCurve::from_data(3, 3, 5, 1, &points, &knots).unwrap())
         };
+        let two_pieces = |second_from: [f64; 2]| pieces_at(second_from, 0.5);
         let jumps = two_pieces([1.0, 0.0]);
         let whole = ([0.0, 1.0], true);
         assert_eq!(line.leaving_sine(&k, along, &jumps, whole).unwrap(), None);
@@ -2487,6 +2505,12 @@ mod tests {
         let joined = line.leaving_sine(&k, along, &two_pieces([0.0, 1.0]), whole);
         let joined = joined.unwrap();
         assert!(joined.is_some_and(|s| s > 0.9), "{joined:?}");
+
+        // (#35649 review) no jump, but a stretch of 1e-15 of the range from (0, 1) down to (1, 0),
+        // between two knots read as one: it was in no cone, and the angle came out as for the jump
+        let falls = pieces_at([1.0, 0.0], 0.5 + 1e-15);
+        assert_eq!(line.leaving_sine(&k, along, &falls, whole).unwrap(), None);
+        assert_eq!(falls.leaving_sine(&k, whole, &line, along).unwrap(), None);
     }
 
     /// #34749 review: one question for a leaving angle has a bounded cost. Against a line, a curve of

@@ -708,7 +708,7 @@ pub(crate) fn answers(refusal: Option<&KernelError>, redrawn: bool) -> bool {
 /// code is a defect (#35649 review: the kernel's own mating step failed), which must not be worded
 /// as a wall to change. No other wall is tried after it, and it is the answer.
 /// Pinned by `a_defect_of_the_mated_retry_is_its_answer`.
-fn ends_the_search(e: &KernelError) -> bool {
+pub fn ends_the_search(e: &KernelError) -> bool {
     matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::failure::code_for(e).is_some_and(|c| c.class == "defect")
 }
 

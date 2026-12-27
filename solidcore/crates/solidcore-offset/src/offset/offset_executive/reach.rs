@@ -2533,6 +2533,19 @@ fn plane_distance(x: Vec3, a: Tangent) -> f64 {
     d.dot(a.normal).abs() + height_rounding() * d.length() + f64::from_bits(1)
 }
 
+/// An upper bound on the distance from `x` to the plane `a` moved by `by` along its normal, which
+/// is never worked out as a plane of its own: far from the origin its point rounds, by 1e-5 mm at
+/// 1e12, and a distance from the rounded point does not show it (#35649 review). `x` counts as
+/// rounded itself (a control point divided by its weight).
+fn moved_plane_distance(x: Vec3, a: Tangent, by: f64) -> f64 {
+    let d = x - a.point;
+    let height = d.dot(a.normal);
+    (height - by).abs()
+        + height_rounding() * d.length()
+        + certified::gamma(2) * (height.abs() + by.abs() + x.length())
+        + f64::from_bits(1)
+}
+
 /// An upper bound on the distance from `x` to the line where the planes `a` and `b` meet
 /// (`det = 1 − c²` above the tangency threshold, [`PlanePair::Line`]): the computed foot
 /// ([`meeting_near`]) and the rounding of its solve, whose heights are each off by
@@ -7596,6 +7609,33 @@ fn shared_row_corner(
     Ok(nearest)
 }
 
+/// (#35649 review) An upper bound on the distance from the vertex `p` to where the nets `m` and
+/// `n` meet the plane `x`. Nets that run on into each other (`run_on`) have no regular meeting:
+/// theirs is where the row they share crosses the plane ([`shared_row_corner`]), looked for first;
+/// others meet at a corner of their own. `None` where neither is proved, which the caller refuses:
+/// nets can run on along a trimmed edge without a row in common, and the corner then passed with
+/// no bound at all. Pinned by `tangent_nets_without_a_row_in_common_have_no_proved_corner`.
+///
+/// # Errors
+///
+/// A cancel.
+fn nets_corner(
+    m: &net::Net,
+    n: &net::Net,
+    x: Tangent,
+    p: Vec3,
+    (tolerance, run_on): (f64, bool),
+) -> Result<Option<f64>> {
+    let on_row = || shared_row_corner(m, n, x, p, tolerance);
+    let regular = || net::plane_and_nets_meet(m, n, x.point, x.raw, p);
+    let first = if run_on { on_row()? } else { regular()? };
+    match first {
+        Some(reach) => Ok(Some(reach)),
+        None if run_on => regular(),
+        None => on_row(),
+    }
+}
+
 /// The reach and the move at a vertex of the face ([`local_extension_reach`]): where a face
 /// there moves, every face there must be of a class (`class_of`), and the meetings of the
 /// face's surface with every two others (three planes; two planes and a quadric or a net; a
@@ -7893,26 +7933,19 @@ fn corner(
                         }
                         _ => false,
                     };
-                    if run_on && net::nets_tangent_at(m, n, p, at.tangent_sine)? {
+                    let run_on = run_on && net::nets_tangent_at(m, n, p, at.tangent_sine)?;
+                    if run_on {
                         for (on, which) in on_nets.iter_mut().zip(&moved_nets) {
                             if which.is_none_or(|w| w == *fc || w == *fd) {
                                 *on = Some(on.unwrap_or(0.0));
                             }
                         }
-                        // the edges' meetings are each the plane's nearest on one net, while the
-                        // corner is where the row the two share crosses it, which may be farther
-                        // (a row that curves in the plane of the two, #35649 review)
-                        shared_row_corner(m, n, x, p, at.tolerance)?
-                    } else {
-                        let meeting = net::plane_and_nets_meet(m, n, x.point, x.raw, p)?;
-                        // two nets tangent along the row they share: the row crosses the plane
-                        // at the corner
-                        let meeting = match meeting {
-                            Some(reach) => Some(reach),
-                            None => shared_row_corner(m, n, x, p, at.tolerance)?,
-                        };
-                        Some(meeting.ok_or_else(refuse)?)
                     }
+                    // the edges' meetings are each the plane's nearest on one net, while the
+                    // corner is where the row the two share crosses it, which may be farther
+                    // (a row that curves in the plane of the two, #35649 review)
+                    let meeting = nets_corner(m, n, x, p, (at.tolerance, run_on))?;
+                    Some(meeting.ok_or_else(refuse)?)
                 }
                 // a quadric and two nets that run on into each other (solidcraft#11377: a
                 // spring's helical walls, stored in half-turn pieces, at the seam between two
@@ -11462,6 +11495,61 @@ mod tests {
                 "{found} against {want}"
             );
         }
+    }
+
+    /// (#35649 review) Two flat walls in one plane, `-1 <= u <= 0` and `-1/2 <= u <= 1/2`, are tangent
+    /// at the origin and have no boundary row in common, as two walls trimmed to one edge inside
+    /// both: they meet all over their common part, so no corner with a cap is proved. The corner
+    /// passed without a bound. With the wall that begins at the row `u = 0` it is proved.
+    #[test]
+    fn tangent_nets_without_a_row_in_common_have_no_proved_corner() {
+        let k = Kernel::default();
+        let wall = |from: f64| {
+            let row = |u: f64| {
+                vec![
+                    CPoint::new(u, -1.0, 0.0, NOW),
+                    CPoint::new(u, 1.0, 0.0, NOW),
+                ]
+            };
+            let ends = vec![0.0, 0.0, 1.0, 1.0];
+            let rows = vec![row(from), row(from + 1.0)];
+            let patch =
+                crate::nurbs::srf_basic::Surface::new(rows, 1, 1, ends.clone(), ends).unwrap();
+            let surface =
+                Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_gw_nurb(&patch));
+            net::Net::of(&k, &surface, 0.0).unwrap().unwrap()
+        };
+        let cap = Tangent {
+            point: Vec3::new(0.0, -0.5, 0.0),
+            normal: -Vec3::Y,
+            raw: -Vec3::Y,
+        };
+        let first = wall(-1.0);
+        let corner = |other: &net::Net| {
+            assert!(net::nets_tangent_at(&first, other, Vec3::ZERO, 1e-3).unwrap());
+            nets_corner(&first, other, cap, Vec3::ZERO, (1e-5, true)).unwrap()
+        };
+        assert_eq!(corner(&wall(-0.5)), None);
+        let on_row = corner(&wall(0.0));
+        assert!(on_row.is_some_and(|r| (r - 0.5).abs() < 1e-6), "{on_row:?}");
+    }
+
+    /// (#35649 review) A plane at z = 1e12 moved down by 0.12501 mm is 1e-5 mm off a point at
+    /// 1e12 - 0.125, which is where its own point rounds to: measured from that one the distance
+    /// was 0. Near the origin the bound is the distance.
+    #[test]
+    fn a_moved_planes_distance_counts_what_its_point_would_round() {
+        let at = |z: f64| Tangent {
+            point: Vec3::new(0.0, 0.0, z),
+            normal: Vec3::Z,
+            raw: Vec3::Z,
+        };
+        let (far, by) = (1e12, -0.12501);
+        let x = Vec3::new(0.0, 0.0, far - 0.125);
+        assert_eq!((far + by).to_bits(), x.z.to_bits());
+        assert!(moved_plane_distance(x, at(far), by) > 1e-5 - 1e-12);
+        let near = moved_plane_distance(Vec3::new(3.0, 4.0, 1.5), at(1.0), 0.25);
+        assert!((0.25..0.25 + 1e-12).contains(&near), "{near}");
     }
 
     /// (#35649 review) Two walls that share more than one row: the wall `(u + v^2, v, 0)` and

@@ -158,6 +158,14 @@ fn point_at(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Point3> {
     Ok(eu3::normalized_evaluate(k, b, u, t, false, false, true)?.point)
 }
 
+/// (#35649 review) Whether `e` ends a gap's certification with itself: a stop, a defect of the
+/// kernel or a part of it not written. The bridge tried instead would hide it, and the refusal
+/// after that would name no cause. Any other error only leaves the gap without its proof.
+/// Pinned by `a_defect_met_while_a_gap_is_certified_is_the_answer`.
+fn ends_the_cover(e: &SolidError) -> bool {
+    e.is_cancelled() || e.is_out_of_fuel() || e.is_defect() || e.is_unported()
+}
+
 /// Not upstream (#35649 review): the largest distance vertex `v`, at `p`, must cover once a loop
 /// gap ending at `gap_end` is closed by its tolerance, each a bound worked out from computed
 /// points as the boolean's `certified_vertex_gaps` takes them: the gap, the distance between
@@ -175,7 +183,8 @@ fn point_at(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Point3> {
 ///
 /// # Errors
 ///
-/// A cancellation or spent fuel; those of the topology reads and the evaluations.
+/// Those of the topology reads, and of the proof where they say nothing of the gap
+/// ([`ends_the_cover`]).
 fn certified_gap_cover(
     kernel: &Kernel,
     b: &mut Brep,
@@ -199,12 +208,12 @@ fn certified_gap_cover(
         };
         let uv = match vertexuse::compute_uv_point(kernel, b, vu, false) {
             Ok(uv) => uv,
-            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Err(e) if ends_the_cover(&e) => return Err(e),
             Err(_) => return Ok(None),
         };
         let face_gap = match point_face_gap_bound(kernel, b, g, p, uv) {
             Ok(Some(gap)) => gap,
-            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Err(e) if ends_the_cover(&e) => return Err(e),
             Ok(None) | Err(_) => return Ok(None),
         };
         cover = max2(cover, face_gap);
@@ -7563,6 +7572,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(on >= gap && on <= gap + 1e-9, "cover on the faces {on:e}");
+    }
+
+    /// (#35649 review) A defect of the kernel, a part of it not written and a stop end a gap's
+    /// certification as themselves. A geometric refusal, as of a vertex that has no foot on its face,
+    /// only leaves the gap without a proof, to be bridged.
+    #[test]
+    fn a_defect_met_while_a_gap_is_certified_is_the_answer() {
+        const OP: &str = "gap cover test";
+        let defect = SolidError::offset(OP, OffsetFailure::Defect { why: "x" });
+        assert!(defect.is_defect(), "{defect:?}");
+        assert!(ends_the_cover(&defect));
+        assert!(ends_the_cover(&SolidError::unported(OP, "a surface kind")));
+        assert!(!ends_the_cover(&SolidError::invalid_input(OP, "no foot")));
     }
 
     /// (#34749 review) A raised edge's tube is clear only where every other vertex and every edge
