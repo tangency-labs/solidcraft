@@ -16,20 +16,35 @@ use crate::prelude::*;
 /// What a hole is widened to at one of its ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Recess {
-    /// A cylinder of this radius and depth.
-    Bore { radius: f64, depth: f64 },
+    /// A cylinder.
+    Bore {
+        /// Its radius (mm).
+        radius: f64,
+        /// How deep it goes (mm).
+        depth: f64,
+    },
     /// A cone from `radius` down to the hole's own, `half` its half angle, under a cylinder
     /// `above` deep.
-    Cone { radius: f64, half: f64, above: f64 },
+    Cone {
+        /// Its radius at the wide end (mm).
+        radius: f64,
+        /// Half the angle of the cone (radians).
+        half: f64,
+        /// How deep the cylinder above it goes (mm).
+        above: f64,
+    },
 }
 
 /// A hole drilled from `start` to `end`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Drilled {
+    /// The radius of its bore (mm).
     pub radius: f64,
+    /// Where it starts along its axis (mm).
     pub start: f64,
     /// The end of its cylindrical wall.
     pub end: f64,
+    /// The recess where it goes in.
     pub near: Option<Recess>,
     /// The recess where it comes out, measured back from `end`.
     pub far: Option<Recess>,
@@ -151,7 +166,7 @@ pub enum Toward {
 pub fn toward(start: Vec3, dir: Vec3, from: Vec3, to: Vec3, tol: f64) -> Toward {
     let step = to - from;
     let length = step.len();
-    if !(length > tol) {
+    if length.is_nan() || length <= tol {
         return Toward::Met;
     }
     let along = step.dot(dir) / length;
@@ -248,7 +263,10 @@ pub fn between_holes(
     let middles: Vec<f64> = depths
         .windows(2)
         .filter_map(|w| {
-            if let [lo, hi] = w {
+            // (none between two that are one depth: that is a depth, not a middle)
+            if let [lo, hi] = w
+                && hi > lo
+            {
                 Some((lo + hi) * 0.5)
             } else {
                 None
