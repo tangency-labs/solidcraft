@@ -1,0 +1,1 @@
+offset: a shell, thicken or solid offset past the tightest radius of a turned spline wall's profile is refused, naming the largest wall that works; with the checks off it gave a folded body (#33972)

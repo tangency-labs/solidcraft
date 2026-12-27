@@ -9,6 +9,7 @@
 //! | [`certified_offset`]         | replaces `N_SrfOffset` in `ReplaceImplicitOffsets`    |
 //! | [`certify_regular`]          | replaces `FaceuseOffset`'s self-intersection fold check |
 //! | [`certify_regular_on`]       | the same over the face's own part of its box (#20961) |
+//! | [`profile_folds`]            | none: the folds of a turned face along its profile (solidcraft#33972) |
 //!
 //! **The certified offset.** `O(u, v) = S(u, v) + d n(u, v)` of a (rational) B-spline
 //! surface `S` is approximated by a bicubic B-spline `G` that interpolates exact points
@@ -6107,6 +6108,159 @@ fn proved_fold(net: &Nurbs, d: f64, u: f64, v: f64) -> bool {
     q.hi < 0.0 || sum.hi < 0.0
 }
 
+/// Not upstream (solidcraft#33972): a point where the offset of a surface of revolution is proved
+/// to fold along its profile ([`profile_folds`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProfileFold {
+    /// The profile's radius of curvature there on the displaced side, less than the distance.
+    pub radius: f64,
+    /// The point of the surface.
+    pub at: [f64; 3],
+    /// Its offset.
+    pub offset: [f64; 3],
+}
+
+/// Not upstream (solidcraft#33972): where the offset by `d` of the surface of revolution `s`
+/// (along its NURB normal), whose circles run along u (`circles_along_u`) or along v, folds over
+/// the parameter box `uv_box` on the points of `face` (`None`: all), the least radius first.
+///
+/// The profile and the circle through a point are the surface's two lines of curvature, so the
+/// two factors of `det(I - d W)` are the profile's, `1 - d k`, and the circle's, which is the
+/// offset's distance from the axis over the point's. The second below 0 is no fold: the offset
+/// has crossed the axis, where the offset of a surface of revolution is cut
+/// (`SurfOfRevolution::create_offset_surface`). A fold is the first below 0 with the second above
+/// it, both proved in interval arithmetic from the net at the point.
+///
+/// Each span is searched along its profile, at the middle of its turn, for its least radius, as
+/// [`least_wall_at`] searches a surface, and gives at most one point.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a distance that is not finite; those of the Bezier
+/// decomposition; a cancel.
+pub fn profile_folds(
+    k: &Kernel,
+    s: &Nurb,
+    circles_along_u: bool,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: Option<&dyn FaceRegion>,
+) -> Result<Vec<ProfileFold>> {
+    if !d.is_finite() {
+        return Err(invalid("a distance or resolution that is not finite"));
+    }
+    let mut folds = Vec::new();
+    let mut net = None;
+    for patch in patches_in(s, uv_box)? {
+        k.check_cancelled(OP)?;
+        let nets = Derivatives::of(&patch);
+        let [u0, u1, v0, v1] = patch.range;
+        // the point `t` of the way along the span's profile, in its unit square and in `s`
+        let place = |t: f64| if circles_along_u { [0.5, t] } else { [t, 0.5] };
+        let parameters = |t: f64| {
+            let [a, b] = place(t);
+            [u0 + a * (u1 - u0), v0 + b * (v1 - v0)]
+        };
+        let radius = |t: f64| nets.radius_along(circles_along_u, d.signum(), place(t));
+        // whether the radius `r` at `t` is under the least so far, at a point of the face
+        let under = |r: f64, least: f64, t: f64| {
+            let [u, v] = parameters(t);
+            r < least && face.is_none_or(|face| face.contains(u, v))
+        };
+        // the tightest sample under the distance on the face, else the tightest of all: a bend
+        // between two samples can be under the distance where neither of them is
+        let samples = wall_samples().map(|t| (radius(t), t));
+        let tightest = |on_face: bool| {
+            samples
+                .iter()
+                .filter(|&&(r, t)| !on_face || under(r, d.abs(), t))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .copied()
+        };
+        let Some((mut r, mut here)) = tightest(true).or_else(|| tightest(false)) else {
+            continue;
+        };
+        let mut step = 1.0 / 16.0;
+        for _ in 0..60 {
+            let mut moved = false;
+            for by in [step, -step] {
+                let next = (here + by).clamp(0.0, 1.0);
+                let bend = radius(next);
+                if under(bend, r, next) {
+                    (r, here, moved) = (bend, next, true);
+                }
+            }
+            if !moved {
+                step *= 0.5;
+            }
+        }
+        if !under(r, d.abs(), here) {
+            continue;
+        }
+        if net.is_none() {
+            net = Some(witness_net(s)?);
+        }
+        // at a knot the enclosure holds the partials of the spans on both sides, which can differ
+        // there: a point just inside this span is asked too
+        let inside = here + (0.5 - here) * f64::EPSILON.sqrt();
+        let proved = net.as_ref().and_then(|net| {
+            [here, inside]
+                .into_iter()
+                .find_map(|t| proved_profile_fold(net, circles_along_u, d, parameters(t)))
+        });
+        if let Some((at, offset)) = proved {
+            folds.push(ProfileFold {
+                radius: r,
+                at,
+                offset,
+            });
+        }
+    }
+    folds.sort_by(|a, b| a.radius.total_cmp(&b.radius));
+    Ok(folds)
+}
+
+/// The point of the surface of revolution `net` at `(u, v)` and its offset by `d`, where the
+/// offset is proved to fold along the profile and to stay on its side of the axis: the partials
+/// enclosed there, `|N|^2` proved positive, `|S_p|^2 |N| - d S_pp . N` (`1 - d k` along the
+/// profile p) proved negative and the same along the circle proved positive. A normal curvature
+/// is at most the larger principal one, so the first alone proves the fold. `None` where that is
+/// not proved.
+fn proved_profile_fold(
+    net: &Nurbs,
+    circles_along_u: bool,
+    d: f64,
+    [u, v]: [f64; 2],
+) -> Option<([f64; 3], [f64; 3])> {
+    let p = nurbs_partials_over_box(net, u, u, v, v, 2, 0).ok()?;
+    let (su, sv) = (p.at(1, 0), p.at(0, 1));
+    let n = ivl_cross(su, sv);
+    let x2 = ivl_dot(n, n);
+    if !x2.is_positive() {
+        return None;
+    }
+    let x = x2.sqrt();
+    // the sign of `1 - d k` along a tangent `a` whose second partial is `b`
+    let factor = |a: V3<Ivl>, b: V3<Ivl>| ivl_dot(a, a) * x - Ivl::from(d) * ivl_dot(b, n);
+    let (along_u, along_v) = (factor(su, p.at(2, 0)), factor(sv, p.at(0, 2)));
+    let (profile, circle) = if circles_along_u {
+        (along_v, along_u)
+    } else {
+        (along_u, along_v)
+    };
+    if !(profile.hi < 0.0 && circle.is_positive()) {
+        return None;
+    }
+    let s = p.at(0, 0);
+    let at = Vec3::new(s.x.mid(), s.y.mid(), s.z.mid());
+    let offset = at + Vec3::new(n.x.mid(), n.y.mid(), n.z.mid()) * (d / x.mid());
+    let finite = |q: Vec3| {
+        let q = [q.x, q.y, q.z];
+        q.iter().all(|c| c.is_finite()).then_some(q)
+    };
+    Some((finite(at)?, finite(offset)?))
+}
+
 /// The normal numerator `S_u x S_v` of `s` at `(u, v)` on the spans `sides` picks, where it is
 /// proved not to vanish, or `None` where that fails (#28776): the partials enclosed from the
 /// net about `about` (a point near the surface there, so the rounding follows the net's size
@@ -6393,6 +6547,19 @@ impl Derivatives {
         };
         wall_of(self.at(s, t).principal_curvatures(), side)
     }
+
+    /// The radius of the normal curvature along v (`along_v`) or along u on the side `side` at the
+    /// piece's point `at` of its unit square; infinite where it bends away or the normal vanishes.
+    fn radius_along(&self, along_v: bool, side: f64, [a, b]: [f64; 2]) -> f64 {
+        let (s, t) = match self.sampled {
+            Some([s0, s1, t0, t1]) => (s0 + a * (s1 - s0), t0 + b * (t1 - t0)),
+            None => (a, b),
+        };
+        match self.at(s, t).curvature_along(along_v) {
+            Some(k) if k * side > 0.0 => 1.0 / (k * side),
+            _ => f64::INFINITY,
+        }
+    }
 }
 
 /// The principal curvatures at each point of an `N` by `N` grid, `None` where the normal vanishes.
@@ -6438,6 +6605,30 @@ impl Partials {
             scale * (h - disc) / (2.0 * a),
             scale * (h + disc) / (2.0 * a),
         ))
+    }
+
+    /// The normal curvature along v (`along_v`) or along u, signed along the NURB normal:
+    /// `w^2 (B . n) / |A|^2` with `A` the homogeneous tangent that way and `B` its second.
+    /// `None` where the normal vanishes.
+    fn curvature_along(&self, along_v: bool) -> Option<f64> {
+        let [p, pu, pv, puu, _, pvv] = self.p;
+        let (w, au, av, bend) = match self.w {
+            None => (1.0, pu, pv, if along_v { pvv } else { puu }),
+            Some([w, wu, wv, wuu, _, wvv]) => (
+                w,
+                pu * w - p * wu,
+                pv * w - p * wv,
+                if along_v {
+                    pvv * w - p * wvv
+                } else {
+                    puu * w - p * wuu
+                },
+            ),
+        };
+        let ax = au.cross(av);
+        let x = ax.length();
+        let along = if along_v { av } else { au };
+        positive(x).then(|| w * w * bend.dot(ax) / (x * along.dot(along)))
     }
 }
 
