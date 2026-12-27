@@ -3168,10 +3168,12 @@ fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::Path
 /// an open one), and with several sketch curves each curve's side by its number (`in:2`, a piece
 /// inside the second; `out`, outside every closed one). `None` for every other face, and for a
 /// piece whose side the tool can't tell: it is told apart by the faces around it, as before.
-fn split_piece_roles(split: &kernel::Body, from: &[usize], picked: &[usize], tool: &kernel::SplitTool) -> Vec<Option<String>> {
+/// With them the faces that were not picked and the pieces the tool parts from them all the same
+/// ([`parted_along_edges`]).
+fn split_piece_roles(split: &kernel::Body, from: &[usize], picked: &[usize], tool: &kernel::SplitTool) -> (Vec<Option<String>>, Vec<[usize; 2]>) {
     let pieces: Vec<usize> = (0..from.len()).filter(|i| from.get(*i).is_some_and(|f| picked.contains(f))).collect();
     let mut roles = vec![None; from.len()];
-    let Ok(sides) = kernel::split_piece_sides(split, &pieces, tool) else { return roles };
+    let Ok(sides) = kernel::split_piece_sides(split, &pieces, tool) else { return (roles, Vec::new()) };
     let many = sides.fields.len() > 1;
     for (face, of) in pieces.iter().zip(&sides.sides) {
         let mut parts: Vec<String> = Vec::new();
@@ -3199,7 +3201,51 @@ fn split_piece_roles(split: &kernel::Body, from: &[usize], picked: &[usize], too
             *slot = Some(if parts.is_empty() { "out".to_string() } else { parts.join(".") });
         }
     }
-    roles
+    (roles, parted_along_edges(split, from, &pieces, &sides.along))
+}
+
+/// The faces of `split` that are no piece of a picked face, each with the pieces (`pieces`, `from`
+/// the face each came from) the tool parts from it by running along the edge they already met at
+/// (`along`, ascending): the pieces there, and those of the same face reached only through them.
+/// A piece that also meets the face at an edge the tool does not run along is not parted from it,
+/// nor is one reached through such a piece: only the cut the split made lies between.
+fn parted_along_edges(split: &kernel::Body, from: &[usize], pieces: &[usize], along: &[usize]) -> Vec<[usize; 2]> {
+    use std::collections::BTreeSet;
+    if along.is_empty() {
+        return Vec::new();
+    }
+    let topology = split.topology();
+    // The faces each edge joins, and whether the tool runs along it.
+    let mut met: Vec<(usize, usize, bool)> = Vec::new();
+    for e in 0..topology.edge_count() {
+        if let &[a, b] = topology.edge_faces(e).as_slice() {
+            let on = along.binary_search(&e).is_ok();
+            met.push((a, b, on));
+            met.push((b, a, on));
+        }
+    }
+    let beside = |face: usize, on: bool| met.iter().filter(move |(a, _, along)| *a == face && *along == on).map(|(_, b, _)| *b);
+    let others: BTreeSet<usize> = met.iter().filter(|(a, _, on)| *on && !pieces.contains(a)).map(|(a, _, _)| *a).collect();
+    let mut parted = Vec::new();
+    for other in others {
+        let sources: BTreeSet<usize> = beside(other, true).filter_map(|piece| from.get(piece).copied()).collect();
+        for source in sources {
+            let group: BTreeSet<usize> = pieces.iter().copied().filter(|p| from.get(*p) == Some(&source)).collect();
+            let mut joined: BTreeSet<usize> = beside(other, false).filter(|p| group.contains(p)).collect();
+            let cut_off: BTreeSet<usize> = beside(other, true).filter(|p| group.contains(p) && !joined.contains(p)).collect();
+            let mut queue: Vec<usize> = joined.iter().copied().collect();
+            while let Some(piece) = queue.pop() {
+                let next = met.iter().filter(|(a, _, _)| *a == piece).map(|(_, b, _)| *b);
+                for p in next.filter(|p| group.contains(p) && !cut_off.contains(p)) {
+                    if joined.insert(p) {
+                        queue.push(p);
+                    }
+                }
+            }
+            parted.extend(group.difference(&joined).map(|piece| [other, *piece]));
+        }
+    }
+    parted
 }
 
 /// The key [`ModelState::stamp`] gives body `name` that a feature evaluated with cache key `key`
@@ -21515,8 +21561,8 @@ fn blend_raw(
             let d2 = val(vals, distance2, Kind::Length)?;
             (kernel::fillet_two_distances(&mb.body, edges, [r, d2], *flip)?, input)
         }
-        // A curvature-continuous fillet's corners are G2 patches, whatever `corner` says: SMLib's
-        // own corner patch is only tangent to its rounds.
+        // A curvature-continuous fillet's corners are G2, whatever `corner` says: the kernel's
+        // G2 corners refuse a corner rather than leave one only tangent to its rounds.
         FeatureKind::Fillet { style: crate::FilletStyle::Curvature, setbacks, .. } => {
             let mut corners = Vec::with_capacity(setbacks.len());
             for c in setbacks {
@@ -35288,6 +35334,9 @@ fn replay_planned(
                 apply_traced_with(doc, st, &named, copies, op, &targets, &[], &name_slots, &output_seeds, cut_slots)?;
             }
         }
+        if matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) {
+            more::round_rib_roots(vals, st, src, inputs.named_from)?;
+        }
         if let Some((shown, before, count, copies)) = miss_check {
             // A copy whose tool left a wall in a target took material: the cut says so itself
             // (#18396: asking the kernel about every copy was half of a design's rebuild). The
@@ -35419,7 +35468,13 @@ fn replay_planned(
     // starting on the boss) names, though the later source means the original's (#11792).
     // A hole placed from edges names those edges too (#16799): the second hole's edge names
     // mean the original's edges, which the first hole's copy has already cut into.
-    let named_from = plan.iter().any(|(src, _, _)| src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())).then(|| st.clone());
+    // A rib's root fillet also needs to tell the original wall's faces from the supporting part.
+    let named_from = plan
+        .iter()
+        .any(|(src, _, _)| {
+            matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) || src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())
+        })
+        .then(|| st.clone());
     // The copies of one hole source are cut before the next source's are placed, and the bodies cut
     // so far have no face names until this feature ends: a bore is known by the model before it.
     let uncopied = (plan.len() > 1 && plan.iter().any(|(src, _, _)| matches!(src.kind, FeatureKind::Hole { .. }))).then(|| st.clone());
@@ -40767,8 +40822,8 @@ fn eval_feature_kind(
                         at.join(", ")
                     ));
                 }
-                let pieces = split_piece_roles(&nb, &from, &picked, &split_tool);
-                let nb = Traced::step(nb, &[&mb.traced()]).with_pieces(pieces);
+                let (pieces, parted) = split_piece_roles(&nb, &from, &picked, &split_tool);
+                let nb = Traced::step(nb, &[&mb.traced()]).with_pieces(pieces).with_parted(parted);
                 results.push((i, mb.remade(nb)));
             }
             for (i, body) in results {

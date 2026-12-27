@@ -1155,7 +1155,7 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     let dates = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().revisions.rows().iter().map(|r| r.date.clone()).collect::<Vec<_>>();
     h.step(&json!({"click": on_revision_grid("dialog:table:drawing_revision_rows:add")})).unwrap();
     h.frames(3);
-    assert_eq!(dates(&h), ["".to_string(), crate::revision_dialog::today_text()], "Add row dates the new row today");
+    assert_eq!(dates(&h), ["".to_string(), crate::revision_dialog::today_text(&h.app)], "Add row dates the new row today");
 
     let key = revision_rows(&h).1[0].clone();
     let undo = h.app.session.undo.len();
@@ -1163,26 +1163,67 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     h.frames(3);
     h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:day:15")}})).unwrap();
     h.frames(3);
-    let today = crate::revision_dialog::Date::today();
-    let locale = solidcraft_ui_text::system_locale();
-    let picked = crate::revision_dialog::date_for(locale.as_deref(), crate::revision_dialog::Date { day: 15, ..today });
+    let today = crate::revision_dialog::today();
+    let picked = format!("{:04}-{:02}-15", today.year, today.month);
     assert_eq!(dates(&h)[0], picked, "the day picked");
     assert_eq!(h.app.session.undo.len(), undo + 1);
 
     h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
     h.frames(3);
-    h.run(&json!([{"click": {"handle": format!("calendar:revision_date:{key}:text")}}, {"key": "A", "cmd": true}, {"text": "01/02/2027"}, {"key": "Enter"}])).unwrap();
+    h.run(&json!([{"click": {"handle": format!("calendar:revision_date:{key}:text")}}, {"key": "A", "cmd": true}, {"text": "2027-02-01"}, {"key": "Enter"}])).unwrap();
     h.frames(3);
-    assert_eq!(dates(&h)[0], "01/02/2027", "the date typed");
+    assert_eq!(dates(&h)[0], "2027-02-01", "the date typed");
     assert_eq!(h.app.session.undo.len(), undo + 2);
 
+    // 01/02/2027 could be two days in this drawing (#22084): kept as typed, and a notice says which form is one.
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
+    h.frames(3);
+    h.run(&json!([{"click": {"handle": format!("calendar:revision_date:{key}:text")}}, {"key": "A", "cmd": true}, {"text": "01/02/2027"}, {"key": "Enter"}])).unwrap();
+    h.frames(3);
+    assert_eq!((dates(&h)[0].as_str(), h.app.session.undo.len()), ("01/02/2027", undo + 3));
+    let status = h.app.status.clone().map(|(text, _, error)| (text, error));
+    assert!(status.is_some_and(|(text, error)| !error && text.contains("01/02/2027") && text.contains("YYYY-MM-DD")));
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!((dates(&h)[0].as_str(), h.app.session.undo.len()), ("2027-02-01", undo + 2), "back in February 2027");
     h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
     h.frames(3);
     h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:today")}})).unwrap();
     h.frames(3);
-    assert_eq!(dates(&h)[0], crate::revision_dialog::today_text(), "Today picks today from another month");
+    assert_eq!(dates(&h)[0], crate::revision_dialog::today_text(&h.app), "Today picks today from another month");
     assert_eq!(h.app.session.undo.len(), undo + 3);
     assert!(crate::scenario::handle_at(&format!("calendar:revision_date:{key}:today")).is_none(), "and closes the calendar");
+}
+
+/// The revision table's window shows and takes a row's date in the drawing's date format (#22084), as
+/// the sheet prints it: a day picked from the calendar, or typed above it, is saved as a day.
+#[test]
+fn a_revision_rows_date_is_shown_and_picked_in_the_drawings_format() {
+    let (mut h, table) = sheet_with_revision_table(1);
+    h.app.run("drawing.set", json!({"dates": "day_month_year_slash"})).unwrap();
+    crate::drawing_workspace::edit_object(&mut h.app, "revision_table", table);
+    h.frames(4);
+    let key = revision_rows(&h).1[0].clone();
+    h.app.run("drawing.revision.edit", json!({"row": key, "set": {"date": "2027-02-03"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("03/02/2027").is_some(), "the saved day in the drawing's format");
+    let date = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().revisions.rows()[0].date.clone();
+
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at(&format!("calendar:revision_date:{key}:day:28")).is_some(), "open on February 2027");
+    assert!(crate::scenario::handle_at(&format!("calendar:revision_date:{key}:day:29")).is_none(), "open on February 2027");
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:day:15")}})).unwrap();
+    h.frames(3);
+    assert_eq!(date(&h), "2027-02-15", "the day picked");
+    assert!(h.widget("15/02/2027").is_some());
+
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
+    h.frames(3);
+    h.run(&json!([{"click": {"handle": format!("calendar:revision_date:{key}:text")}}, {"key": "A", "cmd": true}, {"text": "01/04/2027"}, {"key": "Enter"}])).unwrap();
+    h.frames(3);
+    assert_eq!(date(&h), "2027-04-01", "the date typed, day first");
 }
 
 /// A double-click on a parts list on the sheet opens its tool card, as on main: the table window is
@@ -1235,12 +1276,12 @@ fn a_revision_rows_date_still_takes_a_paste_or_typing() {
     h.frames(3);
     h.app.synthetic.push(egui::Event::Paste("03/03/2027".into()));
     h.frames(3);
-    assert_eq!(dates(&h)[0], "03/03/2027", "a paste writes the date");
+    assert_eq!(dates(&h)[0], "2027-03-03", "a paste writes the date, saved as a day");
     crate::ui_kit::Grid::select(&h.ctx, state, &keys[1], 1, 5);
     h.frames(3);
     h.run(&json!([{"key": "F2"}, {"key": "A", "cmd": true}, {"text": "04/04/2027"}, {"key": "Enter"}])).unwrap();
     h.frames(3);
-    assert_eq!(dates(&h)[1], "04/04/2027", "F2 then typing writes the date");
+    assert_eq!(dates(&h)[1], "2027-04-04", "F2 then typing writes the date, saved as a day");
 }
 
 /// A block pasted over two rows' Description and Designer is one undo step, and one Undo takes
@@ -1392,7 +1433,7 @@ fn the_browsers_revision_table_row_and_the_sheet_menu_open_its_page() {
     h.frames(3);
     assert!(revision_rows(&h).0[0].2, "Shown off hides the row");
     let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
-    assert!(drawing.revisions.table_rows(None).is_empty(), "the table on paper leaves it out");
+    assert!(drawing.revisions.table_rows(None, Default::default()).is_empty(), "the table on paper leaves it out");
     // The mouse too: a click on the box itself, which the kit checkbox draws at the cell's left edge, its
     // square centred half its side in (`ui_kit::checks`), shows the row again.
     let cell = crate::scenario::rect_of(&format!("grid:drawing_revision_rows:{key}:shown")).expect("the Shown cell");
@@ -1533,7 +1574,10 @@ fn the_revision_window_gives_description_the_room_left() {
     let heading = |h: &Harness, field: Field| {
         let drawing = h.app.session.drawing("drawing.inspect").unwrap();
         let columns = &drawing.tables.by_id(table).unwrap().table.columns;
-        columns.iter().find(|c| c.name == field.key()).map_or(field.key().to_owned(), |c| c.heading.clone())
+        columns
+            .iter()
+            .find(|c| c.name == field.key())
+            .map_or(field.key().to_owned(), |c| solidcraft_engine::paper_words::resolve(&drawing.language, &c.heading).into_owned())
     };
     crate::drawing_workspace::edit_object(&mut h.app, "revision_table", table);
     h.frames(6);
@@ -1824,7 +1868,10 @@ fn double_click_edits_a_title_block_cells_text_in_place() {
         let (x, y) = ((rect.min.x + rect.max.x) / 2.0, (rect.min.y + rect.max.y) / 2.0);
         [paper.left() + paper.width() * x as f32 / 420.0, paper.bottom() - paper.height() * y as f32 / 297.0]
     };
-    let typed = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().sheets[0].title_block_overrides.get("title").cloned();
+    let typed = |h: &Harness| {
+        let overrides = &h.app.session.drawing("drawing.inspect").unwrap().sheets[0].title_block_overrides;
+        overrides.get("title").and_then(|text| text.typed_text()).map(str::to_owned)
+    };
     let type_over = |h: &mut Harness, text: &str| {
         h.step(&json!({"click": centre(h, true), "double": true})).unwrap();
         h.frames(4);
@@ -1859,6 +1906,8 @@ fn double_click_edits_a_title_block_cells_text_in_place() {
 #[test]
 fn double_click_edits_each_iso_7200_cell_in_place() {
     let (mut h, _) = plate_sheet();
+    h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "iso-7200"})).unwrap();
+    settle(&mut h);
     for (name, text) in [
         ("scale", "NTS"),
         ("document_type", "Fabrication drawing"),
@@ -1885,8 +1934,8 @@ fn double_click_edits_each_iso_7200_cell_in_place() {
         h.step(&json!({"key": "Enter"})).unwrap();
         h.frames(4);
         assert!(!crate::dim_view::editing());
-        let typed = h.app.session.drawing("drawing.inspect").unwrap().sheets[0].title_block_overrides.get(name).cloned();
-        assert_eq!(typed.as_deref(), Some(text), "{name}");
+        let overrides = &h.app.session.drawing("drawing.inspect").unwrap().sheets[0].title_block_overrides;
+        assert_eq!(overrides.get(name).and_then(|typed| typed.typed_text()), Some(text), "{name}");
     }
 }
 
@@ -4895,9 +4944,18 @@ fn the_frame_tool_offers_runout_on_a_diameter_dimension() {
     assert_eq!(frames, [(Controls::Dimension(dimension), Characteristic::CircularRunout)]);
 }
 
+/// Adds a fillet symbol to the plate's front view, its arrow on the front top edge.
+fn add_weld_symbol(h: &mut Harness, view: &str, at: [f64; 2]) -> u64 {
+    let side = json!({"kind": "fillet", "size": {"kind": "leg", "mm": 5}, "length_mm": null, "intermittent": null, "contour": null});
+    let weld = json!({"arrow_side": side, "other_side": null, "all_round": false, "field": false, "tail": null});
+    let params = json!({"view": view, "controls": {"edge": [50, 0, 20]}, "at": at, "weld": weld});
+    let added = h.app.run("drawing.manual_weld.add", params).unwrap();
+    solidcraft_engine::doc::ids::decode(added["weld"].as_str().unwrap()).unwrap()
+}
+
 /// Everything placed on a sheet drags by itself as a note does, by the drag a sketch dimension's
-/// text drags by: a GD&T feature control frame and datum feature (their leaders still end on the
-/// edge they control), a revision table (its anchor kept), a revision tag and a view's label. Each
+/// text drags by: a GD&T feature control frame, a datum feature and a weld symbol (their leaders
+/// still end on the edge they control), a revision table (its anchor kept), a revision tag and a view's label. Each
 /// lights up under the pointer, follows it in one undo step, and the undo puts it back.
 #[test]
 fn every_placed_annotation_drags_like_a_note() {
@@ -4908,6 +4966,7 @@ fn every_placed_annotation_drags_like_a_note() {
     let datum = decode(&datum, "datum");
     let frame = json!({"view": front, "controls": {"edge": [50, 0, 20]}, "at": [40, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
     let frame = decode(&h.app.run("drawing.gdt.frame.add", frame).unwrap(), "frame");
+    let weld = add_weld_symbol(&mut h, &front, [-60.0, 40.0]);
     let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
     let table = decode(&h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap(), "table");
     let row = h.app.run("drawing.revision.add", json!({"set": {}})).unwrap()["row"].clone();
@@ -4920,6 +4979,7 @@ fn every_placed_annotation_drags_like_a_note() {
     type Place2 = fn(&Drawing, u64) -> [f64; 2];
     let datum_at: Place2 = |d, id| d.datum_feature(id).unwrap().at;
     let frame_at: Place2 = |d, id| d.feature_frame(id).unwrap().at;
+    let weld_at: Place2 = |d, id| d.weld_annotation(id).unwrap().at;
     let tag_at: Place2 = |d, id| d.revisions.tags().iter().find(|tag| tag.id == id).unwrap().at;
     let table_at: Place2 = |d, id| match d.tables.by_id(id).unwrap().place {
         Place::Anchor { offset_mm, .. } => offset_mm,
@@ -4930,6 +4990,7 @@ fn every_placed_annotation_drags_like_a_note() {
     for (object, kind, at) in [
         (frame, ObjectKind::FeatureFrame, frame_at),
         (datum, ObjectKind::DatumFeature, datum_at),
+        (weld, ObjectKind::WeldAnnotation, weld_at),
         (table, ObjectKind::RevisionTable, table_at),
         (tag, ObjectKind::RevisionTag, tag_at),
     ] {
@@ -5586,12 +5647,13 @@ fn esc_during_a_dimension_drag_puts_its_ink_back_without_tessellating() {
 /// before (#30731). Moving a view also moves the views lined up with it and what sits on it, and a
 /// view lined up with its parent keeps to its free axis. On the last frame of the drag, each thing
 /// the preview shows goes as far as the release then moves it: the front view with a note (the right
-/// view follows it up and down, the front view's dimension goes with it), and the right view with a
-/// note (along its free axis only, the front view and its dimension staying).
+/// view follows it up and down, the front view's dimension and weld symbol go with it), and the right view with a
+/// note (along its free axis only, the front view and what sits on it staying).
 #[test]
 fn a_drag_of_a_view_and_a_note_shows_each_thing_where_the_move_puts_it() {
     use solidcraft_engine::doc::drawing::Drawing;
     let (mut h, front) = plate_sheet();
+    let weld = add_weld_symbol(&mut h, &front, [-60.0, 40.0]);
     let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
     let decode = |v: &Value| solidcraft_engine::doc::ids::decode(v["note"].as_str().unwrap()).unwrap();
     let note = decode(&h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap());
@@ -5623,7 +5685,9 @@ fn a_drag_of_a_view_and_a_note_shows_each_thing_where_the_move_puts_it() {
         for v in [front, right] {
             assert!(near(shift(v), went(v)), "{what}: view {v} shown going {:?}, moved {:?}", shift(v), went(v));
         }
-        assert!(near(shift(dimension), went(front)), "{what}: the front view's dimension goes with it: {:?}", shift(dimension));
+        for on_front in [dimension, weld] {
+            assert!(near(shift(on_front), went(front)), "{what}: {on_front} goes with the front view: {:?}", shift(on_front));
+        }
         let note_went = Vec2::from(after.notes.by_id(note).unwrap().at) - Vec2::from(before.notes.by_id(note).unwrap().at);
         assert!(near(shift(note), Some(note_went)), "{what}: the note shown going {:?}, moved {note_went:?}", shift(note));
         h.app.run("edit.undo", json!({})).unwrap();
