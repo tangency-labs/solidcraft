@@ -47,8 +47,8 @@
     "diagnostic.save_cache_reason.not_evaluated": "لم يتم تقييم النموذج بعد",
     "diagnostic.save_cache_reason.not_up_to_date": "النموذج ليس محدثًا وفقًا للتصميم",
     "diagnostic.save_cache_reason.sketch_being_edited": "جارٍ تحرير رسم",
-    "diagnostic.save_limit_on_disk": "تم الحفظ، لكن حجم التصميم {size} ميغابايت، وهو يتجاوز حد «أكبر ملف يمكن فتحه» البالغ {limit} ميغابايت:{guidance}",
-    "diagnostic.save_limit_raise_desktop": "ارفع الحد في «تفضيلات > عام > أكبر ملف يمكن فتحه»، أو شغّل SolidCraft باستخدام --max-file-size (مثلًا --max-file-size 2GB).",
+    "diagnostic.save_limit_on_disk": "تم الحفظ، لكن حجم التصميم {size} ميغابايت، وهو يتجاوز حد ملف التصميم البالغ {limit} ميغابايت.{guidance}",
+    "diagnostic.save_limit_raise_desktop": "ارفع الحد في «تفضيلات > عام > حدود حجم الملفات»، أو شغّل SolidCraft باستخدام --max-file-size (مثلًا --max-file-size 2GB).",
     "diagnostic.save_limit_unpacked": "تم حفظ التصميم. إعادة فتحه تتطلب حدًا أعلى لحجم الملف بالنسبة لمحتوياته غير المضغوطة.{guidance}",
     "diagnostic.save_limit_web_desktop": "لا يمكن لتطبيق الويب فتح ملفات أكبر، لكن تطبيق سطح المكتب يمكنه رفع الحد.",
     "diagnostic.save_limit_web_tab": "لا يمكن لتطبيق الويب فتح ملفات أكبر: لا يمكن لعلامة المتصفح استيعابها"
