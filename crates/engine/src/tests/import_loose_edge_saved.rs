@@ -72,8 +72,8 @@ fn reopen_and_recompute_twice(certify: bool) {
 /// combines it with a square post `Lid`, `Side` wide, from z = 5 to 25 at its middle. At 30 mm the post
 /// swallows that top and 0.70.0 joined the two. At 5 mm it refused them, and that is what it saved:
 /// the box (400 x 10.0055) and the post (500) apart. The box follows its STEP file, so the design
-/// opens with it as rebuilt, the post joined to it, and the note says that and that the post is kept as
-/// saved. Undo shows the rebuilt design alone: one part of 4000 + 25 x 15 = 4375 mm^3, less than 400 x 0.0055 = 2.2 more.
+/// opens with it as rebuilt, the post joined to it and used up, and the notes say so (#41275): one part of
+/// 4000 + 25 x 15 = 4375 mm^3, less than 400 x 0.0055 = 2.2 more. No saved body is put beside it, so there is nothing to undo.
 #[test]
 fn a_join_to_an_import_0_70_0_refused_for_its_loose_edges_builds_when_opened() {
     let path =
@@ -91,9 +91,13 @@ fn a_join_to_an_import_0_70_0_refused_for_its_loose_edges_builds_when_opened() {
     holds(&mut s, 2, 4502.2, 1e-6, "shown as saved");
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently") && said.contains("it is shown as rebuilt, not kept as saved"), "{said}");
-    run(&mut s, "edit.undo", json!({}));
+    assert!(
+        said.contains("Combine1 failed when this design was saved and builds in this version") && said.contains("not kept as saved: Lid"),
+        "{said}"
+    );
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, 1, 4375.0, 2.3, "rebuilt");
+    assert!(s.undo.is_empty());
 }
 
 /// #38418: `loose-cylinder.step` is a cylinder of radius 5 and height 10 whose wall (radius 5.02) and

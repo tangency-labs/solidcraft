@@ -17,6 +17,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
+    assert_keys(input_schema_for::<super::amalgam::AmalgamTagParams>(), &["add", "name", "new", "participants", "remove", "seat"]);
     assert_keys(
         input_schema_for::<MoveParams>(),
         &[
@@ -721,6 +722,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "curves",
         "exact_regions",
         "name",
+        "omit_construction",
         "participants",
         "path",
         "path_body",

@@ -47,8 +47,8 @@ use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::BrepQuery;
 use crate::query::face::p2::{
-    curve_on_classify, curve_on_classify_mut, point_classify, CurveOnClassifyBrep,
-    CurveOnClassifyObjects, FaceBrep, PointClassifyOptions,
+    curve_on_classify, curve_on_classify_mut, point_classify, point_classify_by_index,
+    CurveOnClassifyBrep, CurveOnClassifyObjects, FaceBrep, FaceClassifyIndex, PointClassifyOptions,
 };
 use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
@@ -916,6 +916,22 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         uv: Point2,
         source_tolerance: f64,
     ) -> crate::Result<PointClassType> {
+        self.face_point_classify_uv_by(k, face, uv, source_tolerance, None)
+    }
+    fn face_classify_index(&self, k: &Kernel, face: H) -> Option<FaceClassifyIndex> {
+        if face.kind != K_FACE {
+            return None;
+        }
+        FaceClassifyIndex::new(k, self.brep_r(face).ok()?, fid(face), false)
+    }
+    fn face_point_classify_uv_by(
+        &mut self,
+        k: &Kernel,
+        face: H,
+        uv: Point2,
+        source_tolerance: f64,
+        index: Option<&FaceClassifyIndex>,
+    ) -> crate::Result<PointClassType> {
         if face.kind != K_FACE {
             return Err(invalid("not a face handle"));
         }
@@ -923,9 +939,9 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         b.face(fid(face))
             .map_err(|_| invalid("unknown face handle"))?;
         let mut output = PointClassification::new(source_tolerance);
-        let result = point_classify(
+        let result = point_classify_by_index(
             k,
-            b,
+            b.into(),
             fid(face),
             uv,
             &mut output,
@@ -935,6 +951,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
                 use_uv_classification: true,
                 ..PointClassifyOptions::default()
             },
+            index,
         );
         if let Err(error) = result {
             if error.is_unported_or_cancelled() {
@@ -1721,6 +1738,22 @@ impl IntersectorBrep<H> for ArenaPair<'_> {
             .into_iter()
             .map(|e| hd(face.b, K_EDGE, e.index()))
             .collect())
+    }
+    fn face_edges_kept(&self, k: &Kernel, face: H) -> crate::Result<Vec<H>> {
+        let kept = match self.brep(face) {
+            Some(b) if face.kind == K_FACE => {
+                crate::query::face::outline_memo::outline(k, b, fid(face))
+            }
+            _ => None,
+        };
+        match kept {
+            Some(outline) => Ok(outline
+                .edges()
+                .iter()
+                .map(|e| hd(face.b, K_EDGE, e.index()))
+                .collect()),
+            None => self.face_edges(face),
+        }
     }
     fn edge_primary_edgeuse_orientation(&self, edge: H) -> crate::Result<Option<OrientType>> {
         let b = self.brep_r(edge)?;

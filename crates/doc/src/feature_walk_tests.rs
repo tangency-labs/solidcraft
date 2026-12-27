@@ -190,8 +190,9 @@ fn a_face_picks_body_is_remapped_with_the_body() {
             body: body.map(|b| crate::BodyName(b.into())),
         })
     };
-    let mut kind =
-        FeatureKind::ConstructionPlane { plane: crate::PlaneRef::Midplane { a: face(Some("Body1 (1)")), b: face(None), old_frame: false } };
+    let mut kind = FeatureKind::ConstructionPlane {
+        plane: crate::PlaneRef::Midplane { a: face(Some("Body1 (1)")), b: face(None), old_frame: false, other_bisector: false },
+    };
     kind.remap_bodies(&BTreeMap::from([("Body1 (1)".into(), "Body1 (2)".into()), ("Other".into(), "Other (1)".into())]));
     let FeatureKind::ConstructionPlane { plane: crate::PlaneRef::Midplane { a, b, .. } } = &kind else { panic!("a midplane") };
     assert!(matches!(&**a, GeoRef::Face { body: Some(on), .. } if *on == "Body1 (2)"), "{a:?}");
@@ -473,4 +474,12 @@ fn a_tag_origin_seat_reports_and_follows_its_input_sketch() {
     assert_eq!(copied.input_sketches(), vec![41], "the sketch identity is remapped once");
     let tag = doc.add_feature(kind, Some("Tool tag")).unwrap();
     assert_eq!(doc.delete_feature(sketch).unwrap(), vec![sketch, tag]);
+}
+
+#[test]
+fn an_amalgam_tag_supplies_no_bodies() {
+    // A tag only labels bodies that are there already.
+    let (_, value) = fixtures().into_iter().find(|(name, _)| *name == "amalgam_tag").unwrap();
+    let kind: FeatureKind = serde_json::from_value(value).unwrap();
+    assert!(!kind.can_supply_bodies());
 }
