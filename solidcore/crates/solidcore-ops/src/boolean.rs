@@ -49,6 +49,7 @@ use solidcore::topology::face::p4::at_faces_between_voids;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
+use solidcore_convert::brep::{to_record, Unsupported};
 
 use crate::body::{
     finish_under, finish_under_or_keep, level2, make_box, Body, Contract, Expect, Outward, Proof,
@@ -77,8 +78,11 @@ pub enum BooleanOp {
 
 /// `run` on `operands`; where it is refused, by the kernel or by the result's own tests, and two
 /// of the operands share a round wall within a hair ([`sm::leaning_walls_copies`], #36787), once
-/// more on copies of them with such walls kept apart, and that answer stands. The boolean takes
-/// the two walls as one, and their rims can stand farther apart than the result may carry.
+/// more on copies of them with such walls kept apart. The boolean takes the two walls as one, and
+/// their rims can stand farther apart than the result may carry. Only a body that can be handed on
+/// ([`handed_on`]) or a proved empty answer stands: anything else is the first refusal, which says
+/// what is wrong with the operands as they were given. The same second try follows a first
+/// answer that cannot be handed on, and then its own refusal stands.
 /// That is a later try ([`trying_again`]): it starts no second try of another kind, and is not
 /// made inside one, or the tries would multiply.
 fn past_leaning_walls(
@@ -94,14 +98,47 @@ fn past_leaning_walls(
         copies => copies.unwrap_or(None),
     };
     let first = run(k, operands);
-    let refused = match &first {
-        Ok(Done::Refused(_)) => true,
-        Ok(_) => false,
-        Err(e) => !sm::stopped(e),
+    let Some(copies) = copies else {
+        return first;
     };
-    match copies {
-        Some(copies) if refused => trying_again(|| k.with_leaning_walls_apart(|k| run(k, copies))),
-        _ => first,
+    let unusable = match &first {
+        Ok(Done::Empty) => return first,
+        Ok(Done::Body(r, _)) => {
+            if handed_on(k, r)? {
+                return first;
+            }
+            true
+        }
+        Err(e) if sm::stopped(e) => return first,
+        Ok(Done::Refused(_)) | Err(_) => false,
+    };
+    match trying_again(|| k.with_leaning_walls_apart(|k| run(k, copies))) {
+        Ok(Done::Empty) => Ok(Done::Empty),
+        Ok(Done::Body(r, outward)) if handed_on(k, &r)? => Ok(Done::Body(r, outward)),
+        Err(e) if sm::stopped(&e) => Err(e),
+        // (where the first try gave a body nothing can take, only this one says what is wrong)
+        again if unusable => again,
+        Ok(_) | Err(_) => first,
+    }
+}
+
+/// Whether `body` can leave the kernel: every shell of it has faces, and it has a record. Two walls
+/// a hair apart can leave a shell with nothing in it, or a solid that touches itself in a way no
+/// record holds. Asked of a copy: making a record gives the body the trims it lacks.
+///
+/// # Errors
+/// A stop of the work.
+fn handed_on(k: &mut Kernel, body: &Brep) -> KernelResult<bool> {
+    for shell in solidcore::topology::brep::p1::shells(k, body, None)? {
+        if body.shell(shell)?.get_faceuses()?.is_empty() {
+            return Ok(false);
+        }
+    }
+    let mut copy = brep_copy(k, body)?;
+    match to_record(k, &mut copy) {
+        Ok(_) => Ok(true),
+        Err(Unsupported::Kernel(e)) if sm::stopped(&e) => Err(e),
+        Err(_) => Ok(false),
     }
 }
 

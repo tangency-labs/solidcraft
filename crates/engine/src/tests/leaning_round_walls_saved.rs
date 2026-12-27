@@ -36,3 +36,32 @@ fn a_boss_0_70_0_raised_from_a_leaning_hole_opens_as_saved_and_rebuilds_without_
     near(plate(&mut s), 9, "the rebuild");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// A plug 1.1e-5 thinner than the blind hole it stands in, or 1.3e-5 thinner and leaning, joined to
+/// the block. Taken as one, the two walls give a body the check refuses, and kept apart one that
+/// touches itself in a way no record holds. The refusal names what is wrong with the two walls, not
+/// how handing the second body on failed, and the block stays as it was.
+#[test]
+fn a_plug_a_hair_thinner_than_its_hole_is_refused_for_its_walls() {
+    let turn = 1.873_384_168_375_521_f64;
+    for (radius, thinner, lean, height) in
+        [(2.0, 1.098_452_842_569_832_5e-5, 0.0, 9.0), (5.0, 1.288_096_386_366_556e-5, 1.229_795_554_821_103e-7, 14.0)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-15, -15, 0], "length": 30, "width": 30, "height": 9, "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [4.0 * lean * turn.cos(), 4.0 * lean * turn.sin(), 4], "axis": [lean * turn.cos(), lean * turn.sin(), 1], "radius": radius, "height": 20, "operation": "cut", "targets": ["A"]}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": radius - thinner, "height": height, "operation": "new", "body_name": "T"}),
+        );
+        let before = volume(&mut s);
+        let refused = s.execute("solid.combine", &json!({"target": "A", "tools": ["T"], "operation": "join"})).unwrap_err().to_string();
+        assert!(refused.contains("Coincident Edges") && !refused.contains("export"), "{radius}: {refused}");
+        assert!((volume(&mut s) - before).abs() < 1e-9, "{radius}: the parts are as they were");
+    }
+}
