@@ -905,7 +905,7 @@ mod one_pass_lineage {
     use std::sync::Arc;
 
     use cad_values::Vec3;
-    use solidcraft_kernel::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
+    use solidcraft_kernel::history::{BodyHistory, Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
     use solidcraft_kernel::{self as kernel, Body, BoolOp};
 
     use crate::lineage::{COMPOSED, Lineage, Operand};
