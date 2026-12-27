@@ -46,7 +46,7 @@ fn rounded_ellipse_plate(thick: f64, r: f64) -> f64 {
 /// ruled between two fits of the ellipse with joints at slightly different places, which the ruling
 /// moved onto each other, so the wall was creased along them and the round's definition covered a
 /// strip at each crease twice: the 1 mm round measured 742.8152 mm3, not 742.8109 (5.8e-6 of it),
-/// and the 0.5 mm one was 4.6e-7 off.
+/// and the 0.5 mm one was 4.6e-7 off. The straight wall of #38786 mended it.
 #[test]
 fn a_round_along_an_ellipse_cut_plate_takes_off_what_it_should() {
     for r in [0.5, 1.0] {
@@ -83,4 +83,43 @@ fn a_round_along_an_ellipse_cut_plate_saved_by_0_71_0_rebuilds_with_the_right_vo
     assert!(said.is_empty() && !s.is_dirty(), "the same body within its tolerance: {said:?}");
     let rebuilt = volume(&mut s);
     assert!(rel(rebuilt, right) < 2e-7, "{rebuilt} against {right}");
+}
+
+/// #39533: a thickened plate whose corner arcs run through points given to four decimals takes a
+/// round of 0.3769 along its whole rim. Two of its arcs turn a little over 90 degrees and so are two
+/// spans: a mending of #39533 that moved every spline rim straight across, arcs too, lost the round at
+/// the end of one of them. The straight wall of #38786 leaves arcs alone. On an outline of area `A` and
+/// length `L` that turns once and smoothly the round takes `(1 - pi / 4) r^2 L - 2 pi (5 / 6 - pi / 4) r^3`.
+#[test]
+fn a_round_along_a_plate_with_arcs_given_to_four_decimals_takes_off_what_it_should() {
+    // each arc's start, middle and end, counter-clockwise round the plate
+    let arcs: [[[f64; 2]; 3]; 4] = [
+        [[42.446, 0.0], [44.266, 0.7538], [45.0198, 2.5738]],
+        [[45.0198, 12.2317], [44.266, 14.0516], [42.446, 14.8055]],
+        [[0.0, 14.8055], [-1.82, 14.0516], [-2.5738, 12.2317]],
+        [[-2.5738, 2.5738], [-1.82, 0.7538], [0.0, 0.0]],
+    ];
+    let (thick, r) = (4.615, 0.3769);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+    let mut picks = Vec::new();
+    let mut from = arcs[3][2];
+    for [a, m, b] in arcs {
+        run(&mut s, "sketch.line", json!({"points": [from, a]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": a, "through": m, "end": b}));
+        picks.push([(from[0] + a[0]) / 2.0, (from[1] + a[1]) / 2.0, thick]);
+        picks.push([m[0], m[1], thick]);
+        from = b;
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "K", "body_name": "S"}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["S"], "thickness": thick, "body_name": "P"}));
+    // A * thick and L worked out from the arcs' circles
+    let (plate, length) = (3225.7046774, 120.3796005);
+    let made = volume(&mut s);
+    assert!(rel(made, plate) < 1e-8, "{made} against {plate}");
+    run(&mut s, "solid.fillet", json!({"edges": picks, "radius": r, "body": "P"}));
+    let rounded = volume(&mut s);
+    let want = plate - (1.0 - PI / 4.0) * r * r * length + 2.0 * PI * (5.0 / 6.0 - PI / 4.0) * r * r * r;
+    assert!(rel(rounded, want) < 1e-8, "{rounded} against {want}");
 }
