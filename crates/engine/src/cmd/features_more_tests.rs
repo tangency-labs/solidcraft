@@ -14289,9 +14289,9 @@ fn a_closed_loft_whose_walls_cross_is_made_again_or_refused_in_the_open_lofts_wo
         assert_eq!(s.doc.features.len(), features, "closed {closed}: nothing added");
     }
     let warned = |s: &Session| s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
-    run(&mut s, "surface.loft", json!({"sections": groove, "closed": true}));
-    assert!(warned(&s).contains("smooth to the tangent at every section"), "{}", warned(&s));
     run(&mut s, "solid.loft", json!({"sections": groove, "closed": true, "body_name": "Open"}));
+    assert!(warned(&s).contains("smooth to the tangent at every section"), "{}", warned(&s));
+    run(&mut s, "surface.loft", json!({"sections": groove, "closed": true}));
     assert!(warned(&s).contains("smooth to the tangent at every section"), "{}", warned(&s));
     for k in 0..4 {
         upright_outline(&mut s, &format!("E{k}"), 50.0, 90.0 * f64::from(k), &[[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]]);

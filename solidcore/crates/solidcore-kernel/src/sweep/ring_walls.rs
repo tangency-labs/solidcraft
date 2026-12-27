@@ -445,7 +445,11 @@ fn is_wrong(k: &Kernel, ring: &Ring, tolerance: f64, slack: f64) -> Result<bool>
                 if found.differ() > 1 {
                     let allowed = match own_windings {
                         Some(allowed) => allowed,
-                        None => *own_windings.insert(ring.own_windings(k)?),
+                        None => {
+                            let own = ring.own_windings(k)?;
+                            own_windings = Some(own);
+                            own
+                        }
                     };
                     if found.differ() > allowed {
                         return Ok(true);
@@ -639,6 +643,7 @@ mod tests {
         let (skin, _) = skinned_surface_closed(&sections, false).unwrap();
         assert_eq!(ring_walls(&k, &skin, 1e-6).unwrap(), RingWalls::NotWrong);
     }
+
     /// The limaçon `r = 1 + 2 cos t` about 50 from the axis at quarter `k`, `size` times as large:
     /// its inner loop is wound twice, `sides` corners round it all.
     fn limacon(k: usize, size: f64, sides: usize) -> BSplineCurve {
