@@ -550,6 +550,33 @@ fn a_loft_is_refused_when_an_edit_lifts_its_bent_loops_off_their_holes() {
     refused(&s, "done again");
 }
 
+/// A loop of a half circle of radius 10 and three lines, one corner 2 higher, and a circle of radius
+/// 1 in it that comes within 0.002 of the half circle, or stays 1 from it: a hole both times. The
+/// half circle bulges by up to 0.01 from chords drawn as coarsely as paths usually are, at the
+/// middle of one (2.5° past the top) by 0.0095, so the circle would stick out of those.
+#[test]
+fn a_hole_close_to_a_bent_loops_curved_side_refuses_the_loft() {
+    for clear in [0.002, 1.0] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create3d", json!({ "name": "S" }));
+        run(&mut s, "sketch.arc3d", json!({ "start": [10, 0, 0], "through": [0, 10, 0], "end": [-10, 0, 0] }));
+        let c = [[-10, 0, 0], [-10, -10, 2], [10, -10, 0], [10, 0, 0]];
+        for k in 0..3 {
+            run(&mut s, "sketch.line3d", json!({ "points": [c[k], c[k + 1]] }));
+        }
+        let (y, x) = 92.5_f64.to_radians().sin_cos();
+        let at = |out: f64, side: f64| [(9.0 - clear + out) * x - side * y, (9.0 - clear + out) * y + side * x, 0.0];
+        run(&mut s, "sketch.arc3d", json!({ "start": at(0.0, -1.0), "through": at(1.0, 0.0), "end": at(0.0, 1.0) }));
+        run(&mut s, "sketch.arc3d", json!({ "start": at(0.0, 1.0), "through": at(-1.0, 0.0), "end": at(0.0, -1.0) }));
+        run(&mut s, "sketch.finish", json!({}));
+        loops_sketch(&mut s, "Level", &[&square_at(30.0, 0.0)], &[]);
+        let bent = json!({ "sketch": "S", "curves": ["w1", "w2", "w3", "w4"] });
+        let made = s.execute("solid.loft", &json!({ "sections": [bent, { "sketch": "Level" }], "operation": "new" }));
+        let said = made.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(said.contains("closed curves inside it (`w5`, `w6`)"), "{clear}: {said}");
+    }
+}
+
 /// A sketch with a square of 3D lines that is not flat and, in its own plane, a circle inside the
 /// square and a rectangle beside it. A loft from the loop to that rectangle's profile is refused for
 /// the circle, which is no part of the profile; without the circle nothing is said of a hole.

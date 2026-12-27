@@ -138,6 +138,16 @@ pub(super) fn through_loops(doc: &Document, st: &ModelState, f: &Feature, sectio
     Ok(SectionRoles { sections: roles }.tool(body))
 }
 
+/// How far (mm) a curve may lie from the chords it is looked at by for loops inside another: well
+/// within [`kernel::PATH_JOIN`], by which one may be off the outline and still count as on it.
+const CHORD: f64 = 0.25 * kernel::PATH_JOIN;
+
+/// Points along `spans`, end to end, each chord between them within [`CHORD`] of its span.
+fn points_along(spans: &[kernel::PathSeg]) -> Vec<Vec3> {
+    let start = spans.first().map(kernel::PathSeg::start);
+    start.into_iter().chain(spans.iter().flat_map(|s| s.points_within(CHORD))).collect()
+}
+
 /// The curves of `ss` that close round something inside `outline`, the path of the loft section `sec`
 /// whose loop is not flat: a flat loop has them as its holes. However far over or under it they
 /// are: nothing saved says that a loop had holes, and an edit can move it off them as it bends it.
@@ -145,7 +155,7 @@ pub(super) fn through_loops(doc: &Document, st: &ModelState, f: &Feature, sectio
 /// from the same sketch.
 ///
 /// # Errors
-/// A profile the sketch no longer has; the work stopped.
+/// A profile the sketch no longer has; an outline that does not evaluate; the work stopped.
 fn holes_within(ss: &SolvedSketch, outline: &kernel::PointPath, sec: &LoftSection, sections: &[LoftSection]) -> Result<Vec<String>> {
     let mut used = std::collections::BTreeSet::new();
     for s in sections.iter().filter(|s| s.sketch == sec.sketch) {
@@ -164,9 +174,14 @@ fn holes_within(ss: &SolvedSketch, outline: &kernel::PointPath, sec: &LoftSectio
         let spans = ss.sketch.segs(k).iter().map(|s| kernel::PathSeg::of_sketch(&ss.plane, s)).collect();
         (c.id.as_str(), kernel::PointPiece::Spans(spans))
     });
-    let (ids, points): (Vec<&str>, Vec<Vec<Vec3>>) = drawn.chain(planar).map(|(id, piece)| (id, kernel::piece_points(&piece))).unzip();
+    let points = |piece: &kernel::PointPiece| match kernel::piece_spans(piece) {
+        Ok(Some(spans)) => points_along(&spans),
+        _ => kernel::piece_points(piece),
+    };
+    let (ids, points): (Vec<&str>, Vec<Vec<Vec3>>) = drawn.chain(planar).map(|(id, piece)| (id, points(&piece))).unzip();
     let cancelled = || kernel::stop_token().is_some_and(|t| t.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled();
-    let inside = cad_geom::space_section::loops_inside(&kernel::point_path_points(outline), &points, kernel::PATH_JOIN, &cancelled)
+    let outline = points_along(&kernel::path_segs(outline)?);
+    let inside = cad_geom::space_section::loops_inside(&outline, &points, kernel::PATH_JOIN, &cancelled)
         .map_err(|_| kernel::KernelError::Stopped("loft: cancelled".into()))?;
     Ok(inside.iter().filter_map(|k| ids.get(*k)).map(|id| format!("`{id}`")).collect())
 }

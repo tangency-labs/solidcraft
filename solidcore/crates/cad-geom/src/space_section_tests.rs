@@ -1710,8 +1710,86 @@ fn a_ring_upright_beside_a_loop_is_not_inside_it() {
     assert_eq!(inside(&leaning, &[flat], 1e-3), [0]);
 }
 
-/// The look for loops inside asks whether to stop once for each of a triangle's three sides and once
-/// for its plane, and stops at the first and at the last of them.
+/// A U, 20 × 20 with a notch 6 wide from the top to its middle, one corner 1 higher. A triangle of
+/// lines from arm to arm has its corners inside and its top side across the notch: not inside it,
+/// also where the notch has a tip that comes up to that side's middle. One under the notch is, one
+/// in an arm, one with a side along the notch's floor, and a diamond with its corners on the
+/// outline. A copy of the outline, where its corners are level, is on it all along.
+#[test]
+fn a_loop_across_a_notch_of_the_outline_is_not_inside_it() {
+    let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let sides = |p: &[Vec3]| -> Vec<Vec<Vec3>> {
+        let next = p.iter().cycle().skip(1);
+        p.iter().zip(next).map(|(a, b)| vec![*a, *b]).collect()
+    };
+    let notched = |floor: &[Vec3], up: f64| -> Vec<Vec3> {
+        let right = [v(-10.0, -10.0), v(10.0, -10.0), v(10.0, 10.0), v(3.0, 10.0)];
+        let left = [v(-3.0, 10.0), Vec3::new(-10.0, 10.0, up)];
+        [&right[..], floor, &left].concat()
+    };
+    let floor = [v(3.0, 0.0), v(-3.0, 0.0)];
+    let tip = [v(3.0, 0.0), v(0.0, 5.0), v(-3.0, 0.0)];
+    let across = [v(-8.0, 5.0), v(8.0, 5.0), v(0.0, -5.0)];
+    for floor in [&floor[..], &tip] {
+        let outline = notched(floor, 1.0);
+        let back: Vec<Vec3> = outline.iter().rev().copied().collect();
+        for outline in [outline, back] {
+            assert!(inside(&outline, &sides(&across), 1e-3).is_empty());
+            for within in [
+                [v(-8.0, -1.0), v(8.0, -1.0), v(0.0, -5.0)],
+                [v(-8.0, 5.0), v(-4.0, 5.0), v(-5.0, -5.0)],
+                [v(-8.0, 0.0), v(8.0, 0.0), v(0.0, -5.0)],
+            ] {
+                assert_eq!(
+                    inside(&outline, &sides(&within), 1e-3),
+                    [0, 1, 2],
+                    "{within:?}"
+                );
+            }
+        }
+    }
+    let outline = notched(&floor, 1.0);
+    let diamond = [v(0.0, -10.0), v(10.0, 0.0), v(0.0, 0.0), v(-10.0, 0.0)];
+    assert_eq!(inside(&outline, &sides(&diamond), 1e-3), [0, 1, 2, 3]);
+    let level = notched(&floor, 0.0);
+    assert!(inside(&level, &sides(&level), 1e-3).is_empty());
+}
+
+/// A ring of radius 1 that comes within 0.002 of a half circle of radius 10, inside it: seen with
+/// the outline's points 0.01 off their chords, 36 of them, it sticks out of a chord by 0.0075, more
+/// than the 0.001 by which two curves meet; with the points a quarter of that off it is inside.
+#[test]
+fn a_ring_close_to_a_curved_side_is_inside_where_the_points_are_close() {
+    let arc = |radius: f64| PathSpan::Arc {
+        a: Vec3::new(radius, 0.0, 0.0),
+        center: Vec3::ZERO,
+        axis: Vec3::new(0.0, 0.0, 1.0),
+        angle: PI,
+    };
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let top = rotate_about(
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::ZERO,
+        z,
+        92.5_f64.to_radians(),
+    );
+    let ring: Vec<Vec3> = (0..=512)
+        .map(|k| PI * f64::from(k % 512) / 256.0)
+        .map(|a| top * 8.998 + rotate_about(top, Vec3::ZERO, z, a))
+        .collect();
+    let seen = |tol: f64| {
+        let mut outline = vec![arc(10.0).start()];
+        outline.extend(arc(10.0).points_within(tol));
+        outline.push(Vec3::new(-10.0, -10.0, 2.0));
+        outline.push(Vec3::new(10.0, -10.0, 0.0));
+        inside(&outline, std::slice::from_ref(&ring), 1e-3)
+    };
+    assert!(seen(1e-2).is_empty());
+    assert_eq!(seen(0.25e-3), [0]);
+}
+
+/// The look for loops inside stops the first time it is told to, whichever time that is: at the
+/// first, at the last, and with curves that close nothing.
 #[test]
 fn a_look_for_loops_inside_can_be_stopped() {
     let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
@@ -1722,21 +1800,24 @@ fn a_look_for_loops_inside_can_be_stopped() {
         v(-10.0, 10.0),
     ];
     let (a, b, c) = (v(0.0, 0.0), v(3.0, 0.0), v(0.0, 3.0));
-    let curves = [vec![a, b], vec![b, c], vec![c, a]];
-    for (stop, want) in [
-        (1, Err(Cancelled)),
-        (4, Err(Cancelled)),
-        (5, Ok(vec![0, 1, 2])),
-    ] {
-        let asked = std::cell::Cell::new(0);
-        let cancelled = || {
-            asked.set(asked.get() + 1);
-            asked.get() == stop
+    let triangle = [vec![a, b], vec![b, c], vec![c, a]];
+    let loose = [vec![a, b]];
+    for (curves, closed) in [(&triangle[..], vec![0, 1, 2]), (&loose[..], vec![])] {
+        // Told to stop at the `stop`th time it asks, and how often it asked.
+        let look = |stop: usize| {
+            let asked = std::cell::Cell::new(0);
+            let cancelled = || {
+                asked.set(asked.get() + 1);
+                asked.get() == stop
+            };
+            let found = loops_inside(&outline, curves, 1e-3, &cancelled);
+            (found, asked.get())
         };
-        assert_eq!(
-            loops_inside(&outline, &curves, 1e-3, &cancelled),
-            want,
-            "{stop}"
-        );
+        let (found, times) = look(0);
+        assert_eq!(found, Ok(closed));
+        assert!(times > curves.len(), "{times}");
+        for stop in 1..=times {
+            assert_eq!(look(stop), (Err(Cancelled), stop));
+        }
     }
 }
