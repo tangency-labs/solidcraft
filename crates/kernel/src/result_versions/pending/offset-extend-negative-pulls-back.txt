@@ -1,1 +1,1 @@
-offset: Surface Extend by a negative distance pulls the edges back into their face along the surface, where it was refused as not positive; by a positive one, an edge moved just past the seam of a tube is taken across it (#34042)
+offset: Surface Extend by a negative distance pulls the edges back into their face along the surface, where it was refused as not positive; by a positive one, an end that comes to lie less than 0.0001 mm past the seam of a tube is read there, where it was read on the seam (#34042)
