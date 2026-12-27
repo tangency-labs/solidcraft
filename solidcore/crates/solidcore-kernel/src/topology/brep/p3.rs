@@ -1069,11 +1069,48 @@ pub fn topology_entity(serial: u64, key: ObjectKey) -> Option<EntityRef> {
 /// hold it, [`topology_ref`]): the one `context`'s identity domain issued `b`, or a
 /// fresh one, kept on `b`. The kernel issues it; a caller can only read it.
 ///
+/// With a fresh serial, the geometry `b`'s own objects still own under an older one takes the
+/// new names ([`rename_kernel_owners`]).
+///
 /// # Errors
 ///
 /// `InvalidInput` once the domain has issued every serial (`MAX_BREP_SERIAL`).
 pub fn notify_serial(context: &mut Context, b: &mut Brep) -> Result<u64> {
-    context.brep_serial(b.notify_identity_slot())
+    let old = b.notify_identity().names_kept();
+    let known = context.issued_brep_serial(b.notify_identity()).is_some();
+    let serial = context.brep_serial(b.notify_identity_slot())?;
+    if let Some(old) = old.filter(|&old| !known && old != serial) {
+        rename_kernel_owners(b, old, serial)?;
+    }
+    Ok(serial)
+}
+
+/// Renames the geometry `b`'s edges, edge uses and faces own under `old`, the serial `b`'s
+/// kernel names are of ([`IdentitySlot::names_kept`]), to the same objects' names under
+/// `serial`, which it has just been issued (not upstream: upstream's owners are pointers). An
+/// edit leaves its names on a B-rep that keeps its producer's
+/// ([`crate::topology::NamingScheme::Caller`]: one mirrored in place), and every kernel counts
+/// its serials from 1: left as they are, another kernel may give the old serial to another
+/// B-rep of the same operation, and one name then means a face of each
+/// (tangency-labs/solidcraft#41204). Geometry owned under any other name is untouched, another
+/// B-rep's and another object's of `b` included. So is another B-rep's name that carries
+/// `serial` already: nothing tells it from `b`'s own, and nothing is known to leave one.
+///
+/// [`IdentitySlot::names_kept`]: crate::geom::context::IdentitySlot::names_kept
+fn rename_kernel_owners(b: &mut Brep, old: u64, serial: u64) -> Result<()> {
+    let was = |e: EntityRef, owner: ObjectRef| owner == topology_ref(old, e);
+    rebind_geometry_owners_among(b, None, was, |e| topology_ref(serial, e))?;
+    // a name recorded for an object whose geometry no longer has it
+    let recorded: Vec<EntityRef> = b
+        .geometry_owner_keys()
+        .iter()
+        .filter(|&(&e, &owner)| was(e, owner))
+        .map(|(&e, _)| e)
+        .collect();
+    for e in recorded {
+        b.set_geometry_owner_key(e, Some(topology_ref(serial, e)));
+    }
+    Ok(())
 }
 
 /// The context an edit's geometry identities come from: the one its notifications go
@@ -1544,9 +1581,12 @@ pub(crate) fn kernel_named_edit<R>(
         // `serial` can own geometry under these keys: that rebind left none (a scheme's
         // identity is never a kernel key, `TOPOLOGY_KEY_BASE`). Without that log, all of `b`.
         let written = b.geometry_written(serial);
-        rebind_geometry_owners_among(b, written.as_ref(), key_of, |e| {
-            crate::topology::scheme_owner_identity(naming, e)
-        })
+        rebind_geometry_owners_among(
+            b,
+            written.as_ref(),
+            |e, owner| owner == key_of(e),
+            |e| crate::topology::scheme_owner_identity(naming, e),
+        )
         .map(|asked| {
             k.work_counters.add_geometry_owner_visits(asked);
             b.mark_geometry_writes(serial);
@@ -1577,11 +1617,11 @@ pub fn rebind_geometry_owners(
     session: impl Fn(EntityRef) -> ObjectRef,
     to: impl Fn(EntityRef) -> ObjectRef,
 ) -> Result<()> {
-    rebind_geometry_owners_among(b, None, session, to).map(drop)
+    rebind_geometry_owners_among(b, None, |e, owner| owner == session(e), to).map(drop)
 }
 
 /// [`rebind_geometry_owners`] asking only the edges, edge uses and faces in `among` (all of
-/// `b`'s for `None`), which hold every one whose geometry is owned under `session`: the same
+/// `b`'s for `None`), which hold every one whose geometry's owner is a name `session` takes: the same
 /// candidates in the same order (ascending ids, as the arenas'), so the same writes. Returns
 /// how many it asked, for `Kernel::work_counters`.
 ///
@@ -1591,13 +1631,13 @@ pub fn rebind_geometry_owners(
 fn rebind_geometry_owners_among(
     b: &mut Brep,
     among: Option<&crate::topology::GeometryWritten>,
-    session: impl Fn(EntityRef) -> ObjectRef,
+    session: impl Fn(EntityRef, ObjectRef) -> bool,
     to: impl Fn(EntityRef) -> ObjectRef,
 ) -> Result<u64> {
     // (not upstream) the candidates are found by reading, and only they are written (and
     // asked again), so an edit that bound nothing writes nothing: every edit of a stitch
     // ends here
-    let owned = |e: EntityRef, owner: Option<ObjectRef>| owner == Some(session(e));
+    let owned = |e: EntityRef, owner: Option<ObjectRef>| owner.is_some_and(|o| session(e, o));
     let mut asked = 0;
     let edges = owned_ids(
         b.edges(),
@@ -7849,6 +7889,78 @@ mod tests {
         assert_eq!(b1.clone_standing_for_self().unwrap().notify_serial(), None);
         let curve = b1.edge(e0).unwrap().curve.clone().unwrap();
         assert_eq!(curve.notify_key(), None);
+    }
+
+    /// #41204: a B-rep whose objects own geometry under the serial one kernel gave it is
+    /// renamed when another kernel gives it a new one, so no name of it can be another
+    /// B-rep's there. Another object's name, and a caller's own, stay.
+    #[test]
+    fn a_new_serial_renames_what_the_old_one_named() {
+        use crate::topology::NamingScheme;
+        let mut k = Kernel::default();
+        // (the box is not the first this kernel numbers, as it is the next one's)
+        for _ in 0..6 {
+            notify_serial(&mut k.context, &mut Brep::new()).unwrap();
+        }
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, origin, 1.0, 2.0, 3.0).unwrap();
+        b.set_naming(NamingScheme::Caller);
+        let old = notify_serial(&mut k.context, &mut b).unwrap();
+        rebind_geometry_owners(&mut b, crate::topology::loopuse::notify_ref, |e| {
+            topology_ref(old, e)
+        })
+        .unwrap();
+        let faces: Vec<FaceId> = b.faces().iter().map(|(f, _)| f).collect();
+        let owner = |b: &Brep, f: FaceId| b.face(f).unwrap().surface.as_ref().unwrap().owner();
+        assert_eq!(
+            owner(&b, faces[0]),
+            Some(topology_ref(old, EntityRef::Face(faces[0])))
+        );
+        // three faces' surfaces owned by something else: another face, a caller's object, and
+        // another B-rep's face of the same place
+        let other = topology_ref(old, EntityRef::Face(faces[0]));
+        let callers = crate::topology::loopuse::notify_ref(EntityRef::Face(faces[2]));
+        let foreign = topology_ref(old + 40, EntityRef::Face(faces[3]));
+        for (f, o) in [(faces[1], other), (faces[2], callers), (faces[3], foreign)] {
+            let surface = b.face_mut(f).unwrap().surface.as_mut().unwrap();
+            surface.set_owner(Some(o));
+        }
+
+        // a copy standing for it keeps its names, and a copy of that copy
+        let copy = b.clone_standing_for_self().unwrap();
+        let mut copy = copy.clone_standing_for_self().unwrap();
+        assert_eq!(copy.notify_serial(), None);
+        let first = EntityRef::Face(faces[0]);
+        assert_eq!(owner(&copy, faces[0]), Some(topology_ref(old, first)));
+
+        let mut k = Kernel::default();
+        let new = notify_serial(&mut k.context, &mut b).unwrap();
+        assert_ne!(new, old);
+        let copied = notify_serial(&mut k.context, &mut copy).unwrap();
+        assert_ne!(copied, new);
+        assert_eq!(owner(&copy, faces[0]), Some(topology_ref(copied, first)));
+        for &f in &faces {
+            let named = topology_ref(new, EntityRef::Face(f));
+            let want = match f {
+                f if f == faces[1] => other,
+                f if f == faces[2] => callers,
+                f if f == faces[3] => foreign,
+                _ => named,
+            };
+            assert_eq!(owner(&b, f), Some(want), "{f:?}");
+            assert_eq!(b.geometry_owner_key(EntityRef::Face(f)), Some(named));
+        }
+        for (e, edge) in b.edges().iter() {
+            let owner = edge.curve.as_ref().unwrap().owner();
+            assert_eq!(owner, Some(topology_ref(new, EntityRef::Edge(e))));
+        }
+        // the same kernel again: the same serial, the same names
+        assert_eq!(notify_serial(&mut k.context, &mut b).unwrap(), new);
+        assert_eq!(
+            owner(&b, faces[0]),
+            Some(topology_ref(new, EntityRef::Face(faces[0])))
+        );
     }
 
     /// C-M1 / C-M2: the records and attributes a caller keeps under its own keys are

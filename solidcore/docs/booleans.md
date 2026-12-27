@@ -770,6 +770,14 @@ Still on the intersection tolerance:
   Where the curve/edge classifier lacks a separation proof, a curve that stays within the
   sum of the two zone tolerances can be classified along the edge. For a rectangular groove
   this still puts the groove's floor on the edge of the block and loses the groove.
+  One case is off it (`crossing_of_a_short_line`): where both are lines, the curve is no
+  longer than twice that sum, and one of its ends is on the edge by the coincidence rule and
+  the other is past it, the curve may cross the edge at their closest approach. Each curve of
+  a crossing is asked on its own, and askew or near an edge's end their answers differ, so an
+  operation reads it so only on a second try, after the first failed or its result did not
+  pass the check (`session::settling_short_lines`). A curve that stays 1.5e-5 beside the edge,
+  both ends past the rule, is still along it, and so is a longer one that leaves the edge at a
+  smaller angle.
 - a vertex of one operand on a line edge of the other (`split_edges_at_vertices`,
   `topology_intersector/p2.rs`), the two vertices of a pair that a proto vertex relates
   (`find_or_create_proto_vertex_crossing`, `proto_topology/p3.rs`) and the combine radius of
@@ -860,6 +868,18 @@ its arcs, which reaches the corner: one point, the box and the sphere meeting th
 along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 apart at 1e-5: one
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
+
+Two straight edges that cross within the coincidence rule of each other touch at one point.
+Each also crosses the two faces beside the other, a little way along itself, and the face pairs'
+curves run between those crossings: all of it is at one proto vertex, by the regions above.
+`resolve_edge_touch` (`proto_topology/p2.rs`) makes that proto vertex one definition, edge against
+edge, and drops the curves, when it holds nothing else, each face crossed is one of the other
+edge's, and each curve lies within the sum of the two tolerances of the touch. Imprinted apart and
+glued together again, the four crossings of two boxes' edges 7e-6 to 1e-5 deep left a record no
+reader took, or one box alone, by how the scene was turned. Past the tolerance the edges cross: the
+four points are at two proto vertices, and the four curves between them are one proto edge's
+definitions. Each runs the way its ends lie at the two (`runs_against`): two of them stand at an
+obtuse angle, and by their tangents, upstream's test, one was joined end for end.
 
 Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
 points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
@@ -977,6 +997,20 @@ this proof reads a linear sweep's normal cone (`sweep_intersection_reach`): buil
 generator at every ball, some 40 ms for a pipe crossing a plane, so every other proof leaves a
 sweep without one, as upstream. At 1.5e-5 the cut is still refused, by name: the intersection
 loop is left open across the cut (`LoopLeftOpen`).
+
+A strip no wider than the band is the plain case, a wall that crosses the seamed face steeply. The
+curve L1 is then on the seam as any curve within the band of an edge is on that edge, and
+`read_runs_on_seams` (`topology_intersector/seam_run.rs`) reads it there before a proto vertex is
+made. Read inside the face, as a seam's own reach has it past 1e-5, L1 stayed a second edge between
+the seam's two points. A curve that crosses the strip from the seam to L1's end lies in that one
+contact, so it is no edge: an interval of a curve all of which is proved within one tolerance of
+the segment across the strip is dropped. A groove revolved to end 1.1e-5 to 2e-5 past a rod's seam
+had both faults: the arcs of its floor and ceiling gave an edge from the contact to itself, and the
+cut was refused or lost part of the rod (`solidcore-ops` `boolean.rs`,
+`a_groove_that_ends_a_hair_past_a_revolved_rods_seam_gives_valid_booleans`). The edge the two
+operands then share keeps the wall's own curve, up to the band beyond the seam. The check that an
+edge's inside lies in the surface reads the side of a seam from the edge use's trim, not from where
+that curve drops, a period away (`is_edgeuse_side_in_surface`, `topology/edgeuse/p2.rs`).
 
 **One edge or two.** The same holds one dimension up. An intersection curve that runs between two
 vertices of a face which already has an edge between those two vertices is that edge when the two
