@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/variable-round-turning-at-the-rims-start-refused-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a cone with a variable round of its top rim, saved with SolidCraft 0.69.0, which refused that step | MIT OR Apache-2.0 |
