@@ -1,13 +1,19 @@
 //! Not upstream: a pcurve of a record curve on a record surface whose every point is proved
 //! within a tolerance of the curve ([`proved_pcurve`]), from the span certificate's
-//! [`proved_polyline`].
+//! [`proved_polyline`]; and the straight pcurve of a line along a surface's parameter line
+//! ([`uv_line_on`]), proved on the surface in step with it.
 
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::from_parameters::uv_trim;
 use crate::error::Result;
-use crate::eval::{Curve as RecordCurve, Surface as Record};
+use crate::eval::{Curve as RecordCurve, Curve2, Surface as Record};
+use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
+use crate::math::EFF_ZERO;
 use crate::nurbs::certificate::{node_on, proved_polyline, Node, RailSpans};
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_near;
 use crate::query::distance_bound::BezierPatches;
+use crate::surface::surface::Surface;
 
 /// A pcurve [`proved_pcurve`] makes: its knots and its control points, degree 1.
 pub type ProvedPcurve = (Vec<f64>, Vec<[f64; 2]>);
@@ -95,6 +101,42 @@ pub fn proved_pcurve(
         .collect();
     let points = nodes.iter().map(|n| [n.uv.x, n.uv.y]).collect();
     Ok(Some((knots, points)))
+}
+
+/// The pcurve of `line` on `surface`: the straight run of the surface's parameters from `ends[0]` to
+/// `ends[1]`, over `line`'s own interval and in even step with it, as a parameter line of the
+/// surface runs. Its points hold the ends' values exactly. `None` unless the whole of `line` is
+/// proved to lie within `within` of the surface there, each point at its own parameter
+/// ([`trim_same_parameter_gap_bound_near`]), or where an end is off the surface's box.
+///
+/// # Errors
+///
+/// `InvalidInput` for a line of no length; the kernel's unported and cancelled statuses.
+pub fn uv_line_on(
+    k: &Kernel,
+    surface: &Surface,
+    line: &Curve,
+    ends: [[f64; 2]; 2],
+    within: f64,
+) -> Result<Option<Curve>> {
+    let domain = surface.natural_uv_domain_if_built();
+    // the box is convex, so a straight run between two points of it stays in it
+    if !ends
+        .iter()
+        .all(|&[u, v]| domain.contains_point(Point2::new(u, v), EFF_ZERO))
+    {
+        return Ok(None);
+    }
+    let interval = line.natural_interval();
+    let straight = Curve2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: ends.to_vec(),
+    };
+    let uv = uv_trim(&straight, &interval, [1.0, 1.0])?;
+    let range = [interval.min(), interval.max()];
+    let near = 0.01 * within; // the proof need not be tighter than this
+    let gap = trim_same_parameter_gap_bound_near(k, surface, line, &uv, range, near, [within; 2])?;
+    Ok(gap.is_some_and(|gap| gap <= within).then_some(uv))
 }
 
 #[cfg(test)]
@@ -349,5 +391,101 @@ mod tests {
         let up = points.windows(2).all(|w| w[0][0] <= w[1][0]);
         let down = points.windows(2).all(|w| w[0][0] >= w[1][0]);
         assert!(up || down, "{points:?}");
+    }
+
+    /// The pcurve of the line u = 1/4 of a twisted bilinear patch over [0, 1] x [0, 2]: straight in the
+    /// surface's parameters, over the line's own interval, its ends exact. On the same patch with u and
+    /// v exchanged it runs between the exchanged ends. A line of another patch has none, nor has this
+    /// one between the ends of the other way round, or past the patch.
+    #[test]
+    fn a_parameter_line_s_pcurve_is_straight_and_exact() {
+        let k = Kernel::default();
+        // corners (0, 0, 0), (0, 2, 1) at u = 0 and (4, 0, 0), (4, 2, 5) at u = 1
+        let (low, high) = (
+            [[0.0, 0.0, 0.0], [0.0, 2.0, 1.0]],
+            [[4.0, 0.0, 0.0], [4.0, 2.0, 5.0]],
+        );
+        let (one, two) = (vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 2.0, 2.0]);
+        let made = |record: &Record, domain: [[f64; 2]; 2]| {
+            crate::surface::from_parameters::from_parameters(&k, record, domain)
+                .unwrap()
+                .0
+        };
+        let patch = made(
+            &Record::Spline {
+                u_knots: one.clone(),
+                v_knots: two.clone(),
+                points: vec![low.to_vec(), high.to_vec()],
+            },
+            [[0.0, 1.0], [0.0, 2.0]],
+        );
+        let exchanged = made(
+            &Record::Spline {
+                u_knots: two.clone(),
+                v_knots: one,
+                points: vec![vec![low[0], high[0]], vec![low[1], high[1]]],
+            },
+            [[0.0, 2.0], [0.0, 1.0]],
+        );
+        let line = |z: f64| {
+            let record = RecordCurve::Spline {
+                knots: two.clone(),
+                points: vec![[1.0, 0.0, 0.0], [1.0, 2.0, z]],
+            };
+            crate::curve::from_parameters::from_parameters(&k, &record, [0.0, 2.0])
+                .unwrap()
+                .curve
+        };
+        let ends = [[0.25, 0.0], [0.25, 2.0]];
+        let turned = ends.map(|[u, v]| [v, u]);
+        for (surface, ends, other) in [(&patch, ends, turned), (&exchanged, turned, ends)] {
+            let on = |z: f64, ends| uv_line_on(&k, surface, &line(z), ends, 1e-9).unwrap();
+            let uv = on(2.0, ends).expect("the line is on the patch");
+            for t in [0.0, 0.5, 2.0] {
+                let p = uv.evaluate_point(&k, t).unwrap();
+                let share = t / 2.0;
+                let want = [0, 1].map(|i| ends[0][i] + share * (ends[1][i] - ends[0][i]));
+                assert_eq!([p.x, p.y], want);
+            }
+            assert!(on(2.1, ends).is_none());
+            assert!(on(2.0, other).is_none());
+            assert!(on(2.0, ends.map(|[u, v]| [2.0 * u, 2.0 * v])).is_none());
+        }
+    }
+
+    /// A line is on a surface along the whole of a run, not at places of it: S(u, v) = (u + v, e v, z(u))
+    /// with e = 1e-9 and z a zigzag, 0 at every quarter and 1 half way between two. Its line u = 1/4 is
+    /// (1/4 + t, e t, 0). The run v = 1/4 of it is (1/4 + t, e / 4, z(t)): within 1e-9 of the line at
+    /// both ends and at every quarter, and 1 off it between them.
+    #[test]
+    fn a_run_near_the_line_at_places_only_is_not_the_line_s() {
+        let k = Kernel::default();
+        let e = 1e-9;
+        let mut u_knots = vec![0.0];
+        u_knots.extend((0..=8).map(|i| f64::from(i) / 8.0));
+        u_knots.push(1.0);
+        let points = (0..=8).map(|i| {
+            let (u, z) = (f64::from(i) / 8.0, f64::from(i % 2));
+            vec![[u, 0.0, z], [u + 1.0, e, z]]
+        });
+        let folded = Record::Spline {
+            u_knots,
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: points.collect(),
+        };
+        let domain = [[0.0, 1.0], [0.0, 1.0]];
+        let surface = crate::surface::from_parameters::from_parameters(&k, &folded, domain)
+            .unwrap()
+            .0;
+        let line = RecordCurve::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.25, 0.0, 0.0], [1.25, e, 0.0]],
+        };
+        let line = crate::curve::from_parameters::from_parameters(&k, &line, [0.0, 1.0])
+            .unwrap()
+            .curve;
+        let on = |ends| uv_line_on(&k, &surface, &line, ends, 1e-6).unwrap();
+        assert!(on([[0.25, 0.0], [0.25, 1.0]]).is_some());
+        assert!(on([[0.0, 0.25], [1.0, 0.25]]).is_none());
     }
 }
