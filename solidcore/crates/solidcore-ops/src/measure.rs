@@ -37,6 +37,7 @@ use solidcore::query::face::p1 as face_p1;
 use solidcore::query::face_normal_angle::{
     normal_angle_interval, normal_angle_interval_on_arcs, normal_angle_interval_on_rounds,
 };
+use solidcore::query::farthest_point::farthest_point;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
@@ -1255,7 +1256,7 @@ impl Body {
     /// A box around the whole body for culling rays, with no extremum solved: [`Body::loose_bounds`]
     /// widened by the surface box of each face that is linear in one direction
     /// (`solidcore::query::api_queries::brep_ray_box`), so it also holds such a face where it
-    /// bulges between interior knots, which the loose box holds only by the face's edges.
+    /// bulges between interior knots, however the loose box is made.
     ///
     /// # Errors
     /// As [`Body::bounds`].
@@ -1849,6 +1850,28 @@ impl Body {
         self.closest_to(order, faces, edges, probe, "closest_to_point")
     }
 
+    /// The point of this body farthest from `p`, on its exact vertices, edges and trimmed faces
+    /// (`query::farthest_point`): found by bounds on their rational pieces, never on a
+    /// tessellation. `from` is `p`. `None` where the body has an edge or a face the search can't
+    /// bound (an offset surface).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a coordinate that is not finite; any other kernel error.
+    pub fn farthest_from_point(&self, p: [f64; 3]) -> Result<Option<MembersClosest>> {
+        let at = point(p)?;
+        let found = with_body("farthest_from_point", self, |k, b| {
+            match farthest_point(k, b, at) {
+                Err(solidcore::SolidError::Unsupported { .. }) => Ok(None),
+                found => found.map(Some),
+            }
+        })?;
+        Ok(found.map(|f| MembersClosest {
+            distance: f.distance,
+            from: p,
+            to: array(f.point),
+        }))
+    }
+
     /// [`Body::closest_to_point`] of each of `points`, in order, in one kernel call: the faces'
     /// shape and the solve's search objects are made once for all the points, where a call a
     /// point makes them again each time (`query::api_queries::closest_to_points`). `None` for a
@@ -2263,9 +2286,8 @@ impl Body {
 
     /// Each record face's box, least corner then greatest, in record order
     /// ([`solidcore::query::api_queries::face_reach_box`]): the kernel's loose face box (the one
-    /// [`Body::face_distances_within`] skips faces by), with the surface's own where a face linear in
-    /// one direction can bulge past its edges, grown by the face's tolerance and at least the zone
-    /// tolerance the closest-point solve works to. A point further than `r` from a face's
+    /// [`Body::face_distances_within`] skips faces by), grown by the face's tolerance and at least
+    /// the zone tolerance the closest-point solve works to. A point further than `r` from a face's
     /// box is further than `r` from the face, by any distance the kernel measures to it
     /// ([`Body::closest_to_point`]). The body is only read.
     ///
