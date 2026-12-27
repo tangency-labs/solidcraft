@@ -15,9 +15,9 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | `.scprt` part and `.scasm` assembly (the same design file as `.sc`, under another name) | yes | yes |
 | `.scdwg` drawing file (a drawing beside the design it draws) | yes | yes |
 | `.json` (self-contained plain JSON design) | yes | yes |
-| STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers) |
+| STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers); the curves of sketches when asked for |
 | Packed STEP (`.stpZ`, `.step.gz`) | as STEP: the one STEP file inside, packed with ZIP or GZip | |
-| IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours |
+| IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours; the curves of sketches when asked for |
 | FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns, a body's BaseFeature as its solid), else solids and sketches, through cadmpeg | |
 | Rhino `.3dm` | solids, through cadmpeg | Rhino 8, through cadmpeg: bodies with flat faces and straight edges exact, others as meshes; names and colours (desktop only) |
 | Creo `.prt` part, `.asm` assembly (also versioned, `part.prt.3`) | solids cadmpeg can read, through cadmpeg; an assembly's parts and subassemblies from the files beside it, each where the assembly places it (desktop and CLI; the browser reads parts only) | |
@@ -115,9 +115,10 @@ colour. A face's own colour is not written. The reply's warnings name each body 
 FreeCAD files cannot be exported yet: cadmpeg only writes back a FreeCAD file it read. Rhino export is
 not available in the browser yet.
 
-An IGES file can hold only ASCII characters in names. In a body name, any other character, such as `ä` or
-`板`, is written as `_`, and a number is added when another body already has that name in the file: `底板` and
-`盖板` become `__` and `__ (2)`. The reply's warnings give the old and the new name of each body this changes.
+An IGES file can hold only ASCII characters in names. In the name of a body or a sketch, any other
+character, such as `ä` or `板`, is written as `_`, and a number is added when another body or sketch already
+has that name in the file: `底板` and `盖板` become `__` and `__ (2)`. The reply's warnings give the old and
+the new name of each one this changes.
 STEP keeps such names as they are.
 
 STEP and IGES are written by SolidCraft's own writers. To compare them with cadmpeg's, turn on
@@ -136,6 +137,15 @@ writes the file, with the same model and PMI: only the schema identifier and yea
 A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
 printing, export the body as 3MF.
+
+A STEP or IGES file can also hold the curves of your sketches, such as a rim line or a cable path.
+Check **Sketch curves** under File › Export › CAD & 2D › STEP options or IGES options, or pass
+`"sketch_curves": true` to `file.export`; a list such as `["Rim line"]` writes only those sketches.
+To send one sketch without the bodies, right-click it in the **Browser** and choose
+**Export STEP or IGES…** (`"sketch_curves_only": true` in a script).
+Each sketch is one named set of curves where the design has it, and a design with no bodies exports
+too. Construction curves are left out. The details are in
+[`docs/formats/sketch-curves.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/formats/sketch-curves.md).
 
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
@@ -896,7 +906,8 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   to keep your changes in another file.
 - **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
   checks the contents and saves normally when they match. If another program edits the file,
-  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
+  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**. The same happens when
+  the edit lands while SolidCraft is still saving: the other version stays in place.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
 and reports `open_elsewhere` in its result (`read_only: true` opens it read-only; a file that is
