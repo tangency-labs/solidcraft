@@ -725,8 +725,8 @@ fn four_thicknesses_that_meet_at_a_point_are_sewn_there() {
 
 /// Two pads that touch, 40 x 40 x 2 and 40 x 40 x 4, on a plate 100 x 60 x 2: three thicknesses meet
 /// at both ends of the line they touch on, on the rim of one opening. The pads' sides there are flush,
-/// one face, so the opening's sides are cut where the faces between end. 2800 + 1600 + 1600, with
-/// 120 x 1 and 120 x 2 up from the plate and 40 x 1 from pad to pad. Only the plate's outline is free.
+/// one face, and the opening is cut out pad by pad. 2800 + 1600 + 1600, with 120 x 1 and 120 x 2 up
+/// from the plate and 40 x 1 from pad to pad. Only the plate's outline is free.
 #[test]
 fn two_pads_that_touch_are_sewn_to_their_plate_and_to_each_other() {
     let part = || {
@@ -739,6 +739,23 @@ fn two_pads_that_touch_are_sewn_to_their_plate_and_to_each_other() {
     check_connected(part(), 6400.0, 10, [1.0, 3.0], 320.0);
     let made = midsurface(&mut part(), &json!({"steps": "one_level", "max_thickness": 7})).unwrap();
     check(&made, 6000.0, 1, [1.0, 1.0]);
+}
+
+/// A plate 200 x 120 x 2 with a pad 160 x 70 x 2 on it and, flush with the middle of the pad's side,
+/// a block 40 x 40 x 4: the pad goes round the block, so its opening in the plate's sheet is the
+/// whole 160 x 70, and that side of it is one edge where three of the faces between stand. The sheets
+/// are 12800, 9600 and 1600; the plate goes up 1 along 460 - 40 and 2 along 40, the pad 1 along
+/// 3 x 40. Only the plate's outline is free. Whichever is drawn first.
+#[test]
+fn a_block_flush_with_the_side_of_a_pad_is_sewn_to_both() {
+    let pad = || block([20.0, 20.0, 0.0], [160.0, 70.0, 4.0], "join");
+    let tall = || block([80.0, 20.0, 0.0], [40.0, 40.0, 6.0], "join");
+    for [first, second] in [[pad(), tall()], [tall(), pad()]] {
+        let part = || design(&[block([0.0, 0.0, 0.0], [200.0, 120.0, 2.0], "new"), first.clone(), second.clone()]);
+        check_connected(part(), 24620.0, 12, [1.0, 3.0], 640.0);
+        let made = midsurface(&mut part(), &json!({"steps": "one_level", "max_thickness": 7})).unwrap();
+        check(&made, 24000.0, 1, [1.0, 1.0]);
+    }
 }
 
 /// Three thicknesses at a point where the side of the thickest leans, from x = 50 at the top to 56 at
@@ -760,16 +777,22 @@ fn three_thicknesses_at_a_point_on_a_leaning_side_are_sewn_there() {
 /// The leaning side of [`a_tab_on_a_side_that_is_not_square_is_connected`] with the tab in the middle
 /// or at the other rim: the wall ends in the slope at both ends of the step, or at the other one. The
 /// free edges are the outlines, 220, 170 and 80 + 2 times the root of 26, less the 40 that each two
-/// share, twice.
+/// share, twice. On one level, z = 2, the plate's end past the tab lies halfway down the slope, at
+/// x = 55, as it does on a plate without a tab: 55 x 60 + 45 x 40.
 #[test]
 fn a_tab_anywhere_along_a_leaning_side_is_connected() {
     let root = 26.0_f64.sqrt();
     for y in [-60.0, -50.0, -40.0] {
-        let mut part = design(&[]);
-        slab(&mut part, [[0, 0, 0], [1, 0, 0], [0, 0, 1]], &json!([[0, 0], [60, 0], [50, 4], [0, 4]]), 60.0, "new");
-        let (cmd, p) = block([50.0, y, 0.0], [50.0, 40.0, 2.0], "join");
-        part.execute(cmd, &p).unwrap();
-        check_connected(part, 4800.0 + 40.0 * root, 3, [1.0, 2.0], 310.0 + 2.0 * root);
+        let part = || {
+            let mut s = design(&[]);
+            slab(&mut s, [[0, 0, 0], [1, 0, 0], [0, 0, 1]], &json!([[0, 0], [60, 0], [50, 4], [0, 4]]), 60.0, "new");
+            let (cmd, p) = block([50.0, y, 0.0], [50.0, 40.0, 2.0], "join");
+            s.execute(cmd, &p).unwrap();
+            s
+        };
+        let made = midsurface(&mut part(), &json!({"steps": "one_level", "max_thickness": 7})).unwrap();
+        check(&made, 5100.0, 1, [2.0, 2.0]);
+        check_connected(part(), 4800.0 + 40.0 * root, 3, [1.0, 2.0], 310.0 + 2.0 * root);
     }
 }
 

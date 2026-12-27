@@ -1515,7 +1515,8 @@ pub(super) fn connect(q: &Query, built: &mut Vec<(usize, Sheet)>, before: &[(usi
             for (_, sheet) in built.iter_mut().filter(|(m, s)| (*m == i || *m == j) && !s.curved && !s.collapsed) {
                 sheet.corners = cut_at(&sheet.corners, at, matching);
             }
-            // Two pads that touch stand round one opening, and may do so along one side of it.
+            // So may the side of an opening: a pad that goes round a block flush with its own side has
+            // one there that both stand on.
             for (_, sheet) in built.iter_mut().filter(|(m, s)| (*m == i || *m == j) && !s.collapsed && s.body.is_none()) {
                 sheet.holes = sheet.holes.iter().map(|h| loop_cut_at(h, &sheet.frame, at, matching)).collect();
             }
