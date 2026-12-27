@@ -3553,6 +3553,62 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     }
 }
 
+/// Issue #38141: a disc ramped along the floor or roof of a screwed groove, 1e-5 wider than the
+/// groove, takes the half of its sweep that lies in the sector's material: `pi r^2` times half its
+/// rise over the sector's angle. The part came back uncut, with no error. The disc's width past
+/// the groove takes under 1e-3 of that more. The issue's own part, of 30 degrees, is cut; it may be
+/// refused with the disc only half the tolerance wider, and so may the wider sectors: right or
+/// refused, never left uncut.
+#[test]
+fn a_disc_a_hair_wider_than_a_screwed_groove_is_cut_out_of_it() {
+    let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+        holes: Vec::new(),
+    };
+    // the sector's degrees, inner and outer radius and half height; the groove's middle, half
+    // width, half height (negative: the disc runs along the floor), lead, turns and start direction
+    #[rustfmt::skip]
+    let parts = [
+        (30.0_f64, [9.680638456021594, 13.769695881784383, 1.9593416240348198],
+         [12.049, 1.159572859528498, -0.30465925996406107, 3.633, 0.412], [0.2686680881338935, -0.96323281631103]),
+        (60.0, [6.674785495038945, 12.200974237289977, 4.206176000652755],
+         [9.107, 1.4017114475247115, -0.7841081640228005, 4.008, 0.366], [0.12016411124236773, -0.9927540412253842]),
+        (120.0, [5.535381280235801, 10.287033567340535, 4.877513920172873],
+         [8.177, 0.9391020311477716, 0.7703333180134722, 4.262, 0.552], [0.29656504804290107, -0.9550126555597637]),
+    ];
+    for (degrees, [inner, outer, half], [middle, width, wall, lead, turns], [c, s]) in parts {
+        let angle = degrees.to_radians();
+        let (x, y) = (Vec3::new(c, s, 0.0), Vec3::new(-s, c, 0.0));
+        let lift = lead * s.det_atan2(c) / (2.0 * PI);
+        // (a sketch on x and Z turns about Z towards its back: from half the angle to minus it)
+        let from = angle / 2.0;
+        let xz = Plane { origin: Vec3::ZERO, x: Vec3::new(from.det_cos(), from.det_sin(), 0.0), y: Vec3::Z };
+        let whole = revolve(&xz, &[rect(inner, outer, -half, half)], Vec2::ZERO, Vec2::new(0.0, 1.0), angle).unwrap().pop().unwrap();
+        let section = Plane { origin: Vec3::new(0.0, 0.0, lift), x, y: Vec3::Z };
+        let high = wall.abs();
+        let groove = sweep_helix(&section, &rect(middle - width, middle + width, -high, high), Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+        let grooved = boolean(&whole, &groove, BoolOp::Cut).unwrap().unwrap();
+        let before = measure(&grooved).unwrap().volume;
+        let taken = PI * width * width * lead * degrees / 720.0;
+        for past in [5e-6, 1e-5] {
+            let at = Plane { origin: Vec3::new(0.0, 0.0, lift + wall), x, y };
+            let disc = Region2 { outer: Loop2::circle(Vec2::new(middle, 0.0), width + past), holes: Vec::new() };
+            let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+            let made = boolean(&grooved, &ramp, BoolOp::Cut).map(Option::unwrap);
+            let kept = made.and_then(|made| crate::validation::check_kept(&made).map(|()| made));
+            let made = match kept {
+                Ok(made) => made,
+                Err(e) => {
+                    assert!(degrees != 30.0 || past < 1e-5, "{degrees} degrees, {past} past: {e}");
+                    continue;
+                }
+            };
+            let got = before - measure(&made).unwrap().volume;
+            assert!(rel(got, taken) < 2e-3, "{degrees} degrees, {past} past: {got} taken, not {taken}");
+        }
+    }
+}
+
 /// PR #37975: a disc square to the axis, as wide as a groove screwed through a ring sector and
 /// ramped along the groove's roof or floor, touches the groove's corners. Half of what it sweeps
 /// in the sector is material: `pi r^2` times half its rise over the sector's angle. Built with
@@ -5967,6 +6023,14 @@ fn test_issue_19602_tilted_jamb_block_cylinder_cut() {
     assert!(r.is_ok(), "{r:?}");
     let solid = r.unwrap().expect("cut should produce a non-empty solid");
     assert!(solid.validity().is_empty(), "{:?}", solid.validity());
+    // The volume the two share, integrated over 1500 x 1500 cells of (y, z), is 202.910; their
+    // intersection once came back as the whole cylinder, 508.938.
+    let taken = measure(&block).unwrap().volume - measure(&solid).unwrap().volume;
+    assert!(rel(taken, 202.910) < 1e-4, "{taken}");
+    if let Ok(common) = boolean(&block, &arch, BoolOp::Intersect) {
+        let common = common.map_or(0.0, |b| measure(&b).unwrap().volume);
+        assert!(rel(common, 202.910) < 1e-4, "{common}");
+    }
 }
 
 #[test]

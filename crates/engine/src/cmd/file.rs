@@ -279,7 +279,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -587,6 +587,15 @@ const SAVE_MESH_CONTRACT: crate::schema::TypedContract<crate::schema::save_mesh:
 
 fn path_arg<'a>(p: &'a Value, cmd: &str) -> Result<&'a str> {
     str_(p, "path").filter(|x| usable_path(x)).ok_or_else(|| bad(cmd, "`path` is required"))
+}
+
+/// Refuses a STEP export to a `.stpx` path: that ending names STEP's XML encoding (ISO 10303-28),
+/// and SolidCraft writes the text one (Part 21), which the name would misdescribe (#37706).
+fn refuse_step_xml_path(path: &str, cmd: &str) -> Result<()> {
+    if std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("stpx")) {
+        return Err(bad(cmd, "`.stpx` is for STEP written as XML, which SolidCraft does not write yet: name the file `.step` or `.stp`"));
+    }
+    Ok(())
 }
 
 /// Whether `path` is one a command takes: not blank, under 4096 bytes.
@@ -3214,6 +3223,14 @@ fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<
     if let Some(stem) = default_name_for(&file.doc.name, path) {
         file.doc.name = stem;
     }
+    // A kept rebuild lets both doc.open and the stepped open skip comparing it with the
+    // file's saved model. Key that decision by the comparison code too (#39355), without
+    // reading the stale bodies on a hit. With no saved model, keep the shared key with --in.
+    if (unread.is_some() || file.stale.is_some())
+        && let Some(content) = &mut file.content
+    {
+        *content = format!("compared:{}:{content}", env!("SOLIDCRAFT_OPEN_COMPARISON"));
+    }
     Ok((file, unread))
 }
 
@@ -5105,7 +5122,7 @@ fn also_export(s: &mut Session, path: &str, formats: &[&str], mut reply: Value) 
     if formats.is_empty() {
         return reply;
     }
-    let written = super::also_export::export_beside(s, path, formats, None);
+    let written = super::also_export::export_beside(s, path, formats, None, None);
     if let (Some(fields), Ok(list)) = (reply.as_object_mut(), serde_json::to_value(written)) {
         fields.insert("also_exported".into(), list);
     }
@@ -6057,6 +6074,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         format => format?,
     };
+    if format == Format::STEP {
+        refuse_step_xml_path(path, cmd)?;
+    }
     // The path's extension picks the OpenUSD encoding; a `format` naming another one is refused
     // rather than ignored.
     if format == Format::USD
@@ -6241,6 +6261,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`export_step`], the file declaring `edition`.
 fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraft_kernel::Ap242Edition) -> Result<Value> {
     let path = path_arg(p, cmd)?;
+    refuse_step_xml_path(path, cmd)?;
     let bodies = export_bodies(s, cmd, p)?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::STEP, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let pmi = match p.get("pmi") {
@@ -14899,6 +14920,49 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(s.is_dirty(), "concurrent edit made while saving must stay dirty (#6003)");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39355: the old comparison accepted this rebuild of the 0.70.0 surface as the saved
+    /// one. Its modelling source still matches, but opening must compare the two again.
+    #[test]
+    fn a_reopen_checks_the_saved_model_again_when_the_comparison_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "boundary-crown-narrow-loop-0.70.0.sc";
+        let path = super::super::design_link::absolute(&dir.path().join(name));
+        let path = path.to_str().unwrap();
+        std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name), path).unwrap();
+        let file = solidcraft_io::read_design_file_once(path, None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
+        let rebuilt = Session::opened(file.doc, None);
+        // Seed pre-versioned and earlier-comparison entries with this build's model.
+        let cache = import_cache().unwrap().within(OPENED_DESIGNS);
+        let content = file.content.as_deref().unwrap();
+        let earlier = format!("compared:{}:{content}", "0".repeat(64));
+        let saved = rebuilt.model.saved(&rebuilt.doc).unwrap();
+        for content in [content, &earlier] {
+            let key = solidcraft_io::ImportCache::design_key(content, path);
+            cache.write(&key, &rebuilt.doc, &saved, &json!({})).unwrap();
+            let (_, current) = cache.read_design(&key).unwrap();
+            assert!(current, "the kept model is current by modelling source");
+        }
+        let current = super::read_design(&mut Session::default(), path, false, false).unwrap().0.content.unwrap();
+        assert_eq!(current, format!("compared:{}:{content}", env!("SOLIDCRAFT_OPEN_COMPARISON")));
+        let key = solidcraft_io::ImportCache::design_key(&current, path);
+        assert!(cache.read_design(&key).is_none(), "the earlier comparison must not satisfy this one");
+
+        let params = json!({"path": path});
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &params).unwrap();
+        assert!(reply["warnings"].to_string().contains("B came out differently"), "{reply}");
+        let area = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["area_mm2"].as_f64().unwrap();
+        assert!((area(&mut opened) - 303.204).abs() < 1e-3, "the area measured by 0.70.0");
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!((area(&mut opened) - 303.204).abs() > 10.0, "Undo shows the rebuild");
+
+        let steps = open_steps::OpenSteps::start(&params, solidcraft_kernel::Validation::default()).unwrap().unwrap();
+        let mut window = Session::default();
+        steps.finish(&mut window).unwrap();
+        assert!(window.rechecking() && (area(&mut window) - 303.204).abs() < 1e-3, "the window shows the saved surface at once");
+        assert!(window.settle_recheck(true).join(" ").contains("B came out differently"));
     }
 
     /// A design another build saved, opened again once this build kept its model (#29815): the
