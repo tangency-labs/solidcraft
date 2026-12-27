@@ -187,6 +187,29 @@ nothing is shrunk. A net that cannot be made within the face's tolerance fails t
 it failed the writing of the flat arrays before. A face with no seam edge stays implicit and is
 written as before.
 
+A face stays implicit too, with the seam edge it has, where the body's check would refuse the
+curve its seam edge would be given on the net (`seam_passes_on_net`, `p1.rs`). A net is only `C0`
+in its parameter across a joint of full multiplicity of its base, and its two sides are fitted
+apart, so its iso curves turn there by the difference of the two fits, where the exact offset's
+do not turn. A loft's wall has such a joint at each end section, where the wall is carried on
+past it, and the seam edge of the grown loft crosses both: on a loft through four circles grown
+by 0.6 the net's seam turns by 0.45° at the first section and 1.17° at the last, and the check
+refuses a curve that turns by more than 1° at a knot of full multiplicity ("Kink at interior
+knot"). So before a face is given its net, each of its seam edges is asked for the curve it
+would get: the net's iso curve along the trim the edge's curve is read from after the swap too
+(`seam_trim`), or, where that trim lies on a seam of the net, along the seam's own line as the
+rims' move draws it (`seam_line`, `iso_along`). That curve is put to the check of an edge's
+curve itself, with the edge's ends (`edge_curve_assert_valid`,
+`solidcore-kernel/src/topology/brep/validation/assert_valid.rs`): its whole verdict, not the
+kink alone. The curve is known before the swap only where the seam's trim is kept across it
+(`keeps_trim_on_net`); a face with a seam edge whose trim is missing or is no iso line is left
+as it is as well. A trim that would be made again is put to the same check as it is held, on
+the surface the face has: where it passes, the body is good as it is and the face is left;
+where it is refused, leaving the face would keep the refused trim, so the face goes on its net
+(a loft through four circles grown by 22, whose seam's trim kinks). Each face is judged alone,
+before the body is changed, and nothing is tried and taken back. A face left so is written as
+before this construction, its seam edge smooth and beside the written net's seam.
+
 ## 4. Folds, collapses and the largest wall
 
 ![Left: a parabolic face whose least radius of curvature is 10 at its apex, its offset by 10 towards the centre of curvature with a cusp on the focal curve, and the wall between them. Right: the same face offset by 14, a curve that crosses itself between two cusps.](offset-and-shell/fold.svg)
@@ -1422,7 +1445,8 @@ results merged, the offset solid made and the sheet's side walls merged. `thicke
 `offset_sheet` is `offset_brep_simple` alone. `offset_solid` takes the first of its routes that
 applies (a torus grown past its hole, pinched rims, the offset by a shell, else
 `offset_brep_simple`; a sharp inset that is refused is tried with its necks cut out), then puts
-the written nets of §3.2 in for the faces with a seam whose offset stayed implicit. A result is
+the written nets of §3.2 in for the faces with a seam whose offset stayed implicit and whose
+seam edge the check passes on the net. A result is
 put in place only once it meets the expectation (`finish`, a closed solid for a thicken).
 
 **The body tolerance is the input's.** The executive's approximation tolerance is the input's
@@ -1486,6 +1510,7 @@ local operation.
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
 | a moved face whose offset is implicit | `crates/solidcore-ops/src/offset/tests.rs` (`a_spline_wall_between_planes_moves_onto_its_parallel`, `a_spline_wall_leaning_over_its_neighbours_moves_onto_its_parallel`) |
 | a grown solid's seam on its written net's seam | `crates/solidcore-ops/src/offset/tests.rs` (`a_grown_closed_lofts_wall_is_its_written_net`, `a_grown_closed_prism_is_grown_again`, `a_grown_spheroids_seam_keeps_its_exact_trims`) |
+| a grown solid's seam the check would refuse on its net | `solidcore-offset/src/offset/offset_executive/p1.rs` tests (`a_seam_curve_is_refused_past_the_checks_one_degree`); `crates/solidcore-ops/src/offset/tests.rs` (`a_grown_loft_whose_nets_seam_kinks_keeps_its_wall_and_seam`) |
 | the ops recipes | `crates/solidcore-ops/src/offset/tests.rs` |
 
 **Open work**, to be filed as issues before it is claimed:

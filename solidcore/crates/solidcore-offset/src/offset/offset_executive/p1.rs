@@ -12,6 +12,7 @@
 //! | `seams_onto_iso_curves`, `seam_iso_curve` (private) | none (a replaced face's seams onto its net's seam) |
 //! | `net_onto_face` (private) | `ReplaceImplicitOffsets`' swap of one face |
 //! | [`seamed_implicit_offset_faces`], [`seamed_faces_onto_nets`] | none (a grown solid's faces with a seam edge given the net they are written with) |
+//! | [`seam_passes_on_net`], `seam_edges`, `seam_trim`, `seam_line`, `iso_along` (private) | none (whether the check passes the curve a face's seam edge would be given on its net) |
 //! | [`certified_offset_surface`] | none (the net `ReplaceImplicitOffsets` puts in an offset face's place, certified; WR-718) |
 //! | [`OffsetExecutive::remove_excess_faces`] | `RemoveExcessFaces` |
 //! | `forget_seconds`, `forget_firsts`, `removed_faces_edgeuses` (private) | `sm_ForgetSeconds`, `sm_ForgetFirsts`, `RemoveExcessFaces`' `sGone` |
@@ -5815,6 +5816,81 @@ pub fn seamed_implicit_offset_faces(brep: &Brep) -> Result<Vec<FaceId>> {
     Ok(seamed)
 }
 
+/// Whether face `f` of `brep`, which holds an implicit offset, can have its seam edges put on
+/// the seam of `net`, the net of that offset in its own parametrisation
+/// ([`seamed_faces_onto_nets`]): asked before the body is changed. Each seam edge must have the
+/// trim its curve is read from ([`seam_trim`]), kept across the swap ([`keeps_trim_on_net`]), so
+/// that the curve the edge is given, the net's iso curve along that trim or along the seam's
+/// line it lies on ([`iso_along`], [`seam_line`]), is known now; and the body's check must pass
+/// that curve on that edge
+/// ([`crate::topology::brep::validation::edge_curve_assert_valid`]). A trim that is not kept
+/// objects only where that check passes it as it is held. Why a net's seam can fail the check
+/// where the offset's own does not: docs/offset-and-shell.md §3.2.
+///
+/// # Errors
+///
+/// Those of the topology queries, of the iso curve's extraction and of the curve's check.
+pub fn seam_passes_on_net(kernel: &Kernel, brep: &Brep, f: FaceId, net: &Surface) -> Result<bool> {
+    use crate::topology::brep::validation::edge_curve_assert_valid as check_passes;
+    let domain = net.natural_uv_domain_with_nurb(kernel)?;
+    for e in seam_edges(brep, f)? {
+        kernel.check_cancelled(OP)?;
+        let Some(trim) = seam_trim(brep, f, e)? else {
+            return Ok(false);
+        };
+        if !keeps_trim_on_net(kernel, trim, Some(net)) {
+            // The trim is made again on the net, so the edge's curve there is not known. A
+            // held trim the body's check passes on the surface the face has is a good body
+            // to keep; one it refuses is not, and the face goes on its net.
+            let held = brep.face(f)?.surface.as_ref();
+            if check_passes(kernel, brep, e, &mut trim.clone(), held)? {
+                return Ok(false);
+            }
+            continue;
+        }
+        // on a seam of the net the edge is given the curve along the seam's own line
+        // ([`closed_rims_on_seam`]), else the one along its trim
+        let line = match iso_curve_seam(kernel, net, trim)? {
+            Some(seam) => seam_line(kernel, &domain, trim, seam, &edge::interval(brep, e)?)?,
+            None => None,
+        };
+        let along = line.as_ref().map_or(trim, |(line, _)| line);
+        let tolerance = edge::tolerance(brep, e)?;
+        let Some(mut iso) = iso_along(kernel, net, &domain, along, tolerance)? else {
+            return Ok(false);
+        };
+        if !check_passes(kernel, brep, e, &mut iso, None)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The seam edges of face `f` (the face on both of their sides), each once, in the order of
+/// the face's edges.
+fn seam_edges(brep: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
+    let mut seams: Vec<EdgeId> = Vec::new();
+    for e in face_edges(brep, f)? {
+        if !seams.contains(&e) && edge::face_on_both_sides(brep, e, f)? {
+            seams.push(e);
+        }
+    }
+    Ok(seams)
+}
+
+/// The UV trim seam edge `e`'s curve on face `f` is read from: that of `e`'s first use on `f`
+/// that holds one in its own slot.
+fn seam_trim(brep: &Brep, f: FaceId, e: EdgeId) -> Result<Option<&Curve>> {
+    for u in edge::edgeuses(brep, e, None, None)? {
+        if eu::face(brep, u)? == Some(f) {
+            if let Some(c) = brep.edgeuse(u)?.uv_trim_curve.as_ref() {
+                return Ok(Some(c));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Not upstream: each face of `nets` given its net in place of the implicit offset it holds
 /// ([`net_onto_face`]), then its seam edges put on the net's seam ([`seams_onto_iso_curves`]).
 /// For a body whose implicit offset faces are written as nets later (a grown solid's, by
@@ -5977,14 +6053,8 @@ fn seams_onto_iso_curves(
     f: FaceId,
     notifications: &mut NotificationStores<'_>,
 ) -> Result<()> {
-    let mut seams: Vec<EdgeId> = Vec::new();
-    for e in face_edges(brep, f)? {
-        if !seams.contains(&e) && edge::face_on_both_sides(brep, e, f)? {
-            seams.push(e);
-        }
-    }
     let mut replaced = false;
-    for e in seams {
+    for e in seam_edges(brep, f)? {
         kernel.check_cancelled(OP)?;
         let Some(replacement) = seam_iso_curve(kernel, brep, f, e)? else {
             continue;
@@ -6058,8 +6128,6 @@ fn closed_rims_on_seam(
     surface: &Surface,
     domain: &Extent2d,
 ) -> Result<Option<SeamRimPlan>> {
-    use crate::nurbs::b_spline_curve::BSplineCurve;
-
     let SurfaceKind::BSpline(net) = surface.kind() else {
         return Ok(None);
     };
@@ -6100,22 +6168,11 @@ fn closed_rims_on_seam(
     if closure_gap >= resolution || !trims.iter().any(|&(_, d, v)| d == direction && v != value) {
         return Ok(None);
     }
-    let ends = trim.ends(k)?;
-    let snap = |p: Vec3| {
-        let p = domain.clamp_point(Point2::new(p.x, p.y));
-        match direction {
-            SurfParamType::U => Point2::new(value, p.y),
-            _ => Point2::new(p.x, value),
-        }
-    };
-    let start_uv = snap(ends.start);
-    let end_uv = snap(ends.end);
-    let [a, b] = [start_uv, end_uv].map(|uv| Vec3::new(uv.x, uv.y, 0.0));
-    if a == b {
+    let Some((uv_line, [start_uv, end_uv])) =
+        seam_line(k, domain, trim, (direction, value), &interval)?
+    else {
         return Ok(None);
-    }
-    let mut uv_line = Curve::from(BSplineCurve::create_line_segment(2, a, b)?);
-    uv_line.edit_parameterization(k, &interval)?;
+    };
     let mut moves = Vec::new();
     for (v, uv) in [(first, start_uv), (last, end_uv)] {
         let point = surface.evaluate_point(k, uv)?;
@@ -6143,6 +6200,35 @@ fn closed_rims_on_seam(
         line: uv_line,
         vertices: moves,
     }))
+}
+
+/// The UV line over `interval` along the seam `trim` lies on, the side `value` of `direction`
+/// of a net's box `domain` ([`iso_curve_seam`]), with its two ends: the trim's ends put into
+/// the box and onto that side. `None` where they are one point.
+fn seam_line(
+    k: &Kernel,
+    domain: &Extent2d,
+    trim: &Curve,
+    (direction, value): (SurfParamType, f64),
+    interval: &Extent1d,
+) -> Result<Option<(Curve, [Point2; 2])>> {
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    let ends = trim.ends(k)?;
+    let snap = |p: Vec3| {
+        let p = domain.clamp_point(Point2::new(p.x, p.y));
+        match direction {
+            SurfParamType::U => Point2::new(value, p.y),
+            _ => Point2::new(p.x, value),
+        }
+    };
+    let uvs = [snap(ends.start), snap(ends.end)];
+    let [a, b] = uvs.map(|uv| Vec3::new(uv.x, uv.y, 0.0));
+    if a == b {
+        return Ok(None);
+    }
+    let mut uv_line = Curve::from(BSplineCurve::create_line_segment(2, a, b)?);
+    uv_line.edit_parameterization(k, interval)?;
+    Ok(Some((uv_line, uvs)))
 }
 
 /// Whether vertex `v`, one end of seam `seam` on `seam_face`, may move to `point` (on the net's
@@ -6283,16 +6369,7 @@ fn seam_iso_curve(kernel: &Kernel, brep: &Brep, f: FaceId, e: EdgeId) -> Result<
     let Some(surface) = face::surface(brep, f)? else {
         return Ok(None);
     };
-    let mut uv_curve = None;
-    for u in edge::edgeuses(brep, e, None, None)? {
-        if eu::face(brep, u)? == Some(f) {
-            if let Some(c) = brep.edgeuse(u)?.uv_trim_curve.as_ref() {
-                uv_curve = Some(c);
-                break;
-            }
-        }
-    }
-    let Some(uv_curve) = uv_curve else {
+    let Some(uv_curve) = seam_trim(brep, f, e)? else {
         return Ok(None);
     };
     let (Some(start), Some(end)) = (edge::start_vertex(brep, e)?, edge::end_vertex(brep, e)?)
@@ -6356,11 +6433,7 @@ fn iso_between_vertices(
     tolerance: f64,
     ends: [(VertexId, Option<Vec3>); 2],
 ) -> Result<Option<Curve>> {
-    let interval = uv_curve.natural_interval();
-    let Some((iso, _)) = crate::surface::surface::p11::extract_iso_curve(
-        kernel, surface, domain, uv_curve, &interval, tolerance,
-    )?
-    else {
+    let Some(iso) = iso_along(kernel, surface, domain, uv_curve, tolerance)? else {
         return Ok(None);
     };
     let span = iso.natural_interval();
@@ -6374,6 +6447,22 @@ fn iso_between_vertices(
         }
     }
     Ok(Some(iso))
+}
+
+/// The iso curve of `surface` along the iso line `uv_curve` over its interval; `None` where
+/// `uv_curve` is no iso line.
+fn iso_along(
+    kernel: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    uv_curve: &Curve,
+    tolerance: f64,
+) -> Result<Option<Curve>> {
+    let interval = uv_curve.natural_interval();
+    let iso = crate::surface::surface::p11::extract_iso_curve(
+        kernel, surface, domain, uv_curve, &interval, tolerance,
+    )?;
+    Ok(iso.map(|(iso, _)| iso))
 }
 
 /// Not upstream (#27699): the tolerances that cover a kept trim on its face's net. A trim kept
@@ -8192,6 +8281,37 @@ mod tests {
             in_mates_slot += usize::from(slot != u);
         }
         assert!(in_mates_slot > 0);
+    }
+
+    /// The curve a seam edge would be given is judged by the body's check of an edge's curve, at
+    /// that check's own limit of 1 degree for a turn at a knot of full multiplicity: two straight
+    /// cubic pieces joined at a knot of multiplicity 3, the second leaving the first's line by
+    /// `rise` over a run of 1, asked as the curve of a box's edge. A rise of 0.0174 is a turn of
+    /// 0.9969 degrees (the cosine `1 / sqrt(1 + rise^2)` = 0.999 848 66, above cos 1 degree =
+    /// 0.999 847 70) and passes; 0.0175 is 1.0026 degrees (0.999 846 92) and is refused.
+    #[test]
+    fn a_seam_curve_is_refused_past_the_checks_one_degree() {
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::validation::edge_curve_assert_valid;
+        let mut kernel = Kernel::default();
+        let body = create_box(&mut kernel, Vec3::ZERO, 2.0, 3.0, 4.0).unwrap();
+        let e = body.edge_list()[0];
+        let turned = |rise: f64| {
+            let mut pieces = [
+                BSplineCurve::create_line_segment(3, Vec3::ZERO, Vec3::X).unwrap(),
+                BSplineCurve::create_line_segment(3, Vec3::X, Vec3::new(2.0, rise, 0.0)).unwrap(),
+            ];
+            for piece in &mut pieces {
+                piece.degree_elevate(3).unwrap();
+            }
+            let joined = BSplineCurve::create_by_joining(&mut pieces, None).unwrap();
+            let knots = joined.nurb_ref().unwrap().knots().to_vec();
+            assert_eq!(knots.len(), 11, "{knots:?}");
+            assert!(knots[4] == knots[6] && knots[3] < knots[4] && knots[6] < knots[7]);
+            edge_curve_assert_valid(&kernel, &body, e, &mut Curve::from(joined), None).unwrap()
+        };
+        assert!(turned(0.0174));
+        assert!(!turned(0.0175));
     }
 
     /// The class, the status the goldens read and whether it is a defect, of `r`'s error.

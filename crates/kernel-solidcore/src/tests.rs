@@ -1362,6 +1362,66 @@ fn a_loft_through_three_ellipses_grown_sharp_cuts_a_block() {
     assert!((left - 3_208_995.30).abs() < 7.5, "{left}");
 }
 
+/// A loft through four circles (radius 6.01926 at z = 0, 8.91362 about (2.45792, -1.74334) at
+/// z = 13.33333, 6.94253 about (0.4572, 0.99964) at z = 26.66667, 7.90644 about (-1.26332,
+/// -2.18484) at z = 40), grown by 0.6 with sharp edges as a cut's tool and cut from the block
+/// x and y -30..30, z -15..60. The net the grown wall is written with turns along its seam by
+/// 1.17 degrees at the loft's last section, so the wall keeps the seam edge it has: on the net's
+/// seam the edge was a curve SMLib's check refuses (`SmBSplineCurve` test #8, "Kink at interior
+/// knot"), and the tool with it.
+///
+/// 260 989.866 is what the cut block measured before the seam edge was put on the net (main at
+/// 4b74f0ed1f, where this cut built): the body is to stay that one. The grown loft states its
+/// wall within 6e-5 (a ten-thousandth of the distance) and has an area of 2 621.70 with its two
+/// ends (the cut block's 27 821.70 less the block's own 25 200): 0.16 at most.
+#[test]
+fn a_loft_through_four_circles_grown_sharp_cuts_a_block() {
+    let circle = |z: f64, x: f64, y: f64, r: f64| (Plane::XY.offset(z), Loop2::circle(Vec2::new(x, y), r));
+    let loft = loft(&[
+        circle(0.0, 0.0, 0.0, 6.01926),
+        circle(13.33333, 2.45792, -1.74334, 8.91362),
+        circle(26.66667, 0.4572, 0.99964, 6.94253),
+        circle(40.0, -1.26332, -2.18484, 7.90644),
+    ])
+    .unwrap();
+    let tool = offset_tool(&loft, None, 0.6, None).unwrap_or_else(|e| panic!("the grown loft: {e}"));
+    let chk = tool.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "the grown loft: {}", chk.text);
+    let block = box_solid(Vec3::new(-30.0, -30.0, -15.0), Vec3::new(30.0, 30.0, 60.0)).unwrap();
+    let cut = boolean(&block, &tool, BoolOp::Cut).unwrap_or_else(|e| panic!("the cut: {e}")).unwrap();
+    let chk = cut.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "the cut block: {}", chk.text);
+    let left = measure(&cut).unwrap().volume;
+    assert!((left - 260_989.866).abs() < 0.16, "{left}");
+}
+
+/// A loft through four circles (radius 52.5764 at z = 0, 41.03795 about (-10.50052, -20.71072) at
+/// z = 400 / 3, 71.56533 about (-14.65442, 13.60982) at z = 800 / 3, 65.79964 about (20.19382,
+/// 16.90538) at z = 400), grown by 22 with sharp edges as a cut's tool and cut from the block x and
+/// y -600..600, z -400..800. The UV trim the grown wall's seam holds on its offset is one SMLib's
+/// check refuses (`SmBSplineCurve` test #7, "Kink at interior knot"), so it is not kept on the
+/// wall's net and the seam's curve there is not known beforehand. Left as it was for that, the
+/// wall kept the refused trim; on its net the trim is made again, and the tool and the cut block
+/// pass the full check.
+#[test]
+fn a_grown_loft_whose_seams_trim_is_refused_goes_on_its_net() {
+    let circle = |z: f64, x: f64, y: f64, r: f64| (Plane::XY.offset(z), Loop2::circle(Vec2::new(x, y), r));
+    let loft = loft(&[
+        circle(0.0, 0.0, 0.0, 52.5764),
+        circle(400.0 / 3.0, -10.50052, -20.71072, 41.03795),
+        circle(800.0 / 3.0, -14.65442, 13.60982, 71.56533),
+        circle(400.0, 20.19382, 16.90538, 65.79964),
+    ])
+    .unwrap();
+    let tool = offset_tool(&loft, None, 22.0, None).unwrap_or_else(|e| panic!("the grown loft: {e}"));
+    let chk = tool.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "the grown loft: {}", chk.text);
+    let block = box_solid(Vec3::new(-600.0, -600.0, -400.0), Vec3::new(600.0, 600.0, 800.0)).unwrap();
+    let cut = boolean(&block, &tool, BoolOp::Cut).unwrap_or_else(|e| panic!("the cut: {e}")).unwrap();
+    let chk = cut.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "the cut block: {}", chk.text);
+}
+
 /// The regular tetrahedron of the test above filleted r = 1 on all six edges, the fillet's
 /// rolling-ball corners at its four corners (the corner balls the change above builds, here
 /// through the blend). Its inradius is sqrt 3, so every point of it more than 1 inside lies in

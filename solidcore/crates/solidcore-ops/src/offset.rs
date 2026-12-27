@@ -45,7 +45,7 @@ use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
 };
 use solidcore::offset::offset_executive::p1::{
-    certified_offset_surface_with_joints, seamed_implicit_offset_faces,
+    certified_offset_surface_with_joints, seam_passes_on_net, seamed_implicit_offset_faces,
 };
 use solidcore::offset::offset_executive::p2::{
     cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
@@ -2299,7 +2299,9 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
 /// tolerance of the written net but not on the net's seam, and the check of the body read back
 /// from those arrays refuses a vertex an edge leaves beside the seam (`SmFace` test #36, "Face
 /// Near missing Seam"). A face with no seam edge has no such edge: it stays the implicit offset,
-/// written as before. `Body::to_record` writes the faces changed here as the plain nets they
+/// written as before. So does a face whose seam edge would get a curve on the net that the
+/// body's check refuses ([`seam_passes_on_net`], asked of each face before anything is changed).
+/// `Body::to_record` writes the faces changed here as the plain nets they
 /// now are, without the offset as their definition. `made`'s faces must state the tolerances
 /// that writer states ([`solidcore::topology::face::p3::raise_faces_to_body_tolerance`]).
 ///
@@ -2331,12 +2333,18 @@ fn seams_onto_written_nets(k: &mut Kernel, made: &mut Brep) -> solidcore::Result
             )
             .into_error()
         })?;
+        if !seam_passes_on_net(k, made, f, &net)? {
+            continue;
+        }
         // The flat arrays hold the net alone, so the body read back from them has no
         // definition on this face. Kept here, `Body::to_record` would write the face with the
         // offset as its definition, which is no plain net to Edit Face
         // (`surface_cvs::untrimmed_face` refuses it).
         net.clear_definition();
         nets.push((f, net));
+    }
+    if nets.is_empty() {
+        return Ok(());
     }
     seamed_faces_onto_nets_simple(k, made, nets)
 }

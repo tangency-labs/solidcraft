@@ -12448,6 +12448,56 @@ fn a_grown_closed_lofts_wall_is_its_written_net() {
     assert!(report.is_valid(), "read back: {}", report.text);
 }
 
+/// A loft through four circles (radius 6.01926 at z = 0, 8.91362 about (2.45792, -1.74334) at
+/// z = 13.33333, 6.94253 about (0.4572, 0.99964) at z = 26.66667, 7.90644 about (-1.26332,
+/// -2.18484) at z = 40) grown by 0.6 with sharp edges keeps its wall as the implicit offset, with
+/// the seam edge lifted from it, and passes SMLib's full check read back from its record. The
+/// wall's net turns along its seam by 1.17 degrees where the wall is carried on past the last
+/// section, so the seam edge put on it was a curve the check refuses (`SmBSplineCurve` test 8,
+/// "Kink at interior knot").
+#[test]
+fn a_grown_loft_whose_nets_seam_kinks_keeps_its_wall_and_seam() {
+    use solidcore::surface::surface::{Surface, SurfaceKind};
+    use std::f64::consts::TAU;
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let circle = |[x, y, z, radius]: [f64; 4]| {
+        vec![crate::sweep::Curve::Arc {
+            center: [x, y, z],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.0,
+            end: TAU,
+        }]
+    };
+    let sections = [
+        [0.0, 0.0, 0.0, 6.01926],
+        [2.45792, -1.74334, 13.33333, 8.91362],
+        [0.4572, 0.99964, 26.66667, 6.94253],
+        [-1.26332, -2.18484, 40.0, 7.90644],
+    ]
+    .map(circle);
+    let grown = crate::sweep::loft(&sections, 3, true).unwrap();
+    offset_solid(&grown, 0.6, false).unwrap();
+    let walls = session::with_body("the grown loft's wall", &grown, |_, b| {
+        let mut walls = 0;
+        for &f in b.face_list() {
+            let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
+            assert!(!matches!(kind, Some(SurfaceKind::BSpline(_))), "a net");
+            walls += usize::from(matches!(kind, Some(SurfaceKind::OffsetSurface(_))));
+        }
+        Ok(Some(walls))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(walls, 1, "one wall, the implicit offset");
+    let report = through_its_record(&grown)
+        .check(crate::CheckLevel::All)
+        .unwrap();
+    assert!(report.is_valid(), "read back: {}", report.text);
+}
+
 /// A spheroid (a sphere of radius 10 scaled by 1.5, 1.5 and 2.5: one rational face with a seam
 /// between its two poles) grown by 0.5 with sharp edges. Its wall is put on the net it is
 /// written with, and the seam's two UV trims stay exact iso lines of two points on the sides of

@@ -3,14 +3,13 @@
 //! (`flat_from_brep` in its `smlib` crate, the way every body leaves an operation there) calls it
 //! for every such face; `offset_solid` of `solidcore-ops` calls it for the faces with a seam edge,
 //! so that the body holds the net those arrays are written with and the seam edge is that net's
-//! seam. The two call one function, so they cannot differ. `Body::to_record`, the kernel's own
+//! seam (where the check passes the edge there, `p1::seam_passes_on_net`). The two call one
+//! function, so they cannot differ. `Body::to_record`, the kernel's own
 //! writer, never makes this choice: it writes such a face of a grown solid as the plain net the
 //! body now holds, without the definition.
 
-use cad_values::brep::approximation_tolerance;
-
 use super::p1::certified_offset_surface_with_joints;
-use crate::geom::tol::approx_tol3d;
+use crate::geom::tol::{approx_tol3d, approximation_tolerance};
 use crate::kernel::Kernel;
 use crate::offset::construction::sheets::c0_joints_meet;
 use crate::surface::surface::{Surface, SurfaceKind};
