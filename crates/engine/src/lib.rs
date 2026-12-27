@@ -3090,7 +3090,7 @@ impl Session {
 
     /// [`Self::opened`], its features evaluated under `validation` ([`Session::set_validation`]).
     pub fn opened_validating(doc: Document, saved: Option<&solidcraft_doc::SavedModel>, validation: solidcraft_kernel::Validation) -> Self {
-        Self::opened_healing_mode(doc, saved, validation, None, false)
+        Self::opened_healing_mode(doc, saved, validation, None, false, None)
     }
 
     /// [`Self::opened_validating`] for read-only linked-design loads: adopts a thinned cache's
@@ -3101,14 +3101,21 @@ impl Session {
         saved: Option<&solidcraft_doc::SavedModel>,
         validation: solidcraft_kernel::Validation,
     ) -> Self {
-        Self::opened_healing_mode(doc, saved, validation, None, true)
+        Self::opened_healing_mode(doc, saved, validation, None, true, None)
     }
 
     /// [`Self::opened_validating`] with no saved model, for a design made from the one `from`
     /// evaluates, whose features keep their ids (Extract to File's new design): its imports are
     /// evaluated as their checks healed them in `from` ([`Model::take_import_heals`]).
     pub(crate) fn opened_taking_heals(doc: Document, validation: solidcraft_kernel::Validation, from: &Model) -> Self {
-        Self::opened_healing_mode(doc, None, validation, Some(from), false)
+        Self::opened_healing_mode(doc, None, validation, Some(from), false, None)
+    }
+
+    /// [`Self::opened_validating`] with no saved model, sharing `from`'s evaluation cache
+    /// ([`solidcraft_doc::EvalCache`]): the features `doc` has in common with what was evaluated
+    /// through that cache aren't built again (a plugin checking one trial design after another).
+    pub(crate) fn opened_sharing_cache(doc: Document, validation: solidcraft_kernel::Validation, from: &Model) -> Self {
+        Self::opened_healing_mode(doc, None, validation, None, false, Some(from))
     }
 
     fn opened_healing_mode(
@@ -3117,6 +3124,7 @@ impl Session {
         validation: solidcraft_kernel::Validation,
         heals: Option<&Model>,
         final_only: bool,
+        cache: Option<&Model>,
     ) -> Self {
         // A design's font files are checked like its other paths before it is evaluated.
         solidcraft_io::vfs::install_checks();
@@ -3135,6 +3143,9 @@ impl Session {
                 let _reads = cmd::realign_imports(Arc::make_mut(&mut doc));
                 let mut model = Model::new();
                 model.set_validation(validation);
+                if let Some(from) = cache {
+                    model.cache = from.cache.clone();
+                }
                 if let Some(from) = heals {
                     model.take_import_heals(from);
                 }
@@ -6349,7 +6360,7 @@ impl Session {
                 continue;
             }
             if !report.keeps_orientation() {
-                return Err(sketch_conflict_error(&f.name, before, &sk, &report));
+                return Err(sketch_conflict_error(&self.doc, &f.name, before, solved_geometry.get(&f.id), &sk, &report));
             }
             if let Some(before_sketch) = solved_geometry.get(&f.id)
                 && let Some(why) = cmd::collapse_reason(before_sketch, &sk)
@@ -6529,7 +6540,7 @@ impl Session {
                 // The solve names the constraints it gave up on, which may take in ones the
                 // conflict does not need: the dimensions the value changed, with the constraints
                 // they conflict with (as a refused edit names them), when that set can be found.
-                return Err(sketch_conflict_error(&r.name, before, &k.sketch, &k.report));
+                return Err(sketch_conflict_error(&self.doc, &r.name, before, solved_geometry.get(&r.id), &k.sketch, &k.report));
             }
             if let Some(w) = k.report.wires.as_ref().filter(|w| !w.ok && wires_held.contains(&r.id)) {
                 let why = w.failure(|f| format!("its 3D constraints would conflict ({f})"));
@@ -7213,9 +7224,13 @@ impl Session {
                         if !display_only
                             && self.replacements == replacements
                             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
-                            && before_state.is_some_and(|prev| !Arc::ptr_eq(&prev, &self.model.state()))
+                            && let Some(prev) = before_state.filter(|prev| !Arc::ptr_eq(prev, &self.model.state()))
                         {
                             self.inherit_new_copy_appearances(&previous_copies);
+                            let unmarked = self.doc.clone();
+                            if cmd::carry_looks_to_late_pieces(self, &prev, &previous_doc) {
+                                self.refresh_render(&unmarked);
+                            }
                         }
                         if !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
                             cmd::piece_names::warn(&mut v, cmd::piece_names::brought_back(self, &previous_doc));
@@ -9726,11 +9741,19 @@ fn own_values(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<Stri
 
 /// Format the refusal error for a sketch whose own parameter values make its constraints conflict.
 fn sketch_conflict_error(
+    doc: &solidcraft_doc::Document,
     name: &str,
     before: &std::collections::BTreeMap<String, f64>,
+    solved_before: Option<&solidcraft_sketch::Sketch>,
     sketch: &solidcraft_sketch::Sketch,
     report: &solidcraft_sketch::SolveReport,
 ) -> EngineError {
+    if !report.folded.is_empty()
+        && let Some(was) = solved_before.filter(|was| placed_points(was) == placed_points(sketch))
+        && let Some(why) = cmd::round_too_large(doc, was, sketch)
+    {
+        return EngineError::Other(format!("sketch `{name}`: {why}; the values were not changed"));
+    }
     let mut report = report.clone();
     let now = own_values(sketch);
     let changed: Vec<String> =

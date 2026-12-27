@@ -65,6 +65,7 @@ use solidcore::blend::chain_seams::{
     sphere_seam_turns_off_chain, sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges,
     turn_seams, TurnedSeam,
 };
+use solidcore::blend::chain_touches::{split_smooth_touches, touches_smooth_edges};
 use solidcore::blend::chamfer_side::{
     faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
     wedge_at_middle,
@@ -1752,8 +1753,171 @@ fn pass_as_asked(
         }
         // the turned pass refused or failed: the pass as below, on `b` as it was
     }
-    pass_from_seam(k, b, p, stopped)
+    pass_or_touches_apart(k, b, p, stopped)
 }
+
+/// (solidcraft#41861) [`pass_from_seam`] and, where it is refused and a smooth edge touches the
+/// chain at one of its vertices ([`solidcore::blend::chain_touches`]), the pass again on `b` as it
+/// was given with that edge on a vertex of its own there: the chain runs on through the point,
+/// where the one vertex asks for a corner of more edges than any kind builds. A round of one
+/// radius an edge takes the other pieces of its creases with it, each at the radius of the edge it
+/// follows; another section is tried only where the chain has them all, and a chamfer not at all:
+/// none was found that builds this way, and trying made its refusal many times as long. The
+/// second pass is kept only where it builds; otherwise the first refusal stands, and the body as
+/// it left it.
+fn pass_or_touches_apart(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    // (the question only decides whether a refusal is tried again: where it cannot be answered
+    // the pass runs as without it)
+    if p.section.chamfer() {
+        return pass_from_seam(k, b, p, stopped);
+    }
+    let touched = match touches_smooth_edges(k, b, p.edges, SMOOTH_TOUCH_DEG) {
+        Ok(touched) => touched,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => false,
+    };
+    let given = if touched { b.snapshot().ok() } else { None };
+    let Some(given) = given else {
+        return pass_from_seam(k, b, p, stopped);
+    };
+    let log = k.blend_face_log.clone();
+    let first = pass_from_seam(k, b, p.clone(), stopped);
+    match &first {
+        Ok(Ok(_)) => return first,
+        Err(e) if e.is_cancelled() => return first,
+        // stopped for blends that go first, not refused
+        Ok(Err(_)) if !stopped.roll_overs.is_empty() || stopped.overflow.is_some() => return first,
+        Ok(Err(_)) | Err(_) => {}
+    }
+    let Ok(failed) = b.snapshot() else {
+        return first;
+    };
+    b.restore(given);
+    let log_failed = std::mem::replace(&mut k.blend_face_log, log);
+    let trim = p.trim;
+    let kept = kept_or_put_back(k, stopped, trim, |k, stopped| {
+        crate::attempts::run_nested("ops.pass.touches_apart", || {
+            pass_touches_apart(k, b, p, stopped)
+        })
+    })?;
+    if let Some(made) = kept {
+        return Ok(Ok(made));
+    }
+    b.restore(failed);
+    k.blend_face_log = log_failed;
+    first
+}
+
+/// The second pass of [`pass_or_touches_apart`], kept only where its result is as sound as the
+/// body it was given ([`validation::standing`](solidcore::topology::brep::validation::standing)).
+/// Refused as having no effect where no vertex comes apart, where two picked edges between the
+/// same two faces have different radii, or where a section that is not one radius an edge lacks a
+/// piece of its crease.
+fn pass_touches_apart(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    use solidcore::topology::brep::validation;
+    let none = || Ok(Err(Refused::Error(Error::NoEffect)));
+    let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+    let same;
+    let same: Option<&dyn Fn(usize, usize) -> bool> = match p.section {
+        Section::Round(radii) if p.laws.is_empty() => {
+            same = move |i: usize, j: usize| radii.get(i) == radii.get(j);
+            Some(&same)
+        }
+        _ => None,
+    };
+    let Some(apart) = split_smooth_touches(k, b, p.edges, SMOOTH_TOUCH_DEG, same)? else {
+        return none();
+    };
+    *stopped = Stopped::default();
+    let edges: Vec<EdgeId> = apart.edges.iter().map(|&(e, _)| e).collect();
+    let (mut sizes, mut turns) = (Vec::new(), Vec::new());
+    let whole = if edges.len() == p.edges.len() && edges.iter().all(|e| p.edges.contains(e)) {
+        p
+    } else {
+        let Section::Round(radii) = p.section else {
+            return none();
+        };
+        if radii.len() != p.edges.len() || !p.laws.is_empty() {
+            return none();
+        }
+        for &(e, from) in &apart.edges {
+            let (Some(&radius), Some(picked)) = (radii.get(from), p.edges.get(from)) else {
+                return none();
+            };
+            sizes.push(radius);
+            if let Some(&(_, turn)) = p.edge_turns.iter().find(|(x, _)| x == picked) {
+                turns.push((e, turn));
+            }
+        }
+        Pass {
+            edges: &edges,
+            section: Section::Round(&sizes),
+            edge_turns: &turns,
+            ..p
+        }
+    };
+    let made = pass_or_split_at_crossings(k, b, &whole, stopped)?;
+    if made.is_err() {
+        return Ok(made);
+    }
+    let sound = |k: &mut Kernel, b: &Brep| -> solidcore::Result<bool> {
+        let now = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+        Ok(now.check.failures_beyond(&input.check).is_empty() && (now.manifold || !input.manifold))
+    };
+    if !apart.turned.is_empty() {
+        // the seams as they were, unless one now lies where the round cannot take it
+        let turned = b.snapshot()?;
+        match seams_back(k, b, &apart.turned).and_then(|()| sound(k, b)) {
+            Ok(true) => return Ok(made),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => b.restore(turned),
+        }
+    }
+    if !sound(k, b)? {
+        return none();
+    }
+    Ok(made)
+}
+
+/// [`pass_from_seam`] and, where it is refused, the pass again with the chain split where its
+/// ball's contact crosses a smooth edge ([`pass_split_at_contact_crossings`]): beside a touch the
+/// contact lies past the smooth edge that touches the chain, on the face beyond.
+fn pass_or_split_at_crossings(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+    stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    let first = b.with_rollback(
+        |b| pass_from_seam(k, b, p.clone(), stopped),
+        |r| matches!(r, Ok(Ok(_))),
+    )?;
+    if first.is_ok() || p.seam_split {
+        return Ok(first);
+    }
+    for split in [split_at_contact_crossings, split_at_junction_crossings] {
+        if let Some(Ok(made)) = pass_split_at_contact_crossings(k, b, p, split)? {
+            *stopped = Stopped::default();
+            return Ok(Ok(made));
+        }
+    }
+    Ok(first)
+}
+
+/// How far from tangent, in degrees, the faces beside an edge may meet for it to be one that only
+/// touches a chain ([`pass_or_touches_apart`]): the angle up to which a round rolls over an edge
+/// onto the next face.
+const SMOOTH_TOUCH_DEG: f64 = 1.0;
 
 /// [`pass`] on `b` with no seam turned off a pole.
 fn pass_from_seam(
