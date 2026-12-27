@@ -36,8 +36,18 @@ thread_local! {
     /// The limit in place of [`FACES_TRIED_FOR`] ([`trying_faces_for`]).
     static TRIED_FOR: std::cell::Cell<web_time::Duration> = const { std::cell::Cell::new(FACES_TRIED_FOR) };
     /// The [`Wording`] this thread's work is in: whether it leaves the tries to a later run, and
-    /// whether a refusal went without them, or without all of them.
-    static WORDING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// what a refusal went without.
+    static WORDING: std::cell::Cell<(bool, Untried)> = const { std::cell::Cell::new((false, Untried::Nothing)) };
+}
+
+/// The tries a refusal was worded without ([`Wording`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Untried {
+    Nothing,
+    /// All, left to a later run.
+    LeftOut,
+    /// Those there was no time for.
+    CutShort,
 }
 
 /// Runs `f` with the faces of a refused sheet tried for `limit` at most, for tests of the limit.
@@ -57,17 +67,22 @@ pub fn trying_faces_for<R>(limit: web_time::Duration, f: impl FnOnce() -> R) -> 
 /// own ([`walls_open_where_faces_meet`]). A preview's first pass leaves them to the certified pass
 /// that follows once the inputs stand still, and which new inputs stop.
 #[must_use = "the scope ends when the value is dropped"]
-pub(super) struct Wording((bool, bool));
+pub(super) struct Wording((bool, Untried));
 
 impl Wording {
     pub(super) fn left_to_a_later_run(later: bool) -> Self {
-        Self(WORDING.with(|c| c.replace((later, false))))
+        Self(WORDING.with(|c| c.replace((later, Untried::Nothing))))
     }
 
-    /// Whether a refusal was worded without all its tries: a later run may say more, so it is not
-    /// kept.
-    pub(super) fn unfinished(&self) -> bool {
-        WORDING.with(std::cell::Cell::get).1
+    /// Whether a refusal left its tries to a later run, which may say more: it is not kept.
+    pub(super) fn left_out(&self) -> bool {
+        WORDING.with(std::cell::Cell::get).1 == Untried::LeftOut
+    }
+
+    /// Whether the time for a refusal's tries ran out. It is kept while the inputs are the same, as
+    /// another run would take as long again, but not saved ([`FeatureResult::tries_cut`]).
+    pub(super) fn cut_short(&self) -> bool {
+        WORDING.with(std::cell::Cell::get).1 == Untried::CutShort
     }
 }
 
@@ -77,15 +92,15 @@ impl Drop for Wording {
     }
 }
 
-/// Notes a refusal worded without all its tries ([`Wording::unfinished`]).
-fn worded_without_tries() {
-    WORDING.with(|c| c.set((c.get().0, true)));
+/// Notes a refusal worded without all its tries ([`Wording`]).
+fn worded_without(tries: Untried) {
+    WORDING.with(|c| c.set((c.get().0, tries)));
 }
 
 /// `refused`, the refusal to thicken `sheet`, in plain words where the walls of its faces don't
 /// close into a solid, with what to do about it where that helps: taken apart, the faces thicken.
 /// Each of them is tried, so the advice always works; it is left out where one doesn't thicken
-/// alone either, or where they can't all be tried in [`FACES_TRIED_FOR`] (that refusal isn't kept,
+/// alone either, or where they can't all be tried in [`FACES_TRIED_FOR`] (that refusal isn't saved,
 /// [`Wording`]). The kernel's own words go to the log. Any other refusal is returned as it is.
 fn walls_open_where_faces_meet(feature: &str, sheet: &Body, thickness: f64, symmetric: bool, refused: kernel::KernelError) -> kernel::KernelError {
     use kernel::OffsetCause::{LoopGap, NotManifold};
@@ -102,14 +117,14 @@ fn walls_open_where_faces_meet(feature: &str, sheet: &Body, thickness: f64, symm
         return refused;
     }
     if WORDING.with(std::cell::Cell::get).0 {
-        worded_without_tries();
+        worded_without(Untried::LeftOut);
         return refused;
     }
     let (began, limit) = (web_time::Instant::now(), TRIED_FOR.with(std::cell::Cell::get));
     let each_thickens = kernel::unstitch(sheet, &[]).and_then(|(faces, _)| {
         for face in &faces {
             if began.elapsed() >= limit {
-                worded_without_tries();
+                worded_without(Untried::CutShort);
                 return Ok(false);
             }
             kernel::thicken(face, thickness, symmetric)?;

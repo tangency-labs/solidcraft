@@ -15671,11 +15671,16 @@ mod tests {
         s
     }
 
+    /// `f` with time to try every face of a refused sheet, however slow the machine.
+    fn with_time_for_every_face<R>(f: impl FnOnce() -> R) -> R {
+        solidcraft_doc::trying_faces_for(web_time::Duration::from_secs(3600), f)
+    }
+
     /// Thicken of `P` half each way is refused with what to do, in plain words; that done, the
     /// pieces have the volumes `want` (in either order).
     fn thickens_once_unstitched(s: &mut Session, thickness: f64, want: [f64; 2]) {
         let thicken = |bodies: &[String]| json!({"bodies": bodies, "thickness": thickness, "symmetric": true});
-        let e = s.execute("surface.thicken", &thicken(&["P".into()])).unwrap_err().to_string();
+        let e = with_time_for_every_face(|| s.execute("surface.thicken", &thicken(&["P".into()]))).unwrap_err().to_string();
         assert!(e.contains("Use Unstitch on the sheet, then thicken the pieces together in one Thicken") && !e.contains("SMLib"), "{e}");
         run(s, "surface.unstitch", json!({"body": "P"}));
         let names = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
@@ -15717,7 +15722,7 @@ mod tests {
     /// tried or before, leaves nothing that OK would say instead.
     #[test]
     fn thicken_says_the_same_in_the_preview_and_after_a_cancelled_run() {
-        solidcraft_kernel::rigor::following_designs(|| {
+        let follow = || {
             let thicken = json!({"bodies": ["P"], "thickness": 2.339, "symmetric": true});
             let advice = "Use Unstitch on the sheet, then thicken the pieces together in one Thicken";
             let mut s = arc_and_flat_walls();
@@ -15737,10 +15742,6 @@ mod tests {
                 }
             }
             assert!(cancelled > 0);
-            // Out of time before the first face: the short refusal, which isn't kept either.
-            let out_of_time = web_time::Duration::ZERO;
-            let short = solidcraft_doc::trying_faces_for(out_of_time, || s.execute("surface.thicken", &thicken)).unwrap_err().to_string();
-            assert!(short.contains("Thicken can't make a closed wall of this sheet.") && !short.contains("Unstitch"), "{short}");
             // The first pass of the preview leaves the faces to the pass that new inputs stop.
             let Err(first) = s.preview_world_evaluated(&[("surface.thicken".to_string(), thicken.clone())]) else {
                 panic!("the preview refuses the wall")
@@ -15754,17 +15755,47 @@ mod tests {
             let said = s.execute("surface.thicken", &thicken).unwrap_err().to_string();
             assert!(said.contains(advice), "{said}");
             assert_eq!(shown.to_string(), said);
-            // The same with the failing step in the design: what ran out of time is not saved with it.
-            let id = run(&mut s, "surface.thicken", json!({"bodies": ["P"], "thickness": 0.01}))["feature"].as_u64().unwrap();
+        };
+        solidcraft_kernel::rigor::following_designs(|| with_time_for_every_face(follow));
+    }
+
+    /// #42394: a refusal whose tries ran out of time is the short one. It is kept while its inputs
+    /// are the same, so an edit after it doesn't run the step again, but it isn't saved.
+    #[test]
+    fn a_thicken_refused_without_time_for_its_tries_is_not_run_again() {
+        let advice = "Use Unstitch on the sheet, then thicken the pieces together in one Thicken";
+        let short = "Thicken can't make a closed wall of this sheet.";
+        let thick = |s: &mut Session, id: u64, by: &str| {
             if let solidcraft_doc::FeatureKind::Thicken { thickness, symmetric, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind {
-                (*thickness, *symmetric) = (solidcraft_doc::Expr::from("2.339"), true);
+                (*thickness, *symmetric) = (solidcraft_doc::Expr::from(by), true);
             }
-            solidcraft_doc::trying_faces_for(out_of_time, || s.refresh());
+        };
+        let says = |s: &Session, id: u64, words: &str, saved: bool| {
             let result = s.model.result(id).unwrap();
-            assert!(!result.error.as_ref().unwrap().contains("Unstitch") && !result.failure_saved(), "{:?}", result.error);
-            s.refresh();
-            let result = s.model.result(id).unwrap();
-            assert!(result.error.as_ref().unwrap().contains(advice) && result.failure_saved(), "{:?}", result.error);
+            assert!(result.error.as_ref().unwrap().contains(words), "{words}: {:?}", result.error);
+            assert_eq!(result.failure_saved(), saved, "{words}");
+        };
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = arc_and_flat_walls();
+            let id = run(&mut s, "surface.thicken", json!({"bodies": ["P"], "thickness": 0.01}))["feature"].as_u64().unwrap();
+            thick(&mut s, id, "2.339");
+            solidcraft_doc::trying_faces_for(web_time::Duration::ZERO, || s.refresh());
+            says(&s, id, short, false);
+            with_time_for_every_face(|| {
+                // (run again now, it would find the time and say more)
+                s.refresh();
+                says(&s, id, short, false);
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "After"}));
+                run(&mut s, "sketch.finish", json!({}));
+                says(&s, id, short, false);
+                // Another thickness is tried in full; the first one again is still known.
+                thick(&mut s, id, "2.34");
+                s.refresh();
+                says(&s, id, advice, true);
+                thick(&mut s, id, "2.339");
+                s.refresh();
+                says(&s, id, short, false);
+            });
         });
     }
 
@@ -15798,7 +15829,8 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["slant", "side"], "axis": "y", "angle": "90 deg", "body_name": "Cone"}));
         assert_eq!(s.world_state().unwrap().body("Cone").unwrap().body.face_count(), 2);
-        let e = s.execute("surface.thicken", &json!({"bodies": ["Cone"], "thickness": 1, "symmetric": true})).unwrap_err().to_string();
+        let cone = json!({"bodies": ["Cone"], "thickness": 1, "symmetric": true});
+        let e = with_time_for_every_face(|| s.execute("surface.thicken", &cone)).unwrap_err().to_string();
         assert!(e.contains("can't make a closed wall of this sheet") && !e.contains("Unstitch"), "{e}");
     }
 
