@@ -3295,6 +3295,16 @@ impl<'target> FilletSession<'target> {
                         _ => None,
                     })
                     .collect();
+                let later_pass_edges: Vec<EdgeId> = executive
+                    .later_pass_edges
+                    .iter()
+                    .filter_map(|edge| match edge {
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge)) => {
+                            Some(*edge)
+                        }
+                        _ => None,
+                    })
+                    .collect();
                 // Not upstream (T-7073): a chamfer held at every station meets its corner with
                 // the offsets of its station there, its wedge at the vertex, not with whatever
                 // station its solver's offsets were last set to by its trace: the corner's
@@ -3347,6 +3357,7 @@ impl<'target> FilletSession<'target> {
                     vertex,
                     &edgeuses,
                     &earlier_pass_faces,
+                    &later_pass_edges,
                     |edgeuse| {
                         let object =
                             FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(edgeuse));

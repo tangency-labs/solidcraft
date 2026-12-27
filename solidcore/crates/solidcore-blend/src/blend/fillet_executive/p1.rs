@@ -523,6 +523,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             overflow_end_pairs: Vec::new(),
             fan_split_points: Vec::new(),
             earlier_pass_faces: Vec::new(),
+            later_pass_edges: Vec::new(),
             fit_radius: -1.0,
             fit_edge: None,
             fit_kind: super::p3::FitKind::Radius,
@@ -694,6 +695,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// one an earlier pass of the same blend made ([`Self::add_earlier_pass_face`]).
     pub fn is_earlier_pass_face(&self, face: &O) -> bool {
         self.earlier_pass_faces.contains(face)
+    }
+
+    /// Not upstream (#41815): an edge scheduled for a later pass of the same blend command,
+    /// which this pass must not run on over at a smooth vertex.
+    pub fn add_later_pass_edge(&mut self, edge: O) {
+        self.later_pass_edges.push(edge);
     }
 
     /// `SetClassifyOnly` (the fork's, WR-634, tangency-labs/smlib@241f7ba): before

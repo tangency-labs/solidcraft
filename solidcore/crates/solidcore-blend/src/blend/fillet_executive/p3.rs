@@ -786,6 +786,11 @@ pub struct FilletExecutive<O> {
     /// `AddEarlierPassFace`. An edge of theirs that a later round runs on into is no
     /// partial tangent chain's end (`EndAtSmoothVertex`).
     pub earlier_pass_faces: Vec<O>,
+    /// Not upstream (#41815): the target edges scheduled for a later pass of the same blend
+    /// command (e.g. the non-overflowing edges in `overflow_first`). An earlier pass must not
+    /// let its round run on past a smooth vertex into one of these edges (`EndAtSmoothVertex`),
+    /// which is still waiting for its own round.
+    pub later_pass_edges: Vec<O>,
     /// `m_dFitRadius` (the fork's, tangency-labs/smlib a3d6d81; `-1` from the
     /// constructor): with a refusal as too large ([`FilletErrorType::NoRoom`]), the largest
     /// size that builds, of kind [`Self::fit_kind`]: `> 0`, `0` when none does, `< 0` when

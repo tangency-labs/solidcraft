@@ -838,6 +838,7 @@ fn state() -> FilletExecutive<Handle> {
         overflow_end_pairs: Vec::new(),
         fan_split_points: Vec::new(),
         earlier_pass_faces: Vec::new(),
+        later_pass_edges: Vec::new(),
         fit_radius: -1.0,
         fit_edge: None,
         fit_kind: FitKind::Radius,

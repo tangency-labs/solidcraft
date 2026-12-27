@@ -1381,6 +1381,8 @@ struct Pass<'a> {
     setbacks: &'a [(VertexId, f64)],
     /// Faces an earlier pass of the same blend made ([`FilletSession::add_earlier_pass_face`]).
     earlier: &'a [FaceId],
+    /// Edges scheduled for a later pass of the same blend ([`FilletSession::add_later_pass_edge`]).
+    later: &'a [EdgeId],
     /// Mark the set-back corners' patches and return them.
     patches: bool,
     overflow: Option<Overflow>,
@@ -2279,6 +2281,9 @@ fn pass_on(
         for &f in p.earlier {
             s.add_earlier_pass_face(f);
         }
+        for &e in p.later {
+            s.add_later_pass_edge(e);
+        }
         s.set_roll_over_classify(p.roll_over == RollOverStep::Classify);
         s.set_roll_over_pass(match p.roll_over {
             RollOverStep::Concave(ends) => ends.to_vec(),
@@ -2505,6 +2510,7 @@ fn together<'a>(
         laws: Vec::new(),
         setbacks: &[],
         earlier,
+        later: &[],
         patches: false,
         overflow: None,
         turn,
@@ -2688,6 +2694,7 @@ fn crossing_end_passes(
             laws: Vec::new(),
             setbacks: &[],
             earlier: &[],
+            later: &[],
             patches: false,
             overflow: None,
             turn,
@@ -3058,6 +3065,7 @@ fn overflow_first(
             laws: Vec::new(),
             setbacks: &[],
             earlier: &[],
+            later: &[],
             patches: false,
             overflow: Some(Overflow {
                 classify_only: true,
@@ -3171,15 +3179,19 @@ fn overflow_first(
             copy => copy.ok().map(|copy| (copy, k.blend_face_log.clone())),
         }
     };
-    let lead_pass = together(
-        &lead,
-        section(&lead_sizes),
-        turn,
-        &lead_turns,
-        &[],
-        contract,
-        trim,
-    );
+    let later: Vec<EdgeId> = rest.iter().filter_map(|&i| again.get(i).copied()).collect();
+    let lead_pass = Pass {
+        later: &later,
+        ..together(
+            &lead,
+            section(&lead_sizes),
+            turn,
+            &lead_turns,
+            &[],
+            contract,
+            trim,
+        )
+    };
     let first = match pass_or_refuse(k, &mut fresh, lead_pass)? {
         Ok(made) => made.faces,
         Err(e) => return Ok(Err(e)),
@@ -10303,6 +10315,7 @@ fn blend_on_body_inner(
                 laws: Vec::new(),
                 setbacks: &[],
                 earlier: &[],
+                later: &[],
                 patches: false,
                 overflow: None,
                 turn,
@@ -10502,6 +10515,7 @@ fn blend_on_body_inner(
         laws: Vec::new(),
         setbacks: &back,
         earlier: &[],
+        later: &[],
         patches: corners == Corners::Open,
         overflow: may_go_first.then_some(Overflow {
             classify_only: false,
@@ -14852,6 +14866,7 @@ fn chamfer_sides_session(
                 laws: Vec::new(),
                 setbacks: &[],
                 earlier: &[],
+                later: &[],
                 patches: false,
                 overflow: None,
                 // a swept turn is a round's: these are chamfers
@@ -15331,6 +15346,7 @@ fn variable_chain_once(
                         laws,
                         setbacks: &[],
                         earlier: &[],
+                        later: &[],
                         patches: false,
                         overflow: None,
                         // one chain: its rounds run on into each other, none turns at a side edge
@@ -16024,6 +16040,7 @@ fn fillet_variable_once(
                         laws: Vec::new(),
                         setbacks: &[],
                         earlier: &[],
+                        later: &[],
                         patches: false,
                         overflow: None,
                         // one edge: no two rounds meet to turn

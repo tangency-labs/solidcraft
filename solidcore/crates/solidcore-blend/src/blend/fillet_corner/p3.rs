@@ -954,6 +954,7 @@ impl FilletCorner {
             vertex,
             solver_eus,
             earlier_pass_faces,
+            &[],
             constant_offsets,
             solver_of,
             None,
@@ -970,12 +971,14 @@ impl FilletCorner {
     /// # Errors
     ///
     /// Those of [`Self::create_with_solver_lookup`] and the classification.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_noting_roll_overs<'solver>(
         k: &Kernel,
         b: &mut Brep,
         vertex: VertexId,
         solver_eus: &[EdgeuseId],
         earlier_pass_faces: &[FaceId],
+        later_pass_edges: &[EdgeId],
         constant_offsets: impl Fn(EdgeuseId) -> bool,
         solver_of: impl Fn(EdgeuseId) -> Result<&'solver FilletSolver>,
         mut roll_overs: Option<&mut Vec<crate::blend::blend_corner::rollover::RollOver>>,
@@ -1184,7 +1187,7 @@ impl FilletCorner {
                             BlendCornerEvent::End,
                             BlendEnd::Open,
                         ))
-                    } else if crate::blend::blend_corner::end::end_at_smooth_vertex(
+                    } else if crate::blend::blend_corner::end::end_at_smooth_vertex_with_later_pass_edges(
                         k,
                         b,
                         vertex,
@@ -1192,6 +1195,7 @@ impl FilletCorner {
                         &all_eus,
                         tan_tol_deg,
                         earlier_pass_faces,
+                        later_pass_edges,
                     )? {
                         // The fork's (41a39ec): a blended edge running on tangentially into
                         // an edge of its convexity not blended ends at the smooth vertex,

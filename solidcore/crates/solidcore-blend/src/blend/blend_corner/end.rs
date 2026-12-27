@@ -303,6 +303,34 @@ pub fn end_at_smooth_vertex(
     tan_tol_deg: f64,
     earlier_pass_faces: &[FaceId],
 ) -> Result<bool> {
+    end_at_smooth_vertex_with_later_pass_edges(
+        k,
+        target,
+        vertex,
+        fil_eu,
+        all_eus,
+        tan_tol_deg,
+        earlier_pass_faces,
+        &[],
+    )
+}
+
+/// [`end_at_smooth_vertex`], also taking `later_pass_edges`: edges scheduled for a later pass
+/// of the same blend command, into which this pass must not run on past the vertex (#41815).
+///
+/// # Errors
+/// Those of [`continuing_edges`].
+#[allow(clippy::too_many_arguments)]
+pub fn end_at_smooth_vertex_with_later_pass_edges(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: VertexId,
+    fil_eu: EdgeuseId,
+    all_eus: &[EdgeuseId],
+    tan_tol_deg: f64,
+    earlier_pass_faces: &[FaceId],
+    later_pass_edges: &[EdgeId],
+) -> Result<bool> {
     let found = continuing_edges_inner(
         k,
         target,
@@ -311,6 +339,7 @@ pub fn end_at_smooth_vertex(
         all_eus,
         tan_tol_deg,
         earlier_pass_faces,
+        later_pass_edges,
         true,
         true,
         true,
@@ -707,6 +736,7 @@ pub fn continuing_edges(
         all_eus,
         tan_tol_deg,
         earlier_pass_faces,
+        &[],
         first,
         run_out,
         false,
@@ -722,6 +752,7 @@ fn continuing_edges_inner(
     all_eus: &[EdgeuseId],
     tan_tol_deg: f64,
     earlier_pass_faces: &[FaceId],
+    later_pass_edges: &[EdgeId],
     first: bool,
     run_out: bool,
     include_smooth_faces: bool,
@@ -812,7 +843,8 @@ fn continuing_edges_inner(
             && leaves
             && leave0.dot(leave1) < -det::cos(tan_tol_deg * (PI / 180.0))
             && same_convexity_edges_round_vertex(k, target, fil_eu, other)?
-            && !(run_out && run_on_leaves_the_part(k, target, vertex, fil_eu, eu, leave0)?)
+            && !(run_out
+                && run_on_leaves_the_part(k, target, vertex, fil_eu, eu, leave0, later_pass_edges)?)
         {
             found.push(other);
             if first {
@@ -875,6 +907,7 @@ fn run_on_leaves_the_part(
     fil_eu: EdgeuseId,
     other_eu: EdgeuseId,
     leave: Vec3,
+    later_pass_edges: &[EdgeId],
 ) -> Result<bool> {
     use crate::curve::curve::CurveKind;
     use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
@@ -983,8 +1016,24 @@ fn run_on_leaves_the_part(
         if depth_under_edge_continued(o1 - e1, o2 - e2, span) > tol {
             return Ok(false);
         }
+        let first = (o1 - e1) * span;
         let second = (o2 - e2) * span * span;
-        let leaves = if second.abs() > (o3.abs() + e3.abs()) * span * span * span {
+        let third_bound = (o3.abs() + e3.abs()) * span * span * span;
+        // A sharp positive bend into face A between two straight edges at a 3-edge convex
+        // end vertex (e.g. a steep sloped end face capping both walls of the edge within the
+        // tangency tolerance, #41815) leaves E continued on the blend's side right from V.
+        // Skip this when `other_edge` is scheduled for a later pass of the same blend command,
+        // so an overflowing edge's first pass caps cleanly instead of running over it.
+        let steep_sloped_cap = !later_pass_edges.contains(&other_edge)
+            && first > tol
+            && e2.abs() * span * span <= tol
+            && o2.abs() * span * span <= tol
+            && third_bound <= tol
+            && vertex::edges(target, vertex, None)?.len() == 3
+            && !is_concave_edge(k, target, fil_edge)?;
+        let leaves = if steep_sloped_cap {
+            true
+        } else if second.abs() > third_bound {
             second > tol
         } else {
             o3 * span * span * span > tol

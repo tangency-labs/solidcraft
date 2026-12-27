@@ -4443,3 +4443,120 @@ fn an_inside_corner_s_round_leaves_a_duct_between_its_foot_chamfers_open() {
     let added = b.volume(1e-12).unwrap() - before;
     assert!((added - want).abs() < 1e-6, "{added} vs {want}");
 }
+
+/// #41815: a chamfer or fillet on an upright edge whose end lies under a steep sloped face
+/// (80+ degrees from horizontal, within the 10-degree tangency tolerance of the edge) must
+/// run up the sloped face rather than capping level at the vertex and leaving an overhang.
+#[test]
+fn blend_under_steep_sloped_end_face_runs_up_the_slope() {
+    all_fixes();
+
+    // 1. Reported 40 x 40 block: top rises from y = 20 at x = 0 to y = 20 + 2*rise at x = 2,
+    // flat after that; 5 mm chamfer on the upright edge (x = 0, z = 0).
+    // For x in [0, 2], roof is 20 + rise*x; for x in [2, 5], roof is 20 + 2*rise.
+    // The 5 mm chamfer takes (5 - x) in z at each x in [0, 5], so the volume is:
+    //   20 * 12.5 + rise * (integral_0^2 x*(5-x) dx + 2 * integral_2^5 (5-x) dx)
+    // = 250 + rise * (22/3 + 9) = 250 + (49/3) * rise.
+    let block_40 = |rise: f64| -> Body {
+        let h_top = 20.0 + 2.0 * rise;
+        prism(
+            &[
+                [0.0, 0.0],
+                [40.0, 0.0],
+                [40.0, h_top],
+                [2.0, h_top],
+                [0.0, 20.0],
+            ],
+            40.0,
+        )
+    };
+    for rise in [3.0_f64, 5.0, 8.0, 12.0, 20.0] {
+        let b = block_40(rise);
+        let before = common::volume(&b);
+        let e = edge_at(&b, [0.0, 8.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[e], &[5.0], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "rise={rise}");
+        let took = before - common::volume(&b);
+        let want = 250.0 + (49.0 / 3.0) * rise;
+        assert!(
+            (took - want).abs() < 1e-2,
+            "chamfer rise={rise}: took {took:.3}, want {want:.3}"
+        );
+    }
+
+    // 2. Same 40 x 40 block at rise = 8 with a 5 mm fillet (reported expected: 149.620 mm^3).
+    {
+        let b = block_40(8.0);
+        let before = common::volume(&b);
+        let e = edge_at(&b, [0.0, 8.0, 0.0]);
+        blend(&b, Blend::Round, &[e], &[5.0], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let took = before - common::volume(&b);
+        assert!(
+            (took - 149.620).abs() < 1e-2,
+            "fillet rise=8: took {took:.3}, want 149.620"
+        );
+    }
+
+    // 3. Reproduced 30 x 30 block (h = 15 at x = 0, rising over dx = 2, 4 mm chamfer/fillet).
+    for (rise, kind, want) in [
+        (4.0_f64, Blend::Chamfer, 157.333),
+        (10.0, Blend::Chamfer, 213.333),
+        (4.0, Blend::Round, 63.091),
+        (10.0, Blend::Round, 80.472),
+    ] {
+        let h_top = 15.0 + 2.0 * rise;
+        let b = prism(
+            &[
+                [0.0, 0.0],
+                [30.0, 0.0],
+                [30.0, h_top],
+                [2.0, h_top],
+                [0.0, 15.0],
+            ],
+            30.0,
+        );
+        let before = common::volume(&b);
+        let e = edge_at(&b, [0.0, 5.0, 0.0]);
+        blend(&b, kind, &[e], &[4.0], &[], Corners::Filled).unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{kind:?} rise={rise}"
+        );
+        let took = before - common::volume(&b);
+        assert!(
+            (took - want).abs() < 1e-2,
+            "{kind:?} rise={rise}: took {took:.3}, want {want:.3}"
+        );
+    }
+
+    // 4. Steep slope within the 2-degree tangent chain followed by a second roof, large radius
+    // (PR #41847 review): both edges are picked together, the slope overflows first, and its
+    // first pass must not run on over the upright edge that is waiting for the second pass.
+    {
+        let b = prism(
+            &[
+                [0.0, 0.0],
+                [40.0, 0.0],
+                [40.0, 103.787_607],
+                [4.2923, 144.251_246],
+                [0.2923, 139.872_216],
+                [0.0, 19.8544],
+            ],
+            40.0,
+        );
+        let before = common::volume(&b);
+        let e = [
+            edge_at(&b, [0.0, 7.941_76, 0.0]),
+            edge_at(&b, [0.146_15, 79.863_308, 0.0]),
+        ];
+        let made = blend(&b, Blend::Round, &e, &[4.6667], &[], Corners::Filled).unwrap();
+        assert_eq!(made.dropped, [false, false], "dropped: {:?}", made.dropped);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let took = before - common::volume(&b);
+        assert!(
+            (took - 659.05).abs() < 0.2,
+            "tangent chain steep slope: took {took:.3}, want ~659.05"
+        );
+    }
+}
