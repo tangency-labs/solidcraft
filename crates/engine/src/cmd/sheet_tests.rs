@@ -17386,7 +17386,7 @@ fn flange_at_an_inside_corner(deg: f64, level: bool, up: bool, angle: f64) -> Se
 fn a_flange_alone_at_an_inside_corner_keeps_off_the_plate_beside_it() {
     for deg in [60.0, 75.0, 105.0, 135.0] {
         for (level, up) in [(true, true), (true, false), (false, true), (false, false)] {
-            for angle in [45.0, 120.0] {
+            for angle in [45.0, 90.0, 120.0] {
                 let mut s = flange_at_an_inside_corner(deg, level, up, angle);
                 let f = flat(&mut s);
                 assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "{deg}, {level}, {up}, {angle}");
@@ -17395,6 +17395,24 @@ fn a_flange_alone_at_an_inside_corner_keeps_off_the_plate_beside_it() {
             }
         }
     }
+}
+
+/// At a sharp corner the bend itself leans out over the flange's tip, so nothing of the flange is
+/// missing and nothing is said to be cut away. At 60 degrees, bent down by 120, the bend's lines lie
+/// `s` = 3·tan 60 from the edge and its end runs from x = 50 - s·tan 30 = 47 to 50 + s·tan 30 = 53.
+/// The flat is the plate less the strip that the bend and its relief take, the whole bend
+/// between those ends, and the whole flange above it.
+#[test]
+fn a_bend_that_leans_over_a_sharp_corner_leaves_nothing_of_the_flange_out() {
+    let mut s = flange_at_an_inside_corner(60.0, true, false, 120.0);
+    let (setback, bend, lean) = (3.0 * 60f64.to_radians().det_tan(), PI * 2.0 / 3.0 * 2.25, 30f64.to_radians().det_tan());
+    let (near, far, high, rest) = (50.0 - setback * lean, 50.0 + setback * lean, 20.0 - setback, setback - bend);
+    let plate = 120.0 * 50.0 + 60.0 * 60f64.to_radians().det_sin() * 65.0;
+    // Beside the bend and on to the edge, the relief 1.5 wide with it, and the relief's 0.75 before it.
+    let taken = bend * (121.5 - 0.5 * (near + far)) + rest * (121.5 - far - 0.5 * rest * lean) + 1.5 * 0.75;
+    let want = plate - taken + bend * (120.0 - 0.5 * (near + far)) + high * (120.0 - far - 0.5 * high * lean);
+    let area = flat_area(&flat(&mut s));
+    assert!(rel(area, want) < 1e-8 && rel(exact_volume(&s), want * 1.5) < 1e-8, "{area} of {want} mm², {} mm³", exact_volume(&s));
 }
 
 /// The relief beside a slanted flange is as wide along the bend as the rule's all the way up it. At a
