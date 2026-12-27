@@ -1198,6 +1198,42 @@ fn a_sharp_bend_beside_set_back_flanges_is_rounded() {
     assert!(out["warning"].as_str().is_some_and(|w| w.contains("mm³ less than the body") && w.contains("check its corners")), "{out}");
 }
 
+/// Review of #40299: a sharp edge explains only what its own bend reaches, not what the sheet's
+/// largest does (a 160° flange's here). A wall 20 wide with sharp corners stands on side 0, 36 mm from
+/// the corner at (100, 0), where the two other flanges collide. Bent, it takes 20 (20 − 5 π) + 56 =
+/// 141.841 mm³, as above; what else is missing is the corner's, was not said, and is warned of. So it
+/// is with the wall cut open.
+#[test]
+fn a_sharp_edge_explains_only_what_its_own_bend_reaches() {
+    let mut rule = set_back_rule();
+    rule["corner_relief_shape"] = json!("rectangular");
+    let mut a = set_back_plate(&[(3, 20.0, 40.0, 3.0)]);
+    run(&mut a, "sheet.manage_rules", rule.clone());
+    for (edge, height, angle, start, end) in [([100.0, 40.0, -2.0], 30.0, 90.0, 50.0, 0.0), ([0.0, 40.0, -2.0], 40.0, 160.0, 10.0, 10.0)] {
+        let flange = json!({"type": "edge", "edges": [edge], "height": height, "angle": angle, "position": "material_outside",
+            "start_setback": start, "end_setback": end});
+        run(&mut a, "sheet.flange", flange);
+    }
+    let mut corner = 0.0;
+    for (tag, more) in [("own-bent", json!({"bends": [[100, 46, 0]]})), ("own-open", json!({}))] {
+        let (mut s, body) = set_back_import(&mut a, tag);
+        run(&mut s, "sheet.manage_rules", rule.clone());
+        let wall = json!({"corner": [98, 36, -20], "length": 2, "width": 20, "height": 20, "operation": "join", "targets": [body]});
+        run(&mut s, "solid.box", wall);
+        let before = volume(&mut s);
+        let mut pick = json!({"body": body, "rule": "T"});
+        if let Some(bends) = more.get("bends") {
+            pick["bends"] = bends.clone();
+        }
+        let out = run(&mut s, "sheet.recognize", pick);
+        if tag == "own-bent" {
+            corner = before - volume(&mut s) - (20.0 * (20.0 - 5.0 * PI) + 56.0);
+            assert!(corner > 1.0, "{corner}");
+        }
+        assert!(out["warning"].as_str().is_some_and(|w| w.contains(&format!("has {corner:.3} mm³ less than the body"))), "{out}");
+    }
+}
+
 /// The same tube with a straight seam and its top cut by a plane tilted 0.00005 rad from square
 /// (review of #32848): the cut rim is an ellipse's arc that rises and falls 150 · 0.00005 =
 /// 0.0075 mm round the tube, inside the band a coil's seam is taken for a straight line in. A

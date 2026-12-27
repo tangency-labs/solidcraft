@@ -1864,18 +1864,18 @@ fn differences(body: &Body, made: &Body, skip: &[Vec3], meant: &crate::sheet_sur
                 explained = explained || within(p, near)?;
             }
             let mut on_flange = false;
-            for (points, flange) in &meant.sharp {
+            for (points, flange, reach) in &meant.sharp {
                 for ends in points.windows(2) {
                     let [p, q] = ends else { continue };
                     let at = kernel::segment_closest(*p, *q, &piece, kernel::Members::Faces(&faces))?;
-                    if at.is_some_and(|d| d.distance <= meant.reach) {
+                    if at.is_some_and(|d| d.distance <= *reach) {
                         explained = true;
                         on_flange |= *flange;
                     }
                 }
             }
-            for p in &meant.kept {
-                on_flange = on_flange || within(p, meant.reach)?;
+            for (p, reach) in &meant.kept {
+                on_flange = on_flange || within(p, *reach)?;
             }
             match (explained, on_flange) {
                 (false, true) if sign > 0.0 => out.more += volume,
@@ -2001,7 +2001,7 @@ fn unlike(
     let mut notes = Vec::new();
     if found.more_away + found.less_away > least {
         notes.push(format!(
-            "the sheet has {} than the body{}: check its corners, holes and edges",
+            "the sheet has {} than the body{}: check its corners, holes and edges, and where its walls touch",
             more_or_less(found.more_away - found.less_away),
             apart(skip, meant)
         ));
@@ -6025,8 +6025,9 @@ mod tests {
         let plate = bar(0.0, 0.0, 100.0, 80.0, 0.0, 2.0);
         let (walled, blocked) = (join(&plate, &bar(0.0, 0.0, 100.0, 2.0, 2.0, 32.0)), join(&plate, &bar(98.0, 72.0, 2.0, 2.0, 2.0, 4.0)));
         let body = join(&walled, &blocked);
-        let corner = vec![Vec3::new(100.0, 78.0, 2.0)];
-        let kept = Departures { kept: corner.clone(), reach: 5.0, ..Departures::default() };
+        // The other kept end, by the wall, reaches less far than to it.
+        let corner = vec![(Vec3::new(100.0, 78.0, 2.0), 5.0), (Vec3::new(50.0, 10.0, 2.0), 5.0)];
+        let kept = Departures { kept: corner.clone(), ..Departures::default() };
         let on_wall = [Vec3::new(50.0, 0.0, 20.0)];
         let refused = |r: Result<std::result::Result<Option<String>, String>>| r.unwrap().unwrap_err();
         let said = |r: Result<std::result::Result<Option<String>, String>>| r.unwrap().unwrap().unwrap_or_default();
@@ -6057,12 +6058,19 @@ mod tests {
         // The block at a sharp edge is what bending it takes; on a kept flange, or by a kept end,
         // that can't be told.
         let edge = vec![Vec3::new(100.0, 60.0, 2.0), Vec3::new(100.0, 80.0, 2.0)];
-        let sharp = |flange: bool, kept: Vec<Vec3>| Departures { sharp: vec![(edge.clone(), flange)], kept, reach: 5.0 };
+        let sharp = |flange: bool, kept: Vec<(Vec3, f64)>| Departures { sharp: vec![(edge.clone(), flange, 5.0)], kept };
         assert_eq!(said(check(&body, &walled, &[], &sharp(false, Vec::new()))), "");
         for near in [sharp(true, Vec::new()), sharp(false, corner)] {
             assert!(said(check(&body, &walled, &[], &near)).contains("may meet its neighbour"));
         }
         let w = said(check(&body, &blocked, &[], &sharp(false, Vec::new())));
         assert!(w.contains("6000.000 mm³ less than the body, its sharp edges apart"), "{w}");
+        // Each edge explains what lies in its own reach: an edge 20 mm from the block does with 25 mm,
+        // not with 5 beside another edge of 25 that is 90 mm away.
+        let (near, far) = (vec![Vec3::new(98.0, 52.0, 2.0), Vec3::new(100.0, 52.0, 2.0)], vec![Vec3::new(5.0, 60.0, 2.0), Vec3::new(5.0, 80.0, 2.0)]);
+        let edges = |a: f64, b: f64| Departures { sharp: vec![(near.clone(), false, a), (far.clone(), false, b)], kept: Vec::new() };
+        assert_eq!(said(check(&body, &walled, &[], &edges(25.0, 5.0))), "");
+        let w = said(check(&body, &walled, &[], &edges(5.0, 25.0)));
+        assert!(w.contains(" 8.000 mm³ less than the body, its sharp edges apart"), "{w}");
     }
 }

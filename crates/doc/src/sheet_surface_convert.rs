@@ -213,13 +213,11 @@ pub struct SurfaceConversion {
 /// [`set_back_ends`]), where two flanges can meet though set back.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Departures {
-    /// Each sharp edge, by points along it, and whether it is an edge of a flange whose bend's end
-    /// is kept.
-    pub sharp: Vec<(Vec<Vec3>, bool)>,
-    /// Each kept end, on the bend's sharp.
-    pub kept: Vec<Vec3>,
-    /// How far from an edge or a kept end a bend, its relief or a rip's gap reaches.
-    pub reach: f64,
+    /// Each sharp edge, by points along it, whether it is an edge of a flange whose bend's end is
+    /// kept, and how far from it its own bend or gap reaches. Their reliefs start within that.
+    pub sharp: Vec<(Vec<Vec3>, bool, f64)>,
+    /// Each kept end, on the bend's sharp, and how far from it that bend and its relief reach.
+    pub kept: Vec<(Vec3, f64)>,
 }
 
 impl Departures {
@@ -243,24 +241,26 @@ impl Departures {
             *stands.entry(panel).or_insert(0) += 1;
         }
         let flange = |panel: usize| stands.get(&panel) == Some(&1);
-        let sharp = sharp.into_iter().map(|(j, points)| (points, sides(j).is_some_and(|s| s.into_iter().any(flange)))).collect();
+        let relief = [reliefs.width, reliefs.depth, reliefs.corner_size].into_iter().fold(0.0, f64::max);
+        let own = |j: usize| {
+            let bend = model.joints.get(j).map_or(0.0, |x| {
+                let JointKind::Bend(b) = &x.kind else { return 0.0 };
+                let radius = body.1.iter().filter(|(k, _)| *k == j).map(|(_, r)| *r).fold(b.radius, f64::max);
+                Bend { radius, ..b.clone() }.setback(t)
+            });
+            bend + reliefs.gap.max(0.0) + t
+        };
+        let sharp = sharp.into_iter().map(|(j, points)| (points, sides(j).is_some_and(|s| s.into_iter().any(flange)), own(j))).collect();
         let kept = kept_ends
             .iter()
             .filter_map(|&(j, at_end)| {
                 let joint = model.joints.get(j)?;
                 let JointKind::Bend(bend) = &joint.kind else { return None };
                 let along = if at_end { bend.length } else { 0.0 };
-                Some(places.get(joint.a.panel)?.point((joint.a.origin + joint.a.dir * along).extend(0.0)))
+                Some((places.get(joint.a.panel)?.point((joint.a.origin + joint.a.dir * along).extend(0.0)), own(j) + relief))
             })
             .collect();
-        let setback = |(j, x): (usize, &Joint)| {
-            let JointKind::Bend(b) = &x.kind else { return None };
-            let radius = body.1.iter().filter(|(k, _)| *k == j).map(|(_, r)| *r).fold(b.radius, f64::max);
-            Some(Bend { radius, ..b.clone() }.setback(t))
-        };
-        let bend = model.joints.iter().enumerate().filter_map(setback).fold(0.0, f64::max);
-        let relief = [reliefs.width, reliefs.depth, reliefs.corner_size].into_iter().fold(0.0, f64::max);
-        Departures { sharp, kept, reach: bend + relief + reliefs.gap.max(0.0) + t }
+        Departures { sharp, kept }
     }
 }
 
