@@ -2199,7 +2199,8 @@ pub fn export_named_step(
 }
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
-/// datums and geometric tolerances as AP242 semantic PMI (RFC 0025 S3), and face names when
+/// datums, geometric tolerances and dimensions, and the sketch dimensions `sketches`
+/// ([`solidcraft_doc::Document::sketch_pmi`]), as AP242 semantic PMI (RFC 0025 S3), and face names when
 /// `names` has any or `persistent` asks for them (as [`export_named_step`]). What could not be
 /// written is listed in the report, never dropped silently.
 #[allow(clippy::too_many_arguments)]
@@ -2212,6 +2213,7 @@ pub fn export_step_with_pmi(
     meta: &Metadata,
     edition: Ap242Edition,
     annotations: &solidcraft_doc::annotations::Annotations,
+    sketches: &[solidcraft_doc::sketch_pmi::SketchPmi],
     units: &str,
 ) -> Result<(Vec<u8>, Vec<String>, PmiReport)> {
     let none = StepFaceNames::new();
@@ -2219,7 +2221,7 @@ pub fn export_step_with_pmi(
         Some(names) => Some((names, persistent)),
         None => persistent.then_some((&none, true)),
     };
-    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, Some((annotations, units)))?;
+    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, Some((annotations, sketches, units)))?;
     Ok((bytes, notes, report.unwrap_or_default()))
 }
 
@@ -2229,7 +2231,7 @@ fn export_step_bodies(
     meta: &Metadata,
     edition: Ap242Edition,
     names: Option<(&StepFaceNames, bool)>,
-    pmi: Option<(&solidcraft_doc::annotations::Annotations, &str)>,
+    pmi: Option<(&solidcraft_doc::annotations::Annotations, &[solidcraft_doc::sketch_pmi::SketchPmi], &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, mut notes) = exact_bodies(selected, "STEP")?;
     let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
@@ -2268,8 +2270,8 @@ fn export_step_bodies(
         }
     }
     let (pmi, report) = match pmi {
-        Some((annotations, units)) => {
-            let (pmi, report) = step_pmi::step_pmi(annotations, units, &bodies);
+        Some((annotations, sketches, units)) => {
+            let (pmi, report) = step_pmi::step_pmi(annotations, sketches, units, &bodies);
             (pmi, Some(report))
         }
         None => (solidcraft_kernel::StepPmi::default(), None),
