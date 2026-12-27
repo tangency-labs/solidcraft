@@ -215,7 +215,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
                 let surfaces: Vec<bool> = idx.iter().map(|&i| st.bodies.get(i).is_some_and(ModelBody::is_surface)).collect();
-                let (sewn, distance) = stitched(&resolved_bodies, &refs, stays_surface.then_some(&surfaces), tol, |bodies| {
+                let sewn = stitched(&resolved_bodies, &refs, stays_surface.then_some(&surfaces), tol, |bodies| {
                     if *divide_faces {
                         let (sewn, divided) = kernel::stitch_dividing(bodies, tol, *stays_surface)?;
                         cut = divided;
@@ -226,6 +226,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         kernel::stitch_at_requested_tolerance(bodies, tol)
                     }
                 })?;
+                let distance = kernel::stitch_distance(&refs, tol);
                 if *divide_faces && !*allow_open && sewn.open_edge_count()? > 0 {
                     let found = kernel::sewn_left_open(&sewn, &refs, distance, true);
                     left = unless_stopped(found.map_err(DocError::from))?.unwrap_or_default();
@@ -2322,6 +2323,46 @@ pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind:
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
+/// The names a patch by edges keeps once `old` is redefined as `kind`, whose picks are named `fresh`
+/// where they lie now ([`surface_edge_names`]). A loop sent as it was saved is the loop the patch had
+/// (#41739): its points are where the edges were when they were picked, and another edge may lie there
+/// by now. It is the whole list or nothing: one saved point alone may be a new pick of another edge.
+/// Each pick of such a loop has the name it had, while an edge of `st` (the model before the feature)
+/// still answers to it. An edge with a continuity of its own has the name of the loop's pick at its
+/// point, or the one it had there. Every other pick, and every other kind, has its `fresh` name.
+pub fn patch_names_kept(doc: &Document, st: &ModelState, component: u64, old: &Feature, kind: &FeatureKind, fresh: Vec<String>) -> Vec<String> {
+    let (FeatureKind::Patch { body: was_on, edges: was, continuity: had, .. }, FeatureKind::Patch { body, edges, continuity, shown_pick, .. }) =
+        (&old.kind, kind)
+    else {
+        return fresh;
+    };
+    let same = |a: &crate::Position, b: &crate::Position| a.0.dist(b.0) < 1e-9;
+    let as_saved = !edges.is_empty() && edges.len() == was.len() && edges.iter().zip(was).all(|(a, b)| same(a, b));
+    if !as_saved || (was_on.is_some() && body.is_some() && was_on != body) {
+        return fresh;
+    }
+    let shown = if *shown_pick { crate::eval::state_in_frame(doc, st, component).ok() } else { None };
+    let st = shown.as_deref().unwrap_or(st);
+    let Ok(first) = body_at(st, body, &crate::plain(edges)) else { return fresh };
+    let on = patch_pick_bodies(st, first);
+    let found = |b: &ModelBody, name: &str, at: &crate::Position| !name.is_empty() && crate::naming::find_edge(b, name, at.0).is_ok();
+    let (loop_names, own_names) = old.edge_names.split_at(was.len().min(old.edge_names.len()));
+    // A body named only now, that none of the loop's edges are on, is a new pick.
+    let on_first = |b: &&ModelBody| loop_names.iter().zip(was).any(|(name, at)| found(b, name, at));
+    if was_on != body && !on.first().is_some_and(on_first) {
+        return fresh;
+    }
+    let kept = |name: Option<&String>, at: &crate::Position| name.filter(|n| on.iter().any(|b| found(b, n, at))).cloned();
+    let anew = |k: usize| fresh.get(k).cloned().unwrap_or_default();
+    let mut names: Vec<String> = edges.iter().enumerate().map(|(k, at)| kept(loop_names.get(k), at).unwrap_or_else(|| anew(k))).collect();
+    for (k, e) in continuity.edges.iter().enumerate() {
+        let of_loop = || edges.iter().position(|at| same(at, &e.edge)).and_then(|i| kept(loop_names.get(i), &e.edge));
+        let of_own = || had.edges.iter().position(|w| same(&w.edge, &e.edge)).and_then(|i| kept(own_names.get(i), &e.edge));
+        names.push(of_loop().or_else(of_own).unwrap_or_else(|| anew(edges.len() + k)));
+    }
+    if names.iter().all(String::is_empty) { Vec::new() } else { names }
+}
+
 /// A network curve resolved: its label, its source, its continuity and its tangent strength.
 type Resolved = (String, NetSource, kernel::Continuity, f64);
 
@@ -2961,6 +3002,68 @@ fn filled_where_still_closed(b: &ModelBody, made: Traced) -> Result<Traced> {
     Ok(Traced::step(kernel::fill_closed_shells(&made.body)?, &[&made]))
 }
 
+/// An extension reaches the other sheet's plane, which may be empty there.
+/// Measure against the kept rim in the common frame. The input must have
+/// been strictly short of the plane, so a cut or a pre-existing end is quiet.
+fn extension_warnings(before: &Body, grown: &Body, target: &Body, name: &str, other: &str) -> Option<Vec<String>> {
+    use cad_geom::plane_geom::{gap_of_levels, gaps_beside_segment, segment_on_plane};
+
+    let plane = target.planar_face(0)?;
+    let tol = grown.tolerance().max(target.tolerance());
+    let [low, high] = kernel::levels_along(before, &plane).ok()?;
+    if gap_of_levels(low, high).0 <= tol {
+        return None;
+    }
+    let faces: Vec<_> = (0..target.face_count()).collect();
+    if let [first, others @ ..] = faces.as_slice()
+        && !others.is_empty()
+        && target.faces_flush_with(*first, others).ok()?.len() != others.len()
+    {
+        return None;
+    }
+    let mut ends = (0..grown.edge_count()).filter_map(|i| {
+        let line = grown.edge_line(i)?;
+        let ends = [line.start, line.end];
+        segment_on_plane(&plane, ends, tol).then_some((i, ends))
+    });
+    let (edge, end) = ends.next()?;
+    if ends.next().is_some() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut curves = Vec::new();
+    for i in target.rim_edges(&faces).ok()? {
+        if let Some(line) = target.edge_line(i) {
+            lines.push([line.start, line.end]);
+        } else {
+            curves.push(target.edge_exact(i)?);
+        }
+    }
+    let gaps = gaps_beside_segment(
+        &plane,
+        end,
+        &lines,
+        tol,
+        |at, along| kernel::levels_along_direction(target, at, along).ok(),
+        |section| curves.iter().map(|e| kernel::curves::plane_section(e.parameters(), e.interval, section).ok()).collect(),
+        |points| Some(target.points_within_faces(points, tol).ok()?.into_iter().any(|hit| hit)),
+    )?;
+    let short = |(at, gap)| format!("the side of `{other}` at {} stops {} mm short of extended `{name}`", seam_point(at), show_mm(gap));
+    if !gaps.is_empty() {
+        return Some(gaps.into_iter().map(short).collect());
+    }
+    // The end has no supported stretch. A nearest point can locate an
+    // isolated contact or measure the separation beyond the sheet's span.
+    let note = match target.closest_to_edge_of(&faces, &[], grown, edge).ok().flatten() {
+        Some(near) if near.distance <= tol => {
+            format!("extended `{name}` touches `{other}` only at {}, leaving an open gap", seam_point(near.to.into()))
+        }
+        Some(near) if near.distance.is_finite() => short((near.to.into(), near.distance)),
+        _ => format!("there is an open gap between extended `{name}` and `{other}`"),
+    };
+    Some(vec![note])
+}
+
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the
 /// kept pieces sewn into the first when `stitch`; their faces named after the faces they are
 /// pieces of. Sewn, they are the body a Stitch of the kept pieces makes, refused only where they
@@ -3005,7 +3108,8 @@ fn mutual_trim(
         }
     }
     let (ta, tb) = (filled_where_still_closed(&a, Traced::step(ta, &[&first]))?, filled_where_still_closed(&b, Traced::step(tb, &[&shown]))?);
-    let mut kept = Kept { pieces: vec![ta.body.clone(), tb.body.clone()], sewn: None, wholes: vec![first.body, shown.body] };
+    let wholes = vec![first.body.clone(), shown.body.clone()];
+    let mut kept = Kept { pieces: vec![ta.body.clone(), tb.body.clone()], sewn: None, wholes, gaps_said: false };
     if stitch {
         let pair = [&ta.body, &tb.body];
         let sewn = kernel::stitch(&pair, 0.0)?;
@@ -3020,6 +3124,17 @@ fn mutual_trim(
         }
         st.bodies.retain(|x| x.name != other);
     } else {
+        if extend {
+            let mut report = |before: &Traced, grown: &Traced, target: &Traced, name: &str, other: &str| {
+                let Some(notes) = extension_warnings(&before.body, &grown.body, &target.body, name, other) else { return };
+                kept.gaps_said = true;
+                for note in notes {
+                    append_warning(warning, note);
+                }
+            };
+            report(&first, &ta, &tb, &a.name, &b.name);
+            report(&shown, &tb, &ta, &b.name, &a.name);
+        }
         let tb = match placed {
             Some(m) => {
                 let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{other}`'s placement cannot be inverted")))?;
@@ -3098,7 +3213,7 @@ fn several_trim(
         );
     }
     let wholes = members.iter().map(|m| m.3.body.clone()).collect();
-    let mut kept = Kept { pieces: trimmed.iter().map(|t| t.body.clone()).collect(), sewn: None, wholes };
+    let mut kept = Kept { pieces: trimmed.iter().map(|t| t.body.clone()).collect(), sewn: None, wholes, gaps_said: false };
     if stitch {
         if !all_joined(&trimmed)? {
             return Err(DocError::Invalid("the trimmed surfaces don't all meet along edges: they can't be stitched into one".into()));
@@ -3265,6 +3380,9 @@ struct Kept {
     sewn: Option<Body>,
     /// The surfaces as they were before the Trim, in their order.
     wholes: Vec<Body>,
+    /// Whether the Trim's warning already says how far apart they stay, where the side one was
+    /// extended by meets the other along no length ([`extension_warnings`]).
+    gaps_said: bool,
 }
 
 /// Says in `warning` what a Trim that `kept` this of the surfaces `names` left apart: where it
@@ -3284,7 +3402,8 @@ fn note_kept_apart(kept: &Kept, names: &[&str], extend: bool, warning: &mut Opti
 /// Adds to a Trim's warning what stays open between what it `kept` of the surfaces `names`, where
 /// they were to meet: the narrow gaps, then the sides of one that run on past another
 /// ([`said_past`]). The gaps only where the Trim extends its surfaces, which asks for them to meet:
-/// one without Extend leaves a surface short by the user's choice, and they are not looked for. The
+/// one without Extend leaves a surface short by the user's choice, and they are not looked for; nor
+/// are they where the warning already gives the distances ([`Kept::gaps_said`]). The
 /// sides wherever the Trim extends or stitches, those along such a gap too when it is not said.
 /// Pieces it left apart are sewn here to look, so that a Trim that extends says the same whether it
 /// stitches or not; a sew that fails says nothing.
@@ -3301,7 +3420,9 @@ fn note_left_open_after_trim(kept: &Kept, names: &[&str], extend: bool, warning:
         },
     };
     let wholes: Vec<&Body> = kept.wholes.iter().collect();
-    let left = unless_stopped(kernel::sewn_left_open(&sewn, &wholes, kernel::stitch_distance(&pieces, 0.0), extend).map_err(DocError::from))?;
+    let left = unless_stopped(
+        kernel::sewn_left_open(&sewn, &wholes, kernel::stitch_distance(&pieces, 0.0), extend && !kept.gaps_said).map_err(DocError::from),
+    )?;
     let left = left.unwrap_or_default();
     let gaps = said_of_gaps(&left.slots, names);
     for said in gaps.into_iter().chain(said_past(&left.runs_past, names)) {
@@ -3380,15 +3501,13 @@ fn from_shown<T>(doc: &Document, st: &ModelState, f: &Feature, shown_pick: bool,
 /// into each other, stand apart or lie loose in another's void are sewn. `surfaces` is given when
 /// the result stays a surface body, and says which of `bodies` are surface bodies, closed ones too:
 /// none of those holds material, and neither does the result, so they may cross.
-///
-/// With the result, the distance `bodies` were sewn at ([`kernel::stitch_distance`]), to ask it at.
 pub(super) fn stitched(
     names: &[crate::BodyName],
     bodies: &[&kernel::Body],
     surfaces: Option<&Vec<bool>>,
     tol: f64,
     sew: impl FnOnce(&[&kernel::Body]) -> kernel::Result<kernel::Body>,
-) -> Result<(kernel::Body, f64)> {
+) -> Result<kernel::Body> {
     let is_surface = |k: usize| surfaces.is_some_and(|s| s.get(k).copied().unwrap_or(false));
     let (at, compared): (Vec<usize>, Vec<&kernel::Body>) = bodies.iter().copied().enumerate().filter(|(k, _)| !is_surface(*k)).unzip();
     if let Some([i, j]) = kernel::first_overlap(&compared, tol)? {
@@ -3408,7 +3527,7 @@ pub(super) fn stitched(
                 .into(),
         ));
     }
-    Ok((made, kernel::stitch_distance(bodies, tol)))
+    Ok(made)
 }
 
 /// Where body `name`, or a piece split from it, is shown from `f`'s component: what takes a pick kept

@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/trims-and-a-stitch-0.75.0.sc` | SolidCraft | made for the test, not from anyone's model: flat sheets a few millimetres to 50 mm wide, trimmed to each other where a wall reaches past a floor, stops beside it and stops short of a corner, and three that meet along a line stitched, saved with SolidCraft 0.75.0 (#37078) | MIT OR Apache-2.0 |
