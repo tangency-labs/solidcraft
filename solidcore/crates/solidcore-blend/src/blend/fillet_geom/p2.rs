@@ -211,7 +211,7 @@ use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_custom_solver::ConstantRadiusAssistedFs;
 use crate::blend::fillet_solver::edge_section::edge_section;
 use crate::blend::fillet_solver::p1::{
-    FilletSolver, FilletSolverOps, FilletSolverType, FilletSurfaceGeneratorType,
+    FilletSolver, FilletSolverOps, FilletSolverType, FilletSurfaceGeneratorType, SeamDomain,
 };
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p3::PointSolveOptions;
@@ -1672,10 +1672,13 @@ struct OwnSection {
 }
 
 /// Whether the edge's point `at` lies between the contacts `a` and `b` of a ball's section, along
-/// the line through them. The ball that rolls along the edge has it so. Two faces can meet along
-/// more than one edge (a flat cut on a cylinder: two), and the plane normal to one can hold the
-/// ball of another too, the mirror image of its own: from that one the point lies beyond the
-/// contact on the face between the two edges.
+/// the line through them. A round's ball that rolls along the edge has it so, and a chamfer's of
+/// one size: its contacts are as far from the edge on one face as on the other. A chamfer of two
+/// sizes need not on an acute edge (between planes at `w`, only while the larger times `cos(w)`
+/// is less than the smaller): it is not asked there. Two faces can meet along more than one edge
+/// (a flat cut on a cylinder: two), and the plane normal to one can hold the ball of another too,
+/// the mirror image of its own: from that one the point lies beyond the contact on the face
+/// between the two edges.
 fn lies_between(at: Point3, a: Point3, b: Point3) -> bool {
     let across = b - a;
     (at - a).dot(across) > 0.0 && (b - at).dot(across) > 0.0
@@ -1684,7 +1687,8 @@ fn lies_between(at: Point3, a: Point3, b: Point3) -> bool {
 /// The ball's section in the plane normal to `curve` (the solver's edge) at `t`, over `domains`,
 /// solved from the parameters `guess`, or from the edge's point for `None` ([`edge_section`]).
 /// `None` unless the ball's centre lies in that plane (the solve lets the plane move where it
-/// finds no section in it) and the edge's point between the contacts ([`lies_between`]).
+/// finds no section in it) and the edge's point between the contacts ([`lies_between`]). A closed
+/// surface is taken as closed ([`SeamDomain::Wrapped`]): the contact can lie across its seam.
 ///
 /// # Errors
 ///
@@ -1703,8 +1707,10 @@ fn own_section(
         return Ok(None);
     };
     let normal = tangent.unitize()?;
+    let seam_domain = ops.solver().seam_domain;
+    ops.solver_mut().seam_domain = SeamDomain::Wrapped;
     let section = match guess {
-        None => edge_section(ops, k, target, curve, t, domains)?,
+        None => edge_section(ops, k, target, curve, t, domains),
         Some([g0, g1]) => {
             let mut section = TsectPnt::new();
             ops.point_on_plane_solve(
@@ -1717,11 +1723,12 @@ fn own_section(
                 g0,
                 g1,
                 &mut section,
-            )?
-            .then_some(section)
+            )
+            .map(|found| found.then_some(section))
         }
     };
-    let Some(section) = section else {
+    ops.solver_mut().seam_domain = seam_domain;
+    let Some(section) = section? else {
         return Ok(None);
     };
     // the ball's centre and its contacts, read past a face's end as the solve read them
@@ -1801,9 +1808,14 @@ fn own_corner_section(
     }
     let mut found = None;
     for start in [t, other, interval.evaluate(0.5)] {
-        if let Some(own) = own_section(k, ops, target, &curve, start, &domains, None)? {
-            found = Some((start, own));
-            break;
+        // (a start whose solve fails is one that finds nothing)
+        match own_section(k, ops, target, &curve, start, &domains, None) {
+            Ok(Some(own)) => {
+                found = Some((start, own));
+                break;
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(None) | Err(_) => {}
         }
     }
     let Some((mut at, mut own)) = found else {
@@ -1819,9 +1831,10 @@ fn own_corner_section(
         } else {
             at + step
         };
-        match own_section(k, ops, target, &curve, next, &domains, Some(own.uvs))? {
-            Some(section) => (at, own) = (next, section),
-            None => step *= 0.5,
+        match own_section(k, ops, target, &curve, next, &domains, Some(own.uvs)) {
+            Ok(Some(section)) => (at, own) = (next, section),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(None) | Err(_) => step *= 0.5,
         }
     }
     Ok((at == t).then_some(own.contacts))
@@ -1829,7 +1842,8 @@ fn own_corner_section(
 
 /// Rail `rail_index`'s contact at the corner `vertex`: [`corner_section_contact`]'s, unless there
 /// is none, or it is shown to be of another edge's ball ([`lies_between`]), and
-/// [`own_corner_section`] finds this edge's. A rail rolled over onto another face keeps the first.
+/// [`own_corner_section`] finds this edge's. A rail rolled over onto another face and a chamfer of
+/// two sizes, or of a size and an angle, keep the first ([`lies_between`]).
 ///
 /// # Errors
 ///
@@ -1843,11 +1857,25 @@ fn corner_contact_of_own_edge(
     rail_index: usize,
 ) -> Result<Option<CornerContact>> {
     let first = corner_section_contact(k, ops, target, vertex, rail_index)?;
-    if ops.solver().rolled_faces.iter().any(Option::is_some) {
+    // two sizes held along the edge, or two offsets where the faces' angle does not change
+    let offset = |rail: usize| -> Result<Option<f64>> {
+        let slot = ops.solver().surface(rail)?;
+        Ok(slot.map(|slot| slot.surface.offset_distance().abs()))
+    };
+    let two_sizes = offset(0)? != offset(1)?
+        || ops
+            .solver()
+            .station_size()
+            .is_some_and(|size| !size.one_offset());
+    if two_sizes || ops.solver().rolled_faces.iter().any(Option::is_some) {
         return Ok(first);
     }
     if let (Some(contact), Some(vertex)) = (first, vertex) {
-        let other = corner_section_contact(k, ops, target, Some(vertex), 1 - rail_index)?;
+        // (without the other rail's contact nothing is shown against this one)
+        let other = match corner_section_contact(k, ops, target, Some(vertex), 1 - rail_index) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            found => found.ok().flatten(),
+        };
         let at = target.vertex(vertex)?.point;
         if other.is_none_or(|other| lies_between(at, contact.point, other.point)) {
             return Ok(first);
