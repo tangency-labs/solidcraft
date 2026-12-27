@@ -217,7 +217,8 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "de830df2c5713509"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "e08f5f7980a7eb78"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
-    // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
+    // exported uncertainty (then the widest tolerance, 1e-6 since #42543), from
+    // 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "9afcfcaa522da3b7"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "3efb101ccda94324"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "dfba907fbd37efb2"),
@@ -382,7 +383,7 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     // digest (post-#20422, and since #28481 the same on every platform).
     if name == "solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step" {
         assert_eq!(digest(&bytes), "a73a65d345ff79c3", "{name}: fixed input export changed");
-        return Some("f6a05adbd46d2d49".to_string());
+        return Some("de830df2c5713509".to_string());
     }
     // `torus_patch_and_rest.scbrep` is the record read before #28481: the writer stays
     // byte-identical on it, while `DIGESTS` pins the live digest, whose export shares one direction
@@ -396,13 +397,7 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     // the live Linux digest, whose only change is line #8, the uncertainty.
     if name == "tests/step-regressions/cylinder_rim_off_its_wall.step" {
         assert_eq!(digest(&bytes), "ac967c75ee8ab845", "{name}: fixed input export changed");
-        return Some("74b91fde399c92f0".to_string());
-    }
-    // `thread_crest_band.scbrep` is the record read before later importer changes: the writer's output on it is
-    // `2f95767146353f33`, while `DIGESTS` pins the live Linux digest, which the importer's changes since then moved.
-    if name == "tests/step-regressions/thread_crest_band.step" {
-        assert_eq!(digest(&bytes), "2f95767146353f33", "{name}: fixed input export changed");
-        return Some("df602fc71da1ab8b".to_string());
+        return Some("f803fe8beebc9a47".to_string());
     }
     Some(digest(&bytes))
 }

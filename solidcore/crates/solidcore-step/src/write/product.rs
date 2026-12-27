@@ -620,7 +620,7 @@ fn head(header: &Header) -> String {
 }
 
 /// How many times looser than the accuracy a body states its loosest edge or vertex may be. The
-/// record check refuses one from 1000 times the body's tolerance (`SmBrep::Test #59`, #82). An
+/// record check refuses an edge from 1000 times the body's tolerance (`SmBrep::Test #59`). An
 /// edge of a valid body lies off its faces by up to half its tolerance, and the kernel may raise
 /// it to four times that gap: 200 times the accuracy at most.
 const LOOSEST_OVER_ACCURACY: f64 = 100.0;
@@ -634,7 +634,7 @@ const LOOSEST_OVER_ACCURACY: f64 = 100.0;
 /// body. The loosest tolerance itself merged every detail smaller than one loose corner's gap
 /// (#42543). The record's alone may be so much finer than a loose edge (#11997), or than a
 /// vertex's gap (#22579), that a reader refuses the body.
-fn accuracy(r: &Brep) -> f64 {
+pub(super) fn accuracy(r: &Brep) -> f64 {
     let own = if r.tolerance.is_finite() { r.tolerance.max(MIN_UNCERTAINTY) } else { MIN_UNCERTAINTY };
     let loosest = r.edges.iter().map(|e| e.tolerance).chain(r.vertices.iter().map(|v| v.tolerance)).filter(|t| t.is_finite()).fold(own, f64::max);
     if loosest <= own {
@@ -1332,6 +1332,26 @@ mod tests {
         assert!((0.04..0.042).contains(&stated), "{stated}");
         record.vertices[0].tolerance = 0.0401;
         assert_eq!(accuracy(&record), 0.0401);
+    }
+
+    /// A lone vertex loop's vertex off its face asks for four times its gap too.
+    #[test]
+    fn a_vertex_loop_off_its_face_states_four_times_its_gap() {
+        use solidcore_record::brep::{Loop, Surface};
+        let mut record = box_record();
+        let at = record.vertices.len() as u32;
+        let mut lone = record.vertices[0].clone();
+        lone.point = [0.5, 1.0, -0.001];
+        lone.tolerance = 0.1;
+        record.vertices.push(lone);
+        let bottom = record
+            .faces
+            .iter_mut()
+            .find(|f| matches!(&f.surface, Surface::Plane { origin, u_axis, v_axis } if origin[2] == 0.0 && u_axis[2] == 0.0 && v_axis[2] == 0.0))
+            .unwrap();
+        bottom.loops.push(Loop::Vertex { vertex: at });
+        let stated = accuracy(&record);
+        assert!((0.004..0.0042).contains(&stated), "{stated}");
     }
 
     /// `levels` products in a chain, each placing the next twice (a shared child), the last

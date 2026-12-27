@@ -365,10 +365,40 @@ mod tests {
         assert_eq!(stated(&text), vec![own]);
     }
 
+    /// A ball whose seam ends lie off its poles reads back whole (#42543): its seam is left out for
+    /// a lone pole vertex only where that lies at the pole within the accuracy the file states.
+    /// The ends 1e-3 mm off, with the seam (the edge off the sphere) and without it.
+    #[test]
+    fn a_ball_with_loose_poles_reads_back_whole() {
+        let r = 10.0;
+        for seam_too in [true, false] {
+            let mut record = crate::sphere(Vec3::ZERO, r).unwrap().record().clone();
+            for v in &mut record.vertices {
+                v.point = v.point.map(|x| x * (1.0 + 1e-4));
+                v.tolerance = 6e-3;
+            }
+            for e in &mut record.edges {
+                e.tolerance = 3e-3;
+                let solidcore_record::brep::Curve::Circle { radius, .. } = &mut e.curve else { panic!("{:?}", e.curve) };
+                if seam_too {
+                    *radius *= 1.0 + 1e-4;
+                }
+            }
+            let ball = crate::Body::from_record(record).unwrap();
+            let text = crate::step_export(&[&ball], "test").unwrap();
+            let read = crate::step_import(&text).unwrap();
+            assert!(read.bodies.len() == 1 && read.bodies[0].closed && read.bodies[0].refused.is_none(), "seam {seam_too}: {:?}", read.warnings);
+            let volume = crate::measure(&read.bodies[0].body).unwrap().volume;
+            let want = 4.0 / 3.0 * std::f64::consts::PI * r * r * r;
+            assert!((volume / want - 1.0).abs() < 1e-3, "seam {seam_too}: {volume} for {want}");
+        }
+    }
+
     /// Each body comes back as accurate as it was written, whatever is beside it: a box written
     /// beside a box whose edge may lie 0.3 mm off its faces was read back at 0.3 mm (the file
     /// stated one uncertainty, the loosest), and so was every body of an Insert Design beside
-    /// one loose body. The loose one is read at what its edge needs. The bodies come back in the order they were written, with their names.
+    /// one loose body. The loose one is read at what its edge needs. The bodies come back in the
+    /// order they were written, with their names.
     #[test]
     fn each_body_reads_back_at_its_own_tolerance_in_order() {
         let bx = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 5.0)).unwrap();
