@@ -2044,7 +2044,14 @@ fn sides_wholly_off(
                         candidates.get(rail).map_or(&[][..], Vec::as_slice),
                         section.uv_pos(side_of(rail)),
                     )?;
-                *off_face = off(cl) || on_far_edge;
+                // (#41919) at an end, a contact on the face's boundary that every section between
+                // the ends has off the face: a rib as high as the slot beside it ends level with
+                // the slot, where the contact lies on the slot's end edge. The ball rests on the
+                // rim there as it does all along
+                let on_boundary_at_end = at_end
+                    && onto.get(rail) == Some(&true)
+                    && matches!(cl, PointClassType::Edge | PointClassType::Vertex);
+                *off_face = off(cl) || on_far_edge || on_boundary_at_end;
             }
         }
         if wholly_off.iter().all(|&w| !w) {

@@ -10247,3 +10247,42 @@ mod seam_beside_a_slanted_end {
         }
     }
 }
+
+/// SolidCraft #41919: a rib on a block's side, 1 from a slot exactly as high as the rib, the block
+/// going on above both. The round at the rib's foot is wider than the strip to the slot, so its
+/// ball rests on the slot's rim. Where the rib ends, the contact on the block's side lies on the
+/// slot's end edge, which was read as on the face: the round was refused, and in the app rolled on
+/// over the rim. Also with both ends of the rib level with the slot's. The added section is the
+/// strip's, up to the ball that touches the rib and passes through the rim.
+#[test]
+fn a_rib_foot_beside_a_slot_as_high_as_the_rib_rests_on_the_slot_s_rim() {
+    fixes();
+    let top = 10.0;
+    for (block_z, slot_z, rib_z) in [(0.0, -1.0, 0.0), (0.0, 3.0, 3.0)] {
+        for r in [1.2, 2.0, 2.5] {
+            let what = format!("slot and rib from {slot_z} and {rib_z}, r {r}");
+            let block = make_box([-20.0, -20.0, block_z], [40.0, 20.0, 20.0]).unwrap();
+            let slot = make_box([4.0, -5.0, slot_z], [4.0, 6.0, top - slot_z]).unwrap();
+            let side = boolean(block, slot, BooleanOp::Subtract).unwrap().unwrap();
+            let rib = make_box([-3.0, -1.0, rib_z], [6.0, 6.0, top - rib_z]).unwrap();
+            let b = boolean(side, rib, BooleanOp::Union).unwrap().unwrap();
+            let v0 = b.volume(1e-9).unwrap();
+            let e = edge_at(&b, [3.0, 0.0, 0.5 * (rib_z + top)]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {report}");
+            // the ball's centre is r from the rib and r from the rim, 1 from the rib: the strip
+            // times the centre's height, less the ball's part over the strip
+            let u: f64 = r - 1.0;
+            let h = (r * r - u * u).sqrt();
+            let under = 0.25 * PI * r * r - 0.5 * (u * h + r * r * det::asin(u / r));
+            let want = (top - rib_z) * (h - under);
+            let added = b.volume(1e-9).unwrap() - v0;
+            assert!(
+                (added - want).abs() < 1e-6,
+                "{what}: adds {added}, not {want}"
+            );
+        }
+    }
+}
