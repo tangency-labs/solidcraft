@@ -53,9 +53,10 @@ pub(crate) fn boolean(a: &Body, b: &Body, op: BooleanOp) -> Result<Option<Body>>
     call::ops_on("SmApiBoolean", &operands(&[a, b]), || ops::boolean(ca, cb, operation(op)))
 }
 
-/// The first of `points` that shows `result` is not `a` op `b` ([`ops::refuting_point`]).
-pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&Body>, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
-    call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points))
+/// The first of `points` that shows `result` is not `a` op `b`, whose walls may lie `reach` off
+/// ([`ops::refuting_point`]).
+pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&Body>, points: &[[f64; 3]], reach: f64) -> Result<Option<[f64; 3]>> {
+    call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points, reach))
 }
 
 /// [`boolean`] of `a` and `b` tagged as operands 0 and 1 ([`super::history::tag`]): the tagged
@@ -64,7 +65,8 @@ pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&
 /// boolean on a body of many faces (solidcore#3359). On a union or intersection radial-sector
 /// failure, retries via [`ops::union_copies`] / [`ops::intersect_copies`] on fresh tagged copies
 /// so tagged operations keep the same recovery as [`boolean`] (#21114) without copying on the
-/// fast path. A union that is [`Error::NotSolid`] is tried again the same way (#38420). A failure's dump gets `a` and `b`.
+/// fast path. A union that is [`Error::NotSolid`] is tried again the same way (#38420), and one
+/// that leaves a solid open to the outside ([`Error::is_solid_leak`]). A failure's dump gets `a` and `b`.
 pub(crate) fn boolean_tagged(a: &Body, b: &Body, op: BooleanOp) -> Result<Option<Body>> {
     usable("SmApiBoolean", &[a, b])?;
     let ta = super::history::tag(a, 0)?;
@@ -76,7 +78,7 @@ pub(crate) fn boolean_tagged(a: &Body, b: &Body, op: BooleanOp) -> Result<Option
     let Err(ref err) = first else {
         return first;
     };
-    if !(err.is_radial_sector_failure() || op == BooleanOp::Union && matches!(err, Error::NotSolid)) {
+    if !(err.is_radial_sector_failure() || op == BooleanOp::Union && (matches!(err, Error::NotSolid) || err.is_solid_leak())) {
         return first;
     }
     let ta = super::history::tag(a, 0)?;
@@ -99,7 +101,7 @@ pub(crate) fn boolean_tagged(a: &Body, b: &Body, op: BooleanOp) -> Result<Option
 /// ([`super::history::tag_owned`]), the copy [`boolean_tagged`] would make of it skipped. The
 /// tagged bodies are the same either way, so the result is. Bodies are handed over only while no
 /// failure dump folder is set ([`super::dump::dumping`]); a failure's dump gets the read operands.
-/// When both operands are read (`Ok`), a union radial-sector failure or [`Error::NotSolid`] retries via
+/// When both operands are read (`Ok`), a union radial-sector failure, [`Error::NotSolid`] or solid leak retries via
 /// [`ops::union_copies`] on fresh tagged copies, matching [`boolean_tagged`].
 pub(crate) fn boolean_tagged_owned(a: std::result::Result<&Body, Body>, b: std::result::Result<&Body, Body>, op: BooleanOp) -> Result<Option<Body>> {
     let read: Vec<&Body> = [&a, &b].into_iter().filter_map(|x| x.as_ref().ok().copied()).collect();
@@ -136,7 +138,7 @@ pub(crate) fn boolean_tagged_owned(a: std::result::Result<&Body, Body>, b: std::
     let Some((sa, sb)) = shared_pair else {
         return first;
     };
-    if !(err.is_radial_sector_failure() || matches!(err, Error::NotSolid)) {
+    if !(err.is_radial_sector_failure() || matches!(err, Error::NotSolid) || err.is_solid_leak()) {
         return first;
     }
     let ta = super::history::tag(sa, 0)?;

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use cad_values::Vec3;
 use cadmpeg_core::decode::{DecodeDepth, WorkBudget};
+use cadmpeg_ir::design::refs::{Evaluated, Member, Position};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::eval::{admission::EvaluationAdmission, finite_or_refusal, model_curve_point_by_id};
 use cadmpeg_ir::index::ModelIndex;
@@ -33,6 +34,7 @@ pub(crate) fn read(name: &str, bytes: &[u8], max_bytes: u64) -> Result<Arenas, S
         });
     }
     if ids.is_empty() {
+        arenas.stored = crate::StoredShapes(Some(std::sync::Arc::new(Decoded(ir))));
         return Ok(arenas);
     }
     place_edges(&ir, &work, &mut ids, &mut arenas.edge_points);
@@ -54,7 +56,61 @@ pub(crate) fn read(name: &str, bytes: &[u8], max_bytes: u64) -> Result<Arenas, S
         stored.geometry = records.clone();
         place_edges(&stored, &work, &mut ids, &mut arenas.edge_points);
     }
+    arenas.stored = crate::StoredShapes(Some(std::sync::Arc::new(Decoded(ir))));
     Ok(arenas)
+}
+
+/// A decoded FreeCAD file, kept for the shapes it stores for the states of its design
+/// ([`crate::StoredShapes`]).
+pub(crate) struct Decoded(CadIr);
+
+/// Whether `at` is the position after feature `id`.
+fn after(at: &Position, id: &str) -> bool {
+    matches!(at, Position::After(Member::Feature(feature)) if feature.as_str() == id)
+}
+
+impl Decoded {
+    /// The shape the file keeps for the state after feature `id`, read into B-rep records as the
+    /// file's bodies are: a state the design stores (FreeCAD keeps the shape after each member of
+    /// a PartDesign body that builds its solid), else a current state of the model at that
+    /// position (the shape after a body's Tip is the body's own; an object outside a body has
+    /// its own). `None` when the file keeps no state there; an error, the reason, when a body of
+    /// the state was not read: the bodies that were read are not the shape.
+    pub(crate) fn state_after(&self, id: &str) -> Option<Result<solidcraft_kernel::ImportRecords, String>> {
+        let ir = &self.0;
+        let limits = cadmpeg_core::decode::ResourceLimits::default();
+        let stored = ir
+            .design
+            .evaluations
+            .iter()
+            .filter(|e| matches!(&e.of, Evaluated::State(at) if after(at, id)))
+            .find_map(|e| ir.resolved_evaluation_state(&e.id, &limits).ok());
+        let state = match stored {
+            Some(state) => state,
+            None => {
+                let (scope, current) = ir.design.scopes.iter().find_map(|s| s.current.iter().find(|c| after(&c.at, id)).map(|c| (s, c)))?;
+                ir.resolved_current_state(&scope.definition, &current.at).ok()?
+            }
+        };
+        // The state's bodies alone, with none of the file's product structure or meshes.
+        let mut shape = CadIr::empty();
+        shape.tolerances = ir.tolerances;
+        shape.geometry = state.records().clone();
+        let product = id.rsplit_once('#').map_or(id, |(_, n)| n);
+        let (records, _, refused) = crate::records::traced_records_with(&shape, product, "FreeCAD", false, false, None);
+        Some(match refused.into_iter().next() {
+            Some(lost) => Err(lost.reason),
+            None => Ok(records),
+        })
+    }
+
+    /// Whether the model's current state after feature `id` holds bodies and the file hides every
+    /// one: the shape of an object the user hid in FreeCAD.
+    pub(crate) fn hidden_after(&self, id: &str) -> bool {
+        let ir = &self.0;
+        let Some(current) = ir.design.scopes.iter().find_map(|s| s.current.iter().find(|c| after(&c.at, id))) else { return false };
+        !current.bodies.is_empty() && current.bodies.iter().all(|body| ir.geometry.bodies.iter().any(|b| b.id == *body && b.visible == Some(false)))
+    }
 }
 
 /// Puts a point on each edge of `ids` that `ir`'s geometry holds into `points`, and takes it
@@ -182,6 +238,8 @@ fn arenas_of(ir: &CadIr) -> Result<Arenas, String> {
         pattern_axes: HashMap::new(),
         edge_points: HashMap::new(),
         faces: ir.geometry.faces.len(),
+        drawings_note: None,
+        stored: crate::StoredShapes::default(),
     })
 }
 
@@ -195,6 +253,7 @@ fn read_design(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(CadIr, Arena
     }
     let (ir, _, _) = decoded.into_parts();
     let mut arenas = arenas_of(&ir)?;
+    arenas.drawings_note = crate::decode::drawings_note(name, &ir);
     // Each object's placement, from cadmpeg's record of FreeCAD's attachments.
     for r in ir.native.namespace("fcstd").and_then(|n| n.arenas().get("attachments")).into_iter().flatten() {
         let object = r.field("object").and_then(|o| o.as_str().and_then(|o| o.rsplit_once('#')).map(|(_, n)| n.to_string()));
@@ -240,4 +299,38 @@ fn edge_point(ir: &CadIr, index: &ModelIndex<'_>, work: &WorkBudget, id: &str) -
     let t = 0.5 * (a + b);
     let p = finite_or_refusal(EvaluationAdmission::Standard.within_work_slice(work, |adm| model_curve_point_by_id(adm, index, curve, t))).ok()??;
     Some(Vec3::new(p.x, p.y, p.z))
+}
+
+#[cfg(test)]
+mod tests {
+    use cadmpeg_ir::ids::{BodyId, RegionId, ShellId};
+    use cadmpeg_ir::topology::Region;
+
+    use super::*;
+
+    const BASED_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/based.FCStd");
+
+    /// A stored state with a body whose B-rep is not read is an error with the reason: the body
+    /// that was read is not given as the whole shape, which a base feature would then be built
+    /// from.
+    #[test]
+    fn a_stored_state_with_a_body_not_read_is_an_error() {
+        let (mut ir, _) = read_design("based.FCStd", BASED_FCSTD, u64::MAX).unwrap();
+        let id = "fcstd:design:feature#BaseFeature001";
+        let whole = Decoded(ir.clone()).state_after(id).unwrap().unwrap();
+        assert_eq!(whole.bodies.len(), 1);
+        // A second body in that state, on a region the model does not have: not read.
+        let mut lost = ir.geometry.bodies[0].clone();
+        lost.id = BodyId::try_from("test:lost:body#0".to_string()).unwrap();
+        ir.geometry.regions.push(Region::new(
+            RegionId::try_from("test:lost:region#0".to_string()).unwrap(),
+            lost.id.clone(),
+            vec![ShellId::try_from("test:lost:shell#0".to_string()).unwrap()],
+        ));
+        let state = ir.design.scopes.iter_mut().flat_map(|s| &mut s.current).find(|c| after(&c.at, id)).unwrap();
+        state.bodies.push(lost.id.clone());
+        ir.geometry.bodies.push(lost);
+        let partial = Decoded(ir).state_after(id).unwrap();
+        assert!(partial.as_ref().is_err_and(|why| !why.is_empty()), "{:?}", partial.map(|r| r.bodies.len()));
+    }
 }

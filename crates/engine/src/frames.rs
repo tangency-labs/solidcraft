@@ -354,6 +354,8 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
             | "surface.inset"
             | "surface.blend"
             | "surface.patch"
+            | "surface.loft"
+            | "surface.boundary"
             | "surface.unstitch"
             | "surface.reverse_normal"
             | "solid.pipe"
@@ -520,6 +522,18 @@ fn vec3(v: &Value) -> Option<Vec3> {
     }
     let c = |i: usize| a.get(i).and_then(Value::as_f64).filter(|x| x.is_finite());
     Some(Vec3::new(c(0)?, c(1)?, c(2)?))
+}
+
+/// The world axis an `axis` parameter names, and its direction: X, Y or Z, or
+/// `{type: world, axis: X|Y|Z}` as `timeline.inspect` prints it.
+pub(crate) fn named_world_axis(v: &Value) -> Option<(&'static str, Vec3)> {
+    let name = if v.get("type").and_then(Value::as_str) == Some("world") { v.get("axis")? } else { v };
+    match name.as_str()? {
+        "X" => Some(("X", Vec3::X)),
+        "Y" => Some(("Y", Vec3::Y)),
+        "Z" => Some(("Z", Vec3::Z)),
+        _ => None,
+    }
 }
 
 fn pt(p: Vec3) -> Value {
@@ -1622,6 +1636,13 @@ fn grouped_thread_faces<'a>(id: &str, params: &'a Value) -> Option<&'a [Value]> 
     (params.get("face").is_none() && (1..=1024).contains(&faces.len())).then_some(faces.as_slice())
 }
 
+/// The model the feature `id` is made on, which an edit's picks are read on. Where the history marker
+/// is further back, it is built up to the feature: in the model as the marker leaves it, a body made
+/// after the marker has no place, and a pick on it would stay in world coordinates (#29622).
+fn edit_input(s: &Session, id: u64) -> std::sync::Arc<solidcraft_doc::ModelState> {
+    crate::cmd::built_to(s, id).map_or_else(|| s.model.state_before(id), |built| built.model.state_before(id))
+}
+
 /// Normalize a grouped Thread's explicit body identities before the existing frame mapper.
 /// The records come from the command's input prefix, never from geometry or the final model.
 fn thread_body_picks(s: &Session, input: &solidcraft_doc::ModelState, faces: &[Value]) -> crate::Result<Vec<Value>> {
@@ -1885,7 +1906,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         // The existing transform or a later feature can have moved or removed this face.
         let (Some(feature), Some(inner)) = (edit_target(), params.get("params")) else { return Ok(None) };
         let mut out = params.clone();
-        out["params"] = transform_face_local(s, inner, Some(s.model.state_before(feature.id)))?;
+        out["params"] = transform_face_local(s, inner, Some(edit_input(s, feature.id)))?;
         if placed(s) {
             let read = read_vectors(s, TRANSFORM_FACE, &feature.kind, params, &s.active_component_frame());
             keep_vectors(&mut out["params"], read);
@@ -1929,7 +1950,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     // An edit chooses its references before the feature it replaces. That feature's own result
     // (a shell's opened face, a hole's mouth) and later cuts and removals must not hide an owner,
     // or force its points into the active component's frame.
-    let pick_input = if id == "timeline.redefine" { edit_target().map(|feature| s.model.state_before(feature.id)) } else { None };
+    let pick_input = if id == "timeline.redefine" { edit_target().map(|feature| edit_input(s, feature.id)) } else { None };
     let world = match (placed && !active_only, &pick_input) {
         (true, Some(input)) => std::sync::Arc::new(solidcraft_doc::world_state(&s.placed_document(), input)?),
         (true, None) => s.world_state()?,
@@ -2149,6 +2170,7 @@ fn map_local_with_input(
         // component is active. Body-relative picks still use the picked body's frame.
         let mut context = s.scratch();
         context.active_component = feature.component;
+        context.redefining = Some(feature.id);
         if let solidcraft_doc::FeatureKind::Emboss { face: Some(face), .. } = &feature.kind {
             context.active_occurrence_path = (!face.author_path.is_empty()).then(|| face.author_path.clone());
         }
@@ -2201,6 +2223,37 @@ fn map_local_with_input(
                 if shown("dir", apply_vector(&frame, dir.0)).is_some() {
                     axis.insert("dir".into(), pt(dir.0));
                 }
+            }
+        }
+        // A revolve saved about X, Y or Z turns about its component's own axis, wherever the
+        // component is now. An edit takes the saved form (`timeline.inspect`, Edit Feature) as that
+        // axis, and keeps the axis for the line it is in the world; X, Y or Z by name is the world's
+        // axis (#37646). In a component left in place the two are one axis.
+        let saved_axis = match (cmd, &feature.kind) {
+            ("solid.revolve", solidcraft_doc::FeatureKind::Revolve { axis, .. })
+            | ("surface.revolve", solidcraft_doc::FeatureKind::SurfaceRevolve { axis, .. }) => Some(axis),
+            _ => None,
+        };
+        let given_axis = params.get("params").and_then(|p| p.get("axis"));
+        if saved_axis.is_some()
+            && let Some((name, _)) = given_axis.filter(|v| v.is_object()).and_then(named_world_axis)
+        {
+            inner["axis"] = serde_json::json!({"type": "world", "axis": name});
+        } else if let Some(solidcraft_doc::AxisRef::World { axis }) = saved_axis
+            && let Some(given) = given_axis
+            && let saved = serde_json::json!({"type": "world", "axis": axis.to_ascii_uppercase()})
+            && let Some((name, dir)) = named_world_axis(&saved)
+        {
+            let frame = context.active_component_frame();
+            // To float dust, as an untouched line is compared above.
+            let near = |key: &str, shown: Vec3| {
+                let close = |g: f64, w: f64| (g - w).abs() <= 1e-9 * (1.0 + w.abs());
+                given.get(key).and_then(crate::params::vec3).is_some_and(|g| close(g.x, shown.x) && close(g.y, shown.y) && close(g.z, shown.z))
+            };
+            let shown = || !is_identity(&frame) && near("origin", apply_point(&frame, Vec3::ZERO)) && near("dir", apply_vector(&frame, dir));
+            let named = is_identity(&frame) && named_world_axis(given).is_some_and(|(given, _)| given == name);
+            if named || shown() {
+                inner["axis"] = saved;
             }
         }
         let points = match (&feature.kind, cmd) {
@@ -2274,12 +2327,24 @@ fn map_local_with_input(
     {
         return None;
     }
+    // What an edit's construction picks are named in: the design as it is shown. Where the history
+    // marker is further back than the edited feature, that lacks the bodies made in between, and the
+    // pick would lose its name or take another face's: then the model the feature is made on (#29622).
+    let construction = (PICKED_PLANES.contains(&id) || PICKED_AXES.contains(&id) || PICKED_POINTS.contains(&id)) && placed(s);
+    let behind = input.is_some() && s.redefining.and_then(|id| s.doc.feature_index(id)).zip(s.doc.marker).is_some_and(|(at, marker)| marker < at);
+    let shown;
+    let named_in = if construction && !behind {
+        shown = s.world_state().ok()?;
+        &*shown
+    } else {
+        world
+    };
     if PICKED_PLANES.contains(&id) && placed(s) {
         // An Edit Feature (`timeline.redefine`) of such a plane: its references include tagged
         // saved forms as well as pick wrappers, so the parsed definition is mapped once here.
         // Its new world picks are named in the world, where they lie, and keep those names.
         // (Run directly, the plane goes into the active frame as a whole: `to_active_frame`.)
-        let plane = crate::cmd::picked_plane_in(s, id, params, &*s.world_state().ok()?).ok()??;
+        let plane = crate::cmd::picked_plane_in(s, id, params, named_in).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPlane { plane };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
@@ -2294,7 +2359,7 @@ fn map_local_with_input(
         // include tagged saved forms as well as pick wrappers, so the parsed definition is mapped
         // once here. `timeline.redefine` runs with its picks already mapped, so nothing else would
         // put them into the feature's own frame.
-        let def = crate::cmd::picked_axis_in(s, id, params, &*s.world_state().ok()?).ok()??;
+        let def = crate::cmd::picked_axis_in(s, id, params, named_in).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionAxis { def, reverse: false };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &kind else { return None };
@@ -2307,7 +2372,7 @@ fn map_local_with_input(
     if PICKED_POINTS.contains(&id) && placed(s) {
         // An Edit Feature (`timeline.redefine`) of a point, as of an axis. Its new world picks are
         // named in the world, where they lie, and keep those names in the component's frame.
-        let def = crate::cmd::picked_point_in(s, id, params, &*s.world_state().ok()?).ok()??;
+        let def = crate::cmd::picked_point_in(s, id, params, named_in).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPoint { def };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &kind else { return None };
@@ -2592,6 +2657,14 @@ fn map_local_with_input(
                     }
                 }
                 Axis => {
+                    // A revolve's X, Y or Z is the world's axis (#37646). In a component placed
+                    // elsewhere that is a line, taken into its frame as an `{origin, dir}` axis is.
+                    let world_line = if matches!(id, "solid.revolve" | SURFACE_REVOLVE_EDIT) && (m.design.is_some() || !is_identity(&m.f.active)) {
+                        named_world_axis(v).map(|(_, dir)| serde_json::json!({"origin": pt(Vec3::ZERO), "dir": pt(dir)}))
+                    } else {
+                        None
+                    };
+                    let v = world_line.as_ref().unwrap_or(v);
                     // A name, including a component origin key (`o:…/origin/X`), passes
                     // through untouched so the command keeps its persistent reference.
                     // Coil takes a bare direction in vector, expression, or letter form (#21098).
