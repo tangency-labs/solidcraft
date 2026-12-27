@@ -10,6 +10,7 @@ use std::ops::RangeInclusive;
 pub const MOUSE_MODE: &str = "solidworks";
 pub const OPENSCAD_NAV: &str = "openscad";
 pub const TOUCHPAD_NAV: &str = "touchpad";
+pub const FREECAD_NAV: &str = "freecad";
 pub const FREECAD_GESTURE_NAV: &str = "freecad-gesture";
 
 /// The wheel's zoom speed, the animation speed and the home view's size, as the page accepts them.
@@ -451,17 +452,22 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     // left or right button orbits (the wiki's two rotate methods); the right button alone stays
     // for the context menu. https://wiki.freecad.org/Mouse_navigation
     NavPreset {
-        id: "freecad",
+        id: FREECAD_NAV,
         label_id: "nav.preset.freecad",
-        help: "Middle drag pans, middle + left or middle + right drag orbits; right drag leaves the camera",
+        help: "Middle click recenters. Hold middle to pan. Also hold left or right to orbit, or tap either and move vertically to zoom.",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: None,
         right_drag_orbits: Some(false),
-        bindings: &[bind(Middle, NavKeys::NONE, Pan)],
+        bindings: &[
+            bind(Middle, NavKeys::NONE, Pan),
+            bind(Right, NavKeys::SHIFT_CTRL, Zoom),
+            bind(Right, NavKeys::SHIFT, Orbit),
+            bind(Right, NavKeys::CTRL, Pan),
+        ],
         chords: &[(Left, Orbit), (Right, Orbit)],
-        chord_release: None,
-        middle_click_centres: false,
+        chord_release: Some(Zoom),
+        middle_click_centres: true,
     },
     // FreeCAD's public Gesture navigation guide describes left drag to rotate, right drag to
     // pan, wheel zoom and a middle click to choose the rotation centre. In an edit mode, Alt
@@ -531,6 +537,7 @@ impl NavPreset {
         match self.id {
             "catia" => solidcraft_ui_text::tr_by_id("nav.catia.help"),
             "creo" => solidcraft_ui_text::tr_by_id("nav.creo.help"),
+            FREECAD_NAV => solidcraft_ui_text::tr_by_id("nav.freecad.help"),
             FREECAD_GESTURE_NAV => solidcraft_ui_text::tr_by_id("nav.freecad-gesture.help"),
             "right-drag-orbit" => solidcraft_ui_text::tr_by_id("nav.right-drag-orbit.help"),
             _ => solidcraft_ui_text::tr_label(self.help),
@@ -736,6 +743,7 @@ pub const FIELDS: &[&str] = &[
     "mouse_gestures",
     "zoom_reverse",
     "catia_edge_roll",
+    "freecad_spin",
     "maya_horizontal_zoom",
     "prefer_option_drag_rotation",
     "orbit_around",
@@ -825,6 +833,8 @@ pub struct NavigationSettings {
     pub zoom_reverse: bool,
     /// In a CATIA two-button drag, roll at the edge until the pointer enters the center circle.
     pub catia_edge_roll: bool,
+    /// Continue a moving two-button orbit after release in the CAD preset.
+    pub freecad_spin: bool,
     /// Maya Alt+right drag uses horizontal motion; off restores the former vertical zoom.
     pub maya_horizontal_zoom: bool,
     /// Lets an Option/Alt-drag rotate a free component or ink stroke. The mouse binding still
@@ -916,6 +926,7 @@ impl Default for NavigationSettings {
             mouse_gestures: MouseGestureSettings::default(),
             zoom_reverse: false,
             catia_edge_roll: false,
+            freecad_spin: false,
             maya_horizontal_zoom: true,
             prefer_option_drag_rotation: false,
             orbit_around: OrbitAround::default(),

@@ -113,7 +113,7 @@ pub fn mapping_rows(s: &NavigationSettings) -> Vec<(Vec<String>, String)> {
         .iter()
         .filter(|binding| chosen(binding.button).is_none())
         .filter(|binding| !(s.gestures_active() && binding.button == NavButton::Right))
-        .filter(|binding| s.right_drag_orbits || !(binding.button == NavButton::Right && binding.mode == NavMode::Orbit))
+        .filter(|binding| s.nav == FREECAD_NAV || s.right_drag_orbits || !(binding.button == NavButton::Right && binding.mode == NavMode::Orbit))
         .map(|binding| row(binding.button, binding.keys, binding.mode))
         .collect();
     // The preset's two-button drags (NX: middle + right pans, middle + left zooms, #22063).
@@ -263,7 +263,10 @@ fn mouse(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
                 .backing_on_hover_text(text("nav.maya_horizontal_zoom.help"));
             registry::publish_target("prefs:maya_horizontal_zoom", axis.rect);
         }
-        if nav_preset(&s.nav).bindings.iter().any(|b| b.button == NavButton::Right && b.mode == NavMode::Orbit) {
+        if s.nav == FREECAD_NAV {
+            check(ui, text("nav.freecad_spin.label"), &mut s.freecad_spin, Some(text("nav.freecad_spin.help")), Some("prefs:freecad_spin"));
+        }
+        if nav_preset(&s.nav).bindings.iter().any(|b| b.button == NavButton::Right && b.keys == NavKeys::NONE && b.mode == NavMode::Orbit) {
             check(
                 ui,
                 text("nav.right_drag_orbits.label"),

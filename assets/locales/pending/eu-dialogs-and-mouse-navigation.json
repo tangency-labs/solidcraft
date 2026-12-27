@@ -95,6 +95,6 @@
     "nav.touchpad.zoom": "Zooma (korritze bertikala edo atximur-keinua)",
     "nav.touchscreen.help": "Arrastatu hatz bat orbitatzeko, bi hatz desplazatzeko, eta egin atximur-keinua zooma egiteko. Desgaitu hatzen arrastatzeetarako saguaren esleipena erabiltzeko.",
     "nav.touchscreen.label": "Ukipen-pantailako nabigazioa",
-    "nav.freecad.help": "Erdikoa arrastatzeak desplazatu egiten du, erdikoa + ezkerra edo erdikoa + eskuina arrastatzeak orbitatu; eskuina arrastatzeak ez du kamera ukitzen"
+    "nav.freecad.help": "Egin klik erdiko botoiaz ikuspegia zentratzeko eta arrastatu desplazatzeko. Orbitatzeko, eutsi erdiko botoiari eta ezkerrekoari edo eskuinekoari batera. Zooma egiteko, erdiko botoia askatu gabe, egin klik ezkerreko edo eskuineko botoiaz eta mugitu sagua bertikalki."
   }
 }

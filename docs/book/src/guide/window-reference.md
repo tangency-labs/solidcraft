@@ -316,6 +316,18 @@ point, unless the views' orientations are linked: then they share it. A middle d
 fits. A left or right click pressed while the middle button is held is part of the gesture: it
 selects nothing and opens no menu, whichever button is let go first.
 
+With **FreeCAD**, drag the middle button to pan or click it to center the view on the
+pointer. Hold left or right as well to orbit. You can release middle and keep dragging
+right to finish the turn. Release the side button after a turn to pan again.
+Enable **Keep spinning after a turn** to continue rotating when you release both buttons
+while moving. Click in the view to stop. Pause before releasing to leave the view still.
+
+To zoom, roll the wheel or hold middle, tap left or right and move up or down.
+For one-button navigation, hold **Ctrl** to pan, **Shift** to orbit or **Ctrl+Shift**
+to zoom. Click right and move the pointer with the keys still held, or drag right.
+A plain right click opens the context menu. **Middle double-click** keeps your chosen
+action. Choose **Off** to keep the center set by the first click.
+
 With **Touchpad** selected in Preferences › Navigation, hold **Shift** and move the pointer to
 pan, or hold **Alt** (**Option** on macOS) and move it to orbit—no mouse button is needed.
 Vertical two-finger scrolling zooms in this preset, regardless of the saved two-finger pan

@@ -446,7 +446,7 @@
     "joint.keep_in_place": "Zostaw części na miejscu",
     "measure.quick_copy_xyz": "Kliknij, aby skopiować pomiar oraz pokazać lub ukryć odległości X, Y i Z",
     "motion.missing_track_joint": "Złącze niedostępne. Wybierz inne złącze.",
-    "nav.freecad.help": "Przeciąganie środkowym przesuwa widok, środkowy + lewy lub środkowy + prawy obraca; przeciąganie prawym zostawia kamerę",
+    "nav.freecad.help": "Kliknij środkowym przyciskiem, aby wyśrodkować widok, lub przeciągnij, aby go przesunąć. Aby obracać widok, przytrzymaj środkowy przycisk razem z lewym lub prawym. Aby zmienić powiększenie, nie zwalniając środkowego przycisku, kliknij lewym lub prawym i poruszaj myszą w pionie.",
     "new_linked.existing_message": "{drawing} już leży obok {design}. Otworzyć go czy utworzyć nowy rysunek?",
     "new_linked.existing_title": "Jego rysunek już istnieje",
     "new_linked.open_drawing": "Otwórz rysunek",

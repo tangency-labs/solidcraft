@@ -389,7 +389,7 @@
     "insert_design.select_configuration": "Vyberte konfiguraci",
     "inspect.hint.control_net": "Řídicí síť: klikněte na plochy",
     "motion.missing_track_joint": "Spoj není k dispozici. Vyberte jiný spoj.",
-    "nav.freecad.help": "Tažení prostředním tlačítkem posouvá, tažení prostředním + levým nebo prostředním + pravým otáčí; tažení pravým kamerou nehýbe",
+    "nav.freecad.help": "Kliknutím prostředním tlačítkem vycentrujete pohled a tažením jej posunete. Pro otáčení držte prostřední tlačítko spolu s levým nebo pravým. Pro přiblížení či oddálení držte prostřední tlačítko, klikněte levým nebo pravým a pohybujte myší svisle.",
     "new_linked.existing_message": "{drawing} už leží vedle {design}. Otevřít ho, nebo vytvořit nový výkres?",
     "new_linked.existing_title": "Jeho výkres už existuje",
     "new_linked.open_drawing": "Otevřít výkres",

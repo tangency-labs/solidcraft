@@ -1266,6 +1266,7 @@ struct ViewMotion {
     cursor_wrap: Option<egui::Vec2>,
     orbit_free: Option<Camera>,
     spin: bool,
+    freecad_throw: Option<crate::navigation::OrbitThrow>,
     spin_pivot: Option<cad_values::Vec3>,
     spin_pivot_at: Option<egui::Pos2>,
     wheel_zoom_raw_until_idle: bool,
@@ -1310,6 +1311,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.cursor_wrap, &mut app.viewport.cursor_wrap);
         std::mem::swap(&mut self.orbit_free, &mut app.viewport.orbit_free);
         std::mem::swap(&mut self.spin, &mut app.viewport.spin);
+        std::mem::swap(&mut self.freecad_throw, &mut app.viewport.freecad_throw);
         std::mem::swap(&mut self.spin_pivot, &mut app.viewport.spin_pivot);
         std::mem::swap(&mut self.spin_pivot_at, &mut app.viewport.spin_pivot_at);
         std::mem::swap(&mut self.wheel_zoom_raw_until_idle, &mut app.viewport.wheel_zoom_raw_until_idle);

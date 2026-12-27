@@ -13,6 +13,7 @@ its own page." Tag: In profile. Source today: Navigation page (`prefs/navigation
 | Right drag orbits | Checkbox | `Prefs.right_drag_orbits` | `true` | "Shown where the mapping orbits on a right drag." | none | |
 | Mouse button drags | One row per button (Left, Middle, Right, Side back, Side forward): action dropdown (Preset, Orbit, Pan, Zoom, Nothing) and a key dropdown (No key, Shift, Ctrl/Cmd, Alt/Option), then "Reset to the preset" | `Prefs.nav_button_map` | `{}` (follow the mouse mapping; side buttons do nothing but go Back on a click) | "What dragging each mouse button does, with an optional key held. A side button still goes Back when you click it." | none | Shown after the Middle double-click row. |
 | Radial context menu | Checkbox | `Prefs.radial_context_menu` | `false` | "Hold or flick the right button for a ring of tools." | none | |
+| Keep spinning after a turn | Checkbox | `Prefs.freecad_spin` | `false` | Release both buttons while moving to keep rotating. Click to stop. | none | FreeCAD only. |
 | Middle double-click | Dropdown (220 wide, "Home view") | `Prefs.middle_double_click` | `"home"` | none | none | |
 
 ## Orbit around

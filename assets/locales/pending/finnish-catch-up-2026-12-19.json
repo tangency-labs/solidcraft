@@ -1365,7 +1365,7 @@
     "measure.spacing_uneven_most": "Epätasainen jako, useimmat välit",
     "motion.missing_track_joint": "Nivel ei ole käytettävissä. Valitse toinen nivel.",
     "move.keep_axes": "Pidä akselit kappaleen mukana",
-    "nav.freecad.help": "Keskipainikkeella vetäminen panoroi, keskipainike + vasen tai keskipainike + oikea veto kiertää; oikealla vetäminen ei vaikuta kameraan",
+    "nav.freecad.help": "Keskitä näkymä napsauttamalla keskipainiketta ja siirrä sitä vetämällä keskipainikkeella. Kierrä pitämällä myös vasenta tai oikeaa painiketta painettuna. Zoomaa pitämällä keskipainiketta painettuna, napsauttamalla vasenta tai oikeaa painiketta ja liikuttamalla hiirtä pystysuunnassa.",
     "navbar.custom.show_tip": "Näyttää navigointipalkin näkymässä. Pois: palkki on piilotettu.",
     "navbar.description.drag_scope": "Valitsee, mitä osan vetäminen siirtää: koko kokoonpanon, vain alikokoonpanon, jossa osa on, vain sen oman nivelen tai ei mitään, jolloin veto piirtää valintalaatikon.",
     "navbar.drag_scope": "Vedon laajuus",

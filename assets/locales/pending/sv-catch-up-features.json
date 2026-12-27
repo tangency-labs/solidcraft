@@ -1266,7 +1266,7 @@
     "multi_window.views_only": "Endast vyer",
     "multi_window.window_mark": "Vy i ett annat fönster",
     "multi_window.window_menu": "Fönstermeny",
-    "nav.freecad.help": "Dra med mittenknappen för att panorera, dra med mitten- och vänster- eller mitten- och högerknappen för att rotera vyn; drag med högerknappen rör inte kameran",
+    "nav.freecad.help": "Klicka med mittenknappen för att centrera vyn och dra med den för att panorera. Håll även vänster eller höger knapp nedtryckt för att rotera. För att zooma, håll mittenknappen nedtryckt, klicka med vänster eller höger knapp och flytta musen uppåt eller nedåt.",
     "nav.maya_horizontal_zoom.label": "Maya: horisontell dragzoom",
     "nav.touchscreen.help": "Dra med ett finger för att rotera vyn, två fingrar för att panorera och nyp för att zooma. Stäng av för att använda musinställningen för fingerdrag.",
     "nav.touchscreen.label": "Pekskärmsnavigering",

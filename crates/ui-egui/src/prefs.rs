@@ -68,8 +68,8 @@ pub enum GroundShadowStyle {
 
 pub const UNITS: &[&str] = &["mm", "cm", "m", "in", "ft"];
 pub use solidcraft_ui_kit::prefs_navigation::{
-    FREECAD_GESTURE_NAV, FreeOrbitKey, MiddleDoubleClick, NAV_PRESETS, NavBinding, NavButton, NavChoice, NavKeys, NavPreset, NavigatorStyle,
-    NavigatorTexture, OPENSCAD_NAV, OrbitAround, TOUCHPAD_NAV, TrackpadZoomModifier, nav_preset,
+    FREECAD_GESTURE_NAV, FREECAD_NAV, FreeOrbitKey, MiddleDoubleClick, NAV_PRESETS, NavBinding, NavButton, NavChoice, NavKeys, NavPreset,
+    NavigatorStyle, NavigatorTexture, OPENSCAD_NAV, OrbitAround, TOUCHPAD_NAV, TrackpadZoomModifier, nav_preset,
 };
 
 /// What the user chose for dragging `button` in Preferences, if anything (the preset decides otherwise).
@@ -2354,7 +2354,8 @@ pub fn nav_mode(app: &SolveApp, button: NavButton, mods: Modifiers) -> Option<Na
     }
     let mode = nav_preset(&app.preferences.navigation.nav).mode(button, mods);
     // "Right drag orbits" off leaves the right button to the context menu (#6492).
-    if button == NavButton::Right && mode == Some(NavMode::Orbit) && !app.preferences.navigation.right_drag_orbits {
+    let nav = &app.preferences.navigation;
+    if button == NavButton::Right && mode == Some(NavMode::Orbit) && !nav.right_drag_orbits && nav.nav != FREECAD_NAV {
         return None;
     }
     mode
@@ -13749,10 +13750,10 @@ mod tests {
         // The user's own middle drag wins over the preset's two-button gestures.
         app.preferences.navigation.nav_button_map.insert(NavButton::Middle.id().to_owned(), "orbit".to_owned());
         assert_eq!((nav_chord(&app, NavButton::Right), nav_chord_release(&app), middle_click_centres(&app)), (None, None, false));
-        // No other preset zooms on letting a button go.
+        // FreeCAD also zooms on a tap, but resumes pan after a two-button drag.
         for preset in NAV_PRESETS.iter().filter(|p| p.id != "catia") {
-            assert_eq!(preset.chord_release, None, "{}", preset.id);
-            assert_eq!(preset.middle_click_centres, preset.id == "freecad-gesture", "{}", preset.id);
+            assert_eq!(preset.chord_release, (preset.id == FREECAD_NAV).then_some(NavMode::Zoom), "{}", preset.id);
+            assert_eq!(preset.middle_click_centres, matches!(preset.id, FREECAD_NAV | FREECAD_GESTURE_NAV), "{}", preset.id);
         }
     }
 
@@ -13840,8 +13841,8 @@ mod tests {
                 };
                 assert!(chord(NavButton::Right, "prefs.gesture_pan") && chord(NavButton::Left, "prefs.gesture_zoom"), "{rows:?}");
             }
-            // CATIA lists its two-button turns and the tap that zooms (#14589).
-            if preset.id == "catia" {
+            // Both presets list the two-button turns and the tap that zooms.
+            if matches!(preset.id, "catia" | FREECAD_NAV) {
                 let middle = solidcraft_ui_kit::prefs_navigation_page::button_label(NavButton::Middle);
                 let orbit = solidcraft_ui_text::tr_by_id("prefs.gesture_orbit");
                 for other in [NavButton::Left, NavButton::Right] {
@@ -18307,7 +18308,7 @@ mod navigation_file_tests {
         "navigator_texture": "modeled", "navigator_arrows": false, "navigator_home": false,
         "radial_context_menu": true, "quick_menu_after_selection": true,
         "mouse_gestures": {"enabled": true, "wheels": {"part": ["undo"]}},
-        "zoom_reverse": true, "catia_edge_roll": true, "maya_horizontal_zoom": false, "orbit_around": "origin",
+        "zoom_reverse": true, "catia_edge_roll": true, "freecad_spin": true, "maya_horizontal_zoom": false, "orbit_around": "origin",
         "orbit_cursor": false,
         "browser_arrow_keys": false, "zoom_to_cursor": false, "wheel_zoom_speed": 2.5, "zoom_stop_at_model": true,
         "smooth_wheel_zoom": false, "keep_hover_while_navigating": false, "trackpad_pan": false,
@@ -18336,7 +18337,7 @@ mod navigation_file_tests {
         assert_eq!((n.navigator_style, n.navigator_texture), (NavigatorStyle::Custom, NavigatorTexture::Modeled));
         assert!(!n.navigator_arrows && !n.navigator_home && n.radial_context_menu && n.quick_menu_after_selection);
         assert_eq!(n.mouse_gestures, MouseGestureSettings { enabled: true, wheels: [("part".to_string(), vec!["undo".to_string()])].into() });
-        assert!(n.zoom_reverse && n.catia_edge_roll && !n.maya_horizontal_zoom);
+        assert!(n.zoom_reverse && n.catia_edge_roll && n.freecad_spin && !n.maya_horizontal_zoom);
         assert_eq!(n.orbit_around, OrbitAround::Origin);
         assert!(!n.orbit_cursor && !n.browser_arrow_keys && !n.zoom_to_cursor);
         assert_eq!(n.wheel_zoom_speed, 2.5);
@@ -18354,6 +18355,12 @@ mod navigation_file_tests {
         assert!(n.orbit_around_selection && n.orbit_keep_selection_centre && n.trackpad_twist_rolls);
         assert!(!n.navigator_turn_around && n.prefer_option_drag_rotation && n.touchpad_auto_preset);
         assert_eq!(p.navigator_position, NavigatorPosition::BottomLeft);
+    }
+
+    #[test]
+    fn a_missing_spin_setting_stays_off() {
+        let p = lenient(&serde_json::json!({"nav": "freecad"}));
+        assert!(!p.navigation.freecad_spin);
     }
 
     #[test]

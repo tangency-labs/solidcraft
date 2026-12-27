@@ -431,7 +431,7 @@
     "keymap.move_key": "{key} tuşunu {from} konumundan {to} konumuna taşı",
     "measure.quick_copy_xyz": "Ölçüyü kopyalamak ve X, Y ve Z uzaklıklarını göstermek veya gizlemek için tıklayın",
     "motion.missing_track_joint": "Bağlantı kullanılamıyor. Başka bir bağlantı seçin.",
-    "nav.freecad.help": "Orta sürükleme kaydırır, orta + sol veya orta + sağ sürükleme yörüngeye girer; sağ sürükleme kamerayı bırakır",
+    "nav.freecad.help": "Orta düğmeye tıklayarak görünümü ortalayın, basılı tutup sürükleyerek kaydırın. Döndürmek için sol veya sağ düğmeyi de basılı tutun. Yakınlaştırmak veya uzaklaştırmak için orta düğmeyi bırakmadan sol veya sağ düğmeye tıklayın ve fareyi dikey hareket ettirin.",
     "new_linked.existing_message": "{drawing} zaten {design} tasarımının yanında var. Açmak ister misiniz, yoksa yeni bir teknik resim mi oluşturayım?",
     "new_linked.existing_title": "Teknik resmi zaten orada",
     "new_linked.open_drawing": "Teknik resmi aç",

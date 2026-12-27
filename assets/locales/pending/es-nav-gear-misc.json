@@ -94,7 +94,7 @@
     "insert_design.no_saved_configurations": "Este diseño no tiene configuraciones guardadas.",
     "insert_design.saved_state": "Estado guardado",
     "insert_design.select_configuration": "Selecciona una configuración",
-    "nav.freecad.help": "Arrastrar con el central desplaza, central + izquierdo o central + derecho orbita; arrastrar con el derecho deja la cámara quieta",
+    "nav.freecad.help": "Haz clic con el botón central para centrar la vista y arrastra para desplazarla. Mantén pulsados el central y el izquierdo o el derecho para orbitar. Para hacer zoom, sin soltar el central, haz clic con el izquierdo o el derecho y mueve el ratón verticalmente.",
     "parts.dimension.boundary": "Ancho de la zona plana",
     "parts.dimension.dog_diameter": "Diámetro de la punta de espiga",
     "parts.dimension.dog_length": "Longitud de la punta de espiga",

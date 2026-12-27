@@ -64,7 +64,7 @@
     "keymap.move_key": "Sposta {key} da {from} a {to}",
     "measure.quick_copy_xyz": "Fai clic per copiare la misura e mostrare o nascondere le distanze X, Y e Z",
     "motion.missing_track_joint": "Giunto non disponibile. Selezionane un altro.",
-    "nav.freecad.help": "Trascinando con il tasto centrale si sposta, centrale + sinistro o centrale + destro orbita; trascinando con il destro la camera non si muove",
+    "nav.freecad.help": "Fai clic con il tasto centrale per centrare la vista e trascina per spostarla. Per orbitare, tieni premuti il centrale e il sinistro o il destro. Per lo zoom, senza rilasciare il centrale, fai clic con il sinistro o il destro e muovi il mouse in verticale.",
     "new_linked.existing_message": "{drawing} è già accanto a {design}. Aprirlo o creare un nuovo disegno?",
     "new_linked.existing_title": "Il suo disegno esiste già",
     "new_linked.open_drawing": "Apri disegno",

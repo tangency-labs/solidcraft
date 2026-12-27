@@ -52,7 +52,7 @@
     "keymap.move_key": "Moure {key} de {from} a {to}",
     "measure.quick_copy_xyz": "Fes clic per copiar la mesura i mostrar o amagar les distàncies en X, Y i Z",
     "motion.missing_track_joint": "La unió no està disponible. Selecciona'n una altra.",
-    "nav.freecad.help": "Arrossegar amb el botó central desplaça, central + esquerre o central + dret orbita; arrossegar amb el dret no mou la càmera",
+    "nav.freecad.help": "Fes clic amb el botó central per centrar la vista i arrossega'l per desplaçar-la. Mantén premut el central i també l’esquerre o el dret per orbitar. Per fer zoom, sense deixar anar el central, fes un clic amb l’esquerre o el dret i mou el ratolí verticalment.",
     "new_linked.existing_message": "{drawing} ja és al costat de {design}. Vols obrir-lo o fer un dibuix nou?",
     "new_linked.existing_title": "El seu dibuix ja existeix",
     "new_linked.open_drawing": "Obrir el dibuix",
