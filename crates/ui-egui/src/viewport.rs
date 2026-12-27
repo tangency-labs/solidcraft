@@ -4959,8 +4959,9 @@ fn body_scene(
         if let Some(slot) = triangle_edge {
             set_palette_color(&mut arena, &mut sc.palette, slot, at_display(triangle_col, display));
         }
-        // Cosmetic thread markings are always shown (no setting since 2026-12-14), but on a body too
-        // small on screen for its edges, which they would only blacken.
+        // Cosmetic thread markings are always shown (no setting since 2026-12-14). They fade as they
+        // get small on the screen (`hatch_fade` in the shader), and have gone where a body is too
+        // small for its edges.
         if shaded
             && !faded
             && thread_markings.marks(&b.name)
@@ -4969,8 +4970,8 @@ fn body_scene(
             && resolved.face_looks.values().all(|l| l.opacity >= 0.999)
         {
             let mesh = shown_mesh(app, b, &active_bodies);
-            for [a, c] in app.viewport.thread_strokes.of(&mut thread_markings, b, &mesh).iter() {
-                sc.line(*a, *c, slots.edge, 0.85, false);
+            for ([a, c], sizes) in app.viewport.thread_strokes.of(&mut thread_markings, b, &mesh).iter() {
+                sc.hatch_line(*a, *c, slots.edge, *sizes);
             }
         }
         // Ghost Frame Members: see-through in the plain body colour, whatever its appearance.
@@ -7525,6 +7526,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.viewport.woken_centre.hash(&mut h);
     crate::sketch3d::drawing(app).hash(&mut h);
     app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept).hash(&mut h);
+    app.dialog.as_ref().is_some_and(|d| d.refuses_sketch_origins()).hash(&mut h);
     picking_member_ends(app).hash(&mut h);
     let coplanar_profiles = app.dialog.as_ref().and_then(|d| d.coplanar_face_profiles(d.active));
     coplanar_profiles.is_some().hash(&mut h);
@@ -8079,6 +8081,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let accept = app.dialog.as_ref().and_then(|d| d.active_input()).map_or(0, |i| i.accept);
     let wants_points = accept & crate::selection::POINTS != 0;
     let move_points = accept == crate::dialogs_move::PLACEMENT_POINTS;
+    let refuses_origins = app.dialog.as_ref().is_some_and(|d| d.refuses_sketch_origins());
     let wire_nodes = picking_3d_curve_points(app);
     // An input that takes only points of other sketches (Project, #13246) is offered those and
     // not the active sketch's own, which it can't take.
@@ -8163,6 +8166,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let (_, selected_handles) =
             if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection) } else { selected_spline_handles(&ss.sketch, &s.selection) };
         let locked_points = ss.sketch.locked_points();
+        // An input that refuses a finished sketch's origin is offered a point drawn on it first,
+        // by a head start too small to see: the origin would take its place.
+        let drawn = if refuses_origins && !active { finished_points_drawn(&ss.sketch) } else { Vec::new() };
         for (index, (p, locked)) in ss.sketch.points.iter().zip(locked_points.iter().copied()).enumerate() {
             // A finished sketch does not draw its own origin point.
             if (move_points && p.id == "origin")
@@ -8172,7 +8178,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 continue;
             }
             if let Some(sp) = proj.to_screen(ss.plane.to_world(p.pos)) {
-                let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                let ahead = if drawn.get(index) == Some(&true) { 0.01 } else { 0.0 };
+                let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { ahead };
                 // On a distance tie, grab a movable point before the origin or a linked point.
                 let rank = (dd, prefer_free && locked);
                 let woken = app.viewport.woken_centre.as_ref().is_some_and(|(k, id)| *k == sid && *id == p.id);
@@ -17345,6 +17352,15 @@ fn midpoint_marker(painter: &egui::Painter, at: Pos2, color: Color32, under_poin
     painter.galley(label.min, galley, color);
 }
 
+/// Which of a sketch's points it draws once finished, one flag a point: those no curve uses, but
+/// not its origin or what it hides.
+fn finished_points_drawn(sk: &solidcraft_engine::sketch::Sketch) -> Vec<bool> {
+    let used: std::collections::HashSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
+    let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
+    let drawn = |i: usize, p| i != 0 && !sk.view.hide_points && !used.contains(&i) && visible.takes(p);
+    sk.points.iter().enumerate().map(|(i, p)| drawn(i, p) && !(p.link.is_some() && sk.view.hide_projected)).collect()
+}
+
 /// The standalone points of the finished sketches shown (placed with Point, not a curve's
 /// ends or centres), in world space: they can still be picked (a hole's centre), so they are
 /// drawn too (#3267). Not the sketch's origin, or its points while it hides them.
@@ -17396,13 +17412,7 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
                     .filter_map(|wire| wire.pts.first().copied()),
             );
         }
-        let used: std::collections::HashSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
-        let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
-        for (i, p) in sk.points.iter().enumerate().skip(1) {
-            if !used.contains(&i) && !(p.link.is_some() && sk.view.hide_projected) && visible.takes(p) {
-                points.push(ss.plane.to_world(p.pos));
-            }
-        }
+        points.extend(sk.points.iter().zip(finished_points_drawn(sk)).filter(|(_, drawn)| *drawn).map(|(p, _)| ss.plane.to_world(p.pos)));
         out.extend(frames.iter().flat_map(|m| points.iter().map(|p| (sid, solidcraft_engine::doc::apply_point(m, *p)))));
     }
     out
@@ -29429,6 +29439,85 @@ mod tests {
         }
     }
 
+    /// Whether a line's record is a cosmetic thread's stroke: its width word starts with 011, as no
+    /// line's width does.
+    fn is_thread_stroke(line: &[u8; crate::gpu::LINE_SIZE]) -> bool {
+        line[31] >> 5 == 0b011
+    }
+
+    /// Zooming out, a thread neither turns its rod black nor goes all at once. The rod is drawn with
+    /// its thread and without, and compared by how much darker the thread makes it. Strokes 0.85
+    /// pixels wide cover 85 % of the wall at a pixel apart; faded in proportion from 4 pixels they
+    /// cover 0.85 / 4 = 21 % at any distance, less where the thread itself is under 10 pixels wide,
+    /// and nothing at 2, where the scene leaves them out.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cosmetic_thread_fades_with_its_size_on_the_screen() {
+        const SIZE: u32 = 256;
+        let small = format!("const HATCH_SMALL: f32 = {THIN_BODY_PX:?};");
+        assert!(solidcraft_viewport_gpu::view::SHADER.contains(&small), "the fade ends where the scene leaves the strokes out");
+        let rod = |diameter: f64, designation: Option<&str>| {
+            let mut s = solidcraft_engine_app::session();
+            s.execute("solid.cylinder", &json!({"diameter": diameter, "height": 400})).unwrap();
+            if let Some(name) = designation {
+                s.execute("solid.thread", &json!({"face": [diameter / 2.0, 0, 200], "designation": name})).unwrap();
+            }
+            let mut app = SolveApp::new(s, crate::Services::default());
+            app.ui.ground_shadow = false;
+            app.cam = solidcraft_viewport::Camera { target: Vec3::new(0.0, 0.0, 200.0), yaw: 0.3, pitch: 0.0, ..app.cam };
+            app
+        };
+        // the brightness of the whole picture at `ppm` pixels a millimetre
+        let light = |app: &mut SolveApp, ppm: f64| -> Option<f64> {
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(SIZE as f32, SIZE as f32));
+            let shown = |app: &SolveApp| {
+                let proj = projection(app, rect);
+                let y = |z: f64| f64::from(proj.to_screen(Vec3::new(0.0, 0.0, z)).unwrap().y);
+                (y(199.0) - y(201.0)) / 2.0
+            };
+            app.cam.distance *= shown(app) / ppm;
+            assert!((shown(app) / ppm - 1.0).abs() < 1e-3, "{} for {ppm}", shown(app));
+            let proj = projection(app, rect);
+            let e = proj.cam.eye().to_f32();
+            let picture = crate::gpu::render_offscreen(
+                build_scene(app),
+                None,
+                proj.vp.to_f32(),
+                proj.cam.back().to_f32(),
+                [e[0], e[1], e[2], if proj.cam.fov > 0.0 { 1.0 } else { 0.0 }],
+                SIZE,
+                None,
+                [0.0; 8],
+                crate::gpu::analysis_colors(&Tokens::get().analysis),
+            )?;
+            Some(picture.chunks(4).map(|p| f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])).sum::<f64>() / 3.0)
+        };
+        if light(&mut rod(3.0, None), 2.0).is_none() {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        }
+        // how much darker the thread makes each pixel of its rod, in grey levels, at each zoom
+        let darker = |diameter: f64, designation: &str, zooms: &[f64]| -> Vec<f64> {
+            let (mut plain, mut threaded) = (rod(diameter, None), rod(diameter, Some(designation)));
+            let at = |ppm: &f64| {
+                let area = diameter * ppm * f64::from(SIZE).min(400.0 * ppm);
+                (light(&mut plain, *ppm).unwrap() - light(&mut threaded, *ppm).unwrap()) / area
+            };
+            zooms.iter().map(at).collect()
+        };
+        // M30x1.5, 30 to 160 pixels wide, its strokes 1.5 to 8 pixels apart
+        let coarse = darker(30.0, "M30x1.5", &[1.0, 1.4, 2.0, 2.6, 5.33]);
+        eprintln!("M30x1.5: {coarse:.1?}");
+        let (near, far) = coarse.split_last().unwrap();
+        assert!(far.iter().all(|d| (10.0..40.0).contains(d)), "an even light grey: {far:?}");
+        assert!(*near > 5.0, "strokes far apart are drawn: {near}");
+        // M3x0.5, 10 down to 2 pixels wide
+        let small = darker(3.0, "M3x0.5", &[3.3, 2.0, 1.2, 0.67]);
+        eprintln!("M3x0.5: {small:.1?}");
+        assert!(small[0] < 45.0 && small.windows(2).all(|w| w[1] < w[0]), "fading: {small:?}");
+        assert!(small[3].abs() < 1.0, "gone at 2 pixels, before the scene leaves them out: {small:?}");
+    }
+
     #[test]
     fn cosmetic_threads_use_depth_tested_lines_and_keep_selection_and_wireframe() {
         let mut s = solidcraft_engine_app::session();
@@ -29436,15 +29525,7 @@ mod tests {
         // A pick in the middle of a face free at both ends names the end the thread starts from.
         s.execute("solid.thread", &json!({"face":[3,0,5],"designation":"M6","length":5,"from":[3,0,0]})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
-        let count = |sc: GpuScene| {
-            sc.merged()
-                .lines
-                .as_chunks::<{ crate::gpu::LINE_SIZE }>()
-                .0
-                .iter()
-                .filter(|line| line.get(28..32) == Some(0.85f32.to_le_bytes().as_slice()))
-                .count()
-        };
+        let count = |sc: GpuScene| sc.merged().lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().filter(|line| is_thread_stroke(line)).count();
         // Test change: the markings have no setting any more (owner, 2026-12-14): a fresh app
         // draws them, so the default-off and toggle checks are replaced by "shown with no setting".
         assert!(count(build_scene(&app)) > 20, "markings show with no setting");
@@ -29487,14 +29568,7 @@ mod tests {
             let design = app.session.doc.to_json();
             let camera = app.cam;
             let count = |app: &SolveApp| {
-                build_scene(app)
-                    .merged()
-                    .lines
-                    .as_chunks::<{ crate::gpu::LINE_SIZE }>()
-                    .0
-                    .iter()
-                    .filter(|line| line.get(28..32) == Some(0.85f32.to_le_bytes().as_slice()))
-                    .count()
+                build_scene(app).merged().lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().filter(|line| is_thread_stroke(line)).count()
             };
             let key = scene_key(&app);
             assert!(count(&app) > 20, "internal={internal}");
@@ -29520,13 +29594,7 @@ mod tests {
         let mut app = SolveApp::new(s, crate::Services::default());
         let started = std::time::Instant::now();
         let scene = build_scene(&app).merged();
-        let strokes = scene
-            .lines
-            .as_chunks::<{ crate::gpu::LINE_SIZE }>()
-            .0
-            .iter()
-            .filter(|line| line.get(28..32) == Some(0.85f32.to_le_bytes().as_slice()))
-            .count();
+        let strokes = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().filter(|line| is_thread_stroke(line)).count();
         eprintln!("96 occurrence viewport scene: {strokes} cosmetic strokes, {:?}", started.elapsed());
         assert!(strokes > 1000 && strokes <= solidcraft_engine::cosmetic_threads::MAX_SCENE_SEGMENTS);
         let marked_occurrences: std::collections::HashSet<i32> = scene
@@ -29534,7 +29602,7 @@ mod tests {
             .as_chunks::<{ crate::gpu::LINE_SIZE }>()
             .0
             .iter()
-            .filter(|line| line.get(28..32) == Some(0.85f32.to_le_bytes().as_slice()))
+            .filter(|line| is_thread_stroke(line))
             .filter_map(|line| line.get(0..4).and_then(|bytes| bytes.try_into().ok()).map(f32::from_le_bytes))
             .map(|x| (x / 8.0).round() as i32)
             .collect();
@@ -29556,7 +29624,7 @@ mod tests {
         app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0)));
         let count = |app: &SolveApp| {
             let lines = build_scene(app).merged().lines;
-            lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().filter(|l| l.get(28..32) == Some(0.85f32.to_le_bytes().as_slice())).count()
+            lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().filter(|l| is_thread_stroke(l)).count()
         };
         app.cam.distance = 500.0;
         assert!(count(&app) > 1000);
