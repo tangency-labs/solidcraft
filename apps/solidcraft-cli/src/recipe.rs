@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 fn plane_param(pl: &Value) -> Value {
     let r = pl.get("ref").and_then(Value::as_str).unwrap_or("");
-    let origin_zero = pl.get("origin").and_then(Value::as_array).is_none_or(|o| o.iter().all(|x| x.as_f64().unwrap_or(0.0).abs() < 1e-12));
+    let origin_zero = pl.get("origin").and_then(Value::as_array).is_none_or(|o| o.iter().all(|x| x.as_f64().is_some_and(|x| x.abs() < 1e-12)));
     let std = match r.to_ascii_uppercase().as_str() {
         "XY" => Some(([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
         "XZ" => Some(([1.0, 0.0, 0.0], [0.0, 0.0, -1.0])),
@@ -33,6 +33,25 @@ fn parg(p: Option<&Value>) -> Value {
             _ => v.clone(),
         },
         None => Value::Null,
+    }
+}
+
+/// The error for a value of feature `f` that the recipe can't use: the field, and what it takes.
+fn bad(f: &Value, field: &str, takes: &str) -> String {
+    let name = f.get("name").or(f.get("op")).and_then(Value::as_str).unwrap_or("?");
+    format!("recipe: `{name}`: `{field}` must be {takes}")
+}
+
+/// Three numbers, or `None` when the field isn't there. The translation computes with these, so
+/// text is refused.
+fn numbers3(f: &Value, field: &str, v: Option<&Value>) -> Result<Option<[f64; 3]>, String> {
+    let Some(v) = v.filter(|v| !v.is_null()) else { return Ok(None) };
+    match v.as_array().map(Vec::as_slice) {
+        Some([x, y, z]) => match (x.as_f64(), y.as_f64(), z.as_f64()) {
+            (Some(x), Some(y), Some(z)) => Ok(Some([x, y, z])),
+            _ => Err(bad(f, field, "three numbers")),
+        },
+        _ => Err(bad(f, field, "three numbers")),
     }
 }
 
@@ -63,7 +82,11 @@ fn sketch_cmds(f: &Value, out: &mut Vec<Value>) -> Result<(), String> {
             }
             Some("point") => out.push(json!({"command": "sketch.point", "params": {"point": parg(e.get("at").map(|a| json!({"at": a})).as_ref().or(Some(e))), "id": id}})),
             // A 3D helix fit: the sweep along it becomes a coil (see `helix_path`).
-            Some("fitted_spline") if e.get("fit_points").and_then(Value::as_array).is_some_and(|a| a.iter().any(|p| p.get(2).is_some())) => {}
+            Some("fitted_spline") if e.get("fit_points").and_then(Value::as_array).is_some_and(|a| a.iter().any(|p| p.get(2).is_some())) => {
+                for p in e.get("fit_points").and_then(Value::as_array).into_iter().flatten() {
+                    numbers3(f, "fit_points", Some(p))?;
+                }
+            }
             Some(other) => return Err(format!("recipe: sketch entity type `{other}` is not supported yet")),
             None => return Err("recipe: sketch entity without type".into()),
         }
@@ -460,10 +483,12 @@ pub fn to_script(recipe: &Value) -> Result<Value, String> {
                 let np = f.get("neutral_plane").cloned().unwrap_or(Value::Null);
                 let n = np.get("plane_normal_outward").or(np.get("normal_at_point_on_face")).cloned().unwrap_or(json!([0, 0, 1]));
                 let neutral = json!({"origin": np.get("point").or(np.get("centroid")).cloned().unwrap_or(json!([0, 0, 0])), "normal": n.clone()});
-                let mut angle = f.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
-                if f.get("flipped").and_then(Value::as_bool).unwrap_or(false) {
-                    angle = -angle;
-                }
+                let flipped = f.get("flipped").and_then(Value::as_bool).unwrap_or(false);
+                let angle = match f.get("angle") {
+                    Some(Value::Number(n)) => json!(n.as_f64().map(|a| if flipped { -a } else { a })),
+                    Some(Value::String(s)) => json!(if flipped { format!("-({s})") } else { s.clone() }),
+                    _ => return Err(bad(f, "angle", "a number of degrees or an expression")),
+                };
                 out.push(json!({"command": "solid.draft", "params": {"faces": faces, "angle": angle, "neutral": neutral, "pull": n, "name": name}}));
             }
             Some("thread") => {
@@ -477,15 +502,16 @@ pub fn to_script(recipe: &Value) -> Result<Value, String> {
                 out.push(json!({"command": "solid.thread", "params": p}));
             }
             Some("hole") => {
-                let n = f.get("face").and_then(|fc| fc.get("plane_normal_outward").or(fc.get("normal_at_point_on_face"))).cloned();
-                let mut dir = n.and_then(|n| n.as_array().map(|a| a.iter().map(|x| -x.as_f64().unwrap_or(0.0)).collect::<Vec<f64>>()));
-                // On a cylinder the normal given is at the face's sample point: drill toward the axis.
-                let v3 = |v: Option<&Value>| -> Option<[f64; 3]> {
-                    let a = v?.as_array()?;
-                    Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])
+                let normal = |field: &str| numbers3(f, field, f.get("face").and_then(|fc| fc.get(field)));
+                let n = match normal("plane_normal_outward")? {
+                    Some(n) => Some(n),
+                    None => normal("normal_at_point_on_face")?,
                 };
+                let mut dir = n.map(|n| n.map(|x| -x).to_vec());
+                // On a cylinder the normal given is at the face's sample point: drill toward the axis.
                 if let Some(fc) = f.get("face").filter(|fc| fc.get("type").and_then(Value::as_str) == Some("cylinder"))
-                    && let (Some(o), Some(ax), Some(p)) = (v3(fc.get("axis_origin")), v3(fc.get("axis")), v3(f.get("position")))
+                    && let (Some(o), Some(ax), Some(p)) =
+                        (numbers3(f, "axis_origin", fc.get("axis_origin"))?, numbers3(f, "axis", fc.get("axis"))?, numbers3(f, "position", f.get("position"))?)
                 {
                     let d = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
                     let t = d[0] * ax[0] + d[1] * ax[1] + d[2] * ax[2];
