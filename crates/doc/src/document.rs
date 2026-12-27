@@ -10560,17 +10560,7 @@ impl Document {
     /// placement, each time searching the features.
     pub fn model_body_components(&self, state: &crate::ModelState) -> Vec<u64> {
         let features: std::collections::HashMap<u64, u64> = self.features.iter().rev().map(|f| (f.id, f.component)).collect();
-        state
-            .bodies
-            .iter()
-            .map(|b| {
-                if b.transferred || b.source_name.is_some() {
-                    b.component
-                } else {
-                    self.body_components.get(&b.name).copied().unwrap_or_else(|| features.get(&b.feature).copied().unwrap_or(0))
-                }
-            })
-            .collect()
+        state.bodies.iter().map(|b| self.model_body_component_with(b, |f| features.get(&f).copied())).collect()
     }
 
     /// The components that own a body in `state` ([`Document::model_body_component`] of each),
@@ -10581,9 +10571,9 @@ impl Document {
     }
 
     /// [`Document::model_body_component`]'s rule, written once: a body the evaluation transferred,
-    /// or placed from a source, keeps the component it was given; any other is
+    /// or placed from a source, or shows as a sheet's press-in part, keeps the component it was given; any other is
     /// [`Document::legacy_body_component`]'s. `feature_component` finds a feature's component:
-    /// the timeline for one body, a map built once for many ([`Document::body_owners`]).
+    /// the timeline for one body, a map built once for many ([`Document::model_body_components`], [`Document::body_owners`]).
     pub fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
         if body.transferred || body.source_name.is_some() || body.hardware.is_some() {
             body.component

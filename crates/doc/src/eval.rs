@@ -12650,8 +12650,13 @@ impl Model {
         let last = self.evaluated_state();
         match &self.held {
             Some(held) if Arc::ptr_eq(&held.base, &last) => held.shown.clone(),
-            _ => self.hardware_state.as_ref().filter(|(base, _)| Arc::ptr_eq(base, &last)).map(|(_, shown)| shown.clone()).unwrap_or(last),
+            _ => self.with_hardware(last),
         }
+    }
+
+    /// `last`, the evaluated state, with the press-in parts shown in its sheets.
+    fn with_hardware(&self, last: Arc<ModelState>) -> Arc<ModelState> {
+        self.hardware_state.as_ref().filter(|(base, _)| Arc::ptr_eq(base, &last)).map(|(_, shown)| shown.clone()).unwrap_or(last)
     }
 
     fn show_hardware(&mut self, doc: &Document) {
@@ -12722,7 +12727,7 @@ impl Model {
             return false;
         }
         let Some(solved) = self.failed_sketch_shown(doc, id) else { return false };
-        let mut shown = (*base).clone();
+        let mut shown = (*self.with_hardware(base.clone())).clone();
         shown.sketches.retain(|s| s.feature != id);
         shown.sketches.push(solved);
         self.held = Some(HeldSketch { feature: id, base, shown: Arc::new(shown) });

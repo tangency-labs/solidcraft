@@ -87,7 +87,8 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
   the table's minimum is a `warning` in the reply (the hole is still cut); a bend is measured to where the
   bend starts. A later change of gauge warns instead of failing the timeline.
 - `show_part: true` makes a separate purchased part at each surviving mounting hole. It is off when
-  absent. The part stands on the picked face; `other_side: true` puts it on the other side. A nut's head,
+  absent. A hole inside a bend gets none, and neither does a length the part isn't made in, or one that
+  doesn't reach past the sheet: the hole is still cut, and the feature's `warning` says why. The part stands on the picked face; `other_side: true` puts it on the other side. A nut's head,
   a stud's pin and a standoff's barrel stand out of that face; a flush nut's open end is at it.
   `flip` still reverses the sketch hole's drilling direction independently.
   Standoffs are blind. The stud's pressed-in head and the standoff's pressed-in hex head occupy the

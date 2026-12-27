@@ -2719,6 +2719,47 @@ fn a_press_in_part_follows_a_turned_assembly_placement() {
     }
 }
 
+/// A nut on a sheet in a component, its hole made in the root: the part belongs to the sheet's
+/// component in the lookup of one body and in the lookup of all, so it moves with it. Moved by
+/// (130, 7, 11), the nut at (37, 23) with z from .62 to 3.5 is at (167, 30), z from 11.62 to 14.5.
+#[test]
+fn a_press_in_part_with_a_hole_made_in_the_root_moves_with_its_sheets_component() {
+    let mut s = session();
+    let component = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}))["component"].as_u64().unwrap();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": T, "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, T]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [37, 23, T], "show_part": true}));
+    let state = s.model.state();
+    let at = state.bodies.iter().position(|b| b.hardware.is_some()).unwrap();
+    assert_eq!(s.doc.model_body_component(&state.bodies[at]), component);
+    assert_eq!(s.doc.model_body_components(&state)[at], component);
+    let occurrence = s.doc.occurrences.iter().find(|o| o.component == component).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "matrix": [1, 0, 0, 130, 0, 1, 0, 7, 0, 0, 1, 11]}));
+    let world = s.world_state().unwrap();
+    let parts: Vec<_> = world.bodies.iter().filter(|b| b.hardware.is_some()).collect();
+    assert_eq!(parts.len(), 1);
+    press_in_bounds(parts[0], [163.825, 26.825, 11.62], [170.175, 33.175, 14.5]);
+}
+
+/// The nut's head, 6.35 mm across, stands on the sheet's top at z=2 around (42, 23), so
+/// (44.5, 23, 2) is on both: a sketch there goes on the sheet. (44.5, 23, 3.5) is on the head's
+/// top only, and is refused.
+#[test]
+fn a_sketch_beside_a_press_in_nuts_hole_goes_on_the_sheet_under_its_head() {
+    let mut s = plate();
+    run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [42, 23, T], "show_part": true}));
+    let refused = s.execute("sketch.create", &json!({"plane": {"face": [44.5, 23, 3.5]}})).unwrap_err().to_string();
+    assert!(refused.contains("is press-in hardware"), "{refused}");
+    run(&mut s, "sketch.create", json!({"plane": {"face": [44.5, 23, T]}, "name": "Under"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Under").unwrap().id;
+    let state = s.model.state();
+    let plane = &state.sketch(feature).unwrap().plane;
+    assert!((plane.origin.z - T).abs() < 1e-9 && (plane.normal().z.abs() - 1.0).abs() < 1e-12, "{plane:?}");
+}
+
 /// L=2 ends at the picked face of a 2 mm sheet, so it has no projecting part. A blind
 /// standoff below the first listed length, 6 mm, also has none. Both mounting holes remain.
 #[test]
