@@ -1248,6 +1248,15 @@ floor, turned a whole turn about the axis and cut from the part (`blend::rim_run
 face is a turn of the section's pieces (a torus, a cone, the floor), so the result is exact. Test:
 `blend_room.rs` `a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`.
 
+What stands on a face within the band of such a blend (a pin on the low step's top) keeps the
+material under it, so that it does not come loose: its sides run on to the blend's face
+(`blend.rs` `leaving_what_stands`, in solidcore-ops). A pin whose flat and round sides all run one
+way that leans is carried on along that way (`blend::run_out::leaning_columns`), as far as the first
+place it comes out of what the blend takes. One that this leaves loose, or whose sides do not run
+one way (a tapered pin), stands on a column square to the face instead. Tests: `blend_room.rs`
+`what_stands_on_a_low_step_within_a_wide_blend_stays_joined`,
+`what_leans_on_a_low_step_within_a_wide_blend_goes_on_along_its_lean`.
+
 A convex round along a straight edge between planes can end on a plane that no single face covers:
 under a slab that stands on part of a block's top, the slab's underside covers one part of the end
 and the block's top the other, in the same plane and facing the other way. Where the executives,
