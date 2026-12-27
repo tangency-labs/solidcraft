@@ -4604,8 +4604,6 @@ impl OffsetExecutive {
     /// ([`Kernel::with_touching_wall_rules`]) they lie on the side of it that the corner's convex
     /// and concave edges ask for ([`side_of_other`]), read where the ends are: a loft wall turns
     /// along its edge, leaning in at the vertex and flaring out a wall's thickness beside it.
-    /// Where the corner's creases were noted ([`Self::note_creases`]), concave ones ask for both ends
-    /// outside the fourth face instead: the new edge is one of the crease's.
     #[allow(clippy::too_many_lines)]
     fn curved_corner_split(
         &mut self,
@@ -4667,20 +4665,14 @@ impl OffsetExecutive {
         // way (solidcore#3776: a loft's walls, whose corner then split between the wrong two
         // faces)
         let sine = det::sin(self.tangency_tol_degrees().to_radians());
-        // (solidcraft#39608) beside a fold, two concave and two convex edges by turns, the ends lie
-        // on the side of the fourth faces that the creases ask for: inside where these are convex,
-        // outside where they are concave
-        let creases = self.creases_at.get(&v0).copied();
-        let (corner, signs) = if kernel.touching_wall_rules() || creases.is_some() {
+        let (corner, mut outward_signs) = if kernel.touching_wall_rules() {
             let Some((corner, signs)) = corner_edges(kernel, original, v0, &edges, &faces)? else {
                 return Ok(None);
             };
-            (kernel.touching_wall_rules().then_some(corner), Some(signs))
+            (Some(corner), signs)
         } else {
-            (None, None)
+            (None, Vec::with_capacity(4))
         };
-        let signs_read = signs.is_some();
-        let mut outward_signs = signs.unwrap_or_default();
 
         let mut edge_end_pts: Vec<Point3> = Vec::new();
         let mut max_margin = 0.0_f64;
@@ -4736,7 +4728,7 @@ impl OffsetExecutive {
                 .extended_offset_face(kernel, key, sheet, &srf, margin)?
                 .clone();
             let dom = ext.natural_uv_domain_with_nurb(kernel)?;
-            if !signs_read {
+            if corner.is_none() {
                 let upward = face2::upward_faceuse(b, sheet)?;
                 outward_signs.push(match upward {
                     Some(fu) if b.faceuse(fu)?.orientation == OrientType::Opposite => -1.0,
@@ -4793,14 +4785,7 @@ impl OffsetExecutive {
             |kernel: &Kernel, [b, d]: [usize; 2], t_b: Point3, t_d: Point3| -> Result<bool> {
                 let Some(corner) = &corner else {
                     let inside = |i: usize, p: Point3| -> Result<bool> {
-                        let out = creases == Some(false);
-                        Ok(outside_surf(kernel, i, p)?.is_some_and(|(far, _)| {
-                            if out {
-                                far > tol
-                            } else {
-                                far < -tol
-                            }
-                        }))
+                        Ok(outside_surf(kernel, i, p)?.is_some_and(|(far, _)| far < -tol))
                     };
                     return Ok(inside(d, t_b)? && inside(b, t_d)?);
                 };
