@@ -450,9 +450,8 @@ incremental = true
 
 # Local edits only: change a line, rebuild, look at the result. Our own crates build incrementally
 # and without optimisation; dependencies keep the opt-level `dev` gives them. Run
-# `forge build --profile edit` if you have the `forge` binary, and `cargo build --profile edit`
-# otherwise. Add `-p <crate>` to build one crate. Our code runs slower than in `dev`, so don't
-# take timings with it. CI keeps using `ci`. See docs/perf.md.
+# `cargo build --profile edit`, and add `-p <crate>` to build one crate. Our code runs slower than
+# in `dev`, so don't take timings with it. CI keeps using `ci`. See docs/perf.md.
 [profile.edit]
 inherits = "dev"
 opt-level = 0

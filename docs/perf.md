@@ -416,12 +416,7 @@ against 1.33–1.41 s): about 4–7% more CPU time.
 
 The `edit` profile is for the local loop: change a line, rebuild, look at the result. It is `dev`
 with our own crates at `opt-level = 0` and incremental builds spelled out. Dependencies keep the
-optimisation `dev` gives them, so solidcore and egui don't get slower. If you have the
-[`forge`](https://github.com/0xtlt/forge) binary (not Foundry's tool of the same name), run:
-
-    forge build --profile edit
-
-Otherwise Cargo does the same job:
+optimisation `dev` gives them, so solidcore and egui don't get slower. Run:
 
     cargo build --profile edit
 
@@ -438,8 +433,8 @@ Rebuilds with Cargo on an AMD Ryzen 9 9900X (Linux, 24 threads), three runs each
 
 `dev` took about the same for the added function (0.12 s and 0.81–0.96 s), so on crates this size
 the incremental build is what makes it quick. The one `rustc` process had up to 17 threads alive,
-but a single thread did nearly all the work. The engine, the interface, the whole app and Forge
-aren't measured yet.
+but a single thread did nearly all the work. The engine, the interface and the whole app aren't
+measured yet.
 
 ## The stand-up offer waits beside the window (2026-11-12)
 
