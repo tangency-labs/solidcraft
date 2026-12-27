@@ -1872,7 +1872,58 @@ impl Drawing {
                 gdt::Controls::Dimension(_) => {}
             }
         }
-        for view in &mut self.views {
+        // Every field by name, so one added later has to say here whether it refers to the model.
+        let Drawing {
+            views,
+            dimensions,
+            balloons,
+            centre_marks,
+            centre_lines,
+            centre_circles,
+            notes,
+            placed_symbols,
+            feature_frames,
+            datum_features,
+            weld_annotations,
+            format: _,
+            format_pending: _,
+            id: _,
+            name: _,
+            sources: _,
+            properties: _,
+            units: _,
+            drafting_profile: _,
+            length_format: _,
+            alternate_unit: _,
+            dates: _,
+            prints_as_saved: _,
+            projection: _,
+            updates: _,
+            language: _,
+            font: _,
+            line_group: _,
+            text_height: _,
+            tangent_edges: _,
+            centre_style: _,
+            pitch_text: _,
+            auto_centres: _,
+            dimension_spacing: _,
+            view_letters: _,
+            sheets: _,
+            thin_section_hatches: _,
+            images: _,
+            sheet_images: _,
+            tables: _,
+            symbols: _,
+            gdt_standard: _,
+            revisions: _,
+            sketches: _,
+            fills: _,
+            patterns: _,
+            newer_file: _,
+            load_warnings: _,
+        } = self;
+        for view in views {
             let v = Arc::make_mut(view);
             if let Some(marks) = &mut v.centre_marks {
                 for e in &mut marks.exclude {
@@ -1880,7 +1931,7 @@ impl Drawing {
                 }
             }
         }
-        for d in &mut self.dimensions {
+        for d in dimensions {
             match &mut Arc::make_mut(d).kind {
                 K::Linear { a, b, .. } => {
                     point(a, f);
@@ -1921,7 +1972,7 @@ impl Drawing {
                         match end {
                             CentreEnd::Point(p) => point(p, f),
                             CentreEnd::Edge(edge) => f(&mut edge.body, Some(&mut edge.path)),
-                            _ => {}
+                            CentreEnd::Mark(_) | CentreEnd::LineEnd { .. } | CentreEnd::Line(_) | CentreEnd::Circle(_) => {}
                         }
                     }
                 }
@@ -1935,23 +1986,23 @@ impl Drawing {
                 K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => f(body, None),
             }
         }
-        for b in self.balloons.iter_mut() {
+        for b in balloons.iter_mut() {
             let edge = &mut Arc::make_mut(b).edge;
             f(&mut edge.body, Some(&mut edge.path));
         }
-        for m in self.centre_marks.iter_mut() {
+        for m in centre_marks.iter_mut() {
             let m = Arc::make_mut(m);
             f(&mut m.edge.body, Some(&mut m.edge.path));
             if let Some(along) = &mut m.along {
                 f(&mut along.body, Some(&mut along.path));
             }
         }
-        for c in self.centre_circles.iter_mut() {
+        for c in centre_circles.iter_mut() {
             for hole in &mut Arc::make_mut(c).holes {
                 f(&mut hole.body, Some(&mut hole.path));
             }
         }
-        for l in self.centre_lines.iter_mut() {
+        for l in centre_lines.iter_mut() {
             match &mut Arc::make_mut(l).runs {
                 centre_line::LineEnds::Points { a, b } => {
                     point(a, f);
@@ -1963,7 +2014,7 @@ impl Drawing {
                 }
             }
         }
-        for n in self.notes.iter_mut() {
+        for n in notes.iter_mut() {
             let n = Arc::make_mut(n);
             anchor(&mut n.anchor, f);
             for b in &mut n.branches {
@@ -1974,16 +2025,16 @@ impl Drawing {
                 }
             }
         }
-        for s in self.placed_symbols.iter_mut() {
+        for s in placed_symbols.iter_mut() {
             anchor(&mut Arc::make_mut(s).anchor, f);
         }
-        for frame in self.feature_frames.iter_mut() {
+        for frame in feature_frames.iter_mut() {
             controls(&mut Arc::make_mut(frame).controls, f);
         }
-        for d in self.datum_features.iter_mut() {
+        for d in datum_features.iter_mut() {
             controls(&mut Arc::make_mut(d).controls, f);
         }
-        for w in self.weld_annotations.iter_mut() {
+        for w in weld_annotations.iter_mut() {
             controls(&mut Arc::make_mut(w).controls, f);
         }
     }

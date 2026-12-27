@@ -6,6 +6,7 @@
 //! same path. The path only says through which placements the body is read; where it is measured
 //! still comes from the design.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::Drawing;
@@ -20,19 +21,22 @@ struct Moved<'a> {
     from: &'a Document,
     to: &'a Document,
     named: &'a dyn Fn(&str) -> String,
+    /// [`moved_bodies`] of each design, read once for all references.
+    were: HashMap<&'a str, (u64, u64, Mat)>,
+    are: HashMap<&'a str, (u64, u64, Mat)>,
 }
 
-/// The component body `name` was moved to last (`component.move_bodies`), and what the moves took its
-/// geometry through; `None` for one never moved. A suppressed or rolled back move counts too: its
-/// references wait for it to come back.
-fn moved_to(doc: &Document, name: &str) -> Option<(u64, u64, Mat)> {
-    let mut found: Option<(u64, u64, Mat)> = None;
+/// The bodies moved to another component (`component.move_bodies`), by name: the component each was in
+/// before its first move, the one its last move took it to, and what the moves took its geometry through.
+/// A suppressed or rolled back move counts too: its references wait for it to come back.
+fn moved_bodies(doc: &Document) -> HashMap<&str, (u64, u64, Mat)> {
+    let mut found: HashMap<&str, (u64, u64, Mat)> = HashMap::new();
     for f in &doc.features {
-        if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &f.kind
-            && bodies.iter().any(|b| b.0 == name)
-        {
-            let (first, _, before) = found.unwrap_or((*from, *from, IDENTITY));
-            found = Some((first, *to, mat_mul(transform, &before)));
+        if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &f.kind {
+            for body in bodies {
+                let moved = found.entry(body.0.as_str()).or_insert((*from, *from, IDENTITY));
+                (moved.1, moved.2) = (*to, mat_mul(transform, &moved.2));
+            }
         }
     }
     found
@@ -73,9 +77,11 @@ impl Moved<'_> {
     /// did not, is gone, or can't be told from another placement of the same part. An empty path to a
     /// body of a part is that part's first placement, and stays so.
     fn path(&self, body: Option<&str>, path: &[u64]) -> Option<Vec<u64>> {
+        #[cfg(test)]
+        tests::LOOKED_AT.with(|n| n.set(n.get() + 1));
         let (component, frame) = self.from.stored_path_placement(path)?;
         if let Some(body) = body {
-            let (was, now) = (moved_to(self.from, body), moved_to(self.to, &(self.named)(body)));
+            let (was, now) = (self.were.get(body).copied(), self.are.get((self.named)(body).as_str()).copied());
             // Where it was before its first move, for the design that has none of them.
             let start = was.or(now).map(|(first, ..)| (first, first, IDENTITY));
             if let (Some((_, owner, old)), Some((_, new_owner, new))) = (was.or(start), now.or(start))
@@ -121,13 +127,14 @@ impl Moved<'_> {
 impl Document {
     /// `drawing`, a drawing of this design, with its paths as they are in `other`, another state of
     /// this design where placements may have other parents and bodies other components. `named`
-    /// gives a body's name there. `None` when none of its paths changes. A drawing that shows another
-    /// design's model too is left alone: its paths may be that design's.
+    /// gives a body's name there. `None` when none of its paths changes. A drawing of another design's
+    /// file (`drawing.create`'s linked source) is left alone: its paths are that design's, and an id of it
+    /// can be one of this design's too.
     pub(super) fn drawing_as_placed_in(&self, drawing: &Drawing, other: &Document, named: &dyn Fn(&str) -> String) -> Option<Drawing> {
         if !self.places_otherwise(other) || drawing.sources.iter().any(|source| source.path.is_some()) {
             return None;
         }
-        let moved = Moved { from: self, to: other, named };
+        let moved = Moved { from: self, to: other, named, were: moved_bodies(self), are: moved_bodies(other) };
         let mut out = drawing.clone();
         out.each_body(&mut |body, path| {
             if let Some(path) = path
@@ -162,11 +169,19 @@ impl Document {
     /// Whether `other` has a placement of this design under another parent, or another list of body
     /// moves: without either no path changes.
     fn places_otherwise(&self, other: &Document) -> bool {
-        let parents: std::collections::HashMap<u64, u64> = other.occurrences.iter().map(|o| (o.id, o.parent)).collect();
-        let moves = |doc: &Document| -> Vec<u64> {
-            doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. })).map(|f| f.id).collect()
-        };
-        self.occurrences.iter().any(|o| parents.get(&o.id).is_some_and(|parent| *parent != o.parent)) || moves(self) != moves(other)
+        fn moves(doc: &Document) -> impl Iterator<Item = u64> + '_ {
+            doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. })).map(|f| f.id)
+        }
+        if !moves(self).eq(moves(other)) {
+            return true;
+        }
+        // Nearly every command leaves the placements listed as they were: told without gathering them.
+        let (mine, theirs) = (&self.occurrences, &other.occurrences);
+        if mine.len() == theirs.len() && mine.iter().zip(theirs).all(|(a, b)| (a.id, a.parent) == (b.id, b.parent)) {
+            return false;
+        }
+        let parents: HashMap<u64, u64> = theirs.iter().map(|o| (o.id, o.parent)).collect();
+        mine.iter().any(|o| parents.get(&o.id).is_some_and(|parent| *parent != o.parent))
     }
 
     /// The drawings of this design whose paths change to follow what moved since `before`, the design
@@ -178,3 +193,7 @@ impl Document {
         self.drawings.iter().filter_map(|d| before.drawing_as_placed_in(d, self, &str::to_string)).map(Arc::new).collect()
     }
 }
+
+#[cfg(test)]
+#[path = "moved_tests.rs"]
+mod tests;
