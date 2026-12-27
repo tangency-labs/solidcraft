@@ -8927,6 +8927,24 @@ fn fixed_plane(plane: &PlaneRef) -> bool {
 }
 
 impl Feature {
+    /// A boolean with no individual targets picked can change any body in its scope.
+    /// Tool bodies (e.g. the sheets of a Thicken) do not select its targets.
+    pub fn has_implicit_boolean_targets(&self) -> bool {
+        if !self.kind.target_features().is_empty() || !self.participant_features.is_empty() {
+            return false;
+        }
+        let (op, targets) = match &self.kind {
+            FeatureKind::Thicken { operation, targets, .. } => (*operation, crate::plain(targets)),
+            FeatureKind::BoundaryFill { operation, .. } => (*operation, Vec::new()),
+            FeatureKind::Emboss { face: None, deboss, targets, .. } => {
+                (if *deboss { Operation::Cut } else { Operation::Join }, crate::plain(targets))
+            }
+            _ => feature_op(self),
+        };
+        let scope = if targets.is_empty() { &self.participants } else { &targets };
+        op != Operation::NewBody && (scope.is_empty() || matches!(scope.as_slice(), [name] if name == "*"))
+    }
+
     /// What this feature reads of `st`, when that is known to be all it reads: a primitive or a
     /// coil (or a rectangular or circular pattern of them) on the bodies it names or its
     /// component's bodies, a move or pattern of named bodies, a sketch on a plane given by
