@@ -606,19 +606,29 @@ fn side_spline() -> (Session, u64, String, Vec<String>) {
     run(&mut s, "solid.box", json!({"corner": [30, 0, 0], "length": 80, "width": 10, "height": 40, "name": "Block", "body_name": "Block"}));
     let side = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}))["sketch"].as_u64().unwrap();
     run(&mut s, "sketch.point", json!({"point": [110, -5], "id": "mark"}));
-    let top: Vec<[f64; 2]> = (0..=30).map(|i| [40.0 + 2.0 * i as f64, -20.0 - 3.0 * (std::f64::consts::PI * i as f64 / 15.0).det_sin()]).collect();
-    let id = run(&mut s, "sketch.spline.fit_point", json!({"points": top}))["curves"][0].as_str().unwrap().to_string();
-    let sk = sketch(&s);
-    let points = spline(&sk, &id).0.iter().map(|&p| sk.points[p].id.clone()).collect();
-    run(&mut s, "sketch.finish", json!({}));
+    let (id, points) = wave(&mut s);
     (s, side, id, points)
 }
 
+/// The points of the spline in `Side`: one sine period, 60 mm long, 20 mm up (y is down on XZ).
+fn wave_points() -> Vec<[f64; 2]> {
+    (0..=30).map(|i| [40.0 + 2.0 * i as f64, -20.0 - 3.0 * (std::f64::consts::PI * i as f64 / 15.0).det_sin()]).collect()
+}
+
+/// That spline drawn in the open sketch, which is then closed: its id and those of its points.
+fn wave(s: &mut Session) -> (String, Vec<String>) {
+    let id = run(s, "sketch.spline.fit_point", json!({"points": wave_points()}))["curves"][0].as_str().unwrap().to_string();
+    let sk = sketch(s);
+    let points = spline(&sk, &id).0.iter().map(|&p| sk.points[p].id.clone()).collect();
+    run(s, "sketch.finish", json!({}));
+    (id, points)
+}
+
 /// What holds one of the spline's points by its id from outside the sketch stops a rebuild that
-/// takes the point away, and is named: a To Object, a hole, a construction point, a projection
-/// into another sketch, a joint origin, an Align and an image that follows the sketch. The design
-/// stays as it was. Held at the spline's end, which the rebuild keeps, they do not stop it, and
-/// nothing fails after it.
+/// takes the point away, and is named: a To Object, a hole, a loft that ends at it, a construction
+/// point, a projection into another sketch, a joint origin, an Align and an image that follows the
+/// sketch. The design stays as it was. Held at the spline's end, which the rebuild keeps, they do
+/// not stop it, and nothing fails after it.
 #[test]
 fn a_spline_point_used_outside_the_sketch_stops_the_rebuild_unless_it_stays() {
     let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
@@ -634,6 +644,7 @@ fn a_spline_point_used_outside_the_sketch_stops_the_rebuild_unless_it_stays() {
                 return s.doc.feature(f).unwrap().name.clone();
             }
             "Hole" => run(s, "solid.hole", json!({"sketch": side, "points": [point], "diameter": 3, "depth": 4, "name": user})),
+            "Loft" => run(s, "solid.loft", json!({"sections": [{"sketch": "Base"}, at], "name": user})),
             "Pin" => run(s, "construct.point.vertex", json!({"point": at, "name": user})),
             "Copy" => {
                 run(s, "sketch.create", json!({"plane": "XZ", "name": user}));
@@ -649,7 +660,7 @@ fn a_spline_point_used_outside_the_sketch_stops_the_rebuild_unless_it_stays() {
         };
         user.to_string()
     };
-    for user in ["Post", "Hole", "Pin", "Copy", "On", "Put", "Picture"] {
+    for user in ["Post", "Hole", "Loft", "Pin", "Copy", "On", "Put", "Picture"] {
         let (mut s, side, id, points) = side_spline();
         let name = hold(&mut s, user, side, &points[20]);
         run(&mut s, "sketch.edit", json!({"sketch": side}));
@@ -668,6 +679,80 @@ fn a_spline_point_used_outside_the_sketch_stops_the_rebuild_unless_it_stays() {
             assert!(r.error.is_none() && r.warning.is_none(), "{user}: {}: {:?} {:?}", r.name, r.error, r.warning);
         }
     }
+}
+
+/// A motion trace kept of a point of the spline holds that point by its id: the same as the uses above,
+/// on a part that turns, since what a trace follows has to move.
+#[test]
+fn a_motion_trace_of_a_spline_point_stops_the_rebuild_unless_it_stays() {
+    for at in [20, 30] {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [20, 40, 0], "length": 10, "width": 10, "height": 10}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}));
+        let (id, points) = wave(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let up = |of: Value| json!({"occurrence": of, "point": [0, 0, 0], "z": [0, 0, 1]});
+        run(&mut s, "joint.create", json!({"type": "revolute", "name": "Turn", "flip": true, "a": up(json!(0)), "b": up(json!("Arm"))}));
+        let [x, y] = wave_points()[at];
+        run(
+            &mut s,
+            "motion.trace.keep",
+            json!({"occurrence": "Arm", "point": [x, 0.0, -y], "point_ref": {"occurrence": "Arm", "sketch": "Side", "point": points[at]},
+            "joint": "Turn", "from": 0, "to": 90, "samples": 5, "name": "Trace"}),
+        );
+        run(&mut s, "sketch.edit", json!({"sketch": "Side"}));
+        let rebuild = json!({"curve": id, "tolerance": 0.05});
+        if at == 20 {
+            let before = s.doc.to_json();
+            let why = refusal(&mut s, rebuild);
+            assert!(why.contains("used by `Trace`"), "{why}");
+            assert_eq!(s.doc.to_json(), before, "a refusal leaves the design");
+        } else {
+            run(&mut s, CMD, rebuild);
+            run(&mut s, "sketch.finish", json!({}));
+            for r in &s.model.results {
+                assert!(r.error.is_none() && r.warning.is_none(), "{}: {:?} {:?}", r.name, r.error, r.warning);
+            }
+        }
+    }
+}
+
+/// A circular pattern about a point the rebuild takes away is released, as when the point is
+/// deleted: its copies stay as ordinary geometry, and the reply names it. One about the spline's
+/// end stays a pattern, and the reply says nothing of patterns.
+#[test]
+fn a_pattern_about_a_removed_point_is_released_and_named() {
+    for at in [20, 30] {
+        let (mut s, side, id, points) = side_spline();
+        run(&mut s, "sketch.edit", json!({"sketch": side}));
+        let seed = run(&mut s, "sketch.circle.center", json!({"center": [70, -10], "radius": 1}))["curves"][0].clone();
+        let made = run(&mut s, "sketch.pattern.circular", json!({"entities": [seed], "center": points[at], "count": 3}));
+        let r = run(&mut s, CMD, json!({"curve": id, "tolerance": 0.05}));
+        let sk = sketch(&s);
+        assert_eq!(sk.curves.iter().filter(|c| matches!(c.kind, CurveKind::Circle { .. })).count(), 3, "{at}: {r}");
+        let gone = r["removed_constraints"].as_array().unwrap();
+        if at == 20 {
+            assert_eq!(r["released_patterns"], json!([made["pattern"]]), "{r}");
+            assert!(sk.patterns.is_empty() && made["constraints"].as_array().unwrap().iter().all(|k| gone.contains(k)), "{r}");
+        } else {
+            assert!(r.get("released_patterns").is_none() && gone.is_empty() && sk.patterns.len() == 1, "{r}");
+        }
+    }
+}
+
+/// A point of the same sketch placed by an expression that reads the coordinate of a point the
+/// rebuild takes away (`p21.x`) stops it and is named; one that reads the spline's end does not.
+#[test]
+fn a_point_placed_from_a_removed_points_coordinate_stops_the_rebuild() {
+    let (mut s, side, id, points) = side_spline();
+    run(&mut s, "sketch.edit", json!({"sketch": side}));
+    run(&mut s, "sketch.point", json!({"point": [format!("{}.x", points[30]), -5], "id": "above"}));
+    run(&mut s, CMD, json!({"curve": id, "tolerance": 0.05}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "sketch.point", json!({"point": [format!("{}.x", points[20]), -5], "id": "over"}));
+    let why = refusal(&mut s, json!({"curve": id, "tolerance": 0.05}));
+    assert!(why.contains("whose coordinates place `over`"), "{why}");
 }
 
 /// `Side` open for editing, the distance of the spline's point `at` from the origin measured as

@@ -36,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sketch.spline.rebuild"
     .contract(&CONTRACT)
     .output(output_schema_for::<RebuildResult>)
     .params(concat!(
-        "curve: spline id (fit point, control point or closed spline); tolerance?: mm (0.0001 to 10), how far the rebuilt spline may be from the old one anywhere; points?: whole number from 2 to 500, the most control points (with tolerance) or how many (without); at least one of the two; degree?: 1 to 9 (default: the spline's own, 3 for a fit point spline). Replaces the spline in place by a control point spline on its own knots with as few control points as its search needs to keep it within the tolerance (the bound is certified, not sampled): same id, same end points (a closed spline only tangent-continuous at its closing point keeps that point and closes tangent), from degree 2 leaving and reaching its ends along the old spline's own tangents, so tangent joins stay tangent. Its other points and tangent handles go, with the constraints on them. Refused with the bound the search reaches when it cannot meet the tolerance within the points; given only a tolerance, a control point spline kept at its own degree whose rebuild needs as many control points as it has or more is left as it is, refused with both counts; refused for a projected, fixed, offset or patterned spline, one another curve is joined to at a point the rebuild takes away (an inner fit point, or an inner control point the spline passes through; the refusal names the curve), one with such a point that something outside the sketch holds (a To Object, a hole, a construction, a projection, a joint, an image) or whose named measurement an expression uses (the refusal names them), one showing its control polygon, an equation curve, one held Smooth (G2), a weighted (rational) one, a closed spline curvature-continuous at its seam (a closed control spline, a closed fit spline whose seam handle was not turned: not supported yet, the rebuild would leave it only tangent there), and when constraints on it would move the rebuilt control points. 3D sketch splines are not rebuilt yet. Returns curve, points, degree, bound (mm), closed, removed_points, removed_constraints",
+        "curve: spline id (fit point, control point or closed spline); tolerance?: mm (0.0001 to 10), how far the rebuilt spline may be from the old one anywhere; points?: whole number from 2 to 500, the most control points (with tolerance) or how many (without); at least one of the two; degree?: 1 to 9 (default: the spline's own, 3 for a fit point spline). Replaces the spline in place by a control point spline on its own knots with as few control points as its search needs to keep it within the tolerance (the bound is certified, not sampled): same id, same end points (a closed spline only tangent-continuous at its closing point keeps that point and closes tangent), from degree 2 leaving and reaching its ends along the old spline's own tangents, so tangent joins stay tangent. Its other points and tangent handles go, with the constraints on them. Refused with the bound the search reaches when it cannot meet the tolerance within the points; given only a tolerance, a control point spline kept at its own degree whose rebuild needs as many control points as it has or more is left as it is, refused with both counts; refused for a projected, fixed, offset or patterned spline, one another curve is joined to at a point the rebuild takes away (an inner fit point, or an inner control point the spline passes through; the refusal names the curve), one with such a point that something outside the sketch holds (a To Object, a hole, a loft, a construction, a projection, a joint, a motion trace, an image) or whose named measurement or coordinate an expression uses (the refusal names them), one showing its control polygon, an equation curve, one held Smooth (G2), a weighted (rational) one, a closed spline curvature-continuous at its seam (a closed control spline, a closed fit spline whose seam handle was not turned: not supported yet, the rebuild would leave it only tangent there), and when constraints on it would move the rebuilt control points. 3D sketch splines are not rebuilt yet. Returns curve, points, degree, bound (mm), closed, removed_points, removed_constraints, released_patterns (circular patterns about a removed point: their copies stay as ordinary geometry)",
         sketch_target_doc!(),
         created_doc!()
     ))];
@@ -140,6 +140,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let ctrl: Vec<Vec2> = points.iter().map(|q| Vec2::new(q[0], q[1])).collect();
         let degree_u8 = u8::try_from(degree).map_err(|_| bad(cmd, "`degree` must be a whole number from 1 to 9"))?;
+        let patterns = sk.patterns.clone();
         let removed = sk.replace_with_control_spline(ci, &ctrl, degree_u8, knots).map_err(|e| bad(cmd, e.to_string()))?;
         still_used(doc, sketch, sk, &removed).map_err(|why| bad(cmd, why))?;
         let placed = spline_points(sk, &id);
@@ -151,6 +152,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
             closed: spline.closed,
             removed_points: Vec::new(),
             removed_constraints: Vec::new(),
+            released_patterns: sk.patterns_released_since(&patterns),
             sketch: Value::Null,
             created: None,
             param_warnings: Vec::new(),
@@ -182,7 +184,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
 /// Refuse a rebuild whose `removed` points and dimensions are still used, `after` being sketch
 /// `sketch` without them and `doc` still holding it as it was: a feature, a projection or a joint
 /// that holds such a point by its id would fail or fall back to its saved place, and an expression
-/// that names such a measurement would fail.
+/// that names such a measurement, or the coordinate of such a point, would fail.
 fn still_used(doc: &Document, sketch: u64, after: &Sketch, removed: &Replaced) -> std::result::Result<(), String> {
     let was = super::sketch_store::read(doc, sketch).map_err(|e| e.to_string())?;
     // by its own id, or through a curve that goes with the spline (`l1.end` of a tangent handle)
@@ -190,6 +192,10 @@ fn still_used(doc: &Document, sketch: u64, after: &Sketch, removed: &Replaced) -
     let users = doc.sketch_point_users(sketch, &gone);
     if !users.is_empty() {
         return Err(format!("the rebuild takes away points of the spline used by `{}`; pick another reference there first", users.join("`, `")));
+    }
+    let placed = Document::points_placed_from(after, &gone);
+    if !placed.is_empty() {
+        return Err(format!("the rebuild takes away points of the spline whose coordinates place `{}`; change that first", placed.join("`, `")));
     }
     for (_, name, ..) in was.driven_dimensions().into_iter().filter(|(id, ..)| removed.constraints.iter().any(|c| c == id)) {
         // a dimension of this sketch that goes with the point needs it no more

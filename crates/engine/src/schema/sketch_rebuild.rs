@@ -50,6 +50,10 @@ pub struct RebuildResult {
     pub removed_points: Vec<String>,
     /// The ids of the constraints and dimensions removed with them.
     pub removed_constraints: Vec<String>,
+    /// The ids of the circular sketch patterns about one of those points, released: their copies are
+    /// ordinary geometry now, and no longer follow the pattern. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
