@@ -40010,12 +40010,12 @@ fn eval_feature_kind(
             let made = match tab_slot::apply(vals, &f.kind, f.plate_face_history, &frames, st, warning) {
                 Ok(placed) if !frames.is_empty() && placed.pairs().1 > 0 => match unplaced() {
                     Ok(own) if own.pairs().0 > placed.pairs().0 => own,
-                    Err(e) if tab_slot_stopped(&e) => return Err(e),
+                    Err(e) if rebuild_stopped(&e) => return Err(e),
                     _ => placed,
                 },
                 Ok(placed) => placed,
-                Err(placed) if !frames.is_empty() && !tab_slot_stopped(&placed) => {
-                    unplaced().map_err(|e| if tab_slot_stopped(&e) { e } else { placed })?
+                Err(placed) if !frames.is_empty() && !rebuild_stopped(&placed) => {
+                    unplaced().map_err(|e| if rebuild_stopped(&e) { e } else { placed })?
                 }
                 Err(e) => return Err(e),
             };
@@ -40258,24 +40258,69 @@ fn eval_feature_kind(
                         let open_faces: std::collections::HashSet<Option<usize>> =
                             open.iter().map(|q| crate::appearance::face_index_at(&mb, *q)).collect();
                         let opened = |p: &Vec3| open_faces.contains(&crate::appearance::face_index_at(&mb, *p));
+                        // Solids that touch have faces on each other, where a point names either (#41893).
+                        let open_named: Vec<usize> = open_faces.iter().flatten().copied().collect();
+                        let apart = crate::shell_outward::walls(&mb.body, &open_named)?;
                         let walls: Vec<Vec3> = samples.iter().filter(|p| !opened(p)).copied().collect();
-                        let outer = Traced::step(kernel::offset_faces(&mb.body, &walls, out)?, &[&input]);
                         // The cavity's faces are the shell's inner walls, named after the faces they offset.
                         let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
-                        let cavity = if inn > 0.0 {
-                            let moved = kernel::offset_faces(&mb.body, &walls, -inn).map_err(|e| both_shell_refusal(&mb, &open, inn, e))?;
-                            Traced::step(moved, &[&inner])
-                        } else {
-                            inner
+                        // The walls moved by number, or by points on them where `numbered` is none.
+                        let hollowed = |numbered: Option<&crate::shell_outward::Walls>| -> Result<_> {
+                            let grown = match numbered {
+                                Some(w) => w.moved(&mb.body, &w.free, out)?,
+                                None => kernel::offset_faces(&mb.body, &walls, out)?,
+                            };
+                            let outer = Traced::step(grown, &[&input]);
+                            let cavity = if inn > 0.0 {
+                                let moved = match numbered {
+                                    Some(w) => w.moved(&mb.body, &w.all, -inn),
+                                    None => kernel::offset_faces(&mb.body, &walls, -inn),
+                                };
+                                let moved = moved.map_err(|e| both_shell_refusal(&mb, &open, inn, e))?;
+                                Traced::step(moved, &[&inner])
+                            } else {
+                                inner.clone()
+                            };
+                            // The most the walls can hold, for solids that touch: the boolean can leave one of them full.
+                            let most = match &apart {
+                                Some(_) => Some(crate::shell_outward::between(&outer.body, &cavity.body)?),
+                                None => None,
+                            };
+                            // The open faces pushed out of the way (none: the cavity stays sealed inside).
+                            let pushed = match numbered {
+                                Some(w) => w.pushed(&open.iter().map(|q| (crate::appearance::face_index_at(&mb, *q), *q)).collect::<Vec<_>>()),
+                                None => open.clone(),
+                            };
+                            let cavity = if pushed.is_empty() {
+                                cavity
+                            } else {
+                                Traced::step(kernel::offset_faces(&cavity.body, &pushed, 2.0 * t + 1.0)?, &[&cavity])
+                            };
+                            let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
+                                .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
+                            if let (Some(walls), Some(most)) = (&apart, most)
+                                && (kernel::measure(&cut)?.volume > most || !walls.stand_in(&mb.body, &cut, out, inn)?)
+                            {
+                                return Err(crate::shell_outward::not_solid());
+                            }
+                            Ok((cut, outer, cavity))
                         };
-                        // The open faces pushed out of the way (none: the cavity stays sealed inside).
-                        let cavity = if open.is_empty() {
-                            cavity
-                        } else {
-                            Traced::step(kernel::offset_faces(&cavity.body, &open, 2.0 * t + 1.0)?, &[&cavity])
+                        // Where the kernel can't move them by number, it may by points: kept if every
+                        // wall is there and none is grown into another.
+                        let (cut, outer, cavity) = match &apart {
+                            Some(w) => hollowed(Some(w)).or_else(|e| {
+                                if rebuild_stopped(&e) {
+                                    return Err(e);
+                                }
+                                let again = hollowed(None).and_then(|made| Ok((crate::shell_outward::none_overlap(&made.0)?, made)));
+                                match again {
+                                    Ok((true, made)) => Ok(made),
+                                    Err(stop) if rebuild_stopped(&stop) => Err(stop),
+                                    _ => Err(e),
+                                }
+                            })?,
+                            None => hollowed(None)?,
                         };
-                        let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
-                            .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
                         (cut, vec![outer, cavity], Vec::new())
                     }
                     o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
@@ -40296,6 +40341,9 @@ fn eval_feature_kind(
             }
             let had = mb.body.material_region_count().max(1);
             let remade = mb.remade(nb);
+            if had > 1 && matches!(direction.as_str(), "outside" | "both") && !remade.is_closed() {
+                return Err(crate::shell_outward::not_solid());
+            }
             let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
             let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
             st.bodies.splice(i..i + 1, bodies);
@@ -43357,9 +43405,9 @@ pub fn combine_tool_placement(
     place_tool(&crate::IDENTITY, &crate::IDENTITY, size, &rules)
 }
 
-/// Whether Tab and Slot's error `e` is work that was stopped (a cancel, out of fuel), no answer
-/// about the plates: not tried again in the parts' own frames.
-fn tab_slot_stopped(e: &DocError) -> bool {
+/// Whether a feature's error `e` is work that was stopped (a cancel, out of fuel), no answer about
+/// the bodies: not tried again another way (Tab and Slot in the parts' own frames, Shell by points).
+fn rebuild_stopped(e: &DocError) -> bool {
     matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
         || kernel::stop_token().is_some_and(|token| token.is_cancelled())
         || kernel::watch::cancelled()

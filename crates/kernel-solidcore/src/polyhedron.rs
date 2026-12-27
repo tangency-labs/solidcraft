@@ -306,6 +306,27 @@ pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane,
     crate::offset_backend::draft(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle)
 }
 
+/// [`offset_faces`] of the faces given by their numbers in `b`'s face order, for a body of several
+/// solids that touch: where two of its faces lie on each other, a point names either. `None` where
+/// the kernel's order of the body's faces is not known.
+///
+/// # Errors
+/// A face number past the body's faces; those of [`offset_faces`].
+pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<Body>> {
+    use crate::history::FaceOrigin;
+    let _span = solidcraft_profile::span("kernel", "offset_faces");
+    b.require_brep("offset faces")?;
+    if !(distance.is_finite() && distance.abs() <= 1e6) {
+        return Err(KernelError::Invalid("the offset distance must be at most 1000000 mm either way".into()));
+    }
+    let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
+    let Some(made) = healed.history() else { return Ok(None) };
+    let wanted = |origins: &[FaceOrigin]| origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand: 0, face } if faces.contains(face)));
+    let numbers: Vec<usize> = made.faces.iter().enumerate().filter(|(_, f)| wanted(&f.origins)).map(|(i, _)| i).collect();
+    let Some(moved) = crate::offset_backend::offset_faces_numbered(&healed, &numbers, distance)? else { return Ok(None) };
+    Ok(Some(offset_carried(b, &healed, moved)))
+}
+
 /// Move the faces at the given points along their outward normals by `distance` (negative: into
 /// the body), SMLib's offset of faces: the faces around them are extended or trimmed to meet them.
 /// The lines `b`'s faces were split along on purpose stay on the result, as a shell's do.
@@ -320,12 +341,18 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
     let (moved, _) = crate::offset_backend::offset_faces(&healed, at, distance)?;
+    Ok(offset_carried(b, &healed, moved))
+}
+
+/// `moved`, made from `healed`, `b` healed, with what `b` holds: its history over `b`, `b`'s split
+/// lines and the rounds extended before.
+fn offset_carried(b: &Body, healed: &Body, moved: Body) -> Body {
     // (an Offset Face of several faces can come here more than once: the rounds of each move)
     let extended = match (&b.rounds_extended, &moved.rounds_extended) {
         (Some(before), Some(now)) => Some(std::sync::Arc::new([before.as_slice(), now].concat())),
         (before, now) => now.clone().or_else(|| before.clone()),
     };
-    let mut moved = crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]);
+    let mut moved = crate::record::after(moved, healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]);
     moved.rounds_extended = extended;
-    Ok(moved)
+    moved
 }

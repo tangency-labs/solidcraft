@@ -184,6 +184,7 @@ mod sheet_surface_profile;
 mod sheet_surface_shadow;
 mod sheet_surface_split;
 mod sheet_surface_tab;
+mod shell_outward;
 pub mod sketch_equation;
 pub use sheet_plain_threads::plain_threaded_holes;
 pub use sheet_surface_bead::MAX_BEADS;
