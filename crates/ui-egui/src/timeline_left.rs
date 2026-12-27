@@ -1199,7 +1199,7 @@ fn feature_row_body(
     ROWS_DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
     let t = Tokens::get();
     let (table, names, order, marker) = (rows.table, rows.names, rows.order, rows.marker);
-    let (features, plan, groups) = (&table.features, &table.rows, &table.groups);
+    let (features, plan) = (&table.features, &table.rows);
     let Some((id, name, icon, suppressed, ty, kind)) = features.get(index) else { return };
     let id = *id;
     let group_id = table.group_of.get(index).copied().flatten();
@@ -1999,7 +1999,6 @@ mod tests {
         let group = harness.app.run("timeline.group", json!({"name":"Joints", "joints":[joint]})).unwrap().folder();
         harness.frames(4);
         harness.app.tree.picked_timeline_groups = vec![group];
-        let groups = harness.app.session.doc.timeline_groups.clone();
         let roll = selection_items(&harness.app, false).into_iter().find(|item| item.id == "ui.history.rollFolderBack");
         assert!(roll.is_some_and(|item| !item.enabled), "a joint folder is not a place to roll back to");
     }
