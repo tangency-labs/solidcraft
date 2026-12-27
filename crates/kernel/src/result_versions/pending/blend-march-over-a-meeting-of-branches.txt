@@ -1,0 +1,1 @@
+blend: a crossing line that runs through a point where another one meets it is traced on over that point, where it was drawn there with many points close together; a loft's shell that this got refused builds again (#41868)

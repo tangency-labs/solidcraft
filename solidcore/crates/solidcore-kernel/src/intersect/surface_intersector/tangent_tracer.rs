@@ -991,6 +991,32 @@ impl<'a> TangentTracer<'a> {
         )
     }
 
+    /// Not the fork's (solidcraft#41868): whether the step from `cur` to `nxt`, on two sides of
+    /// which `n1 x n2` runs opposite ways, goes over a point where two branches meet: a contact
+    /// ([`Self::solve_node`]) between the two, on one branch with both. The sine between the normals
+    /// falls evenly to 0 there and rises again, so the contact is looked for from where it is 0 on the
+    /// line between them; from `cur` it is seldom found. Between two branches that pass each other
+    /// the surfaces come nowhere that near.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] from the evaluations.
+    fn branches_meet_between(&self, k: &Kernel, cur: &TcPt, nxt: &TcPt) -> Result<bool> {
+        let (before, after) = (len(cur.n.cross(cur.n2)), len(nxt.n.cross(nxt.n2)));
+        let share = before / (before + after);
+        let mut from = *cur;
+        for (x, end) in from.x.iter_mut().zip(nxt.x) {
+            *x += (end - *x) * share;
+        }
+        let Some(m) = self.solve_node(k, &from)? else {
+            return Ok(false);
+        };
+        let step = len(nxt.p - cur.p);
+        Ok(len(m.p - cur.p) <= step
+            && len(m.p - nxt.p) <= step
+            && self.meets(k, &m.x)? != Some(false))
+    }
+
     /// `March`: marches from `p0` in direction `t0`, appending the points (not `p0`)
     /// to `pts`; `true` when the curve closed back onto `start`. In crossing mode
     /// (`tangent` false) with `nodes` (the fork's `m_pNodes`) the curve runs on
@@ -1148,13 +1174,18 @@ impl<'a> TangentTracer<'a> {
             }
             // Not the fork's (solidcraft#38652): a crossing curve's direction is known, and a step
             // that left its branch for the one beside it is seen by it. The march goes on by it
-            // only from the first such step: elsewhere its points stay the fork's.
+            // only from the first such step: elsewhere its points stay the fork's. Not a step over
+            // a point where two branches meet: the direction turns about there on each of them
+            // (solidcraft#41868).
             let mut heading = tn;
             if let (false, Some(way)) = (self.tangent, crossing_way(&nxt)) {
                 let side = |way: Vec3, t: Vec3| if way.dot(t) < 0.0 { -1.0 } else { 1.0 };
                 let ahead = side(way, tn);
                 let came = crossing_way(&cur).filter(|_| !cur_is_node);
-                if h > h_min && came.is_some_and(|w| side(w, t) * ahead < 0.0) {
+                if h > h_min
+                    && came.is_some_and(|w| side(w, t) * ahead < 0.0)
+                    && !self.branches_meet_between(k, &cur, &nxt)?
+                {
                     h *= 0.5;
                     beside = true;
                     continue;
@@ -1569,7 +1600,8 @@ const BRANCH_SINE: f64 = 1e-6;
 /// `None` where the surfaces are too near tangent to read it.
 ///
 /// Along one branch the surfaces cross at an angle, so it never vanishes and keeps its side of the
-/// way travelled. The branch next to it bounds the same strip of the surfaces from its other side,
+/// way travelled, but for a point where another branch meets it: there it is 0 and changes sides
+/// ([`TangentTracer::branches_meet_between`]). The branch next to it bounds the same strip of the surfaces from its other side,
 /// and there it runs against the way travelled. Two cylinders of nearly equal radius that touch on
 /// one side pass each other on the other side in two branches a neck apart: a step longer than the
 /// neck went from one branch to the other, straight across it. The direction the march otherwise
@@ -2087,6 +2119,63 @@ mod tests {
             unless_cancelled::<()>(Err(SolidError::unported("drop", "test"))),
             Ok(None)
         ));
+    }
+
+    /// The points of a crossing march over `[-1, 1]^2` from `x = -0.5` towards positive `x` along the
+    /// branch where `z = x y + lift` meets the plane `z = 0`.
+    fn marched_along_a_saddle(lift: f64) -> Vec<TcPt> {
+        let k = Kernel::default();
+        let saddle = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(-1.0, -1.0, 1.0 + lift),
+                Vec3::new(1.0, -1.0, -1.0 + lift),
+                Vec3::new(-1.0, 1.0, -1.0 + lift),
+                Vec3::new(1.0, 1.0, 1.0 + lift),
+            )
+            .unwrap(),
+        );
+        let plane = plane_z(0.0);
+        let doms = [&saddle, &plane].map(|s| s.natural_uv_domain_with_nurb(&k).unwrap());
+        let mut tr = TangentTracer::new([&saddle, &plane], doms, 1e-6, 2.0);
+        tr.tangent = false;
+        let start = Vec3::new(-0.5, 2.0 * lift, 0.0);
+        let mut x = [0.0; 4];
+        for (s, dom) in doms.iter().enumerate() {
+            let uv = dom.evaluate(0.25, 0.5 + lift);
+            x[2 * s] = uv.x;
+            x[2 * s + 1] = uv.y;
+        }
+        let along = unit(Vec3::new(1.0, 4.0 * lift, 0.0));
+        let from = tr
+            .solve(&k, &mut x, SolveMode::Plane, start, along, None, 0.0)
+            .unwrap()
+            .unwrap();
+        assert!(len(from.p - start) < 1e-9, "{:?}", from.p);
+        let mut pts = Vec::new();
+        assert!(!tr.march(&k, &from, along, &from, &mut pts, None).unwrap());
+        pts
+    }
+
+    /// solidcraft#41868: `z = x y` meets the plane `z = 0` in the two axes. The direction of the
+    /// crossing turns about on each of them where they cross, and the march along one goes over that
+    /// point as over any other: it took it for a step onto the branch beside it, came to it in ever
+    /// smaller steps and left it in as small ones, 47 points for 22. solidcraft#38652: with `z = x y +
+    /// 2e-5` the two branches pass each other 0.013 apart, and a step across is one: the march turns
+    /// with its own, towards positive `y`.
+    #[test]
+    fn a_march_goes_over_a_meeting_of_branches_and_not_across_a_neck() {
+        let over = marched_along_a_saddle(0.0);
+        let last = over.last().unwrap().p;
+        assert!((last.x - 1.0).abs() < 1e-6, "{last:?}");
+        assert!(over.iter().all(|p| p.p.y.abs() < 1e-9), "{last:?}");
+        // h from h0 = 0.004, 1.5 times as long each step up to 0.1: the first 9 cover 0.27, then
+        // 13 more the rest of the 1.5
+        assert!(over.len() <= 25, "{} points", over.len());
+
+        let beside = marched_along_a_saddle(2e-5);
+        let last = beside.last().unwrap().p;
+        assert!((last.y - 1.0).abs() < 1e-6, "{last:?}");
+        assert!(beside.iter().all(|p| p.p.x < 0.0), "{last:?}");
     }
 
     /// The plane `z = 0` over `[cx - 1, cx + 1] x [cy - 1, cy + 1]`, as a plane.

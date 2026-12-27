@@ -94,6 +94,35 @@ fn shells_to(cases: &[(Section, Section, f64, f64, bool, f64)]) {
     }
 }
 
+/// #41868: a loft from a circle through a heptagon to a circle, open at the bottom. 0.73.0 builds these
+/// walls, with these volumes; 0.74.0 refused them all. The insides of two neighbouring sides cross in two
+/// curves that meet, and the march along one took that point for a jump onto the other (#38652): it came
+/// to it in ever smaller steps, and the many points it left there bent the curve.
+#[test]
+fn a_loft_through_a_heptagon_shells_to_the_volumes_of_0_73_0() {
+    for (wall, want) in [(0.5, 414.816_554), (0.8, 629.195_062), (0.96, 733.596_465), (1.0, 758.651_583)] {
+        let mut s = crate::session();
+        let at = |z: f64| json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
+        run(&mut s, "sketch.create", at(0.0));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, -0.5], "radius": 8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", at(14.5));
+        let corners = [[4.5, 0.0], [2.6, 3.5], [-0.6, 4.2], [-2.9, 1.3], [-4.1, -1.9], [-0.6, -2.8], [2.4, -3.1]];
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", at(22.0));
+        run(&mut s, "sketch.circle.center", json!({"center": [-2, 0.2], "radius": 6.8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}]}));
+        run(&mut s, "solid.shell", json!({"faces": [[0.1, 0.1, 0]], "thickness": wall}));
+        let said = run(&mut s, "inspect.measure", json!({}));
+        let body = &said["bodies"][0];
+        let got = body["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 2e-4, "{wall} mm: {got} mm³, not {want}");
+        assert_eq!(body["faces"], 17, "{wall} mm");
+    }
+}
+
 /// #39719: a pipe that winds 320 degrees round the Z axis through nine circles, radius 8 to 18,
 /// with both ends open. The inside of the wall is cut by the plane of an end in a curve that runs
 /// once round and meets itself at a corner of the pipe, with a scrap 3e-4 long beside it there. The
