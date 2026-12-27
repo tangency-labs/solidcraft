@@ -1550,7 +1550,8 @@ fn extrude_curves(ctx: &Ctx, r: &GeoRef) -> Result<Vec<(Curve, [f64; 2])>> {
     }
 }
 
-/// An extrusion's construction axis in the reading component's frame.
+/// An extrusion's construction axis in the reading component's frame. X, Y and Z are that
+/// component's own, as the origin planes are.
 fn extrude_axis(ctx: &Ctx, r: &GeoRef) -> Result<(Vec3, Vec3)> {
     match r {
         GeoRef::Axis { feature } => crate::eval::construction_axis_in(Some(ctx.doc), ctx.st, *feature, ctx.component),
@@ -1560,13 +1561,7 @@ fn extrude_axis(ctx: &Ctx, r: &GeoRef) -> Result<(Vec3, Vec3)> {
 
 /// A point on an extrusion reference, for its saved pick and the dialog chip. The model is
 /// evaluated in its components' own frames; the result is in `component`'s frame.
-pub fn extrude_object_pick_in(
-    doc: &Document,
-    vals: &BTreeMap<String, Value>,
-    st: &ModelState,
-    component: u64,
-    r: &crate::ObjectRef,
-) -> Result<Vec3> {
+pub fn extrude_object_pick_in(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, r: &crate::ObjectRef) -> Result<Vec3> {
     let st = crate::state_in_frame(doc, st, component)?;
     extrude_object_pick(&Ctx { doc, vals, st: &st, depth: 0, component }, r)
 }
@@ -1631,9 +1626,8 @@ pub(crate) fn extrude_reference_at(ctx: &Ctx, r: &crate::ObjectRef, profile: &Pl
         }
         GeoRef::World { .. } | GeoRef::Axis { .. } => {
             let (origin, dir) = extrude_axis(ctx, &r.0)?;
-            let end = cad_geom::extrude::reference_axis_end(profile, origin, dir).ok_or_else(|| {
-                bad("the infinite axis runs along the extrusion, so it gives no end; pick an axis parallel to the profile")
-            })?;
+            let end = cad_geom::extrude::reference_axis_end(profile, origin, dir)
+                .ok_or_else(|| bad("the infinite axis runs along the extrusion, so it gives no end; pick an axis parallel to the profile"))?;
             ObjectAt::Point(end)
         }
         GeoRef::Face { .. } | GeoRef::SketchPlane { .. } => ObjectAt::Plane(plane(ctx, &r.0)?),
@@ -1642,9 +1636,9 @@ pub(crate) fn extrude_reference_at(ctx: &Ctx, r: &crate::ObjectRef, profile: &Pl
         GeoRef::Datum { datum } => match resolve_datum_in(ctx.doc, datum, ctx.component)? {
             ConstructGeom::Point(p) => ObjectAt::Point(p),
             ConstructGeom::Plane(p) => ObjectAt::Plane(p),
-            ConstructGeom::Axis { origin, dir } => ObjectAt::Point(
-                cad_geom::extrude::reference_axis_end(profile, origin, dir).ok_or_else(|| bad("the infinite axis gives no end"))?,
-            ),
+            ConstructGeom::Axis { origin, dir } => {
+                ObjectAt::Point(cad_geom::extrude::reference_axis_end(profile, origin, dir).ok_or_else(|| bad("the infinite axis gives no end"))?)
+            }
         },
         _ => object_at(ctx, r)?,
     };

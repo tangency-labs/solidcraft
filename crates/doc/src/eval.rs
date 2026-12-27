@@ -25138,7 +25138,8 @@ fn feature_tools_with_constructor(
             // its point stands for the level through it, and a slanted plane for the end itself.
             let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
             let to_at = extent.to_ref.as_ref().map(|r| reference_end(&ctx, r, &ss.plane, centre, &regions, extent.to.map(|p| p.0))).transpose()?;
-            let from_at = extent.from_ref.as_ref().map(|r| reference_end(&ctx, r, &ss.plane, centre, &regions, extent.from.map(|p| p.0))).transpose()?;
+            let from_at =
+                extent.from_ref.as_ref().map(|r| reference_end(&ctx, r, &ss.plane, centre, &regions, extent.from.map(|p| p.0))).transpose()?;
             let from_face = extent.from.filter(|_| extent.from_ref.is_none()).and_then(|p| object_face_at_level(&tst, from_name, p.0, &ss.plane));
             let from = match (&from_at, extent.from) {
                 (Some(ReferenceEnd::Level(h)), _) => *h,

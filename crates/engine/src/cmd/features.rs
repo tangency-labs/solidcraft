@@ -733,11 +733,13 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         _ => expr(p, "start_offset").and_then(|e| built_length(s, &e).ok()).unwrap_or(0.0),
     };
     let start = if start.is_finite() { start } else { 0.0 };
+    let profile = base;
     let base = base + n * start;
     let d = if grouped.is_some() && p.get("to").is_some() {
-        match object_target(s, p.get("to")?, base, n, frame)? {
+        // Which end of a curve is meant is read from the profile, as the evaluator does.
+        match object_target(s, p.get("to")?, profile, n, frame)? {
             ObjectTarget::Point(t) => (t - base).dot(n),
-            ObjectTarget::Level(h) => h,
+            ObjectTarget::Level(h) => h - start,
         }
     } else if let Some(d) = extrude_reach(s, p) {
         if p.get("to").is_some() { d - start } else { d }
@@ -3161,7 +3163,9 @@ fn object_param(s: &Session, v: Option<&Value>, cmd: &str, key: &str, what: &str
             };
             return bad(
                 cmd,
-                format!("`{key}` must be a point [x, y, z] or a geometry reference {role}; optional `at` must be a point [x, y, z] on the picked side"),
+                format!(
+                    "`{key}` must be a point [x, y, z] or a geometry reference {role}; optional `at` must be a point [x, y, z] on the picked side"
+                ),
             );
         }
         bad(
@@ -3174,7 +3178,11 @@ fn object_param(s: &Session, v: Option<&Value>, cmd: &str, key: &str, what: &str
     if !v.is_object() && !v.is_string() {
         return Err(wrong());
     }
-    let r = if cmd == "solid.extrude" { extrude_object_ref(s, v, key, s.active_component)? } else { ObjectRef(super::construct::geo(s, Some(v), cmd, key)?) };
+    let r = if cmd == "solid.extrude" {
+        extrude_object_ref(s, v, key, s.active_component)?
+    } else {
+        ObjectRef(super::construct::geo(s, Some(v), cmd, key)?)
+    };
     if cmd == "solid.extrude" {
         let pick = match v.get("at") {
             None => None,

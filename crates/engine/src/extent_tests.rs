@@ -3953,7 +3953,10 @@ fn extrude_to_named_body_edges_and_vertices_follows_the_body() {
         assert_block(&mut s, "Post", (5000.0, 0.0, 25.0));
         let solidcraft_doc::FeatureKind::Extrude { extent, .. } = &s.doc.feature(id).unwrap().kind else { panic!("extrude") };
         let reference = extent.to_ref.as_ref().unwrap();
-        assert!(matches!(&reference.0, solidcraft_doc::construct::GeoRef::Edge { name: Some(_), .. } | solidcraft_doc::construct::GeoRef::Vertex { edges: Some(_), .. }));
+        assert!(matches!(
+            &reference.0,
+            solidcraft_doc::construct::GeoRef::Edge { name: Some(_), .. } | solidcraft_doc::construct::GeoRef::Vertex { edges: Some(_), .. }
+        ));
         let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         for current in [&mut s, &mut cold] {
             run(current, "parameters.change", json!({"name": "H", "expression": "40 mm"}));
@@ -3968,7 +3971,11 @@ fn extrude_to_an_axis_follows_its_height_and_refuses_an_axis_without_an_end() {
     s.param_check = crate::schema::ParamCheck::Strict;
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "Roof"}));
     run(&mut s, "construct.axis.two_planes", json!({"a": "Roof", "b": "XZ", "name": "Stop"}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Base", "from": {"point": [50, 0, 5]}, "to": {"axis": "Stop"}, "to_offset": 2, "body_name": "Post"}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Base", "from": {"point": [50, 0, 5]}, "to": {"axis": "Stop"}, "to_offset": 2, "body_name": "Post"}),
+    );
     // Axis lies in z=H, and the post runs from z=5 to H+2: V=200 × 22=4400 mm³.
     assert_block(&mut s, "Post", (4400.0, 5.0, 27.0));
     let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
@@ -3987,7 +3994,11 @@ fn extrude_second_side_to_a_curve_and_from_a_vertex_use_the_same_reference_rules
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Below"}));
     run(&mut s, "sketch.line", json!({"points": [[50, 0], [60, 0]], "ids": ["Low"]}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 20, "to2": {"sketch": "Below", "curve": "Low"}, "to_offset2": 2, "body_name": "Two"}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Base", "distance": 20, "to2": {"sketch": "Below", "curve": "Low"}, "to_offset2": 2, "body_name": "Two"}),
+    );
     // First side 20, second side 10+2: V=20 × 10 × (20+12)=6400 mm³.
     assert_block(&mut s, "Two", (6400.0, -12.0, 20.0));
     run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": "H", "body_name": "Marker"}));
@@ -4020,7 +4031,13 @@ fn extrude_to_a_sketch_curve_follows_its_components_placement() {
 
 #[test]
 fn extrude_object_coordinates_are_read_in_the_active_components_frame() {
-    for target in [json!({"edge": [55, 0, 25]}), json!({"vertex": [50, 0, 25]}), json!({"point": [55, 0, 25]})] {
+    for target in [
+        json!({"edge": [55, 0, 25]}),
+        json!({"vertex": [50, 0, 25]}),
+        json!({"point": [55, 0, 25]}),
+        json!({"point": {"x": 55, "y": 0, "z": 25}}),
+        json!({"edge": {"x": 55, "y": 0, "z": 25}}),
+    ] {
         let mut s = base_rectangle();
         run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": "H", "body_name": "Marker"}));
         run(&mut s, "component.create", json!({"name": "Holder"}));
@@ -4033,4 +4050,63 @@ fn extrude_object_coordinates_are_read_in_the_active_components_frame() {
         // The profile at world z=20 ends at world z=25: V=20 × 10 × 5=1000 mm³.
         assert_block(&mut s, "Post", (1000.0, 20.0, 25.0));
     }
+}
+
+/// X, Y and Z are the component's own axes, as the origin planes are its own: both give one body.
+#[test]
+fn extrude_to_an_origin_axis_in_a_moved_component_ends_where_its_origin_plane_does() {
+    for to in [json!({"axis": "X"}), json!({"plane": "XY"})] {
+        let mut s = base_rectangle();
+        run(&mut s, "component.create", json!({"name": "Holder"}));
+        let holder = s.doc.occurrence_of(s.doc.find_component("Holder").unwrap()).unwrap().id;
+        run(&mut s, "occurrence.move", json!({"occurrence": holder, "translate": [0, 0, 20], "move_grounded": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Foot", "start_offset": 10, "to": to, "body_name": "Post"}));
+        // From the component's z=10 down to its z=0, 20 mm up in the root: V=20 × 10 × 10=2000 mm³.
+        assert_block(&mut s, "Post", (2000.0, 20.0, 30.0));
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_block(&mut cold, "Post", (2000.0, 20.0, 30.0));
+    }
+}
+
+/// With a start offset the automatic operation reads a curve's end from the profile, as the
+/// extrusion itself does: here it runs down through the lid, so it cuts.
+#[test]
+fn auto_extrude_of_faces_to_a_curve_reads_its_end_from_the_profile() {
+    let mut volumes = Vec::new();
+    for operation in ["cut", "auto"] {
+        let mut s = base_rectangle();
+        run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 10, "height": 10, "body_name": "Stock"}));
+        run(&mut s, "solid.box", json!({"corner": [100, 0, 12], "length": 20, "width": 10, "height": 18, "body_name": "Lid"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Guide"}));
+        run(&mut s, "sketch.line", json!({"points": [[150, 15], [150, 35]], "ids": ["Stop"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"faces": [[110, 5, 10]], "face_body": "Stock", "start_offset": 20, "to": {"sketch": "Guide", "curve": "Stop", "at": [150, 0, 35]}, "operation": operation}),
+        );
+        volumes.push(run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap());
+    }
+    // Stock 2000 mm³, and the lid's 3600 less 20 × 10 × (30−15)=3000 mm³.
+    for volume in volumes {
+        assert!((volume - 2600.0).abs() < 1e-6, "{volume}");
+    }
+}
+
+/// A block's top extruded from 5 mm above it to a line's low end cuts, as to a point there, though
+/// the line also runs on above the start.
+#[test]
+fn auto_extrude_with_a_start_offset_cuts_down_to_a_lines_low_end() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Stock"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Guide"}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 10], [60, 23]], "ids": ["Stop"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let to = json!({"sketch": "Guide", "curve": "Stop", "at": [60, 0, 10]});
+    run(&mut s, "solid.extrude", json!({"faces": [[20, 20, 20]], "face_body": "Stock", "start_offset": 5, "to": to, "operation": "auto"}));
+    // The stock's upper half is gone: V=40 × 40 × 10=16000 mm³.
+    assert_block(&mut s, "Stock", (16000.0, 0.0, 10.0));
 }

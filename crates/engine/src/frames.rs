@@ -744,7 +744,7 @@ impl Mapper<'_> {
         }
         let mut out = object.clone();
         for key in ["point", "face", "edge", "vertex", "at", "p"] {
-            if let Some(point) = object.get(key).filter(|point| vec3(point).is_some())
+            if let Some(point) = object.get(key).filter(|point| crate::params::vec3(point).is_some())
                 && let Some(local) = self.object_point(point, face)
             {
                 out.insert(key.into(), local);

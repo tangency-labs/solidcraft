@@ -12,7 +12,7 @@ use cad_values::{Vec2, Vec3};
 use egui::{Color32, Pos2, Stroke, vec2};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::{ObjectEnd, PatternDistance};
+use solidcraft_engine::doc::{ObjectEnd, PatternDistance, apply_point, map_plane, mat_inverse};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
 
@@ -393,6 +393,16 @@ pub(crate) fn object_reference_height(
         let session = &app.session;
         let state = session.model.state();
         let profile = crate::dialogs::profile_plane(session, d.inputs.first()?.items.first()?)?;
+        // X, Y and Z are those of the component the extrusion belongs to: the end is found in its
+        // frame and brought back.
+        let frame = matches!(reference.0, solidcraft_engine::doc::construct::GeoRef::World { .. })
+            .then(|| d.editing.and_then(|(id, _)| session.doc.feature(id)).map_or(session.active_component, |f| f.component))
+            .filter(|component| *component != 0)
+            .map(|component| crate::dialogs::feature_frame(session, component));
+        let profile = match &frame {
+            Some(frame) => map_plane(&mat_inverse(frame)?, &profile)?,
+            None => profile,
+        };
         let target = solidcraft_engine::doc::construct::extrude_reference_at_in(
             &session.doc,
             &session.doc.evaluation_values(),
@@ -404,7 +414,7 @@ pub(crate) fn object_reference_height(
         )
         .ok()?;
         return match target {
-            solidcraft_engine::doc::construct::ObjectAt::Point(point) => Some(plane.height(point)),
+            solidcraft_engine::doc::construct::ObjectAt::Point(point) => Some(plane.height(frame.map_or(point, |frame| apply_point(&frame, point)))),
             solidcraft_engine::doc::construct::ObjectAt::Plane(target) => solidcraft_engine::doc::kernel::level_on_plane(plane, centre, &target).ok(),
         };
     }
@@ -1550,11 +1560,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     });
     if let (Kind::Extrude { to_offset2, .. }, Some(span), Some(normal)) = (&mut d.kind, to2_span, dir) {
         let before = to_offset2.clone();
-        let offset = if to_offset2.trim().is_empty() {
-            Some(0.0)
-        } else {
-            crate::length_input::eval(&app.session.doc, to_offset2, ValueKind::Length).ok()
-        };
+        let offset =
+            if to_offset2.trim().is_empty() { Some(0.0) } else { crate::length_input::eval(&app.session.doc, to_offset2, ValueKind::Length).ok() };
         let mut shown = format_len(&app.session.doc, span.abs() + offset.unwrap_or(0.0));
         let original = shown.clone();
         let tip = offset.and_then(|offset| {
@@ -1576,7 +1583,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 &mut shown,
             )
         });
-        if shown != original && let Ok(value) = crate::length_input::eval(&app.session.doc, &shown, ValueKind::Length) {
+        if shown != original
+            && let Ok(value) = crate::length_input::eval(&app.session.doc, &shown, ValueKind::Length)
+        {
             *to_offset2 = format_len_drag(&app.session.doc, value - span.abs(), snap_step(half_height, grid_ctx), decimals);
         }
         if let Some(tip) = tip {

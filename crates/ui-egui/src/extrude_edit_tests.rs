@@ -3304,7 +3304,7 @@ fn extrude_object_rows_pick_curves_and_keep_the_reference_on_edit() {
         crate::viewport::dialog_pick(&mut h.app, &hit, pick);
         let d = h.app.dialog.as_ref().unwrap();
         assert_eq!(crate::dialogs::extrude_object_point(d, label), Some(json!({"sketch":sketch,"curve":"rail","at":[35.0,0.0,25.0]})));
-        let plane = cad_values::Plane::from_normal(Vec3::ZERO, Vec3::Z).unwrap();
+        let plane = cad_values::Plane::XY;
         let end = if label == "From Object" { solidcraft_engine::doc::ObjectEnd::From } else { solidcraft_engine::doc::ObjectEnd::To };
         let height = crate::canvas::object_reference_height(&h.app, d, label, end, &plane, Vec3::ZERO).unwrap();
         assert!((height - 25.0).abs() < 1e-6, "{label}: {height}");
@@ -3370,6 +3370,25 @@ fn extrude_from_object_picks_an_axis_and_reopens_its_chip() {
     assert!((volume - 2500.0).abs() < 1e-6, "{volume}");
 }
 
+/// In a component 20 mm up, an origin axis is that component's own: the arrow ends at the body's.
+#[test]
+fn the_arrow_to_an_origin_axis_in_a_moved_component_ends_where_the_body_does() {
+    use cad_values::Vec3;
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name":"Holder"})).unwrap();
+    let holder = h.app.session.doc.occurrence_of(h.app.session.doc.find_component("Holder").unwrap()).unwrap().id;
+    h.app.run("occurrence.move", json!({"occurrence":holder,"translate":[0,0,20],"move_grounded":true})).unwrap();
+    let mut h = make_in(h, json!({"start_offset":"10 mm","to":{"axis":"X"}}));
+    // Area 10 * 10, from the component's z=10 to its X axis at z=0: V = 1000 mm^3.
+    let volume = h.app.session.model.state().body("Main").unwrap().measure().unwrap().volume;
+    assert!((volume - 1000.0).abs() < 1e-6, "{volume}");
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    let plane = cad_values::Plane::XY;
+    let height = crate::canvas::reference_height(&h.app, d, solidcraft_engine::doc::ObjectEnd::To, &plane, Vec3::ZERO).unwrap();
+    assert!((height - 20.0).abs() < 1e-6, "{height}");
+}
+
 #[test]
 fn extrude_to_object_keeps_a_new_edge_or_vertex_pick_as_a_reference() {
     use cad_values::Vec3;
@@ -3404,6 +3423,34 @@ fn extrude_to_object_keeps_a_new_edge_or_vertex_pick_as_a_reference() {
         assert!(if edge { matches!(shown, Sel::Edge { .. }) } else { matches!(shown, Sel::Vertex { .. }) }, "{shown:?}");
         crate::dialogs::cancel(&mut h.app);
     }
+}
+
+/// Undo of a To Object pick gives back the reference before it, not only the place it showed.
+#[test]
+fn undo_of_a_to_object_pick_keeps_the_reference_before_it() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[30,0,0],"length":10,"width":10,"height":25,"body_name":"Target"})).unwrap();
+    let mut h = make_in(h, json!({"to":[35,0,25]}));
+    open(&mut h);
+    let row = h.app.dialog.as_ref().unwrap().inputs.iter().position(|i| i.label == "To Object").unwrap();
+    let pick = |h: &mut Harness, at: [f64; 3]| {
+        h.app.dialog.as_mut().unwrap().active = row;
+        h.step(&json!({"click":{"world":at}})).unwrap();
+        h.frames(3);
+        crate::dialogs::extrude_object_point(h.app.dialog.as_ref().unwrap(), "To Object").unwrap()
+    };
+    let first = pick(&mut h, [30.0, 0.0, 25.0]);
+    assert!(first.get("vertex").is_some(), "{first}");
+    let second = pick(&mut h, [40.0, 0.0, 25.0]);
+    assert!(second.get("vertex").is_some() && second != first, "{second}");
+    h.ctx.memory_mut(|m| m.stop_text_input());
+    h.frames(1);
+    key(&mut h, "Z");
+    let back = crate::dialogs::extrude_object_point(h.app.dialog.as_ref().unwrap(), "To Object").unwrap();
+    assert_eq!(back, first);
+    key(&mut h, "Y");
+    let again = crate::dialogs::extrude_object_point(h.app.dialog.as_ref().unwrap(), "To Object").unwrap();
+    assert_eq!(again, second);
 }
 
 /// The middle of an edge, which the pointer wakes, is no corner: To Object ends at the middle,

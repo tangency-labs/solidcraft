@@ -39,6 +39,8 @@ struct Values {
     auto: Option<crate::dialogs::Auto>,
     /// Align's Cumulative snap: the matches kept so far, and the pending pair's flip and axis.
     align_matches: Option<Box<crate::dialogs_align::cumulative::Draft>>,
+    /// Extrude's To / From Object: what the picks refer to, which the picks alone don't say.
+    object_picks: crate::dialogs::ObjectPicks,
 }
 
 impl Values {
@@ -54,6 +56,7 @@ impl Values {
             profiles_picked_in: d.profiles_picked_in.clone(),
             auto: d.auto.clone(),
             align_matches: d.align_matches.clone(),
+            object_picks: d.mode_drafts.object_picks.clone(),
         }
     }
 
@@ -70,6 +73,7 @@ impl Values {
             profiles_picked_in: std::mem::replace(&mut d.profiles_picked_in, self.profiles_picked_in),
             auto: std::mem::replace(&mut d.auto, self.auto),
             align_matches: std::mem::replace(&mut d.align_matches, self.align_matches),
+            object_picks: std::mem::replace(&mut d.mode_drafts.object_picks, self.object_picks),
         }
     }
 }

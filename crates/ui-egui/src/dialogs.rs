@@ -1074,7 +1074,7 @@ pub struct Dialog {
     projection_alternate: Option<Box<SelInput>>,
     /// Retained while the active direction uses one angle.
     revolve_second_angle: Option<String>,
-    mode_drafts: ModeDrafts,
+    pub(crate) mode_drafts: ModeDrafts,
     saved_section_draft: dense::SavedSectionDraft,
     pub(crate) boundary_groups: crate::boundary_curves::Groups,
     pub(crate) personal_presets: Option<Box<crate::tool_form::presets::PersonalState>>,
@@ -10152,14 +10152,21 @@ pub(crate) fn to_object_on(inputs: &[SelInput]) -> bool {
     inputs.iter().any(|i| i.label == TO_OBJECT)
 }
 
+/// What Extrude's To / From Object rows refer to, by row, beside the picks they show.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ObjectPicks {
+    /// An unchanged edited extent chip retains its exact stored reference.
+    references: std::collections::BTreeMap<&'static str, (Sel, solidcraft_engine::doc::ObjectRef)>,
+    /// Where a curve was clicked selects its end on that side of the profile plane.
+    places: std::collections::BTreeMap<&'static str, (Sel, Vec3)>,
+}
+
 /// Values and geometry belonging to inactive modes live only for this editing session.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ModeDrafts {
     picks: std::collections::BTreeMap<&'static str, SelInput>,
-    /// An unchanged edited extent chip retains its exact stored reference.
-    object_references: std::collections::BTreeMap<&'static str, (Sel, solidcraft_engine::doc::ObjectRef)>,
-    /// Where a curve was clicked selects its end on that side of the profile plane.
-    object_places: std::collections::BTreeMap<&'static str, (Sel, Vec3)>,
+    /// Kept by Undo of a pick too (`dialog_drag_undo`).
+    pub(crate) object_picks: ObjectPicks,
     extend_to_face: Option<Value>,
     second_to_object: bool,
     /// Patch and Boundary Surface: what decides Fullness and stands in `extra`.
@@ -10178,9 +10185,9 @@ impl ModeDrafts {
     /// The edited reference in the world frame in which the chip and its picked point are shown.
     fn object_reference(&self, label: &str, sel: &Sel) -> Option<solidcraft_engine::doc::ObjectRef> {
         use solidcraft_engine::doc::construct::GeoRef;
-        let (_, reference) = self.object_references.get(label).filter(|(shown, _)| shown == sel)?;
+        let (_, reference) = self.object_picks.references.get(label).filter(|(shown, _)| shown == sel)?;
         let mut reference = reference.clone();
-        if let Some((_, world)) = self.object_places.get(label).filter(|(shown, _)| shown == sel) {
+        if let Some((_, world)) = self.object_picks.places.get(label).filter(|(shown, _)| shown == sel) {
             match &mut reference.0 {
                 GeoRef::Edge { at, .. } | GeoRef::Vertex { at, .. } => *at = *world,
                 _ => {}
@@ -10420,7 +10427,7 @@ pub(crate) fn extrude_object_point(d: &Dialog, label: &str) -> Option<Value> {
             _ => object_point(&d.inputs, label)?,
         }
     };
-    if let Some((_, at)) = d.mode_drafts.object_places.get(label).filter(|(shown, _)| shown == sel)
+    if let Some((_, at)) = d.mode_drafts.object_picks.places.get(label).filter(|(shown, _)| shown == sel)
         && let Some(map) = value.as_object_mut()
     {
         map.insert("at".into(), pt(*at));
@@ -10448,7 +10455,7 @@ pub(crate) fn extrude_object_reference(d: &Dialog, label: &str) -> Option<(solid
             _ => return None,
         })
     };
-    let at = d.mode_drafts.object_places.get(label).filter(|(shown, _)| shown == sel).map(|(_, point)| *point);
+    let at = d.mode_drafts.object_picks.places.get(label).filter(|(shown, _)| shown == sel).map(|(_, point)| *point);
     Some((reference, at))
 }
 
@@ -10465,10 +10472,10 @@ pub(crate) fn note_extrude_object_pick(app: &SolveApp, d: &mut Dialog, target: u
     else {
         return;
     };
-    d.mode_drafts.object_references.remove(label);
-    d.mode_drafts.object_places.remove(label);
+    d.mode_drafts.object_picks.references.remove(label);
+    d.mode_drafts.object_picks.places.remove(label);
     if let Hit::SketchCurve { point, .. } | Hit::Edge { point, .. } = hit {
-        d.mode_drafts.object_places.insert(label, (sel.clone(), *point));
+        d.mode_drafts.object_picks.places.insert(label, (sel.clone(), *point));
     }
     if let (Hit::Vertex { .. }, Sel::Vertex { body, point }) = (hit, sel) {
         use solidcraft_engine::doc::{ObjectRef, construct::GeoRef};
@@ -10483,7 +10490,7 @@ pub(crate) fn note_extrude_object_pick(app: &SolveApp, d: &mut Dialog, target: u
             None
         };
         if let Some(reference) = reference {
-            d.mode_drafts.object_references.insert(label, (sel.clone(), ObjectRef(reference)));
+            d.mode_drafts.object_picks.references.insert(label, (sel.clone(), ObjectRef(reference)));
         }
     }
 }
@@ -16067,8 +16074,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                                     | GeoRef::Origin
                             )
                         }) {
-                            d.mode_drafts.object_references.insert(label, (shown.clone(), reference.clone()));
-                            d.mode_drafts.object_places.insert(label, (shown.clone(), solidcraft_engine::doc::apply_point(&frame, point.0)));
+                            d.mode_drafts.object_picks.references.insert(label, (shown.clone(), reference.clone()));
+                            d.mode_drafts.object_picks.places.insert(label, (shown.clone(), solidcraft_engine::doc::apply_point(&frame, point.0)));
                         }
                         input.items = vec![shown];
                     }
