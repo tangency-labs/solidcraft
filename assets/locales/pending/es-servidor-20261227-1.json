@@ -14,7 +14,7 @@
     "ui.drawing_panel.second_unit": "Segunda unidad",
     "ui.drawing_panel.second_unit_after": "Después",
     "ui.drawing_panel.second_unit_below": "Debajo",
-    "ui.drawing_panel.second_unit_place": "Colocar",
+    "ui.drawing_panel.second_unit_place": "Posición",
     "ui.drawing_settings.dates": "Fechas como",
     "ui.drawing_settings.dates_computer": "Como este equipo",
     "ui.drawing_settings.dates_computer_help": "Una fecha nueva se escribe en el orden que usa este equipo y se guarda como texto, sin imprimir ningún formato a su lado. Elige un formato para guardar las fechas nuevas como días; las fechas que ya hay se quedan como están.",
