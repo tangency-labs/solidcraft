@@ -993,7 +993,7 @@ impl Run {
 const NARROW_CLOSE: f64 = 0.176_278_254_451_427_1;
 
 /// How narrow such a loop is cut off its middle: 3° (radians). Cut half-way, a loop narrower than
-/// about 2.7° makes a body SMLib's check refuses (`Bad Gap`, `Bad CurveCusp`), whatever its size (#42200).
+/// about 2.7° can make a body SMLib's check refuses (`Bad Gap`, `Bad CurveCusp`, #42200).
 const NEEDLE_CLOSE: f64 = 0.052_359_877_559_829_9;
 
 /// Where a loop narrower than [`NEEDLE_CLOSE`] is cut, in its parameter. The kernel joins the pieces of
