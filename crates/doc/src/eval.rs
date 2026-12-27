@@ -18,6 +18,7 @@ mod plane_trim;
 use solidcraft_feature_mesh_fit::ops::mesh::ConvertedMesh;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -15958,13 +15959,11 @@ fn loft_sections_to_point(
     let Some((ss, r)) = base else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
     // the rails run from the end at the base, through every section on to the point (the boat
     // hull of #15860)
-    let rails = if rails.is_empty() {
-        Vec::new()
-    } else {
-        let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
-        rail_polylines(doc, st, rails, f.component, start)?
-    };
-    let body = kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?;
+    let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
+    let planes: Vec<_> = secs.iter().map(|(p, _)| rail_plane(p)).collect();
+    let body = along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+        Ok(kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?)
+    })?;
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
 }
 
@@ -16183,33 +16182,42 @@ pub fn emboss_box(regions: &[Region2], shift: Vec2, angle: f64) -> Result<Vec<Ve
 }
 
 pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region2>> {
+    let region = |p: Cow<'_, solidcraft_sketch::Profile>| match p {
+        Cow::Borrowed(p) => p.region.clone(),
+        Cow::Owned(p) => p.region,
+    };
+    Ok(selected_profiles(ss, sel)?.into_iter().map(region).collect())
+}
+
+/// The profiles [`select_profiles`] takes the regions of, which also name the curves round them.
+pub(crate) fn selected_profiles<'a>(ss: &'a SolvedSketch, sel: &ProfileSel) -> Result<Vec<Cow<'a, solidcraft_sketch::Profile>>> {
     let ps = &ss.profiles;
     if ps.is_empty() {
         return Err(no_closed_profiles(ss));
     }
-    let out: Vec<Region2> = match sel {
+    let out: Vec<Cow<'a, solidcraft_sketch::Profile>> = match sel {
         // "All" means what was drawn: projected reference geometry (a face's auto-projected
         // edges) only counts when the drawn curves alone make no profile. Text is drawn, and
         // its letters keep their counters as holes (the counters are not filled in).
         ProfileSel::All => {
             let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
             let chosen = if drawn.is_empty() { ps.clone() } else { drawn };
-            solidcraft_sketch::without_text_counters(&ss.sketch, chosen).into_iter().map(|p| p.region).collect()
+            solidcraft_sketch::without_text_counters(&ss.sketch, chosen).into_iter().map(Cow::Owned).collect()
         }
         // What a feature left without `profiles` takes, worked out from the sketch as it is now,
         // so it follows an outline drawn again with new curves (#33362).
         ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled => match crate::profile_refs::drawn_pick(ss, sel) {
-            crate::profile_refs::DrawnPick::Every => return select_profiles(ss, &ProfileSel::All),
+            crate::profile_refs::DrawnPick::Every => return selected_profiles(ss, &ProfileSel::All),
             // The drawn material as it is: projected references neither add to it nor cut it, and
             // its holes stay open whether or not curve ids name its pieces.
-            crate::profile_refs::DrawnPick::Material(material) => material.into_iter().map(|p| p.region).collect(),
+            crate::profile_refs::DrawnPick::Material(material) => material.into_iter().map(Cow::Owned).collect(),
         },
         ProfileSel::Indices { indices } => {
             // A design file may list a profile more than once; it is still one profile.
             let mut seen = std::collections::BTreeSet::new();
             let mut v = Vec::new();
             for i in indices.iter().filter(|i| seen.insert(**i)) {
-                v.push(ps.get(*i).ok_or_else(|| DocError::Unknown(format!("profile {i} of {}", ss.name)))?.region.clone());
+                v.push(Cow::Borrowed(ps.get(*i).ok_or_else(|| DocError::Unknown(format!("profile {i} of {}", ss.name)))?));
             }
             v
         }
@@ -16224,9 +16232,7 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
         | ProfileSel::SidedCurves { .. } => crate::profile_selection_indices_lenient(ss, sel)?
             .0
             .into_iter()
-            .map(|index| {
-                ps.get(index).map(|profile| profile.region.clone()).ok_or_else(|| DocError::Invalid("profile index changed during resolution".into()))
-            })
+            .map(|index| ps.get(index).map(Cow::Borrowed).ok_or_else(|| DocError::Invalid("profile index changed during resolution".into())))
             .collect::<Result<Vec<_>>>()?,
         ProfileSel::Points { points } => {
             let mut v = Vec::new();
@@ -16239,7 +16245,7 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
                 // Points a change of the regions brought into one region (the halves of a lens a
                 // line no longer cuts) take it once (#22390).
                 if index.is_some_and(|i| taken.insert(i)) {
-                    v.push(found.region.clone());
+                    v.push(Cow::Borrowed(found));
                 }
             }
             v
@@ -26535,13 +26541,10 @@ fn feature_tools_with_constructor(
             } else {
                 // The rails run from the end at the section.
                 let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
-                kernel::loft_to_point_with_rails(
-                    &ss.plane,
-                    &r.outer,
-                    apex,
-                    &rail_polylines(doc, st, rails, f.component, start)?,
-                    loft_rail_fit(*rail_fit, *rails_leaning, rails.len()),
-                )?
+                let fit = loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
+                along_rails(doc, st, rails, f.component, start, &[rail_plane(&ss.plane)], |rails| {
+                    Ok(kernel::loft_to_point_with_rails(&ss.plane, &r.outer, apex, &rails, fit)?)
+                })?
             };
             // Its sides are named by the profile's curves, its base `start`.
             Ok(vec![crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None)])
@@ -26886,8 +26889,12 @@ fn feature_tools_with_constructor(
                 {
                     let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
                     let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
-                    let polylines = rail_polylines(doc, st, std::slice::from_ref(only), f.component, start)?;
-                    polylines.first().is_some_and(|rail| kernel::loft_rail_runs_through_middles(&outlines, rail)).then_some(only)
+                    let planes: Vec<_> = outlines.iter().map(|(p, _)| rail_plane(p)).collect();
+                    let through = |planes: &[(Vec3, Vec3)]| -> Result<bool> {
+                        let polylines = rail_polylines(doc, st, std::slice::from_ref(only), f.component, start, planes)?;
+                        Ok(polylines.first().is_some_and(|rail| kernel::loft_rail_runs_through_middles(&outlines, rail)))
+                    };
+                    (through(&[])? || through(&planes)?).then_some(only)
                 }
                 _ => None,
             };
@@ -26942,9 +26949,11 @@ fn feature_tools_with_constructor(
                     // The rails run from the end at the first section; they also turn the pairing of
                     // smooth sections.
                     let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                    let rails = rail_polylines(doc, st, rails, f.component, start)?;
+                    let planes: Vec<_> = outlines.iter().map(|(p, _)| rail_plane(p)).collect();
                     let fit = loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
-                    kernel::loft_with_rails_shaped(&outlines, &joins, &rails, fit, &shape)?
+                    along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+                        Ok(kernel::loft_with_rails_shaped(&outlines, &joins, &rails, fit, &shape)?)
+                    })?
                 }
             };
             let roles = crate::lineage::SectionRoles {
@@ -26984,9 +26993,10 @@ fn feature_tools_with_constructor(
                 let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
                 let segs = edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
-                let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
-                let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                return regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect();
+                return along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
+                    let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                    regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
+                });
             }
             // Each path curve in the sketch it is in, mapped into the feature's frame: the path
             // may join the curves of several sketches (#16168). The profile and the path are read
@@ -27015,13 +27025,14 @@ fn feature_tools_with_constructor(
                 .and_then(|p| kernel::point_path_points(p).first().copied())
                 .or_else(|| segs.first().map(kernel::PathSeg::start))
                 .unwrap_or(start);
-            let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
-            let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-            // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
-            if let Some(path) = points {
-                return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, &path, &ctl)?))).collect();
-            }
-            regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
+            along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
+                let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
+                if let Some(path) = &points {
+                    return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, path, &ctl)?))).collect();
+                }
+                regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
+            })
         }
         FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, .. } => {
             let r = val(vals, diameter, Kind::Length)? / 2.0;
@@ -27201,11 +27212,55 @@ pub(crate) fn loft_rail_fit(fit: crate::RailFit, leaning: bool, rails: usize) ->
     if leaning && rails > 2 { kernel::RailFit::LeaningWarp } else { kernel_rail_fit(fit) }
 }
 
+/// What `build` makes along the guide `rails` of a loft or sweep whose sections lie in `planes`.
+///
+/// A rail's samples lie up to 0.01 mm off its curve between them, so a section drawn on the curve
+/// there could be refused as off the rail (#35852). Where the rails are refused, `build` runs
+/// again with the exact points at which they cross the planes. What builds along the samples
+/// alone keeps the shape it always had, and where neither builds the first refusal is the answer.
+pub(crate) fn along_rails<T>(
+    doc: &Document,
+    st: &ModelState,
+    rails: &[crate::SweepRail],
+    consumer: u64,
+    start: Vec3,
+    planes: &[(Vec3, Vec3)],
+    mut build: impl FnMut(Vec<Vec<Vec3>>) -> Result<T>,
+) -> Result<T> {
+    let sampled = rail_polylines(doc, st, rails, consumer, start, &[])?;
+    let refusal = match build(sampled.clone()) {
+        Err(e @ DocError::Kernel(kernel::KernelError::Invalid(_))) if !rails.is_empty() => e,
+        answer => return answer,
+    };
+    let crossing = rail_polylines(doc, st, rails, consumer, start, planes)?;
+    if crossing == sampled {
+        return Err(refusal);
+    }
+    match build(crossing) {
+        Err(DocError::Kernel(kernel::KernelError::Invalid(_))) => Err(refusal),
+        answer => answer,
+    }
+}
+
+/// The plane of a section, for [`along_rails`].
+pub(crate) fn rail_plane(plane: &Plane) -> (Vec3, Vec3) {
+    (plane.origin, plane.normal())
+}
+
 /// A sweep's or a loft's guide rails as polylines in the feature's frame, each a chain of curves
 /// (planar or 3D, each in the rail's sketch or in a sketch of its own, #15267) from the end
-/// nearest `start` (the start of the path, the loft's first section).
-pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
-    rail_polylines_within(doc, st, rails, consumer, start, 1e-2)
+/// nearest `start` (the start of the path, the loft's first section). A curved rail also gets the
+/// exact points where it crosses the `planes` (an origin and a normal each) between its samples
+/// (#35852); one that crosses none of them there has the same points as without.
+pub(crate) fn rail_polylines(
+    doc: &Document,
+    st: &ModelState,
+    rails: &[crate::SweepRail],
+    consumer: u64,
+    start: Vec3,
+    planes: &[(Vec3, Vec3)],
+) -> Result<Vec<Vec<Vec3>>> {
+    rail_polylines_within(doc, st, rails, consumer, start, 1e-2, planes)
 }
 
 /// [`rail_polylines`], each planar curve within `chord` (mm) of the lines between its points.
@@ -27216,6 +27271,7 @@ pub(crate) fn rail_polylines_within(
     consumer: u64,
     start: Vec3,
     chord: f64,
+    planes: &[(Vec3, Vec3)],
 ) -> Result<Vec<Vec<Vec3>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
@@ -27238,11 +27294,11 @@ pub(crate) fn rail_polylines_within(
                 curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
             }
             match path_points(&curves, start)? {
-                Some(path) => Ok(kernel::point_path_points(&path)),
+                Some(path) => Ok(kernel::point_path_points_at_planes(&path, planes)),
                 None => {
                     let segs = path_segments_at(&curves, start, None)?;
                     let from = segs.first().map(kernel::PathSeg::start);
-                    Ok(from.into_iter().chain(segs.iter().flat_map(|s| s.points_after_start(chord))).collect())
+                    Ok(from.into_iter().chain(segs.iter().flat_map(|s| s.points_after_start_at_planes(chord, planes))).collect())
                 }
             }
         })
@@ -32255,7 +32311,10 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         }
         let body = f.kind.face_slot_body(k).or_else(|| f.kind.face_body());
         // Only a thread may find a numbered piece of a round side again as its whole face (#16602).
-        let hit = if let FeatureKind::TransformFace { body, .. } = &f.kind {
+        // A face changed in place (Transform Face, Convert to NURBS) is found only on its own body:
+        // a name another body took over must not move the pick to a point that picks some other
+        // face of the edited body.
+        let hit = if let FeatureKind::TransformFace { body, .. } | FeatureKind::SurfaceConvertToNurbs { body, .. } = &f.kind {
             crate::name_lookup::locate_owned_face(input, body, n, from)
         } else if matches!(f.kind, FeatureKind::SurfaceOffset { .. }) {
             crate::name_lookup::locate_offset_face_on_body(doc, input, body, n, from).map(|(hit, whole_wall)| {
@@ -40216,6 +40275,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceRuled { .. }
         | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
         FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
+        FeatureKind::SurfaceConvertToNurbs { .. } => net_edit::convert(f, st, warning),
         FeatureKind::SurfaceFromNet { .. } => net_edit::eval_from_net(f, st),
         FeatureKind::EditFace { .. } => edit_face::eval(vals, f, st, warning),
         FeatureKind::Emboss { .. }
@@ -46865,6 +46925,26 @@ mod named_face_lookup_tests {
         assert!(crate::naming::locate_face(&st, &other, p).is_some());
         doc.feature_mut(id).unwrap().face_names = vec![other];
         assert!(with_named_face_points(&doc, &BTreeMap::new(), &st, doc.feature(id).unwrap()).is_err());
+    }
+
+    /// Convert to NURBS changes a face in place, so its faces, like Transform Face's, are looked
+    /// for on its own body only. A saved name found on that body gives the pick back; a name only
+    /// another body has (the generic lookup would find it there) asks for the face to be picked
+    /// again, for each pick of several.
+    #[test]
+    fn a_conversion_will_not_follow_a_name_onto_another_body() {
+        let st = parts(2);
+        let (top, side) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0));
+        let own = [name_at(&st, "Part0", top), name_at(&st, "Part0", side)];
+        let other = name_at(&st, "Part1", Vec3::new(25.0, 5.0, 10.0));
+        assert!(crate::naming::locate_face(&st, &other, top).is_some());
+        let mut doc = Document::new("Owned conversion faces");
+        let id = doc.add_feature(FeatureKind::SurfaceConvertToNurbs { body: "Part0".into(), faces: vec![top.into(), side.into()] }, None).unwrap();
+        for (names, found) in [(own.to_vec(), true), (vec![other.clone(), own[1].clone()], false), (vec![own[0].clone(), other], false)] {
+            doc.feature_mut(id).unwrap().face_names = names.clone();
+            let r = with_named_face_points(&doc, &BTreeMap::new(), &st, doc.feature(id).unwrap());
+            assert_eq!(r.is_ok(), found, "{names:?}");
+        }
     }
 
     /// A copy of a body has its source's face names. Over every body the name finds the face on

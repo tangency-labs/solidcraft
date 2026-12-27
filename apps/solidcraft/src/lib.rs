@@ -1972,9 +1972,11 @@ pub use solidcraft_cli::register_kernel;
 pub fn run() -> eframe::Result {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
-    // The commit and build date, stamped in the CLI crate (its build_stamp.rs), not in the library
-    // crates, so a new commit rebuilds only the programs.
+    // The commit, build date and evaluation source, stamped in the CLI crate (its build_stamp.rs
+    // and evaluation_source.rs), not in the library crates, so a new commit or modelling edit
+    // rebuilds only the programs.
     solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);
+    solidcraft_engine::io::set_evaluation_source(solidcraft_cli::EVALUATION_SOURCE);
     solidcraft_ui_egui::help::set_build(solidcraft_cli::SHORT_COMMIT, solidcraft_cli::BUILD_DATE);
     // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
     // before anything else: no window, no crash handler, nothing written.
