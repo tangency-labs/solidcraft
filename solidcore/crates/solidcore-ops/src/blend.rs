@@ -5632,17 +5632,11 @@ fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if tolerance_try() != ToleranceTry::Outside || trimming_at_end_rims() {
         return run();
     }
-    let stops = |e: &Error| {
-        matches!(
-            e,
-            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
-        )
-    };
     let (first, state) = in_tolerance_try(ToleranceTry::First(ShortPiece::None), || {
         (run(), tolerance_try())
     });
     let mut refused = match first {
-        Err(e) if !stops(&e) => e,
+        Err(e) if !ends_the_work(&e) => e,
         other => return other,
     };
     let left_out = state == ToleranceTry::First(ShortPiece::LeftOut);
@@ -5672,8 +5666,8 @@ fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
         let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
         match in_tolerance_try(try_, || crate::attempts::run(name, &run)) {
             // what the first try refuses with, once it is run as it is
-            Err(e) if try_ == ToleranceTry::AsItIs && !stops(&e) => refused = e,
-            Err(e) if !stops(&e) => {
+            Err(e) if try_ == ToleranceTry::AsItIs && !ends_the_work(&e) => refused = e,
+            Err(e) if !ends_the_work(&e) => {
                 crate::session::note_back(note);
                 crate::session::failure_back(failed);
             }

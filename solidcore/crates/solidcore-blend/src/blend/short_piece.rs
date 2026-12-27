@@ -50,8 +50,10 @@ const PIECE: f64 = ON_FACE * 2.0 * 1.732_050_807_568_877_2;
 /// The tolerances a body came with, while a blend is worked on it at a finer one.
 pub struct WorkedFiner {
     body: f64,
-    /// The shortest piece past a corner: an edge of the blended body.
-    shortest: f64,
+    /// The most the blended body's tolerance may be: a quarter of the shortest piece past a corner,
+    /// which is an edge of that body, so that the tolerances of its two ends stay apart, but no less
+    /// than a body made here has.
+    most: f64,
     faces: BTreeMap<FaceId, f64>,
     edges: BTreeMap<EdgeId, f64>,
     vertices: BTreeMap<VertexId, f64>,
@@ -383,7 +385,7 @@ impl WorkedFiner {
         };
         let mut was = Self {
             body: b.tolerance(),
-            shortest,
+            most: no_piece(k, b).max(0.25 * shortest),
             faces: BTreeMap::new(),
             edges: BTreeMap::new(),
             vertices: BTreeMap::new(),
@@ -420,18 +422,14 @@ impl WorkedFiner {
     }
 
     /// The body's tolerances put back on `b`: each face, edge and vertex it came with gets the one
-    /// it had, a new one at least the body's. A `blended` body whose tolerance is longer than an
-    /// edge the blend made (a STEP file can state one that long) is no closed solid by it, and keeps
-    /// none above that edge's length but where it lies that far off.
+    /// it had, a new one at least the body's. A `blended` body whose tolerance is as long as an edge
+    /// the blend made (a STEP file can state one that long) is no closed solid by it, and keeps
+    /// none above a quarter of that edge's length but where it lies that far off.
     ///
     /// # Errors
     /// Those of the body's lists.
     pub fn put_back(self, b: &mut Brep, blended: bool) -> Result<()> {
-        let most = if blended && self.shortest < self.body {
-            self.shortest
-        } else {
-            f64::INFINITY
-        };
+        let most = if blended { self.most } else { f64::INFINITY };
         let body = self.body.min(most);
         b.set_tolerance(body);
         for f in brep1::faces(b, None)? {
