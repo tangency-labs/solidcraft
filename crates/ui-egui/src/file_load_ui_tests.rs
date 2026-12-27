@@ -3801,6 +3801,45 @@ fn tab_switch_cold_assembly_bench() {
     println!("TABSWITCH_BENCH wall_ms={wall_ms:.2} tessellate_ms={:.2} bodies={}", work.tessellate_ms, world1.bodies.len());
 }
 
+/// Opening a STEP file draws its Home picture and keeps it on disk, so Home shows it later without
+/// importing the file again (#35636).
+#[test]
+fn opening_a_step_file_stores_its_home_picture() {
+    let dir = scratch("step-home-picture");
+    let path = dir.join("block.step").to_string_lossy().into_owned();
+    let mut src = solidcraft_engine_app::session();
+    src.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10})).unwrap();
+    src.execute("file.export", &json!({"path": path})).unwrap();
+    assert_eq!(crate::home::stored_picture(&path), None, "a file just written has no picture");
+    let mut w = Win::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    w.app.control_rx = Some(rx);
+    let (open, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "doc.open", "params": {"path": path}}));
+    tx.send(open).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let frame = |w: &mut Win| {
+        assert!(std::time::Instant::now() < deadline, "the file opened and its picture was drawn");
+        w.frame(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    while reply.try_recv().is_err() {
+        frame(&mut w);
+    }
+    while crate::open_meshing::active(&w.app) {
+        frame(&mut w);
+    }
+    assert!(crate::home::remembering(&w.app.home), "the open asks for the picture");
+    // The picture's result is taken in while Home shows.
+    w.app.home.show(0);
+    while crate::home::remembering(&w.app.home) {
+        frame(&mut w);
+    }
+    let picture = crate::home::stored_picture(&path).expect("the picture is on disk");
+    assert!(std::fs::metadata(&picture).unwrap().len() > 0);
+    let _ = std::fs::remove_file(picture);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Update Links accepted while the open is still meshing keeps that open's Home picture and its
 /// framing on the finished meshes; a switch to another tab drops both (#33128).
 #[test]
