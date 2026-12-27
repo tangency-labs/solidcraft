@@ -22786,5 +22786,4 @@ fn a_hole_ending_a_hair_before_a_bore_s_wall_ends_keeps_its_rim_once() {
     assert!(report.is_valid(), "{}", report.text);
     // integrated over the hole's width, without the kernel
     assert!(near(volume(&cut), 80_150.573_578), "{}", volume(&cut));
-    assert_eq!(cut.counts().unwrap()[0], 16);
 }

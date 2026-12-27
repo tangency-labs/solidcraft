@@ -4906,14 +4906,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 // Not upstream (tangency-labs/solidcraft#41462): with its ends on both, the
                 // child that has the edge it runs along (`existing_edge_child`).
                 if let (0, [Some(start), Some(end)]) = (which_face, pvs) {
-                    which_face = self.existing_edge_child(
-                        k,
-                        &*brep,
-                        which,
-                        ed,
-                        (start, end),
-                        [old_face, new_face],
-                    )?;
+                    which_face =
+                        self.existing_edge_child(k, &*brep, which, ed, (start, end), new_face)?;
                 }
             }
             if which_face == 2 && in_face == Some(old_face) {
@@ -5025,7 +5019,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// definition that `classify_param_on_faces` finds on neither child's interior and whose
     /// ends are on both. 2 when `new_face` has an edge between its two vertices that is proved
     /// to be its curve ([`ProtoBrep::face_edge_proved_along`], as `face_edge_proved_to_be`
-    /// asks it) and `old_face` has none; else 0 (it stays on `old_face`).
+    /// asks it) and `old_face`, still the definition's face, has none that the imprint would
+    /// take ([`Self::existing_edge_for_face_def`]); else 0 (it stays on `old_face`).
     ///
     /// The edge is looked up on the definition's face alone when the definition is imprinted.
     /// A blind hole ended where its flat end touches a bore, and the bore's wall ended 1e-5
@@ -5044,7 +5039,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         which: i32,
         ed: EdgeDefId,
         (start_pv, end_pv): (ProtoVertexId, ProtoVertexId),
-        [old_face, new_face]: [O; 2],
+        new_face: O,
     ) -> Result<i32> {
         let d = self.ed_ref(ed)?;
         let (Some(curve), None) = (d.xsect_curve_3d(), d.final_edge(which)) else {
@@ -5060,21 +5055,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         let curve = curve_of(brep, Some(curve))?;
         let crossing = as_kind(d.src_topo(3 - which), ClassObjectKind::Face);
-        let has_it = |face: O| -> Result<bool> {
-            let face_tol = brep
-                .topology_tolerance(face)
-                .ok_or(dangling("face handle is unknown"))?;
-            let tol = max2(face_tol, d.raw_tolerance());
-            let interval = d.xsect_interval();
-            let edge =
-                brep.face_edge_proved_along(k, face, start, end, curve, interval, tol, crossing)?;
-            Ok(edge.is_some())
-        };
-        Ok(if has_it(new_face)? && !has_it(old_face)? {
-            2
-        } else {
-            0
-        })
+        let face_tol = brep
+            .topology_tolerance(new_face)
+            .ok_or(dangling("face handle is unknown"))?;
+        let tol = max2(face_tol, d.raw_tolerance());
+        let interval = d.xsect_interval();
+        if brep
+            .face_edge_proved_along(k, new_face, start, end, curve, interval, tol, crossing)?
+            .is_none()
+        {
+            return Ok(0);
+        }
+        // The definition's face is still `old_face`: an edge the imprint would take there keeps it.
+        let on_old = self.existing_edge_for_face_def(k, brep, ed, which, (start, end))?;
+        Ok(if on_old.is_none() { 2 } else { 0 })
     }
 
     /// Not upstream (#31189): whether one of two exactly placed definitions of one proto
