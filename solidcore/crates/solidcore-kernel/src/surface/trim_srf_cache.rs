@@ -567,6 +567,14 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
         &self,
         map: impl Fn(O) -> Result<P>,
     ) -> Result<TrimSrfCache<P>> {
+        self.map_handles_dyn(&map)
+    }
+
+    #[inline(never)]
+    fn map_handles_dyn<P: Copy + PartialEq>(
+        &self,
+        map: &dyn Fn(O) -> Result<P>,
+    ) -> Result<TrimSrfCache<P>> {
         let edgeuse_curves = self
             .edgeuse_curves
             .iter()
@@ -581,7 +589,7 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
             })
             .collect::<Result<_>>()?;
         Ok(TrimSrfCache {
-            base: self.base.map_handles(&map)?,
+            base: self.base.map_handles(map)?,
             edgeuse_curves,
             poly_edge_geometry: self
                 .poly_edge_geometry
@@ -904,6 +912,7 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
 
     /// `BuildTree` inside the face containment guard; `true` when the guard was
     /// cleared (containment done).
+    #[inline(never)]
     fn build_tree_body(&mut self, k: &Kernel, face: Option<&mut dyn CacheFace<O>>) -> Result<bool> {
         // Build m_ptree surface subdivision tree when it does not exist
         if self.base.tree().is_none() {
@@ -966,6 +975,7 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
         result
     }
 
+    #[inline(never)]
     fn implant_face_body(&mut self, k: &Kernel, face: &mut dyn CacheFace<O>) -> Result<bool> {
         // create UVTrimCurve for every face->edge
         let created = face.create_uv_trim_curves(k);
@@ -1057,6 +1067,7 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
     /// Drops the construction data of a freshly built tree: the subdivision surfaces
     /// and the patches' Bezier surfaces; every node's surface becomes the cache
     /// surface.
+    #[inline(never)]
     fn clean_up_build_data(&mut self) -> Result<()> {
         self.base.subdivision_surfaces_mut().clear();
         for p in self.base.patches_mut() {
@@ -1169,7 +1180,7 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
         self.implant_retained_edgeuse(k, index, do_subdivision, face_extent, opt_tree_node, memo)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[inline(never)]
     fn implant_retained_edgeuse(
         &mut self,
         k: &Kernel,
@@ -1179,249 +1190,15 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
         opt_tree_node: Option<NodeId>,
         memo: Option<&TrimCurveMemo>,
     ) -> Result<()> {
-        let (edgeuse, geometry) = self
-            .edgeuse_curves
-            .get(index)
-            .ok_or_else(|| invalid(OP_EU, "edge use has no retained geometry"))?;
-        let edgeuse = *edgeuse;
-        let eu_curve = &geometry.curve;
-
-        // set up for poles
-        let (poles, u_ivl, v_ivl, u_tol, v_tol) = {
-            let uv_domain = self.base.surface().natural_uv_domain_with_nurb(k)?;
-
-            // save natural domain sizes
-            let u_ivl = uv_domain.u_interval();
-            let v_ivl = uv_domain.v_interval();
-            let u_tol = u_ivl.length() / 100.0;
-            let v_tol = v_ivl.length() / 100.0;
-
-            // list m_sUVDomain boundaries near SrfNaturalDomain boundaries
-            let d = self.base.uv_domain();
-            let mut poles = u64::from((d.min().x - u_ivl.min()).abs() < u_tol)
-                + (if (d.min().y - v_ivl.min()).abs() < v_tol {
-                    2
-                } else {
-                    0
-                })
-                + (if (d.max().x - u_ivl.max()).abs() < u_tol {
-                    4
-                } else {
-                    0
-                })
-                + (if (d.max().y - v_ivl.max()).abs() < v_tol {
-                    8
-                } else {
-                    0
-                });
-
-            // eliminate boundaries which are not poles
-            if poles != 0 {
-                let srf_poles = surface_singularities(k, self.base.surface())?;
-                poles &= srf_poles;
-            }
-            (poles, u_ivl, v_ivl, u_tol, v_tol)
-        };
-
-        // sCurveBBox = EUCurve 2D Bounding Box expanded by tolerance
-        let bbox = eu_curve
-            .calculate_bounding_box(
-                &eu_curve.natural_interval(),
-                BoundingBoxRequest {
-                    normal: true,
-                    ..BoundingBoxRequest::default()
-                },
-            )?
-            .normal
-            .ok_or_else(|| invalid(OP_EU, "no curve box"))?;
-        let corners = [bbox.min().x, bbox.min().y, bbox.max().x, bbox.max().y];
-        // (not upstream) every size below derives from this box: see the module docs
-        if !corners.iter().all(|c| c.is_finite()) {
-            return Err(invalid(OP_EU, "trim curve box is not finite"));
-        }
-        let [x0, y0, x1, y1] = corners;
-        let mut curve_bbox = Extent2d::from_bounds(x0, y0, x1, y1);
-        let expand = (1.0 + curve_bbox.size().length()) * EFF_ZERO_SQRT;
-        curve_bbox.expand_absolute(expand);
-
-        // when EUCurve is a line - get its local values
-        let line = eu_curve
-            .is_line(4, ZONE_TOL_3D / 10.0)?
-            .map(|(p, v)| (Point2::new(p.x, p.y), Vec2::new(v.x, v.y)));
-
-        // Compute OffAxisTolerance - maximum size of non largest component
-        //                            of the bounding box of the curve segment.
-        let mut diff = self.base.uv_domain().size();
-        let mut scale = 1.0;
-
-        let mut clamp_node_growth = false;
-        if diff.x > diff.y * 20.0 {
-            clamp_node_growth = true;
-            scale = diff.x / diff.y;
-        }
-        if diff.y > diff.x * 20.0 {
-            clamp_node_growth = true;
-            scale = diff.x / diff.y;
-        }
-        // Scale things to smaller size if one dimension of UV domain is
-        // very large compared to the other.
-        if diff.x > diff.y * 100.0 {
-            diff.x /= 100.0;
-        } else if diff.x > diff.y * 10.0 {
-            diff.x = diff.y * 10.0;
-        }
-
-        if diff.y > diff.x * 100.0 {
-            diff.y /= 100.0;
-        } else if diff.y > diff.x * 10.0 {
-            diff.y = diff.x * 10.0;
-        }
-
-        let uv_size = diff.length();
-        let off_axis_tolerance = uv_size / self.base.trim_subdivision_factor;
-        let mut min_node_size_squared = off_axis_tolerance * off_axis_tolerance;
-
-        // increase dMinNodeSizeSquared when working on very long lines
-        if line.is_some() {
-            let line_size = curve_bbox.size().length() / 10.0;
-            min_node_size_squared = max2(min_node_size_squared, line_size * line_size);
-        }
-
-        // (not upstream) the subdivision stops only below a positive finite size
-        if do_subdivision && !(min_node_size_squared.is_finite() && min_node_size_squared > 0.0) {
-            return Err(invalid(
-                OP_EU,
-                "minimum node size is not a positive finite number",
-            ));
-        }
-
-        // sMinSize
-        let mut min_size = Vec2::new(0.0, 0.0);
-        if clamp_node_growth {
-            let diff2 = self.base.uv_domain().size();
-            min_size = diff2 / self.base.trim_subdivision_factor;
-        }
-
-        // find all tree nodes that intersect sCurveBBox - use pOptTreeNode if given
-        let nodes = match opt_tree_node {
-            None => find_uv_nodes(&mut self.base, k, &curve_bbox, true)?,
-            Some(n) => vec![n],
-        };
-
-        // no work - no nodes
-        if nodes.is_empty() {
-            return Ok(());
-        }
-
-        // Create the curve cache for nonLinear EUCurves
-        let curve_cache = if line.is_none() {
-            Some(trim_curve_cache(k, geometry, off_axis_tolerance, memo)?)
-        } else {
-            None
-        };
-
-        // for every node that intersects the EUCurve bounding box
-        let mut stack: Vec<NodeId> = Vec::new();
-        for &start in &nodes {
-            // init stack with current node
-            stack.push(start);
-
-            // while nodes exist in the stack
-            while let Some(node) = stack.pop() {
-                // skip non-leaf nodes
-                let tree = self
-                    .base
-                    .tree()
-                    .ok_or_else(|| invalid(OP_EU, "cache has no tree"))?;
-                if tree.node(node)?.child1.is_some() {
-                    continue;
-                }
-
-                // sNodeBBox = this node's 2D bounding box
-                let node_dom = self.base.aux(node)?.uv_domain;
-                let node_bbox =
-                    Extent3d::from_points(Vec3::from(node_dom.min()), Vec3::from(node_dom.max()));
-
-                // nodes by position
-                let keep_for_position = match (&curve_cache, line) {
-                    // when working with nonlinear curves - keep nodes that intersect the curve cache
-                    (Some(cc), _) => cc
-                        .tree()
-                        .ok_or_else(|| invalid(OP_EU, "curve cache has no tree"))?
-                        .intersects_box(&node_bbox)?,
-                    // when working with lines - skip nodes too far from line
-                    (None, Some((line_point, line_vec))) => {
-                        // First do bounding box check (uv).
-                        let mut keep =
-                            !curve_bbox.are_disjoint(&Extent2d::from_extent3d(&node_bbox), 0.0);
-                        // BBoxes intersect, check against line.
-                        if keep {
-                            keep = node_dom
-                                .intersect_with_infinite_line(line_point, line_vec, None, None)
-                                .is_some();
-                        }
-                        keep
-                    }
-                    (None, None) => false,
-                };
-
-                // also keep nodes near poles
-                let mut keep_for_pole = false;
-                if poles != 0 && !keep_for_position {
-                    keep_for_pole = ((poles & SS_UMIN) != 0
-                        && (node_dom.min().x - u_ivl.min()).abs() < u_tol)
-                        || ((poles & SS_UMAX) != 0
-                            && (node_dom.max().x - u_ivl.max()).abs() < u_tol)
-                        || ((poles & SS_VMIN) != 0
-                            && (node_dom.min().y - v_ivl.min()).abs() < v_tol)
-                        || ((poles & SS_VMAX) != 0
-                            && (node_dom.max().y - v_ivl.max()).abs() < v_tol);
-                }
-
-                // skip nodes too far away from this node's bounding box
-                if !keep_for_position && !keep_for_pole {
-                    continue;
-                }
-
-                // When not doing subdividing, when node is small enough
-                let uv_diff = node_dom.size();
-                if !do_subdivision
-                    || uv_diff.length_squared() < min_node_size_squared
-                    || uv_diff.x < min_size.x
-                    || uv_diff.y < min_size.y
-                {
-                    // mark the AuxData as on the boundary, add the Edgeuse to the
-                    // AuxData's curve list, propagate state change to ancestors
-                    self.set_on_boundary(node, true)?;
-                    self.aux_mut(node)?.edgeuse_list.insert(0, edgeuse);
-                    self.propagate(node)?;
-                } else {
-                    // subdivide the node's largest UV direction
-                    let dir = if uv_diff.x > uv_diff.y * scale {
-                        SurfParamType::U
-                    } else {
-                        SurfParamType::V
-                    };
-
-                    // promote leaf node into a parent->Child(1,2) triplet
-                    let (c1, c2) = self.subdivide_node(k, node, dir)?;
-
-                    // put the children on the stack
-                    stack.push(c1);
-                    stack.push(c2);
-                }
-            }
-        }
-
-        // Update the domain of the face extents
-        if face_extent.is_init() || face_extent.has_negative_area() {
-            *face_extent = curve_bbox;
-        } else {
-            *face_extent = curve_bbox.union(face_extent);
-        }
-
-        // all done
-        Ok(())
+        implant_retained_edgeuse_inner(
+            self,
+            k,
+            index,
+            do_subdivision,
+            face_extent,
+            opt_tree_node,
+            memo,
+        )
     }
 
     /// `SmSurfaceCache::SubdivideNode(node, dir, TRUE, NULL)` on this cache: the two new
@@ -1434,6 +1211,7 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
     /// Those of [`SurfaceCache::subdivide_node_split`]. `InvalidInput` for a polygon
     /// edge handle inserted directly into the base lists without its geometry. An
     /// edge use's `GetUVTrimCurve` is the curve it was implanted with.
+    #[inline(never)]
     fn subdivide_node(
         &mut self,
         k: &Kernel,
@@ -1577,78 +1355,16 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
     ///
     /// Those of the tree, of `Evaluate1stDerivatives` and of
     /// [`SurfaceCache::find_uv_nodes`] and `GetSingularities`.
+    #[inline(never)]
     pub fn implant_vertexuse(
         &mut self,
         k: &Kernel,
         input: VertexuseInput<O>,
         face_extent: &mut Extent2d,
     ) -> Result<()> {
-        let _ = k;
-        // locals: UVPoint, Vertex, 3D Surface Properties
         let uv = input.uv_point;
-        let (_pnt, du, dv) = evaluate_1st_derivatives(k, self.base.surface(), uv)?;
-
-        // get surface u and v speeds
-        let mut du_len = du.length();
-        let mut dv_len = dv.length();
-
-        // keep the parameter space tolerance from getting too long and skinny
-        if du_len < dv_len / 10.0 {
-            du_len = dv_len;
-        }
-        if dv_len < du_len / 10.0 {
-            dv_len = du_len;
-        }
-
-        // pick u and v tolerance
-        let mut uv_tol = Vec2::new(
-            input.vertex_tolerance / du_len,
-            input.vertex_tolerance / dv_len,
-        );
-
-        // expand the UV tolerances when near surface poles
-        let uv_domain = self.base.surface().natural_uv_domain_with_nurb(k)?;
-        let u_ivl = uv_domain.u_interval();
-        let v_ivl = uv_domain.v_interval();
-        let u_tol = u_ivl.length() / 100.0;
-        let v_tol = v_ivl.length() / 100.0;
-
-        // Get boundaries close to sUV
-        let mut poles = u64::from((uv.x - u_ivl.min()).abs() < u_tol)
-            + (if (uv.y - v_ivl.min()).abs() < v_tol {
-                2
-            } else {
-                0
-            })
-            + (if (uv.x - u_ivl.max()).abs() < u_tol {
-                4
-            } else {
-                0
-            })
-            + (if (uv.y - v_ivl.max()).abs() < v_tol {
-                8
-            } else {
-                0
-            });
-
-        // when sUV is close enough to boundaries for a pole check
-        if poles != SS_NONE {
-            // only check those boundaries which are poles
-            poles &= surface_singularities(k, self.base.surface())?;
-
-            // when UV point is in constant U singular side
-            if (poles & SS_UMIN) != 0 || (poles & SS_UMAX) != 0 {
-                uv_tol.y = v_ivl.length();
-            }
-
-            // when UV point is in constant V singular side
-            if (poles & SS_VMIN) != 0 || (poles & SS_VMAX) != 0 {
-                uv_tol.x = u_ivl.length();
-            }
-        }
-
-        // set point extent to include the point and its tolerance
-        let uv_ext = Extent2d::from_points(uv - uv_tol, uv + uv_tol);
+        let (uv_ext, uv_tol) =
+            compute_vertexuse_extent(k, self.base.surface(), uv, input.vertex_tolerance)?;
 
         // get all nodes that intersect the point extent
         let nodes = find_uv_nodes(&mut self.base, k, &uv_ext, false)?;
@@ -1692,6 +1408,157 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
 }
 
 // ---- shared construction and geometry operations ------------------------------------
+
+/// Non-generic operations over `TrimSrfCache<O>` so `implant_retained_edgeuse_inner`
+/// compiles once instead of per object handle type `O`.
+trait TrimImplantOps {
+    fn prepare_edgeuse(
+        &self,
+        k: &Kernel,
+        index: usize,
+        do_subdivision: bool,
+        memo: Option<&TrimCurveMemo>,
+    ) -> Result<(EdgeuseImplantPrep, Option<Arc<CurveCache<()>>>)>;
+    fn find_uv_nodes_op(&mut self, k: &Kernel, uv_box: &Extent2d) -> Result<Vec<NodeId>>;
+    fn leaf_uv_domain(&self, node: NodeId) -> Result<Option<Extent2d>>;
+    fn attach_edgeuse(&mut self, node: NodeId, index: usize) -> Result<()>;
+    fn subdivide_node_op(
+        &mut self,
+        k: &Kernel,
+        node: NodeId,
+        dir: SurfParamType,
+    ) -> Result<(NodeId, NodeId)>;
+}
+
+impl<O: Copy + PartialEq> TrimImplantOps for TrimSrfCache<O> {
+    fn prepare_edgeuse(
+        &self,
+        k: &Kernel,
+        index: usize,
+        do_subdivision: bool,
+        memo: Option<&TrimCurveMemo>,
+    ) -> Result<(EdgeuseImplantPrep, Option<Arc<CurveCache<()>>>)> {
+        let (_, geometry) = self
+            .edgeuse_curves
+            .get(index)
+            .ok_or_else(|| invalid(OP_EU, "edge use has no retained geometry"))?;
+        let prep = prepare_edgeuse_implant(
+            k,
+            self.base.surface(),
+            self.base.uv_domain(),
+            self.base.trim_subdivision_factor,
+            geometry,
+            do_subdivision,
+        )?;
+        let curve_cache = if prep.line.is_none() {
+            Some(trim_curve_cache(
+                k,
+                geometry,
+                prep.off_axis_tolerance,
+                memo,
+            )?)
+        } else {
+            None
+        };
+        Ok((prep, curve_cache))
+    }
+
+    fn find_uv_nodes_op(&mut self, k: &Kernel, uv_box: &Extent2d) -> Result<Vec<NodeId>> {
+        find_uv_nodes(&mut self.base, k, uv_box, true)
+    }
+
+    fn leaf_uv_domain(&self, node: NodeId) -> Result<Option<Extent2d>> {
+        let tree = self
+            .base
+            .tree()
+            .ok_or_else(|| invalid(OP_EU, "cache has no tree"))?;
+        if tree.node(node)?.child1.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(self.base.aux(node)?.uv_domain))
+    }
+
+    fn attach_edgeuse(&mut self, node: NodeId, index: usize) -> Result<()> {
+        let (edgeuse, _) = self
+            .edgeuse_curves
+            .get(index)
+            .ok_or_else(|| invalid(OP_EU, "edge use has no retained geometry"))?;
+        let edgeuse = *edgeuse;
+        self.set_on_boundary(node, true)?;
+        self.aux_mut(node)?.edgeuse_list.insert(0, edgeuse);
+        self.propagate(node)
+    }
+
+    fn subdivide_node_op(
+        &mut self,
+        k: &Kernel,
+        node: NodeId,
+        dir: SurfParamType,
+    ) -> Result<(NodeId, NodeId)> {
+        self.subdivide_node(k, node, dir)
+    }
+}
+
+#[inline(never)]
+fn implant_retained_edgeuse_inner(
+    ops: &mut dyn TrimImplantOps,
+    k: &Kernel,
+    index: usize,
+    do_subdivision: bool,
+    face_extent: &mut Extent2d,
+    opt_tree_node: Option<NodeId>,
+    memo: Option<&TrimCurveMemo>,
+) -> Result<()> {
+    let (prep, curve_cache) = ops.prepare_edgeuse(k, index, do_subdivision, memo)?;
+
+    // find all tree nodes that intersect sCurveBBox - use pOptTreeNode if given
+    let nodes = match opt_tree_node {
+        None => ops.find_uv_nodes_op(k, &prep.curve_bbox)?,
+        Some(n) => vec![n],
+    };
+
+    if nodes.is_empty() {
+        return Ok(());
+    }
+
+    let mut stack: Vec<NodeId> = Vec::new();
+    for &start in &nodes {
+        stack.push(start);
+        while let Some(node) = stack.pop() {
+            let Some(node_dom) = ops.leaf_uv_domain(node)? else {
+                continue;
+            };
+            if !edgeuse_keep_node(node_dom, curve_cache.as_deref(), &prep)? {
+                continue;
+            }
+            let uv_diff = node_dom.size();
+            if !do_subdivision
+                || uv_diff.length_squared() < prep.min_node_size_squared
+                || uv_diff.x < prep.min_size.x
+                || uv_diff.y < prep.min_size.y
+            {
+                ops.attach_edgeuse(node, index)?;
+            } else {
+                let dir = if uv_diff.x > uv_diff.y * prep.scale {
+                    SurfParamType::U
+                } else {
+                    SurfParamType::V
+                };
+                let (c1, c2) = ops.subdivide_node_op(k, node, dir)?;
+                stack.push(c1);
+                stack.push(c2);
+            }
+        }
+    }
+
+    if face_extent.is_init() || face_extent.has_negative_area() {
+        *face_extent = prep.curve_bbox;
+    } else {
+        *face_extent = prep.curve_bbox.union(face_extent);
+    }
+
+    Ok(())
+}
 
 /// `SmSurfaceCache::BuildTree(&sBezierBlock)` (base class tree construction for a derived
 /// cache, which finishes it), or the tree it would build, kept on the surface
@@ -1738,21 +1605,281 @@ fn evaluate_1st_derivatives(
     )
 }
 
+/// Non-generic precomputed geometry for [`TrimSrfCache::implant_retained_edgeuse`].
+struct EdgeuseImplantPrep {
+    poles: u64,
+    u_ivl: Extent1d,
+    v_ivl: Extent1d,
+    u_tol: f64,
+    v_tol: f64,
+    curve_bbox: Extent2d,
+    line: Option<(Point2, Vec2)>,
+    scale: f64,
+    off_axis_tolerance: f64,
+    min_node_size_squared: f64,
+    min_size: Vec2,
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_lines)]
+fn prepare_edgeuse_implant(
+    k: &Kernel,
+    surface: &Surface,
+    base_uv_domain: Extent2d,
+    trim_subdivision_factor: f64,
+    geometry: &EdgeuseGeometry,
+    do_subdivision: bool,
+) -> Result<EdgeuseImplantPrep> {
+    let eu_curve = &geometry.curve;
+
+    let (poles, u_ivl, v_ivl, u_tol, v_tol) = {
+        let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+        let u_ivl = uv_domain.u_interval();
+        let v_ivl = uv_domain.v_interval();
+        let u_tol = u_ivl.length() / 100.0;
+        let v_tol = v_ivl.length() / 100.0;
+
+        let d = base_uv_domain;
+        let mut poles = u64::from((d.min().x - u_ivl.min()).abs() < u_tol)
+            + (if (d.min().y - v_ivl.min()).abs() < v_tol {
+                2
+            } else {
+                0
+            })
+            + (if (d.max().x - u_ivl.max()).abs() < u_tol {
+                4
+            } else {
+                0
+            })
+            + (if (d.max().y - v_ivl.max()).abs() < v_tol {
+                8
+            } else {
+                0
+            });
+
+        if poles != 0 {
+            let srf_poles = surface_singularities(k, surface)?;
+            poles &= srf_poles;
+        }
+        (poles, u_ivl, v_ivl, u_tol, v_tol)
+    };
+
+    let bbox = eu_curve
+        .calculate_bounding_box(
+            &eu_curve.natural_interval(),
+            BoundingBoxRequest {
+                normal: true,
+                ..BoundingBoxRequest::default()
+            },
+        )?
+        .normal
+        .ok_or_else(|| invalid(OP_EU, "no curve box"))?;
+    let corners = [bbox.min().x, bbox.min().y, bbox.max().x, bbox.max().y];
+    if !corners.iter().all(|c| c.is_finite()) {
+        return Err(invalid(OP_EU, "trim curve box is not finite"));
+    }
+    let [x0, y0, x1, y1] = corners;
+    let mut curve_bbox = Extent2d::from_bounds(x0, y0, x1, y1);
+    let expand = (1.0 + curve_bbox.size().length()) * EFF_ZERO_SQRT;
+    curve_bbox.expand_absolute(expand);
+
+    let line = eu_curve
+        .is_line(4, ZONE_TOL_3D / 10.0)?
+        .map(|(p, v)| (Point2::new(p.x, p.y), Vec2::new(v.x, v.y)));
+
+    let mut diff = base_uv_domain.size();
+    let mut scale = 1.0;
+
+    let mut clamp_node_growth = false;
+    if diff.x > diff.y * 20.0 {
+        clamp_node_growth = true;
+        scale = diff.x / diff.y;
+    }
+    if diff.y > diff.x * 20.0 {
+        clamp_node_growth = true;
+        scale = diff.x / diff.y;
+    }
+    if diff.x > diff.y * 100.0 {
+        diff.x /= 100.0;
+    } else if diff.x > diff.y * 10.0 {
+        diff.x = diff.y * 10.0;
+    }
+
+    if diff.y > diff.x * 100.0 {
+        diff.y /= 100.0;
+    } else if diff.y > diff.x * 10.0 {
+        diff.y = diff.x * 10.0;
+    }
+
+    let uv_size = diff.length();
+    let off_axis_tolerance = uv_size / trim_subdivision_factor;
+    let mut min_node_size_squared = off_axis_tolerance * off_axis_tolerance;
+
+    if line.is_some() {
+        let line_size = curve_bbox.size().length() / 10.0;
+        min_node_size_squared = max2(min_node_size_squared, line_size * line_size);
+    }
+
+    if do_subdivision && !(min_node_size_squared.is_finite() && min_node_size_squared > 0.0) {
+        return Err(invalid(
+            OP_EU,
+            "minimum node size is not a positive finite number",
+        ));
+    }
+
+    let mut min_size = Vec2::new(0.0, 0.0);
+    if clamp_node_growth {
+        let diff2 = base_uv_domain.size();
+        min_size = diff2 / trim_subdivision_factor;
+    }
+
+    Ok(EdgeuseImplantPrep {
+        poles,
+        u_ivl,
+        v_ivl,
+        u_tol,
+        v_tol,
+        curve_bbox,
+        line,
+        scale,
+        off_axis_tolerance,
+        min_node_size_squared,
+        min_size,
+    })
+}
+
+#[inline(never)]
+fn edgeuse_keep_node(
+    node_dom: Extent2d,
+    curve_cache: Option<&CurveCache<()>>,
+    prep: &EdgeuseImplantPrep,
+) -> Result<bool> {
+    let node_bbox = Extent3d::from_points(Vec3::from(node_dom.min()), Vec3::from(node_dom.max()));
+    let keep_for_position = match (curve_cache, prep.line) {
+        (Some(cc), _) => cc
+            .tree()
+            .ok_or_else(|| invalid(OP_EU, "curve cache has no tree"))?
+            .intersects_box(&node_bbox)?,
+        (None, Some((line_point, line_vec))) => {
+            let mut keep = !prep
+                .curve_bbox
+                .are_disjoint(&Extent2d::from_extent3d(&node_bbox), 0.0);
+            if keep {
+                keep = node_dom
+                    .intersect_with_infinite_line(line_point, line_vec, None, None)
+                    .is_some();
+            }
+            keep
+        }
+        (None, None) => false,
+    };
+
+    let mut keep_for_pole = false;
+    if prep.poles != 0 && !keep_for_position {
+        keep_for_pole = ((prep.poles & SS_UMIN) != 0
+            && (node_dom.min().x - prep.u_ivl.min()).abs() < prep.u_tol)
+            || ((prep.poles & SS_UMAX) != 0
+                && (node_dom.max().x - prep.u_ivl.max()).abs() < prep.u_tol)
+            || ((prep.poles & SS_VMIN) != 0
+                && (node_dom.min().y - prep.v_ivl.min()).abs() < prep.v_tol)
+            || ((prep.poles & SS_VMAX) != 0
+                && (node_dom.max().y - prep.v_ivl.max()).abs() < prep.v_tol);
+    }
+
+    Ok(keep_for_position || keep_for_pole)
+}
+
+#[inline(never)]
+fn compute_vertexuse_extent(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    vertex_tolerance: f64,
+) -> Result<(Extent2d, Vec2)> {
+    let (_pnt, du, dv) = evaluate_1st_derivatives(k, surface, uv)?;
+
+    let mut du_len = du.length();
+    let mut dv_len = dv.length();
+
+    if du_len < dv_len / 10.0 {
+        du_len = dv_len;
+    }
+    if dv_len < du_len / 10.0 {
+        dv_len = du_len;
+    }
+
+    let mut uv_tol = Vec2::new(vertex_tolerance / du_len, vertex_tolerance / dv_len);
+
+    let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+    let u_ivl = uv_domain.u_interval();
+    let v_ivl = uv_domain.v_interval();
+    let u_tol = u_ivl.length() / 100.0;
+    let v_tol = v_ivl.length() / 100.0;
+
+    let mut poles = u64::from((uv.x - u_ivl.min()).abs() < u_tol)
+        + (if (uv.y - v_ivl.min()).abs() < v_tol {
+            2
+        } else {
+            0
+        })
+        + (if (uv.x - u_ivl.max()).abs() < u_tol {
+            4
+        } else {
+            0
+        })
+        + (if (uv.y - v_ivl.max()).abs() < v_tol {
+            8
+        } else {
+            0
+        });
+
+    if poles != SS_NONE {
+        poles &= surface_singularities(k, surface)?;
+        if (poles & SS_UMIN) != 0 || (poles & SS_UMAX) != 0 {
+            uv_tol.y = v_ivl.length();
+        }
+        if (poles & SS_VMIN) != 0 || (poles & SS_VMAX) != 0 {
+            uv_tol.x = u_ivl.length();
+        }
+    }
+
+    let uv_ext = Extent2d::from_points(uv - uv_tol, uv + uv_tol);
+    Ok((uv_ext, uv_tol))
+}
+
 /// The geometric test shared by initial polygon-edge implantation and subdivision.
 fn poly_edge_in_domain<O>(
     k: &Kernel,
     input: &PolyEdgeInput<'_, O>,
     domain: Extent2d,
 ) -> Result<bool> {
+    poly_edge_in_domain_geom(
+        k,
+        input.start,
+        input.end,
+        input.tolerance,
+        input.surface,
+        domain,
+    )
+}
+
+#[inline(never)]
+fn poly_edge_in_domain_geom(
+    k: &Kernel,
+    start_3d: Point3,
+    end_3d: Point3,
+    tol_3d: f64,
+    surface: &Surface,
+    domain: Extent2d,
+) -> Result<bool> {
     // get segment endpoints
-    let start = Point2::new(input.start.x, input.start.y);
-    let end = Point2::new(input.end.x, input.end.y);
+    let start = Point2::new(start_3d.x, start_3d.y);
+    let end = Point2::new(end_3d.x, end_3d.y);
 
     // Tolerance: get uv space tols, expand the uv domain of the node by tols
-    let tol_3d = input.tolerance;
     let mid_uv = (start + end) / 2.0;
-    let tol_u = map_to_2d(k, tol_3d, mid_uv, Vec2::new(1.0, 0.0), input.surface)?;
-    let tol_v = map_to_2d(k, tol_3d, mid_uv, Vec2::new(0.0, 1.0), input.surface)?;
+    let tol_u = map_to_2d(k, tol_3d, mid_uv, Vec2::new(1.0, 0.0), surface)?;
+    let tol_v = map_to_2d(k, tol_3d, mid_uv, Vec2::new(0.0, 1.0), surface)?;
     let tol_expansion = Vec2::new(tol_u, tol_v);
 
     let mut domain_exp = domain;

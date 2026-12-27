@@ -144,7 +144,7 @@ use crate::geom::geom_utility::p1::{
     segment_point_distance,
 };
 use crate::geom::geom_utility::p2::ContinuityType;
-use crate::geom::solution_array::{ObjectKind, SolutionEnd, SolutionObject, SolutionType};
+use crate::geom::solution_array::{SolutionEnd, SolutionType};
 use crate::geom::tol::{
     is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType, ZONE_TOL_3D,
 };
@@ -232,18 +232,7 @@ fn approximate_length(
 /// the second, `2` / `3`: their analytic replacements) and the natural interval of
 /// the curve (upstream's objects are the curves, whose natural intervals
 /// `IdenticalSolutions` reads).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct GapCurve(u8, Extent1d);
-
-impl SolutionObject for GapCurve {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.1)
-    }
-}
+type GapCurve = crate::geom::solution_array::OperandObject;
 
 /// `SmCurve::GlobalCurveIntersect` of `curve0` over `ivl0` with `curve1` over `ivl1`
 /// at tolerance `tol`: the solutions' types, start ends and end ends. The status is ignored
@@ -262,12 +251,12 @@ fn global_curve_intersect(
     let opts = CurveIntersectOptions {
         skip_global_coincidence_check: false,
         handles: [
-            Some(GapCurve(0, c0.natural_interval())),
-            Some(GapCurve(1, c1.natural_interval())),
+            Some(GapCurve::Curve(0, c0.natural_interval())),
+            Some(GapCurve::Curve(1, c1.natural_interval())),
         ],
         analytic_handles: [
-            Some(GapCurve(2, c0.natural_interval())),
-            Some(GapCurve(3, c1.natural_interval())),
+            Some(GapCurve::Curve(2, c0.natural_interval())),
+            Some(GapCurve::Curve(3, c1.natural_interval())),
         ],
     };
     let found = ignored(c0.global_curve_intersect(k, ivl0, &c1, ivl1, tol, &opts))?;
@@ -354,14 +343,7 @@ enum SmallRadius {
 const SHARP_END_CUTS: usize = 53;
 
 /// The analysed curve in the solutions of [`global_property_analysis`] (unread).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SelfCurve;
-
-impl SolutionObject for SelfCurve {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-}
+type SelfCurve = crate::geom::solution_array::OperandObject;
 
 /// `SmCurve::GlobalPropertyAnalysis` of `curve` over `domain` (no extra arguments) with
 /// minimum separation `min_sep`: whether the call returned `SM_SUCCESS` and the

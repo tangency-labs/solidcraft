@@ -678,8 +678,8 @@ const OP_SPLIT: &str = "blend::fillet_geom::p5::FilletBrep::update_geom_split_fa
 fn rail_solve_options(curve: &Curve) -> GlobalPointSolveOptions<'static, CurveObjectHandle> {
     let ivl = curve.natural_interval();
     GlobalPointSolveOptions {
-        handle: Some(CurveObjectHandle { id: 0, ivl }),
-        analytic_handle: Some(CurveObjectHandle { id: 1, ivl }),
+        handle: Some(CurveObjectHandle::Curve(0, ivl)),
+        analytic_handle: Some(CurveObjectHandle::Curve(1, ivl)),
         ..GlobalPointSolveOptions::default()
     }
 }

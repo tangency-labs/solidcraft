@@ -128,7 +128,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::local_solve_nd::{BoundaryHandler, EvalNFunctions, LocalSolveNd};
 use crate::geom::matrix::Matrix;
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+use crate::geom::solution_array::ObjectKind;
 use crate::geom::tol::ANG_TOL_RAD;
 use crate::geom::vector2d::Point2;
 use crate::intersect::curve_class::p1::CurveClassification;
@@ -203,22 +203,10 @@ fn fillet_error_type(code: i64) -> Result<FilletErrorType> {
 
 /// The curve and surface handles of `CreateCliffRollOverSideFG`'s
 /// `GlobalCurveIntersect` (the cross-section curve and the side surface).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CliffHandle {
-    /// `*pCurve`.
-    Curve,
-    /// `pSideSurface`.
-    Surface,
-}
-
-impl SolutionObject for CliffHandle {
-    fn kind(&self) -> ObjectKind {
-        match self {
-            Self::Curve => ObjectKind::Curve,
-            Self::Surface => ObjectKind::Surface,
-        }
-    }
-}
+const CLIFF_CURVE: crate::geom::solution_array::OperandObject =
+    crate::geom::solution_array::OperandObject::none(ObjectKind::Curve);
+const CLIFF_SURFACE: crate::geom::solution_array::OperandObject =
+    crate::geom::solution_array::OperandObject::none(ObjectKind::Surface);
 
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -3578,7 +3566,7 @@ impl FilletSolver {
                 .ok_or_else(|| invalid("no side surface"))?;
             let solutions = side.global_curve_intersect(
                 k,
-                [CliffHandle::Curve, CliffHandle::Surface],
+                [CLIFF_CURVE, CLIFF_SURFACE],
                 &side.natural_uv_domain_with_nurb(k)?,
                 &cs_curve,
                 &trim_ivl,

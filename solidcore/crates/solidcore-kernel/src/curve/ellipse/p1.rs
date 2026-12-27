@@ -134,7 +134,7 @@ use crate::geom::geom_utility::p1::circle_from_3_points;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::polynomial::solve_quadratic;
-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject};
+use crate::geom::solution_array::Solution;
 use crate::geom::tol::{are_same, are_same_to_tol, is_zero_to_tol, tol3d};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
@@ -185,18 +185,7 @@ pub const CIRCLE_CLASS_TYPE: i64 = CIRCLE_TYPE;
 /// The handle of the ellipse in its own global solve: a curve with the given natural
 /// interval (the solver's duplicate test reads it). The solutions returned name no
 /// object.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SelfHandle(Extent1d);
-
-impl SolutionObject for SelfHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+type SelfHandle = crate::geom::solution_array::OperandObject;
 
 /// The `SM_ASSERT_*_REPORT` macros (`SM_LEVEL_0` tests: the predicate always runs):
 /// `true` when `passed`; otherwise, with a list, a report for test `test_index` of
@@ -2394,7 +2383,7 @@ impl Ellipse {
         let curve = Curve::from(self.clone());
         let opts = GlobalPointSolveOptions {
             target_distance,
-            handle: Some(SelfHandle(nurb_ivl)),
+            handle: Some(SelfHandle::Curve(0, nurb_ivl)),
             ..GlobalPointSolveOptions::default()
         };
         let sols = curve.global_point_solve(

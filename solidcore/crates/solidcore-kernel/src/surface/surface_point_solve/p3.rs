@@ -898,6 +898,40 @@ impl Surface {
         requested: SolutionRequested,
         surface_object: Option<O>,
     ) -> Result<(SolutionArray<O>, EmptyAnswer, Option<Solution<O>>)> {
+        let erased = crate::geom::solution_array::OperandObject::erase_opt(0, surface_object);
+        let (found, answer, omitted) = self.global_point_solve_1_outcome_erased(
+            k,
+            domain,
+            op,
+            point,
+            distance_tolerance,
+            target_distance,
+            requested,
+            erased,
+        )?;
+        Ok((
+            found.map_objects(|_| surface_object),
+            answer,
+            omitted.map(|s| s.map_objects(|_| surface_object)),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn global_point_solve_1_outcome_erased(
+        &self,
+        k: &Kernel,
+        domain: &Extent2d,
+        op: SolverOperation,
+        point: Point3,
+        distance_tolerance: f64,
+        target_distance: Option<f64>,
+        requested: SolutionRequested,
+        surface_object: Option<crate::geom::solution_array::OperandObject>,
+    ) -> Result<(
+        SolutionArray<crate::geom::solution_array::OperandObject>,
+        EmptyAnswer,
+        Option<Solution<crate::geom::solution_array::OperandObject>>,
+    )> {
         let mut solver = SurfPtGlobalSolver::new(
             k,
             self,
@@ -951,7 +985,42 @@ impl Surface {
         requested: SolutionRequested,
         surface_object: Option<O>,
     ) -> Result<(BoundedPointSolve<O>, EmptyAnswer)> {
-        let (mut solutions, answer, omitted) = self.global_point_solve_1_outcome(
+        let erased = crate::geom::solution_array::OperandObject::erase_opt(0, surface_object);
+        let (bounded, answer) = self.global_point_solve_1_bounded_erased(
+            k,
+            domain,
+            op,
+            point,
+            distance_tolerance,
+            target_distance,
+            requested,
+            erased,
+        )?;
+        Ok((
+            BoundedPointSolve {
+                solutions: bounded.solutions.map_objects(|_| surface_object),
+                dropped_lower_bound: bounded.dropped_lower_bound,
+            },
+            answer,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn global_point_solve_1_bounded_erased(
+        &self,
+        k: &Kernel,
+        domain: &Extent2d,
+        op: SolverOperation,
+        point: Point3,
+        distance_tolerance: f64,
+        target_distance: Option<f64>,
+        requested: SolutionRequested,
+        surface_object: Option<crate::geom::solution_array::OperandObject>,
+    ) -> Result<(
+        BoundedPointSolve<crate::geom::solution_array::OperandObject>,
+        EmptyAnswer,
+    )> {
+        let (mut solutions, answer, omitted) = self.global_point_solve_1_outcome_erased(
             k,
             domain,
             op,
@@ -1100,6 +1169,28 @@ impl Surface {
         guess: Point2,
         surface_object: Option<O>,
     ) -> Result<LocalPointSolve<O>> {
+        let r = self.local_point_solve_1_core(k, domain, op, point, guess)?;
+        let mut solution = r.solution.map_objects(|()| None);
+        if let Some(slot) = solution.objects.first_mut() {
+            *slot = surface_object;
+        }
+        Ok(LocalPointSolve {
+            found: r.found,
+            solution,
+            reason: r.reason,
+            iterations: r.iterations,
+        })
+    }
+
+    #[inline(never)]
+    fn local_point_solve_1_core(
+        &self,
+        k: &Kernel,
+        domain: &Extent2d,
+        op: SolverOperation,
+        point: Point3,
+        guess: Point2,
+    ) -> Result<LocalPointSolve<()>> {
         use TerminationReason::{
             FoundAnswerConverged as Converged, OutOfBounds, StillIterating, UnableToConverge,
         };
@@ -1116,9 +1207,6 @@ impl Surface {
         let mut solution = Solution::new();
         solution.solution_type = SolutionType::SingleValue;
         solution.num_objects = 1;
-        if let Some(slot) = solution.objects.first_mut() {
-            *slot = surface_object;
-        }
         *solution.start.param_mut(0)? = guess.x;
         *solution.start.param_mut(1)? = guess.y;
         solution.start.solution_value = curr.gap_length()?;

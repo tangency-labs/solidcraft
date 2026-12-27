@@ -68,9 +68,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
-use crate::geom::solution_array::{
-    ObjectKind, SolutionArray, SolutionEnd, SolutionObject, SolutionType,
-};
+use crate::geom::solution_array::{SolutionArray, SolutionEnd, SolutionObject, SolutionType};
 use crate::geom::tol::{zone_tol3d, USE_DEFAULT};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
@@ -79,7 +77,7 @@ use crate::intersect::surface_intersector::p1::SurfaceIntersector;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
-use crate::query::brep::{BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches};
+use crate::query::brep::{BrepFaceServices, CurveFaceServices, FaceCaches};
 use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
 use crate::surface::plane::Plane;
 use crate::surface::surface::{Surface, SurfaceIntersection, SurfaceKind, TsectCurveType};
@@ -112,14 +110,7 @@ const ANGLE_TOLERANCE_DEG: f64 = 20.0;
 
 /// The solution object of the unnamed curve solves here (their solutions name no
 /// object).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Unnamed;
-
-impl SolutionObject for Unnamed {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Other
-    }
-}
+type Unnamed = crate::geom::solution_array::OperandObject;
 
 /// The outputs of [`intersect_curves`], one entry per solution.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -754,44 +745,19 @@ pub fn intersect_breps(
 /// curve and the surface (`GlobalCurveIntersect`), whose natural interval and domain the
 /// solver reads back (`SmSolution::GetParameterInterval`). Compares by identity, like a
 /// pointer.
-#[derive(Clone, Copy)]
-enum Operand<'a> {
-    Curve(&'a Curve),
-    Surface(&'a Surface),
+fn operand_curve(c: &Curve) -> crate::geom::solution_array::OperandObject {
+    crate::geom::solution_array::OperandObject::CurveTag(
+        core::ptr::from_ref(c) as usize as u64,
+        c.natural_interval(),
+    )
 }
 
-impl PartialEq for Operand<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Curve(a), Self::Curve(b)) => core::ptr::eq(*a, *b),
-            (Self::Surface(a), Self::Surface(b)) => core::ptr::eq(*a, *b),
-            _ => false,
-        }
-    }
-}
-
-impl SolutionObject for Operand<'_> {
-    fn kind(&self) -> ObjectKind {
-        match self {
-            Self::Curve(_) => ObjectKind::Curve,
-            Self::Surface(_) => ObjectKind::Surface,
-        }
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        match self {
-            Self::Curve(c) => Some(c.natural_interval()),
-            Self::Surface(_) => None,
-        }
-    }
-
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        match self {
-            Self::Curve(_) => None,
-            // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
-            Self::Surface(s) => Some(s.natural_uv_domain_if_built()),
-        }
-    }
+fn operand_surface(s: &Surface) -> crate::geom::solution_array::OperandObject {
+    // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
+    crate::geom::solution_array::OperandObject::SurfaceTag(
+        core::ptr::from_ref(s) as usize as u64,
+        s.natural_uv_domain_if_built(),
+    )
 }
 
 /// The curves and points of [`intersect_curve_surface`], [`intersect_curve_face`] and
@@ -858,7 +824,7 @@ pub fn curve_plane_parameters(
     let tolerance = zone_tol3d(k, USE_DEFAULT);
     let solutions = surface.global_curve_intersect(
         k,
-        [Operand::Curve(curve), Operand::Surface(&surface)],
+        [operand_curve(curve), operand_surface(&surface)],
         &surface.natural_uv_domain_with_nurb(k)?,
         curve,
         interval,
@@ -932,7 +898,7 @@ pub fn curve_plane_section(
     let tolerance = zone_tol3d(k, USE_DEFAULT);
     let solutions = surface.global_curve_intersect(
         k,
-        [Operand::Curve(curve), Operand::Surface(&surface)],
+        [operand_curve(curve), operand_surface(&surface)],
         &surface.natural_uv_domain_with_nurb(k)?,
         curve,
         interval,
@@ -1008,7 +974,7 @@ fn curve_surface_solutions(
 ) -> Result<Vec<CurveSurfaceSolution>> {
     let solutions = surface.global_curve_intersect(
         k,
-        [Operand::Curve(curve), Operand::Surface(surface)],
+        [operand_curve(curve), operand_surface(surface)],
         uv_domain,
         curve,
         &curve.natural_interval(),
@@ -1035,8 +1001,10 @@ fn curve_face_solutions(
     let solutions = surface.global_curve_intersect_with_context(
         k,
         [
-            Some(CurveFaceObject::Curve(interval)),
-            Some(CurveFaceObject::Brep(CacheObject::Surface(f))),
+            Some(crate::geom::solution_array::OperandObject::CurveTag(
+                0, interval,
+            )),
+            Some(CurveFaceServices::operand(CacheObject::Surface(f))),
         ],
         None,
         &mut CurveFaceServices(services),
@@ -1694,7 +1662,7 @@ mod tests {
             let sols = plane
                 .global_curve_intersect(
                     &k,
-                    [Operand::Curve(c), Operand::Surface(&plane)],
+                    [operand_curve(c), operand_surface(&plane)],
                     &plane.natural_uv_domain_with_nurb(&k).unwrap(),
                     c,
                     &c.natural_interval(),

@@ -546,40 +546,256 @@ pub struct OwnDomains;
 impl<O: SolutionObject> ParameterDomains<O> for OwnDomains {}
 
 /// The solution object a solve names internally when its caller gives no handle
-/// (`None`): upstream's solutions always name the solve's operands (`this` curve or
-/// surface, the other curve, ...), and `IdenticalSolutions` / `IsEqual` merge
-/// solutions within 1/10000th of their natural interval or domain, so the stand-in
-/// reports the operand's natural interval ([`OperandObject::Curve`]) or natural UV
-/// domain ([`OperandObject::Surface`]). The `u8` tells the operands apart. The
-/// caller gets the solutions back without objects
-/// ([`SolutionArray::without_objects`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum OperandObject {
+/// (`None`) or when a generic solver erases caller handles to a single concrete
+/// instantiation: carries the caller-defined tag, [`ObjectKind`], and optional
+/// parameter interval/domain so `IdenticalSolutions` / `IsEqual` preserve exact
+/// equality and domain scaling across every handle type.
+#[derive(Debug, Clone, Copy)]
+pub enum OperandObject {
     /// A curve operand and its natural interval.
     Curve(u8, Extent1d),
     /// A surface operand and its natural UV domain.
     Surface(u8, crate::geom::extent2d::Extent2d),
+    /// A curve operand keyed by a 64-bit caller tag (e.g. pointer identity or index).
+    CurveTag(u64, Extent1d),
+    /// A surface operand keyed by a 64-bit caller tag (e.g. pointer identity or index).
+    SurfaceTag(u64, crate::geom::extent2d::Extent2d),
+    /// A handle carrying only a caller tag and [`ObjectKind`] (no parameter domain).
+    Tagged(u64, ObjectKind),
+    /// A keyed handle whose identity and total order depend solely on `key` (ignoring
+    /// `ivl`), carrying its [`ClassObjectKind`] and optional curve natural interval.
+    Keyed {
+        /// Opaque caller-defined 64-bit identity and sort key.
+        key: u64,
+        /// Classification kind (`ClassObject::class_kind`).
+        class_kind: crate::intersect::point_class::ClassObjectKind,
+        /// Optional curve natural interval (`[min, max]`), ignored by equality/order.
+        ivl: Option<[f64; 2]>,
+    },
+}
+
+impl PartialEq for OperandObject {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Curve(a, ia), Self::Curve(b, ib)) => a == b && ia == ib,
+            (Self::Surface(a, da), Self::Surface(b, db)) => a == b && da == db,
+            (Self::CurveTag(a, ia), Self::CurveTag(b, ib)) => a == b && ia == ib,
+            (Self::SurfaceTag(a, da), Self::SurfaceTag(b, db)) => a == b && da == db,
+            (Self::Tagged(a, ka), Self::Tagged(b, kb)) => a == b && ka == kb,
+            (Self::Keyed { key: a, .. }, Self::Keyed { key: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for OperandObject {}
+
+impl PartialOrd for OperandObject {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OperandObject {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        const fn rank(o: &OperandObject) -> u8 {
+            match o {
+                OperandObject::Curve(..) => 0,
+                OperandObject::Surface(..) => 1,
+                OperandObject::CurveTag(..) => 2,
+                OperandObject::SurfaceTag(..) => 3,
+                OperandObject::Tagged(..) => 4,
+                OperandObject::Keyed { .. } => 5,
+            }
+        }
+        const fn kind_rank(k: ObjectKind) -> u8 {
+            k as u8
+        }
+        fn cmp_ivl(a: Extent1d, b: Extent1d) -> core::cmp::Ordering {
+            a.min()
+                .total_cmp(&b.min())
+                .then_with(|| a.max().total_cmp(&b.max()))
+        }
+        fn cmp_dom(
+            a: crate::geom::extent2d::Extent2d,
+            b: crate::geom::extent2d::Extent2d,
+        ) -> core::cmp::Ordering {
+            a.min()
+                .x
+                .total_cmp(&b.min().x)
+                .then_with(|| a.min().y.total_cmp(&b.min().y))
+                .then_with(|| a.max().x.total_cmp(&b.max().x))
+                .then_with(|| a.max().y.total_cmp(&b.max().y))
+        }
+        rank(self)
+            .cmp(&rank(other))
+            .then_with(|| match (*self, *other) {
+                (Self::Curve(a, ia), Self::Curve(b, ib)) => a.cmp(&b).then_with(|| cmp_ivl(ia, ib)),
+                (Self::Surface(a, da), Self::Surface(b, db)) => {
+                    a.cmp(&b).then_with(|| cmp_dom(da, db))
+                }
+                (Self::CurveTag(a, ia), Self::CurveTag(b, ib)) => {
+                    a.cmp(&b).then_with(|| cmp_ivl(ia, ib))
+                }
+                (Self::SurfaceTag(a, da), Self::SurfaceTag(b, db)) => {
+                    a.cmp(&b).then_with(|| cmp_dom(da, db))
+                }
+                (Self::Tagged(a, ka), Self::Tagged(b, kb)) => {
+                    a.cmp(&b).then_with(|| kind_rank(ka).cmp(&kind_rank(kb)))
+                }
+                (Self::Keyed { key: a, .. }, Self::Keyed { key: b, .. }) => a.cmp(&b),
+                _ => core::cmp::Ordering::Equal,
+            })
+    }
+}
+
+impl OperandObject {
+    /// A keyed handle whose equality and total order compare only `key`.
+    #[must_use]
+    pub const fn keyed(
+        key: u64,
+        class_kind: crate::intersect::point_class::ClassObjectKind,
+        ivl: Option<[f64; 2]>,
+    ) -> Self {
+        Self::Keyed {
+            key,
+            class_kind,
+            ivl,
+        }
+    }
+
+    /// A curve handle with optional natural interval.
+    #[must_use]
+    pub const fn curve(tag: u64, ivl: Option<Extent1d>) -> Self {
+        match ivl {
+            Some(ivl) => Self::CurveTag(tag, ivl),
+            None => Self::Tagged(tag, ObjectKind::Curve),
+        }
+    }
+
+    /// A surface handle with optional natural UV domain.
+    #[must_use]
+    pub const fn surface(tag: u64, domain: Option<crate::geom::extent2d::Extent2d>) -> Self {
+        match domain {
+            Some(domain) => Self::SurfaceTag(tag, domain),
+            None => Self::Tagged(tag, ObjectKind::Surface),
+        }
+    }
+
+    /// A zero-tag placeholder handle of the given [`ObjectKind`].
+    #[must_use]
+    pub const fn none(kind: ObjectKind) -> Self {
+        Self::Tagged(0, kind)
+    }
+
+    /// The caller-defined tag stored in this handle.
+    #[must_use]
+    pub const fn tag(self) -> u64 {
+        match self {
+            Self::Curve(id, _) | Self::Surface(id, _) => id as u64,
+            Self::CurveTag(tag, _)
+            | Self::SurfaceTag(tag, _)
+            | Self::Tagged(tag, _)
+            | Self::Keyed { key: tag, .. } => tag,
+        }
+    }
+
+    /// Erases a single caller handle under `tag`, preserving its [`ObjectKind`],
+    /// [`SolutionObject::natural_interval`], and [`SolutionObject::natural_uv_domain`].
+    pub fn erase<O: SolutionObject>(tag: u64, object: O) -> Self {
+        match object.kind() {
+            ObjectKind::Curve => Self::curve(tag, object.natural_interval()),
+            ObjectKind::Surface => Self::surface(tag, object.natural_uv_domain()),
+            kind => Self::Tagged(tag, kind),
+        }
+    }
+
+    /// Erases an optional caller handle under `tag`.
+    pub fn erase_opt<O: SolutionObject>(tag: u64, object: Option<O>) -> Option<Self> {
+        object.map(|o| Self::erase(tag, o))
+    }
+
+    /// Erases a fixed array of optional caller handles while preserving pairwise equality
+    /// (`handles[i] == handles[j]` iff `erased[i] == erased[j]`), [`ObjectKind`], and
+    /// natural parameter intervals/domains. Each distinct handle receives the index of its
+    /// first occurrence as its tag so [`Self::restore`] maps solutions back to `O`.
+    pub fn erase_handles<O: SolutionObject, const N: usize>(
+        handles: [Option<O>; N],
+    ) -> [Option<Self>; N] {
+        core::array::from_fn(|i| {
+            let h = handles.get(i).copied().flatten()?;
+            let tag = handles
+                .iter()
+                .take(i)
+                .position(|prev| *prev == Some(h))
+                .unwrap_or(i) as u64;
+            Some(Self::erase(tag, h))
+        })
+    }
+
+    /// Maps an erased handle produced by [`Self::erase_handles`] back to its caller handle.
+    #[must_use]
+    pub fn restore<O: Copy, const N: usize>(self, orig: &[Option<O>; N]) -> Option<O> {
+        orig.get(self.tag() as usize).copied().flatten()
+    }
+}
+
+impl crate::intersect::point_class::ClassObject for OperandObject {
+    fn class_kind(&self) -> crate::intersect::point_class::ClassObjectKind {
+        use crate::intersect::point_class::ClassObjectKind;
+        match self {
+            Self::Curve(..) | Self::CurveTag(..) => ClassObjectKind::Curve,
+            Self::Surface(..) | Self::SurfaceTag(..) => ClassObjectKind::Surface,
+            Self::Tagged(_, kind) => match kind {
+                ObjectKind::Curve => ClassObjectKind::Curve,
+                ObjectKind::Surface => ClassObjectKind::Surface,
+                ObjectKind::Volume => ClassObjectKind::Volume,
+                ObjectKind::Vertex => ClassObjectKind::Vertex,
+                ObjectKind::Edge => ClassObjectKind::Edge,
+                ObjectKind::Face => ClassObjectKind::Face,
+                _ => ClassObjectKind::Other,
+            },
+            Self::Keyed { class_kind, .. } => *class_kind,
+        }
+    }
 }
 
 impl SolutionObject for OperandObject {
     fn kind(&self) -> ObjectKind {
+        use crate::intersect::point_class::ClassObjectKind;
         match self {
-            Self::Curve(..) => ObjectKind::Curve,
-            Self::Surface(..) => ObjectKind::Surface,
+            Self::Curve(..) | Self::CurveTag(..) => ObjectKind::Curve,
+            Self::Surface(..) | Self::SurfaceTag(..) => ObjectKind::Surface,
+            Self::Tagged(_, kind) => *kind,
+            Self::Keyed { class_kind, .. } => match class_kind {
+                ClassObjectKind::Curve => ObjectKind::Curve,
+                ClassObjectKind::Surface => ObjectKind::Surface,
+                ClassObjectKind::Volume => ObjectKind::Volume,
+                ClassObjectKind::Vertex => ObjectKind::Vertex,
+                ClassObjectKind::Edge => ObjectKind::Edge,
+                ClassObjectKind::Face => ObjectKind::Face,
+                _ => ObjectKind::Other,
+            },
         }
     }
 
     fn natural_interval(&self) -> Option<Extent1d> {
         match self {
-            Self::Curve(_, ivl) => Some(*ivl),
-            Self::Surface(..) => None,
+            Self::Curve(_, ivl) | Self::CurveTag(_, ivl) => Some(*ivl),
+            Self::Keyed {
+                ivl: Some([min, max]),
+                ..
+            } if min.is_finite() => Some(Extent1d::from_min_max(*min, *max)),
+            Self::Surface(..) | Self::SurfaceTag(..) | Self::Tagged(..) | Self::Keyed { .. } => {
+                None
+            }
         }
     }
 
     fn natural_uv_domain(&self) -> Option<crate::geom::extent2d::Extent2d> {
         match self {
-            Self::Curve(..) => None,
-            Self::Surface(_, domain) => Some(*domain),
+            Self::Surface(_, domain) | Self::SurfaceTag(_, domain) => Some(*domain),
+            Self::Curve(..) | Self::CurveTag(..) | Self::Tagged(..) | Self::Keyed { .. } => None,
         }
     }
 }
@@ -700,6 +916,28 @@ impl<O: Copy> Default for Solution<O> {
 }
 
 impl<O: Copy> Solution<O> {
+    /// Copies this solution into another handle type `P`, mapping each present handle with `f`.
+    #[must_use]
+    pub(crate) fn map_objects<P: Copy>(&self, mut f: impl FnMut(O) -> Option<P>) -> Solution<P> {
+        let mut objects = [None; MAX_TREES];
+        for (dst, src) in objects.iter_mut().zip(self.objects) {
+            *dst = src.and_then(&mut f);
+        }
+        Solution {
+            solution_type: self.solution_type,
+            num_variables: self.num_variables,
+            start: self.start,
+            end: self.end,
+            num_objects: self.num_objects,
+            objects,
+            nodes: self.nodes,
+            contact: self.contact,
+            unique: self.unique,
+            shared_contact: self.shared_contact,
+            limit_root: self.limit_root,
+        }
+    }
+
     /// An empty solution of type [`SolutionType::Unknown`] (`SmSolution()`).
     #[must_use]
     pub const fn new() -> Self {
@@ -805,142 +1043,13 @@ impl<O: SolutionObject> Solution<O> {
             &other.end
         };
 
-        // When thisSolution is a point
-        if self.solution_type == SolutionType::SingleValue {
-            let mut ret = EndClass::Inconsistent;
-
-            // can't compare unequal solutionValues
-            if EFF_ZERO_SQRT < (self.start.solution_value - e.solution_value).abs() {
-                return Ok(ret);
-            }
-
-            // for every variable
-            for i in 0..self.num_variables {
-                let s = self.start.param(i)?;
-                let o = e.param(i)?;
-                let scaled_zero = EFF_ZERO * (1.0 + s.abs());
-
-                // when parameters equal - continue to next param after setting classification as needed
-                if (s - o).abs() < scaled_zero {
-                    if ret != EndClass::Inconsistent && ret != EndClass::Within {
-                        continue;
-                    }
-                    ret = EndClass::Within; // Match values
-                    continue;
-                }
-
-                // else parameters are different
-
-                // had a match and lost it
-                if ret == EndClass::Within {
-                    return Ok(EndClass::Inconsistent);
-                }
-
-                // remember if this is lower or higher
-                if e.param(0)? < self.start.param(0)? {
-                    ret = EndClass::BelowStart; // Less than
-                } else {
-                    ret = EndClass::AboveEnd; // Greater than
-                }
-                break;
-            }
-            return Ok(ret);
-        }
-
-        // else this Solution is an interval solution
-        let mut ret = EndClass::Inconsistent;
-
-        // for every Variable
-        for i in 0..self.num_variables {
-            let s = self.start.param(i)?;
-            let t = self.end.param(i)?;
-            let o = e.param(i)?;
-            let scaled_zero = (1.0 + o.abs()).abs() * EFF_ZERO;
-
-            // thisSolutionVariable Param range is degenerate
-            if (s - o).abs() < scaled_zero && (t - o).abs() < scaled_zero {
-                // Ambiguous situation just continue to next one
-                continue;
-            }
-
-            // ThisSolution->Start = OtherSolution->End
-            if (s - o).abs() < scaled_zero {
-                // when current parameter classification conflicts with previous ones - return inconsitency
-                if ret == EndClass::BelowStart
-                    || ret == EndClass::AboveEnd
-                    || ret == EndClass::AtEnd
-                {
-                    return Ok(EndClass::Inconsistent);
-                }
-
-                // don't change unlabeled and nonMinumum classifications
-                if ret != EndClass::Inconsistent && ret != EndClass::AtStart {
-                    continue;
-                }
-
-                // Solutions at same point must be the same
-                if (self.start.solution_value - e.solution_value).abs() > EFF_ZERO_SQRT {
-                    return Ok(EndClass::Inconsistent);
-                }
-                ret = EndClass::AtStart; // Match start
-                continue;
-            }
-
-            // ThisSolution->End = OtherSolution->End
-            if (t - o).abs() < scaled_zero {
-                // when current parameter classification conflicts with previous ones - return inconsitency
-                if ret == EndClass::BelowStart
-                    || ret == EndClass::AboveEnd
-                    || ret == EndClass::AtStart
-                {
-                    return Ok(EndClass::Inconsistent);
-                }
-
-                // don't change unlabeled and nonMaximum classifications
-                if ret != EndClass::Inconsistent && ret != EndClass::AtEnd {
-                    continue;
-                }
-
-                // Solutions at same point must be the same
-                if (self.end.solution_value - e.solution_value).abs() > EFF_ZERO_SQRT {
-                    return Ok(EndClass::Inconsistent);
-                }
-                ret = EndClass::AtEnd; // Match end
-                continue;
-            }
-
-            // Ascending [This->Start, Other->End, This->End] and matching solution values
-            if are_sequential(s, o, t) {
-                if ret != EndClass::Inconsistent && ret != EndClass::Within {
-                    return Ok(EndClass::Inconsistent);
-                }
-                ret = EndClass::Within; // Between start and end
-                continue;
-            }
-
-            // Below Start, [Other->End, This->Start, This->End]
-            if are_sequential(o, s, t) {
-                if ret != EndClass::Inconsistent && ret != EndClass::BelowStart {
-                    return Ok(EndClass::Inconsistent);
-                }
-                ret = EndClass::BelowStart; // Below Start
-                continue;
-            }
-
-            // Above End, [This->Start, This->End, Other->End]
-            if are_sequential(s, t, o) {
-                if ret != EndClass::Inconsistent && ret != EndClass::AboveEnd {
-                    return Ok(EndClass::Inconsistent);
-                }
-                ret = EndClass::AboveEnd; // Above End
-                continue;
-            }
-
-            // If we make it to here then we have some inconsistency
-            return Ok(EndClass::Inconsistent);
-        }
-
-        Ok(ret)
+        classify_solution_end_params(
+            self.solution_type,
+            self.num_variables,
+            &self.start,
+            &self.end,
+            e,
+        )
     }
 
     /// The object index and the index of its first parameter for `target`
@@ -1806,25 +1915,40 @@ impl<O: SolutionObject> SolutionArray<O> {
     /// [`OperandObject`]s internally.
     #[must_use]
     pub(crate) fn without_objects<P: SolutionObject>(&self) -> SolutionArray<P> {
+        self.map_objects(|_| None)
+    }
+
+    /// Maps every solution's object handles into another handle type `P`, preserving
+    /// every numeric field and [`Self::side_record`].
+    #[must_use]
+    pub(crate) fn map_objects<P: SolutionObject>(
+        &self,
+        mut map: impl FnMut(O) -> Option<P>,
+    ) -> SolutionArray<P> {
         let mut out = SolutionArray::new();
+        out.data.reserve(self.data.len());
         for s in &self.data {
-            out.data.push(Solution {
-                solution_type: s.solution_type,
-                num_variables: s.num_variables,
-                start: s.start,
-                end: s.end,
-                num_objects: s.num_objects,
-                objects: [None; MAX_TREES],
-                nodes: s.nodes,
-                contact: s.contact,
-                unique: s.unique,
-                shared_contact: s.shared_contact,
-                limit_root: s.limit_root,
-            });
+            out.data.push(s.map_objects(&mut map));
         }
-        // (the same solve's: the record names no object)
         out.side_record = self.side_record.clone();
         out
+    }
+
+    /// Appends every solution of `source` after mapping its object handles into `O`.
+    pub(crate) fn append_mapped<P: SolutionObject>(
+        &mut self,
+        source: &SolutionArray<P>,
+        mut map: impl FnMut(P) -> Option<O>,
+    ) {
+        self.data.reserve(source.data.len());
+        for s in &source.data {
+            self.data.push(s.map_objects(&mut map));
+        }
+        if matches!(self.side_record, SideRecord::NotRun)
+            && !matches!(source.side_record, SideRecord::NotRun)
+        {
+            self.side_record = source.side_record.clone();
+        }
     }
 
     /// Appends `solution`; returns its index (`Add`).
@@ -1987,73 +2111,15 @@ impl<O: SolutionObject> SolutionArray<O> {
                 return Ok(None);
             }
 
-            let old_v = old.start.solution_value;
-            let new_v = new.start.solution_value;
-            let mut by_all_parameters = false;
-            match key {
-                SortKey::BySolutionValue => {
-                    if old_v > new_v {
-                        insertion_index = ii;
-                        found_place = true;
-                    }
-                }
-                SortKey::ByFirstParameter => {
-                    if old.start.param(0)? > new.start.param(0)? {
-                        insertion_index = ii;
-                        found_place = true;
-                    }
-                }
-                SortKey::ByFirstTwoParameters => {
-                    let (o0, n0) = (old.start.param(0)?, new.start.param(0)?);
-                    let scale = (1.0 + o0) * EFF_ZERO_SQRT;
-                    if (o0 > n0 + scale)
-                        || ((o0 - n0).abs() < scale && old.start.param(1)? > new.start.param(1)?)
-                    {
-                        insertion_index = ii;
-                        found_place = true;
-                    }
-                }
-                SortKey::ByValueWithParameter => {
-                    let scale = (1.0 + old_v) * EFF_ZERO_SQRT;
-
-                    // when sSolutionValues are unique
-                    if (old_v - new_v).abs() > scale {
-                        // Just use standard by value sorting
-                        if old_v > new_v {
-                            insertion_index = ii;
-                            found_place = true;
-                        }
-                    } else {
-                        // else SolutionValues are the same within tolerance:
-                        // fall through and sort by parameters
-                        by_all_parameters = true;
-                    }
-                }
-                SortKey::ByAllParameters => by_all_parameters = true,
-            }
-
-            if by_all_parameters {
-                old.check("geom::solution_array::SolutionArray::add_sorted_solution")?;
-                for jj in 0..old.num_variables {
-                    let (o, n) = (old.start.param(jj)?, new.start.param(jj)?);
-                    let scale = (1.0 + o) * EFF_ZERO_SQRT;
-
-                    // if old param is bigger by tolerance - insert here
-                    if o > n + scale {
-                        insertion_index = ii;
-                        found_place = true;
-                        break;
-                    }
-                    // else if old param is smaller by tolerance - go onto next tgt
-                    else if o < n - scale {
-                        break;
-                    }
-                    // else old param is equal by tolerance to new param
-                    //  - go onto next param if there is one or else go onto next tgt
-                }
-            }
-
-            if found_place {
+            if array_sort_insert_before(
+                key,
+                old.num_variables,
+                old.num_objects,
+                &old.start,
+                &new.start,
+            )? {
+                insertion_index = ii;
+                found_place = true;
                 break;
             }
         }
@@ -2068,6 +2134,172 @@ impl<O: SolutionObject> SolutionArray<O> {
         // all done
         Ok(Some(insertion_index))
     }
+}
+
+/// Non-generic parameter classification shared across all [`SolutionObject`] types.
+#[inline(never)]
+fn classify_solution_end_params(
+    solution_type: SolutionType,
+    num_variables: usize,
+    start: &SolutionEnd,
+    end: &SolutionEnd,
+    e: &SolutionEnd,
+) -> Result<EndClass> {
+    if solution_type == SolutionType::SingleValue {
+        let mut ret = EndClass::Inconsistent;
+        if EFF_ZERO_SQRT < (start.solution_value - e.solution_value).abs() {
+            return Ok(ret);
+        }
+        for i in 0..num_variables {
+            let s = start.param(i)?;
+            let o = e.param(i)?;
+            let scaled_zero = EFF_ZERO * (1.0 + s.abs());
+            if (s - o).abs() < scaled_zero {
+                if ret != EndClass::Inconsistent && ret != EndClass::Within {
+                    continue;
+                }
+                ret = EndClass::Within;
+                continue;
+            }
+            if ret == EndClass::Within {
+                return Ok(EndClass::Inconsistent);
+            }
+            if e.param(0)? < start.param(0)? {
+                ret = EndClass::BelowStart;
+            } else {
+                ret = EndClass::AboveEnd;
+            }
+            break;
+        }
+        return Ok(ret);
+    }
+
+    let mut ret = EndClass::Inconsistent;
+    for i in 0..num_variables {
+        let s = start.param(i)?;
+        let t = end.param(i)?;
+        let o = e.param(i)?;
+        let scaled_zero = (1.0 + o.abs()).abs() * EFF_ZERO;
+        if (s - o).abs() < scaled_zero && (t - o).abs() < scaled_zero {
+            continue;
+        }
+        if (s - o).abs() < scaled_zero {
+            if ret == EndClass::BelowStart || ret == EndClass::AboveEnd || ret == EndClass::AtEnd {
+                return Ok(EndClass::Inconsistent);
+            }
+            if ret != EndClass::Inconsistent && ret != EndClass::AtStart {
+                continue;
+            }
+            if (start.solution_value - e.solution_value).abs() > EFF_ZERO_SQRT {
+                return Ok(EndClass::Inconsistent);
+            }
+            ret = EndClass::AtStart;
+            continue;
+        }
+        if (t - o).abs() < scaled_zero {
+            if ret == EndClass::BelowStart || ret == EndClass::AboveEnd || ret == EndClass::AtStart
+            {
+                return Ok(EndClass::Inconsistent);
+            }
+            if ret != EndClass::Inconsistent && ret != EndClass::AtEnd {
+                continue;
+            }
+            if (end.solution_value - e.solution_value).abs() > EFF_ZERO_SQRT {
+                return Ok(EndClass::Inconsistent);
+            }
+            ret = EndClass::AtEnd;
+            continue;
+        }
+        if are_sequential(s, o, t) {
+            if ret != EndClass::Inconsistent && ret != EndClass::Within {
+                return Ok(EndClass::Inconsistent);
+            }
+            ret = EndClass::Within;
+            continue;
+        }
+        if are_sequential(o, s, t) {
+            if ret != EndClass::Inconsistent && ret != EndClass::BelowStart {
+                return Ok(EndClass::Inconsistent);
+            }
+            ret = EndClass::BelowStart;
+            continue;
+        }
+        if are_sequential(s, t, o) {
+            if ret != EndClass::Inconsistent && ret != EndClass::AboveEnd {
+                return Ok(EndClass::Inconsistent);
+            }
+            ret = EndClass::AboveEnd;
+            continue;
+        }
+        return Ok(EndClass::Inconsistent);
+    }
+    Ok(ret)
+}
+
+/// Non-generic sort-key ordering shared across all [`SolutionObject`] types.
+#[inline(never)]
+fn array_sort_insert_before(
+    key: SortKey,
+    old_num_variables: usize,
+    old_num_objects: usize,
+    old_start: &SolutionEnd,
+    new_start: &SolutionEnd,
+) -> Result<bool> {
+    let old_v = old_start.solution_value;
+    let new_v = new_start.solution_value;
+    let mut by_all_parameters = false;
+    match key {
+        SortKey::BySolutionValue => {
+            if old_v > new_v {
+                return Ok(true);
+            }
+        }
+        SortKey::ByFirstParameter => {
+            if old_start.param(0)? > new_start.param(0)? {
+                return Ok(true);
+            }
+        }
+        SortKey::ByFirstTwoParameters => {
+            let (o0, n0) = (old_start.param(0)?, new_start.param(0)?);
+            let scale = (1.0 + o0) * EFF_ZERO_SQRT;
+            if (o0 > n0 + scale)
+                || ((o0 - n0).abs() < scale && old_start.param(1)? > new_start.param(1)?)
+            {
+                return Ok(true);
+            }
+        }
+        SortKey::ByValueWithParameter => {
+            let scale = (1.0 + old_v) * EFF_ZERO_SQRT;
+            if (old_v - new_v).abs() > scale {
+                if old_v > new_v {
+                    return Ok(true);
+                }
+            } else {
+                by_all_parameters = true;
+            }
+        }
+        SortKey::ByAllParameters => by_all_parameters = true,
+    }
+
+    if by_all_parameters {
+        if old_num_variables > MAX_PARAMS || old_num_objects > MAX_TREES {
+            return Err(SolidError::InvalidInput {
+                operation: "geom::solution_array::SolutionArray::add_sorted_solution",
+                reason: "solution variable or object count exceeds the fixed arrays",
+            });
+        }
+        for jj in 0..old_num_variables {
+            let (o, n) = (old_start.param(jj)?, new_start.param(jj)?);
+            let scale = (1.0 + o) * EFF_ZERO_SQRT;
+            if o > n + scale {
+                return Ok(true);
+            } else if o < n - scale {
+                break;
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 fn too_large(operation: &'static str) -> SolidError {

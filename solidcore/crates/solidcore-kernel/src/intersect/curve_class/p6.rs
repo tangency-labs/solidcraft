@@ -164,7 +164,7 @@ fn gap_past_merge_bound(bounds_growth: bool, gap: f64, bound: f64) -> Option<Boo
 /// not a second representation of the edge's exact curve: their distance is the merge's
 /// own identification of the two, not a gap between two certificates (validity §8). An
 /// adapter that cannot resolve topology keeps the bounded rule.
-fn edge_is_seam<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> bool {
+fn edge_is_seam<O: ClassObject>(geometry: &dyn ClassGeometry<O>, edge: O) -> bool {
     let Some((b, EntityRef::Edge(e))) = geometry.topology_entity(edge) else {
         return false;
     };
@@ -187,10 +187,10 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn homogenize(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         other: &mut Self,
     ) -> Result<()> {
-        self.homogenize_in(k, &mut ReadOnlyParams(geometry), other)
+        self.homogenize_in(k, &mut ReadOnlyParams(&geometry), other)
     }
 
     /// [`CurveClassification::homogenize`] over topology the boundary point drops may
@@ -203,10 +203,10 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn homogenize_mut(
         &mut self,
         k: &Kernel,
-        geometry: &mut impl ClassGeometryMut<O>,
+        mut geometry: &mut dyn ClassGeometryMut<O>,
         other: &mut Self,
     ) -> Result<()> {
-        self.homogenize_in(k, &mut MutableParams(geometry), other)
+        self.homogenize_in(k, &mut MutableParams(&mut geometry), other)
     }
 
     /// `Homogenize` over either kind of access.
@@ -239,10 +239,10 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn insert_curve_interval(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         input: &CurveInterval<O>,
     ) -> Result<()> {
-        self.insert_curve_interval_in(&mut ReadOnly { k, g: geometry }, input)
+        self.insert_curve_interval_in(&mut ReadOnly { k, g: &geometry }, input)
     }
 
     /// [`CurveClassification::insert_curve_interval`] moving the vertex of a vertex
@@ -627,7 +627,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn fix_end_point_class(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         point: Point3,
     ) -> Result<bool> {
@@ -675,7 +675,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn merge_interval(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         vertices_only: bool,
     ) -> Result<MergeIntervalOutput<O>> {
@@ -693,13 +693,13 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn merge_interval_with(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         vertices_only: bool,
         other: Option<&CurveClassification<O>>,
     ) -> Result<MergeIntervalOutput<O>> {
         self.merge_interval_in(
-            &mut ReadOnly { k, g: geometry },
+            &mut ReadOnly { k, g: &geometry },
             index,
             vertices_only,
             other,
@@ -2207,7 +2207,7 @@ fn is_bspline_curve(curve: &Curve) -> bool {
 }
 
 fn entity_of<'g, O: ClassObject>(
-    g: &'g impl ClassGeometry<O>,
+    g: &'g dyn ClassGeometry<O>,
     o: O,
     upstream: &'static str,
 ) -> Result<(&'g Brep, EntityRef)> {
@@ -2215,13 +2215,13 @@ fn entity_of<'g, O: ClassObject>(
         .ok_or_else(|| SolidError::invalid_input(OP, upstream))
 }
 
-fn handle_in<O: ClassObject>(g: &impl ClassGeometry<O>, b: &Brep, e: EntityRef) -> Result<O> {
+fn handle_in<O: ClassObject>(g: &dyn ClassGeometry<O>, b: &Brep, e: EntityRef) -> Result<O> {
     g.topology_handle_in(b, e)
         .ok_or_else(|| SolidError::invalid_input(OP, "topology entity has no handle"))
 }
 
 /// `SmVertex::GetPoint`.
-fn vertex_point<O: ClassObject>(g: &impl ClassGeometry<O>, v: O) -> Result<Point3> {
+fn vertex_point<O: ClassObject>(g: &dyn ClassGeometry<O>, v: O) -> Result<Point3> {
     match entity_of(g, v, "unresolved vertex (SmVertex::GetPoint)")? {
         (b, EntityRef::Vertex(v)) => topo_vertex::point(b, v),
         _ => Err(wrong_target("handle does not name a vertex")),
@@ -2229,7 +2229,7 @@ fn vertex_point<O: ClassObject>(g: &impl ClassGeometry<O>, v: O) -> Result<Point
 }
 
 /// `SmTol::GetZoneTol3d(pVertex->GetBrep())` (a null B-rep is dereferenced upstream).
-fn vertex_brep_tolerance<O: ClassObject>(g: &impl ClassGeometry<O>, v: O) -> Result<f64> {
+fn vertex_brep_tolerance<O: ClassObject>(g: &dyn ClassGeometry<O>, v: O) -> Result<f64> {
     match entity_of(g, v, "unresolved vertex (SmVertex::GetBrep)")? {
         (b, EntityRef::Vertex(v)) => Ok(topo_vertex::brep(b, v)?
             .ok_or_else(|| {
@@ -2245,7 +2245,7 @@ fn vertex_brep_tolerance<O: ClassObject>(g: &impl ClassGeometry<O>, v: O) -> Res
 }
 
 /// `SmTol::GetZoneTol3d(pFace->GetBrep())` (a null B-rep is dereferenced upstream).
-fn face_brep_tolerance<O: ClassObject>(g: &impl ClassGeometry<O>, f: O) -> Result<f64> {
+fn face_brep_tolerance<O: ClassObject>(g: &dyn ClassGeometry<O>, f: O) -> Result<f64> {
     match entity_of(g, f, "unresolved face (SmFace::GetBrep)")? {
         (b, EntityRef::Face(f)) => Ok(crate::topology::face::p4::brep(b, f)?
             .ok_or_else(|| {
@@ -2261,7 +2261,7 @@ fn face_brep_tolerance<O: ClassObject>(g: &impl ClassGeometry<O>, f: O) -> Resul
 }
 
 /// `pFace->GetSurface()` (dereferenced upstream).
-fn face_surface<O: ClassObject>(g: &impl ClassGeometry<O>, f: O) -> Result<&Surface> {
+fn face_surface<O: ClassObject>(g: &dyn ClassGeometry<O>, f: O) -> Result<&Surface> {
     match entity_of(g, f, "unresolved face (SmFace::GetSurface)")? {
         (b, EntityRef::Face(f)) => crate::topology::face::p2::surface(b, f)?
             .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::FaceWithoutSurface)),
@@ -2270,7 +2270,7 @@ fn face_surface<O: ClassObject>(g: &impl ClassGeometry<O>, f: O) -> Result<&Surf
 }
 
 /// `pVertex->GetFaces(rFaces)`.
-fn vertex_faces<O: ClassObject>(g: &impl ClassGeometry<O>, v: O) -> Result<Vec<O>> {
+fn vertex_faces<O: ClassObject>(g: &dyn ClassGeometry<O>, v: O) -> Result<Vec<O>> {
     match entity_of(g, v, "unresolved vertex (SmVertex::GetFaces)")? {
         (b, EntityRef::Vertex(v)) => topo_vertex::faces(b, v)?
             .into_iter()
@@ -2299,7 +2299,7 @@ fn face_point_classified(r: Result<()>) -> Result<bool> {
 }
 
 /// `pEdge->GetVertex()` (dereferenced upstream).
-fn edge_vertex<O: ClassObject>(g: &impl ClassGeometry<O>, e: O) -> Result<O> {
+fn edge_vertex<O: ClassObject>(g: &dyn ClassGeometry<O>, e: O) -> Result<O> {
     match entity_of(g, e, "unresolved edge (SmEdge::GetVertex)")? {
         (b, EntityRef::Edge(e)) => {
             let v = topo_edge::vertex(b, e)?.ok_or_else(|| missing_defect(OP, EDGE_NO_VERTEX))?;
@@ -2311,7 +2311,7 @@ fn edge_vertex<O: ClassObject>(g: &impl ClassGeometry<O>, e: O) -> Result<O> {
 
 /// `pEdge->GetVertex()` and `pEdge->GetOtherVertex(that)` (both dereferenced
 /// upstream).
-fn edge_vertices<O: ClassObject>(g: &impl ClassGeometry<O>, e: O) -> Result<(O, O)> {
+fn edge_vertices<O: ClassObject>(g: &dyn ClassGeometry<O>, e: O) -> Result<(O, O)> {
     match entity_of(g, e, "unresolved edge (SmEdge::GetVertex)")? {
         (b, EntityRef::Edge(e)) => {
             let v1 = topo_edge::vertex(b, e)?.ok_or_else(|| missing_defect(OP, EDGE_NO_VERTEX))?;
@@ -2328,7 +2328,7 @@ fn edge_vertices<O: ClassObject>(g: &impl ClassGeometry<O>, e: O) -> Result<(O, 
 
 fn interval_degenerate<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
     ivl: &CurveInterval<O>,
 ) -> Result<bool> {

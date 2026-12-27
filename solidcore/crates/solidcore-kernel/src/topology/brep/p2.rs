@@ -3420,7 +3420,7 @@ fn merge_curves_body<O: ClassObject + Copy>(
             let _modified = curve_on_classify_mut(
                 k,
                 f,
-                objects,
+                &mut crate::intersect::point_class::DynCurveOnClassifyBrep(objects),
                 true,
                 &mut cc,
                 options.use_projection,

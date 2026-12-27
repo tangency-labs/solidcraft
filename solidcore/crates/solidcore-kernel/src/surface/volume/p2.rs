@@ -146,14 +146,9 @@ pub struct InvPoints {
 }
 
 /// The solution handle of the inverse point maps, whose solutions never leave them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NoHandle;
+type NoHandle = crate::geom::solution_array::OperandObject;
 
-impl SolutionObject for NoHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Volume
-    }
-}
+const NO_HANDLE: NoHandle = crate::geom::solution_array::OperandObject::none(ObjectKind::Volume);
 
 /// A simple transform volume (the orient maps are simple `SmTransform`s).
 const fn simple(t: &Transform) -> Volume {
@@ -1266,7 +1261,7 @@ impl Volume {
         if let Some(g) = param_guess {
             solutions.set_size(1);
             if let Some(sol) = solutions.get_mut(0) {
-                match self.local_point_solve_simple(proj_point, g, sol, param_domain, NoHandle) {
+                match self.local_point_solve_simple(proj_point, g, sol, param_domain, NO_HANDLE) {
                     Ok(f) => success = f,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => {
@@ -1279,8 +1274,12 @@ impl Volume {
 
         // When LocalPointSolve() can't be used or fails, try GlobalPointSolve
         if !success {
-            success =
-                self.global_point_solve_simple(proj_point, &mut solutions, param_domain, NoHandle)?;
+            success = self.global_point_solve_simple(
+                proj_point,
+                &mut solutions,
+                param_domain,
+                NO_HANDLE,
+            )?;
             if !status_ok {
                 success = false;
             }

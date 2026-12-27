@@ -140,7 +140,6 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::{self, ObjectRef};
 use crate::geom::polar_box::PolarBox;
 use crate::geom::pseudo_box::PseudoBox;
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::{are_same, is_zero};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
@@ -1713,18 +1712,7 @@ pub struct CornerCurves {
 }
 
 /// The two curves of a chamfer intersection, named by their solutions.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CornerHandle(u8, Extent1d);
-
-impl SolutionObject for CornerHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.1)
-    }
-}
+type CornerHandle = crate::geom::solution_array::OperandObject;
 
 /// The parameters (this curve's, the other's) of the first intersection of `a`
 /// with `b` (`GlobalCurveIntersect`, status ignored).
@@ -1732,8 +1720,14 @@ fn first_intersection(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<(f64
     let ra = a.natural_interval();
     let rb = b.natural_interval();
     let opts = CurveIntersectOptions {
-        handles: [Some(CornerHandle(0, ra)), Some(CornerHandle(1, rb))],
-        analytic_handles: [Some(CornerHandle(2, ra)), Some(CornerHandle(3, rb))],
+        handles: [
+            Some(CornerHandle::Curve(0, ra)),
+            Some(CornerHandle::Curve(1, rb)),
+        ],
+        analytic_handles: [
+            Some(CornerHandle::Curve(2, ra)),
+            Some(CornerHandle::Curve(3, rb)),
+        ],
         ..CurveIntersectOptions::default()
     };
     let sols = ignored(a.global_curve_intersect(k, &ra, b, &rb, tol, &opts))?;
@@ -1927,18 +1921,7 @@ pub fn create_corner(
 }
 
 /// The curve handle of [`curve_classify`]'s point solves.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct OrigHandle(Extent1d);
-
-impl SolutionObject for OrigHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+type OrigHandle = crate::geom::solution_array::OperandObject;
 
 /// `sm_CurveClassify`: whether to keep the trimmed offset curve `trimmed_offset`.
 /// With its `originator` (the offset map attribute's original curve), a curve whose
@@ -2026,7 +2009,7 @@ pub(crate) fn curve_classify_cached(
             let oi = orig.natural_interval();
             let opts = GlobalPointSolveOptions {
                 target_distance: Some(min_dist),
-                handle: Some(OrigHandle(oi)),
+                handle: Some(OrigHandle::Curve(0, oi)),
                 ..GlobalPointSolveOptions::default()
             };
             let sols = orig.global_point_solve_cached(

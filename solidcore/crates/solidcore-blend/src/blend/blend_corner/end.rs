@@ -5296,7 +5296,7 @@ fn cap_end_whose_rail_misses_side_edge(
     side_eu: EdgeuseId,
 ) -> Result<MissedEnd> {
     use crate::blend::fillet_corner::topology::end_smooth::{cap_plane_through, end_cap_surface};
-    use crate::blend::fillet_geom::p1::{CliffHandle, CornerLookup};
+    use crate::blend::fillet_geom::p1::{cliff_curve_handle, cliff_surface_handle, CornerLookup};
     use crate::blend::fillet_geom::p4::{rail_crossing_nearest, set_vertex_point};
     use crate::curve::curve::p8::CurveIntersectOptions;
     use crate::intersect::api_intersectors::intersect_curve_surface;
@@ -5472,7 +5472,7 @@ fn cap_end_whose_rail_misses_side_edge(
     let cap_domain = cap.natural_uv_domain_with_nurb(k)?;
     let on_cap = cap.global_curve_intersect(
         k,
-        [CliffHandle::Curve(&side_curve), CliffHandle::Surface(&cap)],
+        [cliff_curve_handle(&side_curve), cliff_surface_handle(&cap)],
         &cap_domain,
         &side_curve,
         &side_ivl,

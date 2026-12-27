@@ -89,9 +89,7 @@ use crate::geom::global_solver::{
 };
 use crate::geom::local_solve_nd::{BoundaryHandler, LocalSolveNd, TerminationReason};
 use crate::geom::pseudo_box::{Projection, PseudoBox};
-use crate::geom::solution_array::{
-    ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType, SortKey,
-};
+use crate::geom::solution_array::{Solution, SolutionArray, SolutionObject, SolutionType, SortKey};
 use crate::geom::tol::are_same;
 use crate::geom::tree::{NodeData, NodeId, Tree};
 use crate::geom::vector2d::{Point2, Vec2};
@@ -1176,7 +1174,7 @@ impl<'t, O: SolutionObject + 't> CsGlobalSolver<'t, '_, O> {
         };
 
         // (SER: checked)
-        let solutions: SolutionArray<O> = sc_local_solve(
+        let solutions: SolutionArray<super::p4::NoObject> = sc_local_solve(
             k,
             &nodes,
             &uv_domain,
@@ -1192,8 +1190,8 @@ impl<'t, O: SolutionObject + 't> CsGlobalSolver<'t, '_, O> {
             cache.process_boundary_curves,
         )?;
 
-        for solution in solutions.as_slice() {
-            let mut solution = *solution;
+        for raw in solutions.as_slice() {
+            let mut solution: Solution<O> = raw.map_objects(|_| None);
             solution.num_variables = 3;
             solution.num_objects = 2;
             solution.objects[0] = curve_handle;
@@ -1313,129 +1311,31 @@ impl<'t, O: SolutionObject + 't> SsGlobalSolver<'t, '_, O> {
         objects: [Option<O>; 2],
         process_boundary_curves: bool,
     ) -> Result<()> {
-        let k = self.kernel;
-        let op = self.base.operation;
-        let tol = self.base.tolerance_3d;
-        let c0 = ct(ContinuityType::C0);
-        let [u_conts, v_conts, u_conts2, v_conts2] = conts;
-        let [dom1, dom2] = domains;
-        // To prevent from solving same low level solutions twice
-        let tmp_conts = [ContinuityType::C1C2; 2];
-        let vectors = self.base.opt_vectors.clone();
-        let [view1, view2] = views;
-        let [box1, box2] = boxes;
-
-        'pass: for j in 0..2_usize {
-            // Only do this discontinuity checking if performing min/max
-            if op != SolverOperation::Minimize && op != SolverOperation::Maximize {
-                continue;
+        let sols = ss_boundary_solves_inner(
+            self.kernel,
+            self.base.operation,
+            self.base.tolerance_3d,
+            &self.base.opt_vectors,
+            [views[0].eval, views[1].eval],
+            [views[0].patch_surface, views[1].patch_surface],
+            boxes,
+            domains,
+            conts,
+            process_boundary_curves,
+        )?;
+        for (params, value) in sols {
+            let mut r = Solution::new();
+            r.num_variables = 4;
+            set_nodes(&mut r, branch);
+            r.num_objects = 2;
+            r.objects[0] = objects[0];
+            r.objects[1] = objects[1];
+            r.start.solution_value = value;
+            for (i, v) in params.into_iter().enumerate() {
+                *r.start.param_mut(i)? = v;
             }
-            if !process_boundary_curves {
-                continue;
-            }
-            let from_left = j == 0;
-            for side in [Side4::U1, Side4::V1, Side4::U2, Side4::V2] {
-                let side_conts = match side {
-                    Side4::U1 => u_conts,
-                    Side4::V1 => v_conts,
-                    Side4::U2 => u_conts2,
-                    Side4::V2 => v_conts2,
-                };
-                // (the pass's end of the side: j is 0 or 1)
-                let [c_left, c_right] = side_conts;
-                let c = if from_left { c_left } else { c_right };
-                if ct(c) > c0 {
-                    continue;
-                }
-                // Only solve for internal curves once
-                if j == 1 && c != ContinuityType::Discontinuous {
-                    continue 'pass;
-                }
-                // the iso curve's surface and domain, and the patch it is solved against
-                let (own_view, own_dom, other_view, other_dom, other_box) = match side {
-                    Side4::U1 | Side4::V1 => (view1, dom1, view2, dom2, box2),
-                    Side4::U2 | Side4::V2 => (view2, dom2, view1, dom1, box1),
-                };
-                let (dir, value, ic_ivl) = match side {
-                    Side4::U1 | Side4::U2 => (
-                        SurfParamType::U,
-                        if from_left {
-                            own_dom.min().x
-                        } else {
-                            own_dom.max().x
-                        },
-                        Extent1d::from_min_max(own_dom.min().y, own_dom.max().y),
-                    ),
-                    Side4::V1 | Side4::V2 => (
-                        SurfParamType::V,
-                        if from_left {
-                            own_dom.min().y
-                        } else {
-                            own_dom.max().y
-                        },
-                        Extent1d::from_min_max(own_dom.min().x, own_dom.max().x),
-                    ),
-                };
-                // SmIsoCurve(*pSrfEval, dir, value, bFlag) over the evaluated surface
-                let ic = boundary_iso_curve(k, own_view.eval, dir, value, from_left)?;
-                // (IsDegenerate's default tolerance SM_EFF_ZERO; the iso curve's kind)
-                if ic.is_degenerate(k, EFF_ZERO, None)? {
-                    continue;
-                }
-                // the patch continuities and the curve's (the other direction's)
-                let (pu, pv, t_conts) = match side {
-                    Side4::U1 => (u_conts2, v_conts2, v_conts),
-                    Side4::V1 => (u_conts2, v_conts2, u_conts),
-                    Side4::U2 => (tmp_conts, tmp_conts, v_conts2),
-                    Side4::V2 => (tmp_conts, tmp_conts, u_conts2),
-                };
-                let nodes = ScLocalSolveNodes {
-                    eval_surface: other_view.eval,
-                    patch_surface: other_view.patch_surface,
-                    surface_box: other_box,
-                    curve_box: None,
-                };
-                // (SER: checked)
-                let sols: SolutionArray<O> = sc_local_solve(
-                    self.kernel,
-                    &nodes,
-                    &other_dom,
-                    pu,
-                    pv,
-                    &ic,
-                    &ic_ivl,
-                    t_conts,
-                    tol,
-                    &vectors,
-                    op,
-                    false,
-                    process_boundary_curves,
-                )?;
-                for sol in sols.as_slice() {
-                    let mut r = *sol;
-                    r.num_variables = 4;
-                    set_nodes(&mut r, branch);
-                    r.num_objects = 2;
-                    r.objects[0] = objects[0];
-                    r.objects[1] = objects[1];
-                    // the solution [t, u, v] of the iso curve and the other patch
-                    let s0 = r.start.param(0)?;
-                    let s1 = r.start.param(1)?;
-                    let s2 = r.start.param(2)?;
-                    let new = match side {
-                        Side4::U1 => [value, s0, s1, s2],
-                        // (upstream leaves m_vStart[0], the curve parameter: u1)
-                        Side4::V1 => [s0, value, s1, s2],
-                        Side4::U2 => [s1, s2, value, s0],
-                        Side4::V2 => [s1, s2, s0, value],
-                    };
-                    for (i, v) in new.into_iter().enumerate() {
-                        *r.start.param_mut(i)? = v;
-                    }
-                    r.solution_type = SolutionType::SingleValue;
-                    self.add_sorted_solution(&r, SortKey::ByValueWithParameter, true)?;
-                }
-            }
+            r.solution_type = SolutionType::SingleValue;
+            self.add_sorted_solution(&r, SortKey::ByValueWithParameter, true)?;
         }
         Ok(())
     }
@@ -1625,56 +1525,22 @@ impl<'t, O: SolutionObject + 't> SsGlobalSolver<'t, '_, O> {
 
         let polar1 = cache1.polar_box_unstored(k, id1)?;
         let polar2 = cache2.polar_box_unstored(k, id2)?;
-        if op == SolverOperation::Signed3dDirectedMinimize {
-            // Do a tight bounding box test in projected space to see if they are
-            // disjoint
-            let vector = first_vector(OP_SS, &self.base.opt_vectors)?;
-            if project_disjoint(&patch1.pseudo_box, &patch2.pseudo_box, tol, vector) {
-                return Ok(false); // No answer
-            }
-            // Check to see if gauss maps are disjoint.
-            if polar1.are_disjoint(&polar2) {
-                return Ok(false); // No answer
-            }
-        } else {
-            // Minimize, normalize, maximize (SER: checked)
-            let (cone_vec, cone_angle) = node1.bbox.cone_bound_to(&node2.bbox)?;
-            if polar1.is_disjoint_with_cone(cone_vec, cone_angle) {
-                return Ok(false);
-            }
-            if polar2.is_disjoint_with_cone(cone_vec, cone_angle) {
-                return Ok(false);
-            }
-            if polar1.are_disjoint(&polar2) {
-                return Ok(false); // No answer
-            }
-        }
-
-        // one guess: the patch middles
-        let uv_guess1 = dom1.evaluate(0.5, 0.5);
-        let uv_guess2 = dom2.evaluate(0.5, 0.5);
-        // (SER: checked; pSrfEval1->LocalSurfaceSolve: virtual, never overridden)
-        let mut found = local_surface_solve(
+        let found = ss_interior_solve(
             k,
-            view1.eval,
-            &dom1,
-            view2.eval,
-            &dom2,
             op,
+            tol,
             &self.base.opt_vectors,
-            uv_guess1,
-            uv_guess2,
+            view1.eval,
+            view2.eval,
+            &dom1,
+            &dom2,
+            &patch1.pseudo_box,
+            &patch2.pseudo_box,
+            &node1.bbox,
+            &node2.bbox,
+            &polar1,
+            &polar2,
         )?;
-        // Have to check for normalized answers here
-        if let Some((x, _)) = found {
-            if op != SolverOperation::Signed3dDirectedMinimize {
-                let (uv, uv2) = split(&x);
-                // (SER: checked)
-                if !pass_ss_convergence_test(k, view1.eval, uv, view2.eval, uv2)? {
-                    found = None;
-                }
-            }
-        }
         if let Some((x, value)) = found {
             let mut solution = Solution::new();
             // (the solution LocalSurfaceSolve writes: single valued, four variables)
@@ -1719,6 +1585,180 @@ impl<'t, O: SolutionObject + 't> SsGlobalSolver<'t, '_, O> {
     }
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn ss_boundary_solves_inner(
+    k: &Kernel,
+    op: SolverOperation,
+    tol: f64,
+    vectors: &[Vec3],
+    evals: [&Surface; 2],
+    patch_surfaces: [&Surface; 2],
+    boxes: [Extent3d; 2],
+    domains: [Extent2d; 2],
+    conts: [[ContinuityType; 2]; 4],
+    process_boundary_curves: bool,
+) -> Result<Vec<([f64; 4], f64)>> {
+    let mut out = Vec::new();
+    let c0 = ct(ContinuityType::C0);
+    let [u_conts, v_conts, u_conts2, v_conts2] = conts;
+    let [dom1, dom2] = domains;
+    let tmp_conts = [ContinuityType::C1C2; 2];
+    let [eval1, eval2] = evals;
+    let [patch1, patch2] = patch_surfaces;
+    let [box1, box2] = boxes;
+
+    'pass: for j in 0..2_usize {
+        if op != SolverOperation::Minimize && op != SolverOperation::Maximize {
+            continue;
+        }
+        if !process_boundary_curves {
+            continue;
+        }
+        let from_left = j == 0;
+        for side in [Side4::U1, Side4::V1, Side4::U2, Side4::V2] {
+            let side_conts = match side {
+                Side4::U1 => u_conts,
+                Side4::V1 => v_conts,
+                Side4::U2 => u_conts2,
+                Side4::V2 => v_conts2,
+            };
+            let [c_left, c_right] = side_conts;
+            let c = if from_left { c_left } else { c_right };
+            if ct(c) > c0 {
+                continue;
+            }
+            if j == 1 && c != ContinuityType::Discontinuous {
+                continue 'pass;
+            }
+            let (own_eval, own_dom, other_eval, other_patch, other_dom, other_box) = match side {
+                Side4::U1 | Side4::V1 => (eval1, dom1, eval2, patch2, dom2, box2),
+                Side4::U2 | Side4::V2 => (eval2, dom2, eval1, patch1, dom1, box1),
+            };
+            let (dir, value, ic_ivl) = match side {
+                Side4::U1 | Side4::U2 => (
+                    SurfParamType::U,
+                    if from_left {
+                        own_dom.min().x
+                    } else {
+                        own_dom.max().x
+                    },
+                    Extent1d::from_min_max(own_dom.min().y, own_dom.max().y),
+                ),
+                Side4::V1 | Side4::V2 => (
+                    SurfParamType::V,
+                    if from_left {
+                        own_dom.min().y
+                    } else {
+                        own_dom.max().y
+                    },
+                    Extent1d::from_min_max(own_dom.min().x, own_dom.max().x),
+                ),
+            };
+            let ic = boundary_iso_curve(k, own_eval, dir, value, from_left)?;
+            if ic.is_degenerate(k, EFF_ZERO, None)? {
+                continue;
+            }
+            let (pu, pv, t_conts) = match side {
+                Side4::U1 => (u_conts2, v_conts2, v_conts),
+                Side4::V1 => (u_conts2, v_conts2, u_conts),
+                Side4::U2 => (tmp_conts, tmp_conts, v_conts2),
+                Side4::V2 => (tmp_conts, tmp_conts, u_conts2),
+            };
+            let nodes = ScLocalSolveNodes {
+                eval_surface: other_eval,
+                patch_surface: other_patch,
+                surface_box: other_box,
+                curve_box: None,
+            };
+            let sols: SolutionArray<super::p4::NoObject> = sc_local_solve(
+                k,
+                &nodes,
+                &other_dom,
+                pu,
+                pv,
+                &ic,
+                &ic_ivl,
+                t_conts,
+                tol,
+                vectors,
+                op,
+                false,
+                process_boundary_curves,
+            )?;
+            for sol in sols.as_slice() {
+                let s0 = sol.start.param(0)?;
+                let s1 = sol.start.param(1)?;
+                let s2 = sol.start.param(2)?;
+                let new = match side {
+                    Side4::U1 => [value, s0, s1, s2],
+                    Side4::V1 => [s0, value, s1, s2],
+                    Side4::U2 => [s1, s2, value, s0],
+                    Side4::V2 => [s1, s2, s0, value],
+                };
+                out.push((new, sol.start.solution_value));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn ss_interior_solve(
+    k: &Kernel,
+    op: SolverOperation,
+    tol: f64,
+    opt_vectors: &[Vec3],
+    eval1: &Surface,
+    eval2: &Surface,
+    dom1: &Extent2d,
+    dom2: &Extent2d,
+    pbox1: &PseudoBox,
+    pbox2: &PseudoBox,
+    bbox1: &Extent3d,
+    bbox2: &Extent3d,
+    polar1: &crate::geom::polar_box::PolarBox,
+    polar2: &crate::geom::polar_box::PolarBox,
+) -> Result<Option<([f64; 4], f64)>> {
+    if op == SolverOperation::Signed3dDirectedMinimize {
+        let vector = first_vector(OP_SS, opt_vectors)?;
+        if project_disjoint(pbox1, pbox2, tol, vector) || polar1.are_disjoint(polar2) {
+            return Ok(None);
+        }
+    } else {
+        let (cone_vec, cone_angle) = bbox1.cone_bound_to(bbox2)?;
+        if polar1.is_disjoint_with_cone(cone_vec, cone_angle)
+            || polar2.is_disjoint_with_cone(cone_vec, cone_angle)
+            || polar1.are_disjoint(polar2)
+        {
+            return Ok(None);
+        }
+    }
+    let uv_guess1 = dom1.evaluate(0.5, 0.5);
+    let uv_guess2 = dom2.evaluate(0.5, 0.5);
+    let mut found = local_surface_solve(
+        k,
+        eval1,
+        dom1,
+        eval2,
+        dom2,
+        op,
+        opt_vectors,
+        uv_guess1,
+        uv_guess2,
+    )?;
+    if let Some((x, _)) = found {
+        if op != SolverOperation::Signed3dDirectedMinimize {
+            let (uv, uv2) = split(&x);
+            if !pass_ss_convergence_test(k, eval1, uv, eval2, uv2)? {
+                found = None;
+            }
+        }
+    }
+    Ok(found)
+}
+
 // ---- IntersectSurfaceBoundaries --------------------------------------------------------------
 
 /// The boundary curves of the other surface lying on this one, found by
@@ -1734,17 +1774,10 @@ pub struct BoundaryIntersections {
 }
 
 /// The handles of the boundary curves in their curve/curve intersection.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct BoundaryCurveHandle(u8, Extent1d);
+type BoundaryCurveHandle = crate::geom::solution_array::OperandObject;
 
-impl SolutionObject for BoundaryCurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.1)
-    }
+const fn boundary_curve_handle(id: u8, ivl: Extent1d) -> BoundaryCurveHandle {
+    crate::geom::solution_array::OperandObject::Curve(id, ivl)
 }
 
 /// `CreateIsoBoundaries` in `U` and `V`: the boundary curves `[u min, v min, u max,
@@ -1826,12 +1859,12 @@ impl Surface {
                 let opts = CurveIntersectOptions {
                     skip_global_coincidence_check: true,
                     handles: [
-                        Some(BoundaryCurveHandle(0, domain0)),
-                        Some(BoundaryCurveHandle(1, domain1)),
+                        Some(boundary_curve_handle(0, domain0)),
+                        Some(boundary_curve_handle(1, domain1)),
                     ],
                     analytic_handles: [
-                        Some(BoundaryCurveHandle(2, domain0)),
-                        Some(BoundaryCurveHandle(3, domain1)),
+                        Some(boundary_curve_handle(2, domain0)),
+                        Some(boundary_curve_handle(3, domain1)),
                     ],
                 };
                 // (SE: status ignored; a failed intersection adds no parameters)
@@ -2135,7 +2168,7 @@ impl Surface {
 
                 // the solutions of sm_IntersectAndSplit name crUVCurveToLift (the
                 // curve tree's owner), whose natural interval IdenticalSolutions reads
-                let lift_handle = BoundaryCurveHandle(0, uv_curve.natural_interval());
+                let lift_handle = boundary_curve_handle(0, uv_curve.natural_interval());
 
                 // for every U knot (SER: checked)
                 let (knots, _) = self.knots_with_nurb(k, SurfParamType::U, None)?;

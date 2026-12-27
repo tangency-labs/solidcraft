@@ -73,7 +73,6 @@ use crate::intersect::curve_class::p4::ClassificationInit;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec2};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
-use crate::query::face::p2 as qf2;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use crate::surface::trim_srf_cache::POINT_CLASS_UNKNOWN;
@@ -89,6 +88,7 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
     ///
     /// # Errors
     /// Invalid branches or object lists, missing local solver, and local-solve errors.
+    #[inline(never)]
     pub fn local_solve_branch(&mut self, k: &Kernel, branch: &Branch) -> Result<bool> {
         let tree1 = self.base.tree(0)?;
         let tree2 = self.base.tree(1)?;
@@ -173,6 +173,7 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
     /// [`TopologySolver::shape_curve_solve`], the boolean's edge/B-rep solves) as a
     /// segment. `None` for any other solve, or when a value is not at hand: the boxes
     /// alone cull those.
+    #[inline(never)]
     fn query_segment(&self, k: &Kernel) -> Option<QuerySegment> {
         #[cfg(test)]
         if tests::SEGMENT_CULL_OFF.with(std::cell::Cell::get) {
@@ -541,7 +542,7 @@ fn classified_curve_intervals<O: Copy>(
     let mut classification = CurveClassification::with_curve(kernel, &init)?;
     let lent = objects.with_face_entity_mut(face, &mut |b, f| {
         let mut classify_objects = IntersectObjectsMut::of_curves(b, core::slice::from_ref(curve));
-        qf2::curve_on_classify_mut(
+        crate::intersect::point_class::curve_on_classify_mut_intersect(
             kernel,
             f,
             &mut classify_objects,
@@ -573,7 +574,8 @@ fn classified_curve_intervals<O: Copy>(
             uv1: &[],
             uv2: &[],
         };
-        qf2::curve_on_classify(
+        let mut cache = crate::intersect::point_class::SnapshotClassifyCache::default();
+        crate::intersect::point_class::curve_on_classify_cached_intersect(
             kernel,
             b,
             f,
@@ -583,6 +585,7 @@ fn classified_curve_intervals<O: Copy>(
             false,
             false,
             true,
+            &mut cache,
         )?;
     }
     Ok(classification

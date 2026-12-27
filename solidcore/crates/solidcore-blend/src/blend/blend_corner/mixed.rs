@@ -65,7 +65,6 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -647,31 +646,14 @@ fn bspline_surface(s: &Surface) -> Option<&BSplineSurface> {
 
 /// The objects the Mixed corner's solves name (upstream's `SmObject*`): the curve and
 /// the surface of one solve, with their natural intervals and domains.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum MxObject {
-    Curve(u8, Extent1d),
-    Surface(Extent2d),
+type MxObject = crate::geom::solution_array::OperandObject;
+
+const fn mx_curve(id: u8, ivl: Extent1d) -> MxObject {
+    crate::geom::solution_array::OperandObject::Curve(id, ivl)
 }
 
-impl SolutionObject for MxObject {
-    fn kind(&self) -> ObjectKind {
-        match self {
-            Self::Curve(..) => ObjectKind::Curve,
-            Self::Surface(_) => ObjectKind::Surface,
-        }
-    }
-    fn natural_interval(&self) -> Option<Extent1d> {
-        match self {
-            Self::Curve(_, ivl) => Some(*ivl),
-            Self::Surface(_) => None,
-        }
-    }
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        match self {
-            Self::Curve(..) => None,
-            Self::Surface(d) => Some(*d),
-        }
-    }
+const fn mx_surface(d: Extent2d) -> MxObject {
+    crate::geom::solution_array::OperandObject::Surface(0, d)
 }
 
 /// `sm_MixedLeaving`: the unit tangent of an edge leaving a vertex.
@@ -727,8 +709,8 @@ fn param_of(k: &Kernel, curve: &Curve, pnt: Point3, tol: f64, op: &'static str) 
         tol,
         SolutionRequested::Single,
         &crate::curve::curve::p1::GlobalPointSolveOptions {
-            handle: Some(MxObject::Curve(0, ivl)),
-            analytic_handle: Some(MxObject::Curve(1, ivl)),
+            handle: Some(mx_curve(0, ivl)),
+            analytic_handle: Some(mx_curve(1, ivl)),
             ..Default::default()
         },
     )?;
@@ -752,7 +734,7 @@ fn curve_surface(
     let ivl = curve.natural_interval();
     let sols = surface.global_curve_intersect::<MxObject>(
         k,
-        [MxObject::Curve(0, ivl), MxObject::Surface(dom)],
+        [mx_curve(0, ivl), mx_surface(dom)],
         &dom,
         curve,
         &ivl,
@@ -1000,14 +982,8 @@ pub fn calc_mixed_vert_geom(
             tol,
             &crate::curve::curve::p8::CurveIntersectOptions {
                 skip_global_coincidence_check: false,
-                handles: [
-                    Some(MxObject::Curve(0, ivl0)),
-                    Some(MxObject::Curve(1, ivl1)),
-                ],
-                analytic_handles: [
-                    Some(MxObject::Curve(2, ivl0)),
-                    Some(MxObject::Curve(3, ivl1)),
-                ],
+                handles: [Some(mx_curve(0, ivl0)), Some(mx_curve(1, ivl1))],
+                analytic_handles: [Some(mx_curve(2, ivl0)), Some(mx_curve(3, ivl1))],
             },
         )?;
         let mut best = BIG_DOUBLE;
@@ -1077,7 +1053,7 @@ fn normal_at(
     };
     let sols = surface.global_point_solve_face_tested::<MxObject>(
         k,
-        Some(MxObject::Surface(dom)),
+        Some(mx_surface(dom)),
         &dom,
         SolverOperation::Minimize,
         pnt,

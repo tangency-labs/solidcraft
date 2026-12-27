@@ -60,7 +60,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::{line_point_distance, StartPlanePoint};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
+use crate::geom::solution_array::{Solution, SolutionObject, SolutionType};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
@@ -110,14 +110,7 @@ pub(crate) fn not_within_tolerance(operation: &'static str) -> SolidError {
 }
 
 /// The solution object of solves whose solutions name no object.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct NoHandle;
-
-impl SolutionObject for NoHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-}
+type NoHandle = crate::geom::solution_array::OperandObject;
 
 /// The outputs of [`SurfOfRevolution::step_inversion_with_outputs`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -132,18 +125,7 @@ pub(crate) struct StepInversionOutputs {
 
 /// A curve named by the solutions of a curve intersection: its natural interval (the
 /// solvers' duplicate tests read it through the object, as upstream does).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle(Extent1d);
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+type CurveHandle = crate::geom::solution_array::OperandObject;
 
 /// Not upstream (solidcraft#28696): the stretch of an offset generator `curve` over
 /// `domain` to keep where it meets the axis more than once (`crossings`, its
@@ -998,7 +980,10 @@ impl SurfOfRevolution {
         let axis_line = Curve::from(Line::create_line_segment(3, axis_start, axis_end, None)?);
         let axis_ivl = axis_line.natural_interval();
         let opts = CurveIntersectOptions {
-            handles: [Some(CurveHandle(domain)), Some(CurveHandle(axis_ivl))],
+            handles: [
+                Some(CurveHandle::Curve(0, domain)),
+                Some(CurveHandle::Curve(1, axis_ivl)),
+            ],
             ..CurveIntersectOptions::default()
         };
         let solutions = ignored(off_curve.global_curve_intersect::<CurveHandle>(

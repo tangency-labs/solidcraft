@@ -102,9 +102,7 @@ use crate::geom::geom_utility::p2::{line_coplanar_ellipse_intersect, CoplanarEll
 use crate::geom::global_solver::{GlobalSolve, GlobalSolver, SolverOperation};
 use crate::geom::matrix::Matrix;
 use crate::geom::pseudo_box::PseudoBox;
-use crate::geom::solution_array::{
-    ObjectKind, SolutionArray, SolutionObject, SolutionType, SortKey,
-};
+use crate::geom::solution_array::{SolutionArray, SolutionObject, SolutionType, SortKey};
 use crate::geom::tol::{are_same, is_zero, is_zero_to_tol, within_contact_tol, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
@@ -201,17 +199,10 @@ pub fn stop_on_warning(
 /// `1..=4` the boundary lines, `10 +` those for their analytic replacements) and the
 /// curve's natural interval (what upstream reads through the curve pointer). Distinct
 /// curves have distinct handles, as upstream's pointers.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle(u8, Extent1d);
+type CurveHandle = crate::geom::solution_array::OperandObject;
 
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.1)
-    }
+fn curve_handle(id: u8, ivl: Extent1d) -> CurveHandle {
+    crate::geom::solution_array::OperandObject::Curve(id, ivl)
 }
 
 /// Whether a plane has a face (`SmSurface::GetFace`), and that face's tolerance as its
@@ -1230,12 +1221,12 @@ impl Plane {
                 &CurveIntersectOptions {
                     skip_global_coincidence_check: false,
                     handles: [
-                        Some(CurveHandle(0, ivl)),
-                        Some(CurveHandle(line_id, line.natural_interval())),
+                        Some(curve_handle(0, ivl)),
+                        Some(curve_handle(line_id, line.natural_interval())),
                     ],
                     analytic_handles: [
-                        Some(CurveHandle(10, ivl)),
-                        Some(CurveHandle(10 + line_id, line.natural_interval())),
+                        Some(curve_handle(10, ivl)),
+                        Some(curve_handle(10 + line_id, line.natural_interval())),
                     ],
                 },
             );
