@@ -215,6 +215,8 @@ pub struct Orbit {
     pub grabbed: bool,
     /// The button was let go of a held navigator.
     pub released: bool,
+    /// The navigator is held, from the frame it is pressed to the frame it is let go.
+    pub held: bool,
     /// The drag is turning the view.
     pub orbiting: bool,
     pub step: Option<OrbitStep>,
@@ -224,7 +226,7 @@ pub struct Orbit {
 /// view and free to act) where `starts_at` says the navigator is; once the drag is decided each
 /// frame's motion is an [`OrbitStep`]. The custom body uses it.
 pub fn orbit(ui: &egui::Ui, drag: &mut Drag, may_start: bool, starts_at: impl Fn(Pos2) -> bool) -> Orbit {
-    let mut out = Orbit::default();
+    let mut out = Orbit { held: drag.at.is_some(), ..Default::default() };
     let (pressed, down, decided, origin, pos, shift) = ui.input(|i| {
         let p = &i.pointer;
         (p.primary_pressed(), p.primary_down(), p.is_decidedly_dragging(), p.press_origin(), p.interact_pos(), i.modifiers.shift)
@@ -233,6 +235,7 @@ pub fn orbit(ui: &egui::Ui, drag: &mut Drag, may_start: bool, starts_at: impl Fn
         drag.at = origin.filter(|p| starts_at(*p));
         drag.warp = None;
         out.grabbed = drag.at.is_some();
+        out.held |= out.grabbed;
     }
     if !down && drag.at.take().is_some() {
         drag.warp = None;

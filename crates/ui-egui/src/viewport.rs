@@ -71,6 +71,9 @@ mod plan_first_tests;
 #[path = "body_gizmo.rs"]
 mod body_gizmo;
 
+#[path = "navigator.rs"]
+mod navigator;
+
 #[path = "navigator_controls.rs"]
 mod navigator_controls;
 
@@ -18073,22 +18076,10 @@ fn axis_hit(tips: &[crate::view_compass::Tip], p: Pos2) -> Option<usize> {
 /// Dragging anywhere on the view navigator orbits about the selected origin or the camera target
 /// (or the model's visible center on the custom Navigator, #26176). A stationary press
 /// on a tip chooses its view. Floating windows own their input over the gizmo.
-fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cube: bool) -> bool {
-    if !compass_enabled(app) {
-        app.viewport.axis_drag = None;
-        app.viewport.axis_warp = None;
-        return false;
-    }
-    let pos = ui.input(|i| i.pointer.interact_pos());
-    let may_start = ui.is_enabled() && ui.rect_contains_pointer(rect) && !pos.is_some_and(|p| crate::shell::covered(app, p));
+fn axis_view_orbit(app: &mut SolveApp, ui: &egui::Ui, nav: &navigator::Navigator) -> crate::view_compass::Orbit {
+    let custom_cube = nav.is_body();
     let mut drag = crate::view_compass::Drag { at: app.viewport.axis_drag, warp: app.viewport.axis_warp };
-    let orbit = crate::view_compass::orbit(ui, &mut drag, may_start, |p| {
-        let shown = crate::view_gizmo::shown(app);
-        match shown.style {
-            crate::prefs::NavigatorStyle::Custom if shown.shape.is_some() => body_gizmo::drag_origin(app, rect, p),
-            crate::prefs::NavigatorStyle::Axes | crate::prefs::NavigatorStyle::Custom => axis_rect(app, rect).contains(p),
-        }
-    });
+    let orbit = navigator::drag(app, ui, nav, &mut drag);
     (app.viewport.axis_drag, app.viewport.axis_warp) = (drag.at, drag.warp);
     if orbit.grabbed || orbit.released {
         app.viewport.orbit_free = None;
@@ -18102,18 +18093,18 @@ fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cub
     if let Some(crate::view_compass::OrbitStep { dx, dy, snap }) = orbit.step {
         app.cancel_view_animation();
         if custom_cube {
-            crate::navigation::orbit_custom_gizmo(app, rect, dx, dy, snap);
+            crate::navigation::orbit_custom_gizmo(app, nav.within, dx, dy, snap);
         } else {
             // After the animation stops, which would otherwise put a lost target back on a later frame.
             if std::mem::take(&mut app.viewport.axis_orbit_begins) {
-                crate::navigation::axis_orbit_begins(app, rect);
+                crate::navigation::axis_orbit_begins(app, nav.within);
             }
             // The widget has no model point under the cursor, but an explicit origin pivot still applies.
             let around_origin = app.preferences.navigation.orbit_around == crate::prefs::OrbitAround::Origin;
-            orbit_drag(app, rect, dx, dy, None, snap, around_origin);
+            orbit_drag(app, nav.within, dx, dy, None, snap, around_origin);
         }
     }
-    orbit.orbiting
+    orbit
 }
 
 /// The whole navigator's box takes the right-click for the navigator's menu, before the view
@@ -18144,59 +18135,55 @@ pub(crate) fn view_gizmo_at(app: &SolveApp, p: Pos2) -> bool {
     })
 }
 
+/// The model space's navigator: it shows and turns the model's camera.
 pub(crate) fn axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_view: bool) {
     if !compass_enabled(app) {
         return;
     }
     gizmo_menu(app, ui, rect);
-    let shown = crate::view_gizmo::shown(app);
-    match shown.style {
-        crate::prefs::NavigatorStyle::Custom if shown.shape.is_some() => body_gizmo::show(app, ui, rect, shown, focused_view),
-        crate::prefs::NavigatorStyle::Axes | crate::prefs::NavigatorStyle::Custom => signed_axis_view(app, ui, rect, focused_view),
-    }
-}
-
-fn signed_axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_view: bool) {
-    let axis = axis_rect(app, rect);
-    if !axis.is_positive() || !axis.is_finite() {
+    let place = axis_rect(app, rect);
+    if !place.is_positive() || !place.is_finite() {
         app.viewport.axis_drag = None;
         crate::scenario::publish_count("axis_view_highlights", 0.0);
         return;
     }
-    crate::scenario::publish_rect("axis_view:outer", axis);
-    let orbiting = axis_view_orbit(app, ui, rect, false);
-    let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
-    let compass = crate::view_compass::Compass {
-        clip: rect,
+    let mut nav = navigator::Navigator {
+        shown: crate::view_gizmo::shown(app),
+        within: rect,
+        place,
         centre: axis_center(app, rect),
-        scale: compass_scale(axis),
-        axes: view_axes(&app.cam),
-        hover: (!dragging)
-            .then(|| ui.input(|i| i.pointer.hover_pos()))
-            .flatten()
-            .filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p)),
-        orbiting,
-        snap_hint: !app.preferences.navigation.free_orbit,
-        home_label: solidcraft_ui_text::tr_label("Home view").to_owned(),
-        turn_around_label: (focused_view && app.preferences.navigation.navigator_turn_around)
-            .then(|| tr!(app, "ui.navigator_turn_around").to_owned()),
+        camera: app.cam,
+        turn_around: focused_view && app.preferences.navigation.navigator_turn_around,
     };
-    // The compass returns a view action; its drag came from `axis_view_orbit` above.
-    match crate::view_compass::show(ui, &compass) {
-        Some(crate::view_compass::ViewAction::Snap { direction, .. }) => {
-            // The tip the view already looks from turns it round. The view itself comes from
-            // `view.navigate`, as for the custom navigator's faces, so both pick a view one way (#21480).
-            let d = Vec3::from(direction);
-            let from = app.cam_anim.map_or(app.cam, |a| a.end());
-            let dir = if from.back().dot(d) > 0.9999 { -d } else { d };
-            navigator_controls::navigate(app, None, Some(from.to_frame(dir)), None, None);
-        }
-        Some(crate::view_compass::ViewAction::Home) => app.animate_view("home"),
-        Some(crate::view_compass::ViewAction::TurnAround) => {
-            let camera = app.cam_anim.as_ref().map_or(app.cam, |animation| animation.end());
-            let _ = app.run("view.navigate", json!({"camera":camera,"action":"turn_around","fit":app.preferences.navigation.navigator_fit}));
-        }
+    let orbit = axis_view_orbit(app, ui, &nav);
+    nav.camera = app.cam;
+    match navigator::show(app, ui, &nav, &orbit) {
         None => {}
+        // Home is not a turn from the camera as it is: it goes to the design's own Home view when
+        // the design keeps one (#19972), else to the iso view framing the model. The navigation bar
+        // and the keyboard go through `view.home` for that too; a `view.navigate` turn only knows
+        // the iso view, so it would ignore a Home view the person had set (#25913).
+        Some(navigator::Chosen::Home) => app.animate_view("home"),
+        Some(navigator::Chosen::Menu(at)) => {
+            if app.dialog.is_none() {
+                crate::context_menu::open_for(app, at, crate::context_menu::Target::ViewGizmo);
+            }
+        }
+        Some(chosen) => {
+            // Same as arrow-key steps (#8912): turn from where a glide in flight is going, so rapid
+            // clicks add full turns instead of restarting from a mid-animation camera.
+            let from = app.cam_anim.map_or(app.cam, |a| a.end());
+            let Some(mut params) = navigator::request(&from, chosen) else { return };
+            // Preferences › Navigation: a view chosen on the navigator also frames the whole model (#10091).
+            if app.preferences.navigation.navigator_fit {
+                params["fit"] = json!(true);
+            } else if nav.is_body()
+                && let Some(p) = navigator_controls::custom_pivot(app)
+            {
+                params["pivot"] = json!([p.x, p.y, p.z]);
+            }
+            let _ = app.run("view.navigate", params);
+        }
     }
 }
 
@@ -29342,6 +29329,92 @@ mod tests {
         let iso = Camera { yaw: -PI / 4.0, pitch: 0.6155, roll: 0.0, ..front };
         let (r, u, b) = click(&mut h, iso, "axis_view:z").basis();
         assert!(b.dist(Vec3::Z) < 1e-6 && r.dist(Vec3::X) < 1e-6 && u.dist(Vec3::Y) < 1e-6, "{r:?} {u:?} {b:?}");
+    }
+
+    /// A navigator with a camera of its own shows what that camera sees. A click on it answers with
+    /// a turn of that camera, and the model's view stays as it is (#38701).
+    #[test]
+    fn a_navigator_with_its_own_camera_shows_it_and_leaves_the_models_view_alone() {
+        use navigator::{Chosen, Navigator};
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+        let name = h.app.session.world_state().unwrap().bodies[0].name.clone();
+        h.app.run("view.navigator", json!({"body": name})).unwrap();
+        for body in [false, true] {
+            h.call("ui.prefs", json!({"navigator_style": if body { "custom" } else { "axes" }, "look_at_anim": false}));
+            h.call("ui.view", json!({"view": "iso"}));
+            h.frames(2);
+            let (model, undo) = (h.app.cam, h.app.session.undo.len());
+            let within = h.app.viewport.rect.unwrap();
+            let nav = Navigator {
+                shown: crate::view_gizmo::shown(&h.app),
+                within,
+                place: Rect::from_center_size(within.center(), egui::Vec2::splat(112.0)),
+                centre: within.center(),
+                // From the front, where the model's camera sees three sides.
+                camera: Camera { yaw: 0.0, pitch: 0.0, roll: 0.0, ..model },
+                turn_around: true,
+            };
+            assert_eq!(nav.is_body(), body);
+            let ctx = crate::fonts::test_context();
+            let mut drag = crate::view_compass::Drag::default();
+            let mut run = |app: &SolveApp, events: Vec<egui::Event>| {
+                let mut chosen = None;
+                crate::scenario::clear_handles();
+                let input = egui::RawInput { screen_rect: Some(within), events, focused: true, ..Default::default() };
+                crate::test_support::frame(&ctx, input, |ui| {
+                    let orbit = navigator::drag(app, ui, &nav, &mut drag);
+                    chosen = navigator::show(app, ui, &nav, &orbit);
+                });
+                chosen
+            };
+            run(&h.app, vec![]);
+            // The front is looked from already, so its tip turns the view round; a body's face doesn't.
+            let clicks = if body {
+                assert_eq!(crate::scenario::count_of("body_gizmo:faces"), Some(1.0), "one face shows from the front");
+                let front = (0..6).map(|face| format!("body_gizmo:face:{face}")).find(|face| crate::scenario::handle_at(face).is_some()).unwrap();
+                vec![(front, -Vec3::Y), ("navigator:control:right".to_owned(), Vec3::X), ("navigator:control:turn_around".to_owned(), Vec3::Y)]
+            } else {
+                let tip = |name: &str| format!("axis_view:{name}");
+                vec![(tip("-y"), Vec3::Y), (tip("x"), Vec3::X), (tip("z"), Vec3::Z), (tip("turn_around"), Vec3::Y)]
+            };
+            for (target, back) in clicks {
+                let at = crate::scenario::handle_at(&target).unwrap();
+                run(&h.app, vec![egui::Event::PointerMoved(at)]);
+                let pressed = run(&h.app, crate::test_support::pointer(at, true));
+                let chosen = pressed.or(run(&h.app, crate::test_support::pointer(at, false))).unwrap_or_else(|| panic!("{target} was clicked"));
+                let params = navigator::request(&nav.camera, chosen).unwrap();
+                let turned = h.app.session.execute("view.navigate", &params).unwrap();
+                let turned: Camera = serde_json::from_value(turned["camera"].clone()).unwrap();
+                assert!(turned.back().dist(back) < 1e-6, "{target}: {chosen:?} looks from {:?}", turned.back());
+            }
+            assert!(navigator::request(&nav.camera, Chosen::Home).is_none(), "Home is the caller's");
+            assert_eq!(h.app.cam, model, "the model's view stays");
+            assert_eq!(h.app.session.undo.len(), undo, "nothing to undo");
+        }
+    }
+
+    /// While a drag turns the view, the tips show the view of the same frame, not the one before.
+    #[test]
+    fn a_dragged_navigator_shows_the_view_of_the_same_frame() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"navigator_style": "axes", "look_at_anim": false}));
+        h.call("ui.view", json!({"view": "iso"}));
+        h.frames(2);
+        let c = axis_center(&h.app, h.app.viewport.rect.unwrap());
+        h.frame_with(vec![egui::Event::PointerMoved(c)]);
+        h.frame_with(crate::test_support::pointer(c, true));
+        for step in 1..=8 {
+            let before = h.app.cam;
+            h.frame_with(vec![egui::Event::PointerMoved(c + vec2(12.0, 5.0) * step as f32)]);
+            if step > 2 {
+                assert!(h.app.cam.back().dist(before.back()) > 1e-3, "step {step} turned the view");
+            }
+            for (name, _, at, _) in axis_tips(&h.app.cam, c) {
+                let drawn = crate::scenario::handle_at(&format!("axis_view:{name}")).unwrap();
+                assert!(drawn.distance(at) < 0.05, "step {step}: {name} is drawn at {drawn:?}, and the view shows it at {at:?}");
+            }
+        }
     }
 
     #[test]
