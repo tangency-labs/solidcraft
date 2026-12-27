@@ -538,6 +538,20 @@ impl HeldEdit {
         running
     }
 
+    /// The edits that calls held for `edits` go on waiting for: those not kept yet. One refused since
+    /// [`Self::standing`] was asked, by an edit that runs elsewhere, stays among them, and so drops the
+    /// calls the next time; left out, nothing would tell that it was refused (#39522 review). Pinned by
+    /// `an_edit_refused_as_its_calls_are_settled_still_drops_them`.
+    fn waits(edits: &[Arc<Self>]) -> HeldEdits {
+        let mut waits = Vec::new();
+        Self::walk(edits, |edit| {
+            if edit.kept.get() != Some(&true) {
+                waits.push(Arc::clone(edit));
+            }
+        });
+        waits
+    }
+
     /// Whether calls that wait for `one` and calls that wait for `other` wait for the same.
     fn same(one: &[Arc<Self>], other: &[Arc<Self>]) -> bool {
         let holds = |all: &[Arc<Self>], edit| all.iter().any(|at| Arc::ptr_eq(at, edit));
@@ -1219,12 +1233,26 @@ impl Context {
 
     /// Existing callback delivery, also used for replay of already-recorded events.
     fn deliver_observers(&mut self, event: CallbackEvent) {
-        self.settle_ended();
+        let settles = self.set_ended_aside();
         if let Some(pending) = &mut self.pending_notifications {
             pending.push(event);
-            return;
+        } else if settles {
+            // held as well while the calls before it are told: an observer that a lease replaced can
+            // panic at one of those, and this call is told at the next one then (#39522 review). Pinned
+            // by `a_call_is_not_lost_where_an_observer_replaced_before_it_panics`
+            let since = self.next_queue();
+            self.late_notifications.push(HeldCalls {
+                edits: Vec::new(),
+                since,
+                observers: Arc::downgrade(&self.identities.observers),
+                events: vec![event],
+            });
+        } else {
+            self.send(&event);
         }
-        self.send(&event);
+        if settles {
+            self.settle_late();
+        }
     }
 
     /// Settles the queue held here where the edit it waits for has ended in another context: a lease
@@ -1235,19 +1263,24 @@ impl Context {
     /// So are the calls set aside here for observers that a lease replaced, whatever queue is held
     /// now. Pinned by `an_observer_replaced_in_a_trial_is_told_its_calls_at_the_next_call`.
     fn settle_ended(&mut self) {
+        if self.set_ended_aside() {
+            self.settle_late();
+        }
+    }
+
+    /// The first half of [`Self::settle_ended`], which tells nothing yet: a queue here whose edit is
+    /// over is set aside. Returns whether [`Self::settle_late`] has calls to hand on.
+    fn set_ended_aside(&mut self) -> bool {
         let is_over = |edits: &[Arc<HeldEdit>]| HeldEdit::standing(edits) != Standing::Open;
         if matches!(&self.pending_edit, Some(at) if is_over(&at.edits)) {
             let ended = self.put_aside(Arc::downgrade(&self.identities.observers));
             // (where one was refused, later calls wait for the others alone)
             self.hold_for(HeldEdit::running(&ended));
-        } else if !self
-            .late_notifications
+            return true;
+        }
+        self.late_notifications
             .iter()
             .any(|held| is_over(&held.edits))
-        {
-            return;
-        }
-        self.settle_late();
     }
 
     /// Calls the observers now, whatever edit runs.
@@ -1288,10 +1321,16 @@ impl Context {
         if edits.is_empty() {
             return;
         }
-        let since = self.identities.queues_begun.saturating_add(1);
-        self.identities.queues_begun = since;
+        let since = self.next_queue();
         self.pending_edit = Some(WaitsFor { edits, since });
         self.pending_notifications = Some(Vec::new());
+    }
+
+    /// The [`HeldCalls::since`] of a queue that begins now.
+    fn next_queue(&mut self) -> u64 {
+        let since = self.identities.queues_begun.saturating_add(1);
+        self.identities.queues_begun = since;
+        since
     }
 
     /// Sets the calls held here aside for `observers`, which they were made for, and holds back none
@@ -1381,18 +1420,18 @@ impl Context {
         // those that wait for what the calls held here wait for, and were made before them
         let mut before: Vec<CallbackEvent> = Vec::new();
         let ours = self.pending_edit.as_ref();
-        let ours = ours.map(|at| HeldEdit::running(&at.edits));
+        let ours = ours.map(|at| HeldEdit::waits(&at.edits));
         for mut held in std::mem::take(&mut self.late_notifications) {
             match HeldEdit::standing(&held.edits) {
                 Standing::Refused => {}
                 Standing::Open => {
-                    let running = HeldEdit::running(&held.edits);
+                    let waits = HeldEdit::waits(&held.edits);
                     if held.observers.ptr_eq(&here)
-                        && matches!(&ours, Some(ours) if HeldEdit::same(ours, &running))
+                        && matches!(&ours, Some(ours) if HeldEdit::same(ours, &waits))
                     {
                         before.append(&mut held.events);
                     } else {
-                        held.edits = running;
+                        held.edits = waits;
                         self.late_notifications.push(held);
                     }
                 }
@@ -3179,6 +3218,61 @@ mod tests {
         relay_event(&mut to.context, 3);
         assert!(first.lock().unwrap().is_empty());
         assert_eq!(*second.lock().unwrap(), [ObjectKey(2), ObjectKey(3)]);
+    }
+
+    /// (solidcraft#39522 review) Settling asks first how the edits stand and then which of them to go
+    /// on waiting for, and an edit in another thread can be refused between the two. It stays among
+    /// those waited for, so the next time its calls are dropped, not taken for kept ones.
+    #[test]
+    fn an_edit_refused_as_its_calls_are_settled_still_drops_them() {
+        let [kept, refused, open] = [Some(true), Some(false), None].map(|kept| {
+            let edit = Arc::new(HeldEdit::default());
+            if let Some(kept) = kept {
+                edit.kept.set(kept).unwrap();
+            }
+            edit
+        });
+        let around = |edit: &Arc<HeldEdit>| {
+            let inner = HeldEdit {
+                kept: OnceLock::from(true),
+                around: vec![Arc::clone(edit)],
+            };
+            vec![Arc::new(inner)]
+        };
+        let after = |edits: &[Arc<HeldEdit>]| HeldEdit::standing(&HeldEdit::waits(edits));
+        for edits in [vec![refused.clone(), open.clone()], around(&refused)] {
+            assert!(after(&edits) == Standing::Refused, "{edits:?}");
+        }
+        assert!(after(&around(&open)) == Standing::Open);
+        assert!(HeldEdit::waits(&around(&kept)).is_empty());
+    }
+
+    /// (solidcraft#39522 review) A stand-in's next call first tells the call of an observer that a
+    /// lease replaced, and that one panics. The new call is not lost with it: the observer here now is
+    /// told it before the call after it.
+    #[test]
+    fn a_call_is_not_lost_where_an_observer_replaced_before_it_panics() {
+        let [first, second] = [(); 2].map(|()| Arc::new(Mutex::new(Vec::new())));
+        let [mut from, mut other, mut to] = [(); 3].map(|()| Kernel::default());
+        from.context
+            .set_user_notify_callback(Some(Box::new(PanicsAtOne(RelayLog(first.clone())))));
+        other
+            .context
+            .set_user_notify_callback(Some(Box::new(RelayLog(second.clone()))));
+        let trial = from.context.open_candidate();
+        relay_event(&mut from.context, 1);
+        for lent in [&mut from, &mut other] {
+            let lease = lent.context.take_notify_lease().unwrap();
+            to.context.restore_notify_lease(lease).unwrap();
+        }
+        from.context.close_candidate(trial, true);
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            relay_event(&mut to.context, 2);
+        }));
+        assert!(run.is_err(), "the replaced observer panics");
+        relay_event(&mut to.context, 3);
+        assert_eq!(*second.lock().unwrap(), [ObjectKey(2), ObjectKey(3)]);
+        assert!(first.lock().unwrap().is_empty());
     }
 
     #[test]
