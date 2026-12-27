@@ -33,8 +33,8 @@
 //! through the sheet from face to face (a rounded or chamfered face edge, a drill point, a cut
 //! that stops inside a bend, a bore lying in the sheet that reaches one face or none), a recess or
 //! countersink in a roll or bend, a bore lying in a panel that reaches its edge or ends other than
-//! square to its axis, and, folded, a cut through the sheet's outline at a slant, on a roll or
-//! across a bend (not supported yet).
+//! square to its axis, and, folded, a cut through the sheet's outline at a slant or across a
+//! bend, or on a roll with a wall there that does not run square through it (not supported yet).
 //! A piece a cut parts from a panel that holds none of its joints (a letter's counter, the end
 //! of a flange cut off beside its bend) stays where it was, a loose piece of the sheet: in the
 //! folded body, in the flat and in its DXF. A cut that parts a panel into pieces that each hold
@@ -59,6 +59,7 @@ use crate::sheet_surface::{Piece, holds_clear};
 use crate::sheet_surface_convert::{COUNTERSINK_IN_BEND, reaches_bend};
 use crate::sheet_surface_fold::face_to_face;
 use crate::sheet_surface_shadow::{Carrier, Fibers, Folded, Slab, around, components, reached, same_surface, shadow, walls as made, within};
+use crate::sheet_surface_sides::MovedSides;
 use crate::{DocError, Feature, FeatureKind, ModelState, Result, SurfaceSheet};
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -2041,6 +2042,7 @@ pub(crate) fn absorb(
     weigh: bool,
     drawn: Option<&Drawn>,
     named: Option<&CutSketch>,
+    sides: Option<&MovedSides>,
 ) -> Result<Vec<(usize, Absorbed)>> {
     if f.kind.is_sheet()
         || matches!(
@@ -2080,9 +2082,11 @@ pub(crate) fn absorb(
         }
         // An end face moved across a bend stays on the body, one face as it was picked: built again
         // from the sheet, the end is in pieces, one per panel and bend, and later picks of it are lost.
+        // The sheet takes the move for its flat pattern only (see `SurfaceSheet::side_moved`).
         // A rounded corner of the outline is no bend: the sheet takes a side moved beside it. So it
         // does where the move extended only such a corner, beside a bend that it cut shorter.
-        if moved_a_bends_end(sk, &was.body, &now.body) {
+        let end = moved_a_bends_end(sk, &was.body, &now.body);
+        if end && !crate::sheet_surface_sides::follows_moves(sk) {
             out.push((i, Absorbed::Refused(format!("`{}`: {} moved the end of a bend", sk.body, f.name))));
             continue;
         }
@@ -2095,7 +2099,8 @@ pub(crate) fn absorb(
             })
             .transpose()?;
         match cut(sk, &was.body, &now.body, weigh, drawn, mapped.as_ref()) {
-            Ok((cut, built)) => {
+            Ok((mut cut, built)) => {
+                cut.side_moved |= end;
                 let drilled_tip = matches!(
                     &f.kind,
                     FeatureKind::Hole { hole: crate::HoleKind::Drilled { .. } | crate::HoleKind::Counterbore { tip_angle: Some(_), .. }, .. }
@@ -2108,6 +2113,16 @@ pub(crate) fn absorb(
                 }
             }
             Err(e) => {
+                // A side of the sheet moved in its plane, which no cut shows (it grew, or a bend
+                // went with it), is moved in the sheet's own outlines.
+                if let Some(moved) = sides.map(|s| s.on_sheet(sk, &was.body, &now.body)).transpose()?.flatten() {
+                    out.push((i, Absorbed::Read(Box::new(moved))));
+                    continue;
+                }
+                if end {
+                    out.push((i, Absorbed::Refused(format!("`{}`: {} moved the end of a bend", sk.body, f.name))));
+                    continue;
+                }
                 let why = e.starts_with(NOT_SQUARE).then(|| outline_edge(&sk.body, f)).flatten();
                 out.push((i, Absorbed::Refused(why.unwrap_or_else(|| format!("`{}`: what {} cut {e}", sk.body, f.name)))));
             }
@@ -2306,7 +2321,7 @@ pub(crate) fn engraved(sk: &SurfaceSheet, built: &Body, body: &Body) -> Result<(
 }
 
 /// How near two points of `b` are one: as near as the body's exact edges close its faces' loops.
-fn tolerance(b: &Body) -> f64 {
+pub(crate) fn tolerance(b: &Body) -> f64 {
     (b.size() * 1e-7).clamp(1e-7, 1e-3)
 }
 
@@ -2957,7 +2972,7 @@ fn onto_panels(
         if sk.unfolded && !plane {
             continue;
         }
-        let slab = Slab::new(&panel.surface, *frame, t);
+        let slab = Slab::new(&panel.surface, *frame, t).within_outline(&panel.region);
         // Where the panel's metal is looked for: an overlap at a corner runs it on past its outline.
         let sight = if plane { with_overlaps(sk, &dev, p, &panel.region, tol)? } else { panel.region.clone() };
         let here =

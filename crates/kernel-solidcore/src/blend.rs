@@ -193,15 +193,17 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
     let checked = || crate::checks::fillet_g2(edges, radius);
     body.require_brep("G2 fillet")?;
     checked()?;
-    let mut gone = Vec::new();
-    let plain = crate::blend_smlib::fillet_g2_removing(body, edges, radius)
-        .and_then(|(b, dropped)| Ok((joined(body, closed(body, b)?)?, dropped)))
-        .map(|(b, dropped)| {
-            gone = dropped;
-            b
-        });
-    let b = or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))?;
-    Ok((b, gone))
+    then_at_end_rims(|| {
+        let mut gone = Vec::new();
+        let plain = crate::blend_smlib::fillet_g2_removing(body, edges, radius)
+            .and_then(|(b, dropped)| Ok((joined(body, closed(body, b)?)?, dropped)))
+            .map(|(b, dropped)| {
+                gone = dropped;
+                b
+            });
+        let b = or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))?;
+        Ok((b, gone))
+    })
 }
 
 /// A sheet's rounds, refused where they leave it with more openings than `input` had: rounding a
@@ -376,6 +378,15 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("picks", &edges.len());
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
+    let out = then_at_end_rims(|| fillet_or_in_turn(body, edges, radius, turn));
+    let out = unless_overlapping(body, edges, radius, out);
+    op.end(&out);
+    out
+}
+
+/// [`fillet_removing`] as it is without the end-rim trim ([`then_at_end_rims`]): in one go, the
+/// picks whose round carries a face on in turn, or last the rounds cut off by square walls.
+fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let counted = solidcore_ops::square_wall_refusals();
     let out = match fillet_carrying(body, edges, radius, turn) {
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
@@ -396,7 +407,7 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     // last, the rounds cut off by an open run of walls square to their face, after every other
     // answer above (solidcore#3466); not where nothing above was refused for such walls: the
     // same blend would only be refused again ([`solidcore_ops::square_wall_refusals`])
-    let out = match out {
+    match out {
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
             if solidcore_ops::square_wall_refusals() == counted {
@@ -410,10 +421,24 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
             })
         }),
         out => out,
+    }
+}
+
+/// `build`, and only where all of it is refused, `build` again with its concave rounds trimmed by
+/// the rim beside an edge's end wall ([`solidcore_ops::then_at_end_rims`], #32426). `build` holds
+/// every way the application has past SMLib's refusal, so a round one of them builds stays the
+/// one it was. Refused both times: the first refusal, with its code.
+pub(crate) fn then_at_end_rims<T>(build: impl Fn() -> Result<T>) -> Result<T> {
+    let coded = || {
+        build().map_err(|e| {
+            let code = crate::failure::code_for(&e);
+            Box::new((e, code))
+        })
     };
-    let out = unless_overlapping(body, edges, radius, out);
-    op.end(&out);
-    out
+    solidcore_ops::then_at_end_rims(coded, |_| cancelled()).map_err(|refused| {
+        let (e, code) = *refused;
+        crate::failure::remember(e, code)
+    })
 }
 
 /// Two equal rounds on the edges of a step that use up its riser and meet along one edge
@@ -1428,10 +1453,15 @@ pub fn fillet_g2_corners_removing(body: &Body, edges: &[Vec3], radius: f64, setb
 }
 
 /// [`fillet_g2`] (curvature-continuous sections) whose corners where three or more rounded edges
-/// meet are G2 patches, as [`fillet_g2_corners`] builds them: SMLib's own patch at such a corner
-/// is only tangent to the rounds (its curvature jumps across their seams), which no
-/// curvature-continuous fillet may leave. Without such a corner this is [`fillet_g2`]. Refused
-/// as [`fillet_g2_corners`] is.
+/// meet are G2: each is set back as [`fillet_g2_corners`] sets it back and filled by solidcore's
+/// setback corner, whose fill for these sections meets the rounds, the faces and its own parts to
+/// the second order, its conditions met exactly ([`crate::blend_smlib::fillet_g2_setback`]).
+/// Where solidcore builds no such fill, the hole is filled with the patch [`fillet_g2_corners`]
+/// fits. [`fillet_g2`] alone chooses its own corners, G2 only where it sets one back. Without
+/// such a corner this is [`fillet_g2`]. Refused as [`fillet_g2_corners`] is, except that a
+/// corner of mixed convexity can build: solidcore sets one back for its order-2 fill (a saddle).
+/// solidcore's result is taken only where every seam at its set-back corners is shown G2
+/// (`set_back_corners_are_g2`).
 pub fn fillet_g2_with_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
     fillet_g2_with_g2_corners_removing(body, edges, radius, setbacks).map(|(b, _)| b)
 }
@@ -1507,6 +1537,31 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
         }
     }
     let set_back: Vec<(Vec3, f64)> = corners.iter().copied().zip(distance).collect();
+    // Curvature-continuous sections: solidcore's own setback corner fills each hole G2 to the
+    // rounds, the faces and its own parts, its conditions met exactly (the setback split,
+    // solidcore#2310, tangency-labs/smlib#104), where the patch fitted below meets curvature
+    // only as closely as a least-squares fit comes. Where solidcore builds no such fill, the
+    // fitted patch is tried as before. A cancel is passed on at once, never read as solidcore's
+    // answer. Any other stop is the attempt's own call out of its fuel: each ops call fills a
+    // tank of its own (`solidcore_ops::fuel`, a tank per session call), so the attempt spends
+    // none of the patch's, and the patch is tried as main tries it.
+    if curvature {
+        match setback_attempt(body, edges, radius, &set_back) {
+            Ok(made) => {
+                let g2 = set_back_corners_are_g2(&made, radius, &set_back);
+                // A measurement stopped by a cancel is no verdict on the corner.
+                if crate::watch::cancelled() {
+                    return Err(crate::watch::cancelled_error("fillet"));
+                }
+                if g2 {
+                    return Ok((made, Vec::new()));
+                }
+            }
+            Err(stopped @ KernelError::Stopped(_)) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(stopped),
+            Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("fillet")),
+            Err(_) => {}
+        }
+    }
     let open = crate::blend_smlib::fillet_setback_open(body, edges, radius, &set_back, curvature)?;
     let mut patches = Vec::with_capacity(open.holes.len());
     for hole in &open.holes {
@@ -1524,6 +1579,65 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     }
     let history = corner_history(&sewn, body, &open.sheet, &patches);
     Ok((closed(body, sewn.with_checked_history(history, &crate::record::counts(&[body])))?, Vec::new()))
+}
+
+/// solidcore's setback corner for curvature sections ([`g2_corners`]), closed.
+fn setback_attempt(body: &Body, edges: &[Vec3], radius: f64, set_back: &[(Vec3, f64)]) -> Result<Body> {
+    let attempt = || crate::blend_smlib::fillet_g2_setback(body, edges, radius, set_back).and_then(|b| closed(body, b));
+    #[cfg(test)]
+    if let Some(fuel) = SETBACK_ATTEMPT_FUEL.with(std::cell::Cell::get) {
+        return solidcore_ops::fuel::within(fuel, attempt);
+    }
+    attempt()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the fuel [`setback_attempt`] alone runs with on this thread, so a test can run
+    /// it out of fuel while the patch after it runs with the fuel it has outside.
+    pub(crate) static SETBACK_ATTEMPT_FUEL: std::cell::Cell<Option<solidcore_ops::fuel::Fuel>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether every seam at the set-back corners of `made` is curvature-continuous: each edge both
+/// of whose ends lie within reach of a corner (its setback cube's half-diagonal, `d·√3`, from
+/// the vertex it replaced), sampled, jumps in curvature by at most the G2 corner's own tolerance
+/// ([`crate::corner_g2::CURVATURE_SHARE`] / r) at every station. solidcore's setback fill meets its
+/// neighbours to the second order exactly (jumps of about 1e-13); a corner solidcore builds some
+/// other way where it was asked to set one back (it takes a setback at an N x N corner whose
+/// blends it does not set back, curvature sections beside a curved face) is only tangent there,
+/// jumping by about 1 / r, and is not taken. A corner with no such edge, or a seam not sampled
+/// at every station, is not shown G2 and is not taken either.
+fn set_back_corners_are_g2(made: &Body, radius: f64, set_back: &[(Vec3, f64)]) -> bool {
+    let Ok(rec) = crate::native::brep_record(made) else { return false };
+    let point = |v: u32| rec.vertices.get(v as usize).map(|x| v3(x.point));
+    let tol = crate::corner_g2::CURVATURE_SHARE / radius;
+    for &(corner, distance) in set_back {
+        let reach = distance * 3f64.sqrt() + 1e-6 * made.size().max(1.0);
+        let near: Vec<usize> = (0..rec.edges.len())
+            .filter(|&e| {
+                // A seam between two faces (a periodic face's own seam is no seam to measure).
+                rec.edges.get(e).is_some_and(|edge| {
+                    matches!(edge.uses.as_slice(), [a, b] if a.face != b.face)
+                        && edge.vertices.iter().all(|&v| point(v).is_some_and(|p| p.dist(corner) <= reach))
+                })
+            })
+            .collect();
+        if near.is_empty() {
+            return false;
+        }
+        const SAMPLES: usize = 17;
+        let Ok(report) = crate::continuity::seam_diagnostics(made, &near, SAMPLES, crate::ContinuityTolerances::default()) else { return false };
+        // Every seam measured whole: none left out or unmeasured, no station dropped.
+        if report.unmeasured > 0
+            || report.skipped > 0
+            || report.seams.len() != near.len()
+            || report.seams.iter().any(|s| s.samples != SAMPLES)
+            || !report.seams.iter().flat_map(|s| &s.stations).all(|st| st.curvature_jump_per_mm.is_finite() && st.curvature_jump_per_mm <= tol)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// The history of the sewn G2-cornered fillet over `[body]`: the sewing's history (over the
@@ -3584,6 +3698,114 @@ pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelErr
     crate::failure::and_said(e, &why)
 }
 
+/// [`noting_continuation`], then [`noting_loose_edge`]: what may be behind a blend's failure `e`
+/// on exactly `edges` of `body`, `sizes` its radii or distances, asked only once it has failed.
+pub(crate) fn noting_causes(e: KernelError, body: &Body, edges: &[usize], hidden: &[bool], sizes: &[f64]) -> KernelError {
+    noting_loose_edge(noting_continuation(e, body, edges, hidden), body, edges, sizes)
+}
+
+/// How many times the body's tolerance an imported edge's own has to be before a failed blend of
+/// any size is put down to it ([`noting_loose_edge`]). Measured on a cylinder wider than its rims
+/// and a block with a bowed edge, in files accurate to 1e-7 to 1e-4 mm: chamfers began to fail at
+/// a gap of 60 to 90 times that, fillets later, and the STEP reader gives an edge two to three
+/// times its gap as its tolerance.
+const LOOSE_IMPORTED_EDGE: f64 = 130.0;
+
+/// The part of a blend's size an imported edge's tolerance has to pass to be behind its failure
+/// though it is under [`LOOSE_IMPORTED_EDGE`]. Measured on the same parts with sizes of 0.05 to
+/// 2 mm in coarser files: blends began to fail at a gap of 2.5 % of the size, two to three times
+/// that as the edge's tolerance.
+const LOOSE_FOR_SIZE: f64 = 0.04;
+
+/// How many times the body's tolerance an edge's has to be to count as off its faces at all: at
+/// less, the gap is about what the file says it is accurate to. For an edge the picked one meets
+/// at a corner this is enough: the blend ends on it, and on the measured block rounds of 8 mm
+/// began to fail beside an edge bowed 3 times the file's accuracy, rounds of 1 mm at 20 times.
+const OFF_ITS_FACES: f64 = 5.0;
+
+/// A blend's failure `e` on `edges` of `body` (the record's) with `sizes` (its radii or
+/// distances), naming the loosest imported edge among them where it is loose enough to stop a
+/// blend ([`LOOSE_IMPORTED_EDGE`], [`LOOSE_FOR_SIZE`]), or else among those they meet at a corner
+/// ([`OFF_ITS_FACES`]; #39712), a face's own seam aside: the import takes such an edge and most
+/// operations work on it, but a blend trims both faces back to it and can find them apart. A
+/// closer edge is not named: the blend failed for something else. Only a failure of the operation
+/// gets the note: a refusal (too large, not blendable) names its own reason. An edge counts as
+/// imported where every face beside it is ([`crate::FaceSource::Imported`]); a step that keeps no
+/// sources, as a blend does, leaves none to name.
+pub(crate) fn noting_loose_edge(e: KernelError, body: &Body, edges: &[usize], sizes: &[f64]) -> KernelError {
+    if !matches!(e, KernelError::Failed(_) | KernelError::Wrapper { .. }) || e.to_string().contains(LOOSE_EDGE) {
+        return e;
+    }
+    match loose_imported_edge(body, edges, sizes) {
+        Some((at, tolerance)) => crate::failure::and_said(e, &format!(" ({})", loose_edge_note(at, tolerance, body.tolerance()))),
+        None => e,
+    }
+}
+
+/// The edge [`noting_loose_edge`] names: a point on it and its tolerance (mm).
+fn loose_imported_edge(body: &Body, edges: &[usize], sizes: &[f64]) -> Option<(Vec3, f64)> {
+    let sources = body.face_sources()?;
+    let rec = crate::native::shared_brep_record(body).ok()?;
+    let over = loose_over(rec.tolerance, sizes);
+    let corners: BTreeSet<u32> = edges.iter().filter_map(|&e| rec.edges.get(e)).flat_map(|e| e.vertices).collect();
+    let (edge, tolerance) = loosest_imported_edge(&rec, sources, over, |i, _| edges.contains(&i)).or_else(|| {
+        let seam = |e: &solidcore_record::brep::Edge| e.uses.windows(2).all(|u| matches!(u, [a, b] if a.face == b.face));
+        let beside = |i: usize, e: &solidcore_record::brep::Edge| !edges.contains(&i) && !seam(e) && e.vertices.iter().any(|v| corners.contains(v));
+        loosest_imported_edge(&rec, sources, OFF_ITS_FACES * rec.tolerance, beside)
+    })?;
+    Some((edge_point(body, edge)?, tolerance))
+}
+
+/// The tolerance (mm) a picked edge has to pass to be behind the failure of its blend with `sizes`
+/// on a body of tolerance `body`.
+fn loose_over(body: f64, sizes: &[f64]) -> f64 {
+    let smallest = sizes.iter().copied().filter(|s| *s > 0.0).fold(f64::INFINITY, f64::min);
+    (LOOSE_IMPORTED_EDGE * body).min((LOOSE_FOR_SIZE * smallest).max(OFF_ITS_FACES * body))
+}
+
+/// The loosest edge of `rec` that `wanted` takes, between imported faces only (`sources`, one per
+/// face of `rec`) and with a tolerance of more than `over` mm, with that tolerance.
+pub(crate) fn loosest_imported_edge(
+    rec: &Brep,
+    sources: &[Option<crate::FaceSource>],
+    over: f64,
+    wanted: impl Fn(usize, &solidcore_record::brep::Edge) -> bool,
+) -> Option<(usize, f64)> {
+    let imported = |face: u32| matches!(sources.get(face as usize), Some(Some(crate::FaceSource::Imported { .. })));
+    rec.edges
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| e.tolerance > over && !e.uses.is_empty() && e.uses.iter().all(|u| imported(u.face)) && wanted(*i, e))
+        .map(|(i, e)| (i, e.tolerance))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// What a note on a loose edge says of it: also how a failure that already has one is told.
+const LOOSE_EDGE: &str = "meets its faces only to within";
+
+/// A failure's words on the edge through `at`, whose tolerance is `tolerance` mm in a body accurate
+/// to `body` mm, and what to change. The tolerance covers the gap the import found and a margin.
+pub(crate) fn loose_edge_note(at: Vec3, tolerance: f64, body: f64) -> String {
+    format!(
+        "the edge at ({:.3}, {:.3}, {:.3}) {LOOSE_EDGE} {} mm, in a part accurate to {} mm, which may be why: rebuild \
+         the faces at that edge in the program that made the file so that they meet, then export it again",
+        at.x,
+        at.y,
+        at.z,
+        short_mm(tolerance),
+        short_mm(body)
+    )
+}
+
+/// `v` mm to two significant digits, without an exponent.
+fn short_mm(v: f64) -> String {
+    // the exponent of `v` as it is written to two digits: 9.99e-5 is 0.00010
+    let exponent = format!("{v:.1e}").split_once('e').and_then(|(_, e)| e.parse::<i32>().ok()).unwrap_or(0);
+    let digits = usize::try_from(1 - exponent).unwrap_or(0);
+    let shown = format!("{v:.digits$}");
+    if shown.contains('.') { shown.trim_end_matches('0').trim_end_matches('.').to_string() } else { shown }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -3591,6 +3813,21 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::PI;
+
+    /// #39712: how loose an edge has to be before a blend's failure is put down to it. On the parts
+    /// measured in a file accurate to 1e-6 mm every blend built at a gap of 3e-5 mm (an edge
+    /// tolerance of 9e-5 mm at three times the gap), and chamfers failed from 7e-5 mm on (1.4e-4 mm
+    /// at twice). In one accurate to 0.01 mm a 0.5 mm chamfer built at 0.01 mm (0.03 mm) and failed
+    /// at 0.02 mm (0.06 mm).
+    #[test]
+    fn an_edge_is_loose_for_a_blend_by_the_files_accuracy_or_by_the_blends_size() {
+        assert!((9e-5..1.4e-4).contains(&loose_over(1e-6, &[0.5])));
+        assert!((0.03..0.06).contains(&loose_over(0.01, &[0.5])));
+        // The smallest size decides, a law's zero end aside, and no edge is loose within the file's own accuracy.
+        assert_eq!(loose_over(1e-3, &[2.0, 0.0, 1.0]), 0.04);
+        assert_eq!(loose_over(1e-3, &[1e-3]), 5e-3);
+        assert_eq!(loose_over(1e-6, &[]), 130.0 * 1e-6);
+    }
 
     /// solidcore#3466: the round 2.8 of a window's outer top edge in a wall 3 thick (x 0 to 3,
     /// the window z 15 to 45 through it, its sides `|y| = 15 + 0.2 x` to x = 2.6, then narrowing

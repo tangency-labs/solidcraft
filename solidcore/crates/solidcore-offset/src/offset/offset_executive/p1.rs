@@ -130,7 +130,7 @@ use crate::nurbs::knots::Side;
 use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreation, SsiData};
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
-use crate::surface::offset_surface::OffsetSurface;
+use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -420,6 +420,10 @@ pub struct OffsetExecutive {
     /// another neighbour part (`open_lens`): an edge of the open face's neighbours between two
     /// of them runs on across the edge, its offset the whole of its closed curve.
     pub(super) open_lens_vertices: BTreeSet<VertexId>,
+    /// Not upstream (solidcraft#39608): the original's vertices where two concave and two convex
+    /// edges meet by turns and one pair are told to be creases, `true` the convex ones
+    /// (`OffsetGeometryCreation::first_cut_from_far_end`).
+    pub(super) creases_at: BTreeMap<VertexId, bool>,
     /// Not upstream (#24625): each of those edges, with its open face and its two neighbours
     /// (`rebuild_around_open_lenses`).
     pub(super) open_lens_rings: Vec<(EdgeId, FaceId, [FaceId; 2])>,
@@ -650,6 +654,7 @@ impl OffsetExecutive {
             eliminated_lenses: BTreeSet::new(),
             dropped_ends: BTreeSet::new(),
             open_lens_vertices: BTreeSet::new(),
+            creases_at: BTreeMap::new(),
             open_lens_rings: Vec::new(),
             open_lens_steps: Vec::new(),
             kept_pinches: BTreeSet::new(),
@@ -6477,7 +6482,43 @@ pub(super) fn extension_of(
         }
         _ => base,
     };
-    super::reach::carried_on_by_margin(kernel, base, margin, round)
+    let refused = match super::reach::carried_on_by_margin(kernel, base, margin, round) {
+        // (work given up, a cancel or a proof's budget spent, never becomes another surface)
+        Err(e) if !e.is_unported_or_cancelled() => e,
+        made => return made,
+    };
+    // the offset of a blend, as the offset of its net
+    match offset_of_net(kernel, base)? {
+        Some(net) => super::reach::carried_on_by_margin(kernel, &net, margin, round),
+        None => Err(refused),
+    }
+}
+
+/// `s`, an offset surface over a blend (offsets of it in between or not), as the same offset over
+/// the blend's net; `None` for any other surface. A blend is evaluated on its net, so the two are
+/// one surface; without its definition it is extended as any B-spline is.
+///
+/// A blend's definition cannot always be carried on (solidcraft#40953): a radius that varies along
+/// the edge runs down to nothing past the edge's end, a ball leaves the wall it rolls on, and a
+/// blend trimmed across its section has no whole section to carry on.
+///
+/// # Errors
+///
+/// Those of making the offset surface.
+fn offset_of_net(kernel: &Kernel, s: &Surface) -> Result<Option<Surface>> {
+    let mut distance = 0.0;
+    let mut at = s;
+    while let SurfaceKind::OffsetSurface(o) = at.kind() {
+        distance += o.offset_distance();
+        at = o.base_surface();
+    }
+    let SurfaceKind::ProceduralBlend(pb) = at.kind() else {
+        return Ok(None);
+    };
+    let net = Surface::from(pb.net.clone());
+    Ok(Some(Surface::from(OffsetSurface::new(
+        kernel, distance, net, true, SS_UNKNOWN,
+    )?)))
 }
 
 #[cfg(test)]

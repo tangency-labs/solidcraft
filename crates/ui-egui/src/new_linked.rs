@@ -96,8 +96,9 @@ pub(crate) fn after_open(app: &mut SolveApp) {
     if !app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &design)) {
         return;
     }
-    let made =
-        app.run("drawing.create", json!({})).and_then(|made| app.run("drawing.save_file", json!({"path": drawing})).map(|saved| (made, saved)));
+    // In the app's language, as New Drawing's (#19884).
+    let params = crate::prefs::drawing_started_in_app(app, json!({}));
+    let made = app.run("drawing.create", params).and_then(|made| app.run("drawing.save_file", json!({"path": drawing})).map(|saved| (made, saved)));
     match made {
         Ok((made, saved)) => {
             if let Some(id) = made["id"].as_str().and_then(solidcraft_engine::doc::ids::decode) {
@@ -240,5 +241,19 @@ mod tests {
         assert_eq!(h.app.existing_drawing, Some((part.clone(), drawing.to_string_lossy().into_owned())), "asks first");
         h.app.existing_drawing = None;
         assert_eq!(drawing_file_for(&part, true), h.dir.join("bracket 2.scdwg").to_string_lossy());
+    }
+
+    /// New Drawing File writes its drawing in the app's language, as New Drawing does (#19884).
+    #[test]
+    fn new_drawing_file_takes_the_apps_language() {
+        crate::i18n::install();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let part = saved_part(&mut h, "bracket.scprt");
+        h.app.preferences.language = "fr".into();
+        make_drawing_file(&mut h.app, &part);
+        h.frames(2);
+        assert_eq!(h.app.session.drawing("test").unwrap().language, "fr");
+        assert!(h.dir.join("bracket.scdwg").is_file());
     }
 }
