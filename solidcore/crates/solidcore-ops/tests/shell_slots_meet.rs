@@ -88,15 +88,21 @@ fn prism(corners: &[[f64; 2]], z: f64, height: f64) -> Body {
 }
 
 /// The convex outline `corners`, counterclockwise, with every side moved in by `d`.
-#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn moved_in(corners: &[[f64; 2]], d: f64) -> Vec<[f64; 2]> {
+    moved_in_by(corners, |_| d)
+}
+
+/// The convex outline `corners`, counterclockwise, with side `i`, from corner `i` on, moved in
+/// by `by(i)`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn moved_in_by(corners: &[[f64; 2]], by: impl Fn(usize) -> f64) -> Vec<[f64; 2]> {
     let n = corners.len();
     // each side as its unit direction, and its height along the normal to the left of it
     let side = |i: usize| {
         let (a, b) = (corners[i % n], corners[(i + 1) % n]);
         let (x, y) = (b[0] - a[0], b[1] - a[1]);
         let l = (x * x + y * y).sqrt();
-        ([x / l, y / l], (x * a[1] - y * a[0]) / l + d)
+        ([x / l, y / l], (x * a[1] - y * a[0]) / l + by(i % n))
     };
     (0..n)
         .map(|i| {
@@ -332,6 +338,232 @@ fn two_short_walls_beside_each_other_are_hollowed() {
             got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-7 * want),
             "{got:?}, not {want}"
         );
+    }
+}
+
+/// solidcraft#40813: 30 x 24 x 20 blocks with slots that cross, shelled with the bottom and one
+/// side of a slot open. The narrow side beside the open one runs out in the wall it meets, and
+/// its inset turns round only behind the inset of the block's outer side, where there is no
+/// hollow: these were refused as "it closes to nothing between the faces beside it as they move".
+/// What is left is the block less its hollow, the outline moved in by the wall less each slot
+/// moved out by it, but for the open side. In the last two rows the turned piece reaches into the
+/// hollow, and a shell built with it had a wall too thin: those may be refused, never so built.
+#[test]
+fn a_block_open_at_the_side_of_a_slot_keeps_its_walls() {
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    // the wall; the slots' outlines, floors and heights; the slot with the open side, that side,
+    // and the volume by hand
+    let rows = [
+        (
+            2.94,
+            vec![
+                (
+                    [
+                        [33.21676068280214, 4.097786521218753],
+                        [23.98858411683594, 23.887675030617395],
+                        [20.012017317197863, 22.03337147878125],
+                        [29.240193883164057, 2.243482969382603],
+                    ],
+                    6.1,
+                    2.71,
+                ),
+                (
+                    [
+                        [33.90625, -1.643019],
+                        [33.90625, 24.165893],
+                        [27.492726, 24.165893],
+                        [27.492726, -1.643019],
+                    ],
+                    5.67,
+                    3.38,
+                ),
+            ],
+            0,
+            1,
+            Some(7_500.796_1),
+        ),
+        (
+            2.59,
+            vec![
+                (
+                    [[17.3, -2.51], [17.3, 24.89], [7.92, 24.89], [7.92, -2.51]],
+                    10.41,
+                    3.0,
+                ),
+                (
+                    [[34.03, 5.5], [26.69, 21.79], [16.87, 17.37], [24.21, 1.08]],
+                    5.48,
+                    2.16,
+                ),
+            ],
+            1,
+            1,
+            Some(8_630.504_6),
+        ),
+        (
+            1.37,
+            vec![
+                (
+                    [
+                        [29.46, 23.2],
+                        [15.91, 15.08],
+                        [17.84, 11.86],
+                        [31.39, 19.98],
+                    ],
+                    6.29,
+                    1.84,
+                ),
+                (
+                    [[27.14, 5.31], [27.14, 22.23], [22.32, 22.23], [22.32, 5.31]],
+                    10.48,
+                    2.55,
+                ),
+            ],
+            0,
+            0,
+            Some(4_363.933_5),
+        ),
+        (
+            1.88,
+            vec![
+                (
+                    [[44.83, 10.28], [22.04, 10.28], [22.04, 4.85], [44.83, 4.85]],
+                    5.06,
+                    3.07,
+                ),
+                (
+                    [
+                        [38.08, 22.44],
+                        [21.12, 22.44],
+                        [21.12, 17.01],
+                        [38.08, 17.01],
+                    ],
+                    7.5,
+                    2.41,
+                ),
+                (
+                    [[2.47, 26.62], [25.87, 16.33], [28.08, 21.35], [4.67, 31.63]],
+                    10.92,
+                    2.41,
+                ),
+            ],
+            2,
+            1,
+            Some(5_579.233_7),
+        ),
+        (
+            2.6,
+            vec![
+                (
+                    [[15.51, 1.47], [15.51, 19.17], [6.51, 19.17], [6.51, 1.47]],
+                    8.73,
+                    2.62,
+                ),
+                (
+                    [
+                        [16.69, 21.61],
+                        [39.27, 21.61],
+                        [39.27, 25.55],
+                        [16.69, 25.55],
+                    ],
+                    5.77,
+                    3.44,
+                ),
+                (
+                    [[5.77, 11.0], [29.48, 11.0], [29.48, 16.33], [5.77, 16.33]],
+                    5.45,
+                    2.67,
+                ),
+            ],
+            1,
+            0,
+            None,
+        ),
+        (
+            2.94,
+            vec![
+                (
+                    [
+                        [24.77, -2.97],
+                        [24.77, 11.92],
+                        [18.27, 11.92],
+                        [18.27, -2.97],
+                    ],
+                    4.38,
+                    1.85,
+                ),
+                (
+                    [[8.37, 31.49], [8.37, 8.91], [12.82, 8.91], [12.82, 31.49]],
+                    4.59,
+                    3.61,
+                ),
+                (
+                    [
+                        [29.14, 27.77],
+                        [29.14, -1.16],
+                        [32.14, -1.16],
+                        [32.14, 27.77],
+                    ],
+                    10.8,
+                    2.39,
+                ),
+            ],
+            2,
+            0,
+            None,
+        ),
+    ];
+    // as it is, and turned by the angle of a 3-4-5 triangle about two axes and moved far off
+    let far = [
+        [0.6, 0.8, 0.0, 0.0],
+        [-0.48, 0.36, 0.8, 0.0],
+        [0.64, -0.48, 0.6, 0.0],
+        [500.0, -350.0, 200.0, 1.0],
+    ];
+    let outline = [[0.0, 0.0], [30.0, 0.0], [30.0, 24.0], [0.0, 24.0]];
+    for (wall, slots, open, side, by_hand) in rows {
+        let mut body = prism(&outline, 0.0, 20.0);
+        let mut hollow = prism(&moved_in(&outline, wall), 0.0, 20.0 - wall);
+        for (i, (slot, z, h)) in slots.iter().enumerate() {
+            body = less(body, prism(slot, *z, *h));
+            let kept = |s: usize| if (i, s) == (open, side) { 0.0 } else { -wall };
+            let grown = prism(&moved_in_by(slot, kept), z - wall, h + 2.0 * wall);
+            hollow = less(hollow, grown);
+        }
+        let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+        let (slot, z, h) = &slots[open];
+        let (a, b) = (slot[side], slot[(side + 1) % 4]);
+        let order = body.to_record().unwrap().1;
+        // a point of the open side: inside the block, and in no other slot
+        let at = (1..60).find_map(|k| {
+            let s = f64::from(k) / 60.0;
+            let p = [
+                a[0] + s * (b[0] - a[0]),
+                a[1] + s * (b[1] - a[1]),
+                z + 0.5 * h,
+            ];
+            body.face_at(&order, p, 1e-6).unwrap()
+        });
+        let faces = [
+            at.expect("the slot's side"),
+            body.face_at(&order, [0.3, 0.3, 0.0], 1e-3)
+                .unwrap()
+                .expect("the bottom"),
+        ];
+        for moved in [false, true] {
+            let (part, order) = body.copy_with_order(&order).unwrap();
+            if moved {
+                part.transform(&far).unwrap();
+            }
+            let got = shell(&part, &order, &faces, -wall).map(|()| part.volume(1e-10).unwrap());
+            let right = got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-7 * want);
+            if let Some(by_hand) = by_hand {
+                assert!((want - by_hand).abs() < 1e-3, "{want}, not {by_hand}");
+                assert!(right, "{wall}, moved {moved}: {got:?}, not {want}");
+            } else {
+                assert!(right || got.is_err(), "{wall}: {got:?}, not {want}");
+            }
+        }
     }
 }
 
