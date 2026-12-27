@@ -10,7 +10,6 @@
 use cad_values::Vec3;
 use egui::{Key, PointerButton, Response, Ui};
 use serde_json::{Value, json};
-use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
 use crate::context_menu::Item;
@@ -103,7 +102,7 @@ pub(crate) fn input(app: &mut SolveApp, ui: &Ui, proj: &Proj, response: &Respons
     }
     if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()).filter(|p| response.contains_pointer() && proj.rect.contains(*p)) {
         let (origin, direction) = proj.ray(pointer);
-        let by = on_plane(origin, direction, middle).map(|point| point - middle);
+        let by = cad_geom::view_plane::on_facing_plane(origin, direction, middle).map(|point| point - middle);
         if let Some(placing) = app.placing_paste.as_mut()
             && by.is_some()
             && placing.by != by
@@ -121,17 +120,6 @@ pub(crate) fn input(app: &mut SolveApp, ui: &Ui, proj: &Proj, response: &Respons
         crate::edit_clipboard::paste_moved(app, placing.copied, placing.new_copy, placing.into, placing.by.unwrap_or(Vec3::ZERO));
     }
     true
-}
-
-/// Where the ray meets the world plane through `middle` that faces it most. None behind the eye.
-fn on_plane(origin: Vec3, direction: Vec3, middle: Vec3) -> Option<Vec3> {
-    let facing = |axis: &Vec3| direction.dot(*axis).abs();
-    // Of two that face it alike (the isometric views) the first is taken: XY, then ZX.
-    let normal = [Vec3::Y, Vec3::X].into_iter().fold(Vec3::Z, |best, axis| if facing(&axis) > facing(&best) + 1e-6 { axis } else { best });
-    let along = direction.dot(normal);
-    let distance = (middle - origin).dot(normal) / along;
-    let point = origin + direction * distance;
-    (distance >= 0.0 && point.is_finite()).then_some(point)
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 use super::*;
 use crate::scenario::Harness;
 use solidcraft_engine::Sel;
+use solidcraft_engine::geom::prelude::*;
 
 fn run(h: &mut Harness, id: &str, p: Value) -> Value {
     h.app.run(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))

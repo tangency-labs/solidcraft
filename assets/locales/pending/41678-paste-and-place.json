@@ -4,14 +4,39 @@
     "ui.paste_and_place": "Paste and Place",
     "ui.paste_new_and_place": "Paste New and Place"
   },
+  "ar": {
+    "clipboard.place_hint": "انقر حيث تريد وضع النسخة. Esc للإلغاء",
+    "ui.paste_and_place": "لصق ووضع",
+    "ui.paste_new_and_place": "لصق كجديد ووضع"
+  },
   "de": {
     "clipboard.place_hint": "Klicken Sie dorthin, wo die Kopie hin soll. Esc bricht ab",
     "ui.paste_and_place": "Einfügen und platzieren",
     "ui.paste_new_and_place": "Neu einfügen und platzieren"
   },
+  "he": {
+    "clipboard.place_hint": "לחצו במקום שאליו יגיע ההעתק. Esc לביטול",
+    "ui.paste_and_place": "הדבקה ומיקום",
+    "ui.paste_new_and_place": "הדבקה כחדש ומיקום"
+  },
+  "ja": {
+    "clipboard.place_hint": "コピーを置く位置をクリックします。Esc でキャンセル",
+    "ui.paste_and_place": "貼り付けて配置",
+    "ui.paste_new_and_place": "新規として貼り付けて配置"
+  },
   "pl": {
     "clipboard.place_hint": "Kliknij miejsce, w którym ma stanąć kopia. Esc anuluje",
     "ui.paste_and_place": "Wklej i ustaw",
     "ui.paste_new_and_place": "Wklej jako nowy i ustaw"
+  },
+  "vi": {
+    "clipboard.place_hint": "Nhấp vào nơi đặt bản sao. Esc để hủy",
+    "ui.paste_and_place": "Dán và đặt",
+    "ui.paste_new_and_place": "Dán mới và đặt"
+  },
+  "zh": {
+    "clipboard.place_hint": "单击副本的放置位置。按 Esc 取消",
+    "ui.paste_and_place": "粘贴并放置",
+    "ui.paste_new_and_place": "粘贴为新项并放置"
   }
 }
