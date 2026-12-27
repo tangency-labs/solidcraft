@@ -2103,7 +2103,14 @@ impl FilletSolver {
         // `sqrt(r^2 + e^2)` from the arc's centre and the other end still `r`, which differ by
         // more than an arc's two radii may. The arc keeps its ends and its radius: its centre
         // is the point `r` from both, on the side it was, about `e^2 / 2r` away.
-        if moved && section == FilletSurfaceGeneratorType::Circular && !linear_section {
+        // Not upstream (solidcraft#40886): so it is where the solver left the centre a few 1e-11 off:
+        // both ends within its tolerance of the radius, their distances apart by more than an
+        // arc's may be (3 mm off a turned post 8 mm round, 13 mm up: 2.9e-11 over 2.7e-11).
+        let (r0, r1) = (p0.distance(arc_center), p1.distance(arc_center));
+        let uneven = (r0 - r1).abs()
+            > EFF_ZERO * (1.0 + p0.max_dimension() + arc_center.max_dimension())
+            && (r0 - radius).abs().max((r1 - radius).abs()) < center_tol;
+        if (moved || uneven) && section == FilletSurfaceGeneratorType::Circular && !linear_section {
             arc_center = centre_a_radius_from(arc_center, radius, p0, p1)?;
         }
 
