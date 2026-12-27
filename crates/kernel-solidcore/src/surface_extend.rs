@@ -2126,12 +2126,18 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
 /// extension's): only a target the extension reaches before it is too long is accepted, the
 /// target cutting it all along. Even at the longest length, a piece of the far boundary left
 /// by the split means the extension fell short. A side run on free is checked after the cut.
+///
+/// Both ends of a round sheet may never get to that length: they come round to each other first
+/// ([`ends_come_round`]), and the rim between them is a side at any length, as it is for
+/// [`keeps_far_edge`] at the longest (#41326).
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
     let longest = body.size().max(1e-6) * REACH;
     let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_tool(tool), longest);
     // the cut's first refusal (the target misses the extension), said where no length reaches it
     let mut missed = None;
     let mut reached = Vec::new();
+    // whether the sides between two moved ends run round their surface: asked once, when needed
+    let mut round = None;
     let attempt = |length: f64| -> Attempted<_> {
         // built long to be cut back to the target: no distance to say anything about
         let (long, grown, free, _, _) = continued_open(body, at, picked, length, mode)?;
@@ -2144,7 +2150,13 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
             Err(e) => return Err(e.into()),
         };
         let tol = far_tolerance(body.size(), length);
-        if keeps_far_edge(body, &long, Some(&grown), &cut, tol)? {
+        let at_limit = length >= longest || {
+            if round.is_none() {
+                round = Some(ends_come_round(body, picked, longest, mode)?);
+            }
+            round == Some(true)
+        };
+        if keeps_far_edge(body, &long, Some(&grown), &cut, tol, at_limit)? {
             if matches!(tool, SplitTool::Face { .. }) {
                 remember_cut(&cut, &mut reached)?;
             }
@@ -2241,6 +2253,57 @@ fn cut_back(body: &Body, long: &Body, grown: &[usize], tool: &SplitTool) -> Resu
     // The split's lines are the cut back, which the pieces kept do not keep.
     let trimmed = if dropped.is_empty() { split.clone() } else { crate::surfaces::faces_taken_away(&split, &dropped)? };
     Ok(crate::record::after(trimmed, &split, &crate::record::counts(&[long])))
+}
+
+/// Whether every side of `body` that runs from one edge grown to another of the same face runs
+/// round a surface that closes: those two edges alone, grown to the `longest` length of the
+/// search, are refused as past a full turn ([`ExtendRefusal::OverATurn`]). There is no room to
+/// grow such a side to its full reach. False where there is no such side, and where one has room:
+/// a flat face, or a cylinder grown along its axis, whose sides are rulings.
+fn ends_come_round(body: &Body, picked: &[(usize, usize)], longest: f64, mode: ExtendMode) -> Attempted<bool> {
+    // the edges grown, by face: of one face those picked, as [`continued`] grows them
+    let mut grow: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &(e, f) in picked {
+        grow.entry(f).or_default().insert(e);
+    }
+    let r = body.record();
+    if body.face_count() > 1 {
+        grow = grown(body, r, picked)?.faces;
+    }
+    let mut any = false;
+    for (&f, edges) in grow.iter().filter(|(_, edges)| edges.len() > 1) {
+        let pairs = grown_pairs(r, f, edges);
+        if pairs.is_empty() {
+            continue;
+        }
+        let alone = if body.face_count() == 1 { body.clone() } else { crate::surfaces::taken(body, r, &[(f, false)])? };
+        for (a, b) in pairs {
+            let ends = [edge_middle(r, a)?, edge_middle(r, b)?];
+            match continued(&alone, &ends, &[(a, f), (b, f)], longest, mode, false) {
+                Err(Refusal::TooFar { why: ExtendRefusal::OverATurn, .. }) => any = true,
+                Err(r) if r.halts() => return Err(r),
+                _ => return Ok(false),
+            }
+        }
+    }
+    Ok(any)
+}
+
+/// The pairs of `edges` of face `f` that follow each other on a loop of it with a side between
+/// them.
+fn grown_pairs(r: &brep::Brep, f: usize, edges: &BTreeSet<usize>) -> BTreeSet<(usize, usize)> {
+    let mut pairs = BTreeSet::new();
+    for l in r.faces.get(f).map(|face| face.loops.as_slice()).unwrap_or_default() {
+        let brep::Loop::Edges { edges: uses } = l else { continue };
+        let at: Vec<(usize, usize)> = uses.iter().map(|u| u.edge as usize).enumerate().filter(|(_, e)| edges.contains(e)).collect();
+        let next = at.iter().cycle().skip(1);
+        for (&(i, a), &(j, b)) in at.iter().zip(next) {
+            if a != b && (i + 1) % uses.len() != j {
+                pairs.insert((a.min(b), a.max(b)));
+            }
+        }
+    }
+    pairs
 }
 
 /// Growing opposite edges can move both ends of a side. As in the whole-body stop, a
@@ -2577,7 +2640,7 @@ fn past_the_body(
             Err(e) => return Err(e),
         };
     }
-    if keeps_far_edge(body, long, Some(grown), &cut, far_tolerance(body.size(), long.size()))? {
+    if keeps_far_edge(body, long, Some(grown), &cut, far_tolerance(body.size(), long.size()), true)? {
         return Err(runs_past_the_body());
     }
     let tol = on_tolerance(&cut, target);
@@ -3233,7 +3296,7 @@ fn law_up_to_tools(
             };
         }
         let tol = far_tolerance(body.size(), length);
-        if keeps_far_edge(body, &long, None, &cut, tol)? {
+        if keeps_far_edge(body, &long, None, &cut, tol, length >= reach)? {
             if matches!(tools, [SplitTool::Face { .. }]) {
                 remember_cut(&cut, &mut reached)?;
             }
@@ -3462,11 +3525,10 @@ fn check_cut_coverage(long: &Body, cut: &Body, tools: &[SplitTool], points: &[[f
 /// off the original face can be far edges. A law strip (`grown` absent) stands on the
 /// sheet along its near edges and has no sides carried over from the sheet.
 ///
-/// Of the edges between two moved corners, a side continuing an original edge
-/// ([`continues_side`]) may remain at any length: the rim of a round sheet both ends of
-/// which grew runs from one far edge to the other, and no length up to the turn it leaves
-/// open cuts it away (#41326).
-fn keeps_far_edge(body: &Body, long: &Body, grown: Option<&[usize]>, cut: &Body, tol: f64) -> Result<bool> {
+/// Keep the existing search for opposite edges: while there is room, grow past
+/// any retained boundary between two moved corners. At full reach only a side
+/// continuing an original edge is allowed to remain between such corners.
+fn keeps_far_edge(body: &Body, long: &Body, grown: Option<&[usize]>, cut: &Body, tol: f64, at_limit: bool) -> Result<bool> {
     let history = cut.history().ok_or_else(|| failed("cut back", "the cut has no history"))?;
     let origins = grown.map(|_| face_origins(long)).transpose()?;
     let r = long.record();
@@ -3496,7 +3558,8 @@ fn keeps_far_edge(body: &Body, long: &Body, grown: Option<&[usize]>, cut: &Body,
         if on_sheet(a)? || on_sheet(b)? {
             continue;
         }
-        if let Some(face) = was
+        if at_limit
+            && let Some(face) = was
             && continues_side(body, face, long, edge, tol)?
         {
             continue;
@@ -4112,6 +4175,39 @@ mod tests {
             let want = 10.0 * height * (first + 360.0 - second).to_radians();
             assert!(rel(area(&got), want) < 1e-6, "{height} high, {first} and {second}: {} vs {want}", area(&got));
             assert_eq!((got.face_count(), edges(&got)), (1, 4), "{height} high, {first} and {second}");
+        }
+    }
+
+    /// The sides between two moved ends run round where the ends alone would lap the surface: a
+    /// cylinder's strip at both its ends, a cone, a ring and a ball turned half round. The strip's two
+    /// rims, whose sides are rulings, a flat sheet and one end have room to grow, and so does the
+    /// arc beside a flat wall, both grown at top and bottom.
+    #[test]
+    fn only_ends_that_come_round_leave_no_room_to_grow() {
+        let half_round =
+            |profile: Seg2| crate::revolve_sheet(&Plane::XZ, &[vec![profile]], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, PI).unwrap();
+        let arc = |x: f64, radius: f64, half: f64| Seg2::Arc { center: Vec2::new(x, 0.0), radius, start: -half, sweep: 2.0 * half };
+        let ends = |r: f64| vec![Vec3::new(r, 0.0, 0.0), Vec3::new(-r, 0.0, 0.0)];
+        let (one, other) = (Vec3::new(0.0, 10.0, 10.0), Vec3::new(10.0, 0.0, 10.0));
+        let middle = 10.0 * FRAC_PI_4.det_cos();
+        let rims = vec![Vec3::new(middle, middle, 0.0), Vec3::new(middle, middle, 20.0)];
+        let wall = Seg2::Line { a: Vec2::new(10.0, -15.0), b: Vec2::new(10.0, 0.0) };
+        let quarter = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 };
+        let two_faces = crate::extrude_sheet(&Plane::XY, &[vec![wall, quarter]], 0.0, 20.0).unwrap();
+        for (what, sheet, at, round) in [
+            ("a cylinder's ends", tall_strip(FRAC_PI_2, 20.0), vec![one, other], true),
+            ("a cone's ends", half_round(Seg2::Line { a: Vec2::new(10.0, -10.0), b: Vec2::new(7.0, 10.0) }), ends(8.5), true),
+            ("a ring's ends", half_round(arc(20.0, 5.0, 1.0)), ends(25.0), true),
+            ("a ball's ends", half_round(arc(0.0, 10.0, 0.7)), ends(10.0), true),
+            ("a cylinder's rims", tall_strip(FRAC_PI_2, 20.0), rims.clone(), false),
+            ("one end", tall_strip(FRAC_PI_2, 20.0), vec![one], false),
+            ("a flat sheet", flat(0.0, -5.0, 5.0, -5.0, 5.0), vec![Vec3::new(0.0, -5.0, 0.0), Vec3::new(0.0, 5.0, 0.0)], false),
+            ("a wall and an arc", two_faces, rims, false),
+        ] {
+            let picked = picked_edges(sheet.record(), sheet.size(), &at).unwrap();
+            assert_eq!(picked.len(), at.len(), "{what}");
+            let longest = sheet.size() * REACH;
+            assert_eq!(ends_come_round(&sheet, &picked, longest, ExtendMode::Natural).unwrap(), round, "{what}");
         }
     }
 
@@ -5299,7 +5395,7 @@ mod tests {
             edge.origins.clear();
         }
         let cut = cut.with_history(history, &[&long]).unwrap();
-        assert!(keeps_far_edge(&sheet, &long, None, &cut, far_tolerance(sheet.size(), 4.0)).unwrap());
+        assert!(keeps_far_edge(&sheet, &long, None, &cut, far_tolerance(sheet.size(), 4.0), false).unwrap());
     }
 
     #[test]
