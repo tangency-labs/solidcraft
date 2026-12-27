@@ -21,7 +21,7 @@
     "ui.drawing_settings.dates_computer_help": "Data berria ordenagailu honek erabiltzen duen ordenan idazten da eta testu gisa gordetzen da, eta ez da formaturik inprimatzen haren ondoan. Aukeratu formatu bat data berriak egun gisa gordetzeko; lehendik dauden datak bere horretan geratzen dira.",
     "ui.drawing_settings.dates_help": "Berrikuspen baten data nola agertzen den titulu-blokean eta berrikuspen-taulan. Formatu honetan idatzitako data YYYY-MM-DD gisa gordetzen da, beraz formatua aldatzean data guztiak berriro agertzen dira; beste testua, adibidez TBC, idatzitako bezala agertzen da. Titulu-bloke berri batek formatua erakusten du, txikia, dataren etiketaren ondoan, lekua dagoenean.",
     "ui.drawing_settings.second_unit_help": "Bigarren balioa neurtutako luzeratik bihurtzen da, ez biribildutako lehen balioatik. Angeluek ez dute bigarren unitaterik.",
-    "ui.joint_drag_kept_by_expression": "{joint} {expression} adierazpenak ezartzen du, beraz arrastatzeak ez du mugitzen. Aldatu parametroa, edo gidatu giltza.",
+    "ui.joint_drag_kept_by_expression": "{joint} {expression} adierazpenak ezartzen du, beraz arrastatzeak ez du mugitzen. Aldatu parametroa, edo eragin juntura.",
     "ui.rib_root_fillet": "Errotik biribiltzea"
   }
 }
