@@ -84,7 +84,7 @@ pub const MAX_PAIRS: usize = 1 << 16;
 pub const MAX_CONTACT_PAIRS: usize = 1 << 18;
 
 /// The pairs [`meets_prepared`] walks before it tries the radial gap.
-const FIRST_CONTACT_PAIRS: usize = 1 << 12;
+const FIRST_CONTACT_PAIRS: usize = 1 << 9;
 
 /// The times a witness is moved to the other surface's closest point and back.
 const PROJECTIONS: usize = 6;
@@ -3516,6 +3516,50 @@ fn candidate_separating_cylinders(
     Ok(cyls)
 }
 
+/// Bounds of the distance from `cyl`'s axis to the points of a whole ball or torus. `None` for
+/// any other surface, and where the surface's form is not proved to be the one it is labelled as.
+///
+/// Seen along `cyl`'s axis, a torus's middle circle is an ellipse with the semi-axes `major` and
+/// `major cos(tilt)`, so its points lie between `major cos(tilt)` and `major` from the centre
+/// there. The axis passes the centre at some distance, and no point of the torus is further than
+/// `minor` from its middle circle. A ball is the same with a middle circle of radius 0.
+fn round_surface_radial_bounds(
+    k: &Kernel,
+    surface: &Surface,
+    cyl: &CylSpec,
+) -> Result<Option<(f64, f64)>> {
+    if !matches!(
+        surface.kind(),
+        SurfaceKind::Sphere(_) | SurfaceKind::Torus(_)
+    ) {
+        return Ok(None);
+    }
+    let support = match AnalyticSupport::check(k, surface) {
+        Ok(support) => support,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let (placement, major, minor) = match support {
+        AnalyticSupport::Sphere { placement, radius } => (placement, 0.0, radius.abs()),
+        AnalyticSupport::Torus {
+            placement,
+            major_radius,
+            minor_radius,
+        } => (placement, major_radius.abs(), minor_radius.abs()),
+        _ => return Ok(None),
+    };
+    let Ok(axis) = placement.z_axis().unitize() else {
+        return Ok(None);
+    };
+    let centre = placement.origin();
+    let distance = cyl.radial_dist(centre);
+    let narrow = major * axis.dot(cyl.axis).abs();
+    let pad = gamma(16) * (major + minor + distance + (centre - cyl.origin).length());
+    let lower = (narrow - distance).max(distance - major) - minor - pad;
+    let upper = major + distance + minor + pad;
+    Ok((lower.is_finite() && upper.is_finite()).then_some((lower.max(0.0), upper)))
+}
+
 /// Whether every face lies in the cylinder or the optional axial half-space.
 /// Their union need not be bounded, but its complement is connected and unbounded.
 fn body_inside_cylinder(
@@ -3579,6 +3623,13 @@ fn body_inside_cylinder(
                     }
                 }
                 if edge_count == 0 {
+                    return Ok(false);
+                }
+            }
+            SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
+                if !round_surface_radial_bounds(k, &fp.surface, cyl)?
+                    .is_some_and(|(_, r_max)| r_max <= limit)
+                {
                     return Ok(false);
                 }
             }
@@ -3898,6 +3949,13 @@ fn body_outside_cylinder(
                     return Ok(false);
                 }
             }
+            SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
+                if !round_surface_radial_bounds(k, &fp.surface, cyl)?
+                    .is_some_and(|(r_min, _)| r_min >= limit)
+                {
+                    return Ok(false);
+                }
+            }
             _ => return Ok(false),
         }
     }
@@ -3946,25 +4004,32 @@ fn radial_clearance(
     let Some(scale) = box_union_scale(body_box(k, a)?, body_box(k, b)?) else {
         return Ok(None);
     };
-    for inner in candidate_separating_cylinders(k, a, b, scale)? {
-        k.check_cancelled(OP)?;
-        // Account for the slack on both face tests. Round the certified radii
-        // outwards and the difference down before comparing it with the reach.
-        let r = round_up(inner.radius + inner.eps);
-        let outer = CylSpec {
-            radius: round_up(round_up(r + tol) + 2.0 * inner.eps),
-            ..inner
+    for wall in candidate_separating_cylinders(k, a, b, scale)? {
+        // The wall is that of the body inside (a pin), or that of the one around it (a bore).
+        let within = CylSpec {
+            radius: round_down(round_down(wall.radius - tol) - 4.0 * wall.eps),
+            ..wall
         };
-        let gap = round_down(round_down(outer.radius - outer.eps) - r);
-        if !gap.is_finite() || gap <= tol {
-            continue;
-        }
-        if (body_inside_cylinder(k, a, pa, &inner, None)?
-            && body_outside_cylinder(k, b, pb, &outer)?)
-            || (body_inside_cylinder(k, b, pb, &inner, None)?
-                && body_outside_cylinder(k, a, pa, &outer)?)
-        {
-            return Ok(Some(gap));
+        for inner in [wall, within] {
+            k.check_cancelled(OP)?;
+            // Account for the slack on both face tests. Round the certified radii
+            // outwards and the difference down before comparing it with the reach.
+            let r = round_up(inner.radius + inner.eps);
+            let outer = CylSpec {
+                radius: round_up(round_up(r + tol) + 2.0 * inner.eps),
+                ..inner
+            };
+            let gap = round_down(round_down(outer.radius - outer.eps) - r);
+            if !(inner.radius > 0.0 && gap.is_finite() && gap > tol) {
+                continue;
+            }
+            if (body_inside_cylinder(k, a, pa, &inner, None)?
+                && body_outside_cylinder(k, b, pb, &outer)?)
+                || (body_inside_cylinder(k, b, pb, &inner, None)?
+                    && body_outside_cylinder(k, a, pa, &outer)?)
+            {
+                return Ok(Some(gap));
+            }
         }
     }
     Ok(None)

@@ -12,9 +12,9 @@ use solidcore::kernel::{CancelToken, Kernel};
 use solidcore::math::det;
 use solidcore::primitive::api_primitives::{
     create_box, create_cylinder, create_cylinder_surface, create_planar_circle, create_plane,
-    create_sphere,
+    create_sphere, create_torus,
 };
-use solidcore::query::contact::{boundary_distance, meets, penetration};
+use solidcore::query::contact::{boundary_distance, interiors_disjoint, meets, penetration};
 use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::sheet::sheet_on;
@@ -222,7 +222,7 @@ fn a_centred_shaft_with_a_small_gap_is_apart_before_the_pair_limit() {
     let count = CancelToken::after_polls(u64::MAX);
     k.set_cancel_token(count.clone());
     verdict_is(&k, &mut shaft, &mut sleeve, 1e-3, Verdict::No);
-    // the radial gap is tried after the first 4096 pairs, not once the 262144 are used up
+    // the radial gap is tried after the first 512 pairs, not once the 262144 are used up
     let polls = count.polls().unwrap();
     assert!(polls < 1 << 16, "{polls} polls");
 }
@@ -257,6 +257,84 @@ fn apart_before_the_pair_limit(k: &mut Kernel, a: &mut Brep, b: &mut Brep) {
         let polls = count.polls().unwrap();
         assert!(polls < 1 << 16, "{polls} polls, swapped: {swap}");
     }
+}
+
+/// Asserts that `a` and `b` are proved apart at 1e-3 after the first pairs, in either order:
+/// the pairs of the gaps here take 10 to 40 times as many polls as this allows.
+fn apart_by_the_radial_gap(k: &mut Kernel, a: &mut Brep, b: &mut Brep) {
+    for swap in [false, true] {
+        let count = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(count.clone());
+        let (first, second) = if swap {
+            (&mut *b, &mut *a)
+        } else {
+            (&mut *a, &mut *b)
+        };
+        verdict_is(k, first, second, 1e-3, Verdict::No);
+        let polls = count.polls().unwrap();
+        assert!(polls < 1 << 12, "{polls} polls, swapped: {swap}");
+    }
+}
+
+/// #41980: a ring of radius 10 and tube radius 2, whose hole has a radius of 8 and which reaches
+/// out to 12, clears a pin and a bore by 0.002 to 0.01 all round; a ball of radius 5 clears its
+/// tube by 0.01.
+#[test]
+fn a_ring_or_a_ball_with_a_small_gap_is_apart_after_the_first_pairs() {
+    let mut k = k();
+    for gap in [0.01, 0.002] {
+        let mut ring = create_torus(&mut k, Point3::ZERO, 10.0, 2.0).unwrap();
+        let mut pin =
+            create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 8.0 - gap, 10.0).unwrap();
+        apart_by_the_radial_gap(&mut k, &mut ring, &mut pin);
+        let body = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 15.0, 10.0).unwrap();
+        let bore = create_cylinder(&mut k, Point3::new(0.0, 0.0, -6.0), 12.0 + gap, 12.0).unwrap();
+        let mut housing = boolean_difference(&mut k, body, bore).unwrap();
+        apart_by_the_radial_gap(&mut k, &mut ring, &mut housing);
+    }
+    // tilted by 0.02, its middle circle comes to 10 cos(0.02) = 9.998 from the pin's axis
+    let mut ring = create_torus(&mut k, Point3::ZERO, 10.0, 2.0).unwrap();
+    turned_about_x(&mut k, &mut ring, 0.02, [0.0; 3]);
+    let mut pin = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 7.99, 10.0).unwrap();
+    apart_by_the_radial_gap(&mut k, &mut ring, &mut pin);
+    let mut ball = create_sphere(&mut k, Point3::new(0.0, 0.0, 10.0), 5.0).unwrap();
+    let mut tube = sleeve(&mut k, 5.01);
+    apart_by_the_radial_gap(&mut k, &mut ball, &mut tube);
+}
+
+/// #41980: a ring moved aside or tilted meets the pin it no longer clears, and one that still
+/// clears it by more than the tolerance does not. Moved by `x`, the ring's hole (radius 8) comes
+/// to `8 - x - 7.9` from the pin of radius 7.9.
+#[test]
+fn a_ring_off_its_pins_axis_is_measured_where_it_is_nearest() {
+    let mut k = k();
+    for (x, tilt, want) in [
+        (0.09, 0.0, Verdict::No),
+        (0.0995, 0.0, Verdict::Yes),
+        (0.12, 0.0, Verdict::Yes),
+        (0.0, 0.005, Verdict::No),
+        (0.0, 0.2, Verdict::Yes),
+    ] {
+        let mut pin = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 7.9, 10.0).unwrap();
+        let mut ring = create_torus(&mut k, Point3::ZERO, 10.0, 2.0).unwrap();
+        turned_about_x(&mut k, &mut ring, tilt, [x, 0.0, 0.0]);
+        verdict_is(&k, &mut ring, &mut pin, 1e-3, want);
+        verdict_is(&k, &mut pin, &mut ring, 1e-3, want);
+    }
+}
+
+/// #41980: a ring on a pin of its hole's own radius touches it and shares no material with it.
+#[test]
+fn a_ring_that_fits_its_pin_exactly_shares_no_material_with_it() {
+    let mut k = k();
+    let mut pin = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 8.0, 10.0).unwrap();
+    let mut ring = create_torus(&mut k, Point3::ZERO, 10.0, 2.0).unwrap();
+    verdict_is(&k, &mut ring, &mut pin, 1e-6, Verdict::Yes);
+    let shared = interiors_disjoint(&k, &mut ring, &mut pin).unwrap();
+    assert_eq!(shared, Verdict::Yes);
+    let mut thicker = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 8.01, 10.0).unwrap();
+    let shared = interiors_disjoint(&k, &mut ring, &mut thicker).unwrap();
+    assert_ne!(shared, Verdict::Yes);
 }
 
 #[test]

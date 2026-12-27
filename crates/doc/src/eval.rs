@@ -18406,7 +18406,10 @@ fn apply_traced_with(
                                 met = true;
                                 break;
                             }
-                            touched = true;
+                            // The contact test reaches past a hair's clearance: say that they touch
+                            // only where they come within their tolerances of each other.
+                            let reach = target.body.tolerance() + t.body.tolerance();
+                            touched |= !matches!(target.body.touches_within(&t.body, reach), Ok(Some(false)));
                         }
                     }
                     if named || met {
