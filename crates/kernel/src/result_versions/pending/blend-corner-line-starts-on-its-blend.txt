@@ -1,0 +1,1 @@
+blend: where a chamfer or round ends a hair inside a flat face's edge, the line it shares with the next one starts on both of them, not a hair past the first, so corners that were made again with one offset for the whole edge keep their sizes (#41144)
