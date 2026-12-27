@@ -250,9 +250,18 @@ fn corner_style_named(brep: &scx_brep::Brep, reach: f64, picks: &[Vec3], e: &Ins
 /// [`refusal`] of a blend on `brep`, which says how many faces an edge joins where it joins
 /// three or more.
 fn refusal_on(brep: &scx_brep::Brep, what: &str, chamfer_scale: bool, e: &InsertError) -> KernelError {
-    match super::refusal::of_many_faces(brep, what, e) {
-        Some(why) => KernelError::Refused(why),
-        None => refusal(what, chamfer_scale, e),
+    if let Some(why) = super::refusal::of_many_faces(brep, what, e) {
+        return KernelError::Refused(why);
+    }
+    let refused = refusal(what, chamfer_scale, e);
+    // A blend has several ends: which one can't be as asked is said, with its place (decision 206).
+    match (e, refused) {
+        (InsertError::EndStyle { vertex, .. } | InsertError::RunOn { vertex, .. }, KernelError::Refused(words)) => {
+            let at = brep.vertex(*vertex).map(|v| v.point());
+            let end = at.map(|p| format!(" (the end at ({:.3}, {:.3}, {:.3}))", p.x, p.y, p.z)).unwrap_or_default();
+            KernelError::Refused(format!("{words}{end}")).at(at.map(|p| crate::failure::location::Site::at([p.x, p.y, p.z])).unwrap_or_default())
+        }
+        (_, refused) => refused,
     }
 }
 

@@ -5114,7 +5114,7 @@ fn a_saved_end_without_its_choice_says_so_and_gets_it_back() {
         let said = |s: &Session| s.model.results.iter().find(|r| r.name == "Chamfer1").and_then(|r| r.warning.clone()).unwrap_or_default();
         let words = said(&s);
         assert!(words.contains("(0.000, 10.000, 20.000)"), "{single}: {words}");
-        assert!(words.contains("Run On") && words.contains("does not go on there any more"), "{single}: {words}");
+        assert!(words.contains("Run On") && words.contains("nothing there to run on into"), "{single}: {words}");
 
         let mut opened = reopened(&s);
         assert!((volume(&mut opened) - (4000.0 - 125.0)).abs() < 1e-6, "{single}");
@@ -5144,14 +5144,19 @@ fn an_end_that_cant_be_as_asked_says_why() {
     let e = ask(&mut s, json!({"ends": "run_on"})).unwrap_err();
     assert!(e.contains("can't run on past the end of this edge") && e.contains("a wall or a boss stands in its way"), "{e}");
     assert!(e.contains("Stop at Edge's End") && e.contains("blend_run_on_meets_wall"), "{e}");
+    assert!(e.contains("(the end at (0.000, 15.000, 20.000))"), "{e}");
     ask(&mut s, json!({"ends": "square"})).unwrap();
     assert!((before - volume(&mut s) - 125.0).abs() < 1e-6);
 
     // the end of a box's edge: nothing goes on past it
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B"}));
-    let e = ask(&mut s, json!({"end_styles": [{"vertex": [0, 20, 20], "end": "run_on"}]})).unwrap_err();
-    assert!(e.contains("Run On would change nothing"), "{e}");
+    let made = ask(&mut s, json!({"end_styles": [{"vertex": [0, 20, 20], "end": "run_on"}]})).unwrap();
+    let said = made["warning"].as_str().unwrap_or_default();
+    assert!(said.contains("(0.000, 20.000, 20.000) is set to Run On, but there is nothing there to run on into"), "{made}");
+    assert!((volume(&mut s) - (8000.0 - 250.0)).abs() < 1e-6);
+    assert_eq!(saved_ends(&s), [(20.0, "run_on", true)], "the setting stays with the feature");
+    run(&mut s, "edit.undo", json!({}));
     let made = ask(&mut s, json!({"ends": "run_on"})).unwrap();
     assert!(made["warning"].as_str().unwrap_or_default().contains("Run On changed nothing"), "{made}");
     assert!((volume(&mut s) - (8000.0 - 250.0)).abs() < 1e-6);
@@ -5165,6 +5170,130 @@ fn an_end_that_cant_be_as_asked_says_why() {
     assert!(e.contains("unknown ends `stop` (as_before, square or run_on)"), "{e}");
     let e = ask(&mut plate_turned_in_at_both_ends(), json!({"end_styles": [{"end": "square"}]})).unwrap_err();
     assert!(e.contains("each end style needs `vertex`"), "{e}");
+}
+
+/// A part that gets wider past the picked edge's end has a choice there, though the step is square (behaviour
+/// decision 206): stopped, the blend ends on the step's face; run on, its section goes on into the wider part,
+/// a chamfer in its own plane and a round's ledge level with where it meets the side, out to the wider side.
+/// Going the other way the part gets narrower, and there is no choice.
+#[test]
+fn a_blend_runs_on_into_a_part_that_gets_wider() {
+    // 20 x 10 up to y 10, and from there 5 wider on either side for 10 more
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 10, "height": 20, "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"corner": [-5, 10, 0], "length": 30, "width": 10, "height": 20, "operation": "join"}));
+        s
+    };
+    let r = 2.0;
+    let corner = (4.0 - PI) * r * r / 4.0;
+    for (command, size, stops, on) in [
+        // the triangle of 2 along 10, and past the step that of 2 + 5 along 10 more
+        ("solid.chamfer", "distance", 10.0 * r * r / 2.0, 10.0 * (r + 5.0) * (r + 5.0) / 2.0),
+        // the round's corner along 10, and past the step the same with the ledge of 5 x 2 beside it
+        ("solid.fillet", "radius", 10.0 * corner, 10.0 * (corner + 5.0 * r)),
+    ] {
+        for (ends, want) in [("as_before", stops), ("square", stops), ("run_on", stops + on)] {
+            let mut s = part();
+            let before = volume(&mut s);
+            let mut p = json!({"edges": [[0, 5, 20]], "tangent_chain": false, "ends": ends});
+            p[size] = json!(r);
+            let made = run(&mut s, command, p);
+            assert!(made["warning"].is_null(), "{command} {ends}: {made}");
+            let got = before - volume(&mut s);
+            assert!((got - want).abs() < 1e-6, "{command} {ends}: {got}, not {want}");
+            // the end at the step alone has a rule to save: at y 0 the part ends
+            let saved: Vec<_> = if ends == "as_before" { vec![] } else { vec![(10.0, ends, false)] };
+            assert_eq!(saved_ends(&s), saved, "{command} {ends}");
+        }
+        // the wider part's own edge: at y 10 the part steps in
+        let mut s = part();
+        let before = volume(&mut s);
+        let mut p = json!({"edges": [[-5, 15, 20]], "tangent_chain": false, "ends": "run_on"});
+        p[size] = json!(r);
+        let made = run(&mut s, command, p);
+        assert!(made["warning"].as_str().unwrap_or_default().contains("Run On changed nothing"), "{command}: {made}");
+        let got = before - volume(&mut s);
+        assert!((got - stops).abs() < 1e-6, "{command}: {got}, not {stops}");
+        assert!(saved_ends(&s).is_empty(), "{command}: {:?}", saved_ends(&s));
+    }
+}
+
+/// Beside an end set by name, one left at Automatic whose shape neither choice gives is built with the nearer
+/// one, says so with its place, and is saved so: said once (behaviour decision 206). The plate's sides bend out
+/// from y 10 on in arcs of 30, up to the angle 0.15: the bent edges, picked alone, end where the straight sides
+/// go on. A chamfer of 2 that stops there takes 2 - (r - 30) at the distance r from the arc's middle, over the
+/// part of that circle up to the plate's back.
+#[test]
+fn an_automatic_end_that_no_choice_gives_is_said_once() {
+    let at = |t: f64| [30.0 * t.det_cos() - 30.0, 10.0 + 30.0 * t.det_sin()];
+    let (far, mid) = (at(0.15), at(0.075));
+    let other = |p: [f64; 2]| [20.0 - p[0], p[1]];
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [0, 0], [20, 0], [20, 10]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, 10], "through": other(mid), "end": other(far)}));
+    run(&mut s, "sketch.line", json!({"points": [other(far), far]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": far, "through": mid, "end": [0, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20, "body_name": "B"}));
+    let before = volume(&mut s);
+    let edges = [mid, other(mid)].map(|p| [p[0], p[1], 20.0]);
+    let made = run(
+        &mut s,
+        "solid.chamfer",
+        json!({"edges": edges, "distance": 2, "tangent_chain": false, "end_styles": [{"vertex": [0, 10, 20], "end": "square"}]}),
+    );
+    let said = made["warning"].as_str().unwrap_or_default();
+    assert!(said.contains("the end at (20.000, 10.000, 20.000) was set to Automatic"), "{made}");
+    assert!(!said.contains("the end at (0.000, 10.000, 20.000)"), "{made}");
+    // Simpson's rule over r from 30 to 32
+    let take = |r: f64| (32.0 - r) * r * (30.0 * 0.15_f64.det_sin() / r).det_asin();
+    let steps = 200_u32;
+    let h = 2.0 / f64::from(steps);
+    let inner: f64 = (1..steps).map(|i| take(30.0 + f64::from(i) * h) * if i % 2 == 1 { 4.0 } else { 2.0 }).sum();
+    let want = 2.0 * h / 3.0 * (take(30.0) + inner + take(32.0));
+    let got = before - volume(&mut s);
+    assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+    let mut saved: Vec<_> = saved_ends(&s).iter().map(|e| (e.1, e.2)).collect();
+    saved.sort_unstable();
+    assert_eq!(saved, [("square", false), ("square", true)]);
+    let mut opened = reopened(&s);
+    assert!((before - volume(&mut opened) - want).abs() < 1e-6);
+    let words = opened.model.results.iter().find(|r| r.name == "Chamfer1").and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(!words.contains("Automatic"), "{words}");
+}
+
+/// A draft beside two rims mitred over a rounded upright edge can't make the rounds again: refused in plain
+/// words with the face, and the part stays as it was (scx PF10474, behaviour decision 206).
+#[test]
+fn a_draft_beside_rims_mitred_over_a_rounded_upright_says_why() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, -10], "length": 20, "width": 20, "height": 20, "body_name": "B"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[-10, -10, 0]], "radius": 2}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, -10, 10], [-10, 0, 10]], "radius": 1.25, "tangent_chain": false}));
+    let before = volume(&mut s);
+    let e = s.execute("solid.draft", &json!({"faces": [[0, -10, 0]], "neutral": "XY", "angle": 2})).unwrap_err().to_string();
+    assert!(e.contains("draft: face ") && e.contains("meets other rounds in a way that can't be made again after the edit"), "{e}");
+    assert!(e.contains("edit the part before rounding it"), "{e}");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+}
+
+/// Delete Face on a chamfer across a round's end, the chamfer alone picked: its flat ends go with it, and the
+/// round's end is back (scx PF9761).
+#[test]
+fn a_chamfer_across_a_rounds_end_comes_off_with_one_pick() {
+    let mid = |r: f64| 7.0 + r * 0.5_f64.sqrt();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, -10], "length": 20, "width": 20, "height": 20, "body_name": "B"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 10]], "radius": 3}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[mid(3.0), 10, mid(3.0)]], "distance": 0.5, "tangent_chain": false}));
+    // the box less the round's corner, 20 long
+    let rounded = 8000.0 - 20.0 * 9.0 * (1.0 - PI / 4.0);
+    assert!(volume(&mut s) < rounded - 0.1, "the chamfer took something off");
+    // half way across the chamfer, whose ends are 3 and 2.5 from the round's axis
+    run(&mut s, "face.delete", json!({"faces": [[mid(2.75), 9.75, mid(2.75)]]}));
+    assert!((volume(&mut s) - rounded).abs() < 1e-6, "{}, not {rounded}", volume(&mut s));
 }
 
 /// A later round at a corner blends the earlier round there again with its own: the earlier one still ends as

@@ -106,9 +106,9 @@ enum Note {
     /// The end kept the rule from before the choice, which no style gives there (or it could not be
     /// read), beside an end that asks one by name: built by this one.
     Nearest { built: EndStyle, read: bool },
-    /// A rule saved with the feature runs on at an end that has no choice any more.
+    /// The end's own rule is to run on, and it has no choice.
     NoChoice,
-    /// The same where the end could not be read.
+    /// A rule saved with the feature runs on at an end that could not be read.
     Unread,
 }
 
@@ -186,9 +186,9 @@ fn matched(rules: &[EndRule], ends: &[(Vec3, Vec3)], reach: f64) -> Vec<Option<u
 /// before) or the rule of all ends, `all`.
 fn style_at(end: &BlendEnd, rule: Option<(EndStyle, bool)>, all: EndStyle) -> (EndStyle, Option<Note>) {
     match (rule, &end.choice) {
-        // Saved, so it had a choice once: the feature is built, and says it has none now. One just
-        // picked is scx's to refuse, by name.
-        (Some((EndStyle::RunOn, true)), EndChoice::None(_)) => (EndStyle::Square, Some(Note::NoChoice)),
+        // The feature is built without it, and says so. (scx refuses a request that names it.)
+        (Some((EndStyle::RunOn, _)), EndChoice::None(_)) => (EndStyle::Square, Some(Note::NoChoice)),
+        // Saved, so it could be read once; one just picked is scx's to refuse, by name.
         (Some((EndStyle::RunOn, true)), EndChoice::Unread(_)) => (EndStyle::Square, Some(Note::Unread)),
         (Some((style, _)), _) => (style, None),
         (None, _) => (all, None),
@@ -234,8 +234,9 @@ pub(super) fn asked<'a>(brep: &Brep, asks: &[BlendAsk], opts: &'a BlendOptions) 
     }
     // The rule from before the choice and a style by name don't mix unless a style gives what that
     // rule did (scx's `blend_end_at_rule_before`): the nearest is built, and said.
-    if planned.iter().any(|p| p.style != EndStyle::AsBefore) {
-        for (p, end) in planned.iter_mut().zip(&ends).filter(|(p, _)| p.style == EndStyle::AsBefore) {
+    // An end without a choice is the same by every rule: it neither asks a style nor needs one.
+    if planned.iter().any(|p| p.chooses && p.style != EndStyle::AsBefore) {
+        for (p, end) in planned.iter_mut().zip(&ends).filter(|(p, _)| p.chooses && p.style == EndStyle::AsBefore) {
             let (built, read) = match end.old_rule {
                 OldRule::Is(_) => continue,
                 OldRule::NoEquivalent { nearest } => (style_of(nearest), true),
@@ -247,7 +248,11 @@ pub(super) fn asked<'a>(brep: &Brep, asks: &[BlendAsk], opts: &'a BlendOptions) 
             p.note = Some(Note::Nearest { built, read });
         }
     }
-    let end_at = planned.iter().filter(|p| p.style != all).map(|p| EndAt { edge: p.edge, vertex: p.vertex, style: asked_style(p.style) }).collect();
+    let end_at = planned
+        .iter()
+        .filter(|p| p.chooses && p.style != all)
+        .map(|p| EndAt { edge: p.edge, vertex: p.vertex, style: asked_style(p.style) })
+        .collect();
     // A saved rule whose end the user has since picked for another: nothing is gone.
     let stood_for = rules
         .iter()
@@ -310,7 +315,7 @@ impl Asked<'_> {
                         built_words(built)
                     ),
                     Note::NoChoice => format!(
-                        "the {what}: {whose} at {at} is set to {}, but the part does not go on there any more, so it ends on the faces across it",
+                        "the {what}: {whose} at {at} is set to {}, but there is nothing there to run on into, so it ends on the faces across it",
                         style_words(EndStyle::RunOn)
                     ),
                     Note::Unread => format!(
@@ -335,13 +340,22 @@ impl Asked<'_> {
             if planned.is_some_and(|e| e.earlier) {
                 continue;
             }
-            if let Some(rule) = planned.and_then(|e| e.rule).and_then(|i| held.rules.at.get(i)).filter(|r| r.picked) {
-                // What the user picked is kept as picked, also where it could not be built there.
-                (now.style, now.picked) = (rule.style, true);
+            let rule = planned.and_then(|e| e.rule).and_then(|i| held.rules.at.get(i));
+            let note = planned.and_then(|e| e.note);
+            if let Some(rule) = rule.filter(|r| r.picked) {
+                // What the user picked is kept as picked, also where it could not be built there. Only
+                // the rule from before the choice gives way beside a named one: said once, then saved.
+                if !matches!(note, Some(Note::Nearest { .. })) {
+                    now.style = rule.style;
+                }
+                now.picked = true;
             } else if planned.is_some_and(|e| !e.chooses) {
                 // Nothing was chosen between there: when the part goes on past it again (a feature
                 // turned off and on), the end goes by the feature's own choice.
                 continue;
+            } else if let (Some(Note::Unread), Some(rule)) = (note, rule) {
+                // The next build may read it again.
+                now.style = rule.style;
             }
             out.ends.retain(|e| !same_end(e, &now));
             out.ends.push(now);
@@ -438,4 +452,53 @@ pub fn offered_ends(body: &Body, edges: &[Vec3], size: f64, chamfer: bool) -> Re
         .filter(|e| matches!(e.choice, EndChoice::Offered))
         .map(|e| OfferedEnd { at: v3(e.point), along: Vec3::new(e.direction.x, e.direction.y, e.direction.z) })
         .collect())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// An end that can't be read stops there, says so, and keeps the rule saved for it: the next build may read
+    /// it again. One without a choice keeps only what the user picked (scx PF9234, behaviour decision 206).
+    #[test]
+    fn an_end_that_cannot_be_read_keeps_its_saved_rule() {
+        let cube = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let brep = cube.scx().unwrap();
+        let edge = brep.edges().next().unwrap().id();
+        let asks = [super::super::imp::asks(super::super::Kind::Chamfer, &[edge], &[2.0])].concat();
+        let ends = crate::scx::with_cx(|cx| scx_blend::blend_ends(brep, &asks, &BlendOptions::default(), cx)).unwrap();
+        let end = ends.first().unwrap();
+        assert!(matches!(end.choice, EndChoice::None(_)), "a box's edge ends with the box");
+        let cause = scx_blend::PlanError::Read { edge, cause: scx_blend::TraceError::NoEdge { edge } };
+        let unread = BlendEnd { choice: EndChoice::Unread(Box::new(cause)), ..end.clone() };
+        let (at, along) = (v3(end.point), Vec3::new(end.direction.x, end.direction.y, end.direction.z));
+        for (end, picked, says, kept) in [
+            (&unread, false, Note::Unread, Some(EndStyle::RunOn)),
+            (&unread, true, Note::Unread, Some(EndStyle::RunOn)),
+            (end, false, Note::NoChoice, None),
+            (end, true, Note::NoChoice, Some(EndStyle::RunOn)),
+        ] {
+            let (style, note) = style_at(end, Some((EndStyle::RunOn, true)), EndStyle::AsBefore);
+            assert_eq!((style, note), (EndStyle::Square, Some(says)));
+            let rule = EndRule { at, along: Some(along), style: EndStyle::RunOn, picked };
+            let scope = end_rules_scope(EndRules { at: vec![rule], ..EndRules::default() });
+            let planned = Planned {
+                edge: end.edge,
+                vertex: end.vertex,
+                point: at,
+                along,
+                style,
+                rule: Some(0),
+                note,
+                earlier: false,
+                chooses: !matches!(end.choice, EndChoice::None(_)),
+            };
+            let plan = Plan { held: held(), ends: vec![planned], stood_for: Vec::new() };
+            Asked { opts: Cow::Owned(BlendOptions::default()), plan: Some(plan) }.built("chamfer", None);
+            let built = scope.built();
+            assert_eq!(built.used, [true]);
+            assert_eq!(built.ends.first().map(|e| e.style), kept, "{says:?}, picked {picked}");
+        }
+    }
 }
