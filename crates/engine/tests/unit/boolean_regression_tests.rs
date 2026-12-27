@@ -4208,6 +4208,82 @@ fn outer_top_fillet_after_the_inner_round_builds_one_closed_body() {
     assert!((got - want).abs() < 1e-6 * want, "volume {got}, want {want}");
 }
 
+/// #39425: a chamfer up each of the seven creases between the lobes of the same part. The crease
+/// runs on between the two rounds of the rim, which end level in the top face: the faces are
+/// tangent there, and no setback has an offset. Whether the angle came out as 180 degrees or a
+/// rounding less decided how the chamfer was built, and one of the seven was refused at every
+/// size from 0.001 mm on, with "the largest distance that fits is 0.0005 mm": one in 0.73.0, its
+/// neighbour across the part once the rounds' last digits changed (#40230).
+#[test]
+fn each_crease_between_the_lobes_takes_a_chamfer() {
+    // The creases by hand, from the sketch: neighbouring lobes are cones of 7 degrees about
+    // centres 2 h apart, of radius r0 at the bottom. A crease lies on the middle plane between
+    // two, at sqrt(r^2 - h^2) from the line of their centres.
+    let slope = 7_f64.to_radians().det_tan();
+    let (r0, h) = (27.950_849_719_f64, 12.127_419_187_f64);
+    let crease = |z: f64| {
+        let r = r0 + z * slope;
+        (r, (r * r - h * h).sqrt())
+    };
+    // A chamfer of d fills d^2 / 2 sin w across the crease, w the angle between the walls
+    // there. It is summed over the walls, up to where the 2 mm rounds begin.
+    let filled = |d: f64| {
+        let steps = 400_u32;
+        let dz = 98.0 / f64::from(steps);
+        (0..steps)
+            .map(|i| {
+                let (r, y) = crease((f64::from(i) + 0.5) * dz);
+                let cos_turn = ((y * y - h * h) / (r * r) + slope * slope) / (1.0 + slope * slope);
+                let rise = slope * r / y;
+                0.5 * d * d * (1.0 - cos_turn * cos_turn).sqrt() * (1.0 + rise * rise).sqrt() * dz
+            })
+            .sum::<f64>()
+    };
+    let centers = [
+        [25.0, 12.5],
+        [5.814_351_515_617_966, 27.339_409_584_934_916],
+        [-17.749_622_251_180_654, 21.591_686_130_091_66],
+        [-27.947_768_436_529_955, -0.415_017_370_841_283_65],
+        [-17.100_674_958_591_004, -22.109_204_326_719_187],
+        [6.623_575_553_364_954_5, -27.154_709_478_999_514],
+        [25.360_138_577_318_708, -11.752_164_538_466_58],
+    ];
+    let mut s = replay(include_str!("../../../../examples/regressions/fillet_outer_top_after_inner_round.json"));
+    let before = volume(&s, "Body1");
+    let mut chamfer = |lobe: usize, d: f64| {
+        let ([ax, ay], [bx, by]) = (centers[lobe], centers[(lobe + 1) % centers.len()]);
+        let (mx, my) = ((ax + bx) / 2.0, (ay + by) / 2.0);
+        // away from the part's axis, square to the line between the centres
+        let (dx, dy) = ((by - ay) / (2.0 * h), (ax - bx) / (2.0 * h));
+        let out = crease(48.0).1.copysign(mx * dx + my * dy);
+        let pick = json!([mx + out * dx, my + out * dy, 48.0]);
+        s.execute("solid.chamfer", &json!({"body": "Body1", "edges": [pick], "distance": d})).unwrap_or_else(|e| panic!("lobe {lobe}, {d} mm: {e}"));
+        let body = &s.model.state().body("Body1").unwrap().body;
+        assert!(body.validity().is_empty(), "lobe {lobe}, {d} mm: {:?}", body.validity());
+        let got = volume(&s, "Body1");
+        s.execute("edit.undo", &json!({})).unwrap();
+        got
+    };
+    // every crease, at the size the action matrix tries
+    let all: Vec<f64> = (0..centers.len()).map(|lobe| chamfer(lobe, 0.346)).collect();
+    for (lobe, got) in all.iter().enumerate() {
+        // the piece between the rounds is not in the hand volume: 2 of the 100 mm
+        let (added, by_hand) = (got - before, filled(0.346));
+        assert!((added - by_hand).abs() < 0.03 * by_hand, "lobe {lobe}: {added}, by hand {by_hand}");
+        // the seven are one shape turned
+        assert!((got - all[0]).abs() < 1e-6, "lobe {lobe}: {got}, the first {}", all[0]);
+    }
+    // the two that were refused, at each size 0.73.0 builds on the others
+    for lobe in [0, 5] {
+        for d in [0.0005, 0.001, 0.01, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0] {
+            let (added, by_hand) = (chamfer(lobe, d) - before, filled(d));
+            // the smallest add less than the volume's own rounding
+            let room = 0.03 * by_hand + 1e-5;
+            assert!((added - by_hand).abs() < room, "lobe {lobe}, {d} mm: {added}, by hand {by_hand}");
+        }
+    }
+}
+
 /// A section of #15701: an arch (a seven-point fit spline) on the plane x = `x`, offset 1 mm to
 /// the side of `inside` with `chain: false`, which gives a fit spline of 97 points (the small arch)
 /// or 193 (the large ones), and closed with two short lines between the ends. `last` is the
