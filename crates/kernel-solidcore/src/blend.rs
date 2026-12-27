@@ -201,7 +201,10 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
                 gone = dropped;
                 b
             });
-        let b = or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))?;
+        let one = |b: &Body| crate::blend_smlib::fillet_g2(b, edges, radius);
+        let straight = |b: &Body, made: Body| straight_over_mouths(b, made, edges, (Reaches::Round(radius), Beside::Read), &one);
+        let plain = plain.and_then(|made| straight(body, made));
+        let b = or_carried_on(plain, body, edges, radius, |carried| straight(carried, one(carried)?))?;
         Ok((b, gone))
     })
 }
@@ -545,8 +548,13 @@ fn rounds_overlap(body: &Body, edges: &[Vec3], radius: f64) -> bool {
 /// of a single edge or of a closed loop carried on past its flat face.
 fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let first = attempts::run("app.fillet.smlib", || crate::blend_smlib::fillet_removing(body, edges, radius, turn));
+    let one = |b: &Body| crate::blend_smlib::fillet(b, edges, radius, turn);
+    let straight = |b: &Body, made: Body| straight_over_mouths(b, made, edges, (Reaches::Round(radius), Beside::Read), &one);
     match first {
-        Ok((b, gone)) => Ok((attempts::run("app.fillet.closed_check", || closed(body, b))?, gone)),
+        Ok((b, gone)) => {
+            let b = attempts::run("app.fillet.closed_check", || closed(body, b))?;
+            Ok((straight(body, b)?, gone))
+        }
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
@@ -557,7 +565,7 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 }
                 or_refused(e, || {
                     attempts::run_opt("app.fillet.concave_overflow_round", || {
-                        concave_rolling_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))
+                        concave_rolling_round(body, *pick, radius, |carried| straight(carried, one(carried)?))
                     })
                 })
                 .map(|b| (b, Vec::new()))
@@ -853,6 +861,121 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
     };
     solidcore_ops::rolled_off_other_face(&bform.0, &bform.1, other, &rform.0, &rform.1, &candidates, along)
         .map_err(|err| crate::body::ops_failure("checking the rolled face", err))
+}
+
+/// How many times [`straight_over_mouths`] carries a face on for one blend: once for each of its
+/// edge's two faces.
+const BOTH_FACES: u8 = 2;
+
+/// How far a blend reaches from its edge, for [`straight_over_mouths`].
+#[derive(Clone, Copy)]
+enum Reaches {
+    /// The contact of a round of this radius.
+    Round(f64),
+    /// At most this distance along either face.
+    Within(f64),
+    /// This distance along one face, and as far along the other as this angle to it (in radians) gives.
+    Angle(f64, f64),
+}
+
+impl Reaches {
+    /// The size that sizes the slab a face is carried on as ([`concave_overflow_round`]).
+    fn reach(self) -> f64 {
+        match self {
+            Reaches::Round(size) | Reaches::Within(size) | Reaches::Angle(size, _) => size,
+        }
+    }
+
+    /// `c`, a face beside the edge as [`solidcore_ops::carried_faces_ordered`] gives it for
+    /// [`Reaches::reach`], with this contact as its own. `None` where the angle meets the other
+    /// face nowhere.
+    fn on(self, c: &solidcore_ops::CarriedFace) -> Option<solidcore_ops::CarriedFace> {
+        let furthest = match self {
+            Reaches::Round(_) => return Some(*c),
+            Reaches::Within(distance) => distance,
+            Reaches::Angle(distance, angle) => solidcore_ops::chamfer_reaches(c, distance, angle)?,
+        };
+        Some(solidcore_ops::CarriedFace { contact: [furthest; 2], ..*c })
+    }
+}
+
+/// `made`, the concave blend of `picks` on `body`, with its opening over a countersink the mouth itself.
+///
+/// Where the contact line crosses a countersink's mouth, SMLib cuts the blend with the hole's own
+/// cone, which goes on widening out of the face and takes more than the mouth (solidcraft#40756). The
+/// same blend made before the hole, and the one with that face carried on ([`carried_on_found`]), have
+/// the mouth straight out of the face. So a single edge's blend that shows such a cone past its face
+/// ([`solidcore_ops::flares_run_on`]) is made again with the face carried on; `blend` makes it on that
+/// body.
+///
+/// Where the face ends before the contact line (the blend rolls on over that end, and one carried on
+/// would not), and where the blend can't be made so, it stays `made`.
+fn straight_over_mouths(body: &Body, made: Body, picks: &[Vec3], at: (Reaches, Beside), blend: &dyn Fn(&Body) -> Result<Body>) -> Result<Body> {
+    straight_over_mouths_of(body, made, picks, at, blend, BOTH_FACES)
+}
+
+/// [`straight_over_mouths`] with at most `left` faces still to carry on.
+fn straight_over_mouths_of(
+    body: &Body,
+    made: Body,
+    picks: &[Vec3],
+    (contact, beside): (Reaches, Beside),
+    blend: &dyn Fn(&Body) -> Result<Body>,
+    left: u8,
+) -> Result<Body> {
+    let ([pick], Some(left)) = (picks, left.checked_sub(1)) else { return Ok(made) };
+    let steps = || {
+        let Some((found, rec, e)) = mouths_run_on(body, *pick, contact, &made)? else { return Ok(None) };
+        let on_carried = |carried: &Body| straight_over_mouths_of(carried, blend(carried)?, picks, (contact, beside), blend, left);
+        let traced = |carried: &Traced| carried.blended(&[*pick], &[e], on_carried);
+        for c in &found {
+            if let Some(b) = carried_on_found(body, (&[*c], &rec, e), (contact.reach(), beside), traced)?
+                && mouths_run_on(body, *pick, contact, &b)?.is_none()
+            {
+                return Ok(Some(b));
+            }
+        }
+        Ok(None)
+    };
+    let straight = attempts::run_opt("app.blend.straight_over_mouths", || crate::validation::validating(crate::Validation::EachStep, steps).0);
+    match straight {
+        Ok(Some(b)) => Ok(b),
+        Err(e) if crate::smlib_boolean::stopped(&e) => Err(e),
+        // Deliberate: what can't be made that way stays as SMLib made it.
+        Ok(None) | Err(_) => Ok(made),
+    }
+}
+
+/// The faces beside `body`'s concave edge at `pick` that hold the whole contact line and on which a
+/// countersink opens whose cone runs on past its mouth in `made`, the edge's blend, with `body`'s
+/// record and the edge. `Ok(None)` where there are none.
+fn mouths_run_on(body: &Body, pick: Vec3, contact: Reaches, made: &Body) -> Result<Option<(Vec<solidcore_ops::CarriedFace>, Faces, usize)>> {
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    let failed = |err| crate::body::ops_failure("reading the countersinks beside the blend", err);
+    if !solidcore_ops::may_have_cones(ops).map_err(failed)? {
+        return Ok(None);
+    }
+    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
+    let (&[e], Some(after)) = (picked.as_slice(), made.ops_body()) else { return Ok(None) };
+    let found = solidcore_ops::carried_faces_ordered(ops, order, e, contact.reach()).map_err(failed)?;
+    let found: Vec<_> = found.iter().filter_map(|c| contact.on(c)).collect();
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let found = solidcore_ops::flares_run_on(ops, order, &found, &after.0).map_err(failed)?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let rec = Faces::of(body)?;
+    let steps = CarryOn { body, faces: Some((&rec, e)), beside: None };
+    let mut whole = Vec::new();
+    for c in found {
+        if !solidcore_ops::CarryOnOps::raised(&steps, &c)?.short {
+            whole.push(c);
+        }
+    }
+    Ok((!whole.is_empty()).then_some((whole, rec, e)))
 }
 
 /// [`concave_overflow_round`]'s steps: where it applies, the kernel's recipe
@@ -1191,6 +1314,21 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
     }
 
     fn thicken_both_sides(&self, sheet: &Traced, thickness: f64) -> Result<Traced> {
+        // A foot as wide as the flat face parts it into pieces that meet only at the points it
+        // touches. Thicken takes such a sheet (#40594), but beyond those points the blend rolls over
+        // the faces beside the flat one, which the pieces' walls don't hold (#42380).
+        if let Some(v) = solidcore_ops::record_check::parts_meeting_at_a_vertex(sheet.body.record()) {
+            let at = sheet.body.record().vertices.get(v as usize).map(|v| v.point);
+            return Err(KernelError::Failed(match at {
+                Some([x, y, z]) => format!(
+                    "the flat face beside the edge ends at ({}, {}, {}) mm, where the edge touches its rim",
+                    trimmed_mm(x),
+                    trimmed_mm(y),
+                    trimmed_mm(z)
+                ),
+                None => "the flat face beside the edge ends where the edge touches its rim".into(),
+            }));
+        }
         crate::thicken(&sheet.body, thickness, true).map(Traced::made)
     }
 
@@ -2580,13 +2718,15 @@ fn apart_from_the_others(alone: [&Body; 2], in_turn: [&Body; 2]) -> Result<()> {
 /// what carries them on past their faces or cuts them off.
 fn chamfer_in_one_go(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     let counted = solidcore_ops::square_wall_refusals();
-    match attempts::run("app.chamfer.smlib", || chamfer(body, edges, distance)) {
+    let one = |b: &Body| chamfer(b, edges, distance);
+    let straight = |b: &Body| straight_over_mouths(b, one(b)?, edges, (Reaches::Within(distance), Beside::Unread), &one);
+    match attempts::run("app.chamfer.smlib", || straight(body)) {
         // Just past the largest that fits, SMLib fails the chamfer as an operation (its status
         // 1001) rather than sizing it as too large; the error kinds say no more than that.
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
             if let [pick] = edges
                 && let Some(b) = attempts::run_opt("app.chamfer.concave_overflow_round", || {
-                    concave_overflow_round(body, *pick, distance, Beside::Unread, |carried| chamfer(carried, &[*pick], distance))
+                    concave_overflow_round(body, *pick, distance, Beside::Unread, straight)
                 })?
             {
                 return Ok(Some(b));
@@ -2666,6 +2806,15 @@ fn chamfer_reach(d1: f64, side: ChamferSide) -> f64 {
     }
 }
 
+/// How far a chamfer of `d1` and `side` reaches from its edge on a face, for the countersinks that
+/// open there ([`straight_over_mouths`]).
+fn chamfer_contact(d1: f64, side: ChamferSide) -> Reaches {
+    match side {
+        ChamferSide::Distance(d2) => Reaches::Within(d1.max(d2)),
+        ChamferSide::Angle(angle) => Reaches::Angle(d1, angle),
+    }
+}
+
 /// [`chamfer_sides_carrying_face`], each path it tries recorded ([`attempts`]).
 fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: FirstFace) -> Result<Body> {
     match chamfer_sides_in_one_go(body, edges, d1, side, first) {
@@ -2697,7 +2846,8 @@ fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side:
 /// past its flat face ([`concave_overflow_round`]), several are filled past the walls' rims
 /// ([`filled_past_rim`]).
 fn chamfer_sides_each_carrying(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, firsts: &[Vec3]) -> Result<Body> {
-    let chamfered = |on: &Body| crate::blend_smlib::chamfer_sides_each_along(on, edges, d1, side, firsts);
+    let one = |on: &Body| crate::blend_smlib::chamfer_sides_each_along(on, edges, d1, side, firsts);
+    let chamfered = |on: &Body| straight_over_mouths(on, one(on)?, edges, (chamfer_contact(d1, side), Beside::Unread), &one);
     match (chamfered(body), edges) {
         (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
             or_refused(e, || concave_overflow_round(body, *pick, chamfer_reach(d1, side), Beside::Unread, chamfered))
@@ -2712,7 +2862,19 @@ fn chamfer_sides_each_carrying(body: &Body, edges: &[Vec3], d1: f64, side: Chamf
 /// [`chamfer_sides_carrying_face`] in one go: SMLib's chamfers of `edges`, or where it refuses
 /// them, a single one carried on past its face, or all filled past the walls' rims.
 fn chamfer_sides_in_one_go(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: FirstFace) -> Result<Body> {
-    match attempts::run("app.chamfer_sides.smlib", || chamfer_sides(body, edges, d1, side, first)) {
+    let straight = |b: &Body, made: Body, normal: Vec3| {
+        let along = |carried: &Body| crate::blend_smlib::chamfer_sides_along(carried, edges, d1, side, normal);
+        straight_over_mouths(b, made, edges, (chamfer_contact(d1, side), Beside::Unread), &along)
+    };
+    let plain = attempts::run("app.chamfer_sides.smlib", || {
+        let made = chamfer_sides(body, edges, d1, side, first)?;
+        let [pick] = edges else { return Ok(made) };
+        match first_face_normal(body, *pick, first) {
+            Some(normal) => straight(body, made, normal),
+            None => Ok(made),
+        }
+    });
+    match plain {
         // As the equal chamfer: past its face SMLib refuses it as too large, and just past the
         // largest that fits it fails it as an operation (its status 1001).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
@@ -2723,7 +2885,8 @@ fn chamfer_sides_in_one_go(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSi
                     let Some(normal) = first_face_normal(body, *pick, first) else { return Ok(None) };
                     if let Some(b) = attempts::run_opt("app.chamfer_sides.concave_overflow_round", || {
                         concave_overflow_round(body, *pick, reach, Beside::Unread, |carried| {
-                            crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, normal)
+                            let made = crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, normal)?;
+                            straight(carried, made, normal)
                         })
                     })? {
                         return Ok(Some(b));
@@ -4199,6 +4362,67 @@ mod tests {
         let expected = width * (reach * r - r * r * (PI - turn) / 2.0) - column;
         let added = crate::measure(&built).unwrap().volume - before;
         assert!((added - expected).abs() < 1e-4, "{added} against {expected}");
+    }
+
+    /// tangency-labs/solidcraft#39741: the foot of a wall that leans over the floor by 20 degrees,
+    /// rounded by 2.22 over a tube that runs into the wall, its bore right through the floor or
+    /// ending in it. The round goes on over the tube's top, where its outside no longer cuts it, and
+    /// was refused.
+    ///
+    /// By hand: the round's section between the floor, the wall and the ball, along the wall, less
+    /// what of it the tube holds already, up to its top, and all that is over the bore.
+    #[test]
+    fn a_leaning_wall_s_foot_is_rounded_over_a_tube_that_runs_into_the_wall() {
+        let (lean, r, outside, bore, out, top, width) = (20_f64.to_radians(), 2.22_f64, 0.73_f64, 0.23_f64, 0.83_f64, 2.47_f64, 30.0);
+        let (long, slope) = (10.0, lean.det_tan());
+        let brow = Vec2::new(-long * lean.det_sin(), long * lean.det_cos());
+        let outline = [Vec2::new(-25.0, -12.0), Vec2::new(25.0, -12.0), Vec2::new(25.0, brow.y), brow, Vec2::new(0.0, 0.0), Vec2::new(-25.0, 0.0)];
+        // across is y, up is z, along the wall is x
+        let side = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+        let block = crate::build::extrude(&side, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, width).unwrap().pop().unwrap();
+        let post = crate::cylinder(Vec3::new(12.0, -out, -1.0), Vec3::Z, outside, top + 1.0).unwrap();
+        let block = crate::boolean(&block, &post, crate::BoolOp::Union).unwrap().unwrap();
+
+        // the corner's angle is a right one less the lean; the ball's centre is `reach` out, `r` up
+        let corner = PI / 2.0 - lean;
+        let reach = r / (corner / 2.0).det_tan();
+        // the round over the floor, `y` out from the foot: the ball's underside, and where the ball
+        // stands under the wall, what is over it too
+        let round = |y: f64| -> [[f64; 2]; 2] {
+            let half = (r * r - (reach - y).det_powi(2)).max(0.0).sqrt();
+            let wall = y / slope;
+            if half <= 0.0 && y < reach { [[0.0, wall], [0.0, 0.0]] } else { [[0.0, r - half], [r + half, wall.max(r + half)]] }
+        };
+        let within = y_section(reach, corner, r) * width;
+        let steps = 1000_u32;
+        let mut taken = 0.0;
+        for i in 0..steps {
+            let from = outside * (f64::from(i) + 0.5) / f64::from(steps);
+            for j in 0..steps {
+                let a = PI * (f64::from(j) + 0.5) / f64::from(steps);
+                let y = out - from * a.det_cos();
+                let up_to = if from < bore { f64::INFINITY } else { top };
+                let held: f64 = round(y).iter().map(|&[lo, hi]| (hi.min(up_to) - lo).max(0.0)).sum();
+                // both halves of the tube
+                taken += 2.0 * held * from * (outside / f64::from(steps)) * (PI / f64::from(steps));
+            }
+        }
+        let expected = within - taken;
+        for below in [12.5, 5.0] {
+            let drill = crate::cylinder(Vec3::new(12.0, -out, -below), Vec3::Z, bore, below + top + 1.0).unwrap();
+            let body = crate::boolean(&block, &drill, crate::BoolOp::Cut).unwrap().unwrap();
+            let before = crate::measure(&body).unwrap().volume;
+            let (built, gone) = fillet_removing(&body, &[Vec3::new(3.0, 0.0, 0.0)], r, FilletTurn::Mitre).unwrap();
+            assert!(gone.is_empty());
+            let added = crate::measure(&built).unwrap().volume - before;
+            assert!((added - expected).abs() < 1e-3, "bore {below} deep: {added} against {expected}");
+        }
+    }
+
+    /// The area between two lines that meet at the angle `corner` and the arc of radius `r` that
+    /// touches both, `reach` from where they meet.
+    fn y_section(reach: f64, corner: f64, r: f64) -> f64 {
+        reach * r - 0.5 * r * r * (PI - corner)
     }
 
     /// The pick on the boss's concave base edge of [`boss_on_rounded_plate`].
@@ -6730,6 +6954,29 @@ mod tests {
         }
     }
 
+    /// #41231: the round of a pipe's foot on a ball, beside another pipe, is kept wherever the pipe's
+    /// seam is. The round is a whole ring, its two ends meeting over the other pipe. Where the seam
+    /// splits its edge near an end, the ring is one face that closes on itself along an edge a hair past
+    /// its seam, and the check of the body kept called that face's loop turned over; with the seam past
+    /// the ends (330) the round itself was refused.
+    #[test]
+    fn a_round_of_a_pipes_foot_is_kept_wherever_its_seam_is() {
+        let ball = crate::sphere(Vec3::ZERO, 30.0).unwrap();
+        let along = crate::cylinder(Vec3::ZERO, Vec3::X, 18.0, 70.0).unwrap();
+        let both = crate::boolean(&ball, &along, crate::BoolOp::Union).unwrap().unwrap();
+        let axis = Vec3::new(0.422618262, 0.0, 0.906307787);
+        for turn in [0.0_f64, 10.0, 90.0, 290.0, 320.0, 330.0, 350.0] {
+            let pipe = crate::cylinder(Vec3::ZERO, axis, 15.0, 55.0).unwrap();
+            let pipe = crate::ops::transform(&pipe, Vec3::ZERO, Vec3::ZERO, axis, turn.to_radians()).unwrap();
+            let part = crate::boolean(&both, &pipe, crate::BoolOp::Union).unwrap().unwrap();
+            let foot = crate::tangent_chain(&part, &[Vec3::new(10.979944523, 15.0, 23.546567017)]).unwrap();
+            let made = fillet(&part, &foot, 4.0).unwrap_or_else(|e| panic!("seam turned by {turn}: {e}"));
+            let volume = crate::measure(&made).unwrap().volume;
+            assert!((volume - 175875.0237).abs() < 1e-3, "seam turned by {turn}: {volume}");
+            crate::validation::check_kept(&made).unwrap_or_else(|e| panic!("seam turned by {turn}: {e}"));
+        }
+    }
+
     /// The largest-fit clause comes out of a refusal with its separator, and nothing else does.
     #[test]
     fn the_fit_note_comes_out_with_its_separator() {
@@ -8319,6 +8566,86 @@ mod tests {
         assert_eq!(again.0, first.0);
         assert!(again.1 < first.1, "{} booleans, then {}", first.1, again.1);
         assert_eq!(run(4.6).2, 2, "another radius tries its own lids");
+    }
+
+    /// A plate with a wall of 5.07 that leans over it by 139.561 degrees, 40 wide, its foot along X,
+    /// and a countersunk hole square to the wall, or to the plate, whose mouth of radius 2.699 is
+    /// 2.754 from the foot: in the wall it cuts the top edge. `first` is made before the hole, which is
+    /// then cut on out of its mouth, `after` after it.
+    fn beside_a_countersink(in_wall: bool, first: impl Fn(&Body) -> Result<Body>, after: impl Fn(&Body) -> Result<Body>) -> f64 {
+        let (top, out) = ((3.858761637540225, 3.2885952357576453), (-0.6486381135616657, 0.7610969699290384));
+        let outline = [(-60.0, -22.0), (15.858761637540224, -22.0), (15.858761637540224, top.1), top, (0.0, 0.0), (-60.0, 0.0)];
+        let region = |points: &[(f64, f64)]| Region2 {
+            outer: Loop2::polygon(&points.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>()),
+            holes: vec![],
+        };
+        let part = crate::extrude(&Plane::YZ, &[region(&outline)], 0.0, 40.0).unwrap().remove(0);
+        let part = first(&part).unwrap();
+        // the mouth's middle, 2.754 from the foot along the face, and the way out of it
+        let (y, z, out) = if in_wall { (2.754 * out.1, -2.754 * out.0, out) } else { (-2.754, 0.0, (0.0, 1.0)) };
+        let half = Plane { origin: Vec3::new(4.874, y, z), x: Vec3::X, y: Vec3::new(0.0, out.0, out.1) };
+        let sunk = region(&[(0.0, -1.781), (1.969, -1.781), (1.969, -1.029), (2.699, 0.0), (2.699, 20.0), (0.0, 20.0)]);
+        let sunk = crate::revolve(&half, &[sunk], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap();
+        let part = crate::boolean(&part, &sunk, crate::BoolOp::Cut).unwrap().unwrap();
+        let made = after(&part).unwrap();
+        crate::check_kept(&made).unwrap();
+        crate::measure(&made).unwrap().volume
+    }
+
+    /// solidcraft#40756: a chamfer or a round whose contact line crosses a countersink's mouth has the
+    /// mouth itself as its opening, as where the hole is made after it. It was cut with the
+    /// countersink's cone run on out of the wall, which goes on widening: 8.350 mm³ too small here.
+    #[test]
+    fn a_blend_over_a_countersink_opens_as_wide_as_its_mouth() {
+        let foot = [Vec3::new(2.0, 0.0, 0.0)];
+        let equal = |b: &Body| chamfer_carrying_face(b, &foot, 4.631);
+        let two = |b: &Body| chamfer_sides_carrying_face(b, &foot, 4.631, ChamferSide::Distance(3.5), false);
+        let angle = |b: &Body| chamfer_sides_carrying_face(b, &foot, 4.631, ChamferSide::Angle(0.35), false);
+        let round = |b: &Body| fillet_removing(b, &foot, 12.573, FilletTurn::Mitre).map(|(b, _)| b);
+        let g2 = |b: &Body| fillet_g2(b, &foot, 12.573);
+        let ways: [(&str, &dyn Fn(&Body) -> Result<Body>); 5] =
+            [("equal", &equal), ("two distances", &two), ("angle", &angle), ("round", &round), ("G2 round", &g2)];
+        for in_wall in [true, false] {
+            for (name, blend) in ways {
+                let before = beside_a_countersink(in_wall, blend, |b| Ok(b.clone()));
+                let after = beside_a_countersink(in_wall, |b| Ok(b.clone()), blend);
+                assert!((after - before).abs() < 1e-5, "{name}, in the wall {in_wall}: {after} against {before}");
+            }
+        }
+        // worked out by hand: the chamfer's section, a triangle, times 40, less the part of the
+        // mouth's column in it
+        let plain = beside_a_countersink(true, |b| Ok(b.clone()), |b| Ok(b.clone()));
+        let added = beside_a_countersink(true, |b| Ok(b.clone()), equal) - plain;
+        assert!((added - (40.0 * 6.955_399 - 16.091_1)).abs() < 1e-2, "{added}");
+    }
+
+    /// The same where the foot is picked with an edge beside a strip of floor narrower than the
+    /// chamfer, so that the two are refused together and built one after the other.
+    #[test]
+    fn a_chamfer_over_a_countersink_picked_with_another_edge_opens_as_wide_as_its_mouth() {
+        let picks = [Vec3::new(2.0, 0.0, 0.0), Vec3::new(20.0, -50.0, -8.0)];
+        let equal = |b: &Body| chamfer_carrying_face(b, &picks, 4.631);
+        let two = |b: &Body| chamfer_sides_carrying_face(b, &picks, 4.631, ChamferSide::Distance(3.5), false);
+        let angle = |b: &Body| chamfer_sides_carrying_face(b, &picks, 4.631, ChamferSide::Angle(0.35), false);
+        let ways: [(&str, &dyn Fn(&Body) -> Result<Body>); 3] = [("equal", &equal), ("two distances", &two), ("angle", &angle)];
+        // a pocket in the plate, and a slot that leaves 2 of its floor along the walls
+        let pocketed = |b: &Body| {
+            let pocket = crate::box_solid(Vec3::new(5.0, -50.0, -8.0), Vec3::new(35.0, -30.0, 1.0))?;
+            let slot = crate::box_solid(Vec3::new(5.0, -48.0, -30.0), Vec3::new(35.0, -32.0, -7.0))?;
+            let b = crate::boolean(b, &pocket, crate::BoolOp::Cut)?.unwrap();
+            Ok(crate::boolean(&b, &slot, crate::BoolOp::Cut)?.unwrap())
+        };
+        for in_wall in [true, false] {
+            for (name, chamfer) in ways {
+                let before = beside_a_countersink(in_wall, |b| chamfer(&pocketed(b)?), |b| Ok(b.clone()));
+                let after = beside_a_countersink(in_wall, pocketed, |b| {
+                    let made = chamfer(b)?;
+                    assert!(made.history().is_some(), "{name}, in the wall {in_wall}: no face says where it came from");
+                    Ok(made)
+                });
+                assert!((after - before).abs() < 1e-4, "{name}, in the wall {in_wall}: {after} against {before}");
+            }
+        }
     }
 }
 

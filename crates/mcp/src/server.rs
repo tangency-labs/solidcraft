@@ -145,15 +145,14 @@ fn document_id_from_tool_result(result: &Value) -> Option<String> {
 }
 
 /// The commands that turn the app to another design tab, or replace the design it shows: a new
-/// design, an opened, imported, recovered or reverted file, a switch, Edit in Place going to the
-/// part's tab and back. (A tab closed on its own keeps its id: a later call that would act on it
-/// is refused.)
+/// design, an opened or imported file, a switch, Edit in Place going to the part's tab and back.
+/// (A tab closed on its own keeps its id: a later call that would act on it is refused. A reverted
+/// or recovered design stays in its tab, so these two name it as any command does: sent to the tab
+/// shown, a revert took the unsaved work of another design.)
 const TAB_TURNING_COMMANDS: &[&str] = &[
     "file.new",
     "doc.open",
     "file.import",
-    "doc.recover",
-    "file.revert_saved",
     "document.activate",
     "view.next_tab",
     "view.previous_tab",
@@ -195,6 +194,22 @@ fn turns_tab(name: &str, args: &Value) -> bool {
                         .any(|(id, params)| TAB_TURNING_COMMANDS.contains(&id) || crate::tools::command_turns_tab(id, Some(&params)))
                 })
         }
+        _ => false,
+    }
+}
+
+/// Whether `name`/`args` may read a design again from its file, which gives it another id
+/// ([`crate::tools::rereads_design`]). What a script runs is not known before.
+fn may_reread(name: &str, args: &Value) -> bool {
+    match name {
+        "run_script" => true,
+        "execute" | "call_command" => {
+            args.get(if name == "execute" { "command" } else { "id" }).and_then(Value::as_str).is_some_and(crate::tools::rereads_design)
+        }
+        "batch" => args
+            .get("commands")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| steps.iter().filter_map(crate::tools::batch_step_command).any(|(id, _)| crate::tools::rereads_design(id))),
         _ => false,
     }
 }
@@ -958,6 +973,14 @@ impl Tools for Agent {
             // shown, as before.
             let named = name != "batch" && result["isError"] != true && !Self::result_unavailable(&result);
             self.own_document = if named { document_id_from_tool_result(&result) } else { None };
+        } else if own_args.is_some() {
+            // This client's design was read again from its file, which gave it another id.
+            if let Some(design) = document_id_from_tool_result(&result).filter(|_| may_reread(name, args)) {
+                self.own_document = Some(design);
+            } else if name != "run_script" && may_reread(name, args) && (Self::result_unavailable(&result) || result["isError"] != true) {
+                // An older app does not say which: later calls act on the tab shown, as before.
+                self.own_document = None;
+            }
         }
         say_own_tab_gone(&mut result, own_args.as_ref());
         #[cfg(not(target_arch = "wasm32"))]
