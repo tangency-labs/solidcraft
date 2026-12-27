@@ -15,7 +15,9 @@ use super::Plane;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::expansion as exact;
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::tol::approx_tol3d;
 use crate::geom::vector3d::Point3;
 use crate::kernel::{Dip, Kernel};
 use crate::math::{det, EFF_ZERO, EFF_ZERO_SQRT};
@@ -351,6 +353,8 @@ struct HeightProfile {
     knots: Vec<f64>,
     /// Two heights closer than this are not told apart.
     noise: f64,
+    /// Whether that is the evaluation's error alone, and not a solve's tolerance.
+    exact: bool,
 }
 
 impl HeightProfile {
@@ -381,7 +385,18 @@ impl HeightProfile {
             degree: net.degree,
             knots,
             noise: 4.0 * error,
+            exact: true,
         }))
+    }
+
+    /// These heights read as a solve to `tolerance` reads them: two closer than that are not told
+    /// apart.
+    fn within(self, tolerance: f64) -> Self {
+        Self {
+            noise: self.noise.max(tolerance),
+            exact: false,
+            ..self
+        }
     }
 
     /// The distance from the plane at `t`.
@@ -434,7 +449,8 @@ impl HeightProfile {
     /// Whether the profile truly touches the plane at the turning point of its height nearest
     /// `at`, searched by Newton's method between `start` and `end`: its height there is zero
     /// within the noise. A side that stops short of the plane, or dips through it and comes
-    /// back, by a few nanometres has a turning point too, but not on the plane.
+    /// back, by a few nanometres has a turning point too, but not on the plane unless the heights
+    /// are read within a tolerance.
     fn touches(&self, k: &Kernel, at: f64, start: f64, end: f64) -> Result<bool> {
         let mut t = at;
         for _ in 0..TOUCH_STEPS {
@@ -458,12 +474,12 @@ impl HeightProfile {
     }
 
     /// The places among `places` where the profile crosses the plane, if `places`, in the
-    /// profile's order, are all its contacts with the plane between `start` and `end`, with a true
-    /// touch among them (#38047, review); `None` if that is not shown. The profile must stay on
-    /// one side of the plane between two neighbours, and where it is on the same side before and
-    /// after a place, it must truly touch the plane there ([`Self::touches`]). Then no contact is
-    /// missing. A side that misses a touch by a few nanometres has none, or two crossings close
-    /// together, and is left to the general intersector.
+    /// profile's order, are all its contacts with the plane between `start` and `end`; `None` if
+    /// that is not shown (#38047, review). The profile must stay on one side of the plane between
+    /// two neighbours, and where it is on the same side before and after a place, it must touch
+    /// the plane there ([`Self::touches`]). Then no contact is missing. Read exactly, a true touch
+    /// must be among them. A side that misses a touch by a few nanometres has none, or two
+    /// crossings close together. Read within a tolerance ([`Self::within`]), that is one touch.
     fn crossings(
         &self,
         k: &Kernel,
@@ -499,7 +515,7 @@ impl HeightProfile {
             }
             from = t;
         }
-        Ok(touched.then_some(crossed))
+        Ok((touched || !self.exact).then_some(crossed))
     }
 }
 
@@ -552,10 +568,10 @@ fn separate_places(
 ///
 /// A plane within a few degrees of the wall is where the general march is weak: a profile
 /// that touches the plane and crosses it a little further on gave the touch alone (#38047).
-/// Each line found belongs to the ruling nearest to it, and a crossing with none is lost. What was
-/// found is never changed: where every crossing has its line, the section stays as it is. A
-/// touch without one is not added, as the wall is on the same side of the plane before and
-/// after it.
+/// Each line found belongs to the ruling nearest to it, unless the side leaves the plane between
+/// the two (#39245), and a crossing with none is lost. What was found is never changed: where every
+/// crossing has its line, the section stays as it is. A touch without one is not added, as the
+/// wall is on the same side of the plane before and after it.
 ///
 /// A crossing close behind its touch makes a strip far thinner than the tolerance, which a boolean
 /// may put on the wrong side, and whose edges a later offset cannot move. So an added crossing is
@@ -572,13 +588,14 @@ pub(crate) fn add_lost_crossings(
     found: &mut SurfaceIntersection,
 ) -> Result<()> {
     let readings = k.contact_readings();
-    if !readings.adds_crossings() {
+    if !readings.adds_wall_crossings() {
         return Ok(());
     }
     let Some(Rulings {
         section,
         crossing,
-        dips,
+        places,
+        wall,
     }) = rulings(k, spline, domain, plane, plane_domain, approx_tol_3d)?
     else {
         return Ok(());
@@ -595,21 +612,43 @@ pub(crate) fn add_lost_crossings(
         lines.push((from, along));
     }
     let mut lost = crossing;
+    // where the profile is held to have contact, for the dips between
+    let mut ends = places.clone();
     for (curve, kind) in found.curves_3d.iter().zip(&found.curve_types) {
         if *kind == TsectCurveType::Touching {
             continue; // a point is no line
         }
-        let ends = curve.natural_interval();
-        let middle = curve.evaluate_point(k, 0.5 * (ends.min() + ends.max()))?;
+        let own = curve.natural_interval();
+        let middle = curve.evaluate_point(k, 0.5 * (own.min() + own.max()))?;
         let nearest = lines
             .iter()
             .map(|(from, along)| (middle - *from).cross(*along).length())
             .enumerate()
             .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some(own) = nearest.and_then(|(i, _)| lost.get_mut(i)) {
+        let Some((i, _)) = nearest else {
+            continue;
+        };
+        let (Some(&(_, along)), Some(&place)) = (lines.get(i), places.get(i)) else {
+            continue;
+        };
+        // A side that comes near the plane without a contact has a line there too, and it is not
+        // the line of a crossing the side goes away from the plane to reach (#39245).
+        if let Some(at) = wall.place_of(k, middle, along, place, &places)? {
+            let here = (at, wall.heights.gap(k, at)?);
+            let there = (place, wall.heights.gap(k, place)?);
+            if wall.heights.leaves_between(k, there, here)? {
+                ends.push(at);
+                continue;
+            }
+        }
+        if let Some(own) = lost.get_mut(i) {
             *own = false;
         }
     }
+    if !lost.contains(&true) {
+        return Ok(());
+    }
+    let dips = wall.dips(k, plane, &ends)?;
     let count = found.curves_3d.len();
     found.surface1_uv_curves.resize(count, None);
     found.surface2_uv_curves.resize(count, None);
@@ -637,15 +676,93 @@ struct Rulings {
     section: SurfaceIntersection,
     /// Which of its rulings are crossings.
     crossing: Vec<bool>,
-    /// Where the wall is farthest from the plane between each two neighbouring contacts, on the
-    /// stretch of the rulings that lies on both.
-    dips: Vec<Dip>,
+    /// The profile's parameter at each ruling.
+    places: Vec<f64>,
+    wall: Wall,
 }
+
+/// The profile of a wall whose rulings run along a plane.
+struct Wall {
+    generator: Curve,
+    /// Its heights over the plane, read as the contacts were ([`rulings`]).
+    heights: HeightProfile,
+    /// The stretch of the profile that is looked at.
+    start: f64,
+    end: f64,
+    /// From the profile to the middle of the stretch of the rulings that lies on both faces.
+    along: Point3,
+    /// The unit a dip's depth is given in.
+    tolerance: f64,
+}
+
+impl Wall {
+    /// Where the wall is farthest from the plane between each two neighbours of `contacts` and
+    /// the profile's ends.
+    fn dips(&self, k: &Kernel, plane: &Plane, contacts: &[f64]) -> Result<Vec<Dip>> {
+        let mut ends = contacts.to_vec();
+        ends.extend([self.start, self.end]);
+        ends.sort_by(f64::total_cmp);
+        dips_between(
+            k,
+            &self.generator,
+            (&self.heights, plane),
+            &ends,
+            self.along,
+            self.tolerance,
+        )
+    }
+
+    /// The profile's parameter at which its ruling, of unit direction `ruling`, goes by `point` of
+    /// the wall, between `place`, whose ruling is the nearest to it of those at `places`, and the
+    /// next of those (or the profile's end) on that side. `None` where it is on neither side.
+    fn place_of(
+        &self,
+        k: &Kernel,
+        point: Point3,
+        ruling: Point3,
+        place: f64,
+        places: &[f64],
+    ) -> Result<Option<f64>> {
+        let across = |v: Point3| v - ruling * v.dot(ruling);
+        let from = self.generator.evaluate_point(k, place)?;
+        let to = across(point - from);
+        let reach = to.dot(to);
+        let passes = |t: f64| -> Result<bool> {
+            Ok(across(self.generator.evaluate_point(k, t)? - from).dot(to) >= reach)
+        };
+        let below = places.iter().copied().filter(|&t| t < place);
+        let above = places.iter().copied().filter(|&t| t > place);
+        let sides = [
+            below.fold(self.start, f64::max),
+            above.fold(self.end, f64::min),
+        ];
+        for side in sides {
+            if !passes(side)? {
+                continue;
+            }
+            let (mut short, mut far) = (place, side);
+            for _ in 0..PLACE_HALVINGS {
+                let middle = 0.5 * (short + far);
+                if passes(middle)? {
+                    far = middle;
+                } else {
+                    short = middle;
+                }
+            }
+            return Ok(Some(far));
+        }
+        Ok(None)
+    }
+}
+
+/// Halvings of the stretch a line's place is searched on ([`Wall::place_of`]): they take it to the
+/// rounding of its ends.
+const PLACE_HALVINGS: usize = 52;
 
 /// Points at which a profile's height is read between two contacts ([`dips_between`]).
 const DIP_READINGS: u32 = 16;
 
-/// Where the profile `generator` with the `heights` is farthest from the plane between each two
+/// Where the profile `generator` with the `heights` over `plane` is farthest from it between each two
 /// neighbours of `ends`, moved by `along` onto the stretch of the rulings that is looked at. How
 /// far is given in units of `tolerance`.
 fn dips_between(
@@ -689,7 +806,9 @@ fn dips_between(
 /// plane, the profile's section is refused, or no ruling is tangent to it.
 ///
 /// One contact gives one ruling ([`separate_places`]), and the rulings are given only where they
-/// are shown to be all of them, with a true touch among them ([`HeightProfile::crossings`]).
+/// are shown to be all of them ([`HeightProfile::crossings`]): exactly, with a true touch among
+/// them, or else to the solve's own tolerance, at which a side that all but touches the plane, or
+/// just dips through it and comes back, has one contact there (#39245).
 fn rulings(
     k: &Kernel,
     spline: &BSplineSurface,
@@ -721,7 +840,7 @@ fn rulings(
     if !(v0 >= 0.0 && v1 <= 1.0 && profile.min() >= start && profile.max() <= end) {
         return Ok(None);
     }
-    let Some(heights) = HeightProfile::new(&net, plane)? else {
+    let Some(mut heights) = HeightProfile::new(&net, plane)? else {
         return Ok(None);
     };
     let knots = net.profile_knots.to_vec();
@@ -778,14 +897,14 @@ fn rulings(
     {
         return Ok(None);
     }
-    let kept = separate_places(k, &heights, &places, &section.curve_types)?;
-    let mut contacts: Vec<f64> = kept
-        .iter()
-        .filter_map(|&i| places.get(i))
-        .copied()
-        .collect();
-    contacts.sort_by(f64::total_cmp);
-    let Some(crossed) = heights.crossings(k, profile.min(), profile.max(), &contacts)? else {
+    // the tolerance the profile was solved to (`SurfOfExtrusion::intersect_with_plane_on`)
+    let solved_to = approx_tol_3d.map_or(EFF_ZERO_SQRT, |t| approx_tol3d(k, t).min(EFF_ZERO_SQRT));
+    let mut read = contacts(k, &heights, &profile, &places, &section.curve_types)?;
+    if read.is_none() {
+        heights = heights.within(solved_to);
+        read = contacts(k, &heights, &profile, &places, &section.curve_types)?;
+    }
+    let Some((kept, crossed)) = read else {
         return Ok(None);
     };
     let crossing: Vec<bool> = kept
@@ -804,11 +923,7 @@ fn rulings(
     let whole = ruling.natural_interval();
     let middle = ruling.evaluate_point(k, 0.5 * (whole.min() + whole.max()))?;
     let along = middle - generator.evaluate_point(k, place)?;
-    let mut ends = vec![profile.min()];
-    ends.extend(contacts);
-    ends.push(profile.max());
     let tolerance = approx_tol_3d.unwrap_or(EFF_ZERO_SQRT).max(EFF_ZERO_SQRT);
-    let dips = dips_between(k, &generator, (&heights, plane), &ends, along, tolerance)?;
     let curves = section
         .curves_3d
         .into_iter()
@@ -827,14 +942,49 @@ fn rulings(
     Ok(Some(Rulings {
         section: result,
         crossing,
-        dips,
+        places: kept
+            .iter()
+            .filter_map(|&i| places.get(i))
+            .copied()
+            .collect(),
+        wall: Wall {
+            generator,
+            heights,
+            start: profile.min(),
+            end: profile.max(),
+            along,
+            tolerance,
+        },
     }))
+}
+
+/// Which of the solutions at `places` are contacts of their own ([`separate_places`]), and the
+/// places of those where the profile crosses the plane, if they are shown to be all its contacts
+/// over `profile` ([`HeightProfile::crossings`]).
+fn contacts(
+    k: &Kernel,
+    heights: &HeightProfile,
+    profile: &Extent1d,
+    places: &[f64],
+    types: &[TsectCurveType],
+) -> Result<Option<(Vec<usize>, Vec<f64>)>> {
+    let kept = separate_places(k, heights, places, types)?;
+    let mut at: Vec<f64> = kept
+        .iter()
+        .filter_map(|&i| places.get(i))
+        .copied()
+        .collect();
+    at.sort_by(f64::total_cmp);
+    let crossed = heights.crossings(k, profile.min(), profile.max(), &at)?;
+    Ok(crossed.map(|crossed| (kept, crossed)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geom::vector3d::Vec3;
+    use crate::kernel::{AddedCrossings, ContactReadings};
+    use crate::nurbs::srf_basic::Surface as NurbSurface;
 
     /// The height profile over the plane z = 0 of one Bezier span with the control `heights`.
     fn over_the_plane(heights: &[f64]) -> HeightProfile {
@@ -978,5 +1128,109 @@ mod tests {
             assert!((dip.tolerances * 1e-6 - far / 36.0).abs() < 2e-3, "{dip:?}");
         }
         assert_eq!(dips.len(), 2);
+    }
+
+    /// Adds what the general intersector lost of the wall over 0 <= y <= 8 whose side is the cubic with
+    /// the control `heights` over z = 0, `long` long in x, where it found one line at each x of
+    /// `found`. Gives the x of all its lines then, and the dips noted.
+    fn added(
+        long: f64,
+        heights: &[f64; 4],
+        found: &[f64],
+        from: &AddedCrossings,
+    ) -> (Vec<f64>, Vec<Dip>) {
+        let mut k = Kernel::default();
+        k.set_contact_readings(ContactReadings::default().with_crossings(from));
+        let at = |x: f64, y: f64, z: f64| CPoint::new(x, y, z, 1.0);
+        let net = heights
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| {
+                let x = long * (i as f64 / 3.0);
+                vec![at(x, 0.0, h), at(x, 8.0, h)]
+            })
+            .collect();
+        let profile_knots = [[0.0; 4], [1.0; 4]].concat();
+        let net = NurbSurface::new(net, 3, 1, profile_knots, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let wall = BSplineSurface::from_nurb(net, false);
+        let mut section = SurfaceIntersection::default();
+        for &x in found {
+            let ends = vec![at(x, 0.0, 0.0), at(x, 8.0, 0.0)];
+            let line = NurbCurve::new(ends, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            section
+                .curves_3d
+                .push(Curve::from(BSplineCurve::from_nurb(line, 3, false)));
+            section.curve_types.push(TsectCurveType::Tangent);
+            section.deviations.push(0.0);
+        }
+        add_lost_crossings(
+            &k,
+            &wall,
+            &wall.natural_uv_domain(),
+            &Plane::from_normal(Point3::new(0.0, 0.0, 0.0), Vec3::Z),
+            &Extent2d::from_bounds(-1e3, -1e3, 1e3, 1e3),
+            Some(1e-6),
+            &mut section,
+        )
+        .unwrap();
+        let x_of = |c: &Curve| c.evaluate_point(&k, c.natural_interval().min()).unwrap().x;
+        (section.curves_3d.iter().map(x_of).collect(), from.dips())
+    }
+
+    /// The sides of #39245, whose crossing was lost beside a line where the side only comes near the
+    /// plane. The first stays 5.5e-7 above it at x = 2.006, rises to 7.76e-4 at 2.943 and crosses at
+    /// 3.411312. The second crosses at 28.848091, dips to 6.92e-4 at 32.793 and comes back to
+    /// 2.5e-8 above the plane at 40.684. Lowered by 3e-6, it has no contact there at all, and
+    /// crosses at 28.840493. (Roots and extrema of the cubics, by bisection.)
+    #[test]
+    fn a_crossing_lost_beside_a_near_touch_is_added() {
+        let first = [
+            0.025930888245370324,
+            -0.05899619708643422,
+            0.12718697783578214,
+            -0.24998393720301726,
+        ];
+        let second = [
+            0.13442185661699604,
+            -0.04961669600586649,
+            0.014667121207964734,
+            -0.003922896425937572,
+        ];
+        let lowered = second.map(|h| h - 3e-6);
+        for (long, side, near, crossing, dip) in [
+            (7.616664729357035, first, 2.006301, 3.411312, (2.943, 776.0)),
+            (
+                48.99962943197703,
+                second,
+                40.683973,
+                28.848091,
+                (32.793, 691.5),
+            ),
+            (
+                48.99962943197703,
+                lowered,
+                40.683973,
+                28.840493,
+                (32.793, 694.5),
+            ),
+        ] {
+            let (lines, dips) = added(long, &side, &[near], &AddedCrossings::default());
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!((lines[1] - crossing).abs() < 1e-5, "{lines:?}");
+            // the gap between the two is one of the places a result is held against
+            let (at, deep) = dip;
+            let gap = |d: &Dip| {
+                (d.at[0] - at).abs() < 0.03 * long && (d.tolerances - deep).abs() < 0.02 * deep
+            };
+            assert!(dips.iter().any(gap), "{dips:?}");
+            let halfway = |d: &Dip| (d.middle[2] - 0.5 * d.at[2]).abs() < 1e-12;
+            assert!(dips.iter().all(halfway), "{dips:?}");
+
+            // with its line there, or with the walls' crossings left out, nothing is added
+            let (lines, _) = added(long, &side, &[near, crossing], &AddedCrossings::default());
+            assert_eq!(lines, [near, crossing]);
+            let (lines, dips) = added(long, &side, &[near], &AddedCrossings::walls_left_out());
+            assert_eq!((lines, dips), (vec![near], vec![]));
+        }
     }
 }
