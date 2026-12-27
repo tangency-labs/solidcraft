@@ -623,6 +623,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   the plane of one of the edge's faces (`a_post_barely_proud_of_a_blocks_side_shells`,
   `solidcore-ops/src/offset/tests.rs`). Under a sloping top the faces carry the vertex past the
   touch, by the distance times the sine of the slope, and the end is found as anywhere else.
+  A dip the curve solve gives only as its two crossings holds such a touch too, as deep as the
+  tolerance and no deeper. The merge of the offset faces keeps to the same corner: where two
+  edges share an end within the tolerance and their bend brings them across each other further
+  on, that crossing splits neither (`crosses_beside_a_touch` in the kernel's `edge_touch.rs`;
+  `a_post_that_parts_a_blocks_top_shells_with_one_part_open`, in the same tests).
   Faces tangent only within the tangency angle θ (a Form's patches beside a star point) have
   offsets whose own edges agree where the normals do and lie up to 2 d sin(θ/2) apart between.
   Both faces then take the one curve lifted on the first face's offset: a face keeps its own
@@ -1162,6 +1167,11 @@ stitch:
    and stitched: from a tenth of the input's tolerance, ×10 per pass, at most four passes and never
    past |d| / 2. With `merge_sheet_side_walls` the side walls of a thickened sheet's coplanar edges
    become one face.
+   Where a crease ends partway along a straight rim (a wall on a part of a floor's side), the
+   triangle that closes the wall's end (`cap_vertex_gaps`) bounds the solid outside the corner.
+   Inside it lies in the floor's material and is left with a free edge. If the stitch leaves
+   the shell open, `take_out_walls_inside` takes such faces out (a face with a free edge has the
+   same region on both its sides) and stitches again.
 5. **A solid** goes to `shell_difference`: an inset is the input minus the offset, an outset the
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).
