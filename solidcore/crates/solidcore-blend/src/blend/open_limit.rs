@@ -347,7 +347,7 @@ fn convex(lines: &[Line]) -> Result<Option<(Vec<Side>, f64)>> {
     for line in lines {
         let [p, q] = line.ends;
         let along = Vec3::new(q[0] - p[0], q[1] - p[1], 0.0);
-        if !(along.length() > EFF_ZERO) {
+        if along.length().is_nan() || along.length() <= EFF_ZERO {
             return Ok(None);
         }
         let along = along.unitize()?;

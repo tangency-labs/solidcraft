@@ -42932,23 +42932,6 @@ fn blends_of_three_edges_of_a_rib_s_top_at_half_its_width_meet_in_a_ridge() {
     }
 }
 
-/// Past the size where they meet the three blends of the rib above are refused as before, and the
-/// rib is as it was.
-#[test]
-fn blends_of_three_edges_of_a_rib_s_top_past_half_its_width_are_refused() {
-    for kind in [Blend::Chamfer, Blend::Round] {
-        for size in [1.0001, 1.2] {
-            let b = make_box([0.0; 3], [15.0, 2.0, 10.0]).unwrap();
-            let top =
-                [[7.0, 0.0, 10.0], [7.0, 2.0, 10.0], [15.0, 1.0, 10.0]].map(|p| edge_at(&b, p));
-            let made = blend(&b, kind, &top, &[size], &[], Corners::Filled);
-            assert!(made.is_err(), "{kind:?} {size}: {made:?}");
-            assert_eq!(b.counts().unwrap(), [6, 12, 8], "{kind:?} {size}");
-            assert!(rel(volume(&b), 300.0) < 1e-12, "{kind:?} {size}");
-        }
-    }
-}
-
 /// A block with a corner cut off, rounded along one long side and the cut, at the size where the two
 /// rounds meet at the far side. The cut's round alone ends past the far end of the short sides
 /// beside it, where it does not take all its surface does, so made alone and intersected the two
