@@ -208,6 +208,7 @@ mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
 pub use slide::slide_out_with_fillets;
+pub use through_holes::close_openings;
 
 const OP: &str = "offset::offset_faces";
 

@@ -53,6 +53,7 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::are_same_to_tol;
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::{partition_face, sheet_face};
+use solidcore::offset::offset_faces::close_openings;
 use solidcore::query::api_queries::face_internal_point;
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p10::merge_curves_on_surface;
@@ -1300,6 +1301,42 @@ pub fn faces_left_without_area(body: &Body, order: &Order, faces: &[usize]) -> R
         .collect::<Result<Vec<_>>>()?;
     indices.sort_unstable();
     Ok(indices)
+}
+
+/// Remove `faces` and run each face they open on across its opening, on its own surface: a
+/// hole's wall, each of its mouths closed by the faces it lies in. A straight line between two
+/// of those faces that the hole cut in two goes on through the gap, also where the two only touch
+/// along it (a round and the wall beside it), which no extension of them finds. `None` where that
+/// does not close the solid. Unlike [`remove_extending_neighbours`] no neighbour grows past the
+/// edges of the opening, so a selection whose neighbours must meet in a new edge is not closed.
+///
+/// # Errors
+/// [`Error::Argument`] for no face, too many or one twice; [`Error::Cancelled`] when the work is
+/// cancelled; the errors of copying, of the edit and of the solid check.
+pub fn remove_closing_openings(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+) -> Result<Option<(Body, History)>> {
+    if faces.is_empty() || faces.len() > MAX_FACES {
+        return Err(Error::Argument);
+    }
+    let (result, mapped) = body.copy_with_order(order)?;
+    let picked = crate::blend::each_once(&mapped.faces, faces)?;
+    let mut closed = false;
+    let history = history::recorded(&result, &mapped, Made::Plain, || {
+        closed = with_body("remove_closing_openings", &result, |k, b| {
+            close_openings(k, b, &picked)
+        })?;
+        Ok(())
+    })?;
+    if !closed {
+        return Ok(None);
+    }
+    let (solid, proof) = run_taking("remove_closing_openings", &[("brep", &result)], |k| {
+        finish_proved(k, result.take_held().0, Expect::SOLID)
+    })??;
+    Ok(Some((Body::held(solid, proof), history)))
 }
 
 /// What bounds the faces a removal takes out, and so how their neighbours close the gap.
