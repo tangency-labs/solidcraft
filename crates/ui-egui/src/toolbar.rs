@@ -740,7 +740,8 @@ impl FileAction {
 fn new_drawing(app: &mut SolveApp) {
     let entered = !crate::drawing_workspace::active(app);
     let made = crate::workspace::enter(app, "drawing").and_then(|()| {
-        app.run("drawing.create", json!({})).map(drop).inspect_err(|_| {
+        let params = crate::prefs::drawing_started_in_app(app, json!({}));
+        app.run("drawing.create", params).map(drop).inspect_err(|_| {
             if entered {
                 let _ = crate::workspace::enter(app, "design");
             }
@@ -1352,7 +1353,7 @@ pub(crate) const STEP_PMI_BY_DEFAULT: bool = false;
 
 /// Whether the shown design's STEP export starts with its GD&T and dimensions included.
 fn step_pmi_default(app: &SolveApp) -> bool {
-    STEP_PMI_BY_DEFAULT && app.session.doc.annotations.has_pmi()
+    STEP_PMI_BY_DEFAULT && app.session.doc.has_pmi()
 }
 
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
@@ -1441,7 +1442,7 @@ fn takes_visible_only(name: &str) -> bool {
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades. For an export of the design shown.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
-    let has_pmi = app.session.doc.annotations.has_pmi();
+    let has_pmi = app.session.doc.has_pmi();
     exported_design(app, path, result, visible_only, has_pmi);
 }
 
@@ -1889,8 +1890,9 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 /// The folded ribbon's tab, clicked: its panels open over the view, as the whole ribbon would
-/// show them, until a command starts (`SolveApp::start` closes it), the pointer leaves them,
-/// Escape is pressed or the open tab is clicked again (#10112).
+/// show them, until a command starts (`SolveApp::start` closes it), the pointer leaves them, a
+/// finger taps elsewhere (one lifted has not left them: [`pointer_or_last_touch`]), Escape is
+/// pressed or the open tab is clicked again (#10112).
 fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: Rect) {
     let t = Tokens::get();
     let layout = app.ui.layout;
@@ -1933,12 +1935,33 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
         || app.plugin_menu.open
         || app.viewport.context_menu.is_some()
         || ribbon::dragging(&ctx);
-    let left = ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| !r.expand(t.space_4).contains(p));
+    let left = pointer_or_last_touch(&ctx).is_none_or(|p| !r.expand(t.space_4).contains(p));
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     if tab_click == Some(true) || (!busy && (left || escape)) {
         app.ui.ribbon_open = false;
         ctx.request_repaint();
     }
+}
+
+/// Where the pointer is, or where the last finger was lifted: a lifted finger leaves egui no pointer,
+/// as a mouse leaving the window does (#39090). Called on each frame the folded ribbon's panels are
+/// open, the one whose tap opened them included. `None` once a mouse has left the window.
+fn pointer_or_last_touch(ctx: &egui::Context) -> Option<egui::Pos2> {
+    let id = egui::Id::unique("sc_ribbon_last_touch");
+    let (pointer, touch) = ctx.input(|i| {
+        let touch = i.events.iter().rev().find_map(|e| match e {
+            egui::Event::Touch { pos, .. } => Some(*pos),
+            _ => None,
+        });
+        (i.pointer.latest_pos(), touch)
+    });
+    if let Some(at) = touch {
+        ctx.data_mut(|d| d.insert_temp(id, at));
+    } else if pointer.is_some() && !ctx.input(|i| i.any_touches()) {
+        // A mouse has taken over from the finger.
+        ctx.data_mut(|d| d.remove::<egui::Pos2>(id));
+    }
+    pointer.or_else(|| ctx.data(|d| d.get_temp(id)))
 }
 
 /// One ribbon button as SolidCraft sees it: the command pinned there, the one a click runs (a
@@ -3611,8 +3634,12 @@ pub(crate) fn finish_tool(app: &mut SolveApp) {
 pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     let sketch = (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch)));
     let held = if !crate::workspace::tool_receives_input(app) { app.tool.take() } else { None };
+    // The Text tool that waits with its dialog after Apply ends with it: not put back once Esc
+    // closed the dialog.
+    let waiting = crate::sketch_text::waiting(app);
     shortcuts_focused(app, ctx);
     if let Some(tool) = held
+        && (!waiting || crate::sketch_text::waiting(app))
         && (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch))) == sketch
         && app.tool.is_none()
     {
@@ -3935,6 +3962,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         {
             continue;
         }
+        // Tab takes the model line under a centre annotation the Dimension tool shades, and back (#32487).
+        if drawing && k == Key::Tab && mods.is_none() && crate::drawing_workspace::dimension::cycle_pick(app) {
+            continue;
+        }
         // Delete and Backspace delete the selection through the model's own path.
         if drawing_history && matches!(k, Key::Delete | Key::Backspace) && !mods.command && !mods.alt {
             crate::viewport::delete_selection(app);
@@ -4192,6 +4223,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     || app.tree.selected_weld.is_some()
                     || !app.tree.picked_canvases.is_empty()
                     || !app.tree.picked_joints.is_empty()
+                    || app.tree.picked_section.is_some()
                     || app.session.active_sketch.is_none()
                 {
                     crate::edit_clipboard::drop_cut(app);
@@ -5604,6 +5636,17 @@ mod header_report_tests {
         let first = h.app.run("drawing.inspect", json!({})).unwrap()["sheets"][0]["id"].clone();
         assert!(first.is_string());
         assert_eq!(crate::drawing_sheet_page::inspect(&h.app)["sheet"], first, "the first sheet is shown");
+    }
+
+    /// With the app in French, File › New Drawing makes a French drawing (#19884).
+    #[test]
+    fn file_menu_new_drawing_in_french_is_a_french_drawing() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "fr".into();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        FileAction::NewDrawing.run(&mut h.app);
+        assert_eq!(h.app.session.drawing("drawing.inspect").ok().map(|d| d.language.as_str()), Some("fr"));
     }
 
     /// A New Drawing the command refuses (the preferred template is gone) leaves the user in Design
@@ -8009,6 +8052,56 @@ mod dropdown_toggle_tests {
             assert!(h.app.run("view.ribbon_tabs_only", json!({"on": true})).is_ok());
             assert!(h.app.preferences.ribbon_tabs_only, "{layout}: `on` sets it");
             assert!(h.app.session.undo.is_empty(), "{layout}: a window setting, not a design change");
+        }
+    }
+
+    /// #39090: a finger's tap on a folded ribbon's tab opens its panels, and they stay open once the
+    /// finger is lifted, until a tap elsewhere. A mouse that leaves the window still closes them.
+    #[test]
+    fn ribbon_tabs_only_stays_open_after_a_tap_until_a_tap_elsewhere() {
+        fn finger(at: egui::Pos2, down: bool) -> Vec<egui::Event> {
+            let phase = if down { egui::TouchPhase::Start } else { egui::TouchPhase::End };
+            let mut events = vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: at, force: None }];
+            events.extend(crate::test_support::pointer(at, down));
+            if !down {
+                events.push(egui::Event::PointerGone);
+            }
+            events
+        }
+        for layout in ["compact", "floating"] {
+            // The press and the lift in a frame each, or a tap so quick that one frame has both.
+            for quick in [false, true] {
+                let mut h = Harness::new();
+                h.app.home.open = false;
+                h.app.run("view.layout", json!({ "mode": layout })).unwrap();
+                h.app.start("view.ribbon_tabs_only");
+                h.frames(3);
+                let tap = |h: &mut Harness, at: egui::Pos2| {
+                    if quick {
+                        h.frame_with([finger(at, true), finger(at, false)].concat());
+                    } else {
+                        h.frame_with(finger(at, true));
+                        h.frame_with(finger(at, false));
+                    }
+                    h.frames(3);
+                };
+                let tab = rect_of("toolbar_tab:SURFACE").unwrap().center();
+                tap(&mut h, tab);
+                assert_eq!(h.app.ui.tab, "SURFACE");
+                assert!(h.app.ui.ribbon_open, "{layout}, quick: {quick}: the panels stay open once the finger is lifted");
+                assert!(rect_of("panel:SURFACE:CREATE").is_some(), "{layout}, quick: {quick}: the panels are drawn");
+
+                let away = h.app.viewport.rect.unwrap().center() + egui::vec2(0.0, 150.0);
+                tap(&mut h, away);
+                assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: a tap elsewhere closes the panels");
+
+                h.step(&json!({"click": [tab.x, tab.y]})).unwrap();
+                h.frames(2);
+                assert!(h.app.ui.ribbon_open, "{layout}, quick: {quick}: a mouse opens them after a finger");
+                h.frame_with(vec![egui::Event::PointerGone]);
+                h.frames(2);
+                assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: the mouse leaving the window closes the panels");
+            }
         }
     }
 
@@ -10544,6 +10637,41 @@ mod command_start_tab_tests {
         let (status, _, error) = h.app.status.clone().expect("the status line keeps a warning");
         assert!(status.contains("move on its own"), "the last warning stays on the status line: {status}");
         assert_ne!(status, tr!("ui.break_link_done", name = "hinge"));
+        assert!(!error);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #36025: a linked design's configuration table stays in its file when the assembly has one,
+    /// and the app says so, naming the rows, in Messages and on the status line. The reply's
+    /// notices were not shown in the window.
+    #[test]
+    fn ribbon_break_link_shows_the_configurations_it_leaves_behind() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-break-link-configurations-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("plate.sc");
+        let mut part = solidcraft_engine_app::session();
+        part.execute("parameters.add", &json!({"name": "w", "expression": "20 mm"})).unwrap();
+        part.execute("solid.box", &json!({"length": 10, "width": "w", "height": 5})).unwrap();
+        part.execute("config.configure", &json!({"params": ["w"]})).unwrap();
+        part.execute("config.row", &json!({"name": "Narrow", "values": {"param:w": "10 mm"}})).unwrap();
+        part.execute("file.save", &json!({"path": source})).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "gap", "expression": "3 mm"})).unwrap();
+        h.app.run("config.configure", json!({"params": ["gap"]})).unwrap();
+        let inserted = h.app.run("component.insert_design", json!({"path": source})).unwrap();
+        let (component, occurrence) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+        h.app.status = None;
+        h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occurrence]}]})).unwrap();
+        h.app.start("component.break_link");
+        assert!(!h.app.session.doc.links.contains_key(&component), "the link is broken: {:?}", h.app.status);
+        let names_the_row = |text: &str| text.contains("plate.sc") && text.contains("Narrow");
+        let said: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
+        assert!(said.iter().any(|m| names_the_row(m)), "Messages name the row left behind: {said:?}");
+        let (status, _, error) = h.app.status.clone().expect("the status line keeps the notice");
+        assert!(names_the_row(&status), "the notice stays on the status line: {status}");
         assert!(!error);
         let _ = std::fs::remove_dir_all(folder);
     }

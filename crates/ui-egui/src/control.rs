@@ -24,11 +24,12 @@
 //! - `ui.click {x, y, button?, shift?}`, `ui.move {x, y}`: real
 //!   pointer input in screen points; `ui.scroll {x, y, delta}`: mouse-wheel input in
 //!   points (zooms); `ui.key {key, cmd?, shift?}`, `ui.text {text}`
-//! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?, labels?}`:
+//! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?, threads?, labels?}`:
 //!   render of the model with the current camera, drawn on the app's GPU device, or by the CPU
 //!   rasterizer in the web app and where the device cannot draw it (the reply's `renderer` names
 //!   which), in the window's theme, with the section the viewport shows (no window needed); the
-//!   ground grid and the origin's axes as the window shows them, unless `grid` or `axes` says
+//!   ground grid and the origin's axes as the window shows them, unless `grid` or `axes` says;
+//!   cosmetic thread marks unless `threads` is false
 //! - `ui.icon_audit {reset?, stop?}`: collect/drain requested icon names, resolved masters and placeholder flags;
 //! - `ui.panel_fixture {enabled?, preset?, translucency_percent?, reduced_motion?}`: opt-in synthetic content in the real panel host;
 //!   `{}` observes the current host, probe and Session without ticking or model commands
@@ -964,6 +965,8 @@ struct ViewLook {
     plain_cap: bool,
     one_hatch: bool,
     guides: solidcraft_engine::view::Guides,
+    /// Draw the marks of cosmetic threads, as the viewport does.
+    threads: bool,
 }
 
 impl ViewLook {
@@ -997,7 +1000,7 @@ impl ViewLook {
             palette.background_middle = middle.map(|[r, g, b]| solidcraft_viewport::Rgb(r, g, b));
         }
         let one_hatch = preferences.section_hatch == crate::prefs::SectionHatch::One;
-        ViewLook { palette, section, plain_cap, one_hatch, guides }
+        ViewLook { palette, section, plain_cap, one_hatch, guides, threads: true }
     }
 
     /// `session` seen by `cam` in this look.
@@ -1009,7 +1012,7 @@ impl ViewLook {
             solidcraft_engine::view::world_curve_parts,
             &self.palette,
             self.guides,
-            true,
+            self.threads,
         )
         .map_err(|e| e.to_string())?;
         scene.plain_cap = self.plain_cap;
@@ -1254,7 +1257,28 @@ pub(crate) fn host_save(app: &mut SolveApp, req: &ControlRequest) -> bool {
     true
 }
 
+/// Add the design's revision right before and right after a command ran to its reply
+/// (`revisions`, beside `ok`): a client that sends several commands sees whether anyone else
+/// changed the design in between, also while its command waited or computed.
+pub(crate) fn say_revisions(reply: &mut Value, before: u64, after: u64) {
+    if let Value::Object(o) = reply {
+        o.insert("revisions".into(), json!({"before": before, "after": after}));
+    }
+}
+
 fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    if !matches!(req.method.as_str(), "engine.execute" | "command") {
+        return run_request(app, ctx, req);
+    }
+    let before = app.session.design_revision();
+    let mut out = run_request(app, ctx, req);
+    if let Outcome::Done(reply) = &mut out {
+        say_revisions(reply, before, app.session.design_revision());
+    }
+    out
+}
+
+fn run_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
     let level = match request_param_check(&req.method, &req.params) {
         Ok(level) => level,
         Err(e) => return err(e),
@@ -2421,7 +2445,7 @@ struct ModelRender {
 }
 
 impl ModelRender {
-    fn draw(self, session: &solidcraft_engine::Session) -> Outcome {
+    fn draw(mut self, session: &solidcraft_engine::Session) -> Outcome {
         // A path outside the request's folders is refused before anything is drawn.
         if let Some(Err(e)) = self.q.path.as_deref().map(vfs::check) {
             return err(e);
@@ -2433,6 +2457,12 @@ impl ModelRender {
             Err(e) => return err(e.to_string()),
         };
         let session = shown.as_ref().unwrap_or(session);
+        if self.q.fit == Some(true) {
+            match solidcraft_engine::view::picture_fit(session, self.cam) {
+                Ok(cam) => self.cam = cam,
+                Err(e) => return err(e.to_string()),
+            }
+        }
         let scene = match self.look.scene(session, &self.cam) {
             Ok(scene) => scene,
             Err(e) => return err(e),
@@ -2453,7 +2483,9 @@ fn model_render(app: &SolveApp, q: params::Render) -> ModelRender {
         viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
         ladder: shown.ladder,
     };
-    ModelRender { look: ViewLook::of(app, guides), cam: app.cam, q }
+    let mut look = ViewLook::of(app, guides);
+    look.threads = q.threads.unwrap_or(true);
+    ModelRender { look, cam: app.cam, q }
 }
 
 /// A background design tab's [`ModelRender`].
@@ -2465,7 +2497,9 @@ fn model_render_for(session: &solidcraft_engine::Session, cam: &Camera, bg: &Bac
         viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
         ladder: crate::prefs::grid_ladder(bg.preferences, &session.doc.units),
     };
-    ModelRender { look: ViewLook::of_tab(session, bg.preferences, bg.viewport_dark, guides), cam: *cam, q }
+    let mut look = ViewLook::of_tab(session, bg.preferences, bg.viewport_dark, guides);
+    look.threads = q.threads.unwrap_or(true);
+    ModelRender { look, cam: *cam, q }
 }
 
 /// A `ui.render` to draw on a worker beside the window (`control_job`): drawn as the window
@@ -2908,6 +2942,7 @@ fn handle_background_request(
         &p_owned
     };
     let mut run = |session: &mut solidcraft_engine::Session| {
+        let before = matches!(req.method.as_str(), "engine.execute" | "command").then(|| session.design_revision());
         let own = session.param_check;
         if let Some(level) = level {
             session.param_check = level;
@@ -2918,6 +2953,9 @@ fn handle_background_request(
             && let Value::Object(o) = &mut reply
         {
             o.insert("param_check".into(), json!(level.name()));
+        }
+        if let Some(before) = before {
+            say_revisions(&mut reply, before, session.design_revision());
         }
         reply
     };
@@ -5396,6 +5434,30 @@ pub(crate) mod tests {
         assert!(revision > other_revision, "{revision} after {other_revision}");
     }
 
+    /// #41617: a command's reply says the revision the design had right before and right after it,
+    /// so a client sees that a person changed the design between two of its commands.
+    #[test]
+    fn a_commands_reply_says_the_revisions_around_it() {
+        fn run(h: &mut crate::scenario::Harness, command: &str, params: Value) -> (u64, u64) {
+            let r = h.call("engine.execute", json!({"command": command, "params": params}));
+            (r["revisions"]["before"].as_u64().expect("before"), r["revisions"]["after"].as_u64().expect("after"))
+        }
+        let cube = |x: i32| json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "operation": "new"});
+        let mut h = crate::scenario::Harness::new();
+        let first = run(&mut h, "solid.box", cube(0));
+        assert!(first.1 > first.0, "{first:?}");
+        assert_eq!(h.call("document.revision", json!({}))["result"]["revision"], first.1);
+        // A read, and a command that fails, leave it.
+        assert_eq!(run(&mut h, "inspect.measure", json!({})), (first.1, first.1));
+        assert_eq!(run(&mut h, "solid.extrude", json!({"sketch": "none", "distance": 1})), (first.1, first.1));
+        // The person at the window makes a box: the next command starts from another revision.
+        h.app.session.execute("solid.box", &cube(20)).expect("the person's box");
+        let second = run(&mut h, "solid.box", cube(40));
+        assert!(second.0 > first.1 && second.1 > second.0, "{first:?} {second:?}");
+        // Only a single command's reply has them.
+        assert!(h.call("document.inspect", json!({})).get("revisions").is_none());
+    }
+
     /// The Assistant bridge (#23624) answers on the control channel, reads as a read where it only
     /// reads, refuses what it should, and has no method to approve for the person.
     #[test]
@@ -5904,6 +5966,41 @@ pub(crate) mod tests {
         std::fs::read(path).unwrap()
     }
 
+    /// `ui.render`'s `fit` frames what the picture shows, with `isolate` that body alone: the same
+    /// picture as a fitted one of a design that shows nothing else. The window's view stays.
+    #[test]
+    fn a_fitted_model_render_frames_the_bodies_it_shows() {
+        if !crate::gpu::test_picture_renderer() {
+            return;
+        }
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Near"})).unwrap();
+        let far = json!({"length": 10, "width": 10, "height": 10, "corner": [900, 0, 0], "operation": "new", "body_name": "Far"});
+        s.execute("solid.box", &far).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        app.fit_view();
+        let dir = std::env::temp_dir().join(format!("solidcraft-render-fit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fit.png");
+        let picture = |app: &mut SolveApp, extra: Value| {
+            let mut p = json!({"path": path.to_string_lossy(), "width": 200, "height": 140, "grid": false, "axes": false});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (req, _rx) = ControlRequest::new("ui.render", p);
+            match handle(app, &crate::fonts::test_context(), &req) {
+                Outcome::Done(v) => assert_eq!(v["ok"], true, "{v}"),
+                Outcome::Screenshot { .. } | Outcome::Deferred => panic!("ui.render took a screenshot"),
+            }
+            std::fs::read(&path).unwrap()
+        };
+        let view = json!(app.cam);
+        let fitted = picture(&mut app, json!({"isolate": ["Far"], "fit": true}));
+        assert_eq!(json!(app.cam), view, "the window's view stays");
+        assert_ne!(fitted, picture(&mut app, json!({"isolate": ["Far"]})), "unfitted, it is a speck in the design's view");
+        app.session.execute("browser.visibility", &json!({"visible": true, "isolate": true, "items": ["Far"]})).unwrap();
+        assert_eq!(fitted, picture(&mut app, json!({"fit": true})), "as if the design showed nothing else");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `ui.render` draws in the window's theme (#974): its background is the viewport's, light
     /// or dark, and with the 3D view in the other theme's colours, the view's (#4146).
     #[test]
@@ -6068,6 +6165,31 @@ pub(crate) mod tests {
         app.ui.show_grid = true;
         app.set_origin_shown(true);
         same("both-on-again", shot(&mut app, json!({})), &all);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A model render draws the marks of a cosmetic thread, as the window does, and
+    /// `threads: false` leaves them out of that render.
+    #[test]
+    fn model_render_draws_thread_marks_unless_asked_not_to() {
+        if !crate::gpu::test_picture_renderer() {
+            return;
+        }
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.cylinder", &json!({"diameter": 6.35, "height": 20, "base": [0, 0, 0]})).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        app.cam.set_view(solidcraft_viewport::StandardView::Front);
+        app.cam.target = cad_values::Vec3::new(0.0, 0.0, 10.0);
+        app.cam.distance = 40.0;
+        let dir = std::env::temp_dir().join(format!("solidcraft-render-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        let smooth = render_with(&mut app, &path, json!({})).0;
+        app.session.execute("solid.thread", &json!({"face": [3.175, 0, 10], "series": "acme", "designation": "1/4-16 ACME"})).unwrap();
+        let marked = render_with(&mut app, &path, json!({})).0;
+        assert!(marked != smooth, "the marks are drawn by default");
+        assert!(render_with(&mut app, &path, json!({"threads": true})).0 == marked, "`threads: true` is the default");
+        assert!(render_with(&mut app, &path, json!({"threads": false})).0 == smooth, "`threads: false` leaves the marks out");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
