@@ -993,6 +993,26 @@ fn picked_edges_straight(k: &Kernel, b: &Brep, f: FaceId, picked: &[EdgeId]) -> 
     Ok(true)
 }
 
+/// Not the fork's (SolidCraft #42122): how far from `a` along the unit vector `d` the line there
+/// meets the straight edge between `ends`, both in a plane with the unit normal `up`. `None`
+/// where it passes the edge by more than `tolerance`, or runs along it.
+fn meets_along(
+    a: Point3,
+    d: Vec3,
+    [start, end]: [Point3; 2],
+    up: Vec3,
+    tolerance: f64,
+) -> Option<f64> {
+    let u = (end - start).unitize().ok()?;
+    let across = d.cross(u).dot(up);
+    if across.abs() < 1e-3 {
+        return None;
+    }
+    let along = (start - a).cross(u).dot(up) / across;
+    let t = (a + d * along - start).dot(u);
+    (t >= -tolerance && t <= (end - start).length() + tolerance).then_some(along)
+}
+
 /// Not the fork's (T-7242): the column of an open run of planar walls standing on face `f`
 /// (outward normal `up`) at any slope, each carried on through `f` along its own slope: a
 /// [`WallColumn`] with [`WallColumn::half_spaces`]. The box cut above the face goes round the
@@ -1016,6 +1036,13 @@ fn half_space_column(
     let mut near = f64::INFINITY;
     let mut outline = Vec::new();
     let mut feet = Vec::new();
+    let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0));
+    let mut straight = Vec::new();
+    for &q in picked {
+        if edge::faces(b, q, None)?.contains(&f) && picked_edges_straight(k, b, f, &[q])? {
+            straight.push([edge_point(k, b, q, 0.0)?, edge_point(k, b, q, 1.0)?]);
+        }
+    }
     for &(g, w) in run {
         let Ok((_, out)) = outward_plane(k, b, w) else {
             return Ok(None);
@@ -1037,6 +1064,21 @@ fn half_space_column(
                 if edge::faces(b, q, None)?.contains(&f) {
                     near = near.min(edge_closest_point(k, b, q, p)?.closest.distance);
                 }
+            }
+        }
+        // (SolidCraft #42122) an earlier blend beside a straight picked edge takes the foot's end
+        // off, by that blend's size: within REACH the foot is carried on along its line to the
+        // picked edge, as it ran before
+        let (mut a, mut z) = (a, z);
+        for &ends in &straight {
+            let Some(along) = meets_along(a, d, ends, up, tolerance) else {
+                continue;
+            };
+            let past = along - (z - a).length();
+            if along < 0.0 && -along <= REACH * size {
+                a += d * along;
+            } else if past > 0.0 && past <= REACH * size {
+                z += d * past;
             }
         }
         // the slope: in the wall's plane, square to the foot, down through the face
@@ -1146,7 +1188,7 @@ fn half_space_column(
         box_corners,
         beside,
         at,
-        tolerance: vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0)),
+        tolerance,
         outside: false,
         open_ends: None,
         half_spaces,
