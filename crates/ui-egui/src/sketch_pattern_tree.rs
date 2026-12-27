@@ -26,7 +26,8 @@ struct Pattern {
 /// The sketch's patterns, from the stored document, so rolled-back sketches retain their
 /// children without showing preview-only copies.
 fn patterns(app: &SolveApp, sketch: u64) -> Vec<Pattern> {
-    let patterns: Vec<_> = app.session.doc.sketch(sketch).map(|sk| sk.patterns.clone()).unwrap_or_default();
+    let sk = app.session.doc.sketch(sketch).ok();
+    let patterns: Vec<_> = sk.map(|sk| sk.patterns.clone()).unwrap_or_default();
     let active = app.session.active_sketch == Some(sketch);
     patterns
         .into_iter()
@@ -37,23 +38,28 @@ fn patterns(app: &SolveApp, sketch: u64) -> Vec<Pattern> {
             };
             let suffix = pattern.id.strip_prefix("pat").unwrap_or(&pattern.id);
             let label = format!("{} {suffix}", solidcraft_ui_text::tr_label(name));
-            // The sources are inputs to the pattern: selecting its row must only delete copies.
-            // Select point copies when the point itself is a source; curve endpoints go with curves.
-            let sources: std::collections::BTreeSet<_> = pattern.entities.iter().collect();
-            let copies: Vec<_> = pattern
-                .instances
-                .iter()
-                .flat_map(|instance| &instance.curves)
-                .map(|id| Sel::SketchCurve { id: id.clone(), sketch: None })
-                .chain(
-                    pattern
-                        .instances
-                        .iter()
-                        .flat_map(|instance| &instance.points)
-                        .filter(|(source, _)| sources.contains(source))
-                        .map(|(_, id)| Sel::SketchPoint { id: id.clone() }),
-                )
-                .collect();
+            // A pattern carried by a closed group is selected with its whole group so Delete
+            // cannot tear part of the closed group apart; otherwise selecting the row picks only
+            // copies (not sources).
+            let copies: Vec<_> = if let Some(group) = sk.and_then(|sk| sk.group_carrying_pattern(&pattern.id)) {
+                group.curves.iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect()
+            } else {
+                let sources: std::collections::BTreeSet<_> = pattern.entities.iter().collect();
+                pattern
+                    .instances
+                    .iter()
+                    .flat_map(|instance| &instance.curves)
+                    .map(|id| Sel::SketchCurve { id: id.clone(), sketch: None })
+                    .chain(
+                        pattern
+                            .instances
+                            .iter()
+                            .flat_map(|instance| &instance.points)
+                            .filter(|(source, _)| sources.contains(source))
+                            .map(|(_, id)| Sel::SketchPoint { id: id.clone() }),
+                    )
+                    .collect()
+            };
             let selected = active && !copies.is_empty() && copies.iter().all(|copy| app.session.selection.contains(copy));
             Pattern { id: pattern.id.clone(), label, icon, selected, copies }
         })
@@ -61,8 +67,8 @@ fn patterns(app: &SolveApp, sketch: u64) -> Vec<Pattern> {
 }
 
 /// A pattern row clicked or double-clicked: a double-click opens the sketch (its placement's
-/// component active) and the pattern's editor; a click selects the copies while the sketch is
-/// edited, else the sketch.
+/// component active) and the pattern's editor (or Edit Group Contents when held inside a closed
+/// group); a click selects the copies while the sketch is edited, else the sketch.
 fn act(app: &mut SolveApp, sketch: u64, occurrence: Option<(u64, &[u64])>, pattern: Pattern, double: bool, clicked: bool) {
     if double {
         if let Some((component, path)) = occurrence {
@@ -70,7 +76,12 @@ fn act(app: &mut SolveApp, sketch: u64, occurrence: Option<(u64, &[u64])>, patte
         }
         app.edit_sketch(sketch);
         if app.session.active_sketch == Some(sketch) {
-            crate::sketch_modify_ui::edit_pattern(app, &pattern.id);
+            let holding = app.session.doc.sketch(sketch).ok().and_then(|sk| sk.group_carrying_pattern(&pattern.id).map(|b| b.id.clone()));
+            if let Some(group) = holding {
+                crate::sketch_group_tree::edit_contents(app, &group);
+            } else {
+                crate::sketch_modify_ui::edit_pattern(app, &pattern.id);
+            }
         }
     } else if clicked {
         let items = if app.session.active_sketch == Some(sketch) { pattern.copies } else { vec![Sel::Feature { id: sketch }] };

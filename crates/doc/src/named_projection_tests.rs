@@ -1280,6 +1280,187 @@ fn a_small_mesh_patch_far_from_the_origin_keeps_its_corners() {
     assert_eq!(loops.first().map(Vec::len), Some(5), "four corners and the first again: {loops:?}");
 }
 
+/// A ring about Z from z = 0 to 10.1, its bore of radius 100 and its rim of radius 110, and the
+/// sheet y = 60 across it. The sheet meets the bore where x² + 60² = 100², in the two upright
+/// lines at x = ±80. It meets the ring's top in two lines along X instead.
+fn ring_and_sheet() -> ModelState {
+    use solidcraft_kernel::{BoolOp, boolean, cylinder, extrude_sheet};
+    let disc = cylinder(Vec3::ZERO, Vec3::Z, 110., 10.1).unwrap();
+    let bore = cylinder(Vec3::new(0., 0., -1.), Vec3::Z, 100., 13.).unwrap();
+    let across = cad_values::Seg2::Line { a: Vec2::new(-150., 60.), b: Vec2::new(150., 60.) };
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Ring".into(), boolean(&disc, &bore, BoolOp::Cut).unwrap().unwrap(), 1));
+    state.bodies.push(ModelBody::new("Sheet".into(), extrude_sheet(&Plane::XY, &[vec![across]], -5., 15.).unwrap(), 2));
+    state
+}
+
+/// The lines where the face picked at `at` on `body` meets the sheet of [`ring_and_sheet`], each its
+/// two ends, read from its exact curve and equal to the points drawn for it.
+fn meets_sheet(state: &ModelState, body: &str, at: Vec3) -> crate::Result<Vec<[Vec3; 2]>> {
+    use solidcraft_kernel::api::eval::CurveEval as _;
+    let face = LinkSource::Face { body: body.into(), at };
+    let source = LinkSource::Intersection { a: Box::new(face), b: Box::new(LinkSource::Body { body: "Sheet".into() }) };
+    let found = crate::project::resolve(&Document::default(), &BTreeMap::new(), state, &Plane::XY, LinkKind::Include, &source)?;
+    assert_eq!(found.wires.len(), found.exact.len());
+    let line = |(drawn, exact): (&Vec<Vec3>, &Vec<solidcraft_sketch::WireCurve>)| {
+        let ([from, to], [piece]) = (drawn.as_slice(), exact.as_slice()) else { panic!("one straight piece: {drawn:?}") };
+        let curve = solidcraft_kernel::record_curve(&piece.curve).unwrap();
+        let [t0, t1] = piece.interval;
+        let on = |t: f64| curve.point(t).unwrap();
+        let ends = [on(t0), on(t1)];
+        assert!(ends[0].dist(*from) < 1e-6 && ends[1].dist(*to) < 1e-6, "drawn as it is: {ends:?} {drawn:?}");
+        for k in 1..8 {
+            let p = on(t0 + (t1 - t0) * f64::from(k) / 8.);
+            assert!(((p - ends[0]).len() + (ends[1] - p).len() - ends[0].dist(ends[1])).abs() < 1e-6, "straight: {p:?} of {ends:?}");
+        }
+        ends
+    };
+    Ok(found.wires.iter().zip(&found.exact).map(line).collect())
+}
+
+/// Whether `lines` are `want` and no others, in either order and direction.
+fn are_lines(lines: &[[Vec3; 2]], want: [[Vec3; 2]; 2]) -> bool {
+    let same = |[a, b]: [Vec3; 2], [c, d]: [Vec3; 2]| a.dist(c) + b.dist(d) < 1e-6 || a.dist(d) + b.dist(c) < 1e-6;
+    lines.len() == 2 && want.iter().all(|w| lines.iter().filter(|l| same(**l, *w)).count() == 1)
+}
+
+/// The upright lines at ±`x` over the ring's whole height: a round wall's crossing.
+fn upright(x: f64) -> [[Vec3; 2]; 2] {
+    [x, -x].map(|x| [Vec3::new(x, 60., 0.), Vec3::new(x, 60., 10.1)])
+}
+
+/// Where the sheet meets the ring's rim: x² + 60² = 110².
+fn rim_x() -> f64 {
+    f64::from(110 * 110 - 60 * 60).sqrt()
+}
+
+/// Points of the circle x² + y² = 100² off the sheet y = 60, x and y a Pythagorean pair: exact to
+/// rounding, all round the upper half, so they fall at the middle and at the ends of facets alike.
+fn round_the_bore() -> Vec<[f64; 2]> {
+    let pairs = [(3., 4., 5.), (5., 12., 13.), (8., 15., 17.), (7., 24., 25.), (20., 21., 29.), (12., 35., 37.), (9., 40., 41.), (28., 45., 53.)];
+    let around = |(a, b, c): (f64, f64, f64)| [[a, b], [b, a], [-a, b], [-b, a]].map(|[x, y]| [100. * x / c, 100. * y / c]);
+    pairs.into_iter().flat_map(around).filter(|[_, y]| (y - 60.).abs() > 1.).collect()
+}
+
+/// #40364: a point picked half way up the bore of a ring 20 thick lies 0.1 below its top once the
+/// ring is 10.1 thick. It is still on the bore: x² + y² = 100². The bore's display triangles
+/// leave it by more than 0.1 between their corners, so the top's triangles were nearer.
+#[test]
+fn an_intersection_side_picked_on_a_bore_near_its_edge_is_the_bore() {
+    let state = ring_and_sheet();
+    let wrong: Vec<_> = round_the_bore()
+        .into_iter()
+        .filter(|[x, y]| !are_lines(&meets_sheet(&state, "Ring", Vec3::new(*x, *y, 10.)).unwrap(), upright(80.)))
+        .collect();
+    assert!(wrong.is_empty(), "not the bore for the picks {wrong:?}");
+}
+
+/// #40364: a pick whose body is gone is on the body its point lies on, here half way up the bore.
+/// A block inside the bore has an upright edge 0.05 from the point, nearer than the bore's display
+/// triangles are between their corners.
+#[test]
+fn an_intersection_side_whose_body_is_gone_is_on_the_body_at_its_point() {
+    let ring = ring_and_sheet();
+    let wrong: Vec<_> = round_the_bore()
+        .into_iter()
+        .filter(|[x, y]| {
+            // The block's far corner is the point moved 0.05 towards the axis: 100 · 0.9995 = 99.95.
+            let (from, to) = (Vec3::ZERO, Vec3::new(x * 0.9995, y * 0.9995, 10.1));
+            let mut state = ring.clone();
+            state.bodies.insert(0, ModelBody::new("Block".into(), solidcraft_kernel::box_solid(from, to).unwrap(), 3));
+            !are_lines(&meets_sheet(&state, "Gone", Vec3::new(*x, *y, 5.)).unwrap(), upright(80.))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "not the ring's bore for the picks {wrong:?}");
+}
+
+/// A click on a curved face saves a point of its display triangles. On the ring's rim that is up to
+/// a thousandth of the ring's size, 0.31, inside the material: here 0.13, and 0.02 below the top. It
+/// is off every face, and the triangles of the flat top lie in the top, so it is on the rim.
+#[test]
+fn an_intersection_side_clicked_on_the_rims_triangles_is_the_rim() {
+    let state = ring_and_sheet();
+    let k = (110. - 0.13) / 100.;
+    let clicked = |[x, y]: [f64; 2]| Vec3::new(x * k, y * k, 10.08);
+    let wrong: Vec<_> =
+        round_the_bore().into_iter().filter(|p| !are_lines(&meets_sheet(&state, "Ring", clicked(*p)).unwrap(), upright(rim_x()))).collect();
+    assert!(wrong.is_empty(), "not the rim for the picks {wrong:?}");
+}
+
+/// A point on the ring's flat top is on the top, however near the bore: here 0.02 from it.
+#[test]
+fn an_intersection_side_picked_on_a_flat_face_beside_a_bore_is_the_flat_face() {
+    let state = ring_and_sheet();
+    let along = [1., -1.].map(|side| [Vec3::new(side * 80., 60., 10.1), Vec3::new(side * rim_x(), 60., 10.1)]);
+    for [x, y] in round_the_bore() {
+        let at = Vec3::new(x * 1.0002, y * 1.0002, 10.1);
+        let lines = meets_sheet(&state, "Ring", at).unwrap();
+        assert!(are_lines(&lines, along), "not the top for the pick {at:?}: {lines:?}");
+    }
+}
+
+/// A point far from the body it was picked on, as after a move, still finds the nearest face: from
+/// (0, 40000, 5), over a hundred times the ring's size away, that is the rim.
+#[test]
+fn an_intersection_side_far_from_its_body_is_the_nearest_face() {
+    let state = ring_and_sheet();
+    let lines = meets_sheet(&state, "Ring", Vec3::new(0., 40_000., 5.)).unwrap();
+    assert!(are_lines(&lines, upright(rim_x())), "{lines:?}");
+}
+
+/// With the picked body gone, a body far away does not change which face is nearest: (0, 100.5, 10.6)
+/// is 0.5 above the ring's top and √(0.5² + 0.5²) from its bore, both more than the 0.31 the ring's
+/// display triangles may leave it by. The box is 2000 wide, so its own may leave it by 3.4.
+#[test]
+fn an_intersection_side_whose_body_is_gone_ignores_the_size_of_a_far_body() {
+    let mut state = ring_and_sheet();
+    let along = [1., -1.].map(|side| [Vec3::new(side * 80., 60., 10.1), Vec3::new(side * rim_x(), 60., 10.1)]);
+    let top = |state: &ModelState| meets_sheet(state, "Gone", Vec3::new(0., 100.5, 10.6)).unwrap();
+    assert!(are_lines(&top(&state), along), "without the box: {:?}", top(&state));
+    let far = solidcraft_kernel::box_solid(Vec3::new(10_000., 0., 0.), Vec3::new(12_000., 2_000., 2_000.)).unwrap();
+    state.bodies.push(ModelBody::new("Far".into(), far, 3));
+    assert!(state.bodies[2].display_tol() > 1. && state.bodies[0].display_tol() < 0.4, "the box's triangles are coarser");
+    assert!(are_lines(&top(&state), along), "with the box: {:?}", top(&state));
+}
+
+/// A pick 2 mm above the ring, as left by a ring that got thinner, is on the top, 2 mm away, where the
+/// bore and the rim are √(2² + 5²) away. All faces are measured in one pass: a kernel call for each
+/// took 19 times as long on a plate with 1600 holes.
+#[test]
+fn an_intersection_side_off_its_body_measures_no_face_alone() {
+    let state = ring_and_sheet();
+    let along = [1., -1.].map(|side| [Vec3::new(side * 80., 60., 10.1), Vec3::new(side * rim_x(), 60., 10.1)]);
+    let (lines, work) = crate::eval::cost_tests::measure(|| meets_sheet(&state, "Ring", Vec3::new(0., 105., 12.1)).unwrap());
+    assert!(are_lines(&lines, along), "{lines:?}");
+    assert_eq!(work.faces_alone, 0, "faces measured in a call of their own");
+}
+
+/// Work that was stopped chooses no face, even for a point that lies on one: some body may not
+/// have been measured.
+#[test]
+fn a_stopped_search_for_a_picked_face_is_stopped() {
+    let state = ring_and_sheet();
+    let bodies: Vec<_> = state.bodies.iter().collect();
+    let pick = || crate::project3d::picked_face(&bodies, Vec3::new(60., 80., 5.));
+    assert!(pick().unwrap().is_some_and(|(b, _)| b.name == "Ring"));
+    let stop = crate::kernel::Stop::new();
+    stop.stop();
+    let stopped = stop.within(pick).map(|found| found.map(|(_, face)| face));
+    assert!(matches!(stopped, Err(crate::DocError::Kernel(crate::kernel::KernelError::Stopped(_)))), "{stopped:?}");
+}
+
+/// A face pick on a mesh body, which holds no exact face, is refused as one, not as a lost face.
+#[test]
+fn an_intersection_side_on_a_mesh_body_is_refused_as_a_mesh() {
+    let mut state = ring_and_sheet();
+    let corners = [Vec3::ZERO, Vec3::new(200., 0., 0.), Vec3::new(0., 200., 0.), Vec3::new(0., 0., 50.)];
+    let sides = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+    let mesh = solidcraft_kernel::mesh_body(&corners, &sides).unwrap();
+    state.bodies.push(ModelBody::new("Mesh".into(), mesh, 3));
+    let refused = meets_sheet(&state, "Mesh", Vec3::new(50., 50., 0.)).unwrap_err().to_string();
+    assert!(refused.contains("mesh") && !refused.contains("no longer exists"), "{refused}");
+}
+
 /// A ring turned from a rectangle on YZ about Z: each side of the rectangle makes one round face.
 fn ring() -> Document {
     let doc = Document {
@@ -1383,6 +1564,7 @@ fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
         closed: true,
         free_ends: false,
         topology: None,
+        left_out: Vec::new(),
     });
     sketch.refresh_offsets().unwrap();
     for _ in 0..2 {
@@ -1489,6 +1671,7 @@ fn old_extruded_rim_projections_keep_their_arcs_and_offsets() {
             closed: false,
             free_ends: false,
             topology: None,
+            left_out: Vec::new(),
         });
     }
     let lug = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: lug }, None).unwrap();
@@ -1817,12 +2000,124 @@ fn a_deleted_member_saved_in_the_older_name_form_names_the_same_family() {
     assert_eq!(crate::project::omit_name("F2:+x|F3:+z"), "F2:+x|F3:+z", "a name with nothing nested is kept as it is");
 }
 
+/// The edge of `b` at `p`, named by the numbers of its two faces, as a body past the naming depth
+/// limit named it in designs saved before #38339.
+fn numbered_edge_at(b: &crate::ModelBody, p: Vec3) -> String {
+    let topology = b.body.topology();
+    let edge =
+        (0..topology.edge_count()).find(|&i| solidcraft_kernel::edge_distance(&b.body, i, p).ok().flatten().is_some_and(|d| d < 1e-6)).unwrap();
+    let mut faces = topology.edge_face_pair(edge).unwrap().map(|f| format!("{}:face:{f}", b.name));
+    faces.sort();
+    faces.join("|")
+}
+
+/// The face of `b` at `p`, named by its number, as [`numbered_edge_at`] names an edge.
+fn numbered_face_at(b: &crate::ModelBody, p: Vec3) -> String {
+    format!("{}:face:{}", b.name, b.body.face_at_point(p).unwrap().unwrap())
+}
+
+/// #38339: a rod with a flat, made after 400 features. Its wall and its flat meet along two edges
+/// and at two corners of each end, which designs saved while its faces were named by their numbers
+/// tell apart by a number of their own (`Rod:face:0|Rod:face:3~2`). Each such name finds the edge or
+/// corner it was given to though the saved point is elsewhere now, a projected edge deleted by such a
+/// name stays the only one left out, and a support bound by them keeps its curves.
+#[test]
+fn numbered_edges_and_corners_saved_past_the_naming_limit_are_found_as_they_were() {
+    let mut features: Vec<serde_json::Value> = (0..400)
+        .map(|i| {
+            serde_json::json!({
+                "id": i + 1, "name": format!("B{i}"), "type": "box", "body_names": [format!("B{i}")], "corner": [20 * i, 0, 0],
+                "length": "10", "width": "10", "height": "10", "operation": "new_body"
+            })
+        })
+        .collect();
+    features.push(serde_json::json!({
+        "id": 401, "name": "Rod", "type": "cylinder", "body_names": ["Rod"], "base": [0, 100, 0], "axis": [0, 0, 1],
+        "radius": "10", "height": "20", "operation": "new_body"
+    }));
+    features.push(serde_json::json!({
+        "id": 402, "name": "Flat", "type": "box", "corner": [5, 80, -1], "length": "10", "width": "40", "height": "30", "operation": "cut"
+    }));
+    let doc = Document { features: serde_json::from_value(serde_json::Value::Array(features)).unwrap(), ..Document::default() };
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    assert!(model.result(402).unwrap().error.is_none(), "{:?}", model.result(402).unwrap().error);
+    let state = model.state();
+    let rod = state.body("Rod").unwrap();
+    assert!(crate::naming::face_names(rod).iter().all(|n| !n.contains(":face:")), "{:?}", crate::naming::face_names(rod));
+
+    let numbers: Vec<String> = (0..rod.body.face_count()).map(|k| format!("Rod:face:{k}")).collect();
+    let edges = crate::naming::edge_names_from(rod, &numbers);
+    assert_eq!(edges.iter().filter(|n| n.contains('~')).count(), 2, "{edges:?}");
+    let elsewhere = Vec3::new(3000., 3000., 3000.);
+    for (i, name) in edges.iter().enumerate() {
+        let hit = crate::name_lookup::locate_edge(rod, name, elsewhere).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((hit.edge, hit.verified, hit.on_point), (i, false, false), "{name}");
+    }
+    let incident = crate::naming::vertex_incident_faces(rod.body.topology());
+    let vertices = crate::naming::vertex_names_of(&rod.body, &incident, &numbers);
+    assert_eq!(vertices.iter().filter(|n| n.contains('~')).count(), 4, "{vertices:?}");
+    for (i, name) in vertices.iter().enumerate().filter(|(_, name)| !name.is_empty()) {
+        let hit = crate::name_lookup::locate_vertex(rod, name, elsewhere).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((hit.vertex, hit.verified, hit.on_point), (i, false, false), "{name}");
+    }
+
+    // The component placed a second time has a body of another name, whose faces, edges and corners
+    // were saved under the same numbers.
+    let mut placed = rod.clone();
+    placed.name = "Rod (2)".into();
+    placed.names = crate::naming::NameCell::same(rod);
+    assert_eq!(crate::naming::face_names(&placed), crate::naming::face_names(rod));
+    for (i, name) in edges.iter().enumerate() {
+        let hit = crate::name_lookup::locate_edge(&placed, name, elsewhere).unwrap_or_else(|e| panic!("placed, {name}: {e}"));
+        assert_eq!((hit.edge, hit.verified), (i, false), "placed, {name}");
+    }
+    for (i, name) in vertices.iter().enumerate().filter(|(_, name)| !name.is_empty()) {
+        let hit = crate::name_lookup::locate_vertex(&placed, name, elsewhere).unwrap_or_else(|e| panic!("placed, {name}: {e}"));
+        assert_eq!((hit.vertex, hit.verified), (i, false), "placed, {name}");
+    }
+
+    // A whole family is left out, as before: both edges between the wall and the flat.
+    for name in &edges {
+        let family = crate::project::omit_name(name);
+        let same: std::collections::BTreeSet<usize> = (0..edges.len()).filter(|i| crate::project::omit_name(&edges[*i]) == family).collect();
+        assert_eq!(crate::project::omitted_edges(rod, std::slice::from_ref(name)).unwrap(), same, "{name}");
+    }
+
+    let flat = rod.body.face_at_point(Vec3::new(5., 100., 10.)).unwrap().unwrap();
+    let source = crate::forms::SupportRef::face(rod, flat).unwrap();
+    let (support, binding) = source.resolve_bound(&state, false, None).unwrap();
+    let mut saved = serde_json::to_string(&binding).unwrap();
+    let names = crate::naming::edge_names(rod);
+    // The longer names first: one can begin another.
+    let mut by_length: Vec<usize> = (0..names.len()).collect();
+    by_length.sort_by_key(|i| std::cmp::Reverse(names[*i].len()));
+    for i in by_length {
+        saved = saved.replace(&names[i], &edges[i]);
+    }
+    assert!(!saved.contains("F401:") && !saved.contains("F402:"), "{saved}");
+    let mut saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    // A saved end lists its edges in the order of their names.
+    for curve in saved["curves"].as_array_mut().unwrap() {
+        for end in ["start", "end"] {
+            curve[end].as_array_mut().unwrap().sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        }
+    }
+    let saved = serde_json::from_value(saved).unwrap();
+    let (again, _) = source.resolve_bound(&state, false, Some(&saved)).unwrap();
+    for curve in 0..4 {
+        let quarter = crate::forms::support::BoundaryCoordinate { curve, fraction: 0.25 };
+        let [now, then] = [&again, &support].map(|s| s.at_coordinate(&quarter).unwrap().0);
+        assert!(now.dist(then) < 1e-9, "curve {curve}: {now:?}, not {then:?}");
+    }
+}
+
 #[test]
 fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_features() {
-    // #20956: 400 unrelated boxes put the naming depth past its limit, so the box made after them
-    // names its faces by position (`Cleat:face:k`) and a chamfer picked on it stores that name.
-    // Deleting the first boxes brings the depth back under the limit: the box is named from its
-    // history again, and the stored name must still find the edge picked.
+    // #20956: 400 unrelated boxes put the naming depth past its limit. The box made after them
+    // named its faces by position (`Cleat:face:k`) in the designs saved so far, and a chamfer picked
+    // on it stored that name. It is named from its history now, with those boxes and after the first
+    // of them are deleted (#38339), and the stored name must still find the edge picked.
     let pick = Vec3::new(25., 100., 20.);
     let design = |first: usize, chamfer: Option<&str>| {
         let mut features: Vec<serde_json::Value> = (first..400)
@@ -1851,21 +2146,17 @@ fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_fea
     let past = design(0, None);
     let state = past.state();
     let cleat = state.body("Cleat").unwrap();
-    let edge = crate::naming::edge_names(cleat)
-        .into_iter()
-        .enumerate()
-        .find(|(i, _)| solidcraft_kernel::edge_distance(&cleat.body, *i, pick).ok().flatten().is_some_and(|d| d < 1e-6))
-        .map(|(_, n)| n)
-        .unwrap();
-    assert!(edge.starts_with("Cleat:face:"), "past the limit the box is named by position: {edge}");
+    let edge = numbered_edge_at(cleat, pick);
+    assert!(crate::naming::face_names(cleat).iter().all(|n| n.starts_with("F401:")), "{:?}", crate::naming::face_names(cleat));
     // Its top face, saved by position too.
     let top = Vec3::new(25., 110., 20.);
-    let face = crate::naming::face_names(cleat)
-        .iter()
-        .find(|n| crate::name_lookup::locate_face(&state, n, top).is_some_and(|hit| hit.on_point))
-        .cloned()
-        .unwrap();
-    assert!(face.starts_with("Cleat:face:"), "{face}");
+    let face = numbered_face_at(cleat, top);
+    let hit = crate::name_lookup::locate_face(&state, &face, top).unwrap();
+    assert_eq!((state.bodies[hit.body].name.as_str(), hit.on_point, hit.verified), ("Cleat", true, false));
+    assert_eq!(crate::naming::face_names(cleat)[hit.face], "F401:+z");
+    let model = design(0, Some(&edge));
+    assert!(model.result(402).unwrap().error.is_none(), "{:?}", model.result(402).unwrap().error);
+    assert_eq!(model.state().body("Cleat").unwrap().body.face_count(), 7, "one chamfer face added");
 
     let under = design(10, None);
     let state = under.state();
@@ -1888,7 +2179,7 @@ fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_fea
 
 #[test]
 fn a_blend_named_by_position_past_the_naming_limit_takes_the_edge_its_pick_lies_on() {
-    // #26833: past the naming depth limit a blend stores its edge by the numbers of its two faces
+    // #26833: past the naming depth limit a blend stored its edge by the numbers of its two faces
     // (`Cleat:face:1|Cleat:face:5`), their places in the kernel's order, and builds have ordered
     // the same body's faces otherwise. A chamfer saved with the name another build gave the top
     // edge finds a bottom edge here, and the saved pick lies on the top edge. On a body that has
@@ -1929,21 +2220,7 @@ fn a_blend_named_by_position_past_the_naming_limit_takes_the_edge_its_pick_lies_
     let plain = design(None);
     let state = plain.state();
     let cleat = state.body("Cleat").unwrap();
-    let edge_at = |p: Vec3| {
-        crate::naming::edge_names(cleat)
-            .into_iter()
-            .enumerate()
-            .find(|(i, _)| solidcraft_kernel::edge_distance(&cleat.body, *i, p).ok().flatten().is_some_and(|d| d < 1e-6))
-            .map(|(_, n)| n)
-            .unwrap()
-    };
-    let face_at = |p: Vec3| {
-        crate::naming::face_names(cleat)
-            .iter()
-            .find(|n| crate::name_lookup::locate_face(&state, n, p).is_some_and(|hit| hit.on_point))
-            .cloned()
-            .unwrap()
-    };
+    let (edge_at, face_at) = (|p: Vec3| numbered_edge_at(cleat, p), |p: Vec3| numbered_face_at(cleat, p));
     let (along_x, box_then) = ([1., 0., 0.], [50., 120., 20.]);
 
     // The name another build gave the picked edge is this build's name for the edge below it.
@@ -2098,6 +2375,7 @@ fn an_offset_of_unnamed_projected_lines_reopens_where_it_was_drawn() {
         closed: false,
         free_ends: false,
         topology: None,
+        left_out: Vec::new(),
     });
     sketch.refresh_offsets().unwrap();
     let offset = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
