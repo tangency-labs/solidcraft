@@ -1638,6 +1638,43 @@ fn joint_snapped_to_sketch_circle_center_follows_parameter_change() {
 }
 
 #[test]
+fn straight_edge_pairs_suggest_cylindrical_until_the_type_is_chosen() {
+    for match_faces in [false, true] {
+        let mut app = two_boxes();
+        app.joint_match_faces = match_faces;
+        app.start("joint.create");
+        let mut d = app.dialog.take().unwrap();
+        let first = edge_sel(&app.session, Vec3::new(20.0, 10.0, 10.0)).unwrap();
+        let second = edge_sel(&app.session, Vec3::new(30.0, 10.0, 10.0)).unwrap();
+        let face = face_sel(&app.session, Vec3::new(40.0, 10.0, 10.0)).unwrap();
+        let kind = |d: &Dialog| match &d.kind {
+            Kind::Assembly(Asm::Joint(f)) => f.joint_kind(),
+            _ => panic!("expected Joint"),
+        };
+        assert_eq!(kind(&d), JointKind::Rigid, "a new empty joint");
+        d.pick(&app.session, first);
+        assert_eq!(kind(&d), JointKind::Rigid, "one edge is not a pair");
+        d.pick(&app.session, second.clone());
+        assert_eq!(kind(&d), JointKind::Cylindrical);
+        assert_eq!(apply_commands(&app, &d).unwrap()[0].1["type"], "cylindrical");
+        crate::dialogs::clear_input(&mut d, 1);
+        d.pick(&app.session, face.clone());
+        assert_eq!(kind(&d), JointKind::Rigid, "an edge and a face are not an edge pair");
+        crate::dialogs::clear_input(&mut d, 1);
+        d.pick(&app.session, second.clone());
+        assert_eq!(kind(&d), JointKind::Cylindrical);
+        let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
+        f.select_kind_by_user(1, &app.session.doc);
+        crate::dialogs::clear_input(&mut d, 1);
+        d.pick(&app.session, face);
+        crate::dialogs::clear_input(&mut d, 1);
+        d.pick(&app.session, second);
+        assert_eq!(kind(&d), JointKind::Revolute, "an explicit type survives repicking");
+        assert_eq!(apply_commands(&app, &d).unwrap()[0].1["type"], "revolute");
+    }
+}
+
+#[test]
 fn revolute_joint_uses_the_picked_straight_edges() {
     let mut app = two_boxes();
     app.start("joint.create");
