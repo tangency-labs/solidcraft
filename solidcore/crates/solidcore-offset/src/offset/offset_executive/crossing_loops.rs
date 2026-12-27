@@ -1473,7 +1473,7 @@ const EDGE_NO_EU: &str =
 const EDGE_NO_CURVE: &str =
     "an offset edge has no curve, though the offset gives every edge it builds one";
 /// Why an edge has no vertex at an end.
-const EDGE_NO_VERTEX: &str =
+pub(super) const EDGE_NO_VERTEX: &str =
     "an offset edge has no vertex at an end, though the kernel bounds every edge by its vertices";
 /// Why a face just built is not returned.
 pub(super) const NO_NEW_FACE: &str =
@@ -2994,22 +2994,7 @@ impl OffsetExecutive {
                         Ok(())
                     },
                 )?;
-                let new_eus = b.edge(new_edge)?.edgeuses.clone();
-                for old in [Some(old_eu), eu::mate(b, old_eu)?] {
-                    let old = present(old, EU_NO_MATE)?;
-                    let old_orientation =
-                        eu::faceuse_orientation(b, present(eu::faceuse(b, old)?, EU_NO_FU)?)?;
-                    let originals = self.edgeuse_to_edgeuses.firsts(old);
-                    for &new_eu in &new_eus {
-                        let new_fu = present(eu::faceuse(b, new_eu)?, EU_NO_FU)?;
-                        if eu::faceuse_orientation(b, new_fu)? != old_orientation {
-                            continue;
-                        }
-                        for &original in &originals {
-                            self.edgeuse_to_edgeuses.relate_pair(original, new_eu)?;
-                        }
-                    }
-                }
+                self.relate_new_edge(b, new_edge, old_eu)?;
             }
         }
 
@@ -4313,6 +4298,33 @@ impl OffsetExecutive {
             }
         }
         Ok(false)
+    }
+
+    /// The original edge uses that lead to offset edge use `old` or its mate also lead to the uses
+    /// of `new_edge` on the same side.
+    pub(super) fn relate_new_edge(
+        &mut self,
+        b: &Brep,
+        new_edge: EdgeId,
+        old: EdgeuseId,
+    ) -> Result<()> {
+        let new_eus = b.edge(new_edge)?.edgeuses.clone();
+        for old in [Some(old), eu::mate(b, old)?] {
+            let old = present(old, EU_NO_MATE)?;
+            let old_orientation =
+                eu::faceuse_orientation(b, present(eu::faceuse(b, old)?, EU_NO_FU)?)?;
+            let originals = self.edgeuse_to_edgeuses.firsts(old);
+            for &new_eu in &new_eus {
+                let new_fu = present(eu::faceuse(b, new_eu)?, EU_NO_FU)?;
+                if eu::faceuse_orientation(b, new_fu)? != old_orientation {
+                    continue;
+                }
+                for &original in &originals {
+                    self.edgeuse_to_edgeuses.relate_pair(original, new_eu)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// (not in the fork, solidcore#3329) Carries each wall across a region of offset face

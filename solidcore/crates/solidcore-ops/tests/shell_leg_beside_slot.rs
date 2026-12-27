@@ -170,13 +170,13 @@ fn a_piece_of_the_hollow_lost_behind_far_corners_is_not_left_solid() {
     }
 }
 
-/// The volume left of a lid shelled by `wall` through the inner side of its rim, which stands 0.8
-/// behind the side of a window. The lid is a plate 60 x 50 x 10, a rim 52 x 42 on it round a pocket
+/// A lid, and a point on the inner side of its rim, which stands 0.8 behind the side of a window.
+/// The lid is a plate 60 x 50 x 10, a rim 52 x 42 on it round a pocket
 /// 38 x 34, 14 high, and a window 33.2 x 20 through the plate. `rib` puts a block 4.8 x 8 x 24 on
 /// the plate, flush with the window's side and through the rim's: it parts the rim's side in two,
 /// and only the further one is open. `slot` cuts 20 x 4 through the plate behind the window.
 /// `size` scales it all, and `moved` turns and moves it.
-fn lid_left(wall: f64, rib: bool, slot: bool, size: f64, moved: bool) -> Result<f64, String> {
+fn lid(rib: bool, slot: bool, size: f64, moved: bool) -> (Body, [f64; 3]) {
     let block = |from: [f64; 3], to: [f64; 3]| {
         let lengths = [0, 1, 2].map(|i| (to[i] - from[i]) * size);
         make_box(from.map(|x| x * size), lengths).unwrap()
@@ -221,6 +221,12 @@ fn lid_left(wall: f64, rib: bool, slot: bool, size: f64, moved: bool) -> Result<
         }))
         .unwrap();
     }
+    (b, at)
+}
+
+/// The volume left of that lid shelled by `wall` through the rim's inner side, as at size 1.
+fn lid_left(wall: f64, rib: bool, slot: bool, size: f64, moved: bool) -> Result<f64, String> {
+    let (b, at) = lid(rib, slot, size, moved);
     let order = b.to_record().unwrap().1;
     let open = b.face_at(&order, at, 1e-3).unwrap().expect("the rim");
     shell(&b, &order, &[open], -wall * size).map_err(|e| e.to_string())?;
@@ -277,4 +283,89 @@ fn a_lid_opened_beside_a_window_keeps_its_wall_over_the_ledge_between_them() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The hollow's end over that ledge is new, and carries what the ledge does: the lid's faces, edges
+/// and corners are each marked with an attribute, and the shell's faces beside the opening, the line
+/// they meet in and its ends carry the marks of the pocket's floor, of the window's side, of their
+/// edge and of its corners.
+#[test]
+fn the_hollows_end_over_the_ledge_carries_the_ledges_attributes() {
+    use solidcore::geom::attribute::{ids, Attribute, Behavior};
+    use solidcore::topology::{edge, vertex, Brep, EdgeId};
+    use solidcore::EntityRef;
+    const MARK: u64 = ids::USER_1 + 41;
+    let marks = |b: &Brep, e: EntityRef| -> Vec<i64> {
+        let of = b.entity_attributes(e).into_iter().map(|(_, a)| a);
+        of.filter(|a| a.attribute_id() == MARK)
+            .filter_map(|a| a.long_value())
+            .collect()
+    };
+    // the marks of the edge between two points, and of its ends in that order
+    let along = |b: &Brep, from: [f64; 3], to: [f64; 3]| {
+        let ends = |e: EdgeId| {
+            let ends = [edge::start_vertex(b, e), edge::end_vertex(b, e)];
+            ends.map(|v| v.unwrap().unwrap())
+        };
+        let near = |v, p: [f64; 3]| {
+            let at = vertex::point(b, v).unwrap();
+            let gaps = [at.x - p[0], at.y - p[1], at.z - p[2]];
+            gaps.iter().all(|gap| gap.abs() < 1e-6)
+        };
+        let mut found = Vec::new();
+        for &e in b.edge_list() {
+            let [a, z] = ends(e);
+            for [a, z] in [[a, z], [z, a]] {
+                if near(a, from) && near(z, to) {
+                    let of = [
+                        EntityRef::Edge(e),
+                        EntityRef::Vertex(a),
+                        EntityRef::Vertex(z),
+                    ];
+                    found.push(of.map(|e| marks(b, e)));
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "one edge from {from:?} to {to:?}");
+        found.remove(0)
+    };
+    for (rib, slot) in [(false, false), (false, true)] {
+        let (b, at) = lid(rib, slot, 1.0, false);
+        let order = b.to_record().unwrap().1;
+        let on = |b: &Body, order: &solidcore_ops::Order, p| {
+            let f = b.face_at(order, p, 1e-6).unwrap().expect("a face there");
+            order.faces[f]
+        };
+        let (floor, side) = (
+            on(&b, &order, [10.0, 10.0, 10.0]),
+            on(&b, &order, [45.2, 22.0, 5.0]),
+        );
+        let (floor, side, line) = {
+            let mut g = b.lock();
+            let faces = order.faces.iter().map(|&f| EntityRef::Face(f));
+            let edges = order.edges.iter().map(|&e| EntityRef::Edge(e));
+            let corners: Vec<_> = g.vertices().ids().map(EntityRef::Vertex).collect();
+            for (mark, e) in (0..).zip(faces.chain(edges).chain(corners)) {
+                g.add_attribute(e, Attribute::long(MARK, mark, Behavior::Copy))
+                    .unwrap();
+            }
+            (
+                marks(&g, EntityRef::Face(floor)),
+                marks(&g, EntityRef::Face(side)),
+                along(&g, [45.2, 12.0, 10.0], [45.2, 32.0, 10.0]),
+            )
+        };
+        let open = b.face_at(&order, at, 1e-3).unwrap().expect("the rim");
+        shell(&b, &order, &[open], -1.0).unwrap();
+        let order = b.to_record().unwrap().1;
+        let (end, inset) = (
+            on(&b, &order, [46.1, 22.0, 10.0]),
+            on(&b, &order, [46.2, 22.0, 9.5]),
+        );
+        let g = b.lock();
+        assert_eq!(marks(&g, EntityRef::Face(end)), floor, "slot {slot}");
+        assert_eq!(marks(&g, EntityRef::Face(inset)), side, "slot {slot}");
+        let got = along(&g, [46.2, 11.0, 10.0], [46.2, 33.0, 10.0]);
+        assert_eq!(got, line, "slot {slot}");
+    }
 }

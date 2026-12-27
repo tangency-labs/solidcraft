@@ -12,7 +12,9 @@
 //! the line they meet in moves with both, so the pieces of both meet edge to edge.
 
 use super::consumed::{plane, Plane};
-use super::crossing_loops::{edge_curve, edge_of, LoopStretch};
+use super::crossing_loops::{
+    edge_curve, edge_of, present, LoopStretch, EDGE_NO_VERTEX, FACE_NO_SURFACE, NO_NEW_FACE,
+};
 use super::eliminated_strip::neighbour;
 use super::p1::{OffsetExecutive, OffsetOperation};
 use super::p2::OffsetNotifications;
@@ -20,6 +22,7 @@ use super::reach::extended_by_margin;
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::object::NotifyOperation;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
@@ -27,10 +30,11 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side as Limit;
 use crate::surface::surface::Surface;
-use crate::topology::brep::p7::{make_face_with_curves_with_kernel_context, FaceCurvesInput};
-use crate::topology::edge::{self, NotificationStores};
+use crate::topology::brep::p7::{make_face_with_curve_owners, FaceCurvesInput};
+use crate::topology::edge::{self, NotificationStores, NotifyState};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::face::p4::{edges, vertices};
+use crate::topology::topology;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 /// What lies beside a stretch of the region's outline on the original.
@@ -45,6 +49,24 @@ struct Beside {
     /// Whether it is a narrow ledge as well: the region's outline moves the wall along `normal`
     /// with it.
     ledge: bool,
+}
+
+/// A corner of a new piece, and where it was before the piece was moved.
+#[derive(Clone, Copy)]
+struct Corner {
+    at: Point3,
+    was: Point3,
+}
+
+/// A piece [`OffsetExecutive::flat_piece`] makes.
+struct Piece {
+    /// The face whose plane it lies on or beside, and whose attributes it takes.
+    like: FaceId,
+    corners: Vec<Corner>,
+    /// For the side from each corner to the next, the offset edge use it comes from, if any.
+    sides: Vec<Option<EdgeuseId>>,
+    /// Whether it looks the other way than `like`.
+    turned: bool,
 }
 
 /// Whether face `side`, on a plane of outward normal `normal`, turns down from face `ledge` at
@@ -295,7 +317,10 @@ impl OffsetExecutive {
                 return Ok(false);
             };
             corners.push(corner);
-            moved.push(corner + aside + level.normal * wall);
+            moved.push(Corner {
+                at: corner + aside + level.normal * wall,
+                was: corner,
+            });
         }
 
         // the insets of the sides, from the region's outline to the moved one
@@ -317,34 +342,56 @@ impl OffsetExecutive {
             let Some(inset) = inset else {
                 return Ok(false);
             };
-            strips.push((inset, vec![a, z, za, aa]));
+            let kept = |p| Corner { at: p, was: p };
+            strips.push(Piece {
+                like: inset,
+                corners: vec![kept(a), kept(z), za, aa],
+                sides: vec![Some(stretch.edgeuse), None, Some(stretch.edgeuse), None],
+                turned: false,
+            });
         }
-        for (inset, corners) in strips {
-            let made = self.flat_piece(kernel, b, inset, corners, false, notifications)?;
+        for piece in strips {
+            let inset = piece.like;
+            let (made, _) = self.flat_piece(kernel, b, piece, notifications)?;
             for original_use in self.faceuse_to_faces.firsts(inset) {
                 self.faceuse_to_faces.relate_pair(original_use, made)?;
             }
             self.wall_extensions.push((inset, made));
         }
-        let made = self.flat_piece(kernel, b, f, moved, true, notifications)?;
+        let sides = outline.iter().map(|(s, ..)| Some(s.edgeuse)).collect();
+        let piece = Piece {
+            like: f,
+            corners: moved,
+            sides,
+            turned: true,
+        };
+        let (made, sources) = self.flat_piece(kernel, b, piece, notifications)?;
+        // the ledge's edges now have their offsets on the moved piece
+        for (new_edge, old) in sources {
+            self.relate_new_edge(b, new_edge, old)?;
+        }
         for original_use in originals {
             self.faceuse_to_faces.relate_pair(original_use, made)?;
         }
         Ok(true)
     }
 
-    /// A face with the straight outline `corners` on the plane of face `like` or one beside it, which
-    /// looks the way `like` does, or the other way where `turned`.
+    /// A face with the straight outline of `piece`, which takes the attributes of the face, edges
+    /// and corners it comes from. Returns it, and those of its edges that come from an offset edge
+    /// use, each with that.
     fn flat_piece(
         &self,
         kernel: &mut Kernel,
         b: &mut Brep,
-        like: FaceId,
-        mut corners: Vec<Point3>,
-        turned: bool,
+        piece: Piece,
         notifications: &mut OffsetNotifications<'_>,
-    ) -> Result<FaceId> {
-        use super::crossing_loops::{present, FACE_NO_SURFACE, NO_NEW_FACE};
+    ) -> Result<(FaceId, Vec<(EdgeId, EdgeuseId)>)> {
+        let Piece {
+            like,
+            mut corners,
+            mut sides,
+            turned,
+        } = piece;
         let wall = self.offset_distance().abs();
         let mut surface: Surface = extended_by_margin(
             kernel,
@@ -355,7 +402,7 @@ impl OffsetExecutive {
         let normal = surface
             .evaluate_normal(kernel, base, Limit::Left, Limit::Left)?
             .unitize()?;
-        let first = present(corners.first().copied(), NO_NEW_FACE)?;
+        let first = present(corners.first().copied(), NO_NEW_FACE)?.at;
         let off = normal * normal.dot(first - surface.evaluate_point(kernel, base)?);
         surface.transform(
             kernel,
@@ -369,10 +416,13 @@ impl OffsetExecutive {
         // the outline's area, on the left of its direction round `normal`
         let mut area = Vec3::new(0.0, 0.0, 0.0);
         for (a, z) in corners.iter().zip(corners.iter().skip(1)) {
-            area += (*a - first).cross(*z - first);
+            area += (a.at - first).cross(z.at - first);
         }
         if (area.dot(normal) < 0.0) != turned {
             corners.reverse();
+            // the last side stays between the first and the last corner
+            sides.reverse();
+            sides.rotate_left(1);
         }
         let origin = surface.evaluate_point(kernel, base)?;
         let along_u = surface.evaluate_point(kernel, Point2::new(base.x + 1.0, base.y))? - origin;
@@ -394,7 +444,7 @@ impl OffsetExecutive {
         let mut curves_3d = Vec::new();
         let mut uv_curves = Vec::new();
         let ends = corners.iter().cycle().skip(1);
-        for (&a, &z) in corners.iter().zip(ends) {
+        for (a, z) in corners.iter().map(|c| c.at).zip(ends.map(|c| c.at)) {
             let (from, to) = (place(a), place(z));
             uv_domain.add_point(from);
             curves_3d.push(Some(Curve::from(BSplineCurve::create_line_segment(
@@ -420,22 +470,99 @@ impl OffsetExecutive {
             attributes: &mut *notifications.attributes,
             key_of,
         };
-        let made = make_face_with_curves_with_kernel_context(
+        let side = if turned {
+            OrientType::Opposite
+        } else {
+            OrientType::Same
+        };
+        let mut owners = Vec::new();
+        let made = NotifyState::from_kernel_stores(&mut stores).with_kernel_env(
             kernel,
-            b,
-            region,
-            input,
-            surface,
-            &uv_domain,
-            if turned {
-                OrientType::Opposite
-            } else {
-                OrientType::Same
+            |kernel, env| {
+                make_face_with_curve_owners(
+                    kernel,
+                    b,
+                    region,
+                    input,
+                    surface,
+                    &uv_domain,
+                    side,
+                    None,
+                    &|face| key_of(EntityRef::Face(face)),
+                    &mut owners,
+                    env,
+                )
             },
-            None,
-            &|face| key_of(EntityRef::Face(face)),
-            &mut stores,
         )?;
-        present(made.face, NO_NEW_FACE)
+        let made = present(made.face, NO_NEW_FACE)?;
+        let sources: Vec<(EdgeId, EdgeuseId)> = owners
+            .into_iter()
+            .zip(sides)
+            .filter_map(|(owner, source)| Some((owner?, source?)))
+            .collect();
+        let copies = piece_copies(b, like, made, &corners, &sources, self.corner_tolerance(b))?;
+        let mut stores = NotificationStores {
+            records: &mut *notifications.records,
+            attributes: &mut *notifications.attributes,
+            key_of,
+        };
+        NotifyState::from_kernel_stores(&mut stores).with_kernel_env(kernel, |_, env| {
+            for (old, new) in copies {
+                topology::notify(
+                    env.records,
+                    env.attributes,
+                    env.context.as_deref_mut(),
+                    NotifyOperation::Copy,
+                    key_of(old),
+                    Some(key_of(new)),
+                    None,
+                    None,
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok((made, sources))
     }
+
+    /// How near an old corner a new one lies that is the same.
+    fn corner_tolerance(&self, b: &Brep) -> f64 {
+        self.approximation_tol_3d().max(b.tolerance()) * 10.0
+    }
+}
+
+/// What each part of the new face `made` is a copy of: the face of `like`, each edge of `sources`
+/// of its offset edge, and each of that edge's corners of the old edge's corner it was moved from.
+/// Each new corner is named once.
+fn piece_copies(
+    b: &Brep,
+    like: FaceId,
+    made: FaceId,
+    corners: &[Corner],
+    sources: &[(EdgeId, EdgeuseId)],
+    tol: f64,
+) -> Result<Vec<(EntityRef, EntityRef)>> {
+    let ends = |e: EdgeId| -> Result<[VertexId; 2]> {
+        Ok([
+            present(edge::start_vertex(b, e)?, EDGE_NO_VERTEX)?,
+            present(edge::end_vertex(b, e)?, EDGE_NO_VERTEX)?,
+        ])
+    };
+    let mut copies = vec![(EntityRef::Face(like), EntityRef::Face(made))];
+    for &(new_edge, old) in sources {
+        let old_edge = edge_of(b, old)?;
+        copies.push((EntityRef::Edge(old_edge), EntityRef::Edge(new_edge)));
+        for new in ends(new_edge)? {
+            let at = b.vertex(new)?.point;
+            let Some(corner) = corners.iter().find(|c| c.at.distance(at) <= tol) else {
+                continue;
+            };
+            for old in ends(old_edge)? {
+                let copy = (EntityRef::Vertex(old), EntityRef::Vertex(new));
+                if b.vertex(old)?.point.distance(corner.was) <= tol && !copies.contains(&copy) {
+                    copies.push(copy);
+                }
+            }
+        }
+    }
+    Ok(copies)
 }
