@@ -6785,7 +6785,7 @@ mod tests {
         let swept = 0.5 * small * small * quarter * (big - small / 3.0);
         let inner = big - small;
         let up = (big * big - inner * inner).sqrt();
-        let cut = 0.5 * (big * big * up - up.powi(3) / 3.0 - inner * big * big * cad_geom::det::atan(up / inner));
+        let cut = 0.5 * (big * big * up - up * up * up / 3.0 - inner * big * big * cad_geom::det::atan(up / inner));
         let on_round = (big - 0.5 * small) * std::f64::consts::FRAC_1_SQRT_2;
         let strip = |x: f64| Vec3::new(x, big - on_round, 12.0 - big + on_round);
         let mut both = chamfered.clone();
