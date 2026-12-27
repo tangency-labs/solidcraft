@@ -25391,7 +25391,7 @@ fn feature_tools_with_constructor(
     // source's tools again, by the source's rules.
     let _rules = kernel::result_rules::hold(crate::saved_rules::built_by(f));
     #[cfg(test)]
-    crate::saved_rules::built::note(f);
+    crate::saved_rules::built::note(f, crate::saved_rules::built::What::Tools);
     to_body.clear();
     let unnamed = |bodies: Vec<Body>| -> Vec<Traced> { bodies.into_iter().map(Traced::unnamed).collect() };
     match &f.kind {
@@ -39853,6 +39853,8 @@ fn eval_feature(
     let _old = crate::old_cap_names::reading(&f.old_cap_names);
     // Inside the feature's own evaluation, so that one built ahead on another thread has its own.
     let _rules = kernel::result_rules::hold(crate::saved_rules::built_by(f));
+    #[cfg(test)]
+    crate::saved_rules::built::note(f, crate::saved_rules::built::What::Feature);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
     // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.
