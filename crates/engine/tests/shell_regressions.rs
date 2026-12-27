@@ -962,7 +962,11 @@ fn a_shelled_bar_keeps_the_wall_round_a_hole_at_its_rim_beside_a_lower_hole() {
     let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 30, "axis": "Z", "operation": "new", "body_name": "Bar"}));
     for (y, z, radius) in [(12, 28, 4), (-10, 27, 2)] {
-        run(&mut s, "solid.cylinder", json!({"base": [-40, y, z], "radius": radius, "height": 80, "axis": "X", "operation": "cut", "targets": ["Bar"]}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [-40, y, z], "radius": radius, "height": 80, "axis": "X", "operation": "cut", "targets": ["Bar"]}),
+        );
     }
     run(&mut s, "solid.shell", json!({"thickness": 2, "direction": "inside", "faces": [[0, 2, 30]]}));
     sound(&s);
