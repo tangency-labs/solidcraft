@@ -195,7 +195,9 @@ under (`each_step`, `each_feature` or `off`): a design opened under another mode
 evaluated again. A body made by constant-radius rounds is recorded with the edges they
 rounded and their radii, and the body they were made on (stored like any other body,
 once, though no state holds it): a later round at a corner where those rounds meet
-blends them again with it, in a design opened from the file as in one evaluated anew
+blends them again with it, in a design opened from the file as in one evaluated anew.
+A moved or mirrored copy of such a body is recorded with the body it was moved from
+and the move's matrix, and its rounds are moved again as it is read
 (a thinned cache keeps those bodies with the bodies made from them). States share what they share: a body that
 later features pass through unchanged, its face names and a solved sketch are each
 recorded once. Face names are kept as worked out (saving works out any not asked
