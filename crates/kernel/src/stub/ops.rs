@@ -9,6 +9,7 @@ use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{
     Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
 };
+use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, Mesh, RailFit, TrimKeep};
 
@@ -760,6 +761,16 @@ pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
     refused("blend edges")
 }
 
+/// The edge a copied blend takes for each edge of `sought`, and the point to blend it at: the edge
+/// through the point sought, or the one nearest across it that runs the same way. `None` where
+/// there is no such edge.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn blend_edges_along(_body: &Body, _sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
+    refused("blend edges")
+}
+
 /// `fillet_max` for each group of the edges that may limit each other's radius (sharing a
 /// face or a vertex, directly or through other edges in the group), so a round that fits isn't
 /// reduced for a tight edge elsewhere. The radius per edge (in `edges`' order) and the result,
@@ -1050,11 +1061,12 @@ pub fn profile_curve_point(_pieces: &[Seg2], _fraction: f64) -> Result<Vec2> {
 /// change of that curvature vector along the direction the match leaves in. The boundary
 /// opposite keeps its place and the original surface's own frame, and the middle is shaped to
 /// stay as close to the original surface as the conditions allow. Its history is over
-/// `[body, target]`: the face is the body's face, modified; its edges are new.
+/// `[body, target]`: the face is the body's face, modified; its edges are new. With it comes a
+/// warning naming a trim at the kept side it could not keep.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn match_surface(_body: &Body, _faces: &[Vec3], _target: &Body, _target_pick: &[Vec3], _order: Continuity) -> Result<Body> {
+pub fn match_surface(_body: &Body, _faces: &[Vec3], _target: &Body, _target_pick: &[Vec3], _order: Continuity) -> Result<(Body, Option<String>)> {
     refused("match surface")
 }
 
@@ -1569,6 +1581,14 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
     refused("mutual trim")
 }
 
+/// [`mutual_trim`], saying which surface had a side left short.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_noted(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _extend: bool) -> Result<(Body, Body, [bool; 2])> {
+    refused("mutual trim")
+}
+
 /// Why Split Body by a face leaves the body whole where the face's surface can't be continued:
 /// never asked in the stub build.
 ///
@@ -1745,6 +1765,7 @@ pub fn loft_sheet_square_ends(
     _crown: [f64; 2],
     _homogeneous_spacing: bool,
     _control_point_ends: bool,
+    _steady: bool,
 ) -> Result<Body> {
     refused("loft sheet square ends")
 }
@@ -1801,6 +1822,14 @@ pub fn seam_flags(_b: &Body, _mesh: &Mesh) -> Vec<bool> {
 /// Reads exact geometry only (the record, or what the kernel holding the body gives), never a
 /// mesh; each step scans the body's edges once.
 ///
+/// Pairs of distinct faces `(x, y)` that meet along an unsplit seam of one curved surface.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn seam_face_pairs(_b: &Body) -> Vec<(usize, usize)> {
+    unanswered("seam_face_pairs", Vec::new())
+}
+
 /// Unanswered in the stub build (`super::unanswered`).
 #[must_use]
 pub fn whole_edge(_b: &Body, _edge: usize) -> Vec<usize> {
@@ -1881,6 +1910,22 @@ pub fn extend_surface(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Resu
 /// # Errors
 /// Always, in the stub build.
 pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    refused("extend surface")
+}
+
+/// Where an extended surface has come away from a sheet a side of it lay on.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn side_parted(_before: &Body, _at: &[Vec3], _after: &Body, _beside: &Body) -> Result<Option<crate::SidePart>> {
+    refused("measuring beside an extended surface")
+}
+
+/// Where the sheet `out`, extended from `body`, now runs through another of its own faces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extension_crossings(_body: &Body, _out: &Body) -> Result<Vec<Vec3>> {
     refused("extend surface")
 }
 
@@ -1974,7 +2019,7 @@ pub fn loft_regions_shaped(_sections: &[(Plane, Region2)], _joins: &[bool], _sha
 
 /// `loft_with_rails_joined` with its shape control (#16528): `shape`'s connectors pair across
 /// the sections, and its ends leave as it says (an end angle or strength refused with rails;
-/// ends above g0 taken along one or two rails, #7830). With one or two rails, each rail's point
+/// ends above g0 taken along rails, #7830). With one or two rails, each rail's point
 /// on a section pairs with its point on the next: the rails turn the pairing of smooth sections
 /// without cutting any.
 ///
@@ -2078,6 +2123,14 @@ pub fn fillet_tapered(_body: &Body, _edges: &[Vec3], _radius: f64) -> Result<(Bo
 /// Always, in the stub build.
 pub fn fillet_variable_spline(_body: &Body, _edge_at: Vec3, _start: Vec3, _spline: &RadiusSpline) -> Result<Body> {
     refused("fillet variable spline")
+}
+
+/// Round a chain of edges with the rolling ball whose contact with one face follows `hold`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_hold_line(_body: &Body, _edges: &[Vec3], _hold: &[Vec3], _first: usize, _at: Vec3) -> Result<Body> {
+    refused("fillet hold line")
 }
 
 /// Fillet a chain of edges joined end to end with one radius `spline` along the whole chain from
@@ -2261,6 +2314,7 @@ pub fn loft_sheet_space_with_rails_joined(
     _rails: &[Vec<Vec3>],
     _fit: RailFit,
     _homogeneous_spacing: bool,
+    _steady: bool,
 ) -> Result<Body> {
     refused("loft sheet space with rails joined")
 }
@@ -2275,6 +2329,7 @@ pub fn loft_sheet_space_connected(
     _connectors: &[Vec<SpaceLoftPoint>],
     _faced: bool,
     _homogeneous_spacing: bool,
+    _steady: bool,
 ) -> Result<Body> {
     refused("loft sheet space connected")
 }
@@ -2295,6 +2350,7 @@ pub fn loft_space_shown(
     _sections: &[SpaceLoftSection],
     _joins: &[Vec<bool>],
     _connectors: &[Vec<SpaceLoftPoint>],
+    _steady: bool,
 ) -> Result<Vec<(Option<usize>, Vec<SpaceLoftPoint>)>> {
     refused("loft space shown")
 }
@@ -2308,6 +2364,7 @@ pub fn loft_space_paired(
     _joins: &[Vec<bool>],
     _connectors: &[Vec<SpaceLoftPoint>],
     _on: (usize, usize, f64),
+    _steady: bool,
 ) -> Result<Option<Vec<SpaceLoftPoint>>> {
     refused("loft space paired")
 }
@@ -2322,6 +2379,7 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     _rails: &[Vec<Vec3>],
     _fit: RailFit,
     _homogeneous_spacing: bool,
+    _steady: bool,
 ) -> Result<Body> {
     refused("loft sheet space with rails legacy sides")
 }
@@ -2364,6 +2422,11 @@ pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, crate::Ke
 /// Always, in the stub build.
 pub fn chamfer_max_why(_body: &Body, _edges: &[Vec3], _distance: f64, _hint: Option<f64>) -> Result<FitSearch> {
     refused("chamfer max why")
+}
+
+/// Whether the chamfer of a distance a refusal named and an angle builds: none does in the stub.
+pub fn chamfer_angle_builds(_body: &Body, _edges: &[Vec3], _distance: f64, _angle: f64, _first: impl Into<FirstFace>) -> bool {
+    false
 }
 
 /// `chamfer_sides_max`, with what the search found when nothing builds.
@@ -2468,6 +2531,14 @@ pub type BoundaryCurve<'a> = solidcraft_kernel_api::op_values::BoundaryCurve<'a,
 /// # Errors
 /// Always, in the stub build.
 pub fn boundary_surface(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<Body> {
+    refused("boundary surface")
+}
+
+/// [`boundary_surface`], with what the caller may want to say about it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn boundary_surface_noted(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
     refused("boundary surface")
 }
 
