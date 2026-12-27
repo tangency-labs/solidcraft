@@ -8071,14 +8071,14 @@ mod tests {
     /// refusal names the path itself, and `preset <path>: ` in front of it said it a second time.
     #[test]
     fn a_refused_slicer_project_names_its_file_once() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-preset-denied-{}", std::process::id()));
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
         std::fs::create_dir_all(dir.join("allowed")).unwrap();
         let path = dir.join("project.3mf").to_string_lossy().to_string();
         // A whole project, so a read that passes by the folders succeeds, and is seen.
         write_slicer_project(&path);
         let scope = solidcraft_io::vfs::PathScope::new([dir.join("allowed")]);
         let e = solidcraft_io::vfs::scoped(Some(scope), || super::slicer_project(&json!({"preset": path}), "file.export_3mf", "out.3mf"));
-        let _ = std::fs::remove_dir_all(&dir);
         let e = e.expect_err("a file outside the folders is refused").to_string();
         assert!(e.contains("preset ") && e.matches(&path).count() == 1, "{e}");
     }
@@ -9035,8 +9035,8 @@ Shape { geometry Box { size 2 2 2 } }",
     /// one, and nothing is written.
     #[test]
     fn a_3mf_exported_with_a_slicer_preset_keeps_its_print_settings() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-3mf-preset-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
         let path = |n: &str| dir.join(n).to_string_lossy().to_string();
         write_slicer_project(&path("project.3mf"));
         let part = zip_part;
@@ -9057,7 +9057,6 @@ Shape { geometry Box { size 2 2 2 } }",
         let e = s.execute("file.export_3mf", &json!({"path": path("refused.3mf"), "preset": path("plain-model.3mf")})).unwrap_err().to_string();
         assert!(e.contains("no print settings") && e.contains("File > Save Project"), "{e}");
         assert!(!std::path::Path::new(&path("refused.3mf")).exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #34951: a part placed twice goes into a slicer project as two meshes, not as one mesh placed
@@ -9067,8 +9066,8 @@ Shape { geometry Box { size 2 2 2 } }",
     /// to (168, 133), standing on z = 0.
     #[test]
     fn a_part_placed_twice_stands_in_the_middle_of_a_slicer_projects_bed() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-3mf-preset-placed-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
         let path = |n: &str| dir.join(n).to_string_lossy().to_string();
         write_slicer_project(&path("project.3mf"));
         let mut s = Session::default();
@@ -9089,7 +9088,6 @@ Shape { geometry Box { size 2 2 2 } }",
             }
         }
         assert_eq!((objects.len(), lo, hi), (2, [88.0, 123.0, 0.0], [168.0, 133.0, 5.0]));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The print settings of [`write_slicer_project`]'s project.
@@ -9135,8 +9133,8 @@ Shape { geometry Box { size 2 2 2 } }",
     /// it is refused, saying what to do, and nothing is written.
     #[test]
     fn a_mesh_saved_with_a_slicer_preset_keeps_its_print_settings() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-save-mesh-preset-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
         let path = |n: &str| dir.join(n).to_string_lossy().to_string();
         write_slicer_project(&path("project.3mf"));
         let mut s = Session::default();
@@ -9159,7 +9157,6 @@ Shape { geometry Box { size 2 2 2 } }",
         for refused in ["refused.stl", "sent.3mf"] {
             assert!(!std::path::Path::new(&path(refused)).exists(), "{refused}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #36103 review: an export into the preset itself would keep its settings and lose its own
@@ -9167,7 +9164,8 @@ Shape { geometry Box { size 2 2 2 } }",
     /// with the bodies laid on their print faces, and the project stays as it was, byte for byte.
     #[test]
     fn an_export_never_overwrites_the_project_it_takes_its_settings_from() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-preset-itself-{}", std::process::id()));
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let path = |n: &str| dir.join(n).to_string_lossy().to_string();
         let project = path("project.3mf");
@@ -9197,7 +9195,6 @@ Shape { geometry Box { size 2 2 2 } }",
             s.execute(cmd, &json!({"path": path("copy.3mf"), "preset": project})).unwrap();
             assert!(!zip_part(&path("copy.3mf"), "3D/3dmodel.model").contains("OldLid"), "{cmd}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #36103 review: a project whose settings give no printable area has no middle to stand the
@@ -9205,8 +9202,8 @@ Shape { geometry Box { size 2 2 2 } }",
     /// print faces or not; with a bed there is no such warning.
     #[test]
     fn an_export_into_a_project_without_a_bed_says_that_nothing_was_centred() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-preset-no-bed-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
         let path = |n: &str| dir.join(n).to_string_lossy().to_string();
         write_slicer_project(&path("bed.3mf"));
         write_slicer_project_with(&path("no-bed.3mf"), r#"{"layer_height": "0.12"}"#);
@@ -9221,15 +9218,14 @@ Shape { geometry Box { size 2 2 2 } }",
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #36103 review: `format: 3mf-tagged` takes `preset` too, and the file then holds both: the
     /// project's print settings and the face tags. It was refused as if it were an STL.
     #[test]
     fn a_tagged_3mf_keeps_its_face_tags_and_the_presets_print_settings() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-tagged-preset-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
         let path = |n: &str| dir.join(n).to_string_lossy().to_string();
         write_slicer_project(&path("project.3mf"));
         let mut s = Session::default();
@@ -9242,7 +9238,6 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(tags("merged.3mf"), tags("tagged.3mf"));
         assert_eq!(zip_part(&path("merged.3mf"), "Metadata/project_settings.config"), PROJECT_SETTINGS);
         assert!(zip_part(&path("merged.3mf"), "3D/3dmodel.model").contains("BambuStudio-02.00.02.57"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #34951 review: Save Mesh checks `preset` against the format and `slicer` before it reads
