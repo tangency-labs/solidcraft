@@ -604,7 +604,15 @@ impl Writer {
                 (None, None) => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
             })
             .collect();
-        self.names.push(json!({"faces": *names.faces, "info": info}));
+        let mut record = json!({"faces": *names.faces, "info": info});
+        // The pieces a split line on a seam parts from a face, by face: beside `info`, whose items
+        // earlier versions read only as long as they knew them; they pass over a key they don't know.
+        let parted: Vec<(usize, &std::collections::BTreeSet<String>)> =
+            names.info.iter().enumerate().filter(|(_, i)| !i.parted.is_empty()).map(|(face, i)| (face, &i.parted)).collect();
+        if !parted.is_empty() {
+            record["parted"] = json!(parted);
+        }
+        self.names.push(record);
         self.names_index.insert(id, self.names.len() - 1);
         self.names.len() - 1
     }
@@ -1108,7 +1116,7 @@ impl Model {
                 {
                     f["pose"] = json!(hex(*pose));
                 }
-                if let Some(w) = &r.warning {
+                if let Some(w) = r.whole_warning() {
                     f["warning"] = json!(w);
                 }
                 if let Some(report) = &r.import_report {
@@ -1297,7 +1305,7 @@ impl SavedModel {
             if info.len() != faces.len() {
                 return Err(bad("saved model: names"));
             }
-            let info = info
+            let mut info: Vec<FaceInfo> = info
                 .into_iter()
                 .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former, edge_former)| FaceInfo {
                     aliases,
@@ -1306,8 +1314,15 @@ impl SavedModel {
                     verified,
                     former,
                     edge_former,
+                    ..FaceInfo::default()
                 })
                 .collect();
+            if let Some(parted) = n.get("parted") {
+                let parted: Vec<(usize, std::collections::BTreeSet<String>)> = decode(parted).map_err(|_| bad("saved model: names"))?;
+                for (face, roles) in parted {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.parted = roles;
+                }
+            }
             names.push(Arc::new(Names::new(faces, info)));
         }
         let sketches: Vec<Arc<SolvedSketch>> = kernel::map_on_threads(list("sketches")?, 16, |s: &Json| -> Result<Arc<SolvedSketch>> {
@@ -2192,6 +2207,7 @@ impl Model {
                 error_code: None,
                 internal: false,
                 warning: None,
+                unsettled_warning: None,
                 import_report: None,
                 repair: None,
                 lost_projections: None,
@@ -2231,9 +2247,19 @@ impl Model {
     /// not asked to match; each feature takes the fingerprint this build gives it, so later
     /// evaluations reuse its result. Whether this build computes the same results is the
     /// rebuild's to find out, not the fingerprint's. Refused unless the features are the same
-    /// ones, in the same order, and every record is well formed.
+    /// ones, in the same order, and every record is well formed. A sheet feature that could
+    /// have cleared a flat-pattern warning must also match before the model is editable.
     pub fn adopt_from_another_build(doc: &Document, saved: &SavedModel) -> Result<Model> {
         Self::adopt_inner(doc, saved, false, false)
+    }
+
+    /// Recover the saved bodies of a linked part whose rebuild failed. The link reads
+    /// the final solids and the real feature errors, never the source's flat patterns.
+    /// Keep this model out of the editable cache, even if its feature keys match.
+    pub fn adopt_for_link_recovery(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        let mut model = Self::adopt_inner(doc, saved, false, true)?;
+        model.shown_only = true;
+        Ok(model)
     }
 
     /// [`Model::adopt`] for read-only consumers (such as linked-design loading) that only read
@@ -2396,7 +2422,12 @@ impl Model {
             } else {
                 saved
             };
-            if r.get("id").and_then(Json::as_u64) != Some(f.id) || (fingerprints_match && saved != prev) {
+            // An editable model can export a DXF before the background rebuild finishes.
+            // An old sheet feature may have cleared a different sheet's export warning.
+            // Only a read-only link recovering another build's solids needs no such check.
+            if r.get("id").and_then(Json::as_u64) != Some(f.id)
+                || (saved != prev && (fingerprints_match || (!final_only && i < marker && super::sheet_after_unsupported_edit(f, &before))))
+            {
                 return Err(bad("saved model: the document changed"));
             }
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;
@@ -2477,6 +2508,7 @@ impl Model {
                 error_code: error_code.filter(|_| failed),
                 internal: false,
                 warning: r.get("warning").map(|w| text(Some(w))).transpose()?,
+                unsettled_warning: None,
                 import_report: r
                     .get("import_report")
                     .map(|v| serde_json::from_value::<kernel::ImportReport>(v.clone()).map(Arc::new).map_err(|_| bad("saved model: import report")))
@@ -2701,7 +2733,11 @@ impl Model {
             model.cache = Arc::new(std::sync::Mutex::new(cache));
             model.component_keys = pass1_component_keys;
         }
+        // (the file keeps each warning as its feature gave it)
+        model.settle_cavity_notes();
         model.leave_out_repaired_imports(doc);
+        // Last, with the bodies each feature made filled in above.
+        crate::eval::note_loose_letters(doc, &mut model.results);
         Ok(model)
     }
 }
@@ -2986,7 +3022,7 @@ fn cache_adopted_result(
     let whole = CachedEval {
         error: None,
         error_code: None,
-        warning: crate::eval::without_retained_notes(r.warning.clone()),
+        warning: crate::eval::without_retained_notes(r.whole_warning().clone()),
         import_report: r.import_report.clone(),
         repair: r.repair.clone(),
         lost_projections: None,
@@ -3592,7 +3628,9 @@ mod tests {
         let mut first = Model::new();
         first.evaluate(&plate);
         let body = crate::BodyName(first.state().bodies[0].name.clone());
-        plate.add_feature(FeatureKind::SheetRecognize { body, face: None, skip: Vec::new(), bends: Vec::new(), rule: None }, None).unwrap();
+        plate
+            .add_feature(FeatureKind::SheetRecognize { body, face: None, skip: Vec::new(), bends: Vec::new(), rule: None, keep_radii: false }, None)
+            .unwrap();
 
         for doc in [&opened, &plate] {
             let mut model = Model::new();

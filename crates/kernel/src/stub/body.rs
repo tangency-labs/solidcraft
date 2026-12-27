@@ -2413,6 +2413,14 @@ pub fn point_closest(_p: Vec3, _b: &Body, _to: Members) -> Result<Option<BodyDis
     refused("closest point")
 }
 
+/// The point of `b` farthest from `p`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn point_farthest(_p: Vec3, _b: &Body) -> Result<Option<BodyDistance>> {
+    refused("farthest point")
+}
+
 /// The points of `body`'s members `to` and of the segment closest to each other.
 ///
 /// # Errors
@@ -2434,6 +2442,14 @@ pub fn parallel_faces(_body: &Body, _plane: &Plane) -> Result<solidcraft_kernel_
 /// # Errors
 /// Always, in the stub build.
 pub fn plane_section_regions(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<Region2>> {
+    refused("plane section")
+}
+
+/// The regions where `plane` cuts `body`, kept to what every one of `half_spaces` keeps.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn plane_section_regions_within(_body: &Body, _plane: &Plane, _half_spaces: &[(Vec3, Vec3)], _tolerance: f64) -> Result<Vec<Region2>> {
     refused("plane section")
 }
 

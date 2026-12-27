@@ -49,6 +49,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         | FeatureKind::Thread { .. }
         | FeatureKind::Draft { .. }
         | FeatureKind::DeleteFace { .. }
+        | FeatureKind::SheetFlange { .. }
         | FeatureKind::Stitch { form_seam: None, .. }
         | FeatureKind::Remove { .. }
         | FeatureKind::TransformFace { .. } => Ok(vec![Some(PatternMemberKey::Stable(PatternMemberIdentity::Single))]),
