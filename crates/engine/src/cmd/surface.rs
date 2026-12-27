@@ -1964,14 +1964,16 @@ fn keep_places_on_first_sheet(
     let first = bodies.first().or_else(|| sheets.first());
     let named = |sheet: &String| bodies.is_empty().then(|| BodyName::from(sheet));
     if modelled {
-        let saved_on = s.redefining.and_then(|id| s.doc.feature(id)).and_then(|old| solidcraft_doc::sheet_of_places(&old.kind));
-        let Some(on) = saved_on else { return Ok((places, first.and_then(named))) };
+        let old = s.redefining.and_then(|id| s.doc.feature(id)).map(|old| &old.kind);
+        let Some((old, on)) = old.and_then(|old| Some((old, solidcraft_doc::sheet_of_places(old)?))) else {
+            return Ok((places, first.and_then(named)));
+        };
         // Features give their sheets anew each time: the places' own is kept while it is one of them.
         let stays = bodies.first().map_or_else(|| sheets.iter().any(|sheet| on == sheet), |first| on == first);
         if stays {
             return Ok((places, bodies.is_empty().then(|| on.clone())));
         }
-        places.move_by(&frame(on).ok_or_else(|| solidcraft_doc::sheet_of_places_gone(on))?);
+        places.move_by(&frame(on).ok_or_else(|| solidcraft_doc::sheet_of_places_gone(old, on))?);
     }
     let Some(first) = first else { return Ok((places, None)) };
     if let Some(into) = frame(first).and_then(|frame| solidcraft_doc::mat_inverse(&frame)) {
