@@ -218,6 +218,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         override_text: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         tolerance: None,
@@ -3093,6 +3094,39 @@ fn a_pocket_depth_can_be_placed_on_a_full_section() {
         "{exported}"
     );
     assert!(std::fs::read(path).unwrap().starts_with(b"%PDF-"));
+}
+
+/// A section of its cut face alone takes the dimensions of the part's faces it shows edge-on (#37702):
+/// 16 mm across the bar and 10 mm up, whether it is turned into the front view or drawn beside it, and
+/// 20 mm once the bar is that wide.
+#[test]
+fn a_cut_face_alone_takes_the_bodys_dimensions() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "16 mm"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": "W", "height": 10, "center": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "drawing.create", json!({}));
+    let drawing = json!({"drawing": ids::encode(s.drawing("test").unwrap().id)});
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [210, 148.5]}));
+    let mut across = Vec::new();
+    for only in ["revolved", "removed"] {
+        let line = json!({"kind": "full", "points": [[210, 135], [210, 160]], "arrows": "right"});
+        let section = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line_mm": line, "cut_only": only}));
+        for (direction, value, text) in [("horizontal", 16.0, "16.00"), ("vertical", 10.0, "10.00")] {
+            let kind = json!({"overall": {"body": "Bar", "direction": direction}});
+            let added = run(&mut s, ADD, json!({"view": section["view"], "kind": kind, "offset_mm": 10}));
+            reads(&added, value, text);
+            assert_eq!(added["exact"], true, "{added}");
+            if direction == "horizontal" {
+                across.push(added["dimension"].clone());
+            }
+        }
+    }
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "20 mm"}));
+    run(&mut s, "drawing.open", drawing);
+    for dimension in across {
+        reads(&run(&mut s, INSPECT, json!({"dimension": dimension})), 20.0, "20.00");
+    }
 }
 
 /// A dimension says its feature failed, with why, and that it is suppressed: the words a script reads.
@@ -7593,7 +7627,7 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
     let view_id = drawing.views[0].id;
     let centre = drawing.view_centre(view_id).unwrap();
     let on_sheet = crate::drawing_view::on_sheet(&s, drawing, view_id, "test").unwrap();
-    let frame = crate::drawing_view::view_frame(&drawing.resolve_view(view_id).unwrap(), &on_sheet.extents.model, centre, "test").unwrap();
+    let frame = crate::drawing_view::view_frame(&drawing.resolve_view(view_id).unwrap(), &on_sheet.extents, centre, "test").unwrap();
     let above_id = solidcraft_doc::ids::decode(above["dimension"].as_str().unwrap()).unwrap();
     let below_id = solidcraft_doc::ids::decode(below["dimension"].as_str().unwrap()).unwrap();
     let dim_ids = [above_id, below_id];
@@ -8719,6 +8753,40 @@ fn a_crossing_the_section_draws_wins_over_a_corner_hidden_bodies_share() {
     let wall = wall_past_hidden_boxes(&[[15.0, 0.0, 0.0], [10.0, -5.0, -5.0]]);
     assert_eq!(wall["record"]["kind"]["linear"]["b"]["crossing"]["edge"]["body"], json!("Tube"), "{wall}");
     assert!((wall["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{wall}");
+}
+
+/// A dimension takes the drawing's second unit unless it chooses (#22084): `none`, or a unit of its
+/// own, on `drawing.dimension.add` or `edit`, and `drawing` takes the drawing's again. The box's top
+/// edge, 80 mm, reads 3.15 in after it or 8.0 cm under it; an angle never shows one; a word or record
+/// it can't read is refused with nothing changed.
+#[test]
+fn a_dimension_shows_the_drawings_second_unit_or_its_own() {
+    let (mut s, view) = front_view();
+    let view = ids::encode(view);
+    run(&mut s, "drawing.set", json!({"units": "mm", "alternate_unit": {"unit": "in", "decimals": 2, "place": "brackets"}}));
+    let added = run(&mut s, ADD, json!({"view": view, "kind": {"length": {"edge": [40, 0, 30]}}, "decimals": 0}))["dimension"].clone();
+    let text = |s: &mut Session| run(s, INSPECT, json!({"dimension": added}))["text"].as_str().map(str::to_owned);
+    assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "none"}})).unwrap();
+    assert_eq!(text(&mut s).as_deref(), Some("80"), "none of its own");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": {"unit": "cm", "decimals": 1, "place": "below"}}})).unwrap();
+    assert_eq!(text(&mut s).as_deref(), Some("80\n8.0 cm"), "its own, under the first");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "drawing"}})).unwrap();
+    assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's again");
+    // With a tolerance, the limits it allows, rounded inward: 79.9 to 80.1 mm is 3.146 to 3.153 in.
+    let own = json!({"unit": "in", "decimals": 3, "place": "brackets"});
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": own, "tolerance": {"plus": 0.1, "minus": 0.1}}})).unwrap();
+    let toleranced = text(&mut s).unwrap();
+    assert!(toleranced.starts_with("80") && toleranced.ends_with(" [3.153/3.146 in]"), "{toleranced}");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "drawing", "tolerance": null}})).unwrap();
+    let steps = s.undo.len();
+    for hostile in [json!("inches"), json!({"unit": "deg", "decimals": 1, "place": "below"}), json!({"unit": "in"}), json!(2)] {
+        assert!(s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": hostile.clone()}})).is_err(), "{hostile}: accepted");
+        assert_eq!(s.undo.len(), steps, "{hostile}: nothing changed");
+    }
+    let own = json!({"unit": "in", "decimals": 2, "place": "brackets"});
+    let angle = run(&mut s, ADD, json!({"view": view, "kind": {"angle": {"a": [40, 0, 30], "b": [0, 0, 15]}}, "decimals": 1, "alternate_unit": own}));
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": angle["dimension"]}))["text"], json!("90.0°"), "an angle shows none");
 }
 
 /// #38838: a dimension can end at the centre of a slot, given by either of its round ends. A slot of

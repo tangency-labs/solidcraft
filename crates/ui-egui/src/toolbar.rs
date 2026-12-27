@@ -739,7 +739,8 @@ impl FileAction {
 fn new_drawing(app: &mut SolveApp) {
     let entered = !crate::drawing_workspace::active(app);
     let made = crate::workspace::enter(app, "drawing").and_then(|()| {
-        app.run("drawing.create", json!({})).map(drop).inspect_err(|_| {
+        let params = crate::prefs::drawing_started_in_app(app, json!({}));
+        app.run("drawing.create", params).map(drop).inspect_err(|_| {
             if entered {
                 let _ = crate::workspace::enter(app, "design");
             }
@@ -846,6 +847,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     // Keep STEP and its shortcut going straight to Save, even when the design has face groups or GD&T.
     cad.push(row("export_step_options", tr!(app, "file_menu.step_options"), "", "export", shown && FileAction::Export("step").enabled(app)));
     cad.push(row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown));
+    cad.push(row("export_iges_options", tr!(app, "file_menu.iges_options"), "", "export", shown && FileAction::Export("igs").enabled(app)));
     cad.push(row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown));
     let mut exports = vec![
         visible_only,
@@ -1035,17 +1037,10 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
             }
         }
         "export_step_options" => {
-            if !FileAction::Export("step").enabled(app) {
-                return;
-            }
-            if app.dialog.is_some() {
-                crate::dialogs::cancel(app);
-            }
-            app.dialog = Some(crate::dialogs::Dialog::new(
-                crate::dialogs::Kind::StepExport { named_selections: false, pmi: step_pmi_default(app), edition: 0 },
-                Vec::new(),
-            ));
+            let pmi = step_pmi_default(app);
+            export_options(app, "step", crate::dialogs::Kind::StepExport { named_selections: false, pmi, edition: 0, sketch_curves: false });
         }
+        "export_iges_options" => export_options(app, "igs", crate::dialogs::Kind::IgesExport { sketch_curves: false }),
         "export_iges" => FileAction::Export("igs").run(app),
         "export_glb" => FileAction::Export("glb").run(app),
         "export_usd" => FileAction::Export("usd").run(app),
@@ -1338,17 +1333,29 @@ pub(crate) const STEP_PMI_BY_DEFAULT: bool = false;
 
 /// Whether the shown design's STEP export starts with its GD&T and dimensions included.
 fn step_pmi_default(app: &SolveApp) -> bool {
-    STEP_PMI_BY_DEFAULT && app.session.doc.annotations.has_pmi()
+    STEP_PMI_BY_DEFAULT && app.session.doc.has_pmi()
 }
 
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
 const STEP_EDITIONS: [u8; 3] = [1, 3, 4];
 
-/// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, and a later
-/// AP242 `edition` (an index into [`STEP_EDITIONS`]). Leave the user's usual writer and assembly
-/// structure alone when the options are as they start.
-pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize) {
-    if !named_selections && !pmi && edition == 0 {
+/// Opens the options dialog `kind` of an export with extension `ext`, unless a file operation is in
+/// progress.
+fn export_options(app: &mut SolveApp, ext: &'static str, kind: crate::dialogs::Kind) {
+    if !FileAction::Export(ext).enabled(app) {
+        return;
+    }
+    if app.dialog.is_some() {
+        crate::dialogs::cancel(app);
+    }
+    app.dialog = Some(crate::dialogs::Dialog::new(kind, Vec::new()));
+}
+
+/// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, a later
+/// AP242 `edition` (an index into [`STEP_EDITIONS`]) and the curves of sketches. Leave the user's
+/// usual writer and assembly structure alone when the options are as they start.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool) {
+    if !named_selections && !pmi && edition == 0 && !sketch_curves {
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
@@ -1357,6 +1364,9 @@ pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool,
             let mut params = json!({"instance_suffix": app.preferences.step_export_instance_suffix});
             if let Some(edition) = STEP_EDITIONS.get(edition).filter(|_| edition > 0) {
                 params["ap242_edition"] = json!(edition);
+            }
+            if sketch_curves {
+                params["sketch_curves"] = json!(true);
             }
             if named_selections {
                 params["named_selections"] = json!(true);
@@ -1379,8 +1389,30 @@ pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool,
     });
 }
 
+/// Export to an IGES file, with the curves of the visible sketches when `sketch_curves` is set:
+/// SolidCraft's own writer writes those, so the user's usual writer is left aside then.
+pub(crate) fn export_iges(app: &mut SolveApp, sketch_curves: bool) {
+    export_with(app, "igs", None, sketch_curves);
+}
+
+/// Export the curves of the sketch `id` alone, as STEP or IGES by the extension chosen.
+pub(crate) fn export_sketch(app: &mut SolveApp, id: u64) {
+    let name = app.session.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+    app.pick_save(&format!("{name}.step"), &["step", "igs"], move |app, path| {
+        if let Some(path) = path {
+            let params = json!({"path": path, "sketch_curves": [id], "sketch_curves_only": true});
+            crate::file_load::export(app, &path, params, true);
+        }
+    });
+}
+
 /// Export to a file with extension `ext`, in `format` when the extension alone doesn't name it.
 fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
+    export_with(app, ext, format, false);
+}
+
+/// [`export_as`], with the curves of the visible sketches when `sketch_curves` is set.
+fn export_with(app: &mut SolveApp, ext: &str, format: Option<&str>, sketch_curves: bool) {
     let name = export_filename(app, ext);
     let format = format.map(str::to_string);
     // OpenUSD: the extension chosen picks binary (`.usd`, `.usdc`), text (`.usda`) or a package
@@ -1392,7 +1424,11 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         if let Some(format) = &format {
             params["format"] = json!(format);
         }
-        with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
+        if sketch_curves {
+            params["sketch_curves"] = json!(true);
+        } else {
+            with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
+        }
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
         // STEP only, and not read for the other formats (#31153).
@@ -1418,7 +1454,7 @@ fn takes_visible_only(name: &str) -> bool {
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades. For an export of the design shown.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
-    let has_pmi = app.session.doc.annotations.has_pmi();
+    let has_pmi = app.session.doc.has_pmi();
     exported_design(app, path, result, visible_only, has_pmi);
 }
 
@@ -4199,6 +4235,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     || app.tree.selected_weld.is_some()
                     || !app.tree.picked_canvases.is_empty()
                     || !app.tree.picked_joints.is_empty()
+                    || app.tree.picked_section.is_some()
                     || app.session.active_sketch.is_none()
                 {
                     crate::edit_clipboard::drop_cut(app);
@@ -4807,6 +4844,78 @@ mod header_report_tests {
         for (edition, declared) in [("step_export.edition_3", "{ 1 0 10303 442 4 1 4 }"), ("step_export.edition_4", "{ 1 0 10303 442 7 1 4 }")] {
             let text = export(&mut h, "export_step_options", Some(edition));
             assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
+        }
+    }
+
+    /// #40200: STEP options and IGES options › Sketch curves starts off, and the file is then the one
+    /// the plain row writes. Ticked, a design with nothing but a sketch exports its curves, with
+    /// the writer that has them also when exports go through cadmpeg.
+    #[test]
+    fn export_options_write_the_curves_of_sketches() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let target = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let chosen = target.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.borrow().clone())))));
+        h.app.run("sketch.create3d", json!({"name":"Rim line"})).unwrap();
+        h.app.run("sketch.line3d", json!({"points":[[1,2,3],[11,22,23]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let export = |h: &mut crate::scenario::Harness, row: &str, file: &str, tick: bool| {
+            let path = h.dir.join(file);
+            let _ = std::fs::remove_file(&path);
+            *target.borrow_mut() = path.to_string_lossy().into_owned();
+            run_file_row(&mut h.app, row);
+            h.frames(3);
+            // In a small window the tick is further down the card, which scrolls.
+            for _ in 0..if tick { 12 } else { 0 } {
+                if h.step(&json!({"click":{"handle":"dialog:export:sketch_curves"}})).is_ok() {
+                    break;
+                }
+                let card = crate::scenario::rect_of("dialog:card").unwrap().center();
+                h.call("ui.scroll", json!({"x":card.x,"y":card.y,"delta":-30}));
+                h.frames(3);
+            }
+            if row.ends_with("_options") {
+                h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+                h.frames(3);
+            }
+            h.settle();
+            std::fs::read_to_string(path).ok()
+        };
+        let status = |h: &crate::scenario::Harness| h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let rows = [
+            ("file.export_step", "export_step_options", "rim.step", "GEOMETRIC_CURVE_SET('Rim line'"),
+            ("export_iges", "export_iges_options", "rim.igs", "8HRim line"),
+        ];
+        for (_, options, file, _) in rows {
+            assert_eq!(export(&mut h, options, file, false), None);
+            assert!(status(&h).contains("no bodies"), "{}", status(&h));
+        }
+        // The IGES window says which format it is for, not only the name of the command.
+        run_file_row(&mut h.app, "export_iges_options");
+        h.frames(3);
+        assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Export IGES")));
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        for (width, height, lang, cadmpeg) in [(1280, 720, "en", false), (640, 480, "de", true)] {
+            h.app.preferences.language = lang.into();
+            h.app.preferences.cadmpeg_export = cadmpeg;
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            for (_, options, file, set) in rows {
+                let text = export(&mut h, options, file, true).unwrap_or_else(|| panic!("{file}: {}", status(&h)));
+                assert!(text.contains(set), "{text}");
+            }
+        }
+        h.app.preferences.cadmpeg_export = false;
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        for (plain, options, file, set) in rows {
+            let before = export(&mut h, plain, file, false).unwrap();
+            assert!(!before.contains(set));
+            // But for the time in the header, which may be a second later.
+            let same = |text: &str| {
+                text.lines().filter(|l| !l.starts_with("FILE_NAME(") && l.as_bytes().get(72) != Some(&b'G')).collect::<Vec<_>>().join("\n")
+            };
+            assert_eq!(same(&export(&mut h, options, file, false).unwrap()), same(&before));
+            assert!(export(&mut h, options, file, true).unwrap().contains(set));
         }
     }
 
@@ -5611,6 +5720,17 @@ mod header_report_tests {
         let first = h.app.run("drawing.inspect", json!({})).unwrap()["sheets"][0]["id"].clone();
         assert!(first.is_string());
         assert_eq!(crate::drawing_sheet_page::inspect(&h.app)["sheet"], first, "the first sheet is shown");
+    }
+
+    /// With the app in French, File › New Drawing makes a French drawing (#19884).
+    #[test]
+    fn file_menu_new_drawing_in_french_is_a_french_drawing() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "fr".into();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        FileAction::NewDrawing.run(&mut h.app);
+        assert_eq!(h.app.session.drawing("drawing.inspect").ok().map(|d| d.language.as_str()), Some("fr"));
     }
 
     /// A New Drawing the command refuses (the preferred template is gone) leaves the user in Design
@@ -10550,6 +10670,41 @@ mod command_start_tab_tests {
         let (status, _, error) = h.app.status.clone().expect("the status line keeps a warning");
         assert!(status.contains("move on its own"), "the last warning stays on the status line: {status}");
         assert_ne!(status, tr!("ui.break_link_done", name = "hinge"));
+        assert!(!error);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #36025: a linked design's configuration table stays in its file when the assembly has one,
+    /// and the app says so, naming the rows, in Messages and on the status line. The reply's
+    /// notices were not shown in the window.
+    #[test]
+    fn ribbon_break_link_shows_the_configurations_it_leaves_behind() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-break-link-configurations-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("plate.sc");
+        let mut part = solidcraft_engine_app::session();
+        part.execute("parameters.add", &json!({"name": "w", "expression": "20 mm"})).unwrap();
+        part.execute("solid.box", &json!({"length": 10, "width": "w", "height": 5})).unwrap();
+        part.execute("config.configure", &json!({"params": ["w"]})).unwrap();
+        part.execute("config.row", &json!({"name": "Narrow", "values": {"param:w": "10 mm"}})).unwrap();
+        part.execute("file.save", &json!({"path": source})).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "gap", "expression": "3 mm"})).unwrap();
+        h.app.run("config.configure", json!({"params": ["gap"]})).unwrap();
+        let inserted = h.app.run("component.insert_design", json!({"path": source})).unwrap();
+        let (component, occurrence) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+        h.app.status = None;
+        h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occurrence]}]})).unwrap();
+        h.app.start("component.break_link");
+        assert!(!h.app.session.doc.links.contains_key(&component), "the link is broken: {:?}", h.app.status);
+        let names_the_row = |text: &str| text.contains("plate.sc") && text.contains("Narrow");
+        let said: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
+        assert!(said.iter().any(|m| names_the_row(m)), "Messages name the row left behind: {said:?}");
+        let (status, _, error) = h.app.status.clone().expect("the status line keeps the notice");
+        assert!(names_the_row(&status), "the notice stays on the status line: {status}");
         assert!(!error);
         let _ = std::fs::remove_dir_all(folder);
     }

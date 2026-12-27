@@ -226,18 +226,26 @@ pub fn write_private_version(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) ->
     write_version(dir, stem, ext, bytes)
 }
 
-/// Delete the files in `dir` last changed before `now - keep`; how many went.
+/// Whether a file was last changed before `now - keep`.
+fn old(m: &std::fs::Metadata, now: SystemTime, keep: Duration) -> bool {
+    m.is_file() && m.modified().is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > keep))
+}
+
+/// Delete the files in `dir` last changed before `now - keep`; how many went. One that another
+/// program holds locked is in use, however old, and one changed since the folder was read is not
+/// old any more: both stay. Asked with the file locked here, so nobody takes it in between.
 pub fn sweep(dir: &Path, now: SystemTime, keep: Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let mut gone = 0;
     for e in entries.flatten().take(5_000) {
-        let old = e
-            .metadata()
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|m| m.modified().ok())
-            .is_some_and(|t| now.duration_since(t).is_ok_and(|age| age > keep));
-        if old && std::fs::remove_file(e.path()).is_ok() {
+        if !e.metadata().is_ok_and(|m| old(&m, now, keep)) {
+            continue;
+        }
+        let held = std::fs::File::open(e.path());
+        let used = held
+            .as_ref()
+            .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)) || !f.metadata().is_ok_and(|m| old(&m, now, keep)));
+        if !used && std::fs::remove_file(e.path()).is_ok() {
             gone += 1;
         }
     }
@@ -343,6 +351,21 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #36829 review: a file another program holds locked is in use, so the sweep leaves it however
+    /// old it is, and takes it once it is let go.
+    #[test]
+    fn the_sweep_leaves_a_file_that_is_held() {
+        let dir = scratch("held");
+        let (file, _) = write(&dir, "mark", "none", b"1").unwrap();
+        let later = SystemTime::now() + KEEP + Duration::from_secs(60);
+        let held = std::fs::File::options().read(true).write(true).open(&file).unwrap();
+        held.try_lock().unwrap();
+        assert_eq!((sweep(&dir, later, KEEP), file.exists()), (0, true));
+        drop(held);
+        assert_eq!((sweep(&dir, later, KEEP), file.exists()), (1, false));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
