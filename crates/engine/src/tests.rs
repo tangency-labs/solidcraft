@@ -1585,6 +1585,54 @@ fn a_piece_an_edit_splits_off_later_keeps_the_bodys_material_and_appearance() {
     check(&s, "reopened");
 }
 
+/// In an active configuration whose row gives a piece the default material and no appearance, an
+/// edit that brings the piece back copies neither from the body over them.
+#[test]
+fn a_piece_an_edit_brings_back_keeps_the_active_rows_material_and_appearance() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+    run(&mut s, "material.assign", json!({"bodies": ["blk"], "material": "Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["blk"], "color": "#d01c1c"}));
+    let gap = json!({"corner": [-1, -15, -10], "length": 2, "width": 30, "height": 30, "operation": "cut", "targets": ["blk"]});
+    let cut = run(&mut s, "solid.box", gap)["feature"].clone();
+    run(&mut s, "config.configure", json!({"materials": ["blk (1)"], "appearances": ["blk (1)"]}));
+    run(&mut s, "config.row", json!({"name": "Plain", "values": {"material:blk (1)": "Default", "appearance:blk (1)": ""}}));
+    run(&mut s, "config.activate", json!({"row": "Plain"}));
+    // Above the block, the gap splits nothing; back in it, the piece is new again.
+    run(&mut s, "timeline.edit", json!({"feature": cut, "set": {"corner": [-1, -15, 20]}}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    run(&mut s, "timeline.edit", json!({"feature": cut, "set": {"corner": [-1, -15, -10]}}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    assert_eq!(s.doc.materials.get("blk (1)"), None, "the row says Default");
+    assert_eq!(s.doc.appearances.bodies.get("blk (1)"), None, "the row says no appearance");
+}
+
+/// Moving the history marker, or suppressing a step and turning it on again, edits nothing: a piece
+/// that comes back keeps what was chosen for it, the default included.
+#[test]
+fn a_piece_the_marker_or_suppression_brings_back_keeps_the_default() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+    run(&mut s, "material.assign", json!({"bodies": ["blk"], "material": "Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["blk"], "color": "#d01c1c"}));
+    let gap = json!({"corner": [-1, -15, -10], "length": 2, "width": 30, "height": 30, "operation": "cut", "targets": ["blk"]});
+    let cut = run(&mut s, "solid.box", gap)["feature"].clone();
+    // As in a design where nothing was chosen for the piece.
+    s.doc_mut().materials.remove("blk (1)");
+    s.doc_mut().appearances.bodies.remove("blk (1)");
+    let plain = |s: &Session, when: &str| {
+        assert_eq!(s.model.state().bodies.len(), 2, "{when}");
+        assert_eq!(s.doc.materials.get("blk (1)"), None, "{when}");
+        assert_eq!(s.doc.appearances.bodies.get("blk (1)"), None, "{when}");
+    };
+    run(&mut s, "timeline.step_back", json!({}));
+    run(&mut s, "timeline.step_forward", json!({}));
+    plain(&s, "marker");
+    run(&mut s, "timeline.suppress", json!({"feature": cut, "suppressed": true}));
+    run(&mut s, "timeline.suppress", json!({"feature": cut, "suppressed": false}));
+    plain(&s, "suppressed and on again");
+}
+
 /// #29302: a cut that splits a body says so in its result, naming each piece with its volume, the
 /// one that keeps the body's name first: the largest, at either end (the issue's bar and slot, here
 /// notched: the 95 × 20 × 10 − 80 = 18,920 mm³ part and a 3 × 20 × 10 = 600 mm³ offcut). A cut that

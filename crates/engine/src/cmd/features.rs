@@ -2152,15 +2152,28 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
         }
         n
     };
+    // Only the marker moved, or a step was suppressed or turned on: nothing was edited, and a piece
+    // that comes back keeps what was chosen for it.
+    let same_steps =
+        doc.features.len() == s.doc.features.len() && doc.features.iter().zip(&s.doc.features).all(|(a, b)| a.id == b.id && a.kind == b.kind);
+    let toggled = doc.marker != s.doc.marker || doc.features.iter().zip(&s.doc.features).any(|(a, b)| a.suppressed != b.suppressed);
+    if same_steps && toggled && doc.params == s.doc.params {
+        return false;
+    }
     let had = count(before);
     let now = count(&state);
+    if now.is_empty() {
+        return false;
+    }
+    let names: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
     let pieces: Vec<(String, String)> = state
         .bodies
         .iter()
-        .filter(|b| before.body(&b.name).is_none() && doc.feature(b.feature).is_some())
-        .filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from)))
+        .filter_map(|b| b.split_from.clone().map(|from| (b, from)))
+        .filter(|(b, _)| !names.contains(b.name.as_str()) && doc.feature(b.feature).is_some())
         // A renamed piece is new by name only: the body has no more pieces than it had.
         .filter(|(_, from)| now.get(from) > had.get(from))
+        .map(|(b, from)| (b.name.clone(), from))
         .collect();
     let design = s.doc.clone();
     carry_looks(s, &pieces);
@@ -2174,21 +2187,31 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
         doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
     };
+    // A cell of the active configuration says what the piece is made of, Default and none included.
+    let configured = |doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column| {
+        doc.configs.active.is_some() && doc.configs.columns.contains(&column)
+    };
+    let takes_material = |doc: &solidcraft_doc::Document, piece: &str| {
+        !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
+    };
+    let takes_look = |doc: &solidcraft_doc::Document, piece: &str| {
+        !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
+    };
     let needs = |piece: &str, from: &str| {
-        (!s.doc.materials.contains_key(piece) && inherited_material(&s.doc, from).is_some())
-            || (!s.doc.appearances.bodies.contains_key(piece) && s.doc.appearances.bodies.contains_key(from))
+        (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
+            || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
     };
     if !pieces.iter().any(|(piece, from)| needs(piece, from)) {
         return;
     }
     let doc = s.doc_mut();
     for (piece, from) in pieces {
-        if !doc.materials.contains_key(piece)
+        if takes_material(doc, piece)
             && let Some(material) = inherited_material(doc, from)
         {
             doc.materials.insert(piece.clone(), material);
         }
-        if !doc.appearances.bodies.contains_key(piece)
+        if takes_look(doc, piece)
             && let Some(look) = doc.appearances.bodies.get(from).cloned()
         {
             doc.appearances.bodies.insert(piece.clone(), look);
