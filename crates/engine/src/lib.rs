@@ -4818,6 +4818,17 @@ impl Session {
         let mut solved = None;
         // Welds sized by expressions take the parameters' values before their beads are laid.
         self.follow_weld_expressions();
+        // Keep feature suppression expressions in sync after any edit path (timeline.edit,
+        // timeline.redefine, sketch.dimension, etc.), touching the document only when a state flips.
+        let suppress_outcome = self.doc.eval_suppression_expressions();
+        if !suppress_outcome.switched.is_empty() {
+            let doc = self.doc_mut();
+            for &(id, want) in &suppress_outcome.switched {
+                if let Some(f) = doc.feature_mut(id) {
+                    f.suppressed = want;
+                }
+            }
+        }
         self.model.set_background_checks(self.background_checks && !self.is_copy);
         let evaluated = self.model.evaluate_shared(&self.doc);
         self.model.set_background_checks(false);

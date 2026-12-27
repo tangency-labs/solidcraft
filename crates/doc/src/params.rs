@@ -2328,13 +2328,10 @@ impl Document {
         self.eval_suppress_expr_with(expr_str, &values)
     }
 
-    /// Re-evaluate every feature's `suppress_expr` against the design's current parameters and
-    /// update `suppressed` for each feature whose state changed. Features whose suppression is
-    /// driven by the active configuration (`configuration_suppression_targets`) keep the
-    /// configuration's precedence. An expression that fails to evaluate (for example division by
-    /// zero) leaves its feature in its previous state and is returned in `warnings` so callers can
-    /// report it.
-    pub fn apply_suppression_expressions(&mut self) -> SuppressionExprOutcome {
+    /// Evaluate every feature's `suppress_expr` against the design's current parameters without
+    /// mutating the document. Features whose suppression is driven by the active configuration
+    /// (`configuration_suppression_targets`) keep the configuration's precedence.
+    pub fn eval_suppression_expressions(&self) -> SuppressionExprOutcome {
         if !self.features.iter().any(|f| f.suppress_expr.is_some()) {
             return SuppressionExprOutcome::default();
         }
@@ -2361,12 +2358,23 @@ impl Document {
                 }
             }
         }
-        for &(id, want) in &switched {
+        SuppressionExprOutcome { switched, warnings }
+    }
+
+    /// Re-evaluate every feature's `suppress_expr` against the design's current parameters and
+    /// update `suppressed` for each feature whose state changed. Features whose suppression is
+    /// driven by the active configuration (`configuration_suppression_targets`) keep the
+    /// configuration's precedence. An expression that fails to evaluate (for example division by
+    /// zero) leaves its feature in its previous state and is returned in `warnings` so callers can
+    /// report it.
+    pub fn apply_suppression_expressions(&mut self) -> SuppressionExprOutcome {
+        let outcome = self.eval_suppression_expressions();
+        for &(id, want) in &outcome.switched {
             if let Some(f) = self.feature_mut(id) {
                 f.suppressed = want;
             }
         }
-        SuppressionExprOutcome { switched, warnings }
+        outcome
     }
 
     /// The error [`Document::param_values`] gives `p`, a stored parameter whose expression reads

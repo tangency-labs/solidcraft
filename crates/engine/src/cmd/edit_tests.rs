@@ -7993,3 +7993,34 @@ fn timeline_suppress_by_expression_follows_parameters_rename_undo_and_roundtrip(
     let pasted_id = pasted["pasted"][0]["id"].as_u64().unwrap();
     assert!(s.doc.feature(pasted_id).unwrap().suppressed, "pasted feature evaluates expression against current plate_len=80 mm");
 }
+
+#[test]
+fn timeline_suppress_by_expression_follows_edit_and_redefine() {
+    let mut s = Session::default();
+    let plate_id = run(
+        &mut s,
+        "solid.box",
+        json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Plate", "name": "Plate"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    let len_param = s.doc.feature(plate_id).unwrap().param_names[0].clone();
+    let rib_id =
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [30, 0, 0], "body_name": "Rib", "name": "Rib"}))["feature"]
+            .as_u64()
+            .unwrap();
+    run(&mut s, "timeline.suppress", json!({"feature": rib_id, "expression": format!("if(gt({len_param}, 15 mm), 1, 0)")}));
+    assert!(!s.doc.feature(rib_id).unwrap().suppressed);
+
+    // timeline.edit changing the plate's length switches Rib.
+    run(&mut s, "timeline.edit", json!({"feature": plate_id, "set": {"length": "10"}}));
+    assert!(s.doc.feature(rib_id).unwrap().suppressed, "timeline.edit should re-evaluate suppression expressions");
+
+    // timeline.redefine restoring the plate's length brings Rib back.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": plate_id, "command": "solid.box", "params": {"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0]}}),
+    );
+    assert!(!s.doc.feature(rib_id).unwrap().suppressed, "timeline.redefine should re-evaluate suppression expressions");
+}

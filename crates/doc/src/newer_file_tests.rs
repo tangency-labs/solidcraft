@@ -344,3 +344,25 @@ fn an_unknown_equation_field_stays_with_its_curve_when_the_list_moves() {
         assert_eq!(later(&opened), [(second, Value::Null), (first, json!("in"))], "{others} other curves");
     }
 }
+
+#[test]
+fn unknown_feature_preserves_suppress_expr_across_open_and_save() {
+    let d = Document::new("newer suppress expr");
+    let mut file = saved(&d);
+    file["format_pending"] = json!(["a-later-change"]);
+    file["features"] = json!([
+        {
+            "id": 42,
+            "name": "FutureBox",
+            "type": "gyroid_lattice",
+            "suppressed": false,
+            "suppress_expr": "1",
+            "component": 0,
+            "density": 0.5
+        }
+    ]);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert_eq!(opened.feature(42).unwrap().suppress_expr.as_deref(), Some("1"));
+    let again = saved(&opened);
+    assert_eq!(again["features"][0]["suppress_expr"], json!("1"));
+}
