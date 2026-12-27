@@ -59,7 +59,11 @@
 //!   on is not intersected with it (`rolls_on`): the round is tangent to it along the rail and
 //!   crosses it nowhere, so the fork's surface intersection there found only the rail, slowly
 //!   (the tangent case). With one rim of a hole through a cylinder rounded, the other rim is
-//!   an inner loop of the outer face whose wall is the hole the round rolls on.
+//!   an inner loop of the outer face whose wall is the hole the round rolls on. A face the
+//!   round rolls onto partway along its edge counts too (SolidCraft #36528): the rounded foot
+//!   of a boss on a cylinder's side is the wall of an inner loop of that side, and the round of
+//!   the cylinder's rim rolls onto it. Left out, the traced tangency beside the rail was
+//!   taken for a crease at some radii, and the sheet split there did not sew in.
 //! - **A boss on a curved face, reached exactly (#26006).** Its walls can't be continued down
 //!   along a plane's normal, so it is refused where a round reaches it. It was refused
 //!   wherever a sheet face's box met its footprint's rim's; the boxes are now only the first
@@ -74,6 +78,12 @@
 //!   same lug lies across the wall's seam, its footprint then in the wall's outer loop and no
 //!   feature of this step's. A footprint found on a rail is refused only where some of it lies
 //!   past the rail, on the side of the blended edge (`clear_of_bands`).
+//! - **A boss on a curved face whose foot the ball rolls over onto.** Where a round reaches the
+//!   footprint of a boss with a rounded foot, its ball rolls on across the smooth rim onto that
+//!   foot (`FilletGeomType::TangentRollover`), and the sheet has a rail there too: nothing is to
+//!   be continued. The faces of such a round are not judged against the walls it rolls over
+//!   onto, nor against the footprint's edges on those (`rolls_on`); the footprint's other
+//!   edges and the boss's other walls are judged as before.
 //! - **The side a boss rises to (#3741).** The fork takes it from a point inside the boss's
 //!   first wall; here from the support face's outward normal at the rim (`rising`), the side
 //!   a concave rim's walls leave it on. The interior point sampler crosses a face's stored UV
@@ -422,6 +432,8 @@ struct Feature {
     ground: FaceId,
     /// Copies of the footprint's edges.
     rim_curves: Vec<Curve>,
+    /// Per edge of the footprint, the wall beyond it.
+    rim_walls: Vec<FaceId>,
     /// Its walls are continued from its footprint to the round: a boss's down to a round that
     /// takes material off, a cut's up to one that adds it (`fills`). Otherwise its own walls
     /// meet the round.
@@ -1043,14 +1055,15 @@ fn reaches(supports: &BTreeMap<FaceId, Vec<FaceId>>, sheet_face: FaceId, support
         .is_none_or(|on| on.contains(&support))
 }
 
-/// Whether `sheet_face`'s round rolls on `wall`, a face of the target ([`round_supports`]).
+/// Whether `sheet_face`'s round rolls on `wall`, a face of the target ([`round_supports`] of the
+/// faces each round rolls on, those it rolls onto partway along its edge included).
 /// A round is tangent to each face it rolls on along its rail and lies on the ball's side of
 /// it: the two surfaces touch along the rail and cross nowhere in the band, so the round makes
 /// no crease on such a wall. A cut whose wall the round rolls on (the far rim of a hole drilled
 /// through a cylinder, the round on its near rim) is not in the band; intersecting the round
 /// with that wall is the tangent surface intersection, whose whole result is the rail.
-fn rolls_on(supports: &BTreeMap<FaceId, Vec<FaceId>>, sheet_face: FaceId, wall: FaceId) -> bool {
-    supports
+fn rolls_on(tangent_to: &BTreeMap<FaceId, Vec<FaceId>>, sheet_face: FaceId, wall: FaceId) -> bool {
+    tangent_to
         .get(&sheet_face)
         .is_some_and(|on| on.contains(&wall))
 }
@@ -1307,6 +1320,9 @@ impl FilletSession<'_> {
                 .key
             });
         let mut rounds: Vec<(Vec<FaceId>, Vec<FaceId>)> = Vec::new();
+        // the same with the faces it rolls onto partway along its edge as well: all that the
+        // round is tangent to (`rolls_on`)
+        let mut tangents: Vec<(Vec<FaceId>, Vec<FaceId>)> = Vec::new();
         // not the fork's: whether each solver makes a chamfer
         let mut chamfers: Vec<bool> = Vec::new();
         for &solver in &solvers {
@@ -1319,7 +1335,7 @@ impl FilletSession<'_> {
             let eu = base.edgeuse(0)?.ok_or_else(|| null_defect(SOLVER_EDGE))?;
             blended_edges
                 .push(eu1::edge(self.objects.target, eu)?.ok_or_else(|| null_defect(SOLVER_EDGE))?);
-            let (mut own, mut rolls_on) = (Vec::new(), Vec::new());
+            let (mut own, mut rolls_on, mut tangent_to) = (Vec::new(), Vec::new(), Vec::new());
             for &g in &base.fillet_geoms {
                 let geom = self.objects.pseudo.geom(g)?;
                 if let Some(FilletSurfaceStorage::ManagedFace { body, face }) = geom.fillet_surface
@@ -1328,14 +1344,22 @@ impl FilletSession<'_> {
                         own.push(face);
                     }
                 }
-                if geom.fillet_geom_type() != FilletGeomType::Default {
-                    continue;
-                }
+                let whole = match geom.fillet_geom_type() {
+                    FilletGeomType::Default => true,
+                    FilletGeomType::TangentRollover => false,
+                    _ => continue,
+                };
                 for ii in 0..2 {
                     let Some(rail) = geom.rail(ii) else { continue };
                     let Some(f) = self.objects.pseudo.fillet_edge(rail)?.original_face() else {
                         continue;
                     };
+                    if !tangent_to.contains(&f) {
+                        tangent_to.push(f);
+                    }
+                    if !whole {
+                        continue;
+                    }
                     if !supports.contains(&f) {
                         supports.push(f);
                     }
@@ -1344,6 +1368,7 @@ impl FilletSession<'_> {
                     }
                 }
             }
+            tangents.push((own.clone(), tangent_to));
             rounds.push((own, rolls_on));
             chamfers.push(
                 base.fsg
@@ -1389,12 +1414,15 @@ impl FilletSession<'_> {
             .zip(&blended_edges)
             .flat_map(|((own, _), &e)| own.iter().map(move |&f| (f, e)))
             .collect();
-        let result = round_supports(&sheet, &rounds).and_then(|reach| {
+        let faces = round_supports(&sheet, &rounds)
+            .and_then(|reach| Ok((reach, round_supports(&sheet, &tangents)?)));
+        let result = faces.and_then(|(reach, tangent_to)| {
             self.keep_features_on(
                 k,
                 &mut sheet,
                 &supports,
                 &reach,
+                &tangent_to,
                 &filling,
                 &blends,
                 &blended_edges,
@@ -1422,6 +1450,7 @@ impl FilletSession<'_> {
         sheet: &mut Brep,
         supports: &[FaceId],
         reach: &BTreeMap<FaceId, Vec<FaceId>>,
+        tangent_to: &BTreeMap<FaceId, Vec<FaceId>>,
         filling: &BTreeSet<FaceId>,
         blends: &BTreeMap<FaceId, EdgeId>,
         blended_edges: &[EdgeId],
@@ -1544,6 +1573,7 @@ impl FilletSession<'_> {
             } = site;
             let mut concave = 0usize;
             let mut walls: Vec<FaceId> = Vec::new();
+            let mut rim_walls: Vec<FaceId> = Vec::new();
             let mut manifold = true;
             for &e in &rim {
                 if is_concave_edge(k, self.objects.target, e)? {
@@ -1555,6 +1585,7 @@ impl FilletSession<'_> {
                     break;
                 };
                 let wall = if a == support { b } else { a };
+                rim_walls.push(wall);
                 if !walls.contains(&wall) {
                     walls.push(wall);
                 }
@@ -1644,6 +1675,7 @@ impl FilletSession<'_> {
                     support,
                     ground,
                     rim_curves,
+                    rim_walls,
                     continued,
                     fills,
                     on_curved_face: false,
@@ -1673,6 +1705,7 @@ impl FilletSession<'_> {
                     support,
                     ground,
                     rim_curves,
+                    rim_walls,
                     continued,
                     fills,
                     on_curved_face: true,
@@ -1734,6 +1767,7 @@ impl FilletSession<'_> {
                 support,
                 ground,
                 rim_curves,
+                rim_walls,
                 continued,
                 fills,
                 on_curved_face: false,
@@ -1804,11 +1838,20 @@ impl FilletSession<'_> {
                     {
                         continue;
                     }
+                    // the edges the round does not roll over, with their nine points each
+                    let (mut curves, mut points) = (Vec::new(), Vec::new());
+                    let edges = feature.rim_curves.iter().zip(&feature.rim_walls);
+                    for ((curve, &wall), at) in edges.zip(rim_points.chunks(9)) {
+                        if !rolls_on(tangent_to, f, wall) || rolls_on(reach, f, wall) {
+                            curves.push(curve.clone());
+                            points.extend_from_slice(at);
+                        }
+                    }
                     let footprint = Footprint {
                         target: &*self.objects.target,
                         support: feature.support,
-                        rim_curves: &feature.rim_curves,
-                        rim_points: &rim_points,
+                        rim_curves: &curves,
+                        rim_points: &points,
                     };
                     if footprint.reached_by(k, sheet, f, on_tol)? {
                         // (a corner's face blends no one edge: which side its band is on is
@@ -1875,7 +1918,7 @@ impl FilletSession<'_> {
                     if sheet_box.are_disjoint(&wall_box, on_tol)
                         || filling.contains(&sheet_face) != feature.fills
                         || !reaches(reach, sheet_face, feature.ground)
-                        || (!feature.continued && rolls_on(reach, sheet_face, wall))
+                        || (!feature.continued && rolls_on(tangent_to, sheet_face, wall))
                     {
                         continue;
                     }
@@ -1939,7 +1982,7 @@ impl FilletSession<'_> {
                         if sheet_box.are_disjoint(&wall_box, on_tol)
                             || filling.contains(&sheet_face) != feature.fills
                             || !reaches(reach, sheet_face, feature.ground)
-                            || rolls_on(reach, sheet_face, wall)
+                            || rolls_on(tangent_to, sheet_face, wall)
                         {
                             continue;
                         }

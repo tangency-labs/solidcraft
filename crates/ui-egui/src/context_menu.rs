@@ -80,6 +80,9 @@ pub enum Target {
     InsertDesign,
     /// Model › Edit Sketch: choose an existing sketch when none is uniquely selected.
     EditSketch,
+    /// Move to Folder started from the command search: the timeline folders to move the selected
+    /// features and folders into.
+    MoveToFolder,
     /// Assemble › Joint Limits: choose the joint when none, or more than one, is picked (#39151).
     JointLimits,
     /// Replace Sketch from a design file (#11125): the file's sketches, one of which takes the
@@ -961,7 +964,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .iter()
             .map(|preset| {
                 let item = act("ui.navPreset", preset.translated_label(), "").with(json!({ "preset": preset.id }));
-                if app.preferences.nav == preset.id { item.key("current") } else { item }
+                if app.preferences.navigation.nav == preset.id { item.key("current") } else { item }
             })
             .collect(),
         Target::NamedView { name } => crate::browser::view_items(app, name),
@@ -983,6 +986,9 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 .map(|f| act("ui.editSketch", &f.name, "sketch").with(json!({"sketch": f.id})))
                 .collect();
             if items.is_empty() { vec![act("ui.editSketch", tr!(app, "ui.edit_sketch_empty"), "sketch").on(false)] } else { items }
+        }
+        Target::MoveToFolder => {
+            crate::timeline_folders::destinations(app, &crate::timeline::selected_feature_ids(app), &app.tree.picked_timeline_groups)
         }
         Target::JointLimits => crate::dialogs_assembly::limit_choices(app)
             .into_iter()
@@ -1246,6 +1252,10 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         one(act("ui.rename", "Rename", "rename").key("F2").with(json!({"feature":id})).on(exists)),
     ];
     items.extend(feature.and_then(|f| feature_color_item(app, f, &rule)));
+    // The timeline folders, as in the History's feature menu (#7221).
+    if exists {
+        items.extend(crate::timeline_folders::menu_items(app, &targets, &[]));
+    }
     if is_construction {
         items.push(act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [id], "show": !visible })));
     }
@@ -1269,16 +1279,6 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
         items.extend(crate::timeline::kept_items(&app.session, id));
-    }
-    // With the history in the browser its rows put features in timeline folders, as the
-    // History's feature menu does (#7221).
-    if app.preferences.history_in_browser {
-        let parent = crate::timeline_folders::group_parent(&app.session.doc.timeline_groups, &targets);
-        items.push(
-            act("ui.groupFeatures", "Group Features", "feature_group")
-                .with(json!({ "features": targets, "parent": parent }))
-                .on(exists && app.session.group_refusal(&targets, parent).is_none()),
-        );
     }
     items
 }
@@ -1367,6 +1367,21 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             }
         }
     }
+    // Selected centre marks turn to lie along a straight edge picked next, or go back on the
+    // sheet's axes (#32487).
+    if let Some(drawing) = drawing
+        && !chosen.is_empty()
+        && chosen.iter().all(|id| drawing.centre_mark(*id).is_some())
+    {
+        let marks: Vec<String> = chosen.iter().map(|id| encode(*id)).collect();
+        v.push(act(ALIGN_MARKS, tr!(app, "ui.drawing_centre_mark_tool.align_to_edge"), "drawing_centre_mark").with(json!({"marks": marks})));
+        if chosen.iter().any(|id| drawing.centre_mark(*id).is_some_and(|mark| mark.along.is_some())) {
+            let mut item = cmd(app, "drawing.center_mark.align", tr!(app, "ui.drawing_centre_mark_tool.align_to_sheet"))
+                .with(json!({"marks": marks, "edge": null}));
+            item.icon = "restore".into();
+            v.push(item);
+        }
+    }
     if !chosen.is_empty() {
         v.push(act("ui.delete", "Delete", "delete").key("Del"));
         v.push(Item::sep());
@@ -1397,6 +1412,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
     v
 }
 
+pub(crate) const ALIGN_MARKS: &str = "ui.drawingAlignMarks";
 pub(crate) const MOVE_TO_SHEET: &str = "drawing.view.move_to_sheet";
 /// The sheet menu's Hide Center Mark (or Line) for an automatic one (#34859).
 pub(crate) const HIDE_AUTO_MARK: &str = "ui.drawingHideAutoMark";
@@ -1521,9 +1537,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(Item::sep());
     }
-    // A section's cut face: edit its plane, or turn it off (the whole section when it has only
+    // A section's cut face: face it, edit its plane, or turn it off (the whole section when it has only
     // that one).
     if let Some(plane) = app.menu.section_plane.filter(|id| app.session.section.iter().any(|c| c.id == *id)) {
+        // A name of its own: a flat face still selected has its Look At further down.
+        v.push(act("ui.lookAtSection", "Look At Section", "lookat").with(json!({ "section": plane })));
         v.push(act("ui.editSectionView", "Edit Section View", "section").with(json!({ "plane": plane })));
         v.push(act("ui.sectionViewOff", "Turn Off Section View", "section").with(json!({ "plane": plane })));
         v.push(Item::sep());
@@ -1604,7 +1622,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         let (feature, sketch) = feature_and_sketch(app, picked_face_feature(app));
         let normal = normal_to();
         let can_look_at = normal.enabled;
-        if app.preferences.nav == "solidworks" {
+        if app.preferences.navigation.nav == "solidworks" {
             v.push(normal);
             v.push(Item::sep());
         }
@@ -1706,7 +1724,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     } else if has(|s| matches!(s, Sel::Edge { .. })) {
         let body = sel.iter().find_map(|s| if let Sel::Edge { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
         let normal = normal_to();
-        v.push(if app.preferences.nav == "solidworks" { normal } else { look_at(normal.enabled) });
+        v.push(if app.preferences.navigation.nav == "solidworks" { normal } else { look_at(normal.enabled) });
         v.push(cmd(app, "solid.fillet", "Fillet"));
         v.push(cmd(app, "solid.chamfer", "Chamfer"));
         v.push(Item::sep());
@@ -1758,7 +1776,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // a sketch curve, so the sketch can be edited or moved to another plane from here
         // (#22106). Its whole-sketch Extrude and Revolve are left out: the profile's ones
         // replace them.
-        if app.preferences.nav == "solidworks" {
+        if app.preferences.navigation.nav == "solidworks" {
             v.push(cmd(app, "view.normal_to", "Normal to Selection").with(json!({"camera": app.cam})));
             v.push(Item::sep());
         }
@@ -2083,6 +2101,7 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         replace_sketch_item(app, id).on(!editing),
         act("ui.exportDxf", "Export DXF…", "export").with(json!({ "sketch": id })),
         act("ui.exportSvg", "Export SVG…", "export").with(json!({ "sketch": id })),
+        act("ui.exportSketchCurves", "Export STEP or IGES…", "export").with(json!({ "sketch": id })),
         Item::sep(),
         act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")).on(crate::edit_clipboard::can_cut(app)),
         act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")).on(crate::edit_clipboard::something_to_copy(app)),
@@ -3563,8 +3582,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::dialogs_move::start_at_menu_point(app);
             }
         }
-        "solid.convert_blend" => {
-            let _ = app.run_heavy("solid.convert_blend", p);
+        // Moving features into or out of a folder can rebuild them.
+        id @ ("solid.convert_blend" | "timeline.move_to_group") => {
+            let _ = app.run_heavy(id, p);
         }
         crate::break_links::COMMAND if p.get("component").is_some_and(Value::is_u64) => {
             crate::break_links::start(app, p.get("component").and_then(Value::as_u64).into_iter().collect(), true);
@@ -3691,7 +3711,7 @@ fn construction_visibility_item(app: &SolveApp, id: u64, name: &str) -> Item {
 /// A clicked folder takes precedence, and toggles its own visibility without changing its items.
 pub fn toggle_visibility(app: &mut SolveApp) {
     use solidcraft_engine::doc::FeatureKind;
-    if crate::browser::toggle_picked_folder(app) {
+    if crate::browser::toggle_picked_folder(app) || crate::section_look_at::toggle_picked(app) {
         return;
     }
     let paths: Vec<Vec<u64>> =
@@ -3770,16 +3790,16 @@ pub fn toggle_visibility(app: &mut SolveApp) {
 }
 
 /// Rename what is selected (F2): one body, sketch or feature, construction plane, component,
-/// canvas or joint picked in the browser, or a group or saved view whose Browser row was clicked.
+/// canvas or joint picked in the browser, or a group, saved view, named selection or saved section whose Browser row was clicked.
 pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
-    // A clicked group or saved view row takes precedence, as it does for V: they have no
-    // selection of their own.
+    // A clicked group, saved view, named selection or saved section row takes precedence, as it
+    // does for V: they have no selection of their own.
     if let Some(g) = crate::browser::picked_group(app) {
         start_rename(app, RenameWhat::Group(g), at);
         return true;
     }
-    if let Some(v) = crate::browser::picked_view(app) {
-        start_rename(app, RenameWhat::View(v), at);
+    if let Some(what) = crate::browser::picked_named(app) {
+        start_rename(app, what, at);
         return true;
     }
     // A clicked History folder too, as a double-click on it does: folders are not in the
@@ -3882,12 +3902,25 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         RenameWhat::View(v) => {
             let renamed = app.run("view.rename", json!({ "view": v, "name": name })).map(|_| ());
             if renamed.is_ok() {
-                crate::browser::follow_renamed_view(app, v, &name);
+                crate::browser::follow_renamed_row(app, &r.what, RenameWhat::View(name.clone()));
             }
             renamed
         }
-        RenameWhat::Selection(v) => app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ()),
-        RenameWhat::SavedSection(s) => app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ()),
+        RenameWhat::Selection(v) => {
+            let renamed = app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ());
+            if renamed.is_ok() {
+                crate::browser::follow_renamed_row(app, &r.what, RenameWhat::Selection(name.clone()));
+            }
+            renamed
+        }
+        RenameWhat::SavedSection(s) => {
+            let renamed = app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ());
+            if renamed.is_ok() {
+                crate::browser::follow_renamed_row(app, &r.what, RenameWhat::SavedSection(name.clone()));
+                crate::section_look_at::follow_rename(app, s, &name);
+            }
+            renamed
+        }
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
     };
     // The command's own status line explains a refusal; the caller decides whether to keep the
@@ -4138,7 +4171,7 @@ pub fn dismiss_if_browser_took(app: &mut SolveApp) {
 }
 
 fn radial_active(app: &SolveApp) -> bool {
-    app.menu.radial && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app)
+    app.menu.radial && app.preferences.navigation.radial_context_menu && !crate::mouse_gesture::active(app)
 }
 
 /// Whether the view's right-click menu is open while a dimension on a circle or arc is being
@@ -4148,7 +4181,7 @@ pub(crate) fn open_while_placing_radial(app: &SolveApp) -> bool {
 }
 
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
-    app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
+    app.menu.radial = target == Target::Viewport && app.preferences.navigation.radial_context_menu && !crate::mouse_gesture::active(app);
     app.menu.wheel = None;
     app.menu.target = target;
     app.menu.session = app.session.uid;
@@ -4265,6 +4298,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::InsertDesign
         | Target::EditSketch
         | Target::JointLimits
+        | Target::MoveToFolder
         | Target::VisualStyle
         | Target::DragScope
         | Target::RestoreView
@@ -4542,10 +4576,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             target => open_for(app, at, target),
         }
     }
-    let marking = app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
+    let marking = app.preferences.navigation.radial_context_menu && !crate::mouse_gesture::active(app);
     let can_start = app.tool.is_none()
         && app.dialog.is_none()
-        && app.preferences.nav != crate::prefs::OPENSCAD_NAV
+        && app.preferences.navigation.nav != crate::prefs::OPENSCAD_NAV
         && app.viewport.context_menu.is_none()
         && app.viewport.mouse.is_some();
     if let Some(at) = Menu::marking_trigger(ctx, egui::Id::unique("sc_context_menu"), marking, can_start) {
@@ -4572,7 +4606,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 /// Draw the open menu in `ctx`'s window and act on its picks and on clicks outside it.
 fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(at) = app.viewport.context_menu else { return };
-    if !app.preferences.radial_context_menu || crate::mouse_gesture::active(app) {
+    if !app.preferences.navigation.radial_context_menu || crate::mouse_gesture::active(app) {
         app.menu.radial = false;
     }
     let target = app.menu.target.clone();
@@ -4823,6 +4857,7 @@ mod tests {
             "ui.originAll",
             "ui.originPart",
             "ui.lookAt",
+            "ui.lookAtSection",
             "ui.nav",
             "ui.customOpacity",
         ] {
@@ -5354,7 +5389,7 @@ mod tests {
     fn browser_menu_zoom_to_selection_frames_the_right_clicked_row() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[500,0,0],"operation":"new"})).unwrap();
         let bodies = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
@@ -5382,7 +5417,7 @@ mod tests {
     fn browser_menu_zoom_to_selection_frames_an_isolated_sketch_and_plane() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.line", json!({"points":[[800,0],[820,10]],"infer":false})).unwrap();
@@ -5855,7 +5890,7 @@ mod tests {
         let curved = faces.iter().find(|f| f.plane_normal.is_none()).unwrap();
         h.app.session.selection = vec![Sel::Face { body: body.name.clone(), index: flat.index, point: flat.centroid }];
         assert!(items(&h.app, &Target::Viewport).iter().all(|i| i.id != "view.normal_to"));
-        h.app.preferences.nav = "solidworks".into();
+        h.app.preferences.navigation.nav = "solidworks".into();
         h.app.preferences.language = "ja".into();
         h.settle();
         let before = h.app.cam;
@@ -5887,14 +5922,14 @@ mod tests {
     fn solidworks_profile_menu_runs_normal_to_selection() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("sketch.create", json!({"plane":"XZ"})).unwrap();
         let sketch = h.app.session.active_sketch.unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
         h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
         assert!(items(&h.app, &Target::Viewport).iter().all(|i| i.id != "view.normal_to"));
-        h.app.preferences.nav = "solidworks".into();
+        h.app.preferences.navigation.nav = "solidworks".into();
         h.settle();
         open_for(&mut h.app, pos2(800.0, 400.0), Target::Viewport);
         h.settle();
@@ -6199,10 +6234,10 @@ mod tests {
     fn spacemouse_side_button_with_radial_disabled_runs_action_without_opening_menu() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         h.settle();
-        assert!(!h.app.preferences.radial_context_menu, "radial context menu stays off by default");
+        assert!(!h.app.preferences.navigation.radial_context_menu, "radial context menu stays off by default");
 
         let device = "hid 256f:c635";
         h.app.space_mouse.device = Some(device.into());
