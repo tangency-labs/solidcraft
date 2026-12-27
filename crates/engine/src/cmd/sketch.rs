@@ -2188,7 +2188,7 @@ fn goes_when_finished(s: &Session, id: u64) -> bool {
 /// not the whole session the person had drawn.
 pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> Result<Value> {
     // Leaving the sketch closes the group open in it, in the edit's last step.
-    super::sketch_group::close_on_leaving(s);
+    super::sketch_group::close_on_leaving_checked(s, "sketch.finish")?;
     let id = s.active_sketch.take();
     s.sketching_view = None;
     let profiles = id.and_then(|i| s.model.state().sketch(i).map(|ss| ss.profiles.len())).unwrap_or(0);
@@ -2261,29 +2261,48 @@ fn edit_history_start(s: &Session, entry: &SketchEntry) -> Option<usize> {
 /// undone with it. One Undo then takes back one change of the sketch, not the whole session.
 fn keep_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usize>) {
     let Some(start) = edit_history_start(s, entry) else { return };
-    for step in s.undo.get_mut(start..).unwrap_or_default() {
-        if step.active_sketch == Some(entry.sketch) {
-            complete_edit_step(step, marker);
+    // Each snapshot stands alone. Skip just the intermediate edits that cannot be closed.
+    s.undo.extract_if(start.., |step| !complete_edit_step(step, marker)).for_each(drop);
+    complete_redo_steps(&mut s.redo, entry.sketch, marker);
+}
+
+/// Normalize retained redo snapshots from a finished sketch edit, dropping any model redo step
+/// (and further-future model redo steps built on it) whose open patterned seed cannot close
+/// cleanly so Redo can never restore a detached pattern copy.
+fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, sketch: u64, marker: Option<usize>) {
+    let mut poisoned_model = false;
+    let mut keep = vec![true; redo.len()];
+    for (step, retain) in redo.iter_mut().zip(&mut keep).rev() {
+        if poisoned_model && step.part.is_none() {
+            *retain = false;
+        } else if step.active_sketch == Some(sketch) && !complete_edit_step(step, marker) {
+            *retain = false;
+            poisoned_model = true;
         }
     }
-    for step in &mut s.redo {
-        if step.active_sketch == Some(entry.sketch) {
-            complete_edit_step(step, marker);
-        }
-    }
+    let mut idx = 0;
+    redo.retain(|_| {
+        let ok = keep[idx];
+        idx += 1;
+        ok
+    });
 }
 
 /// A step of a finished sketch's edit describes the whole design: the temporary rollback the
 /// edit used is undone with it, and the sketch is closed, as another edit left it.
-fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) {
+fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) -> bool {
     use std::sync::Arc;
     let doc = Arc::make_mut(&mut step.doc);
     doc.marker = marker.filter(|m| *m < doc.features.len());
-    super::sketch_group::close_open_groups(doc);
+    // A drawing step restores only its drawing, never this model sketch.
+    if step.part.is_none() && !super::sketch_group::try_close_open_groups(doc) {
+        return false;
+    }
     step.active_sketch = None;
     step.sketching_view = None;
     step.sketch_restore_marker = None;
     step.sketch_entry = None;
+    true
 }
 
 /// Fold only the steps still belonging to this edit. Its snapshots describe the complete
@@ -2332,18 +2351,9 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
         });
         s.trim_undo_history();
     }
-    // Redo of a step undone while editing must not reopen a finished temporary rollback.
-    for snap in &mut s.redo {
-        if snap.active_sketch == Some(entry.sketch) {
-            let doc = Arc::make_mut(&mut snap.doc);
-            doc.marker = marker.filter(|m| *m < doc.features.len());
-            super::sketch_group::close_open_groups(doc);
-            snap.active_sketch = None;
-            snap.sketching_view = None;
-            snap.sketch_restore_marker = None;
-            snap.sketch_entry = None;
-        }
-    }
+    // Redo of a step undone while editing must not reopen a finished temporary rollback or
+    // normalize an unclosable open patterned seed into a detached pattern.
+    complete_redo_steps(&mut s.redo, entry.sketch, marker);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -7966,7 +7976,7 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.solve";
     if s.sheet_sketching() {
         let entry = sketch_store::sheet_target(s, p, cmd)?;
-        let solved = s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?;
+        let solved = s.drawing(cmd)?.open_sheet_sketch(&s.doc, entry.sketch)?;
         let profiles = solidcraft_sketch::find_drawn_profiles(&solved.sketch).len();
         return Ok(json!({
             "status": solved.report.status,
