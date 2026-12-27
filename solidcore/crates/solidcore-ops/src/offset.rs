@@ -817,7 +817,7 @@ pub fn shell_with(
     let mut first = by(ShellRules::Usual);
     let invalid = matches!(
         first,
-        Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
+        Err(Error::NotSolidBecause(crate::SolidTest::Invalid, _))
     );
     if invalid && shells_leaving_a_closing_hair() != left {
         first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
