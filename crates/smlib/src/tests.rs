@@ -157,6 +157,8 @@ const NO_KERNEL: &[&str] = &[
     // a thread's blend overflow (#30466): a setting the next blend reads, no kernel call
     "overflow_scope",
     "overflow",
+    // the same setting on a worker thread, around the closure it is given; no kernel call itself
+    "on_worker",
     // a thread's paired rounds on a step's riser: a setting the next blend reads, no kernel call
     "paired_riser_scope",
     "paired_riser",
