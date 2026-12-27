@@ -103,7 +103,7 @@ fn heal_from_extensions(body: &Body, selected: &BTreeSet<usize>, neighbours: &BT
     })?;
     let Some((record, history)) = result else { return Ok(None) };
     let history = crate::record::from_ops_edit(&record, history, neighbours);
-    Ok(Some(Body::from_record(record)?.with_history_counts(history, &crate::record::counts(&[body]))?))
+    Ok(Some(Body::from_record(record)?.with_history_counts(history, &crate::record::counts(&[body]))?.unchecked_as_in(&[body])))
 }
 
 /// A ball between three round strips is tangent along each whole boundary when
@@ -766,7 +766,7 @@ fn heal_ring_groove(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeS
     };
     let (record, _) = healed.to_record().map_err(|e| fail(e.to_string()))?;
     let history = crate::record::from_ops_edit(&record, history, neighbours);
-    Ok(Some(Body::from_record(record)?.with_history_counts(history, &crate::record::counts(&[body]))?))
+    Ok(Some(Body::from_record(record)?.with_history_counts(history, &crate::record::counts(&[body]))?.unchecked_as_in(&[body])))
 }
 
 /// Delete faces (indices in the body's face order, as in its mesh's `tri_face`) and heal the
@@ -3482,7 +3482,7 @@ fn delete_fillet_chain(body: &Body, selected: &BTreeSet<usize>) -> Result<Option
         removed.edge_sources.into_iter().map(|e| crate::record::pieces_of(0, e.filter(|i| borders.get(*i).is_some_and(|fs| !at_gap(fs))))).collect();
     let healed = Body::from_smlib_record(removed.record)?;
     let history = crate::record::of_faces(healed.record(), 1, faces, &edges);
-    Ok(Some(healed.with_history(history, &[body])?))
+    Ok(Some(healed.with_history(history, &[body])?.unchecked_as_in(&[body])))
 }
 
 #[cfg(test)]
