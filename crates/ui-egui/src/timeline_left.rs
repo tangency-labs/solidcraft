@@ -1246,6 +1246,7 @@ fn feature_row_body(
         hovered: response.hovered() || rows.from_view.contains(&Some(id)) || rows.linked_hover == Some(id),
         dim: rolled && crate::timeline::editing_feature(app) != Some(id),
         suppressed: *suppressed,
+        suppress_expr: app.session.doc.feature(id).is_some_and(|f| f.suppress_expr.is_some()),
         error: error.is_some(),
         warning: warning.is_some(),
         reference,
@@ -1272,7 +1273,8 @@ fn feature_row_body(
         // while it shows.
         let doc = &app.session.doc;
         let transfer = doc.feature(id).and_then(|f| crate::timeline::transfer_tip(doc, &f.kind)).or_else(|| crate::timeline::kept_tip(doc, id));
-        crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state, transfer).show(ui);
+        let suppress_expr = doc.feature(id).and_then(|f| f.suppress_expr.as_deref());
+        crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state, transfer, suppress_expr).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {
             let host = crate::i18n::tr_name(host);

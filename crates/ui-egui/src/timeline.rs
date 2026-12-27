@@ -1069,6 +1069,7 @@ pub(crate) fn feature_tooltip(
     rolled: bool,
     sketch_state: Option<crate::sketch_state::SketchState>,
     transfer: Option<String>,
+    suppress_expr: Option<&str>,
 ) -> StatusTip {
     // The type as a user reads it, translated, without the programmatic `Feature` suffix: a
     // user sees "Fillet", not "FilletFeature".
@@ -1081,6 +1082,9 @@ pub(crate) fn feature_tooltip(
     // Greyed out says only "not shown": say why (#8100).
     if rolled {
         lines.push(tr!("timeline.feature_rolled_back").to_string());
+    }
+    if let Some(expr) = suppress_expr {
+        lines.push(tr!("timeline.suppress_expr_tip", expr = expr));
     }
     lines.extend(transfer);
     lines.extend(sketch_state.map(|state| state.text()));
@@ -2144,7 +2148,8 @@ impl history_bar::Contents for BarSteps<'_> {
                 let doc = &app.session.doc;
                 doc.feature(*id).and_then(|f| transfer_tip(doc, &f.kind)).or_else(|| kept_tip(doc, *id))
             };
-            let tip = || feature_tooltip(name, ty, res, rolled, sketch_state, transfer());
+            let suppress_expr = app.session.doc.feature(*id).and_then(|f| f.suppress_expr.as_deref());
+            let tip = || feature_tooltip(name, ty, res, rolled, sketch_state, transfer(), suppress_expr);
             let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
                 id: *id,
@@ -2160,6 +2165,7 @@ impl history_bar::Contents for BarSteps<'_> {
                     // Edit Feature rolls back to before the feature it opens, which is not faded for it.
                     rolled_back: rolled && editing_feature(app) != Some(*id),
                     suppressed: *suppressed,
+                    suppress_expr: suppress_expr.is_some(),
                     last_done: at + 1 == self.marker,
                 },
                 error: res.is_some_and(|r| r.error.is_some()),
@@ -2834,12 +2840,12 @@ mod tests {
         assert!(!crate::icon_svg::resolve(icon).placeholder);
 
         let _en = solidcraft_ui_text::scope("en");
-        let en_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
+        let en_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None, None);
         assert!(en_tip.head.contains("Capture Position"), "en head: {:?}", en_tip.head);
         assert!(!en_tip.head.contains("CapturePositionFeature"), "en head: {:?}", en_tip.head);
 
         let _ja = solidcraft_ui_text::scope("ja");
-        let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
+        let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None, None);
         let ja_expected = solidcraft_ui_text::Locale::for_language("ja").text("cmd.component_capture_position");
         assert!(ja_tip.head.contains(ja_expected), "ja head: {:?}, expected: {ja_expected}", ja_tip.head);
     }
@@ -2854,7 +2860,7 @@ mod tests {
         s.execute("solid.box", &json!({"length": 20, "width": 40, "height": 10, "name": "Block"})).unwrap();
         let id = s.doc.find_feature("Block").unwrap().id;
         let time = |s: &Session| {
-            let tip = super::feature_tooltip("Block", "BoxFeature", s.model.result(id), false, None, None);
+            let tip = super::feature_tooltip("Block", "BoxFeature", s.model.result(id), false, None, None, None);
             tip.tail.lines().find(|line| line.ends_with(" ms")).map(str::to_owned)
         };
         assert!(time(&s).is_some(), "evaluated here: {:?}", s.model.result(id).map(|r| r.ms));

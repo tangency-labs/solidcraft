@@ -960,6 +960,7 @@ fn a_names_row_last_edited_has_an_accent_edge_on_its_plain_fill() {
             hovered: false,
             dim: false,
             suppressed: false,
+            suppress_expr: false,
             error: false,
             warning: false,
             reference: false,

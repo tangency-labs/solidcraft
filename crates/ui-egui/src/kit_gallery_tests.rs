@@ -337,6 +337,7 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                             hovered: false,
                             dim: false,
                             suppressed: false,
+                            suppress_expr: false,
                             error: false,
                             warning: false,
                             reference: false,
