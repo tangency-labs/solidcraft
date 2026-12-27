@@ -9,12 +9,9 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::io;
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::ser::{
-    self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple, SerializeTupleStruct,
-    SerializeTupleVariant, Serializer,
-};
 use serde_json::{Map, Value, value::RawValue};
 
 use crate::format::{Family, MAX_REAL};
@@ -1206,29 +1203,24 @@ pub(crate) fn check_numbers_str(s: &str, noun: &'static str, depth: usize) -> Re
     res.map_err(|e| DocError::Invalid(format!("damaged {noun}: {e}")))
 }
 
-/// Zero-allocation `serde::Serializer` checking that every serialized float in a typed `Document`
-/// (outside top-level `metadata`, `components[*].metadata`, `links.<id>.inherited_metadata`, and
+/// Zero-allocation streaming check that every serialized float in a typed `Document` (outside
+/// top-level `metadata`, `components[*].metadata`, `links.<id>.inherited_metadata`, and
 /// `user_materials[*].physical_card`) is finite and within `±MAX_REAL`, and that nesting stays
 /// within depth 64.
+///
+/// Streams through [`crate::json_layout::write_compact`] so `Document` shares its single canonical
+/// `serde::Serializer` monomorphization instead of instantiating a second full serializer tree.
 pub(crate) fn check_typed_design_numbers(doc: &crate::Document) -> Result<()> {
-    doc.serialize(NumberCheckSerializer { depth: 0, mode: CheckMode::Root }).map_err(|e| e.0)
-}
-
-#[derive(Debug)]
-struct CheckError(DocError);
-
-impl fmt::Display for CheckError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
+    if doc.user_materials.len() > crate::MAX_USER_MATERIALS {
+        return Err(DocError::Invalid("document exceeds 1000 user materials".into()));
     }
-}
-
-impl std::error::Error for CheckError {}
-
-impl ser::Error for CheckError {
-    fn custom<T: fmt::Display>(msg: T) -> Self {
-        Self(DocError::Invalid(format!("design file: {msg}")))
+    let mut writer = NumberCheckWriter::new();
+    let res = crate::json_layout::write_compact(&mut writer, doc);
+    if let Some(err) = writer.error.take() {
+        return Err(err);
     }
+    res.map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    writer.finish()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1245,105 +1237,6 @@ enum CheckMode {
 }
 
 #[derive(Clone, Copy)]
-struct NumberCheckSerializer {
-    depth: usize,
-    mode: CheckMode,
-}
-
-impl NumberCheckSerializer {
-    fn check_depth(self) -> std::result::Result<(), CheckError> {
-        if self.mode != CheckMode::Skip && self.depth > 64 {
-            return Err(CheckError(DocError::Invalid("damaged design: nested too deeply".into())));
-        }
-        Ok(())
-    }
-
-    fn check_float(self, v: f64) -> std::result::Result<(), CheckError> {
-        self.check_depth()?;
-        if self.mode != CheckMode::Skip && !(v.is_finite() && v.abs() <= MAX_REAL) {
-            return Err(CheckError(DocError::Invalid(format!("damaged design: the number {v} is out of range"))));
-        }
-        Ok(())
-    }
-
-    fn child(self, mode: CheckMode) -> Self {
-        Self { depth: self.depth + 1, mode }
-    }
-}
-
-struct SeqCheck {
-    depth: usize,
-    mode: CheckMode,
-    count: usize,
-}
-
-impl SerializeSeq for SeqCheck {
-    type Ok = ();
-    type Error = CheckError;
-
-    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> std::result::Result<(), CheckError> {
-        if self.mode == CheckMode::Skip {
-            return Ok(());
-        }
-        let child_mode = match self.mode {
-            CheckMode::UserMaterials => {
-                self.count += 1;
-                if self.count > crate::MAX_USER_MATERIALS {
-                    return Err(CheckError(DocError::Invalid("document exceeds 1000 user materials".into())));
-                }
-                CheckMode::UserMaterial
-            }
-            CheckMode::Components => CheckMode::Component,
-            _ => CheckMode::Normal,
-        };
-        value.serialize(NumberCheckSerializer { depth: self.depth + 1, mode: child_mode })
-    }
-
-    fn end(self) -> std::result::Result<(), CheckError> {
-        Ok(())
-    }
-}
-
-impl SerializeTuple for SeqCheck {
-    type Ok = ();
-    type Error = CheckError;
-
-    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> std::result::Result<(), CheckError> {
-        SerializeSeq::serialize_element(self, value)
-    }
-
-    fn end(self) -> std::result::Result<(), CheckError> {
-        Ok(())
-    }
-}
-
-impl SerializeTupleStruct for SeqCheck {
-    type Ok = ();
-    type Error = CheckError;
-
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> std::result::Result<(), CheckError> {
-        SerializeSeq::serialize_element(self, value)
-    }
-
-    fn end(self) -> std::result::Result<(), CheckError> {
-        Ok(())
-    }
-}
-
-impl SerializeTupleVariant for SeqCheck {
-    type Ok = ();
-    type Error = CheckError;
-
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> std::result::Result<(), CheckError> {
-        SerializeSeq::serialize_element(self, value)
-    }
-
-    fn end(self) -> std::result::Result<(), CheckError> {
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy)]
 enum MapKeyTag {
     Normal,
     Metadata,
@@ -1354,346 +1247,266 @@ enum MapKeyTag {
     PhysicalCard,
 }
 
-struct MapKeyProbe;
-
-impl Serializer for MapKeyProbe {
-    type Ok = MapKeyTag;
-    type Error = CheckError;
-    type SerializeSeq = ser::Impossible<MapKeyTag, CheckError>;
-    type SerializeTuple = ser::Impossible<MapKeyTag, CheckError>;
-    type SerializeTupleStruct = ser::Impossible<MapKeyTag, CheckError>;
-    type SerializeTupleVariant = ser::Impossible<MapKeyTag, CheckError>;
-    type SerializeMap = ser::Impossible<MapKeyTag, CheckError>;
-    type SerializeStruct = ser::Impossible<MapKeyTag, CheckError>;
-    type SerializeStructVariant = ser::Impossible<MapKeyTag, CheckError>;
-
-    fn serialize_str(self, v: &str) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(match v {
-            "metadata" => MapKeyTag::Metadata,
-            "components" => MapKeyTag::Components,
-            "links" => MapKeyTag::Links,
-            "inherited_metadata" => MapKeyTag::InheritedMetadata,
-            "user_materials" => MapKeyTag::UserMaterials,
-            "physical_card" => MapKeyTag::PhysicalCard,
-            _ => MapKeyTag::Normal,
-        })
-    }
-
-    fn serialize_bool(self, _: bool) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_i8(self, _: i8) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_i16(self, _: i16) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_i32(self, _: i32) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_i64(self, _: i64) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_u8(self, _: u8) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_u16(self, _: u16) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_u32(self, _: u32) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_u64(self, _: u64) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_f32(self, _: f32) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_f64(self, _: f64) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_char(self, _: char) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_bytes(self, _: &[u8]) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_none(self) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> std::result::Result<MapKeyTag, CheckError> {
-        v.serialize(self)
-    }
-    fn serialize_unit(self) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_unit_struct(self, _: &'static str) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> std::result::Result<MapKeyTag, CheckError> {
-        Ok(MapKeyTag::Normal)
-    }
-    fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, v: &T) -> std::result::Result<MapKeyTag, CheckError> {
-        v.serialize(self)
-    }
-    fn serialize_newtype_variant<T: ?Sized + Serialize>(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: &T,
-    ) -> std::result::Result<MapKeyTag, CheckError> {
-        Err(ser::Error::custom("map key must be a string"))
-    }
-    fn serialize_seq(self, _: Option<usize>) -> std::result::Result<Self::SerializeSeq, CheckError> {
-        Err(ser::Error::custom("map key must be a string"))
-    }
-    fn serialize_tuple(self, _: usize) -> std::result::Result<Self::SerializeTuple, CheckError> {
-        Err(ser::Error::custom("map key must be a string"))
-    }
-    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> std::result::Result<Self::SerializeTupleStruct, CheckError> {
-        Err(ser::Error::custom("map key must be a string"))
-    }
-    fn serialize_tuple_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> std::result::Result<Self::SerializeTupleVariant, CheckError> {
-        Err(ser::Error::custom("map key must be a string"))
-    }
-    fn serialize_map(self, _: Option<usize>) -> std::result::Result<Self::SerializeMap, CheckError> {
-        Err(ser::Error::custom("map key must be a string"))
-    }
-    fn serialize_struct(self, _: &'static str, _: usize) -> std::result::Result<Self::SerializeStruct, CheckError> {
-        Err(ser::Error::custom("map key must be a string"))
-    }
-    fn serialize_struct_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> std::result::Result<Self::SerializeStructVariant, CheckError> {
-        Err(ser::Error::custom("map key must be a string"))
+impl MapKeyTag {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        match bytes {
+            b"metadata" => Self::Metadata,
+            b"components" => Self::Components,
+            b"links" => Self::Links,
+            b"inherited_metadata" => Self::InheritedMetadata,
+            b"user_materials" => Self::UserMaterials,
+            b"physical_card" => Self::PhysicalCard,
+            _ => Self::Normal,
+        }
     }
 }
 
-struct MapCheck {
-    depth: usize,
+struct CheckFrame {
+    is_object: bool,
     mode: CheckMode,
+    expecting_key: bool,
     pending_key: MapKeyTag,
 }
 
-impl MapCheck {
-    fn child_mode(&self, tag: MapKeyTag) -> CheckMode {
-        match (self.mode, tag) {
-            (CheckMode::Skip, _) => CheckMode::Skip,
-            (CheckMode::Root, MapKeyTag::Metadata) => CheckMode::Skip,
-            (CheckMode::Root, MapKeyTag::Components) => CheckMode::Components,
-            (CheckMode::Component, MapKeyTag::Metadata) => CheckMode::Skip,
-            (CheckMode::Root, MapKeyTag::Links) => CheckMode::Links,
-            (CheckMode::Links, _) => CheckMode::Link,
-            (CheckMode::Link, MapKeyTag::InheritedMetadata) => CheckMode::Skip,
-            (CheckMode::Root, MapKeyTag::UserMaterials) => CheckMode::UserMaterials,
-            (CheckMode::UserMaterial, MapKeyTag::PhysicalCard) => CheckMode::Skip,
-            _ => CheckMode::Normal,
+impl CheckFrame {
+    fn child_mode(&self) -> CheckMode {
+        if self.mode == CheckMode::Skip {
+            return CheckMode::Skip;
+        }
+        if self.is_object {
+            match (self.mode, self.pending_key) {
+                (CheckMode::Root, MapKeyTag::Metadata) => CheckMode::Skip,
+                (CheckMode::Root, MapKeyTag::Components) => CheckMode::Components,
+                (CheckMode::Component, MapKeyTag::Metadata) => CheckMode::Skip,
+                (CheckMode::Root, MapKeyTag::Links) => CheckMode::Links,
+                (CheckMode::Links, _) => CheckMode::Link,
+                (CheckMode::Link, MapKeyTag::InheritedMetadata) => CheckMode::Skip,
+                (CheckMode::Root, MapKeyTag::UserMaterials) => CheckMode::UserMaterials,
+                (CheckMode::UserMaterial, MapKeyTag::PhysicalCard) => CheckMode::Skip,
+                _ => CheckMode::Normal,
+            }
+        } else {
+            match self.mode {
+                CheckMode::Components => CheckMode::Component,
+                CheckMode::UserMaterials => CheckMode::UserMaterial,
+                _ => CheckMode::Normal,
+            }
         }
     }
 }
 
-impl SerializeMap for MapCheck {
-    type Ok = ();
-    type Error = CheckError;
+struct NumberCheckWriter {
+    frames: Vec<CheckFrame>,
+    in_str: bool,
+    escape: bool,
+    capturing_key: bool,
+    key_buf: [u8; 24],
+    key_len: usize,
+    key_overflow: bool,
+    in_num: bool,
+    num_buf: [u8; 64],
+    num_len: usize,
+    num_is_float: bool,
+    num_mode: CheckMode,
+    in_lit: bool,
+    error: Option<DocError>,
+}
 
-    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> std::result::Result<(), CheckError> {
-        self.pending_key = match self.mode {
-            CheckMode::Root | CheckMode::Component | CheckMode::Link | CheckMode::UserMaterial => key.serialize(MapKeyProbe)?,
-            _ => MapKeyTag::Normal,
-        };
+impl NumberCheckWriter {
+    fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            in_str: false,
+            escape: false,
+            capturing_key: false,
+            key_buf: [0; 24],
+            key_len: 0,
+            key_overflow: false,
+            in_num: false,
+            num_buf: [0; 64],
+            num_len: 0,
+            num_is_float: false,
+            num_mode: CheckMode::Root,
+            in_lit: false,
+            error: None,
+        }
+    }
+    fn current_value_mode(&self) -> CheckMode {
+        self.frames.last().map_or(CheckMode::Root, CheckFrame::child_mode)
+    }
+
+    fn fail(&mut self, err: DocError) -> io::Error {
+        self.error = Some(err);
+        io::Error::other("number check failed")
+    }
+
+    fn check_value_depth(&mut self, mode: CheckMode) -> io::Result<()> {
+        if mode != CheckMode::Skip && self.frames.len() > 64 {
+            return Err(self.fail(DocError::Invalid("damaged design: nested too deeply".into())));
+        }
         Ok(())
     }
 
-    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> std::result::Result<(), CheckError> {
-        let mode = self.child_mode(self.pending_key);
-        if mode == CheckMode::Skip {
+    fn flush_number(&mut self) -> io::Result<()> {
+        if !self.in_num {
             return Ok(());
         }
-        value.serialize(NumberCheckSerializer { depth: self.depth + 1, mode })
+        self.in_num = false;
+        if self.num_mode != CheckMode::Skip && self.num_is_float {
+            let text = std::str::from_utf8(self.num_buf.get(..self.num_len).unwrap_or_default()).unwrap_or_default();
+            match text.parse::<f64>() {
+                Ok(v) if v.is_finite() && v.abs() <= MAX_REAL => {}
+                Ok(v) => return Err(self.fail(DocError::Invalid(format!("damaged design: the number {v} is out of range")))),
+                Err(_) => return Err(self.fail(DocError::Invalid(format!("damaged design: the number {text} is out of range")))),
+            }
+        }
+        self.num_len = 0;
+        self.num_is_float = false;
+        Ok(())
     }
 
-    fn end(self) -> std::result::Result<(), CheckError> {
+    fn finish(mut self) -> Result<()> {
+        if self.flush_number().is_err()
+            && let Some(err) = self.error.take()
+        {
+            return Err(err);
+        }
         Ok(())
     }
 }
 
-impl SerializeStruct for MapCheck {
-    type Ok = ();
-    type Error = CheckError;
+impl io::Write for NumberCheckWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for &b in bytes {
+            if self.in_str {
+                if self.escape {
+                    self.escape = false;
+                    if self.capturing_key {
+                        self.key_overflow = true;
+                    }
+                    continue;
+                }
+                match b {
+                    b'\\' => self.escape = true,
+                    b'"' => {
+                        self.in_str = false;
+                        if self.capturing_key {
+                            self.capturing_key = false;
+                            let tag = if self.key_overflow {
+                                MapKeyTag::Normal
+                            } else {
+                                MapKeyTag::from_bytes(self.key_buf.get(..self.key_len).unwrap_or_default())
+                            };
+                            if let Some(top) = self.frames.last_mut() {
+                                top.pending_key = tag;
+                            }
+                        }
+                    }
+                    _ => {
+                        if self.capturing_key && !self.key_overflow {
+                            if let Some(slot) = self.key_buf.get_mut(self.key_len) {
+                                *slot = b;
+                                self.key_len += 1;
+                            } else {
+                                self.key_overflow = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
 
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> std::result::Result<(), CheckError> {
-        let tag = match key {
-            "metadata" => MapKeyTag::Metadata,
-            "components" => MapKeyTag::Components,
-            "links" => MapKeyTag::Links,
-            "inherited_metadata" => MapKeyTag::InheritedMetadata,
-            "user_materials" => MapKeyTag::UserMaterials,
-            "physical_card" => MapKeyTag::PhysicalCard,
-            _ => MapKeyTag::Normal,
-        };
-        let mode = self.child_mode(tag);
-        if mode == CheckMode::Skip {
-            return Ok(());
+            if self.in_num {
+                if matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                    if matches!(b, b'.' | b'e' | b'E') {
+                        self.num_is_float = true;
+                    }
+                    if let Some(slot) = self.num_buf.get_mut(self.num_len) {
+                        *slot = b;
+                        self.num_len += 1;
+                    }
+                    continue;
+                }
+                self.flush_number()?;
+            }
+
+            if self.in_lit {
+                if b.is_ascii_alphabetic() {
+                    continue;
+                }
+                self.in_lit = false;
+            }
+
+            match b {
+                b' ' | b'\t' | b'\r' | b'\n' => {}
+                b'"' => {
+                    self.in_str = true;
+                    self.escape = false;
+                    let is_key = self.frames.last().is_some_and(|f| f.is_object && f.expecting_key);
+                    if is_key {
+                        let watch = self
+                            .frames
+                            .last()
+                            .is_some_and(|f| matches!(f.mode, CheckMode::Root | CheckMode::Component | CheckMode::Link | CheckMode::UserMaterial));
+                        self.capturing_key = watch;
+                        self.key_len = 0;
+                        self.key_overflow = false;
+                    } else {
+                        self.capturing_key = false;
+                        let mode = self.current_value_mode();
+                        self.check_value_depth(mode)?;
+                    }
+                }
+                b'{' => {
+                    let mode = self.current_value_mode();
+                    self.check_value_depth(mode)?;
+                    self.frames.push(CheckFrame { is_object: true, mode, expecting_key: true, pending_key: MapKeyTag::Normal });
+                }
+                b'[' => {
+                    let mode = self.current_value_mode();
+                    self.check_value_depth(mode)?;
+                    self.frames.push(CheckFrame { is_object: false, mode, expecting_key: false, pending_key: MapKeyTag::Normal });
+                }
+                b'}' | b']' => {
+                    self.frames.pop();
+                }
+                b':' => {
+                    if let Some(top) = self.frames.last_mut() {
+                        top.expecting_key = false;
+                    }
+                }
+                b',' => {
+                    if let Some(top) = self.frames.last_mut()
+                        && top.is_object
+                    {
+                        top.expecting_key = true;
+                        top.pending_key = MapKeyTag::Normal;
+                    }
+                }
+                b'-' | b'0'..=b'9' => {
+                    let mode = self.current_value_mode();
+                    self.check_value_depth(mode)?;
+                    self.in_num = true;
+                    self.num_mode = mode;
+                    self.num_is_float = false;
+                    self.num_len = 1;
+                    if let Some(slot) = self.num_buf.get_mut(0) {
+                        *slot = b;
+                    }
+                }
+                b't' | b'f' | b'n' => {
+                    let mode = self.current_value_mode();
+                    self.check_value_depth(mode)?;
+                    self.in_lit = true;
+                }
+                _ => {}
+            }
         }
-        value.serialize(NumberCheckSerializer { depth: self.depth + 1, mode })
+        Ok(bytes.len())
     }
 
-    fn end(self) -> std::result::Result<(), CheckError> {
-        Ok(())
-    }
-}
-
-impl SerializeStructVariant for MapCheck {
-    type Ok = ();
-    type Error = CheckError;
-
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> std::result::Result<(), CheckError> {
-        SerializeStruct::serialize_field(self, key, value)
-    }
-
-    fn end(self) -> std::result::Result<(), CheckError> {
-        Ok(())
-    }
-}
-
-impl Serializer for NumberCheckSerializer {
-    type Ok = ();
-    type Error = CheckError;
-    type SerializeSeq = SeqCheck;
-    type SerializeTuple = SeqCheck;
-    type SerializeTupleStruct = SeqCheck;
-    type SerializeTupleVariant = SeqCheck;
-    type SerializeMap = MapCheck;
-    type SerializeStruct = MapCheck;
-    type SerializeStructVariant = MapCheck;
-
-    fn serialize_bool(self, _: bool) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_i8(self, _: i8) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_i16(self, _: i16) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_i32(self, _: i32) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_i64(self, _: i64) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_u8(self, _: u8) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_u16(self, _: u16) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_u32(self, _: u32) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_u64(self, _: u64) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_f32(self, v: f32) -> std::result::Result<(), CheckError> {
-        self.check_float(f64::from(v))
-    }
-    fn serialize_f64(self, v: f64) -> std::result::Result<(), CheckError> {
-        self.check_float(v)
-    }
-    fn serialize_char(self, _: char) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_str(self, _: &str) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_bytes(self, _: &[u8]) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_none(self) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> std::result::Result<(), CheckError> {
-        if self.mode == CheckMode::Skip {
-            return Ok(());
-        }
-        value.serialize(self)
-    }
-    fn serialize_unit(self) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_unit_struct(self, _: &'static str) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> std::result::Result<(), CheckError> {
-        self.check_depth()
-    }
-    fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, value: &T) -> std::result::Result<(), CheckError> {
-        if self.mode == CheckMode::Skip {
-            return Ok(());
-        }
-        value.serialize(self)
-    }
-    fn serialize_newtype_variant<T: ?Sized + Serialize>(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        value: &T,
-    ) -> std::result::Result<(), CheckError> {
-        if self.mode == CheckMode::Skip {
-            return Ok(());
-        }
-        self.check_depth()?;
-        value.serialize(self.child(CheckMode::Normal))
-    }
-    fn serialize_seq(self, _: Option<usize>) -> std::result::Result<SeqCheck, CheckError> {
-        self.check_depth()?;
-        Ok(SeqCheck { depth: self.depth, mode: self.mode, count: 0 })
-    }
-    fn serialize_tuple(self, _: usize) -> std::result::Result<SeqCheck, CheckError> {
-        self.check_depth()?;
-        Ok(SeqCheck { depth: self.depth, mode: self.mode, count: 0 })
-    }
-    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> std::result::Result<SeqCheck, CheckError> {
-        self.check_depth()?;
-        Ok(SeqCheck { depth: self.depth, mode: self.mode, count: 0 })
-    }
-    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> std::result::Result<SeqCheck, CheckError> {
-        if self.mode == CheckMode::Skip {
-            return Ok(SeqCheck { depth: self.depth, mode: CheckMode::Skip, count: 0 });
-        }
-        self.check_depth()?;
-        let next = self.child(CheckMode::Normal);
-        next.check_depth()?;
-        Ok(SeqCheck { depth: next.depth, mode: CheckMode::Normal, count: 0 })
-    }
-    fn serialize_map(self, _: Option<usize>) -> std::result::Result<MapCheck, CheckError> {
-        self.check_depth()?;
-        Ok(MapCheck { depth: self.depth, mode: self.mode, pending_key: MapKeyTag::Normal })
-    }
-    fn serialize_struct(self, _: &'static str, _: usize) -> std::result::Result<MapCheck, CheckError> {
-        self.check_depth()?;
-        Ok(MapCheck { depth: self.depth, mode: self.mode, pending_key: MapKeyTag::Normal })
-    }
-    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> std::result::Result<MapCheck, CheckError> {
-        if self.mode == CheckMode::Skip {
-            return Ok(MapCheck { depth: self.depth, mode: CheckMode::Skip, pending_key: MapKeyTag::Normal });
-        }
-        self.check_depth()?;
-        let next = self.child(CheckMode::Normal);
-        next.check_depth()?;
-        Ok(MapCheck { depth: next.depth, mode: CheckMode::Normal, pending_key: MapKeyTag::Normal })
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_number()
     }
 }
 

@@ -348,7 +348,7 @@ impl NewerDrawing {
     /// room for the records it will write back alongside the editable ones.
     fn check_combined<'a, T: Serialize + 'a>(&self, path: &str, records: impl Iterator<Item = &'a T>) -> Result<()> {
         let Some(retained) = self.elements.get(path) else { return Ok(()) };
-        let live = records.map(serde_json::to_value).collect::<serde_json::Result<Vec<_>>>().map_err(damaged)?;
+        let live = records.map(crate::json_layout::to_json_value).collect::<serde_json::Result<Vec<_>>>().map_err(damaged)?;
         let combined = live.iter().chain(retained.held.iter().map(|(_, record)| &record.value));
         match path {
             "sketches" => super::sketch::check_raw_records(combined),

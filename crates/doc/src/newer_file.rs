@@ -92,7 +92,7 @@ pub(crate) fn read(
     let mut upgraded = read_as;
     // Compared with what was read, the file's own shape after the same upgrade.
     format::upgrade(&mut upgraded, version, applied_names)?;
-    let mut known = serde_json::to_value(&doc).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    let mut known = crate::json_layout::to_json_value(&doc).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
     // Repairs are understood edits, not fields to restore from the newer file.
     // Keep unknown fields on surviving curves while aligning only repair-owned data.
     if let (Some(raw_features), Some(known_features)) =
@@ -372,7 +372,7 @@ pub fn restore(doc: &Document, value: &mut Value) -> Vec<String> {
 /// What of the file a newer build saved the next save can't keep, because the design was changed
 /// around it. Empty almost always.
 pub fn not_kept(doc: &Document) -> Vec<String> {
-    let Ok(mut value) = serde_json::to_value(doc) else { return Vec::new() };
+    let Ok(mut value) = crate::json_layout::to_json_value(doc) else { return Vec::new() };
     restore(doc, &mut value)
 }
 

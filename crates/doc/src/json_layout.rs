@@ -14,67 +14,87 @@
 /// line, so changing one of its numbers still changes one line.
 const MAX_INLINE: usize = 16;
 
-use std::cell::Cell;
 use std::io::{self, Write};
 use std::ops::Range;
 
+use solidcraft_geom::json_ser;
+
+/// Stream compact JSON into `writer` through the workspace's single canonical serializer.
+#[inline(always)]
+pub fn write_compact<T: ?Sized + serde::Serialize>(writer: &mut dyn Write, value: &T) -> serde_json::Result<()> {
+    json_ser::write_compact_dyn(writer, &value)
+}
+
+#[inline(never)]
+fn bytes_to_pretty(bytes: &[u8], spans: &[Range<usize>], inline_short_numbers: bool) -> serde_json::Result<String> {
+    let compact = std::str::from_utf8(bytes).map_err(|why| serde_json::Error::io(io::Error::other(why)))?;
+    Ok(layout(compact, usize::MAX, spans, inline_short_numbers).unwrap_or_default())
+}
+
+/// Serialize `value` to compact JSON bytes through the workspace's canonical serializer.
+#[inline(always)]
+pub fn to_compact_bytes<T: ?Sized + serde::Serialize>(value: &T) -> serde_json::Result<Vec<u8>> {
+    json_ser::to_compact_bytes_dyn(&value)
+}
+
+/// Serialize `value` to compact JSON text through the workspace's canonical serializer.
+#[inline(always)]
+pub fn to_compact_json<T: ?Sized + serde::Serialize>(value: &T) -> serde_json::Result<String> {
+    json_ser::to_compact_json_dyn(&value)
+}
+
+/// Serialize `value` into a `serde_json::Value` through the canonical compact serializer instead
+/// of monomorphizing `serde_json::value::Serializer` for every workspace type.
+#[inline(always)]
+pub fn to_json_value<T: ?Sized + serde::Serialize>(value: &T) -> serde_json::Result<serde_json::Value> {
+    json_ser::to_json_value_dyn(&value)
+}
+
+/// Drop-in replacement for `serde_json::to_value` routed through the single canonical serializer.
+#[inline(always)]
+pub fn to_value<T: serde::Serialize>(value: T) -> serde_json::Result<serde_json::Value> {
+    json_ser::to_json_value_dyn(&value)
+}
+
+#[inline(never)]
+fn serialize_pretty_dyn(value: &dyn json_ser::EmitJson, inline_short_numbers: bool) -> serde_json::Result<String> {
+    let (bytes, spans) = json_ser::to_compact_with_spans_dyn(value)?;
+    bytes_to_pretty(&bytes, &spans, inline_short_numbers)
+}
+
+/// Serialize `value` to standard two-space pretty JSON (matching `serde_json::to_string_pretty`
+/// byte-for-byte, preserving field order) through the single canonical serializer.
+#[inline(always)]
+pub fn to_pretty_json<T: ?Sized + serde::Serialize>(value: &T) -> serde_json::Result<String> {
+    serialize_pretty_dyn(&value, false)
+}
+
+/// Serialize `value` to standard two-space pretty JSON bytes (matching `serde_json::to_vec_pretty`).
+#[inline(always)]
+pub fn to_pretty_bytes<T: ?Sized + serde::Serialize>(value: &T) -> serde_json::Result<Vec<u8>> {
+    serialize_pretty_dyn(&value, false).map(String::into_bytes)
+}
+
 /// Lay out a serialized design without reformatting values supplied as raw JSON.
-pub(crate) fn pretty_serialized(value: &impl serde::Serialize) -> serde_json::Result<String> {
-    struct Output<'a> {
-        bytes: Vec<u8>,
-        written: &'a Cell<usize>,
-    }
-
-    impl Write for Output<'_> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.bytes.extend_from_slice(bytes);
-            self.written.set(self.bytes.len());
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    struct Fragments<'a> {
-        written: &'a Cell<usize>,
-        spans: &'a mut Vec<Range<usize>>,
-    }
-
-    impl serde_json::ser::Formatter for Fragments<'_> {
-        fn write_raw_fragment<W: ?Sized + Write>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()> {
-            let start = self.written.get();
-            writer.write_all(fragment.as_bytes())?;
-            self.spans.push(start..self.written.get());
-            Ok(())
-        }
-    }
-
-    let written = Cell::new(0);
-    let mut spans = Vec::new();
-    let output = Output { bytes: Vec::new(), written: &written };
-    let mut serializer = serde_json::Serializer::with_formatter(output, Fragments { written: &written, spans: &mut spans });
-    value.serialize(&mut serializer)?;
-    let output = serializer.into_inner();
-    let compact = std::str::from_utf8(&output.bytes).map_err(|why| serde_json::Error::io(io::Error::other(why)))?;
-    Ok(layout(compact, usize::MAX, &spans).unwrap_or_default())
+#[inline(always)]
+pub(crate) fn pretty_serialized<T: ?Sized + serde::Serialize>(value: &T) -> serde_json::Result<String> {
+    serialize_pretty_dyn(&value, true)
 }
 
 /// `compact`, serde_json's compact text of a value, laid out for reading and diffing. Text that is
 /// not compact JSON comes back laid out as far as it goes, never a panic.
 pub fn pretty(compact: &str) -> String {
-    layout(compact, usize::MAX, &[]).unwrap_or_default()
+    layout(compact, usize::MAX, &[], true).unwrap_or_default()
 }
 
 /// [`pretty`], or `None` once the laid-out text would pass `budget` bytes. Each line is indented two
 /// spaces a level, so text from a file can lay out to many times its size. A caller laying out text
 /// it did not write gives a budget.
 pub fn pretty_within(compact: &str, budget: usize) -> Option<String> {
-    layout(compact, budget, &[])
+    layout(compact, budget, &[], true)
 }
 
-fn layout(compact: &str, budget: usize, raw: &[Range<usize>]) -> Option<String> {
+fn layout(compact: &str, budget: usize, raw: &[Range<usize>], inline_short_numbers: bool) -> Option<String> {
     let b = compact.as_bytes();
     let mut out = String::with_capacity(compact.len() + compact.len() / 2);
     let mut depth = 0usize;
@@ -106,7 +126,7 @@ fn layout(compact: &str, budget: usize, raw: &[Range<usize>]) -> Option<String> 
                 if b.get(i + 1) == Some(&close) {
                     out.push_str(if c == b'{' { "{}" } else { "[]" });
                     i += 2;
-                } else if let Some(end) = (c == b'[').then(|| short_numbers_end(b, i)).flatten() {
+                } else if inline_short_numbers && let Some(end) = (c == b'[').then(|| short_numbers_end(b, i)).flatten() {
                     out.push_str(&compact.get(i..end).unwrap_or_default().replace(',', ", "));
                     i = end;
                 } else {
@@ -342,5 +362,81 @@ mod tests {
         assert_eq!(compact(&laid_out.replace('\n', "\r\n")), compact_text);
         assert_eq!(compact(&serde_json::to_string_pretty(&v).unwrap()), compact_text);
         assert_eq!(pretty(&compact(&serde_json::to_string_pretty(&v).unwrap())), laid_out);
+    }
+
+    #[test]
+    fn to_pretty_json_matches_serde_json_byte_for_byte() {
+        #[derive(serde::Serialize)]
+        struct Sample {
+            z_last: [f64; 3],
+            a_first: Vec<u32>,
+            empty_arr: Vec<u32>,
+            nested: serde_json::Value,
+            text: String,
+        }
+        let sample = Sample {
+            z_last: [1.5, -0.0, 2.25],
+            a_first: vec![1, 2, 3],
+            empty_arr: Vec::new(),
+            nested: json!({"empty": {}, "flags": [true, false, null]}),
+            text: "Quote \"x\" [1,2] \n\t \\ \u{2300}".to_owned(),
+        };
+        assert_eq!(to_pretty_json(&sample).unwrap(), serde_json::to_string_pretty(&sample).unwrap());
+        assert_eq!(to_pretty_bytes(&sample).unwrap(), serde_json::to_vec_pretty(&sample).unwrap());
+        assert_eq!(to_value(&sample).unwrap(), serde_json::to_value(&sample).unwrap());
+    }
+
+    #[test]
+    fn derive_serialize_json_matches_serde_byte_for_byte() {
+        use solidcraft_derive::SerializeJson;
+
+        fn ser_doubled<S: serde::Serializer>(v: &u32, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_u32(v.saturating_mul(2))
+        }
+
+        #[derive(SerializeJson)]
+        #[serde(rename_all = "snake_case")]
+        enum UnitKind {
+            FastMode,
+            #[serde(rename = "best")]
+            AccurateMode,
+        }
+
+        #[derive(SerializeJson)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum TaggedKind {
+            Empty,
+            Box { w: f64, h: f64 },
+        }
+
+        #[derive(SerializeJson)]
+        #[serde(tag = "t", content = "c", rename_all = "snake_case")]
+        enum AdjKind {
+            Unit,
+            Val(i32),
+        }
+
+        #[derive(SerializeJson)]
+        struct Record {
+            #[serde(rename = "kind")]
+            mode: UnitKind,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            note: Option<String>,
+            #[serde(serialize_with = "ser_doubled")]
+            doubled: u32,
+            #[serde(flatten)]
+            tagged: TaggedKind,
+            adj: AdjKind,
+        }
+
+        let r1 = Record { mode: UnitKind::AccurateMode, note: None, doubled: 4, tagged: TaggedKind::Box { w: 1.5, h: 2.0 }, adj: AdjKind::Val(-7) };
+        let got1 = to_compact_json(&r1).unwrap();
+        assert_eq!(got1, r#"{"kind":"best","doubled":8,"type":"box","w":1.5,"h":2.0,"adj":{"t":"val","c":-7}}"#);
+        assert_eq!(serde_json::from_str::<Value>(&got1).unwrap(), serde_json::from_str::<Value>(&serde_json::to_string(&r1).unwrap()).unwrap());
+
+        let r2 = Record { mode: UnitKind::FastMode, note: Some("hi".into()), doubled: 0, tagged: TaggedKind::Empty, adj: AdjKind::Unit };
+        let got2 = to_compact_json(&r2).unwrap();
+        assert_eq!(got2, r#"{"kind":"fast_mode","note":"hi","doubled":0,"type":"empty","adj":{"t":"unit"}}"#);
+        assert_eq!(serde_json::from_str::<Value>(&got2).unwrap(), serde_json::from_str::<Value>(&serde_json::to_string(&r2).unwrap()).unwrap());
     }
 }

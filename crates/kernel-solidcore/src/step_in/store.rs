@@ -509,7 +509,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
         time_stamp: read.time_stamp.clone(),
         authorization: read.authorization.clone(),
     };
-    let record = serde_json::to_vec(&kept).map_err(invalid)?;
+    let record = solidcraft_geom::json_ser::to_compact_bytes_dyn(&kept).map_err(invalid)?;
     let mut out = Vec::with_capacity(16 + record.len() + breps.iter().map(Vec::len).sum::<usize>());
     out.write_all(MAGIC).map_err(invalid)?;
     out.write_all(&(record.len() as u64).to_le_bytes()).map_err(invalid)?;

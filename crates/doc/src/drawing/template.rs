@@ -346,7 +346,7 @@ fn same_format(d: &Drawing, on: u64, template: &Drawing, from: u64) -> Result<bo
             })
             .collect::<Vec<_>>();
         fills.sort_unstable();
-        let sketch = serde_json::to_value(&s.sketch).map_err(|e| DocError::Invalid(e.to_string()))?;
+        let sketch = crate::json_layout::to_json_value(&s.sketch).map_err(|e| DocError::Invalid(e.to_string()))?;
         Ok(json(serde_json::json!({"name": s.name, "sketch": sketch, "fills": fills})))
     };
     let sorted_sketches = |drawing: &Drawing, sketches: &[&SheetSketch]| -> Result<Vec<String>> {

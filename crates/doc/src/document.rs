@@ -10951,21 +10951,18 @@ impl Document {
     pub fn to_json_checked(&self) -> Result<String> {
         let error = |why: serde_json::Error| DocError::Invalid(format!("design not saved: {why}"));
         let opaque_drawings = self.drawings.iter().any(|drawing| drawing.newer_file.is_some());
-        let compact = if self.newer_file.is_some() || self.plugin_data.save_error().is_some() || !self.identification.bodies.is_empty() {
-            let mut value = serde_json::to_value(self).map_err(error)?;
+        if self.newer_file.is_some() || self.plugin_data.save_error().is_some() || !self.identification.bodies.is_empty() {
+            let mut value = crate::json_layout::to_json_value(self).map_err(error)?;
             self.write_identification_slots(&mut value).map_err(error)?;
             crate::newer_file::restore(self, &mut value);
             self.plugin_data.write_omissions(&mut value);
             if opaque_drawings && let Some(fields) = value.as_object() {
                 return crate::json_layout::pretty_serialized(&crate::drawing::InlineDocument { fields, drawings: &self.drawings }).map_err(error);
             }
-            serde_json::to_string(&value).map_err(error)?
-        } else if opaque_drawings {
-            return crate::json_layout::pretty_serialized(self).map_err(error);
-        } else {
-            serde_json::to_string(self).map_err(error)?
-        };
-        Ok(crate::json_layout::pretty(&compact))
+            let compact = serde_json::to_string(&value).map_err(error)?;
+            return Ok(crate::json_layout::pretty(&compact));
+        }
+        crate::json_layout::pretty_serialized(self).map_err(error)
     }
 
     pub fn feature(&self, id: u64) -> Option<&Feature> {

@@ -999,9 +999,9 @@ impl Drawing {
     fn with_words_aside(&self) -> Result<Value> {
         let (plain, asides) = words::set_aside(self);
         let written = if asides.is_empty() {
-            serde_json::to_value(&*plain)
+            crate::json_layout::to_json_value(&*plain)
         } else {
-            serde_json::to_value(words::Saved { drawing: &plain, paper_words: &asides })
+            crate::json_layout::to_json_value(&words::Saved { drawing: &plain, paper_words: &asides })
         };
         written.map_err(|e| DocError::Invalid(format!("drawing not saved: {e}")))
     }

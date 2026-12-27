@@ -568,18 +568,33 @@ impl std::io::Write for DigestWriter {
 
 fn stream_records_digest(records: &ImportRecords) -> Result<RecordsDigest> {
     use sha2::Digest;
+    use std::cell::RefCell;
     use std::hash::{Hash, Hasher};
-    let mut w = DigestWriter { hasher: std::collections::hash_map::DefaultHasher::new(), sha: sha2::Sha256::new(), bytes: 0 };
-    serde_json::to_writer(&mut w, records).map_err(|e| KernelError::Invalid(format!("import records: {e}")))?;
+    use std::rc::Rc;
+
+    struct SharedDigest(Rc<RefCell<DigestWriter>>);
+    impl std::io::Write for SharedDigest {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let state = Rc::new(RefCell::new(DigestWriter { hasher: std::collections::hash_map::DefaultHasher::new(), sha: sha2::Sha256::new(), bytes: 0 }));
+    solidcraft_geom::json_ser::stream_compact_dyn(Box::new(SharedDigest(Rc::clone(&state))), records)
+        .map_err(|e| KernelError::Invalid(format!("import records: {e}")))?;
+    let mut w = state.borrow_mut();
     // Match `str::hash`, which terminates the UTF-8 byte stream with `0xff`.
     "".hash(&mut w.hasher);
-    Ok(RecordsDigest { hash: w.hasher.finish(), bytes: w.bytes, sha256: format!("{:x}", w.sha.finalize()) })
+    Ok(RecordsDigest { hash: w.hasher.finish(), bytes: w.bytes, sha256: format!("{:x}", w.sha.finalize_reset()) })
 }
 
 /// The records' serialised form: what an import kept as records is, as STEP text is what a STEP
 /// import is (its cache key and its bodies' certificates are of this).
 pub fn records_text(records: &ImportRecords) -> Result<String> {
-    serde_json::to_string(records).map_err(|e| KernelError::Invalid(format!("import records: {e}")))
+    solidcraft_geom::json_ser::to_compact_json_dyn(records).map_err(|e| KernelError::Invalid(format!("import records: {e}")))
 }
 
 fn issue_kind_tag(kind: IssueKind) -> &'static str {

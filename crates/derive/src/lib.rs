@@ -45,12 +45,25 @@ use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Expr, Fields, Ident, Member, parse_macro_input};
 
 mod json;
+mod json_ser;
 
 /// `json!`: the value `serde_json::json!` gives, for much less compiled code (see `json.rs`). For
 /// tests: it reads the parts written out in full from one JSON text when the test runs.
 #[proc_macro]
 pub fn json(input: TokenStream) -> TokenStream {
     json::expand(input.into()).into()
+}
+
+/// `#[derive(SerializeJson)]`: direct compact-JSON `serde::Serialize` using shared non-generic
+/// field writers in `solidcraft_geom::json_ser` without per-field `SerializeStruct`/`Compound`
+/// monomorphization.
+#[proc_macro_derive(SerializeJson, attributes(serde))]
+pub fn derive_serialize_json(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match json_ser::expand_serialize_json(&input) {
+        Ok(t) => t.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
 }
 
 #[proc_macro_derive(Walk, attributes(walk))]

@@ -65,246 +65,96 @@ fn same_marking(a: &ThreadInfo, b: &ThreadInfo) -> bool {
         && numbers(a).iter().zip(numbers(b).iter()).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
-/// Walks a `Serialize` value without formatting text, recording the ordinal positions of every
+/// Streams compact JSON into a zero-allocation scanner, recording the ordinal positions of every
 /// `-0.0` float (`to_bits() == (-0.0).to_bits()`). Combined with `PartialEq`, two values with
 /// `a == b` and identical negative-zero positions are identical to the bit (`==` rejects `NaN`
 /// and distinguishes every other float value).
-#[derive(Default)]
-struct NegZeroPositions {
+///
+/// Shares [`crate::json_layout::write_compact`] so `SurfaceSheet` does not monomorphize a separate
+/// `serde::Serializer`.
+struct NegZeroWriter {
     seen: usize,
     neg_zeros: Vec<usize>,
+    in_str: bool,
+    escape: bool,
+    in_num: bool,
+    num_buf: [u8; 64],
+    num_len: usize,
+    num_is_float: bool,
 }
 
-#[derive(Debug)]
-struct NegZeroErr;
-
-impl std::fmt::Display for NegZeroErr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("serialize")
+impl NegZeroWriter {
+    fn new() -> Self {
+        Self { seen: 0, neg_zeros: Vec::new(), in_str: false, escape: false, in_num: false, num_buf: [0; 64], num_len: 0, num_is_float: false }
     }
-}
-
-impl std::error::Error for NegZeroErr {}
-
-impl serde::ser::Error for NegZeroErr {
-    fn custom<T: std::fmt::Display>(_msg: T) -> Self {
-        Self
-    }
-}
-
-impl serde::Serializer for &mut NegZeroPositions {
-    type Ok = ();
-    type Error = NegZeroErr;
-    type SerializeSeq = Self;
-    type SerializeTuple = Self;
-    type SerializeTupleStruct = Self;
-    type SerializeTupleVariant = Self;
-    type SerializeMap = Self;
-    type SerializeStruct = Self;
-    type SerializeStructVariant = Self;
-
-    fn serialize_bool(self, _v: bool) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_i8(self, _v: i8) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_i16(self, _v: i16) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_i32(self, _v: i32) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_i64(self, _v: i64) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_i128(self, _v: i128) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_u8(self, _v: u8) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_u16(self, _v: u16) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_u32(self, _v: u32) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_u64(self, _v: u64) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_u128(self, _v: u128) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_f32(self, v: f32) -> std::result::Result<(), NegZeroErr> {
-        if v.to_bits() == (-0.0_f32).to_bits() {
-            self.neg_zeros.push(self.seen);
+    fn flush_number(&mut self) {
+        if !self.in_num {
+            return;
         }
-        self.seen += 1;
-        Ok(())
-    }
-    fn serialize_f64(self, v: f64) -> std::result::Result<(), NegZeroErr> {
-        if v.to_bits() == (-0.0_f64).to_bits() {
-            self.neg_zeros.push(self.seen);
+        self.in_num = false;
+        if self.num_is_float {
+            if self.num_buf.get(..self.num_len) == Some(b"-0.0") {
+                self.neg_zeros.push(self.seen);
+            }
+            self.seen += 1;
         }
-        self.seen += 1;
-        Ok(())
-    }
-    fn serialize_char(self, _v: char) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_str(self, _v: &str) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_bytes(self, _v: &[u8]) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_none(self) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_some<T: ?Sized + serde::Serialize>(self, value: &T) -> std::result::Result<(), NegZeroErr> {
-        value.serialize(self)
-    }
-    fn serialize_unit(self) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_unit_struct(self, _name: &'static str) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_unit_variant(self, _name: &'static str, _variant_index: u32, _variant: &'static str) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(self, _name: &'static str, value: &T) -> std::result::Result<(), NegZeroErr> {
-        value.serialize(self)
-    }
-    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
-        self,
-        _name: &'static str,
-        _variant_index: u32,
-        _variant: &'static str,
-        value: &T,
-    ) -> std::result::Result<(), NegZeroErr> {
-        value.serialize(self)
-    }
-    fn serialize_seq(self, _len: Option<usize>) -> std::result::Result<Self::SerializeSeq, NegZeroErr> {
-        Ok(self)
-    }
-    fn serialize_tuple(self, _len: usize) -> std::result::Result<Self::SerializeTuple, NegZeroErr> {
-        Ok(self)
-    }
-    fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> std::result::Result<Self::SerializeTupleStruct, NegZeroErr> {
-        Ok(self)
-    }
-    fn serialize_tuple_variant(
-        self,
-        _name: &'static str,
-        _variant_index: u32,
-        _variant: &'static str,
-        _len: usize,
-    ) -> std::result::Result<Self::SerializeTupleVariant, NegZeroErr> {
-        Ok(self)
-    }
-    fn serialize_map(self, _len: Option<usize>) -> std::result::Result<Self::SerializeMap, NegZeroErr> {
-        Ok(self)
-    }
-    fn serialize_struct(self, _name: &'static str, _len: usize) -> std::result::Result<Self::SerializeStruct, NegZeroErr> {
-        Ok(self)
-    }
-    fn serialize_struct_variant(
-        self,
-        _name: &'static str,
-        _variant_index: u32,
-        _variant: &'static str,
-        _len: usize,
-    ) -> std::result::Result<Self::SerializeStructVariant, NegZeroErr> {
-        Ok(self)
+        self.num_len = 0;
+        self.num_is_float = false;
     }
 }
 
-impl serde::ser::SerializeSeq for &mut NegZeroPositions {
-    type Ok = ();
-    type Error = NegZeroErr;
-    fn serialize_element<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> std::result::Result<(), NegZeroErr> {
-        value.serialize(&mut **self)
+impl std::io::Write for NegZeroWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        for &b in bytes {
+            if self.in_str {
+                if self.escape {
+                    self.escape = false;
+                } else if b == b'\\' {
+                    self.escape = true;
+                } else if b == b'"' {
+                    self.in_str = false;
+                }
+                continue;
+            }
+            if self.in_num {
+                if matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                    if matches!(b, b'.' | b'e' | b'E') {
+                        self.num_is_float = true;
+                    }
+                    if let Some(slot) = self.num_buf.get_mut(self.num_len) {
+                        *slot = b;
+                        self.num_len += 1;
+                    }
+                    continue;
+                }
+                self.flush_number();
+            }
+            if b == b'"' {
+                self.in_str = true;
+                self.escape = false;
+            } else if matches!(b, b'-' | b'0'..=b'9') {
+                self.in_num = true;
+                self.num_is_float = false;
+                self.num_len = 1;
+                if let Some(slot) = self.num_buf.get_mut(0) {
+                    *slot = b;
+                }
+            }
+        }
+        Ok(bytes.len())
     }
-    fn end(self) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-}
 
-impl serde::ser::SerializeTuple for &mut NegZeroPositions {
-    type Ok = ();
-    type Error = NegZeroErr;
-    fn serialize_element<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> std::result::Result<(), NegZeroErr> {
-        value.serialize(&mut **self)
-    }
-    fn end(self) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeTupleStruct for &mut NegZeroPositions {
-    type Ok = ();
-    type Error = NegZeroErr;
-    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> std::result::Result<(), NegZeroErr> {
-        value.serialize(&mut **self)
-    }
-    fn end(self) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeTupleVariant for &mut NegZeroPositions {
-    type Ok = ();
-    type Error = NegZeroErr;
-    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> std::result::Result<(), NegZeroErr> {
-        value.serialize(&mut **self)
-    }
-    fn end(self) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeMap for &mut NegZeroPositions {
-    type Ok = ();
-    type Error = NegZeroErr;
-    fn serialize_key<T: ?Sized + serde::Serialize>(&mut self, key: &T) -> std::result::Result<(), NegZeroErr> {
-        key.serialize(&mut **self)
-    }
-    fn serialize_value<T: ?Sized + serde::Serialize>(&mut self, value: &T) -> std::result::Result<(), NegZeroErr> {
-        value.serialize(&mut **self)
-    }
-    fn end(self) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeStruct for &mut NegZeroPositions {
-    type Ok = ();
-    type Error = NegZeroErr;
-    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, _key: &'static str, value: &T) -> std::result::Result<(), NegZeroErr> {
-        value.serialize(&mut **self)
-    }
-    fn end(self) -> std::result::Result<(), NegZeroErr> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeStructVariant for &mut NegZeroPositions {
-    type Ok = ();
-    type Error = NegZeroErr;
-    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, _key: &'static str, value: &T) -> std::result::Result<(), NegZeroErr> {
-        value.serialize(&mut **self)
-    }
-    fn end(self) -> std::result::Result<(), NegZeroErr> {
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_number();
         Ok(())
     }
 }
 
 fn neg_zero_positions<T: serde::Serialize>(value: &T) -> Option<Vec<usize>> {
-    let mut visitor = NegZeroPositions::default();
-    value.serialize(&mut visitor).ok()?;
-    Some(visitor.neg_zeros)
+    let mut writer = NegZeroWriter::new();
+    crate::json_layout::write_compact(&mut writer, value).ok()?;
+    writer.flush_number();
+    Some(writer.neg_zeros)
 }
 
 /// A JSON object of these values, moved in. `json!` copies the values it is given: a large
@@ -469,11 +319,11 @@ impl BodyKey {
 /// sheet-metal design's save (906 states, 300 sheets: 0.8 s). Two sheets are the same text exactly
 /// when they are the same record.
 fn shared<T: serde::Serialize>(list: &mut Vec<Json>, index: &mut HashMap<String, usize>, sheet: &T) -> Option<usize> {
-    let key = serde_json::to_string(sheet).ok()?;
+    let key = crate::json_layout::to_compact_json(sheet).ok()?;
     if let Some(i) = index.get(&key) {
         return Some(*i);
     }
-    list.push(serde_json::to_value(sheet).ok()?);
+    list.push(serde_json::from_str(&key).ok()?);
     index.insert(key, list.len() - 1);
     Some(list.len() - 1)
 }
@@ -757,9 +607,9 @@ impl Writer {
         self.sketches.push(moved([
             ("feature", json!(s.feature)),
             ("name", json!(s.name)),
-            ("plane", serde_json::to_value(s.plane).ok()?),
-            ("sketch", serde_json::to_value(&s.sketch).ok()?),
-            ("report", serde_json::to_value(&s.report).ok()?),
+            ("plane", crate::json_layout::to_json_value(&s.plane).ok()?),
+            ("sketch", crate::json_layout::to_json_value(&s.sketch).ok()?),
+            ("report", crate::json_layout::to_json_value(&s.report).ok()?),
         ]));
         self.sketch_index.insert(id, self.sketches.len() - 1);
         Some(self.sketches.len() - 1)
