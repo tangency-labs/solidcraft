@@ -3830,7 +3830,6 @@ fn a_hole_that_takes_a_flanges_tab_whole_keeps_the_holes_beside_it() {
     }
 }
 
-
 /// A 100 x 60 plate of `t` mm sheet, a flange `high` high along y = 0 (R 2, K 0.44), and the
 /// lengths of its flat across the bend: the plate past the bend, the bend, the flange past it.
 fn flanged(t: f64, high: f64) -> (Session, [f64; 3]) {
