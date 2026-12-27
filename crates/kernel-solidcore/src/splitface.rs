@@ -177,6 +177,44 @@ pub fn curves3d_on_faces(body: &Body, faces: &[usize], tool: &SplitTool<'static>
     Ok(changed.then_some(SplitTool::Curves3d { wires }))
 }
 
+/// `tool` with its 3D curves that meet end to end and close, such as a rectangle's four sides,
+/// joined into the one closed curve they make, so that they cut out what lies inside it instead of
+/// each running on past its ends. A joined curve is swept along `along`, or with none along the
+/// mean normal of the faces `faces` of `body` round all of it. Curves stay apart where a third one
+/// ends at one of their joints, and where the sweep does not see one loop with an inside: a ring
+/// round a cylinder, or a loop that crosses itself. A joined curve takes the place of its first
+/// one. `None` where that joins nothing, and for any other tool.
+pub fn curves3d_joined(body: &Body, faces: &[usize], tool: &SplitTool<'static>, along: Option<Vec3>) -> Result<Option<SplitTool<'static>>> {
+    use solidcore_ops::curve_sweep::closes;
+    let SplitTool::Curves3d { wires } = tool else { return Ok(None) };
+    let paths = wires.iter().map(path_segs).collect::<Result<Vec<_>>>()?;
+    let ends: Option<Vec<[[f64; 3]; 2]>> = paths.iter().map(|p| Some([a3(p.first()?.start()), a3(p.last()?.end())])).collect();
+    let Some(ends) = ends else { return Ok(None) };
+    let mut kept: Vec<Option<SweptCurve>> = wires.iter().cloned().map(Some).collect();
+    let mut changed = false;
+    for chain in cad_geom::run::loops(&ends, |a, b| closes(a, b) || closes(b, a)) {
+        let mut segs: Vec<PathSeg> = Vec::new();
+        for (i, reversed) in &chain {
+            let Some(path) = paths.get(*i) else { continue };
+            if *reversed {
+                segs.extend(path.iter().rev().map(PathSeg::reversed));
+            } else {
+                segs.extend(path.iter().copied());
+            }
+        }
+        let Some(SplitTool::Curves3d { wires: joined }) = unless_stopped(curves3d_tool(body, faces, vec![segs], along))? else { continue };
+        let Some(joined) = joined.into_iter().next().filter(|w| matches!(curve_kind(w), (FieldKind::Loop, Some(_)))) else { continue };
+        let mut joined = Some(joined);
+        for (i, _) in &chain {
+            if let Some(slot) = kept.get_mut(*i) {
+                *slot = joined.take();
+            }
+        }
+        changed = true;
+    }
+    Ok(changed.then(|| SplitTool::Curves3d { wires: kept.into_iter().flatten().collect() }))
+}
+
 /// What the kernel answered, `None` where it could not; work that stopped is passed on.
 fn unless_stopped<T>(answer: Result<T>) -> Result<Option<T>> {
     match answer {
@@ -1010,6 +1048,24 @@ fn chain_closed(segs: &[Seg2]) -> bool {
 
 pub use solidcraft_kernel_api::picks::{FieldKind, PieceSides};
 
+/// What a 3D curve swept along its direction is, and whether its left is the side named first. A
+/// closed curve's left is inside where it turns counter-clockwise about its sweep; where it turns
+/// no one way (its view along the sweep crosses itself, or encloses nothing) no piece is called
+/// inside. Sampled to a thousandth of its length, whatever its size, so a small loop is still seen
+/// to turn.
+fn curve_kind(w: &SweptCurve) -> (FieldKind, Option<bool>) {
+    use solidcore_ops::curve_sweep::{closes, loop_turn};
+    // A curve that does not convert has no points (its patches refuse it).
+    let segs = path_segs(w).unwrap_or_default();
+    let length: f64 = segs.iter().filter_map(PathSeg::length).sum();
+    let tol = (length * 1e-3).max(1e-9);
+    let pts: Vec<[f64; 3]> = chain_points(&segs, tol).into_iter().map(a3).collect();
+    match (pts.first(), pts.last()) {
+        (Some(a), Some(b)) if closes(*a, *b) => (FieldKind::Loop, loop_turn(&pts, a3(w.along))),
+        _ => (FieldKind::Curve, Some(true)),
+    }
+}
+
 /// The heights a closed 3D curve's sheet spans about it ([`SweptCurve::span`]).
 struct Span {
     points: Vec<[f64; 3]>,
@@ -1056,26 +1112,7 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
                 }
             })
             .collect(),
-        // A closed 3D curve's left is inside where it turns counter-clockwise about its sweep;
-        // where it turns no one way (its view along the sweep crosses itself, or encloses
-        // nothing) no piece is called inside. Sampled to a thousandth of its length, whatever
-        // its size, so a small loop is still seen to turn.
-        SplitTool::Curves3d { wires } => wires
-            .iter()
-            .map(|w| {
-                // A curve that does not convert has no points (its patches refuse it).
-                let segs = path_segs(w).unwrap_or_default();
-                let length: f64 = segs.iter().filter_map(PathSeg::length).sum();
-                let tol = (length * 1e-3).max(1e-9);
-                let pts: Vec<[f64; 3]> = chain_points(&segs, tol).into_iter().map(a3).collect();
-                match (pts.first(), pts.last()) {
-                    (Some(a), Some(b)) if solidcore_ops::curve_sweep::closes(*a, *b) => {
-                        (FieldKind::Loop, solidcore_ops::curve_sweep::loop_turn(&pts, a3(w.along)))
-                    }
-                    _ => (FieldKind::Curve, Some(true)),
-                }
-            })
-            .collect(),
+        SplitTool::Curves3d { wires } => wires.iter().map(curve_kind).collect(),
     };
     if kinds.len() != fields.len() {
         return Err(invalid("a split tool's fields and curves differ"));

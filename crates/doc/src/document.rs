@@ -2585,7 +2585,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         loops: bool,
         /// With `sketch`: the ids of its 3D curves that split, each on its own (an open one
-        /// extended past its ends along its end tangents), instead of its planar curves. Empty
+        /// extended past its ends along its end tangents; see `closed_loops` for those that close
+        /// end to end), instead of its planar curves. Empty
         /// (as in older designs): the planar curves, or every 3D curve of a sketch that has no
         /// planar curves.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2612,6 +2613,12 @@ pub enum FeatureKind {
         /// splits leave it off.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         swept_through: bool,
+        /// With 3D curves: those that meet end to end and close cut as the one closed curve they
+        /// make. Off in designs saved before this, where each cuts on its own, so that what is
+        /// built on their pieces still finds them; new splits turn it on, and an edit keeps what
+        /// the split had.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        closed_loops: bool,
     },
     /// Scale bodies about a point (uniform, or per axis).
     Scale {

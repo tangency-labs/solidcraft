@@ -1175,3 +1175,65 @@ fn a_projected_circle_splits_only_the_side_of_a_cylinder_it_lies_on() {
     redefine(&mut s, Value::Null);
     assert_eq!(patches(&mut s).len(), 1, "a new split stays on its side");
 }
+
+/// A 16 x 12 rectangle projected onto the front of a cylinder (radius 20, height 60) as four 3D
+/// curves that close end to end splits its side as a circle does (#37971): into the patch it
+/// lies round, 20 · 2 asin(8/20) · 12 = 197.53 mm², and the rest, so the cylinder has 4 faces. A
+/// direction given sweeps the rectangle through the back too: 5 faces.
+/// A split saved before that has no `closed_loops`: it keeps its grid, also when it is edited, of
+/// the side's three bands by four strips (more where its seam cuts them) and the two ends.
+#[test]
+fn a_projected_rectangle_splits_one_patch_out_of_a_cylinder() {
+    let split = |direction: Value| {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 60, "body_name": "Cyl"}));
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "L"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-8, 24], "p1": [8, 36]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        let curves = ["l1", "l2", "l3", "l4"].map(|l| json!({"sketch": "L", "curve": l})).to_vec();
+        run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [-20, 0, 30], "body": "Cyl", "direction": "curve"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.split_face", json!({"faces": [[-20, 0, 30]], "body": "Cyl", "sketch": "P", "direction": direction}));
+        s
+    };
+    let patch = 40.0 * 0.4f64.det_asin() * 12.0;
+    let patches = |s: &mut Session| body_faces(s, "Cyl").into_iter().filter(|a| close(*a, patch)).count();
+    let mut s = split(Value::Null);
+    assert_eq!((faces_volume(&mut s, "Cyl").0, patches(&mut s)), (4, 1));
+    assert!(face_at(&s, "Cyl", [-20., 0., 30.]).1.ends_with(":split:in]"));
+    assert!(face_at(&s, "Cyl", [20., 0., 30.]).1.ends_with(":split:out]"));
+    let mut through = split(json!([1, 0, 0]));
+    assert_eq!((faces_volume(&mut through, "Cyl").0, patches(&mut through)), (5, 2));
+
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let saved = doc["features"].as_array_mut().unwrap().iter_mut().rev().find(|f| f["type"] == "split_face").unwrap();
+    assert_eq!(saved.as_object_mut().unwrap().remove("closed_loops"), Some(Value::Bool(true)));
+    let mut old = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    let grid = faces_volume(&mut old, "Cyl").0;
+    assert!(grid >= 14, "a split saved before keeps its grid: {grid}");
+    for (s, faces) in [(&mut old, grid), (&mut s, 4)] {
+        let f = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().id;
+        let params = json!({"faces": [[-20, 0, 30]], "body": "Cyl", "sketch": "P"});
+        run(s, "timeline.redefine", json!({"feature": f, "command": "solid.split_face", "params": params}));
+        assert_eq!(faces_volume(s, "Cyl").0, faces, "an edit keeps how the split cuts");
+    }
+}
+
+/// `split-face-grid-0.72.0.sc` is a design SolidCraft 0.72.0 saved (its cached model left out): the
+/// split above on a cylinder of height `H` = 60, and the piece under the rectangle pulled out by 1.
+/// The pull finds its piece of the grid when `H` changes to 62: the volume is the cylinder's,
+/// π · 20² · 62, and the pulled part's, asin(8/20) · (21² − 20²) · 12.
+#[test]
+fn a_pull_on_a_piece_of_a_grid_saved_by_0_72_0_follows_its_parameter() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-face-grid-0.72.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for height in [60.0, 62.0] {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{height} mm")}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let expected = std::f64::consts::PI * 400.0 * height + 0.4f64.det_asin() * 41.0 * 12.0;
+        let volume = faces_volume(&mut s, "A").1;
+        assert!((volume - expected).abs() < 1e-6 * expected, "{volume} against {expected}");
+    }
+}

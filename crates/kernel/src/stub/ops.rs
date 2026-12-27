@@ -1397,6 +1397,16 @@ pub fn curves3d_on_faces(_body: &Body, _faces: &[usize], _tool: &SplitTool<'stat
     refused("curves3d on faces")
 }
 
+/// `tool` with its 3D curves that meet end to end and close joined into the one closed curve they
+/// make, swept along `along` or the mean normal of the faces `faces` of `body` round it; `None`
+/// where that joins nothing.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn curves3d_joined(_body: &Body, _faces: &[usize], _tool: &SplitTool<'static>, _along: Option<Vec3>) -> Result<Option<SplitTool<'static>>> {
+    refused("curves3d joined")
+}
+
 /// `tool`, a prism run on past the surface of `face` of `target`, cut at that surface carried on
 /// past the face's edges (a plane without end, a cylinder, cone, sphere or torus along its
 /// surface), keeping the pieces that start at `start`: no on-face test, as the whole profile ends
