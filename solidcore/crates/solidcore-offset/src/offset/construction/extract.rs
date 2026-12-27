@@ -1391,6 +1391,22 @@ fn construct_offset_solid_with_optional_notifications(
         notifications,
     )?;
 
+    if matches!(spec, OffsetSpec::Shell { thickness, .. } if *thickness < 0.0) {
+        let src_material = bp1::regions(source_brep, None)?
+            .into_iter()
+            .filter(|&r| source_brep.region(r).is_ok_and(|reg| reg.is_void == 0))
+            .count();
+        let out_material = bp1::regions(&out, None)?
+            .into_iter()
+            .filter(|&r| out.region(r).is_ok_and(|reg| reg.is_void == 0))
+            .count();
+        if src_material == 1 && out_material > 1 {
+            return Err(failed(OffsetFailure::Defect {
+                why: "inward shell split a connected solid into disconnected material bodies",
+            }));
+        }
+    }
+
     if preserve_tol_floor {
         for e in bp1::edges(&out, None)? {
             let edge_rec = out.edge_mut(e)?;
