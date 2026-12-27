@@ -1106,7 +1106,7 @@ fn group_tree(doc: &solidcraft_doc::Document, roots: &[ObjectId]) -> (std::colle
     (visited, features)
 }
 
-fn sort_group_features(doc: &mut solidcraft_doc::Document) {
+pub(super) fn sort_group_features(doc: &mut solidcraft_doc::Document) {
     sort_folder_features(&doc.features, &mut doc.timeline_groups);
 }
 
@@ -3058,9 +3058,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A patch's or a boundary surface's edges picked anew: their names now (#33103). An edit of
     // anything else leaves the names alone, the picks being where the edges were, not where they are.
-    // Picks sent again at the same coordinates are named anew too, as a blend's are. A pick the
-    // edit leaves as it was keeps the name it has: its point may be where the edge was, where no
-    // edge is now.
+    // A pick the edit leaves as it was keeps the name it has: its point may be where the edge was,
+    // where no edge, or another one, is now. So does a saved point sent again, while its pick's edge
+    // is there.
     // Which lists of picks the caller sent, by the field each list is given in.
     let sent_lists: Vec<bool> = match &nf.kind {
         FeatureKind::Patch { .. } => {
@@ -3078,15 +3078,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(now), Some(was)) = (surface_edge_picks(&nf.kind), surface_edge_picks(&f.kind))
         && (now != was || resent)
     {
-        // Each pick with whether its list was sent.
-        let flat = |picks: &SurfaceEdgePicks| -> Vec<(bool, (Option<String>, cad_values::Vec3))> {
+        // Each pick with the list it is in.
+        let flat = |picks: &SurfaceEdgePicks| -> Vec<(usize, (Option<String>, cad_values::Vec3))> {
             let lists = picks.1.iter().enumerate();
-            lists
-                .flat_map(|(list, (body, points))| {
-                    let sent = sent_lists.get(list).copied().unwrap_or(false);
-                    points.iter().map(move |p| (sent, (body.clone(), *p)))
-                })
-                .collect()
+            lists.flat_map(|(list, (body, points))| points.iter().map(move |p| (list, (body.clone(), *p)))).collect()
         };
         let (now_flat, was_flat) = (flat(&now), flat(&was));
         // The name a pick has from before the edit, when the edit left the pick as it was.
@@ -3098,21 +3093,34 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 .filter(|n| !n.is_empty())
         };
         // Before the marker nothing can be named anew: only the names kept stay.
-        let fresh = if unbuilt_before {
-            Vec::new()
+        let before = if unbuilt_before {
+            None
         } else {
             s.flush_deferred_edits();
-            solidcraft_doc::surface_edge_names(&s.doc, &s.model.state_before(id), nf.component, &nf.kind)
+            Some(s.model.state_before(id))
+        };
+        let fresh = before.as_ref().map(|st| solidcraft_doc::surface_edge_names(&s.doc, st, nf.component, &nf.kind)).unwrap_or_default();
+        // Whether a pick sent is a saved one whose edge is still there. A Patch's loop and its edges
+        // with a continuity of their own are apart, and its picks may lie on several bodies.
+        let patch = matches!(nf.kind, FeatureKind::Patch { .. });
+        let on_its_edge = |list: usize, (body, point): &(Option<String>, cad_values::Vec3), name: &String| {
+            (!patch || was.1.get(list).is_some_and(|(_, had)| had.contains(point)))
+                && before.as_ref().is_some_and(|st| {
+                    let mut on = st.bodies.iter().filter(|m| patch || body.as_ref().is_none_or(|named| *named == m.name));
+                    on.any(|m| solidcraft_doc::naming::locate_edge(m, name, *point).is_ok())
+                })
         };
         let names: Vec<String> = now_flat
             .iter()
             .enumerate()
-            .map(|(k, (sent, pick))| {
+            .map(|(k, (list, pick))| {
                 let new = fresh.get(k).filter(|n| !n.is_empty());
                 let old = kept(pick);
-                // A pick of a list the caller sent is named where it is now, if an edge is there;
-                // a pick of a list left alone keeps its name, wherever its point is now.
-                let (first, second) = if *sent { (new, old) } else { (old, new) };
+                // A new point of a list the caller sent is named where it is now, if an edge is
+                // there. A saved point, sent or left alone, keeps its pick's edge.
+                let sent = sent_lists.get(*list).copied().unwrap_or(false);
+                let anew = sent && !old.is_some_and(|name| on_its_edge(*list, pick, name));
+                let (first, second) = if anew { (new, old) } else { (old, new) };
                 first.or(second).cloned().unwrap_or_default()
             })
             .collect();
@@ -5017,7 +5025,7 @@ fn check_reorder(
 /// has not run yet builds the seed from its own inputs, so a pattern moved above its seed still
 /// built, copying a boss that came after it (#9622). Only an order the move makes counts: a design
 /// saved with a feature ahead of one it uses can still be reordered in other ways.
-fn ahead_of_what_they_use(before: &solidcraft_doc::Document, after: &solidcraft_doc::Document) -> Vec<(String, Vec<String>)> {
+pub(super) fn ahead_of_what_they_use(before: &solidcraft_doc::Document, after: &solidcraft_doc::Document) -> Vec<(String, Vec<String>)> {
     let places = |doc: &solidcraft_doc::Document| -> std::collections::HashMap<u64, usize> {
         doc.features.iter().enumerate().map(|(k, f)| (f.id, k)).collect()
     };
@@ -7112,6 +7120,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.sheet_walls = new.sheet_walls;
         slot.plain_face_names = new.plain_face_names;
         slot.piece_face_names = new.piece_face_names;
+        slot.sheet_by_order = new.sheet_by_order;
         slot.param_names = param_names;
         if params.get("participants").is_some() || params.get("target_features").is_some() || targets_are_participants || all_touched {
             slot.participants = new.participants;

@@ -192,6 +192,36 @@ fn a_taper_over_two_faces_on_one_plane() {
     assert_eq!((faces_from(&halved, &both), faces_from(&halved, &behind), long_walls(&halved)), (1, 1, 2));
 }
 
+/// A wall that varies and leaves a face of its sheet out is refused with the place that is missing, as
+/// one of one thickness is (#41938). Over the two squares above t = 1 + x/20: a wall on the first
+/// alone holds ∫₀²⁰ 20·t dx = 400 + 200 = 600 of the 1600, a valid solid that says nothing. The whole
+/// wall, whose sides along y = 0 and y = 20 are one face over two edges each, passes as it is. Along
+/// the normal, against it and half each way; and with 0.001 mm at the thin end, where t = 0.001 + x/20
+/// holds ∫₀⁴⁰ 20·t dx = 0.8 + 800, and 0.4 + 200 on the first.
+#[test]
+fn a_taper_that_leaves_a_face_out_is_refused_and_a_whole_one_is_not() {
+    let a = square_sheet([0.0, 0.0], [20.0, 20.0], vec![]);
+    let b = square_sheet([20.0, 0.0], [40.0, 20.0], vec![]);
+    let sheet = crate::stitch(&[&a, &b], 1e-6).unwrap();
+    let [start, end] = [v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0)];
+    for (thin, on_first, on_both) in [(1.0, 600.0, 1600.0), (0.001, 200.4, 800.8)] {
+        for (side, symmetric) in [(1.0, false), (-1.0, false), (1.0, true)] {
+            let case = format!("{thin} at the thin end, side {side}, symmetric {symmetric}");
+            let [from, to] = [thin * side, (thin + 2.0) * side];
+            let ramp = super::ThicknessRamp::new(start, from, end, to).unwrap();
+            let checked = |wall: Body| crate::surfaces::with_every_face(&sheet, &|at| ramp.at(at), symmetric, wall);
+            let whole = thicken_tapered(&sheet, start, from, end, to, symmetric).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let volume = measure(&checked(whole).unwrap_or_else(|e| panic!("{case}: {e}"))).unwrap().volume;
+            assert!(rel(volume, on_both) < 1e-9, "{case}: {volume}");
+            let short = thicken_tapered(&a, start, from, end, to, symmetric).unwrap();
+            let volume = measure(&short).unwrap().volume;
+            assert!(rel(volume, on_first) < 1e-9 && short.validity().is_empty(), "{case}: {volume}");
+            let e = checked(short).err().unwrap_or_else(|| panic!("{case}: passed without the second square"));
+            assert!(matches!(&e, KernelError::Failed(m) if m.contains("missing the part of the sheet at (")), "{case}: {e}");
+        }
+    }
+}
+
 /// Two squares on XY that touch only at the corner (10, 10), sewn there: two sheets on one vertex
 /// (#40594), each thickened on its own. The first (x, y 0…10) is two faces, x 0…5 and 5…10; the
 /// second is x, y 10…20. 1 at x = 0 to 3 at x = 20 is t = 1 + x/10: ∫₀¹⁰ 10·t dx = 100 + 50 = 150

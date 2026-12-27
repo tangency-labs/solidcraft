@@ -187,6 +187,7 @@ mod sheet_surface_sides;
 mod sheet_surface_split;
 mod sheet_surface_tab;
 mod sheet_surface_through;
+mod shell_outward;
 mod size_places;
 pub mod sketch_equation;
 pub mod sketch_pmi;

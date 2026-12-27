@@ -7672,6 +7672,11 @@ pub struct Feature {
     /// made now that picks a piece keeping the face's own name, without the other pieces.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub piece_face_names: bool,
+    /// A sheet feature that names no body, saved when it took its sheet by the sheets' order
+    /// (`format/pending/sheet-found-by-its-pick.rs`): it still does, until the design opens, names
+    /// the body and drops this mark (see `Document::with_sheet_bodies`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sheet_by_order: bool,
     /// The names this feature still has from before format 52 of the caps of two-sided extrudes, which
     /// those builds named otherwise ([`crate::old_cap_names`]). Given their name of today when the
     /// design opens; one that could not be stays here and is read the old way.
@@ -11244,6 +11249,7 @@ impl Document {
             face_names: Vec::new(),
             plain_face_names: false,
             piece_face_names: false,
+            sheet_by_order: false,
             old_cap_names: Vec::new(),
             require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),
             participants: Vec::new(),

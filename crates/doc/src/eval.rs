@@ -1682,7 +1682,8 @@ impl Drop for EvalValidationGuard {
     }
 }
 
-/// Record only an unchanged final thread output after its native check succeeded.
+/// Record a body after its native check succeeded: a final thread output, unchanged, or a body
+/// the feature keeps of a trial it checked itself.
 fn remember_checked_thread_output(name: &str, body: &Body) {
     if EVAL_VALIDATION.get() != kernel::Validation::EachFeature {
         // `each_feature` would take this check for the body's own: a build recorded under off is
@@ -5513,6 +5514,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // component where it is modelled rather than where it is shown, rebuild once.
         "stitch-shown-frame".hash(&mut h);
     }
+    let stitches = |g: &Feature| matches!(g.kind, FeatureKind::Stitch { form_seam: None, .. });
+    if stitches(f)
+        || matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }
+            if features.iter().filter_map(|id| doc.feature(id.0)).any(stitches))
+    {
+        // Saved stitches of solids that overlap, made one body running through itself before they
+        // were refused, are checked once, and so are the patterns and mirrors that repeat a stitch.
+        "stitch-overlapping-solids-38986".hash(&mut h);
+    }
     if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &f.kind
         && features
             .iter()
@@ -6770,6 +6780,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         face_names,
         plain_face_names,
         piece_face_names,
+        sheet_by_order: _,
         old_cap_names,
         participants,
         participant_features,
@@ -6865,14 +6876,17 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // Requests record the user's naming intent; only the evaluated pins affect evaluation.
     // Strip provenance for every kind, including imports and sketches, without changing
     // document serialization or the full Feature equality used by history and script replay.
+    // How an older feature finds its sheet is left out too: the result a design was saved with
+    // holds, and the mark goes only where it changes nothing (`Document::with_sheet_bodies`).
     let definition;
-    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() {
+    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() && !f.sheet_by_order {
         f
     } else {
         definition = {
             let mut feature = f.clone();
             feature.requested_body_names.clear();
             feature.requested_kept_names.clear();
+            feature.sheet_by_order = false;
             feature
         };
         &definition
@@ -24917,6 +24931,8 @@ struct PreparedForm {
     tool: Traced,
     note: Option<String>,
     replacement: Option<(Traced, String, usize, f64)>,
+    /// The body check refuses the Form's own body.
+    refused: bool,
 }
 
 fn evaluate_form_surface(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState) -> Result<()> {
@@ -24952,7 +24968,9 @@ fn evaluate_form_surface(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fea
     Ok(())
 }
 
-fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<PreparedForm> {
+/// The Form's body and what it takes to combine it. `refits`: a body the check refuses is fitted
+/// once more ([`crate::forms::convert`]).
+fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, refits: bool) -> Result<PreparedForm> {
     let FeatureKind::Form { definition, tolerance, operation, .. } = &f.kind else {
         return Err(DocError::Invalid("expected an editable Form feature".into()));
     };
@@ -24974,7 +24992,12 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
         resolved = std::borrow::Cow::Owned(matching.recompute(&resolved, &source, tolerance)?.0);
     }
     crate::forms::check_result(&resolved)?;
-    let (body, report) = crate::forms::convert(&resolved, tolerance)?;
+    let (body, report, refused) = if refits {
+        let (body, report) = crate::forms::convert(&resolved, tolerance)?;
+        (body, report, false)
+    } else {
+        crate::forms::convert_with(&resolved, tolerance, crate::forms::StarFit::Independent)?
+    };
     let hierarchy = resolved.hierarchy.as_ref();
     let roles = Some(
         report
@@ -24994,7 +25017,7 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
     );
     let tool = Traced::made(body, roles);
     if *operation == Operation::NewBody || !tool.body.is_surface() {
-        return Ok(PreparedForm { tool, note: None, replacement: None });
+        return Ok(PreparedForm { tool, note: None, replacement: None, refused });
     }
     match crate::forms::cap(&resolved, &source, &tool.body, tolerance) {
         Ok(Some((solid, cap))) => {
@@ -25007,13 +25030,101 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
                 }),
                 _ => None,
             });
-            Ok(PreparedForm { tool: Traced::step(solid, &[&tool, &cap]), note: None, replacement })
+            Ok(PreparedForm { tool: Traced::step(solid, &[&tool, &cap]), note: None, replacement, refused })
         }
-        Ok(None) => {
-            Ok(PreparedForm { tool, note: Some("Open Form kept separately; match a face or thicken it before combining".into()), replacement: None })
+        Ok(None) => Ok(PreparedForm {
+            tool,
+            note: Some("Open Form kept separately; match a face or thicken it before combining".into()),
+            replacement: None,
+            refused,
+        }),
+        Err(error @ DocError::Kernel(kernel::KernelError::Internal(_))) => Err(error),
+        Err(error) => Ok(PreparedForm { tool, note: Some(format!("Form kept separately: {error}")), replacement: None, refused }),
+    }
+}
+
+/// Puts the Form's body into the model: a body of its own, or combined with its targets.
+fn place_form(doc: &Document, f: &Feature, st: &mut ModelState, form: PreparedForm, warning: &mut Option<String>) -> Result<()> {
+    let FeatureKind::Form { operation, targets, .. } = &f.kind else {
+        return Err(DocError::Invalid("expected an editable Form feature".into()));
+    };
+    let PreparedForm { tool, note, replacement, .. } = form;
+    let tools = vec![tool];
+    let targets: Vec<_> = targets.iter().map(|t| t.0.clone()).collect();
+    if *operation == Operation::NewBody {
+        return apply_traced(doc, st, f, tools, *operation, &targets);
+    }
+    if tools.iter().any(|t| t.body.is_surface()) {
+        *warning = note;
+        return apply_traced(doc, st, f, tools, Operation::NewBody, &[]);
+    }
+    if matches!(operation, Operation::Join | Operation::Cut)
+        && let Some((skin, source, index, tolerance)) = replacement
+    {
+        refuse_ambiguous_targets(doc, st, f, &targets)?;
+        let participants = if targets.is_empty() { &f.participants } else { &targets };
+        let all = participants.as_slice() == ["*"];
+        let eligible: Vec<_> = st
+            .bodies
+            .iter()
+            .filter(|b| all || if participants.is_empty() { b.component == f.component || b.feature == f.id } else { participants.contains(&b.name) })
+            .take(2)
+            .map(|b| b.name.as_str())
+            .collect();
+        if eligible == [source.as_str()]
+            && let Some(base) = st.body(&source)
+        {
+            let skin = tool_in(&skin, tool_frame(&source))?;
+            let replacement = match kernel::replace_matched_face(&base.body, index, &skin.body, *operation == Operation::Cut, tolerance) {
+                Err(error @ kernel::KernelError::Internal(_)) => return Err(error.into()),
+                Err(_) => None,
+                Ok(replacement) => replacement,
+            };
+            if let Some(body) = replacement {
+                let result = Traced::step(body, &[&base.traced(), &skin]);
+                let mut changed = base.remade(result);
+                changed.transferred = base.transferred;
+                changed.source_name = base.source_name.clone();
+                if let Some(slot) = st.bodies.iter_mut().find(|b| b.name == source) {
+                    *slot = changed;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let mut candidate = st.clone();
+    let result = apply_traced(doc, &mut candidate, f, tools.clone(), *operation, &targets).and_then(|()| {
+        let st_by_name = st.bodies_by_name();
+        let made: Vec<_> =
+            candidate.bodies.iter().filter(|b| st_by_name.get(b.name.as_str()).is_none_or(|old| !old.body.same_shape(&b.body))).collect();
+        let candidate_by_name = candidate.bodies_by_name();
+        let removed = st.bodies.iter().any(|b| !candidate_by_name.contains_key(b.name.as_str()));
+        if made.is_empty() {
+            return if removed && *operation == Operation::Cut {
+                Ok(())
+            } else if removed {
+                Err(DocError::Invalid("combining the Form did not produce one solid".into()))
+            } else {
+                Err(DocError::Invalid("the Form does not change its target".into()))
+            };
+        }
+        for body in made {
+            if body.is_surface() || body.body.lumps()?.len() != 1 {
+                return Err(DocError::Invalid("combining the Form must produce a single solid per changed body".into()));
+            }
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => {
+            *st = candidate;
+            Ok(())
         }
         Err(error @ DocError::Kernel(kernel::KernelError::Internal(_))) => Err(error),
-        Err(error) => Ok(PreparedForm { tool, note: Some(format!("Form kept separately: {error}")), replacement: None }),
+        Err(error) => {
+            *warning = Some(format!("Form kept separately: {error}"));
+            apply_traced(doc, st, f, tools, Operation::NewBody, &[])
+        }
     }
 }
 
@@ -25187,7 +25298,7 @@ fn feature_tools_with_constructor(
     to_body.clear();
     let unnamed = |bodies: Vec<Body>| -> Vec<Traced> { bodies.into_iter().map(Traced::unnamed).collect() };
     match &f.kind {
-        FeatureKind::Form { .. } => Ok(vec![form_tool(doc, vals, f, st)?.tool]),
+        FeatureKind::Form { operation, .. } => Ok(vec![form_tool(doc, vals, f, st, *operation == Operation::NewBody)?.tool]),
         FeatureKind::Extrude { sketch, profiles, extent, operation, targets, target_features, thin } => {
             let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             // Which regions are a closed curve's thin wall (see `thin_regions_closed`); none
@@ -36237,9 +36348,13 @@ fn replay_planned(
                     .map(|b| Ok(moved_copy(b, transform_pattern_copy(&f.kind, &b.body, m)?, placement.instance)))
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> = std::iter::once(&mb.body).chain(copies.iter().map(|c| &c.body)).collect();
+                let names: Vec<crate::BodyName> = std::iter::once(crate::BodyName(name.clone())).chain(others.iter().cloned()).collect();
+                let surfaces: Vec<bool> = std::iter::once(&mb).chain(&sewn_in).map(ModelBody::is_surface).collect();
                 // A copy kept a surface is sewn by solidcore, as the Stitch's own result is (another
                 // kernel's stitch has no closed surface to keep: it makes the solid).
-                let made = if *stays_surface { kernel::stitch_as_surface(&refs, tol, false)? } else { kernel::stitch(&refs, tol)? };
+                let made = surface::stitched(&names, &refs, stays_surface.then_some(&surfaces), tol, |bodies| {
+                    if *stays_surface { kernel::stitch_as_surface(bodies, tol, false) } else { kernel::stitch(bodies, tol) }
+                })?;
                 let onto = mb.traced();
                 let operands: Vec<&Traced> = std::iter::once(&onto).chain(&copies).collect();
                 let mut sewn_copy = Traced::step(made, &operands);
@@ -37035,6 +37150,7 @@ mod model_cache;
 mod more;
 pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
+pub(crate) use more::edge_sheet;
 pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
 #[path = "eval_ancestry.rs"]
 mod ancestry;
@@ -40133,90 +40249,37 @@ fn eval_feature_kind(
     refuse_ambiguous_targets(doc, st, f, &f.participants)?;
     match &f.kind {
         FeatureKind::NewerFileFeature { raw } => Err(DocError::Invalid(raw.why())),
-        FeatureKind::Form { definition, operation, targets, .. } => {
+        FeatureKind::Form { definition, operation, .. } => {
             if definition.profile.is_some() {
                 return evaluate_form_surface(doc, vals, f, st);
             }
-            let PreparedForm { tool, note, replacement } = form_tool(doc, vals, f, st)?;
-            let tools = vec![tool];
-            let targets: Vec<_> = targets.iter().map(|t| t.0.clone()).collect();
             if *operation == Operation::NewBody {
-                return apply_traced(doc, st, f, tools, *operation, &targets);
+                return place_form(doc, f, st, form_tool(doc, vals, f, st, true)?, warning);
             }
-            if tools.iter().any(|t| t.body.is_surface()) {
-                *warning = note;
-                return apply_traced(doc, st, f, tools, Operation::NewBody, &[]);
-            }
-            if matches!(operation, Operation::Join | Operation::Cut)
-                && let Some((skin, source, index, tolerance)) = replacement
-            {
-                refuse_ambiguous_targets(doc, st, f, &targets)?;
-                let participants = if targets.is_empty() { &f.participants } else { &targets };
-                let all = participants.as_slice() == ["*"];
-                let eligible: Vec<_> = st
-                    .bodies
-                    .iter()
-                    .filter(|b| {
-                        all || if participants.is_empty() { b.component == f.component || b.feature == f.id } else { participants.contains(&b.name) }
-                    })
-                    .take(2)
-                    .map(|b| b.name.as_str())
-                    .collect();
-                if eligible == [source.as_str()]
-                    && let Some(base) = st.body(&source)
-                {
-                    let skin = tool_in(&skin, tool_frame(&source))?;
-                    let replacement = match kernel::replace_matched_face(&base.body, index, &skin.body, *operation == Operation::Cut, tolerance) {
-                        Err(error @ kernel::KernelError::Internal(_)) => return Err(error.into()),
-                        Err(_) => None,
-                        Ok(replacement) => replacement,
-                    };
-                    if let Some(body) = replacement {
-                        let result = Traced::step(body, &[&base.traced(), &skin]);
-                        let mut changed = base.remade(result);
-                        changed.transferred = base.transferred;
-                        changed.source_name = base.source_name.clone();
-                        if let Some(slot) = st.bodies.iter_mut().find(|b| b.name == source) {
-                            *slot = changed;
+            // The body check can refuse a Form's own body and still take the one it is combined to:
+            // a design that has such a body keeps it, and only one that fails gets the second fit.
+            let form = match form_tool(doc, vals, f, st, false) {
+                Err(error) if crate::forms::check_refused(&error) => form_tool(doc, vals, f, st, true)?,
+                Ok(first) if first.refused => {
+                    let (mut trial, mut noted) = (st.clone(), warning.clone());
+                    match place_form(doc, f, &mut trial, first, &mut noted).and_then(|()| Ok(check_kept(st, &trial)?)) {
+                        Ok(()) => {
+                            // Checked just now: the feature's own check takes these as they are.
+                            let prior = ShapeIndex::new(&st.bodies);
+                            trial.bodies.iter().filter(|b| !prior.contains(&b.body)).for_each(|b| remember_checked_thread_output(&b.name, &b.body));
+                            (*st, *warning) = (trial, noted);
                             return Ok(());
                         }
+                        Err(error) if crate::forms::stopped() => return Err(error),
+                        Err(_) => {}
                     }
+                    // The trial's notes: the Form combined again gives its own.
+                    JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+                    form_tool(doc, vals, f, st, true)?
                 }
-            }
-            let mut candidate = st.clone();
-            let result = apply_traced(doc, &mut candidate, f, tools.clone(), *operation, &targets).and_then(|()| {
-                let st_by_name = st.bodies_by_name();
-                let made: Vec<_> =
-                    candidate.bodies.iter().filter(|b| st_by_name.get(b.name.as_str()).is_none_or(|old| !old.body.same_shape(&b.body))).collect();
-                let candidate_by_name = candidate.bodies_by_name();
-                let removed = st.bodies.iter().any(|b| !candidate_by_name.contains_key(b.name.as_str()));
-                if made.is_empty() {
-                    return if removed && *operation == Operation::Cut {
-                        Ok(())
-                    } else if removed {
-                        Err(DocError::Invalid("combining the Form did not produce one solid".into()))
-                    } else {
-                        Err(DocError::Invalid("the Form does not change its target".into()))
-                    };
-                }
-                for body in made {
-                    if body.is_surface() || body.body.lumps()?.len() != 1 {
-                        return Err(DocError::Invalid("combining the Form must produce a single solid per changed body".into()));
-                    }
-                }
-                Ok(())
-            });
-            match result {
-                Ok(()) => {
-                    *st = candidate;
-                    Ok(())
-                }
-                Err(error @ DocError::Kernel(kernel::KernelError::Internal(_))) => Err(error),
-                Err(error) => {
-                    *warning = Some(format!("Form kept separately: {error}"));
-                    apply_traced(doc, st, f, tools, Operation::NewBody, &[])
-                }
-            }
+                first => first?,
+            };
+            place_form(doc, f, st, form, warning)
         }
         FeatureKind::CapturePosition { moves, joints } => {
             doc.compute_capture_position_step(vals, moves)?;
@@ -40440,12 +40503,12 @@ fn eval_feature_kind(
             let made = match tab_slot::apply(vals, &f.kind, f.plate_face_history, &frames, st, warning) {
                 Ok(placed) if !frames.is_empty() && placed.pairs().1 > 0 => match unplaced() {
                     Ok(own) if own.pairs().0 > placed.pairs().0 => own,
-                    Err(e) if tab_slot_stopped(&e) => return Err(e),
+                    Err(e) if rebuild_stopped(&e) => return Err(e),
                     _ => placed,
                 },
                 Ok(placed) => placed,
-                Err(placed) if !frames.is_empty() && !tab_slot_stopped(&placed) => {
-                    unplaced().map_err(|e| if tab_slot_stopped(&e) { e } else { placed })?
+                Err(placed) if !frames.is_empty() && !rebuild_stopped(&placed) => {
+                    unplaced().map_err(|e| if rebuild_stopped(&e) { e } else { placed })?
                 }
                 Err(e) => return Err(e),
             };
@@ -40688,24 +40751,69 @@ fn eval_feature_kind(
                         let open_faces: std::collections::HashSet<Option<usize>> =
                             open.iter().map(|q| crate::appearance::face_index_at(&mb, *q)).collect();
                         let opened = |p: &Vec3| open_faces.contains(&crate::appearance::face_index_at(&mb, *p));
+                        // Solids that touch have faces on each other, where a point names either (#41893).
+                        let open_named: Vec<usize> = open_faces.iter().flatten().copied().collect();
+                        let apart = crate::shell_outward::walls(&mb.body, &open_named)?;
                         let walls: Vec<Vec3> = samples.iter().filter(|p| !opened(p)).copied().collect();
-                        let outer = Traced::step(kernel::offset_faces(&mb.body, &walls, out)?, &[&input]);
                         // The cavity's faces are the shell's inner walls, named after the faces they offset.
                         let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
-                        let cavity = if inn > 0.0 {
-                            let moved = kernel::offset_faces(&mb.body, &walls, -inn).map_err(|e| both_shell_refusal(&mb, &open, inn, e))?;
-                            Traced::step(moved, &[&inner])
-                        } else {
-                            inner
+                        // The walls moved by number, or by points on them where `numbered` is none.
+                        let hollowed = |numbered: Option<&crate::shell_outward::Walls>| -> Result<_> {
+                            let grown = match numbered {
+                                Some(w) => w.moved(&mb.body, &w.free, out)?,
+                                None => kernel::offset_faces(&mb.body, &walls, out)?,
+                            };
+                            let outer = Traced::step(grown, &[&input]);
+                            let cavity = if inn > 0.0 {
+                                let moved = match numbered {
+                                    Some(w) => w.moved(&mb.body, &w.all, -inn),
+                                    None => kernel::offset_faces(&mb.body, &walls, -inn),
+                                };
+                                let moved = moved.map_err(|e| both_shell_refusal(&mb, &open, inn, e))?;
+                                Traced::step(moved, &[&inner])
+                            } else {
+                                inner.clone()
+                            };
+                            // The most the walls can hold, for solids that touch: the boolean can leave one of them full.
+                            let most = match &apart {
+                                Some(_) => Some(crate::shell_outward::between(&outer.body, &cavity.body)?),
+                                None => None,
+                            };
+                            // The open faces pushed out of the way (none: the cavity stays sealed inside).
+                            let pushed = match numbered {
+                                Some(w) => w.pushed(&open.iter().map(|q| (crate::appearance::face_index_at(&mb, *q), *q)).collect::<Vec<_>>()),
+                                None => open.clone(),
+                            };
+                            let cavity = if pushed.is_empty() {
+                                cavity
+                            } else {
+                                Traced::step(kernel::offset_faces(&cavity.body, &pushed, 2.0 * t + 1.0)?, &[&cavity])
+                            };
+                            let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
+                                .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
+                            if let (Some(walls), Some(most)) = (&apart, most)
+                                && (kernel::measure(&cut)?.volume > most || !walls.stand_in(&mb.body, &cut, out, inn)?)
+                            {
+                                return Err(crate::shell_outward::not_solid());
+                            }
+                            Ok((cut, outer, cavity))
                         };
-                        // The open faces pushed out of the way (none: the cavity stays sealed inside).
-                        let cavity = if open.is_empty() {
-                            cavity
-                        } else {
-                            Traced::step(kernel::offset_faces(&cavity.body, &open, 2.0 * t + 1.0)?, &[&cavity])
+                        // Where the kernel can't move them by number, it may by points: kept if every
+                        // wall is there and none is grown into another.
+                        let (cut, outer, cavity) = match &apart {
+                            Some(w) => hollowed(Some(w)).or_else(|e| {
+                                if rebuild_stopped(&e) {
+                                    return Err(e);
+                                }
+                                let again = hollowed(None).and_then(|made| Ok((crate::shell_outward::none_overlap(&made.0)?, made)));
+                                match again {
+                                    Ok((true, made)) => Ok(made),
+                                    Err(stop) if rebuild_stopped(&stop) => Err(stop),
+                                    _ => Err(e),
+                                }
+                            })?,
+                            None => hollowed(None)?,
                         };
-                        let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
-                            .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
                         (cut, vec![outer, cavity], Vec::new())
                     }
                     o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
@@ -40726,6 +40834,9 @@ fn eval_feature_kind(
             }
             let had = mb.body.material_region_count().max(1);
             let remade = mb.remade(nb);
+            if had > 1 && matches!(direction.as_str(), "outside" | "both") && !remade.is_closed() {
+                return Err(crate::shell_outward::not_solid());
+            }
             let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
             let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
             st.bodies.splice(i..i + 1, bodies);
@@ -43797,9 +43908,9 @@ pub fn combine_tool_placement(
     place_tool(&crate::IDENTITY, &crate::IDENTITY, size, &rules)
 }
 
-/// Whether Tab and Slot's error `e` is work that was stopped (a cancel, out of fuel), no answer
-/// about the plates: not tried again in the parts' own frames.
-fn tab_slot_stopped(e: &DocError) -> bool {
+/// Whether a feature's error `e` is work that was stopped (a cancel, out of fuel), no answer about
+/// the bodies: not tried again another way (Tab and Slot in the parts' own frames, Shell by points).
+fn rebuild_stopped(e: &DocError) -> bool {
     matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
         || kernel::stop_token().is_some_and(|token| token.is_cancelled())
         || kernel::watch::cancelled()

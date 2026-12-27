@@ -1868,6 +1868,14 @@ pub fn offset_faces(_b: &Body, _at: &[Vec3], _distance: f64) -> Result<Body> {
     refused("offset faces")
 }
 
+/// The faces of `b` at indices `faces` moved `distance` along their normals.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_faces_numbered(_b: &Body, _faces: &[usize], _distance: f64) -> Result<Option<Body>> {
+    refused("offset faces")
+}
+
 /// The body hollowed to `thickness`, open at the faces nearest `open`.
 ///
 /// # Errors
