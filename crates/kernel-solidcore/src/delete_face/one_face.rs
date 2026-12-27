@@ -1,9 +1,10 @@
 //! One face taken off a body whose neighbours close the gap by edges a heal knows, and the heal of
-//! a flat chamfer strip with no other strip beside it.
+//! a flat chamfer strip.
 //!
 //! Such a strip lies between the face it was cut from (the top, say) and the walls under it: one
 //! flat wall, and the rounds that wall runs into where the strips round them are gone. The walls
-//! run on up to the top, and so do the edges between them.
+//! run on up to the top, and so do the edges between them. A strip beside it that stays ends on the
+//! wall that has run on, in a new edge from the corner under the two strips up to the top.
 
 use super::chamfer_run::{Side, clear_of_the_rest, meeting, runs_on};
 use super::*;
@@ -136,24 +137,38 @@ pub(super) fn heal_strip(body: &Body, rec: &Brep, d: usize) -> Result<Option<Bod
         let n = outline.len();
         // The walls in order round the strip, from the end of its edge on the top.
         let walls: Vec<(&AUse, Side)> = (1..n).filter_map(|i| Some((outline.get((at + i) % n)?, beside.get((at + i) % n)?.1))).collect();
-        let Some(moved) = corners(&asm, &walls, side, d, rec, tol) else { continue };
+        let Some(Corners { moved, ended, ends }) = corners(&asm, &walls, side, d, rec, tol) else { continue };
+        let on_top = |asm: &Assembly, v: u32| ends.get(&v).map_or_else(|| position(asm, &moved, v), |end| Ok(*end));
         let along = |edges: &mut Edges, (u, wall): &(&AUse, Side)| -> Result<Option<AUse>> {
             let (a, b) = edges.asm.ends(u).ok_or_else(|| fail("edge"))?;
-            let (from, to) = (position(edges.asm, &moved, a)?, position(edges.asm, &moved, b)?);
+            let (from, to) = (on_top(edges.asm, a)?, on_top(edges.asm, b)?);
             let mid = edges.asm.edges.get(u.edge as usize).and_then(|e| {
                 let curve = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
                 curve.point(0.5 * (e.interval[0] + e.interval[1]))
             });
             meeting(edges.shared, edges.asm, (side, *wall), from, to, mid, tol)
         };
-        let healed = without(body, rec, asm, d, &moved, |edges, face, edge, _| {
+        let healed = without(body, rec, asm, d, &moved, |edges, face, edge, [(va, from), (vb, to)]| {
             if face == top {
                 // The strip ran its outline one way and the top runs the shared edge the other, so
-                // the top takes the walls' new edges as the strip ran them.
-                return walls.iter().map(|w| along(edges, w)).collect();
+                // the top takes the walls' new edges as the strip ran them. A strip that stays has
+                // its edge on the top already.
+                return walls.iter().filter(|(u, _)| !ended.contains(&u.edge)).map(|w| along(edges, w)).collect();
+            }
+            if ended.contains(&edge) {
+                return edges.shared.line(edges.asm, from, to).map(|u| Some(vec![u]));
             }
             let Some(wall) = walls.iter().find(|(u, _)| u.edge == edge) else { return Ok(None) };
-            Ok(along(edges, wall)?.map(|u| vec![AUse { forward: !u.forward, ..u }]))
+            let Some(u) = along(edges, wall)? else { return Ok(None) };
+            let mut made = Vec::with_capacity(3);
+            if let Some(end) = ends.get(&va) {
+                made.push(edges.shared.line(edges.asm, from, *end)?);
+            }
+            made.push(AUse { forward: !u.forward, ..u });
+            if let Some(end) = ends.get(&vb) {
+                made.push(edges.shared.line(edges.asm, *end, to)?);
+            }
+            Ok(Some(made))
         });
         match healed {
             Ok(Some(healed)) => return Ok(Some(healed)),
@@ -165,27 +180,55 @@ pub(super) fn heal_strip(body: &Body, rec: &Brep, d: usize) -> Result<Option<Bod
     Ok(None)
 }
 
-/// Where the corners between the walls under strip `d` go on the top: each along the one edge that
-/// runs from it between its two walls. `None` where one has no such edge, or an end of the strip's
-/// edge on the top would have to move.
-fn corners(asm: &Assembly, walls: &[(&AUse, Side)], top: Side, d: usize, rec: &Brep, tol: f64) -> Option<HashMap<u32, Vec3>> {
-    let mut moved = HashMap::new();
-    for pair in walls.windows(2) {
-        let [(u, one), (_, other)] = pair else { return None };
+/// What the corners round a strip do when it goes.
+struct Corners {
+    /// Where the vertices that move go.
+    moved: HashMap<u32, Vec3>,
+    /// The strip's edges on other strips, which stay and end on the wall beside them.
+    ended: BTreeSet<u32>,
+    /// By the corner under such a strip, where its new edge on the wall reaches the top.
+    ends: HashMap<u32, Vec3>,
+}
+
+/// [`Corners`] of the walls under strip `d`: each corner goes to the top along the one edge that
+/// runs from it between its two walls. Where there is none, the first or last wall is a strip that
+/// stays: it and the wall beside it meet in a new edge from the corner to the top, and its edge on
+/// the top runs on, or back, to there. `None` where a corner does neither.
+fn corners(asm: &Assembly, walls: &[(&AUse, Side)], top: Side, d: usize, rec: &Brep, tol: f64) -> Option<Corners> {
+    // The one straight edge from `v` that is not of `d`, by the point at its other end.
+    let kept = |v: u32| -> Option<Vec3> {
+        let mut at_v = rec.edges.iter().enumerate().filter(|(_, e)| e.vertices.contains(&v) && !faces_of(e).contains(&d));
+        let (Some((k, _)), None) = (at_v.next(), at_v.next()) else { return None };
+        let edge = asm.edges.get(k)?;
+        let far = edge.vertices.into_iter().find(|w| *w != v)?;
+        matches!(edge.curve, Curve::Line { .. }).then(|| asm.point(far)).flatten()
+    };
+    // Where the edge from `far` to `at` runs on, or back, to all of `sides`, the first of which it crosses.
+    let reach = |at: Vec3, far: Vec3, sides: [Side; 3]| -> Option<Vec3> {
+        let x = sides[0].meets(at, far, tol)?;
+        (x.is_finite() && runs_on([far, at], [far, x], tol) && sides.iter().all(|s| s.holds(x, tol))).then_some(x)
+    };
+    let mut found = Corners { moved: HashMap::new(), ended: BTreeSet::new(), ends: HashMap::new() };
+    let last = walls.len().checked_sub(2)?;
+    for (i, pair) in walls.windows(2).enumerate() {
+        let [(u, one), (w, other)] = pair else { return None };
         let v = asm.ends(u)?.1;
-        let kept: Vec<u32> = (0..rec.edges.len() as u32)
-            .filter(|&e| rec.edges.get(e as usize).is_some_and(|e| e.vertices.contains(&v) && !faces_of(e).contains(&d)))
-            .collect();
-        let [k] = kept[..] else { return None };
-        let edge = asm.edges.get(k as usize)?;
-        let far = asm.point(edge.vertices.into_iter().find(|w| *w != v)?)?;
         let at = asm.point(v)?;
-        let x = top.meets(at, far, tol)?;
-        let fits = x.is_finite() && matches!(edge.curve, Curve::Line { .. }) && runs_on([far, at], [far, x], tol);
-        if !fits || ![*one, *other, top].iter().all(|s| s.holds(x, tol)) {
-            return None;
+        if let Some(x) = kept(v).and_then(|far| reach(at, far, [top, *one, *other])) {
+            found.moved.insert(v, x);
+            continue;
         }
-        moved.insert(v, x);
+        // The strip that stays, its corner on the top, and the wall it ends on.
+        let staying = [(i == 0, *u, asm.ends(u)?.0, *one, *other), (i == last, *w, asm.ends(w)?.1, *other, *one)];
+        let (edge, t, x) = staying.into_iter().filter(|s| s.0).find_map(|(_, edge, t, strip, wall)| {
+            if ![strip, wall].iter().all(|s| matches!(s, Side::Plane(..)) && s.holds(at, tol)) {
+                return None;
+            }
+            Some((edge.edge, t, reach(asm.point(t)?, kept(t)?, [wall, strip, top])?))
+        })?;
+        found.moved.insert(t, x);
+        found.ended.insert(edge);
+        found.ends.insert(v, x);
     }
-    Some(moved)
+    Some(found)
 }

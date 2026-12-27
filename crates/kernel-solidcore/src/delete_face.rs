@@ -892,10 +892,14 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     // The strips a chamfer's picked ones run into are stranded too, where they bend or turn away
     // from the gap with nothing there to close against. Only as a chamfer run: the other heals
     // would take a drafted wall off with the rounds beside it.
-    for added in chamfer_run::stranded_strips(&rec, &del) {
+    // The picked strips alone come first: at sharp corners the strips that stay run on to the walls.
+    for added in std::iter::once(Vec::new()).chain(chamfer_run::stranded_strips(&rec, &del)) {
         let with = del.iter().chain(&added).copied().collect();
         match guard("delete face", || chamfer_run::heal(body, &rec, &with)) {
-            Ok(Some(healed)) => return Ok(Grown { body: healed.inherit_split_lines(&[body]), added, growth: Some(Growth::Stranded) }),
+            Ok(Some(healed)) => {
+                let growth = (!added.is_empty()).then_some(Growth::Stranded);
+                return Ok(Grown { body: healed.inherit_split_lines(&[body]), added, growth });
+            }
             Err(e) if stopped() => return Err(e),
             Err(e) => log::debug!("delete_faces: taking the strips beside the pick along failed: {e}"),
             Ok(None) => {}
@@ -6303,6 +6307,86 @@ mod tests {
         let together = delete_faces(&chamfered, &chamfer_strips(&chamfered, |p| p.x > 51.99)).unwrap();
         let (v, w) = (body.volume_at(1e-8).unwrap(), together.volume_at(1e-8).unwrap());
         assert!((v - w).abs() < 1e-3, "{v} vs {w}");
+    }
+
+    /// A flat strip of a chamfer whose curved neighbour is gone already, picked alone beside a strip
+    /// that stays: the wall under it runs up to the top, and the other strip ends on that wall, at
+    /// an outside corner and at an inside one.
+    #[test]
+    fn deleting_a_flat_chamfer_strip_between_a_bare_round_and_another_strip_ends_that_strip_on_the_wall() {
+        use solidcore_record::{Seg2, Vec2};
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let quarter = std::f64::consts::FRAC_PI_2;
+        for x in [56.0, 64.0] {
+            let segs = vec![
+                line((0.0, 0.0), (52.0, 0.0)),
+                Seg2::Arc { center: Vec2::new(52.0, 8.0), radius: 8.0, start: -quarter, sweep: quarter },
+                line((60.0, 8.0), (60.0, 40.0)),
+                line((60.0, 40.0), (x, 60.0)),
+                line((x, 60.0), (0.0, 60.0)),
+                line((0.0, 60.0), (0.0, 0.0)),
+            ];
+            let (plain, chamfered) = plate_and_chamfered(segs, |p| p.x > 53.0 && p.y < 59.0 || p.y < 0.5);
+            // The strips along y = 0, round the corner, and along the two sides past it.
+            assert_eq!(chamfered.face_count(), plain.face_count() + 4, "{x}");
+            let m = 7.5 * std::f64::consts::FRAC_1_SQRT_2;
+            let mut healed = chamfered.clone();
+            for on in [Vec3::new(52.0 + m, 8.0 - m, 9.5), Vec3::new(59.5, 20.0, 9.5)] {
+                let (gap, pick) = healed.nearest_face(on).unwrap();
+                assert!(gap < 1e-3, "{x}: {gap}");
+                healed = delete_faces(&healed, &[pick]).unwrap_or_else(|e| panic!("{x}, {on:?}: {e}"));
+                sound(&healed);
+            }
+            assert_eq!(healed.face_count(), plain.face_count() + 2, "{x}");
+            // Off the plain plate goes what lies above the two strips that stay, and at the inside
+            // corner only what is past the wall the one there ends on.
+            let out = Vec3::new(20.0, 60.0 - x, 0.0) * (1.0 / (400.0 + (60.0 - x) * (60.0 - x)).sqrt());
+            let s = std::f64::consts::FRAC_1_SQRT_2;
+            let above = [
+                HalfSpace { n: Vec3::new(-out.x * s, -out.y * s, -s), d: -(out.dot(Vec3::new(60.0, 40.0, 0.0)) + 9.0) * s },
+                HalfSpace { n: Vec3::new(-1.0, 0.0, 0.0), d: if x > 60.0 { -60.0 } else { -50.0 } },
+                HalfSpace { n: Vec3::new(1.0, 0.0, 0.0), d: 70.0 },
+                HalfSpace { n: Vec3::new(0.0, 1.0, 0.0), d: 70.0 },
+                HalfSpace { n: Vec3::new(0.0, 0.0, 1.0), d: 11.0 },
+            ];
+            let along = [
+                HalfSpace { n: Vec3::new(0.0, s, -s), d: -9.0 * s },
+                HalfSpace { n: Vec3::new(-1.0, 0.0, 0.0), d: 10.0 },
+                HalfSpace { n: Vec3::new(1.0, 0.0, 0.0), d: 70.0 },
+                HalfSpace { n: Vec3::new(0.0, -1.0, 0.0), d: 10.0 },
+                HalfSpace { n: Vec3::new(0.0, 0.0, 1.0), d: 11.0 },
+            ];
+            let cut = |b: &crate::Body, by: &[HalfSpace]| boolean(b, &convex_polyhedron(by).unwrap(), BoolOp::Cut).unwrap().unwrap();
+            let expected = cut(&cut(&plain, &above), &along);
+            let (v, w) = (healed.volume_at(1e-8).unwrap(), expected.volume_at(1e-8).unwrap());
+            assert!((v - w).abs() < 1e-3, "{x}: {v} vs {w}");
+        }
+    }
+
+    /// Two neighbouring strips of a chamfer round a box's top come off alone: the two that stay run
+    /// on to the walls, and nothing goes that was not picked.
+    #[test]
+    fn deleting_two_neighbouring_chamfer_strips_of_a_box_leaves_the_other_two() {
+        use solidcore_record::{Seg2, Vec2};
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let at = [(0.0, 0.0), (40.0, 0.0), (40.0, 30.0), (0.0, 30.0)];
+        let segs = (0..4).map(|i| line(at[i], at[(i + 1) % 4])).collect();
+        let (plain, _) = plate_and_chamfered(segs, |_| true);
+        let rims: Vec<Vec3> = plain.edges(0.001).unwrap().into_iter().map(|e| e.mid).filter(|p| (p.z - 10.0).abs() < 1e-9).collect();
+        let chamfered = chamfer(&plain, &rims, 2.0).unwrap();
+        assert_eq!(chamfered.face_count(), 10);
+        let strips = [Vec3::new(20.0, 1.0, 9.0), Vec3::new(39.0, 15.0, 9.0), Vec3::new(20.0, 29.0, 9.0), Vec3::new(1.0, 15.0, 9.0)];
+        for i in 0..4 {
+            let pick = [strips[i], strips[(i + 1) % 4]].map(|on| chamfered.nearest_face(on).unwrap().1);
+            let grown = super::delete_faces_grown(&chamfered, &pick).unwrap_or_else(|e| panic!("{i}: {e}"));
+            sound(&grown.body);
+            assert!(grown.added.is_empty() && grown.growth.is_none(), "{i}: {:?}", grown.added);
+            assert_eq!(grown.body.face_count(), 8, "{i}");
+            // The box less two prisms of 2 mm legs, which share a pyramid of 2 x 2 x 2 at their corner.
+            let full = 12000.0 - (0.5 * 2.0 * 2.0 * (40.0 + 30.0) - 8.0 / 3.0);
+            let v = grown.body.volume_at(1e-8).unwrap();
+            assert!((v - full).abs() < 1e-6, "{i}: {v} vs {full}");
+        }
     }
 
     /// The whole chamfer round a profile that runs on smoothly comes off in one pick, outside

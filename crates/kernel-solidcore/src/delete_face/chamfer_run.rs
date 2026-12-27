@@ -481,7 +481,8 @@ const MOST_FLATS: usize = 2;
 /// strip each way, which runs on to the new sharp edge. Past an inside corner that one does not
 /// meet it either (the wall there runs away from the strip's plane): then it goes too, with the
 /// curved ones past it. At most [`MOST_FLATS`] flat strips go along, so that a pick of one does
-/// not take a long chamfer off.
+/// not take a long chamfer off. No flat strip goes along where the picked one runs into it with
+/// no curved one between: it closes the gap itself, or the pick is refused.
 ///
 /// Empty where the pick is not strips of a chamfer running one way with others beside them, or a
 /// flat one is no narrower than the wall it was cut from: a drafted wall under a straight lip has
@@ -548,7 +549,7 @@ pub(super) fn stranded_strips(rec: &Brep, del: &BTreeSet<usize>) -> Vec<Vec<usiz
             while !del.contains(&f) && !taken.iter().flatten().any(|g| *g == f) {
                 if flat(f) {
                     flats += 1;
-                    if flats > MOST_FLATS {
+                    if flats > MOST_FLATS || flat(from) {
                         break;
                     }
                     taken.push(Vec::new());
