@@ -463,7 +463,11 @@ exact curve and their distance is the merge's own identification of the two. The
 the curve imprint (which also serves read-time healing) mark their gaps as imported data's and
 keep upstream's growth, as does the blend's insertion, whose gap is its own δ (the fillet
 surface's approximation and a closed loop's closure residual), which it does not carry in the
-edge's or the face's tolerance yet. The lens collapse
+edge's or the face's tolerance yet. Where a blend carries a face of its input on (past an inside
+corner, or over an end that runs on), the cap it adds lies on that face's surface, and the face
+keeps the tolerance it had: the one the blend is fitted at bounds the blend's surfaces and stays on
+the blend's edges (`restore_target_face_tolerances` in
+`blend/fillet_executive/session/finish.rs`). The lens collapse
 (`topology/brep/p3.rs`, not upstream) gives the kept edge the larger of the two edges' tolerances,
 within their sum, and can therefore leave an edge its tolerance would cover (invariant 7);
 refusing it would leave the zero-area lens, whose two edges already coincide within tolerance, so
