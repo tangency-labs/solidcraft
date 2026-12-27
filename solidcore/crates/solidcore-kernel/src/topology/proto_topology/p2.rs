@@ -1922,14 +1922,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     continue;
                 }
                 let radius = along_tol + max2(own_tolerance, tolerance(edge)?);
-                if curve.proved_together(
-                    k,
-                    &interval,
-                    edge_curve,
-                    &edge_interval,
-                    radius,
-                    &[],
-                )? {
+                if curve.proved_together(k, &interval, edge_curve, &edge_interval, radius, &[])? {
                     return Ok(Some(edge));
                 }
             }
@@ -6192,7 +6185,11 @@ mod tests {
         from_face: bool,
     ) -> Option<H> {
         let k = Kernel::default();
-        let (query_gap, mate_gap) = if displaced_mate { (0.0, gap) } else { (gap, 0.0) };
+        let (query_gap, mate_gap) = if displaced_mate {
+            (0.0, gap)
+        } else {
+            (gap, 0.0)
+        };
         let mut geo = Geo {
             curves: vec![
                 line([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
