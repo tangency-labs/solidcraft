@@ -193,6 +193,7 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         h.app.run(id, params).unwrap();
     }
     let readings = [
+        ("inspect.check_body", json!({"tiny_mm": 1})),
         ("inspect.compare", json!({"a": "A", "b": "A (2)"})),
         ("inspect.classify_points", json!({"body": "A", "points": [[20, 15, 5], [100, 100, 100]]})),
         ("inspect.hole_stacks", json!({})),
