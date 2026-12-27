@@ -270,11 +270,14 @@ enum Note {
     KeptApart = 1 << 19,
     /// A step onto a near crossing of two branches was taken (#40934).
     SteppedThrough = 1 << 20,
+    /// A plane and a cylinder were taken as coincident where neither of the two faces lies along
+    /// the other's surface all over ([`ContactReadings::along_all_over`]).
+    AlongInPart = 1 << 22,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -296,6 +299,7 @@ impl Note {
         Self::ThinDip,
         Self::KeptApart,
         Self::SteppedThrough,
+        Self::AlongInPart,
     ];
 }
 
@@ -397,6 +401,9 @@ pub struct ContactReadings {
     kept_short: KeptShort,
     /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+    /// Whether a plane and a cylinder coincide only where one of the two faces lies along the
+    /// other's surface all over ([`Self::along_all_over`]).
+    all_over: bool,
     grazes: Grazes,
 }
 
@@ -914,6 +921,34 @@ impl ContactReadings {
     }
 }
 
+/// Whether a flat face and a cylinder's face that run together along a narrow strip coincide (not
+/// upstream, tangency-labs/solidcraft#41541), and whether some pair was in doubt.
+impl ContactReadings {
+    /// These readings with such a pair coincident only where one of the two faces lies within the
+    /// tolerance of the other's surface all over. They note into the same record.
+    #[must_use]
+    pub fn along_all_over(&self) -> Self {
+        Self {
+            all_over: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a pair, of which neither face lies along the other's surface all over,
+    /// coincides. Notes that it was in doubt.
+    pub(crate) fn coincides_in_part(&self) -> bool {
+        self.keep(Note::AlongInPart);
+        !self.all_over
+    }
+
+    /// Whether some such pair was in doubt, so an operation that failed with these may succeed
+    /// with [`Self::along_all_over`].
+    #[must_use]
+    pub fn along_in_part(&self) -> bool {
+        self.has(Note::AlongInPart)
+    }
+}
+
 /// Memoisation caches owned by a [`Kernel`] (upstream `SmCacheMgr*`).
 ///
 /// Clearing must never change results, only speed.
@@ -1365,6 +1400,7 @@ pub struct WorkCounters {
     intersection_trims_carried: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
+    edge_face_gap_samples: Cell<u64>,
     ball_sections: Cell<u64>,
     geometry_owner_visits: Cell<u64>,
     blend_knot_line_checks: Cell<u64>,
@@ -2132,6 +2168,14 @@ impl WorkCounters {
         self.fit_gap_calcs.get()
     }
 
+    /// Largest edge/face gap samples taken anew (not read from the kernel's fit-gap memo), by
+    /// the walk of a check or tolerance update or by its prewarm beside it, so a test can check
+    /// that each is taken once.
+    #[must_use]
+    pub fn edge_face_gap_samples(&self) -> u64 {
+        self.edge_face_gap_samples.get()
+    }
+
     /// Ball sections solved square to a blended edge
     /// (`blend::fillet_executive::session::ball_regular::ball_section_at`), so a test can
     /// check how many the refusals before a blend's construction solve per edge. Not the
@@ -2345,6 +2389,7 @@ impl WorkCounters {
         self.intersection_trims_carried.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
+        self.edge_face_gap_samples.set(0);
         self.ball_sections.set(0);
         self.geometry_owner_visits.set(0);
         self.blend_knot_line_checks.set(0);
@@ -2422,6 +2467,12 @@ impl WorkCounters {
     pub(crate) fn add_fit_gap_calc(&self) {
         self.fit_gap_calcs
             .set(self.fit_gap_calcs.get().saturating_add(1));
+    }
+
+    /// Counts one largest edge/face gap sample taken anew.
+    pub(crate) fn add_edge_face_gap_sample(&self) {
+        self.edge_face_gap_samples
+            .set(self.edge_face_gap_samples.get().saturating_add(1));
     }
 
     /// Counts one intersection of a blend's section with a face.
@@ -2917,6 +2968,7 @@ impl WorkCounters {
             intersection_trims_carried,
             edge_tight_box_solves,
             fit_gap_calcs,
+            edge_face_gap_samples,
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
@@ -3025,6 +3077,7 @@ impl WorkCounters {
             intersection_trims_carried,
             edge_tight_box_solves,
             fit_gap_calcs,
+            edge_face_gap_samples,
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
@@ -4597,10 +4650,11 @@ mod tests {
                     readings.turned_a_pair(),
                     readings.hook_in_doubt(),
                     readings.split_at_tolerance(),
+                    readings.along_in_part(),
                 ],
             )
         };
-        let none = [false; 4];
+        let none = [false; 5];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -4610,11 +4664,15 @@ mod tests {
             read(|r| r.note(false)),
             (vec![ContactReading::Touching], none)
         );
-        let taken: [Take; 4] = [
+        let taken: [Take; 5] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
             ContactReadings::note_split_at_tolerance,
+            |r| {
+                assert!(r.coincides_in_part());
+                assert!(!r.along_all_over().coincides_in_part());
+            },
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;
