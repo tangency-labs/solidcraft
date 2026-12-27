@@ -2247,6 +2247,59 @@ mod tests {
         }
     }
 
+    /// #41768: a cone that runs to its point is extended at its open rim, whichever way it points and
+    /// however flat or steep, by less than its own length or more; it was refused as running past the
+    /// apex. The cone's area is pi r l, r the rim's radius and l its length from point to rim, so
+    /// carried on by d it grows by ((l + d) / l)^2. A quarter of one, picked at its arc, does too.
+    /// Towards the point a cut-off cone is still refused where it would pass it.
+    #[test]
+    fn extend_carries_a_pointed_cone_on_at_its_open_rim() {
+        let cone = |low: [f64; 2], high: [f64; 2], angle: f64| {
+            let mut s = Session::default();
+            let plane = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [low, high], "ids": ["slant"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "surface.revolve",
+                json!({"sketch": "S", "curves": ["slant"], "axis": "Z", "angle": format!("{angle} deg"), "body_name": "Cone"}),
+            );
+            s
+        };
+        for (r, h) in [(10.0f64, 20.0f64), (10.0, 0.1), (1.0, 200.0)] {
+            let l = (r * r + h * h).sqrt();
+            for (low, high, z) in [([r, 0.0], [0.0, h], 0.0), ([0.0, 0.0], [r, h], h)] {
+                for mode in ["natural", "tangent", "curvature"] {
+                    for d in [2.0, 1.5 * l] {
+                        let what = format!("radius {r}, {h} high, rim at {z}, {mode}, by {d}");
+                        let mut s = cone(low, high, 360.0);
+                        assert!((area(&s, "Cone") / (std::f64::consts::PI * r * l) - 1.0).abs() < 1e-6, "{what}");
+                        run(&mut s, "surface.extend", json!({"body": "Cone", "edges": [[0, r, z]], "distance": d, "mode": mode}));
+                        let (got, want) = (area(&s, "Cone"), std::f64::consts::PI * r * (l + d) * (l + d) / l);
+                        assert!((got / want - 1.0).abs() < 1e-6, "{what}: {got} != {want}");
+                        let bbox = solidcraft_kernel::measure(&s.world_state().unwrap().body("Cone").unwrap().body).unwrap().bbox;
+                        let (rim, tall) = (r * (l + d) / l, h * (l + d) / l);
+                        assert!((bbox.max.x - rim).abs() < 1e-5 * rim, "{what}: {bbox:?}");
+                        assert!((bbox.max.z - bbox.min.z - tall).abs() < 1e-5 * (rim + tall), "{what}: {bbox:?}");
+                    }
+                }
+            }
+        }
+        let mut quarter = cone([10.0, 0.0], [0.0, 20.0], 90.0);
+        let (was, l) = (area(&quarter, "Cone"), 500f64.sqrt());
+        let half = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        run(&mut quarter, "surface.extend", json!({"body": "Cone", "edges": [[half, -half, 0]], "distance": 2}));
+        let want = was * (l + 2.0) * (l + 2.0) / (l * l);
+        assert!((area(&quarter, "Cone") / want - 1.0).abs() < 1e-6, "{} != {want}", area(&quarter, "Cone"));
+
+        // Cut off halfway up, 125^(1/2) = 11.18 from where its point would be.
+        let mut cut = cone([10.0, 0.0], [5.0, 10.0], 360.0);
+        let e = cut.execute("surface.extend", &json!({"body": "Cone", "edges": [[0, 5, 10]], "distance": 12})).unwrap_err().to_string();
+        assert!(e.contains("past the apex of its cone") && e.contains("11.18"), "{e}");
+        run(&mut cut, "surface.extend", json!({"body": "Cone", "edges": [[0, 5, 10]], "distance": 11}));
+    }
+
     /// #37398: `extend-seam-instead-of-rim-0.70.0.sc`, a closed spline's tube 58.9626 high extended by
     /// 7.13725 where its seam meets the top rim, was saved by 0.70.0 with the seam carried on sideways
     /// (7.13725 × 58.9626 more). It opens as it was saved, says that it came out differently, and Undo
