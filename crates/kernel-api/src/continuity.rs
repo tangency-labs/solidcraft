@@ -11,7 +11,9 @@
 //!
 //! And what a measurement of a body's seams is asked and answers ([`ContinuityTolerances`],
 //! [`EdgePick`], [`ContinuityReport`] of [`SeamReport`]s): values moved unchanged from solidcore's
-//! adapter, which measures them (`seam_diagnostics`) and re-exports them.
+//! adapter, which measures them (`seam_diagnostics`) and re-exports them. A measurement between two
+//! bodies that are not joined answers a [`BetweenReport`] (`seams_between`): the same
+//! [`SeamReport`]s, and what the seams leave over of the bodies' open edges ([`OpenPiece`]).
 
 use serde::Serialize;
 use solidcore_record::Vec3;
@@ -468,5 +470,54 @@ pub struct ContinuityReport {
     /// seam, which is one face meeting itself), or past the station budget.
     pub skipped: usize,
     /// Edges that could not be sampled at all: no station of theirs projected onto both faces.
+    pub unmeasured: usize,
+}
+
+/// Default distance within which the open edges of two bodies are taken as one seam
+/// (`inspect.continuity`'s `search_mm`), mm.
+pub const DEFAULT_SEARCH_MM: f64 = 0.5;
+
+/// A seam between two separate bodies: where an open edge of each runs along the other.
+#[derive(Clone, Debug, Serialize)]
+pub struct SeamBetween {
+    /// Each body's edge along the seam, an index in its display mesh's edge order (the kernel's
+    /// `Body::edges`): the first body's, then the second's.
+    pub edges: [usize; 2],
+    /// The part of each edge the seam runs over: fractions of the edge, 0 at its start and 1 at its
+    /// end, the lower first.
+    pub along: [[f64; 2]; 2],
+    /// The seam, measured along the first body's edge over that part: its edge, its stations and
+    /// their fractions are the first body's edge's.
+    pub report: SeamReport,
+}
+
+/// A part of a body's open edge the other body has no edge along.
+#[derive(Clone, Debug, Serialize)]
+pub struct OpenPiece {
+    /// Which of the two bodies: 0 the first, 1 the second.
+    pub body: usize,
+    /// Its edge, an index in its display mesh's edge order.
+    pub edge: usize,
+    /// The part: fractions of the edge, the lower first.
+    pub along: [f64; 2],
+    /// Its length, mm.
+    pub length: f64,
+    /// Points along it, its ends included: what a viewport shades.
+    pub points: Vec<Vec3>,
+}
+
+/// The seams between two separate bodies, and what is open beside them.
+#[derive(Clone, Debug, Serialize)]
+pub struct BetweenReport {
+    pub seams: Vec<SeamBetween>,
+    /// What the seams leave over of their edges, and the edges asked for that meet nothing within
+    /// the search distance, whole.
+    pub open: Vec<OpenPiece>,
+    /// Open edges of the two bodies that run along no edge of the other body within the search
+    /// distance and were not asked for: their outline, and edges farther off, not told apart.
+    pub skipped: usize,
+    /// Pairs of edges that meet at both ends but part by more than the search distance between
+    /// them, or no station of which could be measured. Their edges are in `open`. A pair farther
+    /// apart than the search distance at its ends too is not one.
     pub unmeasured: usize,
 }

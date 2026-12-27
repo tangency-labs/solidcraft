@@ -16,6 +16,12 @@
 //! tangent to the faces it joins but is not curvature continuous: where it meets a plane its
 //! seam reads 0° and 1 / radius, which no chord tolerance would reveal.
 //!
+//! Two bodies that are not joined have no edge in common: [`seams_between`] finds where an open edge
+//! of one runs along an open edge of the other within a search distance and measures the same five
+//! there, each face from its own body's edge, so that the gap is the one between the bodies
+//! ([`solidcore_ops::continuity::sheet_seams_along`]). Its seams read as [`seam_diagnostics`] reads
+//! them once the bodies are stitched.
+//!
 //! [`crate::smooth_edges`] decides whether a join needs a *display* line; this module measures
 //! the join, and backs the engine's `inspect.continuity`.
 
@@ -35,17 +41,17 @@ use crate::{KernelError, Result};
 pub(crate) const MAX_EDGES: usize = 4096;
 /// Most faces a body may have and still be analysed.
 const MAX_FACES: usize = 50_000;
-/// Stations one call may take over all its edges; edges past the budget are left out and
-/// counted in [`ContinuityReport::skipped`].
+/// Stations one call may take over all its edges. Of one body, edges past the budget are left out
+/// and counted in [`ContinuityReport::skipped`]; between two, a call that finds seams and open
+/// pieces for more is refused.
 const MAX_STATIONS: usize = 200_000;
 /// Most edges one pick list may name (the full list always fits the station budget).
 const MAX_PICKS: usize = 512;
-/// Samples used to find the edge nearest a picked point (as in `surfaces::edge_near`).
-const PICK_SAMPLES: usize = 32;
 
 /// What a seam measurement is asked and answers, as values: the interface's.
 pub use solidcraft_kernel_api::continuity::{
-    ContinuityReport, ContinuityTolerances, DEFAULT_SAMPLES, EdgePick, MAX_SAMPLES, MIN_SAMPLES, SeamReport, SeamStation, SeamVerdict, SeamWorst,
+    BetweenReport, ContinuityReport, ContinuityTolerances, DEFAULT_SAMPLES, DEFAULT_SEARCH_MM, EdgePick, MAX_SAMPLES, MIN_SAMPLES, OpenPiece,
+    SeamBetween, SeamReport, SeamStation, SeamVerdict, SeamWorst,
 };
 
 /// One value per order a seam is tested for, G0 … G4: the gap, the normal angle, and the jumps of
@@ -93,7 +99,7 @@ pub fn pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
         for pick in picks {
             let index = match *pick {
                 EdgePick::Index(index) => index,
-                EdgePick::Point(p) => nearest_edge(&record.edges, p, reach)?,
+                EdgePick::Point(p) => nearest_among(record.edges.iter().enumerate(), p, reach)?,
             };
             if !two_sided(&adjacent, index) {
                 return Err(KernelError::Invalid(format!("edge {index} of this body is not a seam between two faces")));
@@ -108,7 +114,7 @@ pub fn pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
 }
 
 /// [`pick_edges`] of a body another kernel holds, as solidcore finds them on the record, but from
-/// the body's topology and its kernel's edge curves ([`Body::edge_curve`]): no record is made
+/// the body's topology and its kernel's exact edge curves ([`Body::edge_alone`]): no record is made
 /// when its kernel gives both.
 fn held_pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
     let topology = body.topology();
@@ -124,12 +130,12 @@ fn held_pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
         return Ok((0..edges).filter(|&i| two_sided(i)).collect());
     }
     let reach = body.size() * 0.05 + 1e-6;
-    let curves: Vec<Option<crate::body::EdgeCurve>> = (0..edges).map(|i| body.edge_curve(i)).collect();
+    let curves: Vec<(usize, b::Edge)> = (0..edges).filter_map(|i| Some((i, body.edge_alone(i)?))).collect();
     let mut out: Vec<usize> = Vec::new();
     for pick in picks {
         let index = match *pick {
             EdgePick::Index(index) => index,
-            EdgePick::Point(p) => nearest_held_edge(&curves, p, reach)?,
+            EdgePick::Point(p) => nearest_among(curves.iter().map(|(i, e)| (*i, e)), p, reach)?,
         };
         if !two_sided(index) {
             return Err(KernelError::Invalid(format!("edge {index} of this body is not a seam between two faces")));
@@ -142,31 +148,17 @@ fn held_pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
     Ok(out)
 }
 
-/// [`nearest_edge`] over edge curves a body's kernel gave ([`held_pick_edges`]): the same samples.
-fn nearest_held_edge(curves: &[Option<crate::body::EdgeCurve>], p: Vec3, reach: f64) -> Result<usize> {
-    let mut best: Option<(f64, usize)> = None;
-    for (index, curve) in curves.iter().enumerate() {
-        let Some(curve) = curve else { continue };
-        let [t0, t1] = curve.interval();
-        for k in 0..=PICK_SAMPLES {
-            let Some(q) = curve.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
-            let d = q.dist(p);
-            if d.is_finite() && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, index));
-            }
-        }
-    }
-    match best {
-        Some((d, index)) if d <= reach => Ok(index),
-        _ => Err(KernelError::Invalid(format!("no edge of the body is within {reach:.3} mm of ({}, {}, {})", p.x, p.y, p.z))),
-    }
-}
-
 /// Sample the two-sided seams `edges` of `body` (indices in display-mesh order; empty: every
 /// one of them) at `samples` stations along each edge's own parameter, the ends included, with
 /// the tolerances the seams are judged against.
 pub fn seam_diagnostics(body: &Body, edges: &[usize], samples: usize, tolerances: ContinuityTolerances) -> Result<ContinuityReport> {
     body.require_brep("continuity")?;
+    check_settings(samples, tolerances)?;
+    crate::guard("continuity", || measure(body, edges, samples, tolerances))
+}
+
+/// The stations and tolerances of a measurement, refused out of range.
+fn check_settings(samples: usize, tolerances: ContinuityTolerances) -> Result<()> {
     if !(MIN_SAMPLES..=MAX_SAMPLES).contains(&samples) {
         return Err(KernelError::Invalid(format!("`samples` must be {MIN_SAMPLES}…{MAX_SAMPLES}")));
     }
@@ -177,7 +169,141 @@ pub fn seam_diagnostics(body: &Body, edges: &[usize], samples: usize, tolerances
             return Err(KernelError::Invalid(format!("the {name} tolerance must be a finite number, 0 or more")));
         }
     }
-    crate::guard("continuity", || measure(body, edges, samples, tolerances))
+    Ok(())
+}
+
+/// The open edges `picks` mean ([`pick_edges`], of the edges one face uses once: a surface body's
+/// boundary), in display-mesh order and without repeats: a point pick takes the open edge nearest
+/// it, an index must be an open edge's. An empty list means every open edge of the body.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a mesh body, more picks than one call takes and a pick that is no
+/// open edge; [`KernelError::TooLarge`] past the caps.
+pub fn pick_open_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
+    body.require_brep("continuity")?;
+    if picks.len() > MAX_PICKS {
+        return Err(KernelError::Invalid(format!("pick at most {MAX_PICKS} edges")));
+    }
+    crate::guard("continuity picks", || {
+        let Topology { record, .. } = topology(body)?;
+        let open: Vec<usize> = record.edges.iter().enumerate().filter(|(_, e)| e.uses.len() == 1).map(|(i, _)| i).collect();
+        if picks.is_empty() {
+            return Ok(open);
+        }
+        let reach = body.size() * 0.05 + 1e-6;
+        let mut out: Vec<usize> = Vec::new();
+        for pick in picks {
+            let index = match *pick {
+                EdgePick::Index(index) => index,
+                EdgePick::Point(p) => nearest_among(open.iter().filter_map(|&i| Some((i, record.edges.get(i)?))), p, reach)?,
+            };
+            if !open.contains(&index) {
+                return Err(KernelError::Invalid(format!("edge {index} of this body is not an open edge")));
+            }
+            if !out.contains(&index) {
+                out.push(index);
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    })
+}
+
+/// The seams between two separate `bodies`: every stretch over which an open edge of the first runs
+/// along an open edge of the second within `search_mm`, each measured at `samples` stations as
+/// [`seam_diagnostics`] measures a seam inside one body and judged against the same `tolerances`,
+/// and what those seams leave open of their edges. `edges`: the open edges of each body to look at
+/// (indices in display-mesh order; empty: every one of them). Both bodies are only read.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a mesh body, one body given twice, a search distance that is not
+/// finite and positive, stations or tolerances out of range and an edge that is not open;
+/// [`KernelError::TooLarge`] past the caps; [`KernelError::Stopped`] where the work on this thread
+/// is stopped; the kernel's failure.
+pub fn seams_between(
+    bodies: [&Body; 2],
+    edges: [&[usize]; 2],
+    search_mm: f64,
+    samples: usize,
+    tolerances: ContinuityTolerances,
+) -> Result<BetweenReport> {
+    const WHAT: &str = "continuity between bodies";
+    let [first, second] = bodies;
+    if std::ptr::eq(first, second) {
+        return Err(KernelError::Invalid(format!("{WHAT} needs two bodies")));
+    }
+    check_settings(samples, tolerances)?;
+    if !(search_mm > 0.0 && search_mm < 1e9) {
+        return Err(KernelError::Invalid("the search distance must be a finite number above 0".into()));
+    }
+    for (body, named) in bodies.into_iter().zip(edges) {
+        // Every named edge an open one of its body.
+        let picks: Vec<EdgePick> = named.iter().map(|&i| EdgePick::Index(i)).collect();
+        pick_open_edges(body, &picks)?;
+    }
+    crate::guard("continuity", || {
+        let (first, second) = (first.exact_form(WHAT)?, second.exact_form(WHAT)?);
+        let ((a, order_a), (b, order_b)) = (&*first, &*second);
+        // An unmoved copy shares its original's form.
+        if std::ptr::eq(a, b) {
+            return Err(KernelError::Invalid(format!("{WHAT}: the two bodies are one shape at one place")));
+        }
+        // An edge may run along many of the other body's, so the seams are counted as they are
+        // found, not the edges before.
+        let found = crate::watch::under_stop(|| {
+            solidcore_ops::continuity::sheet_seams_along(
+                &[(a, order_a), (b, order_b)],
+                &edges,
+                search_mm,
+                samples,
+                MAX_STATIONS,
+                solidcore_ops::continuity::ContinuityTolerances {
+                    gap_mm: tolerances.gap_mm,
+                    angle_rad: tolerances.angle_deg.to_radians(),
+                    curvature_per_mm: tolerances.curvature_per_mm,
+                    curvature_change_per_mm2: tolerances.curvature_change_per_mm2,
+                    curvature_change_rate_per_mm3: tolerances.curvature_change_rate_per_mm3,
+                },
+            )
+        })
+        .map_err(|e| between_failure(WHAT, e))?;
+        let mut unmeasured = found.unproved.len().saturating_add(found.unmeasured.len());
+        let mut seams = Vec::with_capacity(found.seams.len());
+        for seam in found.seams {
+            let measured = seam.report.stations.iter().map(|s| {
+                let metrics =
+                    [s.gap_mm, s.normal_angle_deg, s.curvature_jump_per_mm, s.curvature_change_jump_per_mm2, s.curvature_change_rate_jump_per_mm3];
+                (s.edge_fraction, Vec3::from(s.point), metrics)
+            });
+            match seam_report(seam.report.edge, Some(seam.length_mm), measured, tolerances) {
+                Some(report) => seams.push(SeamBetween { edges: seam.edges, along: seam.along, report }),
+                None => unmeasured = unmeasured.saturating_add(1),
+            }
+        }
+        let open = found
+            .open
+            .into_iter()
+            .map(|piece| OpenPiece {
+                body: piece.sheet,
+                edge: piece.edge,
+                along: piece.along,
+                length: piece.length_mm,
+                points: piece.points.into_iter().map(Vec3::from).collect(),
+            })
+            .collect();
+        Ok(BetweenReport { seams, open, skipped: found.alone, unmeasured })
+    })
+}
+
+/// [`seams_between`]'s errors: more stations than it allows is [`KernelError::TooLarge`], the rest
+/// as [`crate::body::ops_failure`].
+fn between_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Declined { kind: solidcore_ops::continuity::TOO_MANY_STATIONS, .. } => {
+            KernelError::TooLarge(format!("{what}: more than {MAX_STATIONS} stations; name the edges or take fewer samples"))
+        }
+        e => crate::body::ops_failure(what, e),
+    }
 }
 
 /// The body's record with, per edge, the faces it bounds (each once: a periodic face's own seam
@@ -228,24 +354,14 @@ fn two_sided(adjacent: &[Vec<usize>], index: usize) -> bool {
     adjacent.get(index).is_some_and(|faces| faces.len() == 2)
 }
 
-/// The index of the edge whose curve comes nearest `p`, within `reach`.
-fn nearest_edge(edges: &[b::Edge], p: Vec3, reach: f64) -> Result<usize> {
-    let mut best: Option<(f64, usize)> = None;
-    for (index, edge) in edges.iter().enumerate() {
-        let Ok(curve) = ExactCurve::read(edge.parameters()) else { continue };
-        let [t0, t1] = edge.interval;
-        for k in 0..=PICK_SAMPLES {
-            let Some(q) = curve.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
-            let d = q.dist(p);
-            if d.is_finite() && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, index));
-            }
-        }
-    }
-    match best {
-        Some((d, index)) if d <= reach => Ok(index),
-        _ => Err(KernelError::Invalid(format!("no edge of the body is within {reach:.3} mm of ({}, {}, {})", p.x, p.y, p.z))),
-    }
+/// The index of the edge nearest `p` of some of a body's edges, each with its index, within `reach`:
+/// by the distance to each edge's own curve ([`crate::surfaces::nearest_edge_of`]), not to points
+/// taken along it, which on a long edge lie farther from a point on it than a short edge beside it
+/// does.
+fn nearest_among<'e>(edges: impl Iterator<Item = (usize, &'e b::Edge)>, p: Vec3, reach: f64) -> Result<usize> {
+    crate::surfaces::nearest_edge_of(edges, p, reach)
+        .map(|(_, index)| index)
+        .ok_or_else(|| KernelError::Invalid(format!("no edge of the body is within {reach:.3} mm of ({}, {}, {})", p.x, p.y, p.z)))
 }
 
 fn measure(body: &Body, edges: &[usize], samples: usize, tolerances: ContinuityTolerances) -> Result<ContinuityReport> {
@@ -313,13 +429,27 @@ fn seam(
 ) -> Option<SeamReport> {
     // The station fractions: 0 at the edge's start, 1 at its end.
     let steps = samples.checked_sub(1)?;
-    let mut worst: [Option<SeamWorst>; 5] = [None; 5];
-    let mut points = Vec::with_capacity(samples);
-    let mut stations = Vec::with_capacity(samples);
-    for k in 0..samples {
+    let measured = (0..samples).filter_map(|k| {
         let f = k as f64 / steps as f64;
-        let Some((at, tangent)) = curve.derivs(t0 + (t1 - t0) * f) else { continue };
-        let Some(metrics) = station(at, tangent, &mut on_a, &mut on_b) else { continue };
+        let (at, tangent) = curve.derivs(t0 + (t1 - t0) * f)?;
+        Some((f, at, station(at, tangent, &mut on_a, &mut on_b)?))
+    });
+    seam_report(index, None, measured, tolerances)
+}
+
+/// The report of edge `index` from its stations, each its fraction of the edge, its point and what
+/// it measured: the worst of each metric, the order met and its verdict. `length`: the seam's; the
+/// stations' polyline where not given. `None` where a metric has no finite value at any station.
+fn seam_report(
+    index: usize,
+    length: Option<f64>,
+    measured: impl Iterator<Item = (f64, Vec3, Metrics)>,
+    tolerances: ContinuityTolerances,
+) -> Option<SeamReport> {
+    let mut worst: [Option<SeamWorst>; 5] = [None; 5];
+    let mut points = Vec::new();
+    let mut stations = Vec::new();
+    for (f, at, metrics) in measured {
         points.push(at);
         stations.push(seam_station(f, metrics));
         for (w, value) in worst.iter_mut().zip(metrics) {
@@ -329,7 +459,7 @@ fn seam(
     let [gap, angle, jump, change, rate] = worst;
     let [gap, angle, jump, change, rate] = [gap?, angle?, jump?, change?, rate?];
     let order = highest_met([gap.value, angle.value, jump.value, change.value, rate.value], tolerances.by_order());
-    let length = points.windows(2).map(|w| w.first().zip(w.get(1)).map_or(0.0, |(a, b)| a.dist(*b))).sum();
+    let length = length.unwrap_or_else(|| points.windows(2).map(|w| w.first().zip(w.get(1)).map_or(0.0, |(a, b)| a.dist(*b))).sum());
     Some(SeamReport {
         edge: index,
         length,
@@ -641,6 +771,80 @@ mod tests {
         for (order, verdict) in [(None, SeamVerdict::Gap), (Some(Continuity::G0), SeamVerdict::Sharp), (Some(Continuity::G3), SeamVerdict::Smooth)] {
             assert_eq!(SeamVerdict::of(order), verdict);
         }
+    }
+
+    /// The wall over y = 0 from x = `from` to `to`, 8 high.
+    fn wall(from: f64, to: f64) -> Body {
+        use solidcore_record::Vec2;
+        let line = Seg2::Line { a: Vec2::new(from, 0.0), b: Vec2::new(to, 0.0) };
+        crate::extrude_sheet(&Plane::XY, &[vec![line]], 0.0, 8.0).unwrap()
+    }
+
+    /// Two walls that meet along the line at x = 20, 8 high: one seam. Under a stop the call ends
+    /// as stopped, though both bodies' forms are made already, and answers again without it.
+    #[test]
+    fn a_stop_ends_the_measure_between_two_bodies() {
+        let (first, second) = (wall(0.0, 20.0), wall(20.0, 32.0));
+        let measured = || seams_between([&first, &second], [&[], &[]], DEFAULT_SEARCH_MM, 9, tolerances());
+        let seams = |r: Result<BetweenReport>| r.unwrap().seams.iter().map(|s| s.report.length).collect::<Vec<_>>();
+        let lengths = seams(measured());
+        assert!(matches!(lengths[..], [l] if (l - 8.0).abs() < 1e-9), "{lengths:?}");
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let stopped = stop.within(measured);
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
+        assert_eq!(seams(measured()).len(), 1);
+    }
+
+    /// Too many stations is the size's refusal with what to do about it; ops' other declined
+    /// input stays a failure.
+    #[test]
+    fn too_many_stations_between_two_bodies_is_too_large() {
+        let declined = |kind| solidcore_ops::Error::Declined { kind, words: "why".into() };
+        let large = between_failure("between", declined(solidcore_ops::continuity::TOO_MANY_STATIONS));
+        assert!(matches!(&large, KernelError::TooLarge(words) if words.contains("fewer samples")), "{large:?}");
+        assert!(matches!(between_failure("between", declined("other")), KernelError::Failed(_)));
+    }
+
+    /// A point pick takes the edge it lies on, however far that edge's sampled points are
+    /// (solidcraft#40234). The thin parallelogram (0, 0), (100, 0), (100.1, 0.1), (0.1, 0.1) in the
+    /// XY plane and the pick (1.5625, 0, 0) on its lower edge: that edge at 33 even steps comes no
+    /// nearer than 1.5625, half a step, and both edges at (0.1, 0.1) as near as
+    /// sqrt(1.4625² + 0.1²) = 1.4659. The pick is on the lower edge of the sheet, and of the prism
+    /// over it, and off the others: 0.1 from the upper one, 1.5625 / sqrt(2) = 1.1049 from the slanted.
+    #[test]
+    fn a_pick_on_a_long_edge_takes_it_not_the_short_one_beside_it() {
+        use solidcore_record::{Loop2, Region2, Vec2};
+        let corners = [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.1, 0.1), Vec2::new(0.1, 0.1)];
+        let sides: Vec<Seg2> = (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect();
+        let region = Region2 { outer: Loop2 { segs: sides.clone() }, holes: Vec::new() };
+        let pick = Vec3::new(1.5625, 0.0, 0.0);
+        // the edges of `body` that hold `pick`, by their ends
+        let holding = |body: &Body| -> Vec<usize> {
+            let record = body.record();
+            let at = |v: u32| Vec3::from(record.vertices[v as usize].point);
+            let on = |e: &b::Edge| {
+                let [p, q] = e.vertices.map(at);
+                p.y.abs() < 1e-9 && q.y.abs() < 1e-9 && p.z.abs() < 1e-9 && q.z.abs() < 1e-9
+            };
+            record.edges.iter().enumerate().filter(|(_, e)| on(e)).map(|(i, _)| i).collect()
+        };
+        let sheet = crate::patch_region(&Plane::XY, &region).unwrap();
+        let lower = holding(&sheet);
+        assert_eq!(lower.len(), 1, "{lower:?}");
+        assert_eq!(pick_open_edges(&sheet, &[EdgePick::Point(pick)]).unwrap(), lower);
+        let prism = crate::extrude(&Plane::XY, &[region], 0.0, 1.0).unwrap().remove(0);
+        let lower = holding(&prism);
+        assert_eq!(lower.len(), 1, "{lower:?}");
+        assert_eq!(pick_edges(&prism, &[EdgePick::Point(pick)]).unwrap(), lower);
+
+        // Less than half a step from a corner of a box, the corner was each of its edges' nearest
+        // sample: every pick there took the first of the three.
+        let body = box_body();
+        let by_corner = [Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.0, 0.1, 0.0), Vec3::new(0.0, 0.0, 0.1)];
+        let far = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 5.0, 0.0), Vec3::new(0.0, 0.0, 5.0)];
+        let taken = |at: Vec3| pick_edges(&body, &[EdgePick::Point(at)]).unwrap();
+        assert_eq!(by_corner.map(taken), far.map(taken));
     }
 
     #[test]

@@ -2077,6 +2077,30 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
     assert_ne!(super::base_scene_key(&app, &renamed), held);
 }
 
+/// An open piece of Continuity Analysis measured again at other stations is drawn again, also with
+/// no seam beside it; measured again the same way it is not. The top edge of a sheet that another
+/// crosses has no partner and is open whole.
+#[test]
+fn an_open_continuity_piece_measured_at_other_stations_is_drawn_again() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, from, to) in [("Side", [0, 0], [20, 0]), ("Top", [10, -5], [10, 5])] {
+        let sketch = format!("{name} path");
+        app.run("sketch.create", json!({"plane": "XY", "name": sketch})).unwrap();
+        let drawn = app.run("sketch.line", json!({"points": [from, to]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        app.run("surface.extrude", json!({"sketch": sketch, "curves": drawn["created"]["curves"], "distance": 8, "body_name": name})).unwrap();
+    }
+    let mut key = |samples: usize| {
+        let between = json!([{"body": "Side", "edges": [[5, 0, 8]]}, "Top"]);
+        app.run("inspect.continuity", json!({"between": between, "samples": samples})).unwrap();
+        assert_eq!((app.session.continuity.len(), app.session.continuity_open.len()), (0, 1));
+        super::base_scene_key(&app, &crate::open_meshing::shown_world(&app))
+    };
+    let coarse = key(5);
+    assert_eq!(key(5), coarse);
+    assert_ne!(key(33), coarse);
+}
+
 #[test]
 fn thin_edges_rebuilds_when_a_cold_hidden_body_becomes_shown() {
     let mut setup = SolveApp::new(Session::default(), Services::default());

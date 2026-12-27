@@ -11,19 +11,27 @@
 //! Separate sheets ([`sheet_seams`]): where two sheets' boundary edges run together within the
 //! caller's zone is the kernel's ([`solidcore::curve::proximity::Overlap`], the run proved
 //! both ways), and each seam is measured by the same kernel measure over that run
-//! ([`solidcore::query::continuity::continuity_over`]), each face in its own body. Ops only
+//! ([`solidcore::query::continuity::continuity_between`]), each face in its own body and from its
+//! own edge, so that the gap is the one between the sheets. Ops only
 //! picks the pairs of boundary edges, and the side of the second sheet that agrees with the
 //! first across the seam (the side sewing would orient it to: the two edge uses running
 //! opposite ways along the run, in the sense the kernel's run reports).
+//!
+//! What a seam leaves over of its two edges is open ([`OpenPiece`]): the parts of an edge no seam
+//! covers, each with its length. Of two edges that lean from each other and end side by side, one
+//! goes on past the seam, though not past the other's end; that length is the kernel's
+//! ([`solidcore::query::continuity::beside_run_ends`]) and is not open. An edge that meets no
+//! other sheet at all, whether the sheets' outline or farther off than the zone, is only named
+//! where the caller asked for that edge, and counted where not.
 
-use solidcore::curve::proximity::Overlap;
+use solidcore::curve::proximity::{Overlap, Reach, Run};
 use solidcore::geom::object::Shape;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::face_closest_point_in_shape;
 use solidcore::query::brep::{BrepQuery, LiveBrepObjects};
 use solidcore::query::continuity::{
-    closed_seam_along, continuity_along, continuity_over, edge_comb, iso_comb, ContinuityStation,
-    CurvatureAt,
+    beside_run_ends, closed_seam_along, continuity_along, continuity_between, edge_comb, edge_part,
+    iso_comb, lies_beside, ContinuityStation, CurvatureAt,
 };
 use solidcore::query::tangent_edge::{tangent_all_along, Tangency};
 use solidcore::topology::edgeuse::p1 as eu1;
@@ -438,6 +446,22 @@ pub struct SheetMeet {
     pub edges: [usize; 2],
 }
 
+/// A part of a sheet's boundary edge no other sheet runs along ([`SheetSeams::open`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenPiece {
+    /// The sheet, by its index in the list given.
+    pub sheet: usize,
+    /// Its edge, by its index in that sheet's record.
+    pub edge: usize,
+    /// The part: `[low, high]` fractions of its curve's parameter over the edge.
+    pub along: [f64; 2],
+    /// Its arc length, mm.
+    pub length_mm: f64,
+    /// Points of the edge at even steps over the part, its ends included: as many as a seam has
+    /// stations.
+    pub points: Vec<[f64; 3]>,
+}
+
 /// The seam where two separate sheets meet ([`sheet_seams`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SheetSeam {
@@ -449,6 +473,8 @@ pub struct SheetSeam {
     /// parameter over the edge (0 at its start, 1 at its end), the first sheet's, then the
     /// second's.
     pub along: [[f64; 2]; 2],
+    /// The arc length of the first sheet's edge over its part, mm.
+    pub length_mm: f64,
     /// The seam measured along the first sheet's edge over its part (its
     /// [`SeamReport::edge`] is `edges[0]`, its stations' fractions of that edge), between the
     /// first sheet's upward face use and the second sheet's use that agrees with it across
@@ -467,29 +493,99 @@ pub struct SheetSeams {
     pub unproved: Vec<SheetMeet>,
     /// Seams of which no station measured.
     pub unmeasured: Vec<SheetMeet>,
+    /// What the seams leave over of their edges, in order of the sheets, their edges and along
+    /// each edge: of every edge in `seams`, `unproved` or `unmeasured`, and of every edge the
+    /// caller named, the parts no measured seam covers. A part that goes on past the end of the
+    /// other edge by no more than the gap tolerance is not one: its length, less what of it still
+    /// lies beside that end where the edges lean from each other
+    /// ([`solidcore::query::continuity::beside_run_ends`]). How far apart the edges are does not
+    /// count: a part shorter than that is open too.
+    pub open: Vec<OpenPiece>,
+    /// How many of the edges looked at run along no edge of another sheet within the zone and
+    /// were not named by the caller: the sheets' outline, and edges farther off than the zone,
+    /// not told apart and not reported edge by edge.
+    pub alone: usize,
+}
+
+/// The relative accuracy of the lengths reported.
+const LENGTH_ACCURACY: f64 = 1e-9;
+
+/// One boundary edge while the seams are sought: its record index, the kernel edge, the upward
+/// face use of its one face, and the box its curve stays in.
+struct BoundaryEdge {
+    index: usize,
+    edge: EdgeId,
+    upward: FaceuseId,
+    reach: Reach,
+    /// Whether the caller named it.
+    named: bool,
+    /// Whether another sheet's edge meets it at all.
+    met: bool,
+    /// The parts measured seams cover, each `[low, high]`, with how far past each end the edge
+    /// still lies beside the other, mm.
+    covered: Vec<([f64; 2], [f64; 2])>,
+}
+
+/// The kind of the [`Error::Declined`] that [`sheet_seams_along`] gives for more stations than its
+/// caller allows.
+pub const TOO_MANY_STATIONS: &str = "TooManyStations";
+
+/// Takes `stations` from the `left` ones the caller allows; [`Error::Declined`]
+/// ([`TOO_MANY_STATIONS`]) where fewer are left.
+fn spend(left: &mut usize, stations: usize) -> Result<()> {
+    *left = left.checked_sub(stations).ok_or_else(|| Error::Declined {
+        kind: TOO_MANY_STATIONS,
+        words: "the seams found take more stations than allowed".into(),
+    })?;
+    Ok(())
 }
 
 /// Why a seam between separate sheets has no proved verdict on G1 all along it.
 const G1_ONE_EDGE: &str =
     "the proof of G1 all along runs on one edge between two face uses; separate sheets meet along two edges";
 
-/// One sheet's boundary edges: the record index, the kernel edge and the upward face use of
-/// its one face.
-fn boundary(b: &Brep, order: &Order) -> solidcore::Result<Result<Vec<(usize, EdgeId, FaceuseId)>>> {
-    let mut out = Vec::new();
-    for (i, &e) in order.edges.iter().enumerate() {
-        if !eu1::edge_is_lamina(b, e)? {
+/// One sheet's boundary edges, each with the upward use of its one face: all of them, or those
+/// `named` (record indices; [`Error::Argument`] for one that is not a boundary edge).
+fn boundary(
+    k: &solidcore::Kernel,
+    b: &Brep,
+    order: &Order,
+    named: &[usize],
+) -> solidcore::Result<Result<Vec<BoundaryEdge>>> {
+    let mut out: Vec<BoundaryEdge> = Vec::new();
+    for (index, &edge) in order.edges.iter().enumerate() {
+        if !named.is_empty() && !named.contains(&index) {
             continue;
         }
-        let [f] = edge::faces(b, e, None)?[..] else {
+        if !eu1::edge_is_lamina(b, edge)? {
+            continue;
+        }
+        let [f] = edge::faces(b, edge, None)?[..] else {
             continue;
         };
+        let Some(curve) = edge::curve(b, edge)? else {
+            continue;
+        };
+        let reach = curve.reach(k, &edge::interval(b, edge)?)?;
         match outer_faceuse(b, f)? {
-            Ok(fu) => out.push((i, e, fu)),
+            Ok(upward) => out.push(BoundaryEdge {
+                index,
+                edge,
+                upward,
+                reach,
+                named: !named.is_empty(),
+                met: false,
+                covered: Vec::new(),
+            }),
             Err(err) => return Ok(Err(err)),
         }
     }
-    Ok(Ok(out))
+    let all_found = named.iter().all(|i| out.iter().any(|e| e.index == *i));
+    Ok(if all_found {
+        Ok(out)
+    } else {
+        Err(Error::Argument)
+    })
 }
 
 /// Whether edge `e`'s use in face use `fu` runs along its curve's parameter; `None` for a use
@@ -513,9 +609,11 @@ fn runs_forward(b: &Brep, e: EdgeId, fu: FaceuseId) -> solidcore::Result<Option<
 /// ([`solidcore::curve::proximity::Overlap`]) is a seam over that run, measured as
 /// [`Body::continuity_report`] measures a seam inside one body: `stations` stations at even
 /// steps of the first sheet's edge over the run, the ends included, by the kernel
-/// ([`solidcore::query::continuity::continuity_over`]), judged against `tolerances`. The
+/// ([`solidcore::query::continuity::continuity_between`]: the gap is the distance between the two
+/// sheets at their edges), judged against `tolerances`. The
 /// second sheet's face is measured on the side that agrees with the first's upward side
-/// across the seam, as sewing the two would orient it. The sheets are unchanged.
+/// across the seam, as sewing the two would orient it. What the seams leave over of their
+/// edges is reported open. The sheets are unchanged.
 ///
 /// # Errors
 /// [`Error::Argument`] for fewer than two sheets, a sheet given twice, a zone not finite and
@@ -528,6 +626,27 @@ pub fn sheet_seams(
     stations: usize,
     tolerances: ContinuityTolerances,
 ) -> Result<SheetSeams> {
+    sheet_seams_along(sheets, &[], zone_mm, stations, usize::MAX, tolerances)
+}
+
+/// [`sheet_seams`] between the boundary edges the caller names: `edges` holds one list of record
+/// indices per sheet, an empty list for all of that sheet's boundary edges (no lists at all: all
+/// of every sheet's). A named edge that meets no other sheet is open over its whole length. No more
+/// than `most_stations` are taken in all: `stations` for each seam, one edge having as many seams
+/// as it meets edges, and for each open piece.
+///
+/// # Errors
+/// As [`sheet_seams`]; [`Error::Argument`] for a number of lists other than none or one per sheet,
+/// and for a named edge that is not a boundary edge of its sheet; [`Error::Declined`] of the kind
+/// [`TOO_MANY_STATIONS`] past `most_stations`.
+pub fn sheet_seams_along(
+    sheets: &[(&Body, &Order)],
+    edges: &[&[usize]],
+    zone_mm: f64,
+    stations: usize,
+    most_stations: usize,
+    tolerances: ContinuityTolerances,
+) -> Result<SheetSeams> {
     let tol = tolerances.by_order();
     let twice = sheets
         .iter()
@@ -535,6 +654,7 @@ pub fn sheet_seams(
         .any(|(i, (a, _))| sheets.iter().skip(i + 1).any(|(b, _)| std::ptr::eq(*a, *b)));
     if sheets.len() < 2
         || twice
+        || !(edges.is_empty() || edges.len() == sheets.len())
         || !(zone_mm.is_finite() && zone_mm > 0.0)
         || !(MIN_STATIONS..=MAX_STATIONS).contains(&stations)
         || !tol.iter().all(|t| t.is_finite() && *t >= 0.0)
@@ -550,10 +670,10 @@ pub fn sheet_seams(
     run_on("continuity::sheet_seams", &inputs, |k| {
         // each sheet once (refused above when given twice), read only, under the kernel's lock
         let guards: Vec<_> = sheets.iter().map(|(b, _)| b.lock()).collect();
-        let mut edges = Vec::with_capacity(sheets.len());
-        for (g, (_, order)) in guards.iter().zip(sheets) {
-            match boundary(g, order)? {
-                Ok(e) => edges.push(e),
+        let mut found: Vec<Vec<BoundaryEdge>> = Vec::with_capacity(sheets.len());
+        for (i, (g, (_, order))) in guards.iter().zip(sheets).enumerate() {
+            match boundary(k, g, order, edges.get(i).copied().unwrap_or_default())? {
+                Ok(e) => found.push(e),
                 Err(err) => return Ok(Err(err)),
             }
         }
@@ -561,75 +681,206 @@ pub fn sheet_seams(
             seams: Vec::new(),
             unproved: Vec::new(),
             unmeasured: Vec::new(),
+            open: Vec::new(),
+            alone: 0,
         };
-        for (i, (ba, ea)) in guards.iter().zip(&edges).enumerate() {
-            for (j, (bb, eb)) in guards.iter().zip(&edges).enumerate().skip(i + 1) {
-                for &(ia, a, fa) in ea {
-                    for &(ib, b, fb) in eb {
+        let mut left = most_stations;
+        for (i, ba) in guards.iter().enumerate() {
+            for (j, bb) in guards.iter().enumerate().skip(i + 1) {
+                let (Some(ea), Some(eb)) = pair_of(&mut found, i, j) else {
+                    continue;
+                };
+                for a in ea.iter_mut() {
+                    for b in eb.iter_mut() {
+                        if !a.reach.may_meet(&b.reach, zone_mm) {
+                            continue;
+                        }
                         k.check_cancelled("continuity::sheet_seams")?;
                         let meet = SheetMeet {
                             sheets: [i, j],
-                            edges: [ia, ib],
+                            edges: [a.index, b.index],
                         };
-                        let (Some(ca), Some(cb)) = (edge::curve(ba, a)?, edge::curve(bb, b)?)
-                        else {
-                            continue;
+                        let pair = [(&**ba, &mut *a), (&**bb, &mut *b)];
+                        let met = match meeting(k, pair, zone_mm, stations, &mut left)? {
+                            Ok(met) => met,
+                            Err(err) => return Ok(Err(err)),
                         };
-                        let (va, vb) = (edge::interval(ba, a)?, edge::interval(bb, b)?);
-                        let run = match ca.proved_overlap(k, &va, cb, &vb, zone_mm)? {
-                            Overlap::Apart => continue,
-                            Overlap::Unproved(_) => {
-                                out.unproved.push(meet);
-                                continue;
+                        match met {
+                            Meeting::Apart => {}
+                            Meeting::Unproved => out.unproved.push(meet),
+                            Meeting::Unmeasured => out.unmeasured.push(meet),
+                            Meeting::Measured {
+                                run,
+                                beside,
+                                length_mm,
+                                stations,
+                            } => {
+                                let g1 = G1AllAlong::NotDecided(G1_ONE_EDGE.into());
+                                let Some(report) = report(a.index, stations, tol, g1) else {
+                                    out.unmeasured.push(meet);
+                                    continue;
+                                };
+                                a.covered.push((run.fractions[0], beside[0]));
+                                b.covered.push((run.fractions[1], beside[1]));
+                                out.seams.push(SheetSeam {
+                                    sheets: [i, j],
+                                    edges: [a.index, b.index],
+                                    along: run.fractions,
+                                    length_mm,
+                                    report,
+                                });
                             }
-                            Overlap::Proved(run) => run,
-                        };
-                        let (Some(da), Some(db)) =
-                            (runs_forward(ba, a, fa)?, runs_forward(bb, b, fb)?)
-                        else {
-                            out.unmeasured.push(meet);
-                            continue;
-                        };
-                        // agreeing sides run the seam opposite ways; else the second sheet's
-                        // other side agrees
-                        let agree = (da == db) != run.same_sense;
-                        let fb = if agree {
-                            fb
-                        } else {
-                            let (Some(x), Some(y)) = face_p2::faceuses(bb, b_face(bb, fb)?)? else {
-                                out.unmeasured.push(meet);
-                                continue;
-                            };
-                            if x == fb {
-                                y
-                            } else {
-                                x
-                            }
-                        };
-                        let measured = continuity_over(
-                            k,
-                            ca,
-                            va,
-                            run.fractions[0],
-                            [(&**ba, fa), (&**bb, fb)],
-                            stations,
-                        )?;
-                        let g1 = G1AllAlong::NotDecided(G1_ONE_EDGE.into());
-                        match report(ia, measured, tol, g1) {
-                            Some(report) => out.seams.push(SheetSeam {
-                                sheets: [i, j],
-                                edges: [ia, ib],
-                                along: run.fractions,
-                                report,
-                            }),
-                            None => out.unmeasured.push(meet),
                         }
                     }
                 }
             }
         }
+        for (sheet, (b, edges)) in guards.iter().zip(&found).enumerate() {
+            for e in edges {
+                if !(e.met || e.named) {
+                    out.alone += 1;
+                    continue;
+                }
+                let Some(curve) = edge::curve(b, e.edge)? else {
+                    continue;
+                };
+                let interval = edge::interval(b, e.edge)?;
+                for (along, beside) in left_over(&e.covered) {
+                    let length = edge_part(k, curve, interval, along, 0, LENGTH_ACCURACY)?.length;
+                    if lies_beside(length, beside, tolerances.gap_mm) {
+                        continue;
+                    }
+                    if let Err(err) = spend(&mut left, stations) {
+                        return Ok(Err(err));
+                    }
+                    let part = edge_part(k, curve, interval, along, stations, LENGTH_ACCURACY)?;
+                    out.open.push(OpenPiece {
+                        sheet,
+                        edge: e.index,
+                        along,
+                        length_mm: part.length,
+                        points: part.points.into_iter().map(array).collect(),
+                    });
+                }
+            }
+        }
         Ok(Ok(out))
     })?
+}
+
+/// The entries `i < j` of `all`, both to change.
+fn pair_of<T>(all: &mut [T], i: usize, j: usize) -> (Option<&mut T>, Option<&mut T>) {
+    let mut wanted = all
+        .iter_mut()
+        .enumerate()
+        .filter(|(at, _)| *at == i || *at == j)
+        .map(|(_, t)| t);
+    (wanted.next(), wanted.next())
+}
+
+/// How two sheets' boundary edges meet ([`meeting`]).
+enum Meeting {
+    /// Not at all, or at a point.
+    Apart,
+    /// At both ends of a run the kernel does not prove within the zone.
+    Unproved,
+    /// Along a run no station of which can be measured.
+    Unmeasured,
+    /// Along a run.
+    Measured {
+        run: Run,
+        /// How far each edge still lies beside the other past the low and high end of its part
+        /// ([`beside_run_ends`]).
+        beside: [[f64; 2]; 2],
+        /// The run's length along the first edge.
+        length_mm: f64,
+        /// The stations over it.
+        stations: Vec<ContinuityStation>,
+    },
+}
+
+/// How boundary edge `a` of one sheet meets `b` of another within `zone_mm`, measured at
+/// `stations`, taken from the `left` ones the caller allows ([`spend`]). Marks both as met where
+/// they do.
+fn meeting(
+    k: &solidcore::Kernel,
+    [(ba, a), (bb, b)]: [(&Brep, &mut BoundaryEdge); 2],
+    zone_mm: f64,
+    stations: usize,
+    left: &mut usize,
+) -> solidcore::Result<Result<Meeting>> {
+    let (Some(ca), Some(cb)) = (edge::curve(ba, a.edge)?, edge::curve(bb, b.edge)?) else {
+        return Ok(Ok(Meeting::Apart));
+    };
+    let (va, vb) = (edge::interval(ba, a.edge)?, edge::interval(bb, b.edge)?);
+    let overlap = ca.proved_overlap(k, &va, cb, &vb, zone_mm)?;
+    if overlap == Overlap::Apart {
+        return Ok(Ok(Meeting::Apart));
+    }
+    a.met = true;
+    b.met = true;
+    let Overlap::Proved(run) = overlap else {
+        return Ok(Ok(Meeting::Unproved));
+    };
+    let (Some(da), Some(db)) = (
+        runs_forward(ba, a.edge, a.upward)?,
+        runs_forward(bb, b.edge, b.upward)?,
+    ) else {
+        return Ok(Ok(Meeting::Unmeasured));
+    };
+    // agreeing sides run the seam opposite ways; else the second sheet's other side agrees
+    let agree = (da == db) != run.same_sense;
+    let side_b = if agree {
+        b.upward
+    } else {
+        let (Some(x), Some(y)) = face_p2::faceuses(bb, b_face(bb, b.upward)?)? else {
+            return Ok(Ok(Meeting::Unmeasured));
+        };
+        if x == b.upward {
+            y
+        } else {
+            x
+        }
+    };
+    if let Err(err) = spend(left, stations) {
+        return Ok(Err(err));
+    }
+    let measured = continuity_between(
+        k,
+        [(ca, va), (cb, vb)],
+        &run,
+        [(ba, a.upward), (bb, side_b)],
+        stations,
+    )?;
+    Ok(Ok(Meeting::Measured {
+        beside: beside_run_ends(k, [(ca, va), (cb, vb)], &run, zone_mm, LENGTH_ACCURACY)?,
+        length_mm: edge_part(k, ca, va, run.fractions[0], 0, LENGTH_ACCURACY)?.length,
+        run,
+        stations: measured,
+    }))
+}
+
+/// The parts of an edge (fractions of it, 0 to 1) the parts `covered` leave over, in order along
+/// it, each with how much of it still lies beside the edges the covered parts next to it run
+/// along, from either of its ends.
+fn left_over(covered: &[([f64; 2], [f64; 2])]) -> Vec<([f64; 2], [f64; 2])> {
+    let mut parts = covered.to_vec();
+    parts.sort_by(|(a, _), (b, _)| a[0].total_cmp(&b[0]));
+    let mut out = Vec::new();
+    // how far the edge is covered, and how far past there it lies beside the other edge
+    let (mut reached, mut beside) = (0.0_f64, 0.0_f64);
+    for ([low, high], [before, after]) in parts {
+        if low > reached {
+            out.push(([reached, low], [beside, before]));
+        }
+        if high > reached {
+            (reached, beside) = (high, after);
+        }
+    }
+    if reached < 1.0 {
+        out.push(([reached, 1.0], [beside, 0.0]));
+    }
+    out
 }
 
 /// The face of face use `fu`.

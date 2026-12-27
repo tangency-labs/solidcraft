@@ -1671,6 +1671,15 @@ impl Body {
         given.or_else(|| self.record().edges.get(edge).map(edge_exact_of))
     }
 
+    /// Edge `edge` (canonical index) on its exact curve ([`Body::edge_exact`]) with its vertices and
+    /// no uses: what measuring to the edge takes, with no record made for a body another kernel
+    /// holds whose kernel gives its topology and the curve. `None` past the body's edges.
+    #[track_caller]
+    pub(crate) fn edge_alone(&self, edge: usize) -> Option<brep::Edge> {
+        let vertices = self.topology().edge_vertices(edge)?;
+        Some(brep::Edge { vertices, ..edge_of_exact(self.edge_exact(edge)?) })
+    }
+
     /// Edge `edge` (canonical index) when its curve is one straight line
     /// ([`crate::point_path::edge_line`]): its ends and unit direction. `None` past the body's
     /// edges, for a mesh body, and for a curved or degenerate edge. A body another kernel holds
@@ -5663,7 +5672,7 @@ impl Body {
 
     /// The body's exact form for `what`, which a mesh body and a record the kernel refuses have
     /// none of.
-    fn exact_form(&self, what: &str) -> Result<OpsForm> {
+    pub(crate) fn exact_form(&self, what: &str) -> Result<OpsForm> {
         self.ops_body_result(what, || KernelError::Failed(format!("{what}: exact face form unavailable")))
     }
 

@@ -44,7 +44,7 @@ pub use solidcraft_kernel_api::{DisplayGuide, DisplayGuidePoint, GuidedMesh, Mes
 use super::form_services::form_clearance::{Clearance, FormCage, Raises, Want};
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
-use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
+use solidcraft_kernel_api::continuity::{BetweenReport, ContinuityReport, ContinuityTolerances, EdgePick};
 
 /// The stub's refusal of `what`: the operation's failure, in the stub's words.
 pub(crate) fn refused<T>(what: &str) -> Result<T> {
@@ -2187,6 +2187,28 @@ pub fn pick_edges(_body: &Body, _picks: &[EdgePick]) -> Result<Vec<usize>> {
 /// Always, in the stub build: it measures no seam.
 pub fn seam_diagnostics(_body: &Body, _edges: &[usize], _samples: usize, _tolerances: ContinuityTolerances) -> Result<ContinuityReport> {
     refused("continuity")
+}
+
+/// The open edges `picks` mean.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn pick_open_edges(_body: &Body, _picks: &[EdgePick]) -> Result<Vec<usize>> {
+    refused("continuity picks")
+}
+
+/// The continuity of the seams between the open edges of two bodies.
+///
+/// # Errors
+/// Always, in the stub build: it measures no seam.
+pub fn seams_between(
+    _bodies: [&Body; 2],
+    _edges: [&[usize]; 2],
+    _search_mm: f64,
+    _samples: usize,
+    _tolerances: ContinuityTolerances,
+) -> Result<BetweenReport> {
+    refused("continuity between bodies")
 }
 
 /// The points of the edges that continue the edges `picks` take tangentially.
