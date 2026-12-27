@@ -7,7 +7,8 @@
 //! earlier round refused naming the size that builds, its sizing's work bounded
 //! (solidcore#3553); a boss's foot round running past the block's rim, trimmed by the block's
 //! side continued (owner 2026-12-06: overflow builds), and past a leaning round wall's rim, by that
-//! wall continued (SolidCraft #31899); a concave chamfer at least as wide as
+//! wall continued (SolidCraft #31899), or past a notch's floor, along its round wall (#36046); a
+//! concave chamfer at least as wide as
 //! the floor it runs along, built flush with the continued outer wall (#24779); a chamfer or
 //! round at a flush tab's foot built beside a rounded boss with chamfered feet (solidcore#3741);
 //! a blend that leaves a flat ring a hair wide beside a hole's rim or another blend, whichever
@@ -5847,6 +5848,119 @@ fn a_notched_strip_s_edges_are_rounded_with_one_piece_left_out() {
     let below = half(rounded(&[whole]), 12.875 - 30.0);
     let want = above + below;
     assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
+
+/// SolidCraft #36046: a blend ending on the round wall of a notch shallower than itself follows
+/// that wall past the notch's floor. A 47.5 x 17.5 x 17.5 bar, with and without a block joined
+/// over its left end flush with its front, a notch of radius 5 about (40, 0) cut into its top,
+/// and the front top edge blended up to the notch. The section of the blend at depth `y` behind
+/// the front is `h(y)` high (`r - sqrt(y (2 r - y))` for a round, `r - y` for a chamfer) and runs
+/// to the wall at `40 - sqrt(25 - y^2)`, however deep the notch: the blend takes off
+/// `int_0^r h(y) (40 - sqrt(25 - y^2) - x0) dy`, by Simpson's rule in `t`, `y = r t^2`, where the
+/// integrand is smooth. A notch deeper than the blend (4) leaves its floor clear of it.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor() {
+    let taken = |r: f64, kind: Blend, x0: f64| {
+        let f = |t: f64| {
+            let y = r * t * t;
+            let h = if kind == Blend::Round {
+                r - r * t * (2.0 - t * t).sqrt()
+            } else {
+                r - y
+            };
+            h * (40.0 - (25.0 - y * y).sqrt() - x0) * 2.0 * r * t
+        };
+        let n = 2000;
+        let step = 1.0 / f64::from(n);
+        let inner: f64 = (1..n)
+            .map(|i| f(f64::from(i) * step) * if i % 2 == 1 { 4.0 } else { 2.0 })
+            .sum();
+        (f(0.0) + inner + f(1.0)) * step / 3.0
+    };
+    all_fixes();
+    for (joined, x0) in [(true, 20.0), (false, 0.0)] {
+        for kind in [Blend::Round, Blend::Chamfer] {
+            for (r, depth) in [(3.0, 4.0), (3.0, 2.5), (3.0, 1.0), (4.0, 2.5)] {
+                let label = format!("{kind:?} {r}, notch {depth} deep, joined {joined}");
+                let mut b = make_box([0.0; 3], [47.5, 17.5, 17.5]).unwrap();
+                if joined {
+                    let block = make_box([2.5, 0.0, 12.5], [17.5, 15.0, 17.5]).unwrap();
+                    b = boolean::boolean(b, block, BooleanOp::Union)
+                        .unwrap()
+                        .unwrap();
+                }
+                let notch = make_cylinder([40.0, 0.0, 17.5 - depth], 5.0, 5.0).unwrap();
+                let b = boolean::boolean(b, notch, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+                let before = b.volume(1e-12).unwrap();
+                let e = edge_at(&b, [27.5, 0.0, 17.5]);
+                blend(&b, kind, &[e], &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+                let report = b.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{label}: {report}");
+                let (got, want) = (before - b.volume(1e-12).unwrap(), taken(r, kind, x0));
+                assert!(
+                    (got - want).abs() < 1e-6 * want,
+                    "{label}: took off {got}, not {want}"
+                );
+            }
+        }
+    }
+}
+
+/// SolidCraft #36046: beside a second notch narrower than the blend, the blend follows no wall and
+/// ends flat at both notches, instead of running on past the narrow one along an edge nobody
+/// picked. A 60 x 20 x 20 bar with a wide shallow notch of radius 6.65 about (12, 0) and a narrow
+/// one about (48, 0), the front top edge between them blended at 5.44. The section of the blend,
+/// `(1 - pi / 4) r^2` for a round and `r^2 / 2` for a chamfer, runs between the notches' openings
+/// in the front, at `x = 18.65` and at 48 less the narrow notch's radius at the top. The narrow
+/// notch is deeper or shallower than the blend, with a round or a conical wall.
+#[test]
+fn a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it() {
+    all_fixes();
+    let r = 5.44;
+    for (kind, section) in [
+        (Blend::Round, (1.0 - std::f64::consts::FRAC_PI_4) * r * r),
+        (Blend::Chamfer, r * r / 2.0),
+    ] {
+        for (radius, depth, taper) in [
+            (3.53, 5.49, 0.0),
+            (2.0, 8.0, 0.0),
+            (3.53, 4.0, 0.0),
+            (3.53, 4.0, 1.0),
+            (2.0, 5.49, 1.0),
+        ] {
+            let label = format!("{kind:?}, narrow notch {radius} by {depth}, taper {taper}");
+            let height = depth + 5.0;
+            let wide = make_cylinder([12.0, 0.0, 17.39], 6.65, 7.61).unwrap();
+            let at = [48.0, 0.0, 20.0 - depth];
+            let narrow = if taper > 0.0 {
+                make_cone(at, radius, radius + taper, height).unwrap()
+            } else {
+                make_cylinder(at, radius, height).unwrap()
+            };
+            let mut b = make_box([0.0; 3], [60.0, 20.0, 20.0]).unwrap();
+            for notch in [wide, narrow] {
+                b = boolean::boolean(b, notch, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            let before = b.volume(1e-12).unwrap();
+            let e = edge_at(&b, [30.0, 0.0, 20.0]);
+            blend(&b, kind, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            let got = before - b.volume(1e-12).unwrap();
+            let want = section * (48.0 - radius - taper * depth / height - 18.65);
+            assert!(
+                (got - want).abs() < 1e-6 * want,
+                "{label}: took off {got}, not {want}"
+            );
+        }
+    }
 }
 
 /// What a blend of size `s` of an upright right-angled edge takes off for each unit of slope of
