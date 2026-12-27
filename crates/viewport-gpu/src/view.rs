@@ -5930,7 +5930,7 @@ impl Renderer {
                 queue.write_buffer(
                     &res.moving_uniform,
                     0,
-                    &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform),
+                    &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform, res.screen_scale(cb)),
                 );
                 res.pic.moving_on = true;
             }
@@ -6031,7 +6031,16 @@ impl Renderer {
         queue.write_buffer(
             &res.uniform,
             0,
-            &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain),
+            &uniform_bytes_placing(
+                cb,
+                cb.size_px[0],
+                cb.size_px[1],
+                res.linear_out,
+                res.target.reversed_depth(),
+                res.slope_gain,
+                IDENTITY,
+                res.screen_scale(cb),
+            ),
         );
         if let Some(a) = &cb.access
             && a.version != res.access_version
@@ -7040,6 +7049,16 @@ impl Renderer {
     /// [`Renderer::own_frame`] and [`Renderer::draw_own_frame`] in one go: `false` when the frame
     /// cannot be drawn into one of its own (too small a gain, a zero-sized viewport, a refusal),
     /// and is drawn as usual.
+    /// Viewport pixels per pixel of the frame `cb` is drawn at: below 1 where it is drawn
+    /// larger ([`Renderer::own_frame`]), above 1 where smaller.
+    fn screen_scale(&self, cb: &Frame) -> f32 {
+        if cb.ssaa == 1.0 {
+            return 1.0;
+        }
+        supersampled_within(cb.size_px, cb.ssaa, self.max_texture, self.target.samples, self.frame_budget)
+            .map_or(1.0, |[w, _]| cb.size_px[0] / w.max(1) as f32)
+    }
+
     fn supersample(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, cb: &Frame, see_through: bool) -> bool {
         let Some(size) = self.own_frame(device, encoder, cb, see_through) else { return false };
         self.draw_own_frame(encoder, cb, size, see_through);
@@ -7172,12 +7191,12 @@ pub fn clip_hatches(hatch: &[usize]) -> [usize; MAX_SECTION_PLANES] {
 
 /// Uniform bytes for a frame.
 pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32) -> Vec<u8> {
-    uniform_bytes_placing(cb, w, h, linear, reversed, slope_gain, IDENTITY)
+    uniform_bytes_placing(cb, w, h, linear, reversed, slope_gain, IDENTITY, 1.0)
 }
 
 /// Uniform bytes for the frame's moving layer: its scene drawn moved by `model`.
-fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
-    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, slope_gain, model)
+fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4], screen_scale: f32) -> Vec<u8> {
+    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, slope_gain, model, screen_scale)
 }
 
 /// The world direction `d` in the frame a rigid `model` moves from (its rotation turned back).
@@ -7186,7 +7205,17 @@ fn local_direction(model: &[[f32; 4]; 4], d: [f32; 3]) -> [f32; 3] {
     [column(0), column(1), column(2)]
 }
 
-fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+fn uniform_bytes_placing(
+    cb: &Frame,
+    w: f32,
+    h: f32,
+    linear: bool,
+    reversed: bool,
+    slope_gain: f32,
+    model: [[f32; 4]; 4],
+    screen_scale: f32,
+) -> Vec<u8> {
     let gpu_vp = gpu_view_proj_turned(cb.view_proj, cb.turned_depth, reversed);
     let mut v: Vec<f32> = gpu_vp.iter().flatten().copied().collect();
     v.extend([cb.back[0], cb.back[1], cb.back[2], if linear { 1.0 } else { 0.0 }]);
@@ -7205,7 +7234,7 @@ fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: boo
         None => v.extend([0.0; 8]),
     }
     v.extend(cb.eye);
-    v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, 0.0, 0.0]);
+    v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, screen_scale, 0.0]);
     v.extend(cb.analysis_colors);
     v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE * slope_gain, first_moved]);
     v.extend(model.iter().flatten());

@@ -10,7 +10,8 @@ struct U {
     acc_u: vec4<f32>,  // accessibility map axes (xyz, offset)
     acc_v: vec4<f32>,
     eye: vec4<f32>,    // eye position, w = 1 for perspective (0: orthographic, looking along -back)
-    ao: vec4<f32>,     // x: radius in world units (zero: disabled), y: samples per pixel
+    ao: vec4<f32>,     // x: radius in world units (zero: disabled), y: samples per pixel, z: viewport
+                       // pixels per drawn pixel (`screen_px`)
     // analysis colours (`theme::AnalysisColors`): draft positive, between, negative; reachable,
     // blocked; curvature flat, middle, tight; thickness clip below-min (black), above-max (white)
     ana_c: array<vec4<f32>, 10>,
@@ -528,6 +529,12 @@ fn cap_depth(wp: vec3<f32>, z: f32) -> f32 {
     return clamp(c.z / c.w, 0.0, z);
 }
 
+/// The fragment at `pos` in the viewport's own pixels, for patterns spaced on the screen: a frame
+/// drawn larger (Supersampling) or smaller and then scaled keeps their spacing.
+fn screen_px(pos: vec4<f32>) -> vec2<f32> {
+    return pos.xy * u.ao.z;
+}
+
 /// The cut face in its body's colour ("from component" colouring), tinted toward the cap colour
 /// so it reads as a cut, hatched at the angle of the plane it lies on; by part, toward the body's
 /// own hatch colour, a turned part's stripes a quarter turn round. With the hatch off (`u.cap.a`
@@ -542,7 +549,7 @@ fn cap_color(i: TOut) -> vec4<f32> {
         if ((k & 1u) == 1u) { s = vec2<f32>(-s.y, s.x); }
     }
     let base = mix(i.c.rgb, tint, 0.35);
-    let h = fract(dot(i.pos.xy, s));
+    let h = fract(dot(screen_px(i.pos), s));
     return out_color(vec4<f32>(select(base, base * 0.6, h < 0.22), 1.0));
 }
 
@@ -964,7 +971,8 @@ fn ramp(t: f32) -> vec3<f32> {
 /// section cap's 45 degree hatch over it, so colour is not the only cue.
 fn stripe(i: TOut, c: vec3<f32>) -> vec3<f32> {
     if (u.ana_f.x < 0.5) { return c; }
-    let h = fract((i.pos.x + i.pos.y) / 9.0);
+    let p = screen_px(i.pos);
+    let h = fract((p.x + p.y) / 9.0);
     return select(c, c * 0.6, h < 0.22);
 }
 
@@ -972,7 +980,8 @@ fn stripe(i: TOut, c: vec3<f32>) -> vec3<f32> {
 /// light lines on black) for below `min`, and `dir = -1` (-45 deg, dark lines on white) for above
 /// `max`. Mixing toward `contrast` keeps lines visible on pure black and pure white alike.
 fn clip_hatch(i: TOut, base: vec3<f32>, contrast: vec3<f32>, dir: f32) -> vec3<f32> {
-    let h = fract((i.pos.x + dir * i.pos.y) / 9.0);
+    let p = screen_px(i.pos);
+    let h = fract((p.x + dir * p.y) / 9.0);
     return select(base, mix(base, contrast, 0.55), h < 0.22);
 }
 

@@ -1192,6 +1192,59 @@ mod tests {
         assert!(shades(&two) >= shades(&one), "2x: {} shades, 1x: {}", shades(&two), shades(&one));
     }
 
+    /// Screen-space stripes (a section's hatch, a draft face's) keep their spacing in the
+    /// picture's own pixels when it is drawn larger and filtered down: at 2x they came twice as
+    /// dense.
+    #[test]
+    fn supersampling_keeps_the_spacing_of_screen_stripes() {
+        let capturer = match Capturer::headless(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        // A square at height `z` filling the middle of a top view, facing up or down.
+        let square = |z: f64, up: bool| {
+            let corners = [(-4.0, -4.0), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)].map(|(x, y)| Vec3::new(x, y, z));
+            Arc::new(Mesh {
+                positions: corners.to_vec(),
+                normals: vec![Vec3::new(0.0, 0.0, if up { 1.0 } else { -1.0 }); 4],
+                triangles: if up { vec![[0, 1, 2], [0, 2, 3]] } else { vec![[0, 2, 1], [0, 3, 2]] },
+                tri_face: vec![0, 0],
+                ..Default::default()
+            })
+        };
+        let mut cam = Camera { distance: 20.0, ..Camera::default() };
+        cam.set_view(solidcraft_viewport::StandardView::Top);
+        // The far wall of a body seen through its cut, and a face that fails a draft analysis.
+        let cap = Scene {
+            meshes: vec![SceneMesh::solid(square(-1.0, false), Rgb(150, 160, 175))],
+            radius: 8.0,
+            clip: vec![(Vec3::new(0.0, 0.0, 1.0), 0.0)],
+            ..Default::default()
+        };
+        let mut colors = solidcraft_color::AnalysisColors::DEFAULT;
+        colors.hatch = true;
+        let draft = Scene {
+            meshes: vec![SceneMesh::solid(square(0.0, true), Rgb(150, 160, 175))],
+            radius: 8.0,
+            analysis: Some(solidcraft_viewport::SceneAnalysis { mode: AnalysisMode::Draft { pull: Vec3::new(0.0, 0.0, -1.0), angle: 3.0 }, colors }),
+            ..Default::default()
+        };
+        for (name, mut scene) in [("section", cap), ("draft", draft)] {
+            // How often the middle row turns from light to dark and back.
+            let mut turns = |factor: u32| {
+                scene.supersample = Some(factor);
+                let rgba = capturer.rgba(&scene, &cam, 96, 96).unwrap();
+                let row: Vec<u32> = (32..64).map(|x| rgba[(48 * 96 + x) * 4..][..3].iter().map(|v| u32::from(*v)).sum()).collect();
+                let (lo, hi) = (*row.iter().min().unwrap(), *row.iter().max().unwrap());
+                assert!(hi - lo > 40, "{name} at {factor}x shows stripes: {lo}..{hi}");
+                row.windows(2).filter(|w| (w[0] * 2 < lo + hi) != (w[1] * 2 < lo + hi)).count()
+            };
+            let (one, two) = (turns(1), turns(2));
+            assert!(one.abs_diff(two) <= 2, "{name}: {one} light-dark turns at 1x, {two} at 2x");
+        }
+    }
+
     /// A multisampled picture is resolved into a new texture nothing else writes. On some AMD
     /// Radeon Direct3D 12 drivers an uncleared one read back black or as garbage, so `ui.render`
     /// and the MCP screenshot came back black while the window showed the model (#10140). Each
