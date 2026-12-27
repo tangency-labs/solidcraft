@@ -4490,6 +4490,14 @@ fn a_zh_cn_drawings_section_label_and_title_block_print_in_chinese() {
     for english in ["SCALE", "Scale", "Unless stated"] {
         assert!(!words.iter().any(|word| word.contains(english)), "{english} printed in English: {words:?}");
     }
+    let inspected = run(&mut s, "drawing.inspect", json!({}));
+    let cells = inspected["sheets"][0]["title_block_cells"].as_array().unwrap();
+    let note = cells.iter().find(|cell| cell["name"] == "general_tolerances").unwrap();
+    assert!(note["text"].as_str().unwrap().starts_with("除非另有说明"), "{note}");
+    if note["notes"].to_string().contains("refused") {
+        // No font on this computer has the script: the words are left off the paper.
+        return;
+    }
     assert!(words.iter().any(|word| word == "比例"), "the Scale cell's label: {words:?}");
     assert!(words.iter().any(|word| word.starts_with("除非另有说明")), "the template's note: {words:?}");
 }

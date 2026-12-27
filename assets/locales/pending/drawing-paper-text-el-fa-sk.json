@@ -125,7 +125,8 @@
     "drawing.paper.template.part_type": "نقشهٔ قطعه",
     "drawing.paper.view_label.detail": "جزئیات",
     "drawing.paper.view_label.scale": "مقیاس",
-    "drawing.paper.view_label.view": "نما"
+    "drawing.paper.view_label.view": "نما",
+    "revision.first_issue": "انتشار نخست"
   },
   "sk": {
     "drawing.paper.bend.down": "NADOL",
