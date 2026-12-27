@@ -1,0 +1,50 @@
+{
+  "en": {
+    "cmd.drawing.manual_weld.add": "Add Manual Weld Symbol",
+    "cmd.drawing.manual_weld.edit": "Edit Manual Weld Symbol",
+    "cmd.drawing.manual_weld.inspect": "Inspect Manual Weld Symbol",
+    "cmd.drawing.manual_weld.remove": "Remove Manual Weld Symbol"
+  },
+  "ar": {
+    "cmd.drawing.manual_weld.add": "إضافة رمز اللحام اليدوي",
+    "cmd.drawing.manual_weld.edit": "تحرير رمز اللحام اليدوي",
+    "cmd.drawing.manual_weld.inspect": "فحص رمز اللحام اليدوي",
+    "cmd.drawing.manual_weld.remove": "إزالة رمز اللحام اليدوي"
+  },
+  "de": {
+    "cmd.drawing.manual_weld.add": "Manuelles Schweißsymbol hinzufügen",
+    "cmd.drawing.manual_weld.edit": "Manuelles Schweißsymbol bearbeiten",
+    "cmd.drawing.manual_weld.inspect": "Manuelles Schweißsymbol prüfen",
+    "cmd.drawing.manual_weld.remove": "Manuelles Schweißsymbol entfernen"
+  },
+  "he": {
+    "cmd.drawing.manual_weld.add": "הוספת סמל ריתוך ידני",
+    "cmd.drawing.manual_weld.edit": "עריכת סמל ריתוך ידני",
+    "cmd.drawing.manual_weld.inspect": "בדיקת סמל ריתוך ידני",
+    "cmd.drawing.manual_weld.remove": "הסרת סמל ריתוך ידני"
+  },
+  "ja": {
+    "cmd.drawing.manual_weld.add": "手動溶接記号を追加",
+    "cmd.drawing.manual_weld.edit": "手動溶接記号を編集",
+    "cmd.drawing.manual_weld.inspect": "手動溶接記号を確認",
+    "cmd.drawing.manual_weld.remove": "手動溶接記号を削除"
+  },
+  "ko": {
+    "cmd.drawing.manual_weld.add": "수동 용접 기호 추가",
+    "cmd.drawing.manual_weld.edit": "수동 용접 기호 편집",
+    "cmd.drawing.manual_weld.inspect": "수동 용접 기호 검사",
+    "cmd.drawing.manual_weld.remove": "수동 용접 기호 제거"
+  },
+  "vi": {
+    "cmd.drawing.manual_weld.add": "Thêm ký hiệu hàn thủ công",
+    "cmd.drawing.manual_weld.edit": "Sửa ký hiệu hàn thủ công",
+    "cmd.drawing.manual_weld.inspect": "Kiểm tra ký hiệu hàn thủ công",
+    "cmd.drawing.manual_weld.remove": "Xóa ký hiệu hàn thủ công"
+  },
+  "zh": {
+    "cmd.drawing.manual_weld.add": "添加手动焊接符号",
+    "cmd.drawing.manual_weld.edit": "编辑手动焊接符号",
+    "cmd.drawing.manual_weld.inspect": "查看手动焊接符号",
+    "cmd.drawing.manual_weld.remove": "删除手动焊接符号"
+  }
+}

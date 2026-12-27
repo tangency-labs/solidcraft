@@ -58,6 +58,17 @@ impl ToolBody for DesktopToolBody<'_> {
         reveal_new_note(self.ui, rect);
     }
 
+    fn show_in_view<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>, first_frame: &mut Option<u64>) -> bool {
+        let shown = self.ui.scope(|ui| render(ui, fields));
+        let frame = self.ui.ctx().cumulative_frame_nr();
+        // Like a new note, allow for discarded passes and the next frame's panel height.
+        if frame <= first_frame.get_or_insert(frame).saturating_add(1) {
+            let rect = shown.response.rect;
+            self.ui.scroll_to_rect(rect.with_max_y(rect.max.y + crate::ui_kit::Panel::body_fade()), None);
+        }
+        shown.inner
+    }
+
     fn hold_picks(&mut self, picks: PickSlots) -> Option<PickSlots> {
         self.picks = Some(picks);
         None
