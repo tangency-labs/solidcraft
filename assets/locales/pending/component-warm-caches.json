@@ -1,0 +1,83 @@
+{
+  "en": {
+    "cmd.component_warm_caches": "Warm Link Caches",
+    "file_load.warming_caches": "Warming link caches",
+    "help.component.warm_caches": "Recursively builds and rewrites up-to-date geometry and preview caches in linked design files (which updates their modification date), from leaf parts up through subassemblies, without altering design history. Links outside the design's folder stay untouched until their folder is allowed in Preferences.",
+    "warm_caches.done": "Warmed {count} linked design cache(s).",
+    "warm_caches.done_incomplete": "Some linked design caches could not be updated.",
+    "warm_caches.done_none": "All linked design caches are already up to date.",
+    "warm_caches.done_warnings": "Warmed {cached} linked cache(s) ({errors} error(s))."
+  },
+  "ar": {
+    "cmd.component_warm_caches": "تهيئة ذاكرة التخزين المؤقت للروابط",
+    "file_load.warming_caches": "جارٍ تهيئة ذاكرة التخزين المؤقت للروابط",
+    "help.component.warm_caches": "يبني ويعيد كتابة ذواكر التخزين المؤقت للهندسة والمعاينة المحدّثة بشكل متكرر في ملفات التصميم المرتبطة (مما يغيّر تاريخ تعديلها)، من الأجزاء الطرفية صعودًا عبر التجميعات الفرعية، دون تغيير سجل التصميم. تبقى الروابط خارج مجلد التصميم دون لمس حتى يتم السماح بمجلدها في التفضيلات.",
+    "warm_caches.done": "تمت تهيئة ذاكرة التخزين المؤقت لـ {count} تصميم مرتبط.",
+    "warm_caches.done_incomplete": "تعذّر تحديث بعض ذواكر التخزين المؤقت للتصاميم المرتبطة.",
+    "warm_caches.done_none": "جميع ذواكر التخزين المؤقت للتصاميم المرتبطة محدثة بالفعل.",
+    "warm_caches.done_warnings": "تمت تهيئة {cached} ذاكرة تخزين مؤقت مرتبطة ({errors} أخطاء)."
+  },
+  "de": {
+    "cmd.component_warm_caches": "Verknüpfungs-Caches aufwärmen",
+    "file_load.warming_caches": "Verknüpfungs-Caches werden aufgewärmt",
+    "help.component.warm_caches": "Erstellt und überschreibt aktuelle Geometrie- und Vorschau-Caches rekursiv in verknüpften Konstruktionsdateien (wodurch sich deren Änderungsdatum aktualisiert), von Einzelteilen bis hin zu Unterbaugruppen, ohne den Konstruktionsverlauf zu verändern. Verknüpfungen außerhalb des Konstruktionsordners bleiben unberührt, bis ihr Ordner in den Einstellungen freigegeben ist.",
+    "warm_caches.done": "{count} verknüpfte Design-Cache(s) aktualisiert.",
+    "warm_caches.done_incomplete": "Einige verknüpfte Design-Caches konnten nicht aktualisiert werden.",
+    "warm_caches.done_none": "Alle verknüpften Design-Caches sind bereits aktuell.",
+    "warm_caches.done_warnings": "{cached} verknüpfte(r) Cache(s) aktualisiert ({errors} Fehler)."
+  },
+  "fr": {
+    "cmd.component_warm_caches": "Préchauffer les caches des liens",
+    "file_load.warming_caches": "Mise en cache des fichiers liés",
+    "help.component.warm_caches": "Construit et réécrit de manière récursive les caches de géométrie et d'aperçu à jour dans les fichiers de conception liés (ce qui met à jour leur date de modification), des pièces feuilles vers les sous-assemblages, sans modifier l'historique. Les liens hors du dossier du document ne sont ni lus ni modifiés tant que leur dossier n'est pas autorisé dans les Préférences.",
+    "warm_caches.done": "{count} fichier(s) lié(s) mis en cache.",
+    "warm_caches.done_incomplete": "Certains caches de fichiers liés n'ont pas pu être mis à jour.",
+    "warm_caches.done_none": "Tous les caches des fichiers liés sont déjà à jour.",
+    "warm_caches.done_warnings": "{cached} fichier(s) lié(s) mis en cache ({errors} erreur(s))."
+  },
+  "he": {
+    "cmd.component_warm_caches": "חימום מטמון קישורים",
+    "file_load.warming_caches": "מחמם מטמוני קישורים",
+    "help.component.warm_caches": "בונה וכותב מחדש באופן רקורסיבי מטמוני גיאומטריה ותצוגה מקדימה עדכניים בקובצי התכן המקושרים (פעולה המשנה את תאריך השינוי שלהם), מחלקי העלים כלפי מעלה דרך תתי-ההרכבות, מבלי לשנות את היסטוריית התכן. קישורים מחוץ לתיקיית התכן אינם נקראים ואינם משתנים עד שתיקייתם מאושרת בהעדפות.",
+    "warm_caches.done": "נשמרו מטמונים עבור {count} קבצים מקושרים.",
+    "warm_caches.done_incomplete": "חלק ממטמוני הקבצים המקושרים לא עודכנו.",
+    "warm_caches.done_none": "כל המטמונים של הקבצים המקושרים כבר מעודכנים.",
+    "warm_caches.done_warnings": "נשמרו {cached} מטמונים מקושרים ({errors} שגיאות)."
+  },
+  "ja": {
+    "cmd.component_warm_caches": "リンクキャッシュを事前構築",
+    "file_load.warming_caches": "リンクキャッシュを構築中",
+    "help.component.warm_caches": "リンクされたデザインファイルのジオメトリおよびプレビューキャッシュを、末端部品からサブアセンブリへとボトムアップで再帰的に構築・上書きします（ファイルの更新日時が変更されます）。デザイン履歴は変更しません。デザインフォルダ外のリンクは、設定でフォルダが許可されるまで読み取りも変更も行われません。",
+    "warm_caches.done": "{count} 個のリンクデザインキャッシュを構築しました。",
+    "warm_caches.done_incomplete": "一部のリンクデザインキャッシュを更新できませんでした。",
+    "warm_caches.done_none": "すべてのリンクデザインキャッシュは最新です。",
+    "warm_caches.done_warnings": "{cached} 個のリンクキャッシュを構築しました（エラー {errors} 件）。"
+  },
+  "ko": {
+    "cmd.component_warm_caches": "링크 캐시 미리 준비",
+    "file_load.warming_caches": "링크 캐시 준비 중",
+    "help.component.warm_caches": "연결된 디자인 파일의 지오메트리 및 미리보기 캐시를 하위 부품에서 상위 어셈블리 순으로 재귀적으로 생성하여 다시 씁니다(수정 날짜가 변경됨). 디자인 히스토리는 변경하지 않으며, 디자인 폴더 외부의 링크는 환경설정에서 해당 폴더가 허용되기 전까지 읽거나 수정하지 않습니다.",
+    "warm_caches.done": "연결된 디자인 캐시 {count}개를 준비했습니다.",
+    "warm_caches.done_incomplete": "일부 연결된 디자인 캐시를 업데이트할 수 없었습니다.",
+    "warm_caches.done_none": "모든 연결된 디자인 캐시가 이미 최신 상태입니다.",
+    "warm_caches.done_warnings": "연결된 캐시 {cached}개를 준비했습니다(오류 {errors}건)."
+  },
+  "vi": {
+    "cmd.component_warm_caches": "Làm ấm bộ nhớ đệm liên kết",
+    "file_load.warming_caches": "Đang tạo bộ nhớ đệm liên kết",
+    "help.component.warm_caches": "Xây dựng và ghi đè đệ quy bộ nhớ đệm hình học và xem trước mới nhất trong các tệp thiết kế được liên kết (làm thay đổi ngày sửa đổi của tệp), từ các chi tiết lá lên đến cụm lắp ráp con, mà không thay đổi lịch sử thiết kế. Các liên kết ngoài thư mục của thiết kế sẽ không được đọc hay sửa đổi cho đến khi thư mục được cho phép trong Tùy chọn.",
+    "warm_caches.done": "Đã tạo bộ nhớ đệm cho {count} tệp thiết kế liên kết.",
+    "warm_caches.done_incomplete": "Không thể cập nhật một số bộ nhớ đệm của tệp thiết kế liên kết.",
+    "warm_caches.done_none": "Tất cả bộ nhớ đệm của tệp thiết kế liên kết đã được cập nhật.",
+    "warm_caches.done_warnings": "Đã tạo {cached} bộ nhớ đệm liên kết ({errors} lỗi)."
+  },
+  "zh": {
+    "cmd.component_warm_caches": "预热链接缓存",
+    "file_load.warming_caches": "正在预热链接缓存",
+    "help.component.warm_caches": "按从底层零件到子装配体的顺序，递归为链接的设计文件生成并重写最新的几何与预览缓存（这会更新文件的修改日期），而不修改设计历史记录。在首选项中允许相应文件夹之前，设计文件夹之外的链接不会被读取或修改。",
+    "warm_caches.done": "已为 {count} 个链接设计生成缓存。",
+    "warm_caches.done_incomplete": "部分链接设计缓存未能更新。",
+    "warm_caches.done_none": "所有链接设计缓存均已是最新。",
+    "warm_caches.done_warnings": "已生成 {cached} 个链接缓存（{errors} 个错误）。"
+  }
+}
