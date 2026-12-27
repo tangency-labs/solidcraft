@@ -1,6 +1,8 @@
 //! A reviewed pair on a native sheet (#36629). Neither end is searched for by its value,
 //! and a text override or a last-good measurement cannot establish agreement.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{DimensionKind, DimensionTolerance, LabelKind, Status};
@@ -9,7 +11,7 @@ use solidcraft_doc::ids;
 use solidcraft_sketch::{ConstraintKind, LinkSource};
 
 use super::CommandSpec;
-use super::annotation::{dimension_links, plane_now};
+use super::annotation::{dimension_links, plane_reading};
 use super::drawing_dimension::status_words;
 use super::drawing_view::drawn_warning;
 use crate::params::bad;
@@ -94,11 +96,11 @@ fn read_pair(s: &Session, d: &Drawing, id: u64, out: &mut ComparisonResult) -> s
     out.scale = Some(resolved.scale.value.factor());
     s.drawn(d, resolved.source).map_err(unresolved)?;
     // Never use the placed design as a fallback for a different configuration or pose.
-    if s.drawing_is_held() || !crate::drawing_view::ViewSessions::new(s).choice(&resolved).is_placed() {
+    if s.model.is_stale() || s.drawing_is_held() || !crate::drawing_view::ViewSessions::new(s).choice(&resolved).is_placed() {
         return Err(unresolved("view does not show the current model state"));
     }
-    if resolved.cut.is_some() || view.breaks.is_some() || !resolved.overlays.value.is_empty() {
-        return Err(unresolved("a section, broken view or overlay needs separate verification"));
+    if resolved.cut.is_some() || resolved.breaks.is_some() || resolved.flat.is_some() || !resolved.overlays.value.is_empty() {
+        return Err(unresolved("a section, broken view, flat pattern or overlay needs separate verification"));
     }
     if !FailedFeature::of(&s.model.results).is_empty() {
         return Err(unresolved("repair the failed model features before comparing dimensions"));
@@ -115,6 +117,11 @@ fn read_pair(s: &Session, d: &Drawing, id: u64, out: &mut ComparisonResult) -> s
     if refs.iter().any(|r| r.path() != out.path) {
         return Err(unresolved("sheet reference outside the reviewed occurrence"));
     }
+    if let Some(region) = &resolved.detail
+        && sheet.points.iter().any(|point| !region.contains(resolved.basis.to_local(*point)))
+    {
+        return Err(unresolved("measurement extends outside the detail view"));
+    }
     let measured = sheet.measured.ok_or_else(|| unresolved("sheet measurement missing"))?;
     if measured.foreshortened
         && !matches!(
@@ -129,9 +136,12 @@ fn read_pair(s: &Session, d: &Drawing, id: u64, out: &mut ComparisonResult) -> s
 
     let plane = s.doc.annotations.plane(out.plane).ok_or_else(|| unresolved("annotation plane not found"))?;
     check_status("annotation plane", s.doc.annotation_plane_status(&s.model, plane))?;
-    let now = plane_now(s, plane);
+    let (now, warnings) = plane_reading(s, plane);
     if now.is_lost(&out.constraint) {
         return Err(unresolved("model dimension has lost its target"));
+    }
+    if let Some(why) = warnings.first() {
+        return Err(unresolved(format!("cannot verify the annotation plane: {why}")));
     }
     let sketch = &now.sketch;
     let c = sketch
@@ -143,6 +153,7 @@ fn read_pair(s: &Session, d: &Drawing, id: u64, out: &mut ComparisonResult) -> s
     if links.is_empty() {
         return Err(unresolved("model dimension has no geometry link"));
     }
+    let mut bodies = BTreeSet::new();
     for link in links {
         let placed = match &link.placement {
             Some(p) => p.source == out.path,
@@ -155,9 +166,10 @@ fn read_pair(s: &Session, d: &Drawing, id: u64, out: &mut ComparisonResult) -> s
             LinkSource::Edge { body, .. } | LinkSource::Face { body, .. } | LinkSource::Vertex { body, .. } => body,
             _ => return Err(unresolved("model reference is not a body feature")),
         };
-        if !refs.iter().any(|r| r.body() == body) {
-            return Err(unresolved("the two dimensions refer to different bodies"));
-        }
+        bodies.insert(body.as_str());
+    }
+    if bodies != refs.iter().map(|r| r.body()).collect::<BTreeSet<_>>() {
+        return Err(unresolved("the two dimensions refer to different bodies"));
     }
     let kind = match c.kind {
         ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => LabelKind::Diameter,
@@ -177,6 +189,15 @@ fn read_pair(s: &Session, d: &Drawing, id: u64, out: &mut ComparisonResult) -> s
         out.model_unit = "deg".into();
         out.sheet_unit = "deg".into();
     }
+    out.differences = differences(&model, &on_sheet);
+    out.model = Some(model);
+    out.on_sheet = Some(on_sheet);
+    out.status = if out.differences.is_empty() { ComparisonStatus::Equivalent } else { ComparisonStatus::Changed };
+    Ok(())
+}
+
+fn differences(model: &DimensionReading, on_sheet: &DimensionReading) -> Vec<String> {
+    let mut changed = Vec::new();
     for (field, a, b) in
         [("nominal", Some(model.nominal), Some(on_sheet.nominal)), ("lower", model.lower, on_sheet.lower), ("upper", model.upper, on_sheet.upper)]
     {
@@ -186,13 +207,10 @@ fn read_pair(s: &Session, d: &Drawing, id: u64, out: &mut ComparisonResult) -> s
             _ => a.is_none() && b.is_none(),
         };
         if !same {
-            out.differences.push(field.into());
+            changed.push(field.into());
         }
     }
-    out.model = Some(model);
-    out.on_sheet = Some(on_sheet);
-    out.status = if out.differences.is_empty() { ComparisonStatus::Equivalent } else { ComparisonStatus::Changed };
-    Ok(())
+    changed
 }
 
 fn reading(value: f64, tolerance: Option<&DimensionTolerance>, angle: bool) -> std::result::Result<DimensionReading, Problem> {

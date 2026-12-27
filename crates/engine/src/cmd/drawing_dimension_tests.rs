@@ -146,7 +146,8 @@ const COMPARE: &str = "drawing.dimension.compare";
 
 fn reviewed_width() -> (Session, Value) {
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "80 mm"}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": 40, "height": 30, "body_name": "Box"}));
     let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
     let ends = json!([{"vertex": [0, 0, 30], "body": "Box"}, {"vertex": [80, 0, 30], "body": "Box"}]);
     run(&mut s, "sketch.dimension", json!({"sketch": plane, "type": "horizontal", "entities": ends, "text_at": [40, 42]}));
@@ -187,6 +188,75 @@ fn a_reviewed_width_compares_physical_limits_across_scales_and_display_units() {
     assert_eq!(turned["unit"], "mm");
     assert_eq!(turned["on_sheet"], first["on_sheet"]);
     assert_eq!(turned["differences"], json!([]));
+}
+
+#[test]
+fn a_reviewed_detail_can_confirm_only_the_width_its_region_contains() {
+    let (mut s, mut pair) = reviewed_width();
+    let request = json!({"parent": pair["view"], "boundary": {"rectangle": {"min": [-1, 25], "max": [81, 31]}},
+        "scale": "2:1", "place": {"at": [150, 70]}});
+    let detail = run(&mut s, "drawing.view.detail", request)["view"].clone();
+    let kind = json!({"length": {"edge": [40, 0, 30]}});
+    let second = run(&mut s, ADD, json!({"view": detail, "kind": kind, "tolerance": {"plus": 0.2, "minus": 0.1}}));
+    pair["dimension"] = second["dimension"].clone();
+    assert_eq!(comparison(&mut s, &pair)["status"], "unresolved", "the reviewed view is still the parent");
+    pair["view"] = detail;
+    let before = comparison(&mut s, &pair);
+    assert_eq!(before["status"], "equivalent", "{before}");
+    assert_eq!(before["scale"], 2.0);
+    let crop = json!({"rectangle": {"min": [10, 25], "max": [81, 31]}});
+    run(&mut s, "drawing.view.edit", json!({"view": pair["view"], "set": {"boundary": crop}}));
+    let after = comparison(&mut s, &pair);
+    assert_eq!(after["status"], "unresolved", "{after}");
+    assert_eq!(after["differences"], json!([]));
+}
+
+#[test]
+fn a_reviewed_width_uses_the_current_model_and_keeps_absolute_sheet_limits() {
+    let (mut s, pair) = reviewed_width();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "80.05 mm"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let live = comparison(&mut s, &pair);
+    assert_eq!(live["status"], "changed", "{live}");
+    assert_eq!(live["differences"], json!(["lower", "upper"]));
+    for side in ["model", "on_sheet"] {
+        assert!((live[side]["nominal"].as_f64().unwrap() - 80.05).abs() < 1e-8);
+    }
+    assert!((live["model"]["lower"].as_f64().unwrap() - 79.95).abs() < 1e-8);
+    assert_eq!(live["on_sheet"]["lower"], 79.9);
+    run(&mut s, "drawing.view.edit", json!({"view": pair["view"], "set": {"hide_bodies": [{"path": [], "body": "Box"}]}}));
+    let hidden = comparison(&mut s, &pair);
+    assert_eq!(hidden["status"], "unresolved", "{hidden}");
+    assert_eq!(hidden["differences"], json!([]));
+}
+
+#[test]
+fn a_reviewed_angle_reports_both_limits_in_degrees() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let edges = json!([{"edge": [0, 0, 15], "body": "Box"}, {"edge": [40, 0, 0], "body": "Box"}]);
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "type": "angle", "entities": edges, "text_at": [10, 10], "tolerance": {"plus": 0.5, "minus": 0.25}}),
+    );
+    let constraint = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let (mut s, view) = drawn_from_the_front(s);
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let view = ids::encode(view);
+    let kind = json!({"angle": {"a": [40, 0, 0], "b": [0, 0, 15]}});
+    let angle = run(&mut s, ADD, json!({"view": view, "kind": kind, "tolerance": {"lower": 89.75, "upper": 90.5}}));
+    let pair = json!({"plane": plane, "constraint": constraint, "sheet": sheet, "view": view, "dimension": angle["dimension"], "path": []});
+    let result = comparison(&mut s, &pair);
+    assert_eq!(result["status"], "equivalent", "{result}");
+    assert_eq!(result["unit"], "deg");
+    for side in ["model", "on_sheet"] {
+        assert!((result[side]["lower"].as_f64().unwrap() - 89.75).abs() < 1e-8);
+        assert!((result[side]["upper"].as_f64().unwrap() - 90.5).abs() < 1e-8);
+    }
 }
 
 #[test]
