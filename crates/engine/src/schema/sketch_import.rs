@@ -107,7 +107,7 @@ pub struct InsertDrawingKeys {
     /// scale: they keep their shape and move and turn as one. The group's origin goes where `at`
     /// puts the file's origin (with `align` "center", the drawing's middle; with `size_from`
     /// "viewbox" as well, the sheet's middle) and its axis runs along `angle`, about as long as
-    /// the drawing is large. Text stays outside the group (groups of text are not supported yet).
+    /// the drawing is large. Text in the drawing joins the group too.
     /// The reply's `group` gives the group. Default: false.
     #[serde(default)]
     pub group: Option<bool>,
@@ -327,13 +327,31 @@ impl JsonSchema for PositiveMm {
     }
 }
 
-/// An angle in degrees as `angle` is read: a number, whatever its size.
+/// An angle in degrees as `angle` is read: a number, as large as a design file holds it in
+/// radians (it is saved as the group's axis and a text's turn, and the file holds no number past
+/// [`solidcraft_doc::format::MAX_REAL`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AngleDegrees(pub f64);
 
+impl AngleDegrees {
+    /// `degrees` if a design file can hold it as radians, else why not (the words that follow the
+    /// parameter's name).
+    pub(crate) fn within_file(degrees: f64) -> Result<f64, String> {
+        let most = solidcraft_doc::format::MAX_REAL.to_degrees();
+        if degrees.abs() > most {
+            return Err(format!(
+                "must be a number of degrees within ±{most:e} (a design file holds no angle past {:e} radians), not {degrees:e}",
+                solidcraft_doc::format::MAX_REAL
+            ));
+        }
+        Ok(degrees)
+    }
+}
+
 impl<'de> Deserialize<'de> for AngleDegrees {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Value::deserialize(d)?.as_f64().filter(|a| a.is_finite()).map(AngleDegrees).ok_or_else(|| D::Error::custom("must be a number (degrees)"))
+        let a = Value::deserialize(d)?.as_f64().filter(|a| a.is_finite()).ok_or_else(|| D::Error::custom("must be a number (degrees)"))?;
+        Self::within_file(a).map(AngleDegrees).map_err(D::Error::custom)
     }
 }
 

@@ -452,3 +452,100 @@ fn a_corner_relief_that_does_not_fit_or_is_too_small_is_left_out_with_a_note() {
         assert!(rel(volume(&mut s), v0) < 1e-12, "{size}: {} vs {v0}", volume(&mut s));
     }
 }
+
+/// What a route made: the body's volume and box, its flat's area and two sizes and its bends'
+/// lengths, the sizes and the lengths least first.
+fn made(s: &mut Session) -> Vec<f64> {
+    let (v, b, f, (x, y)) = (volume(s), bbox(s), flat(s), flat_size(s));
+    let mut bends: Vec<f64> = bend_rows(s).into_iter().map(|row| row.2).collect();
+    bends.sort_by(f64::total_cmp);
+    let corners = ["min", "max"].into_iter().flat_map(|end| (0..3).map(|k| b[end][k].as_f64().unwrap_or(f64::NAN)).collect::<Vec<_>>());
+    [v, flat_area(&f), x.min(y), x.max(y)].into_iter().chain(corners).chain(bends).collect()
+}
+
+/// The same part is the same metal, whichever tools made it and in whatever order (#34174): a 100
+/// x 60 floor in 2 mm sheet (R 2, K 0.44, a gap of 0.5) with a wall `front` high along its long
+/// edge and one `right` high along its short edge, the corner between them closed. The part made
+/// by each route, named.
+fn floor_and_two_walls(front: f64, right: f64) -> Vec<(&'static str, Vec<f64>)> {
+    let rule = json!({"name": "Same", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "gap": "0.5 mm", "active": true});
+    let (at_front, at_right) = (json!([50, 0, 2]), json!([100, 30, 2]));
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", rule.clone());
+        s
+    };
+    let floor = || {
+        let mut s = start();
+        base(&mut s, 100.0, 60.0);
+        s
+    };
+    let wall = |s: &mut Session, edge: &Value, height: f64| run(s, "sheet.flange", json!({"edges": [edge], "height": height}));
+
+    let mut one = floor();
+    let edges = json!([{"point": at_front, "height": front}, {"point": at_right, "height": right}]);
+    run(&mut one, "sheet.flange", json!({"edges": edges, "height": front}));
+    let mut front_first = floor();
+    wall(&mut front_first, &at_front, front);
+    wall(&mut front_first, &at_right, right);
+    let mut right_first = floor();
+    wall(&mut right_first, &at_right, right);
+    wall(&mut right_first, &at_front, front);
+    // The front wall and the floor drawn as an L and pushed out 100, then the right wall.
+    let mut contour = start();
+    run(&mut contour, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+    run(&mut contour, "sketch.line", json!({"points": [[0, front], [0, 0], [60, 0]]}));
+    run(&mut contour, "sketch.finish", json!({}));
+    let ell = json!({"type": "contour", "sketch": "Profile", "curves": ["l1", "l2"], "distance": 100, "orientation": "side1", "flip": true});
+    run(&mut contour, "sheet.flange", ell);
+    wall(&mut contour, &at_right, right);
+    let mut routes =
+        vec![("one flange", one), ("the front wall first", front_first), ("the right wall first", right_first), ("a contour and a flange", contour)];
+    if front == right {
+        // A block's floor, front and right side, its two edges between them bent.
+        let mut converted = start();
+        run(&mut converted, "solid.box", json!({"length": 100, "width": 60, "height": front, "body_name": "Part"}));
+        let skip = json!([[50, 30, front], [50, 60, front / 2.0], [0, 30, front / 2.0]]);
+        run(&mut converted, "sheet.convert", json!({"body": "Part", "skip": skip, "bends": [[50, 0, 0], [100, 30, 0]]}));
+        // The first route's part, written to STEP and read back as a plain solid.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let mut source = floor();
+        run(&mut source, "sheet.flange", json!({"edges": [at_front, at_right], "height": front}));
+        run(&mut source, "file.export", json!({"path": path.to_string_lossy()}));
+        let mut recognized = start();
+        run(&mut recognized, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let body = recognized.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_default();
+        // The middle of a bend's outside: 4 out from its axis, which lies 4 in from both faces.
+        let o = 4.0 - 4.0 / SQRT_2;
+        run(&mut recognized, "sheet.recognize", json!({"body": body, "face": [50, 30, 0], "bends": [[50, o, o], [100.0 - o, 30, o]]}));
+        routes.extend([("a block converted", converted), ("a solid recognized", recognized)]);
+    }
+    routes
+        .into_iter()
+        .map(|(route, mut s)| {
+            assert!(no_errors_or_warnings(&s), "{route}: {:?}", s.model.results);
+            (route, made(&mut s))
+        })
+        .collect()
+}
+
+/// Every route makes one part (#34174, step 51): the volume, the box, the flat and its bends come
+/// out the same from each. Two walls of one height, then two of different heights, which Convert
+/// and Recognize don't read from a block.
+#[test]
+fn the_same_part_is_the_same_metal_by_every_route() {
+    for (front, right, routes) in [(20.0, 20.0, 6), (20.0, 12.0, 4)] {
+        let parts = floor_and_two_walls(front, right);
+        assert_eq!(parts.len(), routes);
+        let (first, want) = &parts[0];
+        // By hand: each bend takes 2·4 − (π/2)(2 + 0.44·2) = 3.476107 off the sum of its two legs.
+        let bend = 8.0 - FRAC_PI_2 * 2.88;
+        assert!((want[2] - (60.0 + front - bend)).abs() < 1e-6 && (want[3] - (100.0 + right - bend)).abs() < 1e-6, "{first}: {want:?}");
+        assert!((want[0] - want[1] * 2.0).abs() < 0.01 * want[0], "{first} holds about its flat's material: {want:?}");
+        for (route, got) in &parts[1..] {
+            let same = got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6 * b.abs().max(1.0));
+            assert!(same, "{front} and {right} high, {route}: {got:?}\n{first}: {want:?}");
+        }
+    }
+}

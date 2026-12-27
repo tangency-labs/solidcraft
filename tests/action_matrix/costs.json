@@ -105,6 +105,7 @@
   "oracle/81-fillet-spline-radius": {"secs": 71.1, "load": 0.0},
   "oracle/82-thin-extrude-frame": {"secs": 1.7, "load": 0.0},
   "regressions/blind_hole_in_long_d_profile": {"secs": 64.3, "load": 0.2},
+  "regressions/fillet_outer_top_after_inner_round": {"secs": 2328.1, "load": 6.6},
   "regressions/join_struts_on_bore_wall": {"secs": 334.4, "load": 0.8},
   "regressions/lid_ribs_flush_with_window": {"secs": 714.4, "load": 1.6},
   "regressions/lip_swept_flush_round_corner": {"secs": 164.4, "load": 0.9},

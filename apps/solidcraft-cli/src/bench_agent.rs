@@ -190,20 +190,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if run.len() == 100 || i + 1 == commands.len() {
             let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
             let bodies = s.model.state().bodies.len();
-            println!(
+            crate::print_line(&format!(
                 "{}",
                 json!({"step": "build", "commands": i + 1, "bodies": bodies, "command_ms": mean(&run), "display_ms": mean(&shown),
                        "max_ms": run.iter().zip(&shown).map(|(a, b)| a + b).fold(0.0, f64::max)})
-            );
+            ))?;
             run.clear();
             shown.clear();
         }
     }
     let world = s.world_state().map_err(|e| e.to_string())?;
-    println!(
+    crate::print_line(&format!(
         "{}",
         json!({"step": "built", "ms": began.elapsed().as_secs_f64() * 1000.0, "commands": commands.len(), "features": s.doc.features.len(), "bodies": world.bodies.len()})
-    );
+    ))?;
     let path = match flag("--save") {
         Some(p) => p.clone(),
         None => std::env::temp_dir()
