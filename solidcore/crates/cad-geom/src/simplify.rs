@@ -580,7 +580,7 @@ impl Collapser {
         }
         // Open boundaries (sides of one triangle only): a plane across each, weighted, so the
         // boundary keeps its place.
-        sides.sort_erased();
+        sides.sort_unstable();
         for run in sides.chunk_by(|x, y| x.0 == y.0 && x.1 == y.1) {
             if let &[(a, b, t)] = run
                 && let (Some(pa), Some(pb), Some(tri)) = (
@@ -966,7 +966,7 @@ impl Level {
                 }
             }
         }
-        sides.sort_erased();
+        sides.sort_unstable();
         for side in sides.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
             // An edge more than a few triangles meet at is not a surface's: left unsmoothed.
             if side.len() > 16 {

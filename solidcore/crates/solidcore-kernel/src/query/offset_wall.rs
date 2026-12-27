@@ -537,7 +537,7 @@ pub fn wall_candidates(
             }
         }
     }
-    cad_geom::sort::SliceSort::sort_erased(out.as_mut_slice());
+    out.sort_unstable();
     Ok(out)
 }
 

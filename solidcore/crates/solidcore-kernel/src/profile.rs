@@ -39,8 +39,6 @@
 //! absent.
 
 #[cfg(feature = "profile")]
-use cad_geom::sort::SliceSort as _;
-#[cfg(feature = "profile")]
 pub use enabled::*;
 
 /// Opens a profiler scope named `$name` (a `&'static str`, by convention the module path
@@ -85,6 +83,7 @@ pub use crate::profile_scope;
 
 #[cfg(feature = "profile")]
 mod enabled {
+    use cad_geom::sort::SliceSort as _;
     use core::sync::atomic::{AtomicU64, Ordering};
     use std::io::{self, Write};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
