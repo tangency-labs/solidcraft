@@ -81,7 +81,7 @@ fn a_round_edge_shows_its_diameter_radius_and_circumference() {
     };
     h.app.session.selection = vec![edge(&h, on_rim)];
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("Ø", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert_eq!(rows.first(), Some(&row("⌀", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
     assert_eq!(rows.get(1), Some(&row("R", crate::prefs::show_mm(&h.app, 5.0, 1))), "{rows:?}");
     assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
 }
@@ -178,6 +178,16 @@ fn several_edges_show_their_count_and_total_length() {
     assert_eq!(readout(&mut h), vec![row("3 edges", crate::prefs::show_mm(&h.app, 30.0, 1))]);
 }
 
+/// Edges that close a flat loop show the area inside as well, in any order (#37717).
+#[test]
+fn edges_of_a_closed_loop_show_the_area_inside() {
+    let mut h = block();
+    let top = [[5.0, 0.0, 30.0], [5.0, 20.0, 30.0], [0.0, 10.0, 30.0], [10.0, 10.0, 30.0]];
+    h.app.session.selection = top.map(|[x, y, z]| edge(&h, Vec3::new(x, y, z))).to_vec();
+    let area = row(solidcraft_ui_text::tr_by_id("measure.enclosed_area"), crate::prefs::show_mm(&h.app, 200.0, 2));
+    assert_eq!(readout(&mut h), vec![row("4 edges", crate::prefs::show_mm(&h.app, 60.0, 1)), area]);
+}
+
 /// Two edges show their total length as several do, with their distance and angle (#6560).
 #[test]
 fn two_edges_show_their_total_length_with_their_distance() {
@@ -214,7 +224,7 @@ fn a_circle_picked_as_the_pieces_of_its_rim_is_one_edge() {
     };
     h.app.session.selection = rim.clone();
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("Ø", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert_eq!(rows.first(), Some(&row("⌀", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
     assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
     assert!(!rows.iter().any(|(l, _)| l.contains("edges")), "one edge, not a total: {rows:?}");
     // With the bottom circle as well: two edges, each circumference once.

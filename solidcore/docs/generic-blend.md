@@ -1178,6 +1178,10 @@ certified. This replaces building a blend and subtracting the overflow afterward
 *Figure 7. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
 continued cliff face, so the rim moves down.*
 
+A variable round whose radius law has corners (§3.2) is built from its exact sides, with their
+crossing at a peak and the ball's zone at a dip, before it is trimmed: a crease may cross a corner.
+Test: `blend.rs` `a_variable_round_with_a_corner_in_its_law_runs_over_a_hole`.
+
 Where the round reaches over a boss that stands on the end face across the wall's edge, the boss's
 opening splits that edge in two and the rail ends in the gap: the strip of the boss's top laid bare
 is closed along the edge's line to the piece whose loop lies in the material (#36045). A round past
@@ -1252,6 +1256,15 @@ between the planes at its edge's ends (`blend::run_out::plan_to_square_ends`). E
 ends is square to the edge, and nothing else of the part meets the round's band. Test:
 `blend_room.rs` `a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it`.
 
+An equal chamfer whose plane breaks through a wall into the open air behind it (the corner of a
+rim on a plate, chamfered past the rim's inner corner) is cut in the same way, after everything
+else refused it (`blend::run_out::plan_chamfer_through_walls`): its face is left on the walls it
+cuts. It is refused still where the part would fall in two, and where something stands in the
+hollow within the chamfer (`ends_once_from_the_edge`). A round there is refused. Tests:
+`blend_hollow.rs` `a_chamfer_past_a_rims_inner_corner_leaves_two_walls`,
+`a_rim_that_would_fall_in_two_keeps_its_corner`,
+`a_post_behind_the_rims_corner_is_not_cut_away_with_it`.
+
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
 distance on the wider face to the far edge, the triangle of the edge, that contact and the far
@@ -1272,6 +1285,14 @@ is refused naming the same size. A chamfer whose rail leaves the face past its f
 body, at such an end is refused naming a size that stays on the face. Tests: `tangent_rollover.rs`
 `a_window_chamfer_past_its_filled_corners_builds_as_if_the_ceiling_went_on`,
 `a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on`.
+
+A cylindrical or conical wall the blend ends on is continued the same way, along its axis: a round
+ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. The
+wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
+blend wider than the notch comes back to the face it left, and is not ended on the wall this way. Nor is
+any end of a blend that would run on past such a notch, along an edge nobody picked: it ends flat at both.
+Tests: `blend_room.rs` `a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor`,
+`a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it`.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified
@@ -1302,6 +1323,14 @@ of floor narrower than the tolerance, is built the same way: the sliver is consu
 chamfer's edge on the continued wall is split at the sliver's two ends. Test: `blend_room.rs`
 `a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall`.
 Other concave hanging-cliff overflows, rounds among them, remain refused. Convex overflow still moves the sharp edge.
+
+A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
+groove), so large that the ball touching both sides clears the strip, uses the strip up: it is
+the round of the part with the strip taken out and the sides extended to meet behind it, where
+the contact lines are on the sides, nothing comes into a side between its floor edge and its
+contact line (a hole, a boss, a slot, another edge), the end faces are flat and square to the
+edges, and the result holds the whole of the part (`blend::consume`, solidcraft#22150). A round
+too large for such a groove that would cover a hole or a boss is refused naming it.
 
 ### 3.5 Refusals name the size that fits
 

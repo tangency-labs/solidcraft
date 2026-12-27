@@ -411,7 +411,8 @@ const DRAWING_TEST: &str = r#"(async (plate, kept) => {
     }
     const read = [];
     for (const dimension of dimensions) read.push((await run('drawing.dimension.inspect', {dimension})).text);
-    check(same(read, ['100.00', '80.00', 'Ø10.00']), 'the dimensions read ' + JSON.stringify(read));
+    // The numbers, and that the last is a diameter: which character stands for one is not this test's business.
+    check(same(read.map(text => text.replace('Ø', '⌀')), ['100.00', '80.00', '⌀10.00']), 'the dimensions read ' + JSON.stringify(read));
     // The text each dimension's group sets in the scene every export writes. Groups name their
     // objects by number, past what a JavaScript number holds exactly, so they are matched as a set.
     const groups = (await run('drawing.scene', {sheet: 'Sheet 1'})).scene.groups.filter(g => g.kind === 'dimension');
@@ -812,6 +813,10 @@ const API_TEST: &str = r#"(async () => {
     }
     // A design saved where the browser keeps nothing is refused (#18522); browser storage keeps it.
     await rejects(() => app.execute('file.save', {path: '/upload/linked-part.sc'}), 'cannot keep a design at that path');
+    // No command writes over the files the app keeps for itself in browser storage (#35267).
+    for (const name of ['recovery.sc', 'recovery.json', 'keep-p1-a1.sc']) {
+        await rejects(() => app.execute('parameters.export', {path: '/opfs/' + name, format: 'json'}), 'keeps for its own files');
+    }
     // Browser files exist only in the VFS: native filesystem metadata cannot find them.
     await app.execute('file.save', {path: '/opfs/linked-part.sc'});
     await app.execute('file.new');
