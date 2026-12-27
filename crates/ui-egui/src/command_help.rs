@@ -405,6 +405,7 @@ pub const DOCUMENTED: &[&str] = &[
     "surface.offset",
     "surface.offset_curve",
     "surface.patch",
+    "surface.rebuild",
     "surface.reverse_normal",
     "surface.revolve",
     "surface.ruled",

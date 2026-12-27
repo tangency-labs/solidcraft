@@ -188,6 +188,24 @@ pub(crate) fn shown(doc: &Document, mm: f64) -> String {
     format!("{} {unit}", if text == "-0" || text.is_empty() { "0" } else { text })
 }
 
+/// [`shown`] of a length nothing may exceed ("at most 0.0124 mm"): three significant figures,
+/// rounded up, so the text never promises less than `mm`.
+pub(crate) fn shown_at_most(doc: &Document, mm: f64) -> String {
+    let scale = unit_info(unit(doc)).map(|(_, scale)| scale).unwrap_or(1.0);
+    let value = mm / scale;
+    if !(value > 0.0) || !value.is_finite() {
+        return shown(doc, mm);
+    }
+    // `shown` writes six decimals; a step finer than those would be rounded away again. The
+    // factor keeps a value that is already round (0.1) from going one step up by float noise.
+    let step = 10f64.det_powf(value.det_log10().floor() - 2.0).max(1e-6);
+    let rounded = (value / step * (1.0 - 1e-12)).ceil() * step;
+    // What the text says, not the sum behind it, must be no less than the bound.
+    let said = format!("{rounded:.6}").parse::<f64>().unwrap_or(rounded);
+    let rounded = if said < value { rounded + step } else { rounded };
+    shown(doc, rounded * scale)
+}
+
 /// A computed length written into an editable field that is saved as it stands, in the design's
 /// unit: twelve decimals with trailing zeros dropped, so the saved value is the computed one to
 /// well under a nanometre and float noise such as 2.8000000000000003 never shows (#6794).
@@ -360,6 +378,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Surf::Fillet { radius, .. } => vec![radius],
             // The chamfer's angle is not a length.
             Surf::Chamfer { distance, distance2, .. } => vec![distance, distance2],
+            Surf::Rebuild { tolerance, .. } => vec![tolerance],
             _ => vec![],
         },
         D::Sheet(k) => match k {
@@ -506,6 +525,25 @@ mod tests {
         assert_eq!(unit(&mm), "mm");
         assert_eq!(default(&mm, "10"), "10 mm");
         assert_eq!(default(&mm, "0"), "0 mm");
+    }
+
+    /// A bound shown to the user is never smaller than the bound: three figures, rounded up.
+    #[test]
+    fn a_length_shown_as_at_most_is_rounded_up() {
+        let mm = Document::default();
+        let inches = Document { units: "in".into(), ..Document::default() };
+        for (value, expected) in [(0.053247, "0.0533 mm"), (0.6743, "0.675 mm"), (0.1, "0.1 mm"), (12.341, "12.4 mm"), (1e-11, "0.000001 mm")] {
+            assert_eq!(shown_at_most(&mm, value), expected, "{value}");
+        }
+        assert_eq!(shown_at_most(&mm, 0.0), "0 mm");
+        // A hair over a round length (less than the float noise allowed for) still goes up a step.
+        for value in [0.10000000000005, 0.1, 0.053247, 0.9999999999999, 1.0000000000001, 12.340000000000002, 250.0] {
+            let text = shown_at_most(&mm, value);
+            let said: f64 = text.trim_end_matches(" mm").parse().unwrap();
+            assert!(said >= value && said <= value * 1.02, "{value}: {text}");
+        }
+        // 0.6743 mm is 0.026547 in.
+        assert_eq!(shown_at_most(&inches, 0.6743), "0.0266 in");
     }
 
     #[test]

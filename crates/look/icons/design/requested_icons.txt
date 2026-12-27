@@ -418,6 +418,7 @@ surface_morph	false
 surface_offset	false
 surface_offset_curve	false
 surface_patch	false
+surface_rebuild	false
 surface_reverse_normal	false
 surface_revolve	false
 surface_ruled	false
