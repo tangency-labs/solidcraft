@@ -401,7 +401,12 @@ impl Brep {
         self.deleted_surfaces.truncate(log.deleted_surfaces);
         *self.notify_identity = log.notify_identity;
         *self.progress_tag = log.progress_tag;
-        // as a snapshot put back: the value's logs and its surfaces' caches start again
+        self.start_caches_again();
+    }
+
+    /// Leaves this B-rep as a snapshot of it put back would ([`Brep::snapshot`]), without the
+    /// copy: the same value, whose logs and whose surfaces' caches start again.
+    pub(crate) fn start_caches_again(&mut self) {
         *self.removals = RemovalLog::default();
         *self.geometry_writes = GeometryWriteLog::default();
         *self.synced_face_caches = FaceCacheSyncTracker::default();

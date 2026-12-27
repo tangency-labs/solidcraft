@@ -961,7 +961,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .iter()
             .map(|preset| {
                 let item = act("ui.navPreset", preset.translated_label(), "").with(json!({ "preset": preset.id }));
-                if app.preferences.nav == preset.id { item.key("current") } else { item }
+                if app.preferences.navigation.nav == preset.id { item.key("current") } else { item }
             })
             .collect(),
         Target::NamedView { name } => crate::browser::view_items(app, name),
@@ -1369,6 +1369,21 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.drawingEdit", tr!(app, "cmd.drawing.edge_indication.edit"), "edit").with(object));
         }
     }
+    // Selected centre marks turn to lie along a straight edge picked next, or go back on the
+    // sheet's axes (#32487).
+    if let Some(drawing) = drawing
+        && !chosen.is_empty()
+        && chosen.iter().all(|id| drawing.centre_mark(*id).is_some())
+    {
+        let marks: Vec<String> = chosen.iter().map(|id| encode(*id)).collect();
+        v.push(act(ALIGN_MARKS, tr!(app, "ui.drawing_centre_mark_tool.align_to_edge"), "drawing_centre_mark").with(json!({"marks": marks})));
+        if chosen.iter().any(|id| drawing.centre_mark(*id).is_some_and(|mark| mark.along.is_some())) {
+            let mut item = cmd(app, "drawing.center_mark.align", tr!(app, "ui.drawing_centre_mark_tool.align_to_sheet"))
+                .with(json!({"marks": marks, "edge": null}));
+            item.icon = "restore".into();
+            v.push(item);
+        }
+    }
     if !chosen.is_empty() {
         v.push(act("ui.delete", "Delete", "delete").key("Del"));
         v.push(Item::sep());
@@ -1399,6 +1414,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
     v
 }
 
+pub(crate) const ALIGN_MARKS: &str = "ui.drawingAlignMarks";
 pub(crate) const MOVE_TO_SHEET: &str = "drawing.view.move_to_sheet";
 /// The sheet menu's Hide Center Mark (or Line) for an automatic one (#34859).
 pub(crate) const HIDE_AUTO_MARK: &str = "ui.drawingHideAutoMark";
@@ -1606,7 +1622,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         let (feature, sketch) = feature_and_sketch(app, picked_face_feature(app));
         let normal = normal_to();
         let can_look_at = normal.enabled;
-        if app.preferences.nav == "solidworks" {
+        if app.preferences.navigation.nav == "solidworks" {
             v.push(normal);
             v.push(Item::sep());
         }
@@ -1708,7 +1724,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     } else if has(|s| matches!(s, Sel::Edge { .. })) {
         let body = sel.iter().find_map(|s| if let Sel::Edge { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
         let normal = normal_to();
-        v.push(if app.preferences.nav == "solidworks" { normal } else { look_at(normal.enabled) });
+        v.push(if app.preferences.navigation.nav == "solidworks" { normal } else { look_at(normal.enabled) });
         v.push(cmd(app, "solid.fillet", "Fillet"));
         v.push(cmd(app, "solid.chamfer", "Chamfer"));
         v.push(Item::sep());
@@ -1760,7 +1776,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // a sketch curve, so the sketch can be edited or moved to another plane from here
         // (#22106). Its whole-sketch Extrude and Revolve are left out: the profile's ones
         // replace them.
-        if app.preferences.nav == "solidworks" {
+        if app.preferences.navigation.nav == "solidworks" {
             v.push(cmd(app, "view.normal_to", "Normal to Selection").with(json!({"camera": app.cam})));
             v.push(Item::sep());
         }
@@ -3772,16 +3788,16 @@ pub fn toggle_visibility(app: &mut SolveApp) {
 }
 
 /// Rename what is selected (F2): one body, sketch or feature, construction plane, component,
-/// canvas or joint picked in the browser, or a group or saved view whose Browser row was clicked.
+/// canvas or joint picked in the browser, or a group, saved view, named selection or saved section whose Browser row was clicked.
 pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
-    // A clicked group or saved view row takes precedence, as it does for V: they have no
-    // selection of their own.
+    // A clicked group, saved view, named selection or saved section row takes precedence, as it
+    // does for V: they have no selection of their own.
     if let Some(g) = crate::browser::picked_group(app) {
         start_rename(app, RenameWhat::Group(g), at);
         return true;
     }
-    if let Some(v) = crate::browser::picked_view(app) {
-        start_rename(app, RenameWhat::View(v), at);
+    if let Some(what) = crate::browser::picked_named(app) {
+        start_rename(app, what, at);
         return true;
     }
     // A clicked History folder too, as a double-click on it does: folders are not in the
@@ -3884,12 +3900,24 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         RenameWhat::View(v) => {
             let renamed = app.run("view.rename", json!({ "view": v, "name": name })).map(|_| ());
             if renamed.is_ok() {
-                crate::browser::follow_renamed_view(app, v, &name);
+                crate::browser::follow_renamed_row(app, &r.what, RenameWhat::View(name.clone()));
             }
             renamed
         }
-        RenameWhat::Selection(v) => app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ()),
-        RenameWhat::SavedSection(s) => app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ()),
+        RenameWhat::Selection(v) => {
+            let renamed = app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ());
+            if renamed.is_ok() {
+                crate::browser::follow_renamed_row(app, &r.what, RenameWhat::Selection(name.clone()));
+            }
+            renamed
+        }
+        RenameWhat::SavedSection(s) => {
+            let renamed = app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ());
+            if renamed.is_ok() {
+                crate::browser::follow_renamed_row(app, &r.what, RenameWhat::SavedSection(name.clone()));
+            }
+            renamed
+        }
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
     };
     // The command's own status line explains a refusal; the caller decides whether to keep the
@@ -3997,6 +4025,9 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     app.menu.opened = Some((at, held));
     app.menu.picked = None;
     let before = app.session.selection.clone();
+    // A section's cut face has Select Other and the section's own entries, and leaves the
+    // selection as it is.
+    let hover = app.viewport.hover.as_ref().filter(|h| !matches!(h, crate::viewport::Hit::CutFace { .. }));
     app.menu.over_geometry = app.viewport.hover.is_some();
     app.menu.note_at =
         match &app.viewport.hover {
@@ -4015,7 +4046,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         _ => None,
     };
     app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
-    let (hit, under) = app.viewport.hover.as_ref().and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).unzip();
+    let (hit, under) = hover.and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).unzip();
     app.menu.face = under.as_ref().filter(|s| matches!(s, Sel::Face { .. })).cloned();
     app.menu.profile_sketch = match &under {
         Some(Sel::Profile { sketch, .. }) => Some(*sketch),
@@ -4137,7 +4168,7 @@ pub fn dismiss_if_browser_took(app: &mut SolveApp) {
 }
 
 fn radial_active(app: &SolveApp) -> bool {
-    app.menu.radial && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app)
+    app.menu.radial && app.preferences.navigation.radial_context_menu && !crate::mouse_gesture::active(app)
 }
 
 /// Whether the view's right-click menu is open while a dimension on a circle or arc is being
@@ -4147,7 +4178,7 @@ pub(crate) fn open_while_placing_radial(app: &SolveApp) -> bool {
 }
 
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
-    app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
+    app.menu.radial = target == Target::Viewport && app.preferences.navigation.radial_context_menu && !crate::mouse_gesture::active(app);
     app.menu.wheel = None;
     app.menu.target = target;
     app.menu.session = app.session.uid;
@@ -4541,10 +4572,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             target => open_for(app, at, target),
         }
     }
-    let marking = app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
+    let marking = app.preferences.navigation.radial_context_menu && !crate::mouse_gesture::active(app);
     let can_start = app.tool.is_none()
         && app.dialog.is_none()
-        && app.preferences.nav != crate::prefs::OPENSCAD_NAV
+        && app.preferences.navigation.nav != crate::prefs::OPENSCAD_NAV
         && app.viewport.context_menu.is_none()
         && app.viewport.mouse.is_some();
     if let Some(at) = Menu::marking_trigger(ctx, egui::Id::unique("sc_context_menu"), marking, can_start) {
@@ -4571,7 +4602,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 /// Draw the open menu in `ctx`'s window and act on its picks and on clicks outside it.
 fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(at) = app.viewport.context_menu else { return };
-    if !app.preferences.radial_context_menu || crate::mouse_gesture::active(app) {
+    if !app.preferences.navigation.radial_context_menu || crate::mouse_gesture::active(app) {
         app.menu.radial = false;
     }
     let target = app.menu.target.clone();
@@ -5353,7 +5384,7 @@ mod tests {
     fn browser_menu_zoom_to_selection_frames_the_right_clicked_row() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[500,0,0],"operation":"new"})).unwrap();
         let bodies = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
@@ -5381,7 +5412,7 @@ mod tests {
     fn browser_menu_zoom_to_selection_frames_an_isolated_sketch_and_plane() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.line", json!({"points":[[800,0],[820,10]],"infer":false})).unwrap();
@@ -5854,7 +5885,7 @@ mod tests {
         let curved = faces.iter().find(|f| f.plane_normal.is_none()).unwrap();
         h.app.session.selection = vec![Sel::Face { body: body.name.clone(), index: flat.index, point: flat.centroid }];
         assert!(items(&h.app, &Target::Viewport).iter().all(|i| i.id != "view.normal_to"));
-        h.app.preferences.nav = "solidworks".into();
+        h.app.preferences.navigation.nav = "solidworks".into();
         h.app.preferences.language = "ja".into();
         h.settle();
         let before = h.app.cam;
@@ -5886,14 +5917,14 @@ mod tests {
     fn solidworks_profile_menu_runs_normal_to_selection() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("sketch.create", json!({"plane":"XZ"})).unwrap();
         let sketch = h.app.session.active_sketch.unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
         h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
         assert!(items(&h.app, &Target::Viewport).iter().all(|i| i.id != "view.normal_to"));
-        h.app.preferences.nav = "solidworks".into();
+        h.app.preferences.navigation.nav = "solidworks".into();
         h.settle();
         open_for(&mut h.app, pos2(800.0, 400.0), Target::Viewport);
         h.settle();
@@ -6198,10 +6229,10 @@ mod tests {
     fn spacemouse_side_button_with_radial_disabled_runs_action_without_opening_menu() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         h.settle();
-        assert!(!h.app.preferences.radial_context_menu, "radial context menu stays off by default");
+        assert!(!h.app.preferences.navigation.radial_context_menu, "radial context menu stays off by default");
 
         let device = "hid 256f:c635";
         h.app.space_mouse.device = Some(device.into());
