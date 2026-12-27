@@ -978,6 +978,20 @@ generator at every ball, some 40 ms for a pipe crossing a plane, so every other 
 sweep without one, as upstream. At 1.5e-5 the cut is still refused, by name: the intersection
 loop is left open across the cut (`LoopLeftOpen`).
 
+A strip no wider than the band is the plain case, a wall that crosses the seamed face steeply. The
+curve L1 is then on the seam as any curve within the band of an edge is on that edge, and
+`read_runs_on_seams` (`topology_intersector/seam_run.rs`) reads it there before a proto vertex is
+made. Read inside the face, as a seam's own reach has it past 1e-5, L1 stayed a second edge between
+the seam's two points. A curve that crosses the strip from the seam to L1's end lies in that one
+contact, so it is no edge: an interval of a curve all of which is proved within one tolerance of
+the segment across the strip is dropped. A groove revolved to end 1.1e-5 to 2e-5 past a rod's seam
+had both faults: the arcs of its floor and ceiling gave an edge from the contact to itself, and the
+cut was refused or lost part of the rod (`solidcore-ops` `boolean.rs`,
+`a_groove_that_ends_a_hair_past_a_revolved_rods_seam_gives_valid_booleans`). The edge the two
+operands then share keeps the wall's own curve, up to the band beyond the seam. The check that an
+edge's inside lies in the surface reads the side of a seam from the edge use's trim, not from where
+that curve drops, a period away (`is_edgeuse_side_in_surface`, `topology/edgeuse/p2.rs`).
+
 **One edge or two.** The same holds one dimension up. An intersection curve that runs between two
 vertices of a face which already has an edge between those two vertices is that edge when the two
 are proved one curve: every point of each within the sum of their tolerances (the larger of the
