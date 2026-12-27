@@ -576,7 +576,7 @@ fn coordinate_scale(p: Point3) -> f64 {
 /// the reading at the face builds. So [`FilletSession::trim_at_creases`] reads at the face first,
 /// and on the whole surface only where that trim is refused and a face was read away from the rail.
 #[derive(Default)]
-#[allow(clippy::struct_excessive_bools)] // two choices, and what each met
+#[allow(clippy::struct_excessive_bools)] // three choices, and what each met
 struct RailReading {
     /// On the face's whole surface, not at the nearest point of the face.
     whole_surface: bool,
@@ -587,6 +587,10 @@ struct RailReading {
     near_lines: bool,
     /// Such a rail was met.
     met_near: bool,
+    /// An edge the sheet was split at is on no face it only runs beside (#39694).
+    off_beside: bool,
+    /// Such an edge was met.
+    met_beside: bool,
 }
 
 /// An enclosed bound on the distance from every point of `crease` to the line through
@@ -3428,12 +3432,16 @@ impl FilletSession<'_> {
         //   rim is such a wall and takes no such line.
         // - With a face read away from the rail (solidcraft#38216): with every face read at the
         //   rail ([`RailReading::whole_surface`]).
+        // - With an edge met that the sheet was split at beside a face (#39694): with it off that
+        //   face ([`RailReading::off_beside`]). Last, as a round that runs just over a face's rim
+        //   has such an edge too, and is sewn to that face.
         let mut reading = RailReading {
             near_lines: true,
             ..RailReading::default()
         };
         let mut start = Some(sheet);
         let mut first = None;
+        let (mut away, mut beside) = (false, false);
         let trimmed = loop {
             let sheet = if let Some(sheet) = start.take() {
                 sheet
@@ -3467,31 +3475,40 @@ impl FilletSession<'_> {
                 Err(e) if !e.is_unported_or_cancelled() => e,
                 made => break made,
             };
-            if reading.near_lines && reading.met_near {
+            if reading.near_lines && reading.met_near && !reading.off_beside {
+                beside |= reading.met_beside;
                 reading = RailReading::default();
                 continue;
             }
-            if let Some((e, error, records, attributes, said)) = first.take() {
+            if first.is_none() {
+                first = Some((
+                    refused,
+                    self.executive.error.clone(),
+                    self.objects.notification_records.clone(),
+                    self.objects.attributes.clone(),
+                    (note.take(), site.take()),
+                ));
+            }
+            away |= reading.away && !reading.whole_surface && !reading.off_beside;
+            beside |= reading.met_beside && !reading.off_beside;
+            if std::mem::take(&mut away) {
+                reading = RailReading {
+                    whole_surface: true,
+                    ..RailReading::default()
+                };
+            } else if std::mem::take(&mut beside) {
+                reading = RailReading {
+                    near_lines: true,
+                    off_beside: true,
+                    ..RailReading::default()
+                };
+            } else if let Some((e, error, records, attributes, said)) = first.take() {
                 self.executive.error = error;
                 self.objects.notification_records = records;
                 self.objects.attributes = attributes;
                 (note, site) = said;
                 break Err(e);
             }
-            if !reading.away {
-                break Err(refused);
-            }
-            first = Some((
-                refused,
-                self.executive.error.clone(),
-                self.objects.notification_records.clone(),
-                self.objects.attributes.clone(),
-                (note.take(), site.take()),
-            ));
-            reading = RailReading {
-                whole_surface: true,
-                ..RailReading::default()
-            };
         };
         if let Some(refused) = note.take() {
             self.note_refusal(refused);
@@ -4245,7 +4262,10 @@ impl FilletSession<'_> {
                 if edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?
                     && !edge_on_surface(k, &sheet, e, self.objects.target, f, tol)?
                 {
-                    runs_beside.insert((e, f));
+                    reading.met_beside = true;
+                    if reading.off_beside {
+                        runs_beside.insert((e, f));
+                    }
                 }
             }
         }
