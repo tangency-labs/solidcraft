@@ -83,14 +83,26 @@ pub enum ChamferSide {
 /// Which sides of a surface that stops short of another it is extended at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortSides {
-    /// Every one the other is cut along.
+    /// Every one that comes to the other: along a line the other is cut on, or down on the other
+    /// itself where the surface cuts it only as far as it reaches.
     Every,
     /// The one nearest the other alone.
     Nearest,
 }
 
+/// What of the other surface is at a [`FurtherSide`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtherThere {
+    /// A line it is cut along: the surface lies on one surface, which cuts with all of itself,
+    /// extended, also where its sides stop short.
+    Cut,
+    /// The other as it was: the surface's faces lie on several surfaces, and it cuts only where it
+    /// reaches.
+    Uncut,
+}
+
 /// A side of a surface besides the one nearest another ([`ShortSides::Nearest`]) that stops short
-/// of a line the other is cut along: what a trim that extends every side made of it.
+/// of the other: what a trim that extends every side made of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FurtherSide {
     /// Which of the two surfaces it is a side of, as the trim's messages name it (`first`,
@@ -101,23 +113,31 @@ pub struct FurtherSide {
     pub at: Option<Vec3>,
     /// Why the surface is not extended there; `None` where it is.
     pub left_short: Option<String>,
-    /// Whether the surface is not extended at its side nearest the other: that side would come
-    /// down beside the other and meet nothing, so extended there alone the two don't meet.
+    /// Whether the surface is not extended at its side nearest the other: that side can't be, or
+    /// would come down beside the other and meet nothing, so extended there alone the two don't
+    /// meet.
     pub nearest_let_go: bool,
+    /// What of the other is there.
+    pub there: OtherThere,
 }
 
 impl FurtherSide {
-    /// What a feature says where the surface is left short at this side: which side, why, and that
-    /// the two don't meet there. `None` where it is extended.
+    /// What a feature says where the surface is left short at this side: which side and why, and
+    /// where the other is cut there, that the two don't meet. `None` where it is extended.
     #[must_use]
     pub fn note(&self) -> Option<String> {
         let why = self.left_short.as_ref()?;
         let at = self.at.map_or_else(|| "another side".to_string(), |p| format!("its side at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z));
-        Some(format!(
-            "the {} surface is extended at one side only: {at} stops short of the other too, where the other is cut, but is left short: {why}; \
-             the other's cut there has no edge to meet",
-            self.surface
-        ))
+        Some(match self.there {
+            OtherThere::Cut => format!(
+                "the {} surface is extended at one side only: {at} stops short of the other too, where the other is cut, but is left short: {why}; \
+                 the other's cut there has no edge to meet",
+                self.surface
+            ),
+            OtherThere::Uncut => {
+                format!("the {} surface is not extended at every side: {at} heads toward the other too, but is left short: {why}", self.surface)
+            }
+        })
     }
 }
 

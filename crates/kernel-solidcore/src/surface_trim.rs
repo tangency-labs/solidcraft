@@ -10,7 +10,7 @@ use solidcraft_geom::prelude::*;
 use crate::body::Body;
 use crate::splitface::{SplitTool, ToolSide};
 use crate::surface_extend::{ExtendLimit, ExtendMode, ExtendOptions};
-use crate::{FurtherSide, KernelError, Result, ShortSides};
+use crate::{FurtherSide, KernelError, OtherThere, Result, ShortSides};
 
 /// Most points one trim picks with.
 const MAX_PICKS: usize = 10_000;
@@ -697,21 +697,32 @@ fn pick_on_the_cut() -> KernelError {
 /// without parting it, is refused. A surface that stops short of the other is extended to meet it
 /// when `extend` is set, else that is an error: naturally, its side nearest the other, up to the
 /// other's surface, or up to the other's sheet as it is once that is extended itself; and with
-/// it every other side that heads toward the other along a line the other is cut on, so that
-/// each cut has an edge on it (an arch whose two ends both stop short of a floor comes down to
-/// it at both, [`every_short_side`]); the nearest is left as it is where it would meet nothing
-/// and another side does. One that ends on the other is kept whole. The results'
-/// histories are over `[a]` and `[b]`: each face is the face it is a piece of, or an extension
-/// of.
+/// it every other side that comes to the other, chosen by how the surface cuts:
+/// - One whose faces lie on one surface cuts with all of that surface, extended, so a side left
+///   short leaves the other cut along a line with no edge on it: every side that heads toward such
+///   a line is extended (an arch whose two ends both stop short of a floor comes down to it at
+///   both, [`every_short_side`]). The nearest is left as it is where it would meet nothing and
+///   another side does.
+/// - One whose faces lie on several surfaces cuts only where it reaches: every side that heads
+///   toward the other and comes down on it is extended ([`every_end`]).
+///
+/// One that ends on the other is kept whole. The results' histories are over `[a]` and `[b]`:
+/// each face is the face it is a piece of, or an extension of.
 pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
     mutual_trim_noted(a, b, keep_a, keep_b, extend, ShortSides::Every).map(|(ta, tb, _)| (ta, tb))
 }
 
 /// [`mutual_trim`] with a surface that stops short extended at `sides`, and what came of its
-/// sides besides the one nearest the other ([`every_short_side`]): one [`FurtherSide`] for each
-/// surface with such a side that a line the other is cut along faces, extended there or, where it
-/// can't be, left short, which a feature shows as its warning ([`FurtherSide::note`]). With
-/// [`ShortSides::Nearest`] none is looked for.
+/// sides besides the one nearest the other ([`every_short_side`], [`every_end`]): a
+/// [`FurtherSide`] for those extended there or, where one can't be, left short, which a feature
+/// shows as its warning ([`FurtherSide::note`]). With [`ShortSides::Nearest`] none is looked for.
+///
+/// A further end of a surface whose faces lie on several surfaces ([`every_end`]) can also be what
+/// makes the trim fail: its cut ends inside the other surface, or it already touches the end by
+/// which that one has to be extended. Where the trim fails with one extended, it is made with the
+/// nearest sides alone, and the further ones are told as left short. The first failure stays where
+/// that fails too. (Only a stop is passed on without that second try: the nearest sides alone are
+/// what a trim always extended, so what they build stands.)
 pub fn mutual_trim_noted(
     a: &Body,
     b: &Body,
@@ -720,6 +731,38 @@ pub fn mutual_trim_noted(
     extend: bool,
     sides: ShortSides,
 ) -> Result<(Body, Body, Vec<FurtherSide>)> {
+    let mut further = Vec::new();
+    let refused = match trimmed(a, b, keep_a, keep_b, extend, sides, &mut further) {
+        Ok((ta, tb)) => return Ok((ta, tb, further)),
+        Err(e) => e,
+    };
+    if work_stopped(&refused) || further.iter().all(|side| side.left_short.is_some()) {
+        return Err(refused);
+    }
+    match trimmed(a, b, keep_a, keep_b, extend, ShortSides::Nearest, &mut Vec::new()) {
+        Ok((ta, tb)) => {
+            let why = format!("extended there too, the two can't be trimmed by each other: {}", said(&refused));
+            for side in further.iter_mut().filter(|side| side.left_short.is_none()) {
+                side.left_short = Some(why.clone());
+            }
+            Ok((ta, tb, further))
+        }
+        Err(e) if work_stopped(&e) => Err(e),
+        Err(_) => Err(refused),
+    }
+}
+
+/// [`mutual_trim_noted`] at `sides`, once; `told` is given what came of the further sides, also of
+/// those extended before a failure.
+fn trimmed(
+    a: &Body,
+    b: &Body,
+    keep_a: TrimKeep,
+    keep_b: TrimKeep,
+    extend: bool,
+    sides: ShortSides,
+    told: &mut Vec<FurtherSide>,
+) -> Result<(Body, Body)> {
     for (x, name) in [(a, "first"), (b, "second")] {
         x.require_brep("trim")?;
         if !x.is_surface() {
@@ -732,7 +775,9 @@ pub fn mutual_trim_noted(
         return Err(KernelError::Invalid("a surface cannot trim itself".into()));
     }
     if a.face_count() == 1 && b.face_count() == 1 {
-        return mutual_trim_faces(a, b, keep_a, keep_b, extend, sides);
+        let (ta, tb, further) = mutual_trim_faces(a, b, keep_a, keep_b, extend, sides)?;
+        told.extend(further);
+        return Ok((ta, tb));
     }
     let (one_a, one_b) = (on_one_surface(a), on_one_surface(b));
     let (ma, mb) = (meet(a, b, one_b, keep_a, "first")?, meet(b, a, one_a, keep_b, "second")?);
@@ -753,31 +798,33 @@ pub fn mutual_trim_noted(
     // tool is one surface goes first (`a` when both are sheets).
     let a_first = one_b || !one_a;
     let (ea, eb) = if a_first {
-        let ea = reach(a, &ma, b, one_b, b, "first")?;
-        let eb = reach(b, &mb, a, one_a, ea.as_ref().map_or(a, |g| &g.body), "second")?;
+        let ea = reach(a, &ma, b, one_b, b, sides, "first", told)?;
+        let eb = reach(b, &mb, a, one_a, ea.as_ref().map_or(a, |g| &g.body), sides, "second", told)?;
         (ea, eb)
     } else {
-        let eb = reach(b, &mb, a, one_a, a, "second")?;
-        let ea = reach(a, &ma, b, one_b, eb.as_ref().map_or(b, |g| &g.body), "first")?;
+        let eb = reach(b, &mb, a, one_a, a, sides, "second", told)?;
+        let ea = reach(a, &ma, b, one_b, eb.as_ref().map_or(b, |g| &g.body), sides, "first", told)?;
         (ea, eb)
     };
     let ta = kept(a, ma, ea.as_ref().map(|g| &g.body), eb.as_ref().map(|g| &g.body), keep_a, "first")?;
     let tb = kept(b, mb, eb.as_ref().map(|g| &g.body), ea.as_ref().map(|g| &g.body), keep_b, "second")?;
-    // Each grown surface is grown on at every other side of it the other is cut along (#36215):
-    // toward what it grew to, the other's surface or the other's sheet as it stood then. The
-    // other's cut is by this one's surface (extended), or by its sheet as grown, which growing it
-    // elsewhere does not move, so it stands.
+    // Each grown surface that lies on one surface is grown on at every other side of it the other
+    // is cut along (#36215): toward what it grew to, the other's surface or the other's sheet as it
+    // stood then. The other's cut is by this one's surface (extended), which growing it elsewhere
+    // does not move, so it stands. One on several surfaces cut the other only where it reaches,
+    // and was grown at every end already ([`reach`]).
     let (sheet_a, sheet_b) = if a_first { (b, ea.as_ref().map_or(a, |g| &g.body)) } else { (eb.as_ref().map_or(b, |g| &g.body), a) };
     let (to_b, to_a) = (SplitTool::Face { body: b, face: 0 }, SplitTool::Face { body: a, face: 0 });
     let (ta, tb, further_a) = match &ea {
-        Some(g) => every_short_side(a, g, &Target { one: one_b, tool: &to_b, sheet: sheet_a }, b, tb, None, sides, "first")?,
-        None => (ta, tb, None),
+        Some(g) if one_a => every_short_side(a, g, &Target { one: one_b, tool: &to_b, sheet: sheet_a }, b, tb, None, sides, "first")?,
+        _ => (ta, tb, None),
     };
     let (tb, ta, further_b) = match &eb {
-        Some(g) => every_short_side(b, g, &Target { one: one_a, tool: &to_a, sheet: sheet_b }, a, ta, None, sides, "second")?,
-        None => (tb, ta, None),
+        Some(g) if one_b => every_short_side(b, g, &Target { one: one_a, tool: &to_a, sheet: sheet_b }, a, ta, None, sides, "second")?,
+        _ => (tb, ta, None),
     };
-    Ok((ta, tb, further_a.into_iter().chain(further_b).collect()))
+    told.extend(further_a.into_iter().chain(further_b));
+    Ok((ta, tb))
 }
 
 /// [`mutual_trim`] of two one-face surfaces, by the rule the multi-face path keeps: a surface
@@ -999,9 +1046,20 @@ fn face_meet(x: &Body, tool: &SplitTool, probe: bool) -> Result<FaceMeet> {
 /// where it does not: naturally, its side nearest the other ([`nearest_boundary_run`]), up to the
 /// surface (extended) of `other` where it lies on one surface (`one`), or else up to `sheet`
 /// (`other`, extended itself where it stopped short) as it is. Nearest is by the edges' middles:
-/// their exact offset from the surface, or their exact distance from the sheet's faces. A refused
-/// extension says which surface it was.
-fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, name: &str) -> Result<Option<Grown>> {
+/// their exact offset from the surface, or their exact distance from the sheet's faces. Where the
+/// faces of `x` lie on several surfaces its other ends are extended too, unless `sides` is the
+/// nearest alone, and `told` what came of them ([`every_end`]); one on a single surface is grown on
+/// once the other is cut ([`every_short_side`]). A refused extension says which surface it was.
+fn reach(
+    x: &Body,
+    m: &Meet,
+    other: &Body,
+    one: bool,
+    sheet: &Body,
+    sides: ShortSides,
+    name: &'static str,
+    told: &mut Vec<FurtherSide>,
+) -> Result<Option<Grown>> {
     if !matches!(m, Meet::Short) {
         return Ok(None);
     }
@@ -1013,8 +1071,130 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, name: &str) 
     let target = Target { one, tool: &tool, sheet };
     let gap = target.gap(x)?;
     let at = nearest_boundary_run(x, |p| gap.at(p))?;
-    let body = crate::extend_surface(x, &at, &natural(target.limit())).map_err(named)?;
+    let nearest = crate::extend_surface(x, &at, &natural(target.limit()));
+    if sides == ShortSides::Nearest || on_one_surface(x) {
+        return nearest.map(|body| Some(Grown { body, at })).map_err(named);
+    }
+    every_end(x, nearest, at, &target, &gap, name, told).map(Some).map_err(named)
+}
+
+/// `x` (the `name` surface), short of the other, whose faces lie on several surfaces, extended up
+/// to `target` at its side nearest it (`nearest`, at the edges with middles `at`, or why it can't
+/// be) and at every other end of it (#37815). Such a surface cuts the other only where it reaches,
+/// so an end left short leaves no line in the other to find it by, as [`every_short_side`] finds
+/// the sides of a surface that cuts with all of itself. Instead each other side ([`other_sides`],
+/// nearest first) that shares no corner with one already extended is extended with those where it
+/// heads toward the target ([`heads_toward`]) and comes down on the other itself ([`lands_on`]).
+///
+/// `told` is given each side extended, and each that heads toward the target and is left as it was,
+/// with why. A failure at one of them is such a reason too, also one inside the kernel, since the
+/// other sides are extended without it; only a stop is passed on. Where no side can be extended, the
+/// nearest one's refusal stands.
+fn every_end(
+    x: &Body,
+    nearest: Result<Body>,
+    at: Vec<Vec3>,
+    target: &Target,
+    gap: &Gap,
+    name: &'static str,
+    told: &mut Vec<FurtherSide>,
+) -> Result<Grown> {
+    let (rim, record) = (boundary(x)?, crate::native::shared_brep_record(x)?);
+    let others = other_sides(&rim, &at, gap)?;
+    let first = at.first().copied();
+    let (mut grown, refused) = match nearest {
+        Ok(body) => (Some(Grown { body, at }), None),
+        Err(e) if halted(&e) => return Err(e),
+        Err(e) => (None, Some(e)),
+    };
+    let nearest_let_go = refused.is_some();
+    let mut tell = |at: Option<Vec3>, left_short: Option<String>| {
+        told.push(FurtherSide { surface: name, at, left_short, nearest_let_go, there: OtherThere::Uncut });
+    };
+    if let Some(e) = &refused {
+        tell(first, Some(format!("it can't be continued to the other: {}", said(e))));
+    }
+    for side in others {
+        let at = side.first().and_then(|k| rim.edges.get(*k)).map(|(mid, _)| *mid);
+        match end_grown(x, &rim, &record, &side, grown.as_ref(), target, gap) {
+            Ok(None) => {}
+            Ok(Some(further)) => {
+                tell(at, None);
+                grown = Some(further);
+            }
+            Err(e) if work_stopped(&e) => return Err(e),
+            Err(e) => tell(at, Some(said(&e))),
+        }
+    }
+    match (grown, refused) {
+        (Some(grown), _) => Ok(grown),
+        (None, Some(e)) => Err(e),
+        (None, None) => Err(KernelError::Internal("trim: no side was extended".into())),
+    }
+}
+
+/// `x` extended at its side `side` (edges of its boundary `rim`) too, with those `grown` was
+/// extended at, for [`every_end`]; `None` where that side shares a corner with one of those or
+/// doesn't head toward the target. Refused where it can't be extended, or would come down beside
+/// the other.
+fn end_grown(
+    x: &Body,
+    rim: &Boundary,
+    record: &solidcore_record::brep::Brep,
+    side: &[usize],
+    grown: Option<&Grown>,
+    target: &Target,
+    gap: &Gap,
+) -> Result<Option<Grown>> {
+    let edges = || side.iter().filter_map(move |k| Some((rim.edges.get(*k)?, *rim.edge_ids.get(*k)?)));
+    let mut at = grown.map(|g| g.at.clone()).unwrap_or_default();
+    let taken =
+        rim.edges.iter().filter(|(mid, _)| at.contains(mid)).any(|(_, ends)| edges().any(|((_, own), _)| own.iter().any(|v| ends.contains(v))));
+    if taken {
+        return Ok(None);
+    }
+    let mut heads = false;
+    for ((mid, _), edge) in edges() {
+        heads = heads || heads_toward(x, record, edge, *mid, gap)?;
+    }
+    if !heads {
+        return Ok(None);
+    }
+    at.extend(edges().map(|((mid, _), _)| *mid));
+    let body = crate::extend_surface(x, &at, &natural(target.limit())).map_err(|e| match e {
+        KernelError::Invalid(why) => KernelError::Invalid(format!("it can't be continued to the other: {why}")),
+        e => e,
+    })?;
+    if !lands_on(&body, grown.map_or(x, |g| &g.body), target, gap)? {
+        return Err(KernelError::Invalid("extended there, it would meet the other's surface only past the end of the other".into()));
+    }
     Ok(Some(Grown { body, at }))
+}
+
+/// Whether the side by which `extended` runs on past `before`, up to the surface of `target`, ends
+/// on the other itself: one of the boundary edges `extended` has on that surface, and `before` has
+/// not, touches its sheet. A flat side can meet the surface far past the end of the sheet, where it
+/// would cut nothing. One extended up to a sheet as it is ends on it always.
+fn lands_on(extended: &Body, before: &Body, target: &Target, gap: &Gap) -> Result<bool> {
+    if !target.one {
+        return Ok(true);
+    }
+    let touch = touch_of(extended);
+    let (now, was) = (boundary(extended)?, boundary(before)?);
+    let mut ends = Vec::new();
+    for ((mid, _), edge) in now.edges.iter().zip(&now.edge_ids) {
+        if gap.at(*mid)? <= touch && !was.edges.iter().any(|(m, _)| (*m - *mid).len() <= touch) {
+            ends.push(*edge);
+        }
+    }
+    Ok(!ends.is_empty() && edges_touch(extended, &ends, target.sheet, touch)?)
+}
+
+/// Whether one of the edges `edges` of `x` lies on or ends at the faces of `other`, within `touch`.
+fn edges_touch(x: &Body, edges: &[usize], other: &Body, touch: f64) -> Result<bool> {
+    let faces: Vec<usize> = (0..other.face_count()).collect();
+    let reach = crate::distance::edges_closest(x, edges, other, crate::distance::Members::Faces(&faces))?.ok_or_else(unmeasured)?;
+    Ok(reach.distance <= touch)
 }
 
 /// A surface extended where it stopped short of the other ([`reach`], [`grown`]), and the
@@ -1072,7 +1252,7 @@ pub(crate) fn extended_to_face(x: &Body, face: &Body) -> Result<Option<Grown>> {
         FaceMeet::Short => Meet::Short,
         FaceMeet::Split(_) | FaceMeet::Ends => return Ok(None),
     };
-    reach(x, &m, face, true, face, "first")
+    reach(x, &m, face, true, face, ShortSides::Nearest, "first", &mut Vec::new())
 }
 
 /// Surface `x`, `grown` up to the one-face sheet `face` ([`extended_to_face`]), grown on at every
@@ -1162,7 +1342,7 @@ fn every_short_side(
         return Ok((grown.body.clone(), cut, None));
     }
     let main = |cut: Body, at: Option<Vec3>, why: String| {
-        Ok((grown.body.clone(), cut, Some(FurtherSide { surface: name, at, left_short: Some(why), nearest_let_go: false })))
+        Ok((grown.body.clone(), cut, Some(FurtherSide { surface: name, at, left_short: Some(why), nearest_let_go: false, there: OtherThere::Cut })))
     };
     let read = other_short_sides(x, grown, target, other, &cut).and_then(|found| match found {
         Some(found) => {
@@ -1194,7 +1374,8 @@ fn every_short_side(
     });
     match checked {
         Ok((None, again)) => {
-            Ok((regrown, again, Some(FurtherSide { surface: name, at: Some(first), left_short: None, nearest_let_go: !nearest_meets })))
+            let told = FurtherSide { surface: name, at: Some(first), left_short: None, nearest_let_go: !nearest_meets, there: OtherThere::Cut };
+            Ok((regrown, again, Some(told)))
         }
         Ok((Some((side, why)), _)) => main(cut, Some(side), why),
         Err(e) if halted(&e) => Err(e),
@@ -1304,7 +1485,12 @@ fn still_short(x: &Body, found: &OtherSides, grown: &Grown, regrown: &Body, othe
 /// work was cancelled or its allowance spent ([`crate::surface_extend::stopped`]), or the kernel
 /// failed inside ([`KernelError::Internal`]: a defect, never a result to fall back from).
 pub(crate) fn halted(e: &KernelError) -> bool {
-    matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::surface_extend::stopped()
+    matches!(e, KernelError::Internal(_)) || work_stopped(e)
+}
+
+/// Whether failure `e` is that the work was stopped: cancelled, or its allowance spent.
+fn work_stopped(e: &KernelError) -> bool {
+    matches!(e, KernelError::Stopped(_)) || crate::surface_extend::stopped()
 }
 
 /// The exact distance from `p` to the members `to` of `body`.
@@ -1364,10 +1550,7 @@ fn unmet_cuts(grown: &Body, other: &Body, cut: &Body) -> Result<(Vec<Vec<usize>>
 /// Whether a boundary edge of `grown` lies on or ends at `other`, within [`touch_of`]: also along
 /// `other`'s own side, where it is cut along no line ([`unmet_cuts`]).
 fn ends_on(grown: &Body, other: &Body) -> Result<bool> {
-    let faces: Vec<usize> = (0..other.face_count()).collect();
-    let ends = boundary(grown)?.ids;
-    let reach = crate::distance::edges_closest(grown, &ends, other, crate::distance::Members::Faces(&faces))?.ok_or_else(unmeasured)?;
-    Ok(reach.distance <= touch_of(other).max(touch_of(grown)))
+    edges_touch(grown, &boundary(grown)?.ids, other, touch_of(other).max(touch_of(grown)))
 }
 
 /// The side of `x` (its boundary `rim`) facing the line `line` of `cut` ([`unmet_cuts`]): of
@@ -1592,17 +1775,46 @@ fn nearest_boundary_edge(x: &Body, gap: impl Fn(Vec3) -> Result<f64>) -> Result<
 
 /// The side of a surface of several faces nearest the other surface, by `gap`: its boundary edge
 /// nearest ([`nearest_of`]) and the boundary edges that run on from it across the joins of its
-/// faces (at an end of it where an edge two faces share ends, the one other boundary edge there),
-/// so that the side is extended all along, not on one face. The middle of each.
+/// faces ([`run_edges`]), so that the side is extended all along, not on one face. The middle of
+/// each.
 fn nearest_boundary_run(x: &Body, gap: impl Fn(Vec3) -> Result<f64>) -> Result<Vec<Vec3>> {
     let b = boundary(x)?;
     let (_, first) = nearest_of(&b.edges, gap)?;
     Ok(run_from(&b, first))
 }
 
-/// The boundary edge `first` of `b` (its place in `b.edges`) and the boundary edges that run on
-/// from it across the joins of its faces ([`nearest_boundary_run`]): the middle of each.
+/// The sides of a surface with boundary `rim` other than the one with the edge middles `at`, each
+/// the places in `rim.edges` of its edges ([`run_edges`]), nearest the target first, by the least
+/// `gap` of its middles.
+fn other_sides(rim: &Boundary, at: &[Vec3], gap: &Gap) -> Result<Vec<Vec<usize>>> {
+    let mut seen: Vec<usize> = rim.edges.iter().enumerate().filter(|(_, (mid, _))| at.contains(mid)).map(|(k, _)| k).collect();
+    let mut sides: Vec<(f64, Vec<usize>)> = Vec::new();
+    for first in 0..rim.edges.len() {
+        if seen.contains(&first) {
+            continue;
+        }
+        let run = run_edges(rim, first);
+        let mut least = f64::INFINITY;
+        for (mid, _) in run.iter().filter_map(|k| rim.edges.get(*k)) {
+            least = least.min(gap.at(*mid)?);
+        }
+        seen.extend(&run);
+        sides.push((least, run));
+    }
+    sides.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(sides.into_iter().map(|(_, run)| run).collect())
+}
+
+/// The boundary edge `first` of `b` and those that run on from it ([`run_edges`]): the middle of
+/// each.
 fn run_from(b: &Boundary, first: usize) -> Vec<Vec3> {
+    run_edges(b, first).iter().filter_map(|k| b.edges.get(*k).map(|(mid, _)| *mid)).collect()
+}
+
+/// The boundary edge `first` of `b` (its place in `b.edges`) and the boundary edges that run on
+/// from it across the joins of its faces (at an end of it where an edge two faces share ends, the
+/// one other boundary edge there): their places.
+fn run_edges(b: &Boundary, first: usize) -> Vec<usize> {
     let mut run = vec![first];
     let mut open: Vec<(usize, u32)> = b.edges.get(first).map(|(_, [s, e])| vec![(first, *s), (first, *e)]).unwrap_or_default();
     while let Some((from, v)) = open.pop() {
@@ -1616,7 +1828,7 @@ fn run_from(b: &Boundary, first: usize) -> Vec<Vec3> {
             open.push((k, if *s == v { *e } else { *s }));
         }
     }
-    run.iter().filter_map(|k| b.edges.get(*k).map(|(mid, _)| *mid)).collect()
+    run
 }
 
 #[cfg(test)]
@@ -2530,6 +2742,185 @@ mod tests {
         assert!(rel(area(&tf), 105.0) < 1e-9 && rel(area(&tw), low) < 1e-9, "{} {} vs {low}", area(&tf), area(&tw));
         let (bf, bw) = (measure(&tf).unwrap().bbox, measure(&tw).unwrap().bbox);
         assert!(rel(bf.min.x, -10.0) < 1e-9 && rel(bf.max.x, 2.0) < 1e-9 && bw.max.z.abs() < 1e-9 && rel(bw.min.z, -10.0) < 1e-9, "{bf:?} {bw:?}");
+    }
+
+    /// `a` and `b` trimmed by each other, extended at every side ([`mutual_trim_noted`]), and of each
+    /// whether a side of it was left short.
+    fn at_every_side(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep) -> (Body, Body, [bool; 2]) {
+        let (ta, tb, further) = mutual_trim_noted(a, b, keep_a, keep_b, true, ShortSides::Every).unwrap();
+        let left_short = ["first", "second"].map(|name| further.iter().any(|side| side.surface == name && side.left_short.is_some()));
+        (ta, tb, left_short)
+    }
+
+    /// A folded sheet short of a floor at both ends (#37815): (x, z) = (−6, 2) (0, 8) (5, 1.5),
+    /// y = 2…8, over the floor z = 0. Its sides run on to z = 0 at x = −8 (slope 1 from (0, 8))
+    /// and x = 5 · 8 / 6.5 = 80/13, so the sheet is 6 · (8√2 + √((80/13)² + 8²)) and the floor
+    /// between them 6 · (8 + 80/13). The same for the sheet already past the floor, (−9, −1)
+    /// (0, 8) (7, −1.1), whose second side crosses z = 0 at 7 · 8 / 9.1 = 80/13 too. A floor
+    /// under the left end only, x = −20…−3, keeps x = −8…−3: 30.
+    ///
+    /// With the second side an arc instead, centre (3, 5), radius 3√2, from (0, 8) over to
+    /// (6, 2): it heads down, but its circle stays above z = 5 − 3√2 > 0. The line side, from
+    /// (−7, 1), is extended to x = −8 and the arc is left as it was, which is said: the sheet
+    /// is 6 · (8√2 + 3√2 π), and the floor keeps x = −8…20, 168.
+    #[test]
+    fn every_end_of_a_folded_sheet_short_of_a_floor_is_extended() {
+        let xz = Plane::new(Vec3::new(0.0, 8.0, 0.0), Vec3::X, Vec3::Z).unwrap();
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let folded = |chain: Vec<Seg2>| extrude_sheet(&xz, &[chain], 0.0, 6.0).unwrap();
+        let both = 6.0 * (8.0 * 2.0_f64.sqrt() + ((80.0_f64 / 13.0) * (80.0 / 13.0) + 64.0).sqrt());
+        let kw = TrimKeep::Side(Vec3::new(0.0, 5.0, 8.0));
+        let wide = rect(&Plane::XY, -20.0, 2.0, 20.0, 8.0);
+        let left = rect(&Plane::XY, -20.0, 2.0, -3.0, 8.0);
+        let short = folded(vec![line((-6.0, 2.0), (0.0, 8.0)), line((0.0, 8.0), (5.0, 1.5))]);
+        let past = folded(vec![line((-9.0, -1.0), (0.0, 8.0)), line((0.0, 8.0), (7.0, -1.1))]);
+        let cases = [
+            (&wide, &short, Vec3::new(0.0, 5.0, 0.0), 6.0 * (8.0 + 80.0 / 13.0)),
+            (&wide, &past, Vec3::new(0.0, 5.0, 0.0), 6.0 * (8.0 + 80.0 / 13.0)),
+            (&left, &short, Vec3::new(-5.0, 5.0, 0.0), 30.0),
+        ];
+        for (floor, sheet, at, want) in cases {
+            let (ts, tf, missed) = at_every_side(sheet, floor, kw, TrimKeep::Side(at));
+            assert!(rel(area(&ts), both) < 1e-6 && rel(area(&tf), want) < 1e-6, "{} {} vs {both} {want}", area(&ts), area(&tf));
+            assert!(measure(&ts).unwrap().bbox.min.z > -1e-6);
+            assert_eq!(missed, [false, false]);
+        }
+        let arc = Seg2::Arc { center: Vec2::new(3.0, 5.0), radius: 3.0 * 2.0_f64.sqrt(), start: 3.0 * PI / 4.0, sweep: -PI };
+        let hooked = folded(vec![line((-7.0, 1.0), (0.0, 8.0)), arc]);
+        let (tf, ts, missed) = at_every_side(&wide, &hooked, TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)), kw);
+        let want = 6.0 * 2.0_f64.sqrt() * (8.0 + 3.0 * PI);
+        assert!(rel(area(&ts), want) < 1e-6 && rel(area(&tf), 168.0) < 1e-6, "{} {} vs {want}", area(&ts), area(&tf));
+        assert_eq!(missed, [false, true]);
+        // Ends a hair above the floor, at 0.002 and 0.0015: (−6, 0.002) (0, 8) (5, 0.0015). Run on
+        // to z = 0 the legs end at x = −6·8/7.998 = −48/7.998 and x = 5·8/7.9985 = 40/7.9985; the
+        // sheet is 6 times the legs' lengths from (0, 8), the floor 6 times the width between.
+        let near = folded(vec![line((-6.0, 0.002), (0.0, 8.0)), line((0.0, 8.0), (5.0, 0.0015))]);
+        let (x0, x1) = (48.0 / 7.998, 40.0 / 7.9985);
+        let (sheet_area, floor_area) = (6.0 * ((x0 * x0 + 64.0_f64).sqrt() + (x1 * x1 + 64.0_f64).sqrt()), 6.0 * (x0 + x1));
+        let (ts, tf, missed) = at_every_side(&near, &wide, kw, TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)));
+        assert!(rel(area(&ts), sheet_area) < 1e-6 && rel(area(&tf), floor_area) < 1e-6, "{} {} vs {sheet_area} {floor_area}", area(&ts), area(&tf));
+        assert_eq!(missed, [false, false]);
+    }
+
+    /// A folded sheet whose far side slopes only a little (#37815): (x, z) = (−10.16, 7.435) (0, 8)
+    /// (3.63, 1.66), y = 2…8, over the floor z = 0, x = −27.37…26.12. The near side runs on to z = 0
+    /// at x = 3.63 · 8 / 6.34. The far one would meet z = 0 only at x = −10.16 · 8 / 0.565 = −143.9,
+    /// past the floor's end, so it is left as it was, which is said: the sheet is 6 times
+    /// √(10.16² + 0.565²) and the near side's length from (0, 8), 116.365, and the floor 6 times
+    /// 27.37 and the near side's x, 191.703.
+    #[test]
+    fn a_side_that_would_meet_a_floor_only_past_its_end_is_left_as_it_was() {
+        let xz = Plane::new(Vec3::new(0.0, 8.0, 0.0), Vec3::X, Vec3::Z).unwrap();
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let sheet = extrude_sheet(&xz, &[vec![line((-10.16, 7.435), (0.0, 8.0)), line((0.0, 8.0), (3.63, 1.66))]], 0.0, 6.0).unwrap();
+        let floor = rect(&Plane::XY, -27.37, 2.0, 26.12, 8.0);
+        let near = 3.63_f64 * 8.0 / 6.34;
+        let sheet_area = 6.0 * ((10.16_f64 * 10.16 + 0.565 * 0.565).sqrt() + (near * near + 64.0).sqrt());
+        let floor_area = 6.0 * (27.37 + near);
+        assert!((sheet_area - 116.365).abs() < 1e-3 && (floor_area - 191.703).abs() < 1e-3, "{sheet_area} {floor_area}");
+        let (ks, kf) = (TrimKeep::Side(Vec3::new(0.0, 5.0, 8.0)), TrimKeep::Side(Vec3::new(2.29, 5.0, 0.0)));
+        let (ts, tf, missed) = at_every_side(&sheet, &floor, ks, kf);
+        assert!(rel(area(&ts), sheet_area) < 1e-6 && rel(area(&tf), floor_area) < 1e-6, "{} {} vs {sheet_area} {floor_area}", area(&ts), area(&tf));
+        assert_eq!(missed, [true, false]);
+        let (tf, ts, missed) = at_every_side(&floor, &sheet, kf, ks);
+        assert!(rel(area(&ts), sheet_area) < 1e-6 && rel(area(&tf), floor_area) < 1e-6, "{} {} vs {sheet_area} {floor_area}", area(&ts), area(&tf));
+        assert_eq!(missed, [false, true]);
+    }
+
+    /// Folded sheets over the floor z = 0, y = 2…8, whose far side can be extended to it, but not
+    /// trimmed with it (#37815). The near side is then extended alone, and the far one is said to be
+    /// left as it was. Each side of a sheet runs down from (0, 8) in (x, z).
+    ///
+    /// - (−4.167, 1.442) (0, 8) (4.472, 1.03), over a floor that is 20 wide up to x = 0.0248 and
+    ///   6 wide from there on. The near side meets z = 0 at x = 4.472 · 8 / 6.97. The far one would
+    ///   meet it inside the wide part, and can't part it there. The sheet is 6 times
+    ///   √(4.167² + 6.558²) and the near side's length, 103.650; the floor is 20 · 27.2478 and 6
+    ///   times the near side's x less 0.0248, 575.604.
+    /// - (−4.288, 1.71) (0, 8) (4.537, 2.548), over a floor that ends 0.01 short of where the near
+    ///   side meets z = 0, x = −4.288 · 8 / 6.29. The floor has to be extended to it, which it can't
+    ///   be with the far side touching it. The sheet is 6 times the near side's length and
+    ///   √(4.537² + 5.452²), 100.650; the floor is 6 times 31.265 and the near side's x, 220.312.
+    #[test]
+    fn a_far_side_that_keeps_the_trim_from_building_is_left_as_it_was() {
+        let xz = Plane::new(Vec3::new(0.0, 8.0, 0.0), Vec3::X, Vec3::Z).unwrap();
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let folded = |a: (f64, f64), b: (f64, f64)| extrude_sheet(&xz, &[vec![line(a, (0.0, 8.0)), line((0.0, 8.0), b)]], 0.0, 6.0).unwrap();
+        let length = |x: f64, z: f64| (x * x + z * z).sqrt();
+        let corners = [(-27.223, -5.0), (0.0248, -5.0), (0.0248, 2.0), (31.58, 2.0), (31.58, 8.0), (0.0248, 8.0), (0.0248, 15.0), (-27.223, 15.0)]
+            .map(|(x, y)| Vec2::new(x, y));
+        let wide = patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap();
+        let short = rect(&Plane::XY, -5.443_736, 2.0, 31.265, 8.0);
+        let (right, left) = (4.472_f64 * 8.0 / 6.97, 4.288_f64 * 8.0 / 6.29);
+        let cases = [
+            (
+                folded((-4.167, 1.442), (4.472, 1.03)),
+                wide,
+                2.566,
+                [6.0 * (length(4.167, 6.558) + length(right, 8.0)), 20.0 * 27.2478 + 6.0 * (right - 0.0248)],
+                [103.650, 575.604],
+            ),
+            (
+                folded((-4.288, 1.71), (4.537, 2.548)),
+                short,
+                3.329,
+                [6.0 * (length(left, 8.0) + length(4.537, 5.452)), 6.0 * (31.265 + left)],
+                [100.650, 220.312],
+            ),
+        ];
+        for (sheet, floor, x, want, rounded) in cases {
+            assert!(want.iter().zip(rounded).all(|(w, r)| (w - r).abs() < 1e-3), "{want:?} vs {rounded:?}");
+            let (ks, kf) = (TrimKeep::Side(Vec3::new(0.0, 5.0, 8.0)), TrimKeep::Side(Vec3::new(x, 5.0, 0.0)));
+            let (ts, tf, missed) = at_every_side(&sheet, &floor, ks, kf);
+            assert!(rel(area(&ts), want[0]) < 1e-6 && rel(area(&tf), want[1]) < 1e-6, "{} {} vs {want:?}", area(&ts), area(&tf));
+            assert_eq!(missed, [true, false]);
+            let (tf, ts, missed) = at_every_side(&floor, &sheet, kf, ks);
+            assert!(rel(area(&ts), want[0]) < 1e-6 && rel(area(&tf), want[1]) < 1e-6, "{} {} vs {want:?}", area(&ts), area(&tf));
+            assert_eq!(missed, [false, true]);
+        }
+    }
+
+    /// A trim tells the further end it extends a folded sheet at, and extends it at the nearest alone
+    /// where that is asked for (#36215, #37815). The sheet (x, z) = (−6, 2) (0, 8) (5, 1.5), y = 2…8,
+    /// over the floor z = 0, x = −20…20: its nearer end comes down at x = 80/13, the further one, whose
+    /// side is at (−6, 5, 2), at x = −8. With both, the sheet is 6 (8√2 + √((80/13)² + 8²)) and the floor
+    /// 6 (8 + 80/13). At the nearest alone the left leg stays √72 long and the floor is cut under the
+    /// right one only, 6 (20 + 80/13), and nothing is told. In either order. An end left short is named
+    /// in the note: the arc of
+    /// [`every_end_of_a_folded_sheet_short_of_a_floor_is_extended`], which ends at (6, 5, 2).
+    #[test]
+    fn a_trim_tells_the_further_end_of_a_folded_sheet() {
+        let xz = Plane::new(Vec3::new(0.0, 8.0, 0.0), Vec3::X, Vec3::Z).unwrap();
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let folded = |chain: Vec<Seg2>| extrude_sheet(&xz, &[chain], 0.0, 6.0).unwrap();
+        let floor = rect(&Plane::XY, -20.0, 2.0, 20.0, 8.0);
+        let (top, under) = (TrimKeep::Side(Vec3::new(0.0, 5.0, 8.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)));
+        let sheet = folded(vec![line((-6.0, 2.0), (0.0, 8.0)), line((0.0, 8.0), (5.0, 1.5))]);
+        let foot = 80.0_f64 / 13.0;
+        let right = (foot * foot + 64.0).sqrt();
+        let cases = [(ShortSides::Every, 128.0_f64.sqrt(), 8.0 + foot), (ShortSides::Nearest, 72.0_f64.sqrt(), 20.0 + foot)];
+        for (sides, left, wide) in cases {
+            let (ts, tf, further) = mutual_trim_noted(&sheet, &floor, top, under, true, sides).unwrap();
+            let (sf, ss, also) = mutual_trim_noted(&floor, &sheet, under, top, true, sides).unwrap();
+            for (ts, tf, further, name) in [(ts, tf, further, "first"), (ss, sf, also, "second")] {
+                let want = [6.0 * (left + right), 6.0 * wide];
+                assert!(rel(area(&ts), want[0]) < 1e-6 && rel(area(&tf), want[1]) < 1e-6, "{sides:?}: {} {} vs {want:?}", area(&ts), area(&tf));
+                if sides == ShortSides::Nearest {
+                    assert!(further.is_empty(), "{further:?}");
+                    continue;
+                }
+                let [side] = further.as_slice() else { panic!("{further:?}") };
+                assert_eq!((side.surface, side.there, side.nearest_let_go, side.note()), (name, OtherThere::Uncut, false, None));
+                assert!((side.at.unwrap() - Vec3::new(-6.0, 5.0, 2.0)).len() < 1e-9, "{side:?}");
+            }
+        }
+        let arc = Seg2::Arc { center: Vec2::new(3.0, 5.0), radius: 3.0 * 2.0_f64.sqrt(), start: 3.0 * PI / 4.0, sweep: -PI };
+        let hooked = folded(vec![line((-7.0, 1.0), (0.0, 8.0)), arc]);
+        let (_, _, further) = mutual_trim_noted(&floor, &hooked, under, top, true, ShortSides::Every).unwrap();
+        let [side] = further.as_slice() else { panic!("{further:?}") };
+        let note = side.note().unwrap();
+        let said =
+            "the second surface is not extended at every side: its side at (6.000, 5.000, 2.000) heads toward the other too, but is left short: ";
+        assert!(note.starts_with(said), "{note}");
     }
 
     /// Surfaces that end on a wall of several faces, whose faces' planes, extended, cross them:

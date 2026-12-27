@@ -13297,6 +13297,61 @@ mod tests {
         }
     }
 
+    /// A folded sheet short of a floor at both ends is rounded at both (#36215, #37815): the sheet
+    /// (x, z) = (−6, 2) (0, 8) (5, 1.5), y 2…8, over the floor z = 0, x −20…20, a sheet or the top of
+    /// a box. Its legs run on down to the floor at x = −8, at an angle π/4 with it, and at
+    /// x = 80/13, at b = atan2(8, 80/13).
+    ///
+    /// A round of radius r takes t = r/tan(φ/2) of each face beside a corner of angle φ and is
+    /// r (π − φ) round. The one at the left reaches the floor's pick at x = −4 from
+    /// r = 4 tan(π/8) = 1.657, so radius 1 fits at both ends. Radius 2 doesn't: the sheet is then
+    /// extended and rounded at its nearer end alone, the right one, as 0.74.0 does it, and the
+    /// feature warns that its end at x = −6 is left short.
+    #[test]
+    fn surface_fillet_rounds_both_ends_of_a_folded_sheet_or_the_nearer_alone() {
+        let foot = 80.0_f64 / 13.0;
+        let (a, b) = (std::f64::consts::FRAC_PI_4, 8.0_f64.det_atan2(foot));
+        let taken = |r: f64, angle: f64| r / (0.5 * angle).det_tan();
+        let arc = |r: f64, angle: f64| r * (std::f64::consts::PI - angle);
+        let right = (foot * foot + 64.0).sqrt();
+        for (r, both) in [(1.0, true), (2.0, false)] {
+            // The two legs with their rounds, and what is kept of the floor.
+            let mut sheet = right - taken(r, b) + arc(r, b);
+            let mut floor = foot - taken(r, b);
+            if both {
+                sheet += 128.0_f64.sqrt() - taken(r, a) + arc(r, a);
+                floor += 8.0 - taken(r, a);
+            } else {
+                sheet += 72.0_f64.sqrt();
+                floor += 20.0;
+            }
+            for solid in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"name": "SB", "plane": {"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+                run(&mut s, "sketch.line", json!({"points": [[-6, 2], [0, 8], [5, 1.5]], "ids": ["b1", "b2"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "SB", "curves": ["b1", "b2"], "distance": 6, "body_name": "Bent"}));
+                if solid {
+                    run(&mut s, "solid.box", json!({"length": 40, "width": 6, "height": 5, "corner": [-20, 2, -5], "body_name": "Floor"}));
+                } else {
+                    run(&mut s, "sketch.create", json!({"name": "SF", "plane": "XY"}));
+                    run(&mut s, "sketch.line", json!({"points": [[-20, 2], [20, 2], [20, 8], [-20, 8]], "closed": true}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "surface.patch", json!({"sketch": "SF", "profiles": [0], "body_name": "Floor"}));
+                }
+                let (on_sheet, on_floor) = (json!({"body": "Bent", "point": [-3, 5, 5]}), json!({"body": "Floor", "point": [-4, 5, 0]}));
+                let out = run(&mut s, "surface.fillet", json!({"a": on_sheet, "b": on_floor, "radius": r, "extend": true}));
+                let case = format!("radius {r}, solid {solid}");
+                let faces = 2 + usize::from(!solid) + if both { 2 } else { 1 };
+                one_surface(&s, "Bent", faces, 6.0 * if solid { sheet } else { sheet + floor }, &case);
+                let warning = out["warning"].as_str().unwrap_or_default();
+                let left_short = warning.contains("not extended at every side: its side at (-6.000, 5.000, 2.000)") && warning.contains(COVERED);
+                assert_eq!(left_short, !both, "{case}: {out}");
+                assert_eq!(warning.is_empty(), both, "{case}: {out}");
+            }
+        }
+    }
+
     /// The half tube of [`half_tube`] never comes to the flat sheet on y = -20 however far round
     /// it goes: with `extend` the trim is refused for that, naming the 10 π = 31.416 that fits
     /// before the tube meets itself (#38414).
@@ -13562,6 +13617,27 @@ mod tests {
         assert!((area(&s, "Floor") - 270.0).abs() < 1e-6, "kept as saved: {}", area(&s, "Floor"));
         run(&mut s, "edit.undo", json!({}));
         assert!((area(&s, "Floor") - 200.0).abs() < 1e-6, "the rebuilt L: {}", area(&s, "Floor"));
+    }
+
+    /// `mutual-trim-bent-0.70.0.sc` (#37815): the sheet (x, z) = (−6, 2) (0, 8) (5, 1.5),
+    /// y = 2…8, and the floor z = 0, x = −20…20, trimmed with `extend` by SolidCraft 0.70.0,
+    /// which extended the right side only and cut the floor at x = 80/13 alone:
+    /// 6 · (20 + 80/13). It opens showing that; the rebuild extends the left side to x = −8 too,
+    /// so the floor kept is 6 · (8 + 80/13) and the sheet 6 · (8√2 + √((80/13)² + 8²)).
+    #[test]
+    fn a_folded_sheet_trim_saved_by_0_70_rebuilds_with_both_ends_extended() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mutual-trim-bent-0.70.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let saved = 6.0 * (20.0 + 80.0 / 13.0);
+        assert!((area(&s, "Floor") - saved).abs() < 1e-6, "shown as saved: {}", area(&s, "Floor"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        run(&mut s, "edit.undo", json!({}));
+        let floor = 6.0 * (8.0 + 80.0 / 13.0);
+        let bent = 6.0 * (8.0 * 2.0_f64.sqrt() + ((80.0_f64 / 13.0) * (80.0 / 13.0) + 64.0).sqrt());
+        assert!((area(&s, "Floor") - floor).abs() < 1e-6, "the floor rebuilt: {}", area(&s, "Floor"));
+        assert!((area(&s, "Bent") - bent).abs() < 1e-6, "the sheet rebuilt: {}", area(&s, "Bent"));
     }
 
     /// Mutual Trim of sheets of several faces (#30995), the issue's steps: a floor (x = -10…10,
