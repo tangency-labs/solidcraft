@@ -11112,16 +11112,6 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.all = true;
             }
         }
-        // The solids of a mesh's parts past the first take the mesh's saved offset into their
-        // geometry, as Split Body's pieces do (`apply_piece_offset`).
-        FeatureKind::MeshConvert { body, method: crate::MeshConvertMethod::Reconstruct, .. } => {
-            let offset = st.and_then(|st| st.body(body)).and_then(|body| doc.model_body_offset(body)).filter(|m| !crate::is_identity(m));
-            if let Some(offset) = offset {
-                hash_placement(offset, &mut h);
-                reads.placed_body(st, body);
-            }
-        }
-
         // A solid added beside a kept mesh carries the mesh's placement, unless it has its own,
         // as a reduced copy does: both are read.
         FeatureKind::MeshConvert { body, keep_mesh: true, .. } => {
@@ -11131,6 +11121,15 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
             } else {
                 reads.all = true;
+            }
+        }
+        // The solids of a mesh's parts past the first take the mesh's saved offset into their
+        // geometry, as Split Body's pieces do (`apply_piece_offset`).
+        FeatureKind::MeshConvert { body, method: crate::MeshConvertMethod::Reconstruct, .. } => {
+            let offset = st.and_then(|st| st.body(body)).and_then(|body| doc.model_body_offset(body)).filter(|m| !crate::is_identity(m));
+            if let Some(offset) = offset {
+                hash_placement(offset, &mut h);
+                reads.placed_body(st, body);
             }
         }
         // A Midsurface carries its source's offset into the sheets it builds, unless a sheet has
@@ -42318,34 +42317,38 @@ fn eval_feature_kind(
                 }
             };
             let stored = f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != source.name);
-            if *keep_mesh {
-                // The mesh stays, so the solid is a new body beside it. As Reduce Mesh's copy
-                // does, a stored placement for the new body wins; otherwise the mesh's placement
-                // is materialized in the solid's geometry, so the solid shows where the mesh does.
-                let name = mesh_convert_copy_name(st, f, body);
-                let converted = match doc.model_body_offset(source).copied().filter(|_| !doc.body_offsets.contains_key(&name)) {
-                    Some(offset) => crate::lineage::Traced { body: kernel::transform_matrix(&converted.body, offset)?, ..converted },
-                    None => converted,
-                };
-                st.bodies.push(ModelBody::traced_new(name, converted, f.id));
-                return Ok(());
-            }
-            // The solid takes the mesh's place, so the mesh's own name is free for it.
-            let name = match stored {
-                Some(stored) => unique_body_name(st, stored),
-                None => source.name.clone(),
-            };
-            // The solids of a mesh's other parts are new bodies beside it, named after the mesh
-            // (`Mesh (2)`, whatever the first one is called) and shown where it is.
             let offset = doc.model_body_offset(source).copied();
+            // The solids of a mesh's other parts are new bodies beside the first, shown where the
+            // mesh is. They are named after the mesh (`Mesh (2)`), or beside a kept one after the
+            // first solid's own default (`Mesh Solid (2)`), whatever the first one is called.
+            let (name, others) = match stored {
+                _ if *keep_mesh => (mesh_convert_copy_name(st, f, body), format!("{body} Solid")),
+                // The solid takes the mesh's place, so the mesh's own name is free for it.
+                Some(stored) => (unique_body_name(st, stored), source.name.clone()),
+                None => (source.name.clone(), source.name.clone()),
+            };
             let mut names = BodyNames::new(st);
-            names.taken.insert(name.clone());
+            names.taken.extend([name.clone(), others.clone()]);
             let mut made: Vec<ModelBody> = Vec::with_capacity(converted.len());
             for (k, solid) in converted.into_iter().enumerate() {
-                let name = if k == 0 { name.clone() } else { names.part_name(&f.body_names, k, &source.name) };
-                made.push(ModelBody::traced_new(name, solid, f.id));
+                if k > 0 {
+                    made.push(ModelBody::traced_new(names.part_name(&f.body_names, k, &others), solid, f.id));
+                    continue;
+                }
+                // Beside a kept mesh the first solid is a new body too. As Reduce Mesh's copy does,
+                // a stored placement for it wins; otherwise the mesh's placement is materialized in
+                // the solid's geometry, so the solid shows where the mesh does.
+                let solid = match offset.filter(|_| *keep_mesh && !doc.body_offsets.contains_key(&name)) {
+                    Some(offset) => crate::lineage::Traced { body: kernel::transform_matrix(&solid.body, offset)?, ..solid },
+                    None => solid,
+                };
+                made.push(ModelBody::traced_new(name.clone(), solid, f.id));
             }
             apply_piece_offset(&mut made, offset.as_ref())?;
+            if *keep_mesh {
+                st.bodies.extend(made);
+                return Ok(());
+            }
             let mut made = made.into_iter();
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             *target = made.next().ok_or_else(|| DocError::Invalid("the mesh has no part to convert".into()))?;

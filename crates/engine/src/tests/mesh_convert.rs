@@ -1503,6 +1503,41 @@ fn reconstruct_makes_a_body_of_every_separate_part_of_a_mesh() {
     assert_no_errors(&cold);
 }
 
+/// Two blocks converted beside their kept mesh: the mesh stays, and both solids are new bodies
+/// that stand where the mesh shows them, also after the mesh is moved and the design reopened.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn reconstruct_beside_a_kept_mesh_adds_a_body_for_every_part() {
+    let mut s = mesh_of_blocks(2);
+    let place = |s: &mut Session, x: f64| {
+        s.doc_mut().body_offsets.insert("Mesh".into(), solidcraft_doc::rigid(Vec3::new(x, 3., 0.), Vec3::ZERO, Vec3::Z, 0.));
+        s.refresh();
+    };
+    place(&mut s, 7.);
+    let convert = json!({"body":"Mesh","tolerance":"0.01 mm","method":"reconstruct","replace_source":false});
+    let made = run(&mut s, "mesh.convert", convert);
+    assert_eq!(made["created_bodies"], json!(["Mesh Solid", "Mesh Solid (2)"]));
+    let check = |s: &Session, x: f64| {
+        assert_no_errors(s);
+        assert_eq!(body_names(s), ["Mesh", "Mesh Solid", "Mesh Solid (2)"]);
+        assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+        let world = s.world_state().unwrap();
+        for (name, from) in [("Mesh Solid", x), ("Mesh Solid (2)", x + 30.)] {
+            let body = world.bodies.iter().find(|b| b.definition_name() == name).unwrap();
+            let b = body.mesh().bounds();
+            for (found, exact) in [(b.min.x, from), (b.max.x, from + 10.), (b.min.y, 3.), (b.max.y, 13.), (b.min.z, 0.), (b.max.z, 10.)] {
+                assert!((found - exact).abs() < 1e-6, "{name}: {b:?}, from {from}");
+            }
+            let volume = solidcraft_kernel::measure(&body.body).unwrap().volume;
+            assert!((volume - 1000.).abs() < 1e-6, "{name}: volume {volume}");
+        }
+    };
+    check(&s, 7.);
+    place(&mut s, 19.);
+    check(&s, 19.);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), 19.);
+}
+
 /// #36008: a part that cannot be rebuilt refuses the whole conversion, naming the part and where
 /// it stands, and the design stays as it was: a part left out would be lost without a word. The
 /// second part here is two blocks made one surface by a tunnel between them, turned into each

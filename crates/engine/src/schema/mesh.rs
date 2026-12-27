@@ -50,7 +50,8 @@ pub struct MeshConvertParams {
     #[serde(default)]
     pub repair: Option<bool>,
     /// The solid takes the mesh body's place and name. False keeps the mesh and adds the solid
-    /// beside it, as `<mesh> Solid`. Default: true.
+    /// beside it, as `<mesh> Solid`, and those of further separate parts as `<mesh> Solid (2)` and
+    /// so on. Default: true.
     #[serde(default)]
     pub replace_source: Option<bool>,
     // Not `FeatureCommon`: the solid keeps the mesh body's name, so `body_name` and `body_names`
