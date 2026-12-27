@@ -2510,10 +2510,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             return Ok(false);
         }
         let within = |p: (f64, f64)| p.0 <= p.1;
-        if (within(ac) && within(bd)) || (within(ad) && within(bc)) {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!((within(ac) && within(bd)) || (within(ad) && within(bc))))
     }
 
     /// Not upstream (#16937): whether the edge `e1` of the B-rep and the edge `e2` of the

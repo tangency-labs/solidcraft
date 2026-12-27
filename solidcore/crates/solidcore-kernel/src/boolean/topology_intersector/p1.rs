@@ -5742,6 +5742,7 @@ pub fn set_edge_class<O: ClassObject + SolutionObject + Ord>(
 /// `SER` of a failing evaluation (upstream then reports not interior through the
 /// out-param; here the error); [`SolidError::InvalidInput`] for an edge without
 /// curve or vertices (upstream dereferences null).
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // keeps the answer for a NaN
 pub fn check_interior_edge<O: ClassObject>(
     k: &Kernel,
     geometry: &impl IntersectorBrep<O>,
@@ -5799,11 +5800,7 @@ pub fn check_interior_edge<O: ClassObject>(
         .ok_or(dangling("edge without other vertex"))?;
     let v_point = geometry.vertex_point(v)?;
     let dist = position.distance(v_point);
-    if dist <= tol {
-        return Ok(false);
-    }
-
-    Ok(true)
+    Ok(!(dist <= tol))
 }
 
 /// `sm_TestAndSplitTwoEdges(pEdge1, pEdge2, dTol, ..)`: intersects the two edges'

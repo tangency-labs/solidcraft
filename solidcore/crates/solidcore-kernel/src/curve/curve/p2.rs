@@ -4421,6 +4421,7 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
     ///
     /// Those of the base test and of the tree queries; [`SolidError::Unported`] once
     /// the curve span data is needed.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // keeps the answer for a NaN
     pub fn may_contain_answers(&self, branch: &Branch) -> Result<bool> {
         // Use general BranchMayContainAnswers() check for all cases but NORMALIZE
         if self.base.operation != SolverOperation::Normalize {
@@ -4461,10 +4462,7 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
         let (ang_deg_from_perp, _t) = segment_point_angle_deg_to_perp(pt0, pt1, test_pnt);
 
         // cull cases where no perp drop point is possible
-        if ang_deg_from_perp * 0.99 - EFF_ZERO > turn {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!(ang_deg_from_perp * 0.99 - EFF_ZERO > turn))
     }
 }
 

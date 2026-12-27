@@ -2177,14 +2177,11 @@ fn chamfer_dispatch_preserves_order_direction_sizes_and_operand() {
                 .any(|(a, b)| a != b),
             "the measurement-copy check must exercise renumbered entities"
         );
-        for edge in 0..made.edges.len() {
+        for (edge, made_edge) in made.edges.iter().enumerate() {
             let pair =
                 edge_faces_along_ordered(&out.body, &made_order, edge, [0.0, 0.0, 1.0]).unwrap();
             for (face, lean) in pair {
-                assert!(made.edges[edge]
-                    .uses
-                    .iter()
-                    .any(|u| u.face as usize == face));
+                assert!(made_edge.uses.iter().any(|u| u.face as usize == face));
                 let normal = out
                     .body
                     .face_normal_at_edge(&made_order, edge, face)
