@@ -1391,7 +1391,14 @@ fn evenly_lit(n: vec3<f32>, visibility: f32) -> f32 {
         + EVEN_LAMPS[0].w * max(dot(seen, EVEN_LAMPS[0].xyz), 0.0)
         + EVEN_LAMPS[1].w * max(dot(seen, EVEN_LAMPS[1].xyz), 0.0)
         + EVEN_LAMPS[2].w * max(dot(seen, EVEN_LAMPS[2].xyz), 0.0);
-    return light * f32(u32(u.sky.w) >> 8u) / 100.0;
+    // Up to 100 % the brightness scales the light. Above it the light is scaled where it is weak and
+    // bends toward the whole colour without reaching past it, so bright faces still differ there.
+    // Pinned by `a_bright_even_light_keeps_bright_faces_apart` (view.rs).
+    let brightness = f32(u32(u.sky.w) >> 8u) / 100.0;
+    if (brightness <= 1.0) {
+        return light * brightness;
+    }
+    return 1.0 - pow(max(1.0 - light, 0.0), brightness);
 }
 
 /// [`lit`] in a colour of its own: a whole highlighted body is lit in its colour lifted by the
@@ -1430,7 +1437,7 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
         }
     }
     if (even_light()) {
-        return out_color(vec4<f32>(min(base.rgb * evenly_lit(n, visibility), vec3<f32>(1.0)), base.a));
+        return out_color(vec4<f32>(base.rgb * evenly_lit(n, visibility), base.a));
     }
     let key = normalize(v * 0.8 + vec3<f32>(-0.3, 0.2, 0.6));
     let diff = max(dot(n, key), 0.0);

@@ -8142,6 +8142,7 @@ mod tests {
         let numbers = |text: &str| text.split([',', '(', ')']).filter_map(|t| t.trim().parse::<f64>().ok()).collect::<Vec<_>>();
         let around = super::SHADER.split_once("const EVEN_AROUND: f32 = ").unwrap().1.split_once(';').unwrap().0.parse::<f64>().unwrap();
         let lamps = numbers(super::SHADER.split_once("const EVEN_LAMPS").unwrap().1.split_once('=').unwrap().1.split_once(';').unwrap().0);
+        assert!(super::SHADER.contains("let light = EVEN_AROUND * visibility"), "ambient occlusion takes from the light from everywhere");
         assert_eq!(lamps.len(), 12, "three lamps, each a direction and a strength: {lamps:?}");
         let light =
             |n: [f64; 3]| around + lamps.as_chunks::<4>().0.iter().map(|[x, y, z, w]| w * (x * n[0] + y * n[1] + z * n[2]).max(0.0)).sum::<f64>();
@@ -9538,6 +9539,40 @@ mod glass_tests {
         for (x, y) in [(1.0, 0.0), (-1.0, 0.5), (0.0, -1.5)] {
             let off = seen(x, y).unwrap();
             assert!(off.iter().zip(&middle).all(|(a, b)| a.abs_diff(*b) <= 1), "drawn {x}, {y} off the middle: {off:?}, not {middle:?}");
+        }
+    }
+
+    /// #31154: the brightness as the shader reads it. A white face straight on and one tilted 30 degrees
+    /// away show the light worked out by hand from the lamps at 50, 100 and 150 %, and stay apart and
+    /// under white at 150 %, where a plain scale would show both white. Skipped without a GPU.
+    #[test]
+    fn a_bright_even_light_keeps_bright_faces_apart() {
+        // The face passes through the origin and rises by `slope` along x.
+        let seen = |slope: f32, percent: u16| {
+            let n = [-slope / (1.0 + slope * slope).sqrt(), 0.0, 1.0 / (1.0 + slope * slope).sqrt()];
+            let mut b = BlockBuilder::default();
+            b.triangle([[-9.0, -9.0, -9.0 * slope], [9.0, -9.0, 9.0 * slope], [0.0, 9.0, 0.0]], [n; 3], PaletteIndex(0), TriClass::Opaque);
+            let scene = GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![[255, 255, 255, 255]])),
+                blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
+                ..GpuScene::default()
+            };
+            let view = [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]];
+            let lit = (view, [0.0, 0.0, 100.0, 0.0], [0.0, 0.0, 1.0, f32::from(16 + 256 * percent)]);
+            middle_pixel_seen(wgpu::TextureFormat::Rgba8Unorm, None, scene, GpuScene::default(), [None, None], false, 1, [0.0; 4], lit)
+        };
+        if seen(0.0, 100).is_none() {
+            eprintln!("skipped: no GPU");
+            return;
+        }
+        // The light straight on: 0.45 + 0.46 * 0.716 + 0.14 * 0.704 + 0.14 * 0.581 = 0.959. Turned 30
+        // degrees to the right (n = 0.5, 0, 0.866): 0.45 + 0.46 * 0.397 + 0.14 * 0.962 + 0.14 * 0.503 = 0.837.
+        let slope = -(1.0f32 / 3.0).sqrt();
+        for (percent, straight, turned) in [(50, 0.480, 0.419), (100, 0.959, 0.837), (150, 0.992, 0.934)] {
+            for (slope, want) in [(0.0, straight), (slope, turned)] {
+                let got = f64::from(seen(slope, percent).unwrap()[1]) / 255.0;
+                assert!((got - want).abs() < 0.012, "{percent} %, slope {slope}: {got}, not {want}");
+            }
         }
     }
 
