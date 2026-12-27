@@ -1920,12 +1920,19 @@ impl Hidden {
             if line.is_none() {
                 continue;
             }
+            let mut stops = Vec::new();
+            for across in edge::faces(b, e, None)? {
+                if across != self.face {
+                    stops.extend(surfaces_round(k, b, across, self.face, deck)?);
+                }
+            }
             for (v, way) in [(v, way * -1.0), (w, way)] {
                 if corners.contains(&Some(v)) {
                     found.push(WallEnd {
                         end: vertex::point(b, v)?,
                         way,
                         inward: edge_inward(k, b, e, self.face)?,
+                        stops: stops.clone(),
                     });
                 }
             }
@@ -1943,6 +1950,9 @@ struct WallEnd {
     way: Vec3,
     /// The way from it into the wall.
     inward: Vec3,
+    /// What the face across that edge ends at elsewhere (a step at its end wall): the line goes on
+    /// no further.
+    stops: Vec<Bound>,
 }
 
 impl WallEnd {
@@ -1953,9 +1963,35 @@ impl WallEnd {
             return false;
         }
         let at = from + (to - from) * (was / (was - is));
+        let side = |stop: &Bound, p: Point3| stop.side_of(&Extent3d::from_points(p, p), tol);
+        let stopped = |stop: &Bound| {
+            side(stop, self.end)
+                .zip(side(stop, at))
+                .is_some_and(|(here, there)| here != there)
+        };
         (at - self.end).dot(self.way) >= -tol
             && (deck.may_go_past(at, tol) || deck.is_round(at, tol))
+            && !self.stops.iter().any(stopped)
     }
+}
+
+/// The surfaces that the face `f` ends at, but for the `wall` and those of the `deck`.
+fn surfaces_round(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    wall: FaceId,
+    deck: &Deck,
+) -> Result<Vec<Bound>> {
+    let mut found = Vec::new();
+    for e in face4::edges(b, f, None, false, None)? {
+        for g in edge::faces(b, e, None)? {
+            if ![f, wall].contains(&g) && !deck.faces.contains(&g) {
+                found.extend(filled(k, b, g)?.map(|(bound, _)| bound));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Whether the edge `e` of the `wall` ends where the wall meets the `deck`.
@@ -2408,11 +2444,11 @@ fn comes_between(
 ///
 /// It does not come back where that line lies between the same surfaces of the deck as the place
 /// in the old plane that it comes from, or crosses none but such as are not there
-/// ([`Deck::may_end`]). Anywhere else it does if the
-/// body without the deck has the solid behind the wall and the void before it at the old plane
-/// ([`can_be`]): a wall that ends at a flat below that plane (a step, drilled along its corner) has
-/// the void on both sides there, and the floor of a leaning pocket the solid. A wall of the deck
-/// itself has both, and so has one that comes out just at the old plane.
+/// ([`Deck::may_end`]). Anywhere else it does if the body without the deck has the solid behind the
+/// wall and the void before it at the old plane ([`can_be`]): a wall that ends at a flat below that
+/// plane (a step, drilled along its corner) has the void on both sides there, and the floor of a
+/// leaning pocket the solid. A wall of the deck itself has both, and so has one that comes out just
+/// at the old plane.
 ///
 /// Nor does it where it ends under the deck, at an edge that is there to be seen beside it
 /// ([`WallEnd`]): at a step's floor, at the wall round the corner, at the top of a groove's flank.
