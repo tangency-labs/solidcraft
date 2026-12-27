@@ -2485,6 +2485,15 @@ pub(crate) fn strip_document_param(method: &str, params: &mut Value) {
     }
 }
 
+/// [`strip_document_param`] of a request about to run on the active design `session`: one that named
+/// it keeps its id, for when it has to wait again and another design comes to the front meanwhile.
+pub(crate) fn keep_named_design(session: &Session, req: &mut crate::control::ControlRequest) {
+    if req.params.get("document").is_some_and(|d| !d.is_null()) {
+        req.design = Some(session.document_id.clone());
+    }
+    strip_document_param(&req.method, &mut req.params);
+}
+
 fn is_global_control_command(req: &crate::control::ControlRequest) -> Option<&'static str> {
     if !matches!(req.method.as_str(), "engine.execute" | "command") {
         return None;
@@ -2590,7 +2599,8 @@ fn unnamed_loss(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<
 /// Resolve optional `document` selector (`document_id`, `tab_id`, file path, or title) on `req`
 /// within the caller's path scope, without switching the active tab.
 pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlRequest) -> Result<RequestTab, String> {
-    let Some(selector) = req.params.get("document").filter(|v| !v.is_null()) else {
+    let kept = req.design.as_ref().map(|id| Value::String(id.clone()));
+    let Some(selector) = req.params.get("document").filter(|v| !v.is_null()).or(kept.as_ref()) else {
         return unnamed_loss(app, req).map_or(Ok(RequestTab::Active), Err);
     };
     if let Some(cmd) = is_global_control_command(req)
@@ -2640,6 +2650,12 @@ pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlR
             return Err(format!("`document` \"{key}\" matches more than one open tab; pass document_id or file path"));
         }
         let Some(index) = matched else {
+            if let Some(id) = req.design.as_deref().filter(|_| kept.as_ref() == Some(selector)) {
+                return Err(format!(
+                    "no open design matches `document`: {id} was closed or replaced while the request waited; nothing was applied (document.list \
+                     names the open designs)"
+                ));
+            }
             return Err("no open design matches `document` (document.list names the open designs)".into());
         };
         if let Some(path) = sessions[index].path.as_deref()

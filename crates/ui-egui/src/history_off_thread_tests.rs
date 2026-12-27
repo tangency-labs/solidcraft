@@ -3043,6 +3043,65 @@ fn an_agent_request_waiting_its_turn_is_a_row_the_x_cancels() {
     assert!(agent_rows(&mut h).is_empty());
 }
 
+/// An agent's change to the design it names in `document` lands there, also when the person opens a
+/// file while it computes: it waits for the file, which then has its own tab in front. It had lost
+/// the name by then and changed the design just opened (#42338). With its design closed meanwhile it
+/// is refused, and no other design changes.
+#[test]
+fn an_agents_change_stays_in_the_design_it_names_when_a_file_opens_meanwhile() {
+    for (batch, closed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut h, tx) = agent_harness();
+        h.app.preferences.file_operations_wait = true;
+        let opened = h.dir.join("opened.sc");
+        let mut other = solidcraft_engine_app::session();
+        other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        other.execute("file.save", &json!({"path": opened})).unwrap();
+        let named = h.app.session.document_id.clone();
+        let features = h.app.session.doc.features.len();
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let beside = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        until_settled(&mut h);
+        assert_eq!(h.app.session.document_id, named);
+        let mut request = if batch { json!({"commands": [second_hole(), boss_step()]}) } else { second_hole() };
+        request["document"] = json!(named);
+        let reply = ask(&tx, if batch { "engine.batch" } else { "engine.execute" }, request);
+        h.frames(1);
+        assert!(h.app.agent_computing().is_some(), "computed off the window thread");
+        crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+        assert!(h.app.file_load_holds(), "the file is opening");
+        h.app.wait_control_job_for_test();
+        let ctx = h.ctx.clone();
+        h.app.poll_control_jobs(&ctx);
+        assert_eq!(h.app.control_held.len(), 1, "computed, it waits for the file");
+        if closed {
+            crate::documents::close(&mut h.app, 0, true);
+            assert_eq!(h.app.session.document_id, beside, "its design is closed");
+        }
+        let reply = reply_to(&mut h, &reply);
+        for _ in 0..500 {
+            if !h.app.file_load.busy() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        until_settled(&mut h);
+        let designs: Vec<_> = crate::documents::open_sessions(&h.app).into_iter().map(|s| (s.document_id.clone(), s.doc.features.len())).collect();
+        // Closing the design the file was opened from can end that open.
+        assert!(if closed { !designs.is_empty() } else { designs.len() == 3 }, "{designs:?}: {reply}");
+        for (id, now) in &designs {
+            let want = if *id == named { features + 1 + usize::from(batch) } else { 1 };
+            assert_eq!(*now, want, "batch {batch}, {id} (named {named}, beside {beside}): {reply}");
+        }
+        assert_eq!(reply["ok"] == true, !closed, "{reply}");
+        if closed {
+            assert!(reply["error"].as_str().unwrap().contains(&named), "it names the design: {reply}");
+        }
+    }
+}
+
 /// A batch waiting its turn is one row named for its commands ("Batch: Box, Cylinder"), and a
 /// command named the way an MCP client names it reads as its label, in the panel and in the echo
 /// the status line and the undo toast follow: never an id with `mcp` in it.
