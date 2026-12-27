@@ -2261,11 +2261,8 @@ fn edit_history_start(s: &Session, entry: &SketchEntry) -> Option<usize> {
 /// undone with it. One Undo then takes back one change of the sketch, not the whole session.
 fn keep_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usize>) {
     let Some(start) = edit_history_start(s, entry) else { return };
-    for step in s.undo.get_mut(start..).unwrap_or_default() {
-        if step.active_sketch == Some(entry.sketch) {
-            complete_edit_step(step, marker);
-        }
-    }
+    // Each snapshot stands alone. Skip just the intermediate edits that cannot be closed.
+    s.undo.extract_if(start.., |step| !complete_edit_step(step, marker)).for_each(drop);
     complete_redo_steps(&mut s.redo, entry.sketch, marker);
 }
 
@@ -2273,28 +2270,14 @@ fn keep_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usize>
 /// (and further-future model redo steps built on it) whose open patterned seed cannot close
 /// cleanly so Redo can never restore a detached pattern copy.
 fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, sketch: u64, marker: Option<usize>) {
-    use std::sync::Arc;
     let mut poisoned_model = false;
     let mut keep = vec![true; redo.len()];
-    for i in (0..redo.len()).rev() {
-        if poisoned_model && redo[i].part.is_none() {
-            keep[i] = false;
-            continue;
-        }
-        if redo[i].active_sketch == Some(sketch) {
-            let doc = Arc::make_mut(&mut redo[i].doc);
-            doc.marker = marker.filter(|m| *m < doc.features.len());
-            if !super::sketch_group::try_close_open_groups(doc) {
-                keep[i] = false;
-                if redo[i].part.is_none() {
-                    poisoned_model = true;
-                }
-                continue;
-            }
-            redo[i].active_sketch = None;
-            redo[i].sketching_view = None;
-            redo[i].sketch_restore_marker = None;
-            redo[i].sketch_entry = None;
+    for (step, retain) in redo.iter_mut().zip(&mut keep).rev() {
+        if poisoned_model && step.part.is_none() {
+            *retain = false;
+        } else if step.active_sketch == Some(sketch) && !complete_edit_step(step, marker) {
+            *retain = false;
+            poisoned_model = true;
         }
     }
     let mut idx = 0;
@@ -2307,15 +2290,19 @@ fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, sketch: u64, marker: Opt
 
 /// A step of a finished sketch's edit describes the whole design: the temporary rollback the
 /// edit used is undone with it, and the sketch is closed, as another edit left it.
-fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) {
+fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) -> bool {
     use std::sync::Arc;
     let doc = Arc::make_mut(&mut step.doc);
     doc.marker = marker.filter(|m| *m < doc.features.len());
-    super::sketch_group::close_open_groups(doc);
+    // A drawing step restores only its drawing, never this model sketch.
+    if step.part.is_none() && !super::sketch_group::try_close_open_groups(doc) {
+        return false;
+    }
     step.active_sketch = None;
     step.sketching_view = None;
     step.sketch_restore_marker = None;
     step.sketch_entry = None;
+    true
 }
 
 /// Fold only the steps still belonging to this edit. Its snapshots describe the complete

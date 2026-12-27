@@ -10640,14 +10640,38 @@ impl Document {
         kinds
     }
 
+    /// Finish patterned seed edits on a save copy. The reader can only trust listed members,
+    /// so it cannot adopt replacement curves or propagate them to copies on reopening.
+    pub fn with_closed_pattern_seeds(&self) -> Result<std::borrow::Cow<'_, Self>> {
+        let mut saved = std::borrow::Cow::Borrowed(self);
+        for feature in &self.features {
+            if let FeatureKind::Sketch { sketch, .. } = &feature.kind
+                && let Some(open) = sketch.open_group_now()
+                && !sketch.patterns_of_seed_group(&open.id).is_empty()
+            {
+                saved
+                    .to_mut()
+                    .sketch_mut(feature.id)?
+                    .close_group(&open.id)
+                    .map_err(|e| DocError::Invalid(format!("design not saved: cannot close group {}: {e}", open.label())))?;
+            }
+        }
+        Ok(saved)
+    }
+
     /// The design as the text of a `.json` file. The same design always gives the same text, and a
     /// short list of numbers such as a point stays on one line (the layout is in `json_layout.rs`).
     pub fn to_json(&self) -> String {
-        self.to_json_checked().unwrap_or_default()
+        // Diagnostic snapshots can still describe an unfinished edit that cannot be saved.
+        self.with_closed_pattern_seeds().unwrap_or(std::borrow::Cow::Borrowed(self)).json_text().unwrap_or_default()
     }
 
-    /// The same text as `to_json`, reporting serialization failures to a file writer.
+    /// The same text as `to_json`, reporting unfinished edits and serialization failures to a file writer.
     pub fn to_json_checked(&self) -> Result<String> {
+        self.with_closed_pattern_seeds()?.json_text()
+    }
+
+    fn json_text(&self) -> Result<String> {
         let error = |why: serde_json::Error| DocError::Invalid(format!("design not saved: {why}"));
         let opaque_drawings = self.drawings.iter().any(|drawing| drawing.newer_file.is_some());
         let compact = if self.newer_file.is_some() || self.plugin_data.save_error().is_some() || !self.identification.bodies.is_empty() {

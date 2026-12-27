@@ -294,7 +294,7 @@ fn close_group(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Close open groups in every model sketch of `doc`, returning `false` without mutating any
 /// sketch if an open patterned seed group fails to close and propagate its copies. Used when
-/// normalizing retained redo snapshots on Finish Sketch so an unpropagatable redo step cannot
+/// normalizing retained history on Finish Sketch so an intermediate edit cannot
 /// be rewritten into a detached seed.
 pub(crate) fn try_close_open_groups(doc: &mut solidcraft_doc::Document) -> bool {
     let ids: Vec<u64> = doc
@@ -322,23 +322,11 @@ pub(crate) fn try_close_open_groups(doc: &mut solidcraft_doc::Document) -> bool 
         staged.push((id, next));
     }
     for (id, sk) in staged {
-        let _ = super::sketch_store::write(doc, id, sk);
+        if super::sketch_store::write(doc, id, sk).is_err() {
+            return false;
+        }
     }
     true
-}
-
-/// Close every group open in the design's model sketches, in place (not an undo step of its
-/// own): leaving a sketch closes its open group.
-pub(crate) fn close_open_groups(doc: &mut solidcraft_doc::Document) {
-    let open: Vec<u64> = doc
-        .features
-        .iter()
-        .filter(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Sketch { sketch, .. } if sketch.open_group_now().is_some()))
-        .map(|f| f.id)
-        .collect();
-    for id in open {
-        close_in(doc, id);
-    }
 }
 
 /// Close the open group of the sketch being edited, as leaving the sketch does. When the open

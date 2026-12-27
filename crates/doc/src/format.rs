@@ -882,17 +882,24 @@ pub(crate) fn repair_stale_pattern_groups(sketch: &mut solidcraft_sketch::Sketch
         .map(|c| c.id.as_str())
         .collect();
     let valid_id = |id: &str| !id.is_empty() && id.len() <= 512;
-    let mut seen_pat_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut duplicate_pat_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Retiring a pattern erases its claims. Check ownership across the whole sketch first
+    // so even a missing copy claimed twice reaches normal validation unchanged.
+    let mut seen_pat_ids = std::collections::HashSet::new();
+    let mut claimed_copies = std::collections::HashSet::new();
     for pat in &sketch.patterns {
-        if !seen_pat_ids.insert(pat.id.as_str()) {
-            duplicate_pat_ids.insert(pat.id.as_str());
+        if !valid_id(&pat.id) || !seen_pat_ids.insert(pat.id.as_str()) {
+            return Vec::new();
+        }
+        for (_, copy) in pat.instances.iter().flat_map(|inst| &inst.groups) {
+            if !claimed_copies.insert(copy.as_str()) {
+                return Vec::new();
+            }
         }
     }
     let mut stale_ids: Vec<String> = Vec::new();
     let mut claimed_cids: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for pat in &sketch.patterns {
-        if !pat.patterns_groups() || duplicate_pat_ids.contains(pat.id.as_str()) {
+        if !pat.patterns_groups() {
             continue;
         }
         let counts = match &pat.kind {
@@ -916,7 +923,6 @@ pub(crate) fn repair_stale_pattern_groups(sketch: &mut solidcraft_sketch::Sketch
         let mut declared: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut shape_ok = pat.groups.iter().all(|g| valid_id(g) && declared.insert(g.as_str()));
         let mut missing_group = pat.groups.iter().any(|g| !group_ids.contains(g));
-        let mut claimed_copies: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut pat_cids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut slots: std::collections::BTreeSet<[usize; 2]> = std::collections::BTreeSet::new();
         if shape_ok {
@@ -928,13 +934,7 @@ pub(crate) fn repair_stale_pattern_groups(sketch: &mut solidcraft_sketch::Sketch
                 }
                 let mut mapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
                 for (s, c) in &inst.groups {
-                    if !valid_id(s)
-                        || !valid_id(c)
-                        || s == c
-                        || !declared.contains(s.as_str())
-                        || !mapped.insert(s.as_str())
-                        || !claimed_copies.insert(c.as_str())
-                    {
+                    if !valid_id(s) || !valid_id(c) || s == c || !declared.contains(s.as_str()) || !mapped.insert(s.as_str()) {
                         shape_ok = false;
                         break;
                     }

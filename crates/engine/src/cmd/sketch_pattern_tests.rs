@@ -1830,6 +1830,10 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
         "stale pattern naming an unrelated or missing instance constraint must be rejected"
     );
 
+    let mut unnamed = downgraded.clone();
+    unnamed["features"][0]["sketch"]["patterns"][0]["id"] = json!("");
+    assert!(solidcraft_doc::format::read(&unnamed.to_string()).is_err());
+
     // Incomplete stale pattern (`count = 2, count2 = 1`, empty `instances`, missing group) must
     // be left untouched by repair so `validate_patterns` rejects it as incomplete.
     let mut incomplete_stale = downgraded;
@@ -1915,11 +1919,16 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
     run(&mut auto_fail, "sketch.pattern.rectangular", json!({"entities": [&af_g], "count": 2, "spacing": 950_000_000.0}));
     run(&mut auto_fail, "sketch.group.open", json!({"group": &af_g}));
     run(&mut auto_fail, "sketch.line", json!({"points": [[100_000_000.0, 0], [100_000_010.0, 0]], "ids": ["af_far"]}));
-    let before_auto_fail = auto_fail.doc.to_json();
+    let before_auto_fail = serde_json::to_value(&*auto_fail.doc).unwrap();
+    for result in [solidcraft_io::write_design(&auto_fail.doc), solidcraft_io::write_design_container(&auto_fail.doc)] {
+        assert!(result.unwrap_err().to_string().contains("cannot close group"));
+    }
+    assert!(solidcraft_io::write_design_container_as_is(&auto_fail.doc).is_ok());
+    assert_eq!(serde_json::to_value(&*auto_fail.doc).unwrap(), before_auto_fail);
     let err_msg = auto_fail.execute("sketch.finish_auto_constrain", &json!({})).unwrap_err().to_string();
     assert!(err_msg.contains("cannot close group"), "expected checked close failure: {err_msg}");
     assert_eq!(
-        auto_fail.doc.to_json(),
+        serde_json::to_value(&*auto_fail.doc).unwrap(),
         before_auto_fail,
         "failed Finish with AutoConstrain must roll back any added auto-constraints and parameters"
     );
@@ -1953,4 +1962,91 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
         },
         "Redo after Finish must never land on a detached patterned seed group"
     );
+}
+
+// Removing an endpoint removes the original curve while leaving Edit Group Contents open.
+// Deleting the entire group by its curve id would close it first and remove the new curves too.
+fn remove_original_line(s: &mut Session) {
+    let sk = s.doc.sketch(1).unwrap();
+    let end = sk.points[sk.resolve_point("original.end").unwrap()].id.clone();
+    run(s, "sketch.delete", json!({"entities": [end]}));
+    let sk = s.doc.sketch(1).unwrap();
+    assert!(sk.open_group_now().unwrap().curves.is_empty());
+    assert_eq!(sk.patterns.len(), 1);
+}
+
+#[test]
+fn saving_a_replaced_pattern_seed_closes_only_the_saved_copy() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["original"]}));
+    let group = run(&mut s, "sketch.group.make", json!({"curves": ["original"]}))["group"].clone();
+    let pattern = run(&mut s, "sketch.pattern.rectangular", json!({"entities": [group], "count": 2, "spacing": 30}));
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    run(&mut s, "sketch.circle.center", json!({"center": [5, 5], "radius": 2, "id": "replacement"}));
+    remove_original_line(&mut s);
+    let before = serde_json::to_value(&*s.doc).unwrap();
+    for bytes in [
+        solidcraft_io::write_design(&s.doc).unwrap(),
+        solidcraft_io::write_design_container(&s.doc).unwrap(),
+        solidcraft_io::write_recovery_container(&s.doc, None).unwrap(),
+    ] {
+        let reopened = solidcraft_io::read_design(&bytes).unwrap();
+        let sk = reopened.sketch(1).unwrap();
+        assert!(sk.open_group_now().is_none());
+        assert_eq!(sk.patterns.len(), 1);
+        assert_eq!(sk.patterns[0].id, pattern["pattern"]);
+        assert_eq!(sk.groups.len(), 2);
+        assert_eq!(sk.groups[0].curves, ["replacement"]);
+        assert_eq!(sk.groups[1].id, pattern["groups"][0]);
+        let center = point(sk, &format!("{}.center", sk.groups[1].curves[0]));
+        assert!((center.x - 35.0).abs() < 1e-6 && (center.y - 5.0).abs() < 1e-6, "{center:?}");
+    }
+    assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+}
+
+#[test]
+fn stale_group_repair_rejects_two_patterns_claiming_the_same_copy() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["seed"]}));
+    let group = run(&mut s, "sketch.group.make", json!({"curves": ["seed"]}))["group"].clone();
+    for dir in [[1, 0], [0, 1]] {
+        run(&mut s, "sketch.pattern.rectangular", json!({"entities": [group], "count": 2, "spacing": 30, "dir": dir}));
+    }
+    let mut file = serde_json::to_value(&*s.doc).unwrap();
+    let sk = &mut file["features"][0]["sketch"];
+    let missing = sk["groups"][1]["id"].clone();
+    sk["groups"].as_array_mut().unwrap().remove(1);
+    assert!(solidcraft_doc::format::read(&file.to_string()).is_ok());
+    file["features"][0]["sketch"]["patterns"][1]["instances"][0]["groups"][0][1] = missing;
+    assert!(solidcraft_doc::format::read(&file.to_string()).is_err(), "both patterns claimed the missing copy");
+}
+
+#[test]
+fn undo_after_another_tool_finishes_a_patterned_seed_keeps_the_copies() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["original"]}));
+    let group = run(&mut s, "sketch.group.make", json!({"curves": ["original"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities": [&group], "count": 2, "spacing": 950_000_000.0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"width": 10, "length": 10, "height": 10}));
+    let before_edit = s.undo.len();
+    run(&mut s, "sketch.edit", json!({"sketch": 1}));
+    run(&mut s, "sketch.group.open", json!({"group": &group}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 5], [10, 5]], "ids": ["replacement"]}));
+    remove_original_line(&mut s);
+    run(&mut s, "sketch.line", json!({"points": [[100_000_000.0, 0], [100_000_010.0, 0]], "ids": ["far"]}));
+    run(&mut s, "sketch.delete", json!({"entities": ["far"]}));
+    // Starting another tool keeps individual changes from the edit in the history.
+    run(&mut s, "solid.box", json!({"width": 5, "length": 5, "height": 5}));
+    assert!(s.active_sketch.is_none());
+    assert!(s.undo.len() > before_edit + 1);
+    while s.undo.len() > before_edit {
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.active_sketch.is_none());
+        let sk = s.doc.sketch(1).unwrap();
+        assert!(sk.open_group_now().is_none());
+        assert_eq!(sk.patterns.len(), 1);
+        assert_eq!(sk.groups.len(), 2);
+    }
+    assert_eq!(s.doc.sketch(1).unwrap().groups[0].curves, ["original"]);
 }
