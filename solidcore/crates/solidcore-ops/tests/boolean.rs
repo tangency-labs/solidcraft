@@ -24159,6 +24159,73 @@ fn a_cylinder_and_stacked_boxes_in_any_order() {
     }
 }
 
+/// Which faces of a body of several solids lie on another of its solids (solidcraft#41893): a plate
+/// with two blocks on it that cover its top between them but for a slit, then all of it, and the
+/// same solids listed the other way round.
+#[test]
+fn the_faces_of_solids_that_touch_and_what_is_left_free_of_them() {
+    let counts = |solids: &[Body]| {
+        let body = side_by_side(solids);
+        let (record, order) = body.to_record().unwrap();
+        let (body, order) = {
+            let (body, read) = Body::from_record(&record, true).unwrap();
+            assert_eq!(order.faces.len(), read.faces.len());
+            (body, read)
+        };
+        let faces = body.touching_faces(&order).unwrap().unwrap();
+        assert!(faces
+            .iter()
+            .all(|f| f.point.is_some() && (f.touched || f.free.is_some())));
+        let touched = faces.iter().filter(|f| f.touched).count();
+        let covered = faces.iter().filter(|f| f.free.is_none()).count();
+        (faces.len(), touched, covered)
+    };
+    for size in [0.3, 1.0, 4.0] {
+        let block = |x: f64, z: f64, wide: f64, high: f64| {
+            make_box(
+                [x * size, 0.0, z * size],
+                [wide * size, 100.0 * size, high * size],
+            )
+            .unwrap()
+        };
+        let plate = || block(0.0, 0.0, 100.0, 10.0);
+        let slit = [
+            plate(),
+            block(0.0, 10.0, 62.3, 20.0),
+            block(62.4, 10.0, 37.6, 20.0),
+        ];
+        assert_eq!(counts(&slit), (18, 3, 2), "a slit, {size}");
+        // the two blocks lie on each other too, the lower one on part of the other's side
+        let mut full = [
+            plate(),
+            block(0.0, 10.0, 62.3, 20.0),
+            block(62.3, 10.0, 37.7, 30.0),
+        ];
+        assert_eq!(counts(&full), (18, 5, 4), "covered, {size}");
+        full.reverse();
+        assert_eq!(
+            counts(&full),
+            (18, 5, 4),
+            "covered, the other way round, {size}"
+        );
+        // side by side with a gap, and with an edge in common only
+        let apart = [
+            plate(),
+            block(0.0, 11.0, 50.0, 20.0),
+            block(100.0, 10.0, 50.0, 20.0),
+        ];
+        assert_eq!(counts(&apart), (18, 0, 0), "none lies on another, {size}");
+    }
+    // round faces: a rod in a tube as long as it, and one that ends half way up
+    for (height, covered) in [(30.0, 2), (15.0, 1)] {
+        let bore = solidcore_ops::make_cylinder([0.0, 0.0, -1.0], 5.0, 32.0).unwrap();
+        let round = solidcore_ops::make_cylinder([0.0; 3], 10.0, 30.0).unwrap();
+        let tube = boolean(round, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let rod = solidcore_ops::make_cylinder([0.0; 3], 5.0, height).unwrap();
+        assert_eq!(counts(&[tube, rod]), (7, 2, covered), "a rod {height} long");
+    }
+}
+
 /// The same with 27 cubes of 4 in a block, each with a face on up to six others (#39345): a rod
 /// along the line four of the columns meet in cuts all twelve of their cubes and leaves the
 /// other fifteen. Joined to the block it makes one solid of the twelve, and the other fifteen
