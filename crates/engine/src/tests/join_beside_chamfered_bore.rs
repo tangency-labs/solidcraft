@@ -97,8 +97,8 @@ fn a_box_a_hair_past_a_chamfered_bore_joins_after_another_tool() {
 /// `join-*-beside-chamfered-bore-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run
 /// --save`): the extruded join and the two-tool Combine above. They open as saved and compute
 /// again. The box reaches 0.00002 into the bore, a flat 0.037 wide on the bore's wall: 0.70.0 left
-/// that face out (its volume is 7e-6 less), the join now has it. So the saved body is kept with a
-/// message, and undoing that takes the rebuilt one, with one face more.
+/// that face out (its volume is 7e-6 less), the join now has it. The shape is the same with its
+/// surface divided into one face more, so the rebuilt body is shown and nothing is said (#37506).
 #[test]
 fn joins_beside_a_chamfered_bore_saved_by_0_70_0_compute_again() {
     for (file, volume, faces) in
@@ -110,10 +110,9 @@ fn joins_beside_a_chamfered_bore_saved_by_0_70_0_compute_again() {
         run(&mut s, "doc.open", json!({"path": path}));
         let shown = one_volume(&mut s);
         assert!((shown - volume).abs() < 1e-3, "{file} as saved: {shown}");
+        assert_eq!(face_count(&mut s), Some(faces), "{file} as saved");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("came out differently"), "{file}: {said}");
-        assert_eq!(face_count(&mut s), Some(faces), "{file} kept as saved");
-        run(&mut s, "edit.undo", json!({}));
+        assert!(said.is_empty(), "{file}: {said}");
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", s.model.results);
         let rebuilt = one_volume(&mut s);
         assert!((rebuilt - volume).abs() < 1e-5, "{file} computed again: {rebuilt}");

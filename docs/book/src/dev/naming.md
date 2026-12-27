@@ -49,7 +49,7 @@ curve the profile segment lies on exactly; nothing is sampled.
   (`F3:inner(F2:top)#[F5:side:l1]`) is.
 - **Merged faces.** A face made of several (a join flush with the body) takes the name of the face
   they are all pieces of, else the target's; it answers to the others' names too (aliases).
-- **Pushed faces.** Press Pull of a flat face, or an Extrude from a face that joins or cuts the
+- **Pushed faces.** `solid.press_pull` of a flat face, or an Extrude from a face that joins or cuts the
   face's own body and starts on the face, buries or removes that face and leaves the extrude's far
   cap where the push took it. The cap keeps its own name (`F4:top`) and also answers to the pushed
   face's name (`F1:+x`) and to what that face answered to, as synonyms: a reference to the pushed
@@ -120,6 +120,12 @@ its editor, Redefine Sketch Plane's check that they are its only failure and the
 feature builds from it. A link saved without a name, by a build that kept only the point, is
 found by the edge nearest its point, as it always was, and takes that edge's name when its
 sketch is next edited.
+
+A Sweep, Surface Sweep or Pipe along the edges of a body (`path_body`, `path_edges`) keeps the name
+of each edge in the feature's `edge_names`, as a blend does, and finds the edge by it
+(`name_lookup::locate_projected_edge`) before it reads the point: an edge an earlier feature moved by
+more than a pick reaches is still the edge the path follows (#35212). A name that finds no edge
+leaves the point to find it, and a path saved without names reads its points as it always did.
 
 A command that takes a face as a point can be given a name `model.faces` lists instead
 (`face.delete`, `solid.shell`, `solid.draft`, `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces`

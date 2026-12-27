@@ -44,6 +44,7 @@ pub mod one_sided;
 pub mod planar;
 pub mod shadow;
 pub mod traced;
+pub mod tumbled;
 pub mod turned;
 
 use crate::eval::geometry::{Curve, Frame, Surface};
@@ -110,6 +111,18 @@ pub enum Refusal {
     /// are shown to bound it (pieces of it meet tangentially, or are shorter than the joining
     /// tolerance).
     Region,
+    /// A body that is not a closed convex polyhedron, where only one is swept under a general
+    /// motion.
+    NotConvex,
+    /// A corner on its face's characteristic at the motion's start or end, touching it without
+    /// crossing, or two corners of one face crossing it at once: a doubt, refused.
+    Grazing,
+    /// A flat face whose characteristic bends one way along part of it and the other along the
+    /// rest: its sheet has a cusp.
+    Cusp,
+    /// An envelope not proved to be the swept volume's boundary, as where a body comes back
+    /// through where it has been.
+    Unproved,
     /// A section given in a plane whose axes are not finite unit vectors square to each other,
     /// a corner that is not finite, or a tolerance that is not finite and positive.
     Section,
@@ -157,6 +170,18 @@ impl Refusal {
             Refusal::CurveKind => "swept volume: an edge without a NURBS form",
             Refusal::Region => {
                 "swept volume: no loops put together are shown to bound the region the section sweeps"
+            }
+            Refusal::NotConvex => {
+                "swept volume: under a general motion only a convex polyhedron is swept yet"
+            }
+            Refusal::Grazing => {
+                "swept volume: a corner meets its face's characteristic at the motion's end, touches it without crossing, or two corners cross it at once"
+            }
+            Refusal::Cusp => {
+                "swept volume: a face's envelope bends both ways along one line, which is not built yet"
+            }
+            Refusal::Unproved => {
+                "swept volume: the envelope is not proved to be the swept volume's boundary; a body that comes back through where it has been is not swept yet"
             }
             Refusal::Section => {
                 "swept volume: the section's plane needs finite unit axes square to each other, finite corners and a finite positive tolerance"
@@ -2958,16 +2983,45 @@ pub fn grid(domain: [[f64; 2]; 2]) -> Vec<[f64; 2]> {
     out
 }
 
+/// The point at `uv` of `surface` and its unit normal, the natural one when `outward` (otherwise
+/// reversed); `None` where the surface has no normal or no point.
+#[must_use]
+pub fn point_and_normal(surface: &Surface, uv: [f64; 2], outward: bool) -> Option<(V, V)> {
+    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
+    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
+    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
+    Some(([p.x, p.y, p.z], if outward { n } else { mul(n, -1.0) }))
+}
+
 /// Which way the point at `uv` of `surface` moves under `motion`, its outward normal the
 /// natural one when `outward` (otherwise reversed); `None` where the surface has no normal or no
 /// point.
 #[must_use]
 pub fn side_at(motion: &Motion, surface: &Surface, uv: [f64; 2], outward: bool) -> Option<Side> {
-    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
-    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
-    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
-    let n = if outward { n } else { mul(n, -1.0) };
-    Some(motion.side([p.x, p.y, p.z], n))
+    let (p, n) = point_and_normal(surface, uv, outward)?;
+    Some(motion.side(p, n))
+}
+
+/// The point `by` off `p` along the unit `n`, as the moving solid meets it: moved back to where
+/// the solid starts, at times along `motion`. One of them inside the solid says the motion takes
+/// the solid over that point.
+///
+/// The times run from the whole motion towards its start, or its end when `from_end`, each
+/// `√2` nearer than the last. Material that grows steadily over `p` from that end on is so met
+/// before it is `√2 · by` deep, however soon it has passed.
+#[must_use]
+pub fn met_beyond(motion: &Motion, p: V, n: V, by: f64, from_end: bool) -> Vec<V> {
+    const HALVINGS: usize = 30;
+    let q = add(p, mul(n, by));
+    let mut whole = 1.0;
+    let mut out = Vec::new();
+    for _ in 0..HALVINGS {
+        for t in [whole, whole * core::f64::consts::FRAC_1_SQRT_2] {
+            out.push(motion.at(q, if from_end { t - 1.0 } else { -t }));
+        }
+        whole *= 0.5;
+    }
+    out
 }
 
 /// A wall on a sphere ([`sphere_wall`]).
