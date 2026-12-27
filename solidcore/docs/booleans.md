@@ -576,8 +576,8 @@ the face beside the other runs there too, off the one by up to its tolerance. Wh
 near the tolerance (a tool swept along a pocket's curved rim) a stretch of that crossing leaves the
 tolerance of one edge, or of both, and becomes a proto edge in a face, with an end on the edges at
 each side. It is taken out before the imprint (`drop_curves_beside_coincident_edges`,
-`proto_topology/p3.rs`) where no other curve reaches it and it stays within the two edges'
-tolerances, taken twice, of the edge they share.
+`proto_topology/p3.rs`) where no other curve reaches it and its whole length is proved within the
+two edges' tolerances, taken twice, of the edge they share (`curve_runs_along`, no samples).
 
 **A curve end on the face's boundary.** An interval of a curve inside a face used to take an end
 the boundary intersections left unclassified for a point inside the face
