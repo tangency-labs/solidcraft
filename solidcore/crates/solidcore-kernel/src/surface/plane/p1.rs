@@ -131,6 +131,7 @@ use crate::math::{
     max2, min2, rad_to_deg, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT,
     INFINITE_PARAMETER,
 };
+use crate::nurbs::b_spline_curve::p2::runs_evenly;
 use crate::nurbs::b_spline_curve::{BSplineCurve, CanonicalData, KnotType};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{
@@ -1283,18 +1284,32 @@ impl Plane {
             let test_start = line_point + t_start * line_vector;
             let start_dist = test_start.distance(plane_start_pt);
 
-            // quit when plane points are not close to line points
-            if start_dist > distance_tolerance {
-                return Ok(solutions);
-            }
-
             // get closest point on Line to trimmed plane end point
             let t_end = line_closest_point(line_point, line_vector, plane_end_pt);
             let test_end = line_point + t_end * line_vector;
             let end_dist = test_end.distance(plane_end_pt);
 
             // quit when plane points are not close to line points
-            if end_dist > distance_tolerance {
+            if start_dist > distance_tolerance || end_dist > distance_tolerance {
+                // Not upstream (solidcraft#38403): nearly parallel is not parallel. A long
+                // line that leaves the plane on one side of the domain and ends on its other
+                // side crosses it in between, and a miss would lose that crossing.
+                let start_height = (test_start - plane_start_pt).dot(plane_normal);
+                let end_height = (test_end - plane_end_pt).dot(plane_normal);
+                if (start_height < 0.0 && end_height > 0.0)
+                    || (start_height > 0.0 && end_height < 0.0)
+                {
+                    let crossing = self.line_crossing(
+                        uv_domain,
+                        line_point,
+                        line_vector,
+                        line_interval,
+                        fire_ray,
+                        distance_tolerance,
+                    );
+                    // too flat to solve for the crossing: the miss, as upstream
+                    return Ok(crossing.unwrap_or(solutions));
+                }
                 return Ok(solutions);
             }
 
@@ -1331,67 +1346,94 @@ impl Plane {
             // set the output
             solutions.add(&sol);
         } else {
-            // Single intersection
-            // Set the curve domain.
-            let mut curve_domain = Extent1d::from_min_max(-1.0e10, 1.0e10);
-            if let Some(i) = line_interval {
-                curve_domain = *i;
-            }
-            if fire_ray {
-                let _ = curve_domain.set_min_max(0.0, BIG_DOUBLE);
-            }
-
-            // u*Pu + v*Pv - t*Lt = (L0 - P0), solved by Cramer's rule.
-            let pu = self.position.x_axis() * self.uv_scale.x;
-            let pv = self.position.y_axis() * self.uv_scale.y;
-            let lt = -line_vector;
-            let diff = line_point - self.position.origin();
-
-            let det = pu.cross(pv).dot(lt);
-            if det.abs() < EFF_ZERO {
-                // the angle test above passed, so a direction or a scale too small to solve
-                // with makes the determinant this small
-                return Err(SolidError::surface(
-                    OP_LINE,
-                    SurfaceFailure::LineCrossingSingular,
-                ));
-            }
-
-            // Cramer's rule:
-            let numer_t = pu.cross(pv).dot(diff); // triple product
-            let t_param = numer_t / det;
-
-            // Check curve param vs. domain.
-            if !curve_domain.contains_value(t_param, 0.0) {
-                return Ok(solutions); // but no solution.
-            }
-
-            let numer_u = diff.cross(pv).dot(lt);
-            let numer_v = pu.cross(diff).dot(lt);
-            let mut uv = Point2::new(numer_u / det, numer_v / det);
-
-            // Eval curve and plane, and check whether they're within tol.
-            let line_pnt = line_point + t_param * line_vector;
-
-            uv = uv_domain.clamp_point(uv);
-            let srf_pnt = self.evaluate_point_fast(uv);
-            let dist = srf_pnt.distance(line_pnt);
-            if dist > distance_tolerance {
-                return Ok(solutions); // but no solution.
-            }
-
-            // Good to go, set up solution and get out.
-            let mut sol = Solution::new();
-            sol.num_variables = 3;
-            sol.num_objects = 0;
-            sol.solution_type = SolutionType::SingleValue;
-            sol.start.solution_value = dist;
-            sol.start.parameters[0] = t_param;
-            sol.start.parameters[1] = uv.x;
-            sol.start.parameters[2] = uv.y;
-            solutions.add(&sol);
+            return self.line_crossing(
+                uv_domain,
+                line_point,
+                line_vector,
+                line_interval,
+                fire_ray,
+                distance_tolerance,
+            );
         }
 
+        Ok(solutions)
+    }
+
+    /// The one crossing of a line that is not parallel to the plane, as
+    /// [`Plane::global_line_intersect`] gives it: Cramer's rule, `uv` clamped to the domain,
+    /// none outside the line's interval or beyond `distance_tolerance`.
+    ///
+    /// # Errors
+    ///
+    /// [`SurfaceFailure::LineCrossingSingular`] for a vanishing determinant.
+    fn line_crossing<O: SolutionObject>(
+        &self,
+        uv_domain: &Extent2d,
+        line_point: Point3,
+        line_vector: Vec3,
+        line_interval: Option<&Extent1d>,
+        fire_ray: bool,
+        distance_tolerance: f64,
+    ) -> Result<SolutionArray<O>> {
+        let mut solutions = SolutionArray::new();
+        // Set the curve domain.
+        let mut curve_domain = Extent1d::from_min_max(-1.0e10, 1.0e10);
+        if let Some(i) = line_interval {
+            curve_domain = *i;
+        }
+        if fire_ray {
+            let _ = curve_domain.set_min_max(0.0, BIG_DOUBLE);
+        }
+
+        // u*Pu + v*Pv - t*Lt = (L0 - P0), solved by Cramer's rule.
+        let pu = self.position.x_axis() * self.uv_scale.x;
+        let pv = self.position.y_axis() * self.uv_scale.y;
+        let lt = -line_vector;
+        let diff = line_point - self.position.origin();
+
+        let det = pu.cross(pv).dot(lt);
+        if det.abs() < EFF_ZERO {
+            // the angle test above passed, so a direction or a scale too small to solve
+            // with makes the determinant this small
+            return Err(SolidError::surface(
+                OP_LINE,
+                SurfaceFailure::LineCrossingSingular,
+            ));
+        }
+
+        // Cramer's rule:
+        let numer_t = pu.cross(pv).dot(diff); // triple product
+        let t_param = numer_t / det;
+
+        // Check curve param vs. domain.
+        if !curve_domain.contains_value(t_param, 0.0) {
+            return Ok(solutions); // but no solution.
+        }
+
+        let numer_u = diff.cross(pv).dot(lt);
+        let numer_v = pu.cross(diff).dot(lt);
+        let mut uv = Point2::new(numer_u / det, numer_v / det);
+
+        // Eval curve and plane, and check whether they're within tol.
+        let line_pnt = line_point + t_param * line_vector;
+
+        uv = uv_domain.clamp_point(uv);
+        let srf_pnt = self.evaluate_point_fast(uv);
+        let dist = srf_pnt.distance(line_pnt);
+        if dist > distance_tolerance {
+            return Ok(solutions); // but no solution.
+        }
+
+        // Good to go, set up solution and get out.
+        let mut sol = Solution::new();
+        sol.num_variables = 3;
+        sol.num_objects = 0;
+        sol.solution_type = SolutionType::SingleValue;
+        sol.start.solution_value = dist;
+        sol.start.parameters[0] = t_param;
+        sol.start.parameters[1] = uv.x;
+        sol.start.parameters[2] = uv.y;
+        solutions.add(&sol);
         Ok(solutions)
     }
 
@@ -1676,8 +1718,16 @@ impl Plane {
         };
 
         // locals
-        let is_line =
-            matches!(curve.kind(), CurveKind::Line(_)) || curve.is_line(k, 5, EFF_ZERO)?.is_some();
+        // The line drawn below runs evenly in the curve's parameter, so a B-spline that passes
+        // for a line at five points must run evenly between them too (not upstream:
+        // tangency-labs/solidcraft#38068). One that doesn't has its control points projected,
+        // which is exact.
+        let is_line = matches!(curve.kind(), CurveKind::Line(_))
+            || (curve.is_line(k, 5, EFF_ZERO)?.is_some()
+                && match b_spline_part(curve) {
+                    Some(spline) => runs_evenly(spline, EFF_ZERO)?,
+                    None => true,
+                });
         let mut ivl = *interval;
 
         // Check the fairly trivial case of projecting a line to a plane.
@@ -1858,7 +1908,8 @@ impl Plane {
             }
 
             // arrive here when all control points drop nicely within the plane trim boundaries
-            if keep_all || max_drop_sq < approx_tol * approx_tol {
+            // (a drop that is exact is within a tolerance of 0 too, as for the line above)
+            if keep_all || max_drop_sq <= approx_tol * approx_tol {
                 // build 2d UVDropCurve
                 let rational = b_spline.is_rational()?;
                 let uv_curve = BSplineCurve::create_canonical(&CanonicalData {
@@ -2733,6 +2784,51 @@ mod tests {
         assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
     }
 
+    /// solidcraft#38403: a ray 1.089e-6 rad off a plane, 4.5e-5 above it at its start, comes down
+    /// through it after 4.5e-5 / 1.089e-6 = 41.32. Inside the plane's domain that is a crossing,
+    /// not a miss; where the domain ends before it, or for the ray fired the other way, it stays
+    /// a miss, and a line within the tolerance all along stays a coincident stretch.
+    #[test]
+    fn a_ray_almost_along_a_plane_that_comes_through_it_crosses_it() {
+        let p = Plane::new(
+            Point3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-62.0, -62.0, 62.0, 62.0),
+        );
+        let (height, slope) = (4.5e-5, 1.089e-6);
+        let fire = |reach: f64, way: f64, height: f64| {
+            let direction = Vec3::new(way, 0.0, -way * slope);
+            p.global_line_intersect::<NoObject>(
+                &Kernel::default(),
+                NoObject,
+                &Extent2d::from_bounds(-reach, -reach, reach, reach),
+                Point3::new(0.0, 0.0, height),
+                direction,
+                None,
+                true,
+                2e-5,
+            )
+            .unwrap()
+        };
+        let crossing = fire(62.0, 1.0, height);
+        assert_eq!(crossing.len(), 1);
+        let hit = &crossing.as_slice()[0];
+        assert_eq!(hit.solution_type, SolutionType::SingleValue);
+        let t = height / slope;
+        assert!((hit.start.parameters[0] - t).abs() < 1e-8, "{hit:?}");
+        assert!((hit.start.parameters[1] - t).abs() < 1e-8, "{hit:?}");
+        assert_eq!(fire(20.0, 1.0, height).len(), 0);
+        assert_eq!(fire(62.0, -1.0, height).len(), 0);
+        let along = fire(5.0, 1.0, 1e-6);
+        assert_eq!(along.len(), 1);
+        assert_eq!(
+            along.as_slice()[0].solution_type,
+            SolutionType::RangeOfValues
+        );
+    }
+
     /// A line square to a plane whose u and v scales are 1e-7 crosses it at a determinant
     /// of 1e-14, below the kernel's zero: the crossing is singular to solve for, with
     /// upstream's `SM_ERR`; the fast drop refuses an operation it does not take.
@@ -2860,6 +2956,54 @@ mod tests {
                 None
             )
             .is_err());
+    }
+
+    /// #38068: a cubic along x from 0 to 8 on the knots 0, 3/4 (twice) and 1. An even line's
+    /// control points are at 8 times the means of three neighbouring knots: 0, 2, 4, 20/3, 22/3
+    /// and 8. With the fifth moved on by 0.2 the curve still runs evenly to 3/4, so the line test's
+    /// five points (every quarter) see nothing. After that it is ahead by 0.2 times that control
+    /// point's basis function: `3 s^2 (1 - s)` for `s` from 0 to 1 over the last quarter, largest
+    /// 4/9 at `s = 2/3`. Its trim has to be ahead by as much at the same parameter.
+    #[test]
+    fn a_straight_edge_of_uneven_pace_is_dropped_at_its_own_parameter() {
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let plane = Plane::new(
+            Point3::new(-1.0, 0.0, 3.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+        );
+        for ahead in [0.0, 0.2] {
+            let xs = [0.0, 2.0, 4.0, 20.0 / 3.0, 22.0 / 3.0 + ahead, 8.0];
+            let points = xs.map(|x| CPoint::new(x, 5.0, 3.0, NOW)).to_vec();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 0.75, 0.75, 1.0, 1.0, 1.0, 1.0];
+            let nurb = crate::nurbs::crv_basic::Curve::new(points, 3, knots).unwrap();
+            let edge = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+            assert!(edge.is_line(&k, 5, EFF_ZERO).unwrap().is_some(), "{ahead}");
+            let interval = edge.natural_interval();
+            let domain = plane.step_uv_domain();
+            let drop = plane
+                .drop_curve(&k, &domain, &edge, &interval, 1e-6, false, true, None)
+                .unwrap();
+            let [trim] = drop.uv_curves.as_slice() else {
+                panic!("{ahead}: {} trims", drop.uv_curves.len());
+            };
+            for i in 0..=48 {
+                let t = f64::from(i) / 48.0;
+                let s = ((t - 0.75) / 0.25).max(0.0);
+                let x = 8.0 * t + ahead * 3.0 * s * s * (1.0 - s);
+                let uv = trim.evaluate_point(&k, t).unwrap();
+                assert!(
+                    (uv.x - (x + 1.0)).abs() < 1e-12 && (uv.y - 5.0).abs() < 1e-12,
+                    "{ahead}, t = {t}: {uv:?}"
+                );
+            }
+            // an even one keeps its trim of two points
+            let points = trim.number_control_points().unwrap();
+            assert_eq!(points == 2, ahead == 0.0, "{ahead}: {points}");
+        }
     }
 
     #[test]

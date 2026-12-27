@@ -1451,7 +1451,8 @@ fn turned_bodies_keep_no_kernel_form_and_answer_the_same() {
     assert_eq!(world.bodies.len(), 6);
     let warm = world.bodies[0].name.clone();
     assert_eq!(holding_forms(&s), Vec::<String>::new(), "the bodies start without a kernel form");
-    world.bodies[0].body.exact_bounds().unwrap();
+    // (A measure of a placed copy keeps none, #26513; the check of the form does.)
+    world.bodies[0].body.native_form_check().unwrap();
     assert_eq!(holding_forms(&s), vec![warm.clone()]);
 
     let first = now(&mut s, &p);
@@ -2485,6 +2486,33 @@ fn motion_interference_lists_a_saved_intended_pair_apart() {
     assert_eq!(intended[0]["reason"], "pressed in", "{r}");
 }
 
+/// A study checked at fewer poses than its steps says so: a `clear` answer says nothing of the
+/// steps between them.
+#[test]
+fn motion_interference_says_when_it_does_not_check_every_step() {
+    let mut s = pressed_pin();
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "Pin:1", "b": "Base:1", "reason": "pressed in"}));
+    // Every step has its pose: nothing to say.
+    let r = run(&mut s, "motion.interference", json!({"study": "Move"}));
+    assert!(r.get("note").is_none(), "{r}");
+
+    let r = run(&mut s, "motion.interference", json!({"study": "Move", "samples": 3}));
+    assert_eq!(r["clear"], true, "{r}");
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("4 steps") && n.contains("only 3 poses")), "{r}");
+
+    // The most poses a check takes is 1000: 999 steps have one each, 1000 steps do not.
+    for (steps, sampled) in [(999, false), (1000, true)] {
+        run(
+            &mut s,
+            "motion.study",
+            json!({"name": format!("Long{steps}"), "steps": steps, "keys": [{"joint": "Rail", "points": [[0, 0], [steps, 5]]}]}),
+        );
+        let r = run(&mut s, "motion.interference", json!({"study": format!("Long{steps}")}));
+        assert_eq!(r["samples"], 1000, "{r}");
+        assert_eq!(r.get("note").is_some(), sampled, "{r}");
+    }
+}
+
 /// #32248 review: a pair that a study's configuration brings in (a body suppressed in the base
 /// design) and that is saved as intended is listed under `intended` too, once.
 #[test]
@@ -2526,4 +2554,55 @@ fn sweep_clearance_lists_a_saved_intended_pair_apart() {
     let r = run(&mut s, "inspect.sweep_clearance", sweep);
     assert_eq!(r["pairs"], json!([]), "{r}");
     assert_eq!(r["intended"], json!([{"a": "PinBody", "b": "BaseBody", "reason": "pressed in"}]), "{r}");
+}
+
+/// A panel with a blind hole along X of radius `hole`, 12.7 deep from `base`, and a pin of radius
+/// `pin` as long as the hole, in it: the `inspect.interference` answer, and whether the pair's
+/// boolean stayed within 10,000 of the kernel's checks (a count of work, not of time).
+fn pin_in_a_hole(base: [f64; 3], hole: f64, pin: f64) -> (Value, bool) {
+    let mut s = Session::default();
+    let [x, y, z] = base;
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 19.05, "width": 60, "height": 60, "corner": [x, y - 30.0, z - 30.0], "operation": "new", "body_name": "Panel"}),
+    );
+    run(&mut s, "solid.cylinder", json!({"radius": hole, "height": 12.7, "base": base, "axis": "X", "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"radius": pin, "height": 12.7, "base": base, "axis": "X", "operation": "new", "body_name": "Pin"}));
+    let st = s.model.state();
+    let body = |name: &str| st.bodies.iter().find(|b| b.name == name).map(|b| b.body.clone()).unwrap();
+    // Its answer is not read here: the check retries an order the boolean refuses, and is asked below.
+    let (_, spent) = solidcraft_kernel::within_polls(10_000, || {
+        solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
+            solidcraft_kernel::boolean(&body("Panel"), &body("Pin"), solidcraft_kernel::BoolOp::Intersect)
+        })
+        .0
+    });
+    (run(&mut s, "inspect.interference", json!({})), !spent)
+}
+
+/// #36208: a pin that fills its hole up to the rounding of its place 3 m from the origin is
+/// answered in the work any other pin takes (a few hundred checks). It took 204,000: the
+/// boolean tried to prove both bodies at a zone finer than their coordinates.
+/// A pin wider than the hole is still found, by the ring it shares with the panel.
+#[test]
+fn a_pin_that_fills_its_hole_far_from_the_origin_is_checked_in_little_work() {
+    for base in [[3028.95, 3251.2, 2392.8749999999995], [0.0; 3]] {
+        // The hole's radius over the pin's 2.5: none, the issue's, a few on either side of the
+        // 9.3e-10 two evaluations of a point can differ by at the far place, and a clear fit.
+        for gap in [0.0, 1.0716e-12, 1.2e-11, 1e-10, 9e-10, 1e-9, 1.2e-9, 3e-9, 1e-8, 1e-6, 0.1] {
+            let (i, in_little) = pin_in_a_hole(base, 2.5 + gap, 2.5);
+            assert!(in_little, "{base:?}, gap {gap:e}");
+            assert_eq!(i["count"], 0, "{base:?}, gap {gap:e}: {i}");
+            assert_eq!(i["unchecked"], json!([]), "{base:?}, gap {gap:e}: {i}");
+        }
+        for wider in [1e-3, 0.1] {
+            let (i, in_little) = pin_in_a_hole(base, 2.5, 2.5 + wider);
+            assert!(in_little, "{base:?}, wider by {wider}");
+            assert_eq!(i["count"], 1, "{base:?}, wider by {wider}: {i}");
+            let ring = std::f64::consts::PI * wider * (5.0 + wider) * 12.7;
+            let got = f(&i["interferences"][0]["volume_mm3"]);
+            assert!((got - ring).abs() < 1e-6 * ring, "{base:?}, wider by {wider}: {got} against {ring}");
+        }
+    }
 }

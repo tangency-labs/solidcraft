@@ -481,6 +481,34 @@ fn present_null_is_refused_but_absent_is_fine() {
     }
 }
 
+/// A type that words its own refusal (a key that must be an id or a name) marks the message with an
+/// invisible control character, for the contract check to tell it from the parser's. Seven commands
+/// read their request themselves and handed the marker on, so the refusal began with it.
+#[test]
+fn a_refusal_in_a_types_own_words_begins_with_no_control_character() {
+    let cases = [
+        ("file.import", json!({"path": 42}), "`path` is required"),
+        ("frame.end_plate.inspect", json!({"feature": true}), "`feature` must be an id or name"),
+        ("frame.end_plate.split", json!({"feature": true, "ends": [10, 10, 10]}), "`feature` must be an id or name"),
+        ("route.check", json!({"from": null}), "a joint value must be a number or an expression"),
+        ("parts.hole_size", json!({"family": 42}), "`family` is required (parts.library)"),
+        ("parameters.group.assign", json!({"name": 42, "group": 10}), "`name` is required"),
+        (
+            "inspect.classify_points",
+            json!({"body": "A", "points": [10, 10, 10], "face": null}),
+            "a face is a point [x, y, z] on it, or its name from model.faces",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (command, params, words) in cases {
+        let message = new_session().execute(command, &params).unwrap_err().to_string();
+        if message != format!("invalid parameters for `{command}`: {words}") {
+            wrong.push(format!("{command} {params}: {message:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "refusals that are not the type's own words, as they are:\n{}", wrong.join("\n"));
+}
+
 fn features(s: &Session) -> usize {
     s.doc.features.len()
 }
@@ -722,6 +750,9 @@ fn the_profiles_schema_matches_the_contract() {
         json!({"type": "drawn_material"}),
         json!({"type": "drawn_material", "loops": []}),
         json!({"type": "drawn_material", "offset_boundaries": ["a"]}),
+        json!({"type": "drawn_material_filled"}),
+        json!({"type": "drawn_material_filled", "loops": []}),
+        json!({"type": "drawn_material_filled", "offset_boundaries": ["a"]}),
         json!({"type": "something"}),
         serde_json::from_str("18446744073709551616").unwrap_or_default(),
         // The helper's precedence: all items with `point` are points; `curves` before `loops`;
@@ -826,6 +857,35 @@ fn long_values_in_handler_messages_are_capped() {
     assert!(w.starts_with("unknown side `xxx") && w.len() <= 4096 + "…".len(), "{} bytes", w.len());
 }
 
+/// A refusal that lists what a command takes gives the whole list, at every checking level; only
+/// the caller's own word or key is cut.
+#[test]
+fn a_refusal_keeps_its_whole_list_of_accepted_names() {
+    let long = "x".repeat(100_000);
+    let calls = [
+        ("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "A3"}}}), "`a3`", "`a4x9`"),
+        ("drawing.create", json!({"first_sheet_paper": {"size": {"standard": long}}}), "xxx…", "`a4x9`"),
+        ("drawing.view.edit", json!({"view": "View1", "set": {"scal": 2}}), "`scale`", "`name`"),
+        ("drawing.view.edit", json!({"view": "View1", "set": {long.as_str(): 2}}), "xxx…", "`name`"),
+    ];
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        for (command, params, has, last) in &calls {
+            let mut s = Session { param_check: level, ..Session::default() };
+            // A view is edited only with a drawing open.
+            sketch_rectangle(&mut s);
+            s.execute("solid.extrude", &json!({"distance": 5})).unwrap();
+            s.execute("drawing.create", &json!({})).unwrap();
+            let e = s.execute(command, params).map(|v| v.to_string()).unwrap_err().to_string();
+            assert!(e.contains(has) && e.ends_with(last), "{level:?} {command}: {e}");
+            assert!(e.len() < 2000, "{level:?} {command}: {} bytes", e.len());
+        }
+    }
+    // A refusal that lists no names of the parser's is cut as one, whatever the caller wrote in it.
+    let issues = super::issues("pointcloud.insert", &json!({"path": "a.xyz", "units": format!("m, expected {long}")}));
+    let e = issues.first().map(|i| i.message.as_str()).unwrap_or_default();
+    assert!(e.starts_with("`units` must be one of") && e.ends_with('…') && e.len() < 400, "{} bytes", e.len());
+}
+
 /// The pick types accept what the pick readers accept. (Comparing a type with the helper it
 /// calls only guards against the two drifting apart; the schema comparisons and the handler
 /// tests below are the real checks.)
@@ -879,7 +939,8 @@ fn face_and_edge_refs_match_the_pick_readers() {
 }
 
 /// The pick lists take 1 to 4096 faces ([`crate::schema::MAX_FACE_PICKS`], #28161) and 1 to
-/// 1000 edges, as `face_points` and `edge_points` do, and so do their schemas.
+/// 4096 edges ([`crate::schema::MAX_EDGE_PICKS`], #35335), as `face_points` and `edge_points` do,
+/// and so do their schemas.
 #[test]
 fn pick_lists_match_the_list_readers() {
     let faces = input_schema_for::<FaceRefs>();
@@ -902,9 +963,11 @@ fn pick_lists_match_the_list_readers() {
         assert_eq!(parse::<EdgeRefs>(v.clone()).is_some(), accepted, "{v}");
         assert_eq!(conforms(edges, edges, &v), accepted, "edges {v}");
     }
-    // The limits differ: the first list longer than each one is refused, and the longest is taken.
+    // The first list longer than each limit is refused, and the longest is taken.
     let face_limit = crate::schema::MAX_FACE_PICKS;
-    for (n, face, edge) in [(1001, true, false), (face_limit, true, false), (face_limit + 1, false, false)] {
+    let edge_limit = crate::schema::MAX_EDGE_PICKS;
+    assert_eq!(edge_limit, face_limit);
+    for (n, face, edge) in [(1001, true, true), (edge_limit, true, true), (edge_limit + 1, false, false)] {
         let v = json!(vec![point.clone(); n]);
         assert_eq!(parse::<FaceRefs>(v.clone()).is_some(), face, "{n} faces");
         assert_eq!(conforms(faces, faces, &v), face, "{n} faces in the schema");
@@ -912,7 +975,7 @@ fn pick_lists_match_the_list_readers() {
         assert_eq!(conforms(edges, edges, &v), edge, "{n} edges in the schema");
     }
     assert_eq!(faces["maxItems"], face_limit);
-    assert_eq!(edges["maxItems"], 1000);
+    assert_eq!(edges["maxItems"], edge_limit);
     // Names are faces, not edges; `{body, index}` is an edge, not a face.
     let mixed = json!(["F1", {"body": "A", "index": 0}]);
     assert!(parse::<FaceRefs>(json!(["F1"])).is_some() && parse::<EdgeRefs>(json!(["F1"])).is_none());
@@ -1023,7 +1086,11 @@ fn shared_types_keep_the_handlers_messages() {
         ("solid.shell", json!({"thickness": 1, "faces": [true]}), json!({"faces": [true]})),
         ("solid.shell", json!({"thickness": 1, "faces": [""]}), json!({"faces": [""]})),
         ("solid.fillet", json!({"radius": 1, "edges": {}}), json!({"edges": {}})),
-        ("solid.fillet", json!({"radius": 1, "edges": vec![[0, 0, 0]; 1001]}), json!({"edges": vec![[0, 0, 0]; 1001]})),
+        (
+            "solid.fillet",
+            json!({"radius": 1, "edges": vec![[0, 0, 0]; crate::schema::MAX_EDGE_PICKS + 1]}),
+            json!({"edges": vec![[0, 0, 0]; crate::schema::MAX_EDGE_PICKS + 1]}),
+        ),
         ("solid.fillet", json!({"radius": 1, "edges": [[1, 2]]}), json!({"edges": [[1, 2]]})),
         ("solid.fillet", json!({"radius": 1, "edges": [{"body": "Body1", "index": "0"}]}), json!({"edges": [{"body": "Body1", "index": "0"}]})),
         ("solid.sweep", json!({"path_sketch": true, "path": ["l1"]}), json!({"path_sketch": true})),
@@ -2024,4 +2091,24 @@ fn units_recipes_name_listed_fields() {
     }
     assert!(bad.is_empty(), "tests/units/recipes:\n{}", bad.join("\n"));
     assert!(covered.len() > 400, "only {} fields have a recipe", covered.len());
+}
+
+/// A handler's raw serde refusal is put in the contract's words about the key it names: the
+/// missing key the handler stops at, though the contract lists a stray key first; and from a key
+/// name cut at 64 bytes (two keys can share the cut text) no value is read.
+#[test]
+fn a_raw_serde_refusal_names_the_missing_key_and_reads_no_value_from_a_cut_key_name() {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct Tolerant {
+        #[allow(dead_code)]
+        mode: String,
+    }
+    let contract = check::TypedContract::<Tolerant>::new();
+    let said = check::reword_raw_serde(Some(&contract), &json!({"zzz": 1}), "missing field `mode`".to_string());
+    assert_eq!(said, "`mode` is required");
+    let mut p = serde_json::Map::new();
+    p.insert("a".repeat(70), json!(1));
+    p.insert(format!("{}…", "a".repeat(64)), json!(2));
+    let said = check::reword_raw_serde(Some(&contract), &Value::Object(p), "invalid type: integer `-1`, expected usize".to_string());
+    assert!(!said.contains("(got 2)") && !said.contains("(got 1)"), "a value was read from a cut key name: {said}");
 }

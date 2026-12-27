@@ -21,6 +21,8 @@ pub(super) const MAX_DEFAULT_HEIGHT: f32 = 1200.0;
 struct Snapshot {
     panels: BTreeMap<String, PanelSnapshot>,
     images: BTreeMap<String, BTreeMap<String, String>>,
+    /// Each plugin's package folder, for the pictures its kit controls show.
+    folders: BTreeMap<String, String>,
     actions: VecDeque<QueuedAction>,
     visibility: BTreeMap<(u64, String, String), u64>,
     document: String,
@@ -30,6 +32,9 @@ struct Snapshot {
     /// The failure banners the user closed since the last frame's sync: plugin and the `seq` of
     /// the failure the banner showed, so a later failure stays shown.
     dismissed: BTreeSet<(String, u64)>,
+    /// Open plugin panels whose earlier default height this run already tried to replace, with the
+    /// height asked for (as bits), so a refused claim is not retried every frame.
+    reclaimed: BTreeSet<(String, u32)>,
 }
 struct QueuedAction {
     document: String,
@@ -198,6 +203,7 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
         snapshot.run_failures.clone_from(&app.session.plugin_state.run_failures);
         snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
         snapshot.images.clear();
+        snapshot.folders.clone_from(&app.session.plugin_state.packages);
         for plugin in app.plugin_menu.listed.iter().chain(crate::plugin_slots::discovered_plugins(app)) {
             if !plugin.images.is_empty() && snapshot.panels.values().any(|panel| panel.plugin == plugin.id) {
                 snapshot.images.insert(plugin.id.clone(), plugin.images.clone());
@@ -227,11 +233,11 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
     let panels = state.0.try_borrow().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?.panels.clone();
     let mut failure = None;
     for (id, panel) in panels {
-        // A plugin workspace shows exactly the panels it places; the others wait for a built-in workspace.
-        if !crate::plugin_workspaces::panel_allowed(app, &panel.plugin, &panel.panel.id) {
+        let access = crate::plugin_workspaces::panel_access(app, &panel.plugin, &panel.panel.id);
+        if access == crate::plugin_workspaces::PanelAccess::Hidden {
             continue;
         }
-        let result = sync_visibility(app, &state, id, panel);
+        let result = sync_visibility(app, &state, id, panel, access == crate::plugin_workspaces::PanelAccess::Placed);
         if failure.is_none() {
             failure = result.err();
         }
@@ -257,7 +263,7 @@ pub(super) fn refresh_document_if_stale(app: &crate::SolveApp) -> PanelResult<()
     Ok(())
 }
 
-fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, panel: PanelSnapshot) -> PanelResult<()> {
+fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, panel: PanelSnapshot, auto_open: bool) -> PanelResult<()> {
     let spec = registration(&panel)?;
     // Guest counters restart in each document execution context.
     let visibility_key = (app.session.uid, app.session.document_id.clone(), id.clone());
@@ -270,11 +276,35 @@ fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, p
     let prior =
         state.0.try_borrow().map_err(|_| error(Rule::Lifecycle, "plugin panel visibility borrowed"))?.visibility.get(&visibility_key).copied();
     let request = panel.visibility_revision > 0 && prior != Some(panel.visibility_revision);
-    // A panel declared hidden stays out of the dock until the plugin asks for it.
-    let open =
-        (existing.is_none() && (panel.visible || request)) || (request && panel.visible && existing.is_some_and(|instance| !instance.requested_open));
-    let close = request && !panel.visible && (existing.is_none() || existing.is_some_and(|instance| instance.requested_open));
+    // Placed panels open on initial visibility and follow requests; unplaced panels of the active
+    // plugin workspace stay closed on entry and open or close only on explicit `show-panel` calls.
+    let open = if auto_open {
+        (existing.is_none() && (panel.visible || request)) || (request && panel.visible && existing.is_some_and(|instance| !instance.requested_open))
+    } else {
+        request && panel.visible && existing.is_none_or(|instance| !instance.requested_open)
+    };
+    let close = if auto_open {
+        request && !panel.visible && (existing.is_none() || existing.is_some_and(|instance| instance.requested_open))
+    } else {
+        request && !panel.visible && existing.is_some_and(|instance| instance.requested_open)
+    };
     if !open && !close {
+        // A panel still at an earlier default height (one the user never chose) takes its current one.
+        let height = spec.default_size.height;
+        let stale = existing.filter(|instance| instance.requested_open).is_some_and(|instance| {
+            layout.containing(&instance.id).is_ok_and(|section| sole_side_panel(section) && stale_default_height(instance, section, height))
+        });
+        if stale
+            && state
+                .0
+                .try_borrow_mut()
+                .map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?
+                .reclaimed
+                .insert((id.clone(), height.to_bits()))
+        {
+            // Best effort, like the claim on opening: the panel stays usable at its current height.
+            let _ = claim_default_height(app, &InstanceId(id.clone()), height);
+        }
         state
             .0
             .try_borrow_mut()
@@ -329,24 +359,31 @@ fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, p
     Ok(())
 }
 
-/// A side section a plugin panel just got for itself asks for its default height, as if the user
-/// had sized it. A column shares out its height to sized sections first, so without this the new
-/// section next to a section the user sized can be left with only its title bar (#26931).
+/// A side section a plugin panel just got for itself asks for its default height. A column shares
+/// out its height to sized sections first, so without this the new section next to a section the
+/// user sized can be left with only its title bar (#26931). The layout records the height as the
+/// panel's default, not the user's choice, so a later declared height replaces it (#34838); a
+/// height the user set, or one stored before that record existed, stays.
 fn claim_default_height(app: &mut crate::SolveApp, instance: &InstanceId, height: f32) -> PanelResult<()> {
     let integration = app.panel_runtime.as_ref().ok_or_else(|| error(Rule::Lifecycle, "plugin panel host missing"))?;
     let layout = integration.runtime.layout().layout();
     let section = layout.containing(instance)?;
-    if !section.location.zone().side() || section.tabs.len() != 1 || section.preferred_extent.is_some() {
+    if !sole_side_panel(section) || section.preferred_extent.is_some() && !stale_default_height(layout.instance(instance)?, section, height) {
         return Ok(());
     }
-    let width = match &section.column {
-        Some(column) => layout.column(column)?.width,
-        None => section.size.width,
-    };
-    let mutation = Mutation::SetSize { section: section.id.clone(), size: Size { width, height } };
+    let mutation = Mutation::ClaimDefaultHeight { instance: instance.clone(), height };
     let revision = integration.runtime.layout().inspect().revision;
     app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: Some(revision), mutations: vec![mutation] })?;
     Ok(())
+}
+
+fn sole_side_panel(section: &Section) -> bool {
+    section.location.zone().side() && section.tabs.len() == 1
+}
+
+/// The section still holds the height this panel claimed as its default, and the default is now another.
+fn stale_default_height(instance: &PanelInstance, section: &Section, height: f32) -> bool {
+    instance.default_extent.is_some() && instance.default_extent == section.preferred_extent && section.preferred_extent != Some(height)
 }
 
 pub(crate) fn queue_selection(app: &crate::SolveApp, plugin: String, approval: String, entry: String, event: model::UiEvent) {
@@ -444,6 +481,8 @@ impl PanelController for PluginController {
         }
         let units = panel.units.as_str();
         let images = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.images.get(&panel.plugin).cloned());
+        let folder = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.folders.get(&panel.plugin).cloned());
+        ui.ctx().data_mut(|data| data.insert_temp(folder_id(&panel.plugin), folder));
         let mut events = Vec::new();
         ui.push_id((&context.workspace.0, &self.id), |ui| {
             draw_with_images(ui, &panel, images.as_ref(), panel.panel.layout.root, &mut events, units, 0);
@@ -758,9 +797,15 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
     use crate::ui_kit::plugin_ui;
     let prefix = format!("plugin-panel:{}:{}", panel.plugin, panel.panel.id);
     let data = |path: &str| panel.data.get(path).map(ui_value_json);
-    let host = plugin_ui::Host { prefix: &prefix, data: &data };
+    let pictures = ui.ctx().data(|data| data.get_temp::<Option<String>>(folder_id(&panel.plugin))).flatten().map(|folder| {
+        let folder = std::path::PathBuf::from(folder);
+        let approval = panel.approval.clone();
+        let read = move |ctx: &egui::Context, path: &str| crate::plugin_images::panel_picture(ctx, &folder, &approval, path);
+        std::sync::Arc::new(read) as plugin_ui::Pictures
+    });
+    let host = plugin_ui::Host { prefix: &prefix, data: &data, pictures };
     // Every `on_*` prop was checked against the manifest's command entries at install.
-    match plugin_ui::draw(ui, &controls.root, &host, &|_| true) {
+    match plugin_ui::draw(ui, &controls.root, panel.ui_version, &host, &|_| true) {
         Ok(fired) => {
             for fired in fired {
                 let (kind, row) = match fired.kind {
@@ -783,6 +828,10 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
             ui.label(tr!("ui.plugin_panel_newer"));
         }
     }
+}
+
+fn folder_id(plugin: &str) -> egui::Id {
+    egui::Id::unique(("plugin-folder", plugin))
 }
 
 fn ui_value_json(value: &model::UiValue) -> serde_json::Value {

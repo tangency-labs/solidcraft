@@ -135,15 +135,16 @@ use crate::geom::assert_array::{
 };
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{line_point_distance, plane_point_distance};
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{OperandObject, SolutionType};
 use crate::geom::tol::{
-    approx_tol3d, approx_tol_3d, are_same, are_same_to_tol, is_degenerate_curve, is_zero,
-    is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d_of_curve, SmallTopoType,
-    ANG_TOL_DEG, ZONE_TOL_3D,
+    approx_tol3d, approx_tol_3d, are_same, are_same_to_tol, contact_reach, is_degenerate_curve,
+    is_zero, is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d, zone_tol_3d_of_curve,
+    SmallTopoType, ANG_TOL_DEG, ZONE_TOL_3D,
 };
 use crate::geom::vector3d::asin as sm_asin;
 use crate::kernel::Kernel;
@@ -863,7 +864,8 @@ fn b_spline_surface_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) 
 /// neither one point nor one curve, without internal pole or degenerate row): whether its
 /// control net `part` doubles back on itself, a row or column turning back by more than 170
 /// degrees between neighbouring steps, where knots inserted into an open net do not certify
-/// it monotone after all ([`certify_monotone_net`]).
+/// it monotone after all ([`certify_monotone_net`]) and the surface is not proved to lie over
+/// a plane without folding ([`certify_over_plane`]).
 fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) -> Result<bool> {
     let uv_domain = s.natural_uv_domain_with_nurb(k)?;
     let (closed_row, _) = s.is_closed(k, &uv_domain, SurfParamType::U, Some(tol), false)?;
@@ -888,7 +890,9 @@ fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) ->
         Poles::of(&net, tol)?,
         tol,
     )?;
-    Ok(non_monotonic && (closed_row || closed_col || !certify_monotone_net(part, &net)?))
+    Ok(non_monotonic
+        && (closed_row || closed_col || !certify_monotone_net(part, &net)?)
+        && !certify_over_plane(part, &net)?)
 }
 
 /// (not upstream) Whether `s` fails `SmBSplineSurface` test #5 as [`Surface::assert_valid`]
@@ -922,6 +926,18 @@ pub(crate) fn fails_net_fold_test(k: &Kernel, s: &Surface) -> Result<bool> {
     }
     net_doubles_back(k, s, &part, tol)
 }
+
+/// [`fails_net_fold_test`] on a B-spline surface.
+fn spline_fails_net_fold_test(k: &Kernel, s: &BSplineSurface) -> Result<bool> {
+    fails_net_fold_test(k, &Surface::from(s.clone()))
+}
+
+/// (not upstream) The readings of a net that doubles back which a curve network, a layer below,
+/// is handed ([`crate::nurbs::network::network_surface_noted`]).
+pub const NET_FOLD_TESTS: crate::nurbs::network::FoldTests = crate::nurbs::network::FoldTests {
+    net: spline_fails_net_fold_test,
+    lines: grid_has_non_monotonic_points_to_rounding,
+};
 
 /// With positive weights a control line whose successive points advance along
 /// its chord has a monotone projection. Require a margin for the Euclidean
@@ -965,6 +981,141 @@ fn advancing_control_lines(net: &ControlPointNet, interior: bool) -> Result<bool
         u.checked_mul(nv)
             .is_some_and(|start| advances(start, 1, nv))
     }) && (skip..nv - skip).all(|v| advances(v, nv, nu)))
+}
+
+/// Whether the surface of `net` is proved to project one to one onto a plane, so that it is
+/// regular everywhere and does not cross itself, however sharply its net turns out of that
+/// plane (a steep bump on a flat outline turns a control line by nearly 180 degrees at its
+/// top).
+///
+/// The plane's normal `d` is the net's vector area. A polynomial B-spline's derivative in u
+/// is a combination, with coefficients not below zero, of the differences of control points
+/// successive in u, and likewise in v. So where `(a x b) . d > 0` for every difference `a`
+/// in u and every difference `b` in v (seen along `d`), the same holds for every mean of the
+/// derivatives over the domain: the normal never turns across the plane, and no two
+/// parameter points project to the same point. `false` is no proof of a fold: a knot that
+/// lets the surface jump, differences spread over half a turn or more, or weights too far
+/// apart for the bound below are not decided here.
+///
+/// A rational net whose weights are all `w (1 + e_ij)`, `|e_ij| <= D`, is held to the same
+/// condition with each difference widened by `2 D R`, `R` the diagonal of the net's box. With
+/// `B_ij` the basis functions, `'` the derivative in u and `S` the surface's point,
+///
+/// `S' (1 + sum B_ij e_ij) = sum B'_ij (1 + e_ij) (P_ij - S) = T' + E`,
+///
+/// where, `sum B'_ij` being 0, `T' = sum B'_ij P_ij` is the polynomial surface's derivative
+/// and `E = sum B'_ij e_ij (P_ij - S)`. Write `T' = sum c_k a_k`, `a_k` the net's differences
+/// in u weighted by the v basis and `c_k >= 0` from the lower degree basis in u. Each
+/// `B'_i` is `c_i - c_(i+1)`, so `sum |B'_i| <= 2 C`, `C = sum c_k`; and `S` lies among the
+/// control points, weights above 0, so `|P_ij - S| <= R`. Hence `|E| <= 2 D R C`, and
+/// `S' (1 + sum B_ij e_ij) / C` is a mean of `a_k + E / C`: differences each moved by at
+/// most `2 D R`. The factor on `S'` is above 0 and turns nothing, and likewise in v. `R`
+/// and the differences come from control points relative to each other, so a surface far
+/// from the origin is not refused for that.
+fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bool> {
+    // the least sine of the angle between the two directions that counts as a turn
+    const MIN_SINE: f64 = 1e-9;
+    let (nu, nv) = (net.u_count, net.v_count);
+    if nu < 2 || nv < 2 || net.weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+        return Ok(false);
+    }
+    for direction in [SurfParamType::U, SurfParamType::V] {
+        let (_, multiplicities) = part.knots(direction, None)?;
+        let degree = part.degree(direction);
+        let inner = multiplicities.len().saturating_sub(2);
+        if multiplicities
+            .iter()
+            .skip(1)
+            .take(inner)
+            .any(|&m| m > degree)
+        {
+            return Ok(false);
+        }
+    }
+    let at = |u: usize, v: usize| net.points.get(u.checked_mul(nv)?.checked_add(v)?).copied();
+    let mut area = Vec3::new(0.0, 0.0, 0.0);
+    for u in 1..nu {
+        for v in 1..nv {
+            let (Some(p00), Some(p01), Some(p10), Some(p11)) =
+                (at(u - 1, v - 1), at(u - 1, v), at(u, v - 1), at(u, v))
+            else {
+                return Ok(false);
+            };
+            area += (p11 - p00).cross(p01 - p10);
+        }
+    }
+    let length = area.length();
+    if !(length.is_finite() && length > 0.0) {
+        return Ok(false);
+    }
+    let d = area * (1.0 / length);
+    // `D` about the middle of the weights (none: a polynomial net), and `R`
+    let least = net.weights.iter().copied().reduce(min2).unwrap_or(1.0);
+    let most = net.weights.iter().copied().reduce(max2).unwrap_or(1.0);
+    let half = 0.5 * (most - least);
+    let Some(&corner) = net.points.first() else {
+        return Ok(false);
+    };
+    let (low_corner, high_corner) = net.points.iter().fold((corner, corner), |(low, high), p| {
+        (
+            Point3::new(min2(low.x, p.x), min2(low.y, p.y), min2(low.z, p.z)),
+            Point3::new(max2(high.x, p.x), max2(high.y, p.y), max2(high.z, p.z)),
+        )
+    });
+    let rational =
+        (1.0 + gamma(8)) * 2.0 * (half / (least + half)) * (high_corner - low_corner).length();
+    // The differences seen along `d`, each with a bound on its rounding.
+    let step = |p: Option<Point3>, q: Option<Point3>| {
+        let (p, q) = p.zip(q)?;
+        let s = q - p;
+        let flat = s - d * s.dot(d);
+        let error = step_within_rounding(p, q) + gamma(8) * s.length() + rational;
+        (flat.length() > error).then_some((flat, error))
+    };
+    let along_u: Option<Vec<(Vec3, f64)>> = (1..nu)
+        .flat_map(|u| (0..nv).map(move |v| (u, v)))
+        .map(|(u, v)| step(at(u - 1, v), at(u, v)))
+        .collect();
+    let along_v: Option<Vec<(Vec3, f64)>> = (0..nu)
+        .flat_map(|u| (1..nv).map(move |v| (u, v)))
+        .map(|(u, v)| step(at(u, v - 1), at(u, v)))
+        .collect();
+    let (Some(along_u), Some(along_v)) = (along_u, along_v) else {
+        return Ok(false);
+    };
+    let turn = |a: Vec3, b: Vec3| a.cross(b).dot(d);
+    // The u differences within a quarter turn of their mean direction span a cone narrower
+    // than half a turn, so its two outermost stand for all of them.
+    let mean = along_u
+        .iter()
+        .fold(Vec3::new(0.0, 0.0, 0.0), |sum, &(a, _)| {
+            sum + a * (1.0 / a.length())
+        });
+    let Some(&start) = along_u.first() else {
+        return Ok(false);
+    };
+    let (mut low, mut high) = (start.0, start.0);
+    // The most the direction of any one of them may be off: a short one inside the cone can be
+    // less certain than the outermost, so both of those are given all of it.
+    let mut spread = 0.0_f64;
+    for &(a, error) in &along_u {
+        spread = spread.max(error / a.length());
+        if a.dot(mean) <= error * mean.length() {
+            return Ok(false);
+        }
+        if turn(low, a) < 0.0 {
+            low = a;
+        }
+        if turn(high, a) > 0.0 {
+            high = a;
+        }
+    }
+    Ok([low, high].iter().all(|&a| {
+        along_v.iter().all(|&(b, eb)| {
+            let (la, lb) = (a.length(), b.length());
+            turn(a, b) > spread * la * lb + eb * la + MIN_SINE * la * lb
+        })
+    }))
 }
 
 /// Knot insertion preserves the surface and its parameterization. A high-degree
@@ -2123,8 +2274,200 @@ fn plane_of(s: &Surface) -> Result<&Plane> {
     }
 }
 
+/// Certified O(1), zero-allocation validity proof for a clean `Plane` that already carries
+/// its 2×2 clamped degree-(1,1) non-rational NURB (`p.base().gw_nurb().is_some()`).
+///
+/// Returns `Ok(true)` only when every test of `SmSurface::AssertValid`,
+/// `SmBSplineSurface::AssertValid`, `SmAxis2Placement::AssertValid`, and
+/// `SmPlane::AssertValid` is mathematically guaranteed to pass without mutation; otherwise
+/// returns `Ok(false)` so the caller runs the full validator verbatim.
+fn clean_plane_with_nurb_valid(k: &Kernel, s: &Surface, p: &Plane) -> Result<bool> {
+    let Some(nurb) = p.base().gw_nurb() else {
+        return Ok(false);
+    };
+    // SmSurface test 0: owner type
+    let owner_ok = s.owner().is_none_or(|o| {
+        matches!(
+            o.type_code,
+            FACE_TYPE
+                | OFFSET_SURFACE_TYPE
+                | CRV_ON_SURF_TYPE
+                | TANGENT_FIELD_TYPE
+                | SRF_IN_VOLUME_TYPE
+        )
+    });
+    if !owner_ok {
+        return Ok(false);
+    }
+
+    // SmAxis2Placement tests 0..=2: finite orthonormal x/y axes
+    let pos = p.position();
+    let origin = pos.origin();
+    let x = pos.x_axis();
+    let y = pos.y_axis();
+    let finite_bounded = |v: Vec3| {
+        v.x.is_finite()
+            && v.y.is_finite()
+            && v.z.is_finite()
+            && v.x.abs() < 1.0e140
+            && v.y.abs() < 1.0e140
+            && v.z.abs() < 1.0e140
+    };
+    if !finite_bounded(origin) || !finite_bounded(x) || !finite_bounded(y) {
+        return Ok(false);
+    }
+    if x.dot(y).abs() >= EFF_ZERO
+        || (x.dot(x) - 1.0).abs() >= EFF_ZERO
+        || (y.dot(y) - 1.0).abs() >= EFF_ZERO
+    {
+        return Ok(false);
+    }
+
+    // SmPlane tests 0, 1, 3, 4: positive finite analytic domain and UV scales
+    let anal = p.step_uv_domain();
+    let scale = p.uv_scale();
+    let anal_u_len = anal.x_length();
+    let anal_v_len = anal.y_length();
+    if !(anal.u_min().is_finite()
+        && anal.u_max().is_finite()
+        && anal.v_min().is_finite()
+        && anal.v_max().is_finite()
+        && anal_u_len.is_finite()
+        && anal_v_len.is_finite()
+        && anal_u_len > EFF_ZERO
+        && anal_v_len > EFF_ZERO
+        && scale.x.is_finite()
+        && scale.y.is_finite()
+        && scale.x > EFF_ZERO
+        && scale.y > EFF_ZERO)
+    {
+        return Ok(false);
+    }
+
+    // Single-span clamped degree-(1,1) 2×2 non-rational NURB ->
+    //   * SmBSplineSurface test 0 (has NURB), test 1 (knot mult <= deg+1, no interior knots),
+    //     test 2 (no interior knots -> no internal pole), test 3 (2×2 -> no interior row/col),
+    //     test 5 (2×2 open net -> 1 step per line -> strictly monotone) all pass.
+    //   * SmSurface test 4 (no interior knots -> C_inf >= G1) passes.
+    if nurb.p() != 1 || nurb.q() != 1 || nurb.n() != 1 || nurb.m() != 1 {
+        return Ok(false);
+    }
+    let u_knots = nurb.u_knots();
+    let v_knots = nurb.v_knots();
+    let (&[u0, u0b, u1a, u1], &[v0, v0b, v1a, v1]) = (u_knots, v_knots) else {
+        return Ok(false);
+    };
+    if !(u0.is_finite()
+        && u1.is_finite()
+        && v0.is_finite()
+        && v1.is_finite()
+        && u0 == u0b
+        && u1a == u1
+        && u0 < u1
+        && v0 == v0b
+        && v1a == v1
+        && v0 < v1)
+    {
+        return Ok(false);
+    }
+
+    // SmPlane test 2: natural NURB domain matches analytic domain within EFF_ZERO
+    let natural = Extent2d::from_bounds(u0, v0, u1, v1);
+    if !natural.are_equal(&anal, EFF_ZERO) {
+        return Ok(false);
+    }
+
+    // All 4 control points: non-rational, finite, bounded, matching analytic corners within
+    // scaled_zero (SmPlane test 5 checks (u0,v0) and (u1,v1); checking all 4 also certifies
+    // exact rectangle geometry for SmSurface tests 1, 2, 3, 5, 6 and closure in test 5/6).
+    let (Ok(c00), Ok(c01), Ok(c10), Ok(c11)) = (
+        nurb.cpt(0, 0),
+        nurb.cpt(0, 1),
+        nurb.cpt(1, 0),
+        nurb.cpt(1, 1),
+    ) else {
+        return Ok(false);
+    };
+    let mut max_coord = 0.0_f64;
+    let corners = [
+        (Point2::new(u0, v0), c00),
+        (Point2::new(u0, v1), c01),
+        (Point2::new(u1, v0), c10),
+        (Point2::new(u1, v1), c11),
+    ];
+    for (uv, cp) in corners {
+        if cp.w != crate::nurbs::math::NOW {
+            return Ok(false);
+        }
+        let nurb_pt = Point3::new(cp.x, cp.y, cp.z);
+        if !finite_bounded(nurb_pt) {
+            return Ok(false);
+        }
+        let anal_pt = p.evaluate_point(uv);
+        if !finite_bounded(anal_pt) {
+            return Ok(false);
+        }
+        let scaled_zero = EFF_ZERO * (1.0 + anal_pt.max_dimension());
+        if !anal_pt.closer_than(scaled_zero, nurb_pt) {
+            return Ok(false);
+        }
+        max_coord = max_coord
+            .max(nurb_pt.max_dimension())
+            .max(anal_pt.max_dimension());
+    }
+
+    // Conservative tolerance floor covering SmSurface tests 1, 2, 3, 5, 6 and
+    // SmBSplineSurface closure/degeneracy queries: every side must strictly exceed 100× it.
+    let face_z = s.face_zone_tol_3d()?.unwrap_or(0.0);
+    let a_tol = surface_approx_tol(k, s)?;
+    let z_sys = zone_tol_3d(k, SmallTopoType::NormalSize);
+    let x_tol = xsect_tol_3d_from_zones(k, z_sys, z_sys);
+    if !(face_z.is_finite()
+        && face_z >= 0.0
+        && a_tol.is_finite()
+        && z_sys.is_finite()
+        && x_tol.is_finite())
+    {
+        return Ok(false);
+    }
+    let safe_tol = EFF_ZERO_DEG
+        .max(ZONE_TOL_3D)
+        .max(z_sys)
+        .max(x_tol)
+        .max(face_z)
+        .max(a_tol);
+    let min_side = 100.0 * (safe_tol + EFF_ZERO * (1.0 + max_coord));
+    let u_len_3d = anal_u_len * scale.x;
+    let v_len_3d = anal_v_len * scale.y;
+    if !(u_len_3d.is_finite() && v_len_3d.is_finite() && u_len_3d > min_side && v_len_3d > min_side)
+    {
+        return Ok(false);
+    }
+    let p00 = Point3::new(c00.x, c00.y, c00.z);
+    let p01 = Point3::new(c01.x, c01.y, c01.z);
+    let p10 = Point3::new(c10.x, c10.y, c10.z);
+    let p11 = Point3::new(c11.x, c11.y, c11.z);
+    if p00.distance(p10) <= min_side
+        || p01.distance(p11) <= min_side
+        || p00.distance(p01) <= min_side
+        || p10.distance(p11) <= min_side
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// `SmPlane::AssertValid`.
 fn plane_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<bool> {
+    let p = plane_of(s)?;
+    if k.memoize_curve_caches && r.bases() && clean_plane_with_nurb_valid(k, s, p)? {
+        k.check_cancelled("surface::surface::assert_valid")?;
+        if let Some(l) = r.list.as_deref_mut() {
+            l.set_last_add(false);
+        }
+        return Ok(true);
+    }
+
     let mut rtn = true;
 
     rtn &= if r.bases() {
@@ -2133,7 +2476,6 @@ fn plane_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<b
         true
     };
 
-    let p = plane_of(s)?;
     rtn &= placement_assert_valid(p.position(), r)?;
 
     let anal = p.step_uv_domain();
@@ -2172,7 +2514,12 @@ fn plane_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<b
         ] {
             let anal_pt = s.evaluate_point(k, uv)?;
             let nurb_pt = p.base().evaluate_point(uv)?;
-            let scaled_zero = EFF_ZERO * (1.0 + anal_pt.max_dimension());
+            // Not upstream (solidcraft#32209): both points are sums from the plane's origin, so a
+            // point near zero on a plane whose origin is far from it carries the rounding of
+            // those sums, more than its own size shows.
+            let origin = p.position().origin();
+            let size = origin.max_dimension() + anal_pt.distance(origin);
+            let scaled_zero = contact_reach(EFF_ZERO * (1.0 + anal_pt.max_dimension()), size);
             rtn &= r.report(
                 PLANE_TYPE,
                 5,
@@ -2831,7 +3178,21 @@ fn surf_of_extrusion_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>)
         // m_vCurvePoint = Point on line, m_vCurveVec = Line Tangent
         let (dist, _) = line_point_distance(lin.line_point, lin.line_tangent, curve_point);
         let (parallel, off) = parallel_angle(angle_or_zero(lin.line_tangent, curve_vec));
-        rtn &= r.report(CLASS, 11, 0, is_zero_to_tol(dist, EFF_ZERO), EFF_ZERO, dist)?;
+        // Not upstream (WR-511, #34632): coordinate-aware zero matching Test #8 above,
+        // where upstream's unscaled EFF_ZERO (1e-12) is under 1 ULP at 30 m coordinates.
+        let point_tol = EFF_ZERO
+            * (1.0
+                + curve_point
+                    .max_dimension()
+                    .max(lin.line_point.max_dimension()));
+        rtn &= r.report(
+            CLASS,
+            11,
+            0,
+            is_zero_to_tol(dist, point_tol),
+            EFF_ZERO,
+            dist,
+        )?;
         rtn &= r.report(CLASS, 12, 0, parallel, EFF_ZERO_RAD, off)?;
     } else if planar.is_planar {
         // m_vCurvePoint = Point on Plane, m_vCurveVec = Plane Normal
@@ -4402,6 +4763,66 @@ mod tests {
         assert!(fails_net_fold_test(&k, &folded).unwrap());
     }
 
+    /// tangency-labs/solidcraft#36482: a steep bump over a flat square turns the control lines
+    /// through it by 180 - 2 atan(1 / 20) = 174.3 degrees at its top, more than test #5's 170.
+    /// The control points are over (i, j), so x = 3u and y = 3v: the surface is the graph of a
+    /// height over the plane and nowhere folds. With the point also moved back past its
+    /// neighbour (x from 1 to -1, the step from x = 0 then pointing backwards) it is no longer
+    /// proved so, and fails as before.
+    #[test]
+    fn issue_36482_a_steep_bump_over_a_plane_is_not_a_fold() {
+        let k = Kernel::default();
+        let mut pts = Vec::new();
+        for i in 0..4 {
+            for j in 0..4 {
+                pts.push([f64::from(i), f64::from(j), 0.0]);
+            }
+        }
+        pts[4 + 1] = [1.0, 1.0, 20.0];
+        let bump = bspline(3, 3, &BEZ3, &BEZ3, &pts);
+        assert_eq!(failed_tests(&k, &bump), (true, vec![]));
+        assert!(!fails_net_fold_test(&k, &bump).unwrap());
+        pts[4 + 1] = [-1.0, 1.0, 20.0];
+        let folded = bspline(3, 3, &BEZ3, &BEZ3, &pts);
+        assert!(fails_net_fold_test(&k, &folded).unwrap());
+    }
+
+    /// tangency-labs/solidcraft#36482: Boundary Surface stores its crowned sheets as rational,
+    /// with weights that are 1 up to rounding. The bump of
+    /// `issue_36482_a_steep_bump_over_a_plane_is_not_a_fold`, moved 10000 mm from the origin,
+    /// with weights 1 - 2^-52, 1 and 1 + 2^-52: `D` = 2^-52 and the net's box has diagonal
+    /// sqrt(9 + 9 + 400) = 20.4, so a step is moved by 2 D R = 9e-15 at most against its
+    /// length of 1 mm: still proved to lie over the plane. With the raised point's weight 2,
+    /// `D` = 1/3 and 2 D R = 13.6 mm, more than the step: not decided here.
+    #[test]
+    fn issue_36482_weights_equal_up_to_rounding_are_proved_over_the_plane() {
+        let k = Kernel::default();
+        let surface = |weight: &dyn Fn(usize) -> f64| {
+            let net = (0..4_u32)
+                .map(|i| {
+                    (0..4_u32)
+                        .map(|j| {
+                            let w = weight((4 * i + j) as usize);
+                            let z = if (i, j) == (1, 1) { 20.0 } else { 0.0 };
+                            let (x, y) = (10_000.0 + f64::from(i), -10_000.0 + f64::from(j));
+                            CPoint::new(x * w, y * w, z * w, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let nurb = NlSurface::new(net, 3, 3, BEZ3.to_vec(), BEZ3.to_vec()).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nurb, false))
+        };
+        let proved = |s: &Surface| {
+            let part = make_nurb(&k, s).unwrap().unwrap();
+            certify_over_plane(&part, &part.control_point_net().unwrap()).unwrap()
+        };
+        let rounded = surface(&|n| [1.0 - f64::EPSILON, 1.0, 1.0 + f64::EPSILON][n % 3]);
+        assert!(proved(&rounded));
+        assert!(!fails_net_fold_test(&k, &rounded).unwrap());
+        assert!(!proved(&surface(&|n| if n == 5 { 2.0 } else { 1.0 })));
+    }
+
     /// tangency-labs/solidcraft#32234: the closed shell of a rounded block has a corner patch
     /// whose pole, one point 7681 mm from the origin, was control points 2^-37 (7.3e-12) to
     /// either side of it in turn: steps of 1.5e-11, where the rounding of two such points is
@@ -5378,6 +5799,39 @@ mod tests {
             )],
         );
     }
+
+    #[test]
+    fn extrusion_planar_curve_point_tolerance_scales_with_coordinates() {
+        let k = Kernel::default();
+        let shift = 30_000.0;
+        let pts = vec![
+            CPoint::new(shift, shift, shift, NOW),
+            CPoint::new(shift + 100.0, shift + 100.0, shift, NOW),
+            CPoint::new(shift + 200.0, shift, shift, NOW),
+        ];
+        let arc = NlCurve::new(pts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let gen = Curve::from(BSplineCurve::from_nurb(arc, 3, false));
+        let origin = gen.evaluate_point(&k, 0.3).unwrap();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 200.0);
+        let mut ext =
+            SurfOfExtrusion::new(&k, gen, origin, Vec3::new(0.0, 0.0, 1.0), d, false).unwrap();
+        let cp = ext.curve_point();
+        // A 1-ULP offset at 30_000 (~3.64e-12 > EFF_ZERO = 1e-12) must still pass Test #9.
+        ext.set_curve_point(cp + Vec3::new(0.0, 0.0, 3.7e-12));
+        assert_clean(&Surface::from(ext.clone()));
+        // A genuinely stale cached curve_point far off the plane still fails Test #9.
+        ext.set_curve_point(cp + Vec3::new(0.0, 0.0, 0.1));
+        expect(
+            &Surface::from(ext),
+            0,
+            &[(
+                SURF_OF_EXTRUSION_TYPE,
+                9,
+                "Planar",
+                "m_vCurvePoint is on plane",
+            )],
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5550,5 +6004,130 @@ mod curve_bounded_tests {
         assert!(surface
             .assert_valid_with_walk(&k, None, 0, ObjectKey(1), &mut walk, None)
             .is_err());
+    }
+
+    #[test]
+    fn plane_certified_fast_path_matches_full_validator() {
+        let k = Kernel::default();
+        let make_plane = |size: f64, nurb: bool| -> Surface {
+            let dom = Extent2d::from_bounds(0.0, 0.0, size, size);
+            let mut p = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y, Vec2::new(1.0, 1.0), &dom);
+            if nurb {
+                p.make_nurb().unwrap();
+            }
+            Surface::from(p)
+        };
+
+        // 1. Clean plane with NURB: fast path certifies valid, clears last_add, and matches
+        //    the reference validator (`memoize_curve_caches = false`) in verdict and reports.
+        let clean = make_plane(10.0, true);
+        let SurfaceKind::Plane(clean_p) = clean.kind() else {
+            panic!("expected plane");
+        };
+        assert!(clean_plane_with_nurb_valid(&k, &clean, clean_p).unwrap());
+        let mut list = AssertArray::new();
+        list.set_last_add(true);
+        let fast_ok = clean
+            .assert_valid(&k, Some(&mut list), 2, ObjectKey(1))
+            .unwrap();
+        let k_full = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let mut full_list = AssertArray::new();
+        full_list.set_last_add(true);
+        let full_ok = clean
+            .assert_valid(&k_full, Some(&mut full_list), 2, ObjectKey(1))
+            .unwrap();
+        assert!(fast_ok);
+        assert_eq!(fast_ok, full_ok);
+        assert!(list.is_empty());
+        assert_eq!(list.len(), full_list.len());
+        assert!(!list.last_add());
+        assert_eq!(list.last_add(), full_list.last_add());
+
+        // 1b. Cancellation is propagated before clearing last_add or returning valid.
+        let mut k_cancel = Kernel::default();
+        let cancel = crate::kernel::CancelToken::new();
+        cancel.cancel();
+        k_cancel.set_cancel_token(cancel);
+        let mut cancel_list = AssertArray::new();
+        cancel_list.set_last_add(true);
+        assert!(matches!(
+            clean.assert_valid(&k_cancel, Some(&mut cancel_list), 2, ObjectKey(1)),
+            Err(SolidError::Cancelled { .. })
+        ));
+        assert!(cancel_list.last_add());
+
+        // 2. Plane without NURB: fast path declines so lazy NURB creation still runs.
+        let no_nurb = make_plane(10.0, false);
+        let SurfaceKind::Plane(no_nurb_p) = no_nurb.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &no_nurb, no_nurb_p).unwrap());
+        assert!(no_nurb.assert_valid(&k, None, 2, ObjectKey(2)).unwrap());
+        assert!(no_nurb_p.base().gw_nurb().is_some());
+
+        // 3. Tiny plane: fast path declines; full validator runs.
+        let tiny = make_plane(1.0e-7, true);
+        let SurfaceKind::Plane(tiny_p) = tiny.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &tiny, tiny_p).unwrap());
+        let mut tiny_list = AssertArray::new();
+        let _ = tiny
+            .assert_valid(&k, Some(&mut tiny_list), 2, ObjectKey(3))
+            .unwrap();
+
+        // 4. Invalid owner type: fast path declines and full validator reports test 0.
+        let mut bad_owner = make_plane(10.0, true);
+        bad_owner.set_owner(Some(ObjectRef {
+            type_code: 999_999,
+            key: crate::geom::attribute::ObjectKey(7),
+        }));
+        let SurfaceKind::Plane(bad_owner_p) = bad_owner.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &bad_owner, bad_owner_p).unwrap());
+        let mut bad_list = AssertArray::new();
+        assert!(!bad_owner
+            .assert_valid(&k, Some(&mut bad_list), 2, ObjectKey(4))
+            .unwrap());
+        assert!(!bad_list.is_empty());
+
+        // 5. Negative UV scale: fast path declines and full validator fails test 3.
+        let neg_dom = Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0);
+        let mut neg_plane =
+            Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y, Vec2::new(-1.0, 1.0), &neg_dom);
+        neg_plane.make_nurb().unwrap();
+        let neg_scale = Surface::from(neg_plane);
+        let SurfaceKind::Plane(neg_p) = neg_scale.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &neg_scale, neg_p).unwrap());
+        assert!(!neg_scale.assert_valid(&k, None, 2, ObjectKey(5)).unwrap());
+
+        // 6. Mismatched NURB corner (translated NURB): fast path declines and full validator fails test 5.
+        let mut shifted_plane = Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+        );
+        shifted_plane.make_nurb().unwrap();
+        shifted_plane
+            .base_mut()
+            .transform(
+                &Axis2Placement::new(Vec3::new(0.0, 0.0, 1.0), Vec3::X, Vec3::Y),
+                None,
+            )
+            .unwrap();
+        let shifted = Surface::from(shifted_plane);
+        let SurfaceKind::Plane(shifted_p) = shifted.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &shifted, shifted_p).unwrap());
+        assert!(!shifted.assert_valid(&k, None, 2, ObjectKey(6)).unwrap());
     }
 }

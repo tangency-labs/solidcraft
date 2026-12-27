@@ -81,6 +81,10 @@ pub(crate) struct LoftShape {
     notice: Option<String>,
     /// The handles shown answer the current parameters (the last query did not fail).
     fresh: bool,
+    /// Why the engine gives no handles for the current parameters, in its words.
+    refused: Option<String>,
+    /// The loft builds and the engine refused its handles: none are drawn, and the dialog says why.
+    bare: bool,
     /// Which arrows showed in the last frame (`[end][0 angle, 1 strength]`): their rows show with
     /// them.
     ends_shown: [[bool; 2]; 2],
@@ -300,6 +304,20 @@ pub(crate) fn shape_params(extra: &Map<String, Value>, sections: usize, p: &mut 
     }
 }
 
+/// The command's parameters `p` for a loft along a centerline, which takes no connectors or end
+/// leaves: where the dialog holds some, none are sent in so many words, since an edit that names
+/// none keeps the feature's stored ones. The dialog still holds them, for when the type is set
+/// back.
+pub(crate) fn no_shape_params(extra: &Map<String, Value>, p: &mut Value) {
+    let Value::Object(m) = p else { return };
+    if extra.contains_key(CONNECTORS) {
+        m.insert(CONNECTORS.into(), json!([]));
+    }
+    if extra.contains_key(LEAVE) {
+        m.insert(LEAVE.into(), json!([null, null]));
+    }
+}
+
 /// Keep an edited loft's stored connectors and end leaves in its dialog's `extra`.
 pub(crate) fn restore(extra: &mut Map<String, Value>, connectors: &[LoftConnector], leave: &[Option<LoftEndLeave>; 2]) {
     if !connectors.is_empty() {
@@ -510,7 +528,8 @@ pub(crate) fn rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) -> 
 /// What the dialog says about its connectors: that the stored ones do not fit the sections now
 /// picked and are not used (Undo of the pick brings them back), and why the engine left any out.
 /// Stored connectors the engine left out (a curve their section no longer has) have no dot to
-/// reset, so a button removes them (Undo brings them back).
+/// reset, so a button removes them (Undo brings them back). And why a loft that builds has no
+/// handles at all.
 fn notes(host: &mut impl ToolBody, d: &mut Dialog) {
     let sections = d.loft_shape.asked.as_ref().and_then(|a| a.params.get("sections")).and_then(Value::as_array).map(Vec::len);
     let stored = d.extra.get(CONNECTORS).and_then(Value::as_array).is_some_and(|l| !l.is_empty());
@@ -525,6 +544,15 @@ fn notes(host: &mut impl ToolBody, d: &mut Dialog) {
     }
     if let Some(why) = &d.loft_shape.notice {
         host.show([Field::warning("loft_notice", why)]);
+    }
+    // Only once there are two sections, and only for a loft that builds: one that does not shows
+    // its own reason. A loft to a point never has handles, so none are missing there.
+    let to_point = d.loft_shape.asked.as_ref().is_some_and(Asked::to_point);
+    if let Some(why) = d.loft_shape.refused.as_ref().filter(|_| d.loft_shape.bare)
+        && sections.is_some_and(|n| n >= 2)
+        && !to_point
+    {
+        host.show([Field::warning("loft_no_handles", &tr!("ui.loft_no_handles", reason = why))]);
     }
     let (count, lost) = unplaced(d);
     if !lost.is_empty() {
@@ -587,6 +615,13 @@ fn set_leave(extra: &mut Map<String, Value>, end: usize, angle: f64, strength: f
     extra.insert(LEAVE.into(), Value::Array(list));
 }
 
+impl Asked {
+    /// Whether one of the loft's sections is a sketch point.
+    fn to_point(&self) -> bool {
+        self.params.get("sections").and_then(Value::as_array).is_some_and(|l| l.iter().any(|s| s.get("point").is_some_and(|p| !p.is_null())))
+    }
+}
+
 /// The loft command and parameters the dialog would run now (the edited feature's, unwrapped).
 fn loft_params(app: &SolveApp, d: &Dialog) -> Option<Asked> {
     let (cmd, p) = crate::dialogs::preview_commands(app, d).ok()?.into_iter().next()?;
@@ -606,19 +641,22 @@ fn loft_params(app: &SolveApp, d: &Dialog) -> Option<Asked> {
 /// The handles for `asked`: asked of the engine (on the window thread, a scratch copy of the
 /// design) only when the parameters or the design changed and no handle is being dragged (a drag
 /// moves its handle itself until it ends). A refusal keeps the last handles while the sections
-/// are as many; the dialog shows the loft's refusal from its preview.
-fn refresh(app: &SolveApp, d: &mut Dialog, asked: &Asked) -> Option<Arc<Shown>> {
+/// are as many, and its reason, until the preview says that the loft builds without them (`built`):
+/// then they go, and [`notes`] says why. They stay gone while newer parameters are refused too.
+fn refresh(app: &SolveApp, d: &mut Dialog, asked: &Asked, built: bool) -> Option<Arc<Shown>> {
     let state = &mut d.loft_shape;
     if state.drag.is_none() && state.asked.as_ref() != Some(asked) {
         // What the last Add Connector could not do belongs to the dialog as it was.
         state.notice = None;
+        state.refused = None;
         match app.session.loft_handles_editing(asked.edited.as_deref(), &asked.command, &asked.params, None) {
             Ok(handles) => {
                 state.shown = Some(Arc::new(Shown::new(handles)));
                 state.fresh = true;
             }
-            Err(_) => {
+            Err(e) => {
                 state.fresh = false;
+                state.refused = Some(e.to_string());
                 let count = asked.params.get("sections").and_then(Value::as_array).map_or(0, Vec::len);
                 if state.shown.as_ref().is_some_and(|s| s.handles.sections.len() != count) {
                     state.shown = None;
@@ -626,6 +664,10 @@ fn refresh(app: &SolveApp, d: &mut Dialog, asked: &Asked) -> Option<Arc<Shown>> 
             }
         }
         state.asked = Some(asked.clone());
+    }
+    state.bare = built && state.refused.is_some() && state.drag.is_none();
+    if state.bare {
+        state.shown = None;
     }
     state.shown.clone()
 }
@@ -666,11 +708,21 @@ fn readout(painter: &egui::Painter, at: Pos2, text: String) {
 pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
     d.loft_shape.grips.clear();
     d.loft_shape.near = None;
+    d.loft_shape.bare = false;
     d.loft_shape.ends_shown = [[false; 2]; 2];
     let Some(mut asked) = loft_params(app, d) else {
         d.loft_shape.drag = None;
         return;
     };
+    // A loft along a centerline has no handles: the ones drawn for the loft before the type was
+    // set to Centerline go, so none is left on the canvas that the loft would not take.
+    if asked.params.get("centerline").is_some_and(|c| !c.is_null()) {
+        d.loft_shape.drag = None;
+        d.loft_shape.shown = None;
+        d.loft_shape.asked = None;
+        d.loft_shape.refused = None;
+        return;
+    }
     // A drop the loft is refused at goes back before the handles are asked again, so the reason
     // shows with the values put back.
     let refused = settle_drop(app, d, &asked);
@@ -689,7 +741,10 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         d.loft_shape.drag = None;
     }
     d.loft_shape.sections = sections_now;
-    let Some(shown) = refresh(app, d, &asked) else {
+    // The preview was brought up to these parameters just before the canvas draws, except while a
+    // number is typed: its answer is then still the one for the parameters before.
+    let built = matches!(app.preview.answer(), Some(Ok(()))) && crate::ui_kit::numeric_preview_ready(ui.ctx());
+    let Some(shown) = refresh(app, d, &asked, built) else {
         d.loft_shape.drag = None;
         return;
     };

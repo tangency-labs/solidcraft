@@ -293,7 +293,7 @@ fn tagging_the_kept_form_matches_tagging_a_copy_of_it() {
     let ops: [(&str, &dyn Fn(&Brep) -> solidcraft_smlib::Result<Brep>); 5] = [
         ("tag", &|b| b.try_clone()),
         ("chamfer", &|b| b.chamfer(&[[40., 15., 20.]], 0.5, 2.0)),
-        ("offset", &|b| b.offset_faces_by_index(&[0], 1.5)),
+        ("offset", &|b| b.offset_faces_by_index(&[0], 1.5).map(|(moved, _)| moved)),
         ("shell", &|b| b.shell_faces(&[0], -2.0)),
         ("stretch", &|b| b.transformed(&stretch)),
     ];

@@ -567,3 +567,52 @@ fn a_dropped_vertex_name_of_a_design_opened_rolled_back_is_stored_as_it_opens() 
     let at = sk.points[sk.link_points(&sk.links[0].id)[0]].pos;
     assert!(at.dist(Vec2::new(21.0, 16.0)) < 1e-6, "the vertex is at {at:?}");
 }
+
+/// 0.52.0 split a rectangle-to-circle loft's wall where the circle has a quarter point, and a
+/// projection could keep the vertex between the two pieces. The loft now makes one smooth wall, so
+/// that vertex is a point inside the wall's edge: the projection keeps the point (#16806).
+#[test]
+fn a_projected_vertex_between_two_pieces_of_a_loft_wall_stays_on_the_whole_walls_edge() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [25, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [60, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 20}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}], "body_name": "Body1"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Top"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"vertex": [0, 25, 15], "body": "Body1"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let top = s.doc.find_feature("Top").unwrap().id;
+    // The same design with the projection as 0.52.0 saved it: the vertex `name` at `point`.
+    let reopened = |name: &str, point: Vec3| {
+        let mut doc = (*s.doc).clone();
+        let link = &mut doc.sketch_mut(top).unwrap().links[0];
+        link.vertex_name = Some(name.into());
+        let LinkSource::Vertex { at, .. } = &mut link.source else { panic!("not a vertex: {:?}", link.source) };
+        *at = point;
+        crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap())
+    };
+    let circle_end = "F3:end|F3:side:l1#[F3:side:l2]|F3:side:l1#[F3:side:l4]";
+    let rectangle_end = "F3:side:l1#[F3:side:l2]|F3:side:l1#[F3:side:l4]|F3:start";
+    // The wall of l1, the rectangle's side at z = -15, meets the circle of radius 10 at its lowest
+    // point, (y, z) = (0, -10), and the rectangle at the middle of l1, (0, -15).
+    for (name, point) in [(circle_end, Vec3::new(60.0, 0.0, -10.0)), (rectangle_end, Vec3::new(0.0, 0.0, -15.0))] {
+        let opened = reopened(name, point);
+        assert!(trouble(&opened).contains("its saved point is kept"), "{name}: {}", trouble(&opened));
+        assert!(!link(&opened).lost, "{name}");
+        let st = opened.model.state();
+        let sk = &st.sketch(top).unwrap().sketch;
+        let at = sk.points[sk.link_points(&sk.links[0].id)[0]].pos;
+        assert!(at.dist(Vec2::new(point.y, point.z)) < 1e-9, "{name}: {at:?}");
+    }
+    // Never another point: one 0.1 mm off the circle, one on another wall's edge, and one at the
+    // end of the wall's own edge, a vertex the name does not give. There the circle is split in
+    // proportion to the rectangle's sides, on the ray through its corner: 10 * (5, -3) / sqrt(34).
+    let corner = 10.0 / 34f64.sqrt();
+    for point in [Vec3::new(60.0, 0.0, -9.9), Vec3::new(60.0, 0.0, 10.0), Vec3::new(60.0, 5.0 * corner, -3.0 * corner)] {
+        let moved = trouble(&reopened(circle_end, point));
+        assert!(moved.contains("is lost; delete the projection or project it again"), "{point:?}: {moved}");
+    }
+}
