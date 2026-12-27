@@ -9121,7 +9121,7 @@ fn a_sheet_sketch_with_a_missing_parameter_is_shown_and_repaired_but_not_exporte
     assert!(matches!(&shown.sketches[0].status, SketchStatus::Failed(why) if why.contains("unknown source parameter `Inset`")));
     assert_eq!(drawn(&shown), before, "drawn as it was saved");
     let path = std::env::temp_dir().join("solidcraft-missing-parameter.pdf");
-    let why = s.execute("drawing.export", &json!({"sheet":ids::encode(sheet),"path":path})).unwrap_err().to_string();
+    let why = s.execute("drawing.export", &json!({"sheet":ids::encode(sheet),"format":"pdf","path":path})).unwrap_err().to_string();
     assert!(why.contains("Inset") && !path.exists(), "{why}");
 
     let opened = run(&mut s, "drawing.sketch.edit", json!({"sketch":ids::encode(id)}));
