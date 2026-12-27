@@ -1,5 +1,6 @@
 //! A body or component whose geometry came in from an import with flaws: the warning mark at
-//! the end of its Browser row and what its tooltip says (`solidcraft_doc::import_defects`).
+//! the end of its Browser row and what its tooltip says (`solidcraft_doc::import_defects`). A body
+//! whose flaws leave nothing to do has the tooltip alone.
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_engine::doc::import_defects;
@@ -10,7 +11,9 @@ use crate::ui_kit::StatusTip;
 
 /// What a body's row says about the flaws its import or partial repair noted in the part, and
 /// the faces its display leaves out (scx PF2907: a display plan can come back with faces it
-/// could not mesh, drawn as holes). `None` when neither has anything to say.
+/// could not mesh, drawn as holes). `None` when neither has anything to say. Without a
+/// [`StatusTip::warning`] when the body is drawn whole and none of the flaws leaves anything to do
+/// ([`import_defects::needs_attention`]): the row then has no mark, and its tooltip lists them.
 /// `shown`: how the view's published scene shows the body ([`crate::viewport::shown_as`]).
 pub(crate) fn body_tip(model: &Model, body: &ModelBody, shown: crate::viewport::Shown) -> Option<StatusTip> {
     let issues = import_defects::body_issues(model, body);
@@ -18,8 +21,14 @@ pub(crate) fn body_tip(model: &Model, body: &ModelBody, shown: crate::viewport::
     if issues.is_empty() && holes.is_empty() && shown == crate::viewport::Shown::Current {
         return None;
     }
-    let warning = body_warning(!issues.is_empty(), shown);
-    let mut tip = tip(&body.name, warning, &issues);
+    let flawed = !issues.is_empty() && (issues.iter().any(|i| import_defects::needs_attention(i)) || crate::refused_part::needs_repair(model, body));
+    let mut tip = tip(&body.name, body_warning(flawed, shown), &issues);
+    if !flawed && !issues.is_empty() {
+        tip.tail = format!("{}\n{}", tr!("browser.defect_noted"), tip.tail);
+        if holes.is_empty() && shown == crate::viewport::Shown::Current {
+            tip.warning = None;
+        }
+    }
     with_holes(&mut tip, &holes);
     Some(tip)
 }
@@ -127,6 +136,47 @@ mod tests {
         }
         assert_eq!(body_warning(true, Shown::Current), flaw);
         assert_eq!(body_warning(false, Shown::Current), tr!("browser.display_holes").to_string());
+    }
+
+    /// #37669: a part whose flaws the import repaired had the mark and the sentence of one that
+    /// still needs repair.
+    #[test]
+    fn a_body_the_import_repaired_has_no_warning_mark_and_its_tooltip_says_what_was_done() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-repaired-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_browser = true;
+        // A seam edge added to the round wall, and edges 0.002 mm off their faces, which the
+        // kernel's check fails.
+        for (name, text) in [
+            ("repaired", include_str!("../../../tests/step-regressions/cylinder_spline_rims.step")),
+            ("flawed", include_str!("../../../tests/step-regressions/block_edge_off_its_face.step")),
+        ] {
+            let path = dir.join(format!("{name}.step"));
+            std::fs::write(&path, text).unwrap();
+            let id = h.app.run("file.insert_step", serde_json::json!({"path": path.to_string_lossy()})).unwrap()["feature"].as_u64().unwrap();
+            h.app.session.model.result(id).and_then(|r| r.import_report.clone()).expect("import report").settled().expect("check finishes");
+            h.app.session.model.settle_import_checks();
+        }
+        h.frames(2);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let st = h.app.session.model.state();
+        let tip = |name: &str| {
+            body_tip(&h.app.session.model, st.body(name).expect(name), crate::viewport::Shown::Current).expect("the import noted something")
+        };
+        let (repaired, flawed) = (tip("cylinder_spline_rims"), tip("Bloco"));
+        assert_eq!(repaired.warning, None);
+        assert!(repaired.tail.starts_with("The import noted only small flaws in this part."), "{}", repaired.tail);
+        assert!(repaired.tail.contains("1 seam edges added"), "{}", repaired.tail);
+        assert_eq!(flawed.warning.as_deref(), Some("The import found problems with this part's geometry."));
+
+        h.app.preferences.browser_components_open = true;
+        h.frames(2);
+        let marks: Vec<String> = crate::scenario::handles("status:warning:").into_iter().map(|(name, _)| name).collect();
+        assert!(marks.iter().any(|m| m.contains("Bloco")), "{marks:?}");
+        assert!(!marks.iter().any(|m| m.contains("cylinder_spline_rims")), "{marks:?}");
     }
 
     #[test]

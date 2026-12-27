@@ -802,7 +802,7 @@ fn host_normal_to_keeps_distance_and_selection_while_generic_view_follow_remains
         for perspective in [false, true] {
             let mut h = Harness::new();
             h.app.home.open = false;
-            h.app.preferences.look_at_anim = false;
+            h.app.preferences.navigation.look_at_anim = false;
             h.call("ui.resize", json!({"width":1400,"height":900}));
             h.app.run("solid.box", json!({"length":40,"width":30,"height":10})).unwrap();
             h.settle();
@@ -909,12 +909,12 @@ fn fit_home_animation_and_manual_takeover_use_one_layout_solution() {
         h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":1})).unwrap();
         h.settle();
         for view in ["fit", "home"] {
-            h.app.preferences.look_at_anim = false;
+            h.app.preferences.navigation.look_at_anim = false;
             h.app.animate_view(view);
             h.settle();
             let immediate = h.app.cam;
             h.app.cam.pan(50.0, 10.0, 400.0);
-            h.app.preferences.look_at_anim = true;
+            h.app.preferences.navigation.look_at_anim = true;
             h.app.animate_view(view);
             h.settle();
             assert_eq!(h.app.cam, immediate);
@@ -937,7 +937,7 @@ fn measured_navigator_targets_home_and_drag_work_beside_the_palette_at_hidpi() {
                 let mut h = Harness::new();
                 h.call("ui.set", json!({"layout":mode}));
                 h.call("ui.prefs", json!({"navigator_style":style}));
-                h.app.preferences.look_at_anim = false;
+                h.app.preferences.navigation.look_at_anim = false;
                 h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
                 h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":1})).unwrap();
                 h.call("ui.prefs", json!({"ui_scale":scale}));
@@ -1058,7 +1058,7 @@ fn turn_around_clicks_compose_with_the_animation_target_and_keep_fitting_and_loc
     h.settle();
     assert!(h.app.cam.back().dist(before.back()) < 1e-9);
     h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
-    h.app.preferences.navigator_fit = true;
+    h.app.preferences.navigation.navigator_fit = true;
     h.app.run("view.navigate", json!({"camera":before,"action":"turn_around","fit":true})).unwrap();
     assert!(h.app.pending_fit.is_some());
     h.frame();
@@ -1473,7 +1473,7 @@ fn loft_and_sweep_pickers_keep_orbit_pan_and_zoom_available() {
             ("fusion", PointerButton::Middle, Modifiers::SHIFT),
         ] {
             let mut h = Harness::new();
-            h.app.preferences.nav = preset.into();
+            h.app.preferences.navigation.nav = preset.into();
             h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
             h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
             h.app.run("sketch.finish", json!({})).unwrap();
@@ -1523,7 +1523,7 @@ fn loft_and_sweep_pickers_keep_orbit_pan_and_zoom_available() {
 /// preview shown, and a point of empty space in the view.
 fn extrude_open_with_preview(nav: &str, case: &str) -> (Harness, egui::Pos2) {
     let mut h = Harness::new();
-    h.app.preferences.nav = nav.into();
+    h.app.preferences.navigation.nav = nav.into();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0":[0, 0],"p1":[10, 10]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();

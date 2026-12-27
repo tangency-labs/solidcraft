@@ -340,7 +340,8 @@ fn joined(bodies: &[Body]) -> Result<(Body, Vec<scx_brep::IdMap>)> {
 
 /// Affine transform by a column-major 4x4 matrix (rotations, translations, reflections,
 /// scalings), in scx (`Draft::transform`): every face, edge and vertex is mapped and keeps its id,
-/// so the result's faces and edges are the body's, in its history.
+/// so the result's faces and edges are the body's, in its history. A matrix that keeps lengths
+/// carries the body's rounds ([`crate::blend_corner::moved_rounds`]).
 pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "transform_matrix");
     if m.iter().flatten().any(|x| !x.is_finite()) {
@@ -360,7 +361,8 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     if let Some(motion) = Rigid::of_matrix(&m)
         && let Some(lazy) = body.moved_lazily(motion, m)
     {
-        return Ok(lazy.with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body));
+        let lazy = lazy.with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body);
+        return Ok(crate::blend_corner::moved_rounds(body, lazy, m));
     }
     let doc = scx_brep::Document::default();
     let mut draft = body.scx()?.edit();
@@ -384,12 +386,13 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     let moved = Body::of_scx(held);
     let history = History::identity(&moved);
     let placed = moved.with_history(history, &[body])?;
-    Ok(placed
+    let placed = placed
         .with_color(body.color())
         .with_paint(body.paint().cloned())
         .with_face_sources(sources)
         .with_split_lines(splits)
-        .inherit_regularization_protection(body))
+        .inherit_regularization_protection(body);
+    Ok(crate::blend_corner::moved_rounds(body, placed, m))
 }
 
 /// [`transform_matrix`] for showing a body where an assembly places it (world placement).

@@ -22,6 +22,7 @@ mod chain;
 /// The spacing of copies along a path by a straight line (a Pattern on Path's chain links).
 pub mod chord_step;
 pub mod circle_points;
+pub mod close_points;
 pub mod cover;
 pub mod curve_joins;
 pub mod cylinder;
@@ -36,6 +37,7 @@ pub mod facing;
 pub mod frame;
 pub mod interval;
 pub mod label_place;
+pub mod lay_against;
 pub mod loop_close;
 pub mod loop_corner;
 pub mod loop_flatten;

@@ -494,6 +494,89 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     regions.iter().map(loose::region_from).collect()
 }
 
+/// [`plane_section_regions`], kept to what every one of `half_spaces` (a point of its plane and the
+/// normal pointing away from what is kept, of any length) keeps, cut exactly in the plane. A strip
+/// no deeper than `tolerance` (mm) counts neither as cut off nor as kept, so a half-space whose
+/// plane is `plane` itself keeps the whole section.
+pub fn plane_section_regions_within(
+    body: &Body,
+    plane: &Plane,
+    half_spaces: &[(solidcraft_values::Vec3, solidcraft_values::Vec3)],
+    tolerance: f64,
+) -> Result<Vec<Region2>> {
+    let unread = || KernelError::Invalid("plane section: a tolerance or a half-space that is not finite".into());
+    if !tolerance.is_finite() {
+        return Err(unread());
+    }
+    let regions = plane_section_regions(body, plane, tolerance)?;
+    let reach = regions.iter().fold(solidcraft_geom::Aabb2::EMPTY, |all, r| all.union(&r.bounds()));
+    match kept_in_plane(plane, &reach, half_spaces, tolerance).ok_or_else(unread)? {
+        Kept::All => Ok(regions),
+        Kept::Nothing => Ok(Vec::new()),
+        Kept::Within(outline) => {
+            let kept = Region2 { outer: solidcraft_values::Loop2::polygon(&outline), holes: Vec::new() };
+            planar_regions_boolean(&regions, &[kept], BoolOp::Intersect, tolerance)
+        }
+    }
+}
+
+/// What half-spaces keep of a box in a plane ([`kept_in_plane`]).
+enum Kept {
+    All,
+    Nothing,
+    /// What lies in this polygon: convex, counter-clockwise, and past the box on the sides no
+    /// half-space cuts.
+    Within(Vec<Vec2>),
+}
+
+/// The part of `reach`, a box in `plane`'s coordinates, that every one of `half_spaces` keeps
+/// ([`plane_section_regions_within`]); `None` for a half-space with a point that is not finite or
+/// a normal without a direction.
+fn kept_in_plane(
+    plane: &Plane,
+    reach: &solidcraft_geom::Aabb2,
+    half_spaces: &[(solidcraft_values::Vec3, solidcraft_values::Vec3)],
+    tolerance: f64,
+) -> Option<Kept> {
+    let corners = |b: &solidcraft_geom::Aabb2| [b.min, Vec2::new(b.max.x, b.min.y), b.max, Vec2::new(b.min.x, b.max.y)];
+    let planes: Vec<_> =
+        half_spaces.iter().map(|&(point, normal)| Some((point, normal.normalized().filter(|_| point.is_finite())?))).collect::<Option<_>>()?;
+    if !(reach.min.x <= reach.max.x && reach.min.y <= reach.max.y) {
+        return Some(Kept::All);
+    }
+    // Room round the box, so that no side of the outline runs along one of the box's.
+    let mut outline = corners(&reach.inflated(reach.diagonal() + 1.0)).to_vec();
+    let mut all = true;
+    for (point, out) in planes {
+        // How far past the half-space's plane a point of `plane` is: linear over it, so the box is
+        // furthest out and furthest in at a corner.
+        let past = |p: Vec2| (plane.to_world(p) - point).dot(out);
+        let (least, most) = corners(reach).into_iter().map(past).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| (lo.min(h), hi.max(h)));
+        if most <= tolerance {
+            continue;
+        }
+        if least >= -tolerance {
+            return Some(Kept::Nothing);
+        }
+        let mut cut = Vec::with_capacity(outline.len() + 1);
+        for (&a, &b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+            let (ha, hb) = (past(a), past(b));
+            if ha <= 0.0 {
+                cut.push(a);
+            }
+            if (ha < 0.0 && hb > 0.0) || (ha > 0.0 && hb < 0.0) {
+                cut.push(a + (b - a) * (ha / (ha - hb)));
+            }
+        }
+        if cut.len() < 3 {
+            return Some(Kept::Nothing);
+        }
+        outline = cut;
+        all = false;
+    }
+    Some(if all { Kept::All } else { Kept::Within(outline) })
+}
+
 /// `body`'s section by `plane` ([`plane_section_regions`]), each region measured as the flat sheet
 /// it is: its area, the length of its loops and its centroid with the error scx's integration on
 /// its exact curves gives each (`scx_mass::mass`, `scx_mass::edge_length`) (main's #36406).
@@ -1179,6 +1262,44 @@ mod section_measure_tests {
         assert!((c.x - x).det_hypot(c.y - y) < 1e-9 && (c.z - 10.0).abs() < 1e-9 && cut[0].centroid_bound < 1e-6, "{cut:?}");
         assert!(section_measure(&body, &at(30.0), 1e-6).unwrap().is_empty());
         assert!(section_measure(&body, &at(10.0), 0.0).is_err());
+    }
+
+    /// #6620: the section of a 60 x 40 x 25 block with a radius 8 hole along Z at (30, 20) by y = 20,
+    /// through the hole's axis, is two regions of 22 x 25 = 550. Kept to x <= 10 it is one of
+    /// 10 x 25 = 250, to z <= 12 as well 10 x 12 = 120; kept to z <= 12 alone two of 22 x 12 = 264;
+    /// under the plane through (10, 20, 0) at 45 degrees, x + z <= 10, the triangle of 50. A
+    /// half-space whose plane is the section's keeps it whole, one that hides the plane, y <= 15,
+    /// nothing.
+    #[test]
+    fn a_section_is_kept_to_half_spaces() {
+        type HalfSpace = (Vec3, Vec3);
+        let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
+        let drill = cylinder(Vec3::new(30.0, 20.0, -5.0), Vec3::Z, 8.0, 40.0).unwrap();
+        let body = crate::boolean(&block, &drill, BoolOp::Cut).unwrap().unwrap();
+        let plane = Plane { origin: Vec3::new(0.0, 20.0, 0.0), x: Vec3::X, y: Vec3::Z };
+        let x10 = (Vec3::new(10.0, 0.0, 0.0), Vec3::X);
+        let z12 = (Vec3::new(0.0, 0.0, 12.0), Vec3::Z);
+        let leaning = (Vec3::new(10.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 1.0));
+        let y = |y: f64| (Vec3::new(0.0, y, 0.0), Vec3::Y);
+        let cases: [(&[HalfSpace], &[f64]); 7] = [
+            (&[], &[550.0, 550.0]),
+            (&[y(20.0)], &[550.0, 550.0]),
+            (&[y(15.0)], &[]),
+            (&[x10], &[250.0]),
+            (&[x10, z12], &[120.0]),
+            (&[z12], &[264.0, 264.0]),
+            (&[leaning], &[50.0]),
+        ];
+        for (half_spaces, areas) in cases {
+            let cut = plane_section_regions_within(&body, &plane, half_spaces, 1e-6).unwrap();
+            assert_eq!(cut.len(), areas.len(), "{half_spaces:?}");
+            for (region, expected) in cut.iter().zip(areas) {
+                assert!((region.area() - expected).abs() < 1e-9, "{half_spaces:?}: {}", region.area());
+            }
+        }
+        for bad in [(Vec3::X, Vec3::ZERO), (Vec3::new(f64::NAN, 0.0, 0.0), Vec3::X)] {
+            assert!(matches!(plane_section_regions_within(&body, &plane, &[bad], 1e-6), Err(KernelError::Invalid(_))));
+        }
     }
 
     /// The cylinder of radius 5 about Z cut by the plane through (0, 0, 20) at 45 degrees is the

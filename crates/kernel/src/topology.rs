@@ -23,6 +23,8 @@ pub struct Topology {
     pub shells: usize,
     /// How many of them are shells of faces (not a wire or a lone vertex).
     pub face_shells: usize,
+    /// Per bounded region that is empty space, the faces of the shell round it.
+    pub voids: Vec<Vec<u32>>,
 }
 
 /// A face's loop in scx's id order.
@@ -115,7 +117,37 @@ pub fn of_scx(b: &scx_brep::Brep, ids: &crate::scx::Ids) -> Topology {
                         }))
             })
             .count(),
+        voids: void_faces_of(b, ids),
     }
+}
+
+/// The faces round each bounded void region of `b`, in region order: those of its outer shell, not
+/// of a piece inside the void. The regions are walked from the outside in, across faces: every way
+/// in from outside crosses a region's outer shell, so the shell a region is first reached by is it.
+fn void_faces_of(b: &scx_brep::Brep, ids: &crate::scx::Ids) -> Vec<Vec<u32>> {
+    if !b.regions().any(|r| !r.is_outside() && !r.is_solid()) {
+        return Vec::new();
+    }
+    let mut entered: std::collections::BTreeMap<scx_brep::RegionId, Option<scx_brep::ShellId>> = std::collections::BTreeMap::new();
+    let mut next: Vec<_> = b.regions().filter(|r| r.is_outside()).collect();
+    entered.extend(next.iter().map(|r| (r.id(), None)));
+    while let Some(region) = next.pop() {
+        for (face, side) in region.shells().flat_map(scx_brep::Shell::faces) {
+            let far = face.shell(side.other());
+            if let std::collections::btree_map::Entry::Vacant(slot) = entered.entry(far.region().id()) {
+                slot.insert(Some(far.id()));
+                next.push(far.region());
+            }
+        }
+    }
+    b.regions()
+        .filter(|r| !r.is_outside() && !r.is_solid())
+        .filter_map(|r| {
+            let outer = entered.get(&r.id()).copied().flatten()?;
+            let shell = r.shells().find(|s| s.id() == outer)?;
+            Some(shell.faces().filter_map(|(f, _)| ids.face_index(f.id()).and_then(|i| u32::try_from(i).ok())).collect())
+        })
+        .collect()
 }
 
 /// A body's topology in indices ([`Topology`]).
@@ -189,6 +221,14 @@ impl<'a> BodyTopology<'a> {
     pub fn face_shell_count(self) -> usize {
         match self {
             BodyTopology::Held(t) => t.face_shells,
+        }
+    }
+
+    /// The faces round each closed void of the body: those of the outer shell of each bounded
+    /// region that is empty space.
+    pub fn void_faces(self) -> Vec<Vec<u32>> {
+        match self {
+            BodyTopology::Held(t) => t.voids.clone(),
         }
     }
 
@@ -296,4 +336,28 @@ pub fn history_of_held(h: &HeldHistory, topology: BodyTopology<'_>) -> Result<Hi
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| bad("the history leaves an edge out"))?;
     Ok(History { operands: h.operands, faces, edges })
+}
+
+#[cfg(test)]
+mod tests {
+    use solidcraft_values::Vec3;
+
+    /// A 40 mm cube with a closed 20 mm void, and a 5 mm ball loose inside the void: the void's
+    /// faces are the six round it, not the cube's outside or the ball's. A solid cube has none.
+    #[test]
+    fn a_void_has_the_faces_of_its_outer_shell() {
+        let cube = |half: f64| crate::box_solid(Vec3::new(-half, -half, -half), Vec3::new(half, half, half)).unwrap();
+        assert!(cube(20.0).topology().void_faces().is_empty());
+        let hollow = crate::boolean(&cube(20.0), &cube(10.0), crate::BoolOp::Cut).unwrap().unwrap();
+        let ball = crate::sphere(Vec3::ZERO, 5.0).unwrap();
+        for body in [hollow.clone(), crate::boolean(&hollow, &ball, crate::BoolOp::Union).unwrap().unwrap()] {
+            let voids = body.topology().void_faces();
+            assert_eq!(voids.iter().map(Vec::len).collect::<Vec<_>>(), vec![6]);
+            // Each wall of the void is 20 mm square; the cube's faces are 40 mm square.
+            for &f in &voids[0] {
+                let area = body.face_area(usize::try_from(f).unwrap()).unwrap().unwrap();
+                assert!((area - 400.0).abs() < 1e-6, "face {f}: {area}");
+            }
+        }
+    }
 }

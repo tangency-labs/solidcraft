@@ -2,9 +2,9 @@
 //!
 //! Main keeps this in `cad_geom::path`; it moved here unchanged.
 
-use solidcraft_values::Vec2;
+use solidcraft_values::{Vec2, Vec3};
 
-use crate::Vec2Geom as _;
+use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
 /// Dash phase carried along consecutive pieces of one path. The caller decides when a source
 /// or visibility change starts a new run, and whether two endpoints share its canonical grid cell.
@@ -62,6 +62,14 @@ impl DashPhase {
         self.end = (!closed).then_some(ends[1]);
         Some(phase)
     }
+}
+
+/// `p` turned by `angle` about the unit axis `k` through `center` (right hand).
+#[must_use]
+pub fn rotate_about(p: Vec3, center: Vec3, k: Vec3, angle: f64) -> Vec3 {
+    let v = p - center;
+    let (s, c) = crate::det::sin_cos(angle);
+    center + v * c + k.cross(v) * s + k * (k.dot(v) * (1.0 - c))
 }
 
 #[cfg(test)]

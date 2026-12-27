@@ -1175,6 +1175,8 @@ pub(crate) fn finalize_part(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
     let mut last_err = String::new();
     let mut last_reread: Option<Value> = None;
 
+    let back = crate::tools::ReadBack::before_writing(b, path);
+    let mut exported = false;
     for &writer in &writers {
         used_writer = writer;
         let mut exp_params = json!({"path": path, "format": "step", "writer": writer});
@@ -1185,7 +1187,8 @@ pub(crate) fn finalize_part(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
             last_err = format!("export ({writer}) failed: {e}");
             continue;
         }
-        match roundtrip_verify_step(path, export_names.len(), pre_vol, posed_bbox, max_bytes) {
+        exported = true;
+        match back.run(|| roundtrip_verify_step(path, export_names.len(), pre_vol, posed_bbox, max_bytes)) {
             Ok(rt) => {
                 roundtrip_ok = Some(rt);
                 break;
@@ -1219,7 +1222,8 @@ pub(crate) fn finalize_part(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
         );
     }
 
-    let file_bytes = vfs::read(path, 256 << 20).map(|bytes| bytes.len()).ok();
+    // A refused export wrote nothing: a file already there is not this server's to read.
+    let file_bytes = if exported { back.run(|| vfs::read(path, 256 << 20)).map(|bytes| bytes.len()).ok() } else { None };
     let pre_export = json!({
         "bodies": export_names,
         "volume_mm3": round3(pre_vol),

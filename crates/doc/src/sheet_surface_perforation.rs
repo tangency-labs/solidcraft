@@ -291,9 +291,16 @@ mod tests {
             relief_depth: 1.0,
             bend_relief: BendReliefShape::Rectangular,
         };
-        let conv =
-            convert_surfaces(&mb, &|_| Ok(rule), &[Vec3::new(0.0, 0.0, 50.0)], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY)
-                .unwrap();
+        let conv = convert_surfaces(
+            &mb,
+            &|_| Ok(rule),
+            &[Vec3::new(0.0, 0.0, 50.0)],
+            SheetFaces::Sheet { face: None, skip: &[], keep_radii: false },
+            &[],
+            false,
+            &IDENTITY,
+        )
+        .unwrap();
         let (mut sheet, _) = SurfaceSheet::converted("PerfBracket", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap();
         let perf =
             SheetPerforation { feature: 10, diameter: 4.0, pitch: 10.0, margin: 3.0, square: true, from_right: false, outline: None, model: false };
@@ -331,7 +338,8 @@ mod tests {
             relief_depth: 1.0,
             bend_relief: BendReliefShape::Rectangular,
         };
-        let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY).unwrap();
+        let conv =
+            convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: None, skip: &[], keep_radii: false }, &[], false, &IDENTITY).unwrap();
         let (mut sheet, _) = SurfaceSheet::converted("Window", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap();
         // The loose piece in the panel's chart, 5 inside the window's edges.
         let window = sheet.sheet.panels[0].region.holes[0].segs.iter().map(|g| g.point_at(0.0)).collect::<Vec<_>>();

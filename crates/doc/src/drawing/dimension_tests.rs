@@ -1255,6 +1255,37 @@ fn dimension_face(body: &ModelBody, index: usize) -> ModelFace {
     ModelFace { body: body.name.clone(), origin_feature: body.feature, name, path: Vec::new() }
 }
 
+/// A cylinder's two end discs, each made by a radius revolved about the axis, are flat faces (#36626).
+/// The ends of a cylinder of radius 5 from z 0 to z 8 have their middles on the axis there, and face
+/// out of the material: down at z 0 and up at z 8, whichever way the revolution runs (`forward`).
+// Test change: main writes each disc into solidcore's record as a placed revolution with a net. scx
+// has no such record, so the discs come from the kernel's own revolve here; where they lie, which way
+// they face and the limits are main's.
+#[test]
+fn a_disc_written_as_a_flat_revolution_is_a_flat_face_that_faces_out() {
+    for (frame, forward) in dimension_frames().into_iter().flat_map(|frame| [(frame, true), (frame, false)]) {
+        let (doc, _, mut b) = dimension_cylinder(false, frame);
+        let section = [Vec2::ZERO, Vec2::new(5.0, 0.0), Vec2::new(5.0, 8.0), Vec2::new(0.0, 8.0)];
+        let region = solidcraft_values::Region2 { outer: solidcraft_values::Loop2::polygon(&section), holes: vec![] };
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let axis = if forward { Vec2::Y } else { Vec2::new(0.0, -1.0) };
+        b.body = solidcraft_kernel::revolve(&plane, &[region], Vec2::ZERO, axis, TAU).unwrap().pop().unwrap();
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{}:face:{i}", b.feature)).collect()));
+        let discs: Vec<(usize, f64)> = (0..b.body.face_count()).filter_map(|i| Some((i, b.body.planar_face(i)?.origin.z))).collect();
+        assert_eq!(discs.len(), 2, "a cylinder has two flat ends");
+        let model = Model::showing(&doc, Arc::new(crate::ModelState::default().with_bodies(vec![b.clone()])));
+        for &(index, z) in &discs {
+            let out = if z < 4.0 { -Vec3::Z } else { Vec3::Z };
+            let flat = doc.flat_face(&model, &dimension_face(&b, index)).unwrap().expect("a disc is flat");
+            assert!(flat.normal.dist(apply_vector(&frame, out)) < 1e-9, "z {z}, forward {forward}: {flat:?}");
+            assert!(flat.middle.dist(apply_point(&frame, Vec3::new(0.0, 0.0, z))) < 1e-5, "z {z}, forward {forward}: {flat:?}");
+        }
+        // The round side isn't flat.
+        let side = (0..b.body.face_count()).find(|i| discs.iter().all(|(disc, _)| disc != i)).unwrap();
+        assert_eq!(doc.flat_face(&model, &dimension_face(&b, side)).unwrap(), None);
+    }
+}
+
 fn dimension_points(found: &Found, value: f64, expected: &[Vec3]) {
     assert!((found.measured.value - value).abs() < 1e-8, "value: {:?}", found.measured);
     assert_eq!(found.points.len(), expected.len());
@@ -1610,6 +1641,14 @@ fn a_midpoint_saves_and_a_newer_point_is_set_aside_and_kept() {
     check_point(&point).unwrap();
     assert!(check_point(&middle(body_corner(&["a", "b"]))).is_err(), "a midpoint is of one edge");
     assert!(check_point(&middle(BodyPoint { centre: true, ..body_corner(&["a"]) })).is_err(), "a centre isn't a midpoint");
+
+    let slot = |point: BodyPoint| ModelPoint::Body(BodyPoint { end_of_first: Some(EdgeEnd::SlotCentre), ..point });
+    let ends = slot(body_corner(&["F1:a|F1:top", "F1:b|F1:top"]));
+    let saved = serde_json::to_value(&ends).unwrap();
+    assert_eq!(saved["end_of_first"], "slot_centre", "{saved}");
+    assert_eq!(serde_json::from_value::<ModelPoint>(saved).unwrap(), ends);
+    check_point(&ends).unwrap();
+    assert!(check_point(&slot(body_corner(&["a"]))).is_err(), "a slot's centre is of its two round ends");
 
     let (mut d, [linear, length, angle]) = measured();
     let i = d.dimension_index(linear).unwrap();

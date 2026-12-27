@@ -9,6 +9,15 @@ pub struct Rigid {
     pub translation: [f64; 3],
 }
 
+/// Whether a column-major affine matrix keeps lengths: a rigid motion or a reflection (an
+/// orthonormal linear part with determinant −1, with any translation).
+pub(crate) fn keeps_lengths(m: &[[f64; 4]; 4]) -> bool {
+    // A reflection is a rigid motion after a mirror in the plane x = 0.
+    let mut mirrored = *m;
+    mirrored[0] = [-m[0][0], -m[0][1], -m[0][2], m[0][3]];
+    Rigid::of_matrix(m).is_some() || Rigid::of_matrix(&mirrored).is_some()
+}
+
 /// How far the rotation may be from orthonormal (per entry of RᵀR − I) and its determinant from 1.
 const ORTHONORMAL: f64 = 1e-9;
 

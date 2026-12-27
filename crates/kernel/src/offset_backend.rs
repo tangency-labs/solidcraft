@@ -733,6 +733,43 @@ fn pushed_in(moved: &Body, entity: scx_brep::Entity, at: [f64; 3]) -> bool {
     nearest.is_some_and(|(_, inner)| inner)
 }
 
+/// Refuses a move of the one picked face `faces` of `body` where a second face lies on it at the
+/// picked point `at` (main's #39345): two solids that touch, in one body. The point does not tell
+/// which of the two is meant. `made` is `body` with the picked face moved, `other` makes it with
+/// the other face moved instead. The two come to the same body only where neither changes it: each
+/// goes into the solid beside it. A click in the window lands where a face can be seen, and only
+/// one lies there.
+///
+/// # Errors
+/// The two give different bodies, or the other's is not known; stopped work.
+pub(crate) fn one_meant(op: &str, body: &Body, faces: &[usize], at: &[Vec3], made: &Body, other: impl FnOnce(usize) -> Result<Body>) -> Result<()> {
+    /// The least cosine between the normals of two planes that lie on each other.
+    const SAME_WAY: f64 = 1.0 - 1e-9;
+    /// How much of the volume a body's own measure may differ by and still be the same.
+    const SAME_VOLUME: f64 = 1e-9;
+    let (&[face], &[at]) = (faces, at) else { return Ok(()) };
+    if body.material_region_count() < 2 {
+        return Ok(());
+    }
+    let Some(plane) = body.planar_face(face) else { return Ok(()) };
+    let (normal, tol) = (plane.normal(), body.tolerance());
+    let lies_on = |p: &solidcraft_values::Plane| -normal.dot(p.normal()) >= SAME_WAY && (p.origin - plane.origin).dot(normal).abs() <= tol;
+    let there = body.faces_within(at, tol)?;
+    let Some(second) = there.into_iter().map(|(g, _)| g).find(|&g| g != face && body.planar_face(g).is_some_and(|p| lies_on(&p))) else {
+        return Ok(());
+    };
+    let before = body.measured_volume()?;
+    let unchanged = |to: &Body| to.measured_volume().is_ok_and(|v| (v - before).abs() <= SAME_VOLUME * before.abs());
+    if unchanged(made) {
+        match other(second) {
+            Ok(moved) if unchanged(&moved) => return Ok(()),
+            Err(e) if crate::blend::cancelled() => return Err(e),
+            _ => {}
+        }
+    }
+    Err(KernelError::Invalid(format!("{op}: two faces of the body lie on each other at the picked point; pick the face where no other lies on it")))
+}
+
 /// Move or turn the one face under `at` (not widened): the turn about `origin`/`axis` by
 /// `angle`, then the move by `translate`.
 pub(crate) fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
@@ -740,6 +777,17 @@ pub(crate) fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, 
     let _span = solidcraft_profile::span("kernel", "transform_face");
     b.require_brep(NAME)?;
     let chosen = b.face_within(at, exact_pick_reach(b))?.ok_or_else(|| KernelError::Invalid(format!("no face at {at}")))?;
+    let made = transform_numbered(b, chosen, translate, origin, axis, angle)?;
+    if angle == 0.0 {
+        // Moved the same way, a face that lies on this one goes into its own solid where this goes out.
+        one_meant(NAME, b, &[chosen], &[at], &made, |second| transform_numbered(b, second, translate, origin, axis, angle))?;
+    }
+    Ok(made)
+}
+
+/// [`transform_face`] of the face numbered `chosen` in `b`'s face order.
+fn transform_numbered(b: &Body, chosen: usize, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
+    const NAME: &str = "transform face";
     let face = b.face_id(chosen)?;
     let turn = angle != 0.0;
     let shift = translate.x != 0.0 || translate.y != 0.0 || translate.z != 0.0;

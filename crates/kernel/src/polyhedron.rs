@@ -265,6 +265,9 @@ fn offset_faces_warned(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Ve
     }
     let chosen = crate::offset::with_same_surface(&healed, &chosen);
     let (moved, warnings) = crate::offset_backend::offset_faces_warned(&healed, &chosen, distance)?;
+    crate::offset_backend::one_meant("offset faces", &healed, &chosen, at, &moved, |second| {
+        crate::offset_backend::offset_faces(&healed, &[second], distance)
+    })?;
     let extended = crate::surface_kind::rounds_grown(&healed, &chosen, &moved)?;
     let moved = crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]);
     Ok((moved.with_rounds_extended(extended), warnings))

@@ -1,5 +1,6 @@
 use super::refusal::{Refusal, size_word};
 use super::*;
+use crate::blend_corner::OnRecord;
 
 /// The most edges or corners one blend takes.
 const MAX_POINTS: usize = crate::blend::MAX_BLEND_EDGES;
@@ -312,7 +313,7 @@ pub(super) fn blend_dropping(body: &Body, what: &str, kind: Kind, edges: &[Vec3]
     };
     // Constant-radius rounds: the body keeps what they were made on, and a later round at a
     // corner where they meet blends them again with it (crate::blend_corner).
-    let out = match crate::blend_corner::later_corners(body, &picked.edges, sizes, turn)? {
+    let with = |on_record: OnRecord| match crate::blend_corner::later_corners(body, &picked.edges, sizes, turn, on_record)? {
         Some((later, new)) => reblend(body, what, &later, turn).map(|(b, dropped_new)| {
             let dropped = picked
                 .edges
@@ -329,7 +330,51 @@ pub(super) fn blend_dropping(body: &Body, what: &str, kind: Kind, edges: &[Vec3]
             })
         }
     };
+    let out = with(OnRecord::All).or_else(|e| or_own_rounds(e, body, &picked.edges, sizes, turn, || with(OnRecord::Own)));
     out.map_err(|e| crate::blend::with_continuation(e, next))
+}
+
+/// What `own` builds after a round of `picked` failed with `e` on a copy whose carried rounds are
+/// blended again with it (a move or a mirror carries a body's rounds, #34474), where the copy's own
+/// rounds alone make another blend ([`crate::blend_corner::own_rounds_differ`]): the round it took
+/// before its rounds were carried. Else `e`.
+fn or_own_rounds<T>(e: KernelError, body: &Body, picked: &[usize], sizes: &[f64], turn: FilletTurn, own: impl FnOnce() -> Result<T>) -> Result<T> {
+    else_own(e, sizes, || crate::blend_corner::own_rounds_differ(body, picked, sizes, turn).unwrap_or(false), own)
+}
+
+/// [`or_own_rounds`] by whether the copy's own rounds `differ`. Stopped work (cancelled, or out of
+/// work) is passed on, never tried again. Where both fail, the refusal is `own`'s, the round the
+/// copy is left with, but for two cases:
+/// - `e` names a larger size that fits, under every one of `sizes`. That is a size of the blend
+///   with the carried rounds: it says where to look, not that the copy's round builds there.
+/// - `own` is refused as input ([`KernelError::Invalid`]) and `e` is a failure of the operation, or
+///   too large without a size: the callers' search for the largest size that fits, and their other
+///   ways to build the round, go on from `e` and would stop at `own`'s.
+fn else_own<T>(e: KernelError, sizes: &[f64], differ: impl FnOnce() -> bool, own: impl FnOnce() -> Result<T>) -> Result<T> {
+    let stopped = |e: &KernelError| matches!(e.peeled(), KernelError::Stopped(_)) || crate::blend::cancelled();
+    if stopped(&e) || !differ() {
+        return Err(e);
+    }
+    let code = crate::failure::code_for(&e);
+    let named = e.largest_fit().filter(|fit| sizes.iter().all(|size| fit < size));
+    let goes_on = match e.peeled() {
+        KernelError::Failed(_) => true,
+        KernelError::TooLarge(_) => e.largest_fit().is_none(),
+        _ => false,
+    };
+    let stands = |last: &KernelError| {
+        named.is_some_and(|fit| last.largest_fit().is_none_or(|other| fit > other)) || (goes_on && matches!(last.peeled(), KernelError::Invalid(_)))
+    };
+    match own() {
+        Err(last) if !stopped(&last) && stands(&last) => {
+            // As in `crate::blend::or_refused`: without the proofs `e` is not the last word.
+            if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+                crate::rigor::worded_by_rigor();
+            }
+            Err(crate::failure::remember(e, code))
+        }
+        out => out,
+    }
 }
 
 /// The blend `later` makes of its base, every round from the earliest meeting the new edges'
@@ -444,7 +489,7 @@ pub(super) fn blend_cornered(
     let picked = resolve(body, edges)?;
     let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &[])?;
     if setbacks.is_empty() {
-        let out = match crate::blend_corner::later_corners(body, &picked.edges, sizes, turn)? {
+        let with = |on_record: OnRecord| match crate::blend_corner::later_corners(body, &picked.edges, sizes, turn, on_record)? {
             Some((later, _)) => reblend_styled(body, what, &later, turn, corners).map(|(b, _)| b),
             None => {
                 let opts = BlendOptions {
@@ -456,6 +501,7 @@ pub(super) fn blend_cornered(
                 run(body, what, false, &asks(Kind::Round(turn), &picked.ids, sizes), &opts, &pick_points(corners)).map(|(b, _)| b)
             }
         };
+        let out = with(OnRecord::All).or_else(|e| or_own_rounds(e, body, &picked.edges, sizes, turn, || with(OnRecord::Own)));
         return out.map_err(|e| crate::blend::with_continuation(e, next));
     }
     let (asks, opts, next) = setback_plan(body, what, Kind::Round(FilletTurn::Mitre), edges, sizes, setbacks)?;
@@ -1093,5 +1139,44 @@ mod corner_named_tests {
         assert_eq!(place.corner, Some(want), "{named}");
         assert_eq!(place.point, Some([0.0, 0.0, 0.0]));
         assert!(named.to_string().contains("(the corner at (0.000, 0.000, 0.000))"), "{named}");
+    }
+}
+
+#[cfg(test)]
+mod own_rounds_tests {
+    use super::*;
+
+    /// #34474 review: after a blend with the rounds a move carried to a copy failed, the copy's own
+    /// rounds are tried, but not after a stop, nor where they would only make the same blend again.
+    /// Where both fail, the refusal is the one that names the larger size that fits, else the copy's
+    /// own; a size that is not under the one asked for names nothing. The copy's own refusal as
+    /// input does not replace a failure the callers go on from.
+    #[test]
+    fn a_failed_blend_with_carried_rounds_is_tried_with_the_copys_own_unless_stopped() {
+        let large = |r: f64| KernelError::TooLarge(format!("too large; {}", crate::blend::largest_fit_note("radius", r)).into());
+        let open = || KernelError::Failed("not a closed solid".into());
+        let corner = || KernelError::Invalid("a corner of this kind".into());
+        assert_eq!(else_own(open(), &[4.0], || true, || Ok(3_u8)), Ok(3));
+
+        let never = || -> Result<u8> { panic!("tried again") };
+        let spent = KernelError::Stopped("the work budget ran out".into());
+        assert_eq!(else_own(spent.clone(), &[4.0], || true, never), Err(spent.clone()));
+        assert_eq!(else_own(open(), &[4.0], || false, never), Err(open()));
+        let stop = crate::stop::Stop::new();
+        stop.stop();
+        assert_eq!(stop.within(|| else_own(open(), &[4.0], || true, never)), Err(open()));
+
+        for (carried, own, said) in [
+            (large(2.5), corner(), large(2.5)),
+            (large(2.5), large(1.5), large(2.5)),
+            (large(1.5), large(2.5), large(2.5)),
+            (open(), large(1.5), large(1.5)),
+            (corner(), open(), open()),
+            (open(), corner(), open()),
+            (large(5.0), open(), open()),
+            (large(2.5), spent.clone(), spent),
+        ] {
+            assert_eq!(else_own(carried, &[4.0, 6.0], || true, || Err::<u8, _>(own)), Err(said));
+        }
     }
 }

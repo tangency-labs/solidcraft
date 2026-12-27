@@ -6135,4 +6135,31 @@ mod tests {
         assert_eq!(d.applying.get("span").map(String::as_str), Some("c.n * 3"), "numeric applying draft must rewrite");
         h.app.params = Some(d);
     }
+
+    /// An expression typed and not yet applied names its parameter only. A program that opens another
+    /// design in the tab closes the window, so the text cannot go into that design's parameter.
+    #[test]
+    fn a_held_expression_does_not_reach_a_design_opened_in_the_tab() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.parameters_apply_live = false;
+        h.app.run("parameters.add", json!({"name": "width", "expression": "99 mm"})).unwrap();
+        let other = h.dir.join("other.sc").to_string_lossy().into_owned();
+        h.app.run("file.save_as", json!({"path": other})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("parameters.add", json!({"name": "width", "expression": "10 mm"})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(3);
+        h.app.params.as_mut().unwrap().editing.insert("width".into(), "50 mm".into());
+        h.frames(1);
+        assert_eq!(h.call("engine.execute", json!({"command": "doc.open", "params": {"path": other}}))["ok"], true);
+        h.frames(3);
+        // Press Apply, as the person would if the window had stayed.
+        let _ = h.step(&json!({"widget": "Apply"}));
+        h.frames(3);
+        h.settle();
+        let listed = h.app.run("parameters.list", json!({})).unwrap();
+        assert_eq!(listed["parameters"][0]["expression"], "99 mm", "the text typed for the design before");
+        assert!(h.app.params.is_none(), "the window went with its design");
+    }
 }

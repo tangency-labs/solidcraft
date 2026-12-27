@@ -35,6 +35,7 @@ pub mod helix_hatch;
 pub mod helix_mesh;
 pub mod ids;
 pub mod inertia;
+mod knot_gather;
 pub mod linkage;
 pub mod measure;
 mod mesh;

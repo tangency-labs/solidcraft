@@ -1061,6 +1061,9 @@ fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
 /// The change since which every open settles which piece of a join keeps the body's name: see
 /// [`Document::pieces_named_before`].
 const PIECES_NAMED: &str = "join-piece-names-settled";
+/// The change since which the faces of rounds have the names of today: see
+/// [`Document::rounds_named_before`].
+const ROUNDS_NAMED: &str = "round-face-names-settled";
 /// The change since which a join made in a design stores which piece keeps the body's name.
 const PIECES_STORED: &str = "join-largest-piece-keeps-name";
 
@@ -1068,6 +1071,7 @@ const PIECES_STORED: &str = "join-largest-piece-keeps-name";
 /// build made otherwise than this one does. No step can: the marks are of the document, not its text.
 /// A step that evaluates the design marks it the same first ([`typed_for_upgrade`]).
 fn mark_as_saved(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    d.rounds_named_before |= DESIGN.predates_change(version, applied, ROUNDS_NAMED);
     mark_piece_names(d, version, applied);
     keep_mesh_parts_apart(d, version, applied);
     if DESIGN.predates_change(version, applied, CAPS_NAMED_BY_END) {
@@ -4512,6 +4516,24 @@ mod tests {
         assert!(d.pieces_named_before, "saved unsettled");
         d.pieces_named_before = false;
         assert!(!d.to_json().contains("pieces_named_before"));
+    }
+
+    /// #36528: the open gives the steps on faces of rounds their names of today in a design from
+    /// before that was done, however it is upgraded, and leaves this build's own designs alone.
+    #[test]
+    fn a_design_says_whether_its_faces_of_rounds_have_the_names_of_today() {
+        let named_before = |tag: &str| {
+            let saved = format!(r#"{{"format":"solidcraft/{tag},"name":"A","units":"mm","params":[],"features":[],"next_id":1}}"#);
+            read(&saved).unwrap().rounds_named_before
+        };
+        assert!(named_before("22\"") && named_before("98\"") && named_before("99\""), "0.70.0 and older");
+        assert!(named_before(r#"100","format_pending":["join-piece-names-settled"]"#), "a build before this change");
+        let mut d = Document::from_json(&Document::default().to_json()).unwrap();
+        assert!(!d.rounds_named_before, "saved by this build");
+        // Saved by this build while the open was still to name them.
+        d.rounds_named_before = true;
+        d = Document::from_json(&d.to_json()).unwrap();
+        assert!(d.rounds_named_before, "saved unsettled");
     }
 
     /// A design 0.69.0 saved opens however large it is: 18 sketches of 5,000 lines, as that

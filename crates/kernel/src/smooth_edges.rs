@@ -111,6 +111,11 @@ fn join(brep: &Brep, e: EdgeId, budget: &mut scx_num::budget::Budget, stop: &scx
     Join { smooth: j.smooth(), crease: j.crease(CREASE), tangent: j.tangent() }
 }
 
+/// Whether the faces either side of edge `e` are proved to share a tangent plane along it.
+pub(crate) fn tangent_join(brep: &Brep, e: EdgeId) -> bool {
+    join(brep, e, &mut crate::scx::budget(), &crate::scx::call_stop()).tangent
+}
+
 /// Every edge's [`join`], in the body's edge order: proved once for the body and kept with it,
 /// so that its reference mesh, its display plan's mesh and its sampled display share one
 /// proof. A run stopped part way is not kept (the next mesh proves them again); `None` then.

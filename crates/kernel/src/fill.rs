@@ -123,13 +123,14 @@ fn loop_owners(bodies: &[&Body], at: &[Vec3]) -> Option<Vec<usize>> {
     (owners.len() > 1).then_some(owners)
 }
 
-/// The edge of `body` picked by `p`: the nearest within [`pick_reach`].
+/// The edge of `body` picked by `p`: the nearest within [`pick_reach`], and where a seam meets a rim,
+/// the rim ([`crate::surfaces::rim_for_seam`]).
 fn picked_edge(body: &Body, p: Vec3) -> Result<usize> {
     if !p.is_finite() {
         return Err(KernelError::Invalid(format!("no edge at {p}")));
     }
     match body.nearest_edge(p, drawn(body))? {
-        Some((e, d)) if d <= pick_reach(body) => Ok(e),
+        Some((e, d)) if d <= pick_reach(body) => Ok(crate::surfaces::rim_for_seam(body, e, p)),
         _ => Err(KernelError::Invalid(format!("no edge at {p}"))),
     }
 }

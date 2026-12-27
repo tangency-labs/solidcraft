@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::Mesh;
 use solidcraft_values::Vec3;
 use solidcraft_values::wire::Arr;
+pub mod cage_check;
 pub mod cage_symmetry;
 pub mod edit;
 pub mod fitting;
@@ -23,6 +24,7 @@ mod scx_values;
 pub mod smooth;
 pub mod stable_extrusion;
 mod surface_plan;
+mod symmetric_tools;
 pub mod symmetry;
 pub mod topology_tools;
 

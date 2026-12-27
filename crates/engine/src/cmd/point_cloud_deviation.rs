@@ -76,22 +76,6 @@ fn flag(cmd: &str, p: &Value, key: &str) -> Result<Option<bool>> {
     }
 }
 
-/// The cloud's index in the document, by `cloud`: its id or its name. A number is an id first
-/// and a name only when no cloud has that id; a string is a name first and an id only when no
-/// cloud has that name. A cloud named "2" then never hides the cloud with id 2 from `cloud: 2`.
-fn find_cloud(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
-    let (key, id_first) = match p.get("cloud") {
-        Some(Value::Number(n)) => (n.to_string(), true),
-        Some(Value::String(x)) => (x.clone(), false),
-        _ => return Err(bad(cmd, "`cloud` must be an id or name")),
-    };
-    let clouds = &s.doc.point_clouds;
-    let by_id = || clouds.iter().position(|c| c.id.to_string() == key);
-    let by_name = || clouds.iter().position(|c| c.name == key);
-    let found = if id_first { by_id().or_else(by_name) } else { by_name().or_else(by_id) };
-    found.ok_or_else(|| bad(cmd, format!("no point cloud `{key}`")))
-}
-
 /// Borrow the mesh body's own vertices, so shared corners count once and the result's indices
 /// address the placed mesh directly. No display tessellation or temporary cloud is involved.
 enum Samples<'a> {
@@ -194,7 +178,7 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let st = s.world_state()?;
     let samples = match (p.get("cloud"), p.get("mesh")) {
-        (Some(_), None) => Samples::Cloud(s.doc.point_clouds.get(find_cloud(s, p, cmd)?).ok_or_else(|| bad(cmd, "point cloud"))?),
+        (Some(_), None) => Samples::Cloud(s.doc.point_clouds.get(super::point_cloud::find(s, p, cmd)?).ok_or_else(|| bad(cmd, "point cloud"))?),
         (None, Some(Value::String(name))) => {
             let scan = st.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
             let (vertices, _) = scan.body.triangle_mesh().ok_or_else(|| bad(cmd, format!("`{name}` is not a mesh body")))?;
@@ -650,6 +634,10 @@ mod tests {
         // A face listed twice is measured once, and the list keeps its first order.
         let r = s.execute("pointcloud.deviation", &json!({"cloud": "second", "body": "Box", "faces": [3, 1, 3]})).unwrap();
         assert_eq!(r["faces"], json!([3, 1]));
+        // A name two clouds share is refused, naming both.
+        let third = s.execute("pointcloud.insert", &json!({"path": ply("id-first-3", &[[5.0, 5.0, 15.0]]), "name": "second"})).unwrap();
+        let e = s.execute("pointcloud.deviation", &json!({"cloud": "second", "body": "Box"})).unwrap_err().to_string();
+        assert!(e.contains(&format!("matching IDs: {second}, {};", third["cloud"])), "{e}");
     }
 
     #[test]

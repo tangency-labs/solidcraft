@@ -96,7 +96,7 @@ pub(crate) fn ruled_surface_close(body: &Body, at: &[Vec3], r: &Ruled, tol: f64)
 /// The picked edges and scx's settings for `r`.
 fn setup(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<(Vec<EdgeId>, RuledStrip)> {
     body.require_brep("ruled surface")?;
-    let (chain, _) = crate::surfaces::picked_chain(body, at)?;
+    let (chain, _) = crate::surfaces::picked_rim_chain(body, at)?;
     let edges = chain.iter().map(|&(e, _)| body.edge_id(e)).collect::<Result<Vec<_>>>()?;
     let xv = |v: Vec3| XVec::new(v.x, v.y, v.z);
     let rulings = match r.mode {

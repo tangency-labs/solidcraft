@@ -13,7 +13,7 @@ use solidcraft_doc::face_anchor::KeptFace;
 use solidcraft_doc::{BodyName, Document, Feature, FeatureKind, ModelBody};
 
 use super::CommandSpec;
-use super::open_saved_model::{difference, lies_in, same_faces};
+use super::open_saved_model::{REMOVE_OTHERS, difference, lies_in, same_faces};
 use crate::params::bad;
 use crate::schema::edit::{TimelineUseRebuiltParams, TimelineUseRebuiltResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -37,7 +37,8 @@ pub struct KeptBody {
     /// The base feature that brings the saved body in.
     pub base: u64,
     /// The Remove feature that takes the rebuilt body away; `None` when the design no longer
-    /// built the body, so there is no rebuilt one to use.
+    /// built the body, so there is no rebuilt one to use. It may take only other bodies away, which
+    /// the saved one contains, and `rebuilt` was not built when it was added.
     pub remove: Option<u64>,
     /// The body's name now.
     pub body: String,
@@ -65,7 +66,9 @@ pub fn kept_as_saved(doc: &Document) -> Vec<KeptBody> {
             let names = || bodies.iter().map(|b| b.0.as_str());
             // The rebuilt body may have been renamed since, with the history rolled back to it.
             let only = || names().next().filter(|_| called && bodies.len() == 1);
-            let name = names().find(|b| b == body).or_else(|| names().find(|b| b == file)).or_else(only)?;
+            // Only others the saved body contains: none of them is the rebuilt one (#35653).
+            let others = || g.name.strip_prefix(REMOVE_OTHERS).filter(|rest| rest.starts_with(file.as_str())).map(|_| file.as_str());
+            let name = names().find(|b| b == body).or_else(|| names().find(|b| b == file)).or_else(others).or_else(only)?;
             Some((g.id, name.to_string(), g.name.strip_prefix("Remove ").is_some_and(|rest| rest.starts_with(file.as_str()))))
         };
         let remove = i.checked_sub(1).and_then(removed).filter(|(_, _, named)| called || *named);
@@ -290,6 +293,10 @@ impl Session {
                 continue;
             }
             let mut now: Vec<BodyName> = listed.iter().filter(|b| state.body(&b.0).is_some()).cloned().collect();
+            // Built again, where only others were taken away.
+            if !now.iter().any(|b| b.0 == k.rebuilt) {
+                now.push(BodyName(k.rebuilt.clone()));
+            }
             loop {
                 let split = state.bodies.iter().find(|b| {
                     !seen.names.contains(&b.name)
@@ -315,7 +322,8 @@ impl Session {
     }
 
     /// A saved body the features before it no longer built has no Remove feature. When an edit makes
-    /// them build it again, it gets one: the two would stand in one place.
+    /// them build it again, it gets one: the two would stand in one place. One that takes only others
+    /// away gets it too ([`take_away_before`]).
     fn hide_built_again(&mut self) {
         let mut built: Vec<(u64, String)> = Vec::new();
         for k in kept_as_saved(&self.doc) {
@@ -332,7 +340,7 @@ impl Session {
         }
         let mut doc = (*self.doc).clone();
         for (base, name) in built {
-            take_away_before(&mut doc, base, &name, vec![BodyName(name.clone())]);
+            take_away_before(&mut doc, &self.model, base, &name, vec![BodyName(name.clone())]);
         }
         self.set_doc(doc);
         self.refresh();
@@ -425,10 +433,29 @@ impl Session {
     }
 }
 
+/// Whether nothing takes the rebuilt body of `k` away if the features before it build one: the saved
+/// body has no Remove feature, or one that takes only others away, which it contains (#35653).
+pub(super) fn rebuilt_not_removed(doc: &Document, k: &KeptBody) -> bool {
+    let remove = k.remove.and_then(|id| doc.feature(id)).map(|f| &f.kind);
+    !matches!(remove, Some(FeatureKind::Remove { bodies, .. }) if bodies.iter().any(|b| b.0 == k.rebuilt))
+}
+
 /// Take `bodies`, the rebuilt body `name` and its pieces, away just before the base feature `base` that
 /// brings the saved one in, by the Remove feature an open adds where the body is still built. Whether
-/// it could be added.
-pub(super) fn take_away_before(doc: &mut Document, base: u64, name: &str, bodies: Vec<BodyName>) -> bool {
+/// it could be added. A Remove feature that takes only others away, which the saved body contains
+/// (#35653), gets them too, and loses those that `model`, the design's, no longer has: they would fail it.
+pub(super) fn take_away_before(doc: &mut Document, model: &solidcraft_doc::Model, base: u64, name: &str, bodies: Vec<BodyName>) -> bool {
+    if let Some(remove) = kept_as_saved(doc).into_iter().find(|k| k.base == base).and_then(|k| k.remove) {
+        let state = model.state_before(remove);
+        let Some(FeatureKind::Remove { bodies: listed, .. }) = doc.feature_mut(remove).map(|f| &mut f.kind) else { return false };
+        listed.retain(|b| state.body(&b.0).is_some());
+        for body in bodies {
+            if !listed.contains(&body) {
+                listed.push(body);
+            }
+        }
+        return true;
+    }
     let Some(at) = doc.feature_index(base) else { return false };
     let (component, marker) = (doc.features.get(at).map_or(0, |f| f.component), doc.marker);
     let taken = |n: &str| doc.features.iter().any(|f| f.name == n);
@@ -452,11 +479,11 @@ pub(super) fn take_away_before(doc: &mut Document, base: u64, name: &str, bodies
 /// ([`super::open_saved_model`]).
 pub(super) fn holds_both(doc: &Document, model: &solidcraft_doc::SavedModel) -> bool {
     let kept = kept_as_saved(doc);
-    if kept.iter().all(|k| k.remove.is_some()) {
+    if !kept.iter().any(|k| rebuilt_not_removed(doc, k)) {
         return false;
     }
     let built = model.built_features();
-    kept.iter().filter(|k| k.remove.is_none() && built.contains(&k.base)).any(|k| {
+    kept.iter().filter(|k| rebuilt_not_removed(doc, k) && built.contains(&k.base)).any(|k| {
         let before = doc.features.iter().take_while(|f| f.id != k.base);
         before.filter(|f| built.contains(&f.id)).any(|f| f.body_names.contains(&k.rebuilt))
     })
@@ -517,7 +544,7 @@ pub(super) fn still_named(doc: &Document, id: u64) -> bool {
 /// the assembly gets the body once, as the design has it when it is opened itself. The file is not
 /// changed. Returns what to say.
 pub(super) fn settle_linked(part: &mut Session, bytes: &[u8]) -> Vec<String> {
-    if kept_as_saved(&part.doc).iter().all(|k| k.remove.is_some()) {
+    if !kept_as_saved(&part.doc).iter().any(|k| rebuilt_not_removed(&part.doc, k)) {
         return Vec::new();
     }
     let saved = solidcraft_io::read_stale_model(bytes).filter(|model| !model.is_unchecked());
@@ -738,7 +765,8 @@ pub(super) fn use_linked_again(s: &mut Session, link: u64) -> Vec<String> {
         return Vec::new();
     }
     let made: BTreeSet<String> = s.model.state().feature_body_names(link).into_iter().map(str::to_string).collect();
-    let bases: BTreeSet<u64> = s.kept_as_saved().iter().filter(|k| k.remove.is_none() && made.contains(&k.rebuilt)).map(|k| k.base).collect();
+    let bases: BTreeSet<u64> =
+        s.kept_as_saved().iter().filter(|k| rebuilt_not_removed(&s.doc, k) && made.contains(&k.rebuilt)).map(|k| k.base).collect();
     if bases.is_empty() {
         return Vec::new();
     }
@@ -833,7 +861,11 @@ pub(super) fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let kept = s.kept_as_saved();
-    let (chosen, dropped) = chosen_bodies(&kept, names.as_ref().filter(|v| !v.is_null()), &model)?;
+    let (chosen, mut dropped) = chosen_bodies(&kept, names.as_ref().filter(|v| !v.is_null()), &model)?;
+    // One whose Remove takes only others away goes, and those come back.
+    let is_built = |k: &KeptBody| k.remove.is_some_and(|remove| model.state_before(remove).body(&k.rebuilt).is_some());
+    let (chosen, unbuilt): (Vec<_>, Vec<_>) = chosen.into_iter().partition(is_built);
+    dropped.extend(unbuilt);
     let gone: BTreeSet<u64> = chosen.iter().chain(&dropped).flat_map(|k| [Some(k.base), k.remove]).flatten().collect();
     let staying: Vec<String> = kept.iter().filter(|k| !gone.contains(&k.base)).map(|k| shown_name(&kept, k).to_string()).collect();
     s.pin_body_names();

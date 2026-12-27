@@ -320,6 +320,29 @@ pub fn fillet_variable_spline_along(body: &Body, edges: &[Vec3], start: Vec3, sp
     Ok(made)
 }
 
+/// The seam at `edges` (one tangent chain between the same two faces of the sewn body `body`)
+/// rounded with the rolling ball whose contact with one of its faces follows the hold line `hold`:
+/// points on or near that face, from one end of the chain to the other. The face is the one sewn
+/// from body `first` of the stitch that made `body` (0 or 1), or the one nearest `at` where its
+/// history does not say.
+///
+/// # Errors
+/// Always, once its input is one a round could take: scx reads no radius off a hold line, and
+/// no other round is made in its place.
+pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "fillet_hold_line");
+    // Which face the line is on makes no difference to a round that is not built.
+    let _ = first;
+    body.require_brep("fillet")?;
+    if edges.is_empty() || !(edges.iter().chain(hold).all(|p| p.is_finite()) && at.is_finite()) {
+        return Err(KernelError::Invalid("the edge picks and the hold line's points must be finite, and at least one edge picked".into()));
+    }
+    if hold.len() < 2 {
+        return Err(KernelError::Invalid("a hold line needs its points".into()));
+    }
+    Err(crate::scx::gaps::unported(crate::scx::gaps::Gap::Helper, "a round whose edge follows a hold line: give the round a radius instead").into())
+}
+
 /// A straight edge between two planar faces as the variable blend sees it: the body's record,
 /// the frame at the edge, and its ends (start first).
 struct EdgeSetup {

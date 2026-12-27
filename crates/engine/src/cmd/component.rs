@@ -229,7 +229,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
         .params(
-            "component: deletes it, its subcomponents, their placements and features, the joints and motion records on those \
+            "component: id or name, or components: [ids or names] (deleted together: the design is computed once, not once for \
+             each); deletes it, its subcomponents, their placements and features, the joints and motion records on those \
              placements, and the components' images and decals; a part that a component outside it still places stays. Timeline \
              folders it empties go too, and the design becomes active when the active component went. Refused for the design \
              itself, for a component a linked design keeps, and for one that supplies a body transfer recorded outside it → \
@@ -934,16 +935,24 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     reply(RenameResult { component: id, name: name.to_string(), param_warnings: Vec::new() })
 }
 
-/// `component.delete`: removes a component with its subcomponents, occurrences and features.
-/// The design becomes the active component when the active one was among them.
+/// `component.delete`: removes a component, or each of a list, with its subcomponents, occurrences
+/// and features. The design becomes the active component when the active one was among them.
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
-    let id = component(s, p, "component", cmd)?;
+    // A list is resolved whole against the design as it is, before anything goes.
+    let ids = match (p.get("component"), p.get("components")) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `component` or `components`, not both")),
+        (None, Some(Value::Array(list))) if !list.is_empty() && list.len() <= 10_000 => {
+            list.iter().map(|c| component(s, &json!({"component": c}), "component", cmd)).collect::<Result<Vec<_>>>()?
+        }
+        (None, Some(_)) => return Err(bad(cmd, "`components` must be a list of component ids or names")),
+        (_, None) => vec![component(s, p, "component", cmd)?],
+    };
     // What built before and fails now is named in the reply, as `timeline.delete` names it: a plane
     // made on the component's origin, and what was built on that plane, are left failing.
     let worked = super::working_features(s);
     let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
-    let mut deleted = delete_components(s, &[id], cmd)?;
+    let mut deleted = delete_components(s, &ids, cmd)?;
     s.refresh();
     let failing = match &rolled_back {
         Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),

@@ -212,6 +212,11 @@ pub struct LoftShape {
     /// built again on it takes that one; its saved body is kept until the feature is edited, as
     /// for [`Self::homogeneous_spacing`].
     pub control_point_ends: bool,
+    /// Where an open section has fewer curves than another, its longest is cut in half, and of two
+    /// equally long ones always the last. Off, the rounding of their lengths says which, as before
+    /// #38790. scx has one cut, the older one, until its PF9965, so a loft comes out the same
+    /// either way.
+    pub steady_halves: bool,
 }
 
 impl Default for LoftShape {
@@ -224,6 +229,7 @@ impl Default for LoftShape {
             draft: [0.0; 2],
             homogeneous_spacing: false,
             control_point_ends: false,
+            steady_halves: false,
         }
     }
 }

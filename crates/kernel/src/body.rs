@@ -95,9 +95,10 @@ pub struct Body {
     pub(crate) meshes: Option<std::sync::Arc<MeshMemo>>,
     /// The constant-radius rounds that made this body from another, when they did
     /// ([`crate::blend_corner::Rounds`]): a later round at a corner where they meet blends them
-    /// again with it. Anything else that makes a body leaves it out, and so does every new
-    /// history: the rounds are over the body its history is over.
-    pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::Rounds>>,
+    /// again with it. A move that keeps lengths carries them ([`crate::blend_corner::moved_rounds`]);
+    /// anything else that makes a body leaves them out, and so does every new history: the rounds
+    /// are over the body its history is over, unless they carry their own step.
+    pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::RoundsOf>>,
     /// The axes of the round faces Offset Face extended to make this body
     /// ([`crate::extended_rounds`]). Left out as `rounds` is, and never saved.
     pub(crate) rounds_extended: Option<std::sync::Arc<Vec<([f64; 3], [f64; 3])>>>,
@@ -1330,7 +1331,8 @@ impl Body {
     /// radius), turning at sharp side edges as `turn` says, made it from `before`
     /// ([`crate::blend_corner::Rounds`]).
     pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Self {
-        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::Rounds { before: before.clone(), edges, turn }));
+        let rounds = crate::blend_corner::Rounds { before: before.clone(), edges, turn, step: None };
+        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::RoundsOf::Made(Box::new(rounds))));
         self
     }
 
@@ -1369,9 +1371,11 @@ impl Body {
     /// The constant-radius rounds that made this body, when they did: the body they were made
     /// on, each edge they rounded (its index in that body's edge order) with its radius, and how
     /// they turn at sharp side edges. A later round at a corner where they meet blends them again
-    /// with it, so a saved model keeps this with the body ([`Body::with_rounds_of`]).
+    /// with it, so a saved model keeps this with the body ([`Body::with_rounds_of`]). The rounds
+    /// of a body this one is a moved or mirrored copy of are not given: they are not over this
+    /// body's history; a saved model keeps the body moved instead ([`Body::rounds_moved_from`]).
     pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)], crate::FilletTurn)> {
-        self.rounds.as_deref().map(|r| (&r.before, r.edges.as_slice(), r.turn))
+        self.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::made).map(|r| (&r.before, r.edges.as_slice(), r.turn))
     }
 
     /// This body as the rounds of `edges` (turning as `turn` says) made it from `before`, as
@@ -1388,6 +1392,39 @@ impl Body {
         let history = self.history().filter(|h| h.operands == 1).ok_or_else(|| bad("the body has no history over the body before them"))?;
         history.check_counts((self.face_count(), self.edge_count()), &[(before.face_count(), before.edge_count())])?;
         Ok(self.with_rounds(before, edges, turn))
+    }
+
+    /// The body this one is a moved or mirrored copy of, and the matrix that moved it, where the
+    /// move carried that body's rounds ([`crate::blend_corner::moved_rounds`]): a saved model keeps
+    /// them so ([`Body::with_rounds_moved_from`]), the rounds themselves being over `from`.
+    pub fn rounds_moved_from(&self) -> Option<(&Body, [[f64; 4]; 4])> {
+        self.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::moved_from)
+    }
+
+    /// This body as `from` moved by `matrix`, carrying `from`'s rounds, as
+    /// [`Body::rounds_moved_from`] gave them (read back from a saved model). Refused unless
+    /// `from` has rounds, the matrix keeps lengths, and this body's history is over `from`.
+    pub fn with_rounds_moved_from(self, from: &Body, matrix: [[f64; 4]; 4]) -> Result<Body> {
+        let bad = |what: &str| KernelError::Invalid(format!("moved rounds: {what}"));
+        if from.rounds.is_none() {
+            return Err(bad("the body moved has no rounds"));
+        }
+        if matrix.iter().flatten().any(|x| !x.is_finite()) || !crate::placement::keeps_lengths(&matrix) {
+            return Err(bad("a matrix that does not keep lengths"));
+        }
+        let history = self.history().filter(|h| h.operands == 1).ok_or_else(|| bad("the body has no history over the body moved"))?;
+        history.check_counts((self.face_count(), self.edge_count()), &[(from.face_count(), from.edge_count())])?;
+        // The rounds are moved only when first asked for, and only over a history that takes each
+        // face and edge of `from` to one of this body's: one that doesn't is refused now, not left
+        // to give the copy no rounds then.
+        if crate::blend_corner::renumbering(history, (from.face_count(), from.edge_count())).is_none() {
+            return Err(bad("the body's history is not one face and edge for each of the body moved"));
+        }
+        let moved = crate::blend_corner::moved_rounds(from, self, matrix);
+        if moved.rounds.is_none() {
+            return Err(bad("the move carries no rounds"));
+        }
+        Ok(moved)
     }
 
     /// This body with no history: an operation whose history is not known.

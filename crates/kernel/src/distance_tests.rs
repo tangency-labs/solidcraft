@@ -286,3 +286,40 @@ fn a_losing_search_that_stopped_short_leaves_the_least_distance_unproved() {
     }
     assert!(least_of(&[]).is_none());
 }
+
+/// The gap of two placed solids (#36159): a ball of radius 3 turned and moved beside a box is
+/// `gap` from its side, near the origin and 100 m from it, to the precision asked for, with a
+/// point of each that far apart. Past the cutoff it is Apart, inside or into each other it is 0,
+/// and with no work left it is not decided.
+#[test]
+fn the_gap_of_two_placed_solids_is_measured_where_they_stand() {
+    let (block, ball) = (box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0)).unwrap(), sphere(v(0.0, 0.0, 0.0), 3.0).unwrap());
+    // Rows are the axes' images, a quarter turn about z for the ball, then the translation.
+    let placed = |at: Vec3| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [at.x, at.y, at.z, 1.0]];
+    let turned = |at: Vec3| [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [at.x, at.y, at.z, 1.0]];
+    let work = 1 << 20;
+    for far in [v(0.0, 0.0, 0.0), v(100_000.0, -50_000.0, 20_000.0)] {
+        for gap in [0.25, 2.0] {
+            let (fa, fb) = (placed(far), turned(far + v(13.0 + gap, 5.0, 5.0)));
+            let found = solid_gap_at((&block, &fa), (&ball, &fb), 1e-3, f64::INFINITY, &mut work.clone()).unwrap();
+            let BodyGap::Within { distance, error, at: [p, q] } = found else { panic!("{far:?}, {gap}: {found:?}") };
+            assert!(error <= 1.1e-3 && (distance - gap).abs() <= error + 1e-9, "{far:?}, {gap}: {distance} to {error}");
+            assert!((p.dist(q) - distance).abs() < 1e-6, "{far:?}, {gap}: the points are {} apart", p.dist(q));
+            assert!((p.x - far.x - 10.0).abs() < 0.2 && (q.x - far.x - 10.0 - gap).abs() < 0.2, "{far:?}, {gap}: {p:?}, {q:?}");
+            for (cutoff, apart) in [(0.5 * gap, true), (2.0 * gap, false)] {
+                let found = solid_gap_at((&block, &fa), (&ball, &fb), 1e-3, cutoff, &mut work.clone()).unwrap();
+                assert_eq!(found == BodyGap::Apart, apart, "{far:?}, {gap} within {cutoff}: {found:?}");
+            }
+            assert_eq!(solid_gap_at((&block, &fa), (&ball, &fb), 1e-3, f64::INFINITY, &mut 0).unwrap(), BodyGap::WorkLimit);
+        }
+        // Inside the box, and through its side.
+        for x in [5.0, 11.0] {
+            let found = solid_gap_at((&block, &placed(far)), (&ball, &turned(far + v(x, 5.0, 5.0))), 1e-3, 1.0, &mut work.clone()).unwrap();
+            assert!(matches!(found, BodyGap::Within { distance: 0.0, .. }), "{far:?}, ball at {x}: {found:?}");
+        }
+    }
+    for (precision, cutoff) in [(0.0, 1.0), (f64::NAN, 1.0), (1e-3, -1.0), (1e-3, f64::NAN)] {
+        let still = placed(v(0.0, 0.0, 0.0));
+        assert!(matches!(solid_gap_at((&block, &still), (&ball, &still), precision, cutoff, &mut work.clone()), Err(KernelError::Invalid(_))));
+    }
+}

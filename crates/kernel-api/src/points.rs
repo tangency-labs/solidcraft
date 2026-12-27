@@ -16,6 +16,18 @@ pub enum Penetration {
     WorkLimit,
 }
 
+/// A bounded minimum distance between two solid bodies in their placements.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum BodyGap {
+    /// The gap is beyond the requested cutoff.
+    Apart,
+    /// Distance, its absolute error bound, and witness points on or in the two solids.
+    Within { distance: f64, error: f64, at: [Vec3; 2] },
+    /// The search did not decide the gap within its work allowance.
+    WorkLimit,
+}
+
 /// A distance between two points, with the proved bound on its rounding.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Distance {

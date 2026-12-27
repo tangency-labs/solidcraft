@@ -1135,6 +1135,10 @@ pub struct RecognizeParams {
     /// The name of a new rule made from the body, which the sheet takes (not with `rule`).
     #[serde(default)]
     pub new_rule: Option<RuleName>,
+    /// Whether each bend modelled with its radius keeps it, in place of the rule's. Default:
+    /// false.
+    #[serde(default)]
+    pub keep_radii: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

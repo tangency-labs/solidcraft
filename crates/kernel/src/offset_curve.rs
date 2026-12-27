@@ -315,13 +315,18 @@ fn refused(e: GeodesicOffsetError) -> KernelError {
 
 /// The point of `curve` over `range` nearest `p`, and its distance; `None` where scx finds none.
 fn closest(curve: &Curve, range: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
+    foot(curve, range, p).map(|(d, q, _)| (d, q))
+}
+
+/// [`closest`] with the point's parameter.
+fn foot(curve: &Curve, range: [f64; 2], p: Vec3) -> Option<(f64, Vec3, f64)> {
     let domain = Extent1d::new(range[0], range[1])?;
     let q = crate::scx::point(p.into());
     crate::scx::with_cx(|cx| {
         let mut budget = cx.budget();
         let inv = curve.invert_within(q, Some(&domain), &mut budget, cx.stop).ok()?;
         let foot = curve.foot_within(&domain, q, inv);
-        Some((foot.distance, Vec3::from(foot.point.to_array())))
+        Some((foot.distance, Vec3::from(foot.point.to_array()), foot.at))
     })
 }
 
@@ -360,21 +365,55 @@ fn edge_source(body: &Body, face: usize, at: Vec3, size: f64) -> Result<(Source,
 /// point within `on` (the face's own tolerance) of the curve lies on it; the step is less than
 /// the point's distance, so a point near the curve still has its side.
 fn curve_side(curve: &Curve, range: [f64; 2], sheet: &OnSurface<'_>, toward: Vec3, distance: f64, size: f64, on: f64) -> Result<CurveSide> {
-    let here =
-        closest(curve, range, toward).map(|(d, _)| d).ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
+    let (here, at_foot, at) = foot(curve, range, toward).ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
     let on_curve = || KernelError::Invalid("offset curve: the side point lies on the curve; pick a point on the side to offset to".into());
     if here <= on {
         return Err(on_curve());
     }
     let step = (size * 1e-3).min(0.5 * distance).min(0.5 * here);
-    for (probe, toward_is) in [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])] {
-        let Ok(o) = sheet.offset(curve, range, step, probe, step * 1e-2) else { continue };
+    let probes = [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])];
+    // Keep the whole curve whenever either side fits.
+    let mut both_leave = true;
+    for (probe, [nearer, farther]) in probes {
+        let o = match sheet.offset(curve, range, step, probe, step * 1e-2) {
+            Ok(o) => o,
+            Err(GeodesicOffsetError::LeavesSurface) => continue,
+            Err(_) if crate::blend::cancelled() => return Err(crate::watch::cancelled_error("offset curve")),
+            Err(_) => {
+                both_leave = false;
+                continue;
+            }
+        };
+        both_leave = false;
         let Some((there, _)) = closest(&o.curve, range, toward) else { continue };
         if (there - here).abs() <= step * 1e-3 {
             break;
         }
-        let [nearer, farther] = toward_is;
         return Ok(if there < here { nearer } else { farther });
+    }
+    if !both_leave {
+        return Err(on_curve());
+    }
+    // At opposite edges both probes can leave the surface, one at each end (#40261). Then the ends
+    // are pulled halfway toward the nearest parameter, so the probe still includes the foot, even
+    // for a pick near an end. The foot may be an end, where the distance to the probe is mostly
+    // along the curve, so the side is read across it: how far the point is from the foot in the
+    // direction the probe moved.
+    let [a, b] = range;
+    let at = at.clamp(a.min(b), a.max(b));
+    let span = [a.midpoint(at), b.midpoint(at)];
+    for (probe, [nearer, farther]) in probes {
+        let o = match sheet.offset(curve, span, step, probe, step * 1e-2) {
+            Ok(o) => o,
+            Err(_) if crate::blend::cancelled() => return Err(crate::watch::cancelled_error("offset curve")),
+            Err(_) => continue,
+        };
+        let Some(dir) = closest(&o.curve, span, at_foot).and_then(|(_, q)| (q - at_foot).normalized()) else { continue };
+        let across = (toward - at_foot).dot(dir);
+        if across.abs() <= on.max(step * 1e-3) {
+            break;
+        }
+        return Ok(if across > 0.0 { nearer } else { farther });
     }
     Err(on_curve())
 }

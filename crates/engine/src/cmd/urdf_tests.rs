@@ -815,8 +815,13 @@ fn a_chain_reached_from_its_b_side_keeps_each_values_dynamics() {
 #[test]
 fn hand_edited_dynamics_are_ignored_with_a_warning() {
     let mut s = hinge();
-    let bad =
-        solidcraft_doc::joints::JointDynamics { effort: Some(f64::NAN), velocity: Some(-1.0), damping: Some(f64::INFINITY), friction: Some(-2.0) };
+    let bad = solidcraft_doc::joints::JointDynamics {
+        effort: Some(f64::NAN),
+        velocity: Some(-1.0),
+        damping: Some(f64::INFINITY),
+        friction: Some(-2.0),
+        ..Default::default()
+    };
     if let Some(j) = s.doc_mut().assembly.joints.first_mut() {
         j.dynamics = vec![Some(bad); 5];
     }

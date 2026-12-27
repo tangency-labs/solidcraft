@@ -12,6 +12,7 @@
 
 use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
+use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_io::export_stamp::{ExportStamp, StampedKind};
@@ -85,8 +86,10 @@ pub(crate) fn sheet_revision(d: &Drawing, sheet: u64) -> Option<String> {
 }
 
 /// The stamp's line for one sheet, as a group to paint over the sheet and the fonts it uses: in the
-/// drawing border's bottom left corner, or above the title block where the line would run into it.
-pub(crate) fn sheet_line(d: &Drawing, sheet: u64, line: &str) -> std::result::Result<(Group, Vec<Font>), String> {
+/// drawing border's bottom left corner, or above what it would run into there: the title block, and
+/// `tables`, the boxes round the tables the sheet drew (#40404); in the corner still where no room is
+/// left above them inside the drawing space.
+pub(crate) fn sheet_line(d: &Drawing, sheet: u64, line: &str, tables: &[Aabb2]) -> std::result::Result<(Group, Vec<Font>), String> {
     let record = d.sheets.iter().find(|s| s.id == sheet).ok_or("the sheet is gone")?;
     let resolved = d.resolved_sheet(record).map_err(|e| e.to_string())?;
     let space = resolved.drawing_space().map_err(|e| e.to_string())?;
@@ -97,12 +100,20 @@ pub(crate) fn sheet_line(d: &Drawing, sheet: u64, line: &str) -> std::result::Re
     let set = |at: Vec2| fonts.text(line, at, LINE_HEIGHT_MM, 0.0, &style).map_err(|e| e.to_string());
     let (mut runs, mut used) = set(at)?.ok_or("the stamp sets no text")?;
     let reach = runs.iter().map(|run| run.reach()).fold(0.0_f64, f64::max);
-    if let Some(block) = resolved.title_block_outline().map_err(|e| e.to_string())?
-        && block.min.x < at.x + reach
-        && block.max.x > at.x
-        && block.min.y < at.y + LINE_HEIGHT_MM * 2.0
-    {
-        (runs, used) = set(Vec2::new(at.x, block.max.y + LINE_INSET_MM))?.ok_or("the stamp sets no text")?;
+    let block = resolved.title_block_outline().map_err(|e| e.to_string())?;
+    let clear: Vec<&Aabb2> = block.iter().chain(tables).collect();
+    // A line standing on `y` runs into a box it shares width with, from its baseline up.
+    let hits = |b: &Aabb2, y: f64| b.min.x < at.x + reach && b.max.x > at.x && b.min.y < y + LINE_HEIGHT_MM * 2.0 && b.max.y > y;
+    // Each move lifts the line above at least one box more, so one move per box settles it.
+    let (mut y, mut moved) = (at.y, false);
+    for _ in 0..clear.len() {
+        let Some(top) = clear.iter().filter(|b| hits(b, y)).map(|b| b.max.y).reduce(f64::max) else { break };
+        (y, moved) = (top + LINE_INSET_MM, true);
+    }
+    // A table up to the top of the drawing space leaves no room above: the line stays in its corner,
+    // over the table, rather than off the paper with the export calling the sheet stamped.
+    if moved && y + LINE_HEIGHT_MM * 2.0 <= space.max.y {
+        (runs, used) = set(Vec2::new(at.x, y))?.ok_or("the stamp sets no text")?;
     }
     Ok((Group { object: sheet, kind: ObjectKind::Provenance, items: runs.into_iter().map(Item::Text).collect() }, used))
 }

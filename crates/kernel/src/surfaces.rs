@@ -442,6 +442,56 @@ pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
     (near.distance.mm() <= body.size() * 0.05 + 1e-6).then(|| held.ids().edge_index(e)).flatten()
 }
 
+/// `e`, the edge of `body` picked by `p`, for a surface built on a rim (Ruled Surface, Surface
+/// Patch, Surface Extend): where `e` is the seam of a turned or an extruded face
+/// ([`runs_down_its_face`]) and another edge is as near, that edge. Where a cone's seam meets its
+/// rim, the point is the rim's (#41013). The seam of a coil or a bent pipe runs along it, as a path
+/// a user may pick, and stays.
+pub(crate) fn rim_for_seam(body: &Body, e: usize, p: Vec3) -> usize {
+    let Ok(held) = body.scx_held() else { return e };
+    let (brep, all) = (held.brep(), &held.ids().edges);
+    let seam = |id: EdgeId| runs_down_its_face(brep, id);
+    let Some(&picked) = all.get(e).filter(|id| seam(**id)) else { return e };
+    let mut budget = crate::scx::budget();
+    let stop = crate::scx::call_stop();
+    let mut nearest = |edges: &[EdgeId]| scx_bodyq::closest_to_point(brep, &[], edges, xp(p), &mut budget, &stop).ok().flatten();
+    let Some(here) = nearest(&[picked]) else { return e };
+    let others: Vec<EdgeId> = all.iter().copied().filter(|&id| !seam(id)).collect();
+    // As near: within a billionth of the body's size.
+    let on = body.size() * 1e-9 + 1e-9;
+    match nearest(&others) {
+        Some(rim) if rim.distance.mm() <= here.distance.mm() + on => {
+            let Entity::Edge(id) = rim.member else { return e };
+            held.ids().edge_index(id).unwrap_or(e)
+        }
+        _ => e,
+    }
+}
+
+/// Whether `edge` closes a turned or an extruded face onto itself, smoothly, and runs down it: the
+/// line that closes a cylinder's or a cone's side, a ball's meridian, the profile of a turned
+/// face. Where an extruded face meets itself at a corner the edge is a real one, not a seam.
+fn runs_down_its_face(brep: &scx_brep::Brep, id: EdgeId) -> bool {
+    use scx_curve::Curve;
+    use scx_surface::{Definition, Surface};
+    let Some(edge) = brep.edge(id) else { return false };
+    let uses: Vec<_> = edge.uses().collect();
+    let ([a, b], scx_brep::EdgeShape::Curve { curve, .. }) = (uses.as_slice(), edge.shape()) else { return false };
+    if a.face().id() != b.face().id() {
+        return false;
+    }
+    match a.face().surface() {
+        Surface::Cylinder(_) | Surface::Cone(_) => matches!(curve, Curve::Line(_)),
+        Surface::Sphere(_) => matches!(curve, Curve::Circle(_)),
+        Surface::Procedural(p) => match p.definition() {
+            Definition::Revolution(_) => edge.start().id() != edge.end().id(),
+            Definition::Extrusion(_) => matches!(curve, Curve::Line(_)) && crate::smooth_edges::tangent_join(brep, id),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// A chain of a body's edges: each edge (its index in the body's edge order) and whether the
 /// chain runs along it.
 pub(crate) type Chain = Vec<(usize, bool)>;
@@ -469,6 +519,19 @@ fn edge_ends(body: &Body, e: usize) -> Option<[scx_brep::VertexId; 2]> {
 /// chain, are refused.
 pub(crate) fn picked_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
     chained(body, picked_edges(body, at, false)?)
+}
+
+/// [`picked_chain`] of rims: a pick where a seam meets a rim is the rim's ([`rim_for_seam`]).
+pub(crate) fn picked_rim_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
+    let mut edges: Vec<usize> = Vec::new();
+    for p in at {
+        let e = edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))?;
+        let e = rim_for_seam(body, e, *p);
+        if !edges.contains(&e) {
+            edges.push(e);
+        }
+    }
+    chained(body, edges)
 }
 
 /// [`picked_chain`] where a pick takes the whole edge the user sees: every piece a seam of a
@@ -1826,7 +1889,7 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     let mut edges: Vec<EdgeId> = Vec::new();
     for p in at {
         let e = edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))?;
-        let id = body.edge_id(e)?;
+        let id = body.edge_id(rim_for_seam(body, e, *p))?;
         if !edges.contains(&id) {
             edges.push(id);
         }
@@ -2376,14 +2439,17 @@ pub fn loft_sheet_space_with_rails(sections: &[SpaceLoftSection], rails: &[Vec<V
 ///
 /// `homogeneous_spacing` asks for the sections' spacing of before #33625
 /// ([`crate::LoftShape::homogeneous_spacing`]); scx spaces them by points on them either way.
+///
+/// `steady` as [`crate::LoftShape::steady_halves`].
 pub fn loft_sheet_space_with_rails_joined(
     sections: &[SpaceLoftSection],
     joins: &[Vec<bool>],
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
-    let _ = homogeneous_spacing;
+    let _ = (homogeneous_spacing, steady);
     lofted_sheet_space(sections, Some(joins), rails, fit, true)
 }
 
@@ -2392,14 +2458,17 @@ pub fn loft_sheet_space_with_rails_joined(
 ///
 /// `homogeneous_spacing` asks for the sections' spacing of before #33625
 /// ([`crate::LoftShape::homogeneous_spacing`]); scx spaces them by points on them either way.
+///
+/// `steady` as [`crate::LoftShape::steady_halves`].
 pub fn loft_sheet_space_with_rails_legacy_sides(
     sections: &[SpaceLoftSection],
     joins: &[Vec<bool>],
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
-    let _ = homogeneous_spacing;
+    let _ = (homogeneous_spacing, steady);
     lofted_sheet_space(sections, Some(joins), rails, fit, false)
 }
 
@@ -2438,12 +2507,15 @@ fn check_space_connectors(sections: &[SpaceLoftSection], connectors: &[Vec<crate
 /// # Errors
 /// As [`loft_sheet_space_connected`] for sections and connectors it refuses. Unported: scx does
 /// not say how it pairs sections in space.
+///
+/// `steady` as [`crate::LoftShape::steady_halves`].
 pub fn loft_space_shown(
     sections: &[SpaceLoftSection],
     joins: &[Vec<bool>],
     connectors: &[Vec<crate::SpaceLoftPoint>],
+    steady: bool,
 ) -> Result<Vec<(Option<usize>, Vec<crate::SpaceLoftPoint>)>> {
-    let _ = joins;
+    let _ = (joins, steady);
     check_space_connectors(sections, connectors)?;
     Err(space_connectors_unported())
 }
@@ -2454,13 +2526,16 @@ pub fn loft_space_shown(
 ///
 /// # Errors
 /// As [`loft_space_shown`].
+///
+/// `steady` as [`crate::LoftShape::steady_halves`].
 pub fn loft_space_paired(
     sections: &[SpaceLoftSection],
     joins: &[Vec<bool>],
     connectors: &[Vec<crate::SpaceLoftPoint>],
     (section, _piece, _fraction): (usize, usize, f64),
+    steady: bool,
 ) -> Result<Option<Vec<crate::SpaceLoftPoint>>> {
-    let _ = joins;
+    let _ = (joins, steady);
     check_space_connectors(sections, connectors)?;
     if section >= sections.len() {
         return Ok(None);
@@ -2475,14 +2550,17 @@ pub fn loft_space_paired(
 /// # Errors
 /// As [`loft_sheet_space_with_rails_joined`]; invalid input for a connector with not one point a
 /// section; not supported yet for closed sections. Unported with any connector.
+///
+/// `steady` as [`crate::LoftShape::steady_halves`].
 pub fn loft_sheet_space_connected(
     sections: &[SpaceLoftSection],
     joins: &[Vec<bool>],
     connectors: &[Vec<crate::SpaceLoftPoint>],
     faced: bool,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
-    let _ = homogeneous_spacing;
+    let _ = (homogeneous_spacing, steady);
     if connectors.is_empty() {
         return lofted_sheet_space(sections, Some(joins), &[], crate::RailFit::default(), faced);
     }
@@ -2927,6 +3005,8 @@ pub fn loft_section_spans_plane(chain: &[Seg2]) -> bool {
 /// ([`crate::LoftShape::homogeneous_spacing`]); scx spaces them by points on them either way.
 /// `control_point_ends` as [`crate::LoftShape::control_point_ends`]: scx has one way for an end to
 /// leave either way.
+///
+/// `steady` as [`crate::LoftShape::steady_halves`].
 pub fn loft_sheet_square_ends(
     sections: &[(Plane, Vec<Seg2>)],
     joins: &[Vec<bool>],
@@ -2935,8 +3015,9 @@ pub fn loft_sheet_square_ends(
     crown: [f64; 2],
     homogeneous_spacing: bool,
     control_point_ends: bool,
+    steady: bool,
 ) -> Result<Body> {
-    let _ = (homogeneous_spacing, control_point_ends);
+    let _ = (homogeneous_spacing, control_point_ends, steady);
     use scx_make::loft::LoftEnd;
     if continuity == [crate::Continuity::G0; 2] {
         return Err(invalid("a surface loft with square ends needs an end above g0"));
@@ -3232,6 +3313,38 @@ mod tests {
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
+    }
+
+    /// Where a seam ends on a rim, both are at no distance: a surface built on a rim takes the rim
+    /// (#41013), whichever comes first in the body's edges. Off the rim along the seam, the seam is
+    /// nearer and is taken.
+    #[test]
+    fn a_pick_where_a_seam_meets_a_rim_takes_the_rim() {
+        let (o, z) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let turned = |pts: &[[f64; 2]]| crate::build::revolve_about_axis(o, Vec3::new(0.0, 0.0, -1.0), pts).pop().unwrap();
+        let cone = turned(&[[0.0, 0.0], [13.685, 0.0], [6.883555, 20.722], [0.0, 20.722]]);
+        let post = cylinder(o, z, 5.0, 10.0).unwrap();
+        let ball = crate::sphere(o, 10.0).unwrap();
+        let slab = cylinder(Vec3::new(0.0, 0.0, -6.0), z, 30.0, 14.0).unwrap();
+        let ball = crate::boolean(&ball, &slab, crate::BoolOp::Intersect).unwrap().unwrap();
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }];
+        let tube = extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        for (name, body) in [("cone", cone), ("cylinder", post), ("ball", ball), ("tube", tube)] {
+            let brep = body.scx().unwrap();
+            let seams: Vec<usize> = (0..body.edge_count()).filter(|&e| runs_down_its_face(brep, body.edge_id(e).unwrap())).collect();
+            let [seam] = seams[..] else { panic!("{name}: {seams:?}") };
+            let edge = brep.edge(body.edge_id(seam).unwrap()).unwrap();
+            for v in [edge.start(), edge.end()] {
+                let q = v.point();
+                let p = Vec3::new(q.x, q.y, q.z);
+                let rim = rim_for_seam(&body, seam, p);
+                assert_ne!(rim, seam, "{name} at {p:?}");
+                assert_eq!(rim_for_seam(&body, rim, p), rim, "{name} at {p:?}");
+                assert_eq!(picked_rim_chain(&body, &[p]).unwrap().0.len(), 1, "{name} at {p:?}");
+            }
+            let middle = crate::edge_middle(&body, seam).unwrap().unwrap();
+            assert_eq!(rim_for_seam(&body, seam, middle), seam, "{name}");
+        }
     }
 
     /// Walls swept from an open line, an open arc and a closed square: areas are length × height,

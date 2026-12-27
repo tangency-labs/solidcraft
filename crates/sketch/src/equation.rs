@@ -77,6 +77,11 @@ pub struct EquationCurve {
     /// Whether plain angles in the formulas use the old radians convention (#19630).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub radians_trig: bool,
+    /// The length unit the curve's plain numbers are in ("in", "mm"), when it is not the
+    /// design's: set on a curve brought from a design in another unit, so that it keeps its size.
+    /// `None`: the design's unit, whatever that is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
 }
 
 /// The sketch's saved list contains the original flat records for radians curves and tagged

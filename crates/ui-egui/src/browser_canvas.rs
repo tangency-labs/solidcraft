@@ -3237,7 +3237,7 @@ mod tests {
     #[test]
     fn openscad_navigation_still_drags_the_image() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.nav = crate::prefs::OPENSCAD_NAV.into();
+        h.app.preferences.navigation.nav = crate::prefs::OPENSCAD_NAV.into();
         let id = canvas(&mut h);
         let (proj, plane, a, b) = open_edit(&mut h, id);
         let before = center(&h, id);
@@ -3955,7 +3955,7 @@ mod tests {
     #[test]
     fn canvas_trace_alt_wheel_changes_tolerance_without_zooming() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.smooth_wheel_zoom = true;
+        h.app.preferences.navigation.smooth_wheel_zoom = true;
         h.app.home.open = false;
         h.app.preferences.language = "en".into();
         let id = canvas(&mut h);

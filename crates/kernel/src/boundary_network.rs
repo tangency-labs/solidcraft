@@ -213,6 +213,25 @@ fn near_its_lines(c: &BoundaryCurve, made: &Body, conditioned: bool) -> Result<(
     )))
 }
 
+/// What a caller may want to say about a boundary surface that built ([`boundary_surface_noted`]),
+/// of a curve with G1 or G2, by its label.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BoundaryNote {
+    /// At its full length the tangent across this curve turns the surface back over itself beside
+    /// it, so that Stitch would refuse it: the surface was built with this tangent strength there.
+    Eased { label: String, strength: f64 },
+    /// The surface turns back over itself beside this curve, and Stitch refuses it: no shorter
+    /// tangent tried cured it, or the tangent strength was the user's own.
+    TurnsBack { label: String },
+}
+
+/// [`boundary_surface`], with what a caller may want to say of the surface. scx does not tell yet
+/// where a boundary surface turns back over itself, nor ease a tangent to cure it (PF9964), so there
+/// are no notes.
+pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<BoundaryNote>)> {
+    Ok((boundary_surface(u, v)?, Vec::new()))
+}
+
 /// One B-spline face through curves `u` (two or more; or one with a continuity condition, crossed
 /// by `v`) and `v` (none: a loft through `u`; two each way: a Coons patch; more: a Gordon surface
 /// through the network). A surface body; its history has no operands (the face and its edges are

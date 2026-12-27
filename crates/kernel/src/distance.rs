@@ -22,7 +22,7 @@ use solidcraft_values::Vec3;
 
 use crate::body::{Body, PointClass};
 use crate::{KernelError, Result, guard};
-pub use solidcraft_kernel_api::Penetration;
+pub use solidcraft_kernel_api::{BodyGap, Penetration};
 
 /// Work for one scx query.
 const WORK: u64 = 1 << 28;
@@ -883,6 +883,94 @@ pub fn overlap_too_thin_to_tell(a: &Body, b: &Body) -> bool {
     let (Ok(Some(ra)), Ok(Some(rb))) = (exact_body(a), exact_body(b)) else { return false };
     let told = crate::scx::with_cx(|cx| scx_boolean::interference(ra, rb, cx));
     matches!(told, Err(scx_boolean::BooleanError::Refused(scx_boolean::BooleanRefusal::ThinnerThanResolution { .. })))
+}
+
+/// Work units of one scx query that one of [`solid_gap_at`]'s polls stands for: main's allowance of
+/// 1536 polls a pair is then a search of a few hundredths of a second, half a second at most.
+const GAP_POLL: u64 = 16;
+
+/// The gap between two placed solids (main's `solid_gap_at`, #36159), by scx's certified contact
+/// search: its distance to within `precision` (mm), with the error the search proves and a point
+/// of each solid, in world coordinates, that far apart. Solids that overlap have a gap of 0.
+/// [`BodyGap::Apart`] where the gap is proved above `cutoff` (which may be infinite), and
+/// [`BodyGap::WorkLimit`] where it is not decided: `remaining` polls ran out (each stands for
+/// [`GAP_POLL`] of scx's work units), whether the solids overlap is not proved, or the
+/// coordinates are too coarse for `precision`.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a mesh body, a placement that is not a finite affine matrix, a
+/// `precision` that is not finite and positive or a `cutoff` that is negative or not a number;
+/// [`KernelError::Stopped`] when the work is stopped; [`KernelError::Failed`] for a body or a query
+/// scx refuses.
+pub fn solid_gap_at(
+    (a, a_frame): (&Body, &[[f64; 4]; 4]),
+    (b, b_frame): (&Body, &[[f64; 4]; 4]),
+    precision: f64,
+    cutoff: f64,
+    remaining: &mut usize,
+) -> Result<BodyGap> {
+    const WHAT: &str = "gap measurement";
+    if a.is_mesh() || b.is_mesh() {
+        return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
+    }
+    let invalid = || KernelError::Invalid("a gap needs valid placements, positive precision and a non-negative cutoff".into());
+    if !(precision.is_finite() && precision > 0.0) || cutoff.is_nan() || cutoff < 0.0 {
+        return Err(invalid());
+    }
+    // Their common translation is cancelled before the solids are moved: at a distant placement
+    // the rounded world coordinates lose a small clearance.
+    let ([near_a, near_b], rounding) = recentred_pair(a_frame, b_frame).map_err(|_| invalid())?;
+    let (pa, pb) = (crate::transform_matrix(a, near_a)?, crate::transform_matrix(b, near_b)?);
+    let grown = |x: &Body| x.exact_bounds().map(|bounds| bounds.inflated(x.tolerance() + rounding));
+    if cutoff.is_finite() && grown(&pa)?.distance_to_box(&grown(&pb)?) > cutoff {
+        return Ok(BodyGap::Apart);
+    }
+    if *remaining == 0 {
+        return Ok(BodyGap::WorkLimit);
+    }
+    let (ra, rb) = (pa.scx()?, pb.scx()?);
+    let stop = crate::scx::call_stop();
+    let mut budget = Budget::new(WORK.min(GAP_POLL.saturating_mul(*remaining as u64)));
+    let aim = if cutoff.is_finite() { scx_surface::Aim::Bound { allowance: cutoff, width: precision } } else { scx_surface::Aim::Width(precision) };
+    let found = guard(WHAT, || Ok(scx_bodyq::contact(ra, rb, aim, &mut budget, &stop)))?;
+    // At least one poll: a search that spends none still set the pair up.
+    let polls = usize::try_from(budget.used().div_ceil(GAP_POLL)).unwrap_or(usize::MAX);
+    *remaining = remaining.saturating_sub(polls.max(1));
+    let contact = match found {
+        Ok(contact) => contact,
+        Err(scx_bodyq::ContactError::Short { why: scx_surface::Short::Stopped, .. }) => {
+            return Err(KernelError::Stopped(format!("{WHAT} cancelled")));
+        }
+        Err(scx_bodyq::ContactError::Short { .. }) => return Ok(BodyGap::WorkLimit),
+        Err(scx_bodyq::ContactError::Query(e)) => return Err(failed(&e)),
+    };
+    let gap = contact.closest.gap;
+    let world = |p: Point3| {
+        let [x, y, z, _] = a_frame[3];
+        v3(p) + Vec3::new(x, y, z)
+    };
+    match contact.interiors {
+        scx_bodyq::Interiors::Undecided => Ok(BodyGap::WorkLimit),
+        scx_bodyq::Interiors::Disjoint if gap.lower() > cutoff + rounding => Ok(BodyGap::Apart),
+        scx_bodyq::Interiors::Disjoint => {
+            let Some(w) = contact.closest.witness else { return Ok(BodyGap::WorkLimit) };
+            let distance = v3(w.a.point).dist(v3(w.b.point));
+            Ok(BodyGap::Within { distance, error: (distance - gap.lower()).max(0.0) + rounding, at: [world(w.a.point), world(w.b.point)] })
+        }
+        scx_bodyq::Interiors::Overlap => {
+            // A point of one's boundary that is in the other, for both: where the boundaries cross
+            // the witness itself, else the one inside the other.
+            let Some(w) = contact.closest.witness else { return Ok(BodyGap::WorkLimit) };
+            let at = if pb.contains(v3(w.a.point)) {
+                w.a.point
+            } else if pa.contains(v3(w.b.point)) {
+                w.b.point
+            } else {
+                return Ok(BodyGap::WorkLimit);
+            };
+            Ok(BodyGap::Within { distance: 0.0, error: 0.0, at: [world(at), world(at)] })
+        }
+    }
 }
 
 /// How deep two placed solids pass into each other (main's `penetration_at`, retest batch #4740: the

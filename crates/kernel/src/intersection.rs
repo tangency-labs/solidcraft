@@ -1,7 +1,7 @@
 //! Where two bodies meet, each whole or some faces of it: the edges of scx's intersection of the
-//! two (`scx_boolean::intersect`, a wire body of the sections where their faces cross). An edge
-//! that lies on an operand's edge is not new and is left out; with faces given, only the edges
-//! that lie on those faces are kept.
+//! two (`scx_boolean::intersect`, a wire body of the sections where their faces cross and of the
+//! edges of each that lie on a face of the other). An edge that lies on an edge of both is new to
+//! neither and is left out; with faces given, only the edges that lie on those faces are kept.
 
 use std::collections::BTreeSet;
 
@@ -21,6 +21,9 @@ pub struct MeetingEdge {
     pub interval: [f64; 2],
     /// Its points at the chord tolerance asked for, from its start to its end.
     pub points: Vec<Vec3>,
+    /// It lies on one of the first body's own edges, so it is new to the second body alone: a web
+    /// that ends on a base sheet meets it along the web's foot (#37151).
+    pub on_own_edge: bool,
 }
 
 /// Most points one edge is sampled into.
@@ -66,7 +69,12 @@ fn sampled(curve: &scx_curve::Curve, [t0, t1]: [f64; 2], chord: f64) -> Vec<Vec3
 }
 
 /// Where `a` (or its faces `a_face`) meets `b` (or its faces `b_face`): every edge scx's
-/// intersection of the two makes, its points at `chord` mm. Empty where they do not meet.
+/// intersection of the two makes that is new to one of them, its points at `chord` mm. Empty where
+/// they do not meet, or only along edges both already have.
+///
+/// The edges new to `a` come first, then those along `a`'s own edges
+/// ([`MeetingEdge::on_own_edge`]): either order of the two bodies gives every edge that is new to
+/// one of them (#37151).
 pub fn meeting_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>, chord: f64) -> Result<Vec<MeetingEdge>> {
     a.require_brep("an intersection curve")?;
     b.require_brep("an intersection curve")?;
@@ -80,19 +88,34 @@ pub fn meeting_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Optio
             crate::scx::squeezed_operands(sa, sb, cx).map_err(|e| KernelError::Failed(format!("intersection: squeezing the operands: {e}")))?;
         scx_boolean::intersect(&sa, &sb, cx).map_err(|e| crate::scx::ops::boolean::boolean_error("intersection", &e))
     })?;
+    // A piece on an operand's own edge names that edge, not the faces beside it.
+    let beside = |body: &scx_brep::Brep, edge: scx_brep::EdgeId, set: &BTreeSet<FaceId>| {
+        body.edge(edge).is_some_and(|e| e.fins().any(|f| set.contains(&f.face)))
+    };
     let on = |set: &Option<BTreeSet<FaceId>>, operand: usize, origins: &[Origin]| -> bool {
         let Some(set) = set else { return true };
+        let body = if operand == 0 { sa } else { sb };
         origins.iter().any(|o| match *o {
             Origin::Operand(op, Entity::Face(f)) => op.index() == operand && set.contains(&f),
+            Origin::Operand(op, Entity::Edge(e)) => op.index() == operand && beside(body, e, set),
             Origin::Face(f) => operand == 0 && set.contains(&f),
+            Origin::Edge(e) => operand == 0 && beside(body, e, set),
             _ => false,
         })
     };
-    let mut out = Vec::new();
+    let (mut out, mut along_own) = (Vec::new(), Vec::new());
     for e in done.body.edges() {
         let origins: Vec<Origin> = done.changes.edges.origins(e.id()).map(|o| o.iter().copied().collect()).unwrap_or_default();
-        // An operand's own edge lying on the other body is not where they meet anew.
-        if origins.iter().any(|o| matches!(o, Origin::Edge(_) | Origin::Operand(_, Entity::Edge(_)))) {
+        let on_edge_of = |operand: usize| {
+            origins.iter().any(|o| match *o {
+                Origin::Edge(_) => operand == 0,
+                Origin::Operand(op, Entity::Edge(_)) => op.index() == operand,
+                _ => false,
+            })
+        };
+        let on_own_edge = on_edge_of(0);
+        // A line both have an edge on is not where they meet anew.
+        if on_own_edge && on_edge_of(1) {
             continue;
         }
         if !on(&fa, 0, &origins) || !on(&fb, 1, &origins) {
@@ -101,7 +124,9 @@ pub fn meeting_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Optio
         let scx_brep::EdgeShape::Curve { curve, interval } = e.shape() else { continue };
         let iv = [interval.min(), interval.max()];
         let points = sampled(curve, iv, chord);
-        out.push(MeetingEdge { curve: curve.clone(), interval: iv, points });
+        let into = if on_own_edge { &mut along_own } else { &mut out };
+        into.push(MeetingEdge { curve: curve.clone(), interval: iv, points, on_own_edge });
     }
+    out.append(&mut along_own);
     Ok(out)
 }
