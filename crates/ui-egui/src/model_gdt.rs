@@ -23,6 +23,8 @@
 //!   text, OK: `sketch.dimension` with the plane as the sketch, as a sketch dimension is made. Its
 //!   value is then edited, dragged and toleranced as any shown sketch dimension is.
 
+mod zone;
+
 use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Value, json};
@@ -103,11 +105,22 @@ pub struct Tool {
     /// The component its fields were last set for ([`component`]): a new pick on another
     /// component's face gives a new datum that component's next free letter.
     pub(crate) component: u64,
+    zone: zone::Preview,
 }
 
 impl Tool {
     fn new(kind: Kind) -> Tool {
-        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, on: None, at: None, moving: false, clicked: None, component: 0 }
+        Tool {
+            what: What::Gdt,
+            fields: Draft::new(kind),
+            editing: None,
+            on: None,
+            at: None,
+            moving: false,
+            clicked: None,
+            component: 0,
+            zone: Default::default(),
+        }
     }
 
     /// The command a new one runs, and the ribbon button that starts the tool.
@@ -571,6 +584,14 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     {
         app.set_status(error, true);
     }
+    if let Some(frame) = k.editing
+        && k.fields.kind == Kind::Frame
+        && selection::items(inputs, 0).is_empty()
+    {
+        k.zone.rows(app, host, frame);
+    } else {
+        k.zone = Default::default();
+    }
     false
 }
 
@@ -795,6 +816,9 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
             paint_plane(painter, proj, &plane);
         }
         return;
+    }
+    if selection::items(&d.inputs, 0).is_empty() {
+        k.zone.paint(app, painter, proj, k.editing);
     }
     let Some((_, plane)) = on(app, k, &d.inputs) else { return };
     let local = match (k.placing(&d.inputs), pointer, k.at) {
@@ -1077,6 +1101,110 @@ mod tests {
         assert!(run(&mut h.app, &k, &inputs).is_err(), "no face there");
         assert!(h.app.session.doc.annotations.planes.is_empty());
         assert_eq!(h.app.session.undo.len(), steps);
+    }
+
+    #[test]
+    fn the_saved_zone_only_widens_in_the_view() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on":{"view":"front"}})).unwrap()["plane"].as_u64().unwrap();
+        let datum =
+            h.app.run("annotation.datum.add", json!({"plane":plane,"controls":{"face":[20,10,0]},"at":[0,-10]})).unwrap()["id"].as_u64().unwrap();
+        let id = h
+            .app
+            .run(
+                "annotation.frame.add",
+                json!({"plane":plane,"controls":{"face":[40,10,5]},"at":[42,15],
+            "characteristic":"perpendicularity","tolerance_mm":0.1,"datums":[{"letters":"A"}]}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let command = |h: &mut Harness| h.app.run("annotation.zone", json!({"frame":id})).unwrap();
+        let before = command(&mut h);
+        let saved = |h: &Harness| (serde_json::to_vec(&*h.app.session.doc).unwrap(), h.app.session.undo.len());
+        let original = saved(&h);
+        let picture = zone::Picture::read(&h.app, id).unwrap();
+        assert_eq!(picture.zone.width_mm, 0.1);
+        assert_eq!(picture.offsets(1.0), [Vec3::new(-0.05, 0., 0.), Vec3::new(0.05, 0., 0.)]);
+        assert_eq!(picture.offsets(50.0), [Vec3::new(-2.5, 0., 0.), Vec3::new(2.5, 0., 0.)]);
+        assert!(picture.rims.iter().flatten().all(|p| (p.x - 40.).abs() < 1e-8));
+        h.app.fit_view();
+        h.frames(3);
+        edit(&mut h.app, id);
+        h.frames(4);
+        let bounds = || crate::scenario::rect_of("viewport:model_zone");
+        assert!(bounds().is_none());
+        h.step(&json!({"widget":"Show saved zone"})).unwrap();
+        h.frames(4);
+        let wide = bounds().expect("two boundaries in the view");
+        let enlarged = |h: &Harness| {
+            let mut found = false;
+            for clipped in &h.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    found |= matches!(shape, egui::Shape::Text(t) if t.galley.text() == "Zone shown 50× wider");
+                });
+            }
+            found
+        };
+        assert!(enlarged(&h));
+        if let Some(dir) = std::env::var_os("SOLIDCRAFT_ZONE_EVIDENCE") {
+            h.picture().save(std::path::Path::new(&dir).join("zone-50x.png")).unwrap();
+        }
+        let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("editor closed") };
+        k.zone.scale = 0;
+        h.frames(3);
+        let real = bounds().unwrap();
+        assert!(wide.width() > real.width() || wide.height() > real.height());
+        assert!(!enlarged(&h));
+        if let Some(dir) = std::env::var_os("SOLIDCRAFT_ZONE_EVIDENCE") {
+            h.picture().save(std::path::Path::new(&dir).join("zone-1x.png")).unwrap();
+        }
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(3);
+        assert!(bounds().is_none());
+        assert_eq!(command(&mut h), before);
+        assert_eq!(saved(&h), original);
+        h.app.run("annotation.datum.delete", json!({"datum":datum})).unwrap();
+        let lost = command(&mut h);
+        assert_eq!(lost["status"], "lost");
+        assert_eq!(zone::Picture::read(&h.app, id).unwrap_err(), lost["why"].as_str().unwrap());
+    }
+
+    #[test]
+    fn the_zone_outline_and_normal_follow_the_picked_occurrence() {
+        let mut h = Harness::new();
+        let part = h.app.run("component.create", json!({"name":"Plate"})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"component":part,"on":{"view":"front"}})).unwrap()["plane"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let copy = h.app.run("occurrence.copy", json!({"component":part})).unwrap()["occurrence"].as_u64().unwrap();
+        let to = json!({"position":[100,200,30],"axis":[1,1,1],"angle":"120 deg"});
+        h.app.run("occurrence.move", json!({"occurrence":copy,"to":to,"capture":true})).unwrap();
+        // (x,y,z) becomes (100+z,200+x,30+y). The right face is now at y=240.
+        let id = h
+            .app
+            .run(
+                "annotation.frame.add",
+                json!({"plane":plane,"at":[42,15],"characteristic":"flatness","tolerance_mm":0.1,
+            "controls":{"face":{"point":[105,240,40],"path":[copy]}}}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let picture = zone::Picture::read(&h.app, id).unwrap();
+        assert_eq!(picture.zone.covers.path, vec![copy]);
+        let middle = Vec3::from(picture.zone.middle.point);
+        assert!(middle.dist(Vec3::new(105., 240., 40.)) < 1e-8);
+        for (shift, y) in picture.offsets(1.).into_iter().zip([239.95, 240.05]) {
+            assert!((middle + shift).dist(Vec3::new(105., y, 40.)) < 1e-8);
+            for p in picture.rims.iter().flatten() {
+                assert!(((p.y + shift.y) - y).abs() < 1e-8);
+                assert!((p.x - 100.).abs() < 1e-8 || (p.x - 110.).abs() < 1e-8 || (p.z - 30.).abs() < 1e-8 || (p.z - 50.).abs() < 1e-8);
+            }
+        }
     }
 
     /// A frame on a plane the design has, then edited: OK edits it in place.
