@@ -4407,10 +4407,10 @@ fn a_fillet_over_two_blocks_that_0_73_0_kept_on_one_is_said_and_kept_on_both_whe
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-3), "{got:?} vs {want:?}");
     };
-    near(&volumes(&mut s), [kept, 10_125.1038]);
+    near(&volumes(&mut s), [kept, 10_125.103_8]);
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("B came out differently") && !said.contains("A came out differently"), "{said}");
-    near(&volumes(&mut s), [kept, 10_125.1038]);
+    near(&volumes(&mut s), [kept, 10_125.103_8]);
     run(&mut s, "edit.undo", json!({}));
     near(&volumes(&mut s), [kept; 2]);
 }
