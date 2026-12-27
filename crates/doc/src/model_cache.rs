@@ -1627,6 +1627,7 @@ impl SavedModel {
                     None => BTreeMap::new(),
                 },
                 first_box_pick: false,
+                exact_box_pick: false,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
