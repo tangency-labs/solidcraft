@@ -27,9 +27,9 @@ impl Sketch {
         self.links.iter().flat_map(|l| l.earlier_curves.values()).flatten().any(|earlier| earlier == id) && self.curve_index(id).is_none()
     }
 
-    /// The curves of link `id`, and the earlier ones they took the place of, each with the name of the
-    /// model edge it was projected from, where the link knows them. None for a section: its names are those of faces, and two curves with
-    /// one name are not pieces of one curve there.
+    /// The curves of link `id`, and the earlier ones they took the place of, each with the name of
+    /// the model edge it was projected from, where the link knows them. None for a section: its names
+    /// are those of faces, and two curves with one name are not pieces of one curve there.
     pub fn curves_by_edge(&self, id: &str) -> Vec<(String, String)> {
         let Some(link) = self.link(id).filter(|l| l.kind == LinkKind::Project) else { return Vec::new() };
         let curves = self.link_curves(id);
