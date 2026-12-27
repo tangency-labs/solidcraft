@@ -11,9 +11,9 @@
 //! ruling there ([`ExactSurface::leaving_direction`]).
 //!
 //! On a flat extension the new edge passes through the point, or its foot where it lies off the
-//! extension (the plane holds the edge's direction and the normal). A curved one stops where it
-//! first meets the plane: through a point on it that it reaches before turning back on itself.
-//! Past that (a point more than a quarter turn round a cylinder from the edge) it would stop short,
+//! extension (the plane holds the edge's direction and the normal). A curved one (an
+//! Angle strip off a flat face's arc is one too) stops where it first meets the plane: through a
+//! point on it that it reaches before turning back on itself. Past that (a point more than a quarter turn round a cylinder from the edge) it would stop short,
 //! and is refused; a point off a curved extension is said ([`ExtendNote::PassesPointBy`]). Both
 //! are read on the faces the extension grew or added, not on the rest of the body.
 
@@ -35,7 +35,9 @@ use crate::{KernelError, Result, SplitTool};
 
 /// How the extension leaves the picked edge nearest the point.
 struct Leaving {
-    /// The edge's point nearest the target.
+    /// The edge, of the body.
+    edge: usize,
+    /// Its point nearest the target.
     at: Vec3,
     /// The unit direction the extension leaves the edge in there.
     direction: Vec3,
@@ -72,7 +74,7 @@ pub fn extend_up_to_point(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMod
     let tool = SplitTool::Plane(plane);
     let mut notes = Vec::new();
     let (out, _) = extend_meeting(body, at, &ExtendOptions { mode, limit: ExtendLimit::UpTo(&tool), neighbours, angle }, Crossed::Kept, &mut notes)?;
-    if !matches!(nearest.leaving.surface.form(), Form::Plane { .. }) {
+    if !matches!(nearest.leaving.surface.form(), Form::Plane { .. }) || (mode == ExtendMode::Law && !flat_strip(&out, nearest.leaving.edge)) {
         // A tangent extension runs off flat and an Angle strip along its rulings, but for a
         // tangent one that had to grow along the surface.
         let follows = matches!(mode, ExtendMode::Natural | ExtendMode::Curvature) || notes.contains(&ExtendNote::TangentFollowsSurface);
@@ -81,10 +83,20 @@ pub fn extend_up_to_point(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMod
     Ok((out, notes))
 }
 
-/// What is to be said of `out`, `body` extended off a curved face from the edge `nearest`, where
-/// the extension passes `point` by more than the bodies' tolerance; `None` where it reaches it.
-/// Only one that `follows` the surface can turn back with it before the point: a straight one can
-/// lie within the tolerance of where the surface would (just past the edge) and still go on.
+/// Whether the Angle strip of `out` built off the body's edge `edge` is flat: a flat face's strip is
+/// off a straight edge, or in the face's own plane. Off an arc at any other angle it is a cone.
+fn flat_strip(out: &Body, edge: usize) -> bool {
+    let Some(h) = out.history() else { return true };
+    let off = |o: &FaceOrigin| matches!(o, FaceOrigin::Edge { edge: e, .. } if *e == edge);
+    let mut strips = h.faces.iter().enumerate().filter(|(_, f)| f.origins.iter().any(off)).map(|(i, _)| i).peekable();
+    strips.peek().is_some() && strips.all(|i| out.planar_face(i).is_some())
+}
+
+/// What is to be said of `out`, `body` extended off a curved face, or by a curved strip, from the
+/// edge `nearest`, where the extension passes `point` by more than the bodies' tolerance; `None`
+/// where it reaches it. Only one that `follows` the surface can turn back with it before the point:
+/// a straight one can lie within the tolerance of where the surface would (just past the edge) and
+/// still go on.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] where it stops short of a point on its surface, and
@@ -252,7 +264,7 @@ fn leaving(r: &brep::Brep, body: &Body, (e, f): (usize, usize), t: f64, mode: Ex
     let direction = surface.leaving_direction(at, tangent, ruling).ok_or_else(|| {
         KernelError::Invalid("the face has no normal, or the picked edge no direction, where the edge is nearest the point: not supported yet".into())
     })?;
-    Ok(Leaving { at, direction, surface: ExactSurface::new(&face.surface).unwrap_or(surface) })
+    Ok(Leaving { edge: e, at, direction, surface: ExactSurface::new(&face.surface).unwrap_or(surface) })
 }
 
 #[cfg(test)]
@@ -321,6 +333,31 @@ mod tests {
         let reach = 7.0 * FRAC_PI_6.det_cos();
         assert!(rel(area(&tilted), 400.0 + 20.0 * reach) < 1e-9, "{}", area(&tilted));
         assert!((measure(&tilted).unwrap().bbox.max.z - reach * FRAC_PI_6.det_sin()).abs() < 1e-9);
+    }
+
+    /// Off a flat face's arc an Angle strip is a cone, and a point it passes by is said. The quarter
+    /// disc of radius 8 up to the point 10 from its centre at 45°, at 30°: the ruling there reaches
+    /// the plane 2 cos 30° up it, at radius 8 + 2 cos² 30° = 9.5 and height 2 cos 30° sin 30° = √3/2,
+    /// the foot of the point, √(0.5² + 3/4) = 1 from it. At 0° the strip is flat, and passes through it.
+    #[test]
+    fn a_cone_off_a_flat_faces_arc_says_how_far_it_passes_the_point_by() {
+        let r8 = |deg: f64| Vec2::new(8.0 * deg.to_radians().det_cos(), 8.0 * deg.to_radians().det_sin());
+        let segs = vec![
+            Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(8.0, 0.0) },
+            Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 8.0, start: 0.0, sweep: FRAC_PI_2 },
+            Seg2::Line { a: r8(90.0), b: Vec2::new(0.0, 0.0) },
+        ];
+        let disc = patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes: vec![] }).unwrap();
+        let rim = [Vec3::new(r8(45.0).x, r8(45.0).y, 0.0)];
+        let p = Vec3::new(1.25 * rim[0].x, 1.25 * rim[0].y, 0.0);
+        let (_, notes) = extend_up_to_point(&disc, &rim, p, ExtendMode::Law, true, FRAC_PI_6).unwrap();
+        assert!(matches!(notes.as_slice(), [ExtendNote::PassesPointBy { distance }] if (distance - 1.0).abs() < 1e-6), "{notes:?}");
+        let (_, notes) = extend_up_to_point(&disc, &rim, p, ExtendMode::Law, true, 0.0).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        // Off a straight edge the strip is flat too, and ends at the point's foot: nothing to say.
+        let (_, notes) =
+            extend_up_to_point(&sheet(), &[Vec3::new(20.0, 10.0, 0.0)], Vec3::new(27.0, 5.0, 0.0), ExtendMode::Law, true, FRAC_PI_6).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     /// A point behind the edge (x = 15) or on its line (x = 20) is refused: a plane there would

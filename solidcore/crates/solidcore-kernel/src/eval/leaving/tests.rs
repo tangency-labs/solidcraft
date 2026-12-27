@@ -94,3 +94,89 @@ fn a_cylinder_turns_back_through_the_plane_past_a_quarter_turn() {
         None
     );
 }
+
+/// The XY plane with axes 2e-6 long, whose cross product is 4e-12 long, is the plane: the edge
+/// x = 20 run up is left along +x, as with unit axes. An edge's tangent 1e-12 long is one too. Two
+/// axes one way (1e-10 off) span no plane, however long they are, and a sphere has no normal of
+/// its own at its pole, where the derivative round the axis is 6e-17 of its radius.
+#[test]
+fn a_faces_way_out_does_not_depend_on_the_scale_of_its_parameters() {
+    let plane = |u_axis: [f64; 3], v_axis: [f64; 3]| {
+        SurfaceEval::new(&Surface::Plane {
+            origin: [0.0; 3],
+            u_axis,
+            v_axis,
+        })
+        .unwrap()
+    };
+    let (p, up) = (Vec3::new(20.0, 5.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+    for scale in [1.0, 2e-6, 1e-12, 1e6] {
+        let flat = plane([scale, 0.0, 0.0], [0.0, scale, 0.0]);
+        for along in [up, up * 1e-12] {
+            let out = flat.leaving_direction(p, along, None).unwrap();
+            assert!(
+                out.dist(Vec3::new(1.0, 0.0, 0.0)) < 1e-12,
+                "{scale}: {out:?}"
+            );
+        }
+    }
+    let one_way = plane([1e6, 0.0, 0.0], [1e6, 1e-4, 0.0]);
+    assert_eq!(one_way.leaving_direction(Vec3::ZERO, up, None), None);
+    let ball = SurfaceEval::new(&Surface::Sphere {
+        frame: world(),
+        radius: 10.0,
+    })
+    .unwrap();
+    assert_eq!(
+        ball.leaving_direction(Vec3::new(0.0, 0.0, 10.0), up, None),
+        None
+    );
+}
+
+/// A way round the cylinder that climbs as it turns, z = 6u, seen along the normal (0, −0.6, 0.8):
+/// 6 (−sin u + 0.8 u) high, whose slope is none where cos u = 0.8. So from −110° toward 60° it rises to
+/// 6 (0.6 − 0.8 asin 0.6) at −36.87°, sinks as far past 0, and comes up to 6 (−√3/2 + 0.8 π/3) at 60°,
+/// 0.68 lower than the first top. It is met where the plane is passed by a hair less than that
+/// and not where by a hair more, and the meeting is on the plane, short of the top.
+#[test]
+fn a_way_that_only_just_passes_the_plane_between_is_met() {
+    let c = cylinder();
+    let normal = Vec3::new(0.0, -0.6, 0.8);
+    let high = |u: f64| 6.0 * (0.8 * u - det::sin(u));
+    let (from, end) = (-110.0 * PI / 180.0, FRAC_PI_3);
+    let to = on(end, 6.0 * end);
+    let top = -det::asin(0.6);
+    let over = high(top) - high(end);
+    assert!((over - 0.6808).abs() < 1e-4, "{over}");
+    let met = |within: f64| c.meets_plane_before(on(from, 6.0 * from), to, normal, within);
+    let before = met(over - 1e-7).unwrap();
+    assert!((before - to).dot(normal).abs() < 1e-9, "{before:?}");
+    assert!(before.z < 6.0 * top, "{before:?}");
+    assert_eq!(met(over + 1e-7), None);
+}
+
+/// A way on a torus that passes the plane by 1.21e-5 at the most, over a hundredth of its length
+/// (from 0.4688 to 0.4792 of it), and goes back before it comes to `to` from behind: met, on the
+/// plane, but not where 1.3e-5 is near enough.
+#[test]
+fn a_torus_that_passes_the_plane_for_a_moment_is_met() {
+    let torus = SurfaceEval::new(&Surface::Torus {
+        frame: world(),
+        major_radius: 2.0,
+        minor_radius: 1.0,
+        tube_start: 0.0,
+    })
+    .unwrap();
+    let from = torus.point([0.0, 1.129_964_545_123_778_3]).unwrap();
+    let to = torus
+        .point([0.593_588_871_247_742_4, 2.852_814_221_575_758])
+        .unwrap();
+    let normal = Vec3::new(
+        0.303_289_350_090_417_9,
+        0.942_093_694_480_300_3,
+        -0.143_091_023_276_062_52,
+    );
+    let before = torus.meets_plane_before(from, to, normal, 1e-6).unwrap();
+    assert!((before - to).dot(normal).abs() < 1e-9, "{before:?}");
+    assert_eq!(torus.meets_plane_before(from, to, normal, 1.3e-5), None);
+}

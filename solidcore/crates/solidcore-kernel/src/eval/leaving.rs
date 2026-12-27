@@ -1,17 +1,23 @@
 //! How a surface runs on past an edge of a face on it: the direction it leaves the edge in, and
 //! whether, followed on in itself, it meets a plane before it reaches a point on the plane.
 
+use super::surface::Axes;
 use super::vec::VecExt;
 use super::SurfaceEval;
 use crate::math::det;
 use crate::math::Vec3;
 use std::f64::consts::TAU;
 
-/// The places read on the way from the edge to the point.
-const PATH_SAMPLES: u32 = 64;
+/// The narrowest stretch of the way from the edge to the point, 1 long, that is parted further to
+/// tell whether it meets the plane: 2⁻²⁴, over which the way bends by no more than its rounding.
+const NARROWEST: f64 = 1.0 / 16_777_216.0;
 
-/// Halvings of one step of that way to the place where it meets the plane.
+/// Halvings of a stretch of that way to the place where it meets the plane.
 const HALVINGS: u32 = 48;
+
+/// How little the surface must move, in mm, at the speed of a derivative kept up over the whole
+/// range of its parameter, for that derivative to have no direction (a pole's).
+const STILL: f64 = 1e-9;
 
 /// A ruled strip's ruling off an edge ([`SurfaceEval::leaving_direction`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,6 +26,11 @@ pub struct Ruling {
     pub from_normal: f64,
     /// Whether the face's normal is the surface's own, `S_u × S_v`, or against it.
     pub forward: bool,
+}
+
+/// The unit vector along `d` however short `d` is; `None` where it has no direction.
+fn unit(d: Vec3) -> Option<Vec3> {
+    (d * (1.0 / d.len())).normalized()
 }
 
 /// The shorter way round to an angle `d` ahead.
@@ -37,8 +48,18 @@ impl SurfaceEval {
     pub fn leaving_direction(&self, p: Vec3, along: Vec3, ruling: Option<Ruling>) -> Option<Vec3> {
         let [u, v] = self.project(p, None, f64::INFINITY)?;
         let (_, su, sv) = self.derivs(u, v)?;
-        let normal = su.cross(sv).normalized()?;
-        let out = along.normalized()?.cross(normal).normalized()?;
+        // A derivative's length is the scale of its parameter, so it is measured over that
+        // parameter's range (any length will do where the parameter has none, as a plane's), and
+        // the two, made unit, by the angle between them.
+        let range = self.domain().range;
+        let runs = |d: Vec3, range: Option<(f64, f64)>| {
+            let range = range.map_or(f64::INFINITY, |(a, b)| b - a);
+            (d.len() * range > STILL).then(|| unit(d)).flatten()
+        };
+        let normal = runs(su, range[0])?
+            .cross(runs(sv, range[1])?)
+            .normalized()?;
+        let out = unit(along)?.cross(normal).normalized()?;
         let Some(ruling) = ruling else {
             return Some(out);
         };
@@ -58,9 +79,12 @@ impl SurfaceEval {
     /// Only a surface round an axis (a cylinder, a cone, a sphere, a torus) turns back so by its
     /// form; `None` for any other, for a `to` off the surface by more than `within`, and where a
     /// point cannot be evaluated. The way is straight in the surface's parameters, the shorter
-    /// way round. It has met the plane before `to` where it comes to `to` from past the plane,
-    /// by the derivatives there (exact, however near `to` the meeting is), or where a place read
-    /// between lies past the plane by more than `within`: then the meeting itself is given.
+    /// way round. It has met the plane before `to` where it goes past the plane by more than
+    /// `within` anywhere on the way: then the meeting itself is given. That is decided for the
+    /// whole way, not at places read on it: a stretch is only passed over once a bound on how far
+    /// the way bends ([`Self::way_bends`]) holds all of it short of `within`. It has also met it
+    /// where it comes to `to` from past the plane, by the derivatives there (exact, however near
+    /// `to` the meeting is).
     #[must_use]
     pub fn meets_plane_before(
         &self,
@@ -89,31 +113,92 @@ impl SurfaceEval {
         } else {
             v1 - v0
         };
-        let (mut before, mut last) = (from, 0.0);
-        for k in 1..PATH_SAMPLES {
-            let s = f64::from(k) / f64::from(PATH_SAMPLES);
-            let p = self.point([u0 + s * du, v0 + s * dv])?;
-            let past = (p - to).dot(normal);
-            if past > within {
-                // The meeting lies between the last place short of the plane and this one.
-                let (mut short, mut beyond) = (last, s);
+        // The way at `s` from 0 to 1: its place, how far past the plane, and how fast that grows.
+        let way = |s: f64| -> Option<(Vec3, f64, f64)> {
+            let (p, su, sv) = self.derivs(u0 + s * du, v0 + s * dv)?;
+            Some((p, (p - to).dot(normal), (su * du + sv * dv).dot(normal)))
+        };
+        let bends = self
+            .way_bends([v0, v1], [du, dv], normal)
+            .filter(|b| b.is_finite())?;
+        let (_, first, _) = way(0.0)?;
+        let (_, end, _) = way(1.0)?;
+        // The last place read short of the plane, the way up to it nowhere past the plane by more
+        // than `within`.
+        let mut last = 0.0;
+        // The stretches still to look at, the next one last, each with the heights at its ends.
+        let mut left = vec![(0.0, first, 1.0, end)];
+        while let Some((a, past_a, b, past_b)) = left.pop() {
+            if past_a <= 0.0 {
+                last = a;
+            }
+            let width = b - a;
+            let narrow = width <= NARROWEST;
+            // Nowhere on it is the way higher than its higher end by more than this.
+            let bulge = bends * width * width / 8.0;
+            if past_a.max(past_b) + bulge <= within || (narrow && past_b <= within) {
+                continue;
+            }
+            let middle = a + 0.5 * width;
+            let (_, past, rate) = way(middle)?;
+            // It ends past the plane and rises all along, so it holds the first such place.
+            if past_b > within && (narrow || rate > 0.5 * bends * width) {
+                let (mut short, mut beyond) = (last, b);
                 for _ in 0..HALVINGS {
                     let mid = 0.5 * (short + beyond);
-                    let p = self.point([u0 + mid * du, v0 + mid * dv])?;
-                    if (p - to).dot(normal) <= 0.0 {
-                        (short, before) = (mid, p);
+                    if way(mid)?.1 <= 0.0 {
+                        short = mid;
                     } else {
                         beyond = mid;
                     }
                 }
-                return Some(before);
+                return Some(way(short)?.0);
             }
-            if past <= 0.0 {
-                (before, last) = (p, s);
-            }
+            left.push((middle, past, b, past_b));
+            left.push((a, past_a, middle, past));
         }
         let onward = su * du + sv * dv;
-        (onward.dot(normal) < -1e-9 * onward.len()).then_some(before)
+        if onward.dot(normal) < -1e-9 * onward.len() {
+            return way(last).map(|w| w.0);
+        }
+        None
+    }
+
+    /// How fast the slope of the height along `normal` can change on the way that starts at the
+    /// parameter `v[0]`, ends at `v[1]` and is `d` long in the parameters, run from 0 to 1: a
+    /// bound on the second derivative of that height, by the surface's form. Along the axis and
+    /// square to it apart, so a way that keeps its height is not held to bend. `None` for a
+    /// surface that has no such form.
+    fn way_bends(&self, v: [f64; 2], d: [f64; 2], normal: Vec3) -> Option<f64> {
+        let [du, dv] = d.map(f64::abs);
+        // The most a unit vector square to the axis, and one along it, has of the normal.
+        let parts = |a: &Axes| {
+            (
+                det::hypot(a.x.dot(normal), a.y.dot(normal)),
+                a.z.dot(normal).abs(),
+            )
+        };
+        // A circle's point turned by u about the axis while it turns by v on the circle.
+        let ball = |radius: f64, (across, along): (f64, f64)| {
+            radius.abs() * (across * (du + dv) * (du + dv) + along * dv * dv)
+        };
+        Some(match self {
+            SurfaceEval::Cylinder { axes, radius } => parts(axes).0 * radius.abs() * du * du,
+            SurfaceEval::Cone {
+                axes,
+                radius_at_origin,
+                slope,
+            } => {
+                // The radius is greatest at an end of the way.
+                let [r0, r1] = v.map(|v| (radius_at_origin + v * slope).abs());
+                parts(axes).0 * (r0.max(r1) * du * du + 2.0 * slope.abs() * du * dv)
+            }
+            SurfaceEval::Sphere { axes, radius } => ball(*radius, parts(axes)),
+            SurfaceEval::Torus {
+                axes, major, minor, ..
+            } => parts(axes).0 * major.abs() * du * du + ball(*minor, parts(axes)),
+            SurfaceEval::Eval(..) => return None,
+        })
     }
 }
 

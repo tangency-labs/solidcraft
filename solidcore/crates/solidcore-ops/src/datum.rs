@@ -1051,6 +1051,29 @@ pub fn nearest_vertex(record: &Brep, p: Point) -> Result<(usize, Point)> {
     Ok((index, point))
 }
 
+/// The vertices of `record` that are one of the points `at`: of each, the vertex nearest it (the
+/// lowest index on a tie) where that lies within `tolerance`, each vertex once, in order.
+///
+/// # Errors
+/// [`Error::Argument`] for a coordinate or a tolerance that is not finite.
+pub fn vertices_at(record: &Brep, at: &[Point], tolerance: f64) -> Result<Vec<usize>> {
+    finite(at)?;
+    if !tolerance.is_finite() {
+        return Err(Error::Argument);
+    }
+    let points: Vec<solidcore::Vec3> = record.vertices.iter().map(|x| v(x.point)).collect();
+    let at: Vec<solidcore::Vec3> = at.iter().map(|p| v(*p)).collect();
+    let mut found: Vec<usize> = run("datum::vertices_at", |_| {
+        Ok(kd::nearest_points_within(&points, &at, tolerance)?)
+    })?
+    .into_iter()
+    .flatten()
+    .collect();
+    found.sort_unstable();
+    found.dedup();
+    Ok(found)
+}
+
 #[cfg(test)]
 // The tests check against closed forms (unit normals, distances); ops itself computes none.
 #[allow(clippy::disallowed_methods)]
