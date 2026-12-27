@@ -184,7 +184,7 @@ fn refused(why: NetEditRefused, made_on: &EditFaceBase, field: &EditField, now: 
 /// `EditFace`: the face of `body` at the feature's pick displaced by its field and its moves
 /// given as expressions.
 pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let FeatureKind::EditFace { body, face, field, made_on, freeform, driven } = &f.kind else {
+    let FeatureKind::EditFace { body, face, field, made_on, freeform, keeps_directions, driven } = &f.kind else {
         return Err(DocError::Invalid("Edit Face: not an Edit Face".into()));
     };
     if let Some(why) = field_problem(field) {
@@ -236,7 +236,7 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
         refused(why, made_on, field, &NetNow { knots, ..now.clone() })
     };
     let whole = kernel::nets::field_plus(&kernel_field(field), &moves).map_err(refusal)?;
-    let edited = kernel::nets::field_face(&mb.body, fi, &whole).map_err(refusal)?;
+    let edited = kernel::nets::field_face(&mb.body, fi, &whole, *keeps_directions).map_err(refusal)?;
     if now.count != made_on.count || now.degree != made_on.degree {
         let note = format!(
             "Edit Face followed a changed face: its control net {}; the edit's shape is kept over the new net",
@@ -378,6 +378,7 @@ mod tests {
             },
             made_on: EditFaceBase { degree: as_counts(face.degree), count: as_counts(face.count), same_sense: face.same_sense },
             freeform: false,
+            keeps_directions: true,
             driven: Vec::new(),
         };
         doc.add_feature(edit, Some("Edit")).unwrap();

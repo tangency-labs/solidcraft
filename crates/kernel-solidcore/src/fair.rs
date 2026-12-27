@@ -858,7 +858,7 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
     if changed.is_empty() {
         return Ok((body.clone(), report));
     }
-    let (result, order) = crate::native::body_from_edited_record(body, &mut record, &changed, "fair: SMLib")?;
+    let (result, order) = crate::native::body_from_edited_record(body, &mut record, &changed, false, "fair: SMLib")?;
     // The topology is the body's own, so SMLib's order is the body's: each face kept or
     // modified, each edge kept. Where SMLib's order is not the record's the history is not known.
     let kept = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));

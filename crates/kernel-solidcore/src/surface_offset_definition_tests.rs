@@ -378,16 +378,62 @@ fn a_kept_offset_is_edited_on_its_certified_net() {
             let offsets = |b: &Body| (0..b.face_count()).filter(|&f| face_debug(b, f).unwrap().offset.is_some()).collect::<Vec<_>>();
             assert_eq!(offsets(&two), [0, 1], "{rigor:?}");
             let field = Solidcore.face_field(&two, 0, &lift, g0).unwrap();
-            let edited = Solidcore.field_face(&two, 0, &field).unwrap();
+            let edited = Solidcore.field_face(&two, 0, &field, true).unwrap();
             assert_eq!(offsets(&edited), [1], "{rigor:?}: only the edited face is a plain spline");
             let still: &[usize] = if rigor == Rigor::Fast { &[1] } else { &[] };
             assert_eq!(edited.unchecked_faces(), still, "{rigor:?}");
             let (was, now) = (Solidcore.face_net(&two, 0, MAX_NET_POINTS).unwrap(), Solidcore.face_net(&edited, 0, MAX_NET_POINTS).unwrap());
             assert!(!now.offset && was.points.len() == now.points.len());
-            // (an edit may hand the net back turned over: compared as sets of points)
             let gone = was.points.iter().filter(|p| !now.points.iter().any(|q| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-9))).collect::<Vec<_>>();
             let [p] = gone.as_slice() else { panic!("{rigor:?}: one point moved: {gone:?}") };
             assert!(now.points.iter().any(|q| (p[0] - q[0]).abs() + (p[1] - q[1]).abs() + (p[2] + 1.0 - q[2]).abs() < 1e-9), "{rigor:?}: up by 1");
+        });
+    }
+}
+
+/// An edit of a face its sheet's shell uses backward, as a loft's can be, keeps the face's u, v,
+/// and sense (#36719), and the kept offset beside it keeps its definition and its mark (#32919). The
+/// two domes of [`a_kept_offset_is_edited_on_its_certified_net`], each moved 2, their shells' faces
+/// said backward: a lift by 1 of point (1, 2) of the first one's net moves that point, in its own
+/// place, and no other.
+#[test]
+fn an_edit_of_a_backward_offset_keeps_its_directions_and_the_offset_beside_it() {
+    use crate::backend::Solidcore;
+    use solidcore_record::brep::Shell;
+    use solidcraft_kernel_api::ControlNets;
+    use solidcraft_kernel_api::nets::{FieldLock, FieldLocks, MAX_NET_POINTS, PointMove};
+    let base = dome();
+    let far = crate::transform_matrix(&base, [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [100., 0., 0., 1.]]).unwrap();
+    let domes = crate::surfaces::stitch(&[&base, &far], 0.01).unwrap();
+    for rigor in [Rigor::Certified, Rigor::Fast] {
+        with_rigor(rigor, || {
+            let two = offset_surface(&domes, &[0, 1], 2.0, 0.01).unwrap();
+            let mut record = two.record().clone();
+            for shell in &mut record.shells {
+                let Shell::Faces { faces, .. } = shell else { panic!("a sheet's shell") };
+                faces.iter_mut().for_each(|f| f.forward = false);
+            }
+            assert_eq!(solidcore_ops::backward_sheet_faces(&record), [0, 1]);
+            let back = Body::from_record(record).unwrap().with_unchecked_faces(two.unchecked_faces());
+            let was = Solidcore.face_net(&back, 0, MAX_NET_POINTS).unwrap();
+            assert_eq!((was.offset, was.same_sense), (true, Some(false)), "{rigor:?}");
+            let g0 = FieldLocks { u_min: FieldLock::G0, u_max: FieldLock::G0, v_min: FieldLock::G0, v_max: FieldLock::G0 };
+            let field = Solidcore.face_field(&back, 0, &[PointMove { at: [1, 2], by: [0.0, 0.0, 1.0] }], g0).unwrap();
+            let edited = Solidcore.field_face(&back, 0, &field, true).unwrap();
+            let now = Solidcore.face_net(&edited, 0, MAX_NET_POINTS).unwrap();
+            assert_eq!((now.offset, now.same_sense, now.count, &now.knots), (false, Some(false), was.count, &was.knots), "{rigor:?}");
+            for i in 0..was.count[0] {
+                for j in 0..was.count[1] {
+                    let (p, q) = (was.point(i, j).unwrap(), now.point(i, j).unwrap());
+                    let up = if (i, j) == (1, 2) { 1.0 } else { 0.0 };
+                    let off = (p[0] - q[0]).abs() + (p[1] - q[1]).abs() + (p[2] + up - q[2]).abs();
+                    assert!(off < 1e-9, "{rigor:?}: ({i}, {j}) at {q:?}, was {p:?}");
+                }
+            }
+            assert!(face_debug(&edited, 0).unwrap().offset.is_none() && face_debug(&edited, 1).unwrap().offset.is_some(), "{rigor:?}");
+            assert_eq!(edited.record().faces[1], back.record().faces[1], "{rigor:?}: the other face is as it was");
+            let still: &[usize] = if rigor == Rigor::Fast { &[1] } else { &[] };
+            assert_eq!(edited.unchecked_faces(), still, "{rigor:?}");
         });
     }
 }
@@ -413,7 +459,7 @@ fn an_edit_of_one_face_leaves_anothers_fitted_mark() {
     let g0 = FieldLocks { u_min: FieldLock::G0, u_max: FieldLock::G0, v_min: FieldLock::G0, v_max: FieldLock::G0 };
     let lifted = |face: usize| {
         let field = Solidcore.face_field(&off, face, &[PointMove { at: [1, 1], by: [0.0, 0.0, 0.5] }], g0).unwrap();
-        Solidcore.field_face(&off, face, &field).unwrap()
+        Solidcore.field_face(&off, face, &field, true).unwrap()
     };
     let beside = lifted(domed);
     assert!(face_debug(&beside, domed).unwrap().offset.is_none(), "the dome's was edited");

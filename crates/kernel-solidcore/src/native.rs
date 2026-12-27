@@ -376,11 +376,17 @@ pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(
 /// fitted, by the same tolerance, where the edit left its net as it was. The record's faces and
 /// edges are in `body`'s order.
 ///
+/// SMLib uses every face of an open shell forward, so a record that uses a sheet's face backward
+/// comes back from it with that face turned over: its u and v swapped and its sense turned
+/// (#36719). With `keep_directions` such a record is the body as it is. Every other record, and
+/// every edit made without it, goes through SMLib.
+///
 /// [`on_offset_nets`]: solidcore_ops::surface_cvs::on_offset_nets
 pub(crate) fn body_from_edited_record(
     body: &Body,
     record: &mut solidcore_record::brep::Brep,
     edited: &[usize],
+    keep_directions: bool,
     what: &str,
 ) -> Result<(Body, Option<solidcraft_smlib::history::Order>)> {
     solidcore_ops::surface_cvs::keep_offset_definitions(body.record(), record, edited);
@@ -388,6 +394,10 @@ pub(crate) fn body_from_edited_record(
     let unchecked: Vec<usize> = body.unchecked_faces().into_iter().filter(keeps).collect();
     let on_its_net = |f: usize| matches!((body.record().faces.get(f), record.faces.get(f)), (Some(was), Some(now)) if was.surface == now.surface);
     let fitted: Vec<(usize, f64)> = body.fitted_faces().into_iter().filter(|&(f, _)| on_its_net(f)).collect();
+    if keep_directions && !solidcore_ops::backward_sheet_faces(record).is_empty() {
+        let result = Body::from_record(record.clone())?.with_unchecked_faces(unchecked).with_fitted_faces(fitted);
+        return Ok((result, Some(solidcraft_smlib::history::Order::default())));
+    }
     let smlib = solidcraft_smlib::Brep::from_record_unchecked(record, true, &unchecked).map_err(|e| crate::smlib_error(what, e))?;
     let (result, order) = body_from_smlib_ordered(&smlib)?;
     // The fitted faces where SMLib's order put them: it knows them only as the plain splines they
