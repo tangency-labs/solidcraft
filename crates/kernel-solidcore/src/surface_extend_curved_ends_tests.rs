@@ -179,3 +179,101 @@ fn a_side_at_an_inside_corner_of_a_loft_extends() {
         assert_moved_2(&out, on(5.0, 14.0), &[1.0, 3.0, 5.0, 7.0, 8.0].map(|x| on(x, 16.0)));
     }
 }
+
+/// Refused as a distance no length reaches, by no fault of the kernel's.
+fn assert_refused(sheet: &Body, pick: Vec3, limit: ExtendLimit) {
+    match extend_surface_noted(sheet, &[pick], &ExtendOptions { mode: ExtendMode::Natural, limit, neighbours: true, angle: 0.0 }) {
+        Err(crate::KernelError::Invalid(_)) => {}
+        Err(e) => panic!("{e:?}"),
+        Ok((b, _)) => panic!("built, {} in area", measure(&b).unwrap().area),
+    }
+}
+
+/// The plane z = `at` + `slope` x.
+fn slanted(at: f64, slope: f64) -> SplitTool<'static> {
+    SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, at), Vec3::new(-slope, 0.0, 1.0)).unwrap())
+}
+
+/// The step's side, moved down, ends on the wall over x = 0, which runs from z = 16 down to 10. Up to the
+/// plane z = 8 + 0.6 x no length short of the wall's lower end brings that end onto it: refused, though
+/// it cuts the side off right of there. The plane z = 12 + 0.2 x is reached all along: it adds
+/// ∫ (4 − 0.2 x) ds over x 0…10 and, running on through the sheet, takes off its corner under it,
+/// ∫ (2 + 0.2 x) ds over x −10…0. With s = 20 asin(x / 20) the two parts in 0.2 x are the same, and the
+/// rest is (4 − 2) · 20 asin(1 / 2).
+#[test]
+fn a_side_that_ends_on_its_neighbour_on_a_cylinder_is_cut_all_along_or_refused() {
+    let sheet = cylinder(stepped());
+    let pick = on_cylinder(5.0, 16.0);
+    assert_refused(&sheet, pick, ExtendLimit::UpTo(&slanted(8.0, 0.6)));
+    let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::UpTo(&slanted(12.0, 0.2)));
+    assert_gained(&out, &sheet, 40.0 * 0.5_f64.det_asin());
+}
+
+/// The point of the cylinder of radius 100 about z over (x, z).
+fn on_wide(x: f64, z: f64) -> Vec3 {
+    Vec3::new(x, (1e4 - x * x).sqrt(), z)
+}
+
+/// On the cylinder of radius 100 about z, 44 wide in x: a step whose top bulges, over the arc
+/// (22, 15)-(2, 15) of radius 50 / 3 about (12, 5 / 3), beside a wall that climbs from (2, 15) to (-22, 22);
+/// and a point of the top. With `side` -1 the sheet is mirrored in x.
+fn bulged(side: f64) -> (Body, Vec3) {
+    let around = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 100.0, start: FRAC_PI_2 - 0.3, sweep: 0.6 };
+    let whole = crate::extrude_sheet(&Plane::XY, &[vec![around]], 0.0, 40.0).unwrap();
+    let a = 4.0_f64.det_atan2(3.0);
+    let at = |x: f64, z: f64| [side * x, z];
+    let (start, sweep) = if side > 0.0 { (a, PI - 2.0 * a) } else { (PI - a, 2.0 * a - PI) };
+    let outline = vec![
+        line(at(-22.0, 5.0), at(22.0, 5.0)),
+        line(at(22.0, 5.0), at(22.0, 15.0)),
+        Seg2::Arc { center: Vec2::new(side * 12.0, 5.0 / 3.0), radius: 50.0 / 3.0, start, sweep },
+        line(at(2.0, 15.0), at(-22.0, 22.0)),
+        line(at(-22.0, 22.0), at(-22.0, 5.0)),
+    ];
+    let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    let tool = crate::extrude_sheet(&xz, &[outline], -110.0, 0.0).unwrap();
+    let sheet = crate::trim_sheet_keep(&whole, &tool, TrimKeep::Side(on_wide(0.0, 10.0))).unwrap();
+    (sheet, on_wide(side * 12.0, 5.0 + 40.0 / 3.0))
+}
+
+/// Moved out, the top of [`bulged`] runs on straight along the cylinder past its end to the wall. Up to
+/// z = 23, over the wall's top, a length that takes the whole curve past the plane leaves the lower part
+/// of the straight piece on the wall, never on the plane: refused, up to the plane, a face on it and a
+/// body. Up to z = 19 it is reached all along, the plane cutting off the wall's top too: the sheet is all
+/// of the cylinder over x −22…22 from z = 5 to 19, 14 · 200 asin(0.22) in area.
+#[test]
+fn a_curved_side_that_runs_on_to_its_neighbour_on_a_cylinder_is_cut_all_along_or_refused() {
+    let level = |z: f64| {
+        let corners = [Vec2::new(-40.0, 60.0), Vec2::new(40.0, 60.0), Vec2::new(40.0, 120.0), Vec2::new(-40.0, 120.0)];
+        let plane = Plane::new(Vec3::new(0.0, 0.0, z), Vec3::X, Vec3::Y).unwrap();
+        patch_region(&plane, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap()
+    };
+    let (over, under) = (level(23.0), level(19.0));
+    let face = |body| SplitTool::Face { body, face: 0 };
+    for (sheet, pick) in [bulged(1.0), bulged(-1.0)] {
+        for limit in [ExtendLimit::UpTo(&slanted(23.0, 0.0)), ExtendLimit::UpTo(&face(&over)), ExtendLimit::UpToBody(&over)] {
+            assert_refused(&sheet, pick, limit);
+        }
+        for limit in [ExtendLimit::UpTo(&slanted(19.0, 0.0)), ExtendLimit::UpTo(&face(&under))] {
+            let out = extended(&sheet, &[pick], ExtendMode::Natural, limit);
+            let (got, want) = (measure(&out).unwrap().area, 2800.0 * 0.22_f64.det_asin());
+            assert!((got - want).abs() < 1e-3 * want, "{got}, not {want}");
+        }
+    }
+}
+
+/// Moved 2, the top of [`bulged`] and the straight piece that carries it on to the wall are one edge:
+/// five sides, as before. Up to the slanted plane z = 19 + 0.05 x that one edge is all on the plane, which
+/// cuts the wall's top off too: ∫ (14 + 0.05 x) ds over x −22…22, the x part nothing.
+#[test]
+fn a_curved_side_and_what_carries_it_on_are_one_edge() {
+    let tool = slanted(19.0, 0.05);
+    for side in [1.0, -1.0] {
+        let (sheet, pick) = bulged(side);
+        let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::Distance(2.0));
+        assert_eq!((sheet.edge_count(), out.edge_count()), (5, 5));
+        let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::UpTo(&tool));
+        assert_eq!(out.edge_count(), 4);
+        assert_gained(&out, &sheet, 2800.0 * 0.22_f64.det_asin() - measure(&sheet).unwrap().area);
+    }
+}

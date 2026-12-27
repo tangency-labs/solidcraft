@@ -258,7 +258,20 @@ pub fn geodesic_offset_to_quarters(
     tolerance: f64,
 ) -> Result<GeodesicOffset> {
     let shoot = Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?;
-    let even = offset_by(&shoot, interval, Read::Quarters, tolerance)?;
+    offset_to_quarters(&shoot, interval, tolerance)
+}
+
+/// [`geodesic_offset_to_quarters`] by `shoot`, made for its curve and its distance (or for the step
+/// the curve moves by instead: [`Shoot::stepping`]).
+///
+/// # Errors
+/// As [`geodesic_offset`].
+pub(crate) fn offset_to_quarters(
+    shoot: &Shoot<'_>,
+    interval: &Extent1d,
+    tolerance: f64,
+) -> Result<GeodesicOffset> {
+    let even = offset_by(shoot, interval, Read::Quarters, tolerance)?;
     if even.worst <= tolerance {
         return Ok(even);
     }
@@ -266,7 +279,8 @@ pub fn geodesic_offset_to_quarters(
         let (end, along) = shoot.end_at(t)?;
         Ok(Station { t, end, along })
     };
-    closer_where_off(k, &station_params(interval, even.stations), at, tolerance)
+    let params = station_params(interval, even.stations);
+    closer_where_off(shoot.k, &params, at, tolerance)
 }
 
 /// The offset `shoot`'s geodesics make of its curve over `interval`, measured at `read`.
@@ -661,6 +675,147 @@ pub fn geodesic_from(
     )
 }
 
+/// The curve on `shoot`'s surface that leaves `from` (its foot) along `direction` and keeps the angle
+/// it has there to the parameter lines along which `across` changes, until `across` is `to`: a
+/// parameter line itself where the direction is that line's, on a cylinder a helix, on a sphere a
+/// rhumb line. Unlike a geodesic it never turns back from the lines it crosses, so it comes to any
+/// line `across` = `to` the surface reaches. Whatever the speed of the parameters, a knot line
+/// included, it turns nowhere the surface does not.
+///
+/// The rate of the other parameter by `across` is integrated by the classical Runge-Kutta rule, cut at
+/// the knot lines of `across`, in twice as many steps until the end settles as a geodesic's does;
+/// the curve is fitted as a geodesic is ([`geodesic_from`]), on how far `across` has changed, from 0.
+/// The knot lines of the other parameter are no cuts: where the surface's second derivatives jump at
+/// one, more steps may be needed to settle than there are, and the curve is refused.
+///
+/// # Errors
+/// `InvalidInput` for a point with no foot, a direction that does not run towards `to` or lies
+/// along the other parameter lines on the way, a surface singular there; [`Overrun::Leaves`] past
+/// the box; `NotConverged` where an end does not settle; those of the fit.
+pub(crate) fn at_constant_angle(
+    shoot: &Shoot<'_>,
+    from: Point3,
+    direction: Vec3,
+    across: SurfParamType,
+    to: f64,
+    tolerance: f64,
+) -> Result<GeodesicOffset> {
+    let k = shoot.k;
+    let foot = shoot
+        .surface
+        .drop_point::<NoObject>(k, from, shoot.domain, &DropPointOptions::default())
+        .map_err(GeodesicError::Kernel)?;
+    if !foot.success {
+        return Err(invalid("a start with no foot on the surface"));
+    }
+    let on_u = across == SurfParamType::U;
+    let (start, other, knots) = if on_u {
+        (foot.result_uv.x, foot.result_uv.y, &shoot.knots.0)
+    } else {
+        (foot.result_uv.y, foot.result_uv.x, &shoot.knots.1)
+    };
+    let length = (to - start).abs();
+    if !(length.is_finite() && length > 0.0) {
+        return Err(invalid("a parameter line the start lies on"));
+    }
+    let sign = if to > start { 1.0 } else { -1.0 };
+    // the unit direction of the lines crossed, towards `to`, and the one square to it, at `x` of
+    // `across` and `y` of the other, read on the span ahead or the one behind
+    let frame = |x: f64, y: f64, ahead: bool| -> Result<(Derivs, Vec3, Vec3)> {
+        let way = if ahead { sign } else { -sign };
+        let (uv, way) = if on_u {
+            (Point2::new(x, y), (way, 0.0))
+        } else {
+            (Point2::new(y, x), (0.0, way))
+        };
+        let d = shoot.derivs(shoot.inside(uv).ok_or_else(leaves)?, way)?;
+        let singular = |_| invalid("a surface singular on the way");
+        let n = d.su.cross(d.sv).unitize().map_err(singular)?;
+        let e = if on_u { d.su } else { d.sv };
+        let e = (e * sign).unitize().map_err(singular)?;
+        Ok((d, e, n.cross(e)))
+    };
+    let (first, e, f) = frame(start, other, true)?;
+    let (with, square) = (direction.dot(e), direction.dot(f));
+    if !(with.is_finite() && square.is_finite() && with > 0.0) {
+        return Err(invalid("a direction that does not run towards the line"));
+    }
+    // how fast the other parameter changes by the length run in `across`
+    let rate = |t: f64, y: f64, ahead: bool| -> Result<f64> {
+        let (d, e, f) = frame(start + sign * t, y, ahead)?;
+        let (a, b) = Shoot::parameter_direction(&d, e * with + f * square)?;
+        let (along, beside) = if on_u { (a, b) } else { (b, a) };
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+        if !(along * sign > 0.0) {
+            return Err(invalid(
+                "a direction along the parameter lines it is to come to",
+            ));
+        }
+        Ok(beside / (along * sign))
+    };
+    let mut cuts: Vec<f64> = knots
+        .iter()
+        .map(|kn| (kn - start) * sign)
+        .filter(|t| *t > CUT_MARGIN * length && *t < length)
+        .collect();
+    cuts.sort_by(f64::total_cmp);
+    let run = |t: f64, steps: usize| -> Result<f64> {
+        let mut y = other;
+        let mut at = 0.0;
+        for end in cuts
+            .iter()
+            .copied()
+            .take_while(|cut| *cut < t)
+            .chain(std::iter::once(t))
+        {
+            #[allow(clippy::cast_precision_loss)] // at most MAX_STEPS
+            let h = (end - at) / steps as f64;
+            for i in 0..steps {
+                #[allow(clippy::cast_precision_loss)] // at most MAX_STEPS
+                let x = at + h * i as f64;
+                let k1 = rate(x, y, true)?;
+                let k2 = rate(x + 0.5 * h, y + 0.5 * h * k1, true)?;
+                let k3 = rate(x + 0.5 * h, y + 0.5 * h * k2, true)?;
+                // (the last step's end is the knot line, read from this side of it)
+                let k4 = rate(x + h, y + h * k3, false)?;
+                y += h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+            }
+            at = end;
+        }
+        Ok(y)
+    };
+    let point = |t: f64| -> Result<Point3> {
+        if t <= 0.0 {
+            return Ok(first.p);
+        }
+        let mut steps = FIRST_STEPS;
+        let mut last = frame(start + sign * t, run(t, steps)?, false)?.0.p;
+        while steps < MAX_STEPS {
+            steps *= 2;
+            let next = frame(start + sign * t, run(t, steps)?, false)?.0.p;
+            if next.distance(last) <= shoot.settle {
+                return Ok(next);
+            }
+            last = next;
+        }
+        Err(GeodesicError::Kernel(SolidError::NotConverged {
+            operation: OP,
+            iterations: u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
+        }))
+    };
+    fitted(
+        k,
+        |count| {
+            let params = station_params(&Extent1d::from_raw(0.0, length), count);
+            let points = params.iter().map(|&t| point(t)).collect::<Result<_>>()?;
+            Ok((params, points))
+        },
+        &point,
+        Read::Middles,
+        tolerance,
+    )
+}
+
 /// The geodesic circle's arc of radius `radius` about `center` (its foot on `surface` over
 /// `domain`): every point the end of the geodesic of that length leaving the centre, its
 /// direction turning in the tangent plane there from `from` to `to` (each taken into the plane)
@@ -981,7 +1136,7 @@ fn meets(
 }
 
 /// One offset's geodesics: what each shot needs.
-struct Shoot<'a> {
+pub(crate) struct Shoot<'a> {
     k: &'a Kernel,
     surface: &'a Surface,
     domain: &'a Extent2d,
@@ -995,6 +1150,9 @@ struct Shoot<'a> {
     side: Side,
     /// How close two successive end points must lie for the integration to have settled.
     settle: f64,
+    /// The step in the surface's parameters that every point of the curve moves by instead of
+    /// along its geodesic, if any ([`Shoot::stepping`]).
+    step: Option<(f64, f64)>,
 }
 
 /// The surface's derivatives to second order at a point.
@@ -1010,7 +1168,7 @@ struct Derivs {
 impl<'a> Shoot<'a> {
     /// The geodesics of `curve`'s offset by `distance` to `side` along `surface` over `domain`,
     /// each settled to a tenth of `tolerance`.
-    fn new(
+    pub(crate) fn new(
         k: &'a Kernel,
         surface: &'a Surface,
         domain: &'a Extent2d,
@@ -1079,8 +1237,17 @@ impl<'a> Shoot<'a> {
             distance,
             side,
             settle: tolerance * 0.1,
+            step: None,
         };
         Ok(shoot)
+    }
+
+    /// These, every point of the curve moved by the one `step` of the surface's parameters rather
+    /// than along its geodesic: the curve carried along the surface's parameter lines, by a length
+    /// that differs from line to line as the surface's speed along them does. The step has to leave
+    /// the curve to the side asked at every point of it. `None`: the geodesics.
+    pub(crate) fn stepping(self, step: Option<(f64, f64)>) -> Self {
+        Self { step, ..self }
     }
 }
 
@@ -1466,7 +1633,11 @@ impl Shoot<'_> {
     /// the end). The tangent leaves as `w x n` to the left (`-(w x n)` to the right) of the
     /// geodesic's direction `w`; carried along a geodesic it keeps that angle to the geodesic's
     /// direction, so at the end it is the same expression in the end's `w` and `n`.
-    fn end_at(&self, t: f64) -> Result<(Point3, Vec3)> {
+    ///
+    /// With a step ([`Shoot::stepping`]) the point the step takes the curve's to, and the curve's
+    /// tangent there by the same parameters: refused where the step does not leave the curve to the
+    /// side asked, or leaves the box.
+    pub(crate) fn end_at(&self, t: f64) -> Result<(Point3, Vec3)> {
         let k = self.k;
         let curve = self.curve.ok_or_else(|| invalid("a station of no curve"))?;
         let c = curve
@@ -1501,6 +1672,24 @@ impl Shoot<'_> {
             Side::Left => across,
             Side::Right => -across,
         };
+        if let Some((du, dv)) = self.step {
+            #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+            if !((d.su * du + d.sv * dv).dot(w) > 0.0) {
+                return Err(invalid(
+                    "a curve that runs across the parameter lines it is carried along the other way",
+                ));
+            }
+            let to = self
+                .inside(Point2::new(uv.x + du, uv.y + dv))
+                .ok_or_else(leaves)?;
+            let (a, b) = Self::parameter_direction(&d, along)?;
+            // read on the spans the step arrives from
+            let end = self.derivs(to, (-du, -dv))?;
+            let carried = (end.su * a + end.sv * b)
+                .unitize()
+                .map_err(|_| invalid("a surface singular on the offset's way"))?;
+            return Ok((end.p, carried));
+        }
         let (a, b) = Self::parameter_direction(&d, w)?;
         let start = [uv.x, uv.y, a, b];
         let mut steps = FIRST_STEPS;

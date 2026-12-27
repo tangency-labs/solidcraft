@@ -14,7 +14,7 @@
 use super::Body;
 use super::blend::refused;
 use super::call::{ops_as, ops_on};
-use crate::trim::{Continuation, ExtendNote, Measure};
+use crate::trim::{Continuation, ExtendNote, Keeping, Measure, TurnRoom};
 use crate::{Error, Result};
 
 /// `MAX_HOLE_POINTS`.
@@ -121,78 +121,58 @@ pub(crate) fn untrim_face(
 ///
 /// The distance is met where `measure` says (all along the edge, what
 /// [`crate::Brep::extend_sheet`] asks, or at the middle of its side), with ops' note on the
-/// extension ([`solidcore_ops::extend::extend_sheet_measured`]). The sides nearest the points
-/// `kept` keep their corners ([`solidcore_ops::extend::extend_sheet_keeping`]); a point no longer
-/// near an edge (its side cut away by an extension before this one) names none.
-pub(crate) fn extend_sheet_measured(
+/// extension ([`solidcore_ops::extend::extend_sheet_measured`]), what `keep` names of the sheet kept
+/// ([`solidcore_ops::extend::extend_sheet_keeping`]): the sides nearest its points keep their
+/// corners, a point no longer near an edge (its side cut away by an extension before this one)
+/// naming none.
+pub(crate) fn extend_sheet_keeping(
     sheet: &Body,
     point: [f64; 3],
-    kept: &[[f64; 3]],
+    keep: Keeping<'_>,
     tol: f64,
     distance: f64,
     how: Continuation,
     measure: Measure,
 ) -> Result<(Body, Option<ExtendNote>)> {
     const CALL: &str = "smlib_extend_sheet";
-    let finite = point.iter().chain(kept.iter().flatten()).all(|x| x.is_finite());
+    let finite = point.iter().chain(keep.corners.iter().flatten()).all(|x| x.is_finite());
     if !finite || !tol.is_finite() || !(tol > 0.0) || !distance.is_finite() || !(distance > 0.0) {
         return Err(Error::Argument);
     }
     let order = sheet.own_order();
-    let candidates = extend_candidates(CALL, sheet, &order)?;
-    let nearest = |p| nearest_edge(CALL, sheet, &order, &candidates, p, tol);
-    let edge = nearest(point)?.ok_or(Error::NoMatch { point: 0 })?;
-    let mut sides = Vec::with_capacity(kept.len());
-    for &p in kept {
-        sides.extend(nearest(p)?);
+    let candidates = candidates(CALL, sheet, &order, extend_error)?;
+    let edge = nearest_edge(CALL, sheet, &order, &candidates, point, tol, extend_error)?.ok_or(Error::NoMatch { point: 0 })?;
+    let mut corners = Vec::with_capacity(keep.corners.len());
+    for &p in keep.corners {
+        corners.extend(nearest_edge(CALL, sheet, &order, &candidates, p, tol, extend_error)?);
     }
     let how = continued(how);
-    ops_as(CALL, &[("sheet", sheet)], extend_error, || {
-        solidcore_ops::extend::extend_sheet_keeping(sheet, &order, edge, &sides, distance, how, measure)
-    })
+    let keep = solidcore_ops::extend::Keeping { corners: &corners, side_splits: keep.side_splits };
+    ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_sheet_keeping(sheet, &order, edge, keep, distance, how, measure))
 }
 
-/// Whether the edge of `sheet` nearest `point` (within `tol`, picked as [`extend_sheet_measured`]
-/// picks it), extended as `how` says, grows its surface by one distance all along it:
-/// solidcore-ops' [`solidcore_ops::extend::side_is_uniform`], `None` for an edge that is not all of
-/// one side of a curved one-face sheet's box.
-pub(crate) fn side_is_uniform(sheet: &Body, point: [f64; 3], tol: f64, how: Continuation) -> Result<Option<bool>> {
-    const CALL: &str = "smlib_side_is_uniform";
+/// The edge of `sheet`, in its own order, that [`extend_sheet_keeping`] picks at `point` within
+/// `tol`; `None` where it is near none.
+pub(crate) fn extend_pick(sheet: &Body, point: [f64; 3], tol: f64) -> Result<Option<usize>> {
+    const CALL: &str = "smlib_extend_pick";
     if !point.iter().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) {
         return Err(Error::Argument);
     }
     let order = sheet.own_order();
-    let candidates = extend_candidates(CALL, sheet, &order)?;
-    let edge = nearest_edge(CALL, sheet, &order, &candidates, point, tol)?.ok_or(Error::NoMatch { point: 0 })?;
+    let candidates = candidates(CALL, sheet, &order, extend_error)?;
+    nearest_edge(CALL, sheet, &order, &candidates, point, tol, extend_error)
+}
+
+/// Whether the edge of `sheet` that [`extend_pick`] picks at `point` within `tol`, extended as `how`
+/// says, grows its surface by one distance all along it: solidcore-ops'
+/// [`solidcore_ops::extend::side_is_uniform`], `None` for an edge that is not all of one side of a
+/// curved one-face sheet's box.
+pub(crate) fn side_is_uniform(sheet: &Body, point: [f64; 3], tol: f64, how: Continuation) -> Result<Option<bool>> {
+    const CALL: &str = "smlib_side_is_uniform";
+    let edge = extend_pick(sheet, point, tol)?.ok_or(Error::NoMatch { point: 0 })?;
+    let order = sheet.own_order();
     let how = continued(how);
     ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::side_is_uniform(sheet, &order, edge, how))
-}
-
-/// The edges of `sheet` an extension may pick, in the order the capi met them: one face's loops in
-/// its loop order, so a pick at a corner keeps the edge it always kept.
-fn extend_candidates(call: &'static str, sheet: &Body, order: &solidcore_ops::Order) -> Result<Vec<usize>> {
-    Ok(if order.faces.len() == 1 {
-        ops_as(call, &[("sheet", sheet)], extend_error, || sheet.face_loops(order, 0))?.concat()
-    } else {
-        (0..order.edges.len()).collect()
-    })
-}
-
-/// The one of `candidates` nearest `p`, within `tol`.
-fn nearest_edge(
-    call: &'static str,
-    sheet: &Body,
-    order: &solidcore_ops::Order,
-    candidates: &[usize],
-    p: [f64; 3],
-    tol: f64,
-) -> Result<Option<usize>> {
-    let mut distances = Vec::with_capacity(candidates.len());
-    for &e in candidates {
-        let at = ops_as(call, &[("sheet", sheet)], extend_error, || sheet.edge_closest_point(order, e, p))?;
-        distances.push(at.map(|c| c.distance));
-    }
-    Ok(nearest_within(distances, tol).and_then(|i| candidates.get(i).copied()))
 }
 
 /// solidcore-ops' name for `how`.
@@ -203,6 +183,39 @@ fn continued(how: Continuation) -> solidcore_ops::extend::Continuation {
         Continuation::Curvature => solidcore_ops::extend::Continuation::Curvature,
         Continuation::Ruled => solidcore_ops::extend::Continuation::Ruled,
     }
+}
+
+/// How a call words a failure of solidcore-ops.
+type Worded = fn(&'static str, solidcore_ops::Error, Option<String>) -> Error;
+
+/// The edges of `sheet` a point can pick, in the order the capi met them: one face's loops in its
+/// loop order, so a pick at a corner keeps the edge it always kept; another sheet's edges in the
+/// body's order.
+pub(crate) fn candidates(call: &'static str, sheet: &Body, order: &solidcore_ops::Order, worded: Worded) -> Result<Vec<usize>> {
+    if order.faces.len() == 1 {
+        Ok(ops_as(call, &[("sheet", sheet)], worded, || sheet.face_loops(order, 0))?.concat())
+    } else {
+        Ok((0..order.edges.len()).collect())
+    }
+}
+
+/// The edge of `candidates` nearest `point` by the kernel's closest point, within `tol`, the
+/// first of equal ones.
+fn nearest_edge(
+    call: &'static str,
+    sheet: &Body,
+    order: &solidcore_ops::Order,
+    candidates: &[usize],
+    point: [f64; 3],
+    tol: f64,
+    worded: Worded,
+) -> Result<Option<usize>> {
+    let mut distances = Vec::with_capacity(candidates.len());
+    for &e in candidates {
+        let at = ops_as(call, &[("sheet", sheet)], worded, || sheet.edge_closest_point(order, e, point))?;
+        distances.push(at.map(|c| c.distance));
+    }
+    Ok(nearest_within(distances, tol).and_then(|i| candidates.get(i).copied()))
 }
 
 /// How far each edge of `sheet` nearest one of `points` (within `tol`, each the nearest by the
@@ -224,17 +237,40 @@ pub(crate) fn extend_distances_at_corners(sheet: &Body, points: &[[f64; 3]], tol
         return Err(Error::Argument);
     }
     let order = sheet.own_order();
-    let mut edges = Vec::new();
-    for (i, point) in points.iter().enumerate() {
-        let mut distances = Vec::new();
-        for e in 0..order.edges.len() {
-            let at = ops_as(CALL, &[("sheet", sheet)], corner_error, || sheet.edge_closest_point(&order, e, *point))?;
-            distances.push(at.map(|c| c.distance));
-        }
-        edges.push(nearest_within(distances, tol).ok_or(Error::NoMatch { point: i })?);
-    }
+    let all: Vec<usize> = (0..order.edges.len()).collect();
+    let edges = nearest_edges(CALL, sheet, &order, &all, points, tol)?;
     let how = continued(how);
     ops_as(CALL, &[("sheet", sheet)], corner_error, || solidcore_ops::extend::extend_distances_at_corners(sheet, &order, &edges, distance, how))
+}
+
+/// The edge of `candidates` nearest each of `points` ([`nearest_edge`]), by its index in `order`;
+/// a point near no edge is [`Error::NoMatch`] (its index).
+fn nearest_edges(
+    call: &'static str,
+    sheet: &Body,
+    order: &solidcore_ops::Order,
+    candidates: &[usize],
+    points: &[[f64; 3]],
+    tol: f64,
+) -> Result<Vec<usize>> {
+    let mut edges = Vec::new();
+    for (i, point) in points.iter().enumerate() {
+        edges.push(nearest_edge(call, sheet, order, candidates, *point, tol, corner_error)?.ok_or(Error::NoMatch { point: i })?);
+    }
+    Ok(edges)
+}
+
+/// [`solidcore_ops::extend::extend_room_to_a_turn`] of the edges of `sheet` nearest `points`, each
+/// the edge [`extend_sheet_keeping`] picks at that point.
+pub(crate) fn extend_room_to_a_turn(sheet: &Body, points: &[[f64; 3]], tol: f64) -> Result<Option<TurnRoom>> {
+    const CALL: &str = "smlib_extend_room_to_a_turn";
+    if points.is_empty() || !points.iter().flatten().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) {
+        return Err(Error::Argument);
+    }
+    let order = sheet.own_order();
+    let candidates = candidates(CALL, sheet, &order, corner_error)?;
+    let edges = nearest_edges(CALL, sheet, &order, &candidates, points, tol)?;
+    ops_as(CALL, &[("sheet", sheet)], corner_error, || solidcore_ops::extend::extend_room_to_a_turn(sheet, &order, &edges))
 }
 
 /// solidcore-ops' refusal of a corner Extend as this crate words it: a sheet it cannot extend so

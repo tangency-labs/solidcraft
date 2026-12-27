@@ -11,6 +11,7 @@
 //! | [`on_circle`]      | (none)   |
 //! | [`meridian_collapse`] | (none) |
 //! | [`proved_polyline`] | (none) |
+//! | [`turns_within`], [`leaves`] | (none) |
 //!
 //! **What is bounded.** Between two stations the rail runs from parameter `t_a` to `t_b`
 //! and the surface holds a point near each end, at `(u_a, v_a)` and `(u_b, v_b)`. With
@@ -110,6 +111,12 @@ use crate::nurbs::math::{gamma, CPoint, NOW};
 use crate::offset::construction::bernstein::{Bernstein2, Binomials, MAX_DEGREE};
 use crate::query::distance_bound::{BezierPatches, Piece};
 use crate::surface::surface::Surface;
+
+mod along;
+mod bends;
+
+pub use along::runs_along;
+pub use bends::{keeps_off, leaves, turns_within, Beside};
 
 const OP: &str = "nurbs::certificate";
 

@@ -28,11 +28,18 @@ impl On {
     /// The curve through `path` (`[s, h]` at 0 to 1) on the surface: the cubic through 33 of its
     /// points with its own derivatives at the ends, within 1e-7 of it for the curves here.
     pub(super) fn curve(&self, path: impl Fn(f64) -> [f64; 2]) -> Curve {
+        self.through(32, path)
+    }
+
+    /// [`Self::curve`] through one more than `steps` points, for a longer path.
+    pub(super) fn through(&self, steps: i32, path: impl Fn(f64) -> [f64; 2]) -> Curve {
         let point = |t: f64| {
             let [s, h] = path(t);
             (self.at)(s, h)
         };
-        let params: Vec<f64> = (0..=32).map(|i| f64::from(i) / 32.0).collect();
+        let params: Vec<f64> = (0..=steps)
+            .map(|i| f64::from(i) / f64::from(steps))
+            .collect();
         let points: Vec<Point3> = params.iter().map(|&t| point(t)).collect();
         let along = |t: f64| (point(t + 1e-5) - point(t - 1e-5)) * 5e4;
         Curve::from(
@@ -92,6 +99,7 @@ impl On {
             domain,
             counts: vec![curves.len()],
             curves,
+            run_on: Vec::new(),
             tol: TOL,
         };
         let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).expect("a body");
@@ -377,7 +385,7 @@ fn a_curved_side_between_rounded_corners_ends_square() {
 
 /// A step's edge, `h` = 0 from `s` = `corner` to 10, beside a wall that runs down from its start to
 /// (`foot`, -`depth`) and on to the left along `h` = -`depth`, the sheet over both.
-fn stepped(on: &On, corner: f64, foot: f64, depth: f64) -> Vec<Curve> {
+pub(super) fn stepped(on: &On, corner: f64, foot: f64, depth: f64) -> Vec<Curve> {
     let p = (on.at)(0.0, 0.0);
     vec![
         on.line([-10.0, -depth], [foot, -depth]),
@@ -446,6 +454,69 @@ fn a_side_at_an_inside_corner_ends_on_its_neighbour_on_every_surface() {
         .unwrap_or_else(|e| panic!("a leaning wall: {e:?}"));
     let gain = 9.0 * (on.strip)(2.0) + 0.2 + 0.8 / (54.0 * 5f64.sqrt());
     assert_grown(&k, "a leaning wall", (&mut b, f), &mut out, gain, [6, 0]);
+}
+
+/// A step whose top bulges, on the unrolled cylinder the arc (22, 10)-(2, 10) of radius 50 / 3 about
+/// (12, -10 / 3), beside a wall that climbs from (2, 10) along (-0.96, 0.28) to (-22, 17). Moved out 5
+/// the arc has the radius 65 / 3 and ends at (-1, 14), from where it runs on straight, along
+/// (-0.8, -0.6), to the wall at (-4, 11.75): one edge with it, at either end of the edge (the sheet
+/// mirrored). At s = 22 it meets the side there, carried up, at
+/// `y = -10 / 3 + sqrt((65 / 3)^2 - 10^2)`. The gain is the arc's sector between its old end at the
+/// wall, `pi - a` from the s axis with `a = atan(4 / 3)`, and that side's, `acos(6 / 13)`, and the
+/// triangle (12, -10 / 3), (22, 10), (22, y) under it, less the old arc's sector, and the triangle
+/// beside the wall, 5 by 3.75 / 2.
+#[test]
+fn a_curved_side_carried_on_to_its_neighbour_is_one_edge() {
+    type Path = Box<dyn Fn(f64) -> [f64; 2]>;
+    let mut k = Kernel::default();
+    let a = det::atan2(4.0, 3.0);
+    let (old, new) = (50.0 / 3.0, 65.0 / 3.0);
+    let y = (new * new - 100.0_f64).sqrt() - 10.0 / 3.0;
+    let gain = 0.5 * new * new * (PI - a - det::acos(6.0 / 13.0))
+        - 0.5 * old * old * (PI - 2.0 * a)
+        + 5.0 * (y - 10.0)
+        + 9.375;
+    let line = |p: [f64; 2], q: [f64; 2]| -> Path {
+        Box::new(move |t| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t])
+    };
+    let outline: [Path; 5] = [
+        line([-22.0, 0.0], [22.0, 0.0]),
+        line([22.0, 0.0], [22.0, 10.0]),
+        Box::new(move |t| {
+            let (sin, cos) = det::sin_cos(a + (PI - 2.0 * a) * t);
+            [12.0 + old * cos, old * sin - 10.0 / 3.0]
+        }),
+        line([2.0, 10.0], [-22.0, 17.0]),
+        line([-22.0, 17.0], [-22.0, 0.0]),
+    ];
+    for spline in [false, true] {
+        let on = cylinder(&k, 2.0, spline);
+        for mirrored in [false, true] {
+            let side = if mirrored { -1.0 } else { 1.0 };
+            let curves = if mirrored {
+                let back = outline.iter().rev().map(|path| {
+                    on.through(64, |t| {
+                        let [s, h] = path(1.0 - t);
+                        [-s, h]
+                    })
+                });
+                back.collect()
+            } else {
+                outline.iter().map(|path| on.through(64, path)).collect()
+            };
+            let (mut b, f) = on.face(&mut k, curves);
+            let e = on.edge(&k, &b, side * 12.0, 40.0 / 3.0);
+            let what = format!("{} mirrored {mirrored}", on.name);
+            let mut out = extend_trim_on_surface(&mut k, &b, f, e, 5.0, Continuity::Natural)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_grown(&k, &what, (&mut b, f), &mut out, gain, [5, 0]);
+            on.assert_corners(&out.brep, &[[side * -4.0, 11.75], [side * 22.0, y]]);
+            let moved = on.edge(&k, &out.brep, side * -2.5, 12.875);
+            assert!(out.edges.contains(&(e, moved)), "{what}");
+            assert_eq!(moved, on.edge(&k, &out.brep, side * 12.0, 55.0 / 3.0));
+            assert!(out.run_on.is_empty(), "{what}");
+        }
+    }
 }
 
 /// The step's inside corner filled at radius 4 about (4, -4): the edge from (4, 0) runs into the

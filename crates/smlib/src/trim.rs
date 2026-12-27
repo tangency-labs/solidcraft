@@ -3,7 +3,7 @@
 //! chosen by points, as [`crate::ops`] chooses them.
 
 use serde_json::json;
-pub use solidcore_ops::extend::{ExtendNote, Measure};
+pub use solidcore_ops::extend::{ExtendNote, Measure, TurnRoom};
 /// What [`Brep::untrim_face`] does with the face's outer boundary (`true` and `false` convert:
 /// back on the surface's box, kept).
 pub use solidcore_ops::untrim::Outer;
@@ -41,6 +41,19 @@ fn trace_outer(outer: Outer) -> serde_json::Value {
         Outer::Span => json!(true),
         Outer::Full => json!("full"),
     }
+}
+
+/// What an extension of one face keeps for the faces it is to be sewn to again
+/// ([`Brep::extend_sheet_keeping`]). Nothing by default: a sheet by itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Keeping<'a> {
+    /// The sides beside the picked edge that keep their corners there, each by a point on it: those
+    /// whose corner another face of the sheet has too. A face that grows its surface past a side of
+    /// its box, not its trim, lengthens its sides whole and reads none of them.
+    pub corners: &'a [[f64; 3]],
+    /// Whether interior split vertices along the ungrown sides of a whole-box face stay, for a sheet
+    /// whose edge count or neighbour sewing relies on them.
+    pub side_splits: bool,
 }
 
 impl Brep {
@@ -124,27 +137,37 @@ impl Brep {
     /// face's offset folding or leaving its surface) is [`crate::Error::ExtendTooFar`], with the
     /// kernel's reason and the longest distance that works when it names one.
     pub fn extend_sheet(&self, point: [f64; 3], tolerance: f64, distance: f64, how: Continuation) -> Result<Brep> {
-        self.extend_sheet_measured(point, &[], tolerance, distance, how, Measure::AllAlong).map(|(b, _)| b)
+        self.extend_sheet_measured(point, tolerance, distance, how, Measure::AllAlong).map(|(b, _)| b)
     }
 
     /// [`Brep::extend_sheet`] with the distance met where `measure` says: all along the edge
     /// (what [`Brep::extend_sheet`] asks), or at the middle of the side it runs along, for a
-    /// caller that grows a sheet's faces one by one and sews them. Such a caller names the sides of
-    /// the face that keep their corners beside the edge, each by a point on it (`kept`): the
-    /// corners another face of its sheet has too. A face that grows its surface past a side of its
-    /// box, not its trim, lengthens its sides whole and reads none of them. With solidcore-ops' note on
+    /// caller that grows a sheet's faces one by one and sews them. With solidcore-ops' note on
     /// the extension, where it has one ([`ExtendNote::MiddleOnly`]: asked all along, the
     /// distance is met at the side's middle only).
     pub fn extend_sheet_measured(
         &self,
         point: [f64; 3],
-        kept: &[[f64; 3]],
         tolerance: f64,
         distance: f64,
         how: Continuation,
         measure: Measure,
     ) -> Result<(Brep, Option<ExtendNote>)> {
-        let (r, note) = match core::trim::extend_sheet_measured(self.core(), point, kept, tolerance, distance, how, measure) {
+        self.extend_sheet_keeping(point, Keeping::default(), tolerance, distance, how, measure)
+    }
+
+    /// [`Brep::extend_sheet_measured`] for a face taken from a sheet of several, to be sewn to the
+    /// others again, with what they need of it kept ([`Keeping`]).
+    pub fn extend_sheet_keeping(
+        &self,
+        point: [f64; 3],
+        keep: Keeping<'_>,
+        tolerance: f64,
+        distance: f64,
+        how: Continuation,
+        measure: Measure,
+    ) -> Result<(Brep, Option<ExtendNote>)> {
+        let (r, note) = match core::trim::extend_sheet_keeping(self.core(), point, keep, tolerance, distance, how, measure) {
             Ok((b, note)) => (Ok(Brep::made_core(b)), note),
             Err(e) => (Err(e), None),
         };
@@ -161,19 +184,26 @@ impl Brep {
                 Measure::AllAlongItsSide => json!({"edge": edge, "distance": distance, "how": how, "measure": "side"}),
                 Measure::AtMiddle => json!({"edge": edge, "distance": distance, "how": how, "measure": "middle"}),
             };
-            if let (false, Some(params)) = (kept.is_empty(), params.as_object_mut()) {
-                params.insert("kept".into(), trace::picks(self, trace::PickKind::NearestEdge, kept, tolerance));
+            if let (false, Some(params)) = (keep.corners.is_empty(), params.as_object_mut()) {
+                params.insert("kept".into(), trace::picks(self, trace::PickKind::NearestEdge, keep.corners, tolerance));
             }
             params
         });
         r.map(|b| (b, note))
     }
 
-    /// Whether the edge nearest `point` (within `tolerance`), extended as `how` says, grows the
-    /// surface of `self` by one distance all along it, leaving the face its surface's whole box:
-    /// solidcore-ops' [`solidcore_ops::extend::side_is_uniform`]. `None` where the edge is not all of
-    /// one side of the box of a curved one-face sheet. Nothing is built. For a caller that extends
-    /// several sides and has to choose their order.
+    /// The edge, by its index in SMLib's order, that [`Brep::extend_sheet`] picks at `point`: the one
+    /// nearest it within `tolerance`, on a sheet of one face the first of equal ones in the face's
+    /// loop order. `None` where it is near none.
+    pub fn extend_pick(&self, point: [f64; 3], tolerance: f64) -> Result<Option<usize>> {
+        core::trim::extend_pick(self.core(), point, tolerance)
+    }
+
+    /// Whether the edge [`Brep::extend_pick`] picks at `point` (within `tolerance`), extended as
+    /// `how` says, grows the surface of `self` by one distance all along it, leaving the face its
+    /// surface's whole box: solidcore-ops' [`solidcore_ops::extend::side_is_uniform`]. `None` where
+    /// the edge is not all of one side of the box of a curved one-face sheet. Nothing is built. For a
+    /// caller that extends several sides and has to choose their order.
     pub fn side_is_uniform(&self, point: [f64; 3], tolerance: f64, how: Continuation) -> Result<Option<bool>> {
         core::trim::side_is_uniform(self.core(), point, tolerance, how)
     }
@@ -191,6 +221,17 @@ impl Brep {
     /// [`crate::Error::Argument`].
     pub fn extend_distances_at_corners(&self, points: &[[f64; 3]], tolerance: f64, distance: f64, how: Continuation) -> Result<Vec<f64>> {
         core::trim::extend_distances_at_corners(self.core(), points, tolerance, distance, how)
+    }
+
+    /// How far the edges of `self` nearest `points` (within `tolerance`) may be extended together
+    /// naturally before the sheet meets itself again round the cylinder their faces lie on, read
+    /// off the sheet's own boundary (solidcore's `trim_extend::turn`): the point whose edge has
+    /// the least room, the limit, and the distance to name as building where every edge builds at
+    /// it. Each point picks the edge [`Brep::extend_sheet_measured`] extends there. `None`
+    /// where no edge's room is certain. Bad picks are [`crate::Error::NoMatch`] or
+    /// [`crate::Error::Argument`].
+    pub fn extend_room_to_a_turn(&self, points: &[[f64; 3]], tolerance: f64) -> Result<Option<TurnRoom>> {
+        core::trim::extend_room_to_a_turn(self.core(), points, tolerance)
     }
 
     /// A point inside each face, in SMLib's face order: on the face's surface, inside its trims

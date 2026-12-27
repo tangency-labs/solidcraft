@@ -10,6 +10,7 @@ use solidcore_ops::measure::Adjacency;
 use solidcore_ops::pick::{Miss, Picked};
 
 use super::Body;
+use super::blend::refused;
 use super::call::ops_on;
 use crate::Result;
 use crate::trace::{Pick, PickKind};
@@ -29,12 +30,13 @@ pub(crate) fn picks(body: &Body, kind: PickKind, points: &[[f64; 3]], tolerance:
         let pick = match kind {
             PickKind::Edge => picked(ops_on(CALL, &[], || solidcore_ops::pick::edges(&b, one, tolerance))?, |e| ends(&adjacency, e)),
             PickKind::NearestEdge => {
-                let mut distances = Vec::with_capacity(order.edges.len());
-                for e in 0..order.edges.len() {
+                let candidates = super::trim::candidates(CALL, &b, &order, refused)?;
+                let mut distances = Vec::with_capacity(candidates.len());
+                for &e in &candidates {
                     // a closest point the kernel does not find, however it fails, is no distance
                     distances.push(b.edge_closest_point(&order, e, *p).ok().flatten().map(|c| c.distance));
                 }
-                match super::trim::nearest_within(distances, tolerance) {
+                match super::trim::nearest_within(distances, tolerance).and_then(|i| candidates.get(i).copied()) {
                     Some(e) => Pick { index: Some(e), at: ends(&adjacency, e), miss: None },
                     None => Pick::missed("none"),
                 }

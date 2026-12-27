@@ -2014,6 +2014,64 @@ fn a_round_continues_along_its_spine_by_a_span_of_its_definition() {
     assert!(again <= out.bound(), "{again} vs {}", out.bound());
 }
 
+/// solidcraft#40953: the first ask is made at the speed the net leaves its side with, so a short
+/// way on inside the round's own edge costs no span past that edge's end. The first ask was the
+/// source's whole range, which made and proved the edge once more past its end whatever the
+/// distance: a long round's shell took 19 s for 0.6 s.
+#[test]
+fn a_short_way_along_the_spine_makes_no_span_past_its_end() {
+    use crate::kernel::CancelToken;
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let (mut kk, pb) = round_blend(1, true);
+    // the round up to x = 8 of its 10
+    let (left, _) = pb.split_at(&kk, 0.8, SurfParamType::U).unwrap();
+    let s = Surface::from(left.clone());
+    let d0 = s.natural_uv_domain_with_nurb(&kk).unwrap();
+    let source = Local::of(left.net.gw_nurb().unwrap(), BoxSide::UMax).unwrap();
+    // the straight spine runs 10 in a unit of u
+    let ask = source.ask_at_speed(1.0).unwrap();
+    assert!((ask - 0.1).abs() < 1e-9, "{ask}");
+    let mut work = |d: f64| {
+        let token = CancelToken::with_fuel(u64::MAX - 1);
+        kk.set_cancel_token(token.clone());
+        let e = s
+            .extended_by_distance(&kk, &d0, BoxSide::UMax, Continuity::Tangent, d)
+            .unwrap()
+            .expect("extended");
+        meets(&e, d);
+        token.polls().unwrap()
+    };
+    // 1 on stays inside the edge; 3 on runs 1 past its end
+    let (inside, past) = (work(1.0), work(3.0));
+    assert!(
+        3 * inside < 2 * past,
+        "{inside} polls inside, {past} past the end"
+    );
+}
+
+/// #38239: a blend proved with room and continued, past a foot or along its spine, has spans or a
+/// bound that were not, so its reader proves it again.
+#[test]
+fn a_continued_round_is_not_proved_with_room() {
+    let (kk, mut pb) = round_blend(1, true);
+    pb.def.proved_with_room = true;
+    let s = Surface::from(pb);
+    let d0 = s.natural_uv_domain_with_nurb(&kk).unwrap();
+    for (side, how) in [
+        (BoxSide::VMax, Continuity::Ruled),
+        (BoxSide::UMax, Continuity::Tangent),
+    ] {
+        let e = s
+            .extended_by_distance(&kk, &d0, side, how, 1.0)
+            .unwrap()
+            .expect("extended");
+        let SurfaceKind::ProceduralBlend(out) = e.surface.kind() else {
+            panic!("not a blend: {:?}", e.surface.kind());
+        };
+        assert!(!out.def.proved_with_room, "{side:?}");
+    }
+}
+
 #[test]
 fn a_side_inside_the_spine_runs_the_definitions_spans_then_past_its_end() {
     use crate::nurbs::b_spline_surface::SurfParamType;
@@ -4529,7 +4587,14 @@ fn a_torus_extended_with_its_ends_apart_runs_on_for_less_than_half_of_the_open_t
     for s in [torus, Surface::from(offset)] {
         for (asked, along) in [(24.0, 11.560_493_733_203_5), (5.0, 5.0)] {
             let e = s
-                .extended_sides_apart(&kk, &BoxSide::ALL, Continuity::Natural, asked)
+                .extended_sides_apart(
+                    &kk,
+                    None,
+                    &BoxSide::ALL,
+                    Continuity::Natural,
+                    asked,
+                    NotExact::Named,
+                )
                 .unwrap();
             for (side, done) in BoxSide::ALL.iter().zip(e.sides) {
                 let round = side.is_u();
@@ -4570,7 +4635,9 @@ fn a_straight_run_off_with_its_ends_apart_turns_no_farther_round_the_axis() {
         (Continuity::Tangent, 0.75 * PI),
         (Continuity::Ruled, 0.75 * PI),
     ] {
-        let e = c.extended_sides_apart(&kk, &round, how, 3.0).unwrap();
+        let e = c
+            .extended_sides_apart(&kk, None, &round, how, 3.0, NotExact::Named)
+            .unwrap();
         for side in &e.sides[..2] {
             let (SideExtension::Extended(a) | SideExtension::UpToLimit(a)) = side else {
                 panic!("{how:?}: {:?}", e.sides);
@@ -4600,7 +4667,9 @@ fn a_cone_turned_far_with_its_ends_apart_runs_on_across_its_side_as_itself() {
     let c = Surface::from(c);
     let round = [BoxSide::UMin, BoxSide::UMax];
     let how = Continuity::Natural;
-    let far = c.extended_sides_apart(&kk, &round, how, 30.0).unwrap();
+    let far = c
+        .extended_sides_apart(&kk, None, &round, how, 30.0, NotExact::Named)
+        .unwrap();
     let near = c.extended_sides(&kk, &round, how, 10.0).unwrap();
     let own = c.natural_uv_domain_with_nurb(&kk).unwrap();
     let within = near.surface.natural_uv_domain_with_nurb(&kk).unwrap();
@@ -4646,12 +4715,19 @@ fn a_torus_carried_on_before_turns_round_its_axis_as_one_with_its_label() {
     );
     let tube = [BoxSide::VMin, BoxSide::VMax];
     let once = torus
-        .extended_sides_apart(&kk, &tube, Continuity::Natural, 14.0)
+        .extended_sides_apart(&kk, None, &tube, Continuity::Natural, 14.0, NotExact::Named)
         .unwrap()
         .surface;
     let round = [BoxSide::UMin, BoxSide::UMax];
     let e = once
-        .extended_sides_apart(&kk, &round, Continuity::Natural, 42.0)
+        .extended_sides_apart(
+            &kk,
+            None,
+            &round,
+            Continuity::Natural,
+            42.0,
+            NotExact::Named,
+        )
         .unwrap();
     let box_uv = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
     let turn = (0.4999 * 270.0_f64).to_radians();
@@ -4693,7 +4769,14 @@ fn a_torus_with_a_short_tube_runs_on_well_short_of_where_its_parameters_end() {
     for (asked, along) in [(40.0, 27.488_935_718_910_7), (24.0, 24.0)] {
         let sides = [BoxSide::VMin, BoxSide::VMax];
         let e = torus
-            .extended_sides_apart(&kk, &sides, Continuity::Natural, asked)
+            .extended_sides_apart(
+                &kk,
+                None,
+                &sides,
+                Continuity::Natural,
+                asked,
+                NotExact::Named,
+            )
             .unwrap();
         for done in [e.sides[2], e.sides[3]] {
             let (a, capped) = match done {

@@ -959,7 +959,8 @@ fn extended_on(
 /// How far `side` of `form` round the axis turns for a caller that keeps the two ends apart
 /// ([`Keeping::ends_apart`]): `distance` along the least of the circles its points at
 /// [`APART_STEPS`] steps turn on, no farther than [`APART`] of the turn `open`. A point that far
-/// across the surface from the side turns no farther about the axis. The distance measured at the
+/// across the surface from the side turns no farther about the axis, but for what a circle between
+/// two steps is smaller by. The distance measured at the
 /// side's middle, up to a quarter of `open`, falls short on the circles nearer the axis. `None`
 /// where that quarter holds the turn: the side is extended as it always is.
 fn apart_reach(

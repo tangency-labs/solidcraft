@@ -9,15 +9,15 @@
 use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
-use super::trim::{extend_sheet_measured, untrim_face};
+use super::trim::{extend_sheet_keeping, untrim_face};
 use super::{Body, area, counts, make_box, make_cylinder, to_arrays};
 use crate::export::native;
-use crate::trim::{Continuation, Measure};
+use crate::trim::{Continuation, Keeping, Measure};
 use crate::{BooleanOp, Error, Result};
 
 /// The sheet extended all along its edge, the note left out: what `Brep::extend_sheet` asks.
 fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f64, how: Continuation) -> Result<Body> {
-    extend_sheet_measured(sheet, point, &[], tol, distance, how, Measure::AllAlong).map(|(b, _)| b)
+    extend_sheet_keeping(sheet, point, Keeping::default(), tol, distance, how, Measure::AllAlong).map(|(b, _)| b)
 }
 
 const TOL: f64 = 0.01;
