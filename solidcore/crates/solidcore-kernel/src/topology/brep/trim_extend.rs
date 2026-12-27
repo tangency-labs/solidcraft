@@ -682,14 +682,9 @@ fn joint(
             at_own_end(after, false, point, carried(after, z)),
         ]);
     }
-    let found = match native_failure(intersect_curves(
-        k,
-        &before.now.curve,
-        &after.now.curve,
-        true,
-    ))? {
-        Some(found) => found,
-        None => return Err(apart()),
+    let crossing = intersect_curves(k, &before.now.curve, &after.now.curve, true);
+    let Some(found) = native_failure(crossing)? else {
+        return Err(apart());
     };
     let points = found.points.unwrap_or_default();
     let mut best: Option<(Point3, f64, f64)> = None;
@@ -837,7 +832,7 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, picks: &[EdgeId], how: Move
             let end = end.as_ref().map(|[end, _]| end);
             match (m, start, end) {
                 (Some(m), Some(start), Some(end)) => {
-                    push_moved(k, m, start, end, tol, &mut new_outer)?
+                    push_moved(k, m, start, end, tol, &mut new_outer)?;
                 }
                 (Some(_), _, _) => {
                     return Err(SolidError::invalid_input(
