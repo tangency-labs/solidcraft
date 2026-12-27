@@ -93,6 +93,7 @@
 //!   inside the merge do not maintain) rewritten from its use links by
 //!   [`Brep::refresh_cached_topology`]; nothing else changes.
 
+use crate::boolean::ball_seats::{BallPair, Verdict};
 use crate::boolean::merge::MergeOptions;
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Result, SolidError};
@@ -1275,6 +1276,93 @@ fn merge_boolean_with_driver(
         crate::boolean::operand_tolerances::size_default_peer(k, &mut brep1, &mut brep2)?;
     }
 
+    // (not upstream, tangency-labs/solidcraft#33616) two whole balls that lie a hair apart, or
+    // meet in a circle beside a pole, are turned about their centres where that is needed, so that
+    // where their poles and seams happen to lie decides nothing (`boolean/ball_seats.rs`)
+    if matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    ) {
+        if let Some(pair) = BallPair::of(k, &mut brep1, &mut brep2)? {
+            return merge_ball_pair(
+                k,
+                &pair,
+                [&brep1, &brep2],
+                operation,
+                options,
+                method,
+                &driver,
+            );
+        }
+    }
+    merge_with_finer_retry(k, brep1, brep2, operation, options, method, driver)
+}
+
+/// [`merge_boolean_with_driver`] of two whole balls whose poles or seams lie where the circle they
+/// meet in runs: tried with the balls laid each way [`BallPair::lays`] names, until a result is
+/// the one they give ([`BallPair::judge`]). Where none is, the first try's answer stands, except
+/// one that gives a ball back whole, which is refused.
+///
+/// # Errors
+///
+/// The first try's; [`BooleanFailure::IntersectionNotImprinted`]; a cancellation.
+fn merge_ball_pair(
+    k: &mut Kernel,
+    pair: &BallPair,
+    [brep1, brep2]: [&Brep; 2],
+    operation: BooleanOperation,
+    options: Option<MergeOptions>,
+    method: MergeMethod,
+    driver: &crate::boolean::merge::p3::DependencyMerge,
+) -> Result<MergeOutcome> {
+    let passed = k.upstream_ub_passed.clone();
+    let mut first = None;
+    for &lay in pair.lays() {
+        k.check_cancelled(OP_BOOLEAN)?;
+        k.upstream_ub_passed = passed.clone();
+        let mut a = brep1.clone_standing_for_self_keeping_definitions()?;
+        let mut b = brep2.clone_standing_for_self_keeping_definitions()?;
+        let made = pair.lay(k, lay, &mut a, &mut b).and_then(|()| {
+            merge_with_finer_retry(k, a, b, operation, options, method, driver.fresh_copy())
+        });
+        let (verdict, made) = match made {
+            Err(e) if stopped(&e) => return Err(e),
+            Err(e) => (Verdict::Wrong, Err(e)),
+            Ok(mut made) => {
+                BallPair::lay_back(lay, &mut made.0.result)?;
+                (pair.judge(k, &made.0.result, operation)?, Ok(made))
+            }
+        };
+        if verdict == Verdict::Right {
+            return made;
+        }
+        if first.is_none() {
+            first = Some((verdict, made, k.upstream_ub_passed.clone()));
+        }
+    }
+    match first {
+        Some((Verdict::Right | Verdict::Wrong, made, passed)) => {
+            k.upstream_ub_passed = passed;
+            made
+        }
+        Some((Verdict::GivenBack, ..)) | None => Err(SolidError::boolean(
+            OP_BOOLEAN,
+            BooleanFailure::IntersectionNotImprinted,
+        )),
+    }
+}
+
+/// [`merge_boolean_with_driver`] of operands as they lie, run once more with the coarser one's
+/// tolerance tightened where a finer sub-default one is refused.
+fn merge_with_finer_retry(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: BooleanOperation,
+    options: Option<MergeOptions>,
+    method: MergeMethod,
+    driver: crate::boolean::merge::p3::DependencyMerge,
+) -> Result<MergeOutcome> {
     // Only snapshot operands when one carries a sub-default tolerance strictly finer than the
     // other's: ordinary booleans pay no snapshot cost, and only a `FaceLoopsTouch` refusal
     // retries after tightening the coarser operand to the finer one's tolerance.

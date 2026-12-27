@@ -304,7 +304,9 @@ pub enum BooleanFailure {
     /// two vertices, one of each operand, farther apart than their intersection tolerance, so
     /// none was imprinted and the merge would give an operand back unchanged. Two equal balls
     /// offset by a little more than the tolerance meet in a circle that runs within the
-    /// tolerance of both balls' poles, which lie that offset apart. Class `failed`.
+    /// tolerance of both balls' poles, which lie that offset apart (two whole balls are turned
+    /// off such poles before the merge, `boolean/ball_seats.rs`; cut ones keep theirs). Class
+    /// `failed`.
     IntersectionNotImprinted,
     /// Replacing a group of overlapping intersection curves failed after the group's
     /// curves were taken out of the intersection: what is left records neither the group
