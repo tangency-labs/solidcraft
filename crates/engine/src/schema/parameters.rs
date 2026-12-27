@@ -967,6 +967,8 @@ pub enum ParameterUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A saved plane's distance from its support.
+    Section { section: u64, name: String, plane: u64 },
     /// The expression a linked component gives its design's parameter `parameter`.
     Link { component: u64, name: String, parameter: String },
     /// A part number built from an expression (its `part_number_expression`): a component's, or
@@ -988,6 +990,7 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Rule { kind, name, field } => ParameterUser::Rule { kind, name, field },
             ParamUser::Canvas { canvas, name, input } => ParameterUser::Canvas { canvas, name, input },
             ParamUser::Mirror { occurrence, name, input } => ParameterUser::Mirror { occurrence, name, input },
+            ParamUser::Section { section, name, plane } => ParameterUser::Section { section, name, plane },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
             ParamUser::Link { component, name, parameter } => ParameterUser::Link { component, name, parameter },
             ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },

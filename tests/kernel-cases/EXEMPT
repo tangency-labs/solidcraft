@@ -28,6 +28,7 @@ annotation.plane.delete           model annotations: no geometry, tested in crat
 annotation.plane.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.plane.list             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.standard               model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.zone                   model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 appearance.assign                 appearance only: colours and textures
 appearance.chain                  appearance only: colours and textures
 appearance.copy                   appearance only: colours and textures
@@ -148,7 +149,9 @@ document.metadata                 document metadata and revisions
 document.metadata.remove          document metadata and revisions
 document.metadata.set             document metadata and revisions
 document.revision                 document metadata and revisions
+drawing.auto_center_mark.defaults a drawing: tested in crates/engine/src/drawing_scene_tests.rs
 drawing.auto_center_mark.exclude  a drawing: tested in crates/engine/tests/unit/drawing_dimension_tests.rs
+drawing.auto_center_mark.hide     a drawing: tested in crates/engine/src/drawing_scene_tests.rs
 drawing.auto_center_mark.include  a drawing: tested in crates/engine/tests/unit/drawing_dimension_tests.rs
 drawing.auto_center_mark.inspect  a drawing: tested in crates/engine/tests/unit/drawing_dimension_tests.rs
 drawing.auto_center_mark.set      a drawing: tested in crates/engine/tests/unit/drawing_dimension_tests.rs
@@ -163,14 +166,17 @@ drawing.center_circle.edit        paper annotation: tested in crates/engine/src/
 drawing.center_circle.inspect     paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_circle.remove      paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_line.add          paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
+drawing.center_line.between      paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_line.edit         paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_line.inspect      paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_line.remove       paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_mark.add          paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
+drawing.center_mark.align        paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_mark.edit         paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_mark.inspect      paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_mark.remove       paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.center_marks.from_holes   paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
+drawing.center_style.set          paper annotation: tested in crates/engine/src/cmd/drawing_centre_mark_tests.rs
 drawing.check                     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.close                     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.create                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -321,6 +327,7 @@ form.edit_face                     Forms Edit Face: form_mode_keeps_the_edit_fac
 form.edit_face.move                Forms Edit Face: form_mode_moves_points_by_their_share_of_an_expression in crates/engine/src/cmd/edit_face_tests.rs
 form.extrude                       Forms construction: form_extrude_of_a_sketch_rectangle_finishes_to_its_prism_follows_the_sketch_and_reopens in crates/engine/src/cmd/forms_prototype/extrude.rs
 form.pipe                          Forms construction: pipe_path_preview_saved_recompute_sculpt_freeze_and_regeneration_are_undoable in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.cage_check         Forms cage check: a_box_has_eight_star_points_and_the_check_changes_nothing in crates/engine/src/cmd/forms_prototype/cage_check_tests.rs
 form.prototype.close              Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.commit             Forms finishing: matched_open_tools_cap_for_join_and_cut_and_reopen_without_changing_the_source_cage in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.create             Forms primitives and editing in crates/engine/src/cmd/forms_prototype.rs
@@ -387,6 +394,7 @@ generator.parse                   reads an ordering code against a package, no g
 generator.template                tries a field template alone: crates/engine/tests/unit/cmd/generator_tests.rs and crates/engine/tests/unit/generator/code_template_tests.rs
 inspect.accessibility             display analysis: shading
 inspect.analysis                  display analysis: which one is on
+inspect.check_body                read-only query: tested in crates/engine/src/schema/inspect_tests.rs
 inspect.classify_points           exact read query: crates/engine/src/schema/inspect_tests.rs classification, normals, trim, tolerance and hostile inputs
 inspect.colored_components        display: component colours
 inspect.compare_picture           display analysis: a picture compared with the outline
@@ -449,6 +457,7 @@ markup.reject                     review markups: crates/engine/src/cmd/markups_
 markup.reopen                     review markups: crates/engine/src/cmd/markups_tests.rs
 markup.reply                      review markups: crates/engine/src/cmd/markups_tests.rs
 markup.resolve                    review markups: crates/engine/src/cmd/markups_tests.rs
+material.contact                  materials and their properties: no geometry, tested in crates/engine/src/tests/openusd.rs
 material.delete                   materials and their properties
 material.edit                     materials and their properties
 material.inspect                  materials and their properties
