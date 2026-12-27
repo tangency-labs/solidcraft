@@ -495,9 +495,9 @@ fn amalgamate_follows_saved_origins_and_accepts_between_faces() {
     let named = s.doc_mut().assembly.origins.iter_mut().find(|o| o.id == origin).unwrap();
     named.name = "Moved seat".into();
     named.origin.snap = solidcraft_doc::joints::Snap::Point {
-        point: solidcraft_geom::Vec3::new(38.0, 25.0, 10.0),
-        z: Some(solidcraft_geom::Vec3::Z),
-        x: Some(solidcraft_geom::Vec3::X),
+        point: cad_values::Vec3::new(38.0, 25.0, 10.0),
+        z: Some(cad_values::Vec3::Z),
+        x: Some(cad_values::Vec3::X),
     };
     s.refresh();
     let moved = s.model.state().bodies.iter().find(|b| b.name != "Plate").unwrap().clone();
