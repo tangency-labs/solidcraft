@@ -13575,8 +13575,8 @@ fn chamfer_sides_impl_in(
 /// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
 /// gives nothing or fails, `attempt` runs with each ball's trace ended at the edge's end
 /// (`with_traces_ending_at_the_edge`, solidcraft#41907): one that ran on past it into a cylinder's
-/// axis must not cost the chamfer its setback either. Where that is refused too, the rest goes as
-/// if none of these had run. [`with_rim_chamfers`] leaves out
+/// axis must not cost the chamfer its setback either. Then so with the seams cleared. Where that is
+/// refused too, the rest goes as if none of these had run. [`with_rim_chamfers`] leaves out
 /// `round_the_rim` or all the others.
 fn held_or_one_offset<T>(
     body: &Body,
@@ -13633,17 +13633,22 @@ fn held_or_one_offset<T>(
             crate::session::code_back(code);
         }
     }
-    // (solidcraft#41907) the setback held, with each trace ended at the edge's end
-    match crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
-        crate::body::expecting_unchanged(body, edits, || with_traces_ending_at_the_edge(&attempt))
-    }) {
-        Ok(built) => return Ok(built),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-            return Err(e);
-        }
-        Err(_) => {
-            crate::session::note_back(note);
-            crate::session::code_back(code);
+    // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
+    // seams cleared
+    let cleared = || with_seams_cleared(&attempt);
+    let ended: [&dyn Fn() -> Result<T>; 2] = [&attempt, &cleared];
+    for held in ended {
+        match crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
+            crate::body::expecting_unchanged(body, edits, || with_traces_ending_at_the_edge(held))
+        }) {
+            Ok(built) => return Ok(built),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            Err(_) => {
+                crate::session::note_back(note);
+                crate::session::code_back(code);
+            }
         }
     }
     match refused {

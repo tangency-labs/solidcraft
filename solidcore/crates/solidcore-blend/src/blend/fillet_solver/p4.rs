@@ -4660,20 +4660,16 @@ fn c6_compute_point_values(
         // Not upstream (tangency-labs/solidcraft#40741): a neighbour lies in the plane one step
         // along the seed direction. On a whole rim the step back from the first point can end
         // elsewhere on the rim, where the edge's curve is read before its start: that point is
-        // no neighbour, and the one ahead gives the tangent alone. 100 steps away is over
+        // no neighbour, and the other side gives the tangent alone. 100 steps away is over
         // 89 degrees off the seed direction.
-        // Only the one behind, and only beside one ahead that is near: a step ahead that ends far
-        // away is a branch that ends here (a chamfer held at its size, run on past its edge's end to
-        // where its ball's centre comes onto the cylinder's axis), and the trace is to end there,
-        // as it does on the tangent the two give (tangency-labs/solidcraft#41804).
         let near = |pts: &(Point3, Point3)| {
             ((pts.0 + pts.1) / 2.0 - point.crv_pos()).length() <= 100.0 * step.abs()
         };
         // (a tangent point's steps are checked above)
-        let back_pts = if !tangent_point && forw_pts.as_ref().is_some_and(near) {
-            back_pts.filter(near)
-        } else {
-            back_pts
+        let (forw_pts, back_pts) = match (forw_pts.filter(near), back_pts.filter(near)) {
+            (None, None) => (forw_pts, back_pts),
+            found if !tangent_point => found,
+            _ => (forw_pts, back_pts),
         };
         let (step_pt_forw, step_pt_back) = match (forw_pts, back_pts) {
             (Some((f0, f1)), Some((b0, b1))) if !tangent_point => {

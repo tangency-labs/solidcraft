@@ -1662,41 +1662,123 @@ pub(crate) fn corner_section_contact(
     Ok(Some(CornerContact { point, in_plane }))
 }
 
-/// As [`corner_section_contact`], with the section looked for on both faces continued past their
-/// ends as the trace continues them (`FilletSolverOps::setup_offset_extension`): for a corner
-/// whose section on the faces themselves is not found. Where a face leans against the end
-/// face, the plane normal to the edge at its end leaves the part, and the ball touches the other
-/// face a little past its end there.
-///
-/// On the wider faces that plane can hold a second ball, at another edge between the same two
-/// faces: a flat cut on a cylinder meets it along two edges, and the ball at the far one is the
-/// mirror image of this one's. Only a section whose ball has its centre in the vertex's own plane
-/// is taken (the solve lets that plane move where it finds none in it), and only where the vertex
-/// lies between the two contacts along the line through them. The ball of this edge has it so;
-/// from the far edge's ball the vertex lies beyond the contact on the face between the two edges.
-/// `None` for any other section.
+/// A ball's section shown to be of the solver's own edge ([`own_section`]).
+#[derive(Debug, Clone, Copy)]
+struct OwnSection {
+    /// Its parameters on the two faces' surfaces.
+    uvs: [Point2; 2],
+    /// Its contacts with them.
+    contacts: [Point3; 2],
+}
+
+/// Whether the edge's point `at` lies between the contacts `a` and `b` of a ball's section, along
+/// the line through them. The ball that rolls along the edge has it so. Two faces can meet along
+/// more than one edge (a flat cut on a cylinder: two), and the plane normal to one can hold the
+/// ball of another too, the mirror image of its own: from that one the point lies beyond the
+/// contact on the face between the two edges.
+fn lies_between(at: Point3, a: Point3, b: Point3) -> bool {
+    let across = b - a;
+    (at - a).dot(across) > 0.0 && (b - at).dot(across) > 0.0
+}
+
+/// The ball's section in the plane normal to `curve` (the solver's edge) at `t`, over `domains`,
+/// solved from the parameters `guess`, or from the edge's point for `None` ([`edge_section`]).
+/// `None` unless the ball's centre lies in that plane (the solve lets the plane move where it
+/// finds no section in it) and the edge's point between the contacts ([`lies_between`]).
 ///
 /// # Errors
 ///
-/// As [`corner_section_contact`], and those of the extension.
-fn corner_section_contact_past_faces(
+/// Those of the section solve and the evaluations.
+fn own_section(
+    k: &Kernel,
+    ops: &mut dyn FilletSolverOps,
+    target: &mut Brep,
+    curve: &Curve,
+    t: f64,
+    domains: &[Extent2d; 2],
+    guess: Option<[Point2; 2]>,
+) -> Result<Option<OwnSection>> {
+    let jet = curve.evaluate(k, t, 1, true, false)?;
+    let (Some(&at), Some(&tangent)) = (jet.first(), jet.get(1)) else {
+        return Ok(None);
+    };
+    let normal = tangent.unitize()?;
+    let section = match guess {
+        None => edge_section(ops, k, target, curve, t, domains)?,
+        Some([g0, g1]) => {
+            let mut section = TsectPnt::new();
+            ops.point_on_plane_solve(
+                k,
+                Some(target),
+                at,
+                normal,
+                &domains[0],
+                &domains[1],
+                g0,
+                g1,
+                &mut section,
+            )?
+            .then_some(section)
+        }
+    };
+    let Some(section) = section else {
+        return Ok(None);
+    };
+    // the ball's centre and its contacts, read past a face's end as the solve read them
+    ops.setup_offset_values(&section, None)?;
+    let (Some(first), Some(second)) = (ops.solver().surface(0)?, ops.solver().surface(1)?) else {
+        return Ok(None);
+    };
+    let (first, second) = (&first.surface.surface, &second.surface.surface);
+    let uvs = [
+        section.uv_pos(SrfIndex::First),
+        section.uv_pos(SrfIndex::Second),
+    ];
+    let centre = first.evaluate_point(k, uvs[0])?;
+    let contacts = [
+        first.base_point_extending_for_call(k, uvs[0])?,
+        second.base_point_extending_for_call(k, uvs[1])?,
+    ];
+    let in_plane = (centre - at).dot(normal).abs() <= ops.solver().approx_tol_3d;
+    let own = in_plane && lies_between(at, contacts[0], contacts[1]);
+    Ok(own.then_some(OwnSection { uvs, contacts }))
+}
+
+/// How many sections [`own_corner_section`] solves on its way along the edge before it gives up.
+const OWN_SECTION_SOLVES: usize = 64;
+
+/// The contacts of the ball's section at the corner `vertex`, of the ball that rolls along the
+/// solver's edge, on both faces continued past their ends as the trace continues them
+/// (`FilletSolverOps::setup_offset_extension`): where a face leans against the end face, the
+/// plane normal to the edge at its end leaves the part, and the ball touches the other face a
+/// little past its end.
+///
+/// A solve started on the edge can end at another edge's ball ([`lies_between`]). So a section
+/// shown to be this edge's is taken where that solve finds one, at the corner itself, at the
+/// edge's other end or in its middle, and followed to the corner, each section solved from the
+/// one before and shown to be this edge's in turn, in steps halved where one is not. `None` where
+/// that does not reach the corner.
+///
+/// # Errors
+///
+/// Those of the topology queries, the extension and [`own_section`].
+fn own_corner_section(
     k: &Kernel,
     ops: &mut dyn FilletSolverOps,
     target: &mut Brep,
     vertex: Option<VertexId>,
-    rail_index: usize,
-) -> Result<Option<CornerContact>> {
+) -> Result<Option<[Point3; 2]>> {
     let (Some(vertex), Some(edgeuse)) = (vertex, ops.solver().edgeuse(0)?) else {
         return Ok(None);
     };
     let Some(edge_id) = eu1::edge(target, edgeuse)? else {
         return Ok(None);
     };
-    let edge_interval = edge::interval(target, edge_id)?;
-    let t = if edge::start_vertex(target, edge_id)? == Some(vertex) {
-        edge_interval.min()
+    let interval = edge::interval(target, edge_id)?;
+    let (t, other) = if edge::start_vertex(target, edge_id)? == Some(vertex) {
+        (interval.min(), interval.max())
     } else if edge::end_vertex(target, edge_id)? == Some(vertex) {
-        edge_interval.max()
+        (interval.max(), interval.min())
     } else {
         return Ok(None);
     };
@@ -1717,48 +1799,86 @@ fn corner_section_contact_past_faces(
     for (base, domain) in bases.iter().zip(&mut domains) {
         ops.setup_offset_extension(k, base, domain)?;
     }
-    let Some(section) = edge_section(ops, k, target, &curve, t, &domains)? else {
-        return Ok(None);
-    };
-    // the ball's centre and its two contacts, each read as the solve did, past the face's end too
-    ops.setup_offset_values(&section, None)?;
-    let (Some(first), Some(second)) = (ops.solver().surface(0)?, ops.solver().surface(1)?) else {
-        return Ok(None);
-    };
-    let uvs = [
-        section.uv_pos(SrfIndex::First),
-        section.uv_pos(SrfIndex::Second),
-    ];
-    let centre = first.surface.surface.evaluate_point(k, uvs[0])?;
-    let contacts = [
-        first
-            .surface
-            .surface
-            .base_point_extending_for_call(k, uvs[0])?,
-        second
-            .surface
-            .surface
-            .base_point_extending_for_call(k, uvs[1])?,
-    ];
-    let jet = curve.evaluate(k, t, 1, true, false)?;
-    let (Some(&at), Some(&tangent)) = (jet.first(), jet.get(1)) else {
-        return Ok(None);
-    };
-    let off_plane = (centre - at).dot(tangent.unitize()?).abs();
-    let across = contacts[1] - contacts[0];
-    let between = (at - contacts[0]).dot(across) > 0.0 && (contacts[1] - at).dot(across) > 0.0;
-    if off_plane > ops.solver().approx_tol_3d || !between {
-        return Ok(None);
+    let mut found = None;
+    for start in [t, other, interval.evaluate(0.5)] {
+        if let Some(own) = own_section(k, ops, target, &curve, start, &domains, None)? {
+            found = Some((start, own));
+            break;
+        }
     }
-    let point = if rail_index == 0 {
-        contacts[0]
-    } else {
-        contacts[1]
+    let Some((mut at, mut own)) = found else {
+        return Ok(None);
     };
-    // the section is the vertex's own, so the radius-based guess is not needed after it
-    Ok(Some(CornerContact {
+    let mut step = t - at;
+    for _ in 0..OWN_SECTION_SOLVES {
+        if at == t {
+            break;
+        }
+        let next = if (t - at).abs() <= step.abs() {
+            t
+        } else {
+            at + step
+        };
+        match own_section(k, ops, target, &curve, next, &domains, Some(own.uvs))? {
+            Some(section) => (at, own) = (next, section),
+            None => step *= 0.5,
+        }
+    }
+    Ok((at == t).then_some(own.contacts))
+}
+
+/// Rail `rail_index`'s contact at the corner `vertex`: [`corner_section_contact`]'s, unless there
+/// is none, or it is shown to be of another edge's ball ([`lies_between`]), and
+/// [`own_corner_section`] finds this edge's. A rail rolled over onto another face keeps the first.
+///
+/// # Errors
+///
+/// Those of [`corner_section_contact`]; a cancellation in the second look (another failure there
+/// finds nothing).
+fn corner_contact_of_own_edge(
+    k: &Kernel,
+    ops: &mut dyn FilletSolverOps,
+    target: &mut Brep,
+    vertex: Option<VertexId>,
+    rail_index: usize,
+) -> Result<Option<CornerContact>> {
+    let first = corner_section_contact(k, ops, target, vertex, rail_index)?;
+    if ops.solver().rolled_faces.iter().any(Option::is_some) {
+        return Ok(first);
+    }
+    if let (Some(contact), Some(vertex)) = (first, vertex) {
+        let other = corner_section_contact(k, ops, target, Some(vertex), 1 - rail_index)?;
+        let at = target.vertex(vertex)?.point;
+        if other.is_none_or(|other| lies_between(at, contact.point, other.point)) {
+            return Ok(first);
+        }
+    }
+    // a second look that finds nothing leaves the solver as the first left it
+    let mut offsets = [None; 2];
+    for (rail, offset) in offsets.iter_mut().enumerate() {
+        *offset = ops
+            .solver()
+            .surface(rail)?
+            .map(|slot| slot.surface.offset_distance());
+    }
+    let weights = ops.solver().station_weights;
+    let own = match own_corner_section(k, ops, target, vertex) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        found => found.ok().flatten(),
+    };
+    let Some(contacts) = own else {
+        ops.solver_mut().station_weights = weights;
+        for (rail, offset) in offsets.into_iter().enumerate() {
+            if let (Some(slot), Some(offset)) = (ops.solver_mut().surface_mut(rail)?, offset) {
+                slot.surface.set_offset_distance(offset);
+            }
+        }
+        return Ok(first);
+    };
+    // (`in_plane: false` keeps the search's other guesses, the radius-based one first, after it)
+    Ok(contacts.get(rail_index).map(|&point| CornerContact {
         point,
-        in_plane: true,
+        in_plane: false,
     }))
 }
 
@@ -1766,9 +1886,8 @@ fn corner_section_contact_past_faces(
 /// `rail_index`'s contact of the ball's section in the plane through the edge's end at
 /// `vertex`, normal to the edge there ([`edge_section`]), dropped onto the side edge within
 /// `interval`. That section starts on the edge, so it is the ball of this round, not one the
-/// faces hold elsewhere. Where the faces themselves hold no section there, it is looked for a
-/// little past their ends ([`corner_section_contact_past_faces`]). `None` where `vertex` ends
-/// neither end of the solver's edge, or the section is not found.
+/// faces hold elsewhere ([`corner_contact_of_own_edge`]). `None` where `vertex` ends neither end of
+/// the solver's edge, or the section is not found.
 ///
 /// # Errors
 ///
@@ -1782,14 +1901,7 @@ fn corner_section_on_side_edge(
     side_edge: EdgeId,
     interval: &Extent1d,
 ) -> Result<Option<CornerGuess>> {
-    // the section on the faces themselves first; past their ends only where there is none
-    let contact = match corner_section_contact(k, ops, target, vertex, rail_index)? {
-        Some(contact) => Some(contact),
-        // where that look fails, the search goes on from its other guesses, as without it
-        None => corner_section_contact_past_faces(k, ops, target, vertex, rail_index)
-            .ok()
-            .flatten(),
-    };
+    let contact = corner_contact_of_own_edge(k, ops, target, vertex, rail_index)?;
     let Some(contact) = contact else {
         return Ok(None);
     };

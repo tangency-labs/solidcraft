@@ -1,1 +1,0 @@
-blend: a chamfer held at its size along its edge is followed to its end again where a step ahead leaves its branch, as in 0.73.0, and is not made by one offset instead, far too wide (#41804)

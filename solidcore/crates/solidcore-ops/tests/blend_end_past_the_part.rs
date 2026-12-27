@@ -7,7 +7,7 @@
 //!
 //! The volumes are worked out apart from the kernel. At each height the chamfer runs straight
 //! from the flat to the cylinder, between the contacts of the ball that touches both from inside,
-//! of radius `d tan(a / 2)`, `a` the angle between the outward normals there. What lies between
+//! of radius `d tan(a / 2)`, `a` the angle between the two faces there. What lies between
 //! the edge, the flat, that line and the cylinder is integrated over the height.
 #![allow(
     clippy::disallowed_methods, // closed-form placements, not ops geometry
@@ -30,6 +30,8 @@ struct Shaft {
     height: f64,
     off: f64,
     lean: f64,
+    /// The angle of the cylinder's seam about +Z from +X, in degrees.
+    seam: f64,
     /// Turned about the axis by this many degrees after the cut (the seam goes with it).
     turn: f64,
 }
@@ -40,6 +42,7 @@ const REPORT: Shaft = Shaft {
     height: 19.62,
     off: 18.212_898_334_414_33,
     lean: 0.020_000_002_782,
+    seam: 0.0,
     turn: 0.0,
 };
 
@@ -58,6 +61,8 @@ impl Shaft {
     fn chamfered(&self, side: f64, d: f64) -> f64 {
         all_fixes();
         let rod = make_cylinder([0.0; 3], self.radius, self.height).unwrap();
+        rod.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], self.seam.to_radians()).unwrap())
+            .unwrap();
         let cut = beyond([0.0, -self.off, 0.0], self.lean);
         let part = boolean(rod, cut, BooleanOp::Subtract).unwrap().unwrap();
         let turn = self.turn.to_radians();
@@ -74,8 +79,8 @@ impl Shaft {
     }
 }
 
-/// #41907's part: at 1 to 1.9 mm the chamfer's end lies on the end edge's near half. At 3.513 mm the
-/// section looked for past the part's end is the one at the flat's other edge, which must not
+/// #41907's part. At 1 to 1.9 mm the section at the edge's end is found only past the part's end;
+/// at 3.513 mm a solve from the edge's end finds the one at the flat's other edge, which must not
 /// be taken.
 #[test]
 fn a_chamfer_beside_a_leaning_flat_stays_on_its_own_edge() {
@@ -94,32 +99,97 @@ fn a_chamfer_beside_a_leaning_flat_stays_on_its_own_edge() {
     }
 }
 
-/// The same chamfer on the flat's other edge, and with the part turned.
+/// The same chamfers on the flat's other edge and with the part turned, and one whose border
+/// crosses the cylinder's seam.
 #[test]
 fn a_chamfer_beside_a_leaning_flat_is_the_same_on_either_edge_and_turned() {
-    let want = 21_009.535_470;
-    for (side, turn) in [(-1.0, 0.0), (1.0, 90.0), (-1.0, 90.0), (1.0, 40.0)] {
-        let got = Shaft { turn, ..REPORT }.chamfered(side, 1.9);
+    for (side, turn, seam, d, want) in [
+        (-1.0, 0.0, 0.0, 1.9, 21_009.535_470),
+        (1.0, 90.0, 0.0, 1.9, 21_009.535_470),
+        (-1.0, 90.0, 0.0, 1.9, 21_009.535_470),
+        (1.0, 40.0, 0.0, 1.9, 21_009.535_470),
+        (-1.0, 0.0, 0.0, 3.513, 20_975.426_463),
+        (1.0, 0.0, -65.05, 3.513, 20_975.426_463),
+    ] {
+        let got = Shaft {
+            seam,
+            turn,
+            ..REPORT
+        }
+        .chamfered(side, d);
         assert!(
             (got - want).abs() < 1e-3,
-            "side {side}, turned {turn}: {got} against {want}"
+            "side {side}, turned {turn}, seam {seam}, chamfer {d}: {got} against {want}"
         );
     }
 }
 
-/// Two more parts whose chamfer took too much off, with no message: 339.8047 and 264316.5 were
-/// left.
+/// Three more parts whose chamfer took too much off, with no message: 339.8047, 264316.5 and
+/// 52663.75 were left.
 #[test]
 fn a_chamfer_beside_a_leaning_flat_takes_no_more_than_its_size() {
     for (radius, height, off, lean, d, want) in [
         (5.0, 4.41, 4.5725, 0.02, 0.524, 340.124_169),
         (45.0, 66.65, 28.9235, 0.003_04, 16.891, 364_420.221_765),
+        (20.0, 65.48, 15.3682, 0.315_58, 4.164, 53_020.369_977),
     ] {
         let shaft = Shaft {
             radius,
             height,
             off,
             lean,
+            seam: 0.0,
+            turn: 0.0,
+        };
+        let got = shaft.chamfered(1.0, d);
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "radius {radius}, chamfer {d}: {got} against {want}"
+        );
+    }
+}
+
+/// The cylinder's seam on the edge. The first is right in 0.74.0 and must stay so (a first change for
+/// #41804 left 10625.3072); the others took too much or too little off, with no message, in
+/// 0.73.0 and 0.74.0 (72426.74 and 9513.81 were left): their trace ran on past the edge's end into the
+/// cylinder's axis.
+#[test]
+fn a_chamfer_with_the_seam_on_its_edge_keeps_its_size() {
+    for (radius, height, off, lean, seam, d, want) in [
+        (
+            10.0,
+            50.0,
+            6.710_631,
+            0.152_017,
+            -40.059_4,
+            0.808,
+            10_632.034_783,
+        ),
+        (
+            20.0,
+            100.0,
+            13.587_598,
+            0.213_886,
+            9.123_3,
+            5.787,
+            72_312.015_304,
+        ),
+        (
+            10.0,
+            50.0,
+            6.401_634,
+            0.149_882,
+            5.104_3,
+            3.291,
+            10_173.271_687,
+        ),
+    ] {
+        let shaft = Shaft {
+            radius,
+            height,
+            off,
+            lean,
+            seam,
             turn: 0.0,
         };
         let got = shaft.chamfered(1.0, d);

@@ -4261,7 +4261,8 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
 /// 0.73.0 built each at its size; in 0.74.0 those with the seam near the foot were refused as made at every
 /// point and came out by one offset for the whole edge, 2.5 mm about 400 mm³ too much off, with no
 /// message. The first is the report's part, at its five sizes; the others have the seam 2, 7, 15, 50
-/// and 90 mm up (`turn` moves it). The volumes are integrated apart from the kernel: at each height the
+/// and 90 mm up (`turn` moves it); 3 mm with it 50 up came out by one offset in 0.73.0 too.
+/// The volumes are integrated apart from the kernel: at each height the
 /// ball that touches the wall and the flat from inside, of radius `d tan(a / 2)`, `a` the angle between
 /// them there, and the straight line between the two contacts. The turn changes none of them.
 #[test]
@@ -4291,10 +4292,6 @@ fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
         let (sin, cos) = f64::to_radians(turn).det_sin_cos();
         let turned = |[x, y, z]: [f64; 3]| [x * cos - y * sin, x * sin + y * cos, z];
         for (size, want) in [(2.482, 19_294.210_490), (2.5, 19_290.404_982), (3.0, 19_176.043_287)] {
-            // (3 with the seam 50 up came out by one offset in 0.73.0 too: #37468)
-            if turn == 46.7 && size == 3.0 {
-                continue;
-            }
             let got = left(turned([0.0, -6.0, 0.0]), turned([0.0, -1.0, 0.08]), turned([x, y, 37.0]), size);
             assert!((got - want).abs() < 0.01, "turned {turn}, chamfer {size}: {got} against {want}");
         }
@@ -4325,8 +4322,10 @@ fn a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size() {
 
 /// #41907: a chamfer between a cylinder and a flat that leans slightly. 0.73.0 left only the cut-off chip
 /// at the first four sizes and 0.74.0 took far too much off, neither with a message; 3.513 mm was right in 0.73.0 and
-/// refused in 0.74.0. Then the same turned by 90 degrees, on the flat's other edge, and two parts from
-/// which both took too much. The volumes are integrated apart from the kernel, as for #41804's part above.
+/// refused in 0.74.0. Then the same turned by 90 degrees and on the flat's other edge, where 0.73.0 left only the
+/// chip at 3.513 mm too; three parts from which both took too much; and three with the cylinder's seam on
+/// the edge, the first right in 0.74.0, the others wrong in both.
+/// The volumes are integrated apart from the kernel, as for #41804's part above.
 #[test]
 fn a_small_chamfer_beside_a_leaning_flat_leaves_the_body_and_not_the_chip() {
     // the shaft |xy| <= radius, cut by the flat y = lean z - off, turned about its axis
@@ -4357,7 +4356,13 @@ fn a_small_chamfer_beside_a_leaning_flat_leaves_the_body_and_not_the_chip() {
         (report, 90.0, 1.0, 1.9, 21_009.535_470),
         (report, 0.0, -1.0, 1.9, 21_009.535_470),
         ([5.0, 4.41, 4.5725, 0.02], 0.0, 1.0, 0.524, 340.124_169),
+        (report, 0.0, -1.0, 3.513, 20_975.426_463),
+        (report, 100.175_9, 1.0, 3.513, 20_975.426_463),
         ([45.0, 66.65, 28.9235, 0.003_04], 0.0, 1.0, 16.891, 364_420.221_765),
+        ([20.0, 65.48, 15.3682, 0.315_58], 0.0, 1.0, 4.164, 53_020.369_977),
+        ([10.0, 50.0, 6.710_631, 0.152_017], 75.187_2, 1.0, 0.808, 10_632.034_783),
+        ([20.0, 100.0, 13.587_598, 0.213_886], 26.004_5, 1.0, 5.787, 72_312.015_304),
+        ([10.0, 50.0, 6.401_634, 0.149_882], 30.023_5, 1.0, 3.291, 10_173.271_687),
     ] {
         let got = left(part, turn, side, size);
         assert!((got - want).abs() < 1e-7 * want, "{part:?} turned {turn}, side {side}, chamfer {size}: {got} against {want}");

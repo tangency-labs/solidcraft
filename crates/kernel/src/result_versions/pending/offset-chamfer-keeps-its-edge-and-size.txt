@@ -1,0 +1,1 @@
+offset: a chamfer along an edge whose faces' angle changes stays on that edge and holds its size, where its section or its trace runs past the part's end, instead of being made by one offset, far too wide, or leaving only the cut-off chip (#41804, #41907)
