@@ -409,7 +409,7 @@ pub(super) fn unbuilt_body<'a>(s: &'a Session, name: &str) -> Option<(&'a str, &
     let definitions = s.model.state();
     let placements = s.doc.placements();
     let names = |f: &solidcraft_doc::Feature| {
-        f.body_names.iter().any(|own| {
+        f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).any(|own| {
             own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
         })
     };
@@ -510,7 +510,8 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
             let rho = s.doc.density(source);
             b.density_g_cm3 = Some(rho);
             // A body left out of the mass (`body.mass`) keeps its material and weighs nothing.
-            b.mass_g = Some(if s.doc.adds_mass(source) { v * rho / 1000.0 } else { 0.0 });
+            // A body given a mass weighs that.
+            b.mass_g = Some(if s.doc.adds_mass(source) { s.doc.body_mass(source).map_or(v * rho / 1000.0, |kg| kg * 1000.0) } else { 0.0 });
         }
         // A sheet made from surfaces (#6748) is sheet metal: its perforation fields' holes are
         // taken off its volume, area and centre where each body is measured (`measure_body`);

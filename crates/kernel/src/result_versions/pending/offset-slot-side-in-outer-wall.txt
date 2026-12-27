@@ -1,0 +1,1 @@
+offset: a shell open at the side of a slot is built where the narrow side beside it turns round only inside an outer wall (#40813)

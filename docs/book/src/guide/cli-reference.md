@@ -160,7 +160,8 @@ stops the run at that step, and nothing is written.
 ## Results, timings and profiles
 
 `run` prints each command's result with `--results` (otherwise the measurement), and `eval`
-prints the measurement, as JSON on stdout. `--json-out FILE` writes that JSON to a file
+prints the measurement, as JSON on stdout. What a step warns of, such as a point that lies on two
+parts, is printed on stderr either way, with the step's number. `--json-out FILE` writes that JSON to a file
 instead. The file is plain UTF-8, which is not what a redirect gives you everywhere: Windows
 PowerShell's `>` re-encodes a program's output, as UTF-16 or as UTF-8 with a byte-order mark
 depending on its settings, and strict JSON readers such as Python's `json.load` then refuse it.
