@@ -1037,14 +1037,16 @@ fn a_sketch_whose_spline_crosses_itself_extrudes_both_regions() {
 /// - `extrude-self-crossing-spline-picked-0.74.0.sc`, the loop picked by a point in it, which is
 ///   saved as its curve: still the loop.
 /// - `loft-self-crossing-spline-0.74.0.sc`, a loft from the whole sketch to a circle: refused, as
-///   from any sketch of two regions, so the open says that it no longer builds.
+///   from any sketch of two regions, so its body is kept as saved and the open says that the loft
+///   can't be rebuilt. After Undo it builds again with the loop picked as its section.
 #[test]
 fn designs_0_74_0_saved_with_one_region_of_a_self_crossing_spline_open_as_saved() {
+    const LOFT_REFUSED: &str = "Loft1 can't be rebuilt in this version (each loft section must be one profile)";
     let saved = [(3621.931912280391, 341)];
     for (file, was, says, rebuilt) in [
         ("extrude-self-crossing-spline-0.74.0.sc", saved, "B came out differently", vec![UNDER_THE_CROSSING, LOOP_ABOVE_IT]),
         ("extrude-self-crossing-spline-picked-0.74.0.sc", saved, "B came out differently", vec![LOOP_ABOVE_IT]),
-        ("loft-self-crossing-spline-0.74.0.sc", [(6767.729882527476, 341)], "no longer builds in this version", vec![]),
+        ("loft-self-crossing-spline-0.74.0.sc", [(6767.729882527476, 341)], LOFT_REFUSED, vec![]),
     ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut opened = crate::session();
@@ -1057,6 +1059,16 @@ fn designs_0_74_0_saved_with_one_region_of_a_self_crossing_spline_open_as_saved(
         assert!(kept.iter().any(|b| (b.0 - was[0].0).abs() < 1e-3 && b.1 == was[0].1), "{file}: {kept:?} after {said}");
         run(&mut opened, "edit.undo", json!({}));
         same_bodies(&format!("{file} rebuilt"), &measured(&mut opened), &rebuilt);
+        if says == LOFT_REFUSED {
+            assert!(said.contains("The body as it was saved is kept"), "{said}");
+            let sections = json!([{"sketch": "S", "profiles": [{"point": [15, 20]}]}, {"sketch": "T"}]);
+            let params = json!({"sections": sections, "operation": "new"});
+            run(&mut opened, "timeline.redefine", json!({"feature": "Loft1", "command": "solid.loft", "params": params}));
+            // 30 mm from the loop to a circle of radius 6: between the prisms on the two.
+            let made = measured(&mut opened);
+            let (circle, whole) = (std::f64::consts::PI * 36.0 * 30.0, LOOP_ABOVE_IT.0 * 3.0);
+            assert!(made.len() == 1 && made[0].0 > circle && made[0].0 < whole && made[0].1 < 10, "{made:?}");
+        }
     }
     crate::wait_for_kept_designs();
 }
