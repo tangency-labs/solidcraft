@@ -564,12 +564,12 @@ fn a_point_near_the_limit_is_measured_along_a_curved_face() {
 
 /// The two checks that accept an inset, on the record of a 40 × 20 rectangle and its inset by 5.
 fn checked(r: &solidcore_record::brep::Brep, cut: &solidcore_record::brep::Brep) -> [Result<()>; 2] {
-    [crate::inset::keeps_inside(r, 50.0, &[Vec3::new(20.0, 10.0, 0.0)], 5.0, None, &[]), placed(r, cut)]
+    [crate::inset::keeps_inside(r, 50.0, &[Vec3::new(20.0, 10.0, 0.0)], 5.0, None, &[], solidcore_ops::curve::KnotLines::Met), placed(r, cut)]
 }
 
 fn placed(r: &solidcore_record::brep::Brep, cut: &solidcore_record::brep::Brep) -> Result<()> {
     let plate = sheet(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)], vec![]);
-    crate::inset::lies_the_distance_inside(r, &plate, cut, 5.0, TOL, &[])
+    crate::inset::lies_the_distance_inside(r, &plate, cut, 5.0, TOL, &[], solidcore_ops::curve::KnotLines::Met)
 }
 
 /// An edge the kernel can't measure (here one whose interval is empty) fails both checks: it

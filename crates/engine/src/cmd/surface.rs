@@ -11639,28 +11639,39 @@ mod tests {
 
     /// `extend-loft-side-knot-line-0.69.2.sc` was saved by the SolidCraft 0.69.2 release CLI from
     /// [`bowed_loft`] with its side x = 0 extended 6.5 mm (#37096's script). 0.69.2 fell back to
-    /// extending it at its middle only, 937.2584522495124 mm², with a warning. This build meets
-    /// the distance all along the edge
-    /// ([`a_loft_s_side_is_extended_all_along_at_every_distance`]), so opened the sheet is shown as
-    /// saved, the rebuild says it came out differently and keeps it, and Undo shows it rebuilt, as
-    /// the design built fresh here.
+    /// extending it at its middle only, 937.2584522495124 mm², with a warning, and 0.75.0 still does.
+    /// The design stays so: opened, rebuilt, and edited to 6.4 and 6.1 mm and back it has the areas and
+    /// edges 0.75.0's CLI gives for the same edits, 6.4 met all along with its sides carried on by edges
+    /// of their own, 6.1 at the middle. The same extension made new meets the distance all along
+    /// ([`a_loft_s_side_is_extended_all_along_at_every_distance`]), about 0.1 mm² less.
     #[test]
-    fn a_loft_side_extension_that_fell_back_saved_by_0_69_2_says_it_came_out_differently() {
-        let saved = 937.2584522495124;
-        let mut fresh = bowed_loft();
-        run(&mut fresh, "surface.extend", json!({"body": "SheetA", "edges": [[0, 0, 10]], "mode": "natural", "distance": 6.5}));
-        let rebuilt = area(&fresh, "SheetA");
+    fn a_loft_side_extension_that_fell_back_saved_by_0_69_2_stays_as_it_was() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-loft-side-knot-line-0.69.2.sc");
         let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut opened, "doc.open", json!({"path": path}));
-        assert!((area(&opened, "SheetA") - saved).abs() < 1e-6, "shown as 0.69.2 saved it at first: {}", area(&opened, "SheetA"));
+        let is = |s: &Session, what: &str, want: f64, edges: usize| {
+            let has = s.world_state().unwrap().body("SheetA").unwrap().body.edge_count();
+            let got = area(s, "SheetA");
+            assert!((got - want).abs() < 1e-6 && has == edges, "{what}: {got} with {has} edges, not {want} with {edges}");
+        };
+        let saved = 937.2584522495124;
+        is(&opened, "as saved", saved, 4);
         let said = opened.settle_recheck(true).join(" ");
-        assert!(said.contains("came out differently"), "{said}");
-        assert!((area(&opened, "SheetA") - saved).abs() < 1e-6, "kept as saved: {}", area(&opened, "SheetA"));
-        run(&mut opened, "edit.undo", json!({}));
-        assert!((area(&opened, "SheetA") - rebuilt).abs() < 1e-6, "rebuilt: {}", area(&opened, "SheetA"));
-        let id = opened.doc.features.last().unwrap().id;
-        assert!(opened.model.result(id).unwrap().warning.is_none(), "rebuilt with nothing to say");
+        assert!(opened.model.recomputed > 0, "the saved extension is another build's: evaluated again");
+        assert!(!said.contains("came out differently"), "{said}");
+        is(&opened, "rebuilt", saved, 4);
+        let name = opened.doc.features.last().unwrap().name.clone();
+        for (distance, want, edges) in [(6.4, 935.1480520593957, 6), (6.1, 929.2445281236178, 4), (6.5, saved, 4)] {
+            run(&mut opened, "timeline.edit", json!({"feature": name, "set": {"distance": distance}}));
+            is(&opened, &format!("{distance} mm"), want, edges);
+        }
+        for want in [929.2445281236178, 935.1480520593957, saved] {
+            run(&mut opened, "edit.undo", json!({}));
+            assert!((area(&opened, "SheetA") - want).abs() < 1e-6, "undone to {want}: {}", area(&opened, "SheetA"));
+        }
+        let mut fresh = bowed_loft();
+        run(&mut fresh, "surface.extend", json!({"body": "SheetA", "edges": [[0, 0, 10]], "mode": "natural", "distance": 6.5}));
+        assert!(area(&fresh, "SheetA") < saved - 0.05, "made new: {}", area(&fresh, "SheetA"));
     }
 
     /// #37079: half a cone about z (radius 25 at z = 0, 15 at z = 40) cut to a trapezium over x

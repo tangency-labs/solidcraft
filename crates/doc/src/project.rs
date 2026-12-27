@@ -461,7 +461,7 @@ enum CacheQuery {
     NamedEdge { index: usize, near: [u64; 3] },
     NamedFace { index: usize, at: [u64; 3], skip: Vec<usize> },
     FaceIndices { indices: Vec<usize>, skip: Vec<usize> },
-    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64> },
+    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64>, meets_knots: bool },
     Sampled { face: Option<usize>, by_name: bool },
 }
 
@@ -477,7 +477,7 @@ enum CacheQueryRef<'a> {
     NamedEdge { index: usize, near: [u64; 3] },
     NamedFace { index: usize, at: [u64; 3], skip: &'a std::collections::BTreeSet<usize> },
     FaceIndices { indices: &'a [usize], skip: &'a std::collections::BTreeSet<usize> },
-    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64> },
+    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64>, meets_knots: bool },
     Sampled { face: Option<usize>, by_name: bool },
 }
 
@@ -499,9 +499,9 @@ impl CacheQuery {
                 indices.as_slice() == *q_indices && skip_matches(skip, q_skip)
             }
             (
-                Self::FaceOffset { at, edge, distance, tolerance },
-                CacheQueryRef::FaceOffset { at: q_at, edge: q_edge, distance: q_distance, tolerance: q_tolerance },
-            ) => at == q_at && edge == q_edge && distance == q_distance && tolerance == q_tolerance,
+                Self::FaceOffset { at, edge, distance, tolerance, meets_knots },
+                CacheQueryRef::FaceOffset { at: q_at, edge: q_edge, distance: q_distance, tolerance: q_tolerance, meets_knots: q_meets },
+            ) => at == q_at && edge == q_edge && distance == q_distance && tolerance == q_tolerance && meets_knots == q_meets,
             (Self::Sampled { face, by_name }, CacheQueryRef::Sampled { face: q_face, by_name: q_by_name }) => face == q_face && by_name == q_by_name,
             _ => false,
         }
@@ -557,12 +557,13 @@ impl CacheQueryRef<'_> {
                 indices.hash(state);
                 hash_skip(skip, state);
             }
-            Self::FaceOffset { at, edge, distance, tolerance } => {
+            Self::FaceOffset { at, edge, distance, tolerance, meets_knots } => {
                 10u8.hash(state);
                 at.hash(state);
                 edge.hash(state);
                 distance.hash(state);
                 tolerance.hash(state);
+                meets_knots.hash(state);
             }
             Self::Sampled { face, by_name } => {
                 11u8.hash(state);
@@ -584,8 +585,8 @@ impl CacheQueryRef<'_> {
             Self::NamedEdge { index, near } => CacheQuery::NamedEdge { index: *index, near: *near },
             Self::NamedFace { index, at, skip } => CacheQuery::NamedFace { index: *index, at: *at, skip: skip.iter().copied().collect() },
             Self::FaceIndices { indices, skip } => CacheQuery::FaceIndices { indices: indices.to_vec(), skip: skip.iter().copied().collect() },
-            Self::FaceOffset { at, edge, distance, tolerance } => {
-                CacheQuery::FaceOffset { at: *at, edge: *edge, distance: *distance, tolerance: *tolerance }
+            Self::FaceOffset { at, edge, distance, tolerance, meets_knots } => {
+                CacheQuery::FaceOffset { at: *at, edge: *edge, distance: *distance, tolerance: *tolerance, meets_knots: *meets_knots }
             }
             Self::Sampled { face, by_name } => CacheQuery::Sampled { face: *face, by_name: *by_name },
         }
@@ -967,7 +968,7 @@ fn cache_lookup<'a>(
         // An offset from a sketch curve changes with that sketch; one from an edge of the face's
         // own body changes only with that body. Flip is refused from an edge: never cached, so the
         // refusal is not hidden by an unflipped offset's cached curves.
-        LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, .. } => {
+        LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, meets_knots, .. } => {
             let LinkSource::Edge { body: of, at: edge } = from.as_ref() else { return None };
             if *flip || (!of.is_empty() && of != body) {
                 return None;
@@ -977,6 +978,7 @@ fn cache_lookup<'a>(
                 edge: vec3_bits(*edge),
                 distance: distance.to_bits(),
                 tolerance: tolerance.map(f64::to_bits),
+                meets_knots: *meets_knots,
             };
             (st.body(body)?, None, query)
         }
@@ -2017,9 +2019,13 @@ fn reversed(c: &WireCurve) -> Option<WireCurve> {
 /// face's body, and the kernel's result: its curves, how far they may be from the true offset,
 /// whether they are exact and whether the face's boundary cut them.
 pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64, crate::kernel::FaceOffset)> {
-    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, side } = src else {
+    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, side, meets_knots } = src else {
         return Err(DocError::Invalid("not an offset curve".into()));
     };
+    // The curve says by which rules it is made, whatever the sketch around it, on every way here: the
+    // sketch built, or a command that shows or checks the curve.
+    let rules = crate::kernel::result_rules::current().with(crate::kernel::result_rules::Rule::ExtendAlongLines, *meets_knots);
+    let _rules = crate::kernel::result_rules::hold(rules);
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
     let (bi, mesh) = body_mesh(st, body, *at)?;
     let (f, q, d) = nearest_face(&mesh, *at).ok_or_else(|| lost("the face"))?;
@@ -2088,6 +2094,7 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
         tolerance: *tolerance,
         flip: *flip,
         side,
+        meets_knots: *meets_knots,
     };
     Ok((found, size, offset))
 }
@@ -2095,9 +2102,14 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
 /// Give `src`, the new values of the offset curve `old`, the side `old` keeps, when both are taken
 /// from the same curve: a change of the distance alone must not pick the side again from a point
 /// the curve has since moved past (#37146). [`face_offset`] uses it only if `src` has the face
-/// point it was picked by; a point picked elsewhere, or another curve, picks its own side.
+/// point it was picked by; a point picked elsewhere, or another curve, picks its own side. The rules
+/// `old` was made by (`meets_knots`) it keeps whatever changes, as an edited feature does
+/// ([`crate::saved_rules::after_edit`]).
 pub fn keep_offset_side(old: &LinkSource, src: &mut LinkSource) {
-    let LinkSource::FaceOffset { body: old_body, from: old_from, side: kept, .. } = old else { return };
+    let LinkSource::FaceOffset { body: old_body, from: old_from, side: kept, meets_knots: made_by, .. } = old else { return };
+    if let LinkSource::FaceOffset { meets_knots, .. } = src {
+        *meets_knots = *made_by;
+    }
     if let LinkSource::FaceOffset { body, from, side, .. } = src
         && from == old_from
         && (body.is_empty() || body == old_body)

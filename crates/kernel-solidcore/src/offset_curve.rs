@@ -20,7 +20,7 @@
 //! face, and the kernel's refusals (a geodesic leaving the surface, a singular point, an offset
 //! that folds over itself, a fit past the tolerance) are refused.
 
-use solidcore_ops::curve::OffsetSide;
+use solidcore_ops::curve::{KnotLines, OffsetSide};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
@@ -42,11 +42,13 @@ pub use solidcraft_kernel_api::op_values::FaceOffset;
 
 use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
 
-/// One source curve on its range, and the side to offset to.
+/// One source curve on its range, the side to offset to, and how its geodesics read the knot lines
+/// it lies beside.
 struct Source {
     curve: brep::Curve,
     range: [f64; 2],
     side: OffsetSide,
+    lines: KnotLines,
 }
 
 /// The offset of `from` on face `face` of `body` by `distance` (mm, > 0) measured along the face,
@@ -81,6 +83,37 @@ pub fn offset_on_face_to(
     if !(tolerance.is_finite() && tolerance > 0.0) {
         return Err(KernelError::Invalid("offset curve: the tolerance must be a positive number".into()));
     }
+    let toward = toward.into();
+    by_geodesics(|lines| offset_reading(body, face, from, distance, toward, tolerance, flip, lines))
+}
+
+/// `make` with the geodesics of this build, or, where what is worked on was made by a release to
+/// 0.75.0 ([`as_first_built`](crate::surface_extend::as_first_built)), with that release's, and with
+/// these only where those are refused: what it built stays what it was, and nothing more is refused.
+/// The whole of what is made is tried again, not one curve of it, as what one refuses decides how the
+/// next is made. A stop is passed on.
+pub(crate) fn by_geodesics<T>(make: impl Fn(KnotLines) -> Result<T>) -> Result<T> {
+    if crate::surface_extend::as_first_built() {
+        match make(KnotLines::PassedBy) {
+            Err(e) if !matches!(e, KernelError::Stopped(_)) && !crate::surface_extend::halts(&e) => {}
+            made => return made,
+        }
+    }
+    make(KnotLines::Met)
+}
+
+/// [`offset_on_face_to`] once its numbers are checked, the face's knot lines read as `lines` says.
+#[allow(clippy::too_many_arguments)]
+fn offset_reading(
+    body: &Body,
+    face: usize,
+    from: OffsetFrom<'_>,
+    distance: f64,
+    toward: OffsetToward,
+    tolerance: f64,
+    flip: bool,
+    lines: KnotLines,
+) -> Result<FaceOffset> {
     let trims = FaceTrims::new(body, face)?;
     let sheet = crate::surfaces::face_sheet(body, face)?;
     let size = body.size().max(1e-9);
@@ -90,7 +123,7 @@ pub fn offset_on_face_to(
     let mut picked = None;
     let sources = match from {
         OffsetFrom::Edge(at) => {
-            let (mut s, on_edge) = edge_source(body, face, at, size)?;
+            let (mut s, on_edge) = edge_source(body, face, at, size, lines)?;
             s.side = on.edge_side(&s, sheet.record(), (size * 1e-3).min(0.5 * distance), Vote::AsMade)?;
             edge_at = Some(on_edge);
             vec![s]
@@ -99,13 +132,12 @@ pub fn offset_on_face_to(
             if curves.is_empty() {
                 return Err(KernelError::Invalid("offset curve: no curve to offset".into()));
             }
-            let toward = toward.into();
             let mut out = Vec::new();
             let mut sides = Vec::new();
             for (curve, range) in curves {
                 on.check_on_face(curve, *range)?;
                 let side = match toward {
-                    OffsetToward::Point(point) => curve_side(curve, *range, sheet.record(), point, distance, size, on.accept)?,
+                    OffsetToward::Point(point) => curve_side(curve, *range, sheet.record(), point, distance, size, on.accept, lines)?,
                     OffsetToward::Side(side) => side,
                 };
                 sides.push(side);
@@ -113,7 +145,7 @@ pub fn offset_on_face_to(
                     (false, CurveSide::Left) | (true, CurveSide::Right) => OffsetSide::Left,
                     (false, CurveSide::Right) | (true, CurveSide::Left) => OffsetSide::Right,
                 };
-                out.push(Source { curve: curve.clone(), range: *range, side });
+                out.push(Source { curve: curve.clone(), range: *range, side, lines });
             }
             picked = sides.first().copied().filter(|first| sides.iter().all(|side| side == first));
             out
@@ -132,7 +164,15 @@ pub fn offset_on_face_to(
 /// along it, within `tolerance`: [`offset_on_face`] from that edge, picked by its index rather
 /// than a point near it, the side the face is on voted as there. Its pieces on the face, none
 /// where the offset runs off the face everywhere. Inset Surface offsets each edge of a face so.
-pub(crate) fn offset_edge_into_face(body: &Body, face: usize, edge: usize, forward: bool, distance: f64, tolerance: f64) -> Result<FaceOffset> {
+pub(crate) fn offset_edge_into_face(
+    body: &Body,
+    face: usize,
+    edge: usize,
+    forward: bool,
+    distance: f64,
+    tolerance: f64,
+    lines: KnotLines,
+) -> Result<FaceOffset> {
     if !(distance.is_finite() && distance > 0.0 && tolerance.is_finite() && tolerance > 0.0) {
         return Err(KernelError::Invalid("offset curve: the distance and the tolerance must be positive numbers".into()));
     }
@@ -144,7 +184,7 @@ pub(crate) fn offset_edge_into_face(body: &Body, face: usize, edge: usize, forwa
     let accept = size * 1e-6 + 1e-6;
     let on = OnFace { trims: &trims, accept, strays: accept.max(tolerance), eps: trims.widths(size * 1e-6 + 1e-7) };
     let e = body.record().edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("offset curve: the body has no edge {edge}")))?;
-    let mut s = Source { curve: e.parameters().clone(), range: e.interval, side: if forward { OffsetSide::Left } else { OffsetSide::Right } };
+    let mut s = Source { curve: e.parameters().clone(), range: e.interval, side: if forward { OffsetSide::Left } else { OffsetSide::Right }, lines };
     // On a plane the edge is offset on a sheet no geodesic leaves. On this face's own, the geodesics
     // of an edge that leans over another run off its box: it would get no vote on the side the face
     // is on, and its offset would stop a little short of the boundary.
@@ -177,8 +217,9 @@ fn offset_sources(on: &OnFace<'_>, face: &Body, sources: Vec<Source>, distance: 
     let mut out = FaceOffset { curves: Vec::new(), deviation: 0.0, clipped: false, edge_at: None, side: None };
     let sheet = face.record();
     for s in sources {
-        let offset_on =
-            |sheet: &brep::Brep, range: [f64; 2]| solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet, distance, s.side, tolerance);
+        let offset_on = |sheet: &brep::Brep, range: [f64; 2]| {
+            solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet, distance, s.side, tolerance, s.lines)
+        };
         let offset = |range: [f64; 2]| offset_on(sheet, range);
         let offsets = match offset(s.range) {
             Ok(o) => vec![o],
@@ -245,7 +286,7 @@ fn staying_runs(s: &Source, sheet: &brep::Brep, distance: f64) -> Result<Vec<[f6
     let sliver = (b - a) * 1e-6;
     let stays = |t: f64| -> Result<bool> {
         let r = if t + sliver <= b { [t, t + sliver] } else { [t - sliver, t] };
-        match solidcore_ops::curve::offset_ends_on_surface_over(&s.curve, r, sheet, distance, s.side, distance) {
+        match solidcore_ops::curve::offset_ends_on_surface_over(&s.curve, r, sheet, distance, s.side, distance, s.lines) {
             Ok(_) => Ok(true),
             Err(e) if leaves_surface(&e) => Ok(false),
             Err(e) => Err(refused(e)),
@@ -306,7 +347,7 @@ fn refused(e: solidcore_ops::Error) -> KernelError {
 /// kernel's), on its interval, with the side the face lies on: the face is to the left of its
 /// loop's direction about the surface's own normal, so to the left of the edge's curve where the
 /// loop runs along it, else to the right. Also that closest point, where the link keeps the edge.
-fn edge_source(body: &Body, face: usize, at: Vec3, size: f64) -> Result<(Source, Vec3)> {
+fn edge_source(body: &Body, face: usize, at: Vec3, size: f64, lines: KnotLines) -> Result<(Source, Vec3)> {
     let r = body.record();
     let f = r.faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
     let mut best: Option<(f64, [f64; 3], &brep::Edge, bool)> = None;
@@ -325,14 +366,23 @@ fn edge_source(body: &Body, face: usize, at: Vec3, size: f64) -> Result<(Source,
         return Err(KernelError::Invalid("offset curve: the edge point is not on an edge of the face".into()));
     }
     let side = if forward { OffsetSide::Left } else { OffsetSide::Right };
-    Ok((Source { curve: edge.parameters().clone(), range: edge.interval, side }, Vec3::from(p)))
+    Ok((Source { curve: edge.parameters().clone(), range: edge.interval, side, lines }, Vec3::from(p)))
 }
 
 /// The side of a curve on the face `toward` lies on: an offset by a small step to the left, and
 /// whether its nearest point to `toward` is nearer than the curve's (each the kernel's closest
 /// point). A point within `on` (the face's own tolerance) of the curve lies on it; the step is
 /// less than the point's distance, so a point near the curve still has its side.
-fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: Vec3, distance: f64, size: f64, on: f64) -> Result<CurveSide> {
+fn curve_side(
+    curve: &brep::Curve,
+    range: [f64; 2],
+    sheet: &brep::Brep,
+    toward: Vec3,
+    distance: f64,
+    size: f64,
+    on: f64,
+    lines: KnotLines,
+) -> Result<CurveSide> {
     let nearest = |c: &brep::Curve, r: [f64; 2]| solidcore_ops::curve::closest_point_over(c, r, toward.into(), size * 1e-9).ok().flatten();
     let foot = nearest(curve, range).ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
     let here = foot.distance;
@@ -352,7 +402,7 @@ fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: 
         for (probe, [nearer, farther]) in
             [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])]
         {
-            let offset = solidcore_ops::curve::offset_on_surface_over(curve, span, sheet, step, probe, step * 1e-2);
+            let offset = solidcore_ops::curve::offset_on_surface_over(curve, span, sheet, step, probe, step * 1e-2, lines);
             if matches!(&offset, Err(e) if leaves_surface(e)) {
                 continue;
             }
@@ -434,7 +484,7 @@ impl OnFace<'_> {
             OffsetSide::Right => OffsetSide::Left,
         };
         let votes = |side: OffsetSide, range: [f64; 2]| -> Option<usize> {
-            let o = solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet, step, side, step * 1e-2).ok()?;
+            let o = solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet, step, side, step * 1e-2, s.lines).ok()?;
             let [lo, hi] = curve_range(&o.curve)?;
             let e = ExactCurve::read(&o.curve).ok()?;
             Some((1..SIDE_VOTES).filter(|&k| e.point(lo + (hi - lo) * k as f64 / SIDE_VOTES as f64).is_some_and(|p| self.inside(p))).count())

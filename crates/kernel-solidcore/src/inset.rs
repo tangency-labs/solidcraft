@@ -28,6 +28,7 @@
 //! Where the kept region would reach an edge (the distance is past half the face's width there,
 //! or the point picked lies in the band), the inset is refused, never a band kept instead.
 
+use solidcore_ops::curve::KnotLines;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
 use solidcraft_geom::prelude::*;
@@ -104,7 +105,7 @@ impl Offset {
 /// within the distance of an edge). [`KernelError::Failed`] where that can't be measured, and
 /// [`KernelError::Stopped`] for work that was cancelled: neither is a face kept unchecked.
 pub fn inset_face(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolerance: f64) -> Result<Body> {
-    let made = inset_unless_stopped(body, face, distance, keep, tolerance);
+    let made = crate::offset_curve::by_geodesics(|lines| inset_unless_stopped(body, face, distance, keep, tolerance, lines));
     // Work stopped part way is a cancel whatever the step under way made of it: some take another
     // branch (which side of an edge the face is on, say), some fail with an error of their own.
     if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
@@ -114,7 +115,7 @@ pub fn inset_face(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolera
 }
 
 /// [`inset_face`], where a stop part way may come back as another error or as a face.
-fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolerance: f64) -> Result<Body> {
+fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolerance: f64, lines: KnotLines) -> Result<Body> {
     const NAME: &str = "inset surface";
     body.require_brep(NAME)?;
     if !(distance.is_finite() && distance > 0.0) {
@@ -137,11 +138,11 @@ fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], 
     let inner = inner_edges(r);
     let planar = r.faces.iter().all(|f| matches!(f.surface, brep::Surface::Plane { .. }));
     let size = body.size().max(1e-9);
-    let chains = cut_lines(body, &inner, distance, tolerance)?;
-    keeps_inside(r, size, keep, distance, (!planar).then_some(body), &inner)?;
+    let chains = cut_lines(body, &inner, distance, tolerance, lines)?;
+    keeps_inside(r, size, keep, distance, (!planar).then_some(body), &inner, lines)?;
     let cut_along = |chains: &[(usize, Vec<Curve>)]| -> Result<Body> {
         let cut = crate::surface_trim::trim_faces_by_curves(NAME, body, chains, keep, refusal)?;
-        lies_the_distance_inside(r, body, cut.record(), distance, tolerance, &inner)?;
+        lies_the_distance_inside(r, body, cut.record(), distance, tolerance, &inner, lines)?;
         Ok(cut)
     };
     let mut made = cut_along(&chains);
@@ -151,7 +152,7 @@ fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], 
             break;
         }
         fit *= CLOSER;
-        match cut_lines(body, &inner, distance, fit).and_then(|chains| cut_along(&chains)) {
+        match cut_lines(body, &inner, distance, fit, lines).and_then(|chains| cut_along(&chains)) {
             // An offset that can't be fitted so closely: the refusal stands.
             Err(e) if !matches!(e, KernelError::Stopped(_)) && !misses(&e, distance) => break,
             again => made = again,
@@ -169,7 +170,7 @@ const CLOSER: f64 = 1.0 / 16.0;
 
 /// The cut lines of every loop of the sheet `body` (`inner` its edges that are no boundary), the
 /// offsets fitted within `tolerance` ([`loop_chains`]), each with the face it is on.
-fn cut_lines(body: &Body, inner: &[usize], distance: f64, tolerance: f64) -> Result<Vec<(usize, Vec<Curve>)>> {
+fn cut_lines(body: &Body, inner: &[usize], distance: f64, tolerance: f64, lines: KnotLines) -> Result<Vec<(usize, Vec<Curve>)>> {
     const NAME: &str = "inset surface";
     let r = body.record();
     let mut chains: Vec<(usize, Vec<Curve>)> = Vec::new();
@@ -186,8 +187,8 @@ fn cut_lines(body: &Body, inner: &[usize], distance: f64, tolerance: f64) -> Res
             }
             let flat = matches!(f.surface, brep::Surface::Plane { .. });
             let (made, offsets) = crate::watch::under_stop(|| -> Result<_> {
-                let offsets = uses.iter().map(|u| offset_of(body, fi, *u, distance, tolerance)).collect::<Result<Vec<_>>>()?;
-                Ok((loop_chains(body, fi, flat, &offsets, distance, tolerance)?, offsets))
+                let offsets = uses.iter().map(|u| offset_of(body, fi, *u, distance, tolerance, lines)).collect::<Result<Vec<_>>>()?;
+                Ok((loop_chains(body, fi, flat, &offsets, distance, tolerance, lines)?, offsets))
             })?;
             chains.extend(made.into_iter().map(|c| (fi, c)));
             ends.extend(offsets);
@@ -241,7 +242,15 @@ fn outline_smooth_where_faces_meet(uses: &[Offset]) -> Result<()> {
 /// end that is sharp; the offsets of uses that meet at a smooth corner are one chain (closed
 /// where every corner is smooth); the arc about each re-entrant corner is a chain of its own,
 /// as is each piece of an offset the face's boundary cut short.
-fn loop_chains(body: &Body, face: usize, planar: bool, offsets: &[Offset], distance: f64, tolerance: f64) -> Result<Vec<Vec<Curve>>> {
+fn loop_chains(
+    body: &Body,
+    face: usize,
+    planar: bool,
+    offsets: &[Offset],
+    distance: f64,
+    tolerance: f64,
+    lines: KnotLines,
+) -> Result<Vec<Vec<Curve>>> {
     let n = offsets.len();
     if n == 0 {
         return Ok(Vec::new());
@@ -285,7 +294,7 @@ fn loop_chains(body: &Body, face: usize, planar: bool, offsets: &[Offset], dista
         whole.push([one || ends[0], one || ends[1]]);
         // The corner at this use's end, shared with the next use in the loop.
         if sharp(i) {
-            chains.extend(corner_arc(body, face, planar, o, &offsets[next(i)], distance, tolerance)?.into_iter().map(|arc| vec![arc]));
+            chains.extend(corner_arc(body, face, planar, o, &offsets[next(i)], distance, tolerance, lines)?.into_iter().map(|arc| vec![arc]));
         }
     }
     // A use's last run goes on into the next use's first across a smooth corner they both reach.
@@ -334,7 +343,7 @@ fn reversed(c: Curve) -> Curve {
 /// The offset of edge use `u` into the face, with the corners at its ends and their spokes'
 /// far ends: the offset's end nearest each corner, where it lies within a little past the
 /// distance of it (an offset cut short of the corner by the face's boundary has no spoke there).
-fn offset_of(body: &Body, face: usize, u: Use, distance: f64, tolerance: f64) -> Result<Offset> {
+fn offset_of(body: &Body, face: usize, u: Use, distance: f64, tolerance: f64, lines: KnotLines) -> Result<Offset> {
     let r = body.record();
     let e = r.edges.get(u.edge).ok_or_else(|| KernelError::Invalid("inset surface: a loop names a missing edge".into()))?;
     let vertex = |k: usize| -> Result<Vec3> {
@@ -360,7 +369,7 @@ fn offset_of(body: &Body, face: usize, u: Use, distance: f64, tolerance: f64) ->
         Ok(if u.forward { d } else { -d })
     };
     let tangents = if u.forward { [tangent(a)?, tangent(b)?] } else { [tangent(b)?, tangent(a)?] };
-    let made = crate::offset_curve::offset_edge_into_face(body, face, u.edge, u.forward, distance, tolerance)?;
+    let made = crate::offset_curve::offset_edge_into_face(body, face, u.edge, u.forward, distance, tolerance, lines)?;
     let ends: Vec<Vec3> = made
         .curves
         .iter()
@@ -415,7 +424,7 @@ fn spoke_foot(body: &Body, face: usize, edge: usize, spoke: Option<(Vec3, Vec3)>
 /// Its parts on the face, each cut where it crosses the boundary: either offset may lie off the
 /// face there (the side of a notch near an edge) while the arc does not. None where the corner is
 /// convex (the offsets cross there) or smooth (they meet end to end).
-fn corner_arc(body: &Body, face: usize, planar: bool, a: &Offset, b: &Offset, distance: f64, tolerance: f64) -> Result<Vec<Curve>> {
+fn corner_arc(body: &Body, face: usize, planar: bool, a: &Offset, b: &Offset, distance: f64, tolerance: f64, lines: KnotLines) -> Result<Vec<Curve>> {
     let Some(corner) = body.record().vertices.get(a.vertices[1] as usize).map(|v| Vec3::from(v.point)) else { return Ok(Vec::new()) };
     // A point on the face's side of one of the two edges by the corner says which way the loop runs.
     let turn = |inward: Vec3, [incoming, outgoing]: [Vec3; 2]| {
@@ -426,7 +435,7 @@ fn corner_arc(body: &Body, face: usize, planar: bool, a: &Offset, b: &Offset, di
         (Some((_, p)), _) => turn(p, along),
         // The loop run the other way, into the corner along `b`: the same arc from its other end.
         (None, Some((_, q))) => turn(q, [-along[1], -along[0]]),
-        (None, None) => match just_inside(body, face, a, corner, distance)? {
+        (None, None) => match just_inside(body, face, a, corner, distance, lines)? {
             Some(p) => turn(p, along),
             None => None,
         },
@@ -443,7 +452,7 @@ fn corner_arc(body: &Body, face: usize, planar: bool, a: &Offset, b: &Offset, di
             .collect());
     }
     let sheet = crate::surfaces::face_sheet(body, face)?;
-    let arc = match solidcore_ops::curve::geodesic_arc_on(sheet.record(), arr(corner), from, to, distance, tolerance) {
+    let arc = match solidcore_ops::curve::geodesic_arc_on(sheet.record(), arr(corner), from, to, distance, tolerance, lines) {
         Ok(arc) => arc.curve,
         Err(e) if crate::body::ops_stopped(&e) => return Err(crate::body::ops_failure("inset surface", e)),
         // An arc that runs off the surface where an offset beside it does: left out, and the cut
@@ -466,9 +475,9 @@ fn corner_arc(body: &Body, face: usize, planar: bool, a: &Offset, b: &Offset, di
 
 /// A point on the face's side of edge use `a` by its end, `corner`, where the inset's own offset of
 /// it does not reach the corner: the end of an offset by a sliver. None where that has none either.
-fn just_inside(body: &Body, face: usize, a: &Offset, corner: Vec3, distance: f64) -> Result<Option<Vec3>> {
+fn just_inside(body: &Body, face: usize, a: &Offset, corner: Vec3, distance: f64, lines: KnotLines) -> Result<Option<Vec3>> {
     let sliver = (body.size() * 1e-3).min(0.1 * distance);
-    let made = match crate::offset_curve::offset_edge_into_face(body, face, a.of.edge, a.of.forward, sliver, sliver * 1e-2) {
+    let made = match crate::offset_curve::offset_edge_into_face(body, face, a.of.edge, a.of.forward, sliver, sliver * 1e-2, lines) {
         Ok(made) => made,
         Err(e @ KernelError::Stopped(_)) => return Err(e),
         Err(_) => return Ok(None),
@@ -502,12 +511,20 @@ const STRAY: [f64; 2] = [3.0, 1e-5];
 /// In space, where the distance is never longer than along the sheet: too far there is too far. Too
 /// near there is measured along it ([`along_sheet`]): a sheet that bends back comes near itself in
 /// space without being so. An edge that can't be measured fails the check ([`nearest_on_edge`]).
-pub(crate) fn lies_the_distance_inside(r: &brep::Brep, sheet: &Body, cut: &brep::Brep, distance: f64, fit: f64, seams: &[usize]) -> Result<()> {
+pub(crate) fn lies_the_distance_inside(
+    r: &brep::Brep,
+    sheet: &Body,
+    cut: &brep::Brep,
+    distance: f64,
+    fit: f64,
+    seams: &[usize],
+    lines: KnotLines,
+) -> Result<()> {
     let size = sheet.size().max(1e-9);
     let stray = STRAY[0] * fit + STRAY[1] * size;
     let least = (distance - stray).max(0.5 * distance);
     let too_near = |e: &brep::Edge, p: Vec3, (apart, nearest): (f64, Vec3)| -> Result<bool> {
-        Ok(apart < least && along_sheet(sheet, e, p, (apart, nearest), distance, size)?.is_none_or(|along| along < least))
+        Ok(apart < least && along_sheet(sheet, e, p, (apart, nearest), distance, size, lines)?.is_none_or(|along| along < least))
     };
     let own_seams = inner_edges(cut);
     let outline: Vec<&brep::Edge> = r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)).map(|(_, e)| e).collect();
@@ -557,7 +574,15 @@ fn misplaced(distance: f64) -> String {
 /// measured along the face they are both on ([`along_face`]), and a nearer one is refused, as is
 /// one on another face than the edge. An edge that can't be measured fails the check
 /// ([`nearest_on_edge`]).
-pub(crate) fn keeps_inside(r: &brep::Brep, size: f64, keep: &[Vec3], distance: f64, curved: Option<&Body>, seams: &[usize]) -> Result<()> {
+pub(crate) fn keeps_inside(
+    r: &brep::Brep,
+    size: f64,
+    keep: &[Vec3],
+    distance: f64,
+    curved: Option<&Body>,
+    seams: &[usize],
+    lines: KnotLines,
+) -> Result<()> {
     let least = distance * (1.0 - 1e-9);
     for k in keep {
         for (i, e) in r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)) {
@@ -567,7 +592,7 @@ pub(crate) fn keeps_inside(r: &brep::Brep, size: f64, keep: &[Vec3], distance: f
             }
             let clear = match curved {
                 Some(sheet) if apart >= distance * (1.0 - 1e-3) => match shared_face(sheet, i, *k, size)? {
-                    Some(face) => along_face(crate::surfaces::face_sheet(sheet, face)?.record(), e, *k, nearest, distance, size)?.0 >= least,
+                    Some(face) => along_face(crate::surfaces::face_sheet(sheet, face)?.record(), e, *k, nearest, distance, size, lines)?.0 >= least,
                     None => false,
                 },
                 _ => false,
@@ -597,7 +622,15 @@ fn shared_face(sheet: &Body, edge: usize, p: Vec3, size: f64) -> Result<Option<u
 /// half of `distance` in space it is the straight one (nearer only on a face folded tighter than any
 /// inset reaches). On two faces that share an edge, the shortest way across that ([`across`]). None where it can't be measured, and where they lie on faces further
 /// apart, which is not measured.
-fn along_sheet(sheet: &Body, e: &brep::Edge, p: Vec3, (apart, nearest): (f64, Vec3), distance: f64, size: f64) -> Result<Option<f64>> {
+fn along_sheet(
+    sheet: &Body,
+    e: &brep::Edge,
+    p: Vec3,
+    (apart, nearest): (f64, Vec3),
+    distance: f64,
+    size: f64,
+    lines: KnotLines,
+) -> Result<Option<f64>> {
     let faces = &sheet.record().faces;
     let of = |p: Vec3| -> Result<Vec<usize>> { Ok(sheet.faces_within(p, size * 1e-5 + 1e-6)?.into_iter().map(|(f, _)| f).collect()) };
     let (from, to) = (of(p)?, of(nearest)?);
@@ -611,7 +644,7 @@ fn along_sheet(sheet: &Body, e: &brep::Edge, p: Vec3, (apart, nearest): (f64, Ve
             return Ok(Some(apart));
         }
         let along = crate::surfaces::face_sheet(sheet, f)
-            .and_then(|own| along_face(own.record(), e, p, nearest, distance, size))
+            .and_then(|own| along_face(own.record(), e, p, nearest, distance, size, lines))
             .map(|(along, gap)| along + gap);
         return unless_stopped(along);
     }
@@ -619,7 +652,7 @@ fn along_sheet(sheet: &Body, e: &brep::Edge, p: Vec3, (apart, nearest): (f64, Ve
     for (&a, &b) in from.iter().flat_map(|a| to.iter().map(move |b| (a, b))) {
         for shared in shared_edges(faces, a, b) {
             let Some(shared) = sheet.record().edges.get(shared) else { continue };
-            let Some(way) = unless_stopped(across(sheet, shared, [(a, p), (b, nearest)], distance, size))? else { return Ok(None) };
+            let Some(way) = unless_stopped(across(sheet, shared, [(a, p), (b, nearest)], distance, size, lines))? else { return Ok(None) };
             best = Some(best.map_or(way, |b| b.min(way)));
         }
     }
@@ -640,7 +673,7 @@ fn shared_edges(faces: &[brep::Face], a: usize, b: usize) -> Vec<usize> {
 /// The length of the shortest way found from one of two points to the other, each on its face,
 /// across the edge `shared` between the faces: to the point of the edge the straight distances add
 /// up to least at, then along each face to it, with the gap a geodesic leaves to that point.
-fn across(sheet: &Body, shared: &brep::Edge, points: [(usize, Vec3); 2], distance: f64, size: f64) -> Result<f64> {
+fn across(sheet: &Body, shared: &brep::Edge, points: [(usize, Vec3); 2], distance: f64, size: f64, lines: KnotLines) -> Result<f64> {
     const SPLITS: usize = 32;
     let unmeasured = |e| crate::body::ops_failure(UNMEASURED, e);
     let curve = solidcore_ops::eval_curve::ExactCurve::read(shared.parameters()).map_err(|e| KernelError::Failed(format!("{UNMEASURED}: {e}")))?;
@@ -674,8 +707,9 @@ fn across(sheet: &Body, shared: &brep::Edge, points: [(usize, Vec3); 2], distanc
         }
         let own = crate::surfaces::face_sheet(sheet, face)?;
         way += crate::watch::under_stop(|| -> Result<f64> {
-            let line = solidcore_ops::curve::geodesic_toward(own.record(), from.into(), through.into(), 1.01 * distance.max(straight), size * 1e-7)
-                .map_err(unmeasured)?;
+            let line =
+                solidcore_ops::curve::geodesic_toward(own.record(), from.into(), through.into(), 1.01 * distance.max(straight), size * 1e-7, lines)
+                    .map_err(unmeasured)?;
             let passes = solidcore_ops::curve::closest_point(&line.curve, through.into(), size * 1e-9).map_err(unmeasured)?;
             let passes = passes.ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: no point of it is nearest")))?;
             Ok(passes.parameter + Vec3::from(passes.point).dist(through))
@@ -693,13 +727,13 @@ const AIMS: usize = 8;
 /// thousandth at most, the geodesic so aimed is the shortest to within about a millionth. Also how
 /// far from the edge the last one still passes: nothing where it meets it, a hair where the point
 /// aimed at is the edge's end, more where the face ends on the way.
-fn along_face(sheet: &brep::Brep, e: &brep::Edge, p: Vec3, nearest: Vec3, distance: f64, size: f64) -> Result<(f64, f64)> {
+fn along_face(sheet: &brep::Brep, e: &brep::Edge, p: Vec3, nearest: Vec3, distance: f64, size: f64, lines: KnotLines) -> Result<(f64, f64)> {
     let fine = size * 1e-9;
     let unmeasured = |e| crate::body::ops_failure(UNMEASURED, e);
     crate::watch::under_stop(|| {
         let (mut aim, mut along, mut gap) = (nearest, 0.0, f64::INFINITY);
         for _ in 0..AIMS {
-            let line = solidcore_ops::curve::geodesic_toward(sheet, p.into(), aim.into(), 1.01 * distance, size * 1e-7).map_err(unmeasured)?;
+            let line = solidcore_ops::curve::geodesic_toward(sheet, p.into(), aim.into(), 1.01 * distance, size * 1e-7, lines).map_err(unmeasured)?;
             let passes = solidcore_ops::curve::closest_point(&line.curve, aim.into(), fine)
                 .map_err(unmeasured)?
                 .ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: no point of it is nearest")))?;

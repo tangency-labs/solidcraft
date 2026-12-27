@@ -2859,6 +2859,7 @@ mod nut_chamfer_saved;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
+mod offset_curve_knot_line_saved;
 mod offset_face_keeps_bends_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;

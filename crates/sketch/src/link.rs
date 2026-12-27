@@ -225,6 +225,9 @@ pub enum LinkSource {
     /// `side`: from a `SketchCurve`, the side of it that `at` was on when it was picked. The
     /// offset stays on that side when the curve moves past `at` (#37146). None, or kept for
     /// another point than `at`: the side `at` is on now, as in a design saved before `side` was.
+    /// `meets_knots`: made since a geodesic that starts a rounding off a knot line of the face reads
+    /// the face it runs into (#37166). A curve saved without it stays the one it was wherever it was
+    /// built, also when it is changed; each curve of a sketch says so for itself.
     FaceOffset {
         body: String,
         at: Vec3,
@@ -236,6 +239,8 @@ pub enum LinkSource {
         flip: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         side: Option<PickedSide>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        meets_knots: bool,
     },
     /// The outline of a body spun about an axis (world line), laid into the sketch plane.
     Spun { body: String, origin: Vec3, dir: Vec3 },

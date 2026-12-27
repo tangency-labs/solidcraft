@@ -15,10 +15,12 @@ use crate::{Document, Feature, FeatureKind};
 /// missing here is built as before the rule, also when new.
 type Row = (Rule, fn(&FeatureKind) -> bool);
 
-const TABLE: &[Row] = &[(Rule::ExtendAlongLines, extends_sheets)];
+const TABLE: &[Row] = &[(Rule::ExtendAlongLines, measures_along_faces)];
 
-/// The features that extend a sheet, or may: whether one does is up to its own fields and the shape.
-fn extends_sheets(kind: &FeatureKind) -> bool {
+/// The features that extend a sheet or inset one, or may: whether one does is up to its own fields and
+/// the shape. Not a sketch: each of its offset curves on a face says it for itself
+/// (`LinkSource::FaceOffset`), so one added to a saved sketch is as new beside those it has.
+fn measures_along_faces(kind: &FeatureKind) -> bool {
     matches!(
         kind,
         FeatureKind::SurfaceExtend { .. }
@@ -26,6 +28,7 @@ fn extends_sheets(kind: &FeatureKind) -> bool {
             | FeatureKind::SurfaceFillet { .. }
             | FeatureKind::SurfaceChamfer { .. }
             | FeatureKind::SurfaceMidsurface { .. }
+            | FeatureKind::SurfaceInset { .. }
     )
 }
 

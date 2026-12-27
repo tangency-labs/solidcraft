@@ -14,7 +14,9 @@ use std::marker::PhantomData;
 pub enum Rule {
     /// A flat face that cuts reaches as far as it is long, whatever the scale of its body (#41906).
     FlatToolReach,
-    /// A curved sheet is extended along the lines of its surface (#37142, #37166).
+    /// A curved sheet is extended along the lines of its surface (#37142), and a geodesic on a face
+    /// that starts a rounding off a knot line reads the face it runs into: extensions, insets and
+    /// offset curves (#37166).
     ExtendAlongLines,
 }
 
@@ -51,6 +53,12 @@ impl Rules {
     #[must_use]
     pub fn has(self, rule: Rule) -> bool {
         self.0 & rule.bit() != 0
+    }
+
+    /// These with `rule` among them, or not: for what saves by itself whether it goes by the rule.
+    #[must_use]
+    pub fn with(self, rule: Rule, on: bool) -> Rules {
+        Rules(if on { self.0 | rule.bit() } else { self.0 & !rule.bit() })
     }
 }
 
@@ -113,6 +121,9 @@ mod tests {
             assert!(has(Rule::FlatToolReach) && !has(Rule::ExtendAlongLines));
         }
         assert_eq!(current(), Rules::ALL);
+        let one = Rules::ALL.with(Rule::ExtendAlongLines, false);
+        assert!(one.has(Rule::FlatToolReach) && !one.has(Rule::ExtendAlongLines));
+        assert_eq!(one.with(Rule::ExtendAlongLines, true), Rules::ALL);
     }
 
     #[test]
