@@ -326,6 +326,22 @@ struct MappedItem {
     target: u64,
 }
 
+/// The side of a surface a style is looked for on: a file can style a face's outside and its
+/// inside apart (`SURFACE_STYLE_USAGE`'s `.POSITIVE.` and `.NEGATIVE.`, `.BOTH.` for the two).
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Outside,
+    /// The inside's style too, for an item that has no other.
+    Any,
+}
+
+impl Side {
+    /// Whether what `e` leads to styles only the other side.
+    fn leaves_out(self, e: &Entity) -> bool {
+        matches!(self, Side::Outside) && e.name() == "SURFACE_STYLE_USAGE" && e.params().first().and_then(Param::as_enum) == Some("NEGATIVE")
+    }
+}
+
 struct Reader {
     ex: Arc<Exchange>,
     units: HashMap<u64, Units>,
@@ -574,6 +590,7 @@ impl Reader {
         let mut repeated = false;
         let mut solid_items = 0;
         let mut faced: Vec<u64> = Vec::new(); // tessellated solids and shells
+        let mut outside_coloured: HashSet<u64> = HashSet::new(); // items with an outside colour
         // The entity map is ordered by id: one walk visits each entity once, in id order.
         for (&id, e) in &ex.entities {
             if solidcore_step::topology::is_solid_item(e.name()) || (tessellated::is_item(e) && !tessellated::is_piece(e)) {
@@ -637,15 +654,22 @@ impl Reader {
                         self.styled_items.insert(id, item);
                     }
                     if let Some(item) = rf(2)
-                        && let Some((c, name)) = self.find_colour(p.get(1))
+                        && let Some((c, name, side)) =
+                            [Side::Outside, Side::Any].into_iter().find_map(|side| self.find_colour(p.get(1), side).map(|(c, name)| (c, name, side)))
                     {
-                        if !self.colors.contains_key(&item)
-                            && let Some(name) = name
-                        {
-                            self.color_names.insert(item, name);
+                        if !self.colors.contains_key(&item) {
+                            if let Some(name) = name {
+                                self.color_names.insert(item, name);
+                            }
+                            if side == Side::Outside {
+                                outside_coloured.insert(item);
+                            }
                         }
                         self.colors.entry(item).or_insert(c);
-                        if let Some(t) = self.find_transparency(p.get(1)) {
+                        // An outside colour is not made see-through by another style's inside.
+                        if (side == Side::Outside || !outside_coloured.contains(&item))
+                            && let Some(t) = self.find_transparency(p.get(1), side)
+                        {
                             self.opacity.entry(item).or_insert((1.0 - t).clamp(0.0, 1.0));
                         }
                     }
@@ -802,9 +826,8 @@ impl Reader {
         }
     }
 
-    /// First colour reachable from a style list (bounded search).
-    /// SURFACE_STYLE_TRANSPARENT under a style list (0 = opaque, 1 = invisible).
-    fn find_transparency(&self, styles: Option<&Param>) -> Option<f32> {
+    /// SURFACE_STYLE_TRANSPARENT under a style list, on `side` (0 = opaque, 1 = invisible).
+    fn find_transparency(&self, styles: Option<&Param>, side: Side) -> Option<f32> {
         let mut queue: Vec<u64> = styles?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
         let mut seen = HashSet::new();
         while let Some(id) = queue.pop() {
@@ -815,7 +838,7 @@ impl Reader {
             if e.name() == "SURFACE_STYLE_TRANSPARENT" {
                 return e.params().first().and_then(Param::as_f64).filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0) as f32);
             }
-            if e.name() == "COLOUR_RGB" {
+            if e.name() == "COLOUR_RGB" || side.leaves_out(e) {
                 continue;
             }
             for r in &e.records {
@@ -831,8 +854,9 @@ impl Reader {
         None
     }
 
-    /// The surface colour a style list gives, with its name in the file when it has one.
-    fn find_colour(&self, styles: Option<&Param>) -> Option<([f32; 3], Option<String>)> {
+    /// The surface colour a style list gives on `side`, with its name in the file when it has one:
+    /// the first one reached (bounded search).
+    fn find_colour(&self, styles: Option<&Param>, side: Side) -> Option<([f32; 3], Option<String>)> {
         let mut queue: Vec<u64> = styles?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
         let mut seen = HashSet::new();
         while let Some(id) = queue.pop() {
@@ -856,7 +880,8 @@ impl Reader {
                     | "SURFACE_STYLE_SEGMENTATION_CURVE"
                     | "SURFACE_STYLE_CONTROL_GRID"
                     | "SURFACE_STYLE_PARAMETER_LINE"
-            ) {
+            ) || side.leaves_out(e)
+            {
                 continue;
             }
             if e.name() == "COLOUR_RGB" {
@@ -2504,6 +2529,9 @@ struct LiveReading {
     single: bool,
     /// Heal the parts the checks fail ([`crate::heals_tolerance_defects`] when the read began).
     heal: bool,
+    /// The parts' checks wait for this thread to run them after the read
+    /// ([`ImportChecks::defer_on_this_thread`], the browser's page): not in the steps either.
+    defer: bool,
     /// Installed import store and key to populate once checks end.
     stored: Option<(Arc<dyn ImportStore>, String)>,
 }
@@ -2550,7 +2578,9 @@ impl StepReading {
     /// watch cancelled the import).
     ///
     /// With no worker threads, the steps after the last conversion check the parts in SMLib, one
-    /// part a step ([`checks`]); with them, [`Self::finish_shared`] leaves the checks running.
+    /// part a step ([`checks`]); with them, or when the checks wait for this thread to run them
+    /// later ([`ImportChecks::defer_on_this_thread`]), [`Self::finish_shared`] leaves the checks
+    /// running.
     pub fn step(&mut self) -> bool {
         match &mut self.state {
             ReadingState::Cached(_) => false,
@@ -2733,6 +2763,7 @@ impl LiveReading {
             small: text.len() <= KEEP_SMALL_BYTES,
             single,
             heal: crate::heals_tolerance_defects(),
+            defer: checks::defers(),
             stored,
         })
     }
@@ -2741,13 +2772,14 @@ impl LiveReading {
     /// watch cancelled the import).
     ///
     /// With no worker threads, the steps after the last conversion check the parts in SMLib, one
-    /// part a step ([`checks`]); with them, [`Self::finish_shared`] leaves the checks running.
+    /// part a step ([`checks`]); with them, or when the checks wait for this thread to run them
+    /// later, [`Self::finish_shared`] leaves the checks running.
     fn step(&mut self) -> bool {
         let _span = solidcraft_profile::span("import", "step.convert_batch");
         if self.rd.convert_next(self.single) {
             return true;
         }
-        if !self.single || self.rd.cancelled || self.rd.watch.as_ref().is_some_and(|w| w.cancelled()) {
+        if !self.single || self.defer || self.rd.cancelled || self.rd.watch.as_ref().is_some_and(|w| w.cancelled()) {
             return false;
         }
         let Some(job) = self.rd.check_jobs.get(self.rd.check_outcomes.len()) else { return false };
@@ -2840,7 +2872,7 @@ impl LiveReading {
                 uses: rd.uses.clone(),
             }
         };
-        report.checks = if self.single {
+        report.checks = if self.single && !self.defer {
             let checks = checks::ImportChecks::ran(&jobs, std::mem::take(&mut rd.check_outcomes), &heals);
             // The heal runs here, under the caller's token: a heal it stopped stops the import
             // too, so no stopped run is kept for the next read of the same text (#7167).

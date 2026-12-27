@@ -220,7 +220,7 @@ fn drag_x(items: &DragItems, pointer_x: f32) -> f32 {
 }
 
 fn select_only(app: &mut SolveApp, item: TimelineItem) {
-    app.tree.picked_joints.clear();
+    crate::browser::let_go_of_picks(app);
     match item {
         TimelineItem::Group(id) => {
             app.tree.picked_timeline_groups.clear();
@@ -238,7 +238,7 @@ fn select_only(app: &mut SolveApp, item: TimelineItem) {
 fn select_item(app: &mut SolveApp, ui: &egui::Ui, item: TimelineItem, order: &[TimelineItem]) {
     let modifiers = ui.input(|input| input.modifiers);
     if !modifiers.command && !modifiers.ctrl {
-        app.tree.picked_joints.clear();
+        crate::browser::let_go_of_picks(app);
     }
     if modifiers.shift
         && let Some(anchor) = app.tree.timeline_anchor.as_deref()
@@ -1272,7 +1272,8 @@ fn feature_row_body(
         // while it shows.
         let doc = &app.session.doc;
         let transfer = doc.feature(id).and_then(|f| crate::timeline::transfer_tip(doc, &f.kind)).or_else(|| crate::timeline::kept_tip(doc, id));
-        crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state, transfer).show(ui);
+        let label = doc.feature(id).map(|f| crate::timeline::type_label(f.kind.default_name_kind())).unwrap_or_default();
+        crate::timeline::feature_tooltip(name, &label, app.session.model.result(id), rolled, sketch_state, transfer).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {
             let host = crate::i18n::tr_name(host);

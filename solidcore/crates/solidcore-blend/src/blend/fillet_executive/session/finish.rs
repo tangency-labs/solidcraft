@@ -49,6 +49,7 @@ use crate::blend::fillet_executive::p3::{
     StitchSettings,
 };
 use crate::blend::fillet_geom::p1::FilletErrorType;
+use crate::blend::law_corners::corners_after_the_trim;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, Behavior, TagData};
@@ -783,6 +784,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         }
         let before = p1::edges(self.0.target, None)?;
         let vertices_before = std::mem::take(&mut self.0.vertices_before);
+        let past_a_foot = self.0.corners.iter().any(|c| !c.foot_ends.is_empty());
         // The cleanup's face and edge merges notify through the session's store, so the
         // survivors keep the attributes of the objects merged into them.
         let result = self.with_target_env(k, |k, target, env| {
@@ -813,8 +815,13 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
                     joined.extend(crate::topology::edge::other_vertex(target, e, Some(v))?);
                 }
             }
+            // (#36057) but only at an end past a foot round, and where the round is refused
+            // without: grown, a corner moves the edges of the rounds and shells made after it
+            let grow = past_a_foot || k.trace_ends_closed();
             for v in joined {
-                crate::topology::vertex::cover_ends_and_faces(k, target, v)?;
+                if crate::topology::vertex::cover_ends_and_faces(k, target, v, grow)? && !grow {
+                    k.note_left_short();
+                }
             }
             Ok(())
         });
@@ -1531,7 +1538,17 @@ impl FilletSession<'_> {
             // with the sheet's boundary)
             let sectioned = session.executive.open_ends.iter().any(|end| end.section);
             if open_setback || sectioned || session.executive.cliff_overflow {
-                let result = session.trim_at_creases(k);
+                // (not the fork's, tangency-labs/solidcraft#29652) an overflow's creases may
+                // cross its radius law's corners, so the exact round is built there first: the
+                // joined surface is off it there, and a corner the trim cut could not be built
+                // (after it on the second try of a refused blend, `with_corners_after_the_trim`)
+                let before_the_trim = session.executive.cliff_overflow && !corners_after_the_trim();
+                let result = if before_the_trim {
+                    session.build_law_corners_in_sheet(k)
+                } else {
+                    Ok(())
+                }
+                .and_then(|()| session.trim_at_creases(k));
                 // not the fork's (#27668): an overflow into the material at an end of mixed
                 // convexity that does not trim names the size that stays on its face
                 let result = session.refuse_end_overflow_not_trimmed(k, result);

@@ -30,6 +30,12 @@ const EXPORT_SVG_CONTRACT: TypedContract<ExportSvgParams> = TypedContract::new()
 
 /// A command's reply as JSON, built from the type its output schema describes so the two can't
 /// drift apart.
+/// An insert's `angle` in degrees, refused when a design file could not hold it as radians (the
+/// group's axis and a text's turn keep it, and the file holds no number past 1e9).
+fn angle_within_file(degrees: f64, cmd: &str) -> Result<f64> {
+    crate::schema::sketch_import::AngleDegrees::within_file(degrees).map_err(|why| bad(cmd, format!("`angle` {why}")))
+}
+
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
@@ -112,6 +118,27 @@ fn drawing_error(p: &Value, svg: bool, msg: String) -> EngineError {
 /// Adds the geometry; end points closer than `q` (mm) become one point, so drawings whose
 /// ends almost meet still make closed profiles.
 pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> Vec2, k: f64, q: f64) -> Result<(Vec<usize>, Vec<Geom2>)> {
+    add_geometry_counting(sk, geom, f, k, q).map(|(curves, texts, _)| (curves, texts))
+}
+
+/// The shapes of a drawing that made no curve, by kind (a point and a text are not curves, so
+/// they are not counted): `empty` ones had no length or size to draw, `refused` ones were shaped
+/// well but the sketch would not take them (a radius beyond its range).
+#[derive(Default)]
+pub(super) struct Dropped {
+    empty: std::collections::BTreeMap<&'static str, usize>,
+    refused: std::collections::BTreeMap<&'static str, usize>,
+}
+
+/// [`add_geometry`], also counting the shapes that made no curve: a line, arc or conic whose ends
+/// came to one point, a circle or ellipse with no size, a spline with fewer than two distinct points.
+pub(super) fn add_geometry_counting(
+    sk: &mut Sketch,
+    geom: &[Geom2],
+    f: &dyn Fn(Vec2) -> Vec2,
+    k: f64,
+    q: f64,
+) -> Result<(Vec<usize>, Vec<Geom2>, Dropped)> {
     // A dense drawing adds tens of thousands of points and curves: a batch finds each new id
     // without searching the whole sketch, so the insert takes time in proportion to its size.
     let sk = &mut sk.batch();
@@ -135,6 +162,7 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
     };
     let mut curves = Vec::new();
     let mut texts = Vec::new();
+    let mut dropped = Dropped::default();
     for g in geom {
         let made = match g {
             Geom2::Point(p) => {
@@ -266,18 +294,55 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
                 None
             }
         };
-        if let Some(kind) = made {
-            match sk.add_curve(kind, None) {
-                Ok(c) => curves.push(c),
-                // A full sketch is an error, so the insert is undone: carrying on would leave a
-                // part of the drawing with no word of the rest (#32879).
-                Err(e @ solidcraft_sketch::SketchError::TooLarge) => return Err(e.into()),
-                // An entity that is no curve (a radius of 0, a flat conic) is left out.
-                Err(_) => {}
+        // A shape with a size the sketch cannot hold (a radius from 1e9 up) is the sketch's
+        // refusal; one with no size at all, which the sketch also refuses, is not.
+        let added = match made {
+            None => None,
+            Some(kind) => {
+                let too_big =
+                    matches!(kind, CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if r.is_finite() && r >= solidcraft_sketch::MAX_COORD);
+                match sk.add_curve(kind, None) {
+                    Ok(c) => Some(Ok(c)),
+                    // A full sketch is an error, so the insert is undone: carrying on would leave a
+                    // part of the drawing with no word of the rest (#32879).
+                    Err(e @ solidcraft_sketch::SketchError::TooLarge) => return Err(e.into()),
+                    Err(e) => too_big.then_some(Err(e)),
+                }
+            }
+        };
+        match added {
+            Some(Ok(c)) => curves.push(c),
+            none_or_refused => {
+                let name = match g {
+                    Geom2::Point(_) | Geom2::Text { .. } => continue,
+                    Geom2::Line(..) => "line",
+                    Geom2::Circle(..) => "circle",
+                    Geom2::Arc { .. } => "arc",
+                    Geom2::Ellipse { .. } => "ellipse",
+                    Geom2::Spline { .. } | Geom2::Nurbs { .. } => "spline",
+                    Geom2::Conic { .. } => "elliptical arc",
+                };
+                let kind = if none_or_refused.is_some() { &mut dropped.refused } else { &mut dropped.empty };
+                *kind.entry(name).or_default() += 1;
             }
         }
     }
-    Ok((curves, texts))
+    Ok((curves, texts, dropped))
+}
+
+/// The notes for the shapes of a DXF that came to nothing: those with no length or size to draw,
+/// and those the sketch refused for another reason.
+fn dropped_notes(dropped: &Dropped) -> Vec<String> {
+    let list =
+        |m: &std::collections::BTreeMap<&'static str, usize>| m.iter().map(|(name, n)| format!("{n} {name}(s)")).collect::<Vec<_>>().join(", ");
+    let mut notes = Vec::new();
+    if !dropped.empty.is_empty() {
+        notes.push(format!("{} with no length or size to draw were left out", list(&dropped.empty)));
+    }
+    if !dropped.refused.is_empty() {
+        notes.push(format!("{} the sketch would not take (a size beyond its range) were left out", list(&dropped.refused)));
+    }
+    notes
 }
 
 /// The points a sketch draws a free-form curve through: its extent is theirs. `None` when a sketch
@@ -625,7 +690,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             (Some(k), _) | (None, Some(k)) => k,
             (None, None) => num(p, "scale").filter(|k| *k > 1e-9 && *k < 1e6).unwrap_or(1.0),
         };
-        let angle = p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0).to_radians();
+        let angle = angle_within_file(p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0), cmd)?.to_radians();
         let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
         // `at_z` moves the placed drawing up or down, as `at` moves it across.
         let at_z = num(p, "at_z").filter(|z| z.is_finite()).unwrap_or(0.0);
@@ -670,6 +735,9 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         warnings
             .push("the drawing leaves one plane; it was flattened onto the sketch plane. Pass `three_d: true` to keep its Z in a 3D sketch".into());
     }
+    if !svg {
+        warnings.extend(solidcraft_io::dxf_unit_note(&text));
+    }
     // The drawing's own span, for `simplify`'s cap: `size_from` below may replace `lo` and `hi`
     // with the SVG's sheet, which is not what is simplified.
     let drawing_span = (hi.x - lo.x).max(hi.y - lo.y);
@@ -695,7 +763,9 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     };
     let k = from_size.or_else(|| num(p, "scale")).filter(|k| *k > 1e-9 && *k < 1e6).unwrap_or(1.0);
     let angle = match p.get("angle") {
-        Some(v) => v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?.to_radians(),
+        Some(v) => {
+            angle_within_file(v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?, cmd)?.to_radians()
+        }
         None => 0.0,
     };
     let pivot = match str_(p, "align") {
@@ -730,6 +800,22 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     } else {
         geom
     };
+    // A text keeps its own turn (an SVG `rotate(90)` is a quarter turn) and takes the insert's `angle`
+    // on top of it; the design stores the sum, and a file holds no angle past 1e9 radians.
+    if let Some(sum) = geom
+        .iter()
+        .filter_map(|g| if let Geom2::Text { angle: own, .. } = g { Some(own + angle) } else { None })
+        .find(|a| a.abs() > solidcraft_doc::format::MAX_REAL)
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "`angle` {:e} degrees turns a text of the drawing to {sum:e} radians, past the {:e} radians a design file holds: give a smaller angle",
+                angle.to_degrees(),
+                solidcraft_doc::format::MAX_REAL
+            ),
+        ));
+    }
     // A dense SVG/DXF (a floorplan) can yield far more entities than a sketch takes; refuse
     // before adding so the message names the cap and what reduces it (#10874). Scale alone does
     // not shrink the count; `simplify` does.
@@ -752,7 +838,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         let target = sketch_store::target(s, p, cmd)?;
         edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
             let first = sk.points.len();
-            let (cs, texts) = add_geometry(sk, geom, &f, k, tol)?;
+            let (cs, texts, dropped) = add_geometry_counting(sk, geom, &f, k, tol)?;
             let ids = ids_of(sk, &cs);
             let mut group_ids = ids.clone();
             let (remaining_texts, n_text_in_group) = if group {
@@ -828,10 +914,10 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                     batch.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
                 }
             }
-            Ok(((ids, remaining_texts, n_text_in_group, to_fix.len(), made), Left::Unsolved))
+            Ok(((ids, remaining_texts, n_text_in_group, to_fix.len(), made, dropped), Left::Unsolved))
         })
     };
-    let ((curves, texts, n_text_in_group, n_fixed, made), report) = match place(s, &geom) {
+    let ((curves, texts, n_text_in_group, n_fixed, made, dropped), report) = match place(s, &geom) {
         // The drawing could not be added with its long splines kept whole (#10875), whatever the reason:
         // too many points or curves for the sketch, no room left for a group's axis. Nothing the drawing
         // imported before may be refused, so it is read as it was before, each SPLINE past the point cap
@@ -853,6 +939,10 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         }
         r => r?,
     };
+    // Said of a DXF only: an SVG's import is the subject of its own notes.
+    if !svg {
+        warnings.extend(dropped_notes(&dropped));
+    }
     if group && made.is_none() {
         warnings.push("the drawing has no curves to make a group of; nothing was made a group".into());
     }
@@ -1033,7 +1123,9 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
         None => 0.0,
     };
     let angle = match p.get("angle") {
-        Some(v) => v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?.to_radians(),
+        Some(v) => {
+            angle_within_file(v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?, cmd)?.to_radians()
+        }
         None => 0.0,
     };
     let flip = match p.get("flip").filter(|v| !v.is_null()) {
@@ -1647,6 +1739,85 @@ mod tests {
     use solidcraft_io::Geom2;
 
     use crate::Session;
+
+    /// A flat DXF insert says what it assumed or dropped that no entity kind explains: the length
+    /// unit when `$INSUNITS` is a code the DXF reference does not list (the lengths are read as mm,
+    /// as ever), and the shapes that have no length or size to draw, counted by kind. A drawing
+    /// without either says nothing, and what is drawn does not change.
+    #[test]
+    fn a_dxf_says_which_shapes_have_nothing_to_draw_and_which_unit_it_assumed() {
+        const LINE: &str = "0\nLINE\n10\n0\n20\n0\n11\n10\n21\n0\n";
+        let file = |header: &str, entities: &str| {
+            format!("0\nSECTION\n2\nHEADER\n{header}0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n")
+        };
+        let insert = |text: &str| Session::default().execute("sketch.insert_dxf", &json!({"text": text}));
+        let words = |r: &serde_json::Value| -> Vec<String> {
+            r.get("warnings")
+                .and_then(|w| w.as_array())
+                .map(|w| w.iter().filter_map(|w| w.as_str().map(str::to_string)).collect())
+                .unwrap_or_default()
+        };
+        // A drawing of one line, in mm, in inches, unitless or with no unit given: no warnings.
+        for header in ["", "9\n$INSUNITS\n70\n4\n", "9\n$INSUNITS\n70\n1\n", "9\n$INSUNITS\n70\n0\n"] {
+            let r = insert(&file(header, LINE)).unwrap();
+            assert_eq!(r["curves"], 1, "{header:?}: {r}");
+            assert!(r.get("warnings").is_none(), "{header:?}: {r}");
+        }
+        // A unit code the reference does not list (or that is no number) is read as mm, and the
+        // reply says so; the line is the one a drawing with no unit gets.
+        for code in ["99", "-1", "1.5", "mm"] {
+            let r = insert(&file(&format!("9\n$INSUNITS\n70\n{code}\n"), LINE)).unwrap();
+            let note = format!("$INSUNITS {code} is not a unit the DXF reference lists, so lengths are read as 1 mm per unit");
+            assert_eq!(words(&r), [note], "{code}: {r}");
+            assert_eq!(r["curves"], 1, "{code}: {r}");
+        }
+        // Shapes with no length or size to draw, by kind. The line is the only curve made; a
+        // point, which is not a curve, is not counted.
+        let none = "0\nCIRCLE\n10\n0\n20\n0\n40\n0\n0\nCIRCLE\n10\n0\n20\n0\n40\n-2\n\
+                    0\nARC\n10\n0\n20\n0\n40\n5\n50\n30\n51\n30\n\
+                    0\nLINE\n10\n3\n20\n3\n11\n3\n21\n3\n\
+                    0\nELLIPSE\n10\n0\n20\n0\n11\n5\n21\n0\n40\n0\n\
+                    0\nPOINT\n10\n1\n20\n1\n";
+        let r = insert(&file("", &format!("{LINE}{none}"))).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+        assert_eq!(words(&r), ["1 arc(s), 2 circle(s), 1 ellipse(s), 1 line(s) with no length or size to draw were left out"], "{r}");
+        // Both notes, and a coordinate beyond what a drawing holds leaves its line to the notes
+        // of the entities the import does not read.
+        let both = file("9\n$INSUNITS\n70\n99\n", &format!("{LINE}0\nCIRCLE\n10\n0\n20\n0\n40\n0\n0\nLINE\n10\n1e13\n20\n0\n11\n1\n21\n1\n"));
+        let r = insert(&both).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+        assert_eq!(
+            words(&r),
+            [
+                "1 LINE entities are not read (a flat import takes lines, arcs, circles, polylines, ellipses, splines, points and text in model space)",
+                "$INSUNITS 99 is not a unit the DXF reference lists, so lengths are read as 1 mm per unit",
+                "1 circle(s) with no length or size to draw were left out"
+            ],
+            "{r}"
+        );
+        // A circle with a size, but one beyond what a sketch holds, is not "no size": it is said to
+        // be a shape the sketch would not take, and the zero-size circle beside it is still counted
+        // as one with nothing to draw.
+        let r = insert(&file("", &format!("{LINE}0\nCIRCLE\n10\n0\n20\n0\n40\n1e9\n0\nCIRCLE\n10\n0\n20\n0\n40\n0\n"))).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+        assert_eq!(
+            words(&r),
+            [
+                "1 circle(s) with no length or size to draw were left out",
+                "1 circle(s) the sketch would not take (a size beyond its range) were left out"
+            ],
+            "{r}"
+        );
+        // `$INSUNITS` with no value after it (the next pair is another group code) names no unit.
+        let r = insert(&file("9\n$INSUNITS\n", LINE)).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+        assert!(r.get("warnings").is_none(), "{r}");
+        // A file of nothing the import reads, and an empty one, are refused as before.
+        for text in [file("9\n$INSUNITS\n70\n99\n", "0\nHATCH\n"), file("", "")] {
+            let err = insert(&text).unwrap_err().to_string();
+            assert!(err.contains("no entities SolidCraft reads"), "{err}");
+        }
+    }
 
     /// A `simplify` of 1e9 or more is brought inside its range, as 1000 is, not read as left out:
     /// two lines that meet end to end come in as one, and with `three_d` it is refused.
@@ -2372,9 +2543,10 @@ EOF
     #[test]
     fn a_drawing_only_readable_thinned_is_read_thinned() {
         let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ctrl: Vec<(f64, f64)> = (0..1200).map(|i| (f64::from(i), f64::from(i % 7) * 3.0)).collect();
+        // A long spline in few copies: past the reader's limit whole, and little to draw once thinned.
+        let ctrl: Vec<(f64, f64)> = (0..12_000).map(|i| (f64::from(i), f64::from(i % 7) * 3.0)).collect();
         let dxf = format!(
-            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n{}0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n10\n0\n20\n0\n70\n2000\n71\n1\n44\n0\n45\n0\n0\nENDSEC\n0\nEOF\n",
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n{}0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n10\n0\n20\n0\n70\n200\n71\n1\n44\n0\n45\n0\n0\nENDSEC\n0\nEOF\n",
             spline_dxf(8, 3, &ctrl, &[], &[])
         );
         assert!(solidcraft_io::read_dxf(&dxf).is_err() && solidcraft_io::read_dxf_thinned(&dxf).is_ok(), "the case this test is about");
@@ -2987,6 +3159,51 @@ EOF
             p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
             assert!(s.execute("sketch.insert_svg", &p).is_err(), "{bad}");
         }
+        // An angle that a design file cannot hold as radians (1e9) was taken into the group's axis, and
+        // the design then saved but did not open again: "damaged design: the number 1.7e298 is out of
+        // range". It is refused, naming the parameter and the number, and the design is as it was.
+        let before = s.doc.to_json();
+        for (angle, said) in [(1e300, "1e300"), (-1e12, "-1e12")] {
+            for (id, text) in [("sketch.insert_svg", PLATE), ("sketch.insert_dxf", RECT_DXF)] {
+                let e = s.execute(id, &json!({"text": text, "group": true, "angle": angle})).unwrap_err().to_string();
+                assert!(e.contains("`angle`") && e.contains(said) && e.contains("1e9"), "{id}: {e}");
+                assert_eq!(s.doc.to_json(), before, "{id} {said}: the refused insert changed the design");
+            }
+        }
+        s.execute("sketch.insert_svg", &json!({"text": PLATE, "group": true, "angle": 5.0e10})).unwrap();
+        assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "an angle near the limit opens again");
+    }
+
+    /// A drawing's text keeps its own turn on top of the insert's `angle`, and the design stores the
+    /// sum: an angle that is within 1e9 radians by itself but not with the text's quarter turn was
+    /// accepted, and the saved design did not open again. One of the two signs adds to the quarter
+    /// turn, so it is refused; the other, and any angle of a drawing without text, stays accepted.
+    #[test]
+    fn an_insert_angle_that_with_a_texts_own_turn_passes_the_file_limit_is_refused() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><text x="5" y="20" font-size="10" transform="rotate(90 5 20)">Hi</text></svg>"#;
+        let edge = solidcraft_doc::format::MAX_REAL.to_degrees();
+        let mut refused = 0;
+        for angle in [edge, -edge] {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            let before = s.doc.to_json();
+            match s.execute("sketch.insert_svg", &json!({"text": svg, "angle": angle})) {
+                Ok(_) => {
+                    assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "angle {angle:e}: the saved design does not open again")
+                }
+                Err(e) => {
+                    refused += 1;
+                    let e = e.to_string();
+                    assert!(e.contains("`angle`") && e.contains("radians"), "{e}");
+                    assert_eq!(s.doc.to_json(), before, "the refused insert changed the design");
+                }
+            }
+        }
+        assert_eq!(refused, 1, "exactly the sign that adds to the text's own turn is refused");
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.insert_svg", &json!({"text": PLATE, "angle": edge})).unwrap();
+        assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok());
     }
 
     /// A 20 × 10 rectangle drawn at (10, 10) on a 100 × 50 sheet.
@@ -4420,5 +4637,15 @@ EOF
         let m = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap();
         let expected_vol = std::f64::consts::FRAC_PI_4 * 100.0 * 5.0;
         assert!(m.shells >= 1 && (m.volume - expected_vol).abs() < 0.05, "got {m:?} vs expected {expected_vol}");
+    }
+
+    /// A polyline segment with a bulge so small that its arc's centre is farther than a sketch
+    /// reaches cannot be drawn as an arc. The drawing is refused saying how far a sketch reaches,
+    /// not with the bare position of the centre.
+    #[test]
+    fn a_bulge_whose_arc_centre_is_out_of_reach_names_the_range() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n2\n70\n0\n10\n0\n20\n0\n42\n1e-9\n10\n10\n20\n0\n0\nENDSEC\n0\nEOF\n";
+        let e = Session::default().execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap_err().to_string();
+        assert!(e.contains("[5.0, 2500000000.0]") && e.contains("outside the range of a sketch (±1000000000 mm)"), "{e}");
     }
 }
