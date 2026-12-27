@@ -602,8 +602,7 @@ impl Writer<'_> {
         let (ss, regions, o, d) = revolve_profile(self.doc, vals, st, f, *sketch, profiles, axis)?;
         let turn = self.read(vals, angle, Kind::Angle)?;
         let angles = (val(vals, angle, Kind::Angle)?, angle2.as_ref().map(|a| val(vals, a, Kind::Angle)).transpose()?);
-        let in_space = |v: Vec2| ss.plane.x * v.x + ss.plane.y * v.y;
-        let line = (ss.plane.origin + in_space(o), in_space(d));
+        let line = (cad_geom::sketch::plane_to_world(&ss.plane, o), cad_geom::sketch::plane_dir_to_world(&ss.plane, d));
         let extent = revolve_extent_with_convention(st, &ss.plane, &regions, line, angles, *symmetric, None, *convention)?;
         let (code, rings) = self.outlines(vals, &ss, &regions);
         let whole = extent.sweep.abs() > TAU - 1e-9;
@@ -986,8 +985,8 @@ impl Test {
 
 /// A body's facets as a `polyhedron`.
 fn facets(body: &Body) -> Result<(String, Arc<Solid>)> {
-    let (mesh, _) = body.export_mesh(&kernel::MeshSpec::chord(ASIDE.min(body.size() * 1e-3) / 2.0))?;
-    let solid = Facets::welded(mesh.positions.iter().copied(), &mesh.triangles);
+    let (Mesh { positions, triangles, .. }, _) = body.export_mesh(&kernel::MeshSpec::chord(ASIDE.min(body.size() * 1e-3) / 2.0))?;
+    let solid = Facets::welded(positions.iter().copied(), &triangles);
     let listed: Vec<String> = solid.points().iter().map(|p| numbers(p)).collect();
     // OpenSCAD wants a face's corners clockwise seen from outside.
     let faces: Vec<String> = solid.triangles().iter().map(|[a, b, c]| format!("[{a}, {c}, {b}]")).collect();
