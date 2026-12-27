@@ -355,6 +355,42 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
     }
 }
 
+/// What [`offset_tools_as_reached_scope`] holds: this thread's cuts take a tool face that keeps its
+/// offset as it says until it is dropped.
+#[cfg(feature = "solidcore")]
+pub type OffsetToolsAsReachedScope = solidcraft_kernel_solidcore::OffsetToolsAsReachedScope;
+/// What [`offset_tools_as_reached_scope`] holds (the stub build cuts nothing).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct OffsetToolsAsReachedScope;
+
+#[cfg(not(feature = "solidcore"))]
+impl OffsetToolsAsReachedScope {
+    /// Whether a tool face was left as it reaches (the stub build cuts nothing).
+    #[must_use]
+    pub fn left_one(&self) -> bool {
+        false
+    }
+}
+
+/// Every split, trim and extension this thread makes until the returned scope is dropped takes a tool
+/// face that keeps its offset (Thicken's far face) only as far as it reaches, where `as_reached`: as
+/// features saved before such a face was continued past its edges like any spline face were built
+/// (#32919). With none held, or `false`, it is continued. The scope says whether one was left so
+/// where a cut needed it continued ([`OffsetToolsAsReachedScope::left_one`]).
+#[must_use = "the setting holds only while the scope is kept"]
+pub fn offset_tools_as_reached_scope(as_reached: bool) -> OffsetToolsAsReachedScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::offset_tools_as_reached_scope(as_reached)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = as_reached;
+        OffsetToolsAsReachedScope
+    }
+}
+
 /// What [`chamfer_corner_scope`] holds: this thread's chamfers close their corners as it says
 /// until it is dropped.
 #[cfg(feature = "solidcore")]

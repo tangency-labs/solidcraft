@@ -606,56 +606,106 @@ fn areas(s: &mut Session, body: &str) -> Vec<f64> {
     areas
 }
 
+/// Whether each of `now` is the area at its place in `want`.
+fn are(now: &[f64], want: &[f64]) -> bool {
+    now.len() == want.len() && now.iter().zip(want).all(|(a, b)| rel(*a, *b) < NEAR)
+}
+
+/// The sheet [-10, 10] x [-5, 15], split along y = -0.5, cut by [`CUTTER`]'s arch moved by 2, whose
+/// ends are at y = -1.109: what is under the arch of the upper face, 15.1759, and of the lower face
+/// where the arch is carried on straight past its ends.
+fn two_faces_under_the_cutter() -> [f64; 2] {
+    let points: Vec<[f64; 2]> = (0..=20_000).map(|i| CUTTER.moved(f64::from(i) / 20_000.0, 2.0)).collect();
+    let upper: f64 = points.windows(2).map(|w| (w[1][0] - w[0][0]) * (0.5 * (w[0][1] + w[1][1]) + 0.5).max(0.0)).sum();
+    assert!((upper - 15.1758969).abs() < 1e-6, "{upper}");
+    [upper, cutters_areas()[0] - upper]
+}
+
+/// Whether the feature `name` says that it takes an offset face only as far as it reaches.
+fn says_as_reached(s: &mut Session, name: &str) -> bool {
+    let read = run(s, "timeline.inspect", json!({"feature": name}));
+    assert!(read["error"].is_null(), "{name}: {read}");
+    read["warning"].as_str().is_some_and(|said| said.contains("only as far as that face reaches"))
+}
+
+/// `offset-tools-as-reached-0.74.0.sc`, saved by SolidCraft 0.74.0 (`solidcraft-cli run --save`), its
+/// `cache/` taken out, so it opens with nothing but its features: 0.74.0 opened it so and gave the
+/// areas below. [`CUTTER`]'s sheet thickened by 2 ("Arch Thick", whose inner face that release kept as an
+/// offset) cuts three sheets of [`two_faces_under_the_cutter`]: a Trim, a Split Face of both faces, and
+/// a Mutual Trim with that face copied ("Inner"). 0.74.0 cut the upper face and left the lower one whole.
+///
+/// They stay so, though the same cuts made now go on through the lower face, and each says it is kept
+/// as saved. "Trim Long" was made on a sheet that ended at y = -1, then the sheet was made longer, to
+/// y = -5: 0.74.0 refused it. It has no result to keep, and cuts whole.
+#[test]
+fn cuts_0_74_0_saved_without_their_shapes_stay_as_they_were() {
+    following_designs(|| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-tools-as-reached-0.74.0.sc");
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        sampled(&s);
+        let [upper, lower] = two_faces_under_the_cutter();
+        let cuts = ["Trim Two Faces", "Split Two Faces", "Mutual Trim"];
+        let as_saved = |s: &mut Session| {
+            for (body, want) in [("Trimmed", vec![upper, 90.0]), ("Split", vec![upper, 90.0, 310.0 - upper]), ("Mutual", vec![upper, 90.0])] {
+                let now = areas(s, body);
+                assert!(are(&now, &want), "{body}: {now:?}, not {want:?}");
+            }
+            let long = areas(s, "Long");
+            assert!(are(&long, &[upper + lower]), "{long:?}");
+            assert_eq!(cuts.map(|name| says_as_reached(s, name)), [true; 3]);
+            assert!(!says_as_reached(s, "Trim Long"));
+            builds(s);
+        };
+        as_saved(&mut s);
+        let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        as_saved(&mut again);
+
+        run(&mut s, "timeline.delete", json!({"feature": "Trim Two Faces"}));
+        let tool = json!({"body": "Arch Thick", "point": [0, 2.5, 10]});
+        run(&mut s, "surface.trim", json!({"body": "Trimmed", "tool": tool, "keep": [0, -4, 0], "name": "Trim Again"}));
+        let trimmed = areas(&mut s, "Trimmed");
+        assert!(are(&trimmed, &[upper, lower]), "made again: {trimmed:?}");
+        assert!(!says_as_reached(&mut s, "Trim Again") && says_as_reached(&mut s, "Split Two Faces"));
+        builds(&s);
+    });
+}
+
 /// `offset-cuts-two-faces-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`):
 /// [`CUTTER`]'s sheet thickened by 2 ("Thick", whose inner face that release kept as an offset), and
-/// two sheets [-10, 10] x [-5, 15], each split along y = -0.5. Thick's inner face, which ends at
-/// y = -1.109, crosses the upper face and ends inside the lower one. A Trim by it kept what is below
-/// it of "Trimmed", and a Split Face cut both faces of "Split". 0.73.0 cut only as far as the face
+/// two sheets of [`two_faces_under_the_cutter`]. A Trim by that face kept what is below it of
+/// "Trimmed", and a Split Face cut both faces of "Split". 0.73.0 cut only as far as the face
 /// reached: it left the lower faces whole (20 x 4.5 = 90), with 15.1759 of the upper ones under the
-/// arch. Carried on past its ends, as the same offset held as a net is, it cuts the lower faces too:
-/// 64.036 is below it ([`cutters_areas`]), and the lower corners are two pieces, a mirrored pair.
+/// arch.
 ///
-/// The open shows both as they were saved, says that they came out differently and keeps them, and
-/// Undo shows them rebuilt.
+/// The open shows both as they were saved, and built again they are the same, with the saved shapes and
+/// from the features alone.
 ///
 /// "Half" is one half of the offset by 0.5 of a turned face made in two halves, "Turned", the other
 /// deleted. It was a fitted net a half, each a face of its own, and stays as it was. On a new offset
 /// the two are one turned surface, as on Turned itself and on its Thicken in 0.73.0: a pick of
 /// one takes both, which Delete Face refuses, as it would leave nothing.
 #[test]
-fn cuts_through_two_faces_0_73_0_saved_on_an_offset_say_they_came_out_differently() {
+fn cuts_through_two_faces_0_73_0_saved_on_an_offset_stay_as_they_were() {
     following_designs(|| {
         let mut s = opened("offset-cuts-two-faces-0.73.0.sc");
         sampled(&s);
-        let same = |now: &[f64], want: &[f64]| now.len() == want.len() && now.iter().zip(want).all(|(a, b)| rel(*a, *b) < NEAR);
-        let points: Vec<[f64; 2]> = (0..=20_000).map(|i| CUTTER.moved(f64::from(i) / 20_000.0, 2.0)).collect();
-        let upper: f64 = points.windows(2).map(|w| (w[1][0] - w[0][0]) * (0.5 * (w[0][1] + w[1][1]) + 0.5).max(0.0)).sum();
-        assert!((upper - 15.1758969).abs() < 1e-6, "{upper}");
-        let [below, _] = cutters_areas();
+        let [upper, _] = two_faces_under_the_cutter();
         let half = area(&mut s, "Half");
         assert!((half - 126.80613).abs() < 1e-4, "{half}");
 
         let saved = |s: &mut Session| {
             let (trimmed, split) = (areas(s, "Trimmed"), areas(s, "Split"));
-            assert!(same(&trimmed, &[upper, 90.0]), "as saved: {trimmed:?}");
-            assert!(same(&split, &[upper, 90.0, 310.0 - upper]), "as saved: {split:?}");
+            assert!(are(&trimmed, &[upper, 90.0]), "as saved: {trimmed:?}");
+            assert!(are(&split, &[upper, 90.0, 310.0 - upper]), "as saved: {split:?}");
         };
         saved(&mut s);
-        let said = s.settle_recheck(true);
-        for body in ["Trimmed", "Split"] {
-            let line = said.iter().find(|line| line.starts_with(&format!("{body} came out differently")));
-            assert!(line.is_some_and(|line| line.contains("Undo shows the rebuilt one")), "{body}: {said:?}");
-        }
-        assert_eq!(said.len(), 2, "nothing else differs: {said:?}");
+        rebuilt_the_same(&mut s);
         saved(&mut s);
-
-        run(&mut s, "edit.undo", json!({}));
-        builds(&s);
-        let (trimmed, split) = (areas(&mut s, "Trimmed"), areas(&mut s, "Split"));
-        let (lower, corner) = (below - upper, 0.5 * (90.0 - (below - upper)));
-        assert!(same(&trimmed, &[upper, lower]), "rebuilt: {trimmed:?}");
-        assert!(same(&split, &[upper, corner, corner, lower, 310.0 - upper]), "rebuilt: {split:?}");
-        assert!(rel(area(&mut s, "Half"), half) < 1e-6);
+        let mut fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        builds(&fresh);
+        saved(&mut fresh);
+        assert!(rel(area(&mut fresh, "Half"), half) < 1e-6);
 
         let q = 5.125 * std::f64::consts::FRAC_1_SQRT_2;
         let faces = json!([[0, q, 60.0 + q], [0, -q, 60.0 + q]]);

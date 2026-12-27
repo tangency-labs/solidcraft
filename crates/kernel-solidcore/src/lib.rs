@@ -735,6 +735,7 @@ pub use splitface::has_cap_at;
 pub use splitface::has_sweep_end_cap_at;
 pub use splitface::split_at_facing_side;
 pub use splitface::{FieldKind, PieceSides, split_piece_sides};
+pub use splitface::{OffsetToolsAsReachedScope, offset_tools_as_reached_scope};
 pub use splitface::{SplitTool, SweptCurve, curves3d_on_faces, curves3d_tool};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;

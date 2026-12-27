@@ -928,7 +928,8 @@ fn the_offset_halves_of_a_turned_face_are_one_surface() {
 /// A sheet that keeps its offset ends inside a block: Split Body carries it on, on its net, as it
 /// does the same offset held as a net alone. The dome's rim moved 2 is within [-2, 32]², so it ends
 /// inside a block over [-10, 40]²; both cuts give two pieces of the same volumes, which make up
-/// the block.
+/// the block. Within the scope a feature saved before that is built in, it is taken as it reaches: it
+/// cuts nothing off, and the scope says that it was left so; the net alone is carried on there too.
 #[test]
 fn a_kept_offset_that_ends_inside_a_block_cuts_as_its_net_does() {
     use crate::splitface::SplitTool;
@@ -941,8 +942,18 @@ fn a_kept_offset_that_ends_inside_a_block_cuts_as_its_net_does() {
     };
     let kept = offset_surface(&dome(), &[0], 2.0, 0.01).unwrap();
     assert!(kept.record().faces[0].keeps_offset());
-    let (now, was) = (cut(&kept), cut(&plain_offset(&dome(), &[0], 2.0, 0.01).unwrap()));
+    let plain = plain_offset(&dome(), &[0], 2.0, 0.01).unwrap();
+    let (now, was) = (cut(&kept), cut(&plain));
     assert_eq!((now.len(), was.len()), (2, 2));
     assert!(now.iter().zip(&was).all(|(a, b)| (a - b).abs() < 1e-4 * b), "{now:?}, {was:?} by the net alone");
     assert!((now.iter().sum::<f64>() - 100_000.0).abs() < 1e-3, "{now:?}");
+
+    {
+        let scope = crate::offset_tools_as_reached_scope(true);
+        assert_eq!(cut(&plain), was);
+        assert!(!scope.left_one(), "a net is no kept offset");
+        let parts = crate::splitface::split_body(&block, &SplitTool::Face { body: &kept, face: 0 });
+        assert!(!parts.is_ok_and(|p| p.len() > 1) && scope.left_one());
+    }
+    assert_eq!(cut(&kept), now, "the scope is over");
 }

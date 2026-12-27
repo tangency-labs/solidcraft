@@ -7746,6 +7746,13 @@ pub struct Feature {
     /// `0.69.0`'s solid reading so downstream cuts and fillets rebuild unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_surface_models: bool,
+    /// Where this feature cuts with or ends on a face that keeps its offset (Thicken's far face),
+    /// the face is taken only as far as it reaches, as builds before #32919 took it, instead of
+    /// continued past its edges like any spline face. Set on the features of designs saved before
+    /// then that can use a face so (`format/pending/offset-tools-as-reached.rs`), so they keep the
+    /// result they were saved with; one that fails so is built with the face continued.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offset_tool_as_reached: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -11239,6 +11246,7 @@ impl Document {
             sheet_walls: Vec::new(),
             plate_face_history: false,
             closed_surface_models,
+            offset_tool_as_reached: false,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             made_component: None,

@@ -6808,6 +6808,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         plate_face_history,
         sheet_walls,
         closed_surface_models,
+        offset_tool_as_reached,
         kind,
     } = a;
     let (
@@ -6851,6 +6852,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *plate_face_history == b.plate_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
+        && *offset_tool_as_reached == b.offset_tool_as_reached
         && file == file_b
         && components == components_b
         && skip == skip_b
@@ -39487,6 +39489,22 @@ pub const KEEP_EDGES_ROLLED_PAST: &str = "Couldn't keep the edge here, so the ro
 /// [`KEEP_EDGES_ROLLED_PAST`], for a chamfer (#36390).
 pub const KEEP_EDGES_CHAMFER_CUT_PAST: &str = "Couldn't keep the edge here, so the chamfer cuts past it.";
 
+/// What a feature saved before a tool face that keeps its offset was continued past its edges says
+/// where it takes one as it reaches ([`Feature::offset_tool_as_reached`], #32919).
+pub const OFFSET_TOOL_AS_REACHED: &str = "Kept as saved: it uses an offset face only as far as that face reaches. \
+     Delete it and make it again to carry the face on past its edges.";
+
+/// Whether `f` takes a tool face that keeps its offset only as far as it reaches: it is marked so
+/// ([`Feature::offset_tool_as_reached`]), or is a pattern or mirror that makes a marked feature again.
+fn takes_offset_tools_as_reached(doc: &Document, f: &Feature) -> bool {
+    let of = |features: &[FeatureId]| replayed_sources(doc, features).iter().any(|g| g.offset_tool_as_reached);
+    f.offset_tool_as_reached
+        || match &f.kind {
+            FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } => of(features),
+            _ => false,
+        }
+}
+
 /// What a Fillet or Chamfer that left `body` in more pieces says (#36291).
 fn came_apart_note(body: &str, pieces: usize) -> String {
     format!("{body} is now {pieces} separate pieces: this feature cut away what joined them.")
@@ -39763,11 +39781,57 @@ fn eval_feature(
     // fillets beside 400 bodies time the same with and without it, within the run's noise).
     let before_keeping = keeping_edges.then(|| (st.clone(), warning.clone()));
     let forced = keeping_edges && keep_edges_forced_to_fail();
-    let mut result = if forced {
-        Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
-    } else {
-        eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
+    // A feature saved before a face that keeps its offset was continued as a tool takes it as it
+    // reaches, so it keeps the result it was saved with (#32919).
+    let as_reached = takes_offset_tools_as_reached(doc, f);
+    let before_as_reached = as_reached.then(|| (st.clone(), warning.clone()));
+    let (mut result, left_as_reached) = {
+        let offset_tools = kernel::offset_tools_as_reached_scope(as_reached);
+        let result = if forced {
+            Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
+        } else {
+            eval_feature_kind(
+                doc,
+                vals,
+                f,
+                st,
+                warning,
+                import_report,
+                repair,
+                heal,
+                prepared_meshes,
+                prepared_import,
+                previous_import,
+                history,
+                sources,
+            )
+        };
+        (result, offset_tools.left_one())
     };
+    if let (true, Some((st0, warning0))) = (left_as_reached, before_as_reached) {
+        if result.is_ok() {
+            append_warning(warning, OFFSET_TOOL_AS_REACHED.to_string());
+        } else if !result.as_ref().is_err_and(rebuild_stopped) {
+            // It has no result to keep: it is built as one made now is.
+            (*st, *warning) = (st0, warning0);
+            JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+            result = eval_feature_kind(
+                doc,
+                vals,
+                f,
+                st,
+                warning,
+                import_report,
+                repair,
+                heal,
+                prepared_meshes,
+                prepared_import,
+                previous_import,
+                history,
+                sources,
+            );
+        }
+    }
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (a round of several edges rolls past whatever is asked), the blends
     // rolling past are the ones that just failed, step for step, and fail the same way.
