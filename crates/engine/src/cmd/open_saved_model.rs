@@ -73,7 +73,8 @@ const BASE_TOL: f64 = 1e-6;
 const SLIDE: f64 = 1e-3;
 /// How far (mm) a corner may have slid along the faces that meet at it and still be the same corner
 /// ([`on_faces_at`]): where faces cross almost flat, two builds place the end of the crossing this
-/// far apart, each within the tolerance of all of them.
+/// far apart, each within the tolerance of all of them. The last stretch of a spline edge into such a
+/// corner parts as far ([`parted_edge`]).
 const CORNER_SLIDE: f64 = 2e-3;
 /// The angle in degrees between the normals of two faces that meet as pieces of one smooth surface,
 /// at most.
@@ -691,7 +692,9 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
 /// A spline edge of either body that parts from the other's between the points [`moved_edge`] looks
 /// at: the edge of a Blend Surface beside a jog, 0.33 off with those three points on the straight
 /// rest of it (#35201). It is looked at in every piece between its knots
-/// ([`Along::places`]), and may be off by what the two edges' own tolerances allow.
+/// ([`Along::places`]), and may be off by what the two edges' own tolerances allow. One off by more,
+/// but no more than [`CORNER_SLIDE`], counts as slid (`slides`): the volume tells whether the body
+/// changed.
 fn parted_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64, slides: &mut bool) -> Option<String> {
     let allowed = |body: &solidcraft_kernel::Body, e: usize| body.edge_tolerance(e).filter(|t| t.is_finite()).unwrap_or(0.0);
     let (on_a, on_b) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
@@ -709,7 +712,7 @@ fn parted_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f6
             let parted = points.into_iter().find(|p| {
                 let near = to.near(*p).first().map_or(near, |m| near.max(allowed(other, *m)));
                 let off = !to.holds(*p, near);
-                let slides_here = off && slid(on_from.get_or_init(|| Target::edges(from)), i, to, *p, near);
+                let slides_here = off && (to.holds(*p, near.max(CORNER_SLIDE)) || slid(on_from.get_or_init(|| Target::edges(from)), i, to, *p, near));
                 *slides |= slides_here;
                 off && !slides_here
             });
@@ -3813,6 +3816,35 @@ mod tests {
         for (a, b) in [(&saved, &rebuilt), (&rebuilt, &saved)] {
             let said = difference(a, Some(b)).unwrap_or_default();
             assert!(said.starts_with("its edge through (3") && said.contains("moved or changed shape"), "{said}");
+        }
+    }
+
+    /// The control point raised by 0.0025 moves the edge by 0.0017, which is as far as two builds place
+    /// a corner apart: the edge alone is no change. The volume of a solid under it is, by 0.0025 mm²
+    /// times 10 mm. Raised by 0.006 the edge moves by 0.004, and is said itself.
+    #[test]
+    fn an_edge_that_parts_no_further_than_a_corner_slides_is_told_by_the_volume() {
+        let body = |raised: f64, solid: bool| {
+            let mut s = Session::default();
+            let points: Vec<[f64; 2]> =
+                (0..=100).map(f64::from).map(|x| [x, x * (100.0 - x) / 250.0 + if (x - 37.0).abs() < 0.5 { raised } else { 0.0 }]).collect();
+            s.execute("sketch.create", &json!({"plane": "xy", "name": "Side"})).unwrap();
+            let drawn = s.execute("sketch.spline.control_point", &json!({"points": points})).unwrap();
+            if solid {
+                s.execute("sketch.line", &json!({"points": [[100, 0], [0, 0]]})).unwrap();
+                s.execute("solid.extrude", &json!({"sketch": "Side", "distance": 10, "body_name": "Body"})).unwrap();
+            } else {
+                s.execute("surface.extrude", &json!({"curves": drawn["curves"], "distance": 10, "body_name": "Body"})).unwrap();
+            }
+            s.model.state().body("Body").unwrap().clone()
+        };
+        assert_eq!(difference(&body(0.0, false), Some(&body(0.0025, false))), None);
+        assert_eq!(difference(&body(0.0, true), Some(&body(0.0, true))), None);
+        let said = difference(&body(0.0, true), Some(&body(0.0025, true))).unwrap_or_default();
+        assert!(said.starts_with(super::CHANGED_VOLUME), "{said}");
+        for solid in [false, true] {
+            let said = difference(&body(0.0, solid), Some(&body(0.006, solid))).unwrap_or_default();
+            assert!(said.starts_with("its edge through (3"), "{said}");
         }
     }
 
