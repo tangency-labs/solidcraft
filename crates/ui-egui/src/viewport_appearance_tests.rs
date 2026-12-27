@@ -1206,6 +1206,19 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
 }
 
+/// #31154: a saved brightness no version can have set reads as the default, so it does not refuse a
+/// later change of another preference.
+#[test]
+fn a_saved_even_light_out_of_range_does_not_refuse_other_changes() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (saved, read) in [(200, 100), (0, 100), (50, 50), (150, 150)] {
+        app.preferences = crate::prefs::lenient(&json!({"viewport_look": "even", "viewport_even_light": saved}));
+        assert_eq!(app.preferences.viewport_even_light, read, "saved as {saved}");
+        crate::prefs::set(&mut app, &json!({"constraint_glyph_scale": 2.0})).unwrap();
+        assert_eq!(app.preferences.viewport_look, crate::prefs::ViewportLook::Even);
+    }
+}
+
 /// #29067: a satin sphere has a turn axis like a cylinder or cone does. Without one the shader
 /// picks a world axis for the grooves per pixel, and they jump along curves of the sphere.
 #[test]

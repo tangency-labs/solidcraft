@@ -1378,9 +1378,15 @@ const EVEN_LAMPS: array<vec4<f32>, 3> = array<vec4<f32>, 3>(
 /// How much of its colour a face that looks along `n` shows in the even light. Ambient occlusion
 /// (`visibility`) takes from the light that comes from everywhere.
 fn evenly_lit(n: vec3<f32>, visibility: f32) -> f32 {
-    let right = normalize(vec3<f32>(u.vp[0].x, u.vp[1].x, u.vp[2].x));
-    let above = normalize(vec3<f32>(u.vp[0].y, u.vp[1].y, u.vp[2].y));
-    let seen = vec3<f32>(dot(n, right), dot(n, above), dot(n, normalize(u.back.xyz)));
+    // A perspective view drawn off the middle of its picture has a part of the view direction in the
+    // first two rows. Without that part they are to the right and up again, wherever the view stands.
+    // Pinned by `the_even_light_is_the_same_wherever_the_view_stands_in_the_picture` (view.rs).
+    let back = normalize(u.back.xyz);
+    let across = vec3<f32>(u.vp[0].x, u.vp[1].x, u.vp[2].x);
+    let upward = vec3<f32>(u.vp[0].y, u.vp[1].y, u.vp[2].y);
+    let right = normalize(across - back * dot(across, back));
+    let above = normalize(upward - back * dot(upward, back));
+    let seen = vec3<f32>(dot(n, right), dot(n, above), dot(n, back));
     let light = EVEN_AROUND * visibility
         + EVEN_LAMPS[0].w * max(dot(seen, EVEN_LAMPS[0].xyz), 0.0)
         + EVEN_LAMPS[1].w * max(dot(seen, EVEN_LAMPS[1].xyz), 0.0)

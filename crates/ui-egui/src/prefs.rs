@@ -4708,6 +4708,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
     }
+    if !accepted::viewport_even_light(&p) {
+        p.viewport_even_light = Prefs::default().viewport_even_light;
+    }
     if !accepted::hover_edge_width(&p) {
         p.hover_edge_width = Prefs::default().hover_edge_width;
     }
