@@ -983,28 +983,81 @@ fn a_saved_knot_stays_along_its_direction_when_an_edit_before_it_changes() {
     }
 }
 
-/// A bicubic patch of one span each way reads the same with u and v swapped, so once its sense
-/// is turned nothing tells whether they are: a knot named on it before is refused by name, never
-/// put along the other direction. With the turn suppressed it is the net it was made on again.
-#[test]
-fn a_saved_knot_on_a_square_net_turned_over_is_refused_by_name() {
-    let mut s = Session::default();
+/// `Skin` as a bicubic patch on 30 x 30 mm, one span each way with one point 5 mm up, u along x and
+/// v along y, both from 0 to 1.
+fn patch(s: &mut Session) {
     let points: Vec<Vec<[f64; 3]>> =
         (0..4).map(|i| (0..4).map(|j| [10.0 * f64::from(i), 10.0 * f64::from(j), if (i, j) == (1, 2) { 5.0 } else { 0.0 }]).collect()).collect();
-    let made = run(&mut s, "surface.from_net", json!({"net": {"control_points": points, "degree": {"u": 3, "v": 3}}, "body_name": "Skin"}));
+    let made = run(s, "surface.from_net", json!({"net": {"control_points": points, "degree": {"u": 3, "v": 3}}, "body_name": "Skin"}));
     assert_eq!(made["body"], json!("Skin"), "{made}");
+}
+
+/// The rebuild of `Skin` to a bicubic net of `spans`, exact for a patch of one span each way.
+fn patch_spans([u, v]: [u32; 2]) -> Value {
+    json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": {"u": 3, "v": 3}, "spans": {"u": u, "v": v}, "tolerance": 0.001})
+}
+
+/// A knot edit saved on a patch follows it as far as its u and v can be told. Reverse Normal turns
+/// the sense and keeps the net and the directions, so with it suppressed the knot stays along u,
+/// though the patch reads the same with u and v swapped. With the rebuild before it suppressed as
+/// well the net changed too, and the edit is refused by name; with only the rebuild suppressed it
+/// is along u again, on the net of one span.
+#[test]
+fn a_saved_knot_on_a_net_changed_and_turned_over_is_refused_by_name() {
+    let mut s = Session::default();
+    patch(&mut s);
+    let mut spans = patch_spans([2, 2]);
+    spans["name"] = json!("Refine");
+    run(&mut s, "surface.rebuild", spans);
     run(&mut s, "surface.reverse_normal", json!({"body": "Skin", "name": "Turn"}));
-    let net = skin_net(&mut s);
-    let k: Vec<f64> = serde_json::from_value(net["knots"]["u"].clone()).unwrap();
-    let middle = 0.5 * (k[0] + k[k.len() - 1]);
-    let id = run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": "u", "value": middle}))["feature"].as_u64().unwrap();
-    assert_eq!(skin_net(&mut s)["count"], json!({"u": 5, "v": 4}));
-    run(&mut s, "timeline.suppress", json!({"feature": "Turn", "suppressed": true}));
-    let why = s.model.result(id).unwrap().error.clone().expect("refused");
-    assert!(why.contains("Insert Knot") && why.contains("(net_turned)"), "{why}");
-    run(&mut s, "timeline.suppress", json!({"feature": "Turn", "suppressed": false}));
-    assert!(s.model.result(id).unwrap().error.is_none());
-    assert_eq!(skin_net(&mut s)["count"], json!({"u": 5, "v": 4}));
+    let id = run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": "u", "value": 0.25}))["feature"].as_u64().unwrap();
+    assert_eq!(skin_net(&mut s)["count"], json!({"u": 6, "v": 5}));
+    for (feature, suppressed, count) in
+        [("Turn", true, Some([6, 5])), ("Refine", true, None), ("Turn", false, Some([5, 4])), ("Refine", false, Some([6, 5]))]
+    {
+        run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": suppressed}));
+        let error = s.model.result(id).unwrap().error.clone();
+        match count {
+            Some([u, v]) => {
+                assert!(error.is_none(), "{feature} {suppressed}: {error:?}");
+                assert_eq!(skin_net(&mut s)["count"], json!({"u": u, "v": v}), "{feature} {suppressed}");
+            }
+            None => {
+                let why = error.expect("refused");
+                assert!(why.contains("Insert Knot") && why.contains("(net_turned)"), "{why}");
+            }
+        }
+    }
+}
+
+/// A Rebuild before a knot edit that is edited to trade its spans, 2 x 1 to 1 x 2, makes a net that
+/// reads as the old one with u and v swapped. Nothing was swapped: an inserted knot stays along u
+/// (5 x 5 points, where u taken as v gives 4 x 6), and a removal named along u finds no such knot
+/// there and is refused, where it would take the one along v.
+#[test]
+fn a_saved_knot_keeps_its_direction_when_a_rebuild_before_it_trades_u_and_v() {
+    for (command, value) in [("surface.insert_knot", 0.25), ("surface.remove_knots", 0.5)] {
+        let mut s = Session::default();
+        patch(&mut s);
+        let rebuild = run(&mut s, "surface.rebuild", patch_spans([2, 1]))["feature"].clone();
+        assert_eq!(skin_net(&mut s)["count"], json!({"u": 5, "v": 4}));
+        let insert = command == "surface.insert_knot";
+        let edit = if insert {
+            json!({"face": [0, 0, 0], "direction": "u", "value": value})
+        } else {
+            json!({"face": [0, 0, 0], "knots": [{"direction": "u", "value": value}], "tolerance": 1e-6})
+        };
+        let id = run(&mut s, command, edit)["feature"].as_u64().unwrap();
+        assert_eq!(skin_net(&mut s)["count"], if insert { json!({"u": 6, "v": 4}) } else { json!({"u": 4, "v": 4}) }, "{command}");
+        run(&mut s, "timeline.redefine", json!({"feature": rebuild, "command": "surface.rebuild", "params": patch_spans([1, 2])}));
+        let error = s.model.result(id).unwrap().error.clone();
+        assert_eq!(skin_net(&mut s)["count"], json!({"u": if insert { 5 } else { 4 }, "v": 5}), "{command}");
+        if insert {
+            assert!(error.is_none(), "{error:?}");
+        } else {
+            assert!(error.as_ref().is_some_and(|why| why.contains("Remove Knots") && why.contains("(not_a_knot)")), "{error:?}");
+        }
+    }
 }
 
 fn convert(s: &mut Session, p: Value) -> Value {

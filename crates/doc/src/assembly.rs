@@ -926,6 +926,17 @@ impl FeatureKind {
                 *v = [turned.x, turned.y, turned.z];
             }
         }
+        // The directions a knot edit's face ran in are vectors in its body's frame too.
+        let made_on = match self {
+            FeatureKind::SurfaceInsertKnot { made_on, .. } => Some(made_on),
+            FeatureKind::SurfaceRemoveKnots { made_on, .. } => made_on.as_mut(),
+            _ => None,
+        };
+        if let Some(runs) = made_on.and_then(|on| on.runs.as_mut()) {
+            for along in [&mut runs.u, &mut runs.v] {
+                *along = apply_vector(m, *along);
+            }
+        }
         // A box has no axis to turn: its own rotation carries the turn of the frame it moves
         // to, about its moved corner.
         if let FeatureKind::Box { corner, length, centred, turn, .. } = self

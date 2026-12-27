@@ -189,6 +189,7 @@ impl Walk for crate::document::SharedNet {}
 // Its displacement vectors are [f64; 3], not walked: `FeatureKind::transform_geometry` turns them.
 impl Walk for crate::document::EditField {}
 impl Walk for crate::document::EditFaceBase {}
+// Its directions are vectors, not picks: `FeatureKind::transform_geometry` turns them.
 impl Walk for crate::document::NetMadeOn {}
 // A point's index in the net and its weight: a frame change leaves both.
 impl Walk for crate::document::DrivenPoint {}

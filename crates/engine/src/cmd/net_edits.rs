@@ -403,8 +403,8 @@ fn add_knot_edit(s: &mut Session, cmd: &str, p: &Value, model_name: String, mut 
     // A face with no net of its own is refused by the feature, in the kernel's words.
     if let Ok(net) = crate::kernel::nets::face_net(&mb.body, fi, usize::MAX) {
         match &mut kind {
-            FeatureKind::SurfaceInsertKnot { made_on, .. } => *made_on = NetMadeOn::from(&net),
-            FeatureKind::SurfaceRemoveKnots { knots, made_on, .. } if !knots.is_empty() => *made_on = Some(NetMadeOn::from(&net)),
+            FeatureKind::SurfaceInsertKnot { made_on, .. } => *made_on = NetMadeOn::of(&mb, fi, face, &net),
+            FeatureKind::SurfaceRemoveKnots { knots, made_on, .. } if !knots.is_empty() => *made_on = Some(NetMadeOn::of(&mb, fi, face, &net)),
             _ => {}
         }
     }

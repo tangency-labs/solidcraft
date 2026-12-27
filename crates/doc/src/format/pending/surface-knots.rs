@@ -8,9 +8,10 @@
 //! `continuity` (`"g0"`; left out for the default `"keep"`).
 //!
 //! `made_on` is the net the knots were read on: `degree`, `count` (each `{u, v}`) and `same_sense`,
-//! as Edit Face saves them, and `knots` (`{u: [...], v: [...]}`). An edit upstream can hand the face
-//! on with u and v swapped (#36719); the knots then go along the same direction of the face, or the
-//! feature fails where the nets can't tell the two apart.
+//! as Edit Face saves them, `knots` (`{u: [...], v: [...]}`) and `runs` (`{u, v}`, the vectors the
+//! surface moves by with u and with v at the picked point; left out where they were not read). An
+//! edit upstream can hand the face on with u and v swapped (#36719); the knots then go along the
+//! same direction of the face, or the feature fails where `made_on` can't tell the two apart.
 //!
 //! Older designs do not contain these features and open unchanged. The last release opens a
 //! design carrying one with a newer-format warning, reads what it knows, and preserves the

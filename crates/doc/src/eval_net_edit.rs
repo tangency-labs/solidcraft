@@ -6,7 +6,7 @@
 //! new sheet of one face on a given net.
 
 use super::*;
-use crate::{BodyName, FacePick, KnotDirection, NetContinuity, NetCounts, NetData, NetKnot, NetKnots, NetMadeOn};
+use crate::{BodyName, FacePick, KnotDirection, NetContinuity, NetCounts, NetData, NetDirections, NetKnot, NetKnots, NetMadeOn};
 use kernel::nets::{
     Continuity, ConvertRefused, EditLimits, FaceEdit, FaceEdited, FaceNet, KnotTimes, NetDirection, NetEdit, NetEditRefused, NetEdited, NetInput,
     NetSheetRefused,
@@ -166,11 +166,21 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
     Ok(())
 }
 
-impl From<&FaceNet> for NetMadeOn {
-    fn from(net: &FaceNet) -> Self {
+impl NetMadeOn {
+    /// What `net`, the net of face `face` of `mb`, says of it, with the way its u and v run at the
+    /// point `at` it is picked at, which may lie as far off the face as a pick may.
+    pub fn of(mb: &ModelBody, face: usize, at: Vec3, net: &FaceNet) -> NetMadeOn {
         let counts = |c: [usize; 2]| NetCounts { u: u32::try_from(c[0]).unwrap_or(u32::MAX), v: u32::try_from(c[1]).unwrap_or(u32::MAX) };
         let [u, v] = net.knots.clone();
-        NetMadeOn { degree: counts(net.degree), count: counts(net.count), same_sense: net.same_sense, knots: NetKnots { u, v } }
+        let runs = || {
+            let surface = kernel::probe::surface_eval(&mb.body.record().faces.get(face)?.surface)?;
+            let reach = crate::appearance::pick_tolerance(mb);
+            let [u, v] = kernel::probe::surface_project(&surface, [at.x, at.y, at.z], reach)?;
+            let (_, u, v) = kernel::probe::surface_derivs(&surface, u, v)?;
+            let along = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+            Some(NetDirections { u: along(u), v: along(v) })
+        };
+        NetMadeOn { degree: counts(net.degree), count: counts(net.count), same_sense: net.same_sense, knots: NetKnots { u, v }, runs: runs() }
     }
 }
 
@@ -186,12 +196,17 @@ pub(crate) enum NetRuns {
 /// How `now` runs against `made_on`, or `None` where that can't be told.
 ///
 /// An edit upstream can hand a face on with its u and v swapped (solidcraft#36719: a loft's face
-/// after another edit of its net, an Extend or a Trim), so what was read as u then is v now. The
-/// nets say it: the degrees, counts and knots of the one are the other's, or the other's swapped.
-/// The sense doesn't: a swap turns it, but so does Reverse Normal, which keeps u and v. It only
-/// decides where the net can't, one that reads the same both ways (a square net) or one an
-/// edit upstream changed: with the sense it had, the face runs as it did; with the other, or with
-/// the degrees or counts of the swapped net, it can't be told.
+/// after another edit of its net, an Extend or a Trim), so what was read as u then is v now. No one
+/// thing the nets say shows it: a Rebuild that trades the degrees or the spans makes a net that
+/// reads as the swapped one and is not, Reverse Normal turns the sense as a swap does, and a body
+/// turned a quarter about the face's normal runs in the swapped directions. So all three are read:
+/// the net (its degrees, counts and knots, the one's or the other's swapped), the sense, which a
+/// swap turns, and the directions at the pick ([`same_directions`]). Each that a reading of the
+/// face does not account for is one more change made upstream, a swap being one itself.
+///
+/// The face is read the way that takes one change at most. The other way then takes two or more: as
+/// it was is the net, the sense and the directions with at most one of them changed, and swapped is
+/// all three swapped and nothing else. Where both take more than one change it can't be told.
 pub(crate) fn net_runs(made_on: &NetMadeOn, now: &NetMadeOn) -> Option<NetRuns> {
     // Knots within rounding of each other, on the larger span.
     let near = |a: &[f64], b: &[f64]| {
@@ -201,29 +216,45 @@ pub(crate) fn net_runs(made_on: &NetMadeOn, now: &NetMadeOn) -> Option<NetRuns> 
     };
     let swapped = |c: NetCounts| NetCounts { u: c.v, v: c.u };
     let (then, is) = (&made_on.knots, &now.knots);
-    let as_made = now.degree == made_on.degree && now.count == made_on.count && near(&then.u, &is.u) && near(&then.v, &is.v);
-    let transposed = now.degree == swapped(made_on.degree) && now.count == swapped(made_on.count) && near(&then.u, &is.v) && near(&then.v, &is.u);
-    // The one is the other's swap, and not the same both ways.
-    let turned = |then: NetCounts, is: NetCounts| is == swapped(then) && is != then;
-    match (as_made, transposed) {
-        (true, false) => Some(NetRuns::AsMade),
-        (false, true) => Some(NetRuns::Transposed),
-        _ if now.same_sense != made_on.same_sense => None,
-        _ if turned(made_on.degree, now.degree) || turned(made_on.count, now.count) => None,
-        _ => Some(NetRuns::AsMade),
+    let net_kept = now.degree == made_on.degree && now.count == made_on.count && near(&then.u, &is.u) && near(&then.v, &is.v);
+    let net_swapped = now.degree == swapped(made_on.degree) && now.count == swapped(made_on.count) && near(&then.u, &is.v) && near(&then.v, &is.u);
+    let sense_kept = now.same_sense == made_on.same_sense;
+    let runs = |swap: bool| {
+        made_on.runs.zip(now.runs).is_some_and(|(then, now)| same_directions(then, if swap { NetDirections { u: now.v, v: now.u } } else { now }))
+    };
+    let changes = |accounted: [bool; 3]| accounted.iter().filter(|a| !**a).count();
+    if changes([net_kept, sense_kept, runs(false)]) <= 1 {
+        Some(NetRuns::AsMade)
+    } else if changes([net_swapped, !sense_kept, runs(true)]) == 0 {
+        Some(NetRuns::Transposed)
+    } else {
+        None
     }
 }
 
-/// `edit`, its knots named by the u and v of the net `made_on`, for face `face` of `body` as it is
-/// now: as it is, or each knot along the other direction where the face's u and v are swapped
+/// Whether u and v run along `now` as they did along `then`, whichever way along: each less than
+/// half the angle between the two of `then` from its own. No directions run so both as they are and
+/// with u and v swapped: one within half that angle of each of two lines would have them closer
+/// than they are.
+fn same_directions(then: NetDirections, now: NetDirections) -> bool {
+    let between = |a: Vec3, b: Vec3| {
+        let turn = kernel::angle_between_deg([a.x, a.y, a.z], [b.x, b.y, b.z]);
+        turn.min(180.0 - turn)
+    };
+    let half = between(then.u, then.v) / 2.0;
+    between(then.u, now.u) < half && between(then.v, now.v) < half
+}
+
+/// `edit`, its knots named by the u and v of the net `made_on`, for face `face` of `mb`, picked at
+/// `at`, as it is now: as it is, or each knot along the other direction where the face's u and v are swapped
 /// ([`net_runs`]); refused, naming the change, where that can't be told. A face whose net the edit
 /// would not take is refused in the kernel's words.
-fn on_the_net_now(what: &str, body: &kernel::Body, face: usize, made_on: &NetMadeOn, knots: Vec<KnotTimes>) -> Result<Vec<KnotTimes>> {
+fn on_the_net_now(what: &str, mb: &ModelBody, face: usize, at: Vec3, made_on: &NetMadeOn, knots: Vec<KnotTimes>) -> Result<Vec<KnotTimes>> {
     // (the tolerance is not in a net's refusal)
     let no_net = |why| knots_refused(what, 0.0)(NetEditRefused::Net { face, why });
-    let net = kernel::nets::face_net(body, face, usize::MAX).map_err(no_net)?;
+    let net = kernel::nets::face_net(&mb.body, face, usize::MAX).map_err(no_net)?;
     net.editable.clone().map_err(no_net)?;
-    let now = NetMadeOn::from(&net);
+    let now = NetMadeOn::of(mb, face, at, &net);
     match net_runs(made_on, &now) {
         Some(NetRuns::AsMade) => Ok(knots),
         Some(NetRuns::Transposed) => Ok(knots
@@ -314,7 +345,7 @@ pub(super) fn eval_knots(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     let fi = crate::appearance::one_face_at(&mb, face.0)
         .map_err(|held| DocError::Invalid(format!("{what}: {}", crate::appearance::one_face_problem(body, face.0, &held))))?;
     let named = match named {
-        Some((knots, made_on)) => Some(on_the_net_now(what, &mb.body, fi, made_on, knots)?),
+        Some((knots, made_on)) => Some(on_the_net_now(what, &mb, fi, face.0, made_on, knots)?),
         None => None,
     };
     let edit = match (named, tolerance) {
@@ -402,44 +433,63 @@ mod tests {
     use solidcraft_kernel::KernelError;
     use solidcraft_kernel::nets::{NetEditRefused, NetSheetRefused};
 
-    /// Which way a net runs against the one an edit was made on, from the two alone. A loft's
-    /// 2 x 4 net (degree 1 x 3) read as 4 x 2 is that net swapped, whatever the sense; read as it
-    /// was with the other sense it was only reversed. A knot more each way of it tells the two
-    /// apart too. A square net reads the same swapped, so there the sense decides: the same, as it
-    /// was; the other, unknown. So for a net an edit upstream changed, which is also unknown where
-    /// its degrees or counts are the old ones swapped.
+    /// The nets of one face, as an edit upstream can hand it on: swapped is said only where the
+    /// net, the sense and the directions all are, and as it was only where at most one of them
+    /// changed. The directions cross at a right angle (x and y) but where they are said to.
     #[test]
     fn a_net_s_u_and_v_are_told_apart_or_not_at_all() {
         use super::{NetRuns, net_runs};
-        use crate::{NetCounts, NetKnots, NetMadeOn};
+        use crate::{NetCounts, NetDirections, NetKnots, NetMadeOn};
+        use solidcraft_kernel::api::record::Vec3;
         // clamped on [0, 1], with `inner` knots
         let knots = |d: u32, inner: &[f64]| -> Vec<f64> {
             let ends = |x: f64| std::iter::repeat_n(x, d as usize + 1);
             ends(0.0).chain(inner.iter().copied()).chain(ends(1.0)).collect()
         };
-        let net = |(p, u): (u32, &[f64]), (q, v): (u32, &[f64]), sense: bool| NetMadeOn {
+        let along = |u: [f64; 2], v: [f64; 2]| Some(NetDirections { u: Vec3::new(u[0], u[1], 0.0), v: Vec3::new(v[0], v[1], 0.0) });
+        let (x, y) = ([1.0, 0.0], [0.0, 1.0]);
+        let net = |(p, u): (u32, &[f64]), (q, v): (u32, &[f64]), sense: bool, runs: Option<NetDirections>| NetMadeOn {
             degree: NetCounts { u: p, v: q },
             count: NetCounts { u: p + 1 + u.len() as u32, v: q + 1 + v.len() as u32 },
             same_sense: Some(sense),
             knots: NetKnots { u: knots(p, u), v: knots(q, v) },
+            runs,
         };
         let none: &[f64] = &[];
-        let loft = net((1, none), (3, none), false);
-        let square = net((3, none), (3, none), true);
-        let uneven = net((3, &[0.5]), (3, &[0.25]), true);
+        let (one, three) = ((1, none), (3, none));
+        let (half, quarter) = ((3, &[0.5][..]), (3, &[0.25][..]));
+        let (as_made, swapped) = (Some(NetRuns::AsMade), Some(NetRuns::Transposed));
+        let loft = net(one, three, false, along(x, y));
+        let square = net(three, three, true, along(x, y));
+        let uneven = net(half, quarter, true, along(x, y));
+        // u and v 10 degrees apart: half of that is 5
+        let at = |degrees: f64| [degrees.to_radians().cos(), degrees.to_radians().sin()];
+        let skew = net(three, three, true, along(x, at(10.0)));
         for (what, then, now, want) in [
-            ("the loft as it was", &loft, net((1, none), (3, none), false), Some(NetRuns::AsMade)),
-            ("the loft swapped", &loft, net((3, none), (1, none), true), Some(NetRuns::Transposed)),
-            ("the loft swapped and reversed", &loft, net((3, none), (1, none), false), Some(NetRuns::Transposed)),
-            ("the loft reversed", &loft, net((1, none), (3, none), true), Some(NetRuns::AsMade)),
-            ("knots within rounding", &uneven, net((3, &[0.5 + 1e-12]), (3, &[0.25]), true), Some(NetRuns::AsMade)),
-            ("told by its knots alone", &uneven, net((3, &[0.25]), (3, &[0.5]), true), Some(NetRuns::Transposed)),
-            ("a square net as it was", &square, square.clone(), Some(NetRuns::AsMade)),
-            ("a square net turned", &square, net((3, none), (3, none), false), None),
-            ("a refined loft", &loft, net((1, none), (3, &[0.5]), false), Some(NetRuns::AsMade)),
-            ("a refined loft turned", &loft, net((1, none), (3, &[0.5]), true), None),
-            ("a refined loft with its degrees swapped", &loft, net((3, &[0.5]), (1, none), false), None),
-            ("a square net refined", &square, net((3, &[0.5]), (3, none), true), Some(NetRuns::AsMade)),
+            ("the loft as it was", &loft, loft.clone(), as_made),
+            ("the loft swapped", &loft, net(three, one, true, along(y, x)), swapped),
+            ("swapped, its v the other way along", &loft, net(three, one, true, along([0.0, -1.0], x)), swapped),
+            ("the loft reversed", &loft, net(one, three, true, along(x, y)), as_made),
+            ("the loft swapped and reversed", &loft, net(three, one, false, along(y, x)), None),
+            // a Rebuild that trades the degrees, or the spans, and swaps nothing
+            ("the loft rebuilt with its degrees traded", &loft, net(three, one, false, along(x, y)), as_made),
+            ("rebuilt with its spans traded", &uneven, net(quarter, half, true, along(x, y)), as_made),
+            ("rebuilt so and reversed", &uneven, net(quarter, half, false, along(x, y)), None),
+            ("knots within rounding", &uneven, net((3, &[0.5 + 1e-12]), quarter, false, along(x, y)), as_made),
+            ("swapped, told by its knots", &uneven, net(quarter, half, false, along(y, x)), swapped),
+            ("a square net as it was", &square, square.clone(), as_made),
+            ("a square net swapped", &square, net(three, three, false, along(y, x)), swapped),
+            ("a square net reversed", &square, net(three, three, false, along(x, y)), as_made),
+            ("its body turned a quarter", &square, net(three, three, true, along(y, [-1.0, 0.0])), as_made),
+            ("its body turned a quarter and extended", &square, net(half, three, true, along(y, [-1.0, 0.0])), None),
+            ("a refined loft", &loft, net(one, half, false, along(x, y)), as_made),
+            ("a refined loft reversed", &loft, net(one, half, true, along(x, y)), None),
+            ("a refined loft swapped", &loft, net(half, one, true, along(y, x)), None),
+            ("directions 4 degrees off", &skew, net(three, three, false, along(at(4.0), at(14.0))), as_made),
+            ("6 degrees off, near neither", &skew, net(three, three, false, along(at(6.0), at(16.0))), None),
+            ("swapped and 4 degrees off", &skew, net(three, three, false, along(at(14.0), at(4.0))), swapped),
+            ("the loft with no directions", &loft, net(one, three, false, None), as_made),
+            ("the loft swapped with none", &loft, net(three, one, true, None), None),
         ] {
             assert_eq!(net_runs(then, &now), want, "{what}");
         }
