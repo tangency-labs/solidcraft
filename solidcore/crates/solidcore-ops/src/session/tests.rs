@@ -1439,6 +1439,12 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
     assert_eq!(run(false, [false, true]), (1, 1));
 }
 
+/// `f` as the application runs an operation: inside [`settling_splits`], which here has no doubt of
+/// its own.
+fn as_an_operation<T>(f: impl FnMut() -> T) -> T {
+    settling_splits(f, |_| true, |_| true)
+}
+
 /// solidcraft#42249: an operation that fails after an end was moved onto a node beside it runs
 /// again with such ends left as traced, and that answer is taken where it stands; one that stands,
 /// or fails without such an end, runs once, as does a later try of the operation. An end moved by
@@ -1447,20 +1453,22 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
 fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
     let run = |moved: bool, stands: [bool; 2]| {
         let mut ran = 0_usize;
-        let made = settling_doubts(
-            || {
-                ran += 1;
-                CONTACTS.with(|c| {
-                    let c = c.borrow();
-                    assert_eq!(c.leaves_near_ends(), ran == 2);
-                    if moved && !c.leaves_near_ends() {
-                        c.note_near_end_moved();
-                    }
-                });
-                ran
-            },
-            |&r| stands[r - 1],
-        );
+        let made = as_an_operation(|| {
+            settling_doubts(
+                || {
+                    ran += 1;
+                    CONTACTS.with(|c| {
+                        let c = c.borrow();
+                        assert_eq!(c.leaves_near_ends(), ran == 2);
+                        if moved && !c.leaves_near_ends() {
+                            c.note_near_end_moved();
+                        }
+                    });
+                    ran
+                },
+                |&r| stands[r - 1],
+            )
+        });
         (made, ran)
     };
     assert_eq!(run(true, [false, true]), (2, 2));
@@ -1471,20 +1479,22 @@ fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
 
     // stopped in the second try: that is the answer, not the first try's refusal
     let mut ran = 0_usize;
-    let stopped = settling_doubts(
-        || {
-            ran += 1;
-            if ran == 2 {
-                return Err(crate::Error::Cancelled);
-            }
-            CONTACTS.with(|c| c.borrow().note_near_end_moved());
-            Err(crate::Error::Refused {
-                operation: "join",
-                reason: "a leak",
-            })
-        },
-        |r: &crate::Result<()>| matches!(r, Ok(()) | Err(crate::Error::Cancelled)),
-    );
+    let stopped = as_an_operation(|| {
+        settling_doubts(
+            || {
+                ran += 1;
+                if ran == 2 {
+                    return Err(crate::Error::Cancelled);
+                }
+                CONTACTS.with(|c| c.borrow().note_near_end_moved());
+                Err(crate::Error::Refused {
+                    operation: "join",
+                    reason: "a leak",
+                })
+            },
+            |r: &crate::Result<()>| matches!(r, Ok(()) | Err(crate::Error::Cancelled)),
+        )
+    });
     assert!(matches!(stopped, Err(crate::Error::Cancelled)));
     assert_eq!(ran, 2);
 }
@@ -1497,19 +1507,21 @@ fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
 fn an_operation_with_two_doubts_is_tried_once_for_each() {
     let run = |stands: Option<usize>| {
         let mut ran = Vec::new();
-        let made = settling_doubts(
-            || {
-                CONTACTS.with(|c| {
-                    let c = c.borrow();
-                    ran.push((c.crosses_short_lines(), c.leaves_near_ends()));
-                    c.note_short_line();
-                    c.note_near_end_moved();
-                });
-                DETAIL.with(|d| d.replace(Some(format!("try {}", ran.len()))));
-                ran.len()
-            },
-            |&r| Some(r) == stands,
-        );
+        let made = as_an_operation(|| {
+            settling_doubts(
+                || {
+                    CONTACTS.with(|c| {
+                        let c = c.borrow();
+                        ran.push((c.crosses_short_lines(), c.leaves_near_ends()));
+                        c.note_short_line();
+                        c.note_near_end_moved();
+                    });
+                    DETAIL.with(|d| d.replace(Some(format!("try {}", ran.len()))));
+                    ran.len()
+                },
+                |&r| Some(r) == stands,
+            )
+        });
         (made, ran, take_failure_detail())
     };
     let (first, crossing, leaving) = ((false, false), (true, false), (false, true));
@@ -1521,6 +1533,28 @@ fn an_operation_with_two_doubts_is_tried_once_for_each() {
     assert_eq!((made, ran), (2, vec![first, crossing]));
     let (made, ran, _) = run(Some(3));
     assert_eq!((made, ran), (3, vec![first, crossing, leaving]));
+
+    // the operation's other tries leave the ends no second time, and the next operation does again
+    let doubtful = |leaving: &Cell<usize>| {
+        settling_doubts(
+            || {
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    leaving.set(leaving.get() + usize::from(c.leaves_near_ends()));
+                    c.note_near_end_moved();
+                });
+            },
+            |()| false,
+        );
+    };
+    for _ in 0..2 {
+        let leaving = Cell::new(0);
+        as_an_operation(|| {
+            doubtful(&leaving);
+            doubtful(&leaving);
+        });
+        assert_eq!(leaving.get(), 1);
+    }
 }
 
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation

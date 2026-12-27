@@ -520,8 +520,9 @@ fn settled<T>(
 ///   crossing its edge ([`ContactReadings::crossing_short_lines`], tangency-labs/solidcraft#29806).
 ///   Two boxes whose edges cross just past the tolerance may need it.
 /// - an end of a crossing curve was moved onto a node beside it: then with such ends left where they
-///   were traced ([`ContactReadings::leaving_near_ends`], tangency-labs/solidcraft#42249). Not in a
-///   later try of the operation ([`trying_again`]).
+///   were traced ([`ContactReadings::leaving_near_ends`], tangency-labs/solidcraft#42249). Once in
+///   an operation ([`settling_splits_held`]), whatever its other tries, and not in a later try of
+///   it ([`trying_again`]).
 ///
 /// The first of their answers that stands is returned, and where none does the first try's, with
 /// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`]. It may be the
@@ -537,7 +538,10 @@ pub fn settling_doubts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) ->
     let first = attempt();
     // (asked now: the tries below note into the same record)
     let crossing = readings.had_short_line() && !readings.crosses_short_lines();
-    let leaving = readings.moved_a_near_end() && !readings.leaves_near_ends() && !later_try();
+    let leaving = readings.moved_a_near_end()
+        && !readings.leaves_near_ends()
+        && !later_try()
+        && !LEFT_NEAR_ENDS.with(Cell::get);
     let others = [
         crossing.then(|| readings.crossing_short_lines()),
         leaving.then(|| readings.leaving_near_ends()),
@@ -547,6 +551,9 @@ pub fn settling_doubts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) ->
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     for other in others.into_iter().flatten() {
+        if other.leaves_near_ends() {
+            LEFT_NEAR_ENDS.with(|c| c.set(true));
+        }
         let next = reading_contacts(other, &mut attempt);
         if stands(&next) {
             return next;
@@ -933,6 +940,13 @@ pub fn settling_splits_held<T>(
     whole: impl Fn(&T) -> bool,
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
 ) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LEFT_NEAR_ENDS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(LEFT_NEAR_ENDS.with(|c| c.replace(false)));
     let split = Cell::new(false);
     let left_edge = Cell::new(false);
     let first = settling_contacts_held(
@@ -1413,6 +1427,9 @@ thread_local! {
     static SECOND_TRY: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread is in a later try of an operation ([`trying_again`]).
     static TRYING_AGAIN: Cell<bool> = const { Cell::new(false) };
+    /// Whether the operation this thread is in was tried with the ends of curves beside a node left
+    /// where they were traced ([`settling_doubts`]).
+    static LEFT_NEAR_ENDS: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
