@@ -1025,7 +1025,7 @@ fn a_saved_knot_on_a_net_changed_and_turned_over_stays_along_its_direction() {
 fn points_along(s: &mut Session, body: &str, sides: [[f64; 3]; 2]) -> [usize; 2] {
     let faces = s.model.state().body(body).unwrap().body.face_count();
     let net = (0..faces)
-        .map(|index| run(s, "model.control_net", json!({"body": body, "face": {"index": index}})))
+        .filter_map(|index| s.execute("model.control_net", &json!({"body": body, "face": {"index": index}})).ok())
         .find(|net| net["control_points"].as_array().unwrap().iter().flat_map(|r| r.as_array().unwrap()).any(|p| !near(p[2].as_f64().unwrap(), 0.0)))
         .unwrap();
     let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(net["control_points"].clone()).unwrap();
@@ -1047,7 +1047,8 @@ fn suppress(s: &mut Session, feature: &str, suppressed: bool) {
 
 /// The design with its Rebuilds as one saved before they kept a face's directions: each hands a sheet's
 /// backward face back with u and v swapped and its sense turned (#36719). That is the swap itself, as
-/// a Trim or an Extend still makes it.
+/// a Trim or an Extend still makes it. `Skin`'s sense says that they swap here.
+#[track_caller]
 fn rebuilds_swap(s: &Session) -> Session {
     let mut design: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let mut taken = 0;
@@ -1058,7 +1059,10 @@ fn rebuilds_swap(s: &Session) -> Session {
         }
     }
     assert!(taken > 0, "no Rebuild in {design}");
-    Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap())
+    let older = Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
+    let sense = |s: &Session| crate::kernel::nets::face_net(&s.model.state().body("Skin").unwrap().body, 0, usize::MAX).unwrap().same_sense;
+    assert_ne!(sense(&older), sense(s), "the Rebuilds swap nothing here");
+    older
 }
 
 /// Inserts a knot at 0.342 on `body`, picked at `at`, along the first of `sides`: along u or v,
@@ -1281,10 +1285,11 @@ fn a_saved_knot_on_a_mirrored_copy_stays_along_its_side_or_is_refused() {
 
 /// A Reverse Normal before the Rebuild is switched on and the Rebuild's spans are traded in the
 /// same go, 2 x 1 to 1 x 2: with a Rebuild that swaps u and v by it, as an older design's does, the net
-/// reads as it did, and u and v were swapped. The rebuilt patch has a points along x and b along y; the
-/// knot along x makes them a + 1 and b, whichever net it is on, and with a new Rebuild too.
+/// reads as it did though they were swapped, so the knot is refused by name; with one of the two alone
+/// it stays. The rebuilt patch has a points along x and b along y; the knot along x makes them a + 1
+/// and b, whichever net it is on, and with a new Rebuild always.
 #[test]
-fn a_saved_knot_stays_along_its_side_when_u_and_v_are_swapped_and_their_spans_traded() {
+fn a_saved_knot_is_never_put_in_the_other_way_when_u_and_v_are_swapped_and_their_spans_traded() {
     let sides = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
     for swaps in [false, true] {
         let mut s = Session::default();
@@ -1306,6 +1311,11 @@ fn a_saved_knot_stays_along_its_side_when_u_and_v_are_swapped_and_their_spans_tr
             let [a, b] = points_along(&mut s, "Skin", sides);
             assert_eq!(a + b, 9, "{what}");
             suppress(&mut s, "K", false);
+            if swaps && turned && spans == [1, 2] {
+                let id = s.doc.features.iter().find(|f| f.name == "K").unwrap().id;
+                is_refused(&s, id, &what);
+                continue;
+            }
             for r in &s.model.results {
                 assert!(r.error.is_none(), "{what}: {:?}", r.error);
             }
@@ -1314,12 +1324,13 @@ fn a_saved_knot_stays_along_its_side_when_u_and_v_are_swapped_and_their_spans_tr
     }
 }
 
-/// `Skin` as a loft through four cubics, the same one 1 mm further along y on each and `rise` further
-/// up: 4 x 4 points and cubic both ways. Its feature, and its parameters with the sections reversed.
-fn four_section_loft(s: &mut Session) -> (Value, Value) {
+/// `Skin` as a loft through `sections` cubics, the same one 1 mm further along y on each and `rise`
+/// further up: through four, 4 x 4 points and cubic both ways; through three, 3 across and 4 along
+/// them. Its feature, and its parameters with the sections reversed.
+fn risen_loft(s: &mut Session, sections: i32) -> (Value, Value) {
     run(s, "parameters.add", json!({"name": "rise", "expression": "10 mm"}));
     let mut through = Vec::new();
-    for i in 0..4 {
+    for i in 0..sections {
         let (sketch, plane) = (format!("S{i}"), if i == 0 { "XY".to_string() } else { format!("P{i}") });
         if i > 0 {
             run(s, "construct.plane.offset", json!({"base": "XY", "offset": format!("{i} * rise"), "name": plane}));
@@ -1352,7 +1363,7 @@ fn a_saved_knot_on_a_loft_turned_the_other_way_round_is_never_put_in_the_other_w
                 }
                 let what = format!("{rebuild:?}, along {way}, insert {insert}");
                 let mut s = Session::default();
-                let (loft, reversed) = four_section_loft(&mut s);
+                let (loft, reversed) = risen_loft(&mut s, 4);
                 assert_eq!(skin_net(&mut s)["count"], json!({"u": 4, "v": 4}));
                 if let Some((spans, swaps)) = rebuild {
                     run(&mut s, "surface.rebuild", patch_spans(spans));
@@ -1388,6 +1399,31 @@ fn a_saved_knot_on_a_loft_turned_the_other_way_round_is_never_put_in_the_other_w
     }
 }
 
+/// The loft through three sections put below the first instead of above it, and turned a quarter in the
+/// plane of its first cubic's length and its height by an Align: the loft turns the sense and the Align
+/// makes the directions read as a swap's, but the net is 3 x 4 as it was, so nothing was swapped. The
+/// knot is refused by name, never put in along the other direction; set back, it is as it was.
+#[test]
+fn a_saved_knot_is_refused_where_a_turned_loft_reads_as_swapped_but_its_net_does_not() {
+    for (angle, way) in [("90 deg", "u"), ("-90 deg", "u"), ("90 deg", "v"), ("-90 deg", "v")] {
+        let mut s = Session::default();
+        risen_loft(&mut s, 3);
+        assert_eq!(skin_net(&mut s)["count"], json!({"u": 3, "v": 4}));
+        let align = json!({"bodies": ["Skin"], "from_plane": "XZ", "to_plane": "XZ", "angle": angle, "flip": true, "name": "Over"});
+        run(&mut s, "solid.align", align);
+        suppress(&mut s, "Over", true);
+        let id = run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": way, "value": 0.342}))["feature"].as_u64().unwrap();
+        let made = skin_net(&mut s)["count"].clone();
+        run(&mut s, "parameters.change", json!({"name": "rise", "expression": "-10 mm"}));
+        suppress(&mut s, "Over", false);
+        is_refused(&s, id, &format!("{angle}, along {way}"));
+        suppress(&mut s, "Over", true);
+        run(&mut s, "parameters.change", json!({"name": "rise", "expression": "10 mm"}));
+        assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id));
+        assert_eq!(skin_net(&mut s)["count"], made, "{angle}, along {way}");
+    }
+}
+
 /// An Align from a plane to itself turns the body over: about y at 0 degrees, and at 90 or -90 about the
 /// line midway between u and v, whose directions then read as a swap's though nothing was swapped. On
 /// the patch stitched to a flat sheet beside it, the knot along the side to (30, 0, 0) follows the first,
@@ -1412,6 +1448,43 @@ fn a_saved_knot_on_a_stitched_sheet_turned_by_an_align_is_never_put_in_the_other
         } else {
             is_refused(&s, id, angle);
         }
+    }
+}
+
+/// A swap that a new design makes: the patch and a flat sheet beside it stitched and reversed, and the
+/// flat one's far edge extended after the knot was put in, which hands the patch back with u and v
+/// swapped and its sense turned. The knot stays along the side to (30, 0, 0). With an Align as well that
+/// turns the body over about the line midway between them, the directions read as they were: only the
+/// sense tells, which no Reverse Normal turned since, and the knot is refused by name.
+#[test]
+fn a_saved_knot_follows_a_sheet_that_an_extend_of_its_neighbour_swapped_or_is_refused() {
+    let flat: Vec<Vec<[f64; 3]>> = (0..4).map(|i| (0..4).map(|j| [10.0 * f64::from(i), -10.0 * f64::from(j), 0.0]).collect()).collect();
+    let sides = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    // the sense of the patch, the face with a point off the plane z = 0
+    let sense = |s: &Session, body: &str| {
+        let body = &s.model.state().body(body).unwrap().body;
+        let nets = (0..body.face_count()).filter_map(|f| crate::kernel::nets::face_net(body, f, usize::MAX).ok());
+        nets.filter(|net| net.points.iter().any(|p| !near(p[2], 0.0))).map(|net| net.same_sense).next().unwrap()
+    };
+    for angle in ["90 deg", "-90 deg"] {
+        let mut s = Session::default();
+        patch(&mut s);
+        run(&mut s, "surface.from_net", json!({"net": {"control_points": flat, "degree": {"u": 3, "v": 3}}, "body_name": "Flat"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["Skin", "Flat"], "body_name": "Both", "allow_open": true}));
+        let body = s.model.state().bodies[0].name.clone();
+        run(&mut s, "surface.reverse_normal", json!({"body": body}));
+        run(&mut s, "surface.extend", json!({"body": body, "edges": [[15, -30, 0]], "distance": 5, "name": "Longer"}));
+        run(&mut s, "solid.align", json!({"bodies": [body], "from_plane": "XY", "to_plane": "XY", "angle": angle, "name": "Over"}));
+        suppress(&mut s, "Over", true);
+        let swapped = sense(&s, &body);
+        suppress(&mut s, "Longer", true);
+        assert_ne!(sense(&s, &body), swapped, "the Extend swaps nothing here");
+        let id = insert_along(&mut s, &body, json!([30, 30, 0]), sides, [5, 4]);
+        suppress(&mut s, "Longer", false);
+        assert!(s.model.result(id).unwrap().error.is_none(), "{angle}: {:?}", s.model.result(id));
+        assert_eq!(points_along(&mut s, &body, sides), [5, 4], "{angle}");
+        suppress(&mut s, "Over", false);
+        is_refused(&s, id, angle);
     }
 }
 
@@ -1565,7 +1638,11 @@ fn a_saved_knot_on_a_net_the_same_both_ways_keeps_its_direction() {
                     s.doc.features.last().map(|f| f.id)
                 });
             if swaps {
+                // the first Reverse Normal leaves the Rebuild nothing to swap
+                let first = json!(before[0]);
+                run(&mut s, "timeline.suppress", json!({"feature": first, "suppressed": true}));
                 s = rebuilds_swap(&s);
+                run(&mut s, "timeline.suppress", json!({"feature": first, "suppressed": false}));
             }
             let mut on = [true; 3];
             let mut set = |s: &mut Session, want: [bool; 3]| {

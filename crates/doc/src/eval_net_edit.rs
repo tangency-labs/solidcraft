@@ -203,23 +203,27 @@ fn directions_at(mb: &ModelBody, face: usize, at: Vec3) -> Option<NetDirections>
 }
 
 /// Whether the Reverse Normals that ran before `st` turned the faces of `mb` over: an odd number of
-/// them. `None` where that isn't known: one ran on picked faces only, or one ran at all and a feature
-/// made the body from another one (a Stitch, a Combine, a copy), which may have been turned over
-/// before that. Read from what each feature did to the body, which a saved model keeps.
+/// them. `None` where that isn't known: one ran on picked faces only, or one ran before a feature that
+/// made the body from another one (a Stitch, a Combine, a copy), which it may have turned over. Read
+/// from what each feature did to the body, which a saved model keeps.
 fn turned_over(doc: &Document, st: &ModelState, mb: &ModelBody) -> Option<bool> {
-    let ran = |f: &&Feature| st.feature_bodies.contains_key(&f.id);
-    if !doc.features.iter().filter(ran).any(|f| matches!(f.kind, FeatureKind::ReverseNormal { .. })) {
-        return Some(false);
-    }
-    let on_it = |f: &&Feature| f.id == mb.feature || st.feature_bodies.get(&f.id).is_some_and(|touched| touched.contains(&mb.name));
-    let mut turned = false;
-    for f in doc.features.iter().filter(on_it) {
+    let (mut any_ran, mut turned) = (false, false);
+    for f in &doc.features {
+        let touched = st.feature_bodies.get(&f.id);
+        let on_it = f.id == mb.feature || touched.is_some_and(|bodies| bodies.contains(&mb.name));
         match &f.kind {
-            FeatureKind::ReverseNormal { faces, .. } if faces.is_empty() => turned = !turned,
-            FeatureKind::ReverseNormal { .. } => return None,
+            FeatureKind::ReverseNormal { faces, .. } if touched.is_some() => {
+                any_ran = true;
+                if on_it {
+                    if !faces.is_empty() {
+                        return None;
+                    }
+                    turned = !turned;
+                }
+            }
             // moved or scaled where it is, whatever names it
             FeatureKind::Move { copy: false, .. } | FeatureKind::Align { .. } | FeatureKind::Scale { .. } => {}
-            kind => {
+            kind if on_it && any_ran => {
                 let sketches = kind.input_sketches();
                 let of_others = kind.input_bodies().iter().any(|b| *b != mb.name)
                     || kind.has_feature_body_inputs()
@@ -228,6 +232,7 @@ fn turned_over(doc: &Document, st: &ModelState, mb: &ModelBody) -> Option<bool> 
                     return None;
                 }
             }
+            _ => {}
         }
     }
     Some(turned)
@@ -260,8 +265,8 @@ pub(crate) enum NetRuns {
 ///
 /// The net, which rules a swap out where it is as it was and would not be with u and v swapped.
 ///
-/// So: directions as they were, and nothing that turned the sense: as it was. A swap's directions, and
-/// something that did: swapped. Directions that read as neither leave it as it was only where the net
+/// So: directions as they were, and nothing that turned the sense: as it was. A swap's directions and
+/// net, and something that turned the sense: swapped. Directions that read as neither leave it as it was only where the net
 /// or the side rules a swap out. The side doesn't where u turns to v the same way round: two swaps of
 /// the sense at once (a loft turned the other way round, under a Rebuild that then swaps no more) read
 /// so, as a body turned a quarter does, and the sense, the side and a square net are all as they were.
@@ -277,7 +282,7 @@ pub(crate) fn net_runs(made_on: &NetMadeOn, now: &NetMadeOn) -> Option<NetRuns> 
     let same_way = directions.is_none_or(|(then, now)| same_way_round(then, now));
     let as_made = match directions.and_then(|(then, now)| directions_say(then, now)) {
         Some(NetRuns::Transposed) => {
-            return unexplained.unwrap_or(net_swapped && !sense_kept).then_some(NetRuns::Transposed);
+            return (net_swapped && unexplained.unwrap_or(!sense_kept)).then_some(NetRuns::Transposed);
         }
         Some(NetRuns::AsMade) => unexplained.map_or(net_kept || sense_kept, |changed| !changed),
         None if same_way => net_kept && !net_swapped && unexplained.map_or(sense_kept, |changed| !changed),
@@ -658,7 +663,9 @@ mod tests {
             ("as they were", &then, [3, 3], Some([a, b]), "m--mmm"),
             ("as they were, on a net that changed", &uneven, [2, 3], Some([a, b]), "m--mm-"),
             ("a swap's", &then, [3, 3], Some([b, a]), "-ss--s"),
-            ("a swap's, on a net changed as well", &uneven, [2, 3], Some([b, a]), "-ss---"),
+            ("a swap's, on a net changed as well", &uneven, [2, 3], Some([b, a]), "------"),
+            ("a swap's, on a net as it was", &uneven, [3, 1], Some([b, a]), "------"),
+            ("a swap's, on the swapped net", &uneven, [1, 3], Some([b, a]), "-ss--s"),
             ("turned over about u", &then, [3, 3], Some([a, [5.0, -1.0]]), "m--m--"),
             ("a quarter round", &then, [3, 3], Some([[0.0, 5.0], [-1.0, 5.0]]), "------"),
             ("a quarter round, on a net that isn't the same both ways", &uneven, [3, 1], Some([[0.0, 5.0], [-1.0, 5.0]]), "m--mm-"),
