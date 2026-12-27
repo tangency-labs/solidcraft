@@ -875,6 +875,14 @@ pub fn path_polyline(_path: &[PathSeg]) -> Result<Vec<Vec3>> {
     refused("path polyline")
 }
 
+/// [`path_polyline`] with exact interior crossings on `planes`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_polyline_at_planes(_path: &[PathSeg], _planes: &[(Vec3, Vec3)]) -> Result<Vec<Vec3>> {
+    refused("path polyline")
+}
+
 /// The least and the most of `to`'s level above `sketch` less `from`'s over the profiles' outer
 /// loops (`solidcore_ops::prism::plane_gap`).
 ///
@@ -1581,6 +1589,14 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
     refused("mutual trim")
 }
 
+/// [`mutual_trim`], saying which surface had a side left short.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_noted(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _extend: bool) -> Result<(Body, Body, [bool; 2])> {
+    refused("mutual trim")
+}
+
 /// Why Split Body by a face leaves the body whole where the face's surface can't be continued:
 /// never asked in the stub build.
 ///
@@ -1905,6 +1921,14 @@ pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -
     refused("extend surface")
 }
 
+/// Where an extended surface has come away from a sheet a side of it lay on.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn side_parted(_before: &Body, _at: &[Vec3], _after: &Body, _beside: &Body) -> Result<Option<crate::SidePart>> {
+    refused("measuring beside an extended surface")
+}
+
 /// Where the sheet `out`, extended from `body`, now runs through another of its own faces.
 ///
 /// # Errors
@@ -2003,7 +2027,7 @@ pub fn loft_regions_shaped(_sections: &[(Plane, Region2)], _joins: &[bool], _sha
 
 /// `loft_with_rails_joined` with its shape control (#16528): `shape`'s connectors pair across
 /// the sections, and its ends leave as it says (an end angle or strength refused with rails;
-/// ends above g0 taken along one or two rails, #7830). With one or two rails, each rail's point
+/// ends above g0 taken along rails, #7830). With one or two rails, each rail's point
 /// on a section pairs with its point on the next: the rails turn the pairing of smooth sections
 /// without cutting any.
 ///
@@ -2089,6 +2113,14 @@ pub fn loft_sheet_shaped(
 /// Always, in the stub build.
 pub fn loft_shown(_sections: &[(Plane, Vec<Seg2>)], _joins: &[Vec<bool>], _rails: &[Vec<Vec3>], _shape: &LoftShape) -> Result<Vec<LoftShown>> {
     refused("loft shown")
+}
+
+/// Whether each of `rails` meets each of `sections` (`crate::loft_rails_meet`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_rails_meet(_sections: &[(Plane, Vec<Seg2>)], _rails: &[Vec<Vec3>]) -> Result<()> {
+    refused("loft rails meet")
 }
 
 /// `crate::fillet` of `radius`, each edge whose round is too large for its faces tapered to
@@ -2276,6 +2308,14 @@ pub fn point_path_outline(_path: &PointPath) -> Result<Vec<SpaceLoftPoint>> {
 #[must_use]
 pub fn point_path_points(_path: &PointPath) -> Vec<Vec3> {
     unanswered("point_path_points", Vec::new())
+}
+
+/// [`point_path_points`] with exact interior crossings on `planes`.
+///
+/// Unanswered in the stub build ([`super::unanswered`]).
+#[must_use]
+pub fn point_path_points_at_planes(_path: &PointPath, _planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+    unanswered("point_path_points_at_planes", Vec::new())
 }
 
 /// The path as segments, each spline span exactly.
