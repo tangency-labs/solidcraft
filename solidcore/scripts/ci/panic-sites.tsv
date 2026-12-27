@@ -5,6 +5,10 @@
 file	fn	pattern	n	status	code	reason
 crates/solidcore-cadir/src/lib.rs	Model::region_tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
 crates/solidcore-cadir/src/lib.rs	tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
+crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	CylindricalCornerOffsets::smooth_patch	chunks	1	proven	chunks_exact_mut(ROW)	ROW is the constant 11, so the chunk size is never zero.
+crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	CylindricalCornerOffsets::smooth_patch	chunks	2	proven	chunks_exact_mut(ROW)	ROW is the constant 11, so the chunk size is never zero.
+crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	fan_net	chunks	1	proven	chunks_exact(ROW)	ROW is the constant 11, so the chunk size is never zero.
+crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	fan_net	chunks	2	proven	chunks_exact(ROW)	ROW is the constant 11, so the chunk size is never zero.
 crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	1	proven	chunks_exact(unknowns)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
 crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	2	proven	chunks_exact_mut(free)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
 crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	3	proven	chunks_exact(unknowns)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
