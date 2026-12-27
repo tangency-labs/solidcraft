@@ -355,6 +355,61 @@ fn an_edge_a_balls_seam_splits_offers_no_end_where_its_pieces_meet() {
     }
 }
 
+/// The slot's level z = 4.5 meets the ball at y > 0 in one arc, held in two pieces that join at
+/// `(0, √(12.5² − 8²), 4.5)`. The arc's middle is that join, and the middle of neither piece: a
+/// Point to Point Move picked there goes from the point shown, kept as a fixed point.
+#[test]
+fn a_move_from_the_middle_of_an_arc_in_two_pieces_starts_at_the_middle_shown() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 12.5, "center": [0, 0, 12.5]}));
+    run(&mut s, "solid.box", json!({"corner": [-7, -30, -4.5], "length": 14, "width": 60, "height": 9, "operation": "cut"}));
+    let join = Vec3::new(0.0, (12.5f64 * 12.5 - 64.0).sqrt(), 4.5);
+    let st = s.model.state();
+    let b = st.bodies.first().unwrap();
+    let names = solidcraft_doc::naming::edge_names(b);
+    let middle_of = |i: usize| {
+        let e = &b.mesh().edges[i];
+        let at = e[e.len() / 2];
+        let got = snap_points(&s, &sel(json!({"type": "edge", "body": b.name, "index": i, "point": at})));
+        of(&got, SnapKind::Middle).first().map(|middle| (*middle, at))
+    };
+    let pick = |i: usize, middle: Vec3, at: Vec3| {
+        json!({"type":"snap","owner":b.name,"kind":"middle","at":[middle.x, middle.y, middle.z],
+            "of":{"type":"edge","name":names[i],"at":[at.x, at.y, at.z]}})
+    };
+    let arc: Vec<_> = (0..names.len()).filter_map(|i| middle_of(i).filter(|(m, _)| m.dist(join) < 1e-6).map(|(m, at)| (i, m, at))).collect();
+    assert_eq!(arc.len(), 2, "both pieces offer the middle of the whole arc");
+    let before = b.mesh().bounds().min;
+    for (i, middle, at) in arc {
+        let mut s = s.scratch();
+        let to = middle + Vec3::new(1.0, 2.0, 20.0);
+        run(&mut s, "solid.move", json!({"bodies":[b.name],"point_to_point":[pick(i, middle, at), {"point":[to.x, to.y, to.z]}]}));
+        let moved = s.model.state().bodies.first().unwrap().mesh().bounds().min - before;
+        assert!(moved.dist(Vec3::new(1.0, 2.0, 20.0)) < 1e-6, "{moved:?}");
+        let saved = serde_json::to_value(s.doc.features.last().unwrap()).unwrap();
+        assert_eq!(saved["point_to_point"]["picks"][0]["type"], "point", "{saved}");
+    }
+}
+
+/// A ball of radius 12.5 about (0, 0, 12.5), cut off level at z = 15, has its own centre, not that
+/// of its round rim at (0, 0, 15): a Point to Point Move from there to (10, 20, 42.5) goes
+/// (10, 20, 30) and keeps the pick.
+#[test]
+fn a_move_from_the_centre_of_a_cut_ball_keeps_the_balls_centre() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 12.5, "center": [0, 0, 12.5]}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 15], "length": 40, "width": 40, "height": 15, "operation": "cut"}));
+    let st = s.model.state();
+    let b = st.bodies.first().unwrap();
+    let from = json!({"type":"snap","kind":"centre","at":[0, 0, 12.5],"of":{"type":"face","at":[-12.5, 0, 12.5]}});
+    let before = b.mesh().bounds().min;
+    run(&mut s, "solid.move", json!({"bodies":[b.name],"point_to_point":[from, {"point":[10, 20, 42.5]}]}));
+    let moved = s.model.state().bodies.first().unwrap().mesh().bounds().min - before;
+    assert!(moved.dist(Vec3::new(10.0, 20.0, 30.0)) < 1e-6, "{moved:?}");
+    let saved = serde_json::to_value(s.doc.features.last().unwrap()).unwrap();
+    assert_eq!(saved["point_to_point"]["picks"][0]["type"], "snap", "{saved}");
+}
+
 /// The plate with its four upright edges rounded.
 fn rounded_plate() -> Session {
     let mut s = plate();

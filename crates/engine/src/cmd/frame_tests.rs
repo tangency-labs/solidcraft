@@ -4316,6 +4316,48 @@ fn a_moved_earlier_frame_is_fitted_where_it_is() {
     assert_b_runs(&mut s, 20.0, 380.0);
 }
 
+/// A post beside frame A, `S` long in each direction, whose far corner a Point to Point Move takes
+/// A's bodies (or their copies) to: from the fixed (1000, 0, 0) to the post's corner `to`, `S` away.
+fn move_earlier_frame_to_a_post(s: &mut Session, size: &str, to: [f64; 3], copy: bool) {
+    earlier_frame(s);
+    run(s, "parameters.add", json!({"name": "S", "expression": size}));
+    let post = json!({"corner": [1000, 0, 0], "length": "S", "width": "S", "height": "S", "operation": "new", "body_name": "Post"});
+    run(s, "solid.box", post);
+    let a: Vec<String> = named(s, "A").into_iter().map(|b| b.0).collect();
+    let pair = json!([{"point": [1000, 0, 0]}, {"vertex": to, "body": "Post"}]);
+    run(s, "solid.move", json!({"bodies": a, "copy": copy, "point_to_point": pair}));
+}
+
+#[test]
+fn a_frame_moved_from_point_to_point_is_fitted_where_the_points_take_it() {
+    let mut s = Session::default();
+    move_earlier_frame_to_a_post(&mut s, "10 mm", [1000.0, 10.0, 0.0], false);
+    // The model saved before a frame reads the Move keeps no record of its motion: B, added after, has it made.
+    let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+    s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("no later frame: adopted");
+    // A lies 10 further along Y: its bottom tube y −10…30, its top one y 390…430. B is fitted to their near faces.
+    later_frame(&mut s, 0.0, &[[[300.0, 0.0], [300.0, 400.0]]], 25.0, true);
+    assert_b_runs(&mut s, 30.0, 390.0);
+    let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+    assert!(saved.records.get("move_records").is_some(), "B reads the Move's motion: kept with the model");
+    // The post's corner goes back to y = 5, and A with it, though the Move's saved offset is still 10: the tubes are
+    // at y −15…25 and y 385…425.
+    run(&mut s, "parameters.change", json!({"name": "S", "expression": "5 mm"}));
+    assert_b_runs(&mut s, 25.0, 385.0);
+}
+
+#[test]
+fn a_frame_copied_from_point_to_point_is_fitted_where_the_points_take_it() {
+    let mut s = Session::default();
+    move_earlier_frame_to_a_post(&mut s, "100 mm", [1000.0, 0.0, 100.0], true);
+    // A's copies lie at z = 100, 200 below B, which ends in the air: y 0…400.
+    later_frame(&mut s, 300.0, &[[[300.0, 0.0], [300.0, 400.0]]], 25.0, true);
+    assert_b_runs(&mut s, 0.0, 400.0);
+    // With the post 300 high they lie at z 280…320, and B is fitted to them, y 20…380.
+    run(&mut s, "parameters.change", json!({"name": "S", "expression": "300 mm"}));
+    assert_b_runs(&mut s, 20.0, 380.0);
+}
+
 #[test]
 fn a_mirrored_earlier_frame_is_fitted() {
     let mut s = Session::default();

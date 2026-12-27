@@ -953,6 +953,15 @@ fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashM
                     }
                 }
             }
+            // So do the points a Point to Point Move was picked at.
+            FeatureKind::Move { point_to_point: Some(points), .. } => {
+                for body in points.picks.iter_mut().flat_map(|pick| pick.bodies_mut()) {
+                    if let Some(new) = renames.get(body.0.as_str()) {
+                        body.0.clone_from(new);
+                        changed = true;
+                    }
+                }
+            }
             _ => {}
         }
     }

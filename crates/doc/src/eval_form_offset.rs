@@ -149,6 +149,7 @@ mod tests {
             translate: [x.into(), "3".into(), "0".into()],
             rotate_axis: Some(Vec3::new(0.6, 0.0, 0.8).into()),
             rotate_about: None,
+            point_to_point: None,
             origin: None,
             angle: Some(angle.into()),
             copy: false,

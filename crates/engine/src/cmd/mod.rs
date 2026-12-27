@@ -76,6 +76,7 @@ mod clash_review;
 pub(crate) mod clearance;
 mod clipboard;
 mod clipboard_foreign;
+mod clipboard_move;
 mod compare;
 mod compare_picture;
 #[cfg(test)]

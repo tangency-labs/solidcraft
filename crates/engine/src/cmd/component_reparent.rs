@@ -235,6 +235,12 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 nested_too_deep |= !plane_paths(plane, &mut rebase, 0);
             }
+            FeatureKind::Move { point_to_point: Some(points), .. } => {
+                rebase(&mut points.placement);
+                for pick in &mut points.picks {
+                    nested_too_deep |= !geo_paths(&mut pick.geo, &mut rebase, 0);
+                }
+            }
             FeatureKind::Pattern { pattern, placements, .. } => {
                 for path in placements {
                     rebase(path);
