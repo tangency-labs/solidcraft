@@ -34,7 +34,10 @@ use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::offset::offset_executive::consumed;
 use crate::query::face::p1::proved_face_box;
+use crate::query::same_surface::{same_surface, Analytic};
 use crate::surface::extend::{round_the_axis, Continuity};
+use crate::surface::implicit::Implicit;
+use crate::surface::recognise::analytic_of;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::{brep_ref, replace_surface, OldSurface};
@@ -97,7 +100,11 @@ pub fn slide_out_with_fillets(
 }
 
 /// `picked`, then each face that [`identify_along`] reads as a fillet with an edge of `picked` as
-/// its rail, tangent there, on the outer side of `picked` ([`rises_from`]).
+/// its rail, tangent there, on the outer side of `picked` ([`rises_from`]), and every further piece
+/// of such a fillet ([`rolled_as_one`]) that is tangent to `picked` along an edge or lies beside a
+/// piece taken. The seam of a boss parts the fillet at its foot, and a slot beside the seam can
+/// leave a piece that has lost its whole rail on the boss, or its whole rail on `picked`, and so
+/// reads as no fillet by itself (solidcraft#41765).
 fn with_inside_fillets(k: &Kernel, b: &mut Brep, picked: FaceId, tol: f64) -> Result<Vec<FaceId>> {
     let options = IdentifyFilletOptions {
         tol_3d: tol,
@@ -107,6 +114,7 @@ fn with_inside_fillets(k: &Kernel, b: &mut Brep, picked: FaceId, tol: f64) -> Re
         want_min_max_radii: false,
     };
     let mut moving = vec![picked];
+    let mut unread = Vec::new();
     for e in face_edges(b, picked)? {
         if !edge::is_manifold(b, e)? || !edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)? {
             continue;
@@ -121,9 +129,76 @@ fn with_inside_fillets(k: &Kernel, b: &mut Brep, picked: FaceId, tol: f64) -> Re
         let on_rail = id.rail_edges_min.contains(&e) || id.rail_edges_max.contains(&e);
         if id.is_fillet && on_rail && rises_from(k, b, picked, &id, e)? {
             moving.push(blend);
+        } else {
+            unread.push(blend);
+        }
+    }
+    // each piece taken brings the ones beside it, and `moving` grows by one face a time
+    let mut next = 1;
+    while let Some(&fillet) = moving.get(next) {
+        next += 1;
+        let mut near = unread.clone();
+        for e in face_edges(b, fillet)? {
+            if edge::is_manifold(b, e)? {
+                near.extend(face_across(b, e, fillet)?);
+            }
+        }
+        for piece in near {
+            if !moving.contains(&piece) && rolled_as_one(k, b, piece, fillet, tol)? {
+                moving.push(piece);
+            }
         }
     }
     Ok(moving)
+}
+
+/// Whether faces `f` and `g` lie on one cylinder or one torus within `tol` round both: two pieces
+/// of a fillet of one radius along one line or one circle.
+fn rolled_as_one(k: &Kernel, b: &Brep, f: FaceId, g: FaceId, tol: f64) -> Result<bool> {
+    let mut scratch = None;
+    let (Some(one), Some(other), Some(mut region), Some(rest)) = (
+        rolled_on(k, b, f, tol)?,
+        rolled_on(k, b, g, tol)?,
+        proved_face_box(k, b, f, &mut scratch)?,
+        proved_face_box(k, b, g, &mut scratch)?,
+    ) else {
+        return Ok(false);
+    };
+    for p in rest.corners() {
+        region.add_point(p);
+    }
+    same_surface(&one, &other, tol, &region)
+}
+
+/// The cylinder or torus face `f` lies on ([`analytic_of`]), `None` for any other surface.
+fn rolled_on(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<Option<Analytic>> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    Ok(match analytic_of(k, surface, tol)?.map(|a| a.implicit) {
+        Some(Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        }) if tan_angle == 0.0 => Some(Analytic::Cylinder {
+            origin,
+            axis,
+            radius,
+        }),
+        Some(Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        }) => Some(Analytic::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        }),
+        _ => None,
+    })
 }
 
 /// Whether face `f` is a plane or an exact cylinder parallel to the unit vector `along`, near
