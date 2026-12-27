@@ -4156,7 +4156,7 @@ fn a_piece_of_a_spline_with_handles_is_released_in_place_when_that_is_reversed()
     assert!(update.released.is_empty() && miss(&moved, up) < 1e-5, "{update:?}");
     note(&mut sk, &ids.iter().rev().cloned().collect::<Vec<_>>(), false);
     let update = sk.update_link_detail(&link, &read_reversed(&chain)).unwrap();
-    assert_eq!(update.released, [piece.clone()]);
+    assert_eq!(update.released, std::slice::from_ref(&piece));
     assert_eq!(ends_of(&sk, &source), [Vec2::new(30.0, 0.0), Vec2::new(-20.0, 16.0)]);
     assert!(miss(&sk, Vec2::ZERO) < 1e-9);
     assert_refreshed(&sk, "reversed");
