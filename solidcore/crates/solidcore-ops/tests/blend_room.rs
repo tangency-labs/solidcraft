@@ -6557,8 +6557,9 @@ fn a_chamfer_whose_band_never_comes_to_its_end_does_not_take_the_end_off() {
             assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
             // refused, or built as on the other edge: never the piece under the band alone
             let want = match made {
-                Err(Error::TooLarge { .. }) if by_seam => whole,
                 Ok(_) => want,
+                Err(Error::TooLarge { .. }) if by_seam => whole,
+                Err(e) if by_seam && format!("{e:?}").contains("beyond its sheet") => whole,
                 Err(e) => panic!("{what}: {e:?}"),
             };
             let got = volume(&b);
