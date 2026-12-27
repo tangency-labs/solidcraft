@@ -43,8 +43,8 @@
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{
-    geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, GeodesicError, Overrun,
-    Side,
+    geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, GeodesicError,
+    GeodesicOffset, Overrun, Side,
 };
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -771,27 +771,7 @@ pub(super) fn offset_by_pieces(
     side: Side,
     tol: f64,
 ) -> Result<Curve> {
-    let mut breaks = vec![ivl.min()];
-    // the knots of the curve's own form (a conic's are its rational quarters'); one that cannot
-    // be read is a failure, not a curve without joints
-    let (knots, _) = curve.knots(k, Some(ivl))?;
-    for kn in knots {
-        // every interior knot: an interpolating cubic converges to the offset only on either
-        // side of a jump in any of its first three derivatives
-        if !(kn > ivl.min() && kn < ivl.max()) {
-            continue;
-        }
-        // farther than the tolerance from either end along the curve (its speed there times
-        // the parameter between): nearer, the piece would be no longer than a point
-        let speed = curve
-            .evaluate(k, kn, 1, false, true)?
-            .get(1)
-            .map_or(0.0, |d| d.length());
-        if (kn - ivl.min()) * speed > tol && (ivl.max() - kn) * speed > tol {
-            breaks.push(kn);
-        }
-    }
-    breaks.push(ivl.max());
+    let breaks = breaks_of(k, curve, ivl, tol)?;
     let mut pieces: Vec<BSplineCurve> = Vec::new();
     for w in breaks.windows(2) {
         let [a, z] = w else { continue };
@@ -800,12 +780,21 @@ pub(super) fn offset_by_pieces(
         let mut part = curve.copy(k)?;
         let mut span = Extent1d::from_raw(*a, *z);
         part.trim(k, &mut span, TrimMode::Silent)?;
-        let off =
-            geodesic_offset(k, s, dom, &part, &span, distance, side, 0.1 * tol).map_err(overran)?;
         // read at the spans' quarter points too, not only their middles
-        let between =
-            geodesic_offset_between(k, s, dom, &part, &span, &off, distance, side, 0.1 * tol)
-                .map_err(overran)?;
+        let made = |fine: f64| -> Result<(GeodesicOffset, f64)> {
+            let off =
+                geodesic_offset(k, s, dom, &part, &span, distance, side, fine).map_err(overran)?;
+            let between =
+                geodesic_offset_between(k, s, dom, &part, &span, &off, distance, side, fine)
+                    .map_err(overran)?;
+            Ok((off, between))
+        };
+        let (mut off, mut between) = made(0.1 * tol)?;
+        // within it at the middles, where the stations stop doubling, and past it at a quarter
+        // point: made again finer, its stations doubled on and its geodesics settled closer
+        if off.worst <= 0.1 * tol && between > 0.1 * tol {
+            (off, between) = made(0.01 * tol)?;
+        }
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
         if !(off.worst.max(between) <= 0.1 * tol) {
             // the offset is not within a tenth of the tolerance
@@ -828,7 +817,44 @@ pub(super) fn offset_by_pieces(
         }
         pieces.push(piece.clone());
     }
-    // consecutive pieces meet: each is within a tenth of the tolerance of the geodesics' ends,
+    end_to_end(pieces, tol)
+}
+
+/// The ends of the pieces the offset of `curve` over `ivl` is made in ([`offset_by_pieces`]): its
+/// own, and each knot of the curve's own form between (a conic's are its rational quarters'),
+/// farther than `tol` along the curve from either end. One that cannot be read is a failure, not a
+/// curve without joints.
+pub(super) fn breaks_of(k: &Kernel, curve: &Curve, ivl: &Extent1d, tol: f64) -> Result<Vec<f64>> {
+    let mut breaks = vec![ivl.min()];
+    let (knots, _) = curve.knots(k, Some(ivl))?;
+    for kn in knots {
+        // every interior knot: an interpolating cubic converges to the offset only on either
+        // side of a jump in any of its first three derivatives
+        if !(kn > ivl.min() && kn < ivl.max()) {
+            continue;
+        }
+        // farther than the tolerance from either end along the curve (its speed there times
+        // the parameter between): nearer, the piece would be no longer than a point
+        let speed = curve
+            .evaluate(k, kn, 1, false, true)?
+            .get(1)
+            .map_or(0.0, |d| d.length());
+        if (kn - ivl.min()) * speed > tol && (ivl.max() - kn) * speed > tol {
+            breaks.push(kn);
+        }
+    }
+    breaks.push(ivl.max());
+    Ok(breaks)
+}
+
+/// The offsets `pieces` of one curve's pieces, in its order, joined into one.
+///
+/// # Errors
+///
+/// `Unsupported` where two that follow one another end more than `tol` apart (the curve turns
+/// between them); that of the join.
+pub(super) fn end_to_end(mut pieces: Vec<BSplineCurve>, tol: f64) -> Result<Curve> {
+    // consecutive pieces meet: each is within a tenth of the tolerance of the offset's own ends,
     // which meet where the curve is smooth
     for w in pieces.windows(2) {
         let [a, z] = w else { continue };

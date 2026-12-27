@@ -79,7 +79,10 @@ use crate::topology::face::p2 as fp2;
 use crate::topology::loopuse::notify_ref;
 use crate::topology::{Brep, EdgeId, FaceId};
 
-use super::curved::{geodesic, grown, normal_at, offset_by_pieces, overran, winds_left, GROWTH};
+use super::curved::{
+    breaks_of, end_to_end, geodesic, grown, normal_at, offset_by_pieces, overran, winds_left,
+    GROWTH,
+};
 use super::{
     build_into, is_straight, loops_of, offset, segment, Built, Grown, NewCurve, TrimExtension, Use,
 };
@@ -754,6 +757,43 @@ fn started_at(k: &Kernel, c: &Curve, at: f64) -> Result<Curve> {
     )?))
 }
 
+/// The plane curve `c` offset `distance` to its right seen from `normal`, within `tol`
+/// ([`offset`]). An edge of several spans (lines and arcs in one B-spline) can run on smoothly and
+/// still change its bend, or its pace, at the knots between them; the one approximation of the
+/// whole does not get near its offset there. Such an edge is offset span by span, its arcs exactly,
+/// and the spans joined.
+///
+/// # Errors
+///
+/// `ExtendRefused` ([`ExtendRefusal::Folds`]) for an arc's span that closes to its centre;
+/// `NotConverged` where a span's own offset is not within `tol`; those of [`offset`].
+fn offset_in_plane(k: &Kernel, c: &Curve, normal: Vec3, distance: f64, tol: f64) -> Result<Curve> {
+    let whole = offset(k, c, normal, distance, tol);
+    if !matches!(whole, Err(SolidError::NotConverged { .. })) {
+        return whole;
+    }
+    let breaks = breaks_of(k, c, &c.natural_interval(), tol)?;
+    if breaks.len() <= 2 {
+        return whole;
+    }
+    let mut pieces: Vec<BSplineCurve> = Vec::new();
+    for w in breaks.windows(2) {
+        let [a, z] = w else { continue };
+        let mut span = c.copy(k)?;
+        span.trim(k, &mut Extent1d::from_raw(*a, *z), TrimMode::Silent)?;
+        let piece = offset(k, &span, normal, distance, tol)?;
+        if piece.is_degenerate(k, tol, None)? {
+            return Err(too_far(ExtendRefusal::Folds));
+        }
+        let piece = piece
+            .bspline_part(k)?
+            .ok_or_else(|| unsupported("an edge whose offset has no B-spline form"))?;
+        pieces.push(piece.into_owned());
+    }
+    // (`tol` is a tenth of the body's, which its ends may part by)
+    end_to_end(pieces, 10.0 * tol)
+}
+
 /// Face `f` of `b` pulled back `distance` from its edge `e` (module docs), one step of
 /// [`shrink_trim`]; a distance too far refused as `ExtendRefused`, naming none.
 fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result<TrimExtension> {
@@ -884,7 +924,7 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         let toward = if inward_left { -normal } else { normal };
         // an arc or spline pulled back past its radius of curvature folds (its offset turns
         // over or closes to nothing): too far, as on a curved surface
-        let c = match offset(k, &picked.curve, toward, distance, 0.1 * tol) {
+        let c = match offset_in_plane(k, &picked.curve, toward, distance, 0.1 * tol) {
             Ok(c) => c,
             Err(e)
                 if matches!(
