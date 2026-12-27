@@ -4284,6 +4284,55 @@ fn each_crease_between_the_lobes_takes_a_chamfer() {
     }
 }
 
+/// #39425: six lobes that widen by 1 degree, their top edges rounded 2.389, and a chamfer of 0.1195
+/// up the crease between two of the rounds. 0.73.0 and 0.74.0 build it. It was refused ("the largest
+/// distance that fits is 0.1173 mm") while a wall was read from beside the round instead of from its
+/// apex: the rounds differed in their last digits only, but the crease between them was traced with other
+/// stations. A wall of a real taper is read from its apex.
+#[test]
+fn a_chamfer_between_two_rounds_of_a_tapered_part_builds_as_before() {
+    let lobes = [
+        ([18.535012836163492, -69.06834690303788], [41.57711477637032, -56.94228047728713]),
+        ([41.78572510513953, -30.905068058993685], [42.80529450256521, -4.886989209308467]),
+        ([20.360712268976027, 8.312278844044215], [-1.6618202738050927, 22.204291267978668]),
+        ([-24.315012836163454, 9.3663469030379], [-47.3571147763703, -2.7597195227128566]),
+        ([-47.56572510513953, -28.79693194100631], [-48.58529450256521, -54.815010790691524]),
+        ([-26.14071226897603, -68.01427884404421], [-4.118179726194885, -81.90629126797865]),
+    ];
+    let height = 37.45324522268399;
+    let mut s = Session::default();
+    let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    run("sketch.create", json!({"plane": "XY", "name": "S"}));
+    for (i, (start, through)) in lobes.iter().enumerate() {
+        let end = lobes[(i + 1) % lobes.len()].0;
+        run("sketch.arc.three_point", json!({"start": start, "through": through, "end": end}));
+    }
+    run("sketch.finish", json!({}));
+    run("solid.extrude", json!({"sketch": "S", "distance": height, "taper": "1 deg", "operation": "new", "body_name": "Body1"}));
+    // the middles of the six top edges
+    let rim = [
+        [43.37901012744491, -4.573559933795627, height],
+        [-1.6464001762491152, 22.857858211428972, height],
+        [-47.91541030369402, -2.419581854775398, height],
+        [-49.15901012744489, -55.12844006620435, height],
+        [-4.133599823750876, -82.5598582114289, height],
+        [42.135410303694044, -57.282418145224575, height],
+    ];
+    run("solid.fillet", json!({"edges": rim, "radius": 2.389}));
+    let before = volume(&s, "Body1");
+    let pick = json!([20.26646292216093, 8.157579750882519, 36.81682057736754]);
+    let chamfer = json!({"body": "Body1", "edges": [pick], "tangent_chain": false, "distance": 0.1195});
+    s.execute("solid.chamfer", &chamfer).unwrap();
+    let validity = s.model.state().body("Body1").unwrap().body.validity();
+    assert!(validity.is_empty(), "{validity:?}");
+    // By hand: the crease of two tori (circle radius 23.58, tube 2.389, centres 26.71 apart) is 4.161
+    // long, its walls 2.061 rad apart at the foot, 2.405 in the middle and pi at the top. One offset,
+    // the middle's, gives a triangle at each point of it, 0.02577 mm³ in all; below the foot the
+    // chamfer runs out of the walls within 0.605 mm, about a pyramid of 0.00306 mm³.
+    let (added, by_hand) = (volume(&s, "Body1") - before, 0.028_83);
+    assert!((added - by_hand).abs() < 0.05 * by_hand, "{added}, by hand {by_hand}");
+}
+
 /// A section of #15701: an arch (a seven-point fit spline) on the plane x = `x`, offset 1 mm to
 /// the side of `inside` with `chain: false`, which gives a fit spline of 97 points (the small arch)
 /// or 193 (the large ones), and closed with two short lines between the ends. `last` is the
