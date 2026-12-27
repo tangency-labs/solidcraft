@@ -2950,8 +2950,8 @@ fn sewable_turn(a: f64, z: f64, tol: f64) -> SewableTurn {
 /// connected through its seams). No tolerance of its own: what coincides is the stitch's call,
 /// and the turn allowed follows from that tolerance and the two faces' distances
 /// ([`sewable_turn`]); the check only refuses what the sources' topology does not join. Linear in
-/// the records' edges and faces, with one smoothness test of the picked faces' shared edges for
-/// each turn allowed (one, where every face has the same distance).
+/// the records' edges and faces, with one smoothness test of the picked faces' shared edges,
+/// each at the turn allowed it.
 struct Sewing {
     faithful: bool,
     /// The pairs of moved faces (positions in `picked`, ascending) sewn along an edge whose
@@ -3029,26 +3029,27 @@ impl Sewing {
                 }
             }
         }
-        // the shared edges to test, by the turn allowed (its bits: positive, so in order)
-        let mut to_test: BTreeMap<u64, Vec<(usize, (usize, usize))>> = BTreeMap::new();
+        // the shared edges to test, each with the turn allowed, and their pairs
+        let mut to_test: Vec<(usize, f64)> = Vec::new();
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
         for (k, (a, z)) in shared {
             let (Some(&da), Some(&dz)) = (at.get(&a), at.get(&z)) else { continue };
             match sewable_turn(da, dz, tol) {
                 SewableTurn::Any => {
                     neighbours.insert((a, z));
                 }
-                SewableTurn::UpTo(angle) => to_test.entry(angle.to_bits()).or_default().push((k, (a, z))),
+                SewableTurn::UpTo(angle) => {
+                    to_test.push((k, angle));
+                    pairs.push((a, z));
+                }
                 SewableTurn::Never => {}
             }
         }
-        for (angle, shared) in to_test {
-            let edges: Vec<usize> = shared.iter().map(|(k, _)| *k).collect();
-            // A body solidcore cannot read for the test leaves every edge undecided.
-            let within = crate::blend::edges_within(body, &edges, f64::from_bits(angle)).unwrap_or_else(|_| vec![None; edges.len()]);
-            for ((_, pair), within) in shared.iter().zip(within) {
-                if within != Some(false) {
-                    neighbours.insert(*pair);
-                }
+        // A body solidcore cannot read for the test leaves every edge undecided.
+        let within = crate::blend::edges_within_each(body, &to_test).unwrap_or_else(|_| vec![None; to_test.len()]);
+        for (pair, within) in pairs.into_iter().zip(within) {
+            if within != Some(false) {
+                neighbours.insert(pair);
             }
         }
         let sources_meet = |a: usize, z: usize| match (picked.get(a), picked.get(z)) {

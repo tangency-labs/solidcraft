@@ -4116,17 +4116,22 @@ fn space_connector_points(
 
 /// Make those of `distances` equal that differ by the rounding of an expression alone (`3.3` and
 /// `1.1*3`, 4e-16 mm apart): two faces that meet smoothly, and two picks on one face, take one distance.
+/// Each is compared with the next one as it was given, so two that are taken as one stay so whatever
+/// the other picks' are.
 fn make_rounded_ones_equal(distances: &mut [f64]) {
     // far below any length a design is made to, far above the rounding of the longest
     const ROUNDING: f64 = 1e-9;
     let mut in_order: Vec<&mut f64> = distances.iter_mut().collect();
     in_order.sort_by(|a, b| a.total_cmp(b));
-    let mut last = f64::NEG_INFINITY;
+    let (mut last, mut one) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     for distance in in_order {
-        if *distance - last <= ROUNDING {
-            *distance = last;
+        let given = *distance;
+        if given - last <= ROUNDING {
+            *distance = one;
+        } else {
+            one = given;
         }
-        last = *distance;
+        last = given;
     }
 }
 
@@ -4257,6 +4262,22 @@ fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warni
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two distances 7.5e-10 mm apart are one, also with a third one as close to the first of them,
+    /// which is 1.5e-9 from the second; one a hundredth of a micrometre away stays its own (#34044).
+    #[test]
+    fn distances_apart_by_rounding_are_one_whatever_the_others_are() {
+        let (first, second) = (2.0 + 7.5e-10, 2.0 + 1.5e-9);
+        for (given, want) in [
+            (vec![first, second], vec![first, first]),
+            (vec![2.0, first, second], vec![2.0; 3]),
+            (vec![second, 2.00001, 2.0, first], vec![2.0, 2.00001, 2.0, 2.0]),
+        ] {
+            let mut distances = given.clone();
+            make_rounded_ones_equal(&mut distances);
+            assert_eq!(distances, want, "{given:?}");
+        }
+    }
 
     /// #34464, #35352: an extension the self-crossing check could not be made on is built and
     /// said after a warning already said, in a plain sentence with none of the kernel's reason

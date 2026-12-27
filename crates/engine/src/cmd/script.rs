@@ -304,6 +304,10 @@ fn recorded_format(cmd: &str, p: &Value) -> Result<RecordedFormat> {
     Ok(RecordedFormat { header, upgrades, version, applied })
 }
 
+/// The names a step may give its inputs: one for each pick a command takes (10,000), as a size of its
+/// own on each has one, and room for the feature's other inputs.
+const MAX_INPUT_NAMES: usize = 11_000;
+
 /// The feature, through the checks a design file gets when it opens (numbers, sketch sizes, 3D
 /// curves, face attachments…), so a script step can hold nothing a design could not. The design
 /// says the step's `format`: a feature recorded at an older one gets the steps a design of that
@@ -328,7 +332,7 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
     // below; the real design names them instead (`Document::insert_feature`).
     let inputs = match raw.get("param_names") {
         None => Vec::new(),
-        Some(Value::Array(a)) if a.len() <= 1000 => {
+        Some(Value::Array(a)) if a.len() <= MAX_INPUT_NAMES => {
             a.iter().map(|n| n.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().ok_or_else(|| bad(cmd, "`param_names` must be names"))?
         }
         Some(_) => return Err(bad(cmd, "`param_names` must be a list of names")),
@@ -360,6 +364,11 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
     let params = if format.upgrades { std::mem::take(&mut d.params) } else { params.to_vec() };
     let inputs = saved_with.as_ref().and_then(|with| with.inputs.clone());
     let dropped = saved_with.and_then(|saved_with| solidcraft_doc::settle_recorded(&mut f, saved_with));
+    // The names of the sizes dropped go with them: one that the design has already is no reason to
+    // refuse a step that has no use for it.
+    if dropped.is_some() {
+        f.param_names.truncate(f.kind.inputs().len());
+    }
     Ok(Some(Recorded { feature: f, params, dropped, inputs }))
 }
 

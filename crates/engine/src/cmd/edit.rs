@@ -7061,17 +7061,27 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let offset_kept = offset_picks.as_ref().map(|(_, kept)| kept.from.as_slice());
     // `surface.offset` saves no list of distances that are all the same. Those an edit keeps stay
     // a list even so: each is still its own pick's, with a name that expressions may read.
+    let mut sizes_put_back = false;
     if offset_box_kept
         && offset_kept.is_some_and(|kept| kept.iter().any(Option::is_some))
         && let FeatureKind::SurfaceOffset { distance, face_distances, faces, .. } = &mut new.kind
         && face_distances.is_empty()
     {
         *face_distances = vec![distance.clone(); faces.len()];
+        sizes_put_back = true;
     }
     let mut param_names = matching_input_names(s, &old, &new, offset_kept);
     for (i, name) in param_names.iter_mut().enumerate() {
         if name.is_empty() {
             *name = new.param_names.get(i).cloned().unwrap_or_default();
+        }
+    }
+    // The sizes put back above are not the trial's, so it has no names for them. They get theirs
+    // while the old feature's are still taken: once it is replaced, the name of a pick taken away is
+    // free, and what reads it would read a new pick's size.
+    if sizes_put_back && param_names.iter().any(String::is_empty) {
+        for (name, free) in param_names.iter_mut().filter(|name| name.is_empty()).zip(trial.doc.free_d_names()) {
+            *name = free;
         }
     }
     trial.doc_mut().features.retain(|f| f.id != made);

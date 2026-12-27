@@ -105,12 +105,24 @@ fn distances_an_older_build_left_alone_are_kept() {
 /// which writes the old unit into the lengths it reads and leaves these as they were written. They are
 /// kept where each is as long as before: with a unit, a bare number (saved in millimetres whatever the
 /// units), and a parameter that says inches. A sum and a parameter that is only a number were 6.35 mm and
-/// 101.6 mm and would be 0.25 mm and 4 mm: the list is dropped, with a warning.
+/// 101.6 mm and would be 0.25 mm and 4 mm: the list is dropped, with a warning. So it is where the
+/// length is the same now and wouldn't be once `w` changes: `(w - 4) / 4` is 0 in both, and 6.35 mm or
+/// 0.25 mm with `w` at 5; `max(w, 1)` is 4 in, and 1 in or 1 mm with `w` at 0.
 #[test]
 fn distances_that_read_otherwise_in_new_units_are_dropped_with_a_warning() {
-    for (second, unit, kept) in
-        [("6 mm", "", true), ("1/4 in", "", true), ("4", "", true), ("w", "in", true), ("1/4", "", false), ("w", "", false), ("w / 2 + 1", "", false)]
-    {
+    for (second, unit, kept) in [
+        ("6 mm", "", true),
+        ("1/4 in", "", true),
+        ("4", "", true),
+        ("0", "", true),
+        ("w", "in", true),
+        ("(w - 4) * 1 in", "", true),
+        ("1/4", "", false),
+        ("w", "", false),
+        ("w / 2 + 1", "", false),
+        ("(w - 4) / 4", "", false),
+        ("max(w, 1)", "in", false),
+    ] {
         let mut d = each();
         d.units = "in".into();
         d.set_param("w", "4", Some(unit), None).unwrap();

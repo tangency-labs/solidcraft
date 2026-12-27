@@ -10955,6 +10955,25 @@ mod tests {
         }
     }
 
+    /// Faces 1 and 2 of `three_faces` by 2 and 4, then face 3 picked instead of face 2 with the box
+    /// left at 2: both are 2 now, 10 · (20 + 20) = 400. The name of face 2's distance is free then,
+    /// and face 3's gets another: what reads face 2's would read face 3's (#34044).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_edit_gives_a_new_pick_no_name_of_one_taken_away() {
+        let mut s = Session::default();
+        three_faces(&mut s);
+        run(&mut s, "surface.offset", json!({"body": "U", "faces": [[10, 0, 5], [20, 10, 5]], "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        let names = |s: &Session| s.doc.find_feature("Off").unwrap().param_names.clone();
+        let before = names(&s);
+        let params = json!({"body": "U", "faces": [[10, 0, 5], [10, 20, 5]], "distance": "2", "body_name": "O"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        assert!((area(&s, "O") - 400.0).abs() < 1e-9, "{}", area(&s, "O"));
+        let after = names(&s);
+        assert_eq!((after.len(), &after[..2]), (3, &before[..2]), "face 1 keeps its name");
+        assert!(!after[2].is_empty() && !before.contains(&after[2]), "{before:?}, then {after:?}");
+    }
+
     /// `timeline.add` of a Surface Offset with a distance per face (#34044), 2 and 4 on the L of
     /// `offset_surface_takes_a_distance_per_face` (460), onto the same L: as `timeline.inspect` has it,
     /// and as the design's file has it, with what the distances were saved with, it builds the same
@@ -10991,7 +11010,7 @@ mod tests {
         for (feature, units, want, dropped) in [
             (inspected, "mm", 460.0, None),
             (as_saved, "mm", 460.0, None),
-            (changed, "mm", 540.0, Some("the sizes it had (2 mm, 4 mm) are dropped")),
+            (changed.clone(), "mm", 540.0, Some("the sizes it had (2 mm, 4 mm) are dropped")),
             (inches.clone(), "in", 483.5, None),
             (inches, "mm", 440.0, Some("saved with `in` as the design's units")),
         ] {
@@ -11008,6 +11027,16 @@ mod tests {
             assert!(dropped.map_or(said.is_empty(), |why| said.contains(why) && said.contains("are dropped")), "{reply}");
             assert_eq!(in_file(&t).get("face_distances").is_none(), dropped.is_some());
         }
+        // the name of a distance that is dropped is no reason to refuse the step where the design
+        // has it already
+        let mut t = Session::default();
+        l(&mut t);
+        let taken = changed["param_names"][2].clone();
+        run(&mut t, "parameters.add", json!({"name": taken, "expression": "1"}));
+        changed["param_names"][0] = json!("");
+        changed["param_names"][1] = json!("");
+        let reply = run(&mut t, "timeline.add", json!({ "feature": changed }));
+        assert!(reply["error"].is_null() && reply["warning"].as_str().is_some_and(|said| said.contains("are dropped")), "{reply}");
     }
 
     /// An edit's picks are matched to the saved ones through the placement it picks on (#34044).

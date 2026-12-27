@@ -8,7 +8,7 @@
 //! into a face across an edge, an edge's tangent at its ends.
 
 use solidcraft_geom::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::opposite_rounds;
 use solidcore_ops::attempts;
@@ -3432,31 +3432,53 @@ pub(crate) fn smooth_joins(body: &Body, edges: &[usize]) -> Result<Vec<bool>> {
 /// taken as smooth, so the blend is tried rather than refused. A cancel or a spent budget
 /// stops the work.
 pub(crate) fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<bool>>> {
+    edges_within_each(body, &edges.iter().map(|&e| (e, angle)).collect::<Vec<_>>())
+}
+
+/// [`edges_within`] with an angle for each edge, all decided on one copy of the body.
+pub(crate) fn edges_within_each(body: &Body, edges: &[(usize, f64)]) -> Result<Vec<Option<bool>>> {
     if edges.is_empty() {
         return Ok(Vec::new());
     }
     // A body another kernel holds: its kernel's exact answer, when it gives one, so no record of
     // it is made.
-    if let Some(given) = body.held_edges_within(edges, angle) {
+    if let Some(given) = held_edges_within_each(body, edges) {
         return Ok(given);
     }
     let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
     let (ops, order) = &*form;
     let failed = |e| crate::body::ops_failure("deciding which edges are smooth", e);
-    match solidcore_ops::tangent::edges_smooth_ordered(ops, order, edges, angle) {
+    match solidcore_ops::tangent::edges_smooth_ordered_each(ops, order, edges) {
         Ok(all) => Ok(all),
         Err(e) if stops(&e) => Err(failed(e)),
         Err(_) if edges.len() == 1 => Ok(vec![None]),
         // One edge the kernel will not decide: ask edge by edge, so the others keep theirs.
         Err(_) => edges
             .iter()
-            .map(|&e| match solidcore_ops::tangent::edges_smooth_ordered(ops, order, &[e], angle) {
+            .map(|&e| match solidcore_ops::tangent::edges_smooth_ordered_each(ops, order, &[e]) {
                 Ok(one) => Ok(one.first().copied().flatten()),
                 Err(e) if stops(&e) => Err(failed(e)),
                 Err(_) => Ok(None),
             })
             .collect(),
     }
+}
+
+/// [`Body::held_edges_within`] with an angle for each edge: that kernel is asked once for each angle.
+/// `None` where it leaves any of them to the record.
+fn held_edges_within_each(body: &Body, edges: &[(usize, f64)]) -> Option<Vec<Option<bool>>> {
+    let mut by_angle: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (at, (_, angle)) in edges.iter().enumerate() {
+        by_angle.entry(angle.to_bits()).or_default().push(at);
+    }
+    let mut within = vec![None; edges.len()];
+    for (angle, places) in by_angle {
+        let of: Vec<usize> = places.iter().filter_map(|at| edges.get(*at)).map(|(edge, _)| *edge).collect();
+        for (at, answer) in places.into_iter().zip(body.held_edges_within(&of, f64::from_bits(angle))?) {
+            *within.get_mut(at)? = answer;
+        }
+    }
+    Some(within)
 }
 
 /// Whether solidcore's failure stops the work (a cancel, a spent budget, a bad argument), rather
