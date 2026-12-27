@@ -1,0 +1,1 @@
+offset: a surface extension up to a body refuses running past a slit fin or through a face met first whose extended surface cuts the sheet (#41766)
