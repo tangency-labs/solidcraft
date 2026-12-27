@@ -1348,6 +1348,17 @@ its `FitKind` (a radius, a setback or a setback scale; `blend::fillet_executive`
 
 Each cause is decided from its own geometry, before the construction that it would make fail
 (#2401):
+- **A recess's rim beside a narrow strip.** No corner is built between a round that rolls past the
+  flat face beside its edge and the next round. On the rim of a convex recess with flat walls
+  square to that face, none is needed: the material round the recess is the union of what lies
+  behind each wall's plane, and a ball in it touches one wall at most, so the rounded part is the
+  union of the sides, each with its own edge rounded. The kernel plans it
+  (`solidcore-blend/src/blend/recess_rim.rs`): a ring round the rim and a block along each edge.
+  Ops rounds each edge alone in its block, and takes from the part what the ring has and no block
+  keeps (`solidcore-ops/src/blend/recess_rim.rs`). It is tried where the rounds of one radius
+  together are refused for want of room or a corner. The refusal stands where the recess has a
+  curved or leaning wall or an inward corner, where something stands in it, or where a round
+  alone is refused or ends inside its block (#42295).
 - **A polygon face taken whole.** A plane face bounded by straight edges, every one blended, is taken
   whole once the balls reach its deepest point (`NoteFitOfPolygonsTakenWhole`'s bound). This is
   judged before the corners and the trace, whose rails would have no length. The refusal names

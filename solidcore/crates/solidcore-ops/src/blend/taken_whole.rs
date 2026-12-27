@@ -309,7 +309,7 @@ fn takes_more_than_each(whole: f64, made: f64, alone: &[f64]) -> bool {
 }
 
 /// Marks the faces of `body` a blend `made` (by index in its face list), for [`finished`].
-fn mark_made(body: &Body, made: &[usize]) -> Result<()> {
+pub(super) fn mark_made(body: &Body, made: &[usize]) -> Result<()> {
     with_body("taken_whole_at_limit", body, |_, b| {
         let faces = b.face_list().to_vec();
         for f in made.iter().filter_map(|&m| faces.get(m)) {
@@ -331,7 +331,11 @@ fn intersected(a: Body, b: Body) -> Result<Option<Body>> {
 
 /// `body` finished as a blend's result, `expect` of it: the faces marked by [`mark_made`], by index in
 /// its face list, their marks taken off; `None` where it has none.
-fn finished(body: &Body, expect: Expect, contract: Contract) -> Result<Option<Vec<usize>>> {
+pub(super) fn finished(
+    body: &Body,
+    expect: Expect,
+    contract: Contract,
+) -> Result<Option<Vec<usize>>> {
     with_body("taken_whole_at_limit", body, |k, b| {
         let finished = crate::attempts::run("ops.blend.taken_whole_done", || {
             done(k, b, expect, contract)
