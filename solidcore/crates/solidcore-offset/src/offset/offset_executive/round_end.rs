@@ -13,11 +13,12 @@
 //! **How it is decided.** A point of S at depth `h` under E, with outward normal `n`, moves to the
 //! depth `h + d n·e` (`e` the outward normal of E, `d` the wall), and lies beyond E' where
 //! `h < d (1 - n·e)`. That inequality is the wall only where S runs down from E: a piece that runs
-//! out from E has `h < 0`, which satisfies it without the wall holding the piece. The two corners
-//! of S away from E tell which it is. Its points between them do not: the ball's touch circle
-//! leans, so with a corner of the radius close to E the middle of the circle reaches a little past
-//! E while its ends, on the two walls, lie under it, and E' passes such a piece all the same. For a
-//! radius that runs straight between its corners, S is rolled out by balls
+//! out from E has `h < 0`, which satisfies it without the wall holding the piece. The two edges of
+//! S along the round tell which it is, all their length: a round of half a turn about a point of E
+//! bulges out of it with all its corners on E. The points of S between those edges do not tell: the
+//! ball's touch circle leans, so with a corner of the radius close to E the middle of the circle
+//! reaches a little past E while its ends, on the two walls, lie under it, and E' passes such a
+//! piece all the same. For a radius that runs straight between its corners, S is rolled out by balls
 //! whose contacts keep one angle to the round's direction: `n·e` is one number all over S and `h`
 //! is greatest on its edge with the zone or with R. On the zone, a ball of centre depth `c` and
 //! radius `r`, `h = c - r n·e`, and the rule reads `c < d + (r - d) n·e`, which is linear in `n·e`
@@ -255,14 +256,6 @@ fn last_piece(
 /// the module's documentation). `false` where a point cannot be read.
 fn passed(k: &Kernel, b: &mut Brep, last: &LastPiece, end: Plane, wall: f64) -> Result<bool> {
     let margin = CLEAR * b.tolerance();
-    // The wall holds the piece only where the piece runs down from E. One that runs out from E, as
-    // where E is the side of a box joined over the round, has negative depths, and the offset rule
-    // below then holds for every wall, so the piece would be left out and its offset refused.
-    for (_, near, _) in last.along {
-        if (end.origin - b.vertex(near)?.point).dot(end.normal) < -margin {
-            return Ok(false);
-        }
-    }
     for f in [Some(last.piece), last.zone].into_iter().flatten() {
         let Some(outside) = face::outer_faceuse(b, f)? else {
             return Ok(false);
@@ -285,6 +278,13 @@ fn passed(k: &Kernel, b: &mut Brep, last: &LastPiece, end: Plane, wall: f64) -> 
                     return Ok(false);
                 }
                 let depth = (end.origin - at.point).dot(end.normal);
+                // The wall holds the piece only where the piece runs down from E, so where its
+                // edges along the round do. One that runs out from E, as where E is the side of a
+                // box joined over the round, has negative depths, and the offset rule below then
+                // holds for every wall, so the piece would be left out and its offset refused.
+                if depth < -margin && last.along.iter().any(|&(along, _, _)| along == e) {
+                    return Ok(false);
+                }
                 if depth + wall * n.dot(end.normal) > wall - margin {
                     return Ok(false);
                 }
