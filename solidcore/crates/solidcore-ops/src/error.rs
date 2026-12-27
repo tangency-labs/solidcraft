@@ -1102,6 +1102,9 @@ impl Error {
             | Error::ChamferUnderBoss { .. }
             | Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
+            | Error::FaceClosesToPoint {
+                can_run_out: true, ..
+            }
             | Error::DraftCutsThrough { .. }
             | Error::DraftCornerRefused {
                 why: crate::sweep::CornerRefusal::WallCloses,
@@ -1187,7 +1190,9 @@ impl Error {
             | Error::NotSolidBecause(..)
             | Error::NoRoom
             | Error::BlendNotCertified { .. }
-            | Error::FaceClosesToPoint { .. }
+            | Error::FaceClosesToPoint {
+                can_run_out: false, ..
+            }
             | Error::Dome(..)
             | Error::TurnRefused { room: true, .. }
             | Error::FacesCloseAtBothEnds
@@ -4010,7 +4015,7 @@ mod remedy_tests {
                     walls_gap: None,
                     can_run_out: true,
                 },
-                None,
+                SOME_SIZE,
             ),
             (
                 Error::FaceClosesToPoint {

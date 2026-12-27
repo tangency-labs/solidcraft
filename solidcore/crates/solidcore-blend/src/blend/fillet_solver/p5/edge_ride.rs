@@ -102,7 +102,8 @@ pub(in crate::blend::fillet_solver) fn ride_beyond(
     // (#42055) where the face narrows to a point between the two, the round runs out there and
     // rolls onto nothing beyond
     if let Some(at) = to {
-        return Ok(narrows_to_a_point(solver, k, target, [own, side], at)?.then_some(beyond));
+        let tangency = solver.solver().tangency_tolerance;
+        return Ok(narrows_to_a_point(tangency, k, target, [own, side], at)?.then_some(beyond));
     }
     Ok(ContinuedWall::of(k, target, beyond)?
         .is_none()
@@ -110,13 +111,13 @@ pub(in crate::blend::fillet_solver) fn ride_beyond(
 }
 
 /// Not upstream (#42055): whether edges `own` and `side` leave the vertex `at` along one tangent, to
-/// `solver`'s tangency tolerance, so the face between them narrows to a point there. Not where
+/// the angle `tangency`, so the face between them narrows to a point there. Not where
 /// one of them does not end at `at`.
 ///
 /// # Errors
 /// Those of the edges' vertices, curves and evaluations.
 pub(super) fn narrows_to_a_point(
-    solver: &dyn FilletSolverOps,
+    tangency: f64,
     k: &Kernel,
     target: &Brep,
     [own, side]: [EdgeId; 2],
@@ -134,15 +135,16 @@ pub(super) fn narrows_to_a_point(
             if vertex != Some(at) {
                 continue;
             }
-            // from inside the edge: its curve may turn at a knot at the end
-            let values = curve.evaluate(k, t, 1, sense < 0.0, false)?;
+            // on the edge's own side of its end: its curve may run on and turn at a knot there
+            // (`true` is the piece starting at the knot). Where it has no speed, the direction
+            // it leaves in
+            let values = curve.evaluate(k, t, 1, sense > 0.0, true)?;
             if let Some(&along) = values.get(1).filter(|v| v.length() > EFF_ZERO) {
                 out.push(along * sense);
             }
         }
         Ok(out)
     };
-    let tangency = solver.solver().tangency_tolerance;
     let beside = leaving(side)?;
     for along in leaving(own)? {
         for other in &beside {
@@ -189,4 +191,124 @@ pub(in crate::blend::fillet_solver) fn edge_ride(
         FanReach::PastNormals,
     )?;
     Ok(support.map(|support| EdgeRide { support, beyond }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::curve::curve::Curve;
+    use crate::geom::extent1d::Extent1d;
+    use crate::math::Point3;
+    use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use crate::topology::{Edgeuse, Vertexuse};
+
+    /// The cubic B-spline curve of `points`, a Bezier piece on each unit from 0.
+    fn cubics(points: &[Point3]) -> Curve {
+        let pieces = (points.len() - 1) / 3;
+        let knots: Vec<f64> = (0..=u32::try_from(pieces).unwrap())
+            .map(f64::from)
+            .collect();
+        let mut knot_multiplicities = vec![3; pieces + 1];
+        knot_multiplicities[0] = 4;
+        knot_multiplicities[pieces] = 4;
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 3,
+            control_points: points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &knot_multiplicities,
+            knots: &knots,
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap()
+        .into()
+    }
+
+    /// Adds the edge from `at` to `far` on `curve` over `[from, from + 1]`, or from `far` to `at`
+    /// with `back`, with a use each way: its ends are read there.
+    fn edge_at(b: &mut Brep, at: VertexId, curve: Curve, from: f64, back: bool) -> EdgeId {
+        let far = b.add_vertex(Vec3::new(2.0, 1.0, 0.0)).unwrap();
+        let ends = if back { [far, at] } else { [at, far] };
+        let e = b.add_edge(ends[0], ends[1]).unwrap();
+        let uses = [(ends[0], OrientType::Same), (ends[1], OrientType::Opposite)].map(
+            |(vertex, orientation)| {
+                let start = b
+                    .add_vertexuse_record(Vertexuse {
+                        vertex: Some(vertex),
+                        ..Vertexuse::default()
+                    })
+                    .unwrap();
+                b.add_edgeuse_record(Edgeuse {
+                    edge: Some(e),
+                    vertexuse: Some(start),
+                    orientation,
+                    ..Edgeuse::default()
+                })
+                .unwrap()
+            },
+        );
+        let edge = b.edge_mut(e).unwrap();
+        edge.edgeuses.extend(uses);
+        edge.curve = Some(curve);
+        edge.interval = Extent1d::from_min_max(from, from + 1.0);
+        e
+    }
+
+    /// Whether the face between a straight edge along X from the origin and one on the piece
+    /// `side` from there narrows to a point there. Asked with each edge starting at the origin
+    /// and ending there, and with `beyond`, the control points past the origin on the side's
+    /// curve: every way gives one answer.
+    fn narrows(side: [Vec3; 3], beyond: Option<[Vec3; 3]>) -> bool {
+        let k = Kernel::default();
+        let o = Point3::ZERO;
+        let straight = [o, Vec3::X, Vec3::X * 2.0, Vec3::X * 3.0];
+        let mut curve: Vec<Point3> = beyond
+            .iter()
+            .flat_map(|b| b.iter().rev().copied())
+            .collect();
+        curve.push(o);
+        curve.extend(side);
+        let start = if beyond.is_some() { 1.0 } else { 0.0 };
+        let mut answers = Vec::new();
+        for (own_back, side_back) in [(false, false), (false, true), (true, false), (true, true)] {
+            let turned = |points: &[Point3], back: bool| {
+                let mut points = points.to_vec();
+                if back {
+                    points.reverse();
+                }
+                cubics(&points)
+            };
+            let mut b = Brep::new();
+            let at = b.add_vertex(o).unwrap();
+            let own = edge_at(&mut b, at, turned(&straight, own_back), 0.0, own_back);
+            // turned round, the side's piece comes first on its curve
+            let from = if side_back { 0.0 } else { start };
+            let side = edge_at(&mut b, at, turned(&curve, side_back), from, side_back);
+            answers.push(narrows_to_a_point(0.017, &k, &b, [own, side], at).unwrap());
+        }
+        assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+        answers[0]
+    }
+
+    /// A Bezier curve whose first two control points are one has no speed there: it leaves
+    /// towards the third (its second derivative is six times the way there).
+    #[test]
+    fn a_face_narrows_to_a_point_beside_an_edge_that_starts_without_speed() {
+        let onto = |third: Vec3| [Vec3::ZERO, third, Vec3::new(2.0, 1.0, 0.0)];
+        assert!(narrows(onto(Vec3::X), None));
+        assert!(!narrows(onto(Vec3::Y), None));
+    }
+
+    /// The side's curve runs on past the point and turns a corner there: only the edge's own
+    /// piece says which way the edge leaves.
+    #[test]
+    fn a_face_narrows_to_a_point_by_the_edge_s_own_piece_of_a_curve_with_a_corner() {
+        let along = |d: Vec3| [d, d * 2.0, Vec3::new(2.0, 1.0, 0.0)];
+        assert!(narrows(along(Vec3::X), Some(along(Vec3::Y))));
+        assert!(!narrows(along(Vec3::Y), Some(along(Vec3::X))));
+    }
 }
