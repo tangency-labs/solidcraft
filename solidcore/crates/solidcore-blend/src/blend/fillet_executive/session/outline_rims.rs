@@ -118,6 +118,10 @@ impl FilletSession<'_> {
                 old.surface.base_id,
                 old.surface.surface.allow_extension(),
             );
+            let original = old.clone();
+            if let Some(orig_slot) = solver.outline_original_surfaces.get_mut(rail) {
+                *orig_slot = Some(original);
+            }
             let key = solver
                 .surfaces
                 .iter()
