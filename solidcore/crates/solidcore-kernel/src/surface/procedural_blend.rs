@@ -689,14 +689,20 @@ pub(crate) fn count_evaluation(k: &Kernel) {
     let mut c = k.blend_counts.get();
     c.evaluations = c.evaluations.wrapping_add(1);
     k.blend_counts.set(c);
+    if let Some(token) = &k.cancel {
+        token.evaluated(crate::kernel::CancelToken::DEFINITION_EVALUATION);
+    }
     crate::profile::profile_count!(k, Evaluations, 1);
 }
 
 /// One evaluation the net answered (#2510).
-fn count_net_evaluation(k: &Kernel) {
+pub(crate) fn count_net_evaluation(k: &Kernel) {
     let mut c = k.blend_counts.get();
     c.net_evaluations = c.net_evaluations.wrapping_add(1);
     k.blend_counts.set(c);
+    if let Some(token) = &k.cancel {
+        token.evaluated(1);
+    }
     crate::profile::profile_count!(k, NetEvaluations, 1);
 }
 

@@ -12321,6 +12321,9 @@ fn ms_since(start: web_time::Instant) -> f64 {
 ///   certified run built one, and where its words differed it had spent its time proving a
 ///   round only to refuse it for want of work (a report's inner rim: 959 s of the 967 s), so
 ///   the fast run's cause, the corner, is the more useful refusal;
+/// - a round of a boss's foot stopped at the limit on the work of joining its sides
+///   ([`kernel::failure::stopped_at_its_limit`]): a certified run counts the same work and is
+///   stopped at the same place, ten seconds later (#42380);
 /// - an external geometry import ([`FeatureKind::Import`]) that failed STEP/record decoding or
 ///   coordinate-ceiling input checks (`DocError::Invalid` or `KernelError::Invalid` /
 ///   `CoordinateCeiling`): retrying under [`kernel::rigor::Rigor::Certified`] repeats the same
@@ -14317,7 +14320,8 @@ impl Model {
                                                 stopped = matches!(e, crate::DocError::Kernel(kernel::KernelError::Stopped(_)));
                                                 kernel_error_code = feature_failure_code(&e);
                                                 settled = proofs_cannot_change(&f.kind, &e)
-                                                    || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed);
+                                                    || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed)
+                                                    || kernel_error_code.as_ref().is_some_and(kernel::failure::stopped_at_its_limit);
                                                 if let crate::DocError::LostProjections { links, .. } = &e {
                                                     lost_projections = Some(Arc::new(links.clone()));
                                                 }
@@ -21238,6 +21242,16 @@ fn off_the_ends(mb: &ModelBody, edge: usize, p: Vec3) -> Vec3 {
 /// The edges a tapered fillet tapered (a point on each, with its taper).
 type Tapered = Vec<(Vec3, kernel::Taper)>;
 
+/// `e` with `words` said after its own. A blend stopped at a limit keeps its code, by which it is
+/// not run again with the proofs ([`kernel::failure::stopped_at_its_limit`], #42380).
+fn failed_with(e: kernel::KernelError, words: &str) -> kernel::KernelError {
+    if kernel::failure::code_for(&e).is_some_and(|code| kernel::failure::stopped_at_its_limit(&code)) {
+        kernel::failure::and_said(e, words)
+    } else {
+        e.failed_and(words)
+    }
+}
+
 /// A blend's refusal when the feature blended the picked edges' tangent chains too (tangent
 /// propagation, the default), saying so and how to blend the picked edges alone.
 fn with_propagation_hint(e: DocError) -> DocError {
@@ -21245,7 +21259,7 @@ fn with_propagation_hint(e: DocError) -> DocError {
     match e {
         DocError::Kernel(kernel::KernelError::TooLarge(m)) => DocError::Kernel(kernel::KernelError::TooLarge(m + HINT)),
         DocError::Kernel(kernel::KernelError::Invalid(m)) => DocError::Kernel(kernel::KernelError::Invalid(m + HINT)),
-        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(e.failed_and(HINT)),
+        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(failed_with(e, HINT)),
         DocError::Invalid(m) => DocError::Invalid(m + HINT),
         e => e,
     }
@@ -21273,7 +21287,7 @@ fn with_moved_picks_hint(e: DocError, moved: &[(Vec3, Vec3)]) -> DocError {
     match e {
         DocError::Kernel(kernel::KernelError::TooLarge(m)) => DocError::Kernel(kernel::KernelError::TooLarge(m + &hint)),
         DocError::Kernel(kernel::KernelError::Invalid(m)) => DocError::Kernel(kernel::KernelError::Invalid(m + &hint)),
-        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(e.failed_and(&hint)),
+        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(failed_with(e, &hint)),
         DocError::Invalid(m) => DocError::Invalid(m + &hint),
         e => e,
     }

@@ -95,6 +95,13 @@ pub trait CarryOnOps {
         lids: &[Lids],
         close: impl FnOnce() -> Result<Option<Self::Body>, Self::Error>,
     ) -> Result<Option<Self::Body>, Self::Error>;
+    /// `join`, which joins parts of the asked body, stopped once it has made `most` evaluations of
+    /// blend faces ([`solidcore::kernel::CancelToken::after_evaluations`]). `None`: it was.
+    fn within_evaluations(
+        &self,
+        most: u64,
+        join: impl FnOnce() -> Result<Option<Self::Body>, Self::Error>,
+    ) -> Option<Result<Option<Self::Body>, Self::Error>>;
     /// What stands on the asked body's face `c`, and its holes ([`super::raised_ordered`]).
     ///
     /// # Errors
@@ -956,6 +963,71 @@ pub fn carry_on_loop<O: CarryOnOps>(
     }
 }
 
+/// The evaluations of blend faces the joins of [`blend_by_part`] may take
+/// ([`solidcore::kernel::CancelToken::after_evaluations`]), about ten seconds of them. Of 108 drawn
+/// feet that join (40 plates at a tenth, one and ten times their size), 97 stay below it and the
+/// others took 12 to 220 seconds.
+pub const FOOT_JOIN_EVALUATIONS: u64 = 14_000_000;
+
+/// A round of a closed loop of concave edges round a boss's foot, where the boss is as wide as the
+/// flat face it stands on and parts it into pieces that meet only at the points it touches
+/// (`groups`: the loop's edges by piece, as [`crate::record_check::edges_by_touching_part`] gives
+/// them): `blend` of each group on `body`, each on its own, and the results joined. A round of the
+/// whole loop has no face to roll on where the pieces meet; one group's round ends there square to
+/// its edge, and so does the next one's on the other side, in the same section
+/// (tangency-labs/solidcraft#42380).
+///
+/// The groups' rounds meet end to end, where they touch along whole curves, and intersecting such a
+/// pair takes minutes on some parts. All the joins together have [`FOOT_JOIN_EVALUATIONS`] to spend
+/// ([`CarryOnOps::within_evaluations`]): a count of work, so every machine builds the same parts.
+///
+/// `Ok(None)` where a group's round fails or the joins are stopped at that limit, and where the
+/// joined body is not one piece with just what the groups' rounds add. The volumes tell a round that takes material away too: another part's
+/// round has what it took, so the joined body has more than the sum.
+///
+/// # Errors
+/// The step that failed after the rounds built.
+pub fn blend_by_part<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    groups: &[Vec<usize>],
+    blend: impl Fn(&[usize]) -> Result<O::Body, O::Error>,
+) -> Result<Option<O::Body>, StepFailure<O::Error>> {
+    let what = "measuring the rounds of the foot's parts";
+    let volume = |b: &O::Body| ops.volume(b).map_err(failed(what));
+    let before = volume(body)?;
+    let (mut parts, mut added) = (Vec::with_capacity(groups.len()), 0.0);
+    for group in groups {
+        let Ok(part) = blend(group) else {
+            return Ok(None);
+        };
+        added += volume(&part)? - before;
+        parts.push(part);
+    }
+    let what = "joining the rounds of the foot's parts";
+    let join = || {
+        let mut parts = parts.into_iter();
+        let mut joined = parts.next();
+        for part in parts {
+            let Some(b) = joined else { return Ok(None) };
+            joined = ops.boolean(&b, &part, CarryOnBool::Union)?;
+        }
+        Ok(joined)
+    };
+    let Some(made) = ops.within_evaluations(FOOT_JOIN_EVALUATIONS, join) else {
+        return Ok(None);
+    };
+    let joined = made.map_err(failed(what))?.ok_or_else(nothing(what))?;
+    let joined = ops
+        .closed(joined)
+        .map_err(failed("checking that the result is closed"))?;
+    let one = ops.pieces(&joined).map_err(failed(what))?.len() == 1;
+    // (the volumes are measured to about 1e-9 of the body's)
+    let off = (volume(&joined)? - before - added).abs();
+    let near = off <= 1e-5 * added + 1e-8 * before;
+    Ok((one && added > 0.0 && near).then_some(joined))
+}
+
 /// A concave chamfer whose leg along the walls would stand proud of the outside surface past
 /// the walls' rims, built with the walls carried on (`plan`, as
 /// [`super::fill_past_rim_ordered`] measures it): the groove filled, the box past the outside
@@ -1121,5 +1193,123 @@ pub fn fill_past_rim<O: CarryOnOps>(
             what: "checking that the result adds material",
             cause: StepCause::AddsNone,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Bodies along a line, a cell of volume 1 at each whole number.
+    #[derive(Default)]
+    struct Cells {
+        /// Joins are stopped at their limit.
+        stops: bool,
+    }
+    type Cell = BTreeSet<i32>;
+    type Answer<T> = Result<T, &'static str>;
+
+    fn cells(from: i32, to: i32) -> Cell {
+        (from..to).collect()
+    }
+
+    impl CarryOnOps for Cells {
+        type Body = Cell;
+        type Error = &'static str;
+        fn boolean(&self, a: &Cell, b: &Cell, op: CarryOnBool) -> Answer<Option<Cell>> {
+            let made: Cell = match op {
+                CarryOnBool::Union => a | b,
+                CarryOnBool::Cut => a - b,
+                CarryOnBool::Intersect => a & b,
+            };
+            Ok((!made.is_empty()).then_some(made))
+        }
+        fn pieces(&self, b: &Cell) -> Answer<Vec<Cell>> {
+            let starts = b.iter().filter(|&&c| !b.contains(&(c - 1)));
+            Ok(starts.map(|&c| Cell::from([c])).collect())
+        }
+        fn volume(&self, b: &Cell) -> Answer<f64> {
+            Ok(b.len() as f64)
+        }
+        fn closed(&self, b: Cell) -> Answer<Cell> {
+            Ok(b)
+        }
+        fn extrude(&self, _: &Plane, _: &[Region2], _: f64, _: f64) -> Answer<Vec<Cell>> {
+            Err("not a step of this recipe")
+        }
+        fn cylinder(&self, _: Vec3, _: Vec3, _: f64, _: f64) -> Answer<Cell> {
+            Err("not a step of this recipe")
+        }
+        fn box_solid(&self, _: Vec3, _: Vec3) -> Answer<Cell> {
+            Err("not a step of this recipe")
+        }
+        fn closing(
+            &self,
+            _: &[Lids],
+            _: impl FnOnce() -> Answer<Option<Cell>>,
+        ) -> Answer<Option<Cell>> {
+            Err("not a step of this recipe")
+        }
+        fn within_evaluations(
+            &self,
+            most: u64,
+            join: impl FnOnce() -> Answer<Option<Cell>>,
+        ) -> Option<Answer<Option<Cell>>> {
+            assert_eq!(most, FOOT_JOIN_EVALUATIONS);
+            (!self.stops).then(join)
+        }
+        fn raised(&self, _: &CarriedFace) -> Answer<Raised> {
+            Err("not a step of this recipe")
+        }
+        fn face_sheet(&self, _: &CarriedFace) -> Answer<(Cell, Raised)> {
+            Err("not a step of this recipe")
+        }
+        fn faces_sheet(&self, _: &[usize]) -> Answer<Cell> {
+            Err("not a step of this recipe")
+        }
+        fn thicken_both_sides(&self, _: &Cell, _: f64) -> Answer<Cell> {
+            Err("not a step of this recipe")
+        }
+        fn exact_bounds(&self, _: &Cell) -> Answer<Aabb3> {
+            Err("not a step of this recipe")
+        }
+        fn keeps_features(&self, _: &Cell) -> Answer<bool> {
+            Err("not a step of this recipe")
+        }
+        fn rolled_off_other_face(&self, _: &CarriedFace, _: &Cell, _: &Cell) -> Answer<bool> {
+            Err("not a step of this recipe")
+        }
+        fn carried_face_survives(&self, _: &CarriedFace, _: &Cell, _: bool) -> Answer<bool> {
+            Err("not a step of this recipe")
+        }
+    }
+
+    /// The rounds of the parts of a foot are joined where each only adds material and the sum is
+    /// one piece with all of it (#42380): not where one takes some away, fails, adds none beside
+    /// another that adds none, shares some with another, leaves a piece apart or takes too long to
+    /// join.
+    #[test]
+    fn rounds_of_a_foots_parts_are_joined_only_where_they_add_up() {
+        let body = cells(0, 10);
+        let made = |parts: [Option<Cell>; 2]| {
+            let round = |group: &[usize]| parts[group[0]].clone().ok_or("the round failed");
+            blend_by_part(&Cells::default(), &body, &[vec![0], vec![1]], round).unwrap()
+        };
+        let low = Some(cells(-2, 10));
+        assert_eq!(made([low.clone(), Some(cells(0, 13))]), Some(cells(-2, 13)));
+        assert_eq!(made([low.clone(), Some(cells(1, 13))]), None, "cuts");
+        assert_eq!(made([low.clone(), None]), None, "fails");
+        assert_eq!(made([Some(body.clone()), Some(body.clone())]), None, "none");
+        assert_eq!(made([low.clone(), Some(cells(-1, 13))]), None, "shared");
+        let apart = &body | &cells(12, 13);
+        assert_eq!(made([low.clone(), Some(apart)]), None, "a piece apart");
+        let stopped = blend_by_part(
+            &Cells { stops: true },
+            &body,
+            &[vec![0], vec![1]],
+            |group| Ok([cells(-2, 10), cells(0, 13)][group[0]].clone()),
+        );
+        assert_eq!(stopped.unwrap(), None, "stopped at the limit");
     }
 }
