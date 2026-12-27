@@ -3319,6 +3319,49 @@ pub fn locate_face_on_body(st: &ModelState, body: Option<&str>, name: &str, p: V
     locate_face_on_body_with(st, body, name, p, false)
 }
 
+/// [`locate_face_on_body`] for an Offset Face, which moves the one face it finds. A flange taller
+/// than its neighbour steps out past it (#19758), so its end, saved as one face, is two: the lower
+/// one beside the neighbour keeps the end's name, and the one above it is that name's piece, moved
+/// out. Where the saved point is no longer beside the face with the name, and is beside a stepped
+/// out piece of that end, the pick was there, so that piece is the face.
+pub(crate) fn locate_moved_face_on_body(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
+    let hit = locate_face_on_body(st, body, name, p)?;
+    let end = name.split(':').nth(1).is_some_and(|role| matches!(role, "end0" | "end1"));
+    if hit.on_point || !end || naming::strip_piece(name) != name {
+        return Some(hit);
+    }
+    Some(stepped_end_piece(st, &hit, name, p).unwrap_or(hit))
+}
+
+/// The one flat piece of the flange end `name`, parallel to the face `hit` found by that name and
+/// off its plane, that `p` lies straight in front of or behind, where it does not so lie at `hit`'s
+/// face (see [`locate_moved_face_on_body`]).
+fn stepped_end_piece(st: &ModelState, hit: &FaceHit, name: &str, p: Vec3) -> Option<FaceHit> {
+    let b = st.bodies.get(hit.body)?;
+    let named = b.body.planar_face(hit.face)?;
+    let normal = named.normal();
+    let beside = |face: usize| {
+        let plane = b.body.planar_face(face)?;
+        let (_, foot, _) = cad_geom::plane_geom::gap_to_plane(plane.origin, normal, [[p; 3]])?;
+        on_face(b, face, foot)
+    };
+    if beside(hit.face).is_some() {
+        return None;
+    }
+    let names = naming::names(b);
+    let mut found = names.faces.iter().enumerate().filter_map(|(face, own)| {
+        if face == hit.face || naming::strip_piece(own) != name {
+            return None;
+        }
+        match cad_geom::plane_geom::face_onto_plane(named.origin, normal, &b.body.planar_face(face)?)? {
+            cad_geom::plane_geom::FaceOntoPlane::Offset(out) if out.abs() > saved_point_tolerance(b) => beside(face),
+            _ => None,
+        }
+    });
+    let (face, point) = found.next().filter(|_| found.next().is_none())?;
+    Some(FaceHit { body: hit.body, face, point, verified: names.verified(face), on_point: true })
+}
+
 /// Offset may recover the whole wall of an unchanged standalone cylinder.
 /// The boolean records whether a numbered piece was recovered as the whole wall. Keep this
 /// separate from general face lookup: removing that wall in a shell would remove
@@ -3859,9 +3902,17 @@ fn split_face_pieces(st: &ModelState, name: &str) -> Option<(usize, Vec<usize>)>
 /// then follows the face to whatever pieces an edit leaves (`whole_split_face_points`), where a
 /// pattern whose count changes leaves some pieces gone and renames others (#29170). A face whose
 /// pieces lie on several bodies, or that the list picks only some pieces of, keeps its piece names.
-/// So does every face of a list that [`names_one_piece`].
+/// So does every face of a list that [`names_one_piece`]. There the piece that goes by the face's
+/// own name (the part of a flange's end beside a shorter neighbour, #19758) is named as that piece
+/// ([`crate::piece_names::own_name_piece`]): its saved point can come to lie on another piece.
 pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
     if names_one_piece(st, names) {
+        for name in names.iter_mut() {
+            if own_name_of_a_piece(st, name) {
+                let (core, instances) = crate::history_names::instance_suffix(name);
+                *name = format!("{}{instances}", crate::piece_names::own_name_piece(core));
+            }
+        }
         return;
     }
     let picked: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
@@ -3884,11 +3935,23 @@ pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
     }
 }
 
+/// Whether `name` is the own name of a face split into pieces, one of which goes by it.
+fn own_name_of_a_piece(st: &ModelState, name: &str) -> bool {
+    let Some((bi, pieces)) = split_face_pieces(st, name) else { return false };
+    let Some(b) = st.bodies.get(bi) else { return false };
+    let own = naming::face_names(b);
+    pieces.iter().any(|&f| own.get(f).is_some_and(|piece| piece == name))
+}
+
 /// Whether `names`, the names of a face list, hold a split face's own name for one of its pieces
 /// and leave another piece out. A piece keeps that name when nothing round it tells it apart (the
 /// face inside a ring groove of one round surface), and it then must not stand for every piece.
+/// So it is with a list that names such a piece as [`name_whole_split_faces`] leaves it.
 pub(crate) fn names_one_piece(st: &ModelState, names: &[String]) -> bool {
     names.iter().any(|name| {
+        if crate::piece_names::own_name_piece_of(crate::history_names::instance_suffix(name).0).is_some() {
+            return true;
+        }
         let Some((bi, pieces)) = split_face_pieces(st, name) else { return false };
         let Some(b) = st.bodies.get(bi) else { return false };
         let own = naming::face_names(b);

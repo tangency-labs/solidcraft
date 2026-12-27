@@ -341,7 +341,24 @@ object `{"point": [x, y, z], "angle": "105 deg", "height": "30 mm"}` whose `angl
 so parameters work, and each is a feature input of its own (`Edge angle`, `Edge height`) after
 `Height` and `Angle`. The corners between such flanges close like those between equal ones:
 the ends run toward each other the rule's gap apart, either side of the plane halfway between
-the two flanges, and a taller flange's end keeps that line up to its own tip. Flanges at
+the two flanges. The mitre runs only as far as both flanges reach: a taller flange's end is cut
+back beside the shorter one and for the gap's clearance past its far edge (gap/√2 at 90°), and
+above that it runs out again to the end it had before the corner was closed, or to the line
+the two flanges meet on where it ended short of that line. That holds where the taller
+flange stands at 90° on a square corner of the part, whatever the shorter one's angle; a
+leaning taller flange, or one at a corner that is not square, keeps its end on the mitre up to
+its tip, and so does one made beside a shorter flange that already has a hem on its top folded
+outwards, or one too little taller than a leaning flange for the cut-back to end below the
+taller one's top. A hem made on the taller flange's top after the shorter flange, folded to
+that flange's side with a leg that comes down past where the taller one runs out again, or past
+the shorter flange's top, ends at the cut-back and not at the corner, so it stays clear of the
+shorter flange; otherwise it runs the whole edge. To have one flange cover the other's end at
+its full height instead, use Corner Join with a full overlap. Corner Join cuts a taller flange
+again for its own kind and gap, on both corners of a
+panel in either order: covering, it is not cut past the shorter flange at all; under the
+shorter flange, where it steps back out as above, it stands the gap off that flange's far edge
+as well as its face, and elsewhere it stays set back to its tip.
+On a panel so short that the cuts at its two corners meet, Corner Join is refused. Flanges at
 different angles made by separate features close their corner the same way. In the Flange
 dialog, picking more than one edge shows a row per edge with an angle and a height box; an
 empty box takes the value above.
@@ -506,7 +523,12 @@ one plane (level returns on a tray's walls, whatever the walls' angle) then meet
 bisector, like the sides of a picture frame. Each panel ends on a slanted line in the flat.
 Each bend stops square where all of it keeps half the gap from that plane, at the latest at
 the end of the flange it stands on, which can leave a short stretch of that flange's edge bare.
-Returns turned opposite ways pass each other. A return that meets no other at a corner ends
+Returns turned opposite ways pass each other. A return beside a panel that runs on past it, as
+on a channel's side wall beside its web, is mitred with that panel in the same way, whatever
+made the panel: the panel is cut back beside the return and for the gap's clearance past the
+return's side, and keeps its edge from there on. On a channel 50 tall in 1 mm sheet with bends
+of radius 1 mm, a gap of 1 mm and returns 10 high, the web's top is at 48.293 for 8.707 mm from
+each of its bends and at 50 between. A return that meets no other at a corner ends
 with the flange it stands on; where the flange beside that one leans in over it, the return is
 cut back until it keeps as clear of that flange as the end of the flange it stands on does.
 Returns that can't be closed stay open with a warning, as on the base.
