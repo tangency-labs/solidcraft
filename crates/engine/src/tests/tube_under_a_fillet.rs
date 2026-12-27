@@ -410,6 +410,187 @@ fn a_leaning_wall_s_round_over_a_bore_saved_by_0_71_0_is_rebuilt_the_same() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// #40039: a low step (30 x 20 x 10 with a step from y = 9.052, z = 10..16.77) with a small hole
+/// in its wall, rounded at the foot first with r = 7.085 > 6.77 and then at the top edge with
+/// r = 5.559. Both the blind hole (r = 0.336) and the through hole (r = 0.175) stay open and match
+/// the rounds-first-then-hole reference (8,462.439 mm³ for the blind hole, 8,464.413 mm³ for the
+/// through hole), instead of falling back to wall extension (+1.420 mm³).
+#[test]
+fn a_low_step_with_a_wall_hole_matches_rounds_first_when_foot_is_rounded_first() {
+    let build_step = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 16.77], [9.052, 16.77], [9.052, 10], [0, 10], [0, 0]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "A", "distance": 30, "operation": "new", "body_name": "P"}));
+    };
+    let foot = json!({"edges": [[3, 9.052, 10]], "radius": 7.085, "body": "P"});
+    let top = json!({"edges": [[3, 9.052, 16.77]], "radius": 5.559, "body": "P"});
+
+    for (name, radius, height, want) in [("blind_0336", 0.336_f64, 36.908_f64, 8_462.438_556_f64), ("through_0175", 0.175, 50.0, 8_464.412_708)] {
+        let hole =
+            json!({"base": [10.159, -20, 13.565], "radius": radius, "height": height, "axis": [0, 1, 0], "operation": "cut", "targets": ["P"]});
+
+        let mut reference = Session::default();
+        build_step(&mut reference);
+        run(&mut reference, "solid.fillet", foot.clone());
+        run(&mut reference, "solid.fillet", top.clone());
+        run(&mut reference, "solid.cylinder", hole.clone());
+        let ref_vol = volume(&mut reference);
+        assert!((ref_vol - want).abs() < 1e-4, "{name} ref: {ref_vol} vs {want}");
+
+        let mut s = Session::default();
+        build_step(&mut s);
+        run(&mut s, "solid.cylinder", hole);
+        run(&mut s, "solid.fillet", foot.clone());
+        run(&mut s, "solid.fillet", top.clone());
+        let got = volume(&mut s);
+        assert!((got - ref_vol).abs() < 1e-4, "{name}: {got} vs {ref_vol}");
+    }
+}
+
+/// An overhanging step (wall leaning 0.7 mm out over the floor, height 4.1) with a through hole
+/// of radius 0.6 in the wall. When the foot round's radius (3.813) is smaller than the step's
+/// height, the unholed part takes the carried-wall round with a narrow bevel up to the top face
+/// (6,140.455 mm³ with rounds first, 6,140.342 mm³ on main with the hole first) rather than the
+/// edge-contact round (6,136.049 mm³): the hole must not switch which round the step gets. When
+/// the foot radius is at least the step height (4.2 >= 4.1), the unholed part gets the
+/// edge-contact round and the holed part keeps the hole open on that same round.
+#[test]
+fn an_overhanging_step_with_a_wall_hole_keeps_the_unholed_foot_round() {
+    let build = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [22.052, 0], [22.052, 14.1], [8.352, 14.1], [9.052, 10], [0, 10], [0, 0]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "A", "distance": 22, "operation": "new", "body_name": "P"}));
+    };
+    let hole = json!({"base": [10.159, -20, 12.1607], "radius": 0.6, "height": 60, "axis": [0, 1, 0], "operation": "cut", "targets": ["P"]});
+    let top = json!({"edges": [[20.3, 8.352, 14.1]], "body": "P", "radius": 0.82});
+
+    // Foot radius 3.813 < step height 4.1: stays on the unholed carried-wall round (~6140.455 mm³),
+    // not the edge-contact round (~6136.049 mm³). The ~0.11 mm³ difference at the hole is older.
+    let foot_small = json!({"edges": [[20.3, 9.052, 10]], "body": "P", "radius": 3.813});
+    let mut reference = Session::default();
+    build(&mut reference);
+    run(&mut reference, "solid.fillet", foot_small.clone());
+    run(&mut reference, "solid.fillet", top.clone());
+    run(&mut reference, "solid.cylinder", hole.clone());
+    let ref_small = volume(&mut reference);
+    assert!((ref_small - 6_140.455).abs() < 1e-2, "ref_small: {ref_small}");
+
+    let mut s = Session::default();
+    build(&mut s);
+    run(&mut s, "solid.cylinder", hole.clone());
+    run(&mut s, "solid.fillet", foot_small);
+    run(&mut s, "solid.fillet", top.clone());
+    let got_small = volume(&mut s);
+    assert!((got_small - ref_small).abs() < 0.15, "got_small: {got_small} vs ref {ref_small}");
+
+    // Foot radius 4.2 >= step height 4.1: unholed part gets the edge-contact round, and a bore
+    // square to the leaning wall matches rounds-first-then-hole tightly.
+    let foot_large = json!({"edges": [[20.3, 9.052, 10]], "body": "P", "radius": 4.2});
+    let norm = cad_geom::det::hypot(4.1, 0.7);
+    let (c, sn) = (4.1 / norm, 0.7 / norm);
+    let normal_hole = json!({
+        "base": [10.159, 8.702 - 20.0 * c, 12.05 - 20.0 * sn],
+        "radius": 0.6,
+        "height": 60,
+        "axis": [0, c, sn],
+        "operation": "cut",
+        "targets": ["P"]
+    });
+    let mut reference = Session::default();
+    build(&mut reference);
+    run(&mut reference, "solid.fillet", foot_large.clone());
+    run(&mut reference, "solid.fillet", top.clone());
+    run(&mut reference, "solid.cylinder", normal_hole.clone());
+    let ref_large = volume(&mut reference);
+
+    let mut s = Session::default();
+    build(&mut s);
+    run(&mut s, "solid.cylinder", normal_hole);
+    run(&mut s, "solid.fillet", foot_large);
+    run(&mut s, "solid.fillet", top);
+    let got_large = volume(&mut s);
+    assert!((got_large - ref_large).abs() < 1e-4, "got_large: {got_large} vs ref {ref_large}");
+}
+
+/// An overhanging step whose floor falls away from the foot (`(0, 7.7)` to `(14.6, 10)`, wall
+/// leaning out to `(13.3, 14.1)`, flat top `z = 14.1`) with a wall hole: at `r = 4.592`, the
+/// edge-contact round turns less than 90° from the floor (`85.8°`) yet curls past the top face
+/// plane (`n_edge · n_top < 0`), so without the hole the step gets the carried-wall round
+/// (`9,642.695 mm³`, `9,642.658 mm³` with the hole first on `main` and 0.72.0) rather than the
+/// edge-contact round (`9,627.824 mm³`). The wall hole must not switch which round the step gets.
+#[test]
+fn a_sloping_floor_step_with_a_wall_hole_keeps_the_unholed_foot_round() {
+    let build = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [27.6, 0], [27.6, 14.1], [13.3, 14.1], [14.6, 10], [0, 7.7], [0, 0]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "A", "distance": 30, "operation": "new", "body_name": "P"}));
+    };
+    let hole = json!({"base": [10.159, -20, 12.87], "radius": 0.336, "height": 40.9, "axis": [0, 1, 0], "operation": "cut", "targets": ["P"]});
+    let foot = json!({"edges": [[28.3, 14.6, 10]], "body": "P", "radius": 4.592});
+
+    let mut reference = Session::default();
+    build(&mut reference);
+    run(&mut reference, "solid.fillet", foot.clone());
+    run(&mut reference, "solid.cylinder", hole.clone());
+    let ref_vol = volume(&mut reference);
+    assert!((ref_vol - 9_642.695).abs() < 1e-2, "ref_vol: {ref_vol}");
+
+    let mut s = Session::default();
+    build(&mut s);
+    run(&mut s, "solid.cylinder", hole);
+    run(&mut s, "solid.fillet", foot);
+    let got = volume(&mut s);
+    assert!((got - ref_vol).abs() < 0.1, "got: {got} vs ref {ref_vol}");
+}
+
+/// Regression from PR #40119 review: when a low step's wall leans by up to ~1°, `blend_over_holes`
+/// (#39689) carries the hole on along its own axis and builds the exact part (same volume and
+/// face count as cutting the hole after the round). The overflowed-fill hole fallback must run
+/// only after `blend_over_holes` refuses (e.g. a wall leaning 5° where `blend_over_holes` refuses
+/// the leaning bore).
+#[test]
+fn a_slightly_leaning_wall_with_a_hole_keeps_the_exact_over_holes_round() {
+    let build = |s: &mut Session, top_y: f64| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [28, 0], [28, 15], [top_y, 15], [15, 10], [0, 10], [0, 0]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "A", "distance": 30, "operation": "new", "body_name": "P"}));
+    };
+    let hole = json!({"base": [15, -20, 12], "radius": 1, "height": 60, "axis": [0, 1, 0], "operation": "cut", "targets": ["P"]});
+    let foot = json!({"edges": [[28, 15, 10]], "body": "P", "radius": 5.5});
+
+    // 1° leaning wall (top_y = 14.9127): exact match to hole-made-last (10509.162 mm³, 9 faces).
+    let mut reference = Session::default();
+    build(&mut reference, 14.9127);
+    run(&mut reference, "solid.fillet", foot.clone());
+    run(&mut reference, "solid.cylinder", hole.clone());
+    let ref_vol = volume(&mut reference);
+    let ref_faces = run(&mut reference, "inspect.measure", json!({}))["bodies"][0]["faces"].as_u64().unwrap();
+    assert!((ref_vol - 10_509.162).abs() < 1e-2, "ref_vol: {ref_vol}");
+    assert_eq!(ref_faces, 9, "ref_faces: {ref_faces}");
+
+    let mut s = Session::default();
+    build(&mut s, 14.9127);
+    run(&mut s, "solid.cylinder", hole.clone());
+    run(&mut s, "solid.fillet", foot.clone());
+    let got_vol = volume(&mut s);
+    let got_faces = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["faces"].as_u64().unwrap();
+    assert!((got_vol - ref_vol).abs() < 1e-4, "1 deg lean: got {got_vol} vs ref {ref_vol}");
+    assert_eq!(got_faces, ref_faces, "1 deg lean face count: {got_faces} vs {ref_faces}");
+
+    // 5° leaning wall (top_y = 14.5625): `blend_over_holes` refuses, so the overflowed-fill hole
+    // fallback builds it cleanly with the hole open.
+    let mut steep = Session::default();
+    build(&mut steep, 14.5625);
+    run(&mut steep, "solid.cylinder", hole);
+    run(&mut steep, "solid.fillet", foot);
+    let steep_vol = volume(&mut steep);
+    assert!(steep_vol > 10_400.0 && steep_vol < 10_600.0, "5 deg lean vol: {steep_vol}");
+}
+
 /// Both long edges of a low step, rounded in one Fillet with a hole or slot beside the wall. The two
 /// rounds meet on the wall, and the part is the plain step's section all along it, less the hole's
 /// column up to that section. Rounding one side first gave another volume here, with no message.

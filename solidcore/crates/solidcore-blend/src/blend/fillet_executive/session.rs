@@ -137,6 +137,11 @@ thread_local! {
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`with_features_kept_in_fills`] is running on this thread.
     static FEATURES_KEPT_IN_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`with_overflowed_fill_holes`] is running on this thread.
+    static OVERFLOWED_FILL_HOLES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many times a blend on this thread skipped holes in a face left behind by a
+    /// cliff-overflowed concave round while [`with_overflowed_fill_holes`] was off.
+    static OVERFLOWED_FILL_HOLES_SKIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
     static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
 }
@@ -159,6 +164,40 @@ pub fn with_features_kept_in_fills<T>(f: impl FnOnce() -> T) -> T {
 /// Whether [`with_features_kept_in_fills`] is running on this thread.
 pub(super) fn features_kept_in_fills() -> bool {
     FEATURES_KEPT_IN_FILLS.with(std::cell::Cell::get)
+}
+
+/// `f`, with holes on faces left behind by cliff-overflowed concave rounds kept directly in
+/// `keep_features_in_bands` (solidcraft#40039). Intended as a fallback after a caller's own
+/// exact over-holes route (`solidcore_ops::blend_over_holes`) refuses.
+pub fn with_overflowed_fill_holes<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            OVERFLOWED_FILL_HOLES.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(OVERFLOWED_FILL_HOLES.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_overflowed_fill_holes`] is running on this thread.
+pub(super) fn overflowed_fill_holes() -> bool {
+    OVERFLOWED_FILL_HOLES.with(std::cell::Cell::get)
+}
+
+/// How many times on this thread `keep_features_in_bands` saw a cliff-overflowed concave round
+/// with inner loops on its skipped face while [`with_overflowed_fill_holes`] was off.
+#[must_use]
+pub fn overflowed_fill_holes_skipped() -> u64 {
+    OVERFLOWED_FILL_HOLES_SKIPPED.with(std::cell::Cell::get)
+}
+
+/// Note that `keep_features_in_bands` skipped a cliff-overflowed concave round whose left-behind
+/// face has inner loops, so a caller may retry with [`with_overflowed_fill_holes`] if its own
+/// exact over-holes route refuses.
+pub(super) fn note_overflowed_fill_holes_skipped() {
+    OVERFLOWED_FILL_HOLES_SKIPPED.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
 /// Where this thread has chamfered a closed rim with one offset
