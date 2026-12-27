@@ -601,8 +601,8 @@ including both bodies' tessellation tolerances when their triangles were used. P
 already touching at `from`, such as parts joined face to face or a door resting on its frame, are
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
 they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
-its bearing, stands as it started: it is not measured, and the pair is listed in
-`turning_in_place`. A pair of bodies declared intended, for the session (`inspect.interference`'s
+its bearing, or a ball that only turns about its centre, stands as it started: it is not measured,
+and the pair is listed in `turning_in_place`. A pair of bodies declared intended, for the session (`inspect.interference`'s
 `exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`), such as a
 bolt threaded into a horn of another part, never stops it: only those two bodies are left out, and
 the pair is listed in `intended` with its reason. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and

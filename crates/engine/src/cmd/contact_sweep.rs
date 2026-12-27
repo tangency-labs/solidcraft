@@ -98,11 +98,21 @@ struct CachedBody {
     /// shape), else the chord tolerance it was tessellated to.
     chord: f64,
     outlines: Outlines,
-    /// The axis it is a whole solid of revolution about, read when first asked for.
-    axis: Arc<OnceLock<Option<([f64; 3], [f64; 3])>>>,
+    /// What it is round about, read when first asked for.
+    round: Arc<OnceLock<Option<Round>>>,
 }
 
-/// Most faces read to find a body's axis of revolution.
+/// What a body is round about, in its own frame: turning it about that leaves the space it fills as
+/// it was.
+#[derive(Clone, Copy)]
+enum Round {
+    /// A whole solid of revolution: a point on its axis and the axis's unit direction.
+    Axis([f64; 3], [f64; 3]),
+    /// A ball: its centre, and so every line through it.
+    Centre([f64; 3]),
+}
+
+/// Most faces read to find what a body is round about.
 const MAX_AXIS_FACES: usize = 4096;
 
 impl CachedBody {
@@ -110,17 +120,29 @@ impl CachedBody {
         self.outlines.get_or_init(|| outlines(&self.body))
     }
 
-    /// A point on the axis it is a whole solid of revolution about and the axis's unit direction,
-    /// in its own frame ([`solidcraft_kernel::revolution_axis`]): turning it about that axis
-    /// leaves the space it fills as it was. `None` for any other body, a half cylinder or a cam
-    /// among them.
-    fn axis(&self) -> Option<([f64; 3], [f64; 3])> {
-        *self.axis.get_or_init(|| {
+    /// What it is round about: its axis of revolution ([`solidcraft_kernel::revolution_axis`]), given by
+    /// its point nearest the body, or its centre when it is a ball. `None` for any other body, a half
+    /// cylinder or a cam among them.
+    fn round(&self) -> Option<Round> {
+        *self.round.get_or_init(|| {
             let faces = self.body.face_count();
             if faces == 0 || faces > MAX_AXIS_FACES {
                 return None;
             }
-            solidcraft_kernel::revolution_axis(&self.body).ok().flatten()
+            if let Some((on, dir)) = solidcraft_kernel::revolution_axis(&self.body).ok().flatten() {
+                // A cone's axis comes with its apex, which can lie far off the body: how far the
+                // axis moved is told where the body is.
+                let (low, high) = (self.exact_box.min, self.exact_box.max);
+                let [_, on, _] = cad_geom::affine::line_covering_box(on, dir, [low.x, low.y, low.z], [high.x, high.y, high.z])?;
+                return Some(Round::Axis(on, dir));
+            }
+            // A closed body whose one face is on a sphere is the whole ball.
+            match solidcraft_kernel::face_surface(&self.body, 0) {
+                Some(solidcraft_kernel::FaceSurface::Sphere { center, .. }) if faces == 1 && !self.body.is_surface() => {
+                    Some(Round::Centre([center.x, center.y, center.z]))
+                }
+                _ => None,
+            }
         })
     }
 }
@@ -609,7 +631,7 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 size: body.body.size(),
                 chord,
                 outlines,
-                axis: Arc::default(),
+                round: Arc::default(),
             });
         }
     }
@@ -1295,26 +1317,31 @@ impl ContactGeometry {
     }
 
     /// Whether the bodies of pair `i` stand in `to` as they stood in `from` but for a turn of one
-    /// of them about its own axis of revolution (a shaft in its bearing): seen from the other body,
-    /// that axis has not moved by more than `tol`, and a point off it is as far from it and as far
-    /// along it. Such a turn leaves the pair's shape as it was, so it cannot take the bodies any
-    /// further into each other.
+    /// of them in its place ([`ContactGeometry::turned_between`]).
     pub(super) fn turned_in_place(&self, i: usize, from: &Document, to: &Document, tol: f64) -> bool {
         let Some((a, b, _, _)) = self.pairs.get(i) else { return false };
-        [(*a, *b), (*b, *a)].into_iter().any(|(me, other)| self.turned_about_own_axis(me, other, from, to, tol))
+        let (Some(ba), Some(bb)) = (self.bodies.get(*a), self.bodies.get(*b)) else { return false };
+        let placed = |doc: &Document| Some((Self::frame_in(ba, doc).ok()?, Self::frame_in(bb, doc).ok()?));
+        let (Some(from), Some(to)) = (placed(from), placed(to)) else { return false };
+        Self::turned_between((ba, bb), &from, &to, tol)
     }
 
-    /// [`ContactGeometry::turned_in_place`] for body `me` turning, seen from body `other`.
-    fn turned_about_own_axis(&self, me: usize, other: usize, from: &Document, to: &Document, tol: f64) -> bool {
-        let (Some(body), Some(seen_from)) = (self.bodies.get(me), self.bodies.get(other)) else { return false };
-        let Some((on, dir)) = body.axis() else { return false };
-        // Where `me` stands in the other body's own frame.
-        let seen = |doc: &Document| -> Option<Mat> {
-            let (mine, theirs) = (Self::frame_in(body, doc).ok()?, Self::frame_in(seen_from, doc).ok()?);
-            Some(mat_mul(&mat_inverse(&theirs)?, &mine))
+    /// Whether two bodies stand where `to` has them as they stood where `from` had them, but for a
+    /// turn of one of them about what it is round about (a shaft in its bearing, a ball in its
+    /// socket): seen from the other body, its axis or its centre has not moved by more than `tol`,
+    /// and a point off the axis is as far from it and as far along it. Such a turn leaves the pair's
+    /// shape as it was, so it takes the bodies no nearer to each other and no further into each other.
+    fn turned_between((a, b): (&CachedBody, &CachedBody), from: &(Mat, Mat), to: &(Mat, Mat), tol: f64) -> bool {
+        // Where `mine` stands in the frame `theirs`.
+        let seen = |mine: &Mat, theirs: &Mat| Some(mat_mul(&mat_inverse(theirs)?, mine));
+        let turned = |body: &CachedBody, from: Option<Mat>, to: Option<Mat>| {
+            let (Some(round), Some(x), Some(y)) = (body.round(), from, to) else { return false };
+            match round {
+                Round::Axis(on, dir) => cad_geom::affine::turned_about_axis(&x, &y, on, dir, body.size.max(1.0), tol),
+                Round::Centre(c) => cad_geom::affine::turned_about_point(&x, &y, c, tol),
+            }
         };
-        let (Some(x), Some(y)) = (seen(from), seen(to)) else { return false };
-        cad_geom::affine::turned_about_axis(&x, &y, on, dir, body.size.max(1.0), tol)
+        turned(a, seen(&from.0, &from.1), seen(&to.0, &to.1)) || turned(b, seen(&from.1, &from.0), seen(&to.1, &to.0))
     }
 
     /// The set members pair `i` is between.
@@ -1468,6 +1495,10 @@ pub(super) struct GapWork {
     /// Pairs of bodies (by index) whose solid search ran out: their triangles measure them for the
     /// rest of the sweep, which searching again at every position would only make slower.
     pub(super) given_up: GivenUp,
+    /// Where a pair of bodies was last measured and found further apart than a cutoff: the frames
+    /// that placed the two, and that cutoff. While one of them only turns in its place, the pair is
+    /// as far apart as it was there and is not measured again.
+    clear: BTreeMap<(usize, usize), ((Mat, Mat), f64)>,
 }
 
 /// Pairs of bodies, by their indices in a [`ContactGeometry`]. The geometries made from one
@@ -1483,6 +1514,7 @@ impl GapWork {
             solid_polls: SOLID_GAP_POLLS,
             solid_remaining: SWEEP_SOLID_GAP_POLLS,
             given_up: GivenUp::new(),
+            clear: BTreeMap::new(),
         }
     }
 
@@ -1524,6 +1556,12 @@ impl ContactGeometry {
             let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), frames.get(*a), frames.get(*b)) else {
                 return Err(limit("invalid contact geometry pair"));
             };
+            if let Some((from, beyond)) = work.clear.get(&(*a, *b))
+                && *beyond >= reach
+                && Self::turned_between((ba, bb), from, &(*fa, *fb), precision)
+            {
+                continue;
+            }
             #[cfg(test)]
             counts::gap_measured();
             let searched = work.spent < work.budget && !work.given_up.contains(&(*a, *b));
@@ -1586,9 +1624,11 @@ impl ContactGeometry {
                 }
                 _ => return Err(limit("unsupported body gap result")),
             };
-            if let Some((mm, pa, pb)) = measured
-                && closest.is_none_or(|g| mm <= g.mm)
-            {
+            let Some((mm, pa, pb)) = measured else {
+                work.clear.insert((*a, *b), ((*fa, *fb), reach));
+                continue;
+            };
+            if closest.is_none_or(|g| mm <= g.mm) {
                 nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm, at: (pa, pb), bodies: (*a, *b) });
             }
         }
