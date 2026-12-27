@@ -17015,6 +17015,134 @@ fn shell_bar_across_edge_thinner_than_two_walls() {
     }
 }
 
+/// A 60 x 40 x 20 block with a 20 x 10 pocket `deep` into its top, joined with a boss of radius `r`
+/// that stands over the pocket's edge y = 25: its axis at (30, 25 - `back`), from z = 19 up by
+/// `h`. Shelled `t` inward open at y = 0, against its volume by hand. Then the same with the boss
+/// over the pocket's other edge, y = 15, which gives the same volumes.
+///
+/// The body is the block less its pocket, the boss above z = 20, and the part of its lowest
+/// millimetre that hangs in the pocket, the circle less its segment past y = 25. The hollow is
+/// the block's, less the pocket grown by a wall, and the boss's own: a cylinder a wall smaller,
+/// none where the boss is two walls high or one wall in radius. The two do not meet: the block's
+/// starts at y = 25 + `t` and ends at z = 20 - `t`.
+fn check_boss_over_a_pocket(r: f64, back: f64, t: f64, h: f64, deep: f64) {
+    check_boss_over_a_pocket_at(25.0 - back, r, back, t, h, deep);
+    check_boss_over_a_pocket_at(15.0 + back, r, back, t, h, deep);
+}
+
+/// [`check_boss_over_a_pocket`] with the boss's axis at (30, `y`).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn check_boss_over_a_pocket_at(y: f64, r: f64, back: f64, t: f64, h: f64, deep: f64) {
+    let what = format!("at {y}, r {r}, back {back}, wall {t}, height {h}, pocket {deep}");
+    let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let pocket = make_box([20.0, 15.0, 20.0 - deep], [20.0, 10.0, deep + 10.0]).unwrap();
+    let cut = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let boss = turned_cylinder([30.0, y, 19.0], r, h);
+    let joined = crate::boolean::union_copies(&cut, &boss).unwrap().unwrap();
+    let (b, o) = Body::from_record(&joined.to_record().unwrap().0, true).unwrap();
+    let past = r * r * det::acos(back / r) - back * (r * r - back * back).sqrt();
+    let outside = 48000.0 - 200.0 * deep + PI * r * r * h - past;
+    assert!(rel(volume(&b), outside) < 1e-9, "{what}: {}", volume(&b));
+    let hollow = (60.0 - 2.0 * t) * (40.0 - t) * (20.0 - 2.0 * t)
+        - (20.0 + 2.0 * t) * (10.0 + 2.0 * t) * deep;
+    let inner = (r - t).max(0.0);
+    let own = PI * inner * inner * (h - 2.0 * t).max(0.0);
+    let open = through(&b, &o, [30.0, 0.0, 10.0]);
+    shell(&b, &o, &[open], -t).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let v = volume(&b);
+    let want = outside - hollow - own;
+    assert!(rel(v, want) < 1e-9, "{what}: {v} vs {want}");
+    assert!(b.is_manifold_solid().unwrap(), "{what}");
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {}", report.text);
+}
+
+/// solidcraft#42125: a boss over a pocket's edge was left solid without a word up to 0.73.0, then
+/// the shell was refused.
+#[test]
+fn shell_hollows_a_boss_over_a_pockets_edge() {
+    check_boss_over_a_pocket(2.5, 2.0, 1.5, 4.0, 12.0);
+    check_boss_over_a_pocket(2.5, 0.0, 1.5, 8.0, 6.0);
+    check_boss_over_a_pocket(3.0, 1.0, 1.5, 8.0, 6.0);
+    check_boss_over_a_pocket(4.0, 1.0, 2.0, 8.0, 12.0);
+    check_boss_over_a_pocket(1.9, 0.42, 1.2, 6.0, 12.0);
+}
+
+/// The same with a boss the walls fill: two walls high, or a wall in radius.
+#[test]
+fn shell_keeps_a_thin_boss_over_a_pockets_edge_solid() {
+    check_boss_over_a_pocket(2.5, 1.0, 2.0, 4.0, 12.0);
+    check_boss_over_a_pocket(2.0, 1.0, 2.0, 8.0, 6.0);
+}
+
+/// A hollow of half a thousandth, 50 tolerances high, is cut out, not left solid. One of a few
+/// tolerances is declined, so the shell's own result stands there.
+#[test]
+fn shell_cuts_out_a_very_low_hollow_of_a_boss_over_an_edge() {
+    let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let pocket = make_box([20.0, 15.0, 8.0], [20.0, 10.0, 22.0]).unwrap();
+    let cut = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let boss = turned_cylinder([30.0, 24.0, 19.0], 2.5, 3.0005);
+    let joined = crate::boolean::union_copies(&cut, &boss).unwrap().unwrap();
+    let (b, o) = Body::from_record(&joined.to_record().unwrap().0, true).unwrap();
+    let outside = volume(&b);
+    let open = through(&b, &o, [30.0, 0.0, 10.0]);
+    shell(&b, &o, &[open], -1.5).unwrap();
+    let want = outside - (57.0 * 38.5 * 17.0 - 23.0 * 13.0 * 12.0) - PI * 0.0005;
+    assert!((volume(&b) - want).abs() < 1e-5, "{} vs {want}", volume(&b));
+}
+
+/// Beside a boss that only touches the pocket's wall along a line the shell of the other
+/// one stays refused: it would leave the touching one solid without a word.
+#[test]
+fn shell_does_not_leave_a_touching_boss_solid_beside_one_over_an_edge() {
+    let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let pocket = make_box([20.0, 15.0, 8.0], [20.0, 10.0, 22.0]).unwrap();
+    let mut body = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    for at in [[24.0, 23.0, 19.0], [36.0, 22.5, 19.0]] {
+        let boss = turned_cylinder(at, 2.5, 8.0);
+        body = crate::boolean::union_copies(&body, &boss).unwrap().unwrap();
+    }
+    let (b, o) = Body::from_record(&body.to_record().unwrap().0, true).unwrap();
+    let outside = volume(&b);
+    let open = through(&b, &o, [30.0, 0.0, 10.0]);
+    if shell(&b, &o, &[open], -1.5).is_ok() {
+        // both bosses hollow, each by a cylinder of radius 1 and height 5
+        let want = outside - (57.0 * 38.5 * 17.0 - 23.0 * 13.0 * 12.0) - 10.0 * PI;
+        assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    }
+}
+
+/// A boss two walls high whose side's offset reaches the block's hollow, which then rises into
+/// it: with its axis 1 past the pocket's edge, the part of the circle of radius 2 past y = 27, from
+/// z = 18 up to 21. The shell does not build that yet, and it must not leave the boss solid.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn shell_does_not_fill_a_low_boss_the_blocks_hollow_rises_into() {
+    let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let pocket = make_box([20.0, 15.0, 8.0], [20.0, 10.0, 22.0]).unwrap();
+    let cut = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let boss = turned_cylinder([30.0, 26.0, 19.0], 4.0, 4.0);
+    let joined = crate::boolean::union_copies(&cut, &boss).unwrap().unwrap();
+    let (b, o) = Body::from_record(&joined.to_record().unwrap().0, true).unwrap();
+    let outside = volume(&b);
+    let open = through(&b, &o, [30.0, 0.0, 10.0]);
+    if shell(&b, &o, &[open], -2.0).is_ok() {
+        let hollow = 56.0 * 38.0 * 16.0 - 24.0 * 14.0 * 12.0;
+        let rises = 3.0 * (4.0 * det::acos(0.5) - 3.0_f64.sqrt());
+        let want = outside - hollow - rises;
+        assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    }
+}
+
 /// A 20 x 40 x 20 block joined with a post of radius 4 from `z0` to `z1` whose axis is at
 /// (4 - `out`, `y`): it stands `out` proud of the side x = 0. The block is an extrusion and the
 /// body goes through its record, as in SolidCraft.
