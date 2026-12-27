@@ -459,7 +459,7 @@ fn member_pairs(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<MemberPair>, u
         };
         let end = |key: &str| -> Result<GeoRef> {
             let what = format!("pairs[{i}].{key}");
-            let g = super::construct::geo(s, o.get(key), cmd, &what)?;
+            let g = super::construct::pick_ref(s, o.get(key), cmd, &what)?;
             if is_point(&g) {
                 Ok(g)
             } else {
@@ -1261,14 +1261,14 @@ fn trim_target(s: &Session, v: &Value, cmd: &str, faces: &mut Vec<solidcraft_doc
         }
         // A point or a line, saved as a construction reference so it is found again.
         Value::Object(o) if o.contains_key("point") => {
-            let g = super::construct::geo(s, o.get("point"), cmd, "to.point")?;
+            let g = super::construct::pick_ref(s, o.get("point"), cmd, "to.point")?;
             if !is_point(&g) {
                 return Err(bad(cmd, "`to.point` must be a point: a vertex, a sketch point, a construction point, a snap point or the origin"));
             }
             Ok(TrimTarget::Point { point: solidcraft_doc::ObjectRef(g) })
         }
         Value::Object(o) if o.contains_key("line") => {
-            let g = super::construct::geo(s, o.get("line"), cmd, "to.line")?;
+            let g = super::construct::pick_ref(s, o.get("line"), cmd, "to.line")?;
             if !is_line(&g) {
                 return Err(bad(cmd, "`to.line` must be a straight line: a model edge, a sketch line or an axis"));
             }
@@ -1276,7 +1276,7 @@ fn trim_target(s: &Session, v: &Value, cmd: &str, faces: &mut Vec<solidcraft_doc
         }
         // A face, flat or curved, the end is coped to (cut by its surface, extended).
         Value::Object(o) if o.contains_key("surface") => {
-            let g = super::construct::geo(s, o.get("surface"), cmd, "to.surface")?;
+            let g = super::construct::pick_ref(s, o.get("surface"), cmd, "to.surface")?;
             if !matches!(g, GeoRef::Face { .. }) {
                 return Err(bad(cmd, "`to.surface` must be a face: {face: [x,y,z]} on it, or a face as the design saves it"));
             }
