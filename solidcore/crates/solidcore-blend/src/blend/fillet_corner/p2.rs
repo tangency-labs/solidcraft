@@ -636,9 +636,9 @@ impl FilletCorner {
     /// not placed yet, for a face that both continue alike (a cylinder, cone, sphere, torus or
     /// revolved circle, as itself), and for one that cannot be continued straight.
     ///
-    /// Rounds only: chamfers that meet on one face get one offset for the whole edge, so one
-    /// let through here would come out the wrong size
-    /// (tangency-labs/solidcraft#41144). They stay refused.
+    /// Rounds only: chamfers that meet on one face can get one offset for the whole edge, so one
+    /// let through here could come out the wrong size (tangency-labs/solidcraft#41144). Chamfers
+    /// that need this surface stay refused; those that build without it are not touched.
     ///
     /// # Errors
     /// Those of the topology reads, of the drops and of the extension.

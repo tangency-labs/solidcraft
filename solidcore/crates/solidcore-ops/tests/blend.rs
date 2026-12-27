@@ -48350,25 +48350,48 @@ fn issue_39736_two_feet_of_a_leaning_curved_blade_rounded_together() {
     }
 }
 
-/// #39736: chamfers on the same feet, picked together, stay refused where the gap between them
-/// needs the blade's side carried on straight. Chamfers that meet on one face get one offset for
-/// the whole edge (#41144): let through at these sizes, they would come out 6 to 8% too small
-/// without a word.
+/// #39736: chamfers on the same feet. The foot of the inner end and the foot of the side the blade
+/// leans over build together, and what they add is their full size: over the size squared it is near
+/// a straight line, like the rounds' above, for a foot adds with the square of the size and what
+/// the two share at the corner goes with its cube. All three feet together are refused, where one
+/// offset for the whole edge would leave them too small (#41144).
 #[test]
-fn issue_39736_two_feet_of_a_leaning_curved_blade_chamfered_together_stay_refused() {
+fn issue_39736_chamfers_on_two_feet_of_a_leaning_curved_blade_keep_their_size() {
     all_fixes();
     let base = leaning_curved_blade(1.0, 1.0);
     let [end, under, over] = leaning_blade_feet(&base, 1.0);
-    for edges in [&[end, under][..], &[end, under, over]] {
-        for d in [0.4, 0.8] {
-            let b = base.copy().unwrap();
-            let sizes = vec![d; edges.len()];
-            let made = blend(&b, Blend::Chamfer, edges, &sizes, &[], Corners::Filled);
-            assert!(
-                matches!(made, Err(Error::BlendFailed { .. })),
-                "edges={edges:?} d={d}: {made:?}"
-            );
-        }
+    let before = volume(&base);
+    // the volume the chamfers of `edges` add, over the size squared
+    let added = |edges: &[usize], d: f64| -> f64 {
+        let b = base.copy().unwrap();
+        let sizes = vec![d; edges.len()];
+        blend(&b, Blend::Chamfer, edges, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("edges={edges:?} d={d}: {e:?}"));
+        let check = b.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "edges={edges:?} d={d}: {}", check.text);
+        (volume(&b) - before) / (d * d)
+    };
+    let (small, next) = (added(&[end, under], 0.05), added(&[end, under], 0.1));
+    for d in [0.4, 0.8] {
+        let two = added(&[end, under], d);
+        let line = small + (next - small) * (d - 0.05) / 0.05;
+        assert!(
+            (two - line).abs() < 2e-2 * d,
+            "d={d}: {two}, want about {line}"
+        );
+        let b = base.copy().unwrap();
+        let made = blend(
+            &b,
+            Blend::Chamfer,
+            &[end, under, over],
+            &[d; 3],
+            &[],
+            Corners::Filled,
+        );
+        assert!(
+            matches!(made, Err(Error::BlendFailed { .. })),
+            "d={d}: {made:?}"
+        );
     }
 }
 
