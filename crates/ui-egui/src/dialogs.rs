@@ -1103,8 +1103,8 @@ pub struct Dialog {
     /// A pattern's (or Align's) objects of each Object Type not shown now, by its index in the
     /// Object Type row, restored when it is chosen again.
     pub(crate) other_objects: [Vec<Sel>; 4],
-    /// The placements a pattern's body objects make up whole, for its offer to pattern those
-    /// components instead ([`crate::pattern_components`]).
+    /// The placements a pattern's or Mirror's body objects make up whole, for its offer to take
+    /// those components instead ([`crate::pattern_components`]).
     pub(crate) whole_components: Option<crate::pattern_components::WholeCache>,
     /// Whole pattern placements left out, stored independently of their displayed numbers.
     skipped_pattern_slots: Vec<PatternAddress>,
@@ -5779,7 +5779,7 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
     if ty == 3 {
         host.show([crate::tool_form::Field::hint("pattern_faces_note", tr!("ui.pattern_faces_tip"))]);
     }
-    if d.editing.is_none() && !mirror && ty == 0 {
+    if d.editing.is_none() && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
     // Placements in a subassembly's other placements, in two components, or placed by another
