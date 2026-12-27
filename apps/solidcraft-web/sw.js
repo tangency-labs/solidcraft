@@ -117,8 +117,8 @@ async function keepParts(cache, { file, parts, part_size: size }, response) {
 }
 
 /**
- * The kept copy of `request`'s file in the cache `name`, its parts put together one at a time. Only a
- * complete build has all of them.
+ * The kept copy of `request`'s file in the cache `name`, its parts put together. Only a complete build
+ * has all of them. A `Blob`, not a stream: with a stream, `web-offline-test` met #14591 more often.
  */
 async function stored(request, name) {
   const kept = await caches.match(request, { cacheName: name, ignoreSearch: true });
@@ -127,15 +127,9 @@ async function stored(request, name) {
   const find = (i) => caches.match(part(at, i), { cacheName: name });
   let next = await find(0), i = 0;
   if (!next || !(await whole(name))) return undefined;
-  const body = new ReadableStream({
-    async pull(controller) {
-      controller.enqueue(new Uint8Array(await next.arrayBuffer()));
-      i += 1;
-      next = await find(i);
-      if (!next) controller.close();
-    },
-  });
-  return new Response(body, { headers: next.headers });
+  const headers = next.headers, parts = [];
+  for (; next; next = await find(++i)) parts.push(await next.blob());
+  return new Response(new Blob(parts), { headers });
 }
 
 /**
