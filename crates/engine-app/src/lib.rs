@@ -211,6 +211,13 @@ mod tests {
         assert_eq!(err.path(), "by_id.notnum");
         assert_eq!(err.inner().to_string(), "key must be a number");
 
+        // Leading zeros in numeric map keys match serde_json and are rejected.
+        let leading_zero = json!({"items": [], "choice": "Unit", "untagged": 1.0, "by_id": {"01": "ok"}});
+        let err = deserialize_value::<Root>(&leading_zero).expect_err("leading-zero map key must fail");
+        assert_eq!(err.path(), "by_id.01");
+        assert_eq!(err.inner().to_string(), "key must be a number");
+        assert_parity::<Root>(&json!({"items": [], "choice": "Unit", "untagged": 1.0, "by_id": {"0": "ok"}}));
+
         // End-to-end contract checks on real registered commands (including `located` & `whole`).
         crate::install();
         assert_eq!(issues("solid.box", &json!({"length": 10, "width": 10, "height": 10})), Vec::new());

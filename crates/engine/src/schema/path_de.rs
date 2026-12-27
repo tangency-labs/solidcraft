@@ -524,8 +524,13 @@ enum ParsedKeyNum {
     F64(f64),
 }
 
+fn has_valid_json_number_prefix(key: &str) -> bool {
+    let rest = key.strip_prefix('-').unwrap_or(key);
+    matches!(rest.as_bytes(), [b'0'] | [b'0', b'.' | b'e' | b'E', ..] | [b'1'..=b'9', ..])
+}
+
 fn parse_json_key_number(key: &str) -> Result<ParsedKeyNum, Error> {
-    if !matches!(key.as_bytes().first(), Some(b'0'..=b'9' | b'-')) {
+    if !has_valid_json_number_prefix(key) {
         return Err(de::Error::custom("key must be a number"));
     }
     if let Ok(u) = key.parse::<u64>() {
@@ -579,7 +584,7 @@ impl<'de> Deserializer<'de> for MapKeyDeserializer<'de> {
     deserialize_key_number!(deserialize_f64);
 
     fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        if !matches!(self.key.as_bytes().first(), Some(b'0'..=b'9' | b'-')) {
+        if !has_valid_json_number_prefix(self.key) {
             return Err(de::Error::custom("key must be a number"));
         }
         let n = self.key.parse::<i128>().map_err(|_| de::Error::custom("key must be a number"))?;
@@ -587,7 +592,7 @@ impl<'de> Deserializer<'de> for MapKeyDeserializer<'de> {
     }
 
     fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        if !matches!(self.key.as_bytes().first(), Some(b'0'..=b'9')) {
+        if self.key.starts_with('-') || !has_valid_json_number_prefix(self.key) {
             return Err(de::Error::custom("key must be a number"));
         }
         let n = self.key.parse::<u128>().map_err(|_| de::Error::custom("key must be a number"))?;
@@ -702,5 +707,11 @@ mod tests {
         let err = deserialize_value::<Root>(&bad_key).unwrap_err();
         assert_eq!(err.path(), "by_id.notnum");
         assert_eq!(err.inner().to_string(), "key must be a number");
+
+        let leading_zero = json!({"items": [], "choice": "Unit", "untagged": 1.0, "by_id": {"01": "ok"}});
+        let err = deserialize_value::<Root>(&leading_zero).unwrap_err();
+        assert_eq!(err.path(), "by_id.01");
+        assert_eq!(err.inner().to_string(), "key must be a number");
+        assert_parity::<Root>(&json!({"items": [], "choice": "Unit", "untagged": 1.0, "by_id": {"0": "ok"}}));
     }
 }
