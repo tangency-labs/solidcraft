@@ -1302,7 +1302,7 @@ impl Document {
         self.features
             .iter()
             .filter_map(|f| match &f.kind {
-                crate::FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().map(|copy| (*copy, f.id))),
+                crate::FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().map(move |copy| (*copy, f.id))),
                 _ => None,
             })
             .flatten()
@@ -1382,8 +1382,8 @@ impl Document {
     /// its seed (`reconcile_component_patterns`): the placement its `seeds` name for its
     /// component; for a chained pattern (no `components`, so no `seeds`), the one the placement it
     /// copies follows (else the one the component pattern it copies names); else the first
-    /// placement of its component. Copies whose seed is gone ([`Document::pattern_seeds_lost`]), and
-    /// those a chained pattern made of them, follow nothing and are left out.
+    /// placement of its component. Copies whose seed is gone, and those a chained pattern
+    /// made of them, follow nothing and are left out.
     pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();

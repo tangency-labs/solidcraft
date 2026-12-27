@@ -403,7 +403,7 @@ impl Document {
                 let mut next = Vec::new();
                 for (listing, component) in components.iter().enumerate() {
                     if lost.get(listing) == Some(&true) {
-                        next.extend(copies.iter().skip(listing.saturating_mul(per)).take(per).find(|id| placed.contains(id)));
+                        next.extend(copies.iter().skip(listing.saturating_mul(per)).take(per).find(|id| placed.contains(*id)));
                         continue;
                     }
                     // Named before, or one of two placements of the component: named still.
