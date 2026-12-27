@@ -1671,7 +1671,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         // A patch on edges, a boundary surface through edges and an extension find them again by
         // name when a change before them moves them (#33103, #37145).
         FeatureKind::Patch { .. } | FeatureKind::SurfaceNetwork { .. } | FeatureKind::SurfaceExtend { .. } => {
-            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind))
+            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind, false))
         }
         _ => (Vec::new(), Vec::new()),
     };
@@ -1810,6 +1810,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.face_names = face_names;
         f.plain_face_names = false;
         f.piece_face_names = one_piece;
+        f.exact_box_pick = false;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
@@ -2179,6 +2180,47 @@ fn show_volume(v: f64) -> String {
 
 type FaceProfile = (u64, Option<ProfileSel>, Option<String>);
 
+/// A piece an edit splits off later (a step moved, a value changed) is made of what its body was,
+/// as a piece of the step that first split it is: it takes the body's physical material and
+/// appearance, unless it has its own. `before` is the model and `doc` the design before the edit;
+/// a step the edit itself added has given its pieces theirs already. True when something was given.
+pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_doc::ModelState, doc: &solidcraft_doc::Document) -> bool {
+    let state = s.model.state();
+    let count = |st: &solidcraft_doc::ModelState| {
+        let mut n = std::collections::HashMap::<String, usize>::new();
+        for from in st.bodies.iter().filter_map(|b| b.split_from.clone()) {
+            *n.entry(from).or_default() += 1;
+        }
+        n
+    };
+    // Only the marker moved, or a step was suppressed or turned on: nothing was edited, and a piece
+    // that comes back keeps what was chosen for it.
+    let same_steps =
+        doc.features.len() == s.doc.features.len() && doc.features.iter().zip(&s.doc.features).all(|(a, b)| a.id == b.id && a.kind == b.kind);
+    let toggled = doc.marker != s.doc.marker || doc.features.iter().zip(&s.doc.features).any(|(a, b)| a.suppressed != b.suppressed);
+    if same_steps && toggled && doc.params == s.doc.params {
+        return false;
+    }
+    let had = count(before);
+    let now = count(&state);
+    if now.is_empty() {
+        return false;
+    }
+    let names: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
+    let pieces: Vec<(String, String)> = state
+        .bodies
+        .iter()
+        .filter_map(|b| b.split_from.clone().map(|from| (b, from)))
+        .filter(|(b, _)| !names.contains(b.name.as_str()) && doc.feature(b.feature).is_some())
+        // A renamed piece is new by name only: the body has no more pieces than it had.
+        .filter(|(_, from)| now.get(from) > had.get(from))
+        .map(|(b, from)| (b.name.clone(), from))
+        .collect();
+    let design = s.doc.clone();
+    carry_looks(s, &pieces);
+    !std::sync::Arc::ptr_eq(&design, &s.doc)
+}
+
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was. A piece that
 /// already has its own (kept under its name from before) keeps it.
@@ -2186,9 +2228,19 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
         doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
     };
+    // A cell of the active configuration says what the piece is made of, Default and none included.
+    let configured = |doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column| {
+        doc.configs.active.is_some() && doc.configs.columns.contains(&column)
+    };
+    let takes_material = |doc: &solidcraft_doc::Document, piece: &str| {
+        !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
+    };
+    let takes_look = |doc: &solidcraft_doc::Document, piece: &str| {
+        !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
+    };
     let needs = |piece: &str, from: &str| {
-        (!s.doc.materials.contains_key(piece) && inherited_material(&s.doc, from).is_some())
-            || (!s.doc.appearances.bodies.contains_key(piece) && s.doc.appearances.bodies.contains_key(from))
+        (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
+            || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
             || (s.doc.identification_body(piece).is_none() && s.doc.identification_body(from).is_some())
     };
     if !pieces.iter().any(|(piece, from)| needs(piece, from)) {
@@ -2196,7 +2248,7 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     }
     let doc = s.doc_mut();
     for (piece, from) in pieces {
-        if !doc.materials.contains_key(piece)
+        if takes_material(doc, piece)
             && let Some(material) = inherited_material(doc, from)
         {
             doc.materials.insert(piece.clone(), material);
@@ -2204,7 +2256,7 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
         if let Some(tint) = doc.identification_body(from) {
             doc.identification.bodies.entry(piece.clone()).or_insert(tint);
         }
-        if !doc.appearances.bodies.contains_key(piece)
+        if takes_look(doc, piece)
             && let Some(look) = doc.appearances.bodies.get(from).cloned()
         {
             doc.appearances.bodies.insert(piece.clone(), look);
