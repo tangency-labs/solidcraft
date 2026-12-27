@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -455,6 +456,61 @@ fn a_fuselage_lofted_along_four_rails_can_be_shelled() {
     assert!(hollow > 0.0 && hollow < 0.1 * solid, "{hollow} of {solid}");
 }
 
+/// Lofts through circles and ellipses along three and four rails, saved by the 0.69.0 release:
+/// they rebuild to its volumes, with nothing kept as a fixed saved body, so an edit reaches them.
+/// Their sections are spaced as 0.69.0 spaced them, by homogeneous control points; the spacing
+/// since #33625 moves these volumes by 7e-5 and 3e-5 of themselves. The volumes are 0.69.0's own
+/// measures: the walls between the sections have no closed form.
+#[test]
+fn curved_lofts_along_rails_saved_by_0_69_0_rebuild_as_they_were() {
+    for (file, saved) in [("loft-circles-three-rails", 337166.153861), ("loft-ellipses-four-rails", 446908.254513)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/{file}-0.69.0.sc"));
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{file}: {said}");
+        let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&mut s, &mut again] {
+            let volume = measure(s, "L").volume;
+            assert!((volume - saved).abs() < 1e-9 * saved, "{file}: {volume}, 0.69.0 made {saved}");
+        }
+    }
+}
+
+/// The fuselage with its ellipses drawn as four conics each, every one ending `gap` mm past the
+/// point the next starts at (short of it, for a gap below zero): the loft is the one through the
+/// conics that meet exactly. Where a section closes, a gap past the start was read as a step back
+/// of the wall's control net, and the loft was refused as doubling back on itself.
+#[test]
+fn a_loft_through_sections_that_close_within_a_rounding_error_builds() {
+    let script: Vec<Value> = serde_json::from_str(FUSELAGE).unwrap();
+    let volume = |gap: f64| {
+        let mut s = crate::session();
+        for c in &script {
+            let p = &c["params"];
+            if c["command"] != "sketch.ellipse" {
+                run(&mut s, c["command"].as_str().unwrap(), p.clone());
+                continue;
+            }
+            let (y, z) = (p["center"][0].as_f64().unwrap(), p["center"][1].as_f64().unwrap());
+            let (a, b) = (p["major"][0].as_f64().unwrap() - y, p["minor_radius"].as_f64().unwrap());
+            let starts = [[y + a, z], [y, z + b], [y - a, z], [y, z - b]];
+            let ends = [[y - gap, z + b], [y - a, z - gap], [y + gap, z - b], [y + a, z + gap]];
+            let apexes = [[y + a, z + b], [y - a, z + b], [y - a, z - b], [y + a, z - b]];
+            for ((start, end), apex) in starts.iter().zip(ends).zip(apexes) {
+                // rho = √2 − 1 is a quarter of an ellipse (weight √½).
+                run(&mut s, "sketch.conic", json!({"start": start, "end": end, "apex": apex, "rho": std::f64::consts::SQRT_2 - 1.0}));
+            }
+        }
+        measure(&s, "Fuselage").volume
+    };
+    let met = volume(0.0);
+    for gap in [1e-11, 1e-9, -1e-9] {
+        let v = volume(gap);
+        assert!((v - met).abs() < 1e-9 * met, "gap {gap}: {v} vs {met}");
+    }
+}
+
 /// The fuselage: ellipses at x = 30, 150 and 380 and fit-point rails along its top, bottom and
 /// both sides.
 const FUSELAGE: &str = r#"[{"command":"sketch.create","params":{"name":"S0","plane":{"origin":[30,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]}}},{"command":"sketch.ellipse","params":{"center":[0,0.0],"major":[22,0.0],"minor_radius":20.0}},{"command":"sketch.finish","params":{}},{"command":"sketch.create","params":{"name":"S1","plane":{"origin":[150,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]}}},{"command":"sketch.ellipse","params":{"center":[0,5.0],"major":[40,5.0],"minor_radius":40.0}},{"command":"sketch.finish","params":{}},{"command":"sketch.create","params":{"name":"S2","plane":{"origin":[380,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]}}},{"command":"sketch.ellipse","params":{"center":[0,5.0],"major":[10,5.0],"minor_radius":10.0}},{"command":"sketch.finish","params":{}},{"command":"sketch.create","params":{"name":"RT","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}}},{"command":"sketch.spline.fit_point","params":{"points":[[30,20],[80,42],[150,45],[260,35],[380,15]],"ids":["r"]}},{"command":"sketch.finish","params":{}},{"command":"sketch.create","params":{"name":"RB","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}}},{"command":"sketch.spline.fit_point","params":{"points":[[30,-20],[90,-38],[150,-35],[270,-15],[380,-5]],"ids":["r"]}},{"command":"sketch.finish","params":{}},{"command":"sketch.create","params":{"name":"RS","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]}}},{"command":"sketch.spline.fit_point","params":{"points":[[30,22.0],[90,40],[150,39.68626966596886],[260,26],[380,8.660254037844386]],"ids":["r"]}},{"command":"sketch.finish","params":{}},{"command":"sketch.create","params":{"name":"RS2","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]}}},{"command":"sketch.spline.fit_point","params":{"points":[[30,-22.0],[90,-40],[150,-39.68626966596886],[260,-26],[380,-8.660254037844386]],"ids":["r"]}},{"command":"sketch.finish","params":{}},{"command":"solid.loft","params":{"sections":[{"sketch":"S0"},{"sketch":"S1"},{"sketch":"S2"}],"body_name":"Fuselage","rails":[{"sketch":"RT","curves":["s1"]},{"sketch":"RB","curves":["s1"]},{"sketch":"RS","curves":["s1"]},{"sketch":"RS2","curves":["s1"]}]}}]"#;
@@ -748,6 +804,217 @@ fn a_half_nose_lofted_along_rails_joins_its_mirror_image_on_x_0() {
     }
 }
 
+/// Issue #35852: a spline guide rail whose second section meets it between fit points (via a
+/// `sketch.intersect` link onto the rail) must build instead of being refused for chord sagitta
+/// of the rail's coarse polyline; and when a rail truly misses a section while the other end of
+/// the rail sits closer to section 1, the refusal must name the section that actually failed.
+#[test]
+fn a_spline_guide_rail_builds_when_a_section_meets_it_between_fit_points() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [4, 3], [10, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Start"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [2, 1], [2, -1]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 6, "name": "Middle"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"sketch": "Rail", "curve": "s1"}]}));
+    run(&mut s, "sketch.line", json!({"points": ["p1", [8, 2], [8, -2]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(
+        &mut s,
+        "solid.loft",
+        json!({"sections": [{"sketch": "Start"}, {"sketch": "Middle"}], "rails": [{"sketch": "Rail", "curves": ["s1"]}], "body_name": "Leaf"}),
+    );
+    let world = s.world_state().unwrap();
+    let body = &world.body("Leaf").unwrap().body;
+    assert_eq!(solidcraft_kernel::failing_check(body).unwrap(), solidcraft_kernel::Checked::Passed);
+    let m = measure(&s, "Leaf");
+    assert!(m.volume > 0.0, "volume {}", m.volume);
+    assert!(m.bbox.min.x.abs() < 1e-6 && (m.bbox.max.x - 6.0).abs() < 1e-6, "{:?}", m.bbox);
+
+    // Surface loft along the same spline rail meeting section 2 between fit points also builds.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [4, 3], [10, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Start"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [2, 1]], "ids": ["l"]}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 6, "name": "Middle"}));
+        run(&mut s, "sketch.intersect", json!({"refs": [{"sketch": "Rail", "curve": "s1"}]}));
+        run(&mut s, "sketch.line", json!({"points": ["p1", [8, 2]], "ids": ["l"]}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(
+            &mut s,
+            "surface.loft",
+            json!({
+                "sections": [{"sketch": "Start", "curves": ["l"]}, {"sketch": "Middle", "curves": ["l"]}],
+                "rails": [{"sketch": "Rail", "curves": ["s1"]}],
+                "body_name": "LeafSheet",
+            }),
+        );
+        let sheet = measure(&s, "LeafSheet");
+        assert!(sheet.area > 0.0, "area {}", sheet.area);
+    }
+
+    // Arc guide rail meeting section 2 mid-arc via sketch.intersect also builds.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ArcRail"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [5, 4], "end": [10, 0], "id": "a"}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Start"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [2, 1], [2, -1]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 6, "name": "Middle"}));
+        run(&mut s, "sketch.intersect", json!({"refs": [{"sketch": "ArcRail", "curve": "a"}]}));
+        run(&mut s, "sketch.line", json!({"points": ["p1", [8, 2], [8, -2]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(
+            &mut s,
+            "solid.loft",
+            json!({"sections": [{"sketch": "Start"}, {"sketch": "Middle"}], "rails": [{"sketch": "ArcRail", "curves": ["a"]}], "body_name": "ArcLeaf"}),
+        );
+        let m = measure(&s, "ArcLeaf");
+        assert!(m.volume > 0.0, "volume {}", m.volume);
+        // The arc (chord 10, 4 high: radius (25 + 16) / 8 round (5, 4 - radius)) crosses x = 6 at
+        // this height, and the body has its corner there.
+        let radius: f64 = 41.0 / 8.0;
+        let crossing = Vec3::new(6.0, 4.0 - radius + (radius * radius - 1.0).sqrt(), 0.0);
+        let world = s.world_state().unwrap();
+        let body = &world.body("ArcLeaf").unwrap().body;
+        assert_eq!(solidcraft_kernel::failing_check(body).unwrap(), solidcraft_kernel::Checked::Passed);
+        let corners: Vec<_> = body.try_record().unwrap().vertices.iter().map(|v| Vec3::from(v.point)).collect();
+        assert!(corners.iter().any(|c| (*c - crossing).length() < 1e-6), "no corner at {crossing:?}: {corners:?}");
+    }
+
+    // When a rail passes through section 1 and misses section 2, the refusal names section 2 even
+    // when the rail's opposite end sits closer to section 1 than its start end.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+        // Rail runs from x = -10 through (0, 0) (section 1) to (6, 4) (missing section 2 at
+        // y = 0) and back across x = 0 at (0, 4) to (-1, 4). Its end (-1, 4) is ~1 mm from
+        // section 1's plane, closer than its start (-10, 0) at 10 mm, so the reversed direction
+        // is tried first and crosses section 1 off-outline at (0, 4) (failing section 1), while
+        // the forward direction passes section 1 at (0, 0) and fails section 2.
+        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0], [6, 4], [-1, 4]], "ids": ["l1", "l2", "l3"]}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S1"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [2, 1], [2, -1]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 6, "name": "S2"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [2, 1], [2, -1]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        let err = s
+            .execute(
+                "solid.loft",
+                &json!({"sections": [{"sketch": "S1"}, {"sketch": "S2"}], "rails": [{"sketch": "Rail", "curves": ["l1", "l2", "l3"]}]}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("section 2"), "expected section 2 refusal, got: {err}");
+    }
+}
+
+/// The connector dots of a loft along a rail lie on the body's seam: they are paired by the rail as
+/// the body took it. Circles of radius 48 at z = 0 and 100 and one between them at z = 20.165, along
+/// an arc that leans 40 degrees round the axis and bulges 6 mm. A rail meets a section within 1e-4 of
+/// the loft's size, 0.0169 mm, and the arc's samples run 0.003 mm inside it at that height. With the
+/// middle circle 0.0185 mm inside the arc only the samples meet it; 0.015 mm outside, only the arc's
+/// exact crossing does.
+#[test]
+fn the_connector_dots_of_a_loft_along_a_leaning_rail_lie_on_its_seam() {
+    let lean = 40f64.to_radians();
+    let from = Vec3::new(48.0 * lean.det_cos(), -48.0 * lean.det_sin(), 0.0);
+    let to = Vec3::new(48.0, 0.0, 100.0);
+    let (half, middle) = ((to - from) * 0.5, (from + to) * 0.5);
+    let out = Vec3::new(middle.x, middle.y, 0.0);
+    // (square to the chord, as the chord's horizontal part is square to `out`)
+    let (along, out) = (half * (1.0 / half.length()), out * (1.0 / out.length()));
+    let (chord, bulge) = (half.length(), 6.0);
+    let radius = (chord * chord + bulge * bulge) / (2.0 * bulge);
+    // The arc at z = 20.165: its place along the chord gives its height over it.
+    let place = (20.165 - middle.z) / along.z;
+    let on_arc = middle + along * place + out * ((radius * radius - place * place).sqrt() - (radius - bulge));
+    let reach = on_arc.x.det_hypot(on_arc.y);
+    for off in [-0.0185, 0.015] {
+        let mut s = crate::session();
+        for (name, z, r) in [("Low", 0.0, 48.0), ("Mid", 20.165, reach + off), ("High", 100.0, 48.0)] {
+            run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let at = |v: Vec3| json!([v.x, v.y, v.z]);
+        run(&mut s, "sketch.create", json!({"name": "Rail", "plane": {"origin": at(middle), "x_dir": at(along), "y_dir": at(out)}}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-chord, 0], "through": [0, bulge], "end": [chord, 0], "id": "arc"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = json!([{"sketch": "Low"}, {"sketch": "Mid"}, {"sketch": "High"}]);
+        let params = json!({"sections": sections, "rails": [{"sketch": "Rail", "curves": ["arc"]}], "body_name": "B"});
+        let shown = s.loft_handles("solid.loft", &params).unwrap();
+        run(&mut s, "solid.loft", params);
+        let world = s.world_state().unwrap();
+        let query = solidcraft_kernel::query::Query::of(&world.body("B").unwrap().body);
+        let edges: Vec<Vec<Vec3>> = (0..64).filter_map(|e| query.edge_points(e, 1e-3)).map(|e| e.into_iter().map(|(_, p)| p).collect()).collect();
+        // The seams: edges from the first section to the last.
+        let seams: Vec<&Vec<Vec3>> = edges.iter().filter(|e| (e[0].z - e[e.len() - 1].z).abs() > 99.0).collect();
+        assert!(!seams.is_empty() && !shown.connectors.is_empty(), "{off}: {} edges, {shown:?}", edges.len());
+        for dot in shown.connectors.iter().flat_map(|c| &c.points).map(|p| Vec3::from(p.at)) {
+            let gap = seams
+                .iter()
+                .flat_map(|e| e.windows(2))
+                .map(|w| {
+                    let d = w[1] - w[0];
+                    let t = ((dot - w[0]).dot(d) / d.dot(d)).clamp(0.0, 1.0);
+                    (w[0] + d * t - dot).length()
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(gap < 0.05, "{off}: the dot at {dot:?} is {gap} mm off the seam");
+        }
+    }
+}
+
+/// Two lofts saved by the 0.69.0 release CLI through circles at z = 0, 85.699 and 100 along an arc
+/// rail bulging 12 mm in: the middle circle lies on the arc, and 0.02 mm off it. Both build along
+/// the rail's samples. Taking the arc's exact crossing instead moved the first and refused the
+/// second (#35968), so that is done only where the samples are refused: opened and rebuilt, both
+/// keep the volume 0.69.0 gave them.
+#[test]
+fn lofts_saved_by_0_69_0_with_a_section_between_a_rail_s_samples_keep_their_shape() {
+    for (file, saved) in [("on", 508108.09968745), ("off", 508507.250296995)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/loft-rail-section-{file}-its-arc-0.69.0.sc"));
+        let (_, kept) = crate::io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("the file holds the body 0.69.0 made");
+        let volumes: Vec<f64> = kept.bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().volume).collect();
+        assert!(volumes.iter().any(|v| (v - saved).abs() < 1e-8 * saved), "{file}, the saved body: {volumes:?}");
+        let mut s = crate::session();
+        // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        let reply = run(&mut s, "doc.open", json!({"path": path}));
+        assert!(s.rechecking(), "{file}: the saved body is compared with a rebuild: {reply}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!s.rechecking() && !said.contains("differently"), "{file}: {said}");
+        let rebuilt = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for (what, s) in [("opened", &s), ("rebuilt", &rebuilt)] {
+            let made = measure(s, "B").volume;
+            assert!((made - saved).abs() < 1e-8 * saved, "{file}, {what}: {made}, saved {saved}");
+        }
+    }
+}
+
 /// `loft-rails-taper-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a surface loft
 /// ("Loft", body "Skin") through three sections drawn in a 3D sketch, each two lines through three
 /// points, and along three straight rails through those points. The sections are the first one,
@@ -834,4 +1101,127 @@ fn a_loft_along_three_rails_saved_by_0_69_0_keeps_its_shape_until_it_is_edited()
     assert!(!leaning(&s), "changed rails make it anew");
     assert!(moved["note"].as_str().is_some_and(|n| n.contains("guide rails")), "{moved}");
     assert!((area(&mut s) - flat).abs() < 1e-6 * flat, "its rails changed, its walls are flat: {}, wanted {flat}", area(&mut s));
+}
+
+/// An L slid along its own first leg in a surface loft (#32998): `A` and `B`, 10 apart, on the XY
+/// plane, `Off0.01` and `Off0.0001` like `B` that far beside the line, `A3` and `B3` the first two
+/// drawn in 3D sketches, `Up` one lifted 5 past `B`, `Turned` the first turned about its leg, here
+/// 5 long, its end from (10, 10, 0) to (10, 8, 6), and `R`, the straight rails through the ends of
+/// `A` and `B` and from that end of `A` to `Turned`'s.
+fn slid_sketches(s: &mut Session) {
+    let ell = |x: f64| json!([[x, 0], [x + 10.0, 0], [x + 10.0, 10]]);
+    let turned = json!([[5, 0], [10, 0], [10, 10]]);
+    for (name, points, z, y_dir) in [
+        ("A", ell(0.0), 0, [0.0, 1.0, 0.0]),
+        ("B", ell(10.0), 0, [0.0, 1.0, 0.0]),
+        ("Up", ell(20.0), 5, [0.0, 1.0, 0.0]),
+        ("Turned", turned, 0, [0.0, 0.8, 0.6]),
+        ("Off0.01", json!([[10, 0.01], [20, 0.01], [20, 10.01]]), 0, [0.0, 1.0, 0.0]),
+        ("Off0.0001", json!([[10, 0.0001], [20, 0.0001], [20, 10.0001]]), 0, [0.0, 1.0, 0.0]),
+    ] {
+        run(s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": y_dir}}));
+        run(s, "sketch.line", json!({"points": points, "infer": false}));
+        run(s, "sketch.finish", json!({}));
+    }
+    for (name, x) in [("A3", 0.0), ("B3", 10.0)] {
+        run(s, "sketch.create3d", json!({"name": name}));
+        run(s, "sketch.line3d", json!({"points": [[x, 0, 0], [x + 10.0, 0, 0], [x + 10.0, 10, 0]]}));
+        run(s, "sketch.finish", json!({}));
+    }
+    run(s, "sketch.create3d", json!({"name": "R"}));
+    run(s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 0]]}));
+    run(s, "sketch.line3d", json!({"points": [[10, 10, 0], [20, 10, 0]]}));
+    run(s, "sketch.line3d", json!({"points": [[10, 10, 0], [10, 8, 6]]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The strip between the two copies of the leg an L slides along is a line, so the loft is the
+/// strip between the other legs alone, 10 by 10: on sketch planes, and in 3D sketches along one
+/// rail and along both (it failed with "status 1001"). Turned about that leg instead, the L leaves
+/// the triangle its other leg goes through, ½ · 10 · 6, with a rail or none. The square's face
+/// carries the name it has in the loft that slides 0.01 beside the line, where the other strip is
+/// there too. The design saved and opened again is the same, and `timeline.redefine` and
+/// `timeline.edit` make it too.
+#[test]
+fn a_surface_loft_whose_section_slides_along_its_own_line_leaves_that_strip_out() {
+    let mut s = crate::session();
+    slid_sketches(&mut s);
+    let flat = |n: &str| json!({"sketch": n, "curves": ["l1", "l2"]});
+    let space = |n: &str| json!({"sketch": n, "curves": ["w1", "w2"]});
+    let rail = |c: &str| json!({"sketch": "R", "curves": [c]});
+    let (planar, drawn) = (json!([flat("A"), flat("B")]), json!([space("A3"), space("B3")]));
+    let cases = [
+        ("Planar", &planar, None),
+        ("SpaceOne", &drawn, Some(json!([rail("w1")]))),
+        ("SpaceOther", &drawn, Some(json!([rail("w2")]))),
+        ("SpaceBoth", &drawn, Some(json!([rail("w1"), rail("w2")]))),
+    ];
+    let square = |s: &Session, body: &str| {
+        let m = measure(s, body);
+        assert!((m.area - 100.0).abs() < 1e-7, "{body}: {}", m.area);
+        assert!((m.bbox.min.x - 10.0).abs() < 1e-6 && (m.bbox.max.x - 20.0).abs() < 1e-6, "{body}: {:?}", m.bbox);
+    };
+    for (body, sections, rails) in &cases {
+        let mut p = json!({"sections": sections, "name": body, "body_name": body});
+        if let Some(rails) = rails {
+            p["rails"] = rails.clone();
+        }
+        let reply = run(&mut s, "surface.loft", p);
+        assert!(reply["warning"].is_null(), "{body}: {reply}");
+        square(&s, body);
+        assert_eq!(face_names(&mut s, body).len(), 1, "{body}");
+    }
+    let turned = json!([flat("A"), flat("Turned")]);
+    run(&mut s, "surface.loft", json!({"sections": turned, "body_name": "Fan"}));
+    run(&mut s, "surface.loft", json!({"sections": turned, "rails": [rail("w3")], "body_name": "FanRail"}));
+    let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let reopened = crate::session_new(doc);
+    for (body, ..) in &cases {
+        square(&reopened, body);
+    }
+    for body in ["Fan", "FanRail"] {
+        for s in [&s, &reopened] {
+            assert!((measure(s, body).area - 30.0).abs() < 1e-7, "{body}: {}", measure(s, body).area);
+        }
+    }
+
+    // Beside the line: both strips, 10 by 10 and 10 by the offset (to 1e-6 of the area).
+    for off in [0.01, 0.0001] {
+        let name = format!("Off{off}");
+        run(&mut s, "surface.loft", json!({"sections": [flat("A"), flat(&name)], "body_name": format!("By{off}")}));
+        let area = measure(&s, &format!("By{off}")).area;
+        assert!((area - (100.0 + 10.0 * off)).abs() < 1e-6 * area, "{off} beside the line: {area}");
+        let (both, one) = (face_names(&mut s, &format!("By{off}")), face_names(&mut s, "Planar"));
+        assert!(both.len() == 2 && both.contains(&one[0]), "{both:?} and {one:?}");
+        // Redefined onto the line and back.
+        for (to, want) in [("B", 100.0), (name.as_str(), area)] {
+            let p = json!({"sections": [flat("A"), flat(to)], "body_name": "Planar"});
+            run(&mut s, "timeline.redefine", json!({"feature": "Planar", "command": "surface.loft", "params": p}));
+            let got = measure(&s, "Planar").area;
+            assert!((got - want).abs() < 1e-7, "redefined to {to}: {got}");
+        }
+        let p = json!({"sections": [flat("A"), flat("B")], "body_name": "Planar"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Planar", "command": "surface.loft", "params": p}));
+    }
+    run(&mut s, "timeline.edit", json!({"feature": "SpaceBoth", "set": {"rail_fit": "stretch"}}));
+    square(&s, "SpaceBoth");
+}
+
+/// Three sections of which the first two slide along a leg and the third lies off its line: the
+/// skin bends off the line there, so both strips have an area and a face, as they had. Two sections
+/// on one straight line leave no strip at all, and the loft says so instead of "status 1001";
+/// nothing is added.
+#[test]
+fn a_surface_loft_with_no_strip_left_says_so() {
+    let mut s = crate::session();
+    slid_sketches(&mut s);
+    let flat = |n: &str, curves: &[&str]| json!({"sketch": n, "curves": curves});
+    let ell = ["l1", "l2"];
+    run(&mut s, "surface.loft", json!({"sections": [flat("A", &ell), flat("B", &ell), flat("Up", &ell)], "body_name": "Three"}));
+    assert_eq!(face_names(&mut s, "Three").len(), 2);
+    let before = s.doc.features.len();
+    let line = json!({"sections": [flat("A", &["l1"]), flat("B", &["l1"])]});
+    let said = s.execute("surface.loft", &line).unwrap_err().to_string();
+    assert!(said.contains("the loft has no area") && said.contains("move or turn a section") && !said.contains("1001"), "{said}");
+    assert_eq!(s.doc.features.len(), before, "nothing was added");
 }

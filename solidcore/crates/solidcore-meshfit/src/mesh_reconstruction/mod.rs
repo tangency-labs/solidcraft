@@ -22,6 +22,7 @@ mod curves;
 mod faceted;
 mod geometry;
 mod native;
+mod overlap;
 mod parts;
 mod topology;
 
@@ -110,6 +111,10 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// Whether analytic reconstruction was certified or the source facets were retained.
     pub kind: ReconstructionKind,
+    /// Parts of the mesh may still run through each other in `body`: they share material and
+    /// could not be united, or were too many triangles to tell. Its volume may count the shared
+    /// material twice.
+    pub overlapping: bool,
 }
 
 /// Why [`reconstruct_with_diagnostics`] gave no solid: a kernel failure, or the faceted
@@ -162,12 +167,79 @@ pub fn reconstruct_with_diagnostics(
     triangles: &[[u32; 3]],
     tolerance: f64,
 ) -> std::result::Result<MeshReconstruction, ReconstructionError> {
+    convert(
+        k,
+        positions,
+        triangles,
+        tolerance,
+        Strips::Close,
+        Overlaps::Unite,
+    )
+}
+
+/// [`reconstruct_with_diagnostics`] of a mesh a repair changed: [`Strips::LeaveOpen`].
+///
+/// # Errors
+/// As [`reconstruct`].
+pub fn reconstruct_leaving_strips_open(
+    k: &mut Kernel,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+) -> std::result::Result<MeshReconstruction, ReconstructionError> {
+    convert(
+        k,
+        positions,
+        triangles,
+        tolerance,
+        Strips::LeaveOpen,
+        Overlaps::Unite,
+    )
+}
+
+/// What becomes of the sides that strips of zero-area triangles leave open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strips {
+    /// They are split at the strip's corners, so both sides of the strip share them.
+    Close,
+    /// They stay open, and the mesh is refused for them. For a mesh a repair changed: the repair
+    /// can cut a notch where both sides of a strip share a split point, and the strip's triangles
+    /// still join the notch's sides, so closed along them the notch would become part of the solid
+    /// without a word (#38555).
+    LeaveOpen,
+}
+
+/// What becomes of parts of a mesh that run through each other, where the source's own facets
+/// are kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Overlaps {
+    /// They are united into one solid.
+    #[default]
+    Unite,
+    /// Each keeps its own closed shell, and the shared volume counts twice: the solid built
+    /// before parts were united (#37394), with a face per facet in the source's order, for a
+    /// caller that refers to its faces by that order.
+    Keep,
+}
+
+/// [`reconstruct_with_diagnostics`], with what becomes of open strips and of parts that run
+/// through each other.
+///
+/// # Errors
+/// As [`reconstruct`].
+pub fn convert(
+    k: &mut Kernel,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+    strips: Strips,
+    overlaps: Overlaps,
+) -> std::result::Result<MeshReconstruction, ReconstructionError> {
     if !tolerance.is_finite() || !(1e-6..=1.).contains(&tolerance) {
         return Err(invalid("tolerance must be between 0.000001 and 1 mm").into());
     }
-    let mesh = weld(positions, triangles, tolerance)?;
+    let mesh = weld(positions, triangles, tolerance, strips)?;
     let mut edges: BTreeMap<(u32, u32), (usize, i32)> = BTreeMap::new();
-    let mut axes: BTreeMap<(i64, i64, i64), (Vec3, f64)> = BTreeMap::new();
     for &[a, b, c] in &mesh.triangles {
         let (Some(pa), Some(pb), Some(pc)) = (
             mesh.positions.get(a as usize),
@@ -176,60 +248,76 @@ pub fn reconstruct_with_diagnostics(
         ) else {
             return Err(invalid("triangle refers to a missing vertex").into());
         };
-        let cross = (*pb - *pa).cross(*pc - *pa);
         // Welding dropped the triangles of no area.
-        let Some(mut n) = normalize(cross) else {
+        if normalize((*pb - *pa).cross(*pc - *pa)).is_none() {
             return Err(invalid("degenerate triangle").into());
-        };
+        }
         for (a, b) in [(a, b), (b, c), (c, a)] {
             let entry = edges.entry((a.min(b), a.max(b))).or_default();
             entry.0 += 1;
             entry.1 += if a < b { 1 } else { -1 };
         }
-        if n.x < -1e-8 || (n.x.abs() <= 1e-8 && (n.y < -1e-8 || (n.y.abs() <= 1e-8 && n.z < 0.))) {
-            n = -n;
-        }
-        let key = (
-            (n.x * 1e7).round() as i64,
-            (n.y * 1e7).round() as i64,
-            (n.z * 1e7).round() as i64,
-        );
-        let entry = axes.entry(key).or_insert((n, 0.));
-        entry.1 += cross.length();
     }
     check_edge_uses(&mesh, &edges)?;
-    if mesh.triangles.len() > MAX_ANALYTIC_TRIANGLES {
+    if let Some(body) = analytic(k, &mesh, tolerance)? {
         return Ok(MeshReconstruction {
-            body: faceted::build(k, &mesh)?,
-            kind: ReconstructionKind::Faceted,
+            body,
+            kind: ReconstructionKind::Analytic,
+            overlapping: false,
         });
     }
-    let mut axes: Vec<_> = axes.into_values().collect();
-    axes.sort_by(|a, b| b.1.total_cmp(&a.1));
-    for &(axis, _) in axes.iter().take(16) {
-        if let Some(result) = extrusion(k, &mesh, axis, tolerance)? {
+    // The fitted solids above hold the source's volume or are unions; only the source's own
+    // facets keep parts that run through each other apart.
+    let overlapping = match overlap::resolve(k, &mesh, tolerance, overlaps)? {
+        overlap::Shells::United(body, kind) => {
             return Ok(MeshReconstruction {
-                body: result,
-                kind: ReconstructionKind::Analytic,
+                body: *body,
+                kind,
+                overlapping: false,
             });
         }
-    }
-    if let Some(body) = parts::reconstruct(k, &mesh, tolerance)? {
-        return Ok(MeshReconstruction {
-            body,
-            kind: ReconstructionKind::Analytic,
-        });
-    }
-    if let Ok(body) = crossed::reconstruct(k, &mesh, tolerance)? {
-        return Ok(MeshReconstruction {
-            body,
-            kind: ReconstructionKind::Analytic,
-        });
-    }
+        overlap::Shells::Apart => false,
+        overlap::Shells::Overlapping => true,
+    };
     Ok(MeshReconstruction {
         body: faceted::build(k, &mesh)?,
         kind: ReconstructionKind::Faceted,
+        overlapping,
     })
+}
+
+/// One solid of a mesh of several, fitted as a mesh of its own: analytic, or its own facets.
+fn fit(
+    k: &mut Kernel,
+    mesh: &TriMesh,
+    tolerance: f64,
+) -> std::result::Result<MeshReconstruction, ReconstructionError> {
+    let (body, kind) = match analytic(k, mesh, tolerance)? {
+        Some(body) => (body, ReconstructionKind::Analytic),
+        None => (faceted::build(k, mesh)?, ReconstructionKind::Faceted),
+    };
+    Ok(MeshReconstruction {
+        body,
+        kind,
+        overlapping: false,
+    })
+}
+
+/// The certified planes and cylinders of a welded, closed mesh; `None` when no certificate
+/// holds, or the mesh is past the analytic work bound.
+fn analytic(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Brep>> {
+    if mesh.triangles.len() > MAX_ANALYTIC_TRIANGLES {
+        return Ok(None);
+    }
+    for (axis, _) in parts::axes(mesh) {
+        if let Some(body) = extrusion(k, mesh, axis, tolerance)? {
+            return Ok(Some(body));
+        }
+    }
+    if let Some(body) = parts::reconstruct(k, mesh, tolerance)? {
+        return Ok(Some(body));
+    }
+    Ok(crossed::reconstruct(k, mesh, tolerance)?.ok())
 }
 
 /// Count every invalid edge use and give one deterministic example in mesh coordinates.
@@ -282,6 +370,7 @@ fn weld(
     source_positions: &[Vec3],
     source_triangles: &[[u32; 3]],
     tolerance: f64,
+    strips: Strips,
 ) -> Result<TriMesh> {
     check_budget(source_positions, source_triangles)?;
     let size = mesh_size(source_positions);
@@ -384,6 +473,9 @@ fn weld(
     }
     remove_fins(&mut kept);
     resolve_slivers(&mut kept, &slivers)?;
+    if strips == Strips::Close {
+        close_strips(&mut kept, &slivers, &positions, epsilon)?;
+    }
     let mut used: Vec<Option<u32>> = vec![None; positions.len()];
     let mut kept_positions = Vec::new();
     let mut triangles = Vec::new();
@@ -517,6 +609,124 @@ fn resolve_slivers(
         .filter_map(|(.., source)| source)
         .collect();
     restore_closing_needles(kept, &users, needles);
+    Ok(())
+}
+
+/// Close the sides a strip of slivers leaves open. A strip says only in what order points lie on
+/// one straight edge. Where both its sides split that edge, at different points, two slivers can
+/// share a long side that no kept triangle runs, so neither splits a neighbour and
+/// [`resolve_slivers`] leaves the two sides of the strip with different points (#38555). Each
+/// side still open that a sliver runs is split at every corner of its strip (the slivers joined
+/// to it by shared sides) that lies on it, within the weld distance. Sides two triangles already
+/// share are not touched, so a mesh that was closed without this is left as it is.
+fn close_strips(
+    kept: &mut Vec<[u32; 3]>,
+    slivers: &[(u32, u32, u32, Option<[u32; 3]>)],
+    positions: &[Vec3],
+    epsilon: f64,
+) -> Result<()> {
+    let edge = |a: u32, b: u32| (a.min(b), a.max(b));
+    let sides = |[a, b, c]: [u32; 3]| [(a, b, c), (b, c, a), (c, a, b)];
+    let mut uses = BTreeMap::<(u32, u32), usize>::new();
+    for &t in kept.iter() {
+        for (a, b, _) in sides(t) {
+            *uses.entry(edge(a, b)).or_default() += 1;
+        }
+    }
+    let mut on_side = BTreeMap::<(u32, u32), Vec<usize>>::new();
+    for (i, &(u, v, middle, _)) in slivers.iter().enumerate() {
+        for (a, b, _) in sides([u, v, middle]) {
+            on_side.entry(edge(a, b)).or_default().push(i);
+        }
+    }
+    // Each open side a strip runs, with that strip's place in `strips`.
+    let mut open = BTreeMap::<(u32, u32), usize>::new();
+    let mut strips: Vec<Vec<u32>> = Vec::new();
+    let mut seen = vec![false; slivers.len()];
+    for start in 0..slivers.len() {
+        match seen.get_mut(start) {
+            Some(s) if !*s => *s = true,
+            _ => continue,
+        }
+        let mut corners = Vec::new();
+        let mut stack = vec![start];
+        while let Some(i) = stack.pop() {
+            let Some(&(u, v, middle, _)) = slivers.get(i) else {
+                continue;
+            };
+            corners.extend([u, v, middle]);
+            for (a, b, _) in sides([u, v, middle]) {
+                if uses.get(&edge(a, b)) == Some(&1) {
+                    open.insert(edge(a, b), strips.len());
+                }
+                // Every sliver on a side joins the strip the first time the side is read.
+                for j in on_side.remove(&edge(a, b)).into_iter().flatten() {
+                    if let Some(s) = seen.get_mut(j).filter(|s| !**s) {
+                        *s = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        corners.sort_unstable();
+        corners.dedup();
+        strips.push(corners);
+    }
+    if open.is_empty() {
+        return Ok(());
+    }
+    let mut tests = 0usize;
+    let mut todo = std::mem::take(kept);
+    todo.reverse();
+    while let Some(t) = todo.pop() {
+        let mut cut = None;
+        for (a, b, apex) in sides(t) {
+            let Some(corners) = open.get(&edge(a, b)).and_then(|&s| strips.get(s)) else {
+                continue;
+            };
+            let (Some(&p), Some(&q)) = (positions.get(a as usize), positions.get(b as usize))
+            else {
+                return Err(invalid("missing triangle vertex"));
+            };
+            let along = q - p;
+            let length = along.length();
+            tests = tests.saturating_add(corners.len());
+            if tests > 8_000_000 {
+                return Err(invalid(
+                    "closing strips of zero-area triangles exceeds its work budget",
+                ));
+            }
+            let mut on: Vec<(f64, u32)> = corners
+                .iter()
+                .filter(|&&c| c != a && c != b && c != apex)
+                .filter_map(|&c| {
+                    let from = *positions.get(c as usize)? - p;
+                    let at = from.dot(along);
+                    let margin = epsilon * length;
+                    (at > margin
+                        && at < length * length - margin
+                        && from.cross(along).length() <= margin)
+                        .then_some((at, c))
+                })
+                .collect();
+            if !on.is_empty() {
+                on.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+                cut = Some((a, b, apex, on));
+                break;
+            }
+        }
+        let Some((a, b, apex, on)) = cut else {
+            kept.push(t);
+            continue;
+        };
+        // The pieces run round the way the triangle did; each is looked at again for its other
+        // sides.
+        let mut from = a;
+        for c in on.into_iter().map(|(_, c)| c).chain([b]) {
+            todo.push([from, c, apex]);
+            from = c;
+        }
+    }
     Ok(())
 }
 

@@ -21,8 +21,8 @@ use solidcore::topology::edge;
 use solidcore_ops::affine::{rotation, then, translation};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::{
-    blend, make_box, make_cone, make_cylinder, make_sphere, Blend, Body, BooleanOp, CheckLevel,
-    Corners, Error, FitKind,
+    blend, make_box, make_cone, make_cylinder, make_sphere, make_torus, Blend, Body, BooleanOp,
+    CheckLevel, Corners, Error, FitKind,
 };
 
 /// The pin's seam ruling the subjects are built with (any off the gap's middle), in degrees from
@@ -1322,6 +1322,254 @@ fn a_round_beside_a_seam_that_ends_on_its_edge_equals_its_twin() {
     }
 }
 
+/// solidcraft#36895: a chamfer on an edge of the slanted flat holds its setback all along it
+/// wherever the cylinder's seam is. The wedge turns along the edge, so one offset for all of it
+/// is another size (0.02 % of the part on the issue's), which is what a seam gave in two places:
+/// - on the edge (11.5 to 36.9 degrees for the +X one), where it is two pieces, which were a
+///   chain of two edges and kept one offset;
+/// - on the wall that stays (180 to 360), where the seam splits the wall's rims: the far piece of
+///   a rim comes back to the flat at its other edge, where a ball of size 0 touches both, and
+///   that was read, or not, as the largest chamfer there is room for.
+///
+/// The stock with its seam at 90 degrees, cut away, has neither, and is its own mirror image.
+#[test]
+fn a_chamfer_on_a_slanted_flat_has_one_size_wherever_the_seam_is() {
+    all_fixes();
+    let edges = [[91.652, 40.0, 50.0], [-91.652, 40.0, 50.0]];
+    let chamfered = |seam: f64, at: [f64; 3], both: bool| {
+        let b = slanted_flat(seam);
+        let mut picks = vec![edge_within(&b, at, 1e-2)];
+        if both {
+            picks.push(edge_within(&b, [80.903, 58.777, 3.057], 1e-2));
+        }
+        blended_counts(&b, Blend::Chamfer, 3.5, &picks)
+            .unwrap_or_else(|e| panic!("seam at {seam}, {at:?}: {e}"))
+            .0
+    };
+    let twin = chamfered(90.0, edges[0], false);
+    let check = |got: f64, what: &str| {
+        // the chamfer takes some 700 of the part's two million
+        assert!(
+            (got - twin).abs() < 1e-3,
+            "{what}: volume {got} against the twin's {twin}"
+        );
+    };
+    for seam in [
+        4.5, 5.0, 5.5, 15.0, 20.0, 28.0, 35.128, 60.0, 150.0, 185.0, 190.0, 205.0, 215.0, 230.0,
+        252.0, 275.0, 295.0, 315.0, 335.0, 350.0, 352.5, 353.0, 353.5,
+    ] {
+        for at in edges {
+            check(
+                chamfered(seam, at, false),
+                &format!("seam at {seam}, {at:?}"),
+            );
+        }
+    }
+    check(
+        chamfered(35.128, edges[0], true),
+        "both pieces of the split edge",
+    );
+}
+
+/// solidcraft#37468: a chamfer of 0.147 on the slanted edge of a cylinder r 20.64, 35.36 tall, with
+/// everything past the plane x = 2.618 - 10.508 z / 35.36 cut off, has one size wherever the seam
+/// is. The section at the edge's lower end does not lie on both faces, so its solve moved off to
+/// another station of the edge, 11 along the rim for a chamfer of 0.147, and the chamfer's end was
+/// looked for from there: it was not found with the seam at -84 to 12 degrees, and the chamfer
+/// was made with one offset for all of the edge, 5 % too large.
+///
+/// To first order it takes `size^2 / 2` times the sine of the angle between the faces, along the
+/// edge: 0.3921. The faces curve in under the chamfer, by some `size / r` of it, 1 %.
+#[test]
+fn a_small_chamfer_on_a_steep_flat_has_one_size_wherever_the_seam_is() {
+    all_fixes();
+    let (r, h, x0) = (20.64_f64, 35.36, 2.618);
+    let slope = 10.508 / h;
+    let part = |seam: f64| {
+        let stock = seam_at(make_cylinder([0.0; 3], r, h).unwrap(), seam);
+        // the half space x >= 0 leant about +Y so that +X is the flat's normal (1, 0, slope), and
+        // moved along that normal onto the flat
+        let tool = make_box([0.0, -50.0, -150.0], [150.0, 100.0, 300.0]).unwrap();
+        let lean = rotation([0.0; 3], [0.0, 1.0, 0.0], -slope.atan()).unwrap();
+        let along = x0 / (1.0 + slope * slope);
+        let onto = translation([along, 0.0, along * slope]).unwrap();
+        tool.transform(&then(&lean, &onto).unwrap()).unwrap();
+        boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let z = 0.37 * h;
+    let x = x0 - slope * z;
+    for seam in [
+        180.0, -88.0, -84.0, -60.0, -40.0, 0.0, 8.0, 12.0, 16.0, 60.0,
+    ] {
+        let b = part(seam);
+        let whole = volume(&b);
+        let picks = [edge_within(&b, [x, (r * r - x * x).sqrt(), z], 1e-2)];
+        let got = blended_counts(&b, Blend::Chamfer, 0.147, &picks)
+            .unwrap_or_else(|e| panic!("seam at {seam}: {e}"));
+        let taken = whole - got.0;
+        assert!(
+            (taken - 0.3921).abs() < 0.004,
+            "seam at {seam}: {taken} taken"
+        );
+    }
+}
+
+/// solidcraft#40887: a tank (a cylinder r 20 up to z = 30, half a ball r 20 on it) with a pipe r 5
+/// along +X at height `h` through the smooth circle where the two meet, joined; the pipe's seam
+/// at `seam` degrees from straight down. The edge round the pipe is in four pieces, split at the
+/// circle (twice), at the ball's seam and at the pipe's.
+fn pipe_through_a_dome_s_circle(h: f64, seam: f64) -> Body {
+    let wall = seam_at(make_cylinder([0.0; 3], 20.0, 30.0).unwrap(), 90.0);
+    let dome = seam_at(make_sphere([0.0, 0.0, 30.0], 20.0).unwrap(), 0.0);
+    let tank = boolean(wall, dome, BooleanOp::Union).unwrap().unwrap();
+    let pipe = seam_at(make_cylinder([0.0; 3], 5.0, 40.0).unwrap(), seam);
+    // +Z to +X, +X to -Z
+    let lay = rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap();
+    let up = translation([0.0, 0.0, h]).unwrap();
+    pipe.transform(&then(&lay, &up).unwrap()).unwrap();
+    boolean(tank, pipe, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// solidcraft#40887: a round of 2 round the pipe of [`pipe_through_a_dome_s_circle`], the pipe's
+/// seam within the round's reach of the circle, so that the seam is moved off the short piece it
+/// leaves. The edge goes all the way round the pipe and leaves no gap for it, but the rounding of
+/// the pieces' ends left one of 2e-12 degrees between two of them: the seam went there, through
+/// the vertex on the circle, and the round was refused ("Corner Edge Computation Failure") or
+/// built, as the rounding fell.
+///
+/// The volume the round adds is the same wherever the seam is. It is the space between the ball
+/// and the two walls, integrated in the planes square to the path of the ball's centre (a point
+/// 22 from the tank's axis or the dome's centre and 7 from the pipe's axis), each plane's area
+/// weighted by its distance from the path's axis of curvature, to 2e-6.
+#[test]
+fn a_round_all_the_way_round_a_pipe_does_not_move_its_seam_onto_a_vertex() {
+    all_fixes();
+    // the circle's vertices are at 154.16, 143.13, 134.43 and 126.87 degrees each way
+    for (h, seam, want) in [
+        (25.5, 145.0, 20.00327),
+        (25.5, -153.0, 20.00327),
+        (26.0, 138.0, 19.70208),
+        (26.0, -144.0, 19.70208),
+        (26.5, -135.0, 19.38722),
+        (27.0, 125.13, 19.06503),
+    ] {
+        let b = pipe_through_a_dome_s_circle(h, seam);
+        let (k, brep) = kernel_copy(&b);
+        let picks: Vec<usize> = brep
+            .edge_list()
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| {
+                let interval = brep.edge(e).unwrap().interval;
+                let curve = edge::curve(&brep, e).unwrap().unwrap();
+                [0.0, 0.3, 0.7, 1.0].into_iter().all(|t| {
+                    let p = curve.evaluate_point(&k, interval.evaluate(t)).unwrap();
+                    (p.y.hypot(p.z - h) - 5.0).abs() < 1e-4 && p.x < 21.0
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(picks.len(), 4, "height {h}, seam {seam}: the edge's pieces");
+        let before = volume(&b);
+        let (after, _) = blended_counts(&b, Blend::Round, 2.0, &picks)
+            .unwrap_or_else(|e| panic!("height {h}, seam {seam}: {e}"));
+        let added = after - before;
+        assert!(
+            (added - want).abs() < 1e-5,
+            "height {h}, seam {seam}: adds {added}, not {want}"
+        );
+    }
+}
+
+/// A ring (a torus of `major` and `minor` radius) with its top cut flat at `flat` and a notch
+/// `width` wide and `depth` deep cut across the flat, its middle at `at` degrees from the ring's
+/// seam.
+fn notched_ring([major, minor, flat]: [f64; 3], [width, depth]: [f64; 2], at: f64) -> Body {
+    let ring = make_torus([0.0; 3], major, minor).unwrap();
+    let wide = 4.0 * (major + minor);
+    let above = make_box([-0.5 * wide, -0.5 * wide, flat], [wide, wide, 20.0]).unwrap();
+    let ring = boolean(ring, above, BooleanOp::Subtract).unwrap().unwrap();
+    let corner = [major - 1.4 * minor, -0.5 * width, flat - depth];
+    let notch = make_box(corner, [2.8 * minor, width, 20.0]).unwrap();
+    let turn = rotation([0.0; 3], [0.0, 0.0, 1.0], at.to_radians()).unwrap();
+    notch.transform(&turn).unwrap();
+    boolean(ring, notch, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// What a round of `r` takes off the outer rim of the flat of [`notched_ring`]. Its section, the
+/// same all round, lies between the flat, the tube's circle and the ball's, whose centre is
+/// `minor - r` from the tube's and `r` under the flat: its area and its moment about the ring's
+/// axis are integrals over the two arcs. Pappus gives the whole ring's volume; the notch, whose
+/// walls are parallel, leaves out `width` times the area (to `width^2 / 24` of its square radius,
+/// under 1e-6 of it here).
+fn round_off_the_rim([major, minor, flat]: [f64; 3], width: f64, r: f64) -> f64 {
+    let up = flat - r;
+    let out = ((minor - r).powi(2) - up * up).sqrt();
+    // the integrals of x dz and x^2 / 2 dz along an arc about (cx, _) from angle `a` to `z`
+    let arc = |cx: f64, rad: f64, a: f64, z: f64| {
+        let at = |t: f64| {
+            let (sin, cos) = t.sin_cos();
+            let square = 0.5 * (t + sin * cos);
+            let cube = sin - sin.powi(3) / 3.0;
+            [
+                rad * (cx * sin + rad * square),
+                0.5 * rad * (cx * cx * sin + 2.0 * cx * rad * square + rad * rad * cube),
+            ]
+        };
+        [at(z)[0] - at(a)[0], at(z)[1] - at(a)[1]]
+    };
+    let touch = up.atan2(out);
+    let tube = arc(0.0, minor, touch, (flat / minor).asin());
+    let ball = arc(out, r, touch, std::f64::consts::FRAC_PI_2);
+    let (area, moment) = (tube[0] - ball[0], tube[1] - ball[1]);
+    std::f64::consts::TAU * (major * area + moment) - width * area
+}
+
+/// solidcraft#40887: the flat rim of a ring with a narrow notch (0.1 to 0.6 degrees) on the ring's
+/// seam or a little past it. The notch is the only gap the rim leaves, and the seam goes into it
+/// where a piece the seam cuts off the rim is too short for the round. Passed over as too narrow,
+/// the seam stayed across the rim 0.0016 from the notch and the round of the larger ring was
+/// refused (`TooLarge`). A notch off the seam gives the same volume.
+#[test]
+fn a_ring_s_seam_goes_into_a_narrow_notch_of_its_rim() {
+    all_fixes();
+    let small = [17.543_f64, 4.704, 3.142272];
+    let large = [29.936, 7.123, 2.306];
+    for (ring, notch, at, r) in [
+        (large, [0.064, 2.146], 0.0525, 1.965),
+        (large, [0.064, 2.146], 100.0, 1.965),
+        (small, [0.091854828, 0.754], 0.15, 1.34),
+        (small, [0.091854828, 0.754], 100.0, 1.34),
+        (small, [0.2, 0.754], 0.0, 1.34),
+    ] {
+        let rim = ring[0] + (ring[1] * ring[1] - ring[2] * ring[2]).sqrt();
+        let b = notched_ring(ring, notch, at);
+        let (k, brep) = kernel_copy(&b);
+        let picks: Vec<usize> = brep
+            .edge_list()
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| {
+                let interval = brep.edge(e).unwrap().interval;
+                let curve = edge::curve(&brep, e).unwrap().unwrap();
+                [0.0, 0.3, 0.7, 1.0].into_iter().all(|t| {
+                    let p = curve.evaluate_point(&k, interval.evaluate(t)).unwrap();
+                    (p.x.hypot(p.y) - rim).abs() < 1e-4 && (p.z - ring[2]).abs() < 1e-4
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let before = volume(&b);
+        let (after, _) = blended_counts(&b, Blend::Round, r, &picks)
+            .unwrap_or_else(|e| panic!("ring {ring:?}, notch {notch:?} at {at}: {e}"));
+        let (off, want) = (before - after, round_off_the_rim(ring, notch[0], r));
+        assert!(
+            (off - want).abs() < 1e-5,
+            "ring {ring:?}, notch {notch:?} at {at}: takes {off} off, not {want}"
+        );
+    }
+}
+
 /// The socket of solidcraft#21939: a 10 x 5 x 10 block at (-5, 0, 0), a channel r 0.9 cut 6 up
 /// from (0, -`d`, 5), its seam at `seam` degrees from +X, and a sphere r 1 about (0, 0, 5) cut.
 /// The channel leaves the face y = 0 at x = +-sqrt(0.81 - d^2) and runs over the socket's top.
@@ -1376,4 +1624,160 @@ fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
             reference.0
         );
     }
+}
+
+/// A 60 x 40 x 40 block about the X axis with a bore r 8 along it, its seam at `seam` degrees
+/// from +Y toward +Z, and a hole r `hole` along +Z from the bore's axis at x = 30 out through the
+/// block's top.
+fn crossed_bore(hole: f64, seam: f64) -> Body {
+    let sub = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let block = make_box([0.0, -20.0, -20.0], [60.0, 40.0, 40.0]).unwrap();
+    let bore = seam_at(make_cylinder([0.0; 3], 8.0, 60.0).unwrap(), seam);
+    // x to +Y, y to +Z, z to +X: a rotation
+    bore.transform(&[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let across = seam_at(make_cylinder([0.0; 3], hole, 20.0).unwrap(), 35.128);
+    across
+        .transform(&translation([30.0, 0.0, 0.0]).unwrap())
+        .unwrap();
+    sub(sub(block, bore), across)
+}
+
+/// The angles in degrees from +Y toward +Z of the middles of the seam edges of [`crossed_bore`]'s
+/// bore.
+fn bore_seams(b: &Body) -> Vec<f64> {
+    let (k, mut brep) = kernel_copy(b);
+    let mut at = Vec::new();
+    for e in brep.edge_list().to_vec() {
+        if edge::faces(&brep, e, None).unwrap().len() != 1
+            || !edge::is_seam(&k, &mut brep, e).unwrap()
+        {
+            continue;
+        }
+        let interval = brep.edge(e).unwrap().interval;
+        let m = edge::curve(&brep, e)
+            .unwrap()
+            .unwrap()
+            .evaluate_point(&k, 0.5 * (interval.min() + interval.max()))
+            .unwrap();
+        if (m.y.hypot(m.z) - 8.0).abs() < 1e-6 {
+            at.push(m.z.atan2(m.y).to_degrees());
+        }
+    }
+    at
+}
+
+/// What a round of `size` takes off the mouth of a hole r `hole` that meets a bore r `bore`
+/// square, axis to axis. The ball's centre runs where the two cylinders `size` larger cross. The
+/// volume is the flux of (x, 0, 0), x along the hole, through what bounds it: none through the
+/// hole's wall, and through the round and the strip of the bore under it the integral of x over
+/// the plane square to the hole.
+fn off_crossed_mouth(bore: f64, hole: f64, size: f64) -> f64 {
+    // the round's point at `turn` about the hole and `part` of the way from the hole's wall to
+    // the bore's, as [along the hole, along the bore, across both]
+    let round = |turn: f64, part: f64| -> [f64; 3] {
+        let (sin, cos) = turn.sin_cos();
+        let (z, y) = ((hole + size) * cos, (hole + size) * sin);
+        let x = ((bore + size).powi(2) - y * y).sqrt();
+        let to_hole = [0.0, -cos, -sin];
+        let to_bore = [-x / (bore + size), 0.0, -y / (bore + size)];
+        let between = (to_hole[2] * to_bore[2]).acos();
+        let [a, b] = [(1.0 - part) * between, part * between].map(|t| t.sin() / between.sin());
+        [
+            x + size * (a * to_hole[0] + b * to_bore[0]),
+            z + size * (a * to_hole[1] + b * to_bore[1]),
+            y + size * (a * to_hole[2] + b * to_bore[2]),
+        ]
+    };
+    // the bore's strip under it, between the same two rims
+    let strip = |turn: f64, part: f64| -> [f64; 3] {
+        let ([_, z0, y0], [_, z1, y1]) = (round(turn, 0.0), round(turn, 1.0));
+        let (z, y) = (z0 + part * (z1 - z0), y0 + part * (y1 - y0));
+        [(bore * bore - y * y).sqrt(), z, y]
+    };
+    let flux = |at: &dyn Fn(f64, f64) -> [f64; 3]| {
+        // whole turns by equal steps, the parts by Simpson
+        let (turns, parts, h) = (240, 200, 1e-5);
+        let mut sum = 0.0;
+        for i in 0..turns {
+            let turn = f64::from(i) / f64::from(turns) * std::f64::consts::TAU;
+            for j in 0..=parts {
+                let part = f64::from(j) / f64::from(parts);
+                let weight = match j {
+                    0 => 1.0,
+                    j if j == parts => 1.0,
+                    j if j % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                let slope = |[_, z0, y0]: [f64; 3], [_, z1, y1]: [f64; 3]| {
+                    [(z1 - z0) / (2.0 * h), (y1 - y0) / (2.0 * h)]
+                };
+                let [zt, yt] = slope(at(turn - h, part), at(turn + h, part));
+                let [zp, yp] = slope(at(turn, part - h), at(turn, part + h));
+                sum += weight * at(turn, part)[0] * (zp * yt - yp * zt);
+            }
+        }
+        sum * std::f64::consts::TAU / f64::from(turns) / (3.0 * f64::from(parts))
+    };
+    flux(&round) - flux(&strip)
+}
+
+/// A hole that opens into a crossing bore, its mouth rounded so far that the round's rail on the
+/// bore passes the bore's seam, which the mouth itself does not reach (solidcraft#40888: 3 on a
+/// hole r 6 in a bore r 8 was refused as not a closed solid, 2.95 built). The rail reaches
+/// asin((`hole` + size) / (8 + size)) either side of the hole's axis, 54.9 degrees at 3; the seam
+/// of SolidCraft's cylinders is 35.128 degrees from +Y, 54.872 from it. The pass with the seam
+/// turned away built, and the seam was put back on a face reversed since. The volume is
+/// [`off_crossed_mouth`]'s, and the bore's seam is back on its ruling.
+#[test]
+fn a_mouth_in_a_bore_rounded_past_the_bore_s_seam_builds() {
+    all_fixes();
+    let mut failed = Vec::new();
+    for (hole, size, seam) in [
+        (6.0, 2.95, 35.128),
+        (6.0, 3.0, 35.128),
+        (6.0, 3.0, 38.0),
+        (6.0, 5.0, 35.128),
+        (6.5, 3.0, 35.128),
+    ] {
+        let b = crossed_bore(hole, seam);
+        let before = volume(&b);
+        let at = [30.0, hole, (64.0 - hole * hole).sqrt()];
+        let want = off_crossed_mouth(8.0, hole, size);
+        match blended(&b, Blend::Round, size, at) {
+            Ok((after, _)) if (before - after - want).abs() > 1e-5 => failed.push(format!(
+                "hole {hole}, round {size}, seam {seam}: {} off for {want}",
+                before - after
+            )),
+            Ok(_) => {
+                let back = bore_seams(&b);
+                if back.is_empty() || back.iter().any(|a| (a - seam).abs() > 1e-6) {
+                    failed.push(format!("hole {hole}, round {size}: seam at {back:?}"));
+                }
+            }
+            Err(e) => failed.push(format!("hole {hole}, round {size}, seam {seam}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The chamfer past that seam ([`a_mouth_in_a_bore_rounded_past_the_bore_s_seam_builds`]) is the
+/// one the same part gives with the seam on the bore's far side.
+#[test]
+fn a_mouth_in_a_bore_chamfered_past_the_bore_s_seam_equals_its_twin() {
+    all_fixes();
+    let at = [30.0, 6.0, 28.0_f64.sqrt()];
+    let off = |seam: f64| {
+        let b = crossed_bore(6.0, seam);
+        let before = volume(&b);
+        blended(&b, Blend::Chamfer, 2.0, at).map(|(after, _)| before - after)
+    };
+    let twin = off(-90.0).unwrap_or_else(|e| panic!("the twin (seam at -90) builds: {e}"));
+    let got = off(35.128).unwrap_or_else(|e| panic!("seam at 35.128: {e}"));
+    assert!((got - twin).abs() < 1e-5, "{got} against the twin's {twin}");
 }

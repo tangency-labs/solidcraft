@@ -38,7 +38,8 @@
 //!
 //! **Which mitres take it** is read off the two rounds' definitions before anything is
 //! solved ([`section_pair`]): circular or G2 sections of one constant radius, one plane among
-//! their faces, and each one's other face a plane, a cylinder or an extrusion square to it.
+//! their faces, and each one's other face a plane, a cylinder or an extrusion square to it (a
+//! G2 pair's also a plane or a cone leaning on it, both by one angle).
 //! A round of an exact class on such faces is one too (#30357): along a line a cylinder,
 //! along an arc a torus, its net one quarter circle across, as a traced round's is. Where a
 //! line meets an arc 0.08 degrees off tangent the two touch at X as any such pair does. Two
@@ -46,8 +47,11 @@
 //! trace.
 //! G2 rounds take it too: on a plane and a wall square to it, a G2 section is one profile
 //! whichever way the rail runs, the wall's curvature across a section square to the plane
-//! being 0 (a straight top edge's round meets an arc's at the half disc's end). A G2 pair
-//! whose mitre is not proved keeps its trace.
+//! being 0 (a straight top edge's round meets an arc's at the half disc's end). Two drafted
+//! walls serve as well where both lean by one angle: a plane, or a cone about the shared
+//! plane's normal, is cut by a section square to the rail in a straight line, so the wedge
+//! and with it the profile is the same on both (#36224: a drafted block's top edges, G2,
+//! were left open by their trace). A G2 pair whose mitre is not proved keeps its trace.
 //!
 //! **Its ends.** The curves take the mitre's own derivatives at X and S, from the same
 //! equations. A distance proved over the whole edge says nothing of the tangent at its ends,
@@ -255,16 +259,28 @@ impl SectionPair {
     }
 }
 
+/// A round of constant radius on a plane ([`round_on_plane`]).
+struct RoundOnPlane {
+    /// A point of the plane.
+    origin: Point3,
+    /// Its unit normal.
+    normal: Vec3,
+    /// The round's radius.
+    radius: f64,
+    /// Its sections' order: 1 circular, 2 curvature-continuous.
+    order: u32,
+    /// How far its other face leans off square to the plane: the sine of that angle, without
+    /// its sense (two walls that lean opposite ways do not meet at one parameter across, and
+    /// their mitre is then not proved); 0 for a wall square to the plane.
+    lean: f64,
+}
+
 /// The plane a round of constant radius rolls on with a circular or G2 section, where its
-/// other face stands upright on that plane: the plane's point and unit normal, the radius
-/// and the section's order, for the plane of support `flat`. The round is `surface`, read by its definition:
+/// other face stands upright on that plane, or for a G2 section leans on it by one angle all
+/// along, for the plane of support `flat`. The round is `surface`, read by its definition:
 /// one kept as that, or one of an exact class (a cylinder, a torus) whose net runs along
 /// its leader in `u`. `None` for any other surface.
-fn upright_round(
-    k: &Kernel,
-    surface: &Surface,
-    flat: usize,
-) -> Result<Option<(Point3, Vec3, f64, u32)>> {
+fn round_on_plane(k: &Kernel, surface: &Surface, flat: usize) -> Result<Option<RoundOnPlane>> {
     let Some(blend) = surface.procedural_blend() else {
         return Ok(None);
     };
@@ -306,20 +322,35 @@ fn upright_round(
     }
     let normal = normal * (1.0 / length);
     // square to the plane: a plane whose normal lies in it, or a cylinder or an extrusion
-    // along its normal
-    let upright = match wall.kind() {
+    // along its normal; leaning by one angle, for a G2 section: any other plane, or a cone
+    // about the normal
+    let leaning = |lean: f64| {
+        if lean <= AGREE {
+            Some(0.0)
+        } else {
+            (order == 2).then_some(lean)
+        }
+    };
+    let square = |upright: bool| upright.then_some(0.0);
+    let lean = match wall.kind() {
         SurfaceKind::Plane(other) => {
             let (_, n, _) = other.is_planar();
-            n.dot(normal).abs() <= AGREE * n.length()
+            leaning(n.dot(normal).abs() / n.length())
         }
         SurfaceKind::Cone(cone) => {
-            cone.is_cylinder_class()
-                && cone.semi_angle_deg() == 0.0
-                && cone.rev.position().z_axis().cross(normal).length() <= AGREE
+            let about = cone.rev.position().z_axis().cross(normal).length() <= AGREE;
+            if cone.is_cylinder_class() && cone.semi_angle_deg() == 0.0 {
+                square(about)
+            } else {
+                // a cone kept as one with no angle (a rounded knob's wall) is no cylinder: a
+                // circular round on it keeps the construction it had
+                let lean = crate::math::det::sin(cone.semi_angle_deg().to_radians()).abs();
+                (about && order == 2).then_some(lean)
+            }
         }
         SurfaceKind::SurfOfExtrusion(extrusion) => {
             let along = extrusion.extrusion_vector();
-            along.cross(normal).length() <= AGREE * along.length()
+            square(along.cross(normal).length() <= AGREE * along.length())
         }
         SurfaceKind::BSpline(net) => {
             // (a G2 round, which main traced without asking, keeps its trace on an error
@@ -327,22 +358,29 @@ fn upright_round(
             match SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(k, net, 1.0) {
                 Ok(Some(extrusion)) => {
                     let along = extrusion.extrusion_vector();
-                    along.cross(normal).length() <= AGREE * along.length()
+                    square(along.cross(normal).length() <= AGREE * along.length())
                 }
-                Ok(None) => false,
-                Err(e) if order == 2 && !e.is_cancelled() => false,
+                Ok(None) => None,
+                Err(e) if order == 2 && !e.is_cancelled() => None,
                 Err(e) => return Err(e),
             }
         }
-        _ => false,
+        _ => None,
     };
-    Ok(upright.then_some((origin, normal, radius, order)))
+    Ok(lean.map(|lean| RoundOnPlane {
+        origin,
+        normal,
+        radius,
+        order,
+        lean,
+    }))
 }
 
 /// Whether the mitre `mitre` is one this module builds, read off the two rounds before
 /// anything is solved (module docs): a Mitre turn's edge between the rails' crossing X and
 /// the side vertex S, on two rounds read by their definitions, of one constant radius with
-/// circular or G2 sections (both alike), rolling on one plane, each one's other face square to that plane.
+/// circular or G2 sections (both alike), rolling on one plane, each one's other face square to
+/// that plane, or for G2 sections both leaning on it by one angle.
 /// `None` for every other edge, which keeps its own construction.
 ///
 /// # Errors
@@ -389,22 +427,23 @@ pub fn section_pair(k: &Kernel, pseudo: &FilletBrep, mitre: EdgeId) -> Result<Op
     ) else {
         return Ok(None);
     };
-    // one plane among the faces of both, each one's other face square to it
+    // one plane among the faces of both, their other faces at one angle to it
     let mut shared = None;
     for (flat0, flat1) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-        let (Some((o0, n0, r0, order0)), Some((o1, n1, r1, order1))) = (
-            upright_round(k, surface0, flat0)?,
-            upright_round(k, surface1, flat1)?,
+        let (Some(a), Some(b)) = (
+            round_on_plane(k, surface0, flat0)?,
+            round_on_plane(k, surface1, flat1)?,
         ) else {
             continue;
         };
-        let size = 1.0 + o0.max_dimension() + o1.max_dimension();
-        if order0 == order1
-            && (r0 - r1).abs() <= EFF_ZERO * r0
-            && n0.cross(n1).length() <= AGREE
-            && (o1 - o0).dot(n0).abs() <= AGREE * size
+        let size = 1.0 + a.origin.max_dimension() + b.origin.max_dimension();
+        if a.order == b.order
+            && (a.radius - b.radius).abs() <= EFF_ZERO * a.radius
+            && (a.lean - b.lean).abs() <= AGREE
+            && a.normal.cross(b.normal).length() <= AGREE
+            && (b.origin - a.origin).dot(a.normal).abs() <= AGREE * size
         {
-            shared = Some(order0);
+            shared = Some(a.order);
             break;
         }
     }

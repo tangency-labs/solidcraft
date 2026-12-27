@@ -90,7 +90,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          subassemblies) | top (the component's direct children, subassemblies as one row each) | all (as top, each subassembly's \
          own rows listed after it, to any depth: items 1.1, 1.1.1, as in the CSV); show_purchased_contents?: true (in all, a \
          purchased part's contents listed under it too); show_suppressed_parts?: true (a part a configuration switches off, with \
-         no bodies and a suppressed feature of its own, listed as placed; by default it counts nowhere); group_by?: [\"part_number\"] \
+         no bodies and a suppressed feature of its own, or a suppressed linked design with all its parts, listed as placed; by \
+         default it counts nowhere); group_by?: [\"part_number\"] \
          (default; components without a part number get a row per definition) | [\"definition\"]; group_children?: true (a component \
          with a part number is one row, the parts placed inside it listed under it as children: [{item, part_number, description, \
          revision, each, count, definition, material, mass_g?}], not as rows of their own); mass?: true (measures each part: \
@@ -281,7 +282,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     if changed.iter().any(|k| k == BOM_QUANTITY)
         && let Some(text) = metadata.bom_quantity()
     {
-        bom::amount(&s.doc, text).map_err(|e| bad(cmd, format!("`{BOM_QUANTITY}`: {e}")))?;
+        crate::cmd::features::typed(text).and_then(|()| bom::amount(&s.doc, text)).map_err(|e| bad(cmd, format!("`{BOM_QUANTITY}`: {e}")))?;
     }
     // What a virtual component may not hold is `Session::execute`'s check, for every command.
     if metadata.is_virtual() && s.active_component == id {

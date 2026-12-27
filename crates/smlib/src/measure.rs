@@ -69,6 +69,13 @@ impl Brep {
         core::mass_properties(self.core(), relative_accuracy)
     }
 
+    /// Whether the body surely encloses a positive volume, decided at a fraction of
+    /// [`Brep::mass_properties`]' work and leaving on the body what that leaves. `false` says
+    /// nothing (a thin shell, a body turned inside out): [`Brep::mass_properties`] then decides.
+    pub fn clearly_encloses_volume(&self) -> Result<bool> {
+        core::clearly_encloses_volume(self.core())
+    }
+
     /// The exact axis-aligned box, least corner then greatest: the extrema of every vertex, edge
     /// and face on its exact curve or surface, not grown by tolerances or control hulls.
     pub fn bounds(&self) -> Result<([f64; 3], [f64; 3])> {
@@ -92,6 +99,18 @@ impl Brep {
     /// with no NURBS net, a piece it cannot bound) or there is no such face.
     pub fn curve_face_gap_bound(&self, curve: &solidcore_record::brep::Curve, interval: [f64; 2], face: usize, floor: f64) -> Result<Option<f64>> {
         core::curve_face_gap_bound(self.core(), curve, interval, face, floor)
+    }
+
+    /// [`Self::curve_face_gap_bound`] to the side of the face's domain that the curve runs along:
+    /// a bound of the same distance that stays near it where the face turns back over that side.
+    pub fn curve_face_side_gap_bound(
+        &self,
+        curve: &solidcore_record::brep::Curve,
+        interval: [f64; 2],
+        face: usize,
+        floor: f64,
+    ) -> Result<Option<f64>> {
+        core::curve_face_side_gap_bound(self.core(), curve, interval, face, floor)
     }
 
     /// Total area of every face, each counted once, so sheets and open shells too.

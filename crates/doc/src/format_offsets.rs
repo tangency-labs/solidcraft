@@ -175,6 +175,60 @@ mod tests {
     }
 
     #[test]
+    fn curve_pick_holes_are_bounded_and_never_refused_for_not_fitting() {
+        let read = |pick: &Value| {
+            crate::format::validate_profile_selection(&pick.to_string()).is_ok() && serde_json::from_value::<ProfileSel>(pick.clone()).is_ok()
+        };
+        let pick = |holes: Value| json!({"type":"curves","loops":[["l1","l2"],["c1"]],"holes":holes});
+        assert!(read(&pick(json!([[["c2"]], []]))));
+        // A release before `holes` keeps the list as it was beside other loops, or another kind.
+        assert!(read(&pick(json!([[["c2"]]]))));
+        assert!(read(&pick(json!([[], [], []]))));
+        for mut other in [
+            json!({"type":"all"}),
+            json!({"type":"drawn_material_filled"}),
+            json!({"type":"indices","indices":[0]}),
+            json!({"type":"offset_boundaries","associations":["o1"]}),
+            json!({"type":"text_regions","links":["t1"]}),
+            json!({"type":"linked_faces","links":["k1"]}),
+            json!({"type":"sided_curves","loops":[[{"curve":"c1","side":"inside"}]]}),
+            json!({"type":"whole_boundaries","profiles":[{"outer":["c1"],"holes":[]}]}),
+            json!({"type":"mixed","picks":[{"type":"indices","indices":[0]}]}),
+        ] {
+            other["holes"] = json!([[["c2"]]]);
+            assert!(read(&other), "refused {other}");
+        }
+        // The sizes are still bounded, and a hole has a curve.
+        let holes = |count: usize| (0..count).map(|k| vec![format!("h{k}")]).collect::<Vec<_>>();
+        assert!(read(&pick(json!([holes(1024), []]))));
+        assert!(!read(&pick(json!([holes(1025), []]))));
+        assert!(!read(&pick(json!([[(0..513).map(|k| format!("h{k}")).collect::<Vec<_>>()]]))));
+        assert!(!read(&pick(json!(vec![json!([]); 1025]))));
+        assert!(!read(&pick(json!([[[]], []]))));
+    }
+
+    #[test]
+    fn sided_profile_picks_bound_nonempty_lists_and_total_curve_entries() {
+        let valid = |pick: Value| validate_raw(&json!({"features":[{"type":"extrude","profiles":pick}]})).is_ok();
+        // An empty curves pick had no side data and remains readable.
+        assert!(valid(json!({"type":"curves","loops":[],"sides":[]})));
+        assert!(!valid(json!({"type":"sided_curves","loops":[[]]})));
+        let mut sides = vec![json!([{"curve":"c1","side":"inside"}]); 133];
+        let loops = vec![["c1"]; 133];
+        assert!(valid(json!({"type":"curves","loops":loops,"sides":sides})));
+        sides.pop();
+        assert!(!valid(json!({"type":"curves","loops":loops,"sides":sides})));
+        // A single extra entry past the previous 128 × 512 worst case must still fail.
+        let full = (0..512).map(|i| json!({"curve":format!("c{i}"),"side":"left"})).collect::<Vec<_>>();
+        let mut many = vec![serde_json::to_string(&full).unwrap(); 128];
+        let check =
+            |rows: &[String]| crate::format::validate_profile_selection(&format!(r#"{{"type":"sided_curves","loops":[{}]}}"#, rows.join(",")));
+        assert!(check(&many).is_ok());
+        many.push(r#"[{"curve":"extra","side":"left"}]"#.into());
+        assert!(check(&many).is_err());
+    }
+
+    #[test]
     fn a_whole_boundary_loop_is_accepted_in_any_written_order() {
         // Any start and either direction of one closed loop name the same region (#6499).
         for curves in
@@ -318,6 +372,7 @@ mod tests {
             outputs: vec!["offset".into()],
             distance: 1.,
             closed: true,
+            free_ends: false,
             topology: None,
         });
         let mut document = Document::new("legacy offset circles");
@@ -418,8 +473,12 @@ mod tests {
         ] {
             assert!(validate_raw(&design(bad.clone())).is_err(), "accepted {bad}");
         }
-        let read: ProfileSel = serde_json::from_value(json!({"type":"drawn_material"})).unwrap();
-        assert_eq!(read, ProfileSel::DrawnMaterial);
-        assert_eq!(serde_json::to_value(&read).unwrap(), json!({"type":"drawn_material"}));
+        for (tag, sel) in [("drawn_material", ProfileSel::DrawnMaterial), ("drawn_material_filled", ProfileSel::DrawnMaterialFilled)] {
+            let read: ProfileSel = serde_json::from_value(json!({"type": tag})).unwrap();
+            assert_eq!(read, sel);
+            assert_eq!(serde_json::to_value(&read).unwrap(), json!({"type": tag}));
+            assert!(validate_raw(&design(json!({"type": tag}))).is_ok());
+            assert!(validate_raw(&design(json!({"type": tag, "extra": true}))).is_err());
+        }
     }
 }
