@@ -7246,6 +7246,38 @@ mod tests {
         assert!((area(&s, "A") - expected).abs() < 1e-6, "rebuilt: {}", area(&s, "A"));
     }
 
+    /// `stitched-floors-thickened-0.74.0.sc`: three 100 mm floors, two of them at z = 0, and five
+    /// 40 mm walls, some given facing the other way, stitched and thickened by 1, saved by
+    /// SolidCraft 0.74.0. That release sews the two floors of one plane facing opposite ways and
+    /// thickens them to opposite sides: 49838.8333 mm³ with 28 faces. It opens as saved with
+    /// nothing said, and an edit of the Stitch rebuilds the same. Sewn to face one way, this sheet
+    /// is one Thicken refuses, with the way out in the message.
+    #[test]
+    fn stitched_floors_thickened_by_0_74_to_opposite_sides_stay_as_saved() {
+        let mut s = opened_0_62_0("stitched-floors-thickened-0.74.0.sc");
+        let as_saved = |s: &Session, when: &str| {
+            let made = volume(s, "Slab");
+            assert!((made - 49_838.833_333_333_86).abs() < 1e-5, "{when}: {made}");
+            assert_eq!(s.world_state().unwrap().body("Slab").unwrap().body.face_count(), 28, "{when}");
+        };
+        as_saved(&s, "opened");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{said}");
+        as_saved(&s, "rebuilt");
+        let step = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Stitch { .. })).unwrap().name.clone();
+        let sheets = ["W2y", "F0", "W1fx", "W0y", "W0fy", "W2x", "F2", "F1"];
+        let mut params = json!({"bodies": sheets, "allow_open": true});
+        run(&mut s, "timeline.redefine", json!({"feature": step, "command": "surface.stitch", "params": params}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        as_saved(&s, "edited");
+
+        run(&mut s, "edit.undo", json!({}));
+        params["faces_one_way"] = json!(true);
+        s.execute("timeline.redefine", &json!({"feature": step, "command": "surface.stitch", "params": params})).unwrap();
+        let refused: Vec<&str> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+        assert!(refused.len() == 1 && refused[0].contains("Unstitch the surface, thicken its faces one by one"), "{refused:?}");
+    }
+
     /// A block of 30 x 20 x 10 at the origin, `A`.
     fn block_a() -> (&'static str, Value) {
         ("solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}))
