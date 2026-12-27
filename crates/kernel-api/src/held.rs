@@ -1079,14 +1079,15 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// A constant round of the edges of `body` nearest `edges` at `radius`; where that is too
     /// large, each edge it does not fit on alone tapered to the room along it. The result held by
     /// this kernel, with its history over `[body]`, and the taper of each edge in `edges`' order
-    /// (`None` where the radius stays constant). `None`: the router runs solidcore's.
+    /// (`None` where the radius stays constant); with them the picks whose edges are gone, as
+    /// [`HeldKernel::fillet_removing`] gives them. `None`: the router runs solidcore's.
     #[allow(clippy::type_complexity)]
     fn fillet_tapered(
         &self,
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _radius: f64,
-    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<Option<crate::op_values::Taper>>), BackendError>> {
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<Option<crate::op_values::Taper>>, Vec<crate::Vec3>), BackendError>> {
         None
     }
 

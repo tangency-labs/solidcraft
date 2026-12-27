@@ -342,6 +342,7 @@ pub use blend_variable::fillet_chord;
 pub use blend_variable::fillet_chord_removing;
 pub use blend_variable::fillet_hold_line;
 pub use blend_variable::fillet_tapered;
+pub use blend_variable::fillet_tapered_removing;
 pub use blend_variable::fillet_variable;
 pub use blend_variable::fillet_variable_points;
 pub use blend_variable::fillet_variable_spline;

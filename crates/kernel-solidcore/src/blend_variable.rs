@@ -481,10 +481,17 @@ pub fn taper(body: &Body, edge_at: Vec3, radius: f64) -> Result<Taper> {
 /// on alone gets a [`taper`], and the rest the constant radius. The result and the taper of each
 /// edge (in `edges`' order; None where the radius is constant).
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
+    fillet_tapered_removing(body, edges, radius).map(|(b, tapers, _)| (b, tapers))
+}
+
+/// [`fillet_tapered`], with the picks whose edges a larger, overflowing constant round removed
+/// whole: they have no round.
+pub fn fillet_tapered_removing(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>, Vec<Vec3>)> {
+    let removing = |body: &Body, edges: &[Vec3]| crate::blend::fillet_turning_removing(body, edges, radius, crate::FilletTurn::Mitre);
     let _span = solidcraft_profile::span("kernel", "fillet_tapered");
-    let why = match crate::fillet(body, edges, radius) {
+    let why = match removing(body, edges) {
         Err(KernelError::TooLarge(why)) => why,
-        other => return other.map(|b| (b, vec![None; edges.len()])),
+        other => return other.map(|(b, gone)| (b, vec![None; edges.len()], gone)),
     };
     let mut tapers = vec![None; edges.len()];
     let mut constant = Vec::new();
@@ -507,10 +514,13 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
             cur = crate::record::after(fillet_variable_spline(&cur, *p, t.start, &t.spline)?, &cur, &counts);
         }
     }
+    let mut gone = Vec::new();
     if !constant.is_empty() {
-        cur = crate::record::after(crate::fillet(&cur, &constant, radius)?, &cur, &counts);
+        let (rounded, removed) = removing(&cur, &constant)?;
+        cur = crate::record::after(rounded, &cur, &counts);
+        gone = removed;
     }
-    Ok((cur, tapers))
+    Ok((cur, tapers, gone))
 }
 
 /// Chord-length fillet: each edge rounded so that the blend is `chord` wide across, from contact
@@ -875,6 +885,51 @@ mod tests {
     /// coarser mesh of the blend, a few mm³ off on these parts.
     fn fine_volume(b: &Body) -> f64 {
         b.mesh(&crate::MeshTolerance::chord(5e-4)).unwrap().measure().volume
+    }
+
+    /// tangency-labs/solidcraft#42550: a stepped ring, 22 high with a top 4 wide, turned 200 degrees,
+    /// on a plate with a wall before which the plate's top narrows from 10 to 3. A 4.1 round on the
+    /// ring's top inner edge takes the ring's whole top off, and the edge at its end with it: that
+    /// pick has no round and is given back, where every round is constant and where the plate's
+    /// front edge tapers beside it. The end edge has its own round without the larger one.
+    #[test]
+    fn a_tapered_fillet_gives_back_the_edge_its_larger_round_removes() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let section = [(4.0, 0.0), (18.0, 0.0), (18.0, -6.0), (9.0, -14.0), (8.0, -22.0), (4.0, -22.0)];
+        let outer = Loop2::polygon(&section.map(|(x, y)| Vec2::new(x, y)));
+        let turn = 200f64.to_radians();
+        let ring = crate::revolve(&Plane::XZ, &[Region2 { outer, holes: vec![] }], Vec2::ZERO, Vec2::new(0.0, -1.0), turn).unwrap().pop().unwrap();
+        let plate = box_solid(Vec3::new(-40.0, -35.0, -10.0), Vec3::new(40.0, 25.0, 0.0)).unwrap();
+        let wall = prism(&[(-40.0, -25.0), (40.0, -32.0), (40.0, -15.0), (-40.0, -15.0)], 8.0);
+        let join = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Union).unwrap().unwrap();
+        let part = join(&join(&plate, &wall), &ring);
+        let half = turn / 2.0;
+        let top = Vec3::new(4.0 * half.det_cos(), 4.0 * half.det_sin(), 22.0);
+        let (end, front) = (Vec3::new(6.0, 0.0, 22.0), Vec3::new(0.0, -35.0, 0.0));
+        let taper = |picks: &[Vec3]| {
+            let (b, tapers, gone) = fillet_tapered_removing(&part, picks, 4.1).unwrap_or_else(|e| panic!("{picks:?}: {e}"));
+            (measure(&b).unwrap().volume, tapers.iter().map(Option::is_some).collect::<Vec<_>>(), gone)
+        };
+        let same = |a: f64, b: f64| (a - b).abs() < 1e-9 * b;
+
+        let (without, tapered, gone) = taper(&[top]);
+        assert_eq!((tapered, gone), (vec![false], vec![]));
+        let (v, tapered, gone) = taper(&[top, end]);
+        assert_eq!((tapered, gone), (vec![false; 2], vec![end]));
+        assert!(same(v, without), "{v}, without the end edge {without}");
+
+        let (without, tapered, gone) = taper(&[front, top]);
+        assert_eq!((tapered, gone), (vec![true, false], vec![]));
+        for (picks, tapers) in [([front, top, end], vec![true, false, false]), ([end, top, front], vec![false, false, true])] {
+            let (v, tapered, gone) = taper(&picks);
+            assert_eq!((tapered, gone), (tapers, vec![end]), "{picks:?}");
+            assert!(same(v, without), "{picks:?}: {v}, without the end edge {without}");
+        }
+
+        let (without, ..) = taper(&[front]);
+        let (v, tapered, gone) = taper(&[front, end]);
+        assert_eq!((tapered, gone), (vec![true, false], vec![]));
+        assert!(v < without - 1.0, "the end edge has its own round: {v}, without it {without}");
     }
 
     /// A taper on the top front edge of a wedge, whose top face narrows to a point, and of a

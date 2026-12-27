@@ -221,12 +221,22 @@ pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize
 /// # Errors
 /// The kernel's refusal (a round too large that no taper fits).
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
+    fillet_tapered_removing(body, edges, radius).map(|(b, tapers, _)| (b, tapers))
+}
+
+/// [`fillet_tapered`], with the picks whose edges a larger, overflowing constant round removed
+/// whole: they are gone, so they are not rounded.
+///
+/// # Errors
+/// As [`fillet_tapered`].
+pub fn fillet_tapered_removing(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>, Vec<Vec3>)> {
     let op = OpKind::Fillet;
-    if let Some(made) = held_checked(body, op, || Ok(()), |k, h| k.fillet_tapered(h, edges, radius)) {
-        return made;
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| Some(k.fillet_tapered(h, edges, radius)?.map(|(b, tapers, gone)| (b, (tapers, gone))));
+    if let Some(made) = held_checked(body, op, || Ok(()), ask) {
+        return made.map(|(b, (tapers, gone))| (b, tapers, gone));
     }
     match which(op) {
-        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_tapered(body, edges, radius)),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_tapered_removing(body, edges, radius)),
     }
 }
 

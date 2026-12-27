@@ -338,8 +338,9 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         body: &dyn HeldBody,
         edges: &[solidcore_record::Vec3],
         radius: f64,
-    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<Option<solidcraft_kernel_api::op_values::Taper>>), BackendError>> {
-        let made = crate::fillet_tapered(Self::own(body)?, edges, radius).map(|(made, tapers)| (Self::hold_made(made), tapers));
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<Option<solidcraft_kernel_api::op_values::Taper>>, Vec<solidcore_record::Vec3>), BackendError>> {
+        let made = crate::fillet_tapered_removing(Self::own(body)?, edges, radius);
+        let made = made.map(|(made, tapers, gone)| (Self::hold_made(made), tapers, gone));
         Some(made.map_err(BackendError::from))
     }
 

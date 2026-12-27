@@ -2148,6 +2148,15 @@ pub fn fillet_tapered(_body: &Body, _edges: &[Vec3], _radius: f64) -> Result<(Bo
     refused("fillet tapered")
 }
 
+/// `fillet_tapered`, with the picks whose edges a larger, overflowing constant round removed
+/// whole: they are gone, so they are not rounded.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_tapered_removing(_body: &Body, _edges: &[Vec3], _radius: f64) -> Result<(Body, Vec<Option<Taper>>, Vec<Vec3>)> {
+    refused("fillet tapered removing")
+}
+
 /// Fillet one edge with the radius `spline` along it, its positions from the end nearest
 /// `start`. One end's radius may be zero.
 ///
