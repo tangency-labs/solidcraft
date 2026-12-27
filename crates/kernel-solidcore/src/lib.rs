@@ -418,6 +418,7 @@ pub use build::offset_loop;
 pub use build::path_nearest;
 pub use build::path_plane_normal;
 pub use build::path_polyline;
+pub use build::path_polyline_at_planes;
 pub use build::planar_face_record;
 pub use build::plane_gap;
 pub use build::plane_raised;
@@ -541,10 +542,12 @@ pub use iso::IsoLine;
 pub use iso::MAX_ISO_COUNT;
 pub use iso::iso_curves;
 pub use iso::iso_grid;
+pub use loft_blend::closed_loft;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
 pub use loft_centerline::loft_sheet_along_centerline;
+pub use loft_rails::loft_rails_meet;
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
@@ -620,6 +623,7 @@ pub use point_path::piece_points;
 pub use point_path::piece_spans;
 pub use point_path::point_path_outline;
 pub use point_path::point_path_points;
+pub use point_path::point_path_points_at_planes;
 pub use point_path::project_onto_face;
 pub use point_path::project_onto_face_with_turns;
 pub use point_path::project_past_face;
@@ -717,6 +721,7 @@ pub use rigor::with_rigor;
 pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
+pub use solidcraft_kernel_api::op_values::ClosedLoftSection;
 pub use solidcraft_kernel_api::{FurtherSide, OtherThere, ShortSides};
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
@@ -924,6 +929,7 @@ pub use surfaces::revolve_sheet_legacy_sides;
 pub use surfaces::revolve_sheet_whole_curves;
 pub use surfaces::space_loft_curve_point;
 pub use surfaces::space_loft_section_closed;
+pub use surfaces::space_loft_section_meets;
 pub use surfaces::stitch;
 pub use surfaces::sweep_sheet;
 pub use surfaces::sweep_sheet_point_path_whole_curves;
