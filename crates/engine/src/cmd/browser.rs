@@ -1393,7 +1393,7 @@ fn flag(p: &Value, key: &str, cmd: &str) -> Result<bool> {
 
 /// The browser groups that hold bodies, or components and so the bodies in them.
 fn body_groups(doc: &crate::doc::Document) -> HashSet<u64> {
-    doc.browser_groups.iter().filter(|g| g.folder == "bodies" || g.folder == "components").map(|g| g.id).collect()
+    doc.browser_groups.iter().filter(|g| g.folder == "bodies" || g.folder == "components").map(|g| u64::from(g.id)).collect()
 }
 
 /// Whether the browser folder or group `key` holds bodies in the placement at `path` or in one inside it: its Bodies
