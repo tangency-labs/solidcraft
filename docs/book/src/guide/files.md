@@ -16,6 +16,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | `.scdwg` drawing file (a drawing beside the design it draws) | yes | yes |
 | `.json` (self-contained plain JSON design) | yes | yes |
 | STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers) |
+| Packed STEP (`.stpZ`, `.step.gz`) | as STEP: the one STEP file inside, packed with ZIP or GZip | |
 | IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours |
 | FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns, a body's BaseFeature as its solid), else solids and sketches, through cadmpeg | |
 | Rhino `.3dm` | solids, through cadmpeg | Rhino 8, through cadmpeg: bodies with flat faces and straight edges exact, others as meshes; names and colours (desktop only) |
@@ -87,7 +88,11 @@ attributes, gets the armature, passive damping, friction and speed limit as `New
 `self_collision: false` (or `true`) turns an articulation's
 self-collision off (or on). Each body collides as `body.collision` says: `auto` and `mesh` as its
 mesh's convex hull, `box` and `sphere` as its bounding box or sphere (`cylinder` as the hull, with a
-warning) and `none` not at all. An open surface has no collision unless `box`, `sphere` or `cylinder` is
+warning) and `none` not at all; a body whose material has contact properties (`material.contact`:
+static and dynamic friction, restitution) has them bound to its collider as a physics material. They
+come along when a design is inserted into another or pasted there; a built-in material keeps the
+values this design gives it, if any.
+An open surface has no collision unless `box`, `sphere` or `cylinder` is
 chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
 drive and dynamics, with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
 warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
@@ -127,6 +132,10 @@ A STEP file says which edition of AP242 it follows, and SolidCraft writes Editio
 receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File › Export › CAD & 2D ›
 STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
 writes the file, with the same model and PMI: only the schema identifier and year it declares change.
+
+A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
+holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
+printing, export the body as 3MF.
 
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
@@ -173,6 +182,17 @@ as before. Preferences › General › Import with cadmpeg (off
 by default) reads STEP, IGES, FreeCAD and Rhino files with cadmpeg straight into B-rep instead of
 through SolidCraft's own STEP and IGES readers, to compare the two. Mesh bodies render,
 measure, move and export, but solid features need B-rep bodies.
+
+A **packed STEP file** (`.stpZ`, `.stepZ`, `.step.gz` or `.stp.gz`) opens and inserts like the
+STEP file inside it, with the same bodies, names, colours and PMI. SolidCraft tells ZIP, GZip and
+plain STEP text apart by the file's first bytes, so a file with the wrong one of these endings, or a
+packed file named `.step`, opens too. A ZIP archive must hold exactly one STEP file. One with
+several is refused with their names: unpack it and open the one you need. An archive with a password,
+or with a path that leads out of its folder, is refused as well. The file is unpacked in memory and
+never changed, and nothing keeps a link to it. As with any STEP file, opening it makes a new,
+unsaved design, and inserting it adds its bodies to the current design. With **Save as separate
+files**, the parts are written as `.sc` designs, and the top one of these is opened or inserted.
+STEP packages (`.stpA`) and STEP XML (`.stpx`, `.stpxZ`) are not read.
 
 A FreeCAD or Rhino object whose shape lists loose edges or points beside its faces (a compound
 made from a vendor STEP often holds the solids' own edges a second time) comes in as its solids:
@@ -437,6 +457,10 @@ body; a mesh of several separate bodies is refused. The painting and fitting com
 runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
 the repair cannot close is refused, naming the edges left.
 
+**Replace source mesh** is on by default: the solid takes the mesh body's place and name. Untick
+it (`replace_source: false`) to keep the mesh and add the solid beside it as `<mesh> Solid`, where
+the mesh shows: a placement of the mesh is built into the new solid.
+
 To convert a standalone STL file without adding it to the open design, use
 `file.stl_to_step` with `input` and `output` paths. It imports the STL into a temporary design,
 converts each mesh body using the same rules as `mesh.convert`, then writes a STEP solid.
@@ -458,9 +482,14 @@ creases sharper than 30° stay in place. The reduced body inherits the source bo
 and placement and preserves per-corner normal seams. Reduction does not repair the source.
 Smaller targets can remove more detail: the triangle count is not a geometric tolerance.
 The reduced body can be selected for Convert Mesh, which still requires a closed mesh within its
-triangle limit. The reported count describes the body in the design: mesh exporters that weld
+triangle limit. Tick **Replace source mesh** (`replace_source: true`) to have the reduced mesh
+take the source body's place and name instead of sitting beside it, keeping its placement and
+component: the browser then lists one body, the reduced one, the full mesh stays in the timeline,
+and undo or rolling back brings it back. The reported count describes the body in the design: mesh exporters that weld
 nearby vertices can write a different count. Scripts can call `mesh.reduce` with `body` and
-exactly one of `percentage` or `triangle_count`; an optional `name` names the history feature.
+exactly one of `percentage` or `triangle_count`, an optional `replace_source`, and an optional
+`name` for the history feature. Without `replace_source` the reply's `created_bodies` names the reduced copy; with it the reduced
+mesh keeps the source's name.
 
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
 To restore the previous Surface toolbar, enable **Use legacy Surface toolbar** in Layout preferences.
@@ -636,7 +665,8 @@ SolidCraft opens STEP, IGES and the other CAD files it imports up to **512 MB**,
 up to **256 MB**. Mesh files (3MF, STL, OBJ, PLY) and point cloud files (PLY, PCD, E57, XYZ, PTS,
 ASC) follow the limit for import files: a point cloud file is read up to 1 GB, and more when that
 limit is raised.
-A larger file is refused before it is read, and the message says how to raise the limit. In the
+A larger file is refused before it is read, and the message says how to raise the limit. For a
+packed STEP file (`.stpZ`, `.step.gz`) the limit counts what it unpacks to. In the
 desktop app you can raise both:
 
 - **Preferences › General › File size limits** sets each limit in MB, from its default up to
