@@ -3645,6 +3645,74 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     assert!(after > 0.0 && after < want, "{after}, original exact volume {want}");
 }
 
+/// The volume of a block 40 square and 20 high whose walls slope out 30 degrees downwards, one
+/// upright corner an arc of radius 4 at the top, once the two top edges beside that arc are
+/// rounded by 4 and each round ends where its own ball stops touching the wall.
+///
+/// At a depth `z` the block is a square of side `s = 40 + 2 z tan 30` with a corner of radius
+/// `c = 4 + z tan 30`. The ball stands `4 tan 30` in from the edge and leaves the wall at a depth
+/// of `4 (1 - sin 30) = 2`; above that a round takes a strip `d = c' - sqrt(4² - (4 - z)²)` wide,
+/// `c' = (4 + z) tan 30`. Both strips leave a square of side `s - d`, less what the arc still
+/// cuts off its corner: the points within `a = c - d` of the arc's centre each way and farther
+/// than `c` from it. Below, the slice is `s² - (1 - π/4) c²`.
+fn sloped_block_with_two_rounds() -> f64 {
+    let slope = 1.0 / 3f64.sqrt();
+    // The part of a circle of radius `c` between 0 and `x`, under the arc.
+    let under = |c: f64, x: f64| 0.5 * (x * (c * c - x * x).max(0.0).sqrt() + c * c * (x / c).min(1.0).det_asin());
+    let slice = |z: f64| {
+        let (side, c) = (40.0 + 2.0 * z * slope, 4.0 + z * slope);
+        if z >= 2.0 {
+            return side * side - (1.0 - PI / 4.0) * c * c;
+        }
+        let d = (4.0 + z) * slope - (16.0 - (4.0 - z) * (4.0 - z)).sqrt();
+        let a = (c - d).min(c);
+        let from = (c * c - a * a).max(0.0).sqrt();
+        let cut = if a > from { a * (a - from) - (under(c, a) - under(c, from)) } else { 0.0 };
+        (side - d) * (side - d) - cut
+    };
+    // Midpoints in the angle `u` of `z = low + (high - low) sin² u`, which evens out the square root.
+    let integral = |low: f64, high: f64| {
+        let step = PI / 2.0 / 20_000.0;
+        let term = |i: u32| {
+            let u = (f64::from(i) + 0.5) * step;
+            slice(low + (high - low) * u.det_sin() * u.det_sin()) * (2.0 * u).det_sin()
+        };
+        (0..20_000).map(term).sum::<f64>() * (high - low) * step
+    };
+    integral(0.0, 2.0) + integral(2.0, 20.0)
+}
+
+/// #35675: `rounds-beside-a-short-arc-on-a-sloped-wall-0.69.0.sc`, saved by SolidCraft 0.69.0
+/// (`solidcraft-cli run --save`), is the block of [`sloped_block_with_two_rounds`]. The rounds
+/// reach `4 (1 - cos 60) = 2` from the walls, and the arc runs `4 cos 30 = 3.46` from them. 0.69.0
+/// compared that with the radius, 4, and rounded the arc too: one face more and 2.17 mm³ less.
+///
+/// The design opens as saved, the note says Block came out differently and keeps it, and Undo
+/// shows the rounds ending by the wall's own angle.
+#[test]
+fn rounds_0_69_0_ran_over_a_short_arc_on_a_sloped_wall_end_by_the_walls_angle() {
+    #[track_caller]
+    fn holds(s: &mut Session, when: &str, volume: f64, faces: u64) {
+        let m = run(s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().unwrap();
+        assert!(bodies.len() == 1 && bodies[0]["name"] == "Block" && bodies[0]["faces"] == faces, "{when}: {m}");
+        let got = bodies[0]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(got, volume) < 1e-8, "{when}: {got} against {volume}");
+    }
+    let saved = 53505.67886879592;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rounds-beside-a-short-arc-on-a-sloped-wall-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    holds(&mut s, "shown as saved", saved, 10);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    holds(&mut s, "kept as saved", saved, 10);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", sloped_block_with_two_rounds(), 9);
+}
+
 /// `distance-angle-chamfer-into-a-slanted-rounded-end-then-fillet-0.69.0.sc` was saved by SolidCraft
 /// 0.69.0 (#37076): the 3 degree bar, its straight edge chamfered 0.4 and 45 degrees on round the
 /// end, the distance along the side, and the chamfer's upper edge rounded 0.1. There the chamfer

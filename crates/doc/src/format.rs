@@ -694,6 +694,7 @@ pub fn read(s: &str) -> Result<Document> {
         d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
+        mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -711,6 +712,7 @@ pub fn read(s: &str) -> Result<Document> {
     d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
     mark_piece_names(&mut d, version, applied.as_deref());
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
+    mark_sampled_sections(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1050,6 +1052,17 @@ fn keep_mesh_parts_apart(d: &mut Document, version: u32, applied: Option<&[Strin
         if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, parts_apart, .. } = &mut f.kind {
             *parts_apart = true;
         }
+    }
+}
+
+/// The change since which a section link says how it is read.
+const SECTIONS_READ_AS_MADE: &str = "sections-read-as-made";
+
+/// Mark the section links of `d`, just read from a design from before they said how they are read,
+/// so those made before sections were exact keep their curves (#40999).
+fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, SECTIONS_READ_AS_MADE) {
+        crate::project::mark_sampled_sections(d, version);
     }
 }
 
@@ -2688,7 +2701,8 @@ mod tests {
         let opened = read(&file.to_string()).unwrap();
         assert_eq!(opened.format, format_string(FORMAT));
         let mut kept = plain.features.clone();
-        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order) = (true, true));
+        // It names no body, so the later step of format 104 (`sheet-found-by-its-pick`) marks it too.
+        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order, f.sheet_by_order) = (true, true, true));
         assert_eq!(opened.features, kept);
         // One that chooses its relief says so in the file, which is stamped 24 and keeps it.
         let mut own = Document::new("A");
