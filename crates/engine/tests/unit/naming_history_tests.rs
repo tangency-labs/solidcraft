@@ -3900,6 +3900,13 @@ fn move_rim(s: &mut Session, rim: f64) {
     run(s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": rim}}));
 }
 
+/// The middle of each edge between a wall of the boss and its top, by the edge's name.
+fn boss_rim(s: &mut Session) -> Vec<(String, Value)> {
+    let between = |name: &str| name.starts_with("F5:side:") && name.contains("|F5:top");
+    let edges = run(s, "model.edges", json!({"body": "Body1"}))["edges"].as_array().unwrap().clone();
+    edges.into_iter().map(|e| (e["name"].as_str().unwrap().to_string(), e["mid"].clone())).filter(|(name, _)| between(name)).collect()
+}
+
 /// How many curves sketch `name` holds, solved.
 fn curves_now(s: &Session, name: &str) -> usize {
     s.model.state().sketch(id(s, name)).unwrap().sketch.curves.len()
@@ -4016,7 +4023,11 @@ fn a_round_on_walls_from_a_projected_rim_keeps_all_of_a_notched_rim_when_the_rim
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [8, -25], "p1": [12, -5]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "N", "distance": 10, "start_offset": 14, "operation": "cut", "name": "Notch"}));
-        run(&mut s, "solid.fillet", json!({"edges": [[0, 20.0 - rim, 17]], "radius": 0.5, "name": "Top"}));
+        // The one edge of the wall the notch left whole.
+        let rim = boss_rim(&mut s);
+        assert_eq!(rim.iter().filter(|(name, _)| name.contains('~')).count(), 2, "premise: {rim:?}");
+        let (_, whole) = rim.into_iter().find(|(name, _)| !name.contains('~')).unwrap();
+        run(&mut s, "solid.fillet", json!({"edges": [whole], "radius": 0.5, "name": "Top"}));
         s
     };
     let mut s = notched(9.0);
@@ -4026,24 +4037,24 @@ fn a_round_on_walls_from_a_projected_rim_keeps_all_of_a_notched_rim_when_the_rim
     assert!(said.contains("now exists as 3 pieces; every piece is blended"), "{said}");
 }
 
-/// #26530: without its tangent chain a round is on the picked piece of the rim alone. The pieces laid
-/// out anew are others, so it asks for its edge again and rounds nothing, whether one piece is left
-/// or two; back at the old radius it is where it was.
+/// #26530: without its tangent chain a round is on the picked pieces of the rim alone. The pieces
+/// laid out anew are others, and none says which part of the rim each pick was on, so the round asks
+/// for its edges again and rounds nothing, whether one piece is left or two; back at the old radius
+/// it is where it was.
 #[test]
-fn a_round_on_one_piece_of_a_projected_rim_alone_asks_again_when_the_rim_moves() {
+fn a_round_on_picked_pieces_of_a_projected_rim_asks_again_when_the_rim_moves() {
     let mut s = boss_on_a_rounded_block(9.0);
-    run(&mut s, "solid.fillet", json!({"edges": [[0, 11, 17]], "radius": 0.5, "tangent_chain": false, "name": "Top"}));
-    assert_eq!(error(&s, "Top"), None, "premise");
-    let before = volume_of(&s, "Body1");
-    let picked = s.doc.feature(id(&s, "Top")).unwrap().edge_names[0].clone();
+    let (picked, mids): (Vec<String>, Vec<Value>) = boss_rim(&mut s).into_iter().unzip();
+    assert_eq!(picked.len(), 2, "premise: {picked:?}");
+    run(&mut s, "solid.fillet", json!({"edges": mids, "radius": 0.5, "tangent_chain": false, "name": "Top"}));
+    assert_as_built(&mut s, &mut rounded_boss(9.0), "premise: both pieces");
     for rim in [8.5, 2.0] {
         move_rim(&mut s, rim);
-        assert_eq!(reselect(&s, "Top"), Some(picked.clone()), "{rim} mm");
+        assert_eq!(reselect(&s, "Top"), Some(picked[0].clone()), "{rim} mm");
         assert!(has_volume(&s, "Body1", volume_of(&boss_on_a_rounded_block(rim), "Body1")), "{rim} mm: nothing is rounded");
     }
     move_rim(&mut s, 9.0);
-    assert_eq!(error(&s, "Top"), None);
-    assert!(has_volume(&s, "Body1", before));
+    assert_as_built(&mut s, &mut rounded_boss(9.0), "back at 9 mm");
 }
 
 /// #26530: designs the 0.75.0 release CLI saved (without their caches). In one the round was picked on
@@ -4061,7 +4072,10 @@ fn a_design_saved_by_0_75_0_keeps_a_round_picked_before_or_after_its_projected_r
     };
     let mut s = open("round-over-projected-rim-0.75.0.sc");
     assert_eq!(s.doc.feature(id(&s, "Top")).unwrap().edge_names, ["F5:side:s1|F5:top"]);
-    assert_as_built(&mut s, &mut rounded_boss(9.0), "opened");
+    // Read again, the outline can be held in another number of pieces than the release cut it in.
+    assert_eq!(error(&s, "Top"), None, "opened");
+    assert_eq!(s.model.state().bodies[0].body.face_count(), 4 + 2 * curves_now(&s, "T"), "{:?}", names(&s, "Body1"));
+    assert!(has_volume(&s, "Body1", volume_of(&rounded_boss(9.0), "Body1")), "opened");
     move_rim(&mut s, 2.0);
     assert_as_built(&mut s, &mut rounded_boss(2.0), "opened, then 2 mm");
     let mut s = open("round-over-moved-projected-rim-0.75.0.sc");

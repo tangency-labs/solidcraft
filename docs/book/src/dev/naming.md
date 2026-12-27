@@ -154,7 +154,7 @@ along it. The new ids stay the names, so a reference saved after the move is fou
   it asks for its edge again.
 
 Lofted sides, and pieces of a face told apart by such a side (`F2:top#[F6:side:s1]`), keep no earlier
-names.
+names, and one of several edges along such a side (`F6:side:s1|F6:top~1`) is not found by one.
 
 ### Profiles picked by their curves
 
