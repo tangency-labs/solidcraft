@@ -140,8 +140,9 @@ fn a_saved_delete_face_point_rebuilds_on_the_exact_cap() {
     let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 9, "body_name": "Part"}));
     run(&mut s, "face.delete", json!({"body": "Part", "faces": [[1, 0, 9]], "heal": false}));
-    s.doc.features.last_mut().unwrap().face_names.clear();
-    let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let mut saved = (*s.doc).clone();
+    saved.features.last_mut().unwrap().face_names.clear();
+    let doc = solidcraft_doc::Document::from_json(&saved.to_json()).unwrap();
     let mut reopened = crate::session_new(doc);
     assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
     let all = faces(&mut reopened, "Part");

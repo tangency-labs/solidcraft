@@ -2533,7 +2533,7 @@ fn tolerant_closed_rims_keep_exact_face_points_and_picks() {
                 // The supports' exact cylinder is a witness for these stated zones; preserve
                 // the data rather than healing its displaced curve back onto the supports.
                 let (body, order) = Body::from_record(&record, true).unwrap();
-                let pose = |[x, y, z]| if turned { [z, y, -x] } else { [x, y, z] };
+                let pose = |[x, y, z]: [f64; 3]| if turned { [z, y, -x] } else { [x, y, z] };
                 if turned {
                     body.transform(&[
                         [0.0, 0.0, -1.0, 0.0],
