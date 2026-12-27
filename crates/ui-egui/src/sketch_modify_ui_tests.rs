@@ -786,6 +786,50 @@ fn mirror_tab_in_its_own_window_moves_between_the_pick_fields() {
     assert_eq!(d.active, 0, "Shift+Tab goes back to the curves");
 }
 
+/// #34244 review: while Keyboard Shortcuts waits for the key to bind, a Tab pressed in the Mirror
+/// form's own window moves no pick; otherwise it goes on to the mirror line. Fails without the check:
+/// the pick moved under the record.
+#[test]
+fn mirror_tab_in_its_own_window_moves_no_pick_while_a_key_is_recorded() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -30], [0, 30]], "construction": true, "ids": ["axis"]})).unwrap();
+    h.settle();
+    h.ctx.set_embed_viewports(false);
+    h.os_windows.push(crate::dialog_window::viewport());
+    h.step(&json!({"start": "sketch.mirror"})).unwrap();
+    h.frames(2);
+    h.app.start("ui.dialog_pop_out");
+    h.frames(2);
+    let typed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let events = typed.clone();
+    egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+        let id = viewport.ids.this;
+        let info = egui::ViewportInfo { native_pixels_per_point: Some(1.0), focused: Some(true), ..Default::default() };
+        let raw = egui::RawInput { viewport_id: id, viewports: std::iter::once((id, info)).collect(), events: events.take(), ..Default::default() };
+        ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+    });
+    h.frames(1);
+    for recorded in [false, true] {
+        if recorded {
+            crate::keymap::open_for(&mut h.app, "ui.dialog_pop_out");
+        }
+        h.app.dialog.as_mut().expect("Mirror is open").active = 0;
+        assert_eq!(crate::keymap::capturing(&h.app), recorded);
+        typed.borrow_mut().push(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.frames(1);
+        assert!(typed.borrow().is_empty(), "the window has read it");
+        assert_eq!(h.app.dialog.as_ref().expect("Mirror is open").active, usize::from(!recorded), "recorded: {recorded}");
+    }
+}
+
 /// #11700: with circles preselected, Mirror opens on the empty Mirror line. A further circle
 /// clicked then joins the Entities (the line field refuses it), so every selected circle is
 /// mirrored instead of the last one being dropped without a word; the line is still picked next.

@@ -55,6 +55,10 @@ pub(crate) struct DialogWindow {
     /// OK, Apply or Cancel clicked in the window while a key above still waits: it goes to the
     /// dialog once that key has run ([`answer`]).
     answer_later: Option<crate::ui_kit::Action>,
+    /// A click made in the window after typing in the same batch is held for its next pass by the
+    /// window's runner ([`solidcraft_window_gpu::waiting`]): docking waits for it, as it may be on
+    /// OK, Apply or Cancel (#34244 review).
+    click_held: bool,
     /// The system's close button or Dock Dialog was pressed while a key or a click above still
     /// waits: the dialog docks once it has been answered, so an OK given just before is not lost
     /// (#34244 review).
@@ -162,6 +166,7 @@ pub(crate) fn end_showing(window: &mut DialogWindow) {
     window.opening = None;
     window.focus_next = None;
     window.dock_later = false;
+    window.click_held = false;
     clear_keys(window);
 }
 
@@ -170,9 +175,9 @@ fn keys_wait(window: &DialogWindow) -> bool {
     !window.keys_out.is_empty() || window.enter_later.is_some() || window.escape_later
 }
 
-/// Whether a key pressed in the window, or a click on its OK, Apply or Cancel, still waits.
+/// Whether a key pressed in the window, or a click that may be on its OK, Apply or Cancel, still waits.
 fn answers_wait(window: &DialogWindow) -> bool {
-    keys_wait(window) || window.answer_later.is_some()
+    keys_wait(window) || window.answer_later.is_some() || window.click_held
 }
 
 fn clear_keys(window: &mut DialogWindow) {
@@ -329,11 +334,14 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.request_repaint();
     } else if ended || !still(app) {
         // Dialog OK only asks for the answer: the dialog is still there, and a click on its Cancel or
-        // Apply of the same batch reaches it with that, as in a docked card (#34244 review).
+        // Apply of the same batch reaches it with that, as in a docked card (#34244 review). So does
+        // an Enter with its Shift, which makes an extrusion a new body.
         let clicked = app.dialog_window.answer_later.filter(|_| still(app));
+        let enter = app.dialog_window.enter_later.filter(|_| still(app));
         clear_keys(&mut app.dialog_window);
         app.dialog_window.answer_later = clicked;
-        if clicked.is_some() {
+        app.dialog_window.enter_later = enter;
+        if clicked.is_some() || enter.is_some() {
             ctx.request_repaint();
         }
     }
@@ -661,6 +669,7 @@ pub(crate) fn show<R: Default>(
         close |= closing;
         out
     });
+    window.click_held = solidcraft_window_gpu::waiting::waiting(ctx, viewport()).click;
     // The Enter whose earlier keys have run since is this frame's.
     if window.keys_out.is_empty()
         && let Some(shift) = window.enter_later.take()
@@ -1289,6 +1298,19 @@ mod tests {
             assert!(h.app.dialog_window.dock_later, "it docks once it is answered");
             assert_eq!(answer(&mut h.app.dialog_window, Action::None), clicked, "the click is not lost");
         }
+        // A click its window has not read yet, made after the key, may be on OK too.
+        let mut h = box_dialog_out();
+        crate::keymap::bind(&mut h.app, "ui.dialog_pop_out", "F10", false).expect("F10 is free");
+        let ctx = h.ctx.clone();
+        let click = solidcraft_window_gpu::waiting::Waiting { typing: false, click: true };
+        solidcraft_window_gpu::waiting::set_waiting(&ctx, viewport(), click);
+        h.frames(1);
+        h.app.dialog_window.keys_out.push("F10".into());
+        run_keys_of_held(&mut h.app, &ctx);
+        assert!(h.app.dialog_window.popped.is_some() && h.app.dialog_window.dock_later, "the held click comes first");
+        solidcraft_window_gpu::waiting::set_waiting(&ctx, viewport(), Default::default());
+        h.frames(1);
+        assert_eq!(h.app.dialog_window.popped, None, "read, it lets the dialog dock");
         // With nothing to wait for the key docks at once.
         let mut h = box_dialog_out();
         crate::keymap::bind(&mut h.app, "ui.dialog_pop_out", "F10", false).expect("F10 is free");
@@ -1350,6 +1372,20 @@ mod tests {
         }
         assert_eq!(h.app.session.doc.features.len(), 1, "cancelled: no second box");
         assert_eq!(h.app.dialog_window.answer_later, None);
+    }
+
+    /// (#34244 review) Dialog OK's key and Shift+Enter in one batch: the key only asks for OK, and the
+    /// Enter reaches the dialog with it, its Shift included, as in a docked card. Fails when the key
+    /// takes the Enter along: an extrusion kept its operation instead of making a new body.
+    #[test]
+    fn an_enter_beside_the_ok_key_keeps_its_shift() {
+        let mut h = box_dialog_out();
+        h.app.dialog_window.keys_out.push("F9".into());
+        h.app.dialog_window.enter_later = Some(true);
+        let ctx = h.ctx.clone();
+        run_keys_of_held(&mut h.app, &ctx);
+        assert!(h.app.dialog.as_ref().is_some_and(|d| d.confirm), "OK is asked for");
+        assert_eq!(h.app.dialog_window.enter_later, Some(true));
     }
 
     /// (#34244 review) An Enter, or a click on OK, that waits for its dialog's design is left

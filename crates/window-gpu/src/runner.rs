@@ -36,6 +36,7 @@ use winit::window::{Window, WindowId};
 
 use crate::painter::Painter;
 use crate::recovery::{DeviceReset, Request};
+use crate::waiting::{self, Waiting};
 use egui_wgpu::{RenderState, WgpuConfiguration};
 
 /// How soon the loop paints a window that the window system will not ask to repaint. eframe uses
@@ -630,6 +631,8 @@ impl Shared {
         if id != ViewportId::ROOT {
             let holds = hold_click_after_typing(&mut viewport.held, &mut input.events);
             close_after_held(holds, &mut viewport.close_later, &mut viewport.info.events);
+            // This pass reads the rest: only what is held still waits.
+            waiting::set_waiting(&self.ctx, id, Waiting::of(&viewport.held));
             if holds {
                 self.ctx.request_repaint_of(id);
             }
@@ -1222,7 +1225,7 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
             return;
         }
         let mut shared = self.shared.borrow_mut();
-        let Shared { painter, viewports, .. } = &mut *shared;
+        let Shared { ctx, painter, viewports, .. } = &mut *shared;
         let Some(viewport) = viewports.get_mut(&id) else { return };
         match &event {
             WindowEvent::Resized(size) => {
@@ -1239,6 +1242,10 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
         }
         if let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut()) {
             let repaint = state.on_window_event(&window, &event).repaint;
+            if id != ViewportId::ROOT {
+                let arrived = Waiting::of(&state.egui_input().events).or(Waiting::of(&viewport.held));
+                waiting::set_waiting(ctx, id, arrived);
+            }
             // The app may answer for the main window's events (pointer motion that changes nothing).
             let asked = match self.app.as_mut() {
                 Some(app) if id == ViewportId::ROOT => app.repaint_on_window_event(&event).unwrap_or(repaint),

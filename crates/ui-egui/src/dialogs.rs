@@ -9027,6 +9027,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // disabled while a modal card such as "Save changes?" waits for an answer.
         // The form may belong to a secondary design view: the main window's modal counts too.
         let under_modal = own_window && crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx);
+        // A key being recorded in Keyboard Shortcuts is that record's alone, Tab included.
+        let keys_blocked = chords.blocked;
         // The dialog's values before a click in its own window, for a pick that click makes.
         let mut pick_before = None;
         // The key name of a Tab that moved a pick in the window's pass, taken back from the
@@ -9057,6 +9059,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 // holds while the form draws, so it is taken back once that state is restored.
                 if own_window
                     && !under_modal
+                    && !keys_blocked
                     && let Some(back) = crate::sketch_modify_ui::tab_between_picks_taken(&mut d, ctx)
                 {
                     let mods = if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };

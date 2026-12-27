@@ -219,7 +219,13 @@ pub fn numeric_preview_ready(ctx: &egui::Context) -> bool {
     // longer lists it: only that ends the wait. However late this window's own pass comes, an
     // open window has still to read what was typed in it (#34244 review).
     let open = ctx.input(|i| i.raw.viewports.contains_key(&edit.viewport));
-    if !here && open && ctx.input_for(edit.viewport, |i| i.time) < deadline {
+    // Typed there since its last pass, however late that was: the field has still to read it.
+    #[cfg(not(target_arch = "wasm32"))]
+    let typed = solidcraft_window_gpu::waiting::waiting(ctx, edit.viewport).typing;
+    // The web build has one window.
+    #[cfg(target_arch = "wasm32")]
+    let typed = false;
+    if !here && open && (typed || ctx.input_for(edit.viewport, |i| i.time) < deadline) {
         ctx.request_repaint_of(edit.viewport);
         ctx.request_repaint_after(UNIT_PREFIX_PAUSE / 10);
         return false;

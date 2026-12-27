@@ -493,6 +493,49 @@ fn numeric_preview_waits_for_an_open_window_after_a_slow_frame() {
     }
 }
 
+/// #34244 review: a key typed in the field's window after its last pass, which came past the end of
+/// the pause, holds the preview until that window reads it: `2m` is not let go with an `m` on its
+/// way. Fails when the pass's time alone counts.
+#[test]
+fn numeric_preview_waits_for_typing_its_window_has_not_read() {
+    use solidcraft_window_gpu::waiting::{Waiting, set_waiting};
+    let ctx = context();
+    ctx.set_embed_viewports(false);
+    install_expressions(&ctx, std::sync::Arc::new(UnitExpressions));
+    let mut dialog = String::new();
+    let window = egui::ViewportId::from_hash_of("dialog");
+    let mut draw = |time: f64, typed: &str| {
+        let typed: Vec<_> = (!typed.is_empty()).then(|| egui::Event::Text(typed.into())).into_iter().collect();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let id = viewport.ids.this;
+            let viewports = std::iter::once((id, egui::ViewportInfo::default())).collect();
+            let raw = egui::RawInput { viewport_id: id, viewports, time: Some(time), events: typed.clone(), ..Default::default() };
+            ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        let mut ready = None;
+        let mut raw = egui::RawInput { time: Some(time), ..Default::default() };
+        raw.viewports.insert(window, egui::ViewportInfo::default());
+        raw_frame(&ctx, raw, |ui| {
+            let ctx = ui.ctx().clone();
+            ready = Some(numeric_preview_ready(&ctx));
+            ctx.show_viewport_immediate(window, egui::ViewportBuilder::default(), |ui, _| {
+                checked_field(ui, &mut dialog, "", false).1.request_focus();
+            });
+        });
+        ready.unwrap()
+    };
+    draw(0.0, "");
+    draw(0.01, "");
+    draw(0.02, "2");
+    draw(0.03, "m");
+    // The window's last pass is past the pause's end, and the next `m` comes after it.
+    draw(0.65, "");
+    set_waiting(&ctx, window, Waiting { typing: true, click: false });
+    assert!(!draw(0.66, ""), "the typing is still to be read");
+    set_waiting(&ctx, window, Waiting::default());
+    assert!(draw(0.67, ""), "nothing waits");
+}
+
 #[test]
 fn numeric_preview_enter_waits_for_a_queued_edit_in_the_same_frame() {
     let ctx = context();
