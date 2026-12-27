@@ -863,12 +863,17 @@ fn an_agent_continuous_frame_member_reuses_the_worker_result() {
 fn a_persons_edit_meanwhile_goes_first_and_the_agents_lands_after() {
     let (mut h, tx) = agent_harness();
     let features = h.app.session.doc.features.len();
+    let asked_at = h.app.session.design_revision();
     let hole = ask(&tx, "engine.execute", second_hole());
     h.frames(1);
     assert!(h.app.agent_computing().is_some());
     h.app.run("solid.box", json!({"corner": [40, 5, 10], "length": 5, "width": 5, "height": 5, "operation": "join"})).unwrap();
+    let theirs = h.app.session.design_revision();
     let r = reply_to(&mut h, &hole);
     assert_eq!(r["ok"], true, "{r}");
+    // The reply says it ran on the design with the person's edit in it (#41617).
+    assert!(theirs > asked_at);
+    assert_eq!(r["revisions"], json!({"before": theirs, "after": h.app.session.design_revision()}), "{r}");
     assert_eq!(h.app.session.doc.features.len(), features + 2, "both kept");
     // Undo takes the agent's hole first: it came last.
     h.app.run("edit.undo", json!({})).unwrap();
@@ -1585,9 +1590,17 @@ mod worker_completion {
             let bytes = std::fs::read(session.path.as_ref().unwrap()).unwrap();
             assert_eq!(solidcraft_engine::io::read_design(&bytes).unwrap().features.len(), 1);
         }
+        let before = app.session.design_revision();
         let answer = finish(&mut app, &ctx, save, &reply);
         let bytes = std::fs::metadata(&queued).unwrap().len();
-        assert_eq!(answer, json!({"ok":true,"result":{"path":queued,"name":"Queued","bytes":bytes,"print_faces_left_out":[]}}));
+        assert_eq!(
+            answer,
+            json!({
+                "ok": true,
+                "result": {"path": queued, "name": "Queued", "bytes": bytes, "print_faces_left_out": []},
+                "revisions": {"before": before, "after": app.session.design_revision()}
+            })
+        );
         assert!(app.saving.is_none() && !app.session.is_dirty());
         assert_eq!(app.session.path.as_deref(), queued.to_str());
         assert_eq!(app.session.doc.name, "Queued");
@@ -2025,6 +2038,10 @@ fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
             let want = 60.0 * 200.0 + 500.0 - std::f64::consts::PI * 4.0 * 15.0;
             assert!((v - want).abs() < 1.0, "batch {batch}: the design at the checkpoint: {v}");
             comparable(&mut r);
+            // Their numbers differ from one run to the next: whether the design changed.
+            if let Some(revisions) = r.get("revisions").cloned() {
+                r["revisions"] = json!(revisions["after"] != revisions["before"]);
+            }
             seen.push((r, h.app.session.doc.clone(), h.app.session.undo.len()));
         }
         let ((beside, doc, history), (here, twin, twin_history)) = (&seen[0], &seen[1]);

@@ -835,7 +835,7 @@ fn region(mut rings: Vec<Loop2>) -> Option<Region2> {
 
 /// A piece of an edge as segments: itself, or a free-form curve of several spans as a polyline
 /// through points along it (hatching only needs the outline drawn to within a line's width).
-fn piece_segs(piece: &PlanarPiece, exact: bool) -> Option<Vec<Seg2>> {
+pub(super) fn piece_segs(piece: &PlanarPiece, exact: bool) -> Option<Vec<Seg2>> {
     match piece {
         PlanarPiece::Seg(s) => Some(vec![*s]),
         PlanarPiece::Spline(s) => {
