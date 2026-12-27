@@ -776,6 +776,11 @@ pub fn mapped(brep: &Brep, m: &[[f64; 4]; 4]) -> Option<Brep> {
     Some(out)
 }
 
+/// Whether a column-major affine matrix keeps lengths: a rigid motion or a reflection.
+pub(crate) fn keeps_lengths(m: &[[f64; 4]; 4]) -> bool {
+    Rigid::of_matrix(m).is_some() || Reflection::of_matrix(m).is_some()
+}
+
 /// A reflection: an orthonormal linear part with determinant −1 (a mirror in a plane, with any
 /// rotation) and a translation. It keeps lengths and angles, so every parameter, pcurve and
 /// tolerance stays as it is; it turns handedness over, so each surface's natural normal

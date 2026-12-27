@@ -391,7 +391,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::symmetry)
         .contract(&SYMMETRY_CONTRACT)
         .output(output_schema_for::<SymmetryResult>)
-        .params(concat!("a, b: two points or two curves (circles/arcs mirror their centres); mode?: endpoints mirrors line ends, lines mirrors two supporting lines about an axis and leaves their ends free to slide (left out: endpoints, or lines for two lines whose ends cannot mirror, such as lines with different dimensioned lengths); line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created); or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", sketch_target_doc!(), model_operand_doc!())),
+        .params(concat!("a, b: two points or two curves (circles/arcs mirror their centres); mode?: endpoints mirrors line ends, lines mirrors two supporting lines about an axis and leaves their ends free to slide (left out: endpoints, or lines for two lines whose ends cannot mirror, such as lines with different dimensioned lengths); line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created), or for 3D points, lines, arcs and splines a plane: xy / yz / xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face; or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", sketch_target_doc!(), model_operand_doc!())),
     CommandSpec::new("sketch.constraint.horizontal", "Horizontal", crate::checked!("sketch.constraint.horizontal", c_horizontal))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -1011,6 +1011,36 @@ fn full_round_radius(sk: &Sketch, curve: &str) -> Option<f64> {
         return None;
     }
     Some(sk.radius(first)?.max(sk.radius(second)?))
+}
+
+/// Why a value edit that turns the solved sketch `before` over is refused, when a rounded corner
+/// has no room for the radius `asked` gives it (#41698): the corner and the radius it must stay
+/// below. `None` when the edit changes anything but radii or moves what the sketch projects, since
+/// the lines then move too.
+pub(crate) fn round_too_large(doc: &solidcraft_doc::Document, before: &Sketch, asked: &Sketch) -> Option<String> {
+    let was = before.driving_values();
+    let only_radii = asked
+        .constraints
+        .iter()
+        .filter(|c| !c.driven)
+        .all(|c| matches!(c.kind, ConstraintKind::Radius { .. } | ConstraintKind::Diameter { .. }) || was.get(&c.id).copied() == c.kind.value());
+    // Each projected point, and each projected curve with the numbers it has besides its points.
+    let projected = |sk: &Sketch| -> (Vec<_>, Vec<_>) {
+        let points = sk.points.iter().filter(|p| p.link.is_some()).map(|p| (p.id.clone(), p.pos.x, p.pos.y));
+        let curves = sk.curves.iter().filter(|c| c.link.is_some()).map(|c| (c.id.clone(), c.kind.clone()));
+        (points.collect(), curves.collect())
+    };
+    if !only_radii || projected(before) != projected(asked) {
+        return None;
+    }
+    let round = before.round_without_room(asked)?;
+    let shown = |v: f64| super::sketch_modify::length_shown(doc, v, || format!("{} mm", super::sketch_modify::plain_millimetres(v)));
+    Some(format!(
+        "the radius {} is too large for the rounded corner {}: with the lines beside it as they are, it must be smaller than {}",
+        shown(round.radius),
+        round.arc,
+        shown(round.largest)
+    ))
 }
 
 /// A solve moving some point further than this many times the sketch's size (and its largest
@@ -2191,7 +2221,7 @@ fn goes_when_finished(s: &Session, id: u64) -> bool {
 /// not the whole session the person had drawn.
 pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> Result<Value> {
     // Leaving the sketch closes the group open in it, in the edit's last step.
-    super::sketch_group::close_on_leaving(s);
+    super::sketch_group::close_on_leaving_checked(s, "sketch.finish")?;
     let id = s.active_sketch.take();
     s.sketching_view = None;
     let profiles = id.and_then(|i| s.model.state().sketch(i).map(|ss| ss.profiles.len())).unwrap_or(0);
@@ -2264,29 +2294,48 @@ fn edit_history_start(s: &Session, entry: &SketchEntry) -> Option<usize> {
 /// undone with it. One Undo then takes back one change of the sketch, not the whole session.
 fn keep_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usize>) {
     let Some(start) = edit_history_start(s, entry) else { return };
-    for step in s.undo.get_mut(start..).unwrap_or_default() {
-        if step.active_sketch == Some(entry.sketch) {
-            complete_edit_step(step, marker);
+    // Each snapshot stands alone. Skip just the intermediate edits that cannot be closed.
+    s.undo.extract_if(start.., |step| !complete_edit_step(step, marker)).for_each(drop);
+    complete_redo_steps(&mut s.redo, entry.sketch, marker);
+}
+
+/// Normalize retained redo snapshots from a finished sketch edit, dropping any model redo step
+/// (and further-future model redo steps built on it) whose open patterned seed cannot close
+/// cleanly so Redo can never restore a detached pattern copy.
+fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, sketch: u64, marker: Option<usize>) {
+    let mut poisoned_model = false;
+    let mut keep = vec![true; redo.len()];
+    for (step, retain) in redo.iter_mut().zip(&mut keep).rev() {
+        if poisoned_model && step.part.is_none() {
+            *retain = false;
+        } else if step.active_sketch == Some(sketch) && !complete_edit_step(step, marker) {
+            *retain = false;
+            poisoned_model = true;
         }
     }
-    for step in &mut s.redo {
-        if step.active_sketch == Some(entry.sketch) {
-            complete_edit_step(step, marker);
-        }
-    }
+    let mut idx = 0;
+    redo.retain(|_| {
+        let ok = keep[idx];
+        idx += 1;
+        ok
+    });
 }
 
 /// A step of a finished sketch's edit describes the whole design: the temporary rollback the
 /// edit used is undone with it, and the sketch is closed, as another edit left it.
-fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) {
+fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) -> bool {
     use std::sync::Arc;
     let doc = Arc::make_mut(&mut step.doc);
     doc.marker = marker.filter(|m| *m < doc.features.len());
-    super::sketch_group::close_open_groups(doc);
+    // A drawing step restores only its drawing, never this model sketch.
+    if step.part.is_none() && !super::sketch_group::try_close_open_groups(doc) {
+        return false;
+    }
     step.active_sketch = None;
     step.sketching_view = None;
     step.sketch_restore_marker = None;
     step.sketch_entry = None;
+    true
 }
 
 /// Fold only the steps still belonging to this edit. Its snapshots describe the complete
@@ -2335,18 +2384,9 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
         });
         s.trim_undo_history();
     }
-    // Redo of a step undone while editing must not reopen a finished temporary rollback.
-    for snap in &mut s.redo {
-        if snap.active_sketch == Some(entry.sketch) {
-            let doc = Arc::make_mut(&mut snap.doc);
-            doc.marker = marker.filter(|m| *m < doc.features.len());
-            super::sketch_group::close_open_groups(doc);
-            snap.active_sketch = None;
-            snap.sketching_view = None;
-            snap.sketch_restore_marker = None;
-            snap.sketch_entry = None;
-        }
-    }
+    // Redo of a step undone while editing must not reopen a finished temporary rollback or
+    // normalize an unclosable open patterned seed into a detached pattern.
+    complete_redo_steps(&mut s.redo, entry.sketch, marker);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2662,9 +2702,10 @@ pub(super) fn corner_arg(doc: &solidcraft_doc::Document, sk: &Sketch, p: &Value,
 }
 
 /// How the text form of a snap begins: a midpoint, a point on a curve, a crossing of two curves, a
-/// model vertex. Read by `is_snap`, the rectangle corners' schema pattern and the rectangle tools'
-/// `held`; `snap_points` and the other drawing tools still keep their own copies.
-pub const SNAP_PREFIXES: [&str; 4] = ["mid:", "on:", "x:", "vertex:"];
+/// model vertex, or another sketch's point or line midpoint. Read by `is_snap`, the rectangle
+/// corners' schema pattern and the rectangle tools' `held`; `snap_points` and the other drawing
+/// tools still keep their own copies.
+pub const SNAP_PREFIXES: [&str; 5] = ["mid:", "on:", "x:", "vertex:", "sketch:"];
 
 /// Whether a point argument is a snap `sketch_project::snap_points` turns into a point: a click
 /// snapped while drawing (`"mid:<line>"`, `"on:<curve>:x,y"`, `"x:<a>+<b>:x,y"`, `"vertex:x,y,z"`)
@@ -5527,6 +5568,9 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.symmetry";
     let mode = SymmetryMode::read(p.get("mode")).map_err(|err| bad(cmd, err))?;
     let mode_left_out = p.get("mode").is_none();
+    if let Some(reply) = super::sketch_3d::symmetry_3d(s, p, cmd)? {
+        return Ok(reply);
+    }
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "line", "point"])?;
     let mut mirrored_lines_instead = false;
     let (ids, info) = edit(s, p, cmd, true, |sk, _| {
@@ -7965,7 +8009,7 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.solve";
     if s.sheet_sketching() {
         let entry = sketch_store::sheet_target(s, p, cmd)?;
-        let solved = s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?;
+        let solved = s.drawing(cmd)?.open_sheet_sketch(&s.doc, entry.sketch)?;
         let profiles = solidcraft_sketch::find_drawn_profiles(&solved.sketch).len();
         return Ok(json!({
             "status": solved.report.status,

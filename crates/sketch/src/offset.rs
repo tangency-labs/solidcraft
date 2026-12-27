@@ -16,6 +16,10 @@ pub struct OffsetChain {
     pub free_ends: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<crate::offset_topology::OffsetTopology>,
+    /// The outline's arcs that had no room for a copy when the offset was made. An arc drawn
+    /// between two sources later, such as a fillet of the corner they made, isn't one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
 }
 
 impl OffsetChain {
@@ -533,6 +537,9 @@ impl Sketch {
             )
             .collect::<std::collections::BTreeSet<_>>();
         self.offsets.retain(|offset| !offset.outputs.iter().any(|id| removed.contains(id)));
+        for offset in &mut self.offsets {
+            offset.left_out.retain(|id| !removed.contains(id));
+        }
         self.freeform_offsets.retain(|offset| !removed.contains(&offset.output));
         // A trimmed chain offset whose source is gone keeps its curves as ordinary geometry.
         self.freeform_chain_offsets.retain(|offset| {
@@ -928,10 +935,8 @@ impl Sketch {
                         let start = (a - c).angle();
                         let sweep = ((b - c).angle() - start).rem_euclid(std::f64::consts::TAU);
                         outline.push((Shape::Round { c, r: c.dist(a), start, sweep }, a, b, Some(*forward)));
-                        let r = c.dist(a) - if *forward { offset.distance } else { -offset.distance };
-                        if r <= 1e-9 {
-                            return Err(SketchError::Invalid("the offset collapses an arc".into()));
-                        }
+                        let r = cad_geom::sketch::arc_copy_radius(c.dist(a), *forward, offset.distance)
+                            .ok_or_else(|| SketchError::Invalid("the offset collapses an arc".into()))?;
                         let a = c + (a - c).normalized().ok_or_else(bad)? * r;
                         let b = c + (b - c).normalized().ok_or_else(bad)? * r;
                         let (a, b) = if *forward { (a, b) } else { (b, a) };
@@ -979,8 +984,22 @@ impl Sketch {
                 let (Some(from), Some(to)) = (outline.get(i), outline.get(j)) else { continue };
                 // Where source `i` ends and source `j` starts, the way the chain runs.
                 let (e, s) = (if from.3 == Some(false) { from.1 } else { from.2 }, if to.3 == Some(false) { to.2 } else { to.1 });
-                let Some((ca, cb)) = cad_geom::sketch::line_copy(e, s, offset.distance) else { continue };
                 let near = |p: usize, q: Vec2| self.point(p).is_some_and(|at| at.dist(q) <= 1e-6);
+                // An arc the distance used up was left out too (#11251): it has a copy again once
+                // its radius is larger than the distance.
+                let arc_has_room = e.dist(s) > 1e-6
+                    && offset.left_out.iter().filter_map(|id| self.curves.get(find(id)?)).any(|curve| {
+                        let CurveKind::Arc { c, a, b } = curve.kind else { return false };
+                        let ccw = near(a, e) && near(b, s);
+                        (ccw || (near(a, s) && near(b, e)))
+                            && self.point(c).is_some_and(|c| cad_geom::sketch::arc_copy_radius(c.dist(e), ccw, offset.distance).is_some())
+                    });
+                if arc_has_room {
+                    return Err(SketchError::Invalid(
+                        "an arc this offset left out has room for a copy now: delete the offset and make it again to follow the whole outline".into(),
+                    ));
+                }
+                let Some((ca, cb)) = cad_geom::sketch::line_copy(e, s, offset.distance) else { continue };
                 let drawn = e.dist(s) > 1e-6
                     && self
                         .curves
