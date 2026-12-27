@@ -765,13 +765,14 @@ fn english_hit(query: &str, shown: &str) -> bool {
     use std::cell::RefCell;
     type Map = HashMap<String, Vec<String>>;
     thread_local! {
-        // (language, shown text -> English sources, English text -> shown text in the language)
-        static MAP: RefCell<(String, Map, Map)> = RefCell::new((String::new(), Map::new(), Map::new()));
+        // ((language, catalog_revision), shown text -> English sources, English text -> shown text)
+        static MAP: RefCell<((String, u64), Map, Map)> = RefCell::new(((String::new(), 0), Map::new(), Map::new()));
     }
     MAP.with(|slot| {
         let lang = solidcraft_ui_text::language().to_string();
+        let rev = solidcraft_ui_text::catalog_revision();
         let mut slot = slot.borrow_mut();
-        if slot.0 != lang {
+        if slot.0.0 != lang || slot.0.1 != rev {
             let mut map = Map::new();
             let mut translated = Map::new();
             let locale = solidcraft_ui_text::Locale::for_language(&lang);
@@ -785,7 +786,7 @@ fn english_hit(query: &str, shown: &str) -> bool {
                     translated.entry(english.to_lowercase()).or_default().push(shown.to_string());
                 }
             });
-            *slot = (lang, map, translated);
+            *slot = ((lang, rev), map, translated);
         }
         let translated = &slot.2;
         slot.1.get(shown).is_some_and(|lines| {

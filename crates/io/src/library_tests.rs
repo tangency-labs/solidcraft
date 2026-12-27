@@ -741,7 +741,7 @@ const REFUSED_SOURCES: &[&str] = &[
 
 /// Every curated entry as the built-in library lists it, with the file it came from.
 fn curated_listed(library: &Library) -> Vec<&Listed> {
-    library.entries().iter().filter(|l| curated::CURATED.iter().any(|(file, _)| *file == l.label())).collect()
+    library.entries().iter().filter(|l| curated::iter().any(|(file, _)| file == l.label())).collect()
 }
 fn built_in_library() -> Library {
     scan(&Place::BuiltIn).libraries()[0].clone()
@@ -863,7 +863,7 @@ fn every_curated_card_is_complete_and_cites_a_usable_public_source() {
             _ => None,
         });
         assert_eq!(Some(material.density_g_cm3), density.map(|d| d / 1000.0), "{id}: the density is the card's");
-        let file = curated::CURATED.iter().find(|(file, _)| file.strip_suffix(".json") == Some(id)).map(|(_, json)| *json).unwrap();
+        let file = curated::iter().find(|(file, _)| file.strip_suffix(".json") == Some(id)).map(|(_, json)| json).unwrap();
         let look = serde_json::from_str::<Value>(file).unwrap()["look"].as_str().map(str::to_string);
         let built_in =
             look.map(|look| match library.entries().iter().filter_map(|l| l.entry().ok()).find(|e| e.id == format!("{BUILT_IN_ID}/{look}")) {
@@ -1100,12 +1100,12 @@ fn the_curated_list_names_every_file_in_its_folder() {
     let mut files: Vec<String> =
         std::fs::read_dir(&dir).map_or_else(|_| Vec::new(), |d| d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect());
     files.sort_unstable();
-    let listed: Vec<&str> = curated::CURATED.iter().map(|(file, _)| *file).collect();
+    let listed: Vec<&str> = curated::iter().map(|(file, _)| file).collect();
     assert_eq!(listed, files.iter().map(String::as_str).collect::<Vec<_>>(), "sorted, once each");
-    for (file, json) in curated::CURATED {
-        assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), *json, "{file}");
+    for (file, json) in curated::iter() {
+        assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), json, "{file}");
         let id = serde_json::from_str::<Value>(json).unwrap()["id"].as_str().map(|id| format!("{id}.json"));
-        assert_eq!(id.as_deref(), Some(*file), "a curated file is named after its id");
+        assert_eq!(id.as_deref(), Some(file), "a curated file is named after its id");
     }
 }
 

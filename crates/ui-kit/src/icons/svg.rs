@@ -116,6 +116,8 @@ pub struct IconData {
     /// 24 pixels or less; every other family is a full-size master. A [`PLACEHOLDER`] master is
     /// drawn for unknown names.
     pub masters: &'static [(&'static str, &'static str, &'static str)],
+    /// Optional zlib-compressed master bundle `(zlib_bytes, &[(id, family, start, end)])`.
+    pub packed_masters: (&'static [u8], &'static [(&'static str, &'static str, usize, usize)]),
     /// Other names for masters: (alias, master, accent or `""`).
     pub aliases: &'static [(&'static str, &'static str, &'static str)],
     /// The accent an icon id is drawn in by default: (id, accent).
@@ -134,6 +136,7 @@ impl IconData {
         accents: &[],
         accent_variants: &[],
         masters: &[],
+        packed_masters: (&[], &[]),
         aliases: &[],
         icon_accents: &[],
         danger_accent: "",
@@ -229,6 +232,24 @@ impl IconSet {
                         map.entry(*id).or_insert(doc);
                     }
                     Err(e) => log::warn!("icon {fam}/{id}: {e}"),
+                }
+            }
+            let (packed_data, packed_index) = self.data.packed_masters;
+            if !packed_data.is_empty() {
+                match solidcraft_ui_text::inflate_zlib_str(packed_data) {
+                    Ok(inflated) => {
+                        for &(id, fam, start, end) in packed_index {
+                            let Some(src) = inflated.get(start..end) else { continue };
+                            match self.parse(src) {
+                                Ok(doc) => {
+                                    let map = if fam == "small" { &mut small } else { &mut big };
+                                    map.entry(id).or_insert(doc);
+                                }
+                                Err(e) => log::warn!("icon {fam}/{id}: {e}"),
+                            }
+                        }
+                    }
+                    Err(e) => log::warn!("icon masters inflate: {e}"),
                 }
             }
             Table { big, small }

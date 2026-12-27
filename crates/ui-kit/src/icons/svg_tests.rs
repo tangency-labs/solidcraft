@@ -19,6 +19,7 @@ const TEST_DATA: IconData = IconData {
         ("bar", "model", "<svg><path d='M8 32L56 32' stroke='#236ead' stroke-width='8'/></svg>"),
         ("broken", "model", "<svg><path d='M 1'/></svg>"),
     ],
+    packed_masters: (&[], &[]),
     aliases: &[("warm_bar", "bar", "warm"), ("lost", "missing", "")],
     icon_accents: &[("bar", "cool")],
     danger_accent: "warm",

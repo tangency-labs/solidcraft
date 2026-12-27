@@ -20,9 +20,9 @@ const MARKER: &str = "/* @build */";
 const SW: &str = "sw.js";
 const BUILD: &str = "build.json";
 /// Files the app fetches only when it needs them (Japanese ~4.7 MB and the Chinese and Korean
-/// subsets under `fonts/` in apps/solidcraft-web): not kept for offline use, so not every user
-/// downloads them. The worker leaves them to the network.
-const ON_DEMAND: &[&str] = &["fonts/"];
+/// subsets under `fonts/`, plus non-English message catalogs under `locales/`): not kept for
+/// offline use, so not every user downloads them. The worker leaves them to the network.
+const ON_DEMAND: &[&str] = &["fonts/", "locales/"];
 /// The version that makes sw.js retire (the template's own).
 const RETIRE_VERSION: &str = "dev";
 
@@ -33,14 +33,19 @@ pub fn run(root: &Path, dir: Option<&str>) -> Result<(), String> {
             let dir = PathBuf::from(
                 std::env::var("TRUNK_STAGING_DIR").map_err(|_| "web-offline: give the built site's directory (or run as Trunk's hook)")?,
             );
+            let locales = crate::web_locales::stage(root, &dir)?;
             if std::env::var("TRUNK_PROFILE").is_ok_and(|p| p != "release") {
                 retire(root, &dir)?;
-                println!("web-offline: debug build, {SW} retires a kept release build");
+                println!("web-offline: debug build, staged {locales} locale files; {SW} retires a kept release build");
                 return Ok(());
             }
+            println!("web-offline: staged {locales} on-demand locale files");
             dir
         }
     };
+    if !dir.join("locales").is_dir() {
+        let _ = crate::web_locales::stage(root, &dir)?;
+    }
     let (version, n) = generate(root, &dir)?;
     println!("web-offline: {SW} keeps {n} files (version {version})");
     Ok(())
@@ -160,6 +165,8 @@ mod tests {
         let ok = std::fs::create_dir_all(dir.join("snippets"))
             .and_then(|()| std::fs::create_dir_all(dir.join("fonts")))
             .and_then(|()| std::fs::write(dir.join("fonts/big.ttf"), "on demand"))
+            .and_then(|()| std::fs::create_dir_all(dir.join("locales")))
+            .and_then(|()| std::fs::write(dir.join("locales/fr.tbl.z"), "on demand"))
             .and_then(|()| std::fs::write(dir.join("index.html"), "<html>"))
             .and_then(|()| std::fs::write(dir.join("snippets/a.js"), "abc"))
             .and_then(|()| std::fs::write(dir.join(SW), "old"));

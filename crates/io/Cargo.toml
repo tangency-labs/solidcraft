@@ -83,8 +83,9 @@ ruzstd = { workspace = true }
 # MIT OR Apache-2.0.
 unicode-normalization = { workspace = true, default-features = false }
 
-# The model cache's key (build.rs).
+# The model cache's key and compressed curated materials (build.rs).
 [build-dependencies]
+flate2 = { workspace = true }
 sha2 = { workspace = true }
 
 # A plain fsync where a network share refuses Apple's full flush (src/safe_write.rs); already in

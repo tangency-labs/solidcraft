@@ -24,8 +24,9 @@ fn install_gives_the_kit_solidcrafts_icons_glyphs_fonts_and_themes() {
     // The glyphs are SolidCraft's: the compass ends have its pointer target.
     assert_eq!(kit_icons::glyphs::axis_radius(), compass::AXIS_RADIUS);
     // The built-in themes are every shipped file, each read.
-    assert!(!themes::BUILTIN.is_empty());
-    assert_eq!(theme_files::builtin().len(), themes::BUILTIN.len());
+    let builtin = themes::builtin_sources();
+    assert!(!builtin.is_empty());
+    assert_eq!(theme_files::builtin().len(), builtin.len());
     // The fonts: Plex leads every weight family and the monospace one once a frame has begun.
     ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
     let installed = ctx.fonts(|f| f.definitions().clone());
@@ -44,7 +45,8 @@ fn install_gives_the_kit_solidcrafts_icons_glyphs_fonts_and_themes() {
 fn highlighting_a_menu_command_keeps_its_artwork_and_readable_text() {
     let ctx = egui::Context::default();
     install(&ctx);
-    let builtins = theme_files::read_builtin(themes::BUILTIN).unwrap();
+    let builtin = themes::builtin_sources();
+    let builtins = theme_files::read_builtin(&builtin).unwrap();
     let defaults = [solidcraft_theme::Tokens::dark(), solidcraft_theme::Tokens::light()];
     for t in defaults.into_iter().chain(builtins.iter().map(theme_files::resolve)) {
         let _theme = solidcraft_theme::scoped_tokens(t);
@@ -83,8 +85,9 @@ fn every_builtin_theme_loads_under_a_host_with_other_tabs() {
     solidcraft_theme::install_tabs(TABS);
     // The look's icon set, which the built-ins' icon palettes are read against.
     install_tables();
-    let read = theme_files::read_builtin(themes::BUILTIN).unwrap_or_else(|e| panic!("the built-in themes read: {e}"));
-    assert_eq!(read.len(), themes::BUILTIN.len());
+    let builtin = themes::builtin_sources();
+    let read = theme_files::read_builtin(&builtin).unwrap_or_else(|e| panic!("the built-in themes read: {e}"));
+    assert_eq!(read.len(), builtin.len());
     let onyx = read.iter().find(|theme| theme.id == "onyx").expect("Onyx is built in");
     assert!(onyx.tabs.is_empty(), "{:?}", onyx.tabs.keys());
 }
@@ -95,7 +98,8 @@ fn every_builtin_theme_loads_under_a_host_with_other_tabs() {
 #[test]
 fn every_builtin_theme_keeps_text_and_icons_readable_on_their_surfaces() {
     install_tables();
-    let read = theme_files::read_builtin(themes::BUILTIN).unwrap_or_else(|e| panic!("the built-in themes read: {e}"));
+    let builtin = themes::builtin_sources();
+    let read = theme_files::read_builtin(&builtin).unwrap_or_else(|e| panic!("the built-in themes read: {e}"));
     let mut themes = vec![("dark".to_string(), solidcraft_theme::Tokens::dark()), ("light".to_string(), solidcraft_theme::Tokens::light())];
     themes.extend(read.iter().map(|t| (t.id.clone(), theme_files::resolve(t))));
     let c = solidcraft_theme::contrast_ratio;
@@ -131,7 +135,8 @@ fn every_builtin_theme_keeps_text_and_icons_readable_on_their_surfaces() {
 #[test]
 fn cadmium_status_marks_are_readable_on_their_fills() {
     install_tables();
-    let themes = theme_files::read_builtin(themes::BUILTIN).unwrap_or_else(|e| panic!("the built-in themes read: {e}"));
+    let builtin = themes::builtin_sources();
+    let themes = theme_files::read_builtin(&builtin).unwrap_or_else(|e| panic!("the built-in themes read: {e}"));
     for id in ["cadmium-dark", "cadmium-light"] {
         let theme = themes.iter().find(|theme| theme.id == id).unwrap_or_else(|| panic!("missing {id}"));
         let t = theme_files::resolve(theme);
@@ -149,7 +154,8 @@ fn cadmium_status_marks_are_readable_on_their_fills() {
 #[test]
 fn app_bar_edit_palette_reads_on_onyx() {
     install_tables();
-    let read = theme_files::read_builtin(themes::BUILTIN).unwrap_or_else(|e| panic!("the built-in themes read: {e}"));
+    let builtin = themes::builtin_sources();
+    let read = theme_files::read_builtin(&builtin).unwrap_or_else(|e| panic!("the built-in themes read: {e}"));
     let onyx_file = read.iter().find(|theme| theme.id == "onyx").expect("Onyx is built in");
     let color = |name: &str| {
         onyx_file.colors.get(name).and_then(|v| v.as_str()).and_then(theme_files::parse_color).unwrap_or_else(|| panic!("Onyx's {name}"))

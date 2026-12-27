@@ -144,6 +144,18 @@ fn table_fingerprint(table: &[u8]) -> u32 {
     u32_at(table, 4).unwrap_or(0)
 }
 
+/// Whether `table` is a structurally valid numbered table built for `expected_fingerprint`.
+pub(crate) fn table_matches(table: &[u8], expected_fingerprint: u32) -> bool {
+    let Some(count) = u32_at(table, 0).map(|n| n as usize) else { return false };
+    if table_fingerprint(table) != expected_fingerprint {
+        return false;
+    }
+    let Some(header) = 8usize.checked_add(count.div_ceil(8)) else { return false };
+    let Some(offsets_bytes) = (count + 1).checked_mul(4) else { return false };
+    let Some(texts_start) = header.checked_add(offsets_bytes) else { return false };
+    table.len() >= texts_start
+}
+
 /// The text of `msg` in `table`, or `None` when the catalog lacks it, the table was made for
 /// another list of ids, or it is not a table.
 pub(crate) fn lookup(table: &'static [u8], msg: Msg) -> Option<&'static str> {

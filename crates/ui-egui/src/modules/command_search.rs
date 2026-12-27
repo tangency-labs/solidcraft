@@ -147,6 +147,7 @@ pub(crate) struct Ranking {
     query: String,
     /// The labels are translated in this language, or given back as they are when resolved.
     language: &'static str,
+    catalog_revision: u64,
     resolved: bool,
     recent: Vec<String>,
     /// The listed commands, in catalog order: those left out, hidden or in another workspace
@@ -192,6 +193,7 @@ impl Ranking {
             order: v.into_iter().map(|(_, row, at)| (at, row)).collect(),
             query: q,
             language: solidcraft_ui_text::language(),
+            catalog_revision: solidcraft_ui_text::catalog_revision(),
             resolved: solidcraft_ui_text::labels_resolved(),
             recent: recent.to_vec(),
             commands: commands.iter().map(ranked_facts).collect(),
@@ -201,6 +203,7 @@ impl Ranking {
     fn fits(&self, q: &str, recent: &[String], commands: &[CatalogCommand]) -> bool {
         self.query == q
             && self.language == solidcraft_ui_text::language()
+            && self.catalog_revision == solidcraft_ui_text::catalog_revision()
             && self.resolved == solidcraft_ui_text::labels_resolved()
             && self.recent == recent
             && self.commands.len() == commands.len()

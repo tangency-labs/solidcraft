@@ -4,7 +4,19 @@
 
 #![warn(clippy::std_instead_of_alloc)]
 
+#[cfg(target_arch = "wasm32")]
+extern crate alloc;
+
 pub mod special_emojis;
+
+#[cfg(target_arch = "wasm32")]
+fn inflate_zlib(compressed: &[u8]) -> alloc::vec::Vec<u8> {
+    use std::io::Read as _;
+    let mut out = alloc::vec::Vec::new();
+    let mut dec = flate2::read::ZlibDecoder::new(compressed);
+    let _ = dec.read_to_end(&mut out);
+    out
+}
 
 /// A typeface designed for source code.
 ///
@@ -17,7 +29,25 @@ pub mod special_emojis;
 ///
 /// See [the Hack repository](https://github.com/source-foundry/Hack) for more
 /// information.
+// SolidCraft: on wasm32, embed zlib-compressed bytes via `hack_regular()` instead of raw TTF.
+#[cfg(not(target_arch = "wasm32"))]
 pub const HACK_REGULAR: &[u8] = include_bytes!("../fonts/Hack-Regular.ttf");
+
+#[cfg(target_arch = "wasm32")]
+const HACK_REGULAR_Z: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/Hack-Regular.ttf.z"));
+
+/// SolidCraft: returns the Hack Regular TTF bytes (inflated once on `wasm32`).
+pub fn hack_regular() -> &'static [u8] {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        HACK_REGULAR
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        static BYTES: std::sync::OnceLock<alloc::vec::Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(|| inflate_zlib(HACK_REGULAR_Z)).as_slice()
+    }
+}
 
 /// A typeface containing emoji characters as designed for the Noto font family.
 ///
@@ -40,7 +70,25 @@ pub const NOTO_EMOJI_REGULAR: &[u8] = include_bytes!("../fonts/NotoEmoji-Regular
 /// the Ubuntu brand that convey a precise, reliable and free attitude.
 ///
 /// See [Ubuntu design](https://design.ubuntu.com/font) for more information.
+// SolidCraft: on wasm32, embed zlib-compressed bytes via `ubuntu_light()` instead of raw TTF.
+#[cfg(not(target_arch = "wasm32"))]
 pub const UBUNTU_LIGHT: &[u8] = include_bytes!("../fonts/Ubuntu-Light.ttf");
+
+#[cfg(target_arch = "wasm32")]
+const UBUNTU_LIGHT_Z: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/Ubuntu-Light.ttf.z"));
+
+/// SolidCraft: returns the Ubuntu Light TTF bytes (inflated once on `wasm32`).
+pub fn ubuntu_light() -> &'static [u8] {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        UBUNTU_LIGHT
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        static BYTES: std::sync::OnceLock<alloc::vec::Vec<u8>> = std::sync::OnceLock::new();
+        BYTES.get_or_init(|| inflate_zlib(UBUNTU_LIGHT_Z)).as_slice()
+    }
+}
 
 /// Requires the `monochrome_emoji_fonts` feature.
 ///

@@ -53,6 +53,7 @@ mod typescript;
 mod ui_containers;
 mod ui_modules;
 mod ui_text_ids;
+mod web_locales;
 mod web_offline;
 mod web_offline_test;
 mod web_size;

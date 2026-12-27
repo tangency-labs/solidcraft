@@ -20,3 +20,6 @@ unicode-bidi = { workspace = true }
 # The system's preferred languages on a first start (MIT OR Apache-2.0, maintained by
 # 1Password): the OS locale on desktop and, with `js`, `navigator.languages` in the browser (#10138).
 sys-locale = { workspace = true, features = ["js"] }
+
+[build-dependencies]
+flate2 = { workspace = true }

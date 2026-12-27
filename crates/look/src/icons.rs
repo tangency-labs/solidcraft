@@ -31,10 +31,18 @@ pub const DATA: IconData = IconData {
     accents: ACCENTS,
     accent_variants: ACCENT_VARIANTS,
     masters: MASTERS,
+    packed_masters: (PACKED_MASTERS_DATA, PACKED_MASTERS_INDEX),
     aliases: ALIASES,
     icon_accents: ICON_ACCENTS,
     danger_accent: "constraint",
 };
+
+/// Inflate the packed SVG master bundle once and iterate `(id, family, svg_source)`.
+pub fn masters() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    static INFLATED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let text = INFLATED.get_or_init(|| solidcraft_ui_text::inflate_zlib_str(PACKED_MASTERS_DATA).unwrap_or_default()).as_str();
+    PACKED_MASTERS_INDEX.iter().filter_map(move |&(id, fam, start, end)| Some((id, fam, text.get(start..end)?)))
+}
 
 /// SolidCraft's icons.
 pub static SET: IconSet = IconSet::new(DATA);
@@ -74,7 +82,7 @@ mod tests {
 
     #[test]
     fn every_master_parses() {
-        for (id, fam, src) in MASTERS {
+        for (id, fam, src) in masters() {
             if let Err(e) = SET.parse(src) {
                 panic!("{fam}/{id}: {e}");
             }
@@ -254,7 +262,7 @@ mod tests {
 
     #[test]
     fn reviewed_model_folder_is_also_the_folder_drawn_in_the_app() {
-        let source = MASTERS.iter().find(|(id, fam, _)| *id == "folder" && *fam == "model").unwrap().2;
+        let source = masters().find(|(id, fam, _)| *id == "folder" && *fam == "model").unwrap().2;
         let expected = SET.parse(source).unwrap();
         for dark in [false, true] {
             let look = Look { dark, accent: None, vision: solidcraft_theme::ColorVision::Off, palette: None };

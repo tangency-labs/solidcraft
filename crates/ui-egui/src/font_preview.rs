@@ -501,9 +501,11 @@ impl FontDropdownPreview {
                     let bytes = solidcraft_engine::sketch::default_font_bytes();
                     Some((PreviewKey::BuiltinLiberation, builtin_sketch, PreviewSource::Static { bytes, index: 0 }))
                 }
-                BuiltinFont::Interface => {
-                    Some((PreviewKey::BuiltinPlexSans, "IBM Plex Sans", PreviewSource::Static { bytes: solidcraft_look::fonts::PLEX_SANS, index: 0 }))
-                }
+                BuiltinFont::Interface => Some((
+                    PreviewKey::BuiltinPlexSans,
+                    "IBM Plex Sans",
+                    PreviewSource::Static { bytes: solidcraft_look::fonts::plex_sans(), index: 0 },
+                )),
                 BuiltinFont::Weld => None,
             };
         }
@@ -515,7 +517,7 @@ impl FontDropdownPreview {
                 return Some((
                     PreviewKey::BuiltinPlexMono,
                     "Monospace",
-                    PreviewSource::Static { bytes: solidcraft_look::fonts::PLEX_MONO, index: 0 },
+                    PreviewSource::Static { bytes: solidcraft_look::fonts::plex_mono(), index: 0 },
                 ));
             }
         }
