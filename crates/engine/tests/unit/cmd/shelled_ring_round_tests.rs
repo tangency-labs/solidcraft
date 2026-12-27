@@ -57,16 +57,16 @@ fn a_start_wall_round_saved_by_0_72_0_rebuilds_as_saved() {
 
 /// `shelled-ring-start-wall-round-refused-0.72.0.sc` is that design turned 90 degrees instead, by
 /// the same CLI, which then refused the round (tangency-labs/solidcraft#36044) and saved the ring
-/// without it. The design opens as it was saved and says that the ring came out differently; Undo
-/// takes the rebuilt one, with the round.
+/// without it. The round is refused again now that #40985 is taken out: the ring opens and rebuilds
+/// as it was saved, and the round keeps its message.
 ///
 /// The ring without the round: a quarter of `pi (40^2 - 20^2) 10`, less the room inside. That is 9
 /// high, from radius 21 to 39 and 1 mm off both end walls: with `F(r)` the area of the quarter
 /// disc of radius `r` where `x > 1` and `y > 1`, its area is `F(39) - F(21)`.
 #[test]
-fn a_start_wall_round_refused_by_0_72_0_builds_when_rebuilt() {
+fn a_start_wall_round_refused_by_0_72_0_stays_refused_and_the_ring_as_saved() {
     let (mut s, said) = open("shelled-ring-start-wall-round-refused-0.72.0.sc");
-    assert!(said.contains("Ring came out differently"), "{said}");
+    assert!(!said.contains("came out differently"), "{said}");
     // the integral of `sqrt(r^2 - x^2) - 1` over `1 < x < sqrt(r^2 - 1)`
     let f = |r: f64| {
         let b = (r * r - 1.0).sqrt();
@@ -76,8 +76,6 @@ fn a_start_wall_round_refused_by_0_72_0_builds_when_rebuilt() {
     let sharp = std::f64::consts::PI * 1200.0 * 10.0 / 4.0 - 9.0 * (f(39.0) - f(21.0));
     let got = volume(&mut s);
     assert!((got - sharp).abs() < 1e-3, "as saved: {got} for {sharp}");
-    run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()));
-    let (got, want) = (volume(&mut s), mirror_image(90.0));
-    assert!((got - want).abs() < 1e-3, "{got}, its mirror image {want}");
+    let refused = s.model.results.iter().filter(|r| r.error.is_some()).count();
+    assert_eq!(refused, 1, "the round says why it is not there");
 }
