@@ -744,3 +744,41 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
     );
     assert_eq!(body.edits_now(), before + 1, "only the other edit was kept");
 }
+
+/// Every temporary blend attribute id below `ids::USER_1` used in `solidcore-ops` must be
+/// distinct from every other ops id and from the kernel's own temporary ids (`-2`, `-3`, `-5`,
+/// `-6` in `solidcore-blend`).
+#[test]
+fn blend_attribute_ids_are_distinct() {
+    let kernel_reserved = solidcore::blend::blend_corner::TEMP_ATTRIBUTE_IDS;
+    let ops_ids = [
+        ("PICKED_ID", PICKED_ID),
+        ("INPUT_EDGE_ID", INPUT_EDGE_ID),
+        ("PASS_PICKED_ID", PASS_PICKED_ID),
+        ("SIDE_PICKED_ID", SIDE_PICKED_ID),
+        ("FIRST_PASS_FACE_ID", FIRST_PASS_FACE_ID),
+        ("TURN_MADE_ID", TURN_MADE_ID),
+        ("ALONG_ID", ALONG_ID),
+        ("RUN_OUT_MADE_ID", RUN_OUT_MADE_ID),
+        ("past_voids::VOID_MADE_ID", past_voids::VOID_MADE_ID),
+        (
+            "taken_whole::TAKEN_WHOLE_MADE_ID",
+            taken_whole::TAKEN_WHOLE_MADE_ID,
+        ),
+        (
+            "round_into_wall::INTO_WALL_MADE_ID",
+            round_into_wall::INTO_WALL_MADE_ID,
+        ),
+        ("past_opening::PAST_MADE_ID", past_opening::PAST_MADE_ID),
+    ];
+    let all: Vec<(&str, u64)> = kernel_reserved.into_iter().chain(ops_ids).collect();
+    for (i, &(name_a, id_a)) in all.iter().enumerate() {
+        assert!(id_a < ids::USER_1, "{name_a} must stay below ids::USER_1");
+        for &(name_b, id_b) in &all[i + 1..] {
+            assert_ne!(
+                id_a, id_b,
+                "attribute id collision between {name_a} and {name_b} (both = {id_a})"
+            );
+        }
+    }
+}

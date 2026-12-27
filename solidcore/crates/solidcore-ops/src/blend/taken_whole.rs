@@ -53,7 +53,7 @@ use crate::{Body, BooleanOp, Error, Result};
 
 /// The attribute id of the faces each blend alone made, carried through the intersections;
 /// below [`super::round_into_wall`]'s.
-const TAKEN_WHOLE_MADE_ID: u64 = ids::USER_1 - 10;
+pub(super) const TAKEN_WHOLE_MADE_ID: u64 = ids::USER_1 - 14;
 
 /// The mark of [`TAKEN_WHOLE_MADE_ID`].
 #[derive(Debug, Clone, PartialEq)]

@@ -7363,7 +7363,7 @@ struct Asked<'a> {
 
 /// The attribute id of the faces a turn of [`crossing_in_turns`] made, below [`PICKED_ID`] and
 /// the kernel's own separate-End mark (`ids::USER_1 - 2`).
-const TURN_MADE_ID: u64 = ids::USER_1 - 3;
+const TURN_MADE_ID: u64 = ids::USER_1 - 12;
 
 /// The faces a turn of [`crossing_in_turns`] made, marked through the later turns.
 #[derive(Debug, Clone, PartialEq)]
@@ -13061,7 +13061,7 @@ impl Prism {
 }
 
 /// The attribute id of [`RunOutMade`]: ops' own, below `ids::USER_1` (`-1..=-9` are used).
-const RUN_OUT_MADE_ID: u64 = ids::USER_1 - 10;
+const RUN_OUT_MADE_ID: u64 = ids::USER_1 - 13;
 
 /// The mark of a face a run-out's prism makes ([`Prism::body`]), handed on through every
 /// split, merge and copy of the booleans that build the run-out, so the faces carrying it on

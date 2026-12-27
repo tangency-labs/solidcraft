@@ -22,7 +22,7 @@ use crate::{Body, BooleanOp, Error, Result};
 /// The attribute id of the faces the blend on the filled part made, carried through the cuts
 /// that give the voids back; below [`super::FIRST_PASS_FACE_ID`] and apart from
 /// `past_opening`'s.
-const VOID_MADE_ID: u64 = ids::USER_1 - 9;
+pub(super) const VOID_MADE_ID: u64 = ids::USER_1 - 9;
 
 /// The mark of [`VOID_MADE_ID`].
 #[derive(Debug, Clone, PartialEq)]

@@ -147,8 +147,8 @@ pub struct MixedSaddleSecondPass {
 
 // Temporary kernel attributes below `ids::USER_1` (`-1..=-4` are used by ops, separate_ends
 // and crossing_ends).
-const SECOND_EDGE_ID: u64 = ids::USER_1 - 5;
-const SHARED_FACE_ID: u64 = ids::USER_1 - 6;
+pub(super) const SECOND_EDGE_ID: u64 = ids::USER_1 - 5;
+pub(super) const SHARED_FACE_ID: u64 = ids::USER_1 - 6;
 
 #[derive(Debug, Clone, PartialEq)]
 struct SecondEdge(usize);

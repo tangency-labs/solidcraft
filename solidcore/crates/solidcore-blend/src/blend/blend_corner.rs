@@ -90,6 +90,14 @@ pub(crate) use solidcore_kernel::blend::blend_corner::proved_trim;
 pub mod rollover;
 pub mod section_mitre;
 pub mod separate_ends;
+
+/// Temporary application attribute IDs below `ids::USER_1` used internally by `solidcore-blend`.
+pub const TEMP_ATTRIBUTE_IDS: [(&str, u64); 4] = [
+    ("separate_ends::TRAILING_ID", separate_ends::TRAILING_ID),
+    ("crossing_ends::LATER_ID", crossing_ends::LATER_ID),
+    ("mixed_saddle::SECOND_EDGE_ID", mixed_saddle::SECOND_EDGE_ID),
+    ("mixed_saddle::SHARED_FACE_ID", mixed_saddle::SHARED_FACE_ID),
+];
 pub mod setback;
 pub mod step_ends;
 pub mod support_ball;

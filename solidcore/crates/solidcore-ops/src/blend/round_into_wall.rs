@@ -84,7 +84,7 @@ use crate::{Body, BooleanOp, Error, Result, RoomReason};
 
 /// The attribute id of the faces the blends made ([`IntoWallMade`]), carried through the join
 /// that gives the walls back; below [`super::past_opening`]'s.
-const INTO_WALL_MADE_ID: u64 = ids::USER_1 - 9;
+pub(super) const INTO_WALL_MADE_ID: u64 = ids::USER_1 - 15;
 
 /// What [`blend_into_walls`] made of a blend the kernel plans.
 pub(super) enum IntoWalls {
