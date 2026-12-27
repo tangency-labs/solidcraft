@@ -4010,18 +4010,22 @@ impl Dialog {
     /// replaces the face; so does an add pick of the first face or of the face already in, which
     /// keeps a single-face thread, and a pick the input refuses, a flat face too, changes nothing.
     pub(crate) fn add_thread_face(&mut self, s: &Session, sel: &Sel) {
-        let Some(inp) = self.inputs.first() else { return };
+        if self.adds_thread_face(s, sel) {
+            self.group_thread_faces(s);
+        }
+    }
+
+    /// Whether `sel` is another face for a Thread that holds one face: not a flat one, nor the one in.
+    fn adds_thread_face(&self, s: &Session, sel: &Sel) -> bool {
+        let Some(inp) = self.inputs.first() else { return false };
         if self.active != 0 || !matches!(self.kind, Kind::Thread { .. }) || inp.multi || inp.items.is_empty() || !matches!(sel, Sel::Face { .. }) {
-            return;
+            return false;
         }
         if crate::dialogs_thread::flat_face(s, sel) {
-            return;
+            return false;
         }
         let picked = crate::viewport::picked_selection(s, sel);
-        if inp.items.iter().all(|x| picked.iter().any(|p| selection::same_item(x, p))) {
-            return;
-        }
-        self.group_thread_faces(s);
+        !inp.items.iter().all(|x| picked.iter().any(|p| selection::same_item(x, p)))
     }
 
     /// Box selection result: replace (or add to) the active input.
@@ -4118,7 +4122,8 @@ impl Dialog {
         }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
         targets::stop_choosing(self);
-        if add {
+        // A box that brings a saved one-face Thread only the face it has leaves it as it is.
+        if add && (self.items().is_empty() || sels.iter().any(|sel| self.adds_thread_face(s, sel))) {
             self.group_thread_faces(s);
         }
         let Some(inp) = self.inputs.get_mut(self.active) else { return };

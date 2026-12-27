@@ -849,8 +849,12 @@ fn a_flat_face_leaves_a_thread_saved_for_one_face_alone() {
         .expect("a shaft's end is flat");
     let mut d = h.app.dialog.take().unwrap();
     d.prepare_add_pick(&h.app.session, &flat);
-    d.pick(&h.app.session, flat);
+    d.pick(&h.app.session, flat.clone());
     assert_eq!((d.inputs[0].tip, d.pick_refused), (Some(ONE_FACE_TIP), Some(ONE_FACE_TIP)));
+    // An add box over the face already in and a flat one brings no other face either.
+    let held = d.inputs[0].items.clone();
+    d.take_box(&h.app.session, held.iter().cloned().chain([flat]).collect(), true);
+    assert_eq!((d.inputs[0].multi, d.inputs[0].tip, d.inputs[0].items.len()), (false, Some(ONE_FACE_TIP), held.len()));
     h.app.dialog = Some(d);
     assert_eq!(thread_faces(&h), (names(&["First"]), false));
     assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false));
