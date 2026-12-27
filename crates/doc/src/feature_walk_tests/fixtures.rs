@@ -396,7 +396,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "thicken_varying",
             json!({"type": "thicken", "bodies": ["B"], "thickness": "thicken_varying.thickness", "operation": "new_body",
-                "varying": {"at": [1, 1.5, 1.25], "then": [{"at": [2, 2.5, 2.25], "size": "thicken_varying.next"}]}}),
+                "varying": {"at": [1, 1.5, 1.25], "then": [{"at": [2, 2.5, 2.25], "size": "thicken_varying.next"}]}, "places_on": "B"}),
         ),
         ("surface_extrude", json!({"type": "surface_extrude", "sketch": 1, "extent": extent("surface_extrude")})),
         (

@@ -837,6 +837,7 @@ impl FeatureKind {
                 | FeatureKind::SurfaceOffset { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceRuled { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
+                | FeatureKind::Thicken { varying: Some(_), .. }
         )
     }
 
@@ -855,7 +856,7 @@ impl FeatureKind {
             }
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
             FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
-            _ => Vec::new(),
+            kind => crate::sheet_of_places(kind).into_iter().map(|sheet| &**sheet).collect(),
         }
     }
 
@@ -899,8 +900,13 @@ impl FeatureKind {
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
     /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
-    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`).
+    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`). So are the
+    /// places of a Thicken's varying thickness (#34045), all on one sheet; a Thicken has no other
+    /// point.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        if crate::pick_distances::move_places(self, moved) {
+            return;
+        }
         if let Some((body, kept)) = self.picks_on_source() {
             let delta = moved(&body);
             self.transform_geometry(m);

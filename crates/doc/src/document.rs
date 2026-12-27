@@ -4240,11 +4240,15 @@ pub enum FeatureKind {
         thickness: Expr,
         /// A thickness that varies across the sheet (#34045): `thickness` at its first place,
         /// changing at a constant rate along the line to the next, and on at that rate past them,
-        /// measured along the sheet's normal. The places are in the feature's component's frame,
-        /// where the slab is made. None: `thickness` everywhere, as features saved before it
-        /// (`format/pending/thicken-varying.rs`).
+        /// measured along the sheet's normal. All its places are in the own frame of one sheet, the
+        /// first ([`crate::sheet_of_places`]), so they go with it when its part moves. None:
+        /// `thickness` everywhere, as features saved before it (`format/pending/thicken-varying.rs`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         varying: Option<crate::SizePlaces>,
+        /// The sheet whose frame the places of `varying` are in, where `bodies` names none (they
+        /// are all another feature's). None: the first of `bodies`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        places_on: Option<BodyName>,
         /// What that goes with, in the file only ([`crate::SavedWith`]): `None` in an open design.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         distances_saved_with: Option<crate::SavedWith>,

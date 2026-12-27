@@ -192,6 +192,41 @@ fn a_taper_over_two_faces_on_one_plane() {
     assert_eq!((faces_from(&halved, &both), faces_from(&halved, &behind), long_walls(&halved)), (1, 1, 2));
 }
 
+/// Two squares on XY that touch only at the corner (10, 10), sewn there: two sheets on one vertex
+/// (#40594), each thickened on its own. The first (x, y 0…10) is two faces, x 0…5 and 5…10; the
+/// second is x, y 10…20. 1 at x = 0 to 3 at x = 20 is t = 1 + x/10: ∫₀¹⁰ 10·t dx = 100 + 50 = 150
+/// on the first, ∫₁₀²⁰ 10·t dx = 100 + 150 = 250 on the second, 400 together, along the normal,
+/// against it and half each way. The two slabs touch along the corner's upright and stay two
+/// solids. Each has four walls, made from its sheet's rim: the first's along y = 0 and y = 10 in
+/// place of two edges each, so ten edges in all.
+#[test]
+fn a_taper_over_two_squares_that_touch_at_a_corner() {
+    let halves = [([0.0, 0.0], [5.0, 10.0]), ([5.0, 0.0], [10.0, 10.0])].map(|(lo, hi)| square_sheet(lo, hi, vec![]));
+    let other = square_sheet([10.0, 10.0], [20.0, 20.0], vec![]);
+    let sheet = crate::stitch(&[&halves[0], &halves[1], &other], 1e-3).unwrap();
+    let counts = (sheet.face_count(), sheet.edge_count(), sheet.kernel_record().vertices.len());
+    assert_eq!(counts, (3, 7 + 4, 6 + 4 - 1), "sewn to the first at the corner alone");
+    for (side, symmetric, z) in [(1.0, false, [0.0, 3.0]), (-1.0, false, [-3.0, 0.0]), (1.0, true, [-1.5, 1.5])] {
+        let case = format!("side {side}, symmetric {symmetric}");
+        let made = thicken_tapered(&sheet, v(0.0, 0.0, 0.0), side, v(20.0, 0.0, 0.0), 3.0 * side, symmetric);
+        let made = made.unwrap_or_else(|e| panic!("{case}: {e}"));
+        let m = measure(&made).unwrap();
+        assert!(rel(m.volume, 400.0) < 1e-9, "{case}: {}", m.volume);
+        assert!((m.bbox.min.z - z[0]).abs() < 1e-9 && (m.bbox.max.z - z[1]).abs() < 1e-9, "{case}: {:?}", m.bbox);
+        assert!(made.validity().is_empty(), "{case}: {:?}", made.validity());
+        assert_eq!(made.material_region_count(), 2, "{case}");
+        let faces = &made.history().expect("a history").faces;
+        assert!(faces.iter().all(|f| !f.origins.is_empty()), "{case}: {faces:?}");
+        let edge = |o: &FaceOrigin| if let FaceOrigin::Edge { operand: 0, edge } = o { Some(*edge) } else { None };
+        let mut walls: Vec<Vec<usize>> = faces.iter().map(|f| f.origins.iter().filter_map(edge).collect()).collect();
+        walls.retain(|edges| !edges.is_empty());
+        walls.sort_by_key(Vec::len);
+        assert_eq!(walls.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 1, 1, 1, 1, 2, 2], "{case}: {walls:?}");
+        let rim: std::collections::BTreeSet<usize> = walls.concat().into_iter().collect();
+        assert_eq!(rim.len(), 10, "{case}: {walls:?}");
+    }
+}
+
 /// The two squares of `a_taper_over_two_faces_on_one_plane` with the second turned over: each face
 /// grows along its own normal, one up and one down, which no single plane cuts back. Refused by
 /// name, not built as one wall.

@@ -25,6 +25,11 @@
 //! A thickness that varies is kept only where its sheets are surely the saved ones: made by the
 //! same features of the same design. A feature given on its own, as a file has it (`timeline.add`),
 //! doesn't say which design that is, so there it is dropped with a warning ([`settle_recorded`]).
+//!
+//! The places of a size that varies are picks as well, and are kept as the picks of the surface
+//! tools are ([`FeatureKind::keeps_picks_on_bodies`]): in the own frame of a sheet, so that they stay
+//! on it when its part moves. All are in the frame of one sheet, also where the feature has more:
+//! the distance between two places then means something. [`sheet_of_places`] says which.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,7 +40,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_kernel::OffsetCorners;
 
 use crate::expr::is_bare_number;
-use crate::{Expr, Feature, FeatureKind, Position};
+use crate::{BodyName, Expr, Feature, FeatureKind, Mat, Position};
 
 /// The one distance, the picks and the settings that a feature's other distances were saved with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +76,8 @@ impl crate::walk::Walk for VaryingSavedWith {}
 const NOTE: &str = "distances_saved_with";
 /// The field a [`VaryingSavedWith`] is saved in.
 const VARYING_NOTE: &str = "varying_saved_with";
+/// The field that names the sheet of a varying size's places ([`sheet_of_places`]).
+const PLACES_ON: &str = "places_on";
 /// The distances this build reads beside a feature's one: the kind of feature, by the name a file
 /// has it under, the field they are saved in, and the one of what they go with.
 const READ: [(&str, &str, &str); 3] =
@@ -94,14 +101,14 @@ struct Own<'a> {
 /// `None` for a feature with one distance. `earlier`: the features before it in the design.
 fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
     match &feature.kind {
-        FeatureKind::Thicken { bodies, body_features, thickness, varying: Some(_), distances_saved_with, .. } => {
-            // The places are on these sheets, in the feature's component: an older build leaves
-            // them where they are when it gives the feature other sheets, or moves it to another
-            // part.
+        FeatureKind::Thicken { bodies, body_features, thickness, varying: Some(_), places_on, distances_saved_with, .. } => {
+            // The places are in the frame of one of these sheets: an older build leaves them as they
+            // are when it gives the feature other sheets, or moves a sheet to another part, whose
+            // frame it is in from then on.
             let settings = [
                 ("bodies", (!bodies.is_empty()).then(|| bodies.iter().map(|sheet| sheet_id(&sheet.0, earlier)).collect())),
                 ("body_features", (!body_features.is_empty()).then(|| json!(body_features))),
-                ("component", (feature.component != 0).then(|| json!(feature.component))),
+                ("places_on", places_on.as_ref().map(|sheet| sheet_id(&sheet.0, earlier))),
             ];
             Some(Own {
                 distance: thickness,
@@ -159,10 +166,38 @@ fn same_picks(saved: &[Position], now: &[Position]) -> bool {
 }
 
 /// A sheet by the feature that made it, `[id, its place among that feature's bodies]`, so that a new
-/// name leaves it the same sheet; by its name where no feature says it made one of that name.
+/// name leaves it the same sheet, and that feature's component after them where it isn't the root;
+/// by its name where no feature says it made one of that name.
 fn sheet_id(name: &str, earlier: &[Feature]) -> Value {
-    let maker = earlier.iter().rev().find_map(|f| Some((f.id, f.body_names.iter().position(|made| made == name)?)));
-    maker.map_or_else(|| json!(name), |(id, place)| json!([id, place]))
+    let maker = earlier.iter().rev().find_map(|f| Some((f.id, f.body_names.iter().position(|made| made == name)?, f.component)));
+    maker.map_or_else(|| json!(name), |(id, place, part)| if part == 0 { json!([id, place]) } else { json!([id, place, part]) })
+}
+
+/// The sheet whose own frame the places of a size that varies are in, where `kind` keeps them on one
+/// of its sheets: the one it names for them (`places_on`), else the first of its `bodies`.
+pub fn sheet_of_places(kind: &FeatureKind) -> Option<&BodyName> {
+    let FeatureKind::Thicken { bodies, varying: Some(_), places_on, .. } = kind else { return None };
+    places_on.as_ref().or_else(|| bodies.first())
+}
+
+/// What a feature or an edit of one says when the sheet its places are on ([`sheet_of_places`]) is not
+/// in the design at that step: the places are in that sheet's frame, so without it they are nowhere.
+pub fn sheet_of_places_gone(sheet: &str) -> String {
+    format!(
+        "Thicken: its varying thickness is placed on the sheet `{sheet}`, which is not there (suppressed or deleted): \
+         bring it back, or give the thickness again"
+    )
+}
+
+/// Move the places of a size that varies with the sheet they are kept on, by `moved(sheet)`; they
+/// stay where it doesn't move. `false`, and nothing moved, for a feature that keeps none so.
+pub(crate) fn move_places(kind: &mut FeatureKind, moved: &dyn Fn(&str) -> Option<Mat>) -> bool {
+    let by = sheet_of_places(kind).and_then(|sheet| moved(sheet));
+    let FeatureKind::Thicken { varying: Some(places), .. } = kind else { return false };
+    if let Some(by) = by {
+        places.move_by(&by);
+    }
+    true
 }
 
 /// The kinds of `features` that have distances an older build keeps but doesn't read, each once: a
@@ -216,10 +251,11 @@ fn each(kind: &FeatureKind) -> (Vec<String>, usize) {
 /// Take the note out of `kind`, and with `all` the distances it goes with.
 fn take(kind: &mut FeatureKind, all: bool) {
     match kind {
-        FeatureKind::Thicken { varying, distances_saved_with, .. } => {
+        FeatureKind::Thicken { varying, places_on, distances_saved_with, .. } => {
             *distances_saved_with = None;
             if all {
                 *varying = None;
+                *places_on = None;
             }
         }
         FeatureKind::SurfaceOffset { face_distances, varying, distances_saved_with, varying_saved_with, .. } => {
@@ -357,6 +393,7 @@ pub(crate) fn leave_out_dropped(raw: &mut Map<String, Value>, known: &Map<String
         if given && !known.contains_key(field) && raw.get("type").and_then(Value::as_str) == Some(kind) {
             raw.remove(note);
             raw.remove(field);
+            raw.remove(PLACES_ON);
         }
     }
 }

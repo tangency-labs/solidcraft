@@ -9149,6 +9149,27 @@ mod tests {
         check_open_walls(&stitch(&[&a, &apart], 1e-5).unwrap(), 1.0, true, (legs - (0.5 - g) * (0.5 - g)) * 18.5, (10, 1, 1));
     }
 
+    /// The first fold of `thicken_across_an_open_fold_keeps_both_walls`, thickened half each way and
+    /// mitred across its open seam: its top and its foot are one L each, on an edge of either leg.
+    /// [`thicken`] leaves the two without an origin, as saved designs have them; [`thicken_walls`]
+    /// asked for every wall records them as made in place of both edges, on the same wall.
+    #[test]
+    fn a_wall_mitred_across_an_open_fold_names_every_edge_it_stands_on() {
+        let g = 0.0001;
+        let a = open_rectangle(Vec3::X * g, Vec3::X, Vec3::Z, 31.0, 18.5);
+        let b = open_rectangle(Vec3::Y * g, Vec3::Z, Vec3::Y, 18.5, 25.0);
+        let sheet = stitch(&[&a, &b], 1e-5).unwrap();
+        for (every_wall, unnamed, on_two_edges) in [(false, 2, 0), (true, 0, 2)] {
+            let wall = thicken_walls(&sheet, 1.0, true, every_wall).unwrap();
+            let volume = measure(&wall).unwrap().volume;
+            assert!(rel(volume, (31.0 + 25.0 + 2.0 * g) * 18.5) < 1e-9, "every wall {every_wall}: {volume}");
+            let faces = &wall.history().expect("a history").faces;
+            let on_edges = |f: &&FaceProv| f.origins.len() == 2 && f.origins.iter().all(|o| matches!(o, FaceOrigin::Edge { operand: 0, .. }));
+            let counts = (faces.iter().filter(|f| f.origins.is_empty()).count(), faces.iter().filter(on_edges).count());
+            assert_eq!((faces.len(), counts), (8, (unnamed, on_two_edges)), "every wall {every_wall}: {faces:?}");
+        }
+    }
+
     /// Opposite L sections, each 20 high. Their four legs total 105. Each inside mitre
     /// subtracts a square of side t, each outside mitre adds one, and a centred wall has
     /// neither correction. Where the heights overlap, the two outside walls share two

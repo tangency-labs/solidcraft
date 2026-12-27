@@ -258,7 +258,7 @@ fn thicken_thickness_schema(generator: &mut SchemaGenerator) -> Schema {
     let length = generator.subschema_for::<LengthExpr>();
     let varying = sizes_schema(
         generator,
-        "A thickness that varies across the sheet: a size at each of two different places (world coordinates, in mm), changing evenly along the line through them and on at that rate past them. It must stay on one side of zero over the whole sheet. Flat sheets only for now.",
+        "A thickness that varies across the sheet: a size at each of two different places (world coordinates, in mm), changing evenly along the line through them and on at that rate past them. The places are put on the first sheet and stay on that sheet: they move with it when its part moves, and not with another sheet's part. Giving `bodies` another first sheet puts them on that one, where they are shown. The thickness must stay on one side of zero over the whole sheet. Flat sheets only for now.",
     );
     json_schema!({
         "description": "How thick, along each surface's normal; negative: against it. One length, or one that varies across the sheet.",
