@@ -659,6 +659,7 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
 /// straight part its own round is built, and it is not. In every order the flag is set exactly
 /// where asking for the end edge changes nothing of the part.
 #[test]
+#[allow(clippy::disallowed_methods)] // finds the picks, not ops geometry
 fn sides_in_turns_report_the_edge_a_larger_round_of_their_turn_took_whole() {
     use crate::sweep::{extrude, revolve, Curve, DraftCorner};
     use solidcore::math::det;
