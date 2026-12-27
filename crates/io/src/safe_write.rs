@@ -6,7 +6,7 @@
 //! rename can replace it: a file saved with a backup is backed up first and then written in place
 //! ([`replace_in_place`]), and any other write is refused.
 
-use crate::design_lock::{FileStamp, changed_since};
+use crate::design_lock::{FileStamp, path_changed_since};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -551,6 +551,8 @@ fn replace_in_place(path: &Path, bytes: &[u8], stop: Option<Step>, expected: Opt
     if stop == Some(Step::BackupWritten) {
         return Ok(f);
     }
+    // Asked again: writing and flushing the whole backup can take a while.
+    check_expected(path, expected)?;
     if let Err(e) = overwrite(&mut f, bytes, true) {
         return Err(match overwrite(&mut f, &old, false) {
             Err(_) => std::io::Error::new(e.kind(), format!("{e}; the previous version is kept in {}", backup_path(path).display())),
@@ -600,7 +602,9 @@ fn overwrite(f: &mut fs::File, bytes: &[u8], report: bool) -> std::io::Result<()
 }
 
 /// `expected`: the version the save may replace (`None`: any). It is checked before the backup is
-/// replaced, so a refused save leaves that as it was too, and again right before the file is.
+/// replaced, so a save refused there leaves that as it was too, and again right before the file is.
+/// A save refused by that last check has already renewed the backup. The older one is not put back:
+/// the other program may be another SolidCraft, which has just made its own.
 fn write_steps(
     path: &Path,
     bytes: &[u8],
@@ -735,7 +739,7 @@ pub fn is_changed_on_disk(error: &std::io::Error) -> bool {
 /// Refuse to go on when `path` is no longer the file stamped `expected` (`None`: any file will do).
 fn check_expected(path: &Path, expected: Option<&FileStamp>) -> std::io::Result<()> {
     match expected {
-        Some(known) if changed_since(&path.to_string_lossy(), known) => Err(std::io::Error::other(ChangedOnDisk)),
+        Some(known) if path_changed_since(path, known) => Err(std::io::Error::other(ChangedOnDisk)),
         _ => Ok(()),
     }
 }
@@ -1996,6 +2000,50 @@ mod tests {
             assert!(stale_temps(&path).is_empty(), "no temporary file is left");
             fs::remove_dir_all(d).unwrap();
         }
+    }
+
+    /// A design's file written in place is not replaced either when another program writes it after
+    /// the first check, while the backup is made.
+    #[test]
+    fn a_design_saved_in_place_is_checked_again_once_its_backup_is_made() {
+        /// The other program: writes the file as the save commits, after its first check.
+        struct Meanwhile(PathBuf);
+        impl solidcraft_kernel::watch::Watch for Meanwhile {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin_commit(&self) -> bool {
+                fs::write(&self.0, b"theirs").unwrap();
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let d = fresh_dir("expected-in-place");
+        let path = d.join("a.sc");
+        write_design_atomic(&path, b"one", None).unwrap();
+        let known = write_design_atomic(&path, b"two", None).unwrap().unwrap();
+        let watch = std::sync::Arc::new(Meanwhile(path.clone()));
+        let refused = without_deleting(|| solidcraft_kernel::watch::watching(watch, || write_design_atomic(&path, b"mine", Some(&known))));
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert!(is_changed_on_disk(&refused.unwrap_err()));
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), b"two", "the backup is whole: the version this save was made from");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// The file checked is the one replaced, also where a link leads to a name that is not UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_design_linked_to_a_name_that_is_not_utf8_is_checked_too() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = fresh_dir("expected-not-utf8");
+        let (link, target) = (d.join("a.sc"), d.join(std::ffi::OsStr::from_bytes(b"\xff.sc")));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let known = write_design_atomic(&link, b"one", None).unwrap().unwrap();
+        fs::write(&target, b"theirs").unwrap();
+        let refused = write_design_atomic(&link, b"mine", Some(&known));
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        assert!(is_changed_on_disk(&refused.unwrap_err()));
+        fs::remove_dir_all(d).unwrap();
     }
 
     /// A network share (SMB on macOS) refuses the drive flush `sync_all` asks for with "Operation
