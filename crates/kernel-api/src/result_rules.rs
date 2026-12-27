@@ -55,10 +55,16 @@ impl Rules {
         self.0 & rule.bit() != 0
     }
 
-    /// These with `rule` among them, or not: for what saves by itself whether it goes by the rule.
+    /// These and `rule`.
     #[must_use]
-    pub fn with(self, rule: Rule, on: bool) -> Rules {
-        Rules(if on { self.0 | rule.bit() } else { self.0 & !rule.bit() })
+    pub fn with(self, rule: Rule) -> Rules {
+        Rules(self.0 | rule.bit())
+    }
+
+    /// These but `rule`: for what saves by itself whether it goes by the rule.
+    #[must_use]
+    pub fn without(self, rule: Rule) -> Rules {
+        Rules(self.0 & !rule.bit())
     }
 }
 
@@ -117,13 +123,14 @@ mod tests {
             {
                 let _other = hold([Rule::ExtendAlongLines].into_iter().collect());
                 assert!(!has(Rule::FlatToolReach) && has(Rule::ExtendAlongLines));
+                assert_eq!(current().with(Rule::FlatToolReach), Rule::ALL.into_iter().collect());
             }
             assert!(has(Rule::FlatToolReach) && !has(Rule::ExtendAlongLines));
         }
         assert_eq!(current(), Rules::ALL);
-        let one = Rules::ALL.with(Rule::ExtendAlongLines, false);
+        let one = Rules::ALL.without(Rule::ExtendAlongLines);
         assert!(one.has(Rule::FlatToolReach) && !one.has(Rule::ExtendAlongLines));
-        assert_eq!(one.with(Rule::ExtendAlongLines, true), Rules::ALL);
+        assert_eq!(one.with(Rule::ExtendAlongLines), Rules::ALL);
     }
 
     #[test]

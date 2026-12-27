@@ -502,10 +502,10 @@ pub struct Keeping<'a> {
     /// (`preserve_side_splits`), for a sheet whose edge count or neighbour sewing relies on them
     /// (#34349).
     pub side_splits: bool,
-    /// Whether a curved face's trim grows as releases to 0.75.0 grew it wherever they did, for a
-    /// design made with one ([`Neighbours::geodesics_only`]): what those built stays what it was,
-    /// and only what they refused is grown as any is now.
-    pub geodesics_first: bool,
+    /// Whether a curved face's trim grows only as releases to 0.75.0 grew it, for a design made with
+    /// one ([`Neighbours::geodesics_only`]): what they refused is refused, as a caller that goes on
+    /// after a refusal (with a shorter distance, without that side) made its result so.
+    pub geodesics_only: bool,
 }
 
 /// [`extend_sheet_measured`] for a sheet of one face taken from a larger sheet, to be sewn to the
@@ -542,7 +542,7 @@ pub fn extend_sheet_keeping(
                 let keep = Kept {
                     corners: &corners,
                     side_splits: keep.side_splits,
-                    geodesics_first: keep.geodesics_first,
+                    geodesics_only: keep.geodesics_only,
                 };
                 return one_face(k, b, *f, picked, keep, how, distance, measure);
             }
@@ -620,8 +620,8 @@ fn plain(b: Brep) -> (Brep, Option<ExtendNote>) {
 struct Kept<'a> {
     corners: &'a [EdgeId],
     side_splits: bool,
-    /// As [`Keeping::geodesics_first`].
-    geodesics_first: bool,
+    /// As [`Keeping::geodesics_only`].
+    geodesics_only: bool,
 }
 
 /// [`extend_sheet`] on a sheet of one face `f`, the distance met where `measure` says, with what
@@ -662,18 +662,13 @@ fn one_face(
             Err(e) if trimmed_within(&e) => {
                 let beside = Neighbours {
                     kept: keep.corners,
+                    geodesics_only: keep.geodesics_only,
                     ..Neighbours::default()
                 };
-                if keep.geodesics_first {
-                    let before = Neighbours {
-                        geodesics_only: true,
-                        ..beside
-                    };
-                    // (its refusal is not the answer: an edge no release extended is not held to
-                    // one, and is told what is refused now)
-                    if let Ok(r) = curved_trim_grown(k, b, f, picked, how, distance, before)? {
-                        return Ok(Ok(plain(r)));
-                    }
+                if keep.geodesics_only {
+                    // (those releases had no other way for a face trimmed within its surface)
+                    let made = curved_trim_grown(k, b, f, picked, how, distance, beside)?;
+                    return Ok(made.map(plain));
                 }
                 return trimmed_side(k, b, f, picked, how, distance, beside);
             }
@@ -756,7 +751,7 @@ fn all_along(
     let beside = Neighbours {
         kept: keep.corners,
         all_carried: true,
-        geodesics_only: keep.geodesics_first,
+        geodesics_only: keep.geodesics_only,
     };
     let why = match curved_trim_grown(k, b, f, picked, how, distance, beside) {
         Ok(Ok(r)) => return Ok(Ok(plain(r))),
@@ -765,7 +760,7 @@ fn all_along(
         Err(e) => refused(e),
     };
     let note = Some(middle_only(why));
-    let grown = surface_grown(
+    Ok(surface_grown(
         k,
         b,
         f,
@@ -776,18 +771,8 @@ fn all_along(
         how,
         distance,
         keep.side_splits,
-    )?;
-    if grown.is_err() && keep.geodesics_first {
-        // no release built this one either way: as any is grown now
-        let beside = Neighbours {
-            geodesics_only: false,
-            ..beside
-        };
-        if let Ok(r) = curved_trim_grown(k, b, f, picked, how, distance, beside)? {
-            return Ok(Ok(plain(r)));
-        }
-    }
-    Ok(grown.map(|r| (r, note)))
+    )?
+    .map(|r| (r, note)))
 }
 
 /// [`one_face`] on a curved face trimmed within its surface: its trim grown by the edge's offset
@@ -1270,7 +1255,7 @@ pub fn extend_distances_at_corners(
     edges: &[usize],
     distance: f64,
     how: Continuation,
-    geodesics_first: bool,
+    geodesics_only: bool,
 ) -> Result<Vec<f64>> {
     if !(distance.is_finite() && distance > 0.0) || edges.is_empty() {
         return Err(Error::Argument);
@@ -1281,7 +1266,7 @@ pub fn extend_distances_at_corners(
         .collect::<Result<Vec<EdgeId>>>()?;
     let how = Growth {
         how: continuity(how),
-        geodesics_first,
+        geodesics_only,
     };
     read_body("extend_distances_at_corners", sheet, |k, b| {
         let faces = brep_p1::faces(b, None)?;

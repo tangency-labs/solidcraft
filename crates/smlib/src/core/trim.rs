@@ -147,7 +147,7 @@ pub(crate) fn extend_sheet_keeping(
         corners.extend(nearest_edge(CALL, sheet, &order, &candidates, p, tol, extend_error)?);
     }
     let how = continued(how);
-    let keep = solidcore_ops::extend::Keeping { corners: &corners, side_splits: keep.side_splits, geodesics_first: keep.geodesics_first };
+    let keep = solidcore_ops::extend::Keeping { corners: &corners, side_splits: keep.side_splits, geodesics_only: keep.geodesics_only };
     ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_sheet_keeping(sheet, &order, edge, keep, distance, how, measure))
 }
 
@@ -231,7 +231,7 @@ pub(crate) fn extend_distances_at_corners(
     tol: f64,
     distance: f64,
     how: Continuation,
-    geodesics_first: bool,
+    geodesics_only: bool,
 ) -> Result<Vec<f64>> {
     const CALL: &str = "smlib_extend_distances_at_corners";
     if points.is_empty()
@@ -248,7 +248,7 @@ pub(crate) fn extend_distances_at_corners(
     let edges = nearest_edges(CALL, sheet, &order, &all, points, tol)?;
     let how = continued(how);
     ops_as(CALL, &[("sheet", sheet)], corner_error, || {
-        solidcore_ops::extend::extend_distances_at_corners(sheet, &order, &edges, distance, how, geodesics_first)
+        solidcore_ops::extend::extend_distances_at_corners(sheet, &order, &edges, distance, how, geodesics_only)
     })
 }
 

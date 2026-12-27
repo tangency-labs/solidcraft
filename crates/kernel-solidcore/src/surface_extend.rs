@@ -1931,8 +1931,11 @@ fn refusal(e: solidcraft_smlib::Error, p: Vec3, distance: f64) -> Refusal {
     }
 }
 
-/// Whether what is worked on was made by a release up to 0.75.0, whose extensions on curved sheets,
-/// offset curves on faces and insets it keeps wherever those built. The one place this adapter reads it.
+/// Whether what is worked on was made by a release up to 0.75.0, and so is extended on curved sheets as
+/// those did it, and refused where they refused it: an extension up to a target goes on with a shorter
+/// length then, a trim without that side, so what they built stays what it was only if both do. Offset
+/// curves on faces and insets go by it too ([`crate::offset_curve::by_geodesics`]). The one place this
+/// adapter reads it.
 pub(crate) fn as_first_built() -> bool {
     !solidcraft_kernel_api::result_rules::has(solidcraft_kernel_api::result_rules::Rule::ExtendAlongLines)
 }
@@ -1946,6 +1949,9 @@ pub(crate) fn as_first_built() -> bool {
 /// as picked. With a note for each edge whose distance, asked all along it, is met at the middle
 /// only, in the order picked. Last, the edges of `body` it moved, as the extension itself picked
 /// them; none where one of them cannot be told.
+///
+/// [`as_first_built`], several edges are extended as picked too, each found again on the sheet as it is
+/// then by the point that picked it.
 #[allow(clippy::too_many_arguments)]
 fn one_face(
     body: &Body,
@@ -1957,40 +1963,6 @@ fn one_face(
     keep_side_splits: bool,
 ) -> Attempted<(Body, Vec<ExtendNote>, Option<BTreeSet<usize>>)> {
     let before = as_first_built();
-    if before && at.len() > 1 {
-        // one after the other as picked, as it was extended then; in a better order only where that
-        // is refused, so nothing it built comes out differently (a stop is passed on)
-        match one_face_in(body, at, kept, distance, mode, measure, keep_side_splits, Turns::AsPicked) {
-            Err(e) if !e.halts() => {}
-            done => return done,
-        }
-    }
-    one_face_in(body, at, kept, distance, mode, measure, keep_side_splits, Turns::Chosen { before })
-}
-
-/// The order the sides of one face are extended in ([`one_face`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Turns {
-    /// As they were picked, each found again on the sheet as it is then by the point that picked it,
-    /// as releases to 0.75.0 did.
-    AsPicked,
-    /// As [`in_turn`] chooses, each side followed through those before it; `before` as
-    /// [`as_first_built`] says.
-    Chosen { before: bool },
-}
-
-/// [`one_face`] with its sides extended in `order`.
-#[allow(clippy::too_many_arguments)]
-fn one_face_in(
-    body: &Body,
-    at: &[Vec3],
-    kept: &[Vec3],
-    distance: f64,
-    mode: ExtendMode,
-    measure: Measure,
-    keep_side_splits: bool,
-    order: Turns,
-) -> Attempted<(Body, Vec<ExtendNote>, Option<BTreeSet<usize>>)> {
     let how = match mode {
         ExtendMode::Natural => Continuation::Natural,
         // Tangent goes on flat, straight along the surface's tangent across the edge: the
@@ -2012,8 +1984,7 @@ fn one_face_in(
     let mut notes = Vec::new();
     let kept: Vec<[f64; 3]> = kept.iter().map(|p| [p.x, p.y, p.z]).collect();
     let mut moved = Some(BTreeSet::new());
-    let chosen = order != Turns::AsPicked;
-    let turns = if chosen && measure == Measure::AllAlong && at.len() > 1 {
+    let turns = if !before && measure == Measure::AllAlong && at.len() > 1 {
         in_turn(&sheet, at, &picks, reach, distance, how)?
     } else {
         (0..at.len()).map(|pick| Turn { pick, measure, note: None }).collect()
@@ -2025,16 +1996,16 @@ fn one_face_in(
         let edge = picks.get(pick).copied().flatten().filter(|e| !ahead.contains(&Some(*e)));
         ahead.push(picks.get(pick).copied().flatten());
         let on = match edge {
-            Some(edge) if !first && chosen => still_there(body, &sheet, ob.as_ref(), edge, *p)?,
+            Some(edge) if !first && !before => still_there(body, &sheet, ob.as_ref(), edge, *p)?,
             _ => *p,
         };
         // (a point that picks what one ahead of it did picks again on the sheet as it is now)
-        let edge = if first || (chosen && edge.is_some()) { edge } else { picked_now(&sheet, ob.as_ref(), on, reach)? };
+        let edge = if first || (!before && edge.is_some()) { edge } else { picked_now(&sheet, ob.as_ref(), on, reach)? };
         moved = moved.zip(edge).map(|(mut moved, edge)| {
             moved.insert(edge);
             moved
         });
-        let keep = Keeping { corners: &kept, side_splits: keep_side_splits, geodesics_first: order != Turns::Chosen { before: false } };
+        let keep = Keeping { corners: &kept, side_splits: keep_side_splits, geodesics_only: before };
         let extended = sheet.extend_sheet_keeping([on.x, on.y, on.z], keep, reach, distance, how, measure);
         let (next, note) = extended.map_err(|e| refusal(e, *p, distance))?;
         sheet = next;

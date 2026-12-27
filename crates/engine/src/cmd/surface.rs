@@ -11433,9 +11433,10 @@ mod tests {
     /// meets the distance all along the edge (the offset family's pending result version,
     /// `offset-extend-distance-all-along.txt`), so the saved extension is not this build's
     /// result: opened, it is shown as saved, the rebuild says the sheet came out differently and
-    /// keeps it, and Undo shows it rebuilt, as the design built fresh here.
+    /// keeps it, and Undo shows it rebuilt as 0.75.0 rebuilds it, 14197.3410881104 mm² by its CLI: a
+    /// saved extension stays that release's.
     ///
-    /// The rebuilt area, 14199.053902038, is the pin of
+    /// The area of the same extension made new, 14199.053902038, is the pin of
     /// [`extend_a_lofted_sheet_s_edge_in_curvature_mode_at_any_distance`], derived there (it was
     /// 14197.3410896269 while the sheet's sides were carried on along their tangents, not along the
     /// sheet's own borders, #37094). In
@@ -11447,7 +11448,7 @@ mod tests {
     /// it, and that test then holds the area to 2e-4 of its derived value, the tolerance held here.
     #[test]
     fn a_curvature_extension_of_a_lofted_edge_saved_by_0_67_0_says_it_came_out_differently() {
-        let (saved, rebuilt) = (14502.493509956439, 14199.053902038);
+        let (saved, by_0_75_0, rebuilt) = (14502.493509956439, 14197.3410881104, 14199.053902038);
         let mut fresh = fit_point_loft();
         run(&mut fresh, "surface.extend", json!({"body": "Sheet", "edges": [[30.0, 120.0, 10.0]], "distance": 12, "mode": "curvature"}));
         let now = area(&fresh, "Sheet");
@@ -11461,7 +11462,7 @@ mod tests {
         assert!(said.contains("came out differently"), "{said}");
         assert!((area(&opened, "Sheet") - saved).abs() < 1e-6, "kept as saved: {}", area(&opened, "Sheet"));
         run(&mut opened, "edit.undo", json!({}));
-        assert!((area(&opened, "Sheet") - now).abs() < 1e-6, "rebuilt as built here: {}", area(&opened, "Sheet"));
+        assert!((area(&opened, "Sheet") - by_0_75_0).abs() < 1e-6, "rebuilt as 0.75.0 rebuilds it: {}", area(&opened, "Sheet"));
     }
 
     /// #37096's sheet, SheetA: lofted through three bows, splines through (0, 0), (20, h) and

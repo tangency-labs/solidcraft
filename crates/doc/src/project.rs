@@ -2024,7 +2024,8 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
     };
     // The curve says by which rules it is made, whatever the sketch around it, on every way here: the
     // sketch built, or a command that shows or checks the curve.
-    let rules = crate::kernel::result_rules::current().with(crate::kernel::result_rules::Rule::ExtendAlongLines, *meets_knots);
+    let (rules, rule) = (crate::kernel::result_rules::current(), crate::kernel::result_rules::Rule::ExtendAlongLines);
+    let rules = if *meets_knots { rules.with(rule) } else { rules.without(rule) };
     let _rules = crate::kernel::result_rules::hold(rules);
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
     let (bi, mesh) = body_mesh(st, body, *at)?;

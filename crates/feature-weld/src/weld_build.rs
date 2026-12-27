@@ -8459,7 +8459,7 @@ fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, bo
     // spots, so it is refused
     let (middle, _) = solidcraft_kernel::datum::point_along_edge(body, edge.index, 0.5)?;
     // (a weld saves no rules of its own: its row stays where 0.75.0 laid it, new or not)
-    let rules = solidcraft_kernel::result_rules::current().with(solidcraft_kernel::result_rules::Rule::ExtendAlongLines, false);
+    let rules = solidcraft_kernel::result_rules::current().without(solidcraft_kernel::result_rules::Rule::ExtendAlongLines);
     let _rules = solidcraft_kernel::result_rules::hold(rules);
     let line =
         solidcraft_kernel::offset_on_face(body, face.index, solidcraft_kernel::OffsetFrom::Edge(middle), inset, beside.into(), OFFSET_TOLERANCE)
