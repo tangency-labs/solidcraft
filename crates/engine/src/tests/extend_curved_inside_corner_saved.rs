@@ -76,3 +76,31 @@ fn curved_sides_0_75_0_extended_rebuild_and_edit_as_it_built_them() {
         shows(&mut s, "the loft's distance edited", &[("SheetA", area, 8), tube, floor]);
     }
 }
+
+/// `surface-extend-further-side-0.75.0.sc`, saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`): a
+/// sheet 20 wide whose section is a wall 20 high, a floor 30 long and a second wall 18 high that bows
+/// out by 0.5, the top of that one between rounds of radius 4; trimmed with `Strip`, 10 wide at z = 40,
+/// both to be extended to meet. 0.75.0 carried the first wall up by 20, could not extend the second,
+/// and built the trim without it. Opened, rebuilt, edited and undone it stays so, though the second
+/// wall alone could be extended now.
+#[test]
+fn a_side_0_75_0_trimmed_without_is_still_left_out() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-further-side-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shows = |s: &mut Session, what: &str| {
+        for (name, want) in [("U sheet", 1753.8382725316642), ("Strip", 600.0)] {
+            let got = area(s, name);
+            assert!(rel(got, want) < 1e-9, "{what}: {name} is {got}, not {want}");
+        }
+    };
+    shows(&mut s, "as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.recomputed > 0, "the saved extensions are another build's: evaluated again");
+    assert!(said.is_empty(), "{said}");
+    shows(&mut s, "rebuilt");
+    run(&mut s, "timeline.edit", json!({"feature": "Meet U sheet", "set": {"keep_with": [[45, 10, 40]]}}));
+    shows(&mut s, "edited");
+    run(&mut s, "edit.undo", json!({}));
+    shows(&mut s, "undone");
+}
