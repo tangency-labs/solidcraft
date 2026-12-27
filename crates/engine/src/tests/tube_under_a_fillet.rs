@@ -1035,11 +1035,11 @@ fn a_round_over_a_leaning_hole_that_a_boss_covers_in_part_is_open_along_its_axis
     }
 }
 
-/// #39498: the same where the opening along the hole's axis can't be cut out of the round. The first part
-/// is built the other way, right; the other way leaves the second open over the boss too, 0.854 mm³ too
-/// light, so it is refused, or right.
+/// #39498: the same for two parts whose opening the first way of cutting can't make: in the first the
+/// boss's bore crosses the hole 3 mm down, and the second came out open over the boss too, 0.854 mm³ too
+/// light.
 #[test]
-fn a_round_over_a_leaning_hole_is_not_open_over_the_boss_beside_it_either_way() {
+fn a_round_over_a_leaning_hole_is_not_open_over_the_boss_beside_it() {
     let part = |[wide, top, radius]: [f64; 3],
                 (base, axis, r): ([f64; 3], [f64; 3], f64),
                 (x, y, wider, tall): (f64, f64, f64, f64),
@@ -1063,7 +1063,7 @@ fn a_round_over_a_leaning_hole_is_not_open_over_the_boss_beside_it_either_way() 
             ("solid.cylinder", json!({"base": [x, y, -1], "axis": [0, 0, 1], "radius": wider, "height": 200, "operation": "cut", "targets": ["T"]})),
             ("solid.combine", json!({"target": "B", "tools": ["T"], "operation": "cut"})),
         ];
-        let made = built(&[&bare[..], &hole("cut"), &stands, &round].concat());
+        let made = built(&[&bare[..], &hole("cut"), &stands, &round].concat()).unwrap();
         (made, built(&[&bare[..], &round, &hole("new"), &less, &stands].concat()).unwrap())
     };
     let (made, right) = part(
@@ -1076,7 +1076,6 @@ fn a_round_over_a_leaning_hole_is_not_open_over_the_boss_beside_it_either_way() 
         (52.408_838_059_720_466, -5.208_388_202_331_052, 0.714_266_519_948_818_4, 2.595_361_849_834_221_7),
         Some(0.338_753_757_237_504),
     );
-    let made = made.unwrap();
     assert!((made - right).abs() < 1e-2, "{made} against {right}");
     let (made, right) = part(
         [40.0, 4.599_922_135_232_532, 5.100_363_617_143_162],
@@ -1088,5 +1087,5 @@ fn a_round_over_a_leaning_hole_is_not_open_over_the_boss_beside_it_either_way() 
         (23.356_552_814_355_858, -1.166_510_878_331_441_7, 0.425_737_154_280_274_7, 1.363_472_031_179_442_4),
         None,
     );
-    assert!(made.as_ref().is_err() || (made.as_ref().unwrap() - right).abs() < 1e-2, "{made:?} against {right}");
+    assert!((made - right).abs() < 1e-2, "{made} against {right}");
 }
