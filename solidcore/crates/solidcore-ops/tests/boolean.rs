@@ -6171,6 +6171,36 @@ fn leaning_walls_standing_side_by_side_share_nothing() {
     assert!(n == 0, "{n} of {tried}: {wrong:?}");
 }
 
+/// #41128: a plate 0.5 thick whose side is one cubic, intersected with a bar whose flat face, y = 0
+/// in the plate's sketch, touches that side and crosses it a hair further on. At t = x / L, L =
+/// 9.5792536, the side is y(t) = -0.0938308 + 0.4593992 t - 0.7496966 t² + 0.4077846 t³, which is
+/// 0.4077846 (t - 0.6078300)² (t - 0.6228022) - 8.1e-9: it reaches 8.1e-9 past the face at the
+/// touch and crosses it at t = 0.6228896, its one root. The plate keeps what lies below the face,
+/// so the volume is 0.5 L ∫₀^0.6228896 -y dt = 0.0688391622. Where the side lies within the
+/// intersection tolerance 2e-5 of the face, the plate holds 1.70e-6 between them (∫ |y| over
+/// that stretch, times 0.5 L): taking that stretch as touching moves the volume by at most that.
+/// Near the touch the result's faces are narrower than the step at which an edge's sectors are
+/// read. The rays that look for the outside aim at edges, and both their starts lay in the
+/// face's plane, so all three ended at such edges and read nothing. The check of the result read
+/// back from its record, as SolidCraft checks it, found no outside, and the intersect was
+/// refused. The operands are the ones SolidCraft passed.
+#[test]
+fn a_wavy_plate_touching_and_crossing_a_bars_face_intersects_in_either_order() {
+    all_fixes();
+    let body = traced_operands("issue_41128_wavy_plate_and_bar");
+    for (a, b) in [("plate", "bar"), ("bar", "plate")] {
+        let r = boolean(body(a), body(b), BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let v = volume(&r);
+        assert!((v - 0.068_839_162).abs() < 1.7e-6, "{a} with {b}: {v}");
+        let (record, _) = r.to_record().unwrap();
+        let read_back = Body::from_record(&record, true).unwrap().0;
+        let report = read_back.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{a} with {b}: {}", report.text);
+    }
+}
+
 /// #33591: a tube (bore 7.5, outside 15, z from -27.5 to 0) whose bore's bottom edge has a round
 /// of radius 1, and a box whose side y = 7.5 touches the bore along the line x = 0. The round's
 /// torus (radii 8.5 and 1 about z = -26.5) is a saddle at its inner equator, so that side also
@@ -24082,6 +24112,73 @@ fn a_cylinder_and_stacked_boxes_in_any_order() {
         holds_solids(union, 1, 12.0 * area + 6.0 * disc, &case("union of copies"));
         let rest = boolean(rod(), stack(), BooleanOp::Subtract);
         holds_solids(rest, 2, 6.0 * disc, &case("the cylinder less the boxes"));
+    }
+}
+
+/// Which faces of a body of several solids lie on another of its solids (solidcraft#41893): a plate
+/// with two blocks on it that cover its top between them but for a slit, then all of it, and the
+/// same solids listed the other way round.
+#[test]
+fn the_faces_of_solids_that_touch_and_what_is_left_free_of_them() {
+    let counts = |solids: &[Body]| {
+        let body = side_by_side(solids);
+        let (record, order) = body.to_record().unwrap();
+        let (body, order) = {
+            let (body, read) = Body::from_record(&record, true).unwrap();
+            assert_eq!(order.faces.len(), read.faces.len());
+            (body, read)
+        };
+        let faces = body.touching_faces(&order).unwrap().unwrap();
+        assert!(faces
+            .iter()
+            .all(|f| f.point.is_some() && (f.touched || f.free.is_some())));
+        let touched = faces.iter().filter(|f| f.touched).count();
+        let covered = faces.iter().filter(|f| f.free.is_none()).count();
+        (faces.len(), touched, covered)
+    };
+    for size in [0.3, 1.0, 4.0] {
+        let block = |x: f64, z: f64, wide: f64, high: f64| {
+            make_box(
+                [x * size, 0.0, z * size],
+                [wide * size, 100.0 * size, high * size],
+            )
+            .unwrap()
+        };
+        let plate = || block(0.0, 0.0, 100.0, 10.0);
+        let slit = [
+            plate(),
+            block(0.0, 10.0, 62.3, 20.0),
+            block(62.4, 10.0, 37.6, 20.0),
+        ];
+        assert_eq!(counts(&slit), (18, 3, 2), "a slit, {size}");
+        // the two blocks lie on each other too, the lower one on part of the other's side
+        let mut full = [
+            plate(),
+            block(0.0, 10.0, 62.3, 20.0),
+            block(62.3, 10.0, 37.7, 30.0),
+        ];
+        assert_eq!(counts(&full), (18, 5, 4), "covered, {size}");
+        full.reverse();
+        assert_eq!(
+            counts(&full),
+            (18, 5, 4),
+            "covered, the other way round, {size}"
+        );
+        // side by side with a gap, and with an edge in common only
+        let apart = [
+            plate(),
+            block(0.0, 11.0, 50.0, 20.0),
+            block(100.0, 10.0, 50.0, 20.0),
+        ];
+        assert_eq!(counts(&apart), (18, 0, 0), "none lies on another, {size}");
+    }
+    // round faces: a rod in a tube as long as it, and one that ends half way up
+    for (height, covered) in [(30.0, 2), (15.0, 1)] {
+        let bore = solidcore_ops::make_cylinder([0.0, 0.0, -1.0], 5.0, 32.0).unwrap();
+        let round = solidcore_ops::make_cylinder([0.0; 3], 10.0, 30.0).unwrap();
+        let tube = boolean(round, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let rod = solidcore_ops::make_cylinder([0.0; 3], 5.0, height).unwrap();
+        assert_eq!(counts(&[tube, rod]), (7, 2, covered), "a rod {height} long");
     }
 }
 

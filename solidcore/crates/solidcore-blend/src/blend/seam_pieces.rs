@@ -358,7 +358,7 @@ pub fn chain_off_short_seam_pieces(
             } else {
                 &present
             };
-            turned_about_axis(k, b, f, read, joined)?
+            turned_about_axis(k, b, f, read)?
         } else if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
             ball_turned_mid_chain(k, b, f, &present)?
         } else {
@@ -2482,19 +2482,52 @@ fn ball_turned_mid_chain(
     )?))
 }
 
+/// Whether the middle of a gap `width` degrees wide about the axis of `surface` (a cone or a
+/// torus), between the edges `arcs` of a chain on it, is farther than the tolerance from every
+/// end of theirs. Arcs that meet end to end can leave a gap of 1e-12 degrees by the rounding of
+/// their windows (solidcraft#40887): a seam turned into it would run through the vertex they meet
+/// at. A notch a third of a degree wide is a gap (a ring's flat rim, its notch on the seam).
+///
+/// # Errors
+/// Those of reading the arcs' vertices.
+fn gap_clears_vertices(b: &Brep, surface: &Surface, arcs: &[EdgeId], width: f64) -> Result<bool> {
+    let position = match surface.kind() {
+        SurfaceKind::Cone(c) => *c.rev().position(),
+        SurfaceKind::Torus(t) => *t.base().position(),
+        _ => return Ok(false),
+    };
+    let half = det::sin((0.5 * width).to_radians().min(std::f64::consts::FRAC_PI_2));
+    for &e in arcs {
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        for v in [s, z].into_iter().flatten() {
+            let p = vertex::point(b, v)?;
+            // (a vertex on the axis is at no angle: every seam runs through it)
+            if angle_about(&position, p).is_none() {
+                continue;
+            }
+            let d = p - position.origin();
+            let off = det::hypot(d.dot(position.x_axis()), d.dot(position.y_axis()));
+            if off * half <= vertex::tolerance(b, v)?.max(b.tolerance()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// The surface of face `f`, a cone or a torus, turned about its axis so that its seam
 /// is in the middle of the widest gap the chain's arcs on `f` leave about the axis
 /// ([`analytic_seam_in_gap`], the arcs as its boundary, each there and back; closed edges left
-/// out). `None` where the chain has no arc on `f` that is not closed, or its arcs leave no gap,
-/// or, with pieces of the chain `joined` by a turn before, a gap no wider than twice the kernel's
-/// angle tolerance (no seam in it is off the arcs): the seam stays where it is.
-fn turned_about_axis(
-    k: &Kernel,
-    b: &Brep,
-    f: FaceId,
-    edges: &[EdgeId],
-    joined: bool,
-) -> Result<Option<Surface>> {
+/// out). `None` where the chain has no arc on `f` that is not closed.
+///
+/// Arcs that go all the way round leave no gap, or one of 1e-12 degrees by the rounding of their
+/// windows (solidcraft#40887): a seam turned into that would run through the vertex they meet at.
+/// So a gap no wider than twice the kernel's angle tolerance, the least [`cone_seam_in_vertex_gap`]
+/// takes, comes second on a cone: the seam is put in the widest gap between the vertices on it,
+/// where it crosses an arc well away from the arc's ends. On a torus, which has no such answer,
+/// it goes into the narrow gap (a notch 0.3 degrees wide in a ring's flat rim), if the gap's
+/// middle clears the vertices beside it ([`gap_clears_vertices`]), and stays (`None`) if not.
+fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<Option<Surface>> {
     let mut arcs = Vec::new();
     for &e in edges {
         if edge::faces(b, e, None)?.contains(&f) && !edge::is_closed(b, e)? {
@@ -2504,20 +2537,24 @@ fn turned_about_axis(
     if arcs.is_empty() {
         return Ok(None);
     }
-    if let Some((turned, _, width)) = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())? {
-        // arcs that go all the way round and meet end to end leave a gap of no width at a
-        // vertex they meet at (the rounding of their windows): a seam turned into it would
-        // run through that vertex, within the angle tolerance of the arcs on both sides. (With
-        // no pieces joined any gap is taken: a notch 0.1 degrees wide in a ring's rim is one)
-        if joined && width <= 2.0 * k.tolerances.ang_tol_deg {
-            return Ok(None);
+    let gap = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())?;
+    if let Some((turned, _, width)) = &gap {
+        if *width > 2.0 * k.tolerances.ang_tol_deg {
+            return Ok(Some(turned.clone()));
         }
-        return Ok(Some(turned));
     }
     let Some(surface) = b.face(f)?.surface.clone() else {
         return Ok(None);
     };
-    cone_seam_in_vertex_gap(k, b, &[f], &surface)
+    if let Some(turned) = cone_seam_in_vertex_gap(k, b, &[f], &surface)? {
+        return Ok(Some(turned));
+    }
+    match gap {
+        Some((turned, _, width)) if gap_clears_vertices(b, &turned, &arcs, width)? => {
+            Ok(Some(turned))
+        }
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]

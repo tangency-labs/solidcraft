@@ -2705,6 +2705,7 @@ fn join_of_two_overlapping_rings_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod creased_bulge_join_saved;
 mod leaning_walls_joined_saved;
 
 /// A disc with a lobe on its rim, patterned six times about its centre: every copy shares the
@@ -2770,6 +2771,7 @@ mod cone_section_region_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
+mod counterbore_on_bore_saved;
 mod countersink_seat_saved;
 mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
@@ -2855,7 +2857,6 @@ mod nut_chamfer_saved;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
-mod offset_crease_at_a_corner_saved;
 mod offset_face_keeps_bends_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
@@ -2933,6 +2934,7 @@ mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod steps_fixed_since_saved;
 mod stitch_mirrored_nose_saved;
+mod stitch_overlapping_solids_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod surface_pick_near_edge_end_saved;
@@ -8524,6 +8526,47 @@ fn a_used_up_or_dropped_checkpoint_says_why() {
     run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": first + 1}));
 }
 
+/// #40374: the copy a batch is evaluated ahead on takes the batch's own checkpoint beside the kept
+/// ones its steps go back to, however many those are.
+#[test]
+fn a_batch_evaluated_ahead_keeps_every_checkpoint_it_goes_back_to() {
+    let mut s = Session::default();
+    let kept: Vec<u64> = (0..MAX_CHECKPOINTS).map(|_| s.checkpoint()).collect();
+    let commands: Vec<(String, Value)> = kept.iter().map(|id| ("edit.restore_checkpoint".to_string(), json!({"checkpoint": id}))).collect();
+    let ahead = s.ahead_for_batch(&commands, true, 0);
+    let taken: Vec<u64> = ahead.0.checkpoints.iter().map(|c| c.id).collect();
+    assert_eq!(taken[..kept.len()], kept[..]);
+    assert_eq!(taken.last().copied(), ahead.1, "and its own");
+    assert_eq!(taken.len(), kept.len() + 1);
+}
+
+/// #40374: a held checkpoint is pushed out by no ordinary or internal one taken after it, and takes
+/// no place of theirs. Held ones are bounded too: one left behind goes once 16 later ones were held.
+#[test]
+fn a_held_checkpoint_is_pushed_out_by_no_other() {
+    let mut s = Session::default();
+    let kept: Vec<u64> = (0..MAX_CHECKPOINTS).map(|_| s.checkpoint()).collect();
+    // Nor does taking it push out the oldest internal one.
+    let internal: Vec<u64> = (0..MAX_CHECKPOINTS).map(|_| s.internal_checkpoint()).collect();
+    let r = run(&mut s, "edit.checkpoint", json!({"internal": true, "held": true}));
+    assert_eq!(r["held"], true, "{r}");
+    let held = r["checkpoint"].as_u64().unwrap();
+    let has = |s: &Session, id: u64| s.checkpoints.iter().any(|c| c.id == id);
+    assert!(kept.iter().chain(&internal).all(|id| has(&s, *id)));
+    for _ in 0..2 * MAX_CHECKPOINTS {
+        s.internal_checkpoint();
+        s.checkpoint();
+    }
+    assert!(has(&s, held));
+    assert_eq!(s.checkpoints.len(), 2 * MAX_CHECKPOINTS + 1);
+    for i in 1..=MAX_CHECKPOINTS {
+        assert!(has(&s, held), "{i}");
+        s.held_checkpoint();
+    }
+    assert!(!has(&s, held));
+    assert_eq!(s.checkpoints.iter().filter(|c| c.held).count(), MAX_CHECKPOINTS);
+}
+
 /// Regression (#15865): forgetting a checkpoint dropped every later one too, so a batch that
 /// forgot its own rollback checkpoint took the checkpoint one of its steps had returned with it.
 #[test]
@@ -13321,6 +13364,93 @@ fn shell_directions_and_tangent_chain() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
     assert!(s.execute("solid.shell", &json!({"faces": [[20, 15, 20]], "thickness": 2, "direction": "sideways"})).is_err());
+}
+
+/// #41893: `touching-blocks.step` holds a block of 100 x 50 x 50 mm against the middle of a side of a
+/// cube of 100 mm. Shelled 6 mm outward the cube's wall on that side was missing, or not, by the
+/// order of the two in the file: the point that named the cube's side lies on the block's end too.
+#[test]
+fn shell_outward_makes_every_wall_of_solids_that_touch() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/touching-blocks.step");
+    let text = std::fs::read_to_string(path).unwrap();
+    let (before, rest) = text.split_once("SHELL_BASED_SURFACE_MODEL('',(").unwrap();
+    let (shells, after) = rest.split_once(')').unwrap();
+    let (block, cube) = shells.split_once(',').unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cubed = |x: f64| x * x * x;
+    // the cube grown and the block grown from there on, less what is inside: the two, or their insets
+    let outside = cubed(112.0) - cubed(100.0) + 62.0 * 62.0 * 100.0 - 50.0 * 50.0 * 100.0;
+    let both = cubed(106.0) + 56.0 * 56.0 * 100.0 - cubed(94.0) - 44.0 * 44.0 * 94.0;
+    // the block's far end open: its walls end there
+    let end_open = cubed(112.0) - cubed(100.0) + 62.0 * 62.0 * 94.0 - 50.0 * 50.0 * 100.0;
+    // the cube's side open round the block: the block's walls end there too
+    let side_open = 112.0 * 112.0 * 106.0 - cubed(100.0) + 62.0 * 62.0 * 106.0 - 50.0 * 50.0 * 100.0;
+    for (name, order) in [("block-first.step", [block, cube]), ("cube-first.step", [cube, block])] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, format!("{before}SHELL_BASED_SURFACE_MODEL('',({}){after}", order.join(","))).unwrap();
+        for (direction, faces, want) in [
+            ("outside", json!([]), outside),
+            ("both", json!([]), both),
+            ("outside", json!([[200, 50, 50]]), end_open),
+            ("outside", json!([[100, 10, 10]]), side_open),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": file}));
+            run(&mut s, "solid.shell", json!({"body": "Import", "faces": faces, "thickness": 6, "direction": direction}));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(m["bodies"][0]["closed"], json!(true), "{name} {direction} {faces}: {m}");
+            let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+            assert!(rel(volume, want) < 1e-6, "{name} {direction} {faces}: {volume}, want {want}");
+        }
+    }
+}
+
+/// #41893: the two blocks of [`shell_outward_makes_every_wall_of_solids_that_touch`] with a gap
+/// between them that is as wide as a wall, or as the walls of both: these meet in it.
+#[test]
+fn shell_outward_fills_a_gap_as_wide_as_its_walls() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/touching-blocks.step");
+    let text = std::fs::read_to_string(path).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cubed = |x: f64| x * x * x;
+    for (direction, out, inn) in [("outside", 6.0, 0.0), ("both", 3.0, 3.0)] {
+        for gap in [out, 2.0 * out] {
+            // the block's near end, moved off the cube's side at 100 mm
+            let near = 100.0 + gap;
+            let moved = text.replace("(100.0,25.0,", &format!("({near:?},25.0,")).replace("(100.0,75.0,", &format!("({near:?},75.0,"));
+            let file = dir.path().join("gap.step");
+            std::fs::write(&file, moved).unwrap();
+            let (side, end) = (100.0 + 2.0 * out, 50.0 + 2.0 * out);
+            // the cube grown and what of the block grown is past it, less the two or their insets
+            let grown = cubed(side) + end * end * 100.0;
+            let hollow = cubed(100.0 - 2.0 * inn) + (50.0 - 2.0 * inn) * (50.0 - 2.0 * inn) * (100.0 - gap - 2.0 * inn);
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": file}));
+            run(&mut s, "solid.shell", json!({"body": "Import", "faces": [], "thickness": 6, "direction": direction}));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(m["bodies"][0]["closed"], json!(true), "{direction}, gap {gap}: {m}");
+            let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+            assert!(rel(volume, grown - hollow) < 1e-6, "{direction}, gap {gap}: {volume}, want {}", grown - hollow);
+        }
+    }
+}
+
+/// #41893: `shell-outward-wall-missing-0.74.0.sc`, saved by SolidCraft 0.74.0, holds the Shell of
+/// [`shell_outward_makes_every_wall_of_solids_that_touch`] without the cube's wall round the block. It
+/// opens as saved, then says that the body came out differently and shows it with the wall.
+#[test]
+fn a_shell_outward_saved_without_a_wall_by_0_74_0_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-outward-wall-missing-0.74.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let missing = 6.0 * (112.0 * 112.0 - 62.0 * 62.0);
+    let got = volume(&mut s);
+    assert!(rel(got, 539_328.0 - missing) < 1e-6, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Import") && said.contains("came out differently") && said.contains("shown as rebuilt"), "{said}");
+    let got = volume(&mut s);
+    assert!(rel(got, 539_328.0) < 1e-6, "built again: {got}");
 }
 
 /// #209: selecting a tangent chain must explain why no shell can remain.
