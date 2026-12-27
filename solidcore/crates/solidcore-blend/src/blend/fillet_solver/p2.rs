@@ -277,10 +277,27 @@ pub struct RolloverSideEdge {
 }
 
 impl RolloverSideEdge {
-    /// Whether `side_edge` is convex, judged on [`Self::sheet_side`] where there is one.
-    fn is_side_edge_convex(&self, k: &Kernel, b: &mut Brep, side_edge: EdgeId) -> Result<bool> {
+    /// Whether `side_edge` is convex: judged on [`Self::sheet_side`] where there is one, except
+    /// where the rail is off its face at an end of the blend (`off_at_end`).
+    ///
+    /// Not upstream (#41078): there the corner at that end has put the rail's end off its face
+    /// (an open end of a sheet runs its rails on to the open edges), and the ball rolls up to the
+    /// end and no further, so no part of the blend meets the face beyond `side_edge`. Judged on
+    /// the ball's side, a face standing across that run-on read as one the blend crashes into;
+    /// nothing trimmed it there, and the trim of the faces the rails enclose walked round the
+    /// rail's end and took the face the rail rolls on with every face behind it. Judged as
+    /// upstream judges it, on any of its sides, an edge between two faces is a cliff there: the
+    /// rail leaves its face, and a concave blend is refused as larger than its faces, naming the
+    /// size whose end stays on them.
+    fn is_side_edge_convex(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        side_edge: EdgeId,
+        off_at_end: bool,
+    ) -> Result<bool> {
         let tangential = self.is_tangential_side_edge;
-        match self.sheet_side {
+        match self.sheet_side.filter(|_| !off_at_end) {
             Some(side) => super::p1::sheet_side_edge_convexity(k, b, side_edge, side, tangential),
             None => test_side_edge_convexity(k, b, side_edge, tangential),
         }
@@ -4096,7 +4113,11 @@ pub fn find_rollover_side_edge<O: ClassObject>(
             )?;
             io.is_tangential_side_edge = tangent;
             io.opposite_normals = opposite;
-            let convex_side_edge = io.is_side_edge_convex(k, b, side_edge)?;
+            // the rail comes onto its face here from off it at the blend's start (a start
+            // vertex no corner has processed was skipped above)
+            let off_at_end =
+                io.curr_index == 0 && start_pc.point_class() == PointClassType::Unknown;
+            let convex_side_edge = io.is_side_edge_convex(k, b, side_edge, off_at_end)?;
 
             // Same convexity: the fillet crashes into the adjoining face (trim it);
             // otherwise it hangs over a cliff.
@@ -4253,7 +4274,10 @@ pub fn find_rollover_side_edge<O: ClassObject>(
         )?;
         io.is_tangential_side_edge = tangent;
         io.opposite_normals = opposite;
-        let convex_side_edge = io.is_side_edge_convex(k, b, side_edge)?;
+        // the rail leaves its face here and is off it at the blend's end (an end vertex no
+        // corner has processed returned above)
+        let off_at_end = end_pc.point_class() == PointClassType::Unknown;
+        let convex_side_edge = io.is_side_edge_convex(k, b, side_edge, off_at_end)?;
 
         // Cliff or crash (comment above).
         if convex_fillet == convex_side_edge && !rolls_over_tangent_edge(io) {
@@ -5191,5 +5215,40 @@ mod tests {
         let at = run_on.evaluate_point(&k, 1.0 + past).unwrap();
         assert!((at.x - 1.5).abs() < 1e-12, "{at:?}");
         assert_eq!(trim_runs_on_in(&k, &trim, 0.0, -1.0, &domain).unwrap(), 0.0);
+    }
+
+    /// #41078: a side edge the rail crosses before the blend's end is judged on the side asked,
+    /// one past an end of it as upstream judges it, whichever side is asked. A box's edge is a
+    /// quarter turn seen from inside (not convex) and three quarters from outside (convex);
+    /// upstream judges it on the side of the box's material.
+    #[test]
+    fn a_side_edge_past_the_blend_s_end_is_judged_as_upstream_on_either_side() {
+        let mut k = Kernel::default();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let e = target.edges().ids().next().unwrap();
+        let outside_region = target.infinite_region();
+        let upstream = test_side_edge_convexity(&k, &mut target, e, false).unwrap();
+        assert!(!upstream);
+        let mut seen = [0, 0];
+        for edge_use in edge::edgeuses(&target, e, None, None).unwrap() {
+            let shell = eu::shell(&target, edge_use).unwrap().unwrap();
+            let outside = target.shell(shell).unwrap().region == outside_region;
+            let io = RolloverSideEdge {
+                sheet_side: eu::faceuse(&target, edge_use).unwrap(),
+                ..Default::default()
+            };
+            assert_eq!(
+                io.is_side_edge_convex(&k, &mut target, e, false).unwrap(),
+                outside
+            );
+            assert_eq!(
+                io.is_side_edge_convex(&k, &mut target, e, true).unwrap(),
+                upstream
+            );
+            seen[usize::from(outside)] += 1;
+        }
+        assert_eq!(seen, [2, 2]);
     }
 }
