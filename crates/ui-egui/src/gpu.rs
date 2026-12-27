@@ -14,6 +14,8 @@ pub use solidcraft_viewport_gpu::view::{
     extend_runs, level_for, lifted_width, lit_line_style, placement_scale, runs_within, supersampled_size,
 };
 
+pub(crate) mod mesh_picture;
+
 /// The part of a picture (as texture coordinates) that `rect` shows in a window `window`: the
 /// picture covers the window from its centre, so a narrower window keeps the middle of it, and
 /// panels and the view's own size don't move it.
@@ -76,7 +78,7 @@ pub(crate) fn paint_background_picture(app: &mut crate::SolveApp, painter: &egui
         None => {}
     }
     if let Some(texture) = &picture.texture {
-        painter.image(texture.id(), rect, background_uv(texture.size_vec2(), rect, ctx.content_rect()), egui::Color32::WHITE);
+        painter.image(texture.id(), rect, background_uv(texture.resolution_vec2(), rect, ctx.content_rect()), egui::Color32::WHITE);
     }
     ctx.data_mut(|d| d.insert_temp(id, picture));
 }
@@ -92,6 +94,11 @@ pub(crate) fn tick_tessellation(app: &mut crate::SolveApp) {
             solidcraft_engine::note!("SolidCraft graphics: GPU tessellation ready; bodies are evaluated on the GPU from now on");
         }
     }
+}
+
+/// Have the light of the saved 3D look built with the pipelines. A host calls it before it builds them.
+pub fn expect_look(preferences: &crate::prefs::Prefs) {
+    solidcraft_viewport_gpu::view::expect_classic(preferences.viewport_look == crate::prefs::ViewportLook::Classic);
 }
 
 /// SolidCraft's report of a GPU error no error scope caught
@@ -114,7 +121,12 @@ pub(crate) fn report_gpu_error(e: &wgpu::Error) {
 /// count the device can't draw falls back to the largest supported count up to the default (4x),
 /// not to 1x, so an 8x chosen on another device still antialiases here.
 pub fn scene_samples(backend: wgpu::Backend, chosen: u32, supported: &[u32]) -> u32 {
-    let requested = backend_samples(backend, chosen.max(1));
+    supported_samples(backend_samples(backend, chosen.max(1)), supported)
+}
+
+/// `requested` where the device draws it (`supported`; empty: unknown), else the largest
+/// supported count up to the default (4x), as [`scene_samples`] falls back.
+pub(crate) fn supported_samples(requested: u32, supported: &[u32]) -> u32 {
     if requested <= 1 || supported.is_empty() || supported.contains(&requested) {
         requested
     } else {
@@ -403,11 +415,11 @@ mod test_support {
             for clipped in &out.shapes {
                 crate::test_support::each_shape(&clipped.shape, &mut |shape| {
                     if let egui::Shape::Callback(callback) = shape
-                        && let Some(callback) = callback.callback.downcast_ref::<egui_wgpu::Callback>()
+                        && let Some(picture) = solidcraft_viewport_egui::picture(&callback.callback)
                     {
-                        self.product_highlight_callbacks +=
-                            usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>().is_some());
-                        self.viewport_callbacks += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>().is_some());
+                        use solidcraft_viewport_egui::PictureKind;
+                        self.product_highlight_callbacks += usize::from(picture.kind == PictureKind::ProductHighlight);
+                        self.viewport_callbacks += usize::from(picture.kind == PictureKind::Viewport);
                     }
                 });
             }
@@ -2207,7 +2219,7 @@ mod background_picture_tests {
         assert!(super::decode_background(b"not a picture", 8192).is_err());
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(40, 20).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        assert_eq!(super::decode_background(png.get_ref(), 10).unwrap().size, [10, 5]);
+        assert_eq!(super::decode_background(png.get_ref(), 10).unwrap().resolution(), [10, 5]);
     }
 
     /// #19138: a photo stored turned (EXIF orientation 6) is the background picture upright: a
@@ -2216,6 +2228,6 @@ mod background_picture_tests {
     fn a_background_photo_with_an_exif_orientation_stands_upright() {
         let plain = super::decode_background(&crate::test_pictures::jpeg(40, 60, None), 8192).unwrap();
         let turned = super::decode_background(&crate::test_pictures::jpeg(60, 40, Some(6)), 8192).unwrap();
-        assert_eq!((plain.size, turned.size), ([40, 60], [40, 60]));
+        assert_eq!((plain.resolution(), turned.resolution()), ([40, 60], [40, 60]));
     }
 }

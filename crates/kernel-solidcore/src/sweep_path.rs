@@ -179,7 +179,7 @@ pub(crate) fn controlled_stations(
     ctl: &SweepOptions,
 ) -> Result<Vec<Station>> {
     if !ctl.rails.is_empty() {
-        return railed_stations(pts, tangents, mitre, ctl);
+        return railed_stations(plane, pts, tangents, mitre, ctl);
     }
     let bad = || KernelError::Invalid("sweep path".into());
     let t0 = *tangents.first().ok_or_else(bad)?;
@@ -267,7 +267,7 @@ pub(crate) fn rail_crossing(rail: &[Vec3], p: Vec3, t: Vec3, from: (usize, f64),
 /// about it to follow the rail (the line between the rails) and scaled or stretched by the
 /// rail's distance across (the rails' distance apart) against the start's. A rail has to meet
 /// the plane of every station, in order along its length.
-fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>], ctl: &SweepOptions) -> Result<Vec<Station>> {
+fn railed_stations(plane: &Plane, pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>], ctl: &SweepOptions) -> Result<Vec<Station>> {
     // A polyline path's points bend it a little (its arcs' chords); a corner is a bend past
     // [`CORNER`], where the stations would have to be mitred.
     let corner = 1.0 / (CORNER / 2.0).det_cos();
@@ -277,24 +277,28 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
     let rails: Vec<Vec<Vec3>> = ctl.rails.iter().map(|r| clean(r)).collect::<Result<_>>()?;
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     let tol = 1e-3f64.max(1e-6 * len);
-    let mut cursors = vec![(0usize, 0.0f64); rails.len()];
+    // How far along the path each station lies, for a rail's tail (see [`level_tail`]).
+    let run: Vec<f64> = pts
+        .iter()
+        .scan((0.0, None::<Vec3>), |(acc, prev), p| {
+            *acc += prev.map_or(0.0, |q: Vec3| q.dist(*p));
+            *prev = Some(*p);
+            Some(*acc)
+        })
+        .collect();
+    let met: Vec<RailHits> = rails.iter().map(|rail| rail_hits(rail, plane, pts, tangents, &run, tol)).collect::<Result<_>>()?;
+    // The first of two rails carries the profile, so past its end the profile leaves the
+    // stations' planes. A sweep only #38330 lets build is kept on them; one that built before
+    // stays as it was.
+    let square = met.iter().any(|m| m.beside);
     // At each station: the anchor the profile moves with, and the vector across that turns and
     // sizes it (to the rail, or from the first rail to the second).
     let mut across = Vec::with_capacity(pts.len());
     for (i, (p, t)) in pts.iter().zip(tangents).enumerate() {
-        let mut hits = Vec::with_capacity(rails.len());
-        for (rail, cursor) in rails.iter().zip(cursors.iter_mut()) {
-            let Some((q, at)) = rail_crossing(rail, *p, *t, *cursor, tol) else {
-                let done = 100.0 * i as f64 / pts.len().saturating_sub(1).max(1) as f64;
-                return Err(KernelError::Invalid(format!(
-                    "a guide rail does not reach the path's plane {done:.0}% of the way along it: the rail has to run the whole length of the path"
-                )));
-            };
-            *cursor = at;
-            hits.push(q);
-        }
+        let hits: Vec<Vec3> = met.iter().filter_map(|m| m.at.get(i).copied()).collect();
         let (anchor, v) = match hits[..] {
             [r] => (*p, r - *p),
+            [a, b] if square => (cad_geom::polyline::square_onto(a, *p, *t).unwrap_or(a), b - a),
             [a, b] => (a, b - a),
             _ => return Err(KernelError::Invalid("a sweep takes one or two guide rails".into())),
         };
@@ -329,13 +333,148 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
     Ok(out)
 }
 
+/// Where a rail meets the plane of each station of the path (`at`), and whether that took one of
+/// #38330's rules, for a rail that starts with the profile (`beside`): without them it is refused.
+struct RailHits {
+    at: Vec<Vec3>,
+    beside: bool,
+}
+
+/// Where a rail meets the plane of each station of the path, in order along it (`run`: how far
+/// along each station lies). A rail that starts with the profile, in the plane through the path's
+/// start parallel to the profile's (`plane`), runs beside the path from there even where the path
+/// leans toward it and so leaves the rail's first point past the planes of the first stations:
+/// those take the rail's head ([`level_head`], #38330). Only a rail refused without it does.
+fn rail_hits(rail: &[Vec3], plane: &Plane, pts: &[Vec3], tangents: &[Vec3], run: &[f64], tol: f64) -> Result<RailHits> {
+    let (starts, copy) = cad_geom::polyline::rail_beside_path(rail, pts, plane.normal(), tol).unwrap_or((false, false));
+    let met = rail_hits_after(rail, pts, tangents, run, tol, copy, Vec::new());
+    if met.is_ok() || !starts {
+        return met;
+    }
+    // Followed from its start, a rail that stops short farther on is refused for that.
+    level_head(rail, pts, tangents, run, tol).map_or(met, |head| rail_hits_after(rail, pts, tangents, run, tol, copy, head))
+}
+
+/// [`rail_hits`] from the first station `hits` has no point for on. `copy`: the rail ends as it
+/// starts, as a moved copy of the path does (see [`level_tail`]).
+fn rail_hits_after(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], run: &[f64], tol: f64, copy: bool, mut hits: Vec<Vec3>) -> Result<RailHits> {
+    let len = run.last().copied().unwrap_or(0.0);
+    let mut cursor = (0usize, 0.0f64);
+    let mut beside = !hits.is_empty();
+    // Once the rail has run out: how far along the path its tail starts, and the tail.
+    let mut tail: Option<(f64, Vec<Vec3>)> = None;
+    for (i, (p, t)) in pts.iter().zip(tangents).enumerate().skip(hits.len()) {
+        if tail.is_none() {
+            if let Some((q, at)) = rail_crossing(rail, *p, *t, cursor, tol) {
+                cursor = at;
+                hits.push(q);
+                continue;
+            }
+            let found = i.checked_sub(1).and_then(|h| Some((*run.get(h)?, level_tail(rail, cursor, *hits.last()?, pts, tangents, run, h, copy)?)));
+            tail = found.map(|(from, (points, by_copy))| {
+                beside |= by_copy;
+                (from, points)
+            });
+        }
+        let Some((from, tail)) = &tail else { return Err(rail_falls_short(rail, pts, tangents, i)) };
+        let here = run.get(i).copied().unwrap_or(len);
+        let w = if len > *from { (here - from) / (len - from) } else { 1.0 };
+        let q = cad_geom::polyline::polyline_point_at(tail, w).or_else(|| tail.last().copied());
+        hits.push(q.ok_or_else(|| KernelError::Invalid("guide rail".into()))?);
+    }
+    Ok(RailHits { at: hits, beside })
+}
+
+/// Where the stations a rail starts past take it (#38330), up to the first whose plane is still
+/// ahead of the rail's first point: the rail's head, from its first point to that plane, shared out
+/// by length along the path as [`level_tail`] shares out the tail, each point brought square onto
+/// its station's plane, so the path's start takes the rail's start. The rail's start has to lie
+/// near the first plane, with no more of the path before the rail than about twice what it starts
+/// past it. None along a closed path, whose rail starts where it ends.
+fn level_head(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], run: &[f64], tol: f64) -> Option<Vec<Vec3>> {
+    let (first, start) = (*rail.first()?, *pts.first()?);
+    if start.dist(*pts.last()?) <= tol {
+        return None;
+    }
+    let j = cad_geom::polyline::first_plane_ahead(pts, tangents, first)?;
+    let (p, t, left) = (*pts.get(j)?, *tangents.get(j)?, *run.get(j)?);
+    let step = left - *run.get(j.checked_sub(1)?)?;
+    if !cad_geom::polyline::rail_end_near(first, p, t * -1.0, (start, *tangents.first()? * -1.0), left, step)? {
+        return None;
+    }
+    let (hit, (k, _)) = rail_crossing(rail, p, t, (0, 0.0), tol)?;
+    let mut head: Vec<Vec3> = rail.iter().take(k + 1).copied().collect();
+    head.push(hit);
+    cad_geom::polyline::rail_head_points(&head, pts, tangents, run.get(..j)?, left)
+}
+
+/// The rest of a rail that runs out between the planes of stations `h` and `h + 1` when it ends
+/// level with the path's end (#34925): from where it met station `h`'s plane (`hit`, at `cursor`)
+/// to its last point, which the later stations share out by their length along the path (`run`),
+/// so the path's end takes the rail's end. A rail drawn beside a bending path to end where the
+/// path ends meets the plane square to the path's end only when the path ends square to the line
+/// between them (a copy of the path moved sideways does not), so its end counts as level when
+/// [`cad_geom::polyline::rail_end_levels`] says so: between the planes through the path's end
+/// square to its end and to its start (or a little short of the start's, for a path that starts
+/// leaning toward its bend), near the end plane, and with no more of the path left than about
+/// twice its shortfall. The end of a moved `copy` of the path (#38330) is level whichever way the
+/// path bends, by the last two alone; `true` beside the tail says that only this made it level. A
+/// rail stopping short beside a straight path, lost partway along, or turning back, has no tail.
+fn level_tail(
+    rail: &[Vec3],
+    cursor: (usize, f64),
+    hit: Vec3,
+    pts: &[Vec3],
+    tangents: &[Vec3],
+    run: &[f64],
+    h: usize,
+    copy: bool,
+) -> Option<(Vec<Vec3>, bool)> {
+    let (p, t) = (*pts.get(h)?, *tangents.get(h)?);
+    let ends = (*pts.last()?, *tangents.last()?, *tangents.first()?);
+    let (at, next, len) = (*run.get(h)?, *run.get(h + 1)?, *run.last()?);
+    let (last, left, step) = (*rail.last()?, len - at, next - at);
+    let by_copy = !cad_geom::polyline::rail_end_levels(last, p, t, ends, left, step)?;
+    if by_copy && !(copy && cad_geom::polyline::rail_end_near(last, p, t, (ends.0, ends.1), left, step)?) {
+        return None;
+    }
+    let mut tail = vec![hit];
+    tail.extend(rail.iter().skip(cursor.0 + 1).copied());
+    Some((tail, by_copy))
+}
+
+/// The refusal for a rail that does not meet the plane of station `i`: where the rail ends
+/// between the planes of stations `i - 1` and `i`, how far along the path (in mm) it stops short
+/// of the path's end and how much of the path it covers, never rounded up to the whole path
+/// (solidcraft#33928); otherwise the share of the path whose planes it did reach.
+fn rail_falls_short(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], i: usize) -> KernelError {
+    let end = rail.last().copied().unwrap_or_default();
+    let (total, ends_between, reached) =
+        if rail.is_empty() { (0.0, None, 0.0) } else { cad_geom::polyline::polyline_stop_between(pts, tangents, i, end) };
+    let tail = "the rail has to run the whole length of the path";
+    let percent = |s: f64| if total > 0.0 { (100.0 * s / total).clamp(0.0, 99.9) } else { 0.0 };
+    match ends_between {
+        Some(s) => {
+            // A shortfall under the last shown digit is said as such, never as 0 mm.
+            let rounded = format!("{:.3}", total - s);
+            let rounded = rounded.trim_end_matches('0').trim_end_matches('.');
+            let short = if rounded == "0" { "less than 0.001" } else { rounded };
+            KernelError::Invalid(format!(
+                "a guide rail stops {short} mm short of the path's end (it reaches the path's plane {:.1}% of the way along it): {tail}",
+                percent(s)
+            ))
+        }
+        None => KernelError::Invalid(format!("a guide rail reaches the path's plane only {:.1}% of the way along it: {tail}", percent(reached))),
+    }
+}
+
 /// How guide rails turn and size a section (by columns): the way `along` (unit) turns onto
 /// `along_to`, the way across to the rail `across` (unit, square to `along`) turns onto
 /// `across_to` and sizes by `k`; the third way follows, sized by `k` as well ([`RailFit::Scale`])
 /// or kept ([`RailFit::Stretch`]). A sweep's stations and a loft's share it.
 pub(crate) fn rail_frame(along: Vec3, across: Vec3, along_to: Vec3, across_to: Vec3, k: f64, fit: RailFit) -> [Vec3; 3] {
     let k_other = match fit {
-        RailFit::Scale => k,
+        RailFit::Scale | RailFit::LeaningWarp => k,
         RailFit::Stretch => 1.0,
     };
     let (w0, w1) = (along.cross(across), along_to.cross(across_to));

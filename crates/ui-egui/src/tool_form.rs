@@ -13,6 +13,7 @@ pub(crate) use accessory::register_model_preview;
 #[cfg(test)]
 pub(crate) use catalog::fitted;
 pub(crate) use catalog::register_image;
+pub(crate) use geometry_pick::pick_colour;
 pub(crate) mod motion_controls;
 mod numeric;
 mod palette;
@@ -229,9 +230,8 @@ fn show(
         Element::Choice { label, selected, options, targets, picked } => {
             if let Some(targets) = targets {
                 let response = kit::row(ui, label, |ui| {
-                    ui.scope(|ui| {
-                        kit::segmented(ui, selected, options, kit::Segments { targets, compact: true, proportional: true, ..Default::default() })
-                    })
+                    // A dropdown when the words don't fit: cut off, the choices could not be told apart (#9083).
+                    ui.scope(|ui| kit::segmented(ui, selected, options, kit::Segments { targets, proportional: true, ..Default::default() }))
                 });
                 *control_rect = Some(response.response.rect);
                 if let Some(picked) = picked {

@@ -185,10 +185,32 @@ pub enum Mass {
 pub enum Unknown {
     /// Nothing in it has a body.
     NothingToWeigh,
-    /// A body in it can't be measured, or measures inside out (a negative volume).
+    /// A body in it can't be measured, is open, or measures inside out (a negative volume).
     Unmeasurable,
     /// The definitions the row gathers (one part number) weigh differently.
     Differs,
+}
+
+/// The bodies that add to a mass and have no material it can be worked out with (#22084): the mass then
+/// counts them at the default density, which says nothing of a real part.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unmade {
+    /// The first few by name ([`Unmade::NAMED`]), each with the material assigned to it, when there is one: the
+    /// design hasn't got it, or it has no usable density.
+    pub bodies: Vec<(String, Option<String>)>,
+    /// How many more there are.
+    pub more: usize,
+    /// The materials assigned to all of them, each once; none when one of them has none at all.
+    pub materials: Option<Vec<String>>,
+}
+
+impl Unmade {
+    /// How many bodies are named.
+    pub const NAMED: usize = 3;
+
+    pub fn is_empty(&self) -> bool {
+        self.bodies.is_empty()
+    }
 }
 
 /// A value of a row typed in by hand for its component, in place of the one worked out.
@@ -448,10 +470,14 @@ pub struct Tree<'a> {
     copies: HashMap<u64, usize>,
     /// The components with a suppressed feature of their own in the timeline (before the marker).
     suppressing: HashSet<u64>,
+    /// The subassemblies that suppressed links switch off ([`switched_off_assemblies`]).
+    assemblies_off: HashSet<u64>,
     /// What one of each definition weighs, by what it stands for.
     weighed: BTreeMap<(u64, Holds), Weighed>,
     /// The materials of what one of each definition stands for, each once, in body order.
     made_of: BTreeMap<(u64, Holds), Vec<String>>,
+    /// Every body here that has no material to weigh it by, with the one assigned to it ([`Unmade`]), once asked.
+    unmade: Option<HashMap<&'a str, Option<&'a str>>>,
     /// What one placement of each definition with a quantity counts: `None` when it doesn't
     /// evaluate.
     amounts: HashMap<u64, Option<Amount>>,
@@ -643,17 +669,64 @@ fn copied_parts<'a>(
     copies
 }
 
+/// The features suppressed before the marker.
+fn suppressed_features(doc: &Document) -> impl Iterator<Item = &crate::Feature> + '_ {
+    doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed)
+}
+
+/// The links whose own feature is suppressed, by the linked component: nothing of the linked design
+/// is in the model.
+fn suppressed_links(doc: &Document) -> impl Iterator<Item = (u64, &crate::DesignLink)> + '_ {
+    suppressed_features(doc)
+        .filter_map(|f| doc.links.get_key_value(&f.component).filter(|(_, link)| link.feature == f.id))
+        .map(|(id, link)| (*id, link))
+}
+
 /// The component of each suppressed feature before the marker, including those in linked designs.
 /// A link brings in its parts without their timelines, so it records these ids when it reads the
-/// design. As with local parts, only a leaf without bodies is switched off in the bill of materials.
+/// design; a link that is itself suppressed suppresses every component it brought in. As with local
+/// parts, only a leaf without bodies is switched off in the bill of materials, and a subassembly of
+/// a suppressed link ([`switched_off_assemblies`]).
 pub fn suppressing_components(doc: &Document) -> impl Iterator<Item = u64> + '_ {
-    let own = doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed).map(|f| f.component);
+    let own = suppressed_features(doc).map(|f| f.component);
     let linked = doc
         .links
         .values()
         .filter_map(|link| link.tree.as_ref())
         .flat_map(|tree| tree.suppressing.iter().flatten().filter_map(move |id| tree.components.get(id).copied()));
-    own.chain(linked)
+    let whole = suppressed_links(doc).filter_map(|(_, link)| link.tree.as_ref()).flat_map(|tree| tree.components.values().copied());
+    own.chain(linked).chain(whole)
+}
+
+/// The subassemblies that suppressed links switch off: the linked component and those inside it,
+/// each without bodies of its own and placing only what is switched off too. One that also holds a
+/// part this design put there still counts, and so does what it is placed in.
+fn switched_off_assemblies(
+    doc: &Document,
+    children: &HashMap<u64, Vec<Placed>>,
+    bodies: &HashMap<u64, Vec<&ModelBody>>,
+    suppressing: &HashSet<u64>,
+) -> HashSet<u64> {
+    let linked =
+        suppressed_links(doc).flat_map(|(top, link)| std::iter::once(top).chain(link.tree.iter().flat_map(|tree| tree.components.values().copied())));
+    let mut off: HashSet<u64> = linked.filter(|id| children.contains_key(id) && !bodies.contains_key(id)).collect();
+    let mut parents: HashMap<u64, HashSet<u64>> = HashMap::new();
+    let mut counted: Vec<u64> = Vec::new();
+    for &id in &off {
+        for placed in children.get(&id).into_iter().flatten() {
+            let part = placed.member.component;
+            parents.entry(part).or_default().insert(id);
+            let part_off = !children.contains_key(&part) && !bodies.contains_key(&part) && suppressing.contains(&part);
+            if !part_off && !off.contains(&part) {
+                counted.push(part);
+            }
+        }
+    }
+    // What counts makes each subassembly around it count.
+    while let Some(id) = counted.pop() {
+        counted.extend(parents.get(&id).into_iter().flatten().copied().filter(|parent| off.remove(parent)));
+    }
+    off
 }
 
 impl<'a> Tree<'a> {
@@ -677,6 +750,7 @@ impl<'a> Tree<'a> {
         }
         let copies = copied_parts(doc, &children, &mut bodies, &state.surface_sheets);
         let suppressing = suppressing_components(doc).collect();
+        let assemblies_off = switched_off_assemblies(doc, &children, &bodies, &suppressing);
         let values = std::cell::OnceCell::new();
         let amounts = components.values().filter_map(|c| Some((c.id, quantity::amount_in(doc, &values, c.metadata.bom_quantity()?).ok()))).collect();
         Tree {
@@ -686,18 +760,20 @@ impl<'a> Tree<'a> {
             bodies,
             copies,
             suppressing,
+            assemblies_off,
             weighed: BTreeMap::new(),
             made_of: BTreeMap::new(),
+            unmade: None,
             amounts,
             sheets: &state.surface_sheets,
         }
     }
 
-    /// Component `id` is a part a configuration switches off: it places nothing and has no bodies,
-    /// and a feature of its own is suppressed. Lists leave it out unless they ask for it
-    /// ([`Request::suppressed_parts`]).
+    /// Component `id` is a part a configuration switches off (it places nothing and has no bodies,
+    /// and a feature of its own is suppressed), or a subassembly a suppressed link does. Lists leave
+    /// it out unless they ask for it ([`Request::suppressed_parts`]).
     fn switched_off(&self, id: u64) -> bool {
-        !self.children.contains_key(&id) && !self.bodies.contains_key(&id) && self.suppressing.contains(&id)
+        self.assemblies_off.contains(&id) || !self.children.contains_key(&id) && !self.bodies.contains_key(&id) && self.suppressing.contains(&id)
     }
 
     /// How many parts one placement of component `id` stands for: one, and one more for each whole
@@ -1164,13 +1240,24 @@ impl<'a> Tree<'a> {
         if !self.doc.adds_mass(&body.name) {
             return Some((0.0, 1));
         }
+        // A surface body encloses nothing until it is stitched. A closed one's faces still add up
+        // to a volume, but Measure and the mass properties give it none.
+        if body.is_closed_sheet() {
+            return Some((0.0, 1));
+        }
         let scale = self.doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
         let holes: f64 = match self.sheets.iter().find(|sheet| sheet.body == body.name && !sheet.perforations.is_empty()) {
             Some(sheet) => crate::sheet_surface_perforation::hole_masses(sheet).ok()?.iter().map(|hole| hole.volume).sum(),
             None => 0.0,
         };
-        // A negative volume (a body inside out) is unknown, never a negative mass.
-        body.volume().map(|v| (v - holes) * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
+        // A negative volume (a body inside out) is unknown, never a negative mass. So is what an
+        // open body's faces add up to, which changes with where it lies (Measure and the mass
+        // properties give it none); only one that adds up to nothing at all weighs 0 g.
+        let open = !body.is_closed() && !body.is_closed_sheet();
+        body.volume()
+            .map(|v| (v - holes) * scale)
+            .filter(|v| if open { *v == 0.0 } else { *v >= 0.0 })
+            .map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
     }
 }
 
@@ -1371,6 +1458,58 @@ impl Tree<'_> {
         self.warm_volumes(&[(id, Holds::All)]);
         let mass = agree(&[self.weigh(id, Holds::All, 0)?]);
         Ok((mass, self.made_of(id, Holds::All, 0)?))
+    }
+
+    /// The bodies in component `id` (0: the design) that have no material to weigh them by: those its mass
+    /// counts ([`Tree::component`]).
+    pub fn unmade_in(&mut self, id: u64) -> Unmade {
+        self.unmade(&[id], Holds::All)
+    }
+
+    /// The bodies `row` stands for that have no material to weigh them by.
+    pub fn unmade_in_row(&mut self, row: &Row) -> Unmade {
+        self.unmade(&row.components, row.stands_for)
+    }
+
+    /// The bodies the masses of `components` count as `holds` says that have no material, each once, a
+    /// component's own before those of what it holds.
+    fn unmade(&mut self, components: &[u64], holds: Holds) -> Unmade {
+        let doc = self.doc;
+        let all = self.bodies.values().flatten().map(|body| body.name.as_str());
+        let unmade = self.unmade.take().unwrap_or_else(|| {
+            let creators = crate::document::BodyCreators::indexed(doc);
+            let counts = all.filter(|body| doc.adds_mass(body) && doc.body_material_with(body, &creators) == crate::DEFAULT_MATERIAL);
+            let assigned =
+                |body: &&str| doc.resolved_body_material_with(body, &creators).filter(|m| !m.eq_ignore_ascii_case(crate::DEFAULT_MATERIAL));
+            counts.map(|body| (body, assigned(&body))).collect()
+        });
+        let mut out = Unmade { materials: Some(Vec::new()), ..Unmade::default() };
+        let mut seen: HashSet<u64> = HashSet::new();
+        // Read from the last: what each holds goes on in its own order.
+        let mut next: Vec<u64> = if unmade.is_empty() { Vec::new() } else { components.iter().rev().copied().collect() };
+        while let Some(id) = next.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            for body in self.own_bodies(id) {
+                let Some(assigned) = unmade.get(body.name.as_str()) else { continue };
+                match (assigned, &mut out.materials) {
+                    (Some(material), Some(materials)) => push_once(materials, (*material).to_string()),
+                    (None, materials) => *materials = None,
+                    (Some(_), None) => {}
+                }
+                if out.bodies.len() < Unmade::NAMED {
+                    out.bodies.push((body.name.clone(), assigned.map(str::to_string)));
+                } else {
+                    out.more += 1;
+                }
+            }
+            if holds != Holds::Own {
+                next.extend(self.adding(id, holds).iter().rev().map(|member| member.component));
+            }
+        }
+        self.unmade = Some(unmade);
+        out
     }
 }
 

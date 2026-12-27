@@ -362,7 +362,7 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
 
 Preference compositions use `settings_heading`, shared disclosure `settings_section` headings and
 `settings_pair` for responsive controls beside one specimen. `option_card` supplies the
-shared illustrated radio control. `settings_form` and `settings_block_hint` define aligned label grids; `theme_rail` keeps the import tile fixed beside a scrollbar-free scrolling row. `PreferenceFigure` owns theme swatches, orbit pivots,
+shared illustrated radio control. `settings_form` and `settings_block_hint` define aligned label grids; `fitted_form` is one whose label column fits the labels it is given; `theme_rail` keeps the import tile fixed beside a scrollbar-free scrolling row. `PreferenceFigure` owns theme swatches, orbit pivots,
 quality, anti-aliasing, contact shading and up-axis figures. `layout_preview` follows the
 four workspace choices without opening another viewport. Scale, palette, autosave, mouse
 and live-axis specimens share tokens and the gallery; live bars show actual calibrated
@@ -462,7 +462,7 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `slider` + `Slider` options | One token-painted track/thumb over native slider/value interaction; optional step, caller formatting, whole-step manipulation and hidden value editor | `control_height`, `space_24/8/4/2`, form control/font tokens |
 | `placement_field` | Stable focus ID; drawing tool owns Enter/Tab validation and completion | `control_fill`, `font_body`, `text`, `control_height`, spacing |
 | `color_field`, `color_field_with_opacity`, `mixed_color_field`, `color_popover` | Document RGB swatch and kit popover; global U8/F/Hex segments, active-format copy, gamma-byte or linear RGB fields or one Hex editor, painter-drawn HSV square/hue and current strip; outside click dismisses. The opacity-aware field edits the caller's separate `f64` opacity, never premultiplied RGB. Six Hex digits preserve exact opacity; eight set alpha to `aa / 255`. RGB-only callers reject non-FF alpha without applying RGB. Incomplete text remains editable without changing the last valid colour. The mixed-aware wrapper adds a non-editable label and reports accepting the first colour as an edit, so the caller can set all selected targets. | `control_*`, `form_*`, `border`, `on_accent`, `space_*` |
-| choice: `segmented`, `Segments` | Equal text choices; `states` supplies mixed selection, `enabled` keeps unsupported choices faded and inert, `disabled_reasons` also disables choices and supplies hover explanations, `compact` clips instead of falling back to a dropdown, `primary` uses accent/on-accent for the selected segment, `glyphs` draws a symbol per segment in place of its label (the label stays the hover text and accessible name) | `control_*`, `selected_bg/ink`, `font_label`, `space_4/8` |
+| choice: `segmented`, `Segments` | Equal text choices; `states` supplies mixed selection, `enabled` keeps unsupported choices faded and inert, `disabled_reasons` also disables choices and supplies hover explanations, `compact` clips instead of falling back to a dropdown (`proportional` rows fall back too), `primary` uses accent/on-accent for the selected segment, `glyphs` draws a symbol per segment in place of its label (the label stays the hover text and accessible name) | `control_*`, `selected_bg/ink`, `font_label`, `space_4/8` |
 | `PageSwitch` | Counted page navigation using `segmented`; sliding pill snaps with reduced motion or zero host animation duration. | Segment tokens, `pref_well/nav_hover`, `radius_lg`, `dialog_rule/border`, `font_small` |
 | `SelectionBar`, `SelectionAction`, `SelectionBarResponse` | Selection count, labelled actions and clear control inside the owning card. | `selected_bg`, `form_primary/ink`, `control_*`, `radius_lg`, `space_*` |
 | `Panel::feature_with_left` | Scrolling feature body and pinned bottom actions with a left footer slot, for forms that keep a live-apply control alongside Cancel/OK. | Shared feature and footer tokens |
@@ -487,6 +487,7 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `settings_plugin_card`, `checkbox_at` | Installed plugin card with 36 pt content, 12 pt padding, 36 pt tile, 13 pt semibold title, 11 pt version, 12 pt description and 2 pt text gap. The unframed 24 pt folder action and 16 pt checkbox are centred; actions wrap on narrow cards. | `control_fill`, `dialog_border`, `radius_lg`, `space_12/16/24` |
 | `mirrored_icon_button_at` | Directional counterpart of an existing icon master, sharing icon-button presentation and accessible label | Shared icon-button tokens |
 | `icon_button_at` | Icon action inside a supplied rectangle | `form_icon_inset`, `text/dim`, icon palette |
+| `icon_toggle_at` | `icon_button_at` that stays lit while on (selected fill, reports selected to screen readers), e.g. a button that shows a hidden panel again | Icon-button tokens, `selected_bg`, `selected_ink` |
 | `button_pair`, `PairButton` | Equal secondary actions, optional icons and selected state | `form_button_height`, control/selection/icon tokens |
 | `footer`, `footer_with_left`, `Footer`, `Action`, `HeaderActions` | OK/Cancel with optional Apply, compute status or selected action; `footer_with_left` reserves a clipped left slot where `icon_label_button` truncates to fit beside the normal actions; `HeaderActions` puts the same buttons in a header row | `form_footer/button_height`, `dialog_footer/rule`, `control_*`, `accent`, spacing |
 | `keyboard` | Esc cancels, unowned Enter submits when valid | none |
@@ -664,7 +665,12 @@ The `form_ink`, `form_dim`, `form_primary`, `form_error` and `form_error_fill`
 colour keys match the approved light cards. Dark values follow existing text,
 accent and error palette roles; every role is exported by theme files and measured
 by the colour-vision checks. Invalid fields include both error text and a tinted
-surface. Long variable-height lists can use `Window::placed` with a top-left pivot to
+surface. Text on that surface takes `Tokens::error_ink()`, which moves a theme's
+`form_error` toward its text colour where the red alone reads below 4.5:1.
+Error reports and values without a box use `error_report_ink()` on the dialog body.
+Expanded cell editors are painted on `control_fill` composited over the dialog body, and
+pass that colour to `error_ink_over` for their text and `error_report_ink_over` for the note.
+Long variable-height lists can use `Window::placed` with a top-left pivot to
 keep their painted controls and scenario targets aligned as they grow.
 Completion lists use the approved 230 pt minimum width (derived from card and
 spacing tokens), show kind labels on the right, selected details beneath

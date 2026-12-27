@@ -258,6 +258,15 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.preferences.background_image.clear();
         }
     });
+    // The lines across a weld's bead, or its outline alone.
+    let label = tr!(app, "prefs.appearance.weld_lines");
+    ui_kit::row(ui, label, |ui| {
+        let labels = [tr!(app, "prefs.appearance.weld_lines_shown"), tr!(app, "prefs.appearance.weld_lines_hidden")];
+        let mut selected = usize::from(!app.preferences.weld_section_lines);
+        if ui_kit::settings_segments(ui, label, &mut selected, &labels) {
+            app.preferences.weld_section_lines = selected == 0;
+        }
+    });
     // The logo in the theme's own logo colours or in its accent.
     let label = tr!(app, "prefs.logo");
     ui_kit::row(ui, label, |ui| {
@@ -269,6 +278,19 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     // The width of the edge under the pointer (#22042): 2 pt as before, up to 6 for a thicker hover.
     setting::hover_edge_width(app, ui);
+    // The colour of weld beads without one of their own: weld blue, or the user's.
+    let label = tr!(app, "prefs.weld_bead_colour");
+    ui_kit::settings_row_help(ui, label, tr!(app, "prefs.weld_bead_colour_help"), |ui| {
+        let mut rgb = app.preferences.weld_bead_colour.unwrap_or(solidcraft_engine::doc::weld_process::BLUE);
+        let response = ui_kit::color_field(ui, &mut rgb);
+        crate::scenario::publish_target("prefs:weld_bead_colour", response.rect);
+        if response.changed() {
+            app.preferences.weld_bead_colour = Some(rgb);
+        }
+        if app.preferences.weld_bead_colour.is_some() && ui_kit::button(ui, app.tr_label("Reset"), ui_kit::Button::Ghost).clicked() {
+            app.preferences.weld_bead_colour = None;
+        }
+    });
 }
 
 /// Renders the Layout & Panels preferences page, configuring interface density, window layout, dock placement, and timeline display style.

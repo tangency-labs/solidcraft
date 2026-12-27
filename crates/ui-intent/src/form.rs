@@ -1,6 +1,7 @@
 //! Semantic tool forms. Hosts read stable field identities and edit only their bound draft
 //! values. A button records an intent. The tool controller handles that intent after rendering.
 //! Sections contain ordinary fields, including when a host elects to collapse the section.
+pub mod registration;
 pub mod weld;
 
 use std::ops::RangeInclusive;
@@ -297,6 +298,9 @@ pub enum Numeric<'a> {
     BoundedLength(&'a str, &'a mut f64, &'a str, u8, RangeInclusive<f64>, f64),
     Continuous(&'a str, &'a mut f64, RangeInclusive<f64>),
     Number(&'a str, &'a mut f64, RangeInclusive<f64>, f64, &'a str),
+    /// [`Self::Number`] with a small button beside it that asks for the usual value again; the
+    /// last two: whether the value is the user's own, and the button clicked.
+    Resettable(&'a str, &'a mut f64, RangeInclusive<f64>, f64, &'a str, bool, &'a mut bool),
     Integer(&'a str, &'a mut i64, RangeInclusive<i64>, &'a str),
     Unsigned(&'a str, &'a mut u32, RangeInclusive<u32>, f64, &'a str),
 }
@@ -344,6 +348,18 @@ pub struct GeometryPick<'a> {
     pub chain: Option<bool>,
     /// Descriptions are resolved on demand for the range presented by the host.
     pub listed: Option<PickList<'a>>,
+    /// A strip beside the box and its rows in the colour its picks are drawn with in the view.
+    pub colour: Option<PickColour>,
+}
+/// The view colour a box's picks are drawn in, which the host takes from its theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickColour {
+    /// The selected-face colour.
+    Selection,
+    /// The first principal axis' colour.
+    FirstAxis,
+    /// The third principal axis' colour.
+    ThirdAxis,
 }
 /// Visual tone of a row in a picked-item list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -371,6 +387,8 @@ pub struct PickList<'a> {
     /// A row's own turn in degrees, for a row that has one (a Frame Member's path line): shown in an angle box with
     /// a button that turns it another 90°.
     pub turn: Option<&'a dyn Fn(usize) -> Option<f64>>,
+    /// How many rows show before the list scrolls; None: ten.
+    pub rows: Option<u8>,
 }
 #[derive(Default)]
 pub struct PickOutcome {
@@ -386,6 +404,15 @@ pub struct PickOutcome {
     /// A row's own turn set, in degrees.
     pub turned: Option<(usize, f64)>,
 }
+/// Which typeface-preview set a searchable font dropdown renders for its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontPreview {
+    /// Sketch text and plugin font fields (`Liberation Sans` built-in + installed families).
+    Sketch,
+    /// Weld symbol look (`Default`, `Proportional`, `Monospace` + installed families).
+    Weld,
+}
+
 pub enum Accessory<'a> {
     TextAction {
         label: &'a str,
@@ -416,6 +443,7 @@ pub enum Accessory<'a> {
         placeholder: &'a str,
         options: Vec<(&'a str, &'a str)>,
         pending: Option<&'a str>,
+        font_preview: Option<FontPreview>,
     },
     Scroll {
         visible_rows: usize,
@@ -435,6 +463,9 @@ pub enum Accessory<'a> {
     Readouts {
         namespace: &'a str,
         secondary_label: Option<&'a str>,
+        /// Rows stacked one under another, each wrapping to the width, instead of a table: for
+        /// names too long to cut short (a refusal's faces).
+        wrapped: bool,
         rows: Vec<Readout>,
         chosen: &'a mut Option<usize>,
         hovered: &'a mut Option<usize>,
@@ -520,9 +551,24 @@ pub enum Accessory<'a> {
         chosen: &'a mut Option<String>,
         dragged: &'a mut Option<String>,
     },
+    /// Samples in the middle of the panel, the last one a picker of a colour of the user's own.
+    ColourGrid {
+        items: Vec<Swatch>,
+        chosen: &'a mut Option<String>,
+        own: &'a mut [u8; 3],
+        own_selected: bool,
+        own_tip: &'a str,
+    },
     ColorWheel {
         label: &'a str,
         rgb: &'a mut [u8; 3],
+        activated: &'a mut bool,
+    },
+    ColorWheelToggle {
+        label: &'a str,
+        caption: &'a str,
+        rgb: &'a mut [u8; 3],
+        automatic: &'a mut bool,
         activated: &'a mut bool,
     },
     Paint {
@@ -547,6 +593,12 @@ pub enum Accessory<'a> {
     SpotLooks {
         labels: &'a [&'a str],
         selected: &'a mut usize,
+    },
+    /// A weld symbol's reference line between its two sides' fields: the arrow at its left end,
+    /// the tail at its right, and an identification line (dashed) below it (`Some(true)`), above
+    /// it (`Some(false)`) or none.
+    WeldReferenceLine {
+        dashed_below: Option<bool>,
     },
     GroupHeading(&'a str),
     InactiveGroup(&'a str),
@@ -650,6 +702,9 @@ pub struct Readout {
     pub copy_text: String,
     pub selected: Option<bool>,
     pub copy: bool,
+    /// Drawn in the error colour: a row standing for something refused (a face the view rings
+    /// in that colour while the row is under the pointer).
+    pub flagged: bool,
 }
 
 /// Compound controls for selection, value groups, text formatting and tool options.
@@ -791,6 +846,7 @@ pub enum Control<'a> {
         options: Vec<(&'a str, &'a str, Option<&'a str>)>,
         custom: Option<&'a str>,
         pending: Option<&'a str>,
+        font_preview: Option<FontPreview>,
         chosen: &'a mut Option<String>,
     },
     Emphasis {
@@ -843,6 +899,8 @@ pub enum Control<'a> {
         selected: &'a mut usize,
         labels: &'a [&'static str],
         icons: &'a [&'static str],
+        /// One option greyed, and why (its hover text): it takes no click.
+        off: Option<(usize, &'a str)>,
     },
     Toggles {
         label: &'a str,

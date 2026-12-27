@@ -4,8 +4,7 @@
 The same check as tools/windows-startup-smoke.ps1: each case starts the app with a fresh
 settings folder and the control channel on, takes a screenshot through it (the first frame on
 screen), quits through it, and passes when the app exits cleanly with no crash report. It prints
-the time from start to the first frame, for comparing our own window runner (the default) with
-eframe's (`SOLIDCRAFT_WINDOW_RUNNER=eframe`).
+the time from start to the first frame.
 
 Usage: startup-smoke.py APP [--runs N]
 On Linux without a display, run it under `xvfb-run -a`.
@@ -21,12 +20,19 @@ import sys
 import tempfile
 import time
 
-# Each case: its name, its environment, and whether the log must say our own runner ran it.
-CASES = [
-    ("default (our own window runner)", {}, True),
-    ("eframe window runner", {"SOLIDCRAFT_WINDOW_RUNNER": "eframe"}, False),
-]
+# The log says it in every case.
 OWN_RUNNER = "runs on its own runner"
+# Each case: its name, its environment, its arguments, graphics.json and what else the log says.
+CASES = [
+    ("default", {}, [], None, []),
+    ("safe mode (software renderer)", {}, ["--safe-mode"], None, []),
+    ("software renderer", {"SOLIDCRAFT_RENDERER": "cpu"}, [], None, []),
+    # The variable that chose eframe's window code: ignored, and the log says so.
+    ("retired SOLIDCRAFT_WINDOW_RUNNER", {"SOLIDCRAFT_WINDOW_RUNNER": "eframe"}, [], None, ["SOLIDCRAFT_WINDOW_RUNNER is no longer used"]),
+    # A saved graphics API this system doesn't have, past the start-up test: the first window
+    # fails and the app starts again on the software renderer.
+    ("first window fails", {"SOLIDCRAFT_GPU_PROBE": "off"}, [], '{"backend":"dx12"}', ["trying the software renderer"]),
+]
 
 
 def free_port() -> int:
@@ -35,7 +41,7 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def run_case(app: str, name: str, extra: dict, own: bool) -> tuple[bool, str, float]:
+def run_case(app: str, extra: dict, args: list[str], graphics: str | None, says: list[str]) -> tuple[bool, str, float]:
     root = pathlib.Path(tempfile.mkdtemp(prefix="solidcraft-startup-"))
     try:
         home = root / "home"
@@ -44,6 +50,8 @@ def run_case(app: str, name: str, extra: dict, own: bool) -> tuple[bool, str, fl
         home.mkdir()
         crashes.mkdir()
         settings.mkdir()
+        if graphics:
+            (settings / "graphics.json").write_text(graphics)
         port = free_port()
         token = "5ca1ab1e" * 4  # the app takes 32 hex characters or more
         env = dict(os.environ)
@@ -56,13 +64,13 @@ def run_case(app: str, name: str, extra: dict, own: bool) -> tuple[bool, str, fl
             "SOLIDCRAFT_SETTINGS_DIR": str(settings),
             "SOLIDCRAFT_CONTROL_TOKEN": token,
         })
-        for inherited in ("SOLIDCRAFT_WINDOW_RUNNER", "SOLIDCRAFT_SAFE_MODE", "SOLIDCRAFT_RENDERER"):
+        for inherited in ("SOLIDCRAFT_WINDOW_RUNNER", "SOLIDCRAFT_SAFE_MODE", "SOLIDCRAFT_RENDERER", "WGPU_BACKEND"):
             env.pop(inherited, None)
         env.update(extra)
         start = time.monotonic()
         # The app's output goes to a file: a pipe nobody reads would fill and stall it.
         log = open(root / "app.log", "w")
-        proc = subprocess.Popen([app, "--sample", "--control", str(port)], env=env, stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen([app, "--sample", "--control", str(port), *args], env=env, stdout=log, stderr=subprocess.STDOUT)
         ok, why, first = False, "", 0.0
         try:
             sock = None
@@ -99,8 +107,9 @@ def run_case(app: str, name: str, extra: dict, own: bool) -> tuple[bool, str, fl
         err = (root / "app.log").read_text(errors="replace")
         if ok and any(crashes.rglob("report.json")):
             ok, why = False, "a crash report was written"
-        if ok and (OWN_RUNNER in err) != own:
-            ok, why = False, f"the log {'does not say' if own else 'says'} '{OWN_RUNNER}'"
+        for line in [OWN_RUNNER, *says]:
+            if ok and line not in err:
+                ok, why = False, f"the log does not say '{line}'"
         if not ok:
             print(err[-4000:])
         return ok, why, first
@@ -115,10 +124,10 @@ def main() -> int:
     app = sys.argv[1]
     runs = int(sys.argv[sys.argv.index("--runs") + 1]) if "--runs" in sys.argv else 1
     failed = []
-    for name, extra, own in CASES:
+    for name, extra, args, graphics, says in CASES:
         times = []
         for _ in range(runs):
-            ok, why, first = run_case(app, name, extra, own)
+            ok, why, first = run_case(app, extra, args, graphics, says)
             if not ok:
                 print(f"FAIL: {name}: {why}")
                 failed.append(name)

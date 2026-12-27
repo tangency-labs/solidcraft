@@ -308,7 +308,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             lengths
         }
         D::Emboss { depth, offset_x, offset_y, .. } => vec![depth, offset_x, offset_y],
-        D::Rib { thickness, depth, .. } => vec![thickness, depth],
+        D::Rib { thickness, depth, fillet, .. } => vec![thickness, depth, fillet],
         D::CellGrid(c) => vec![&mut c.size, &mut c.web, &mut c.depth, &mut c.margin],
         D::LivingHinge(h) => vec![&mut h.slot_length, &mut h.bridge, &mut h.row_spacing, &mut h.slot_width, &mut h.margin],
         D::PathPattern { spacing, start, fraction: false, .. } => vec![spacing, start],
@@ -367,7 +367,15 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 let mut values = vec![height, radius, distance, relief_size, offset];
                 values.extend(ends.iter_mut());
                 values.extend(own.iter_mut().map(|(_, _, height)| height));
-                values.extend(segments.iter_mut().flat_map(|(_, list)| list.iter_mut().map(|row| &mut row.height)));
+                for (_, list) in segments {
+                    for row in list {
+                        values.push(&mut row.height);
+                        if let Some((_, width, depth)) = &mut row.relief {
+                            values.push(width);
+                            values.push(depth);
+                        }
+                    }
+                }
                 values
             }
             Sm::Hem { length, gap, .. } => vec![length, gap],

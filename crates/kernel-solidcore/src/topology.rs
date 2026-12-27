@@ -171,8 +171,10 @@ fn edge_origins_from_faces(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
     use solidcore_record::brep::Brep;
+    use solidcraft_geom::prelude::*;
     use solidcraft_kernel_api::{HeldEdge, HeldFace, HeldLoop, HeldRegion, HeldShell, HeldTopology};
 
     /// `t` as another kernel might give it: its own ids (not the record's indices) and its lists
@@ -664,6 +666,34 @@ mod tests {
         }
         fn topology(&self) -> Option<std::result::Result<HeldTopology, solidcraft_kernel_api::BackendError>> {
             Some(Ok(scrambled(&of_record(&self.0))))
+        }
+    }
+
+    /// A point on a full circle is on it wherever the circle's edge starts: every half degree
+    /// round both rims of a cylinder, and 1 out from each it is 1 away. Points up to 5.6 degrees
+    /// (half a sample step) before the edge's start read as up to a chord away from it.
+    #[test]
+    fn a_point_just_before_a_closed_edges_start_is_on_it() {
+        let radius = 10.0;
+        let body = crate::cylinder(Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 0.0, 1.0), radius, 5.0).unwrap();
+        let rims: Vec<usize> = (0..body.topology().edge_count())
+            .filter(|&e| {
+                body.edge_curve(e)
+                    .is_some_and(|c| c.point(c.interval()[0]).zip(c.point(c.interval()[1])).is_some_and(|(a, b)| (a - b).length() < 1e-9))
+            })
+            .collect();
+        assert_eq!(rims.len(), 2);
+        for e in rims {
+            let curve = body.edge_curve(e).unwrap();
+            let z = curve.point(curve.interval()[0]).unwrap().z;
+            for half in 0..720 {
+                let (s, c) = (f64::from(half) * 0.5).to_radians().det_sin_cos();
+                for out in [0.0, 1.0] {
+                    let p = Vec3::new(1.0 + (radius + out) * c, 2.0 + (radius + out) * s, z);
+                    let d = crate::curvature_comb::edge_distance(&body, e, p).unwrap().unwrap();
+                    assert!((d - out).abs() < 1e-6, "edge {e} at {} degrees, {out} out: {d}", f64::from(half) * 0.5);
+                }
+            }
         }
     }
 

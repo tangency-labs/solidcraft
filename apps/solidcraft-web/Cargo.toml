@@ -21,7 +21,7 @@ path = "src/compute_protocol.rs"
 default = ["profile", "usage-stats", "mesh-convert", "cadir", "solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
-solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore"]
+solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore", "solidcraft-ui-egui/solidcore"]
 # Anonymous usage statistics (docs/privacy.md). A build without it has no counting, no notice,
 # no network code for them and no endpoint.
 usage-stats = ["solidcraft-ui-egui/usage-stats"]
@@ -31,10 +31,10 @@ bundled-render-library = ["solidcraft-engine/bundled-render-library"]
 profile = ["solidcraft-engine/profile"]
 # Convert Mesh's Standard method and its Repair option, which still need solidcore (#25258's
 # mesh-fit port is not done); left out of the kernel stub build.
-mesh-convert = ["solidcraft-engine/mesh-convert"]
+mesh-convert = ["solidcraft-engine/mesh-convert", "solidcraft-ui-egui/mesh-convert"]
 # FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes, which need solidcore-cadir (RFC 0021);
 # left out of the kernel stub build.
-cadir = ["solidcraft-engine/cadir"]
+cadir = ["solidcraft-engine/cadir", "solidcraft-ui-egui/cadir"]
 
 [dependencies]
 solidcraft-engine = { workspace = true }
@@ -51,15 +51,15 @@ log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-url = "2"
-percent-encoding = "2"
+url = { workspace = true }
+percent-encoding = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-js-sys = "0.3"
-web-sys = { version = "0.3", features = [
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+js-sys = { workspace = true }
+web-sys = { workspace = true, features = [
     "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "Location", "Navigator", "StorageManager",
     "FileSystemHandle", "FileSystemDirectoryHandle", "FileSystemFileHandle", "FileSystemGetFileOptions", "FileSystemGetDirectoryOptions", "FileSystemWritableFileStream",
     "WritableStream", "File", "FileList", "Blob", "BlobPropertyBag", "Url", "HtmlAnchorElement", "HtmlInputElement", "Storage", "StorageEvent",

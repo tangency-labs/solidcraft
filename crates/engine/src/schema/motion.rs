@@ -33,16 +33,16 @@ pub struct FindLimitsParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub occurrences: Option<Vec<PartRef>>,
-    /// The parts that stay: each of `occurrences` is checked only against these.
+    /// Check the selected occurrences against these parts, or "*" for the rest of the design.
     #[serde(default)]
-    pub against: Option<Vec<PartRef>>,
+    pub against: Option<Against>,
     /// Check the pairs of the design's contact sets instead (not with `occurrences`).
     #[serde(default)]
     pub contact_sets: Option<bool>,
-    /// Pairs left out: `[a, b]`, each an occurrence's id or name; a pair of bodies is left out
-    /// when one is under `a` and the other under `b`. Default: none.
+    /// Pairs left out: `[a, b]`, each an occurrence id or name (all bodies under it)
+    /// or a placed body name. Occurrence names take precedence. Default: none.
     #[serde(default)]
-    pub exclude_pairs: Option<Vec<[PartRef; 2]>>,
+    pub exclude_pairs: Option<Vec<[ExcludeRef; 2]>>,
 }
 
 /// A joint by its id (a number) or its name.
@@ -86,6 +86,42 @@ impl JsonSchema for PartRef {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"description": "An occurrence's id (a number) or its name.", "type": ["number", "string"]})
+    }
+}
+
+/// A checked part list or the rest of the assembly.
+#[derive(Debug)]
+pub struct Against;
+
+impl<'de> Deserialize<'de> for Against {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        if value != "*" {
+            occurrence_list::<D::Error>(value)?;
+        }
+        Ok(Against)
+    }
+}
+
+impl JsonSchema for Against {
+    fn schema_name() -> Cow<'static, str> {
+        "Against".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({"anyOf": [generator.subschema_for::<PartList>(), {"type": "string", "enum": ["*"]}]})
+    }
+}
+
+/// One side of a motion check's excluded pair.
+#[derive(Debug, Deserialize)]
+pub struct ExcludeRef(PartRef);
+
+impl JsonSchema for ExcludeRef {
+    fn schema_name() -> Cow<'static, str> {
+        "ExcludeRef".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "An occurrence id or name, or a placed body name.", "type": ["number", "string"]})
     }
 }
 
@@ -172,9 +208,9 @@ pub struct FindLimitsResult {
     pub name: String,
     pub values: Vec<FoundLimits>,
     pub refine_mm: f64,
-    /// `mesh`: distances between the parts' tessellations.
+    /// `brep`: solid gaps. `mesh`: at least one pair used contact triangles.
     pub gap_method: String,
-    /// How far those can be off: 0 when every face is flat.
+    /// Largest gap error allowance over the searches in both directions, in millimetres.
     pub gap_tolerance_mm: f64,
     /// How many pairs of parts are checked.
     pub pairs: usize,
@@ -314,7 +350,7 @@ impl JsonSchema for PartList {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Occurrences, each by id (a number) or name; not the root.",
+            "description": "Occurrences by id or name, or 0 or root for the top-level bodies.",
             "type": "array",
             "items": {"type": ["number", "string"]},
             "maxItems": MAX_OCCURRENCES

@@ -14,6 +14,10 @@ pub struct MotionAxis {
     pub joint: u64,
     pub index: usize,
     pub origin: Vec3,
+    /// A planar Move ring can turn about the moving joint frame, including when that
+    /// frame is on side A. This requires a point-and-axis reach, allowing the planar
+    /// translations to follow; a scalar drive still turns about `origin`.
+    pub planar_pivot: Option<Vec3>,
     /// Increasing the value moves/turns the selected occurrence along/about this unit axis.
     pub axis: Vec3,
     pub angular: bool,
@@ -40,10 +44,27 @@ pub fn motion_axes(doc: &Document, st: &ModelState, occurrence: u64, path: &[u64
     let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
     let values = joint_values(asm);
     let mut report = Solution::default();
-    let held_contents = doc.rigid_group_joints();
+    let held_contents = doc.held_joints(st);
     let built = build(doc, asm, st, &held_contents, &values, &mut report, start);
     let tree = &built.tree;
-    if tree.fixed.contains_key(&occurrence) || !tree.parent.contains_key(&occurrence) || !report.errors.is_empty() {
+    if tree.fixed.contains_key(&occurrence) || !tree.parent.contains_key(&occurrence) {
+        return Vec::new();
+    }
+    // A joint left out for an error may be what holds a part of this chain, so the chain moves
+    // nothing then. One between other parts says nothing about it (#36275).
+    let mut chain = BTreeSet::from([occurrence]);
+    for (id, _) in &tree.path(occurrence).1 {
+        if let Some(j) = tree.joints.get(id) {
+            chain.extend([j.a.occurrence, j.b.occurrence].into_iter().filter(|o| !tree.fixed.contains_key(o)));
+        }
+    }
+    let left_out: BTreeSet<u64> = report.errors.iter().map(|(id, ..)| *id).collect();
+    if asm
+        .joints
+        .iter()
+        .chain(&held_contents)
+        .any(|j| left_out.contains(&j.id) && (chain.contains(&j.a.occurrence) || chain.contains(&j.b.occurrence)))
+    {
         return Vec::new();
     }
     let Some(base) = tree.world(occurrence, &values) else { return Vec::new() };
@@ -103,11 +124,28 @@ pub fn motion_axes(doc: &Document, st: &ModelState, occurrence: u64, path: &[u64
                 let held = Held::from([((id, index), q)]);
                 // `changed` is the solver's joints already: they are solved as they are.
                 let solved = solve_as_given(doc, &changed, st, &held, Analysis::Placement, start);
-                if solved.conflicts.is_empty() && solved.errors.is_empty() { solved.world.get(&occurrence).copied() } else { None }
+                if solved.conflicts.is_empty() && solved.errors.iter().all(|(id, ..)| left_out.contains(id)) {
+                    solved.world.get(&occurrence).copied()
+                } else {
+                    None
+                }
             };
             let Some(next) = next else { continue };
             let delta = mat_mul(&next, &inverse);
-            if let Some(axis) = axis_of(delta, step, reference, id, index) {
+            if let Some(mut axis) = axis_of(delta, step, reference, id, index) {
+                if axis.angular
+                    && joint.kind == super::JointKind::Planar
+                    && (0..2).all(|i| {
+                        !linked.contains(&(id, i))
+                            && joint.exprs.value(i).is_none()
+                            && joint.limits.get(i).copied().flatten().is_none_or(|(lo, hi)| (hi - lo).abs() > 1e-10)
+                    })
+                    && let Some((_, from_a)) = tree.path(occurrence).1.iter().find(|(j, _)| *j == id)
+                    && let Some(frames) = tree.frames.get(&id)
+                {
+                    let (owner, frame) = if *from_a { (joint.b.occurrence, &frames.b) } else { (joint.a.occurrence, &frames.a) };
+                    axis.planar_pivot = tree.world(owner, &values).map(|world| apply_point(&mat_mul(&world, frame), Vec3::ZERO));
+                }
                 // Coincident values describe the same visible motion; retain the nearest joint.
                 if !out.iter().any(|a| {
                     a.angular == axis.angular
@@ -136,5 +174,13 @@ fn axis_of(delta: Mat, step: f64, reference: Vec3, joint: u64, index: usize) -> 
     } else {
         (reference, (translation / step).normalized()?, false, translation.len() / step.abs())
     };
-    (origin.is_finite() && axis.is_finite() && scale.is_finite() && scale > 1e-8).then_some(MotionAxis { joint, index, origin, axis, angular, scale })
+    (origin.is_finite() && axis.is_finite() && scale.is_finite() && scale > 1e-8).then_some(MotionAxis {
+        joint,
+        index,
+        origin,
+        axis,
+        angular,
+        scale,
+        planar_pivot: None,
+    })
 }
