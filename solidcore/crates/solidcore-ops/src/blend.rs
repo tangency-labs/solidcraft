@@ -2271,7 +2271,6 @@ fn pass_on(
         }
         // read as the corners are made
         s.set_short_end_faces(short_ends);
-        // read as the corners are made
         if wall_rolls() == WallRolls::Withheld {
             s.withhold_rolls_past_walls();
         }
@@ -5609,6 +5608,14 @@ fn or_with_short_end_faces<T>(body: &Body, run: impl Fn() -> Result<T>) -> Resul
         (Err(e), EndFaces::Watching(true)) if left_open_or_not_valid(&e) => e,
         (made, _) => return made,
     };
+    // in the first of a caller's own two tries ([`then_at_end_rims`] round all it does), with the
+    // second still to come: what the end-rim trim builds stays as it is, and this try is made in it
+    if END_RIMS
+        .try_with(std::cell::Cell::get)
+        .is_ok_and(|state| state == EndRims::Watching(true))
+    {
+        return Err(refused);
+    }
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     let short = || {
         with_end_faces(EndFaces::Short, || {
