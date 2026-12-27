@@ -391,7 +391,7 @@ pub fn write_design_container_with_thumbnail(
 /// The design as it is, for a report (a crash, a bug report): written even when this build would
 /// not open it again, since that may be the fault being reported. Saving uses the writers above.
 pub fn write_design_container_as_is(doc: &Document) -> Result<Vec<u8>> {
-    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::DesignUnchecked, None)
+    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::AsIs, None)
 }
 
 /// How container payload blobs are validated when reading a design back.
@@ -524,7 +524,7 @@ pub fn write_design_container_with_provenance(
 
 enum ContainerContents<'a> {
     Design,
-    DesignUnchecked,
+    AsIs,
     Recovery(Option<&'a [u8]>),
     Signed(&'a ProvenanceSave<'a>),
 }
@@ -541,6 +541,13 @@ fn write_container(
     contents: ContainerContents<'_>,
     reuse: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    let saved = if matches!(contents, ContainerContents::AsIs) { std::borrow::Cow::Borrowed(doc) } else { doc.with_closed_pattern_seeds()? };
+    // Caches built for the open edit may still show the old copies.
+    let (preview, geometry, thumbnail) = match &saved {
+        std::borrow::Cow::Borrowed(_) => (preview, geometry, thumbnail),
+        std::borrow::Cow::Owned(_) => (None, None, None),
+    };
+    let doc = saved.as_ref();
     doc.render.validate().map_err(invalid)?;
     if doc.plugin_data.keys().filter(|key| solidcraft_doc::plugin_data::valid_key(key)).take(solidcraft_doc::plugin_data::MAX_FILES + 1).count()
         > solidcraft_doc::plugin_data::MAX_FILES
@@ -553,7 +560,7 @@ fn write_container(
     if matches!(contents, ContainerContents::Signed(_)) {
         writer.track_parts(provenance::is_authoritative);
     }
-    let enforce_record_limits = !matches!(contents, ContainerContents::DesignUnchecked);
+    let enforce_record_limits = !matches!(contents, ContainerContents::AsIs);
     let mut record_bodies = 0usize;
     let mut seen_record_blobs = std::collections::BTreeSet::<String>::new();
     // Each feature's record goes to text as it is made: as JSON values the features of a large design
@@ -750,7 +757,7 @@ fn write_container(
     match contents {
         ContainerContents::Recovery(Some(draft)) => writer.part(FORM_DRAFT_ENTRY, draft, true)?,
         ContainerContents::Signed(save) => provenance::write(save, &mut writer, &metadata, &container_bytes, &doc.format, &doc.format_pending)?,
-        ContainerContents::Design | ContainerContents::DesignUnchecked | ContainerContents::Recovery(None) => {}
+        ContainerContents::Design | ContainerContents::AsIs | ContainerContents::Recovery(None) => {}
     }
     // The model cache is optional: one that does not fit the container keeps fewer states, or is
     // left out, never a failed save. Encoding it is a save's longest step: not begun once cancelled.
