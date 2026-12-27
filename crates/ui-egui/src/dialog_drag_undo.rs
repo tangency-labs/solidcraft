@@ -327,11 +327,15 @@ pub(crate) fn pressed(ctx: &egui::Context, value_focus: Option<egui::Id>, mut st
 }
 
 /// Whether something else holds the app's input, so a dialog's own window steps nothing and runs
-/// no command: an issue report being reviewed, the app bar being customised, a modal card, or
-/// Keyboard Shortcuts waiting for a key, which the main window's shortcuts also leave alone
+/// no command: an issue report being reviewed, a file being picked, the app bar being customised, a
+/// modal card, or Keyboard Shortcuts waiting for a key, which the main window's shortcuts also leave alone
 /// (#34244 review).
 pub(crate) fn input_held_elsewhere(app: &SolveApp) -> bool {
-    app.issue_report.draft.is_some() || app.toolbar_custom.app_bar_customizing || crate::ui_kit::input_blocked() || crate::keymap::capturing(app)
+    app.issue_report.draft.is_some()
+        || app.file_picker_busy()
+        || app.toolbar_custom.app_bar_customizing
+        || crate::ui_kit::input_blocked()
+        || crate::keymap::capturing(app)
 }
 
 /// The keys that would step `d` back or forward now, for its own window, which reads its keyboard

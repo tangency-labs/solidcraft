@@ -196,6 +196,7 @@ pub fn numeric_preview_ready(ctx: &egui::Context) -> bool {
             matches!(
                 event,
                 egui::Event::Text(_)
+                    | egui::Event::Ime(egui::ImeEvent::Commit(_))
                     | egui::Event::Paste(_)
                     | egui::Event::Cut
                     | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }

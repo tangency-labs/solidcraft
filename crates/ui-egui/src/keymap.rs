@@ -1875,6 +1875,18 @@ mod tests {
         assert!(crate::dialog_drag_undo::input_held_elsewhere(&a));
     }
 
+    /// Nor while a file is being picked: an Undo there would change the values the picker keeps
+    /// the docked card's editors from changing (#34244 review).
+    #[test]
+    fn a_dialog_window_runs_no_key_while_a_file_is_picked() {
+        let mut a = app();
+        a.services.pick_open = Some(Box::new(|_| Box::pin(std::future::pending())));
+        a.pick_open(|_, _| {});
+        assert!(crate::dialog_drag_undo::input_held_elsewhere(&a));
+        a.file_picker = None;
+        assert!(!crate::dialog_drag_undo::input_held_elsewhere(&a));
+    }
+
     #[test]
     fn open_for_leaves_any_preferences_search_and_filters_to_the_command() {
         let mut a = app();

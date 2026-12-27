@@ -55,9 +55,9 @@ pub(crate) struct DialogWindow {
     /// OK, Apply or Cancel clicked in the window while a key above still waits: it goes to the
     /// dialog once that key has run ([`answer`]).
     answer_later: Option<crate::ui_kit::Action>,
-    /// A click made in the window after typing in the same batch is held for its next pass by the
-    /// window's runner ([`solidcraft_window_gpu::waiting`]): docking waits for it, as it may be on
-    /// OK, Apply or Cancel (#34244 review).
+    /// A click, an Enter or an Escape the window's runner has and the window has not read yet
+    /// ([`unread_answer`]): docking waits for it, as it may be the dialog's OK, Apply or Cancel
+    /// (#34244 review).
     click_held: bool,
     /// The system's close button or Dock Dialog was pressed while a key or a click above still
     /// waits: the dialog docks once it has been answered, so an OK given just before is not lost
@@ -180,6 +180,21 @@ fn answers_wait(window: &DialogWindow) -> bool {
     keys_wait(window) || window.answer_later.is_some() || window.click_held
 }
 
+/// Whether the window's runner has a click, an Enter or an Escape for its next pass
+/// ([`solidcraft_window_gpu::waiting`]). The web build has no such window.
+fn unread_answer(ctx: &egui::Context) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let waiting = solidcraft_window_gpu::waiting::waiting(ctx, viewport());
+        waiting.click || waiting.answer
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ctx;
+        false
+    }
+}
+
 fn clear_keys(window: &mut DialogWindow) {
     window.keys_out.clear();
     window.enter_later = None;
@@ -280,8 +295,8 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
     // are dropped.
     let still = |app: &SolveApp| app.dialog.as_ref().is_some_and(|d| d.opened == opened && shows(&app.dialog_window, d));
     let mut ended = false;
-    // A click made since the window's last pass may be on its OK: docking on a key waits for it too.
-    app.dialog_window.click_held |= solidcraft_window_gpu::waiting::waiting(ctx, viewport()).click;
+    // One given since the window's last pass: docking on a key waits for it too.
+    app.dialog_window.click_held |= unread_answer(ctx);
     for key in keys {
         // Save and Save As have fixed keys, before the keymap, as in the main window: saving must
         // not need a click there first (#34244 review). An editing embed's host saves by itself.
@@ -678,7 +693,7 @@ pub(crate) fn show<R: Default>(
         close |= closing;
         out
     });
-    window.click_held = solidcraft_window_gpu::waiting::waiting(ctx, viewport()).click;
+    window.click_held = unread_answer(ctx);
     // The Enter whose earlier keys have run since is this frame's.
     if window.keys_out.is_empty()
         && let Some(shift) = window.enter_later.take()
@@ -1311,7 +1326,7 @@ mod tests {
         let mut h = box_dialog_out();
         crate::keymap::bind(&mut h.app, "ui.dialog_pop_out", "F10", false).expect("F10 is free");
         let ctx = h.ctx.clone();
-        let click = solidcraft_window_gpu::waiting::Waiting { typing: false, click: true };
+        let click = solidcraft_window_gpu::waiting::Waiting { click: true, ..Default::default() };
         solidcraft_window_gpu::waiting::set_waiting(&ctx, viewport(), click);
         h.frames(1);
         h.app.dialog_window.keys_out.push("F10".into());
@@ -1320,14 +1335,17 @@ mod tests {
         solidcraft_window_gpu::waiting::set_waiting(&ctx, viewport(), Default::default());
         h.frames(1);
         assert_eq!(h.app.dialog_window.popped, None, "read, it lets the dialog dock");
-        // One made after the window's last pass is seen too.
-        let mut h = box_dialog_out();
-        crate::keymap::bind(&mut h.app, "ui.dialog_pop_out", "F10", false).expect("F10 is free");
-        let ctx = h.ctx.clone();
-        solidcraft_window_gpu::waiting::set_waiting(&ctx, viewport(), click);
-        h.app.dialog_window.keys_out.push("F10".into());
-        run_keys_of_held(&mut h.app, &ctx);
-        assert!(h.app.dialog_window.popped.is_some() && h.app.dialog_window.dock_later, "the new click comes first");
+        // One made after the window's last pass is seen too, and so is an Enter or an Escape.
+        let key = solidcraft_window_gpu::waiting::Waiting { answer: true, ..Default::default() };
+        for unread in [click, key] {
+            let mut h = box_dialog_out();
+            crate::keymap::bind(&mut h.app, "ui.dialog_pop_out", "F10", false).expect("F10 is free");
+            let ctx = h.ctx.clone();
+            solidcraft_window_gpu::waiting::set_waiting(&ctx, viewport(), unread);
+            h.app.dialog_window.keys_out.push("F10".into());
+            run_keys_of_held(&mut h.app, &ctx);
+            assert!(h.app.dialog_window.popped.is_some() && h.app.dialog_window.dock_later, "{unread:?} comes first");
+        }
         // With nothing to wait for the key docks at once.
         let mut h = box_dialog_out();
         crate::keymap::bind(&mut h.app, "ui.dialog_pop_out", "F10", false).expect("F10 is free");

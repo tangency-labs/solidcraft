@@ -530,7 +530,7 @@ fn numeric_preview_waits_for_typing_its_window_has_not_read() {
     draw(0.03, "m");
     // The window's last pass is past the pause's end, and the next `m` comes after it.
     draw(0.65, "");
-    set_waiting(&ctx, window, Waiting { typing: true, click: false });
+    set_waiting(&ctx, window, Waiting { typing: true, ..Default::default() });
     assert!(!draw(0.66, ""), "the typing is still to be read");
     set_waiting(&ctx, window, Waiting::default());
     assert!(draw(0.67, ""), "nothing waits");
