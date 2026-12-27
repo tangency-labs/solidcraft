@@ -566,6 +566,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     if !hint.is_empty() {
         host.show([Field::hint("model_gdt_step", hint)]);
     }
+    if let Some(hint) = face_hint(app, k, inputs) {
+        host.show([Field::hint("model_gdt_face_hint", hint)]);
+    }
     if !k.placing(inputs) && k.at.is_some() {
         let mut clicked = false;
         host.show([Field::action("model_gdt_move", "ui.drawing_gdt.move", true, &mut clicked)]);
@@ -592,9 +595,6 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     {
         app.set_status(error, true);
     }
-    if let Some(hint) = face_hint(app, k, inputs) {
-        host.show([Field::hint("model_gdt_face_hint", hint)]);
-    }
     false
 }
 
@@ -620,6 +620,10 @@ fn face_hint(app: &SolveApp, k: &mut Tool, inputs: &[SelInput]) -> Option<&'stat
 fn feature_face(app: &SolveApp, k: &mut Tool, inputs: &[SelInput]) -> Option<ReferenceShape> {
     use solidcraft_engine::doc::annotations::ModelControls;
     let s = &app.session;
+    if s.model.is_stale() {
+        k.face_pick = None;
+        return None;
+    }
     let shape = |face: &ModelFace| s.doc.reference_shape(&s.model, Reference::Face(face)).map(|(_, shape)| shape);
     match selection::items(inputs, 0) {
         [selected @ Sel::Face { body, index, .. }] if body_component(app, body) == Some(k.component) => {
