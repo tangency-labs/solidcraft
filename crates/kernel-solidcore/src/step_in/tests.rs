@@ -5971,6 +5971,57 @@ fn pin_with_cylinder(major: f64, minor: f64) -> (f64, f64) {
     (v + 2.0 * PI * outer * outer, a + 4.0 * PI * outer + PI * outer * outer)
 }
 
+/// #40001: a barrel 30 long between two flats of radius 9, its side a torus whose tube (radius
+/// sqrt 241) is wider than its ring (5), the torus's axis leaning by `lean` rad off the circles'. The
+/// circles lie within 5e-7 of it and the file states 1e-5. From a lean of about 5e-8 the trim of the
+/// lower circle ran across the seam's line at both its ends, was cut at neither, and the side was
+/// left out, in the directions here at 5e-8 and 1e-7. The side is read at every lean.
+///
+/// By hand, with w² = 241 − z²: the volume is π ∫ (5 + w)² dz from −15 to 15,
+/// π (750 + 10 (60 + 241 asin(15 / sqrt 241)) + 7230 − 2250).
+#[test]
+fn a_barrel_whose_torus_leans_a_hair_keeps_its_side() {
+    use std::f64::consts::PI;
+    let tube = 241.0_f64.sqrt();
+    let volume = PI * (5730.0 + 10.0 * (60.0 + 241.0 * (15.0 / tube).det_asin()));
+    for lean in [0.0, 1e-8, 5e-8, 1e-7, 2e-7] {
+        for towards in [18.4_f64, 200.0] {
+            let (c, s) = (towards.to_radians().det_cos(), towards.to_radians().det_sin());
+            let (up, down, x) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+            let mut w = Entities::default();
+            let rims = [0.0, 30.0].map(|z| {
+                let v = w.vertex([9.0, 0.0, z]);
+                let a = w.axis([0.0, 0.0, z], up, x);
+                let circle = w.add(format!("CIRCLE('',#{a},9.0)"));
+                w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"))
+            });
+            let a = w.axis([0.0, 0.0, 15.0], [lean * c, lean * s, 1.0], x);
+            let torus = w.add(format!("TOROIDAL_SURFACE('',#{a},5.0,{tube:?})"));
+            let bounds = [(rims[0], "T"), (rims[1], "F")].map(|(e, way)| {
+                let o = w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{way}.)"));
+                let l = w.add(format!("EDGE_LOOP('',(#{o}))"));
+                w.add(format!("FACE_BOUND('',#{l},.T.)"))
+            });
+            let side = w.add(format!("ADVANCED_FACE('',(#{},#{}),#{torus},.T.)", bounds[0], bounds[1]));
+            let mut faces = vec![side];
+            for (z, normal, edge, way) in [(0.0, down, rims[0], false), (30.0, up, rims[1], true)] {
+                let a = w.axis([0.0, 0.0, z], normal, x);
+                let plane = w.add(format!("PLANE('',#{a})"));
+                faces.push(w.face(&[(edge, way)], plane));
+            }
+            let text = w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-5)");
+            let case = format!("a lean of {lean:e} towards {towards} degrees");
+            let imp = step_import(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(imp.bodies.len(), 1, "{case}: {:?}", imp.warnings);
+            let body = &imp.bodies[0];
+            assert!(body.closed, "{case}: {:?}", imp.warnings);
+            assert_eq!(body.face_origin.len(), 3, "{case}: {:?}", imp.warnings);
+            let m = measure(&body.body).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(rel(m.volume, volume) < 1e-9, "{case}: volume {} for {volume}", m.volume);
+        }
+    }
+}
+
 /// A nearly round pin end as SolidWorks writes it: a spindle torus of major radius 0.005 and
 /// minor 0.345 on a cylinder of radius 0.35, its apple's part in two halves (u in [0, π] and
 /// [π, 2π]) between the meridians at u = 0 and π, which meet at an apex vertex written at the
@@ -9629,6 +9680,98 @@ fn assert_closed_solid(text: &str, faces: usize, volume: f64) {
     assert_eq!(body.face_origin.len(), faces, "{:?}", imp.warnings);
     let m = measure(&body.body).unwrap();
     assert!(rel(m.volume, volume) < 1e-4, "volume {} vs {volume}: {:?}", m.volume, imp.warnings);
+}
+
+/// #40001: a barrel between two flats, its side a torus whose tube is wider than its ring, so that
+/// it crosses its own axis, away from the barrel. The torus's axis leans by 3e-8 to 1e-7 rad off the
+/// rims' and its seam starts as little beside the rims' start, as a writer's rounding leaves them.
+/// The seam joined to the rims takes the trims off their edges by no more than it moves their
+/// ends. That was undone as if it were beside the torus's pole, and the side was left out.
+///
+/// By hand, with ring radius a and tube radius b: the volume is pi times the integral of
+/// (a + sqrt(b^2 - z^2))^2, and its primitive is
+/// a^2 z + a (z sqrt(b^2 - z^2) + b^2 asin(z / b)) + b^2 z - z^3 / 3.
+#[test]
+fn a_barrel_whose_torus_leans_a_hair_and_starts_beside_its_rims_keeps_its_side() {
+    let barrels = [
+        (
+            24.14458805453951,
+            30.040158613935716,
+            [-12.14790373168323, 12.14790373168323],
+            [-1.587983725433854e-08, -6.817500105446074e-08],
+            8.942817426479754e-08,
+        ),
+        (
+            6.483011865658687,
+            12.521301141233128,
+            [-11.318279371481815, 11.318279371481815],
+            [-5.3494622851485835e-08, -8.916667112173318e-08],
+            -3.5619328882363443e-07,
+        ),
+        (
+            8.171155666596864,
+            24.6629336956812,
+            [-10.910646248500905, 4.138383068948729],
+            [-9.464514874659553e-09, 7.793345658929689e-08],
+            1.6035513745161454e-07,
+        ),
+        (
+            10.869509757471771,
+            17.385637642455347,
+            [-12.189920745581066, 12.189920745581066],
+            [-1.7989784648207446e-08, 3.461276065457433e-08],
+            -2.868887414618628e-07,
+        ),
+        (
+            18.494554006010503,
+            27.596825916774442,
+            [-14.402410396967007, 14.402410396967007],
+            [1.9579509892474256e-08, 2.866788189779322e-08],
+            -1.5448444665240044e-07,
+        ),
+        (
+            5.297360023772579,
+            8.310923127349735,
+            [-2.102801204418839, 3.6752482251703724],
+            [-2.3745869130849618e-08, 2.8702792858375895e-08],
+            -3.872075935119872e-07,
+        ),
+    ];
+    for (a, b, ends, lean, start) in barrels {
+        let (up, down, x) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let across = |z: f64| (b * b - z * z).sqrt();
+        let mut w = Entities::default();
+        let rims = ends.map(|z| {
+            let radius: f64 = a + across(z);
+            let v = w.vertex([radius, 0.0, z]);
+            let axis = w.axis([0.0, 0.0, z], up, x);
+            let circle = w.add(format!("CIRCLE('',#{axis},{radius:?})"));
+            w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"))
+        });
+        let axis = w.axis([0.0; 3], [lean[0], lean[1], 1.0], [1.0, start, 0.0]);
+        let torus = w.add(format!("TOROIDAL_SURFACE('',#{axis},{a:?},{b:?})"));
+        let bounds = [(rims[0], "T"), (rims[1], "F")].map(|(e, way)| {
+            let used = w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{way}.)"));
+            let l = w.add(format!("EDGE_LOOP('',(#{used}))"));
+            w.add(format!("FACE_BOUND('',#{l},.T.)"))
+        });
+        let mut faces = vec![w.add(format!("ADVANCED_FACE('',(#{},#{}),#{torus},.T.)", bounds[0], bounds[1]))];
+        for (z, normal, rim, way) in [(ends[0], down, rims[0], false), (ends[1], up, rims[1], true)] {
+            let axis = w.axis([0.0, 0.0, z], normal, x);
+            let plane = w.add(format!("PLANE('',#{axis})"));
+            faces.push(w.face(&[(rim, way)], plane));
+        }
+        let text = w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-5)");
+        let below = |z: f64| a * a * z + a * (z * across(z) + b * b * (z / b).det_asin()) + b * b * z - z * z * z / 3.0;
+        let volume = std::f64::consts::PI * (below(ends[1]) - below(ends[0]));
+        let case = format!("ring {a}, tube {b}");
+        let imp = step_import(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{case}: {:?}", imp.warnings);
+        let body = &imp.bodies[0];
+        assert!(body.closed && body.face_origin.len() == 3, "{case}: {:?}", imp.warnings);
+        let got = measure(&body.body).unwrap_or_else(|e| panic!("{case}: {e}")).volume;
+        assert!(rel(got, volume) < 1e-7, "{case}: volume {got}, by hand {volume}");
+    }
 }
 
 /// A ball end cut by a plane, its sphere split in two along a meridian plane through its pole,
