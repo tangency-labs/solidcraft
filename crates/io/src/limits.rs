@@ -325,9 +325,11 @@ pub fn memory_short(path: &str, size: u64) -> Option<(u64, u64)> {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"));
-    if !step {
-        return None;
-    }
+    if step { step_memory_short(size) } else { None }
+}
+
+/// [`memory_short`] for a STEP text of `size` bytes.
+fn step_memory_short(size: u64) -> Option<(u64, u64)> {
     match solidcraft_kernel::step_check_memory(usize::try_from(size).unwrap_or(usize::MAX)) {
         Err(solidcraft_kernel::api::record::step::p21::Error::NeedsMemory { needed, available }) => Some((needed as u64, available as u64)),
         _ => None,
@@ -338,13 +340,22 @@ pub fn memory_short(path: &str, size: u64) -> Option<(u64, u64)> {
 /// than the machine can spare, naming that memory (#15588). It is a warning only: a valid file is
 /// always opened, from the app, scripts, the control channel and the CLI alike.
 pub fn memory_warning(path: &str, size: u64) -> Option<String> {
-    let (needed, available) = memory_short(path, size)?;
+    Some(warn_of_memory(path, memory_short(path, size)?))
+}
+
+/// [`memory_warning`] for the contents of a packed STEP file ([`crate::step_package`]), by the size
+/// it says it unpacks to; `None` for a file that is not packed.
+pub fn packed_memory_warning(path: &str, bytes: &[u8]) -> Option<String> {
+    Some(warn_of_memory(path, step_memory_short(crate::step_package::stated_size(bytes)?)?))
+}
+
+fn warn_of_memory(path: &str, (needed, available): (u64, u64)) -> String {
     let message = format!(
         "{}; opening it anyway, but SolidCraft may slow down or run out of memory",
         solidcraft_kernel::api::record::step::p21::Error::NeedsMemory { needed: needed as usize, available: available as usize }
     );
     log::warn!("{path}: {message}");
-    Some(message)
+    message
 }
 
 /// [`crate::vfs::read`] with this kind's limit; a file over it is refused, before reading, with
