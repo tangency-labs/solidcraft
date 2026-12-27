@@ -48,9 +48,9 @@ pub struct FillPastFlat {
 
 /// A plane: a point on it and its normal.
 #[derive(Debug, Clone, Copy)]
-struct Flat {
-    at: Point3,
-    normal: Vec3,
+pub(super) struct Flat {
+    pub(super) at: Point3,
+    pub(super) normal: Vec3,
 }
 
 /// The flat of the equal chamfer `d` of `w`, or `None` where it has no direction.
@@ -66,7 +66,7 @@ fn chamfer_flat(w: &StraightWedge, d: f64) -> Option<Flat> {
 
 /// The point three planes meet in, solved about `near`; `None` where two of them are parallel
 /// or all three share a direction.
-fn meet([p, q, r]: [Flat; 3], near: Point3) -> Option<Point3> {
+pub(super) fn meet([p, q, r]: [Flat; 3], near: Point3) -> Option<Point3> {
     let (qr, rp, pq) = (
         q.normal.cross(r.normal),
         r.normal.cross(p.normal),

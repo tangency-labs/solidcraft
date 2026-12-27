@@ -1,1 +1,0 @@
-blend: a round or chamfer whose end face meets another in a valley under it stops at the first one's plane again, as in 0.74.0: ending on both faces is taken out until it no longer lets a chamfer too wide for its faces take most of the body (#39951, #41907)
