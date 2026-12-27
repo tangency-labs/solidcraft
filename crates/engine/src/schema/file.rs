@@ -150,7 +150,7 @@ pub enum StepStructureParam {
 
 /// Export bodies as a STEP file. By default a design with components exports as an assembly, with
 /// `bodies` only of the components those are in, and a design without as one product. The file is
-/// STEP whatever the path's extension.
+/// STEP whatever the path's extension; `.stpx`, STEP written as XML, is refused.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
@@ -178,8 +178,9 @@ pub struct ExportStepParams {
     /// `file.verify_export`. Default: false, the header as before.
     #[serde(default)]
     pub stamp: Option<bool>,
-    /// Write the model annotations' datums, geometric tolerances and dimensions as AP242 semantic
-    /// PMI on the faces and edges they control (a flat export: an assembly needs `bodies`). What can't be written yet is
+    /// Write the model annotations' datums, geometric tolerances and dimensions, and the sketch
+    /// dimensions that have a tolerance or are exact, as AP242 semantic PMI on the faces and edges
+    /// they control (a flat export: an assembly needs `bodies`). What can't be written yet is
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,
@@ -781,6 +782,10 @@ pub struct ExportParams {
     /// stops the pair first. Default: 0.
     #[serde(default)]
     pub follower_margin: Option<f64>,
+    /// OpenUSD physics only: whether an articulation's links collide with each other
+    /// (`physxArticulation:enabledSelfCollisions`). Default: not written, the simulator decides.
+    #[serde(default)]
+    pub self_collision: Option<bool>,
     /// OpenUSD only: `occurrence` names each placement as the design does (`Arm_1`); `component`
     /// names a component placed once after the component (`Arm`). Default: occurrence.
     #[serde(default)]
@@ -1051,6 +1056,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             couplings: None,
             follower_margin: None,
             link_names: None,
+            self_collision: None,
             writer: None,
             name: None,
             is_static: None,
@@ -1148,6 +1154,7 @@ impl<'de> Deserialize<'de> for ExportParams {
         };
         out.floating_base = usd_flag("floating_base")?;
         out.physics_scene = usd_flag("physics_scene")?;
+        out.self_collision = usd_flag("self_collision")?;
         out.couplings =
             usd_key("couplings")?.map(|v| UsdCouplings::deserialize(v).map_err(|_| refuse("`couplings` must be mimic or joints"))).transpose()?;
         out.follower_margin = usd_key("follower_margin")?
