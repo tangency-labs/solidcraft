@@ -130,8 +130,9 @@ const FOLD_MARGIN: f64 = 1000.0;
 /// a curved face from its size and still stand in for a chamfer that cannot be held (#37207). At an
 /// end that leans a little, or beside a top that is almost flat, as imported parts have many, the
 /// two offsets differ by about that angle, and by more where the distances differ. That is past
-/// the body's tolerance, but such a chamfer looks and measures as asked: it is not refused.
-const NEAR_THE_SIZE: f64 = 0.05;
+/// the body's tolerance, but such a chamfer looks and measures as asked: it is not refused. A chain
+/// with no edge between planes is held to it too ([`super::chain_sizes`]).
+pub(super) const NEAR_THE_SIZE: f64 = 0.05;
 
 fn value<T: Copy>(op: &'static str, values: &[T], index: usize) -> Result<T> {
     values

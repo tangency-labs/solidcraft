@@ -10,10 +10,10 @@
 //! `d_2^2 / 2R`, little for equal distances and more than the whole of a short one beside a long
 //! one. So the chain is held at the setbacks that put the feet at the distances asked on its
 //! longest edge with one wedge all along ([`chamfer_section::held_setbacks`]), and what they make
-//! of the others is measured and bounded ([`FAR_FROM_THE_SIZE`]). An edge whose wedge varies is
+//! of the others is measured and bounded ([`HELD_NEAR_THE_SIZE`]). An edge whose wedge varies is
 //! measured as if its faces were flat across it.
 //!
-//! One offset that is within that bound of the size on every edge is never given up for a
+//! One offset that is within [`FAR_FROM_THE_SIZE`] on every edge is never given up for a
 //! refusal: it stands where the held chain is further off, or does not build. So it does on a chain
 //! that turns a little from one edge into the next, however far off it is: held chamfers seldom
 //! close up over a kink.
@@ -22,19 +22,20 @@
 
 use std::cmp::Ordering;
 
-use super::two_offsets::{apart, offsets_at};
+use super::two_offsets::{apart, offsets_at, NEAR_THE_SIZE as HELD_NEAR_THE_SIZE};
 use crate::blend::chamfer_section;
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 
 /// How far, as a part of the distance asked, one offset may take a chain's longest edge from its size
 /// before the chain is held instead. Nothing is refused for this alone (that is
 /// [`FAR_FROM_THE_SIZE`]), so it is less than an edge between planes on the chain allows
-/// (`two_offsets`).
+/// ([`HELD_NEAR_THE_SIZE`]).
 const NEAR_THE_SIZE: f64 = 0.01;
 
-/// How far, as a part of the distance asked, the chamfer of a held chain may be off on an edge
-/// other than the one its setbacks are taken from: a tenth, where a chamfer that comes out narrow
-/// is told of (`NARROW_RIM`). Past it the chamfer is refused, unless one offset is within it.
+/// How far, as a part of the distance asked, one offset may be off on any edge and still stand in
+/// where the chain cannot be held within [`HELD_NEAR_THE_SIZE`] of its size on the edges other than
+/// the one its setbacks are taken from: a tenth, past which a chamfer that comes out narrow is told of
+/// (`NARROW_RIM`). Past it the chamfer is refused.
 pub(super) const FAR_FROM_THE_SIZE: f64 = 0.1;
 
 /// One edge of the chain.
@@ -70,7 +71,7 @@ pub(super) enum Plan {
     /// `needed`, but at the edge `index` (its place among the blend's) the wedge is so sharp that two
     /// distances this unequal have an offset of 0 or less, which no station holds.
     TooSharp { index: usize },
-    /// `needed`, but held the chamfer is further than [`FAR_FROM_THE_SIZE`] off on another edge than
+    /// `needed`, but held the chamfer is further than [`HELD_NEAR_THE_SIZE`] off on another edge than
     /// `index`, the one the setbacks are taken from. `fits` is the largest factor of the distances
     /// found to keep within it.
     TooFar { index: usize, fits: Option<f64> },
@@ -166,16 +167,16 @@ fn first_too_sharp(members: &[Member], d: [f64; 2]) -> Option<usize> {
 }
 
 /// The largest factor of the distances `asked` found at which the chain held is within
-/// [`FAR_FROM_THE_SIZE`]: how far off it is grows about as the distances do.
+/// [`HELD_NEAR_THE_SIZE`]: how far off it is grows about as the distances do.
 fn largest_held(members: &[Member], longest: &Member, asked: [f64; 2]) -> Option<f64> {
     const TURNS: usize = 32;
     let mut factor = 1.0;
     for _ in 0..TURNS {
         let worst = held(members, longest, asked.map(|d| factor * d)).map(|(_, worst)| worst);
         match worst {
-            Some(worst) if worst <= FAR_FROM_THE_SIZE => return Some(factor),
+            Some(worst) if worst <= HELD_NEAR_THE_SIZE => return Some(factor),
             // just under, so that the next turn is within
-            Some(worst) => factor *= (0.99 * FAR_FROM_THE_SIZE / worst).max(0.5),
+            Some(worst) => factor *= (0.99 * HELD_NEAR_THE_SIZE / worst).max(0.5),
             None => factor *= 0.5,
         }
     }
@@ -211,10 +212,11 @@ pub(super) struct May {
 ///
 /// Only a chain that has an edge with one wedge all along it is held here. Where the offsets of
 /// another edge's wedge take the longest such edge more than [`NEAR_THE_SIZE`] off, the chain is
-/// held; else only where that brings its worst distance nearer to the one asked. Where it cannot
-/// be, it is built with the one pair as before: but where that also leaves an edge of a smooth
-/// chain more than [`FAR_FROM_THE_SIZE`] off, the longest edge's size is not given up for it, and
-/// it is refused.
+/// held; else only where that brings its worst distance nearer to the one asked. Held it keeps
+/// within [`HELD_NEAR_THE_SIZE`] on the others, or, where the one pair may stand in and is further
+/// off, within [`FAR_FROM_THE_SIZE`]. Where it cannot be, it is built with the one pair as before:
+/// but where that also leaves an edge of a smooth chain more than [`FAR_FROM_THE_SIZE`] off, the
+/// longest edge's size is not given up for it, and it is refused.
 pub(super) fn plan(members: &[Member], asked: [f64; 2], one: [f64; 2], tol: f64, may: May) -> Plan {
     let steady = || members.iter().filter(|m| m.steady);
     let nothing_to_say = Plan::OneOffset { narrow: None };
@@ -250,10 +252,11 @@ pub(super) fn plan(members: &[Member], asked: [f64; 2], one: [f64; 2], tol: f64,
         Hold::AnotherSize => another_size,
         Hold::Never => false,
     };
+    let near = |held: f64| {
+        held <= HELD_NEAR_THE_SIZE || (!needed && held <= FAR_FROM_THE_SIZE && held < with_one)
+    };
     match held(members, longest, asked) {
-        Some((at, worst))
-            if may.one_chamfer && worst <= FAR_FROM_THE_SIZE && (needed || chosen(worst)) =>
-        {
+        Some((at, worst)) if may.one_chamfer && near(worst) && (needed || chosen(worst)) => {
             Plan::Held { at, needed }
         }
         _ if !needed => Plan::OneOffset {
@@ -328,7 +331,7 @@ mod tests {
     /// 0.384 the tangent at the arc's foot has turned by `t = 2 asin(0.192 / 16.25)`, and meets the
     /// top's plane `0.384 sin(t / 2) / sin(w - t)` = 0.0047 past the edge: 1.2 % of the distance.
     /// For 0.2 x 2 that is 0.124, 62 % of the 0.2: too far off on the end, and it falls as the
-    /// distances do, to 10 % at 0.158 of them.
+    /// distances do, to 5 % at 0.08 of them (`d2^2 / 2R` of `d1` is `0.615 f` for the factor `f`).
     #[test]
     fn a_held_chain_has_its_size_on_its_longest_edge_or_is_refused_with_what_fits() {
         let d = [0.384; 2];
@@ -350,7 +353,7 @@ mod tests {
         else {
             panic!("0.2 x 2: {made:?}");
         };
-        assert!((0.15..0.158).contains(&fits), "{fits}");
+        assert!((0.077..0.0815).contains(&fits), "{fits}");
         let d = d.map(|d| fits * d);
         let (members, one) = chain(16.25, 1.0, 0.5 * PI, d);
         let made = plan(&members, d, one, 1e-6, FREE);
@@ -377,6 +380,13 @@ mod tests {
             panic!("{made:?}");
         };
         assert!(width < 0.9 * asked, "{width}");
+        // 7.8 % off held, past what a chain that may be refused is held to: one offset is further off
+        let d = [0.2, 0.7];
+        let (members, one) = chain(16.25, 1.0, 0.5 * PI, d);
+        let made = plan(&members, d, one, 1e-6, kinked(FREE));
+        assert!(matches!(made, Plan::Held { needed: false, .. }), "{made:?}");
+        let made = plan(&members, d, one, 1e-6, FREE);
+        assert!(matches!(made, Plan::TooFar { .. }), "{made:?}");
         // 62 % off held, as in the first test
         let d = [0.2, 2.0];
         let (members, one) = chain(16.25, 1.0, 0.5 * PI, d);

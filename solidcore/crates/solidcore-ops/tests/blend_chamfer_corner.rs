@@ -3293,6 +3293,22 @@ fn a_chamfer_running_on_into_a_leaning_end_keeps_its_size_beside_a_curved_face()
     }
 }
 
+/// Whether `e` is a refusal of a chamfer that cannot be built at its size: no room for it, a size too
+/// large, offsets an edge cannot take, a surface not certified, a corner that does not build, or a
+/// chain held to its size that does not, which says so. Not a wrong pick, or a body that fails its
+/// check.
+fn refused_at_its_size(e: &Error) -> bool {
+    match e {
+        Error::NoRoom | Error::TooLarge { .. } | Error::BlendNotCertified { .. } => true,
+        Error::BlendFailed { phrase, .. } => {
+            phrase.contains("Fillet Corner Error")
+                || phrase.contains("the chamfer size is not one the edge can take")
+                || phrase.contains("its size is held on into the next edge")
+        }
+        _ => false,
+    }
+}
+
 /// SolidCraft #37207: the chamfer of
 /// [`a_chamfer_running_on_into_a_leaning_end_keeps_its_size_beside_a_curved_face`] on an end that
 /// leans further, where it cannot always be held round the end's arc. It was then built with the
@@ -3300,7 +3316,8 @@ fn a_chamfer_running_on_into_a_leaning_end_keeps_its_size_beside_a_curved_face()
 /// top edge for 0.8, and at -30 degrees one of 0.4 x 0.2, whose offset at the upright's wedge of 60
 /// degrees is 0 (0.2 - 0.4 cos 60), took nothing. It has the size asked, the triangle d1 d2 / 2 by
 /// the mm along the top and d1 d2 / 2 sin(wedge) along the upright, or is refused with the body as
-/// it was. The rows that must build are smaller and hold their size.
+/// it was. A quarter of each triangle lies past half of d1 from the edge, as it would not with the
+/// distances the other way round. The rows that must build are smaller and hold their size.
 #[test]
 fn a_chamfer_into_a_strongly_leaning_end_has_its_size_or_is_refused() {
     use solidcore_ops::BooleanOp;
@@ -3343,7 +3360,7 @@ fn a_chamfer_into_a_strongly_leaning_end_has_its_size_or_is_refused() {
             chamfer_sides_facing(&after, &chain.members, d1, second, [0.0, 0.0, 1.0])
         };
         if let Err(e) = made {
-            assert!(!must_build, "{what}: {e:?}");
+            assert!(!must_build && refused_at_its_size(&e), "{what}: {e:?}");
             assert!(
                 after.to_record().unwrap().0 == untouched,
                 "{what}: refused, but the body changed"
@@ -3362,12 +3379,21 @@ fn a_chamfer_into_a_strongly_leaning_end_has_its_size_or_is_refused() {
         let top = taken([-35.0, -9.0, 6.0], [10.0, 3.0, 3.0]);
         let want = triangle * 10.0;
         assert!((top - want).abs() < 1e-6, "{what}: top {top} vs {want}");
+        let past = taken([-35.0, -8.0 + d1 / 2.0, 6.0], [10.0, 2.0, 3.0]);
+        assert!((past - want / 4.0).abs() < 1e-6, "{what}: top, past {past}");
         let end = -8.0 * det::sin(lean) / det::cos(lean);
         let upright = taken([end - 6.0, -9.0, 1.0], [12.0, 3.0, 4.0]);
         let want = triangle * det::cos(lean) * 4.0;
         assert!(
             (upright - want).abs() < 1e-6,
             "{what}: upright {upright} vs {want}"
+        );
+        // along the end, which leans away from the y axis
+        let half = d1 * det::cos(lean) / 2.0;
+        let past = taken([end - 6.0, -8.0 + half, 1.0], [12.0, 2.0, 4.0]);
+        assert!(
+            (past - want / 4.0).abs() < 1e-6,
+            "{what}: upright, past {past}"
         );
     }
 }
@@ -3431,7 +3457,7 @@ fn a_chamfer_beside_an_arc_top_has_its_size_round_a_square_end_or_is_refused() {
         assert_eq!(chain.members.len(), 3, "{what}: the chain");
         let (untouched, _) = after.to_record().unwrap();
         if let Err(e) = chamfer(&after, &chain.members) {
-            assert!(!must_build, "{what}: {e:?}");
+            assert!(!must_build && refused_at_its_size(&e), "{what}: {e:?}");
             assert!(
                 after.to_record().unwrap().0 == untouched,
                 "{what}: refused, but the body changed"
@@ -3476,8 +3502,8 @@ fn a_chamfer_beside_an_arc_top_has_its_size_round_a_square_end_or_is_refused() {
 /// `d1 + d2 sin(t / 2) / sin(w - t)` along the top and `d2 sin(w - t / 2) / sin(w - t)` along the
 /// side. A square end is a right angle all along the arc: half their product by the mm of it,
 /// which is `2 h (1 + (h / R)^2 / 6)` long between `h` below and above its middle, to `d / R` of
-/// the last term. Where the end's distance would be more than 10 % off the chamfer is refused
-/// (beside `R` = 16.25, `d2^2 / 2R` is that for 0.2 x 0.8 and 0.5 x 2), with the body as it was.
+/// the last term. Where the end's distance would be more than 5 % off the chamfer is refused
+/// (beside `R` = 16.25, `d2^2 / 2R` is that for 0.2 x 0.7 and 0.5 x 2), with the body as it was.
 #[test]
 fn a_chamfer_beside_an_arc_side_has_its_size_into_a_rounded_end_or_is_refused() {
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -3500,9 +3526,10 @@ fn a_chamfer_beside_an_arc_side_has_its_size_into_a_rounded_end_or_is_refused() 
         (0.5, 10.0, 2.0, [0.2, 0.2], Held),
         (-0.5, -30.0, 2.0, [0.2, 0.2], Held),
         (-1.5, 0.0, 2.0, [0.4, 0.2], HeldOrRefused),
-        // one distance 3.5 to 10 times the other
-        (0.5, 0.0, 2.0, [0.2, 0.7], Held),
-        (-0.5, 30.0, 2.0, [0.2, 0.7], Held),
+        // one distance 2.5 to 10 times the other
+        (0.5, 0.0, 2.0, [0.2, 0.5], Held),
+        (0.5, 0.0, 2.0, [0.2, 0.7], Refused),
+        (-0.5, 30.0, 2.0, [0.2, 0.7], Refused),
         (0.05, -1.0, 2.0, [0.1, 0.7], Held),
         (0.05, 1.0, 2.0, [0.1, 1.0], Held),
         (0.5, 10.0, 2.0, [2.0, 0.2], Held),
@@ -3545,7 +3572,8 @@ fn a_chamfer_beside_an_arc_side_has_its_size_into_a_rounded_end_or_is_refused() 
             chamfer_sides_facing(&after, &chain.members, d1, second, [0.0, 0.0, 1.0])
         };
         if let Err(e) = made {
-            assert!(matches!(is, Refused | HeldOrRefused), "{what}: {e:?}");
+            let may_be = matches!(is, Refused | HeldOrRefused);
+            assert!(may_be && refused_at_its_size(&e), "{what}: {e:?}");
             assert!(
                 after.to_record().unwrap().0 == untouched,
                 "{what}: refused, but the body changed"
@@ -3597,7 +3625,7 @@ fn a_chamfer_beside_an_arc_side_has_its_size_into_a_rounded_end_or_is_refused() 
                 (end - want).abs() < 2e-3 * want,
                 "{what}: end {end} vs {want}"
             );
-            assert!((along_top - d1).abs() < 0.1 * d1, "{what}: {along_top}");
+            assert!((along_top - d1).abs() < 0.05 * d1, "{what}: {along_top}");
         }
     }
 }
