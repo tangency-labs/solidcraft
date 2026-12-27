@@ -1038,6 +1038,14 @@ impl Brep {
         core::offset::has_rim_joints(self.core())
     }
 
+    /// [`Self::thicken`] with the sheet's trims lifted onto its planes exactly, for a sheet that
+    /// is refused without it. The walls can come out in fewer faces.
+    pub fn thicken_lifting_exactly(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
+        let r = core::offset::thicken_lifting_exactly(self.core(), thickness, symmetric).map(Brep::made_core);
+        trace::made("thicken_lifting_exactly", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
+        r
+    }
+
     /// A closed single-shell sheet thickened into a hollow two-shell solid by `thickness` along
     /// its faces' normals (negative: against them), or half each way when `symmetric`.
     pub fn thicken_closed(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
