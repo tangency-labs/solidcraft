@@ -2485,8 +2485,8 @@ pub(crate) fn strip_document_param(method: &str, params: &mut Value) {
     }
 }
 
-/// [`strip_document_param`] of a request about to run on the active design `session`: one that named
-/// it keeps its id, for when it has to wait again and another design comes to the front meanwhile.
+/// [`strip_document_param`] of a request for the design `session`: one that named it keeps its id, for
+/// when it has to wait. By then another design may be in front, or have the title or path it gave.
 pub(crate) fn keep_named_design(session: &Session, req: &mut crate::control::ControlRequest) {
     if req.params.get("document").is_some_and(|d| !d.is_null()) {
         req.design = Some(session.document_id.clone());
@@ -2544,6 +2544,7 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
 /// Resolve optional `document` selector (`document_id`, `tab_id`, file path, or title) on `req`
 /// within the caller's path scope, without switching the active tab.
 pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlRequest) -> Result<RequestTab, String> {
+    // The id kept for a request that waited is only ever an id, not another design's title.
     let kept = req.design.as_ref().map(|id| Value::String(id.clone()));
     let Some(selector) = req.params.get("document").filter(|v| !v.is_null()).or(kept.as_ref()) else {
         return Ok(RequestTab::Active);
@@ -2567,7 +2568,9 @@ pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlR
         let tab_of = |i: usize| -> u64 {
             if i == app.docs.active { app.docs.current_tab() } else { app.docs.slots.get(i).and_then(Option::as_ref).map_or(0, |slot| slot.tab) }
         };
-        let matched = if let Some(key) = id_or_title {
+        let matched = if let Some(id) = req.design.as_deref().filter(|_| kept.as_ref() == Some(selector)) {
+            sessions.iter().position(|s| s.document_id == id)
+        } else if let Some(key) = id_or_title {
             sessions
                 .iter()
                 .position(|s| s.document_id == key)

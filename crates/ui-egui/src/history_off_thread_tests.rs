@@ -3105,6 +3105,49 @@ fn an_agents_change_stays_in_its_design_when_a_file_opens_meanwhile() {
     }
 }
 
+/// An agent's change waits for a file, and the design it names is closed before it runs: it is
+/// refused, also when another open design has the title it gave by then, or its id for a title
+/// (#42338).
+#[test]
+fn an_agents_change_that_waits_never_goes_by_a_title_to_another_design() {
+    for by_title in [true, false] {
+        let (mut h, tx) = agent_harness();
+        h.app.preferences.file_operations_wait = true;
+        h.app.preferences.names_from_file = false;
+        let opened = h.dir.join("opened.sc");
+        let mut other = solidcraft_engine_app::session();
+        other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        other.execute("file.save", &json!({"path": opened})).unwrap();
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let beside = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        std::sync::Arc::make_mut(&mut h.app.session.doc).name = "Bracket".into();
+        until_settled(&mut h);
+        let named = if by_title { "Bracket".to_owned() } else { h.app.session.document_id.clone() };
+        crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+        assert!(h.app.file_load_holds(), "the file is opening");
+        let mut request = second_hole();
+        request["document"] = json!(named);
+        let (req, reply) = crate::ControlRequest::new("engine.execute", request);
+        tx.send(req).unwrap();
+        let ctx = h.ctx.clone();
+        h.app.drain_control(&ctx);
+        assert_eq!(h.app.control_held.len(), 1, "it waits for the file");
+        let slot = h.app.docs.background_mut().next().unwrap();
+        std::sync::Arc::make_mut(&mut slot.session.doc).name = named.clone();
+        crate::documents::close(&mut h.app, 0, true);
+        assert_eq!(h.app.session.document_id, beside, "its design is closed");
+        let reply = reply_to(&mut h, &reply);
+        until_settled(&mut h);
+        assert_eq!(reply["ok"], false, "by title {by_title}: {reply}");
+        assert!(reply["error"].as_str().unwrap().contains("nothing was applied"), "{reply}");
+        for s in crate::documents::open_sessions(&h.app) {
+            assert_eq!(s.doc.features.len(), 1, "by title {by_title}, {}: {reply}", s.document_id);
+        }
+    }
+}
+
 /// An agent's change that names no design is refused when the person turns to another design and opens
 /// a file while it computes: neither of those two changes, nor the one it was computed for (#42338).
 #[test]
