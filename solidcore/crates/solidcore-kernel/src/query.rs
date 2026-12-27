@@ -37,6 +37,7 @@ pub mod face_normal_angle;
 mod face_surface;
 pub mod faces_continue;
 pub mod flush_contact;
+pub mod free_edges;
 pub mod joint_offset;
 pub mod like_features;
 pub mod line_contact;
