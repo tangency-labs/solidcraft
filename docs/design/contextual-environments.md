@@ -8,7 +8,7 @@ adds its own tools to the header, and that you leave with Finish or Cancel.
 
 | | Sketch | Assemble | Forms (before this work) |
 |---|---|---|---|
-| Entry | `sketch.create`, `sketch.create3d`, `sketch.edit`; a double-click on a sketch feature (`edit_feature_at` → `edit_sketch`) | `assemble.begin` (ASSEMBLE › ASSEMBLE MODE); New Assembly | `form.prototype.create`, `form.pipe`, `form.surface` (SURFACE › FORMS); a double-click on a Form feature (`form.edit`) |
+| Entry | `sketch.create`, `sketch.create3d`, `sketch.edit`; a double-click on a sketch feature (`edit_feature_at` → `edit_sketch`) | `assemble.begin` (ASSEMBLE › ASSEMBLE MODE); New Assembly | `form.prototype.create` (MODEL › CREATE, SURFACE › FORMS), `form.pipe`, `form.surface` (SURFACE › FORMS); a double-click on a Form feature (`form.edit`) |
 | Header | Contextual tab SKETCH (accent Sketch), selected on entry; the tab it was started from comes back on exit (#3250) | Contextual tab ASSEMBLE MODE, same rules | No ribbon at all: `cad_ui` hands the whole window below the app bar to `forms_prototype::show` |
 | Finish / Cancel | FINISH SKETCH group pinned at the tab's right, captioned Exit (`toolbar::exit_panel`) | FINISH ASSEMBLE group, same | Finish and Cancel buttons at the top of the Form panel |
 | Tools | SKETCH sections in `workspace::SECTIONS` | ASSEMBLE MODE sections | The Form panel's own rows (primitive, pick filter, transform, tools) |
@@ -42,14 +42,21 @@ trait impl plus one engine row and gets the header, the Exit group and the retur
 
 ## Forms
 
-`environment::Form` makes Form an environment. Creating a Form (SURFACE › FORMS) or a double-click
-on a Form feature opens the FORM contextual tab: the cage tools (Insert Edge, Insert Points, Weld,
+`environment::Form` makes Form an environment. Creating a Form (MODEL › CREATE or SURFACE › FORMS)
+or a double-click on a Form feature opens the FORM contextual tab: the cage tools (Insert Edge, Insert Points, Weld,
 Unweld, Make Symmetric) and FINISH FORM (Finish, Cancel) pinned at its right. Form edits in the
 main view: the design is drawn around the cage, the browser, the timeline and the other tabs stay
 as they are in a sketch, and the Form panel sits at the right below the ribbon, repeating Finish
 and Cancel as the sketch panel does. Finish fits the cage:
 a closed cage becomes a solid and an open one a surface. Cancel drops the Form and leaves the
 design as it was. Leaving goes back to the tab Form was started from.
+
+**One mode, two entries (owner, 2026-12-19).** Create Form on the Model tab starts a solid Form;
+on the Surface tab, a surface Form. Same environment, tools and card; the entry only sets the
+Form's result (`result: solid | surface` in its definition), shown on the card as a Result row
+that switches it. A solid Form with openings is refused at Finish, naming the switch; a surface
+Form with a closed cage makes a closed surface body (`kernel::as_surface`). A Form saved before
+the choice has no `result` and keeps the old rule above.
 
 The old way in, a `FORMS_PROTOTYPE` environment variable that started the app inside a Form, is
 gone; Form features saved before still open and edit through the same double-click.
@@ -99,9 +106,13 @@ The same tools edit any spline face of any body (imported NURBS, lofts, G2 blend
 - **Shared maths.** Control-point editing reuses Rebuild Surface's CV edits (#32569); loading a
   NURBS face as a regular T-mesh uses the T-spline maths in `solidcore-nurbs::tspline` (#32744).
   Neither is copied.
-- **Out of scope:** analytic faces (planes, cylinders, tori; never converted to splines behind
-  your back) and blend radius edits, which have their own handles. An explicit "convert to
-  freeform" for spline blends may come later.
+- **Convert to freeform (owner, 2026-12-19).** An analytic or blend face (a plane, cylinder,
+  cone, sphere or torus, a fillet or blend) enters Edit Face only through an explicit "Convert to
+  freeform" step the user picks: the face goes onto its exact NURBS form where the kernel has one,
+  or a certified refit within tolerance (Rebuild Surface's bound, #32569) otherwise, and the
+  edited face keeps it. It is never done behind your back: without the step, Edit Face refuses an
+  analytic face and names the step.
+- **Out of scope:** blend radius edits, which have their own handles.
 
 ## T-spline surfaces (later, with their author)
 

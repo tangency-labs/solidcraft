@@ -1,0 +1,450 @@
+{
+  "area": "sweeps",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "loft",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "degree": 2,
+        "sections": [
+          [
+            {
+              "nurbs": {
+                "degree": 2,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    10.0,
+                    0.0,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    10.0,
+                    6.0,
+                    0.0,
+                    0.7071067811865476
+                  ],
+                  [
+                    -1e-10,
+                    6.0,
+                    0.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "nurbs": {
+                "degree": 2,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    0.0,
+                    6.0,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    -10.0,
+                    6.0,
+                    0.0,
+                    0.7071067811865476
+                  ],
+                  [
+                    -10.0,
+                    -1e-10,
+                    0.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "nurbs": {
+                "degree": 2,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    -10.0,
+                    0.0,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    -10.0,
+                    -6.0,
+                    0.0,
+                    0.7071067811865476
+                  ],
+                  [
+                    1e-10,
+                    -6.0,
+                    0.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "nurbs": {
+                "degree": 2,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    0.0,
+                    -6.0,
+                    0.0,
+                    1.0
+                  ],
+                  [
+                    10.0,
+                    -6.0,
+                    0.0,
+                    0.7071067811865476
+                  ],
+                  [
+                    10.0,
+                    1e-10,
+                    0.0,
+                    1.0
+                  ]
+                ]
+              }
+            }
+          ],
+          [
+            {
+              "nurbs": {
+                "degree": 2,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    20.0,
+                    0.0,
+                    20.0,
+                    1.0
+                  ],
+                  [
+                    20.0,
+                    12.0,
+                    20.0,
+                    0.7071067811865476
+                  ],
+                  [
+                    -1e-10,
+                    12.0,
+                    20.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "nurbs": {
+                "degree": 2,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    0.0,
+                    12.0,
+                    20.0,
+                    1.0
+                  ],
+                  [
+                    -20.0,
+                    12.0,
+                    20.0,
+                    0.7071067811865476
+                  ],
+                  [
+                    -20.0,
+                    -1e-10,
+                    20.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "nurbs": {
+                "degree": 2,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    -20.0,
+                    0.0,
+                    20.0,
+                    1.0
+                  ],
+                  [
+                    -20.0,
+                    -12.0,
+                    20.0,
+                    0.7071067811865476
+                  ],
+                  [
+                    1e-10,
+                    -12.0,
+                    20.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "nurbs": {
+                "degree": 2,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    0.0,
+                    -12.0,
+                    20.0,
+                    1.0
+                  ],
+                  [
+                    20.0,
+                    -12.0,
+                    20.0,
+                    0.7071067811865476
+                  ],
+                  [
+                    20.0,
+                    1e-10,
+                    20.0,
+                    1.0
+                  ]
+                ]
+              }
+            }
+          ],
+          [
+            {
+              "nurbs": {
+                "degree": 2,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    10.0,
+                    0.0,
+                    40.0,
+                    1.0
+                  ],
+                  [
+                    10.0,
+                    6.0,
+                    40.0,
+                    0.7071067811865476
+                  ],
+                  [
+                    -1e-10,
+                    6.0,
+                    40.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "nurbs": {
+                "degree": 2,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    0.0,
+                    6.0,
+                    40.0,
+                    1.0
+                  ],
+                  [
+                    -10.0,
+                    6.0,
+                    40.0,
+                    0.7071067811865476
+                  ],
+                  [
+                    -10.0,
+                    -1e-10,
+                    40.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "nurbs": {
+                "degree": 2,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    -10.0,
+                    0.0,
+                    40.0,
+                    1.0
+                  ],
+                  [
+                    -10.0,
+                    -6.0,
+                    40.0,
+                    0.7071067811865476
+                  ],
+                  [
+                    1e-10,
+                    -6.0,
+                    40.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            {
+              "nurbs": {
+                "degree": 2,
+                "knots": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0,
+                  1.0
+                ],
+                "points": [
+                  [
+                    0.0,
+                    -6.0,
+                    40.0,
+                    1.0
+                  ],
+                  [
+                    10.0,
+                    -6.0,
+                    40.0,
+                    0.7071067811865476
+                  ],
+                  [
+                    10.0,
+                    1e-10,
+                    40.0,
+                    1.0
+                  ]
+                ]
+              }
+            }
+          ]
+        ]
+      }
+    }
+  ],
+  "case": "cov-loft-ellipses-ending-past-their-start",
+  "expected": {
+    "body_count": 1,
+    "valid": true,
+    "valid_after_reimport": true,
+    "method": "similar ellipses (semi-axes r and 0.6 r) 20 mm apart, the middle one alike from both ends, so the wall is quadratic in t = z/40 with r = 10 + 40 t (1 - t): V = 0.6 pi 40 (100 + 800/6 + 1600/30) = 21614.2 mm3.",
+    "source": "analytic",
+    "sources": [],
+    "volume_mm3": 21614.15745669778,
+    "what": "a loft through three ellipses, each drawn as four quarters that end 1e-10 mm past the point the next one starts at: the gap where a section closes is not a step of the wall's net, so the wall does not double back there"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true
+  },
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b1"
+    }
+  ],
+  "sources": [],
+  "traced_ops": [
+    "loft"
+  ],
+  "ungraded": [],
+  "what": "a loft through three ellipses, each drawn as four quarters that end 1e-10 mm past the point the next one starts at: the gap where a section closes is not a step of the wall's net, so the wall does not double back there",
+  "why_not": []
+}

@@ -977,8 +977,8 @@ pub fn intersect_two_planes(
 
     if plane3_norm.length_squared() < EFF_ZERO_SQ {
         let scaled_zero = EFF_ZERO * (1.0 + max2(p1.max_dimension(), p2.max_dimension()));
-        let dist1 = (p2 - p1).dot(v1);
-        let dist2 = (p1 - p2).dot(v2);
+        let dist1 = (p2 - p1).dot(v1).abs();
+        let dist2 = (p1 - p2).dot(v2).abs();
         return Ok(PlanesIntersection::Parallel {
             coincident: dist1 < scaled_zero && dist2 < scaled_zero,
         });
@@ -1553,6 +1553,75 @@ mod tests {
             intersect_two_planes(Point3::ZERO, z, Point3::ZERO, v(1.0, 0.0, 0.0)).unwrap(),
             PlanesIntersection::Line { .. }
         ));
+    }
+
+    /// solidcraft#33607: antiparallel planes separated in the negative normal direction have equal
+    /// negative signed distances `(p2 - p1)·v1 == (p1 - p2)·v2 < 0` and must be classified as
+    /// parallel non-coincident, not coincident.
+    #[test]
+    fn issue_33607_antiparallel_separated_planes_are_not_coincident() {
+        let z = v(0.0, 0.0, 1.0);
+        // Exact #33607 input: z = 0 (+z) vs z = -5 (-z), and reversed order.
+        assert_eq!(
+            intersect_two_planes(Point3::ZERO, z, v(0.0, 0.0, -5.0), -z).unwrap(),
+            PlanesIntersection::Parallel { coincident: false }
+        );
+        assert_eq!(
+            intersect_two_planes(v(0.0, 0.0, -5.0), -z, Point3::ZERO, z).unwrap(),
+            PlanesIntersection::Parallel { coincident: false }
+        );
+        // Facing inward (z = +5, -z) and parallel on both sides.
+        assert_eq!(
+            intersect_two_planes(Point3::ZERO, z, v(0.0, 0.0, 5.0), -z).unwrap(),
+            PlanesIntersection::Parallel { coincident: false }
+        );
+        assert_eq!(
+            intersect_two_planes(Point3::ZERO, z, v(0.0, 0.0, -5.0), z).unwrap(),
+            PlanesIntersection::Parallel { coincident: false }
+        );
+        assert_eq!(
+            intersect_two_planes(Point3::ZERO, z, v(0.0, 0.0, 5.0), z).unwrap(),
+            PlanesIntersection::Parallel { coincident: false }
+        );
+        // Antiparallel but genuinely coincident (shifted laterally in-plane).
+        assert_eq!(
+            intersect_two_planes(Point3::ZERO, z, v(5.0, -3.0, 0.0), -z).unwrap(),
+            PlanesIntersection::Parallel { coincident: true }
+        );
+        // Tilted unit normal (1, 2, 2)/3 at negative and positive offset and in-plane shift.
+        let n = v(1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0);
+        let in_plane = v(2.0, -1.0, 0.0);
+        let origin = v(10.0, -20.0, 30.0);
+        assert_eq!(
+            intersect_two_planes(origin, n, origin - n * 5.0, -n).unwrap(),
+            PlanesIntersection::Parallel { coincident: false }
+        );
+        assert_eq!(
+            intersect_two_planes(origin, n, origin + n * 5.0, -n).unwrap(),
+            PlanesIntersection::Parallel { coincident: false }
+        );
+        assert_eq!(
+            intersect_two_planes(origin, n, origin + in_plane, -n).unwrap(),
+            PlanesIntersection::Parallel { coincident: true }
+        );
+        // Caller check: circle on z = 0 (+z) against antiparallel plane at z = -5 (-z) has no hit.
+        assert_eq!(
+            circle_plane_intersect(1e-6, 1.0, Point3::ZERO, z, v(0.0, 0.0, -5.0), -z).unwrap(),
+            CurveIntersection::Points(Vec::new())
+        );
+        assert_eq!(
+            sphere_circle_sphere_circle_intersect(
+                Point3::ZERO,
+                5.0,
+                v(0.0, 0.0, 3.0),
+                z,
+                v(0.0, 0.0, -3.0),
+                -z,
+                1e-6
+            )
+            .unwrap(),
+            CurveIntersection::Points(Vec::new())
+        );
     }
 
     #[test]

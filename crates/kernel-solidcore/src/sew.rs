@@ -690,7 +690,9 @@ type Corner = (usize, usize, usize);
 /// Where the faces meeting at a point form several fans, joined to each other by no edge (two
 /// caps touching at a corner), the fan each corner there is in, from 1 for every fan past the
 /// first (corners not listed are in fan 0). Each fan gets its own vertex, so that pieces of
-/// material touching at a point share no vertex.
+/// material touching at a point share no vertex. Two loops of one face that meet there (a hole
+/// touching the outline from inside, or another hole) are joined by the face: it lies between
+/// them, from an edge of the one to an edge of the other (see [`join_touching_loops`]).
 fn corner_fans(faces: &[FaceSpec], sheets: &HashMap<EdgeUse, usize>) -> HashMap<Corner, usize> {
     type EdgeId = (Key, Key, Option<Key>, usize);
     let id = |fi: usize, li: usize, ei: usize, e: &EdgeSpec| -> EdgeId {
@@ -728,7 +730,13 @@ fn corner_fans(faces: &[FaceSpec], sheets: &HashMap<EdgeUse, usize>) -> HashMap<
             i
         }
         let mut by_edge: HashMap<&EdgeId, usize> = HashMap::new();
-        for (k, (_, edges)) in corners.iter().enumerate() {
+        // The first corner of each face there, and its loop.
+        let mut by_face: HashMap<usize, (usize, usize)> = HashMap::new();
+        for (k, ((face, lp, _), edges)) in corners.iter().enumerate() {
+            let (first_loop, first) = *by_face.entry(*face).or_insert((*lp, k));
+            if first_loop != *lp {
+                join(&mut parent, k, first);
+            }
             for e in edges {
                 match by_edge.get(e) {
                     Some(&other) => {
@@ -1532,6 +1540,35 @@ fn align_coaxial_frames(faces: &mut [PartFace], edges: &[PartEdge], tol: f64) {
     }
 }
 
+/// The fewest faces worked out beside each other rather than one after another: on a smaller body
+/// starting the threads costs as much as it saves.
+const FACES_BESIDE: usize = 256;
+
+/// The most threads a body's faces are shared over, as the other kernel jobs' are.
+const FACE_THREADS: usize = 16;
+
+/// A face put on its NURBS form: its loops' pcurves there, its parameter box and the form (`None`
+/// where the surface is its own).
+struct OnForm {
+    pcurves: Vec<Vec<Curve2>>,
+    domain: [[f64; 2]; 2],
+    form: Option<b::Surface>,
+}
+
+/// `f` of every item, in the items' order, or the error of the first that fails: what working
+/// them out one after another gives. From [`FACES_BESIDE`] items on they are worked out on
+/// threads, as each stands on its own (a perforated sheet has two walls for every round hole).
+fn each_in_order<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
+    if items.len() < FACES_BESIDE {
+        return items.iter().map(f).collect();
+    }
+    crate::par::map_on_threads(items, FACE_THREADS, f)
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| r.unwrap_or_else(|| Err(KernelError::Internal(format!("sew: face {i} was not worked out")))))
+        .collect()
+}
+
 /// The schema 4 record of `parts`: each face its pcurves (the caller's exact ones where given,
 /// else `pcurve::pcurves`) and parameter box; the faces grouped into shells through shared edges;
 /// closed shells (every edge used twice in them) enclosing material, or a cavity where the
@@ -1613,10 +1650,7 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
     // pcurves give, then every pcurve again on the forms, exactly.
     drop(edge_forms);
     let face_pcurves = solidcraft_profile::span("kernel", "sew.face_pcurves");
-    let mut pcs: Vec<Vec<Vec<Curve2>>> = Vec::with_capacity(nf);
-    let mut domains = Vec::with_capacity(nf);
-    let mut face_forms: Vec<Option<b::Surface>> = Vec::with_capacity(nf);
-    for (fi, (f, ls)) in faces.iter().zip(&loops).enumerate() {
+    let on_form = |fi: usize, f: &PartFace, ls: &[Vec<(u32, bool, Option<&Curve2>)>]| -> Result<OnForm> {
         let failed = |e: pcurve::Error| KernelError::Failed(format!("sew: face {fi}: {e}"));
         // Edges folded across a bend: B-spline edges with no given pcurve on a cylinder or cone.
         let folded_on = |form: Option<&b::Surface>| -> Vec<(u32, Curve2)> {
@@ -1655,9 +1689,17 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
         let on = form.as_ref().unwrap_or(&f.surface);
         let folded_form = if form.is_some() { folded_on(form.as_ref()) } else { Vec::new() };
         let pc = pcurve::pcurves_within(on, &uses_of(&edges, &forms, ls, &folded_form, tol)?, tol, form_box).map_err(failed)?;
-        domains.push(domain_of(on, &pc).ok_or_else(|| fail(format!("face {fi} has no area in its parameters")))?);
-        pcs.push(pc);
-        face_forms.push(form);
+        let domain = domain_of(on, &pc).ok_or_else(|| fail(format!("face {fi} has no area in its parameters")))?;
+        Ok(OnForm { pcurves: pc, domain, form })
+    };
+    let items: Vec<_> = faces.iter().zip(&loops).enumerate().collect();
+    let mut pcs: Vec<Vec<Vec<Curve2>>> = Vec::with_capacity(nf);
+    let mut domains = Vec::with_capacity(nf);
+    let mut face_forms: Vec<Option<b::Surface>> = Vec::with_capacity(nf);
+    for made in each_in_order(&items, |&(fi, (f, ls))| on_form(fi, f, ls))? {
+        pcs.push(made.pcurves);
+        domains.push(made.domain);
+        face_forms.push(made.form);
     }
     drop(face_pcurves);
     let users = edge_users(edges.len(), &faces)?;
@@ -2053,6 +2095,45 @@ mod tests {
         assert!(v.ok(), "{v:?}");
     }
 
+    /// #31849: the same plate and cut-out, with 5 mm more plate past the edge the cut-out touches,
+    /// as caps of its own (a sheet's flat beside its bend). No wall stands on that edge, so only the
+    /// cap the two loops bound joins them at the corner: it is one vertex there, on one loop. It had
+    /// been two at one point, which SMLib refuses.
+    #[test]
+    fn a_cut_out_touching_the_line_two_caps_meet_along_shares_its_vertex() {
+        let ring = |pts: &[(f64, f64)], z: f64| -> Vec<EdgeSpec> {
+            let at = |i: usize| pts.get(i % pts.len()).map(|(x, y)| Vec3::new(*x, *y, z)).unwrap();
+            (0..pts.len()).map(|i| EdgeSpec::Line { a: at(i), b: at(i + 1) }).collect()
+        };
+        let down = |l: Vec<EdgeSpec>| -> Vec<EdgeSpec> { l.into_iter().rev().map(|e| e.reversed()).collect() };
+        let outline: &[(f64, f64)] = &[(0.0, 0.0), (10.0, 0.0), (10.0, 6.0), (0.0, 6.0), (0.0, 3.0)];
+        // Clockwise: a hole.
+        let hole: &[(f64, f64)] = &[(0.0, 3.0), (2.0, 3.5), (2.0, 2.5)];
+        let beside: &[(f64, f64)] = &[(-5.0, 0.0), (0.0, 0.0), (0.0, 3.0), (0.0, 6.0), (-5.0, 6.0)];
+        let mut faces = Vec::new();
+        for loops in [vec![outline, hole], vec![beside]] {
+            faces.push(FaceSpec { loops: loops.iter().map(|l| ring(l, 2.0)).collect(), surface: SurfSpec::Plane, probe: None });
+            faces.push(FaceSpec { loops: loops.iter().map(|l| down(ring(l, 0.0))).collect(), surface: SurfSpec::Plane, probe: None });
+        }
+        for (a, b) in [outline, hole, beside].iter().flat_map(|l| ring(l, 0.0)).map(|e| e.ends()) {
+            // No wall along the line the caps meet along.
+            if a.x == 0.0 && b.x == 0.0 {
+                continue;
+            }
+            let up = Vec3::new(0.0, 0.0, 2.0);
+            faces.push(quad(a, b, b + up, a + up));
+        }
+        let body = sew_touching(&faces).unwrap();
+        // (10 x 6 - 1) x 2 and 5 x 6 x 2.
+        assert!((crate::measure(&body).unwrap().volume - 178.0).abs() < 1e-9);
+        let record = crate::brep_record(&body).unwrap();
+        assert_eq!(record.vertices.len(), 18, "the outline's five, the cut-out's other two and the far two on each side");
+        let caps = record.faces.iter().filter(|f| f.loops.len() == 1 && matches!(f.loops.as_slice(), [b::Loop::Edges { edges }] if edges.len() == 8));
+        assert_eq!(caps.count(), 2, "each cap one loop of the outline's five edges and the cut-out's three");
+        let v = crate::validity(&body);
+        assert!(v.ok(), "{v:?}");
+    }
+
     /// A 40 x 40 x 1 plate with a grid of 400 square holes, as a perforated sheet's caps carry
     /// them: the holes touch nothing, so each cap keeps its outline and every hole as a loop of
     /// its own, and no wall's vertex is shared with another loop.
@@ -2091,6 +2172,90 @@ mod tests {
         assert_eq!(record.vertices.len(), 8 * (1 + n * n), "no vertex shared between loops");
         let v = crate::validity(&body);
         assert!(v.ok(), "{v:?}");
+    }
+
+    /// A 1 mm plate with an `n` x `n` grid of 2 mm round holes at a 4 mm pitch, and its volume.
+    fn perforated(n: usize) -> (Vec<FaceSpec>, f64) {
+        let at = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        let side = 4.0 * n as f64;
+        let outline = [(0.0, 0.0), (side, 0.0), (side, side), (0.0, side)];
+        let down = |l: &[EdgeSpec]| -> Vec<EdgeSpec> { l.iter().rev().map(EdgeSpec::reversed).collect() };
+        let ring = |z: f64| -> Vec<EdgeSpec> {
+            (0..4).map(|i| (outline[i], outline[(i + 1) % 4])).map(|(p, q)| EdgeSpec::Line { a: at(p.0, p.1, z), b: at(q.0, q.1, z) }).collect()
+        };
+        let mut faces: Vec<FaceSpec> = (0..4)
+            .map(|i| (outline[i], outline[(i + 1) % 4]))
+            .map(|(p, q)| quad(at(p.0, p.1, 0.0), at(q.0, q.1, 0.0), at(q.0, q.1, 1.0), at(p.0, p.1, 1.0)))
+            .collect();
+        let (mut top, mut bottom) = (vec![ring(1.0)], vec![down(&ring(0.0))]);
+        for c in (0..n * n).map(|k| at(4.0 * (k % n) as f64 + 2.0, 4.0 * (k / n) as f64 + 2.0, 0.0)) {
+            // Clockwise: a hole, as two half turns.
+            let halves = [(-Vec3::X, Vec3::Y, Vec3::X), (Vec3::X, -Vec3::Y, -Vec3::X)];
+            let arcs = |up: Vec3| halves.map(|(a, mid, b)| EdgeSpec::Arc { a: c + a + up, b: c + b + up, mid: c + mid + up });
+            top.push(arcs(Vec3::Z).to_vec());
+            bottom.push(down(&arcs(Vec3::ZERO)));
+            for (low, (a, mid, b)) in arcs(Vec3::ZERO).into_iter().zip(halves) {
+                let high = EdgeSpec::Arc { a: c + b + Vec3::Z, b: c + a + Vec3::Z, mid: c + mid + Vec3::Z };
+                let (rise, fall) = (EdgeSpec::Line { a: c + b, b: c + b + Vec3::Z }, EdgeSpec::Line { a: c + a + Vec3::Z, b: c + a });
+                faces.push(FaceSpec {
+                    loops: vec![vec![low, rise, high, fall]],
+                    surface: SurfSpec::Extruded { a: c + a, b: c + b, mid: c + mid, dir: Vec3::Z },
+                    probe: Some((c + mid + Vec3::Z * 0.5, -mid)),
+                });
+            }
+        }
+        faces.extend([top, bottom].map(|loops| FaceSpec { loops, surface: SurfSpec::Plane, probe: None }));
+        (faces, side * side - (n * n) as f64 * std::f64::consts::PI)
+    }
+
+    /// A perforated plate past [`FACES_BESIDE`], its faces worked out on threads: the same body
+    /// every time, every hole two walls and a loop of each cap, with the exact volume.
+    #[test]
+    fn a_perforated_plate_sewn_on_threads_is_the_same_body_every_time() {
+        let n = 12;
+        let (faces, volume) = perforated(n);
+        assert!(faces.len() >= FACES_BESIDE);
+        let body = sew_touching(&faces).unwrap();
+        let record = crate::brep_record(&body).unwrap();
+        assert_eq!(record.faces.len(), 6 + 2 * n * n);
+        assert_eq!(record.faces.iter().filter(|f| f.loops.len() == 1 + n * n).count(), 2, "each cap: the outline and every hole");
+        let got = crate::measure(&body).unwrap().volume;
+        assert!((got - volume).abs() < 1e-9 * volume, "{got} vs {volume}");
+        assert!(crate::validity(&body).ok());
+        for _ in 0..3 {
+            assert_eq!(crate::brep_record(&sew_touching(&faces).unwrap()).unwrap(), record);
+        }
+    }
+
+    /// The items' order and the first error in it are kept on threads too, and an item that
+    /// panics is an error rather than a face left out.
+    #[test]
+    fn items_worked_out_beside_each_other_answer_in_order() {
+        for count in [3, FACES_BESIDE, 4 * FACES_BESIDE] {
+            let items: Vec<usize> = (0..count).collect();
+            assert_eq!(each_in_order(&items, |i| Ok(2 * i)).unwrap(), items.iter().map(|i| 2 * i).collect::<Vec<_>>());
+            let fails = |i: &usize| if *i == 1 || *i == count - 1 { Err(KernelError::Failed(format!("item {i}"))) } else { Ok(()) };
+            assert!(each_in_order(&items, fails).unwrap_err().to_string().contains("item 1"));
+        }
+        let items: Vec<usize> = (0..FACES_BESIDE).collect();
+        let lost = each_in_order(&items, |i| {
+            assert!(*i != 7, "a panic on a thread");
+            Ok(())
+        });
+        assert!(matches!(lost, Err(KernelError::Internal(m)) if m.contains("face 7")));
+    }
+
+    #[test]
+    #[ignore = "benchmark: prints how long a plate of 22,500 round holes takes to sew; run with --release -- --ignored --nocapture"]
+    fn a_plate_of_tens_of_thousands_of_holes() {
+        for n in [50, 100, 150] {
+            let (faces, volume) = perforated(n);
+            let t = web_time::Instant::now();
+            let body = sew_touching(&faces).unwrap();
+            println!("{} holes sewn in {:.2} s", n * n, t.elapsed().as_secs_f64());
+            assert_eq!(body.face_count(), 6 + 2 * n * n);
+            assert!((crate::measure(&body).unwrap().volume - volume).abs() < 1e-9 * volume);
+        }
     }
 
     #[test]

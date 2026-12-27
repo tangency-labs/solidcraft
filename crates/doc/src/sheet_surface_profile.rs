@@ -40,7 +40,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 }
 
 /// A flange panel's place in space where the sheet's joints fold it: its chart's frame.
-fn panel_place(sk: &SurfaceSheet, panel: usize) -> Result<Rigid3> {
+pub(crate) fn panel_place(sk: &SurfaceSheet, panel: usize) -> Result<Rigid3> {
     let dev = sk.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
     let places = fold_onto(&sk.sheet, &dev, &sk.places)?.places;
     places.get(panel).copied().flatten().ok_or_else(|| DocError::Invalid("the flange has no place".into()))
@@ -123,8 +123,10 @@ impl SurfaceSheet {
         // The plain flange on the whole edge, in a copy of the sheet: the profile is read in its
         // panel's chart, which neither the flange's height nor its stretch of the edge moves
         // (but along the edge).
+        // The bend that flange would make may overlap one before it where the profile's own does
+        // not: only the flange made below is refused for that.
         let mut probe = self.clone();
-        let (made, _) = probe.flanges_on(
+        let (made, _) = probe.flanges_on_checked(
             edge,
             &[(WHOLE_EDGE.0, WHOLE_EDGE.1, band + 1.0, angle, flip)],
             radius,
@@ -132,6 +134,7 @@ impl SurfaceSheet {
             0.0,
             crate::sheet_surface_features::FlangeEnds::default(),
             from,
+            false,
         )?;
         let Some(Joint { a: pa, b: pb, kind: JointKind::Bend(pbend) }) = made.first().and_then(|&j| probe.sheet.joints.get(j)).cloned() else {
             return err("the flange has no bend");

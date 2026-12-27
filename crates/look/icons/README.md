@@ -70,6 +70,9 @@ and approvals. A stale page cannot overwrite a palette edited elsewhere.
 Explicit accents in `aliases.toml` take precedence. Use aliases when an accepted
 shape has two meanings: Sketch Scale is green, Solid Scale stays blue; Save As Mesh
 is yellow, general Export stays blue. Keep matching command and timeline ids.
+The lint refuses a master that draws the same picture as another one (the same
+elements and attributes, `<title>` and the names of ids aside, so a copy with its masks
+renamed counts too): make it an alias instead.
 Palette changes preserve accepted artwork and never update review hashes.
 
 ## Resource map

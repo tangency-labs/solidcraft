@@ -42,8 +42,37 @@ fn budgets_are_kept_when_writing() {
     for i in 0..7 {
         writer.part(&format!("{i}.json"), b"x", false).unwrap();
     }
-    assert_eq!(writer.part("one-more.json", b"x", false), Err(FormatError::Invalid("package too large".into())));
+    let refused = writer.part("one-more.json", b"x", false).unwrap_err().to_string();
+    assert_eq!(refused, "too many parts for one file, which holds at most 8");
     assert!(!writer.room(1, 0, 1 << 20), "no room for an entry past the limit");
+}
+
+/// A name that is not UTF-8 is read as code page 437. Looking up such names, or names the
+/// container lacks, takes no longer for the other parts it holds: with a search through all of
+/// them for each, this took minutes.
+#[test]
+fn parts_with_old_names_are_found_at_once() {
+    const COUNT: usize = 30_000;
+    let limits = Limits { max_entries: 65_534, max_expanded: || 64 << 20, check_size: |_| Ok(()), ..LIMITS };
+    let mut writer = Writer::new(limits);
+    for i in 0..COUNT {
+        writer.part(&format!("future/#{i}"), i.to_string().as_bytes(), false).unwrap();
+    }
+    let mut bytes = writer.finish().unwrap();
+    let names: Vec<_> = bytes.windows(8).enumerate().filter_map(|(at, v)| (v == b"future/#").then_some(at)).collect();
+    assert_eq!(names.len(), 2 * COUNT, "in front of each part and in the directory");
+    for at in names {
+        bytes[at + 7] = 0x82;
+    }
+    let mut reader = Reader::new(Cursor::new(bytes), limits).unwrap();
+    let start = std::time::Instant::now();
+    for i in 0..COUNT {
+        assert_eq!(reader.limited_part(&format!("future/é{i}"), 16).unwrap(), i.to_string().as_bytes());
+        assert!(!reader.has_part(&format!("future/#{i}")));
+    }
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    let missing = reader.limited_part("missing", 16).unwrap_err().to_string();
+    assert!(missing.starts_with("required part `missing`: "), "{missing}");
 }
 
 #[test]
@@ -191,4 +220,70 @@ fn a_container_over_the_expanded_limit_reports_the_whole_total() {
     let bytes = writer.finish().unwrap();
     let limits = Limits { max_expanded: || 8, ..LIMITS };
     assert_eq!(Reader::new(Cursor::new(bytes), limits).err(), Some(FormatError::TooLarge { size: 11, limit: 8 }));
+}
+
+/// A part the caller deflated is the entry the writer makes itself: name, method, sizes, CRC-32,
+/// date and attributes, read back as the same bytes and refused past the same limits.
+#[test]
+fn a_part_deflated_by_the_caller_is_a_plain_entry() {
+    let bytes = [b"solid craft ".repeat(40), vec![7; 300]].concat();
+    let mut plain = Writer::new(LIMITS);
+    plain.part("cache/é.bin", &bytes, true).unwrap();
+    let plain = plain.finish().unwrap();
+    // The writer's own stream, cut in two.
+    let mut archive = zip::ZipArchive::new(Cursor::new(&plain)).unwrap();
+    let mut stream = Vec::new();
+    archive.by_index_raw(0).unwrap().read_to_end(&mut stream).unwrap();
+    let (head, tail) = stream.split_at(stream.len() / 2);
+    let pieces = [head.to_vec(), tail.to_vec()];
+
+    let mut writer = Writer::new(LIMITS);
+    writer.track_parts(|_| true);
+    writer.deflated_part("cache/é.bin", &bytes, &pieces).unwrap();
+    writer.deflated_part("cache/é.bin", &bytes, &pieces).unwrap();
+    assert_eq!(writer.deflated_part("large.json", &[0; 1025], &pieces), Err(FormatError::Invalid("part too large".into())));
+    assert_eq!(writer.take_parts().unwrap(), [PartDigest { name: "cache/é.bin".into(), len: bytes.len() as u64, digest: sha256(&bytes) }]);
+    writer.part("after.json", b"{}", true).unwrap();
+    let written = writer.finish().unwrap();
+    let mut reader = Reader::new(Cursor::new(&written), LIMITS).unwrap();
+    assert_eq!(reader.part_names().len(), 2, "the same name is written once");
+    assert_eq!(reader.limited_part("cache/é.bin", 1024).unwrap(), bytes);
+    assert_eq!(reader.limited_part("after.json", 1024).unwrap(), b"{}");
+
+    let facts = |bytes: &[u8]| {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let entry = archive.by_index_raw(0).unwrap();
+        (
+            entry.name().unwrap().into_owned(),
+            entry.compression(),
+            entry.size(),
+            entry.compressed_size(),
+            entry.crc32(),
+            entry.last_modified(),
+            entry.unix_mode(),
+        )
+    };
+    assert_eq!(facts(&written), facts(&plain));
+}
+
+/// A save the user cancelled does not write a part the caller deflated, as it does not write one
+/// the writer deflates; also when Cancel comes while the part is being copied.
+#[test]
+fn a_cancelled_part_deflated_by_the_caller_is_not_written() {
+    use std::cell::Cell;
+    thread_local!(static LEFT: Cell<u32> = const { Cell::new(0) });
+    let limits = Limits { cancelled: Some(|| LEFT.with(|left| left.replace(left.get().saturating_sub(1)) == 0)), ..LIMITS };
+    // An empty stream's bytes: one last block with nothing in it.
+    let pieces = [vec![3], vec![0]];
+    let written = |questions| {
+        LEFT.with(|left| left.set(questions));
+        let mut writer = Writer::new(limits);
+        writer.track_parts(|_| true);
+        let result = writer.deflated_part("cache/a.bin", b"", &pieces);
+        (result, writer.take_parts().unwrap().len(), writer.names.contains("cache/a.bin"))
+    };
+    for questions in 0..3 {
+        assert_eq!(written(questions), (Err(FormatError::Cancelled), 0, false), "Cancel at question {questions}");
+    }
+    assert_eq!(written(3), (Ok(()), 1, true));
 }
