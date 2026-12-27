@@ -1304,6 +1304,13 @@ pub fn picture_shown_asked(p: &serde_json::Value) -> bool {
     PICTURE_SHOWN_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
 }
 
+/// `cam` framing what `s` shows, looking the same way: a model render's `fit`. `s` is what the
+/// picture is drawn from ([`picture_shown`]), so bodies left out of it do not count.
+pub fn picture_fit(s: &Session, mut cam: Camera) -> Result<Camera> {
+    cam.fit(&solidcraft_render::view_bounds(&bounds(s)?));
+    Ok(cam)
+}
+
 /// A copy of `s` to draw one picture from ([`Session::drawn_copy`]), showing what `p` asks
 /// ([`PICTURE_SHOWN_KEYS`]): `isolate` first (as `browser.visibility` with `isolate: true`), then
 /// `hide` (as `browser.visibility` with `visible: false`), then each `opacity` (as
@@ -2440,6 +2447,13 @@ mod tests {
         assert_eq!(drawn(&isolated), [100.0]);
         let both = shown(json!({"isolate": ["Screw", "Nut"], "hide": ["Nut"]}));
         assert!(both.body_visible("Screw") && !both.body_visible("Nut"), "hide applies after isolate");
+        // Fitted, the picture frames what it shows, not the design; the direction stays.
+        let framed = picture_fit(&isolated, cam).unwrap();
+        let middle = framed.target;
+        assert!((middle.x - 62.5).abs() < 1e-6 && (middle.y - 2.5).abs() < 1e-6 && (middle.z - 2.5).abs() < 1e-6, "on the screw: {middle:?}");
+        assert!(framed.distance < cam.distance / 4.0, "{} of {}", framed.distance, cam.distance);
+        assert_eq!((framed.yaw, framed.pitch), (cam.yaw, cam.pitch));
+        assert_eq!(picture_fit(&s, cam).unwrap().distance, cam.distance, "the design itself: as Home frames it");
         let faded = shown(json!({"opacity": [{"percent": 25, "bodies": ["Housing"]}]}));
         assert_eq!(drawn(&faded), [25.0, 100.0, 100.0]);
 
