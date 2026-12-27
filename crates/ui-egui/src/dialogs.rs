@@ -14981,15 +14981,16 @@ pub(crate) fn followed_edge_refill(s: &Session, body: Option<&str>, name: &str, 
     let st = s.model.state();
     let frames = s.doc.body_frames_with_source(&st);
     let (named, others): (Vec<_>, Vec<_>) = st.bodies.iter().partition(|b| body == Some(b.name.as_str()));
+    let gone = body.is_some() && named.is_empty();
     let (source, hit) = named.into_iter().chain(others).find_map(|b| {
         let frame = frames.iter().find(|(_, definition, ..)| shown && definition == b.definition_name());
         let own = match frame {
             Some((.., frame)) => apply_point(&mat_inverse(frame)?, saved),
             None => saved,
         };
-        // On another body than the pick's (one it was stitched into), an edge numbered by its place
-        // may be another one: it has to be at the pick.
-        let sure = |hit: &naming::EdgeHit| body == Some(b.name.as_str()) || hit.on_point || hit.verified;
+        // On the body a named one that is gone was stitched into, an edge numbered by its place may
+        // be another one: it has to be at the pick.
+        let sure = |hit: &naming::EdgeHit| !gone || hit.on_point || hit.verified;
         naming::locate_edge(b, name, own).ok().filter(sure).map(|hit| (b, hit))
     })?;
     world_sel(s, &st, source, hit.edge, hit.point, true)
