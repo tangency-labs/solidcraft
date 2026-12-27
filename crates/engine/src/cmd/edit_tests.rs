@@ -1,6 +1,8 @@
 //! Edit Feature must replace the selections as well as the numerical definition; the selection
 //! commands (`select.set`, `selection.get`).
 
+use std::sync::Arc;
+
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
@@ -1874,6 +1876,55 @@ fn component_delete_names_the_features_it_leaves_failing() {
     let failing: Vec<&str> = reply["failing"].as_array().unwrap().iter().map(|f| f["feature"].as_str().unwrap()).collect();
     assert_eq!(failing, ["OnPart", "SkP", "Extrude1"], "{reply}");
     assert!(reply["failing"].as_array().unwrap().iter().all(|f| f["error"].as_str().is_some_and(|e| !e.is_empty())), "{reply}");
+}
+
+/// `component.delete` takes a list: the components go together with one evaluation of the design,
+/// as one does, and leave it as deleting them one at a time does; one undo brings them all back.
+/// A call for each evaluated a large design again every time. A list with an entry that can't go
+/// deletes nothing.
+#[test]
+fn component_delete_takes_a_list_and_evaluates_the_design_once() {
+    // Four parts with a box each, the last one inside the third.
+    let design = || {
+        let mut s = Session::default();
+        let mut parts = Vec::new();
+        for i in 0..4 {
+            if i < 3 {
+                run(&mut s, "component.activate", json!({"component": 0}));
+            }
+            parts.push(run(&mut s, "component.create", json!({"name": format!("Part {i}")}))["component"].as_u64().unwrap());
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [i * 10, 0, 0]}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        (s, parts)
+    };
+    let (mut one, parts) = design();
+    let before = one.evaluation_count();
+    run(&mut one, "component.delete", json!({"component": parts[0]}));
+    let for_one = one.evaluation_count() - before;
+
+    let (mut together, parts) = design();
+    let (whole, undo) = (together.doc.clone(), together.undo.len());
+    for refused in [json!({"components": [parts[0], "Nope"]}), json!({"components": [parts[0], 0]}), json!({"components": []})] {
+        assert!(together.execute("component.delete", &refused).is_err(), "{refused}");
+        assert!(*together.doc == *whole && together.undo.len() == undo, "{refused}: a refused delete changes nothing");
+    }
+    let before = together.evaluation_count();
+    let reply = run(&mut together, "component.delete", json!({"components": [parts[0], "Part 2", parts[3], parts[0]]}));
+    assert_eq!(together.evaluation_count() - before, for_one, "three components, one evaluation");
+    let mut deleted: Vec<u64> = reply["deleted"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    deleted.sort_unstable();
+    assert_eq!(deleted, [parts[0], parts[2], parts[3]], "{reply}");
+    assert_eq!(reply["features"].as_array().map(Vec::len), Some(3), "{reply}");
+
+    let (mut apart, parts) = design();
+    for c in [parts[0], parts[2]] {
+        run(&mut apart, "component.delete", json!({"component": c}));
+    }
+    assert!(*together.doc == *apart.doc, "the same design as deleting them one at a time");
+    assert_eq!(together.undo.len(), undo + 1, "one undo step");
+    run(&mut together, "edit.undo", json!({}));
+    assert!(*together.doc == *whole, "one undo brings them all back");
 }
 
 /// #24529: deleting a component takes the timeline folders it leaves empty, a folder holding
@@ -7274,6 +7325,31 @@ fn inspecting_a_linked_designs_feature_leaves_out_its_face_names_and_threads() {
     // timeline.edit's unknown-field message does not offer them as fields to set.
     let e = s.execute("timeline.edit", &json!({"feature": id, "set": {"bogus": 1}})).unwrap_err().to_string();
     assert!(e.contains("unknown field `bogus`") && !e.contains("link_faces") && !e.contains("link_threads"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every edit copies the design for its undo step and compares the two. A linked design's face
+/// names are shared by those copies, not copied and compared name by name: a sketch line in a
+/// design of large linked parts took its time from their face count (#37069).
+#[test]
+fn a_sketch_edit_shares_a_linked_designs_face_names() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-share-link-faces-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Plate.sc");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut part, "file.save", json!({"path": path.to_string_lossy()}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path.to_string_lossy(), "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let before = s.doc.clone();
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
+    assert!(!Arc::ptr_eq(&before, &s.doc), "the line is a new design");
+    let names = |doc: &solidcraft_doc::Document| doc.find_feature("Plate").unwrap().link_faces.clone();
+    assert_eq!(names(&s.doc).iter().map(Vec::len).sum::<usize>(), 6, "one name for each face of the box");
+    assert!(Arc::ptr_eq(&names(&before), &names(&s.doc)), "both designs hold the same names");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
