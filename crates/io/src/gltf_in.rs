@@ -883,16 +883,10 @@ impl<'d> Reader<'d, '_, '_> {
             return Err(format!("more than {MAX_VERTICES} vertices in a primitive"));
         }
         let normals: Option<Vec<Vec3>> = match prim.get(&gltf::Semantic::Normals) {
-            Some(nacc) => {
-                if nacc.count() != n {
-                    return Err("NORMAL accessor count does not match POSITION".into());
-                }
-                match self.accessor(&nacc, Dimensions::Vec3) {
-                    Ok(raw) => Some(raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect()),
-                    Err(_) => None,
-                }
+            Some(nacc) if nacc.count() == n => {
+                self.accessor(&nacc, Dimensions::Vec3).ok().map(|raw| raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect())
             }
-            None => None,
+            _ => None,
         };
         let indices: Vec<u32> = match prim.indices() {
             Some(a) => {

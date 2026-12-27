@@ -829,25 +829,30 @@ fn flatten_rotates_authored_normals_to_world_frame() {
 }
 
 #[test]
-fn invalid_and_mismatched_normals_are_rejected_without_panicking() {
+fn invalid_and_mismatched_normals_fall_back_without_panicking() {
     let positions = [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]];
 
-    // Mismatched NORMAL count (2 normals for 3 vertices).
+    // Mismatched NORMAL count (2 normals for 3 vertices): falls back to flat shading instead of dropping the mesh.
     let mut f = Fixture::default();
     let normals = [[0.0, 0.0, 1.0]; 2];
     let m = f.mesh_with_normals("BadCount", &[(&positions, Some(&normals), &[0, 1, 2], None)]);
     f.roots = vec![f.node(json!({"mesh": m}))];
     let glb = f.glb();
     assert_no_panic(&glb, "mismatched NORMAL count");
-    assert!(read(&glb).is_err());
+    let mut g = read(&glb).unwrap();
+    g.flatten();
+    assert_eq!(meshes(&g).len(), 1);
+    assert!(meshes(&g)[0].corner_normals.is_empty());
 
-    // Huge mismatched NORMAL count on a 3-vertex mesh: rejected before decoding.
+    // Huge mismatched NORMAL count on a 3-vertex mesh: skipped before decoding and imported flat.
     let mut j = f.json(None);
     j["accessors"][1]["count"] = json!(20_000_000);
     let huge_glb = glb_container(j.to_string().as_bytes(), &f.bin);
     assert_no_panic(&huge_glb, "huge mismatched NORMAL count");
-    let err = read(&huge_glb).err().unwrap().to_string();
-    assert!(err.contains("NORMAL accessor count does not match POSITION"), "{err}");
+    let mut g_huge = read(&huge_glb).unwrap();
+    g_huge.flatten();
+    assert_eq!(meshes(&g_huge).len(), 1);
+    assert!(meshes(&g_huge)[0].corner_normals.is_empty());
 
     // Non-finite NORMAL value (NaN): falls back to face normals cleanly without dropping the mesh.
     let mut f_nan = Fixture::default();
@@ -861,21 +866,17 @@ fn invalid_and_mismatched_normals_are_rejected_without_panicking() {
     assert_eq!(meshes(&g_nan).len(), 1);
     assert!(meshes(&g_nan)[0].corner_normals.is_empty());
 
-    // Unreadable NORMAL accessor (e.g. sparse): falls back to face normals instead of dropping geometry.
-    let mut f_sparse = Fixture::default();
+    // Unreadable NORMAL accessor (wrong shape: SCALAR instead of VEC3): falls back to face normals instead of dropping geometry.
+    let mut f_scalar = Fixture::default();
     let valid_normals = [[0.0, 0.0, 1.0]; 3];
-    let m = f_sparse.mesh_with_normals("SparseNormals", &[(&positions, Some(&valid_normals), &[0, 1, 2], None)]);
-    f_sparse.roots = vec![f_sparse.node(json!({"mesh": m}))];
-    let mut j_sparse = f_sparse.json(None);
-    j_sparse["accessors"][1]["sparse"] = json!({
-        "count": 1,
-        "indices": { "bufferView": 0, "componentType": 5123 },
-        "values": { "bufferView": 1 }
-    });
-    let sparse_glb = glb_container(j_sparse.to_string().as_bytes(), &f_sparse.bin);
-    assert_no_panic(&sparse_glb, "sparse NORMAL fallback");
-    let mut g_sparse = read(&sparse_glb).unwrap();
-    g_sparse.flatten();
-    assert_eq!(meshes(&g_sparse).len(), 1);
-    assert!(meshes(&g_sparse)[0].corner_normals.is_empty());
+    let m = f_scalar.mesh_with_normals("ScalarNormals", &[(&positions, Some(&valid_normals), &[0, 1, 2], None)]);
+    f_scalar.roots = vec![f_scalar.node(json!({"mesh": m}))];
+    let mut j_scalar = f_scalar.json(None);
+    j_scalar["accessors"][1]["type"] = json!("SCALAR");
+    let scalar_glb = glb_container(j_scalar.to_string().as_bytes(), &f_scalar.bin);
+    assert_no_panic(&scalar_glb, "SCALAR NORMAL fallback");
+    let mut g_scalar = read(&scalar_glb).unwrap();
+    g_scalar.flatten();
+    assert_eq!(meshes(&g_scalar).len(), 1);
+    assert!(meshes(&g_scalar)[0].corner_normals.is_empty());
 }
