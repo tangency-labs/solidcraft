@@ -5691,7 +5691,8 @@ fn mesh_file(
 /// `preset` of `file.export_3mf` (#34951), read: the slicer project (a project 3MF that Bambu
 /// Studio or OrcaSlicer saved) whose print settings the file at `dest` keeps; none without it.
 /// The project itself as `dest`, however it is spelled or linked to, is refused: the file keeps
-/// only its settings, so its own objects and plates would be lost (#36103 review).
+/// only its settings, so its own objects and plates would be lost (#36103 review). A hard link to it
+/// is a file of its own here: the file written takes that name alone, and the project stays whole.
 fn slicer_project(p: &Value, cmd: &str, dest: &str) -> Result<Option<solidcraft_io::SlicerProject>> {
     let path = match p.get("preset") {
         None | Some(Value::Null) => return Ok(None),

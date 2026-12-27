@@ -801,6 +801,32 @@ pub fn describe(method: &str, params: &Value) -> String {
     }
 }
 
+/// `question`, which a request asks ([`request_on`]), for a user who approves each change by hand: a
+/// batch's names only the steps that ask it, and the answer lets the others run too, so those that
+/// change the design are named after them (#36103 review). `reach` and `unsaved` as it was asked.
+pub fn by_hand(question: String, method: &str, params: &Value, reach: Reach, unsaved: bool) -> String {
+    if method != "engine.batch" {
+        return question;
+    }
+    let steps = params.get("commands").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let nothing = Value::Null;
+    // Whether a step asks does not hang on the undo steps left, except for an undo, which is named.
+    let change = |step: &Value| {
+        let (id, params) = (command_of(step)?, step.get("params").unwrap_or(&nothing));
+        let quiet = matches!(command_on(id, params, usize::MAX, reach, unsaved), Verdict::Run { change: true });
+        let id = resolve(id)?;
+        quiet.then(|| if reads_preset(id, params) { preset_question(id, params) } else { id.to_string() })
+    };
+    let changes: Vec<String> = steps.iter().filter_map(change).collect();
+    if changes.is_empty() {
+        return question;
+    }
+    let shown = changes.iter().take(SHOWN_STEPS).map(String::as_str).collect::<Vec<_>>().join(", ");
+    let more = changes.len().saturating_sub(SHOWN_STEPS);
+    let rest = if more == 0 { String::new() } else { format!(" (+{more})") };
+    format!("{question}; and the changes {shown}{rest}")
+}
+
 /// The MCP server saves the pictures it hands back in its own scratch folder, inside its
 /// `allow_paths`; those need no question.
 fn is_scratch(params: &Value) -> bool {

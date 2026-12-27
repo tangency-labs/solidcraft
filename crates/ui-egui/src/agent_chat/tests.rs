@@ -2805,6 +2805,38 @@ fn approving_edits_by_hand_names_both_files_of_an_export_with_a_preset() {
     }
 }
 
+/// #36103 review: with each edit approved by hand, one answer lets a whole batch run, so its question
+/// names the modelling steps beside the export that asks by itself, with a preset and without one.
+/// Only the export was named, also where the permission setting asks before each change. Reads are
+/// not named, and of many steps the rest are counted.
+#[test]
+fn approving_a_batch_by_hand_names_its_modelling_steps_beside_the_export() {
+    for (preset, by_plan) in [(None, true), (Some("/tmp/petg.3mf"), true), (None, false), (Some("/tmp/petg.3mf"), false)] {
+        let mut to = json!({"path": "/tmp/lid.3mf"});
+        if let Some(preset) = preset {
+            to["preset"] = json!(preset);
+        }
+        let mut steps = vec![json!({"command": "document.inspect", "params": {}}), json!({"command": "file.export_3mf", "params": to})];
+        steps.extend((0..8).map(|i| boxed(20.0 * f64::from(i))));
+        let (mut app, tx) = app_in_a_turn();
+        app.preferences.ai_permissions = if by_plan { agents::Mode::All } else { agents::Mode::Ask };
+        app.agent_chat.running_kind = Some(agents::Kind::Api);
+        if by_plan {
+            app.agent_chat.manual_edits = Some(ManualEdits { from: "plan".into(), to: None });
+            app.agent_chat.mode = "plan".into();
+            app.agent_chat.plan_approved = true;
+        }
+        let _asked = ask(&tx, "engine.batch", json!({"commands": steps}));
+        frame(&mut app);
+        let Some(Item::Approval { title, answer: None, .. }) = app.agent_chat.items.last() else {
+            panic!("{preset:?}: no question");
+        };
+        assert!(title.contains("/tmp/lid.3mf") && preset.is_none_or(|p| title.contains(p)), "{title}");
+        assert!(title.ends_with(&format!("; and the changes {} (+2)", ["solid.box"; 6].join(", "))), "{title}");
+        assert!(!title.contains("inspect"), "{title}");
+    }
+}
+
 /// A plan approved with "Yes, manually approve edits" makes each design change ask, even under
 /// Auto-allow model edits, until the agent's mode moves on from the one that answer chose; New
 /// chat ends it too. Approved with "auto mode", changes go by the permission setting (#19571).

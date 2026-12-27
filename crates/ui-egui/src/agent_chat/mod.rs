@@ -4689,6 +4689,9 @@ fn pump_tools_for(
         };
         let verdict = match judged {
             gate::Verdict::Ask(_) if !plugin_run && (mode == agents::Mode::All || always) => gate::Verdict::Run { change: true },
+            gate::Verdict::Ask(question) if mode == agents::Mode::Ask && !always => {
+                gate::Verdict::Ask(gate::by_hand(question, &req.method, &req.params, reach, unsaved))
+            }
             gate::Verdict::Run { change: true } if mode == agents::Mode::Ask && !always => {
                 gate::Verdict::Ask(gate::describe(&req.method, &req.params))
             }
@@ -4697,9 +4700,10 @@ fn pump_tools_for(
         let verdict = match verdict {
             // Neither Allow everything nor an earlier "always allow" overrides plan mode.
             gate::Verdict::Run { change: true } | gate::Verdict::Ask(_) if plans_only => gate::Verdict::Refuse(PLAN_MODE_REFUSAL.into()),
-            gate::Verdict::Run { change: true } if edits_ask && !always => {
-                gate::Verdict::Ask(question.unwrap_or_else(|| gate::describe(&req.method, &req.params)))
-            }
+            gate::Verdict::Run { change: true } if edits_ask && !always => gate::Verdict::Ask(match question {
+                Some(question) => gate::by_hand(question, &req.method, &req.params, reach, unsaved),
+                None => gate::describe(&req.method, &req.params),
+            }),
             v => v,
         };
         // Stopped, but the call it was on still has to go back (#39579): taking the design back to
