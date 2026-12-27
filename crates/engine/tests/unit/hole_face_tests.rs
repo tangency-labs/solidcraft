@@ -3995,6 +3995,26 @@ fn a_hole_says_what_wall_is_left_when_it_is_less_than_asked() {
     }
 }
 
+/// #12378 with #36051: the wall is measured from the hole as it is cut, its print allowance included,
+/// also in a counterbore that a screw's head sizes. The hole of 10 mm drilled at 11 leaves 2.5 mm to
+/// the face 8 mm from its axis; the head of an ISO 4762 M3 takes 6.5 mm, cut at 6.7, so 4.35 mm from
+/// the face it leaves 1 mm, near and far. A recess with a size of its own stays as given.
+#[test]
+fn the_least_wall_counts_the_print_allowance() {
+    let beside = |mm: &str| format!("the wall beside the hole is {mm} mm, and 3 mm was asked for");
+    let wide = drilled_block(8.0, 20.0, json!({"min_wall": 3, "allowance": "1 mm"}));
+    assert_eq!(said(&wide, "H"), beside("2.5"));
+    let screw = json!({"position": [4.35, 20, 20], "clearance": "M3", "head": "ISO 4762", "allowance": "0.2 mm", "min_wall": 3, "name": "H"});
+    for (more, want) in [(json!({}), "1"), (json!({"far": "same"}), "1"), (json!({"cb_diameter": 7.7, "cb_depth": 3}), "0.5")] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+        let mut hole = screw.clone();
+        hole.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(&mut s, "solid.hole", hole);
+        assert_eq!(said(&s, "H"), beside(want), "{more}");
+    }
+}
+
 /// The wall follows the design: a parameter moves the hole, and the least wall itself may be one.
 /// A slot cut beside it is a wall too, a pilot hole on its own axis is not.
 #[test]

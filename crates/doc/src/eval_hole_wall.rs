@@ -165,6 +165,8 @@ fn hole_outline(
     let blind = depth.filter(|d| *d < exit - 1e-6 * (1.0 + exit));
     // A modelled thread's hole is bored to the thread's own size.
     let radius = tapped_bore(doc, vals, f, diameter).map_or_else(|| length(diameter).map(|d| d / 2.0), Ok)?;
+    // The recesses as they are cut: a screw head's grow by the hole's print allowance too.
+    let (hole, far) = (&hole_recess(vals, f, hole)?, hole_far_seat(vals, f, far.as_ref())?);
     let (near, tip) = match hole {
         HoleKind::Simple => (None, None),
         HoleKind::Drilled { tip_angle } => (None, Some(tip_angle)),
@@ -176,7 +178,7 @@ fn hole_outline(
             (Some(Recess::Cone { radius: length(cs_diameter)? / 2.0, half: half_angle(cs_angle)?, above }), tip_angle.as_ref())
         }
     };
-    let far = match far {
+    let far = match &far {
         Some(crate::HoleSeat::Counterbore { cb_diameter, cb_depth }) => {
             Some(Recess::Bore { radius: length(cb_diameter)? / 2.0, depth: length(cb_depth)? })
         }
