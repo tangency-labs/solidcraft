@@ -46,7 +46,9 @@ fn a_varying_thickness_is_saved_with_what_it_goes_with() {
     let d = varying();
     let file = saved(&d);
     let sheet = d.features[0].id;
-    assert_eq!(file["features"][2]["distances_saved_with"], json!({"distance": "5", "settings": {"bodies": [[sheet, 0]]}}));
+    let inputs = json!({"units": "mm", "names": [d.features[2].param_names[1]]});
+    let note = json!({"distance": "5", "settings": {"bodies": [[sheet, 0]]}, "inputs": inputs});
+    assert_eq!(file["features"][2]["distances_saved_with"], note);
     let opened = through_an_older_build(|_| {});
     assert_eq!(opened.features[2].kind, d.features[2].kind);
     assert!(matches!(&opened.features[2].kind, FeatureKind::Thicken { distances_saved_with: None, .. }));
@@ -120,6 +122,77 @@ fn a_varying_thickness_an_older_build_left_alone_is_kept() {
         let opened = Document::from_json(&file.to_string()).unwrap();
         assert!(varies(&opened) && opened.load_warnings.is_empty(), "{what}: {:?}", opened.load_warnings);
     }
+}
+
+/// A varying thickness of a design in inches, from 2 mm to `size`, its units made millimetres by an
+/// older build, which writes the old unit into the lengths it reads and leaves this one as it was
+/// written. It is kept where it is as long as before: one with a unit, a bare number (saved in
+/// millimetres whatever the units), and a parameter that says inches, as one that build wrote them into
+/// does. A sum and a parameter that is only a number were 6.35 mm and 101.6 mm and would be 0.25 mm and 4 mm: they are
+/// dropped, with a warning.
+#[test]
+fn a_varying_thickness_that_reads_otherwise_in_new_units_is_dropped_with_a_warning() {
+    for (size, unit, mm) in [
+        ("6 mm", "", Some(6.0)),
+        ("1/4 in", "", Some(6.35)),
+        ("4", "", Some(4.0)),
+        ("w", "in", Some(101.6)),
+        ("1/4", "", None),
+        ("w", "", None),
+        ("w / 2 + 1", "", None),
+    ] {
+        let mut d = varying();
+        d.units = "in".into();
+        d.set_param("w", "4", Some(unit), None).unwrap();
+        if let FeatureKind::Thicken { thickness, varying: Some(places), .. } = &mut d.features[2].kind {
+            *thickness = "2 mm".into();
+            places.then[0].size = size.into();
+        }
+        let before = d.length_input(d.features[2].id, "Size at next place").unwrap();
+        let mut file = saved(&d);
+        file["units"] = json!("mm");
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        let now = opened.length_input(opened.features[2].id, "Size at next place");
+        assert_eq!((varies(&opened), now.is_some()), (mm.is_some(), mm.is_some()), "{size} {unit}");
+        if let (Some(now), Some(mm)) = (now, mm) {
+            assert!((now - mm).abs() < 1e-9 && (before - mm).abs() < 1e-9, "{size} {unit}: {before}, {now} for {mm}");
+            assert!(opened.load_warnings.is_empty(), "{size} {unit}: {:?}", opened.load_warnings);
+        } else {
+            let [said] = opened.load_warnings.as_slice() else { panic!("{size} {unit}: {:?}", opened.load_warnings) };
+            assert!(said.starts_with("Slab: changed in an older SolidCraft") && said.contains("(2 mm, "), "{size} {unit}: {said}");
+        }
+    }
+}
+
+/// An older build saves no parameter names for the sizes it can't read. Two slabs in the timeline
+/// with the names (a, z) and (b, y), saved by it as (a) and (b), have their own back, and not the
+/// lowest free ones (d1 and up) in the order of the timeline. Once that build gave `z` to another input,
+/// that one keeps it and the size gets a new name; `y` still comes back.
+#[test]
+fn the_sizes_an_older_build_saved_no_names_for_get_theirs_back() {
+    let mut d = varying();
+    d.features[2].param_names = vec!["a".into(), "z".into()];
+    let second = d.add_feature(d.features[2].kind.clone(), Some("Second")).unwrap();
+    d.feature_mut(second).unwrap().param_names = vec!["b".into(), "y".into()];
+    let one = json!({"type": "thicken", "bodies": ["Other"], "thickness": "1", "operation": "new_body"});
+    let third = d.add_feature(serde_json::from_value(one).unwrap(), Some("Third")).unwrap();
+    d.feature_mut(third).unwrap().param_names = vec!["c".into()];
+    let mut file = saved(&d);
+    assert_eq!(names(&Document::from_json(&file.to_string()).unwrap()), names(&d));
+    file["features"][2]["param_names"] = json!(["a"]);
+    file["features"][3]["param_names"] = json!(["b"]);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
+    assert_eq!(names(&opened), names(&d));
+
+    file["features"][4]["param_names"] = json!(["z"]);
+    let opened = names(&Document::from_json(&file.to_string()).unwrap());
+    assert_eq!((&opened[3][1], &opened[4][0]), (&"y".to_owned(), &"z".to_owned()));
+    assert!(opened[2][0] == "a" && !["", "a", "b", "y", "z"].contains(&opened[2][1].as_str()), "{opened:?}");
+}
+
+fn names(d: &Document) -> Vec<Vec<String>> {
+    d.features.iter().map(|f| f.param_names.clone()).collect()
 }
 
 /// A Thicken of the sheets a feature makes names the sheet its places are on, and the file says which
