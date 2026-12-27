@@ -749,10 +749,13 @@ impl OffsetExecutive {
         };
         // The projection used below must represent the definition, not a fitted net.
         let frame = c.rev.position;
-        let (origin, axis) = (frame.origin(), frame.z_axis());
+        let origin = frame.origin();
+        // A turned part's axis is unit only to rounding, so it is made unit, not asked to be.
+        let Ok(axis) = frame.z_axis().unitize() else {
+            return Ok(None);
+        };
         if wall.procedural_definition().is_some()
             || !c.is_cylinder()
-            || axis.length_squared() != 1.0
             || c.rev.anal_uv_domain.max().x - c.rev.anal_uv_domain.min().x != 360.0
         {
             return Ok(None);

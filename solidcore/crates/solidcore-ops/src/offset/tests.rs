@@ -8487,6 +8487,22 @@ fn a_side_bore_closes_after_reflection_in_x_or_z() {
     }
 }
 
+/// A rigid turn keeps the volume, and leaves the bore's axis unit only to rounding.
+#[test]
+fn a_side_bore_closes_on_a_turned_part() {
+    use crate::affine::{apply_point, rotation};
+    let third = 1.0 / 3.0;
+    for (axis, angle) in [
+        ([2.0 * third, third, 2.0 * third], 1.0),
+        ([third, -2.0 * third, 2.0 * third], 2.0),
+    ] {
+        let turn = rotation([0.0; 3], axis, angle).unwrap();
+        let b = slanted_corner_with_side_bore(0.0);
+        b.transform(&turn).unwrap();
+        offset_slanted_side_bore_at(&b, 1.0, 0.0, apply_point(&turn, [27.75, 1.0, 5.0]));
+    }
+}
+
 /// The exit leans by 1/4: x=30+(y-5)/4. Its plane cuts the bore in
 /// an ellipse, not a circle. Its centroid is still x=30, so the bore's volume
 /// stays 120 pi. At d=1 the triangle has legs 1/2 and 1, volume 5/2,
