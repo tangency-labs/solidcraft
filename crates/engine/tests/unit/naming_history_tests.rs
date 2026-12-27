@@ -3923,3 +3923,27 @@ fn a_round_on_walls_from_a_projected_rim_keeps_its_edge_when_the_rim_moves() {
         assert_boss_as_built_at(&s, from, &format!("{case} and back"));
     }
 }
+
+/// #26530: a sketch edited while the rim it projects is elsewhere stores the new pieces of the
+/// outline. The round picked on the old ones keeps its edge then too, after the design was saved and
+/// opened, and when the rim moves again.
+#[test]
+fn a_round_on_walls_from_a_projected_rim_keeps_its_edge_after_its_sketch_is_edited() {
+    let mut s = boss_on_a_rounded_ellipse(4.0);
+    let held = |s: &Session| s.doc.sketch(id(s, "T")).unwrap().curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+    let first = held(&s);
+    run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": 3}}));
+    assert_eq!(held(&s), first, "premise: a rebuild leaves the saved sketch as it is");
+    run(&mut s, "sketch.edit", json!({"sketch": "T"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 0], "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(first.iter().all(|c| !held(&s).contains(c)), "premise: the edit stores the new pieces: {first:?}, {:?}", held(&s));
+    assert_boss_as_built_at(&s, 3.0, "edited at 3 mm");
+    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    s.refresh();
+    assert_boss_as_built_at(&s, 3.0, "opened again");
+    for rim in [2.0, 4.0, 3.9] {
+        run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": rim}}));
+        assert_boss_as_built_at(&s, rim, &format!("edited at 3 mm, then {rim} mm"));
+    }
+}

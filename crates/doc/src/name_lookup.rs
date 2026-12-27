@@ -1220,8 +1220,18 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     let on: Vec<bool> = pieces.iter().map(|&i| on_curve(i)).collect();
     // A closed edge's seam split keeps the saved point on its curve. Without that
     // witness, a pick on another rim must ask for the saved edge again. Open chains
-    // can also be recovered after a parameter edit moves them away from the pick.
-    if tips == 0 && !on.iter().any(|on| *on) {
+    // can also be recovered after a parameter edit moves them away from the pick. So can the rim
+    // of walls made from one projected edge that its sketch holds in other pieces since (#26530):
+    // each piece is on a wall of its own, and each of those walls has the lost wall's name.
+    let laid_out_anew = || {
+        split_top_level_bars(name).into_iter().any(|part| {
+            let has_name = |f: &u32| faces.info.get(*f as usize).is_some_and(|i| i.synonyms.iter().any(|s| s == part));
+            let walls: Option<std::collections::BTreeSet<u32>> =
+                pieces.iter().map(|&i| topology.edge_face_pair(i).and_then(|pair| pair.into_iter().find(has_name))).collect();
+            walls.is_some_and(|walls| walls.len() == pieces.len())
+        })
+    };
+    if tips == 0 && !on.iter().any(|on| *on) && !laid_out_anew() {
         return None;
     }
     let named_by_pick = on.iter().filter(|on| **on).count() == 1;

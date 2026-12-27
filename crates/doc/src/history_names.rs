@@ -1026,6 +1026,9 @@ fn pushed_cap<'a>(roles: &[Vec<String>], sketch: &'a solidcraft_sketch::Sketch, 
                 // Every curve the side is drawn on is of the one link.
                 for role in names {
                     let curve = role.strip_prefix("side:")?;
+                    if sketch.is_earlier_curve(curve) {
+                        continue;
+                    }
                     let of = sketch.curves.iter().find(|c| c.id == curve)?.link.as_deref()?;
                     if link.replace(of).is_some_and(|other| other != of) {
                         return None;

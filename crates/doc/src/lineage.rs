@@ -596,7 +596,9 @@ pub(crate) struct ThinWallRoles {
 impl<'a> ProfileRoles<'a> {
     /// The roles of the faces of a body built from the profile, whose history (over no
     /// operands: it was built, not changed) is `history`. A face swept from profile segments is
-    /// `side:<curve>` of the sketch curve each lies on exactly; a cap is its cap's role. Unknown
+    /// `side:<curve>` of the sketch curve each lies on exactly; a cap is its cap's role. The side of
+    /// a projected curve that took the place of others also answers to theirs
+    /// ([`solidcraft_sketch::Sketch::earlier_curves`]). Unknown
     /// (empty) where a segment lies on no single sketch curve, or the history is not a builder's.
     pub fn of(&self, history: &History) -> Option<Vec<Vec<String>>> {
         if history.operands != 0 {
@@ -612,7 +614,7 @@ impl<'a> ProfileRoles<'a> {
             if drawn.is_empty() {
                 drawn.extend(curves.find_free_form(segment).map(|id| format!("side:{id}")));
             }
-            match self.thin {
+            let mut roles = match self.thin {
                 // A thin wall's side beside its curve (the other side may lie on it).
                 Some(thin) if drawn.is_empty() => {
                     let mut found = curves.find_offset(segment, &thin.curves, thin.distances);
@@ -625,7 +627,9 @@ impl<'a> ProfileRoles<'a> {
                     found
                 }
                 _ => drawn,
-            }
+            };
+            roles.extend(self.sketch.map(|s| earlier_roles(&s.sketch, &roles)).unwrap_or_default());
+            roles
         };
         let roles = history
             .faces
@@ -676,6 +680,24 @@ impl<'a> ProfileRoles<'a> {
     }
 }
 
+/// The roles `roles` (`side:<curve>`, `wall:<curve>:left`) had with the ids of the curves that the
+/// curves they name took the place of ([`solidcraft_sketch::Sketch::earlier_curves`]).
+fn earlier_roles(sketch: &solidcraft_sketch::Sketch, roles: &[String]) -> Vec<String> {
+    let mut earlier = Vec::new();
+    for role in roles {
+        let (made, curve, side) = match (role.strip_prefix("side:"), role.strip_prefix("wall:").and_then(|r| r.rsplit_once(':'))) {
+            (Some(curve), _) => ("side", curve, ""),
+            (None, Some((curve, "left"))) => ("wall", curve, ":left"),
+            (None, Some((curve, "right"))) => ("wall", curve, ":right"),
+            _ => continue,
+        };
+        // A curve the sketch has gives its id to its own side alone.
+        let gone = sketch.earlier_curves(curve).iter().filter(|id| sketch.curve_index(id).is_none());
+        earlier.extend(gone.map(|id| format!("{made}:{id}{side}")));
+    }
+    earlier
+}
+
 /// How a surface built from chains of sketch segments (Surface Extrude, Revolve, Sweep) names
 /// its walls: each `side:<curve>` of the sketch curve its segment lies on exactly, segments
 /// numbered through the chains in order. It has no caps.
@@ -711,6 +733,7 @@ impl ChainRoles<'_> {
                         None => return Vec::new(),
                     }
                 }
+                roles.extend(earlier_roles(&self.sketch.sketch, &roles));
                 roles
             })
             .collect()

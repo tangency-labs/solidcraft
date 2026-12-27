@@ -836,6 +836,7 @@ fn edge_on_face_saved_as_a_line_pair_keeps_the_line_an_offset_follows() {
         scan_fit: false,
         section: crate::SectionReading::Exact,
         read_planes: None,
+        earlier_curves: Default::default(),
     });
     let ids: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
     assert_eq!(ids.len(), 2, "the saved link holds the pair");
@@ -2977,4 +2978,66 @@ fn a_saved_slotted_edge_keeps_its_arc_ids_beside_a_hole_saved_in_halves() {
     areas.sort_by(f64::total_cmp);
     assert_eq!(areas.len(), 2, "{areas:?}");
     assert!((areas[0] - std::f64::consts::PI).abs() < 1e-9 && (areas[1] - (whole - std::f64::consts::PI)).abs() < 1e-9, "{areas:?}");
+}
+
+/// #26530: a projected edge held in pieces, cut where a curve's points run out, comes back moved and
+/// in other pieces. The new curves keep their own ids, and each stands for all those of the same edge
+/// that are gone, also over several readings. A curve that stays, and one of another edge, stands for
+/// none; the pieces of one face in a section are no pieces of one edge.
+#[test]
+fn a_projected_edge_laid_out_anew_stands_for_the_curves_that_held_it() {
+    let v = Vec2::new;
+    // A half circle of radius `r` as `n` arcs, closed by a line on another edge.
+    let read = |r: f64, n: usize| {
+        let at = |k: usize| {
+            let t = std::f64::consts::PI * k as f64 / n as f64;
+            v(r * t.det_cos(), r * t.det_sin())
+        };
+        let mut geom: Vec<LinkGeom> = (0..n).map(|k| LinkGeom::Arc { c: Vec2::ZERO, a: at(k), b: at(k + 1) }).collect();
+        geom.push(LinkGeom::Line(at(n), at(0)));
+        let mut names = vec!["top|round".to_string(); n];
+        names.push("top|flat".to_string());
+        (geom, names)
+    };
+    let ids = |sk: &Sketch, link: &str| -> Vec<String> { sk.link_curves(link).iter().map(|c| sk.curves[*c].id.clone()).collect() };
+    let earlier = |sk: &Sketch, id: &str| -> BTreeSet<String> { sk.earlier_curves(id).iter().cloned().collect() };
+    let set = |ids: &[String]| -> BTreeSet<String> { ids.iter().cloned().collect() };
+
+    let (geom, names) = read(10.0, 3);
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &geom).unwrap();
+    sk.set_link_curve_edges(&link, &geom, &names);
+    let first = ids(&sk, &link);
+    assert_eq!(first.len(), 4);
+    // The same reading again.
+    sk.update_link_named(&link, &geom, &names).unwrap();
+    assert_eq!(ids(&sk, &link), first);
+    assert!(sk.links[0].earlier_curves.is_empty());
+
+    // Three pieces, then one, then two.
+    let (geom, names) = read(4.0, 1);
+    sk.update_link_named(&link, &geom, &names).unwrap();
+    let one = ids(&sk, &link);
+    assert!(!first.contains(&one[0]), "{one:?}");
+    assert_eq!(one[1], first[3], "the line is the one edge of its name");
+    assert_eq!(earlier(&sk, &one[0]), set(&first[..3]));
+    assert!(sk.earlier_curves(&one[1]).is_empty());
+    assert!(sk.is_earlier_curve(&first[0]) && !sk.is_earlier_curve(&one[0]) && !sk.is_earlier_curve(&one[1]));
+    let (geom, names) = read(7.0, 2);
+    sk.update_link_named(&link, &geom, &names).unwrap();
+    let two = ids(&sk, &link);
+    let gone = set(&[&first[..3], &one[..1]].concat());
+    assert_eq!((earlier(&sk, &two[0]), earlier(&sk, &two[1])), (gone.clone(), gone.clone()));
+    // Kept with the sketch.
+    let saved: Sketch = serde_json::from_str(&serde_json::to_string(&sk).unwrap()).unwrap();
+    assert_eq!(earlier(&saved, &two[1]), gone);
+
+    // A section's curves are named after the faces they lie on.
+    let (geom, names) = read(10.0, 3);
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Intersect, face(), &geom).unwrap();
+    sk.set_link_curve_edges(&link, &geom, &names);
+    let (geom, names) = read(4.0, 1);
+    sk.update_link_named(&link, &geom, &names).unwrap();
+    assert!(sk.links[0].earlier_curves.is_empty());
 }

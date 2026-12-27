@@ -120,6 +120,7 @@ pub(super) fn tool_keys(st: &ModelState, src: &Feature, tools: &[Traced]) -> Vec
             .map(|tool| {
                 let mut curves = BTreeSet::new();
                 role_curves(tool.lineage.as_ref()?, &mut curves);
+                curves.retain(|curve| !ss.sketch.is_earlier_curve(curve));
                 if curves.is_empty() || curves.len() > 512 || curves.iter().any(|curve| curve.len() > 512) {
                     return None;
                 }

@@ -8,7 +8,7 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::edge_ends::same_place;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use cad_values::{Seg2, Vec2, Vec3};
@@ -21,6 +21,8 @@ use crate::model::{Curve, CurveKind, Result, Sketch, SketchBatch, SketchError, i
 /// Points of one link closer than this are merged into one point.
 const MERGE_TOL: f64 = 1e-7;
 
+#[path = "link_earlier.rs"]
+mod earlier;
 #[path = "link_kept.rs"]
 mod kept;
 #[path = "link_loops.rs"]
@@ -545,6 +547,11 @@ pub struct Link {
     /// meant (#37144). None: the edge is taken by its number alone, as in an older design.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_planes: Option<String>,
+    /// For a curve that took the place of others when a projected edge was laid out anew: the ids
+    /// of those, which are no curve of the sketch any more ([`Sketch::earlier_curves`]). What was
+    /// named after them while the sketch had them is found by its own id's name too (#26530).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub earlier_curves: BTreeMap<String, Vec<String>>,
 }
 
 /// Most members one link may leave out.
@@ -614,6 +621,7 @@ impl Link {
             scan_fit: false,
             section: SectionReading::Exact,
             read_planes: None,
+            earlier_curves: BTreeMap::new(),
         }
     }
 }
@@ -2253,6 +2261,15 @@ impl Sketch {
 
     /// [`Sketch::update_link_named_pieces`]; with `picked`, [`Sketch::relink`].
     fn update_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
+        let before = self.curves_by_edge(id);
+        let update = self.read_link_from(id, geom, names, pieces, picked)?;
+        if update.rebuilt {
+            self.note_earlier_curves(id, &before);
+        }
+        Ok(update)
+    }
+
+    fn read_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
         // An exact Edge link predates per-curve edge names. One curve on each
         // reading covers that link's entire named edge, just as a face's pieces do.
         let edge = self
@@ -2419,8 +2436,10 @@ impl Sketch {
         if closed && lay.lone.is_empty() && !flat(&lay.curves, &lay.pts) && !loops::valid(&lay.curves, &lay.pts) {
             return Err(SketchError::Invalid("projected face boundaries cross, touch or have ambiguous topology; last geometry retained".into()));
         }
+        let before = self.curves_by_edge(id);
         self.rebuild_link(id, &lay, &points, &curves, None, &[], false, None)?;
         self.set_link_curve_edges(id, geom, names);
+        self.note_earlier_curves(id, &before);
         self.set_link_lost(id, false);
         Ok(LinkUpdate { rebuilt: true, dropped: Vec::new() })
     }
