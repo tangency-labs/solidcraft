@@ -4220,6 +4220,38 @@ mod tests {
         assert!((measure(&up).unwrap().bbox.max.z - 25.0).abs() < 1e-6);
     }
 
+    /// A spline wall cut square at half its height, turned any way, grows as the level one does
+    /// (#41915): its cut edge is the wall's own cubic, not a curve fitted along it in a hundred
+    /// pieces that every later step works through, so the grown sheet's edges have as many
+    /// control points as the level one's. By hand its area is the profile's length times 180,
+    /// and the uncut wall's is that length times 300.
+    #[test]
+    fn a_turned_wall_cut_square_grows_with_as_few_points_as_a_level_one() {
+        let v = Vec2::new;
+        let profile = Seg2::Cubic { p0: v(0.0, -80.0), p1: v(250.0, 260.0), p2: v(350.0, -330.0), p3: v(600.0, -40.0) };
+        let grown = |plane: &Plane| -> (usize, f64) {
+            let at = |x: f64, y: f64, z: f64| plane.origin + plane.x * x + plane.y * y + plane.normal() * z;
+            let wall = crate::extrude_sheet(plane, &[vec![profile]], 0.0, 300.0).unwrap();
+            let mut level = *plane;
+            level.origin = at(0.0, 0.0, 150.0);
+            let half = crate::trim(&wall, &SplitTool::Plane(level), at(0.0, -80.0, 20.0)).unwrap();
+            let out = extend_surface(&half, &[at(300.0, -41.25, 150.0)], &natural(30.0)).unwrap();
+            let count = |e: &brep::Edge| match &e.curve {
+                brep::Curve::Spline { points, .. } => points.len(),
+                _ => 0,
+            };
+            let points = out.record().edges.iter().map(count).sum();
+            (points, area(&out) * 300.0 / (area(&wall) * 180.0))
+        };
+        let (level, share) = grown(&Plane::XY);
+        assert!((share - 1.0).abs() < 1e-6, "{share}");
+        for normal in [Vec3::new(0.36, -0.07, 0.93), Vec3::new(1.0, 2.0, 3.0), Vec3::new(-0.3, 0.8, -0.1)] {
+            let (turned, share) = grown(&Plane::from_normal(Vec3::new(3.0, -7.0, 11.0), normal).unwrap());
+            assert!(turned <= level, "{normal:?}: {turned} control points, {level} on the level wall");
+            assert!((share - 1.0).abs() < 1e-6, "{normal:?}: {share}");
+        }
+    }
+
     /// Across a crease the face next door grows only when its edge is picked too: an L of two
     /// planes, one top edge refused (it would run past the other wall), both 5 up, 25 · 20.
     #[test]
