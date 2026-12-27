@@ -338,7 +338,7 @@ pub fn restore_form_preview(doc: Document, draft: &[u8], validation: crate::kern
 pub fn attach_draft(session: &mut Session, expected: &Document, bytes: &[u8]) -> Result<()> {
     let mut expected = expected.clone();
     // Opening moves saved visibility from the document into Session.
-    expected.visibility = Default::default();
+    expected.take_visibility();
     if session.doc.as_ref() != &expected || session.active_sketch.is_some() || session.forms_prototype.is_some() {
         return Err(EngineError::Other("the recovered Form's base document changed while opening".into()));
     }

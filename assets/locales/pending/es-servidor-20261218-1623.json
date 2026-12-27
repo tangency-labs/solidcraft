@@ -1,0 +1,25 @@
+{
+  "es": {
+    "cmd.form.prototype.freeze": "Congelar puntos de la forma",
+    "cmd.frame.joint_plate": "Placa de unión",
+    "cmd.frame.joint_plate.check": "Comprobaciones de placa de unión",
+    "dialog.intended_session_too": "También declarado como intencionado para esta sesión (inspect.interference exclude_pairs): tras Desmarcar sigue siendo intencionado hasta que termine la sesión",
+    "dialog.intended_unmark_scope": "Desmarcar elimina el contacto guardado {contact}, con cada par de cuerpos bajo su ocurrencia",
+    "forms.freeze.freeze": "Congelar",
+    "forms.freeze.help": "Los puntos congelados conservan su sitio mientras das forma al resto: los arrastres, la selección suave y las herramientas los dejan donde están, y se rechaza una herramienta que tuviera que mover uno. Al colocar la forma entera, se mueven con ella.",
+    "forms.freeze.unfreeze": "Descongelar",
+    "forms.freeze.unfreeze_all": "Descongelar todo",
+    "forms.selection.frozen": "Puntos congelados: {count}",
+    "ui.split_face_curve_gone": "Una curva elegida ya no está en su boceto: elige de nuevo la herramienta de división",
+    "ui.split_face_direction_needs_curves": "Una dirección solo se aplica a curvas de boceto: bórrala para dividir con un plano o una cara",
+    "ui.split_face_direction_pick": "Elige un eje, una línea recta de boceto o una arista como dirección",
+    "ui.split_face_direction_tip": "Opcional: la dirección en la que se barren las curvas del boceto para cortar las caras. Vacío: la normal del boceto en curvas planas, la normal de las caras en cada curva 3D",
+    "ui.split_face_keep_direction": "Conservar la dirección guardada",
+    "ui.split_face_keep_direction_tip": "Marcado: se usa la dirección guardada mientras no se elija ninguna. Una dirección elegida se usa en su lugar, esté marcado o no, y deja esta casilla como está",
+    "ui.split_face_mixed_curves": "Elige curvas 3D o una curva de un boceto plano como herramienta de división, no ambas",
+    "ui.split_face_one_tool": "Elige un plano o una cara como herramienta de división, o curvas de un solo boceto",
+    "ui.split_face_remove_curve": "Quitar esta curva de la herramienta de división",
+    "ui.split_face_saved_direction": "Dirección guardada",
+    "ui.split_face_tool_tip": "Un plano, una cara (su superficie extendida), una curva de un boceto plano (se dividen todas sus curvas) o curvas 3D de un boceto (cada una elegida divide)"
+  }
+}

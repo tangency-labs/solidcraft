@@ -185,10 +185,15 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::view_gizmo::pick_style(app, style);
             }
         }
+        "ui.navigatorPosition" => {
+            if let Some(position) = p.get("position").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                app.preferences.navigator_position = position;
+            }
+        }
         "ui.navPreset" => {
             // Picked here, a preset sets what Preferences › Navigation sets for it.
             if let Some(preset) = crate::prefs::NAV_PRESETS.iter().find(|preset| p.get("preset").and_then(Value::as_str) == Some(preset.id)) {
-                crate::prefs::choose_nav_preset(&mut app.preferences, preset);
+                app.preferences.navigation.choose_preset(preset);
             }
         }
         "ui.findJoint" => {
@@ -257,6 +262,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::browser::toggle_sketches_folder(app, component, scope);
             }
         }
+        "ui.canvasesFolderVisible" => crate::browser::toggle_canvases_folder(app),
         "ui.originAll" => {
             app.set_origin_shown(true);
             let _ = app.run("browser.visibility", json!({ "items": ["O", "X", "Y", "Z", "XY", "XZ", "YZ"], "visible": true }));
@@ -271,9 +277,16 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 let _ = app.run("browser.visibility", json!({ "items": keys, "visible": show }));
             }
         }
+        "ui.lookAtSection" => {
+            if let Some(section) = p.get("section") {
+                crate::section_look_at::look_at(app, section);
+            }
+        }
         "ui.lookAt" => {
             let st = crate::open_meshing::session_world(&app.session);
-            if let Some(ss) = id_of(p, "sketch").and_then(|id| st.sketch(id)) {
+            if let Some(section) = p.get("section") {
+                crate::section_look_at::look_at(app, section);
+            } else if let Some(ss) = id_of(p, "sketch").and_then(|id| st.sketch(id)) {
                 let to = crate::dialogs::onto_sketch(app.cam.looking_from(ss.plane.normal()), ss);
                 app.animate_to(to);
             } else if let Some(plane) = p.get("plane").and_then(Value::as_str).and_then(|name| crate::dialogs::plane_by_name(&app.session, name)) {

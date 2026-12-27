@@ -30,7 +30,8 @@
 //! tangency-labs/solidcore#423).
 //! `do_filleting` ends with the fork's `SplitFilletFacesAtRadiusCorners`, which the fork
 //! runs in `DoFillet` only, so a session driven step by step splits a round at its radius
-//! law's corners too.
+//! law's corners too. Then (not upstream) the end ribs noted with a knee are cut there
+//! (`end_rib_knees`).
 //! A failing `CreateFilletBrep` (or one that makes no faces) that noted no error notes
 //! `SM_FILERR_EDGE_PROBLEM` with what failed, and the caller's error info gets it (not
 //! upstream, #11360: upstream leaves code 0 and the default comment there).
@@ -44,9 +45,11 @@ use super::{invalid, FilletBody, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_cliff_overflow::Refusal;
 use crate::blend::fillet_corner::p1::keeping_cause;
 use crate::blend::fillet_executive::p3::{
-    caught, ErrorInfo, FilletExecutive, FilletFinishAccess, StitchAttempt, StitchSettings,
+    caught, ErrorInfo, FilletExecutive, FilletFinishAccess, NoRoomReason, StitchAttempt,
+    StitchSettings,
 };
 use crate::blend::fillet_geom::p1::FilletErrorType;
+use crate::blend::law_corners::corners_after_the_trim;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, Behavior, TagData};
@@ -55,7 +58,7 @@ use crate::geom::tol::approx_tol3d;
 use crate::kernel::Kernel;
 use crate::surface::procedural_blend::NetScope;
 use crate::topology::brep::{p1, p3};
-use crate::topology::{Brep, BrepId, EdgeId};
+use crate::topology::{Brep, BrepId, EdgeId, VertexId};
 use std::collections::BTreeSet;
 
 /// (#29989) the session's lists of bands that cross past their ends, meet at free ends and
@@ -189,7 +192,7 @@ pub(crate) struct OpenInput {
     kept: Option<SolidError>,
 }
 
-type InputEdge = (Vec<Option<crate::topology::VertexId>>, usize);
+type InputEdge = (Vec<Option<VertexId>>, usize);
 
 /// A lamina edge's curve, the interval between its vertices and its tolerance.
 type BoundaryPiece = (
@@ -781,6 +784,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         }
         let before = p1::edges(self.0.target, None)?;
         let vertices_before = std::mem::take(&mut self.0.vertices_before);
+        let past_a_foot = self.0.corners.iter().any(|c| !c.foot_ends.is_empty());
         // The cleanup's face and edge merges notify through the session's store, so the
         // survivors keep the attributes of the objects merged into them.
         let result = self.with_target_env(k, |k, target, env| {
@@ -800,7 +804,26 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
                 .into_iter()
                 .filter(|v| !vertices_before.contains(v))
                 .collect();
-            crate::boolean::merge::p1::place_vertices_on_face_corners(k, target, &vertices, env)
+            crate::boolean::merge::p1::place_vertices_on_face_corners(k, target, &vertices, env)?;
+            // (#33644) and, once they stand where they stay, they and the vertices their edges
+            // lead to cover their own distances from their edges' ends and their faces: an edge
+            // joined there was measured where its own curve ends
+            let mut joined: BTreeSet<VertexId> = BTreeSet::new();
+            for &v in &vertices {
+                joined.insert(v);
+                for e in crate::topology::vertex::edges(target, v, None)? {
+                    joined.extend(crate::topology::edge::other_vertex(target, e, Some(v))?);
+                }
+            }
+            // (#36057) but only at an end past a foot round, and where the round is refused
+            // without: grown, a corner moves the edges of the rounds and shells made after it
+            let grow = past_a_foot || k.trace_ends_closed();
+            for v in joined {
+                if crate::topology::vertex::cover_ends_and_faces(k, target, v, grow)? && !grow {
+                    k.note_left_short();
+                }
+            }
+            Ok(())
         });
         let cleared = self.clear_deleted_edges(&before);
         result.and(cleared)
@@ -1093,6 +1116,12 @@ impl FilletSession<'_> {
         } else {
             Ok(())
         };
+        // (not upstream) an end rib that leaves its tangent end through a knee too sharp
+        // for one edge is cut at the knee's end, exactly (`end_rib_knees`)
+        let split = match (&status, split) {
+            (Ok(()), Ok(())) => self.cut_end_ribs_at_knees(k),
+            (_, split) => split,
+        };
         // (not upstream, WR-661) an open result kept in place of the orientation's
         // failure must be valid once finished
         let status = match (status, &split) {
@@ -1126,16 +1155,37 @@ impl FilletSession<'_> {
                 match valid {
                     Ok(true) => status,
                     Ok(false) => {
-                        let (crossing, meeting, run_ons) = lists;
-                        self.objects.bands_crossing_past_ends = crossing;
-                        self.objects.bands_meeting_at_free_ends = meeting;
-                        self.objects.run_ons_along_rails = run_ons;
+                        self.restore_band_lists(lists.clone());
                         self.executive.refuse_held_rail(held)
                     }
                     Err(stop) => Err(stop),
                 }
             }
             _ => status,
+        };
+        // (not upstream) an End's refusal for its size, held back while its round was carried
+        // on to the one facing it: returned as it was made where the blend then failed and
+        // names no size that builds, so the caller still learns one
+        let unsized_failure = (status.is_err() || split.is_err())
+            && !stopped(&status)
+            && !stopped(&split)
+            && !(self.executive.error.code == FilletErrorType::NoRoom as i32
+                && self.executive.fit_size().is_some_and(|fit| fit.size > 0.0));
+        let status = match self.executive.held_end.take_if(|_| unsized_failure) {
+            Some(held) => {
+                self.restore_band_lists(lists);
+                self.executive.refuse_held_end(held)
+            }
+            // likewise where a blend was run on all the way round to meet itself or those facing
+            // it: it is too large for its edge, with no size
+            None if unsized_failure && self.runs_all_round() => {
+                self.restore_band_lists(lists);
+                self.executive.record_no_room(
+                    NoRoomReason::CornersTakeWholeEdge,
+                    "Fillet Error: a blend run on past both ends of its edge, all the way round, does not build (the blend is larger than its edge allows)",
+                )
+            }
+            None => status,
         };
         // (not upstream) the blend face log is read after the split, whose faces replace
         // the round's
@@ -1185,6 +1235,20 @@ impl FilletSession<'_> {
             self.objects.bands_meeting_at_free_ends.clone(),
             self.objects.run_ons_along_rails.clone(),
         )
+    }
+
+    /// Whether a blend of the session was run on past both ends of its edge, all the way round
+    /// (`FilletSolver::runs_all_round`).
+    fn runs_all_round(&self) -> bool {
+        let mut solvers = self.objects.solvers.iter().flatten();
+        solvers.any(|solver| solver.base().runs_all_round)
+    }
+
+    /// Puts the session's lists of bands back as [`Self::band_lists`] read them.
+    fn restore_band_lists(&mut self, (crossing, meeting, run_ons): BandLists) {
+        self.objects.bands_crossing_past_ends = crossing;
+        self.objects.bands_meeting_at_free_ends = meeting;
+        self.objects.run_ons_along_rails = run_ons;
     }
 
     /// WR-459 (#17169): marks each face of the target, as filleting starts, with
@@ -1306,6 +1370,42 @@ impl FilletSession<'_> {
         mut error_out: Option<&mut ErrorInfo<FilletObject>>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::session::filleting");
+        if let Some(event) = self.consumed_riser.take() {
+            // Installation shares the session's attribute ownership and face ledger.
+            let attrs = super::body_attributes(
+                &self.objects.attributes,
+                self.objects.target,
+                self.objects.target_serial,
+            )?;
+            self.objects.target.set_attributes(attrs);
+            let result = event.install(k, self.objects.target);
+            super::seed_body_attributes(
+                &mut self.objects.attributes,
+                self.objects.target,
+                self.objects.target_serial,
+            )?;
+            self.objects.target.take_attributes();
+            let faces = match result {
+                Ok(faces) => faces,
+                Err(error) if error.is_cancelled() => return Err(error),
+                Err(_) => {
+                    // install rolls back its body edits. With the cached event consumed,
+                    // corners now follow the ordinary executive, including turns.
+                    return self
+                        .create_corners(k, None)
+                        .and_then(|()| self.do_filleting_steps(k, error_out.as_deref_mut()));
+                }
+            };
+            for face in faces {
+                self.mark_target_blend_face(
+                    k,
+                    face,
+                    crate::blend::definition_check::BlendFaceKind::ExactRound,
+                )?;
+            }
+            self.consumed_riser_installed = true;
+            return Ok(());
+        }
         self.sync_self_intersection_handler();
         // solidcore-native (WR-697 addendum; the fork refuses this only in its capi): a
         // setback set on a made corner (SetSetBackDist) that builds none (neither the
@@ -1438,7 +1538,17 @@ impl FilletSession<'_> {
             // with the sheet's boundary)
             let sectioned = session.executive.open_ends.iter().any(|end| end.section);
             if open_setback || sectioned || session.executive.cliff_overflow {
-                let result = session.trim_at_creases(k);
+                // (not the fork's, tangency-labs/solidcraft#29652) an overflow's creases may
+                // cross its radius law's corners, so the exact round is built there first: the
+                // joined surface is off it there, and a corner the trim cut could not be built
+                // (after it on the second try of a refused blend, `with_corners_after_the_trim`)
+                let before_the_trim = session.executive.cliff_overflow && !corners_after_the_trim();
+                let result = if before_the_trim {
+                    session.build_law_corners_in_sheet(k)
+                } else {
+                    Ok(())
+                }
+                .and_then(|()| session.trim_at_creases(k));
                 // not the fork's (#27668): an overflow into the material at an end of mixed
                 // convexity that does not trim names the size that stays on its face
                 let result = session.refuse_end_overflow_not_trimmed(k, result);
@@ -1988,11 +2098,7 @@ mod ball_fit_tests {
             let Err(SolidError::FilletRefused { reason, fit, .. }) = result else {
                 panic!("r{radius}: {result:?}");
             };
-            assert_eq!(
-                reason,
-                Some(crate::blend::fillet_executive::NoRoomReason::BallDoesNotFit),
-                "r{radius}"
-            );
+            assert_eq!(reason, Some(NoRoomReason::BallDoesNotFit), "r{radius}");
             assert!(fit.size > 0.0 && fit.size <= 3.0, "r{radius}: {}", fit.size);
             assert_eq!(code, NO_ROOM, "r{radius}: NoRoom");
         }

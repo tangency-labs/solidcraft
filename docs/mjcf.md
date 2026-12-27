@@ -45,6 +45,10 @@ meshes are written first and the `.xml` last.
   [collision shapes](urdf.md#collision-shapes) of its own. Then the mesh is only drawn
   (`contype="0" conaffinity="0"`), and each shape is a geom that collides (`group="3"`): a `box`,
   `cylinder` or `sphere`, or the mesh of the bodies that collide as theirs.
+- **Flat sheets:** MuJoCo refuses a mesh without volume, so a component that is only a flat
+  surface gets `inertia="shell"` on its `<mesh>`. That needs MuJoCo 3.3.0 or later; every other
+  mesh is written without it. MuJoCo takes no mesh with fewer than four corners, so it still
+  refuses a model with a component that is only a flat triangle.
 - **Colour:** the first body's colour, as the geom's `rgba`.
 - **Frames** ([Frames](urdf.md#frames)) are `site`s of their part's body.
 
@@ -78,8 +82,8 @@ match.
 
 - **Limits of one value** (a joint held at 20°, say) are a `joint` constraint that holds the joint
   there: MuJoCo leaves a joint whose `range` is one value free.
-- **Dynamics** ([Joint dynamics](urdf.md#joint-dynamics)): the damping and friction saved for a
-  joint's value are its `damping` and `frictionloss`. A ball joint has one of each: those of its
+- **Dynamics** ([Joint dynamics](urdf.md#joint-dynamics)): the damping, friction and armature
+  saved for a joint's value are its `damping`, `frictionloss` and `armature`. A ball joint has one of each: those of its
   last value, with a warning if the others differ. The effort saved is the joint's motor's limit
   (below). MJCF has no velocity limit, so a saved velocity is not written.
 
@@ -129,6 +133,15 @@ close a loop becomes an `<equality>` constraint between the bodies of its two si
   reference` the export warns that the loop is not closed at zero.
 - With `expand_linked` or `pose` the reply carries a `report` with `expanded`, `skipped` (with
   reasons) and `welded`; without them it has none.
+
+## Tendons
+
+`tendons: true` writes every cable route (`route.create`) as a spatial tendon, and a list of route
+names writes those: a `<site>` at each anchor, in the body of the part it is on, at its point in
+that body's frame, and a `<spatial>` tendon through the sites in the route's order. At any pose the
+tendon's length is the route's polyline through its anchors, as `route.list` places them. A route
+with an anchor on no written part is left out, and a name no route has is a warning. Routes wrap no
+pulley or pin: the tendon is straight between anchors, as the route is.
 
 ## Not covered
 

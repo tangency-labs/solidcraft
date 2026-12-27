@@ -421,14 +421,22 @@ fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], through
         through_wall(right, &right_pieces, root, across, &|q: Vec2| affine::parallelogram_point(p, across, y, q.x, q.y), tol)?
             .ok_or(no(JointPart::Right))?
     } else {
-        // the second part's toe: where its groove meets its outer faces, the first across the joint
-        let outer: Vec<Vec2> = pieces(right, right.outer, &plane, &at)?.iter().flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s))).collect();
-        let right_toe = right_pieces
-            .iter()
-            .flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s)))
-            .filter(|p| outer.iter().any(|q| near(*p, *q, tol)))
-            .min_by(|p, q| p.x.total_cmp(&q.x))
-            .ok_or(no(JointPart::Right))?;
+        // the second part's toe: where its groove meets its outer faces, the nearest the first's
+        // (the cut's origin; a cut across one wall of a channel's end meets its other wall too,
+        // just as far across the joint, B15 SM34)
+        // (an end on an outer face as the kernel finds it: a bend held as a spline, an extruded
+        // channel's, gives no section of its own to meet, B15 SM34)
+        let mut right_toe: Option<Vec2> = None;
+        for q in right_pieces.iter().flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s))) {
+            if right_toe.is_some_and(|r| r.x * r.x + r.y * r.y <= q.x * q.x + q.y * q.y) {
+                continue;
+            }
+            let world = affine::parallelogram_point(p, across, y, q.x, q.y);
+            if right.part.closest_to_point(right.outer, &[], world)?.is_some_and(|c| c.distance <= tol) {
+                right_toe = Some(q);
+            }
+        }
+        let right_toe = right_toe.ok_or(no(JointPart::Right))?;
         walk(&right_pieces, right_toe, tol).ok_or(no(JointPart::Right))?
     };
     let faces = [left_wall.iter().map(|&(f, _)| f).collect(), right_wall.iter().map(|&(f, _)| f).collect()];

@@ -10,12 +10,28 @@
 //! egui still gets its pointer from winit, as the web app's egui gets the browser's mouse events
 //! for a pen.
 //!
+//! Hover follows the web's `pointerover` and `pointerleave`: a pen's first event over the window
+//! comes after an Enter, and it gets a Leave when it moves off the window (the master pointer's
+//! Leave, which names the device that caused it), or on Xorg when it goes out of range above it
+//! (XInput 1's ProximityOut; XInput 2 has no proximity events). XWayland gives a pen no proximity
+//! class and sends nothing when it goes out of range or moves onto a Wayland window (most windows
+//! on KDE and GNOME), so there a pen only leaves by moving onto another X11 window, or when the
+//! mouse takes the cursor away. A thread waits on the connection and wakes the app for each event,
+//! so a pen taken out of range over an idle window still ends its hover.
+//! X has one cursor for the mouse and the pen: when the mouse takes it off the window, a pen still
+//! in range leaves too, since X sends the pen's events, its ProximityOut included, to whatever
+//! window the cursor is over now.
+//!
 //! Which device is a pen comes from what X says about it: its XInput device type (`TABLET`,
 //! `STYLUS`, `ERASER`) or an absolute `Abs Pressure` axis, never its name. A device X calls a
 //! touchpad (`TOUCHPAD`, or `TOUCH` for a tablet's finger surface) stays the mouse, pressure axis or
 //! not. Touchscreens are left to winit's touch events.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+use x11rb::protocol::Event;
 
 use solidcraft_ui_egui::input_sources::{Phase, PointerEvent, Source};
 
@@ -76,6 +92,10 @@ pub enum Kind {
     Motion,
     Press,
     Release,
+    /// The pointer came over the window.
+    Enter,
+    /// It moved off the window, or out of range above it.
+    Leave,
 }
 
 /// One XInput2 device event, as plain data (so the mapping is testable without an X server).
@@ -137,6 +157,8 @@ pub fn to_event(device: &Device, e: &XEvent, pixels_per_point: f32, time: f64) -
     let mut buttons = held_bits(e.held);
     let (phase, button) = match kind {
         Kind::Motion => (Phase::Move, None),
+        Kind::Enter => (Phase::Enter, None),
+        Kind::Leave => (Phase::Leave, None),
         Kind::Press | Kind::Release => {
             let (bit, number) = button_bits(e.detail)?;
             if kind == Kind::Press {
@@ -159,6 +181,49 @@ pub fn to_event(device: &Device, e: &XEvent, pixels_per_point: f32, time: f64) -
     Some(event)
 }
 
+/// Which pens are over the window, with their source (pen or eraser), so each one's Enter and
+/// Leave come once, as the web's `pointerover` and `pointerleave` do. The mouse's pass through as
+/// X sends them.
+#[derive(Default)]
+pub struct Over(HashMap<i64, Source>);
+
+impl Over {
+    /// One event, as the events to send: an Enter goes first when a pen wasn't over the window
+    /// yet, and a pen's Enter or Leave only goes when it changes that. The mouse's Leave takes
+    /// every pen still over the window with it, first.
+    pub fn track(&mut self, e: PointerEvent, out: &mut Vec<PointerEvent>) {
+        if !e.is_pen() {
+            if e.phase == Phase::Leave {
+                let mut pens: Vec<_> = self.0.drain().collect();
+                pens.sort_unstable_by_key(|(id, _)| *id);
+                for (id, source) in pens {
+                    out.push(PointerEvent::new(source, id, Phase::Leave, e.sample.pos, e.sample.time));
+                }
+            }
+            out.push(e);
+            return;
+        }
+        match e.phase {
+            Phase::Leave => {
+                if self.0.remove(&e.id).is_some() {
+                    out.push(e);
+                }
+            }
+            Phase::Enter => {
+                if self.0.insert(e.id, e.source).is_none() {
+                    out.push(e);
+                }
+            }
+            _ => {
+                if self.0.insert(e.id, e.source).is_none() {
+                    out.push(PointerEvent { phase: Phase::Enter, button: None, ..e.clone() });
+                }
+                out.push(e);
+            }
+        }
+    }
+}
+
 /// X server milliseconds on the stream's clock: the first event fixes the offset.
 #[derive(Default)]
 pub struct Clock {
@@ -174,10 +239,13 @@ impl Clock {
 
 /// The window's XInput2 events from a connection of its own.
 pub struct Reader {
-    conn: x11rb::rust_connection::RustConnection,
+    conn: Arc<x11rb::rust_connection::RustConnection>,
+    /// The connection's events, as the waiting thread reads them.
+    events: Receiver<Event>,
     window: u32,
     devices: HashMap<u16, Device>,
     clock: Clock,
+    over: Over,
 }
 
 /// The reader's error: X said no or the connection broke. The stream then reads winit as before.
@@ -185,7 +253,8 @@ type Failed = Box<dyn std::error::Error>;
 
 impl Reader {
     /// Read the pointer devices of an X11 window; `Ok(None)` when it isn't one (native Wayland).
-    pub fn open(window: &dyn raw_window_handle::HasWindowHandle) -> Result<Option<Self>, Failed> {
+    /// `wake` is called from another thread when X has sent events.
+    pub fn open(window: &dyn raw_window_handle::HasWindowHandle, wake: impl Fn() + Send + 'static) -> Result<Option<Self>, Failed> {
         use raw_window_handle::RawWindowHandle;
         use x11rb::connection::Connection;
         use x11rb::protocol::xinput::{ConnectionExt, EventMask, XIEventMask};
@@ -201,12 +270,17 @@ impl Reader {
         conn.xinput_xi_query_version(2, 2)?.reply()?;
         // Devices plugged in later (a pen's eraser often appears on first use) are selected then.
         conn.xinput_xi_select_events(root, &[EventMask { deviceid: 0, mask: vec![XIEventMask::HIERARCHY] }])?.check()?;
-        let mut reader = Reader { conn, window, devices: HashMap::new(), clock: Clock::default() };
+        let conn = Arc::new(conn);
+        let waiting = Arc::clone(&conn);
+        // The thread ends when the connection breaks; `poll` then reports it.
+        let events = forward(move || waiting.wait_for_event().ok(), wake)?;
+        let mut reader = Reader { conn, events, window, devices: HashMap::new(), clock: Clock::default(), over: Over::default() };
         reader.select_devices()?;
         Ok(Some(reader))
     }
 
-    /// Learn every slave pointer device and select its motion and buttons on the window.
+    /// Learn every slave pointer device and select its motion and buttons on the window, the
+    /// master pointer's Enter and Leave, and each pen's ProximityOut.
     fn select_devices(&mut self) -> Result<(), Failed> {
         use x11rb::protocol::xinput::{ConnectionExt, DeviceClassData, DeviceType, EventMask, ValuatorMode, XIEventMask};
         use x11rb::protocol::xproto::ConnectionExt as _;
@@ -223,9 +297,18 @@ impl Reader {
             names.insert(atom, name.clone());
             Ok(name)
         };
-        let mut masks = Vec::new();
+        // XIAllMasterDevices: Enter and Leave name the slave that caused them. Only button presses
+        // and touches are one client's per device, so winit's selection stays as it is.
+        let mut masks = vec![EventMask { deviceid: 1, mask: vec![XIEventMask::ENTER | XIEventMask::LEAVE] }];
+        let mut proximity = Vec::new();
         self.devices.clear();
         for info in self.conn.xinput_xi_query_device(0u16)?.reply()?.infos {
+            // A crossing X makes without a slave (a window mapped under the pointer) names the
+            // master: that one is the mouse's.
+            if info.type_ == DeviceType::MASTER_POINTER {
+                self.devices.insert(info.deviceid, Device { source: Source::Mouse, pressure: None, tilt_x: None, tilt_y: None });
+                continue;
+            }
             if !(info.type_ == DeviceType::SLAVE_POINTER && info.enabled) {
                 continue;
             }
@@ -252,6 +335,9 @@ impl Reader {
             let valuators: Vec<Valuator> =
                 labels.iter().map(|(label, axis, absolute)| Valuator { label, axis: *axis, absolute: *absolute }).collect();
             if let Some(device) = classify(type_name.as_deref(), &valuators, direct_touch) {
+                if device.source != Source::Mouse {
+                    proximity.extend(self.proximity_out(info.deviceid));
+                }
                 self.devices.insert(info.deviceid, device);
                 masks.push(EventMask {
                     deviceid: info.deviceid,
@@ -259,47 +345,111 @@ impl Reader {
                 });
             }
         }
-        if !masks.is_empty() {
-            self.conn.xinput_xi_select_events(self.window, &masks)?.check()?;
+        self.conn.xinput_xi_select_events(self.window, &masks)?.check()?;
+        if !proximity.is_empty() {
+            self.conn.xinput_select_extension_event(self.window, &proximity)?.check()?;
         }
         Ok(())
     }
 
+    /// XInput 1's event class for a device's ProximityOut; `None` when the device has no
+    /// proximity, as every XWayland pen (its pen then leaves only by moving onto another X11 window).
+    fn proximity_out(&self, device: u16) -> Option<u32> {
+        use x11rb::protocol::xinput::{ConnectionExt, InputClass};
+
+        let id = u8::try_from(device).ok()?;
+        let reply = self.conn.xinput_open_device(id).ok()?.reply().ok()?;
+        let class = reply.class_info.iter().find(|c| c.class_id == InputClass::PROXIMITY)?;
+        // ProximityIn is the class's base, ProximityOut the next.
+        Some((u32::from(id) << 8) | u32::from(class.event_type_base.wrapping_add(1)))
+    }
+
     /// The events X has sent since the last call, as stream events.
     pub fn poll(&mut self, pixels_per_point: f32, now: f64, out: &mut Vec<PointerEvent>) -> Result<(), Failed> {
-        use x11rb::connection::Connection;
-        use x11rb::protocol::Event;
-        use x11rb::protocol::xinput::{ButtonPressEvent, PointerEventFlags};
-
-        let plain = |e: &ButtonPressEvent, kind: Kind| XEvent {
-            device: e.deviceid,
-            kind: Some(kind),
-            detail: e.detail,
-            x: f64::from(e.event_x) / 65536.0,
-            y: f64::from(e.event_y) / 65536.0,
-            held: e.button_mask.first().copied().unwrap_or(0),
-            axes: axes(&e.valuator_mask, &e.axisvalues),
-            time: e.time,
-            emulated: e.flags.contains(PointerEventFlags::POINTER_EMULATED),
-        };
         // Bounded: a flood is read over several frames.
         for _ in 0..4096 {
-            let Some(event) = self.conn.poll_for_event()? else { return Ok(()) };
-            let (e, kind) = match &event {
-                Event::XinputMotion(e) => (e, Kind::Motion),
-                Event::XinputButtonPress(e) => (e, Kind::Press),
-                Event::XinputButtonRelease(e) => (e, Kind::Release),
-                Event::XinputHierarchy(_) => {
-                    self.select_devices()?;
-                    continue;
-                }
-                _ => continue,
+            let event = match self.events.try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return Err("the X connection closed".into()),
             };
-            let Some(device) = self.devices.get(&e.deviceid) else { continue };
+            if let Event::XinputHierarchy(_) = event {
+                self.select_devices()?;
+                continue;
+            }
+            let Some(e) = x_event(&event) else { continue };
+            let Some(device) = self.devices.get(&e.device) else { continue };
             let time = self.clock.seconds(e.time, now);
-            out.extend(to_event(device, &plain(e, kind), pixels_per_point, time));
+            if let Some(event) = to_event(device, &e, pixels_per_point, time) {
+                self.over.track(event, out);
+            }
         }
         Ok(())
+    }
+}
+
+/// Hand each value `next` gives to the returned receiver from a thread of its own, calling `wake`
+/// after each; the thread ends when `next` gives `None` or the receiver is gone.
+fn forward<E: Send + 'static>(
+    mut next: impl FnMut() -> Option<E> + Send + 'static,
+    wake: impl Fn() + Send + 'static,
+) -> std::io::Result<Receiver<E>> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("x11 pointers".into()).spawn(move || {
+        while let Some(e) = next() {
+            if send.send(e).is_err() {
+                break;
+            }
+            wake();
+        }
+    })?;
+    Ok(receive)
+}
+
+/// One X event as a device event, if it is one the stream takes.
+fn x_event(event: &Event) -> Option<XEvent> {
+    use x11rb::protocol::xinput::{ButtonPressEvent, EnterEvent, NotifyDetail, PointerEventFlags};
+
+    let plain = |e: &ButtonPressEvent, kind: Kind| XEvent {
+        device: e.deviceid,
+        kind: Some(kind),
+        detail: e.detail,
+        x: f64::from(e.event_x) / 65536.0,
+        y: f64::from(e.event_y) / 65536.0,
+        held: e.button_mask.first().copied().unwrap_or(0),
+        axes: axes(&e.valuator_mask, &e.axisvalues),
+        time: e.time,
+        emulated: e.flags.contains(PointerEventFlags::POINTER_EMULATED),
+    };
+    // The master's crossing, by the slave that caused it; one into or out of a child window
+    // isn't one of the window's.
+    let crossing = |e: &EnterEvent, kind: Kind| {
+        (e.detail != NotifyDetail::INFERIOR).then(|| XEvent {
+            device: e.sourceid,
+            kind: Some(kind),
+            x: f64::from(e.event_x) / 65536.0,
+            y: f64::from(e.event_y) / 65536.0,
+            held: e.buttons.first().copied().unwrap_or(0),
+            time: e.time,
+            ..XEvent::default()
+        })
+    };
+    match event {
+        Event::XinputMotion(e) => Some(plain(e, Kind::Motion)),
+        Event::XinputButtonPress(e) => Some(plain(e, Kind::Press)),
+        Event::XinputButtonRelease(e) => Some(plain(e, Kind::Release)),
+        Event::XinputEnter(e) => crossing(e, Kind::Enter),
+        Event::XinputLeave(e) => crossing(e, Kind::Leave),
+        // The top bit says more events follow; the rest is the device.
+        Event::XinputProximityOut(e) => Some(XEvent {
+            device: u16::from(e.device_id & 0x7f),
+            kind: Some(Kind::Leave),
+            x: f64::from(e.event_x),
+            y: f64::from(e.event_y),
+            time: e.time,
+            ..XEvent::default()
+        }),
+        _ => None,
     }
 }
 
@@ -391,6 +541,133 @@ mod tests {
         assert_eq!(to_event(&mouse, &moved, 0.0, 0.0), None);
         let flat = Device { pressure: Some(axis(2, 1.0, 1.0)), ..pen() };
         assert_eq!(to_event(&flat, &XEvent { axes: vec![(2, 1.0)], ..moved }, 1.0, 0.0).unwrap().sample.pressure, None);
+    }
+
+    /// Crossings keep their device: a pen's Enter and Leave are the pen's, a mouse's the mouse's.
+    #[test]
+    fn crossings_keep_their_device() {
+        let leave = XEvent { device: 12, kind: Some(Kind::Leave), x: 4.0, y: 6.0, held: 1 << 3, ..XEvent::default() };
+        let e = to_event(&pen(), &leave, 2.0, 0.0).unwrap();
+        assert_eq!((e.source, e.phase, e.buttons, e.button), (Source::Pen, Phase::Leave, 2, None));
+        assert_eq!(e.sample.pos, egui::pos2(2.0, 3.0));
+        let mouse = classify(Some("MOUSE"), &[], false).unwrap();
+        let e = to_event(&mouse, &XEvent { kind: Some(Kind::Enter), ..leave }, 1.0, 0.0).unwrap();
+        assert_eq!((e.source, e.id, e.phase), (Source::Mouse, MOUSE, Phase::Enter));
+    }
+
+    /// A pen comes over the window once: its first event brings an Enter, X's own Enter after
+    /// that brings nothing, and each Leave (off the window, out of range) goes once. Its hover
+    /// moves and a barrel press while hovering keep it over; the mouse passes through.
+    #[test]
+    fn a_pen_enters_and_leaves_once() {
+        let at = egui::pos2(1.0, 1.0);
+        let pen = |phase| PointerEvent::new(Source::Pen, PEN_IDS + 12, phase, at, 0.0);
+        let mut over = Over::default();
+        let mut out = Vec::new();
+        for phase in [Phase::Move, Phase::Enter, Phase::Move, Phase::Down, Phase::Leave, Phase::Leave, Phase::Enter, Phase::Leave] {
+            over.track(pen(phase), &mut out);
+        }
+        let phases: Vec<_> = out.iter().map(|e| e.phase).collect();
+        assert_eq!(phases, [Phase::Enter, Phase::Move, Phase::Move, Phase::Down, Phase::Leave, Phase::Enter, Phase::Leave]);
+        assert_eq!(out[0].button, None);
+        out.clear();
+        over.track(PointerEvent::new(Source::Mouse, MOUSE, Phase::Leave, at, 0.0), &mut out);
+        assert_eq!(out.len(), 1, "the mouse's Leave goes as X sent it");
+    }
+
+    /// A pen hovers, then the mouse takes the cursor off the window (seen on Xorg with a uinput
+    /// tablet): X sends the pen's ProximityOut to the window under the cursor now, not this one,
+    /// so the mouse's Leave is the pen's Leave too. Back over the window it enters again.
+    #[test]
+    fn the_mouse_taking_the_cursor_away_ends_a_pens_hover() {
+        let mouse = classify(Some("MOUSE"), &[], false).unwrap();
+        let eraser = Device { source: Source::Eraser, ..pen() };
+        let hover = |device| XEvent { device, kind: Some(Kind::Motion), x: 4.0, y: 6.0, ..XEvent::default() };
+        let mouse_leave = XEvent { device: 4, kind: Some(Kind::Leave), x: 2558.0, y: 799.0, time: 9, ..XEvent::default() };
+        let mut over = Over::default();
+        let mut out = Vec::new();
+        over.track(to_event(&pen(), &hover(12), 1.0, 0.0).unwrap(), &mut out);
+        over.track(to_event(&eraser, &hover(13), 1.0, 0.0).unwrap(), &mut out);
+        out.clear();
+        over.track(to_event(&mouse, &mouse_leave, 2.0, 1.0).unwrap(), &mut out);
+        let left: Vec<_> = out.iter().map(|e| (e.source, e.id, e.phase, e.sample.pos)).collect();
+        let at = egui::pos2(1279.0, 399.5);
+        assert_eq!(
+            left,
+            [
+                (Source::Pen, PEN_IDS + 12, Phase::Leave, at),
+                (Source::Eraser, PEN_IDS + 13, Phase::Leave, at),
+                (Source::Mouse, MOUSE, Phase::Leave, at)
+            ]
+        );
+        out.clear();
+        // A late ProximityOut for the pen that already left adds nothing.
+        over.track(to_event(&pen(), &XEvent { kind: Some(Kind::Leave), ..hover(12) }, 1.0, 2.0).unwrap(), &mut out);
+        assert!(out.is_empty());
+        over.track(to_event(&pen(), &hover(12), 1.0, 3.0).unwrap(), &mut out);
+        assert_eq!(out.iter().map(|e| e.phase).collect::<Vec<_>>(), [Phase::Enter, Phase::Move]);
+    }
+
+    /// A pen taken out of range over an idle window: the waiting thread wakes the app, and the
+    /// ProximityOut it read becomes the pen's Leave with no other event.
+    #[test]
+    fn out_of_range_wakes_the_app_and_leaves() {
+        use x11rb::protocol::xinput::ProximityOutEvent;
+        let (woke, wakes) = std::sync::mpsc::channel();
+        let mut queued =
+            vec![Event::XinputProximityOut(ProximityOutEvent { device_id: 12, event_x: 4, event_y: 6, ..Default::default() })].into_iter();
+        let events = forward(
+            move || queued.next(),
+            move || {
+                woke.send(()).ok();
+            },
+        )
+        .unwrap();
+        wakes.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let e = x_event(&events.recv().unwrap()).unwrap();
+        assert_eq!((e.device, e.kind), (12, Some(Kind::Leave)));
+        let mut over = Over::default();
+        let mut out = Vec::new();
+        let hover = XEvent { device: 12, kind: Some(Kind::Motion), x: 4.0, y: 6.0, ..XEvent::default() };
+        for e in [hover, e] {
+            over.track(to_event(&pen(), &e, 1.0, 0.0).unwrap(), &mut out);
+        }
+        let phases: Vec<_> = out.iter().map(|e| e.phase).collect();
+        assert_eq!(phases, [Phase::Enter, Phase::Move, Phase::Leave]);
+        assert!(events.recv().is_err(), "the thread ends with its source");
+    }
+
+    /// A pen as XWayland reports it: no XInput type, the pressure and tilt axes, and no proximity
+    /// class. It is still a pen, and with no ProximityOut it stays over the window until it moves
+    /// onto another X11 window.
+    #[test]
+    fn an_xwayland_pen_leaves_only_by_moving_off() {
+        let xwayland = classify(
+            None,
+            &[
+                Valuator { label: "Abs X", axis: axis(0, 0.0, 65535.0), absolute: true },
+                Valuator { label: "Abs Y", axis: axis(1, 0.0, 65535.0), absolute: true },
+                Valuator { label: "Abs Pressure", axis: axis(2, 0.0, 65535.0), absolute: true },
+                Valuator { label: "Abs Tilt X", axis: axis(3, -90.0, 90.0), absolute: true },
+                Valuator { label: "Abs Tilt Y", axis: axis(4, -90.0, 90.0), absolute: true },
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(xwayland.source, Source::Pen);
+        assert!(xwayland.pressure.is_some() && xwayland.tilt_x.is_some());
+        let mut over = Over::default();
+        let mut out = Vec::new();
+        let hover = XEvent { device: 12, kind: Some(Kind::Motion), x: 4.0, y: 6.0, ..XEvent::default() };
+        for _ in 0..3 {
+            over.track(to_event(&xwayland, &hover, 1.0, 0.0).unwrap(), &mut out);
+        }
+        let phases: Vec<_> = out.iter().map(|e| e.phase).collect();
+        assert_eq!(phases, [Phase::Enter, Phase::Move, Phase::Move, Phase::Move], "no Leave until it moves off");
+        out.clear();
+        let off = XEvent { kind: Some(Kind::Leave), ..hover };
+        over.track(to_event(&xwayland, &off, 1.0, 0.0).unwrap(), &mut out);
+        assert_eq!(out.iter().map(|e| e.phase).collect::<Vec<_>>(), [Phase::Leave]);
     }
 
     /// Axis numbers come from the mask's set bits, across words, matched to the values in order.
