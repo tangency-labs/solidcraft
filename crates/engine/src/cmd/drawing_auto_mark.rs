@@ -228,6 +228,7 @@ fn hide(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(HIDE, "automatic centre marks are disabled on this view"));
     }
     crate::drawing_view::check_centre_view(s.drawing(HIDE)?, id, "an automatic centre mark exclusion", HIDE)?;
+    check_hides_one(view, HIDE)?;
     let at = cad_values::Vec2::new(request.at[0], request.at[1]);
     let found = crate::drawing_scene::automatic_mark_at(s, id, at, band).map_err(|e| bad(HIDE, e.to_string()))?;
     let edge = found.map(|mark| mark.reference).ok_or_else(|| bad(HIDE, "no automatic centre mark or line of the view is drawn there"))?;
@@ -270,6 +271,15 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     answer(s, INSPECT, id, false)
 }
 
+/// Refuses hiding one automatic mark of a flat pattern view: its marks name no edge of the model, which
+/// is what an exclusion keeps.
+fn check_hides_one(view: &solidcraft_doc::drawing::view::View, cmd: &str) -> Result<()> {
+    if crate::drawing_view::no_model_edges(view).is_none() {
+        return Ok(());
+    }
+    Err(bad(cmd, "not supported yet: hiding one automatic centre mark of a flat pattern view: turn the rule off and mark the holes you want"))
+}
+
 fn exclude(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ExcludeParams = crate::schema::read(EXCLUDE, p)?;
     let id = request.view.resolve(s, EXCLUDE)?;
@@ -278,12 +288,7 @@ fn exclude(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(EXCLUDE, "automatic centre marks are disabled on this view"));
     }
     crate::drawing_view::check_centre_view(s.drawing(EXCLUDE)?, id, "an automatic centre mark exclusion", EXCLUDE)?;
-    if crate::drawing_view::no_model_edges(view).is_some() {
-        return Err(bad(
-            EXCLUDE,
-            "not supported yet: hiding one automatic centre mark of a flat pattern view: turn the rule off and mark the holes you want",
-        ));
-    }
+    check_hides_one(view, EXCLUDE)?;
     let edge: ModelEdge = match (request.edge, request.reference) {
         (Some(edge), None) => s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map_err(|e| bad(EXCLUDE, e.to_string()))?,
         (None, Some(reference)) => serde_json::from_value(reference).map_err(|e| bad(EXCLUDE, format!("`reference`: {e}")))?,

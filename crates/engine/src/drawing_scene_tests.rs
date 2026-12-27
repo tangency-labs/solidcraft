@@ -10526,6 +10526,7 @@ fn centre_marks_on_a_flat_pattern_view_refuse_what_it_does_not_draw() {
         ("drawing.center_marks.from_holes", json!({"view": flat, "holes": [a, a], "overshoot_mm": 2.0}), "names a hole twice"),
         ("drawing.center_marks.from_holes", json!({"view": flat, "holes": [a, b, a], "overshoot_mm": 2.0}), "centre circles on a flat pattern view"),
         ("drawing.auto_center_mark.exclude", json!({"view": flat, "edge": [35, 35, 2]}), "hiding one automatic centre mark"),
+        ("drawing.auto_center_mark.hide", json!({"view": flat, "at": [180, 163.57]}), "hiding one automatic centre mark"),
     ] {
         let refused = s.execute(command, &params).unwrap_err().to_string();
         assert!(refused.contains(why), "{command} {params}: {refused}");
