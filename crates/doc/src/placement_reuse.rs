@@ -1054,7 +1054,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && sketch.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component))
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
-                    None => before.surface_sheets.last().is_some_and(|s| body_owned_by(doc, components, before, &s.body, f.component)),
+                    None => before.surface_sheets.iter().all(|s| body_owned_by(doc, components, before, &s.body, f.component)),
                 }
         }
         FeatureKind::SheetFold {
@@ -1305,6 +1305,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::SurfaceConvertToNurbs { .. }
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceTrim { .. }
@@ -1330,7 +1331,10 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
+        // Read from the evaluation, never an input.
+        copied_bodies: _,
         body_name_log: _,
+        param_name_log: _,
         newer_file: _,
         render,
         format,
@@ -1383,7 +1387,9 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         triangle_edge_bodies: _,
         // Read only where mass is worked out: no feature's geometry depends on it.
         massless_bodies: _,
+        body_masses: _,
         user_materials,
+        material_contacts: _,
         appearances,
         identification,
         body_components,
@@ -1508,7 +1514,9 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         face_names,
         plain_face_names,
         piece_face_names,
+        sheet_by_order,
         old_cap_names,
+        exact_box_pick,
         participants,
         participant_features,
         touching,
@@ -1545,7 +1553,9 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
+        && *sheet_by_order == b.sheet_by_order
         && *old_cap_names == b.old_cap_names
+        && *exact_box_pick == b.exact_box_pick
         && *participants == b.participants
         && *participant_features == b.participant_features
         && *touching == b.touching

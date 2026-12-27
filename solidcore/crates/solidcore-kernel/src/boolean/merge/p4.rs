@@ -496,6 +496,27 @@ pub trait ManifoldIntersector {
         faceuse: FaceuseId,
         original_region: Option<RegionId>,
     ) -> Result<MadeFaceuse>;
+    /// [`Self::make_faceuse`] reusing precomputed read-only surface copies and UV trim checks.
+    #[allow(clippy::too_many_arguments)]
+    fn make_faceuse_precomputed(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        faceuse: FaceuseId,
+        original_region: Option<RegionId>,
+        _precomputed: Option<&mut crate::boolean::merge::p2::MakeFaceusePrecomputed>,
+    ) -> Result<MadeFaceuse> {
+        self.make_faceuse(
+            kernels,
+            primary,
+            other,
+            attributes,
+            faceuse,
+            original_region,
+        )
+    }
     /// `DeleteFaces(sDelFaces,&sKeepAsWires)`; the wire list is non-null even empty.
     fn delete_faces(
         &mut self,
@@ -2793,30 +2814,43 @@ fn open_loop_evidence(
     if pairs.is_empty() {
         return Ok(proved);
     }
-    let found = primary.with_rollback_on_write(
-        |primary| {
-            other.with_rollback_on_write(
-                |other| {
-                    sector_conflict(
-                        kernels,
-                        primary,
-                        other,
-                        &pairs,
-                        operation,
-                        faces,
-                        clear,
-                        &mut proved,
-                    )
-                },
-                |_| false,
-            )
-        },
-        |_| false,
-    );
+    let found = leaving_nothing(primary, other, |primary, other| {
+        sector_conflict(
+            kernels,
+            primary,
+            other,
+            &pairs,
+            operation,
+            faces,
+            clear,
+            &mut proved,
+        )
+    });
     match found {
         Err(e) if e.is_cancelled() => Err(e),
         Ok(()) | Err(_) => Ok(proved),
     }
+}
+
+/// `read`'s answer, with both B-reps left as a snapshot of each put back would leave them: with
+/// the value they had, and with their surfaces' caches started again. A B-rep is copied only
+/// where `read` writes to it ([`Brep::with_rollback_on_write`]).
+///
+/// The caches start again also where nothing was written. What a merge does next reads them, and
+/// a shell can be refused where it finds those from before the check: some slotted blocks were,
+/// which build with the caches made anew.
+fn leaving_nothing<T>(
+    primary: &mut Brep,
+    other: &mut Brep,
+    read: impl FnOnce(BrepEdit<'_>, BrepEdit<'_>) -> Result<T>,
+) -> Result<T> {
+    let answer = primary.with_rollback_on_write(
+        |primary| other.with_rollback_on_write(|other| read(primary, other), |_| false),
+        |_| false,
+    );
+    primary.start_caches_again();
+    other.start_caches_again();
+    answer
 }
 
 /// How far from the other operand's boundary a point has to lie to show that a piece was put on
@@ -3270,7 +3304,8 @@ fn witness(
 /// Not upstream (#18235): where face `f` of `source` is a strip of a wall of `opposite` that
 /// it crosses by a hair past the contact tolerance, its distance from that wall proved within
 /// the tolerance ([`strip_witness`], docs/booleans.md §6), the region of `opposite` it lies in:
-/// the region of the point just inside that wall, classified with the boundary solve. `None`
+/// the region of the point just inside that wall, read from the wall's face where the proof names
+/// it, else classified with the boundary solve. `None`
 /// where `f` is no such strip, or the point finds no region. A band between the two circles two
 /// coaxial surfaces of revolution cross in is read the same way (#29896, #34750).
 ///
@@ -3287,12 +3322,15 @@ fn strip_region(
     let Some(witness) = strip_witness(source_k, source, f, opposite)? else {
         return Ok(None);
     };
+    if witness.region.is_some() {
+        return Ok(witness.region);
+    }
     let query = BrepQuery::of_brep(opposite);
     let located = ignored(p1::classify_point_editing_disabled(
         opposite_k,
         &query,
         opposite,
-        witness,
+        witness.point,
         crate::math::EFF_ZERO,
         true,
     ))?;
@@ -4539,6 +4577,7 @@ fn make_other_faces(
     operation: BooleanOperation,
     faces: &Faces,
 ) -> Result<()> {
+    const BATCH: usize = 32;
     let (_, mated_other_edges) = intersector.common_edges(primary, other)?;
     let initial_mated: BTreeSet<EdgeId> = mated_other_edges.into_iter().collect();
     let seeds = outer_disjoint_seeds(other, &faces.other_keep, &initial_mated)?;
@@ -4564,12 +4603,35 @@ fn make_other_faces(
         }
     }
 
+    let copies_faces = matches!(
+        operation,
+        BooleanOperation::Union
+            | BooleanOperation::Intersection
+            | BooleanOperation::Difference
+            | BooleanOperation::PartialMerge
+            | BooleanOperation::Merge
+            | BooleanOperation::ExclusiveOr
+            | BooleanOperation::Slice
+    );
+    let mut precomputed = crate::boolean::merge::p2::MakeFaceusePrecomputed::default();
     let mut copied_faces: BTreeSet<FaceId> = BTreeSet::new();
     let mut region_splits: BTreeMap<RegionId, Vec<(usize, OtherRegionSplit)>> = BTreeMap::new();
     let mut split_epoch = 0usize;
     let mut all_opaque = false;
 
-    for &f in &faces.other_keep {
+    // Bound the lookahead even on a large merge. Move each prepared surface
+    // directly into its destination as the serial merge advances.
+    for (index, &f) in faces.other_keep.iter().enumerate() {
+        if copies_faces && index % BATCH == 0 && !crate::beside::declines(kernels.primary) {
+            let end = (index + BATCH).min(faces.other_keep.len());
+            if let Some(batch) = faces.other_keep.get(index..end) {
+                precomputed = crate::boolean::merge::p2::precompute_other_faces(
+                    kernels.primary,
+                    other,
+                    batch,
+                )?;
+            }
+        }
         let (fu1, fu2) = face::faceuses(other, f)?;
         let [fu1, fu2] = [fu1, fu2].map(|fu| {
             linked(
@@ -4621,17 +4683,16 @@ fn make_other_faces(
         } else {
             bp::regions(primary, None)?.len()
         };
-        let made = if matches!(
-            operation,
-            BooleanOperation::Union
-                | BooleanOperation::Intersection
-                | BooleanOperation::Difference
-                | BooleanOperation::PartialMerge
-                | BooleanOperation::Merge
-                | BooleanOperation::ExclusiveOr
-                | BooleanOperation::Slice
-        ) {
-            intersector.make_faceuse(kernels, primary, other, attributes, fu1, original)?
+        let made = if copies_faces {
+            intersector.make_faceuse_precomputed(
+                kernels,
+                primary,
+                other,
+                attributes,
+                fu1,
+                original,
+                Some(&mut precomputed),
+            )?
         } else {
             MadeFaceuse::default()
         };
@@ -6080,6 +6141,46 @@ fn finish_boolean(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #40977: a check of a merge that reads both B-reps leaves them as it found them, with no
+    /// surface cache, whether it wrote to one or not. The merge goes on with caches made anew: with
+    /// the ones from before the check a shell that builds was refused.
+    #[test]
+    fn a_check_leaves_no_cache_and_no_write_behind() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let caches = |b: &Brep| {
+            let surfaces = b.faces().iter().filter_map(|(_, f)| f.surface.as_ref());
+            surfaces.filter(|s| s.has_trim_cache()).count()
+        };
+        let value = |b: &Brep| format!("{:?}", b.snapshot().unwrap());
+        for writes in [false, true] {
+            let mut block = || {
+                let b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+                for (_, f) in b.faces().iter() {
+                    f.surface
+                        .as_ref()
+                        .unwrap()
+                        .attach_trim_cache(|_| ())
+                        .unwrap();
+                }
+                b
+            };
+            let (mut one, mut two) = (block(), block());
+            let before = (value(&one), value(&two));
+            assert_eq!((caches(&one), caches(&two)), (6, 6));
+            let seen = leaving_nothing(&mut one, &mut two, |one, mut two| {
+                if writes {
+                    let f = bp::faces(&two, None)?[0];
+                    two.edit()?.face_mut(f)?.tolerance = 0.5;
+                }
+                Ok((caches(&one), two.wrote()))
+            });
+            assert_eq!(seen.unwrap(), (6, writes));
+            assert_eq!((caches(&one), caches(&two)), (0, 0), "writes: {writes}");
+            assert!((value(&one), value(&two)) == before, "writes: {writes}");
+        }
+    }
 
     #[test]
     fn boolean_live_faces_receive_decisions_on_both_operands() {
