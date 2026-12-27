@@ -9,7 +9,7 @@ use solidcraft_doc::drawing::dimension::{DimensionKind, DimensionTolerance, Labe
 use solidcraft_doc::drawing::measure::Reading;
 use solidcraft_doc::ids;
 use solidcraft_geom::PlaneGeom;
-use solidcraft_sketch::{ConstraintKind, LinkSource};
+use solidcraft_sketch::{ConstraintKind, Link, LinkSource, Sketch};
 
 use super::CommandSpec;
 use super::annotation::{dimension_links, plane_reading};
@@ -88,6 +88,23 @@ fn check_status(side: &str, status: Status) -> std::result::Result<(), Problem> 
     }
 }
 
+/// A projected curve can own points without separate point links. Only curves
+/// measured by this dimension can vouch for their points.
+fn fully_linked(sketch: &Sketch, kind: &ConstraintKind, links: &[&Link]) -> bool {
+    let linked = |id: &str| links.iter().any(|link| link.id == id);
+    let (mut points, curves) = kind.indices();
+    let mut projected = BTreeSet::new();
+    for index in curves {
+        let Some(curve) = sketch.curves.get(index) else { return false };
+        if curve.link.as_deref().is_some_and(linked) {
+            projected.extend(curve.kind.point_ids());
+        } else {
+            points.extend(curve.kind.point_ids());
+        }
+    }
+    points.into_iter().all(|i| projected.contains(&i) || sketch.points.get(i).and_then(|p| p.link.as_deref()).is_some_and(linked))
+}
+
 fn read_pair(s: &Session, d: &Drawing, id: u64, out: &mut ComparisonResult) -> std::result::Result<(), Problem> {
     let dim = d.dimension(id).ok_or_else(|| unresolved("sheet dimension not found"))?;
     let view = d.view(dim.view).ok_or_else(|| unresolved("view not found"))?;
@@ -97,6 +114,10 @@ fn read_pair(s: &Session, d: &Drawing, id: u64, out: &mut ComparisonResult) -> s
     let resolved = d.resolve_view(view.id).map_err(unresolved)?;
     out.scale = Some(resolved.scale.value.factor());
     s.drawn(d, resolved.source).map_err(unresolved)?;
+    // Drawing commands do not wait for background feature checks or rebuild a stale model.
+    if s.model.checking_features() {
+        return Err(unresolved("model feature checks are still running"));
+    }
     // Never use the placed design as a fallback for a different configuration or pose.
     if s.model.is_stale() || s.drawing_is_held() || !crate::drawing_view::ViewSessions::new(s).choice(&resolved).is_placed() {
         return Err(unresolved("view does not show the current model state"));
@@ -155,23 +176,33 @@ fn read_pair(s: &Session, d: &Drawing, id: u64, out: &mut ComparisonResult) -> s
     if links.is_empty() {
         return Err(unresolved("model dimension has no geometry link"));
     }
+    if !fully_linked(sketch, &c.kind, &links) {
+        return Err(unresolved("model dimension has an unlinked measurement point"));
+    }
     let mut bodies = BTreeSet::new();
+    let state = s.model.state();
     for link in links {
         // Refresh leaves frozen projections at their last positions, even if the body moved.
         if link.frozen {
             return Err(unresolved("model dimension uses a frozen projection"));
         }
-        let placed = match &link.placement {
-            Some(p) => p.source == out.path,
-            None => s.doc.path_transform(plane.component, &out.path).is_some(),
-        };
-        if !placed {
-            return Err(unresolved("model reference outside the reviewed occurrence"));
-        }
         let body = match &link.source {
             LinkSource::Edge { body, .. } | LinkSource::Face { body, .. } | LinkSource::Vertex { body, .. } => body,
             _ => return Err(unresolved("model reference is not a body feature")),
         };
+        let placed = match &link.placement {
+            Some(p) => p.source == out.path,
+            // A component's own dimensions follow each copy. A link from another
+            // component without a recorded path needs one unambiguous placement.
+            None => state.body(body).is_some_and(|source| {
+                let owner = s.doc.model_body_component(source);
+                s.doc.path_transform(owner, &out.path).is_some()
+                    && (owner == plane.component || super::sketch_project::is_singly_placed(&s.doc, owner))
+            }),
+        };
+        if !placed {
+            return Err(unresolved("model reference outside the reviewed occurrence"));
+        }
         bodies.insert(body.as_str());
     }
     if bodies != refs.iter().map(|r| r.body()).collect::<BTreeSet<_>>() {

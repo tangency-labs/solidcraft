@@ -288,7 +288,7 @@ fn axis_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
 /// Counts the paths [`Document::placements`] gives: active occurrences only (not the copies of
 /// a component pattern the timeline has rolled back or suppressed), down to paths of
 /// `MAX_PLACEMENT_DEPTH + 1` occurrences.
-fn is_singly_placed(doc: &Document, component: u64) -> bool {
+pub(super) fn is_singly_placed(doc: &Document, component: u64) -> bool {
     fn count(doc: &Document, inactive: &std::collections::BTreeSet<u64>, c: u64, depth: usize, seen: &mut Vec<u64>, steps: &mut usize) -> usize {
         if c == 0 {
             return 1;
