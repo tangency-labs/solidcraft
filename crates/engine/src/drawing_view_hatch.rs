@@ -1197,4 +1197,32 @@ mod tests {
             .expect("filleted plate with interior and corner-adjacent circular holes must hatch");
         assert!(!strokes.is_empty());
     }
+
+    #[test]
+    fn perforated_sheet_with_500_circular_holes_hatches_to_exact_circle_endpoints() {
+        // 20 x 25 = 500 circular holes (R = 3 mm, 10 mm pitch) exceeds the ~455-hole
+        // ceiling of 18-gon flattening (500 * 18 = 9,000 > MAX_INPUT_PIECES = 8,192).
+        let mut holes = Vec::with_capacity(500);
+        for row in 0..25 {
+            for col in 0..20 {
+                let c = Vec2::new(10.0 + f64::from(col) * 10.0, 10.0 + f64::from(row) * 10.0);
+                holes.push(Loop2::circle(c, 3.0).reversed());
+            }
+        }
+        let plate =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(210.0, 0.0), Vec2::new(210.0, 260.0), Vec2::new(0.0, 260.0)]), holes };
+        let strokes =
+            lines_across(std::slice::from_ref(&plate), 0.0, 2.5, false).expect("500-hole perforated sheet must hatch through drawing_view_hatch");
+        // Each of the 25 rows is crossed by 3 horizontal lines (y_c - 2.5, y_c, y_c + 2.5),
+        // each crossing 20 holes -> 21 strokes per crossing line, plus uncrossed lines.
+        assert!(strokes.len() > 1500, "expected >1500 clipped strokes, got {}", strokes.len());
+        // Line y = 12.5 lies 2.5 mm above row 0's centres (y_c = 10.0, R = 3.0), so the
+        // first hole at (10.0, 10.0) cuts it at x = 10.0 - sqrt(3.0^2 - 2.5^2) = 10.0 - sqrt(2.75).
+        let expected_x = 10.0 - (3.0_f64 * 3.0 - 2.5 * 2.5).sqrt();
+        let hits_exact_circle = strokes.iter().any(|seg| match *seg {
+            Seg2::Line { a, b } => (a.y - 12.5).abs() < 1e-9 && (b.y - 12.5).abs() < 1e-9 && (b.x - expected_x).abs() < 1e-9,
+            _ => false,
+        });
+        assert!(hits_exact_circle, "expected a horizontal hatch stroke at y=12.5 ending on the exact circle at x={expected_x}");
+    }
 }
