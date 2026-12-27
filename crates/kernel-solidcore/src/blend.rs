@@ -1886,7 +1886,7 @@ fn cuts_across(body: &Body, edges: &[Vec3], rounded: &Body, r: f64, step: f64, b
     }
     // the search's own size, bit for bit
     let under = ((r / step).round() - 1.0) * step;
-    if under <= 0.0 {
+    if !crate::checks::blend_size_ok(under) {
         return Ok(false);
     }
     // built as the search builds its candidates
@@ -2012,13 +2012,14 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
     };
     // On a post's rim the largest size is known from the rim: it is built at once, without a search
     // (#38749). The search is run only where a refusal named a larger one.
-    let Some((size, round)) = largest_on_a_rim(distance, blend)? else { return search() };
+    let confirm = |search| confirmed_fit(search, distance, |d| chamfer_carrying_face(body, edges, d));
+    let Some((size, round)) = largest_on_a_rim(distance, blend)? else { return confirm(search()?) };
     if hint.is_none_or(|hint| hint <= size) {
-        return Ok(round);
+        return confirm(round);
     }
     let search = search()?;
     let larger = search.found.as_ref().is_some_and(|(found, _)| *found > size);
-    Ok(if larger { search } else { round })
+    confirm(if larger { search } else { round })
 }
 
 /// The largest size below `size` of `blend`, a chamfer of pieces of a post's rim, and what trying
@@ -2085,7 +2086,15 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
             ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
             angle => angle,
         };
-        chamfer_sides_in_full(body, edges, d1 * scale, side, first)
+        let distance = d1 * scale;
+        // By an angle the note names a distance in mm, rather than the scale.
+        // The final proof must build the six-decimal distance the user reads back.
+        let distance =
+            if matches!(side, ChamferSide::Angle(_)) && !solidcore_ops::session::tries_sizes() { shown_fit_size(distance)? } else { distance };
+        if !crate::checks::blend_size_ok(distance) || matches!(side, ChamferSide::Distance(d) if !crate::checks::blend_size_ok(d)) {
+            return Err(too_large("no admissible smaller chamfer at this search step"));
+        }
+        chamfer_sides_carrying_face(body, edges, distance, side, first)
     };
     let out = match side {
         // As the equal chamfer: on a post's rim the largest size is known (#38749).
@@ -2096,6 +2105,10 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
         },
         // The rim knows no largest size by an angle.
         ChamferSide::Angle(_) => largest_tried_then_proved(build),
+    };
+    let out = match side {
+        ChamferSide::Distance(_) => out.and_then(|search| confirmed_fit(search, 1.0, build)),
+        ChamferSide::Angle(_) => out,
     };
     a.end(&out);
     out
@@ -2109,7 +2122,7 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
 pub fn chamfer_angle_builds(body: &Body, edges: &[Vec3], distance: f64, angle: f64, first: impl Into<FirstFace>) -> bool {
     use solidcore_ops::session::{chamfers_held_stationwise, trying_sizes};
     let first = first.into();
-    let builds = |d: f64| chamfer_sides_in_full(body, edges, d, ChamferSide::Angle(angle), first).is_ok();
+    let builds = |d: f64| chamfer_sides_carrying_face(body, edges, d, ChamferSide::Angle(angle), first).is_ok();
     let held = chamfers_held_stationwise();
     if !trying_sizes(|| builds(distance)) {
         return false;
@@ -2135,7 +2148,7 @@ fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>) -> Result<FitS
     if largest * (1.0 - PROVED_BELOW[0]) >= step {
         for back in PROVED_BELOW {
             let scale = (largest * back / step * (1.0 + 1e-12)).floor() * step;
-            match solidcore_ops::with_estimated_sizes(|| fit_candidate(scale, &build)) {
+            match fit_candidate(scale, &build) {
                 Ok(proved) => return Ok(FitSearch { found: Some((scale, proved)), smallest_refused: None, tried: tried.tried }),
                 Err(_) if crate::watch::cancelled() => return Err(search_cancelled()),
                 Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => {}
@@ -2149,11 +2162,52 @@ fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>) -> Result<FitS
 /// One candidate of a search, checked as it is built whatever the evaluation's validation mode
 /// (`crate::validation`): it fits only as a body SMLib's check accepts.
 fn fit_candidate(at: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<Body> {
+    // The grid can reach the open lower limit (or go below it). That is a candidate
+    // that does not fit, not invalid input from the user which stops the whole search.
+    if crate::watch::cancelled() {
+        return Err(search_cancelled());
+    }
+    if !crate::checks::blend_size_ok(at) {
+        return Err(too_large("no admissible smaller blend at this search step"));
+    }
     let mut a = attempts::begin("app.fit.candidate");
     a.note("size", &at);
     let outcome = crate::validation::validating(crate::Validation::EachStep, || blend(at)).0;
     a.end(&outcome);
+    if crate::watch::cancelled() {
+        return Err(search_cancelled());
+    }
     outcome
+}
+
+/// Confirm the size about to be named through the command's route, outside the search's
+/// estimated-size and rim scopes. Those scopes and the plain blend can accept a candidate
+/// the command refuses. Try that size and at most three grid steps below it; never start
+/// another search while the user waits for a refusal. Only a confirmed body is returned.
+/// For chamfers, whose search only words a refusal: a fillet reduced to fit keeps the body its
+/// search built ([`fillet_max_why`]), so that one is not built again another way.
+fn confirmed_fit(mut search: FitSearch, size: f64, build: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
+    let Some((mut at, _)) = search.found.take() else { return Ok(search) };
+    searched(build, |candidate, refusal| {
+        for _ in 0..4 {
+            // The refusal shows six decimals: confirm the number the user will read back.
+            let shown = shown_fit_size(at)?;
+            search.tried += 1;
+            match candidate(shown) {
+                Ok(made) => return Ok(solidcore_ops::FitSearch { found: Some((shown, made)), smallest_refused: None, tried: search.tried }),
+                Err(e) if refusal(&e) == solidcore_ops::FitRefusal::Stop => return Err(e),
+                Err(e) => search.smallest_refused = Some((shown, e)),
+            }
+            let Some(smaller) = solidcore_ops::candidate_under(at, size, 0.0) else { break };
+            at = smaller;
+        }
+        Ok(solidcore_ops::FitSearch { found: None, smallest_refused: search.smallest_refused, tried: search.tried })
+    })
+}
+
+/// The fitting size as it will appear in the refusal, so confirmation builds what is named.
+fn shown_fit_size(size: f64) -> Result<f64> {
+    trimmed_mm(size).parse().map_err(|_| KernelError::Failed("the blend's fitting size could not be read".into()))
 }
 
 fn search_cancelled() -> KernelError {
@@ -2662,8 +2716,8 @@ pub fn chamfer_end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Resu
 /// a round; where SMLib refuses several edges together, the picks whose chamfer carries a face on
 /// are chamfered one at a time, after the others ([`lone_blends_in_turn`]), as the rounds are;
 /// where none of that applies, SMLib's error. The search for the largest chamfer that
-/// fits ([`chamfer_max_why`]) uses [`chamfer`], without it. The two-distance and
-/// distance-and-angle forms are carried on by [`chamfer_sides_carrying_face`].
+/// fits ([`chamfer_max_why`]) explores with [`chamfer`], then confirms its answer here. The
+/// two-distance and distance-and-angle forms are carried on by [`chamfer_sides_carrying_face`].
 pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     let mut op = attempts::begin("app.chamfer");
     op.note("picks", &edges.len());
@@ -6428,6 +6482,99 @@ mod tests {
         }
     }
 
+    /// #42547: the open lower bound is 10^-6 mm. At a request of 0.0017 mm
+    /// the grid is also 10^-6 mm, so its last point is forbidden. Smaller requests
+    /// have finer grids with several forbidden points. None may reach the builder.
+    #[test]
+    fn fitting_sizes_at_or_below_the_limit_are_refusals_not_invalid_input() {
+        let build = |at| {
+            assert!(crate::checks::blend_size_ok(at), "built {at}");
+            Err(KernelError::Failed("does not build".into()))
+        };
+        for size in [0.0017, 0.00176, 0.0001, 0.0000011] {
+            for search in [largest_that_fits(size, None, build), largest_that_fits_near(size, 1e-6, build)] {
+                let search = search.unwrap();
+                assert!(search.found.is_none());
+                assert!(!matches!(search.smallest_refused, Some((_, KernelError::Invalid(_)))));
+            }
+        }
+        for at in [1e-6, 0.5e-6] {
+            let one = only_size(at, |_| panic!("a forbidden size reached the command")).unwrap();
+            assert!(one.found.is_none());
+            assert!(matches!(one.smallest_refused, Some((_, KernelError::TooLarge(_)))));
+        }
+    }
+
+    /// #42547: scales are not lengths. With d1 just above 10^-6, every grid
+    /// scale below 1 (at most 0.999) takes it below the open lower bound. With
+    /// two distances the same applies independently to d2. No trial is invalid input.
+    #[test]
+    fn fitting_chamfer_scales_check_both_scaled_distances() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let edges = [Vec3::new(10.0, 5.0, 10.0)];
+        for (d1, side) in [
+            (1.000_001e-6, ChamferSide::Distance(1.0)),
+            (1.0, ChamferSide::Distance(1.000_001e-6)),
+            (1.000_001e-6, ChamferSide::Angle(std::f64::consts::FRAC_PI_4)),
+        ] {
+            let search = chamfer_sides_max_why(&body, &edges, d1, side, false).unwrap();
+            assert!(search.found.is_none());
+            assert!(matches!(search.smallest_refused, Some((_, KernelError::TooLarge(_)))));
+        }
+    }
+
+    /// #42547: confirmation tries the size found, then three adjacent smaller
+    /// grid points at most. For a request of 1 the step is 0.001, so 0.3 is
+    /// followed by 0.299, 0.298 and 0.297. Only the command's successes count.
+    #[test]
+    fn a_fitting_size_is_confirmed_by_the_command_with_a_fixed_budget() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        for works in [true, false] {
+            let called = std::cell::RefCell::new(Vec::new());
+            let search = FitSearch { found: Some((0.3, body.clone())), smallest_refused: None, tried: 1 };
+            let search = confirmed_fit(search, 1.0, |at| {
+                called.borrow_mut().push(at);
+                if works && at <= 0.298 { Ok(body.clone()) } else { Err(KernelError::Failed("command refused".into())) }
+            })
+            .unwrap();
+            let want: &[f64] = if works { &[0.3, 0.299, 0.298] } else { &[0.3, 0.299, 0.298, 0.297] };
+            assert_eq!(called.borrow().as_slice(), want);
+            assert_eq!(search.tried, 1 + want.len());
+            assert_eq!(search.found.map(|(at, _)| at), works.then_some(0.298));
+            assert_eq!(search.smallest_refused.is_some(), !works);
+        }
+        // An already correct choice remains exactly that choice, including its words.
+        let search = FitSearch { found: Some((0.3, body.clone())), smallest_refused: None, tried: 1 };
+        let search = confirmed_fit(search, 1.0, |_| Ok(body.clone())).unwrap();
+        assert_eq!(largest_fit_note("distance", search.found.unwrap().0), "the largest distance that fits is 0.3 mm");
+    }
+
+    /// A cancelled confirmation must not try a smaller point or keep the search's
+    /// unconfirmed answer, even if the builder returns a body after the cancel.
+    #[test]
+    fn confirming_a_fitting_size_passes_cancellation_through() {
+        struct Flag(std::sync::atomic::AtomicBool);
+        impl crate::watch::Watch for Flag {
+            fn cancelled(&self) -> bool {
+                self.0.load(std::sync::atomic::Ordering::Relaxed)
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let flag = std::sync::Arc::new(Flag(std::sync::atomic::AtomicBool::new(false)));
+        let calls = std::cell::Cell::new(0);
+        let search = FitSearch { found: Some((0.3, body.clone())), smallest_refused: None, tried: 1 };
+        let out = crate::watch::watching(flag.clone(), || {
+            confirmed_fit(search, 1.0, |_| {
+                calls.set(calls.get() + 1);
+                flag.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(body.clone())
+            })
+        });
+        assert_eq!(calls.get(), 1);
+        assert!(out.err().unwrap().to_string().contains("cancelled"));
+    }
+
     /// The search by an angle proves no size twice and no more than four, the first 5% below the
     /// largest that passed the sampling. Where none is proved, or that one is within a step or two
     /// of nothing, no size is named and no refusal is given for one: the caller's own stands.
@@ -6757,8 +6904,8 @@ mod tests {
     /// #38749: a post of radius 2.06 whose top slants 45 degrees, a flat top cutting the slant's rim
     /// short, the rim chamfered 0.882. The chamfer measures from `2.06 / tan(67.5 deg)` = 0.85328 at
     /// most. One that ends on the rim's ends is tried at 0.995 of that and refused; 0.95 of it, 0.81061,
-    /// is made round the whole rim: 0.8106 in the search's steps of 0.0001. That takes two chamfers,
-    /// where the search took 20, most of them next to the bound and minutes in all.
+    /// is made round the whole rim: 0.8106 in the search's steps of 0.0001. That takes two probes
+    /// and one command confirmation, where the search took 20, most next to the bound and minutes in all.
     #[test]
     fn the_largest_chamfer_round_a_slanted_post_s_rim_is_found_in_two_chamfers() {
         let (at, slant) = (Vec3::new(4.7944, 25.591, 0.0), 22.117 - 6.29);
@@ -6776,7 +6923,7 @@ mod tests {
         let search = chamfer_max_why(&body, &rim, 0.882, None).unwrap();
         let (size, made) = search.found.unwrap();
         assert!((size - 0.8106).abs() < 1e-9, "{size}");
-        assert_eq!(search.tried, 2);
+        assert_eq!(search.tried, 3, "two rim candidates and one command confirmation");
         crate::validation::check_kept(&made).unwrap();
         // two distances, 1 along the slant and 0.8 down the wall: they reach the axis at the scale
         // `2.06 cos 45 / (1 + 0.8 sin 45)` = 0.93035, and 0.95 of that, 0.88384, is 0.883 in the
@@ -6787,7 +6934,7 @@ mod tests {
         let search = chamfer_sides_max_why(&body, &rim, 1.0, ChamferSide::Distance(0.8), slanted).unwrap();
         let (scale, made) = search.found.unwrap();
         assert!((0.95 * bound - 0.88384).abs() < 1e-5 && (scale - 0.883).abs() < 1e-9, "{scale}");
-        assert_eq!(search.tried, 2);
+        assert_eq!(search.tried, 3, "two rim candidates and one command confirmation");
         crate::validation::check_kept(&made).unwrap();
     }
 

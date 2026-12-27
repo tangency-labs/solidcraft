@@ -3379,3 +3379,64 @@ fn a_round_wider_than_a_notchs_chamfer_on_a_spline_side_builds() {
         assert!((v - 13_968.616_885).abs() < 1e-4, "{v}");
     });
 }
+
+/// #42547: the supplied seven-arc outline, extruded 30 mm with 7 degree draft,
+/// then rounded 2 mm on the rim. This tests the refusal's contract, not a new
+/// geometric limit: any distance named must succeed through the same command.
+fn leaning_lobed_rim_for_fit() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for (start, through, end) in [
+        ([40.0, 0.0], [39.6775, 19.1077], [24.9396, 31.2733]),
+        ([24.9396, 31.2733], [9.7996, 42.9346], [-8.9008, 38.9971]),
+        ([-8.9008, 38.9971], [-27.4577, 34.4308], [-36.0388, 17.3553]),
+        ([-36.0388, 17.3553], [-44.0388, 0.0], [-36.0388, -17.3553]),
+        ([-36.0388, -17.3553], [-27.4577, -34.4308], [-8.9008, -38.9971]),
+        ([-8.9008, -38.9971], [9.7996, -42.9346], [24.9396, -31.2733]),
+        ([24.9396, -31.2733], [39.6775, -19.1077], [40.0, 0.0]),
+    ] {
+        run(&mut s, "sketch.arc.three_point", json!({"start": start, "through": through, "end": end}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "taper": "7 deg", "operation": "new", "body_name": "Body1"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[42.996, -20.706, 30], [-29.754, -37.311, 30], [-47.722, 0, 30], [10.619, -46.526, 30],
+            [42.996, 20.706, 30], [10.619, 46.526, 30], [-29.754, 37.311, 30]], "radius": 2}),
+    );
+    s
+}
+
+#[test]
+fn a_leaning_lobed_rims_chamfer_refusal_only_names_a_distance_the_command_builds() {
+    let mut s = leaning_lobed_rim_for_fit();
+    let before = s.doc.to_json();
+    let edge = [[26.8895, 33.7184, 29.3562]];
+    for distance in [0.346, 0.1, 0.01, 0.0017, 0.00176] {
+        let outcome = s.execute("solid.chamfer", &json!({"edges": edge, "distance": distance}));
+        match outcome {
+            Ok(_) => {
+                valid_volume(&mut s, "Body1");
+                run(&mut s, "edit.undo", json!({}));
+            }
+            Err(error) => {
+                let words = error.to_string();
+                // All five inputs lie strictly between 10^-6 and 10^6 mm.
+                assert!(!words.contains("must be between"), "{words}");
+                assert!(!words.contains("invalid input"), "{words}");
+                assert_eq!(s.doc.to_json(), before);
+                if let Some(named) = solidcraft_kernel::named_fit(&words) {
+                    run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": named}));
+                    valid_volume(&mut s, "Body1");
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+        }
+        assert_eq!(s.doc.to_json(), before);
+    }
+    // The reported neighbour already builds: switching off chain propagation must
+    // keep that success. The fix changes only a refusal's search and its words.
+    run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": 0.346, "tangent_chain": false}));
+    valid_volume(&mut s, "Body1");
+}
