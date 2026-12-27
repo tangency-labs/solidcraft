@@ -1364,6 +1364,63 @@ fn copies_of_a_hole_feature_start_where_each_was_drilled() {
     assert!(starts(&r, [0.0, 10.0, 30.0], [1.0, 0.0, 0.0], 0.0), "{r}");
 }
 
+/// A hole through several bodies, one a mirror copy of another, starts in each at the side it was
+/// drilled from, though the copy's faces are the first one's the other way round (#41973).
+#[test]
+fn a_hole_through_stacked_copies_starts_on_the_same_side_in_each() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Plate"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 10}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "XY"}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 20], "direction": [0, 0, -1], "diameter": 5, "targets": bodies}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 3, "{r}");
+    for z in [20.0, 10.0, 0.0] {
+        assert!(starts(&r, [30.0, 20.0, z], [0.0, 0.0, -1.0], 0.0), "z {z}: {r}");
+    }
+}
+
+/// A bore through both walls of a tube is a hole in each, both drilled the same way, and the one
+/// left after the other wall is cut off keeps its start, also when the face it starts on is
+/// skimmed (#41973).
+#[test]
+fn a_hole_through_both_walls_of_a_tube_starts_on_the_drilled_side_of_each() {
+    let tube = |z: f64, down: f64| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [0, 0, 0], "operation": "new", "body_name": "Tube"}));
+        run(&mut s, "solid.box", json!({"length": 32, "width": 42, "height": 32, "corner": [4, -1, 4], "operation": "cut", "targets": ["Tube"]}));
+        run(&mut s, "solid.hole", json!({"position": [20, 20, z], "direction": [0, 0, down], "diameter": 5}));
+        s
+    };
+    for (z, down, entries) in [(40.0, -1.0, [40.0, 4.0]), (0.0, 1.0, [0.0, 36.0])] {
+        let r = run(&mut tube(z, down), "inspect.holes", json!({}));
+        assert_eq!(holes(&r).len(), 2, "{r}");
+        for entry in entries {
+            assert!(starts(&r, [20.0, 20.0, entry], [0.0, 0.0, down], 0.0), "{entry}: {r}");
+        }
+    }
+    let mut s = tube(40.0, -1.0);
+    run(&mut s, "solid.box", json!({"length": 42, "width": 42, "height": 21, "corner": [-1, -1, -1], "operation": "cut", "targets": ["Tube"]}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert!(starts(&r, [20.0, 20.0, 40.0], [0.0, 0.0, -1.0], 0.0), "{r}");
+    run(&mut s, "solid.box", json!({"length": 42, "width": 42, "height": 2, "corner": [-1, -1, 39], "operation": "cut", "targets": ["Tube"]}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert!(starts(&r, [20.0, 20.0, 39.0], [0.0, 0.0, -1.0], 0.0), "{r}");
+}
+
+/// The copies of a hole with a drill point are read as before #41973, never the wrong way round
+/// where that was right.
+#[test]
+fn copies_of_a_hole_with_a_drill_point_keep_their_reading() {
+    let mut s = from_the_slope_with_a_point();
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Slant"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 7}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    for y in [12.0, 19.0] {
+        assert!(starts(&r, [38.0, y, 26.5], [0.0, 0.0, -1.0], 45.0), "hole at {y}: {r}");
+    }
+}
+
 /// Holes at sketch points, tapped ones, cut or only listed, and those of a placed component start
 /// where they were drilled too (#41973).
 #[test]
