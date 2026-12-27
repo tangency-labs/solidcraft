@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.model.section": "Section Body"
+  },
+  "ar": {
+    "cmd.model.section": "مقطع الجسم"
+  },
+  "de": {
+    "cmd.model.section": "Körperschnitt"
+  },
+  "he": {
+    "cmd.model.section": "חתך גוף"
+  },
+  "ja": {
+    "cmd.model.section": "ボディの断面"
+  },
+  "ko": {
+    "cmd.model.section": "본체 단면"
+  },
+  "vi": {
+    "cmd.model.section": "Mặt cắt khối"
+  },
+  "zh": {
+    "cmd.model.section": "实体截面"
+  }
+}

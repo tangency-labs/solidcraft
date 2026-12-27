@@ -180,6 +180,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "model.mesh",
     "model.edges",
     "model.faces",
+    "model.section",
     "model.select",
     "plugin.inspect",
     // Compiles the package's component to check it: tens of seconds for a large importer.
@@ -435,6 +436,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
         id,
         "model.edges"
             | "model.faces"
+            | "model.section"
             | "model.select"
             | "inspect.measure"
             | "inspect.check_body"
@@ -568,6 +570,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "model.body_features",
     "model.edges",
     "model.faces",
+    "model.section",
     "model.select",
     "model.threads",
     "sketch.inspect",
