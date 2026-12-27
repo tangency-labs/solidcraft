@@ -6807,6 +6807,7 @@ impl Session {
             && cmd::piece_names::may_split_first(&self.doc))
         .then(|| self.model.state());
         let unbuilt_conversions = if track_copy_appearances { cmd::unbuilt_conversions(self) } else { Vec::new() };
+        let built_conversions = if track_copy_appearances { cmd::built_conversions(self) } else { Vec::new() };
         let previous_copies = if track_copy_appearances { self.snapshot_copy_bodies() } else { std::collections::HashMap::new() };
         // Undo, redo, a rolled-back batch or a cancelled sketch may have put back a design with an
         // older id counter: an edit starts past every id the session gave out (#28014), as part of
@@ -7096,6 +7097,9 @@ impl Session {
                         // Another design's conversions are not the ones listed (#38132 review).
                         if !unbuilt_conversions.is_empty() && self.replacements == replacements {
                             cmd::carry_looks_to_built(self, &unbuilt_conversions);
+                        }
+                        if !built_conversions.is_empty() && self.replacements == replacements {
+                            cmd::carry_looks_to_added(self, &built_conversions);
                         }
                         if let Some(was) = unsplit {
                             cmd::piece_names::evaluate_first_splits(self, &was);

@@ -97,6 +97,18 @@ fn parts_apart_touching_and_crossing_are_each_one_part_in_file_order() {
     assert!(parts.iter().all(|part| part.positions.len() == 8));
 }
 
+/// #38132 review: a kilometre out, a few digits of text may move a corner by 9 mm, so boxes of 10 mm
+/// counted as walls folded flat, and two that share a wall were taken for one body.
+#[test]
+fn parts_far_from_the_origin_that_share_a_wall() {
+    for far in [0., 1e6] {
+        let ten = |x: f64| ([far + x, 0., 0.], [far + x + 10., 10., 10.], false);
+        let mesh = boxes(&[ten(0.), ten(10.)]);
+        let parts = parts_of(&mesh).unwrap();
+        assert_eq!(volumes(&parts), vec![vec![1000.]; 2], "{far} mm out");
+    }
+}
+
 /// (#36008) Parts that share a whole face, with the same corners and the same diagonal or not, are parts
 /// of their own: two in a row, three, four round one edge, and a small one beside one with a hollow. Each side of a
 /// shared face has four facets, which says nothing of which belong together; where the material lies does.

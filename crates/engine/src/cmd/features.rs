@@ -8392,6 +8392,24 @@ pub(crate) fn carry_looks_to_built(s: &mut Session, unbuilt: &[(u64, Vec<String>
     }
 }
 
+/// The mesh conversions that make bodies now, each with how many.
+pub(crate) fn built_conversions(s: &Session) -> Vec<(u64, usize)> {
+    let converts = s.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::MeshConvert { .. }));
+    converts.map(|f| (f.id, converted_parts(s, f.id).len())).filter(|(_, made)| *made > 0).collect()
+}
+
+/// The conversions of `built` that make more bodies now, as after an edit of the import their mesh
+/// comes from: the added ones take the first one's material and appearance, where they have none of
+/// their own (#38132 review).
+pub(crate) fn carry_looks_to_added(s: &mut Session, built: &[(u64, usize)]) {
+    for (id, made) in built {
+        let parts = converted_parts(s, *id);
+        let Some(first) = parts.first() else { continue };
+        let added: Vec<(String, String)> = parts.iter().skip(*made).map(|part| (part.clone(), first.clone())).collect();
+        carry_looks(s, &added);
+    }
+}
+
 /// An edit of the mesh conversion `id` can tell more parts apart than it did as `before`: the new
 /// ones take the first one's material and appearance, as they do when a mesh is first converted. So
 /// does a first one with a new name, from the mesh it is made of, which an edit can keep beside it.

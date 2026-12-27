@@ -211,6 +211,8 @@ pub(crate) use features::axis_dir_form;
 pub(crate) use features::axis_expr_form;
 pub(crate) use features::axis_line_object;
 pub(crate) use features::axis_param;
+pub(crate) use features::built_conversions;
+pub(crate) use features::carry_looks_to_added;
 pub(crate) use features::carry_looks_to_built;
 pub use features::clearance_diameter;
 pub use features::clearance_sizes;

@@ -3513,7 +3513,7 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
             s.finish_renames(&mut owed);
         }
         let before = s.doc.clone();
-        let one = match rename_one(s, cmd, old, target, true) {
+        let one = match rename_one_of(s, cmd, old, target, true, &targets) {
             Ok(one) => one,
             Err(e) => {
                 // The session puts the design and the visibility back; the selection is this
@@ -3892,6 +3892,20 @@ fn apply_feature_body_renames(
     renames: &BTreeMap<String, String>,
     st: &solidcraft_doc::ModelState,
 ) -> Result<()> {
+    apply_body_renames(s, cmd, fid, pairs, renames, st, &[])
+}
+
+/// [`apply_feature_body_renames`], where the command still gives bodies the names `promised`: a copy or
+/// part that follows a renamed body takes none of them.
+fn apply_body_renames(
+    s: &mut Session,
+    cmd: &str,
+    fid: u64,
+    pairs: &[(String, String)],
+    renames: &BTreeMap<String, String>,
+    st: &solidcraft_doc::ModelState,
+    promised: &[String],
+) -> Result<()> {
     // Each body is the k-th new body of its feature; its siblings keep the names they have now
     // (unpinned pattern copies would otherwise be renumbered into the freed name, #265). That
     // includes siblings whose stored name is shared: the solids of a STEP file with one label
@@ -4001,6 +4015,7 @@ fn apply_feature_body_renames(
     let mut copies_named_elsewhere: Vec<bool> = Vec::new();
     if !follows.is_empty() {
         taken.extend(st.bodies.iter().map(|b| b.name.clone()));
+        taken.extend(pairs.iter().map(|(_, target)| target).chain(promised).cloned());
         for f in &s.doc.features {
             taken.extend(f.body_names.iter().cloned());
             if let FeatureKind::Remove { bodies, .. } = &f.kind {
@@ -4203,6 +4218,12 @@ fn apply_feature_body_renames(
 /// `move_removed`, a body a Remove feature removed under `name` moves aside first
 /// ([`move_removed_body_aside`]); without it, such a name is refused.
 pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, move_removed: bool) -> Result<BodyRenamed> {
+    rename_one_of(s, cmd, given, name, move_removed, &[])
+}
+
+/// [`rename_one`] as one of several renames in a command: a copy or part that follows the body's new
+/// name takes none of `promised`, the names the command gives to bodies (#38132 review).
+fn rename_one_of(s: &mut Session, cmd: &str, given: &str, name: &str, move_removed: bool, promised: &[String]) -> Result<BodyRenamed> {
     // A placed copy's name (`KB (K:2)`, the name the browser lists a pasted placement's body by)
     // means the body it shows, as appearance.assign takes it (#9740): renaming it renames that body,
     // in every placement of its component (#10017).
@@ -4232,7 +4253,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
     let fid = join_piece_owner(s, &st, &old).unwrap_or(maker);
     let pairs = vec![(old.clone(), name.to_string())];
     let renames = BTreeMap::from([(old.clone(), name.to_string())]);
-    apply_feature_body_renames(s, cmd, fid, &pairs, &renames, &st)?;
+    apply_body_renames(s, cmd, fid, &pairs, &renames, &st, promised)?;
     // A sketch projecting the body in another placement of its component keeps it.
     super::sketch_project::follow_placed_renames(s.doc_mut(), &st, &placed, Some((&old, name)));
     s.remember_body_rename(&previous, &old, name);

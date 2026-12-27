@@ -463,14 +463,32 @@ fn closed_shells(mesh: &TriMesh) -> Option<Vec<Vec<usize>>> {
             .map(|(shell, closed)| closed.then_some(shell))
             .collect()
     };
-    closed(Across::Nothing, Rounding::Single).or_else(|| {
-        [Rounding::Single, Rounding::Text]
-            .into_iter()
-            .flat_map(|rounding| [Across::Inside, Across::Outside].map(|across| (across, rounding)))
-            .filter_map(|(across, rounding)| closed(across, rounding))
-            .filter(|shells| shells.iter().all(|shell| !flat(mesh, shell)))
-            .reduce(|most, next| if next.len() > most.len() { next } else { most })
-    })
+    let solid = |shells: &Vec<Vec<usize>>, rounding| {
+        shells.iter().all(|shell| !flat(mesh, shell, rounding))
+    };
+    closed(Across::Nothing, Rounding::Single)
+        .or_else(|| {
+            [Rounding::Single, Rounding::Text]
+                .into_iter()
+                .flat_map(|rounding| {
+                    [Across::Inside, Across::Outside].map(|across| (across, rounding))
+                })
+                .filter_map(|(across, rounding)| closed(across, rounding))
+                .filter(|shells| solid(shells, Rounding::Text))
+                .reduce(|most, next| if next.len() > most.len() { next } else { most })
+        })
+        .or_else(|| {
+            // Far from the origin a part can be smaller than what a few digits of text may move
+            // its corners, and no reading passes. Of corners that close to single precision, only
+            // the wrong side leaves a wall folded flat: where that tells the two sides apart, the
+            // other one is right. Pinned by `parts_far_from_the_origin_that_share_a_wall`.
+            let mut left = [Across::Inside, Across::Outside]
+                .into_iter()
+                .filter_map(|across| closed(across, Rounding::Single))
+                .filter(|shells| solid(shells, Rounding::Single));
+            let only = left.next()?;
+            left.next().is_none().then_some(only)
+        })
 }
 
 /// How far a file rounds the corners of a mesh.
@@ -497,10 +515,10 @@ impl Rounding {
     }
 }
 
-/// Whether `shell` encloses no more than the rounding of its corners may, the coarsest there is: the
-/// two halves of a shared wall, folded flat on each other. Moving every corner by `e` moves the volume
+/// Whether `shell` encloses no more than the `rounding` of its corners may: the two halves of a
+/// shared wall, folded flat on each other. Moving every corner by `e` moves the volume
 /// by up to `e` times the area.
-fn flat(mesh: &TriMesh, shell: &[usize]) -> bool {
+fn flat(mesh: &TriMesh, shell: &[usize], rounding: Rounding) -> bool {
     let corners: Vec<[Vec3; 3]> = shell.iter().filter_map(|&i| corners_of(mesh, i)).collect();
     let Some(&[from, ..]) = corners.first() else {
         return true;
@@ -510,7 +528,7 @@ fn flat(mesh: &TriMesh, shell: &[usize]) -> bool {
         let &[a, b, c] = facet;
         let (a, b, c) = (a - from, b - from, c - from);
         six += a.dot(b.cross(c));
-        twice += (b - a).cross(c - a).length() * Rounding::Text.of(facet);
+        twice += (b - a).cross(c - a).length() * rounding.of(facet);
     }
     let size = mesh_size(&corners.concat());
     six.abs() / 6. <= (twice / 2.).max(1e-9 * size * size * size)
