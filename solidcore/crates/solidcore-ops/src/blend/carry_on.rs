@@ -475,8 +475,7 @@ fn over_holes<O: CarryOnOps>(
     let Ok(rounded) = blend(&closed) else {
         return Ok(OverHoles::No);
     };
-    let open = |r: &Raised| r.open.len() + r.open_aside.len() == r.lids.len();
-    if !faces.iter().all(|(_, r)| open(r)) {
+    if faces.iter().any(|(_, r)| r.unopened) {
         return Ok(OverHoles::Refused);
     }
     let what = "taking the material the blend adds without the holes";
@@ -492,6 +491,9 @@ fn over_holes<O: CarryOnOps>(
         size,
     );
     for (c, raised) in faces {
+        // the blend may fill a closed hole, and what covers it stands over some of that: no column
+        // takes it out there
+        added = without_plugs(ops, added, &plane(c), &raised.covered, [room.below, 0.0])?;
         let mut columns = Vec::new();
         if !raised.open.is_empty() {
             let square = ops.extrude(&plane(c), &raised.open, room.below, room.room);

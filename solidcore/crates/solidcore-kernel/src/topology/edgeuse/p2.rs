@@ -923,6 +923,18 @@ pub fn notify<R: TopologyRecords + ?Sized>(
 
 // ---- side and pole checks (SmEdgeuse::IsEdgeuseSideInSurface, HasDogLegNearPole) ----------
 
+/// `SM_IS_CONTAINED(c, a, b)` (`SmMath.h`): `c` inside or on `[a, b]` (either order),
+/// widened by `SmTol::GetScaledZero(a, b)`.
+fn is_contained(c: f64, a: f64, b: f64) -> bool {
+    let tz = crate::geom::tol::scaled_zero2(&a, &b);
+    ((a <= c + tz) && (c - tz <= b)) || ((b <= c + tz) && (c - tz <= a))
+}
+
+/// `SM_DEG2RAD(adeg)` = `adeg * (SM_PI / 180.0)`.
+fn deg_to_rad(deg: f64) -> f64 {
+    deg * (PI / 180.0)
+}
+
 /// The result of [`is_edgeuse_side_in_surface`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdgeuseSide {
@@ -1234,7 +1246,9 @@ pub struct DogLeg {
 /// `SmBSplineCurve`.
 pub fn has_dog_leg_near_pole(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<DogLeg> {
     use crate::curve::curve::CurveKind;
-    use crate::geom::extent2d::SS_NONE;
+    use crate::geom::extent2d::{SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
+    use crate::geom::geom_utility::p1::is_dog_leg;
+    use crate::math::rad_to_deg;
     use std::borrow::Cow;
 
     let mut out = DogLeg {
@@ -1265,6 +1279,15 @@ pub fn has_dog_leg_near_pole(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<DogL
         return Ok(out);
     }
 
+    // locals
+    let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+    let tol_dist_u = uv_domain.x_length() / 50.0;
+    let tol_dist_v = uv_domain.y_length() / 50.0;
+    let u_min = uv_domain.u_min();
+    let u_max = uv_domain.u_max();
+    let v_min = uv_domain.v_min();
+    let v_max = uv_domain.v_max();
+
     // BSpline Control Points (GetPolygon makes a missing NURB)
     let base: Cow<'_, crate::nurbs::b_spline_curve::BSplineCurve> = match uv_trim_curve.kind() {
         CurveKind::BSpline(c) => Cow::Borrowed(c),
@@ -1278,9 +1301,147 @@ pub fn has_dog_leg_near_pole(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<DogL
             ))
         }
     };
-    let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
-    out.index = base.dog_leg_near_sides(sing, &uv_domain)?;
-    out.has_dog_leg = out.index.is_some();
+    // without the polygon or the angles the edge use is not shown to dog-leg, as the
+    // fork (tangency-labs/smlib 666242b)
+    let control_points = match base.polygon(&base.natural_interval()) {
+        Err(e) if !e.is_unported_or_cancelled() => return Ok(out),
+        r => r?,
+    };
+    let num = control_points.len();
+    let uv = |i: usize| -> Result<Vec2> {
+        control_points
+            .get(i)
+            .map(|p| Vec2::new(p.x, p.y))
+            .ok_or_else(|| null("HasDogLegNearPole: control point index out of range"))
+    };
+    let on_sing = |p: &Point3| {
+        let on_u = ((sing & SS_UMIN) != 0 && (p.x - u_min).abs() < tol_dist_u)
+            || ((sing & SS_UMAX) != 0 && (p.x - u_max).abs() < tol_dist_u);
+        let on_v = ((sing & SS_VMIN) != 0 && (p.y - v_min).abs() < tol_dist_v)
+            || ((sing & SS_VMAX) != 0 && (p.y - v_max).abs() < tol_dist_v);
+        (on_u, on_v)
+    };
+
+    // Special case curves built by the intersectors and DropCurve (expected to be the
+    // common case for UVTrimCurves)
+    if base.is_intersector_approx()? {
+        // tunable locals
+        let perp_vec_deg = 35.0;
+        let parallel_vec_deg = 45.0;
+
+        // see if start/end is on a singularity
+        for ii in 0..2usize {
+            // iter 0=Start Seg, 1=End Seg (`lNum - 4` is unsigned upstream)
+            let indx = if ii == 0 {
+                0
+            } else {
+                num.checked_sub(4)
+                    .ok_or_else(|| null("HasDogLegNearPole: fewer than four control points"))?
+            };
+
+            // beg/end ControlPoint
+            let cpt = control_points
+                .get(indx + ii * 3)
+                .ok_or_else(|| null("HasDogLegNearPole: control point index out of range"))?;
+
+            // check for control points near constant U / V Singularity boundaries
+            let (on_sing_u, on_sing_v) = on_sing(cpt);
+
+            // when start/end UVTrimCurve segment starts/ends on Pole and has a dog-leg shape
+            if (on_sing_u || on_sing_v)
+                && is_dog_leg(
+                    uv(indx)?,
+                    uv(indx + 1)?,
+                    uv(indx + 2)?,
+                    uv(indx + 3)?,
+                    perp_vec_deg,
+                    parallel_vec_deg,
+                )
+            {
+                // set optional output
+                out.index = Some(indx + 1);
+                out.has_dog_leg = true;
+                break;
+            }
+        }
+    } else {
+        // UVTrimCurve was not created by an intersector or dropCurve
+
+        // for every control point - see if its near the singularity boundary
+        let mut ii = 0usize;
+        while ii < num && !out.has_dog_leg {
+            let cpt = *control_points
+                .get(ii)
+                .ok_or_else(|| null("HasDogLegNearPole: control point index out of range"))?;
+
+            // check for control points near constant U / V Singularity boundaries
+            let (do_u_check, do_v_check) = on_sing(&cpt);
+
+            // when control point is near singularity boundary
+            if do_u_check || do_v_check {
+                // for U and V checks
+                for jj in 0..2 {
+                    // skip check when control point is not near constant U / V poles
+                    if jj == 0 && !do_u_check {
+                        continue;
+                    }
+                    if jj == 1 && !do_v_check {
+                        continue;
+                    }
+
+                    // when control point is an interior control point
+                    if ii != 0 && ii + 1 < num {
+                        let last_cpt = *control_points.get(ii - 1).ok_or_else(|| {
+                            null("HasDogLegNearPole: control point index out of range")
+                        })?;
+                        let next_cpt = *control_points.get(ii + 1).ok_or_else(|| {
+                            null("HasDogLegNearPole: control point index out of range")
+                        })?;
+                        let last_vec = cpt - last_cpt;
+                        let next_vec = next_cpt - cpt;
+
+                        // Angle in Control Polygon at target ControlPoint (a zero vector
+                        // gives 0 upstream; the fork ends the scan with no dog-leg). A
+                        // point without its angles is no evidence either way: skip it
+                        // (the angles do not depend on jj) and go on to the next one.
+                        let Ok(ang_vec_rad) = last_vec.angle_between(next_vec) else {
+                            break;
+                        };
+
+                        // Angles between ControlPolygon Next/Last Vecs and the
+                        // singularity direction (upstream sets [1 0 0] for both checks)
+                        let sing_vec = Vec3::new(1.0, 0.0, 0.0);
+                        let Ok(ang_last_pole_rad) = last_vec.angle_between(sing_vec) else {
+                            break;
+                        };
+                        let Ok(ang_next_pole_rad) = next_vec.angle_between(sing_vec) else {
+                            break;
+                        };
+
+                        let ang_last_pole_deg = rad_to_deg(ang_last_pole_rad);
+                        let ang_next_pole_deg = rad_to_deg(ang_next_pole_rad);
+
+                        // when ControlPolygon turns and one CtrlPolygon segment runs along
+                        // the singularity and one does not
+                        if ang_vec_rad > deg_to_rad(50.0)
+                            && (((is_contained(ang_last_pole_deg, 0.0, 10.0)
+                                || is_contained(ang_last_pole_deg, 170.0, 180.0))
+                                && is_contained(ang_next_pole_deg, 35.0, 145.0))
+                                || ((is_contained(ang_next_pole_deg, 0.0, 10.0)
+                                    || is_contained(ang_next_pole_deg, 170.0, 180.0))
+                                    && is_contained(ang_last_pole_deg, 35.0, 145.0)))
+                        {
+                            // call it a turn and quit
+                            out.has_dog_leg = true;
+                            out.index = Some(ii);
+                            break;
+                        }
+                    }
+                }
+            }
+            ii += 1;
+        }
+    }
 
     // all done
     Ok(out)

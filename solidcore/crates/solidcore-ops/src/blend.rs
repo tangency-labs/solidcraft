@@ -5713,7 +5713,12 @@ fn blend_routes(
         // local models, and nothing else is tried; on any other edges the plan does not apply
         // and the blend goes on as before
         if let Some(made) = crate::attempts::run_opt("ops.blend.round_ending_under_a_wall", || {
-            wall_carried_down::round_ending_under_a_wall(body, asked, options)
+            wall_carried_down::round_ending_under_a_wall(
+                body,
+                asked,
+                options,
+                wall_carried_down::When::First,
+            )
         })? {
             return Ok(made);
         }
@@ -6064,6 +6069,57 @@ fn blend_routes(
                 }
             }
             last
+        }
+        other => other,
+    };
+    // the refusal of a round under a wall, where that construction does not build either
+    let mut under_a_wall = None;
+    let blended = match blended {
+        // (not upstream, #29160) a round refused whose contact point is off its face past the
+        // edge that touches a taller wall, though not under the wall's face at the touch point:
+        // it may be under the face that carries that wall on, so the round is trimmed by the wall
+        // carried down, as where that is certain ([`wall_carried_down::When`]). Before the
+        // attempts below, which know nothing of that wall
+        Err(refused)
+            if kind == Blend::Round
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && !any_swept(turn, edge_turns)
+                && !matches!(
+                    refused,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.round_off_its_face_at_a_wall", || {
+                wall_carried_down::round_ending_under_a_wall(
+                    body,
+                    asked,
+                    options,
+                    wall_carried_down::When::BlendRefused,
+                )
+            }) {
+                Ok(Some(made)) => return Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                Err(under) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    under_a_wall = Some(under);
+                    Err(refused)
+                }
+                Ok(None) => Err(refused),
+            }
         }
         other => other,
     };
@@ -6812,7 +6868,7 @@ fn blend_routes(
         }
         other => other,
     };
-    match blended {
+    let blended = match blended {
         // (not upstream) an outside and an inside round that overrun each other, one side
         // first. Bands that overlap on the wall between two edges closed on themselves (a low
         // round step's top edge and its foot) have no free ends to cross past, so
@@ -6908,6 +6964,21 @@ fn blend_routes(
             }
         }
         other => other,
+    };
+    match (blended, under_a_wall) {
+        // refused as too large, so that a caller that reduces the size looks for one that fits
+        (Err(refused), Some(under))
+            if !matches!(
+                refused,
+                Error::TooLarge { .. }
+                    | Error::Cancelled
+                    | Error::OutOfFuel { .. }
+                    | Error::ChangedMeanwhile
+            ) =>
+        {
+            Err(under)
+        }
+        (blended, _) => blended,
     }
 }
 
@@ -10850,6 +10921,10 @@ pub struct Raised {
     pub open: Vec<solidcore_record::Region2>,
     /// The outlines of those that lean a little, each in the plane square to its axis.
     pub open_aside: Vec<(solidcore_record::Plane, solidcore_record::Region2)>,
+    /// Whether a hole in the face is in neither: a blend that covers it can't be opened over it.
+    pub unopened: bool,
+    /// The lids of the holes that something standing beside them covers in part.
+    pub covered: Vec<solidcore_record::Region2>,
     /// The outlines of `open`, each a little wider: what is cut with one has no side on the bore's
     /// own wall.
     pub open_wider: Vec<solidcore_record::Region2>,
@@ -10939,6 +11014,12 @@ pub fn raised_ordered(
                         };
                         (plane, solidcore_convert::record_region2(region))
                     })
+                    .collect(),
+                unopened: raised.unopened,
+                covered: raised
+                    .covered
+                    .iter()
+                    .map(solidcore_convert::record_region2)
                     .collect(),
                 open_wider: raised
                     .open_wider
@@ -14410,7 +14491,11 @@ fn variable_chain(
 ) -> Result<()> {
     let once = || variable_chain_once(body, edges, start, (degree, knots, radii), with);
     let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, once));
-    or_with_corners_after_the_trim(body, run, once)
+    or_with_wider_crossings(
+        body,
+        || or_with_corners_after_the_trim(body, run, once),
+        once,
+    )
 }
 
 /// [`variable_chain`]'s one attempt.
@@ -14644,7 +14729,54 @@ fn fillet_variable_impl(
         )
     };
     let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, once));
-    or_with_corners_after_the_trim(body, run, once)
+    or_with_wider_crossings(
+        body,
+        || or_with_corners_after_the_trim(body, run, once),
+        once,
+    )
+}
+
+/// COMPROMISE: `run`, a variable round with all it tries, its law's peaks built only where a
+/// traced crossing of the sides starts and ends at the rail points, and, where it is refused after
+/// such a crossing was missing, `again`, one plain attempt of it with the wider search for that
+/// crossing, which trims a longer one, takes an arc of a closed one and does without one that is
+/// not traced (tangency-labs/solidcraft#36858). A round that built without the wider search stays
+/// the one it was, one face across a slight peak: split there it is nearer its balls by some
+/// hundredths of a mm3, but the pick of a saved design's later step on that one face finds nothing
+/// any more.
+///
+/// The second try's result passes the checks every blend's does, and where it does not build the
+/// first refusal stands. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
+fn or_with_wider_crossings<T>(
+    body: &Body,
+    run: impl FnOnce() -> Result<T>,
+    again: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    use solidcore::blend::law_corners::{corners_left_to_wider_search, with_traced_crossings_only};
+    let before = corners_left_to_wider_search();
+    // the body as the first try finds it: a failed try leaves it so, and the second keeps a
+    // result only on the body still so
+    let edits = body.edits_now();
+    let refused = match with_traced_crossings_only(run) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        Err(e) if corners_left_to_wider_search() != before => e,
+        made => return made,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let made = crate::body::expecting_unchanged(body, edits, || {
+        crate::attempts::run("ops.blend.wider_crossings", again)
+    });
+    match made {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
 }
 
 /// COMPROMISE (tangency-labs/solidcraft#41070): `run`, a variable round with all it tries, and,
