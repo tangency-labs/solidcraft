@@ -6946,6 +6946,7 @@ dependencies = [
  "solidcraft-feature-route",
  "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
+ "solidcraft-feature-tolerance",
  "solidcraft-feature-weld",
  "solidcraft-geom",
  "solidcraft-icon-svg",
@@ -7167,6 +7168,14 @@ dependencies = [
  "serde_json",
  "solidcraft-kernel",
  "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-tolerance"
+version = "0.74.0"
+dependencies = [
+ "cad-geom",
  "thiserror 2.0.21",
 ]
 
