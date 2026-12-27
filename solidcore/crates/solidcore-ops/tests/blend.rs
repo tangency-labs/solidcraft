@@ -45341,3 +45341,86 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// The step of the tests above with its wall slanted to the front, and a segment boss as high as
+/// the round on its arc's top edge: the wall does not stand square to the round it meets, so the
+/// round's arc on the ball is not the edge between them. The second edge is refused as a collapsed
+/// offset, in both orders, naming a size that builds; it does not fail inside the blend.
+#[test]
+fn a_step_whose_wall_is_not_square_to_the_round_names_a_size_that_builds() {
+    all_fixes();
+    let up = [0.0, 0.0, 1.0];
+    let swept = |outline: &[Curve], high: f64| {
+        extrude(outline, up, high, 0.0, DraftCorner::Curvature, true).unwrap()
+    };
+    let join = |a: Body, b: Body| {
+        solidcore_ops::boolean::boolean(a, b, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let refused_then_built = |b: &Body, first: [f64; 3], second: [f64; 3], r: f64, case: &str| {
+        round_chain_at(b, first, r).unwrap_or_else(|x| panic!("{case}: {x:?}"));
+        let size = match round_chain_at(b, second, r) {
+            Err(Error::TooLarge {
+                size,
+                why: Some(solidcore_ops::RoomReason::OffsetCollapses),
+                ..
+            }) => size,
+            other => panic!("{case}: {other:?}"),
+        };
+        assert!((0.9 * r..r).contains(&size), "{case}: {size}");
+        round_chain_at(b, second, size).unwrap_or_else(|x| panic!("{case}, {size}: {x:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+    };
+
+    let r = 2.0;
+    for degrees in [60.0_f64, 89.0, 89.9999, 90.0001, 91.0, 120.0] {
+        let slant = 30.0 / det::tan(degrees.to_radians());
+        let corners = [
+            [-30.0, 0.0, 0.0],
+            [30.0, 0.0, 0.0],
+            [30.0 + slant, 30.0, 0.0],
+            [-30.0, 30.0, 0.0],
+        ];
+        let outline: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let (step, front) = ([30.0 + slant / 2.0, 15.0, 8.0], [0.0, 0.0, 8.0]);
+        for (first, second) in [(front, step), (step, front)] {
+            let b = join(
+                swept(&outline, 8.0),
+                make_box([-30.0, 0.0, 0.0], [120.0, 30.0, 6.0]).unwrap(),
+            );
+            let case = format!("wall at {degrees}, {first:?} first");
+            refused_then_built(&b, first, second, r, &case);
+        }
+    }
+
+    // the boss's chord lies on y = 0, its arc spans twice `half`
+    for half in [40.0_f64, 60.0, 90.0, 120.0] {
+        let (a, big) = (half.to_radians(), 18.0);
+        let c = -big * det::cos(a);
+        let end = |t: f64| [big * det::sin(t), c + big * det::cos(t), 5.0];
+        let outline = [
+            Curve::Arc {
+                center: [0.0, c, 5.0],
+                axis: up,
+                reference: [det::sin(a), det::cos(a), 0.0],
+                radius: big,
+                start: 0.0,
+                end: 2.0 * a,
+            },
+            Curve::Line {
+                start: end(-a),
+                end: end(a),
+            },
+        ];
+        let plate = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 5.0]).unwrap();
+        let b = join(plate, swept(&outline, 1.0));
+        let case = format!("boss of twice {half}");
+        refused_then_built(&b, [0.0, c + big, 6.0], [0.0, 0.0, 6.0], 1.0, &case);
+    }
+}

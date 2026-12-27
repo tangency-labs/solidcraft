@@ -852,7 +852,9 @@ pub fn ball_zone_state(
         // which must keep a vertex. Where the blend runs on past the edge's other end and does
         // not come back to that side there ([`runs_on_clear_of`]), there is no second arc to
         // make one with, so a wall's foot that passes through that pole ([`FOOT_AT_POLE`]) ends
-        // it as a convex edge does, whether or not the side reaches as far as the centre)
+        // it as a convex edge does, whether or not the side reaches as far as the centre. That
+        // holds for a wall square to the round it meets ([`square_to`]): beside a slanted one the
+        // round's arc on the ball is not the edge)
         let side_holds_touch = match (touches_at_one_point(&other), faces.get(usize::from(c == 0)))
         {
             (true, Some(other_face)) => {
@@ -864,7 +866,8 @@ pub fn ball_zone_state(
                             && !(faces_hold(k, b, &crossed, centre, approx)? == Some(true)
                                 && planes_hold(k, b, &crossed, centre, approx)?
                                 && (chamfer || edges_at_end_convex(k, b, e, v, tol)?))
-                            && !(planes_hold(k, b, &crossed, centre, tol * FOOT_AT_POLE)?
+                            && !(square_to(&here, &other, face_radius, tol * FOOT_AT_POLE)
+                                && planes_hold(k, b, &crossed, centre, tol * FOOT_AT_POLE)?
                                 && runs_on_clear_of(b, e, far, tol, joined, &crossed)?)
                     }
                     _ => false,
@@ -1127,6 +1130,15 @@ fn faces_hold(
         }
     }
     Ok(Some(true))
+}
+
+/// Not the fork's: whether a ball of `radius` with its centre on the axis `line` meets the flat
+/// face offset to `other` square: over the ball's radius the axis leaves the plane's normal by at
+/// most `tol`. The ball then touches the round about that axis along the edge itself.
+fn square_to(line: &BlendQuadric, other: &BlendQuadric, radius: f64, tol: f64) -> bool {
+    line.kind == QuadricKind::Line
+        && other.kind == QuadricKind::Plane
+        && line.dir.cross(other.dir).length() * radius <= tol
 }
 
 /// Not the fork's: whether the blend runs on past the edge `e`'s end `at` ([`end_runs_on`]) over
