@@ -122,12 +122,6 @@ impl FilletSession<'_> {
     /// an uncertified edge leaves that edge and all earlier splits intact, and any real error
     /// propagates.
     pub(super) fn cut_sharp_blend_edge_ends(&mut self, k: &mut Kernel) -> Result<()> {
-        // Evaluate exact definitions `S` (not the enclosing session's `NetScope` net `B`) so
-        // `edge_ends`, `Test #13`, and `split_sharp_edge_ends` match `check_brep(Level2)`.
-        NetScope::within_mut(k, 0.0, |k| self.cut_sharp_blend_edge_ends_exact(k))
-    }
-
-    fn cut_sharp_blend_edge_ends_exact(&mut self, k: &mut Kernel) -> Result<()> {
         const OP: &str = "blend::session::cut_sharp_blend_edge_ends";
         k.check_cancelled(OP)?;
         let mut candidates: BTreeSet<EdgeId> = BTreeSet::new();
@@ -157,6 +151,9 @@ impl FilletSession<'_> {
                 }
             }
         }
+        // Screen candidates inside the session's enclosing `NetScope` (using the certified blend
+        // net `B`, as `cut_end_ribs_at_knees` does) so smooth blend edges never force extra exact
+        // definition `S` solves.
         let mut sharp: Vec<EdgeId> = Vec::new();
         for e in candidates {
             k.check_cancelled(OP)?;
@@ -171,7 +168,8 @@ impl FilletSession<'_> {
         let recorded = self.objects.target.geometry_owner_keys().clone();
         let editing = self.objects.target.editing_enabled();
         self.objects.target.set_editing_enabled(true);
-        let result = (|| -> Result<()> {
+        // Certify each sharp-edge split against exact definitions `S` (matching `check_brep(Level2)`).
+        let result = NetScope::within_mut(k, 0.0, |k| {
             for &e in &sharp {
                 k.check_cancelled(OP)?;
                 with_target_env_of(&mut self.objects, k, |k, b, env, _| {
@@ -179,7 +177,7 @@ impl FilletSession<'_> {
                 })?;
             }
             Ok(())
-        })();
+        });
         self.objects.target.set_editing_enabled(editing);
         let naming = self.objects.target.naming();
         let serial = self.objects.target_serial;

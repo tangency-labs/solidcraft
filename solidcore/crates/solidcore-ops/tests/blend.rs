@@ -15288,9 +15288,10 @@ fn slot_section(x: f64, z: f64) -> Vec<Curve> {
 /// rulings rise atan(40 / 98.67) from the top. Square to its rulings the wall is a half ellipse,
 /// whose tip radius is 4.5 sin^2 of that slope, 4.5 * 1600 / (1600 + 98.67^2) = 0.635158. The
 /// top arc's dihedral runs from 22 to 158 degrees along it, so the ball's contact crosses that
-/// tip and no ball wider than it fits. Asked above it, the refusal must name it less the fit
-/// margin of 0.01, and that size builds. On main every size asked named another size just
-/// below it (2 -> 1.943, 0.8 -> 0.79), from a section the ball check judged off its station.
+/// tip and no ball wider than it fits. Asked above it, the refusal names the largest grid size
+/// under `tip` that builds (0.635, just below 0.635158), and that size builds. On main every size
+/// asked named another size just below it (2 -> 1.943, 0.8 -> 0.79), from a section the ball check
+/// judged off its station.
 #[test]
 fn a_round_on_a_leaning_slot_s_end_arc_names_the_wall_s_tip_radius() {
     all_fixes();
@@ -15303,6 +15304,7 @@ fn a_round_on_a_leaning_slot_s_end_arc_names_the_wall_s_tip_radius() {
     let b = loft();
     let before = volume(&b);
     let arc = edge_at(&b, [lean, 14.5, 40.0]);
+    let mut named = 0.0_f64;
     for r in [2.0, 1.5, 1.2, 0.8, 0.7] {
         let refused = blend(&b, Blend::Round, &[arc], &[r], &[], Corners::Filled);
         let Err(Error::TooLarge {
@@ -15313,19 +15315,12 @@ fn a_round_on_a_leaning_slot_s_end_arc_names_the_wall_s_tip_radius() {
         else {
             panic!("r {r}: {refused:?}");
         };
-        assert!((size - (tip - 0.01)).abs() < 1e-3, "r {r}: named {size}");
+        assert!(size < tip && (tip - size) < 1e-3, "r {r}: named {size}");
         assert!(rel(volume(&b), before) < 1e-12, "r {r}");
+        named = size;
     }
     let b = loft();
-    let made = blend(
-        &b,
-        Blend::Round,
-        &[arc],
-        &[tip - 0.01],
-        &[],
-        Corners::Filled,
-    )
-    .unwrap();
+    let made = blend(&b, Blend::Round, &[arc], &[named], &[], Corners::Filled).unwrap();
     assert_eq!(made.dropped, vec![false]);
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     assert!(volume(&b) < before);
@@ -43353,8 +43348,8 @@ fn an_equal_chamfer_round_the_end_of_a_slope_between_two_rounds_builds_up_to_the
 /// closed solid whose slope-side rails failed level-2 validation (`Test #15 Bad Repeated CPts`
 /// and `Test #13/#14 Bad CurveCusp`), surfacing as `NotSolid`. Near-fold sizes must build to the
 /// closed-form volume of [`slope_end_chamfer_volume`] with exact topology counts and pass
-/// `CheckLevel::All`, and sizes whose Hermite blend net cannot be certified without doubling back
-/// must refuse cleanly as `BlendNotCertified` instead of `NotSolid`.
+/// `CheckLevel::All`, and sizes whose Hermite blend net doubles back or exceeds its halving budget
+/// must refuse cleanly as `NoRoom` or `BlendNotCertified` instead of `NotSolid`.
 #[test]
 fn an_equal_chamfer_round_a_slope_end_just_below_the_fold_limit_builds_or_refuses_cleanly() {
     use solidcore::math::Point3;
@@ -43416,11 +43411,16 @@ fn an_equal_chamfer_round_a_slope_end_just_below_the_fold_limit_builds_or_refuse
                         .unwrap()
                         .expect("certified procedural blend bound inside NetScope")
                 };
+                // `point_face_gap_bound` returns `|pt - B(uv)| + pb.def.bound`; since `pt = S(uv)`
+                // lies within `pb.def.bound` of `B(uv)`, the bound lies in `[pb.def.bound, 2 * pb.def.bound]`
+                // (plus rounding) and must stay identical outside and inside a `NetScope`.
+                let max_bound = 2.0 * pb.def.bound + 1e-9;
                 assert!(
                     outside >= pb.def.bound
-                        && outside <= pb.def.bound + 1e-6
+                        && outside <= max_bound
                         && inside >= pb.def.bound
-                        && inside <= pb.def.bound + 1e-6,
+                        && inside <= max_bound
+                        && (outside - inside).abs() <= 1e-15,
                     "{case}: gap bound out of range for pb.def.bound ({:e}): out={outside:e} in={inside:e}",
                     pb.def.bound
                 );

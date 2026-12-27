@@ -4869,20 +4869,22 @@ mod tests {
         let k = Kernel::default();
         let origin = 1.0e5_f64;
         let ss = [0.0, 0.5, 1.0];
-        // Quartic shifted by 1e5 mm: check both a station (s=0.5) and an interior point (s=0.25)
-        // where the two-span Hermite curve differs from the merged single-span cubic.
+        // Dyadic quartic amplitude 2^-10 shifted by 1e5 mm so `origin + amp * s^4` is exact in
+        // IEEE 754 f64 at every station; check both a station (s=0.5) and an interior point
+        // (s=0.25) where the two-span Hermite curve differs from the merged single-span cubic.
+        let amp = 1.0 / 1024.0;
         let quartic_v: Vec<Vec3> = ss
             .iter()
-            .map(|&s| Vec3::new(origin + s, origin + 1.0e-3 * s * s * s * s, origin))
+            .map(|&s| Vec3::new(origin + s, origin + amp * s * s * s * s, origin))
             .collect();
         let quartic_d: Vec<Vec3> = ss
             .iter()
-            .map(|&s| Vec3::new(1.0, 4.0e-3 * s * s * s, 0.0))
+            .map(|&s| Vec3::new(1.0, 4.0 * amp * s * s * s, 0.0))
             .collect();
         let bound = merged_hermite_deviation_ivl(&k, &ss, &quartic_v, &quartic_d, &quartic_d, 0, 2)
             .unwrap();
-        let true_mid_gap = 1.0e-3 * 0.5 * 0.5 * 0.5 * 0.5;
-        let true_quarter_gap = 1.0e-3 / 32.0;
+        let true_mid_gap = amp * 0.5 * 0.5 * 0.5 * 0.5;
+        let true_quarter_gap = amp / 32.0;
         assert!(
             bound >= true_mid_gap && bound >= true_quarter_gap && bound <= 1.0e-4,
             "bound={bound:e} vs mid={true_mid_gap:e} quarter={true_quarter_gap:e}"
