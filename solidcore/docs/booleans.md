@@ -770,6 +770,14 @@ Still on the intersection tolerance:
   Where the curve/edge classifier lacks a separation proof, a curve that stays within the
   sum of the two zone tolerances can be classified along the edge. For a rectangular groove
   this still puts the groove's floor on the edge of the block and loses the groove.
+  One case is off it (`crossing_of_a_short_line`): where both are lines, the curve is no
+  longer than twice that sum, and one of its ends is on the edge by the coincidence rule and
+  the other is past it, the curve may cross the edge at their closest approach. Each curve of
+  a crossing is asked on its own, and askew or near an edge's end their answers differ, so an
+  operation reads it so only on a second try, after the first failed or its result did not
+  pass the check (`session::settling_short_lines`). A curve that stays 1.5e-5 beside the edge,
+  both ends past the rule, is still along it, and so is a longer one that leaves the edge at a
+  smaller angle.
 - a vertex of one operand on a line edge of the other (`split_edges_at_vertices`,
   `topology_intersector/p2.rs`), the two vertices of a pair that a proto vertex relates
   (`find_or_create_proto_vertex_crossing`, `proto_topology/p3.rs`) and the combine radius of
@@ -860,6 +868,18 @@ its arcs, which reaches the corner: one point, the box and the sphere meeting th
 along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 apart at 1e-5: one
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
+
+Two straight edges that cross within the coincidence rule of each other touch at one point.
+Each also crosses the two faces beside the other, a little way along itself, and the face pairs'
+curves run between those crossings: all of it is at one proto vertex, by the regions above.
+`resolve_edge_touch` (`proto_topology/p2.rs`) makes that proto vertex one definition, edge against
+edge, and drops the curves, when it holds nothing else, each face crossed is one of the other
+edge's, and each curve lies within the sum of the two tolerances of the touch. Imprinted apart and
+glued together again, the four crossings of two boxes' edges 7e-6 to 1e-5 deep left a record no
+reader took, or one box alone, by how the scene was turned. Past the tolerance the edges cross: the
+four points are at two proto vertices, and the four curves between them are one proto edge's
+definitions. Each runs the way its ends lie at the two (`runs_against`): two of them stand at an
+obtuse angle, and by their tangents, upstream's test, one was joined end for end.
 
 Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
 points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
@@ -1284,8 +1304,10 @@ What the port does today:
   arc over it, at most the sagitta R − √(R² − c²/4) = δ apart. The circles must be the same and
   on both surfaces to half of δ (two rims a hair apart are not). Within twice the intersection
   tolerance each band takes the class of the point a hundred intersection tolerances off its
-  middle, away from the other band. There is no lower bound: the circles are imprinted below the
-  contact tolerance too.
+  middle, away from the other band: the region the other band's face bounds on that side, read
+  from the face itself. (A ray cast from that point can pass a thin band within its edges'
+  tolerance and meet nothing, and took a point inside a ring for one outside.) There is no lower
+  bound: the circles are imprinted below the contact tolerance too.
   The same proof holds for any two coaxial surfaces whose meridians are a line and a circle or
   two circles (#34750): a torus about the axis of a cylinder, a cone, a plane square to it or a
   ball centred on it, and two tori. Each circle meridian passes through both of the circles'

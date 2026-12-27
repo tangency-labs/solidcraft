@@ -1,0 +1,1 @@
+offset: a round or chamfer put back after a face is moved, its end over a valley in the top, ends on both faces of the valley and leaves no material between them (#39951)
