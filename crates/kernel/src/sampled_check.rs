@@ -290,7 +290,8 @@ impl SampledCheck {
             | Owed::CornerPass
             | Owed::StartUnheld
             | Owed::NodeArmUnread
-            | Owed::LineBesideTouch => Self::FacesCross,
+            | Owed::LineBesideTouch
+            | Owed::SharedCut => Self::FacesCross,
             Owed::ChordTouch | Owed::MeetingsSeeded | Owed::CrossPairSeeded | Owed::LongOverlapSampled => Self::CurvesCross,
             Owed::TangentContact
             | Owed::TangentTrace

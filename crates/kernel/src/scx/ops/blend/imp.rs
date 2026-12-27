@@ -814,10 +814,6 @@ pub(super) fn sides_each_along(body: &Body, edges: &[Vec3], d1: f64, side: crate
         };
         asks.push(BlendAsk { edges: vec![e], size: Size::Chamfer(chamfer), section: Section::Chord });
     }
-    let sizes = match side {
-        crate::ChamferSide::Distance(d2) => vec![d1, d2],
-        crate::ChamferSide::Angle(_) => vec![d1],
-    };
     run(body, "chamfer", true, &asks, &super::chamfer_options(), &[])
         .map(|(out, _)| out)
         .map_err(|e| crate::blend::noting_causes(e, next, body, &picked.edges))
