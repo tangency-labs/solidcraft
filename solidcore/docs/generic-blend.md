@@ -1047,9 +1047,11 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   first flat's wall only past the round's contact, the other flat is the End under the whole
   round, and that wall runs on down to it as far as the line. The piece is planned from the planes
   before the rounds and joined on after them, where its middle is open air and nothing of its
-  faces against the walls and the cap is left over (`blend/fill_to_mitre.rs`, #41764). Constant
+  faces against the walls and the cap is left over (`blend/fill_to_mitre.rs`). Constant
   rounds of an edge between two planes only; an opening in a wall there keeps the End as it is,
-  and so do flats whose line does not run up into the part (an end under an overhang, #3330).
+  and so do flats whose line does not run up into the part (an end under an overhang,
+  `a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond`,
+  `solidcore-ops/tests/blend.rs`).
 
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,
