@@ -2548,7 +2548,22 @@ fn what_leans_on_a_low_step_within_a_wide_blend_goes_on_along_its_lean() {
     let square_pin = |a: f64, h: f64| make_box([-a, -a, 0.0], [2.0 * a, 2.0 * a, h]).unwrap();
     let (keep, past) = (EdgeOverflow::KeepEdges, EdgeOverflow::RollPast);
     let (round, chamfer) = (Blend::Round, Blend::Chamfer);
-    let cases: [LeaningPin; 6] = [
+    // the middle of its corners lies in its notch
+    let u_pin = |a: f64, h: f64| {
+        let b = a / 3.0;
+        let ring = [
+            (-a, -a),
+            (a, -a),
+            (a, a),
+            (b, a),
+            (b, -b),
+            (-b, -b),
+            (-b, a),
+            (-a, a),
+        ];
+        prism(&ring, h)
+    };
+    let cases: [LeaningPin; 8] = [
         (
             "through the wall and the top",
             &|| round_pin(0.114, 7.8),
@@ -2598,6 +2613,24 @@ fn what_leans_on_a_low_step_within_a_wide_blend_goes_on_along_its_lean() {
             round,
             [1.0, 2.0],
             past,
+            1,
+        ),
+        (
+            "U-shaped pin",
+            &|| u_pin(0.3, 8.0),
+            [[9.5, 8.0, 9.0], [-0.2, 1.0, 0.3]],
+            round,
+            [1.0, 2.0],
+            past,
+            1,
+        ),
+        (
+            "U-shaped pin, chamfer",
+            &|| u_pin(0.3, 8.0),
+            [[10.0, 8.0, 9.0], [-0.3, 1.0, 0.1]],
+            chamfer,
+            [1.0, 2.0],
+            keep,
             1,
         ),
         (

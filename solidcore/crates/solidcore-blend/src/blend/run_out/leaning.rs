@@ -41,15 +41,58 @@ pub struct LeaningColumn {
 
 impl LeaningColumn {
     /// Whether `part`, a footprint in the same frame that a layer along the edge may have cut, is
-    /// of the column's own: the column's holds the middle of its corners.
+    /// of the column's own: the column's holds a point inside it. (The middle of its corners can
+    /// lie outside it, in the notch of a U or a ring's hole.)
     #[must_use]
     pub fn stands_on(&self, part: &Region2) -> bool {
-        let segs = &part.outer.segs;
-        let (sum, n) = segs.iter().fold((Vec2::ZERO, 0.0), |(sum, n), s| {
-            (sum + s.start() + s.point_at(0.5), n + 2.0)
-        });
-        n > 0.0 && self.foot.outer.holds(sum / n) == Some(true)
+        point_inside(part).is_some_and(|p| holds(&self.foot, p))
     }
+}
+
+/// How many heights [`point_inside`] looks across a region at.
+const HEIGHTS: u32 = 15;
+
+/// Whether `region` holds `p`: inside its outer loop and in none of its holes.
+fn holds(region: &Region2, p: Point2) -> bool {
+    region.outer.holds(p) == Some(true) && region.holes.iter().all(|h| h.holds(p) == Some(false))
+}
+
+/// A point inside `region`: the middle of the widest of its stretches at some heights that it
+/// holds. The stretches are read off its corners and the middles of its segments, and whether it
+/// holds the point off the curves themselves.
+fn point_inside(region: &Region2) -> Option<Point2> {
+    let mut sides: Vec<(Point2, Point2)> = Vec::new();
+    for ring in std::iter::once(&region.outer).chain(&region.holes) {
+        for s in &ring.segs {
+            let middle = s.point_at(0.5);
+            sides.push((s.start(), middle));
+            sides.push((middle, s.end()));
+        }
+    }
+    let (low, high) = sides
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (a, b)| {
+            (l.min(a.y).min(b.y), h.max(a.y).max(b.y))
+        });
+    let mut stretches: Vec<(f64, Point2)> = Vec::new();
+    for i in 1..=HEIGHTS {
+        let y = low + (high - low) * f64::from(i) / f64::from(HEIGHTS + 1);
+        let mut at: Vec<f64> = sides
+            .iter()
+            .filter(|(a, b)| (a.y > y) != (b.y > y))
+            .map(|(a, b)| a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y))
+            .collect();
+        at.sort_by(f64::total_cmp);
+        let mut at = at.into_iter();
+        while let (Some(from), Some(to)) = (at.next(), at.next()) {
+            stretches.push((to - from, Point2::new((from + to) * 0.5, y)));
+        }
+    }
+    stretches.sort_by(|a, b| b.0.total_cmp(&a.0));
+    stretches
+        .into_iter()
+        .map(|(_, p)| p)
+        .find(|&p| holds(region, p))
 }
 
 impl BandFace {

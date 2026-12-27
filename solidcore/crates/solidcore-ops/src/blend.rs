@@ -12614,8 +12614,13 @@ fn leaving_what_stands(
     // a piece nothing can hold still comes loose; what can stand stands beside it
     let holds = |made: &Body| Ok::<_, Error>(keep_all || made.solid_count()? < loose);
     if leaning.iter().any(|columns| !columns.is_empty()) {
+        let most = out.solid_count()?;
         match less_what_stands(out, pieces, p, &found, &leaning) {
-            Ok(Some(made)) if holds(&made)? => return Ok(Some(made)),
+            // (with `keep_all` too, nothing the leaning columns leave may come loose: the caller
+            // refuses such a result, where the square ones can still give one)
+            Ok(Some(made)) if holds(&made)? && (!keep_all || made.solid_count()? <= most) => {
+                return Ok(Some(made))
+            }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Ok(_) | Err(_) => {}
         }
