@@ -490,6 +490,34 @@ mod tests {
         s.execute("weld.edit", &json!({"ids": [ids[0]], "clear": ["wps"]})).unwrap();
         assert_eq!(s.undo.len(), undo, "no change, no undo step");
     }
+    /// A melt-through weld saved before its symbol had the mark still has the symbol built from its
+    /// settings: an edit builds it again, with the mark. A symbol the weld was given stays.
+    #[test]
+    fn a_melt_through_symbol_saved_without_its_mark_follows_the_next_edit() {
+        let mut s = Session::default();
+        let p = crate::tests::tee_weld(&mut s, 0, json!({}));
+        let id = s.execute("weld.create", &p).unwrap()["id"].as_u64().unwrap();
+        for given in [false, true] {
+            {
+                let weld = &mut s.doc_mut().welds[0];
+                (weld.settings.weld_type, weld.settings.root) = ("butt".into(), "melt_through".into());
+                weld.settings.size = [("h".to_owned(), 1.0)].into();
+                weld.settings.process = Some("135".into());
+                let mut old = weld.settings.symbol().unwrap();
+                old.other_side = None;
+                old.field = given;
+                weld.symbol = Some(old);
+            }
+            // saved and opened as it was, then edited
+            let back = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+            assert_eq!(back.welds, s.doc.welds);
+            s.execute("weld.edit", &json!({"ids": [id], "set": {"process": "141"}})).unwrap();
+            let symbol = serde_json::to_value(&s.doc.welds[0].symbol).unwrap();
+            let (kind, tail) = if given { (json!(null), "135") } else { (json!("melt_through"), "141") };
+            assert_eq!((&symbol["other_side"]["kind"], &symbol["tail"]), (&kind, &json!(tail)), "given {given}");
+            assert_eq!(solidcraft_doc::format::read(&s.doc.to_json()).unwrap().welds, s.doc.welds, "read back");
+        }
+    }
     /// W43 (#24180): the design's execution class is set, read, kept when set again (no undo
     /// step), undone, cleared, saved only when set, and an unknown class is refused.
     #[test]

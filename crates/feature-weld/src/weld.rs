@@ -784,9 +784,10 @@ impl WeldSettings {
         use crate::symbol_drawing::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
         // each side its own elementary symbol and sizes (ISO 2553:2019 4.4.2, 4.4.3, 5.4.2, 5.5.1)
         if let Some((arrow, other)) = self.sides_apart() {
+            // (welded from both sides: neither weld's melt-through mark is the other weld)
             let symbol = Weld {
-                arrow_side: arrow.symbol()?.arrow_side,
-                other_side: other.symbol()?.other_side,
+                arrow_side: arrow.symbol()?.without_melt_through().arrow_side,
+                other_side: other.symbol()?.without_melt_through().other_side,
                 all_round: self.all_around,
                 field: self.field_weld,
                 tail: self.symbol_tail(false),
@@ -910,10 +911,13 @@ impl WeldSettings {
         {
             side.intermittent = Some(Intermittent { count: Some(count), pitch_mm });
         }
-        // a groove welded from one side: its backing run or strip is drawn on the side away
+        // a groove welded from one side: its backing run, strip or melt-through is drawn on the
+        // side away. Melt-through is complete penetration: a partial weld, which has no root
+        // bead either, shows none
         let backing = (butt && !double && !self.both_sides)
             .then_some(match self.root.as_str() {
                 "backing_run" => Some(Kind::BackingRun),
+                "melt_through" if self.penetration != "partial" => Some(Kind::MeltThrough),
                 "backing_permanent" | "backing_removable" => Some(Kind::BackingStrip),
                 _ => None,
             })
@@ -1284,6 +1288,16 @@ pub struct WeldRecord {
     /// Its symbol was deleted from the model (W87); the bead stays. Left out of the file when not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub symbol_deleted: bool,
+}
+
+impl WeldRecord {
+    /// Whether its symbol is the one built from its settings, which follows them, and not one the
+    /// weld was given. A symbol saved before melt-through was shown is still the built one, so one
+    /// given that differs from the built one in that mark alone counts as built too.
+    pub fn symbol_is_built(&self) -> bool {
+        let (Some(symbol), Ok(built)) = (&self.symbol, self.settings.symbol()) else { return false };
+        *symbol == built || *symbol == built.without_melt_through()
+    }
 }
 /// A weld converted to bodies (#24180 W78): `feature`, a base feature, holds a copy of one of the
 /// beads of weld `weld`. While that feature builds, the weld's own beads are not drawn.

@@ -618,6 +618,31 @@ mod weld_tests {
         assert!(refused.is_err_and(|e| e.to_string().contains("at most 4.0 mm")), "the square's preview is not the V's bead");
         assert_eq!(s.doc, before);
     }
+    /// A melt-through root's mark goes by the groove the plates are cut to: a half-Y found (one
+    /// plate chamfered 4 of its 10, a 6 mm root face) has it, and an X, welded from one side, has
+    /// none. (The sign itself stays the V the symbol was built with.)
+    #[test]
+    fn a_melt_through_mark_follows_the_groove_the_plates_are_cut_to() {
+        for (groove, a, b, mark) in [
+            ("hy", json!([]), json!([[1, 0, 10]]), json!("melt_through")),
+            ("x", json!([[-1, 0, 10], [-1, 0, 0]]), json!([[1, 0, 10], [1, 0, 0]]), json!(null)),
+        ] {
+            let mut s = Session::default();
+            for (name, x, edges) in [("PlateA", -61, a), ("PlateB", 1, b)] {
+                s.execute("solid.box", &json!({"length":60,"width":60,"height":10,"corner":[x,-30,0],"operation":"new","body_name":name})).unwrap();
+                if edges != json!([]) {
+                    s.execute("solid.chamfer", &json!({"body":name,"edges":edges,"distance":4})).unwrap();
+                }
+            }
+            let plate = s.world_state().unwrap().body("PlateB").unwrap().body.clone();
+            let (_, end) = plate.nearest_face([3.0, 0.0, 8.0].into()).unwrap();
+            let picks = json!({"groove":[{"body":"PlateB","index":end,"face":[3,0,8]}]});
+            s.execute("weld.create", &json!({"weld_type":"butt","root":"melt_through","picks":picks})).unwrap();
+            assert_eq!(s.doc.welds[0].settings.groove, groove);
+            let symbol = serde_json::to_value(&s.doc.welds[0].symbol).unwrap();
+            assert_eq!((&symbol["arrow_side"]["kind"], &symbol["other_side"]["kind"]), (&json!("single_v_butt"), &mark), "{groove}");
+        }
+    }
     /// WW1 (weld test guide, workflows): one fillet along two stems' feet; one stem deleted, the
     /// other joint is still built and the weld says which joint went, instead of the whole weld
     /// lost with no word (weldjointslost).

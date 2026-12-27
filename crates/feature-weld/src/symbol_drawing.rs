@@ -78,6 +78,9 @@ pub enum Kind {
     BackingRun,
     /// A backing strip on the side away from a groove weld.
     BackingStrip,
+    /// Melt-through on the side away from a groove weld made from one side: AWS A2.4's
+    /// supplementary mark, never alone. ISO 2553 symbols are drawn without it ([`Weld::draw`]).
+    MeltThrough,
 }
 
 impl Kind {
@@ -104,6 +107,7 @@ impl Kind {
             Self::Surfacing => "surfacing",
             Self::BackingRun => "backing run",
             Self::BackingStrip => "backing strip",
+            Self::MeltThrough => "melt-through",
         }
     }
 
@@ -279,7 +283,7 @@ impl WeldSide {
             // Spots in series are n (e), counted, with no length and e centre to centre (5.8,
             // Table 6 No. 5.1).
             require(
-                !matches!(self.kind, Kind::Stud | Kind::Surfacing | Kind::BackingRun | Kind::BackingStrip),
+                !matches!(self.kind, Kind::Stud | Kind::Surfacing | Kind::BackingRun | Kind::BackingStrip | Kind::MeltThrough),
                 "intermittent lengths are for welds laid along a joint",
             )?;
             require(i.count.is_none_or(|n| n >= 2), "intermittent count must be at least two")?;
@@ -329,6 +333,16 @@ impl Weld {
         self
     }
 
+    /// The symbol without its melt-through marks: what ISO 2553 draws of it, and what a weld saved
+    /// before they were shown has.
+    #[must_use]
+    pub fn without_melt_through(mut self) -> Self {
+        for side in [&mut self.arrow_side, &mut self.other_side] {
+            side.take_if(|s| s.kind == Kind::MeltThrough);
+        }
+        self
+    }
+
     /// Write a groove's root gap and included angles ([the arrow side's, the other side's]; the
     /// other side takes the arrow side's where it has none) on its groove signs, each to a tenth.
     /// A gap or angle that rounds to nothing is left off, as is every sign that is no groove's.
@@ -354,7 +368,16 @@ impl Weld {
             require(tail.len() <= MAX_TAIL_BYTES && !tail.trim().is_empty(), "tail must contain text and be at most 512 bytes")?;
             require(solidcraft_geom::plain_text::is_plain_line(tail), "tail must be a plain single line without controls or invisible formatting")?;
         }
+        for (mark, opposite) in [(&self.arrow_side, &self.other_side), (&self.other_side, &self.arrow_side)] {
+            if let Some(mark) = mark.as_ref().filter(|s| s.kind == Kind::MeltThrough) {
+                let full = |s: &WeldSide| s.kind.is_butt() && !matches!(s.size, Some(Size::ButtPenetration(_)));
+                require(opposite.as_ref().is_some_and(full), "a melt-through mark needs a full-penetration groove weld on the opposite side")?;
+                require(mark.length_mm.is_none(), "a melt-through mark has no length of its own")?;
+            }
+        }
+        // (melt-through has no lengths to match that weld's)
         if let (Some(a), Some(b)) = (&self.arrow_side, &self.other_side)
+            && ![a.kind, b.kind].contains(&Kind::MeltThrough)
             && (a.intermittent.is_some() || b.intermittent.is_some())
         {
             require(a.intermittent.is_some() && b.intermittent.is_some(), "continuous and intermittent welds on opposite sides are not supported")?;
@@ -370,7 +393,8 @@ impl Weld {
     /// Values are in mm and retain their full stored precision; tail text is quoted.
     pub fn text(&self) -> Result<String> {
         self.validate()?;
-        let arrangement = if self.arrow_side.is_some() && self.other_side.is_some() { "chain" } else { "intermittent" };
+        let spaced = |side: &Option<WeldSide>| side.as_ref().is_some_and(|s| s.intermittent.is_some());
+        let arrangement = if spaced(&self.arrow_side) && spaced(&self.other_side) { "chain" } else { "intermittent" };
         let mut parts = Vec::new();
         for (name, side) in [("arrow", &self.arrow_side), ("other", &self.other_side)] {
             if let Some(s) = side {
@@ -498,6 +522,7 @@ impl Weld {
     /// operation. `format_number` supplies each positive dimension as drawing-profile text
     /// and its rounded value in mm. Its text and rounded value must describe the same number.
     /// The callback controls precision and decimal marker; values rounded to zero are rejected.
+    /// ISO 2553 symbols are drawn without a melt-through mark.
     pub fn draw(
         &self,
         convention: Convention,
@@ -510,6 +535,9 @@ impl Weld {
         require(h.is_finite() && (1.0..=20.0).contains(&h), "paper height must be 1 to 20 mm")?;
         require(d.is_finite() && d >= 0.01 && d <= h / 4.0, "line width must be 0.01 mm to one quarter of height")?;
         let aws = convention == Convention::AwsA2_4_2020;
+        if !aws && [&self.arrow_side, &self.other_side].into_iter().flatten().any(|s| s.kind == Kind::MeltThrough) {
+            return self.clone().without_melt_through().draw(convention, style, format_number, measure);
+        }
         // AWS SI reference geometry is scaled together; lettering remains caller-measured.
         let g = if aws { h * (10.0 / 7.0) } else { h };
         let symmetric = self.arrow_side.is_some() && self.arrow_side == self.other_side;
@@ -590,6 +618,12 @@ impl Weld {
                 let (y, sign) = position(side);
                 let (w, height) = elementary_size(s.kind.drawn(aws), aws, g)?;
                 let y = if s.kind.is_centred() { y - sign * height / 2.0 } else { y };
+                // melt-through stands opposite the middle of the weld it belongs to
+                let opposite = if side == Side::Arrow { &self.other_side } else { &self.arrow_side };
+                let x = match opposite {
+                    Some(weld) if s.kind == Kind::MeltThrough => x + (elementary_size(weld.kind.drawn(aws), aws, g)?.0 - w) / 2.0,
+                    _ => x,
+                };
                 elementary(&mut drawing.items, s.kind.drawn(aws), x, y, w, sign * height, d);
                 if let Some(contour) = s.contour {
                     // The fillet's sloping face runs along (1, -sign) and faces (1, sign); the
@@ -794,7 +828,7 @@ fn elementary_size(kind: Kind, aws: bool, g: f64) -> Result<(f64, f64)> {
         (Kind::Spot | Kind::ResistanceSpot | Kind::Seam | Kind::ResistanceSeam | Kind::Stud, _) => (g, g),
         (Kind::Stake, _) => (0.5 * g, g),
         (Kind::Surfacing, _) => (1.6 * g, 0.4 * g),
-        (Kind::BackingRun, _) => (g, 0.5 * g),
+        (Kind::BackingRun | Kind::MeltThrough, _) => (g, 0.5 * g),
     })
 }
 
@@ -915,6 +949,20 @@ fn elementary(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f64, h: f64,
         Kind::BackingRun => {
             let (sign, radius) = (h.signum(), w / 2.0);
             stroke(items, vec![Seg2::Arc { center: Vec2::new(x + radius, y), radius, start: 0.0, sweep: sign * std::f64::consts::PI }], false, d);
+        }
+        // the backing run's half round, filled, its flat side on the line. A DXF writes a fill as
+        // its outline alone, which would read as a backing run: the lines across it, inside the
+        // fill everywhere else, keep the two apart there
+        Kind::MeltThrough => {
+            let radius = w / 2.0;
+            let start = if h > 0.0 { 0.0 } else { std::f64::consts::PI };
+            let arc = Seg2::Arc { center: Vec2::new(x + radius, y), radius, start, sweep: std::f64::consts::PI };
+            let flat = if h > 0.0 { line(x, y, x + w, y) } else { line(x + w, y, x, y) };
+            items.push(Item::Fill { region: Region2 { outer: Loop2 { segs: vec![arc, flat] }, holes: Vec::new() } });
+            for part in [0.25, 0.5, 0.75_f64] {
+                let half = radius * (1.0 - part * part).sqrt() - d;
+                stroke(items, vec![line(x + radius - half, y + part * h, x + radius + half, y + part * h)], false, d);
+            }
         }
     }
 }

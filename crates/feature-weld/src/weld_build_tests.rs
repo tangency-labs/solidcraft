@@ -5562,6 +5562,59 @@ fn a_single_bevel_butt_weld_names_the_bevelled_plate_for_its_broken_arrow_line()
     }
 }
 
+/// A groove welded from one side with a melt-through root shows it on the side away, as a backing
+/// run is: a filled half round under AWS A2.4 (Modern Welding, 12th ed., Fig. 3-34). Welded from
+/// both sides or only part way through, there is no melt-through to show.
+#[test]
+fn a_melt_through_root_shows_on_the_side_away_from_its_groove() {
+    use crate::symbol_drawing::{Convention, Style};
+    use solidcraft_geom::paper::Item;
+    let kinds = |edit: &dyn Fn(&mut WeldSettings)| {
+        let s = saved("butt", &[("h", 1.0)], Vec::new(), |s| {
+            (s.groove, s.root) = ("v".into(), "melt_through".into());
+            edit(s);
+        });
+        let symbol = s.symbol().unwrap();
+        let drawn = symbol.draw(Convention::AwsA2_4_2020, Style::default(), |v| Ok((v.to_string(), v)), |t, h| t.len() as f64 * h).unwrap();
+        let filled = drawn.items.iter().filter(|i| matches!(i, Item::Fill { .. })).count();
+        let value = serde_json::to_value(&symbol).unwrap();
+        let kind = |side: &str| value[side]["kind"].as_str().unwrap_or("none").to_owned();
+        (kind("arrow_side"), kind("other_side"), filled)
+    };
+    let of = |arrow: &str, other: &str, filled: usize| (arrow.to_owned(), other.to_owned(), filled);
+    assert_eq!(kinds(&|_| ()), of("single_v_butt", "melt_through", 1));
+    assert_eq!(kinds(&|s| s.side = "other".into()), of("melt_through", "single_v_butt", 1));
+    assert_eq!(kinds(&|s| s.both_sides = true), of("single_v_butt", "single_v_butt", 0));
+    for (groove, kind) in [("x", "single_v_butt"), ("k", "single_bevel_butt"), ("uu", "single_u_butt"), ("jj", "single_j_butt")] {
+        assert_eq!(kinds(&|s| s.groove = groove.into()), of(kind, "none", 0), "{groove}");
+    }
+    // a weld of its own on the other side, on parts and on a sketch, where a side is left or right
+    let own = |s: &mut WeldSettings| {
+        s.both_sides = true;
+        s.other_side = Some(crate::weld::WeldOtherSide::of(&WeldSettings { groove: "bevel".into(), ..s.clone() }));
+    };
+    assert_eq!(kinds(&own).2, 0);
+    let along = |s: &mut WeldSettings| {
+        own(s);
+        s.path = Some(serde_json::from_value(serde_json::json!({"sketch": 1, "curves": ["1"]})).unwrap());
+    };
+    assert_eq!(kinds(&along).2, 0);
+    let partial = |s: &mut WeldSettings| {
+        s.penetration = "partial".into();
+        s.size.insert("s".into(), 4.0);
+    };
+    assert_eq!(kinds(&partial), of("single_v_butt", "none", 0));
+    assert_eq!(kinds(&|s| s.root = "as_welded".into()), of("single_v_butt", "none", 0));
+    assert_eq!(kinds(&|s| s.root = "backing_run".into()), of("single_v_butt", "backing_run", 0));
+    // laid in counted lengths, which AWS symbols do not draw yet, its record holds both
+    let s = saved("butt", &[("h", 1.0)], Vec::new(), |s| {
+        (s.groove, s.root) = ("v".into(), "melt_through".into());
+        s.spans = Some(crate::weld::WeldSpans { count: 3, length_mm: 50.0, pitch_mm: 100.0 });
+    });
+    let symbol = s.symbol().unwrap();
+    assert!(symbol.arrow_side.unwrap().intermittent.is_some() && symbol.other_side.is_some());
+}
+
 /// Every groove shape the panel offers ([`crate::weld::GROOVES`]), each between two 10 mm plates
 /// 2 apart cut as the weld playground's models cut them (a U and a J by a round bar and a block
 /// taken out of plain plates), clicked on the plates' top faces alone: the groove reads as that

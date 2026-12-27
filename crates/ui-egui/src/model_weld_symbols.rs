@@ -264,7 +264,7 @@ fn sign(kind: weld::Kind) -> Option<&'static str> {
         K::Seam | K::ResistanceSeam => "⊖",
         K::Stake => "▽",
         K::Stud => "⊗",
-        K::Edge | K::Surfacing | K::BackingRun | K::BackingStrip | K::FlareVButt | K::FlareBevelButt => return None,
+        K::Edge | K::Surfacing | K::BackingRun | K::BackingStrip | K::MeltThrough | K::FlareVButt | K::FlareBevelButt => return None,
     })
 }
 
@@ -280,7 +280,8 @@ pub(crate) fn caption(w: &Shown, draws: impl Fn(&str) -> bool) -> String {
     let texts = |role: weld::TextRole| drawing.text.iter().filter(move |t| t.role == role).map(|t| t.text.as_str());
     let mut parts: Vec<String> = vec![w.name.clone()];
     for (side, shape) in [(weld::Side::Arrow, &w.symbol.arrow_side), (weld::Side::Other, &w.symbol.other_side)] {
-        let Some(shape) = shape else { continue };
+        // (a melt-through mark is no weld of its own to name)
+        let Some(shape) = shape.as_ref().filter(|s| s.kind != weld::Kind::MeltThrough) else { continue };
         let mut words: Vec<String> = texts(weld::TextRole::Size(side)).map(str::to_owned).collect();
         words.push(match sign(shape.kind).filter(|s| draws(s)) {
             Some(s) => s.to_owned(),

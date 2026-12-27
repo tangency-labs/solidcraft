@@ -68,6 +68,12 @@ count it is `50 (50)`, applying along the joint length. The AWS label is `50-100
 Counted AWS fillet callouts and AWS throat/deep-throat/butt-penetration callouts explicitly
 reject; they are not silently converted. An unsupported rendering still has semantic text.
 
+A melt-through mark (`melt_through`) stands on the side away from a groove weld made from one
+side. AWS draws it as a filled half round with its flat side on the reference line, opposite the
+middle of the groove's sign, and no root reinforcement height is written. A record is refused
+unless a groove weld with no partial penetration depth is on the opposite side, or if the mark has
+a length of its own. ISO 2553 symbols are drawn without it; `text()` names it in every convention.
+
 `Drawing` contains `paper::Item` strokes/fills and semantic `Text` runs with measured widths,
 lettering heights and left-aligned baselines. Coordinates are local paper mm, x right/y up.
 The elbow is `(0,0)` and the tail junction is `(reference_length_mm,0)`. No arrow is drawn.

@@ -84,7 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 type Symbol = solidcraft_feature_weld::symbol_drawing::Weld;
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    let (mut settings, symbol, replace) = parse(s, p)?;
+    let (mut settings, mut symbol, replace) = parse(s, p)?;
     // a butt weld with no groove named takes the one its plates are cut to, as the Weld panel
     // reads it (BF03: square plates 6 apart were held to a V's 4 mm gap)
     if p.get("groove").is_none_or(Value::is_null)
@@ -93,7 +93,12 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         && let Ok(state) = s.world_state()
         && let Some(groove) = crate::weld_beads::weld_groove_shape(&settings, &state)
     {
+        let built = symbol == settings.symbol().ok();
         settings.groove = groove.into();
+        // a melt-through mark goes by the groove found: an X or a K has none
+        if built && settings.symbol().is_ok_and(|found| found == found.clone().without_melt_through()) {
+            symbol = symbol.map(Symbol::without_melt_through);
+        }
     }
     create_parsed(s, settings, symbol, replace)
 }
@@ -921,7 +926,7 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
                 if name == AWS {
                     // a symbol built from the settings follows them, as weld.edit's does; one the
                     // weld was given stays
-                    let built = weld.symbol.is_some() && weld.symbol == weld.settings.symbol().ok();
+                    let built = weld.symbol_is_built();
                     by_leg(s, &mut weld.settings).map_err(|why| {
                         bad(CMD, format!("{} cannot be sized by its leg for {AWS}: {why}. Give it a leg z, then switch", weld.name()))
                     })?;
@@ -1060,7 +1065,7 @@ impl Session {
                         return None;
                     }
                 };
-                let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
+                let built = record.symbol_is_built();
                 let symbol = match settings.symbol() {
                     Ok(symbol) if built => Some(symbol),
                     // Sizes no symbol can be made from are not taken either: the weld would lose
@@ -1132,7 +1137,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let name = record.name();
         let settings: WeldSettings = serde_json::from_value(raw).map_err(|e| bad(CMD, format!("{name}: {e}")))?;
         settings.validate().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
-        let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
+        let built = record.symbol_is_built();
         let symbol = if built { settings.symbol().ok() } else { record.symbol.clone() };
         edited.push((index, settings, symbol));
     }

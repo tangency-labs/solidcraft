@@ -746,7 +746,7 @@ fn single_line_and_tail_only_notes_do_not_gain_a_pattern() {
     unpatterned(draw(&n, a(IdentificationLine::Above)));
 }
 
-const EVERY_KIND: [Kind; 21] = [
+const EVERY_KIND: [Kind; 22] = [
     Kind::Fillet,
     Kind::SquareButt,
     Kind::SingleVButt,
@@ -768,6 +768,7 @@ const EVERY_KIND: [Kind; 21] = [
     Kind::Surfacing,
     Kind::BackingRun,
     Kind::BackingStrip,
+    Kind::MeltThrough,
 ];
 
 /// ISO 2553:2019 Table 1 No. 22: a stake weld is a narrow triangle standing on its point on the
@@ -812,6 +813,10 @@ fn a_stake_weld_stands_on_its_point_sized_at_the_faying_surface() {
 fn every_kind_draws_on_either_side_in_every_convention() {
     for kind in EVERY_KIND {
         let side = WeldSide { kind, size: None, length_mm: None, ..fillet(5.0) };
+        // (a mark, no weld: drawn opposite the weld it belongs to)
+        if kind == Kind::MeltThrough {
+            continue;
+        }
         for (arrow, other) in [(true, false), (false, true), (true, true)] {
             let n =
                 Weld { arrow_side: arrow.then(|| side.clone()), other_side: other.then(|| side.clone()), all_round: false, field: false, tail: None };
@@ -881,6 +886,69 @@ fn flare_grooves_are_quarter_rounds_curving_away_from_the_root() {
             assert_eq!(label(&d, TextRole::Size(Side::Arrow)).text, if c == Convention::AwsA2_4_2020 { "(4)" } else { "4" });
         }
     }
+}
+
+/// Melt-through under AWS A2.4 is a filled half round on the side of the reference line away from
+/// the groove's sign, its flat side on the line (Modern Welding, 12th ed., Figs. 3-22 and 3-34).
+/// The default symbol is 5 mm high, so the half round is 2.5 in radius, opposite the middle of the
+/// groove's sign. ISO 2553 draws the groove as it does without the mark.
+#[test]
+fn melt_through_is_a_filled_half_round_opposite_the_groove_under_aws_only() {
+    let plain = |kind| WeldSide { kind, size: None, length_mm: None, ..fillet(5.0) };
+    let melt = Some(plain(Kind::MeltThrough));
+    for (kind, width) in [(Kind::SingleVButt, 10.0), (Kind::SquareButt, 3.0), (Kind::SingleBevelButt, 5.0)] {
+        for below in [false, true] {
+            let groove = Some(plain(kind));
+            let (arrow_side, other_side) = if below { (melt.clone(), groove) } else { (groove, melt.clone()) };
+            let n = Weld { arrow_side, other_side, all_round: false, field: false, tail: None };
+            let without = n.clone().without_melt_through();
+            let d = draw(&n, Convention::AwsA2_4_2020);
+            let fills: Vec<_> = d.items.iter().filter_map(|i| if let Item::Fill { region } = i { Some(region) } else { None }).collect();
+            let [region] = fills[..] else { panic!("one filled mark: {fills:?}") };
+            let [Seg2::Arc { center, radius, start, sweep }, Seg2::Line { a: from, b: to }] = region.outer.segs[..] else {
+                panic!("a half round and its flat side: {region:?}")
+            };
+            // the sign starts at 3 text heights of 3.5
+            assert!((center.x - (10.5 + width / 2.0)).abs() < 1e-9 && center.y.abs() < 1e-9, "{kind:?}: {center:?}");
+            assert!((radius - 2.5).abs() < 1e-9 && (sweep - std::f64::consts::PI).abs() < 1e-9, "{kind:?}: {radius} {sweep}");
+            let top = center.y + radius * (start + sweep / 2.0).det_sin();
+            assert!((top - if below { -2.5 } else { 2.5 }).abs() < 1e-9, "away from the groove's side: {top}");
+            assert!(from.y.abs() < 1e-9 && to.y.abs() < 1e-9 && ((to.x - from.x).abs() - 5.0).abs() < 1e-9, "{from:?} {to:?}");
+            assert!(d.text.is_empty(), "no root reinforcement height is written");
+            // a DXF keeps only the fill's outline: three lines across it, inside it with their
+            // width (0.35), tell it from a backing run
+            let inside = |p: Vec2| (p.x - center.x).det_hypot(p.y) + 0.175 < 2.5 && p.y.abs() > 0.175 && (p.y < 0.0) == below;
+            assert_eq!(lines(&d).iter().filter(|(a, b)| inside(*a) && inside(*b)).count(), 3, "{kind:?}");
+            for c in [a(IdentificationLine::Above), a(IdentificationLine::Below), Convention::Iso2553_2019B] {
+                assert_eq!(draw(&n, c), draw(&without, c), "{kind:?} in {c:?}");
+            }
+        }
+    }
+    // on either side, only opposite a groove weld with no partial penetration depth
+    for kind in EVERY_KIND {
+        for size in [None, Some(Size::ButtPenetration(4.0))] {
+            let weld = Some(WeldSide { size, ..plain(kind) });
+            let groove = weld.as_ref().is_some_and(|s| s.kind.is_butt());
+            for (arrow_side, other_side) in [(weld.clone(), melt.clone()), (melt.clone(), weld.clone())] {
+                let n = Weld { arrow_side, other_side, all_round: false, field: false, tail: None };
+                assert_eq!(n.validate().is_ok(), groove && size.is_none(), "{n:?}");
+            }
+        }
+    }
+    for (arrow_side, other_side) in [(None, melt.clone()), (melt.clone(), None)] {
+        let n = Weld { arrow_side, other_side, all_round: false, field: false, tail: Some("135".into()) };
+        assert!(n.validate().is_err(), "alone: {n:?}");
+    }
+    // nor with a length of its own
+    let long = melt.clone().map(|s| WeldSide { length_mm: Some(20.0), ..s });
+    let n = Weld { arrow_side: Some(plain(Kind::SingleVButt)), other_side: long, all_round: false, field: false, tail: None };
+    assert!(n.validate().is_err());
+    // the groove's lengths are its own: the mark opposite has none and does not make them a chain
+    let lengths = Intermittent { count: None, pitch_mm: 100.0 };
+    let v = WeldSide { length_mm: Some(50.0), intermittent: Some(lengths), ..plain(Kind::SingleVButt) };
+    let n = Weld { arrow_side: Some(v), other_side: melt, all_round: false, field: false, tail: None };
+    assert_eq!(label(&draw(&n, Convention::AwsA2_4_2020), TextRole::Length(Side::Arrow)).text, "50-100");
+    assert_eq!(n.text().unwrap(), "arrow: single-V butt, length=50 mm, intermittent pitch=100 mm; other: melt-through");
 }
 
 #[test]

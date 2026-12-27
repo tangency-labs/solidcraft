@@ -894,6 +894,25 @@ fn weld_symbol_settings_change_painted_geometry_or_labels() {
     let mut butt = WeldPanelState::default();
     butt.pick_type(WeldType::Butt);
     let full = signature(&butt);
+    // a melt-through root: AWS's mark opposite the groove; ISO 2553's symbol is as it was
+    let mut melt = butt.clone();
+    melt.root = 1;
+    assert_eq!(full, signature(&melt), "ISO 2553");
+    butt.symbol_standard = "aws_a2_4_2020".into();
+    let plain = signature(&butt);
+    butt.root = 1;
+    assert_ne!(plain, signature(&butt), "AWS A2.4");
+    // partial penetration has none, its depth an expression the panel cannot read yet or a number
+    butt.partial_penetration = true;
+    for (depth, sized) in [("depth", false), ("4", true)] {
+        butt.size.s = depth.into();
+        let (defined, _, shown, _) = symbol_frame(&butt, false);
+        assert_eq!(defined, sized);
+        butt.root = 0;
+        assert_eq!(format!("{shown:?}"), format!("{:?}", symbol_frame(&butt, false).2), "a depth of {depth}");
+        butt.root = 1;
+    }
+    (butt.root, butt.symbol_standard) = (0, melt.symbol_standard);
     butt.partial_penetration = true;
     butt.size.s = "2.5".into();
     assert_ne!(full, signature(&butt));

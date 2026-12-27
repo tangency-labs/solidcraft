@@ -164,6 +164,10 @@ fn basic(state: &WeldPanelState) -> Option<weld::Weld> {
     if state.stake {
         record = record.as_stake(None);
     }
+    // (its depth is left out here, not that it is partial: no melt-through)
+    if state.partial_penetration {
+        record = record.without_melt_through();
+    }
     for side in [&mut record.arrow_side, &mut record.other_side].into_iter().flatten() {
         side.size = None;
         side.length_mm = None;
