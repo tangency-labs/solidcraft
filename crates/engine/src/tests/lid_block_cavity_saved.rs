@@ -6,9 +6,12 @@ use super::*;
 /// which way the outer shell faces, left the cavity as written and added its volume.
 ///
 /// The lid is 10 + 4/6 mm high on average, so the block holds `409.6 * (10 + 2/3)` without the
-/// cavity. The design is first shown as saved, 64 mm3 too much; once rebuilt it has the 64 mm3 taken
-/// away. Every face lies where it did, only the cavity's face the other way, and the note says so by
-/// the two volumes (#37070).
+/// cavity, and `409.6 * (10 + 2/3) - 64` with it. Every face lies where 0.69.0 had it.
+///
+/// Test change (a cavity is a cavity whichever way its faces were written): main shows the design as
+/// saved first, 64 mm3 too much, and has the 64 mm3 taken away once it is rebuilt, with a note of the two
+/// volumes. scx takes a shell inside another one for a hole, so the cavity is taken away from the start and
+/// stays so, and there is no other shape to tell of.
 #[test]
 fn an_inside_out_cavity_saved_by_0_69_0_is_taken_away_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/inside-out-cavity-0.69.0.sc");
@@ -22,9 +25,9 @@ fn an_inside_out_cavity_saved_by_0_69_0_is_taken_away_when_opened() {
     };
     let (block, cavity) = (10.0 * 40.96 * (10.0 + 2.0 / 3.0), 64.0);
     run(&mut s, "doc.open", json!({"path": path}));
-    holds(&mut s, "shown as saved", block + cavity);
+    holds(&mut s, "as it opens", block - cavity);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("lid block came out differently") && said.contains("volume 4433.067 mm³ saved, 4305.067 mm³ rebuilt"), "{said:?}");
+    assert!(said.is_empty(), "the rebuilt block is the one shown: {said}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", block - cavity);
 }

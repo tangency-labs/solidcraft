@@ -120,6 +120,8 @@ crates/engine/src/cmd/file.rs::plugin_data_open_keeps_all_omissions_but_save_rep
 crates/engine/src/cmd/file.rs::save_and_save_as_keep_the_model_unless_opted_out D10 a save here stamps the design with scx's route (owner ruling 2026-12-09
 crates/engine/src/cmd/file.rs::saving_a_failed_feature_reports_missing_cache_without_losing_the_design D10 a save here stamps the design with scx's route (owner ruling 2026-12-09
 crates/engine/src/cmd/file.rs::step_export_proves_the_bodies_only_with_certify_geometry_on D8+D35 this read "scx proves every face it builds", from a stub that marked no face
+crates/engine/src/cmd/fillet_connected_rounds_tests.rs::a_curvature_corner_of_a_drafted_block_saved_by_0_67_1_says_it_came_out_differently unknown a G2 corner's volume does not follow from the input: its flat faces, its G2 seams and the full check are asked instead
+crates/engine/src/cmd/fillet_connected_rounds_tests.rs::a_face_at_a_curvature_corner_is_refused_and_the_design_kept unknown scx's words for the same four refusals
 crates/engine/src/cmd/fillet_connected_rounds_tests.rs::riser_rounds_on_a_narrow_tread_build_after_the_ordinary_path_refuses D165+PF9073 the top edge's round keeps its place, 272.257234 by the section's integral
 crates/engine/src/cmd/fillet_connected_rounds_tests.rs::riser_rounds_reduced_by_0_69_0_stay_reduced D165+PF9073 made now, the full 1 mm builds, so nothing is reduced
 crates/engine/src/cmd/fillet_connected_rounds_tests.rs::round_with_a_flush_boss_inside_its_band_keeps_its_result unknown the round is the smooth one there too; the boss takes no room from the ball
@@ -234,6 +236,10 @@ crates/engine/src/tests/chamfer_beside_round_faces.rs::a_chamfer_of_a_short_flat
 crates/engine/src/tests/chamfer_beside_round_faces.rs::a_chamfer_saved_by_0_72_0_at_the_wrong_edge_opens_as_saved_and_says_so D99 the distance is an arc round the bite; the rebuilt volume derived
 crates/engine/src/tests/chamfer_beside_round_faces.rs::a_large_chamfer_beside_a_bite_is_cut_at_the_picked_edge D99 the distance is an arc round its face, not a chord
 crates/engine/src/tests/chamfer_beside_round_faces.rs::a_round_on_the_edge_of_a_chamfer_beside_a_round_face_is_kept_through_a_rebuild D99 the second distance is an arc round the shaft, not a chord
+crates/engine/src/tests/chamfer_beside_round_faces.rs::both_chamfers_of_a_flat_saved_too_large_by_0_73_0_open_as_saved_and_say_so D99 the second distance is an arc round the shaft, not a chord
+crates/engine/src/tests/chamfer_beside_round_faces.rs::both_edges_of_a_flat_in_one_chamfer_are_built_at_the_size_asked D99+D195 the distance on the shaft is an arc round it, not a chord
+crates/engine/src/tests/chamfer_beside_round_faces.rs::chamfers_saved_too_large_by_0_73_0_that_are_refused_now_open_as_saved_and_say_so D99+D195 scx builds the three chamfers main refuses, at the size asked; the volume derived by hand
+crates/engine/src/tests/chamfer_beside_round_faces.rs::the_edges_of_two_flats_in_one_chamfer_are_built_at_the_size_asked D99 the second distance is an arc round the shaft, not a chord
 crates/engine/src/tests/chamfer_slanted_rim_width_saved.rs::chamfers_0_70_0_made_too_small_on_two_pin_rims_get_their_size D99 the distance is an arc along the bar and the pin; the volume integrated under that rule
 crates/engine/src/tests/chamfer_two_distance_saved.rs::a_chamfer_between_a_cone_and_a_flat_saved_by_0_69_0_says_it_came_out_differently D99 the distance is an arc along the cone, not a chord
 crates/engine/src/tests/chord_g2_band_features.rs::a_round_that_would_remove_the_middle_of_a_short_pin_is_refused D125+PF7468 the rounds keep the pin, at the derived volume
@@ -259,6 +265,8 @@ crates/engine/src/tests/imported_ball_pocket_saved.rs::an_import_whose_ball_pock
 crates/engine/src/tests/join_beside_chamfered_bore.rs::joins_beside_a_chamfered_bore_saved_by_0_70_0_compute_again D97 the missing face is a measured difference: the saved body is kept and said; the join has three faces more
 crates/engine/src/tests/join_copies_saved.rs::a_pattern_0_71_0_split_two_bodies_with_opens_with_nothing_to_check unknown the port says of a design saved on solidcore that it is rebuilt on scx; nothing else may be said
 crates/engine/src/tests/join_touching_cylinders_saved.rs::a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened unknown an overlap of a tenth of scx's resolution is a touch along a line: two whole bodies, the second said
+crates/engine/src/tests/lid_block_cavity_saved.rs::an_inside_out_cavity_saved_by_0_69_0_is_taken_away_when_opened unknown scx takes a shell inside another for a cavity however its faces were written, so the volume is right from the start
+crates/engine/src/tests/loft_between_sizes_saved.rs::a_loft_whose_walls_cross_however_they_are_made_is_refused unknown scx's words for the same refusal
 crates/engine/src/tests/lost_piece_beside_rounded_bore_saved.rs::an_intersection_0_71_0_saved_with_a_lost_piece_is_shown_as_saved_and_reported D97 the step builds both pieces; the saved one is kept and said, Undo shows both
 crates/engine/src/tests/lost_piece_beside_rounded_bore_saved.rs::an_intersection_beside_a_rounded_bore_never_loses_a_piece unknown the two pieces are 0.0032 mm apart, so they are two bodies with the same volume in all
 crates/engine/src/tests/nudge_slivers.rs::rounds_that_overlap_are_still_refused D39 the rounds were the slab's two long top edges at 2, over half its 3.5 mm thickness, which rule B now...
@@ -287,6 +295,7 @@ crates/engine/src/tests/shell_corner_slid_saved.rs::a_box_taller_by_less_than_a_
 crates/engine/src/tests/shell_lost_top_saved.rs::a_shell_that_loses_a_pocket_of_its_hollow_is_refused unknown the volume integrated again from the sizes; the old number was 0.0023 low
 crates/engine/src/tests/short_pin_under_a_blend.rs::a_blend_beside_a_hole_keeps_a_tube_s_bore_open D170 a blind bore stays open through the chamfer; its circle taken from 10.5 to the flat
 crates/engine/src/tests/step_ball_blind_hole_saved.rs::an_elliptic_ring_imported_by_0_69_0_with_its_seam_half_way_round_gets_its_volume D97 the saved ring is read whole, 3.6 pi^2; the rebuild is said to be unverified
+crates/engine/src/tests/steps_fixed_since_saved.rs::a_notched_post_0_70_0_rounded_on_both_stretches_has_one_round_when_the_step_runs_again unknown 12 faces by hand: wall, top, bottom, four of each notch, one round
 crates/engine/src/tests/steps_fixed_since_saved.rs::two_pipes_0_70_0_saved_parting_from_one_circle_far_out_open_the_same D97 an edge that moved is a measured difference: the saved body is kept and said
 crates/engine/src/tests/thickened_loft_steps_saved.rs::a_loft_face_turned_by_hand_and_thickened_in_0_70_0_opens_as_saved_and_builds_without_that_step D97 scx makes the loft one face, so the turned sheet thickens; the saved body is kept as not verified
 crates/engine/src/tests/thin_lens_saved.rs::a_leaning_cone_tip_in_a_block_refused_by_0_71_0_opens_as_saved unknown scx builds the join; saved shape kept, Undo shows 1500 pi + 60000
@@ -542,6 +551,7 @@ crates/ui-egui/src/issue_report.rs::a_kernel_case_build_stops_when_unticked_and_
 crates/ui-egui/src/issue_report.rs::a_kernel_case_goes_only_with_its_box_ticked PF5383 the refused fillet was R1.5 on the two top edges of a 30 x 2 x 10 wall, which rule B builds as the two...
 crates/ui-egui/src/issue_report.rs::a_kernel_case_is_built_only_from_the_reports_own_design PF5383 the refused fillet was R1.5 on the two top edges of a 30 x 2 x 10 wall, which rule B builds as the two...
 crates/ui-egui/src/issue_report.rs::issue_report_lists_the_last_messages_and_a_failing_feature_that_is_not_the_latest D39 the failing feature was the sample's Fillet1, its corner rounds wider than the plate made 5 mm wide, which...
+crates/ui-egui/src/loft_rails_dialog_tests.rs::an_older_loft_moves_onto_its_rails_only_when_its_edit_changes_them_and_says_so D115 the saved body is kept in front of the loft, so the edit shows once Use Rebuilt Body takes it away
 crates/ui-egui/src/loft_rails_dialog_tests.rs::loft_profiles_from_one_sketch_stay_apart D131 the level middle circle makes the loft cross itself, which scx refuses by name; it stands upright here
 crates/ui-egui/src/preselect_tests.rs::fillet_radius_fit_reduces_and_shows_the_applied_radius D39 the edges were a 14 x 6 x 10 bar's four uprights at 3.5, reduced to 3
 crates/ui-egui/src/preselect_tests.rs::patch_dialog_sets_a_continuity_per_edge D98 the row read "Cup · edge {index}", the index from 0

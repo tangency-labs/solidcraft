@@ -1386,6 +1386,10 @@ fn editing_a_loft_of_whole_sketches_saved_by_0_69_keeps_its_shape_and_the_thicke
 /// `loft-rails-taper-0.69.0.sc`, worked out in its `loft_rails_tests.rs`) keeps its 2126.42527 mm2
 /// when Edit is accepted without a change, and the window says nothing. With two rails swapped it
 /// follows them, two flat walls of 0.375 (√7600000 + √8440000) mm2, and the window says so.
+///
+/// Test change (decision 115): scx has the rule that follows the rails only, so the design opens with
+/// the saved body in front of the loft, and an edit does not reach it. The area of the edited loft is
+/// read once Use Rebuilt Body has taken the saved one away; until then Skin is as 0.69.0 saved it.
 #[test]
 fn an_older_loft_moves_onto_its_rails_only_when_its_edit_changes_them_and_says_so() {
     let mut h = Harness::new();
@@ -1405,6 +1409,11 @@ fn an_older_loft_moves_onto_its_rails_only_when_its_edit_changes_them_and_says_s
         ok(&mut h);
         let said = h.app.status.as_ref().is_some_and(|(s, ..)| s.contains("guide rails"));
         assert_eq!(said, swap, "{:?}", h.app.status);
+        if swap {
+            let kept = area(&mut h);
+            assert!((kept - 2126.425269570262).abs() < 1e-6 * kept, "the saved body is safe: {kept}");
+            h.app.run("timeline.use_rebuilt", json!({"bodies": ["Skin"]})).unwrap();
+        }
         let now = area(&mut h);
         assert!((now - want).abs() < 1e-6 * want, "swapped {swap}: {now}, wanted {want}");
     }
