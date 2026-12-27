@@ -754,6 +754,9 @@ struct IdentityDomain {
     observers: Arc<()>,
     /// How many queues of held calls began for those observers ([`HeldCalls::since`]).
     queues_begun: u64,
+    /// Whether a typed event was ever held for those observers. A callback set in place of another
+    /// is asked for its admission only then ([`Context::ask_admission`]).
+    typed_held: bool,
     geometry_issued: Arc<AtomicU64>,
     breps_issued: u64,
     /// The stand-in a crate edit left while it lends the context's callbacks
@@ -768,6 +771,7 @@ impl IdentityDomain {
             token: Arc::new(DomainToken(())),
             observers: Arc::new(()),
             queues_begun: 0,
+            typed_held: false,
             geometry_issued: Arc::new(AtomicU64::new(0)),
             breps_issued: 0,
             lent: false,
@@ -1231,6 +1235,7 @@ impl Context {
     pub fn set_user_notify_callback(&mut self, callback: Option<Box<dyn NotifyCallback>>) {
         self.settle_ended();
         self.user_notify_callback = callback;
+        self.ask_admission(0);
     }
 
     /// The system notify callback (`GetSysNotifyCallback`).
@@ -1251,6 +1256,44 @@ impl Context {
     pub fn set_sys_notify_callback(&mut self, callback: Option<Box<dyn NotifyCallback>>) {
         self.settle_ended();
         self.sys_notify_callback = callback;
+        self.ask_admission(1);
+    }
+
+    /// Asks the callback just set at `slot` whether it takes each typed event still held for the
+    /// observers here. The answer held with an event is the one the callback before gave, whose storage
+    /// says nothing of this one's (#40645 review). Without a callback nothing is admitted.
+    ///
+    /// Pinned by `a_callback_set_inside_an_edit_is_asked_for_the_typed_events_held`.
+    fn ask_admission(&mut self, slot: usize) {
+        if !self.identities.typed_held {
+            return;
+        }
+        let here = Arc::downgrade(&self.identities.observers);
+        let Self {
+            pending_notifications,
+            late_notifications,
+            user_notify_callback,
+            sys_notify_callback,
+            ..
+        } = &mut *self;
+        let callback = if slot == 0 {
+            user_notify_callback
+        } else {
+            sys_notify_callback
+        };
+        let late = late_notifications
+            .iter_mut()
+            .filter(|held| held.observers.ptr_eq(&here))
+            .flat_map(|held| held.events.iter_mut());
+        for event in late.chain(pending_notifications.iter_mut().flatten()) {
+            if let CallbackEvent::BoundaryEdit(_, admitted) = event {
+                if let Some(admitted) = admitted.get_mut(slot) {
+                    *admitted = callback
+                        .as_deref_mut()
+                        .is_some_and(|c| c.reserve_boundary_edit(object::BOUNDARY_EVENT_WORK));
+                }
+            }
+        }
     }
 
     /// Whether any notify observer (`user_notify_callback`, `sys_notify_callback`,
@@ -1274,6 +1317,9 @@ impl Context {
     /// Existing callback delivery, also used for replay of already-recorded events.
     fn deliver_observers(&mut self, event: CallbackEvent) {
         let settles = self.set_ended_aside();
+        if matches!(&event, CallbackEvent::BoundaryEdit(..)) {
+            self.identities.typed_held |= settles || self.pending_notifications.is_some();
+        }
         if let Some(pending) = &mut self.pending_notifications {
             pending.push(event);
         } else if settles {
@@ -1443,11 +1489,15 @@ impl Context {
         // How each stands, the newest asked first. An edit inside another is kept only with it, and
         // the other can be kept in another thread meanwhile: asked for first, the older call was
         // passed over as open, and the newer one, kept by then, told before it (#39522 review).
-        let kept = |held: &HeldCalls| HeldEdit::standing(&held.edits) == Standing::Kept;
-        let mut kept: Vec<bool> = late_notifications.iter().rev().map(kept).collect();
-        kept.reverse();
-        for (held, kept) in late_notifications.iter_mut().zip(kept) {
-            if !kept || std::thread::panicking() {
+        let standings = |late: &[HeldCalls]| {
+            let of = |held: &HeldCalls| HeldEdit::standing(&held.edits);
+            let mut all: Vec<Standing> = late.iter().rev().map(of).collect();
+            all.reverse();
+            all
+        };
+        let now = standings(late_notifications);
+        for (held, now) in late_notifications.iter_mut().zip(now) {
+            if now != Standing::Kept || std::thread::panicking() {
                 continue;
             }
             let its_own =
@@ -1467,8 +1517,12 @@ impl Context {
         let mut before: Vec<CallbackEvent> = Vec::new();
         let ours = self.pending_edit.as_ref();
         let ours = ours.map(|at| HeldEdit::waits(&at.edits));
-        for mut held in std::mem::take(&mut self.late_notifications) {
-            match HeldEdit::standing(&held.edits) {
+        // (the newest asked first here as well: an older call taken for an open one goes with the calls
+        // held here, which a newer one, kept by then, would be told before, #40645 review)
+        let late = std::mem::take(&mut self.late_notifications);
+        let now = standings(&late);
+        for (mut held, now) in late.into_iter().zip(now) {
+            match now {
                 Standing::Refused => {}
                 Standing::Open => {
                     let waits = HeldEdit::waits(&held.edits);
@@ -3531,6 +3585,51 @@ mod tests {
                         vec![ObjectKey(71)]
                     }
                 );
+            }
+        }
+    }
+
+    /// (#40645 review) A callback set in place of another inside an edit is told the calls held there,
+    /// and a typed event among them only where it admits it itself: neither the refusal nor the
+    /// admission of the one before says so. With none in between it is the same.
+    #[test]
+    fn a_callback_set_inside_an_edit_is_asked_for_the_typed_events_held() {
+        let typed = |context: &mut Context, key: u64| {
+            relay_event(context, key);
+            let target = object::ObjectRef {
+                type_code: crate::topology::edge::TYPE,
+                key: ObjectKey(key + 1),
+            };
+            let event = object::BoundaryEdit::FreshAllocated { target };
+            object::report_boundary_edit(Some(context), event);
+        };
+        for (before, by_way_of_none) in [([true, false], false), ([false, true], true)] {
+            let mut k = Kernel::default();
+            // (one of the two always admits, so the event is held)
+            let first = install_admitted_observers(&mut k.context, before);
+            let after = before.map(|admits| !admits);
+            let second = Context::with_committed_notifications(&mut k, |k| {
+                typed(&mut k.context, 71);
+                Context::with_committed_notifications(k, |k| {
+                    typed(&mut k.context, 73);
+                    if by_way_of_none {
+                        k.context.set_user_notify_callback(None);
+                        k.context.set_sys_notify_callback(None);
+                    }
+                    Ok(install_admitted_observers(&mut k.context, after))
+                })
+            })
+            .unwrap();
+            let told = |log: &Arc<Mutex<Vec<ObjectKey>>>| log.lock().unwrap().clone();
+            assert!(first.iter().all(|log| told(log).is_empty()));
+            for (log, admits) in second.iter().zip(after) {
+                let typed = ObjectKey(u64::MAX);
+                let want = if admits {
+                    vec![ObjectKey(71), typed, ObjectKey(73), typed]
+                } else {
+                    vec![ObjectKey(71), ObjectKey(73)]
+                };
+                assert_eq!(told(log), want);
             }
         }
     }

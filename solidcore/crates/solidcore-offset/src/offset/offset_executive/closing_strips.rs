@@ -135,7 +135,7 @@ struct Rail {
 }
 
 /// The surface of a face of the copy, and the way the inset moves it along its own normal.
-struct Side {
+pub(super) struct Side {
     surface: Surface,
     domain: Extent2d,
     inward: f64,
@@ -178,16 +178,16 @@ impl Side {
 
 /// A section across a strip: the plane through `through` square to the unit `along`.
 #[derive(Clone, Copy)]
-struct Section {
-    through: Point3,
-    along: Vec3,
+pub(super) struct Section {
+    pub(super) through: Point3,
+    pub(super) along: Vec3,
 }
 
 /// The point of `section` at `wall` inside both `sides`, by Newton's method on their signed
 /// distances (whose gradients are the normals at the feet) from the feet `from`. `None` where the
 /// sides are parallel in the section and do not run on into each other, or the steps do not
 /// settle.
-fn corner(
+pub(super) fn corner(
     k: &Kernel,
     sides: [&Side; 2],
     from: [Point2; 2],
@@ -293,7 +293,7 @@ fn strips(
 
 /// The surface of a face of the copy: a copy of its own, so that the body can be split while the
 /// strip is read.
-fn side(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Side>> {
+pub(super) fn side(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Side>> {
     let Some(surface) = face2::surface(b, f)?.cloned() else {
         return Ok(None);
     };
