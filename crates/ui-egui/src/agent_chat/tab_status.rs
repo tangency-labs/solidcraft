@@ -6,6 +6,7 @@
 use super::{AgentChat, State, shown};
 use crate::SolveApp;
 use crate::i18n::LocaleNames as _;
+use solidcraft_engine::geom::SliceSort as _;
 
 /// What a tab's Assistant shows ([`tab_status_for`] says which wins when several apply).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +153,7 @@ pub(crate) fn assistant_overview(app: &SolveApp) -> AssistantOverview {
             stage: chat.current_stage().map(str::to_string),
         });
     }
-    overview.entries.sort_by_key(|e| (urgency(e.status), e.index));
+    overview.entries.sort_by_key_erased(|e| (urgency(e.status), e.index));
     overview
 }
 

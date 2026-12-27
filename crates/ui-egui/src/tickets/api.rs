@@ -3,6 +3,7 @@
 //! change on the server's side is a change here only.
 
 use serde_json::{Value, json};
+use solidcraft_engine::geom::CollectBTree as _;
 
 use crate::agent_chat::backend::HttpRequest as Request;
 
@@ -215,7 +216,7 @@ pub fn parse_upload(v: &Value) -> Result<Upload, Failure> {
     }
     let count = v.get("part_count").and_then(Value::as_u64).and_then(|c| usize::try_from(c).ok()).unwrap_or(0).min(100_000);
     let received: std::collections::BTreeSet<u64> =
-        v.get("received").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+        v.get("received").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect_btree_set();
     let missing = (1..=count).filter(|n| !received.contains(&(*n as u64))).collect();
     Ok(Upload { id, part_size, missing })
 }

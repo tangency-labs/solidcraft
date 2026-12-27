@@ -62,11 +62,13 @@ struct DesktopHost<'a> {
 fn desktop_caps() -> HostCaps {
     use ActKind::*;
     HostCaps {
-        inputs: BTreeSet::from([InputSource::Mouse, InputSource::Keyboard]),
+        inputs: solidcraft_engine::geom::btree_set_from([InputSource::Mouse, InputSource::Keyboard]),
         hover: true,
         pointer_precision: PointerPrecision::Fine,
         text_entry: TextEntry::Cheap,
-        producible: BTreeSet::from([Activate, Set, Select, Pick, Move, Drop, Rename, Expand, Focus, Hover, Dismiss, Gesture, Canvas]),
+        producible: solidcraft_engine::geom::btree_set_from([
+            Activate, Set, Select, Pick, Move, Drop, Rename, Expand, Focus, Hover, Dismiss, Gesture, Canvas,
+        ]),
         dimensions: Dimensions::Flat,
         screen: Screen::Desktop,
     }

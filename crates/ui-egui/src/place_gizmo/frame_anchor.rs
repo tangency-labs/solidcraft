@@ -21,6 +21,7 @@
 //! `frame_anchor:arrow_a`, `frame_anchor:arrow_b` and `frame_anchor:rotate` for `ui.handles`.
 
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::SliceSort as _;
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
@@ -559,7 +560,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         order.push((Target::Marker, start));
     }
     if let Some(p) = ctx.pointer_latest_pos() {
-        order.sort_by(|a, b| px_apart(b.1, p).total_cmp(&px_apart(a.1, p)));
+        order.sort_by_erased(|a, b| px_apart(b.1, p).total_cmp(&px_apart(a.1, p)));
     }
     let arrow_area = |a: &Arrow| egui::Rect::from_two_pos(a.tail, a.tip).expand(ARROW_REACH);
     // The area the hot points own, under their handles: a press there that takes no handle does

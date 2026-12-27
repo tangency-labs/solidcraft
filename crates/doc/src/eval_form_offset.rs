@@ -89,8 +89,8 @@ fn fitted_again(
 /// patch, or the same patches' sides. `None` where that is not one for one.
 fn matched(refit: &Body, own: &Body) -> Option<History> {
     let own = own.history()?;
-    let mut faces: BTreeMap<_, _> = own.faces.iter().enumerate().map(|(i, f)| (&f.origins, i)).collect();
-    let mut edges: BTreeMap<_, _> = own.edges.iter().enumerate().map(|(i, e)| (&e.origins, i)).collect();
+    let mut faces: BTreeMap<_, _> = own.faces.iter().enumerate().map(|(i, f)| (&f.origins, i)).collect_btree_map();
+    let mut edges: BTreeMap<_, _> = own.edges.iter().enumerate().map(|(i, e)| (&e.origins, i)).collect_btree_map();
     if (faces.len(), edges.len()) != (own.faces.len(), own.edges.len()) {
         return None;
     }

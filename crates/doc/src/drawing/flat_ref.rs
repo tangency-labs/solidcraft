@@ -19,6 +19,7 @@ use cad_geom::loop_lines::{LoopCorner, StraightRun, circle_marks, facing, foot, 
 use cad_geom::vec_geom::reading_way;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 
 use super::require;
@@ -207,7 +208,7 @@ fn one<T: Copy>(found: Vec<(f64, T)>, reach: f64, lost: impl FnOnce() -> Status)
 /// [`one`], with how far it is.
 fn nearest_within<T: Copy>(mut found: Vec<(f64, T)>, reach: f64, lost: impl FnOnce() -> Status) -> std::result::Result<(f64, T), Status> {
     found.retain(|(d, _)| *d <= reach);
-    found.sort_by(|p, q| p.0.total_cmp(&q.0));
+    found.sort_by_erased(|p, q| p.0.total_cmp(&q.0));
     match found.as_slice() {
         [] => Err(lost()),
         [first, second, ..] if second.0 - first.0 <= TIE => Err(Status::Ambiguous(Vec::new())),

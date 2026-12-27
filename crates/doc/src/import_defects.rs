@@ -11,6 +11,7 @@
 //! The import feature's own warning says the same of the parts as they were read. Once a later
 //! Repair Part has made a part sound, [`RepairedImports`] leaves that part's note out of it.
 
+use solidcraft_geom::CollectBTree as _;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -227,13 +228,13 @@ pub(crate) fn imported_items(body: &kernel::Body) -> BTreeSet<Part> {
             FaceSource::Imported { item, producer: Some(producer), .. } => Some((*producer, *item)),
             _ => None,
         })
-        .collect()
+        .collect_btree_set()
 }
 
 /// The components holding `issue`'s part, one per place the file puts it (several places can
 /// share one): `top`, the import's own component, when the issue names none.
 fn holders(doc: &Document, top: u64, issue: &ImportIssue, single_root: bool) -> BTreeSet<u64> {
-    let mut out: BTreeSet<u64> = issue.paths.iter().map(|path| holder(doc, top, path, single_root)).collect();
+    let mut out: BTreeSet<u64> = issue.paths.iter().map(|path| holder(doc, top, path, single_root)).collect_btree_set();
     if out.is_empty() {
         out.insert(top);
     }

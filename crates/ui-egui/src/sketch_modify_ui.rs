@@ -32,6 +32,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{PatternAlignment, PatternDistance, VariableUnit};
 
@@ -1661,7 +1662,7 @@ fn picked_corners(app: &SolveApp, lines: &[String], curves_ok: bool) -> Result<V
     }
     let mut corners = Vec::new();
     for (point, mut curves) in ending {
-        curves.sort_unstable();
+        curves.sort_erased();
         curves.dedup();
         if curves.len() > 2 {
             curves.retain(|c| sk.curves.get(*c).is_some_and(|c| !c.construction));

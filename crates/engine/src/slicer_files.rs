@@ -2,6 +2,7 @@
 //! design and bodies (so sending again replaces the file and the slicer's "Reload from disk"
 //! picks it up), writes that never leave half a file behind, and a sweep of old files.
 
+use solidcraft_geom::SliceSort as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -44,7 +45,7 @@ pub(crate) fn make_private(dir: &Path) -> io::Result<()> {
 /// and the unsaved one is left to the seven-day sweep.
 pub fn stem(design: &str, path: Option<&str>, uid: u64, bodies: &[String]) -> String {
     let mut names: Vec<&str> = bodies.iter().map(String::as_str).collect();
-    names.sort_unstable();
+    names.sort_erased();
     // FNV-1a: the same on every release, unlike `DefaultHasher`.
     let mut h: u64 = 0xcbf29ce484222325;
     let unsaved = format!("unsaved:{}:{uid}", std::process::id());

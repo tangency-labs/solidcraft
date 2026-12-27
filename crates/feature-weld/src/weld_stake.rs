@@ -628,7 +628,7 @@ fn through(skin: &Body, face: usize, p: [f64; 3], normal: [f64; 3], tol: f64) ->
 fn web_across(web: &Body, m: [f64; 3], s: [f64; 3], tol: f64) -> Result<Vec<(f64, f64)>> {
     let mut at: Vec<f64> = web.face_hits_by_ray(m, scale(s, -1.0))?.iter().map(|h| -h.distance).collect();
     at.extend(web.face_hits_by_ray(m, s)?.iter().map(|h| h.distance));
-    at.sort_by(f64::total_cmp);
+    solidcraft_math::sort_f64(&mut at);
     at.dedup_by(|later, earlier| (*later - *earlier).abs() <= tol);
     let middles: Vec<Vec3> = at.windows(2).map(|w| Vec3::from(add(m, scale(s, w.iter().sum::<f64>() / 2.0)))).collect();
     let classes = web.classify_points(&middles)?;

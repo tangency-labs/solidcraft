@@ -1,3 +1,4 @@
+use crate::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_panel_layout::*;
@@ -1014,7 +1015,7 @@ impl PanelRuntime {
         let RuntimeCohort { environment, mut staged, availability, .. } = cohort;
         // A batch may replace an earlier private snapshot. Only controllers in
         // its final owner cohort are published; discarded stages never ticked.
-        let proposed_keys: BTreeSet<_> = prepared.layout().instances.iter().filter_map(|p| self.key_in(p, &environment).ok()).collect();
+        let proposed_keys: BTreeSet<_> = prepared.layout().instances.iter().filter_map(|p| self.key_in(p, &environment).ok()).collect_btree_set();
         staged.retain(|key, _| proposed_keys.contains(key));
         let capabilities = native.capabilities();
         if capabilities.max_native_hosts > MAX_SECTIONS {
@@ -1099,7 +1100,7 @@ impl PanelRuntime {
             }
         }
         self.environment = environment;
-        let current_keys: BTreeSet<_> = self.layout.layout().instances.iter().filter_map(|p| self.key(p).ok()).collect();
+        let current_keys: BTreeSet<_> = self.layout.layout().instances.iter().filter_map(|p| self.key(p).ok()).collect_btree_set();
         for (key, retained) in &mut self.controllers {
             if current_keys.contains(key)
                 && let Some(state) = availability.get(&key.instance)
@@ -1135,7 +1136,7 @@ impl PanelRuntime {
     }
 
     fn sync_presented_states(&mut self, resolved: Option<&ResolvedLayout>, cohort: &PresentationCohort, local: &mut dyn PanelLocalServices) {
-        let active_keys: BTreeSet<_> = self.layout.layout().instances.iter().filter_map(|p| self.key(p).ok()).collect();
+        let active_keys: BTreeSet<_> = self.layout.layout().instances.iter().filter_map(|p| self.key(p).ok()).collect_btree_set();
         let scope = self.scope();
         let availability: AvailabilityMap = self.layout.layout().instances.iter().map(|p| (p.id.clone(), self.layout.availability(&p.id))).collect();
         let mut pending = Vec::new();

@@ -1,6 +1,7 @@
 //! Associative trace definitions and dependency checks. Sampling uses the existing motion
 //! driver on a scratch session; only a changed generated wire is handed to the evaluator.
 
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -137,7 +138,7 @@ pub(super) fn gather(s: &Session, t: &MotionTrace) -> (BTreeSet<u64>, BTreeSet<u
     }
     // One look through the design says what each occurrence and joint leads to.
     let mut looked = 0;
-    let grounded: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect();
+    let grounded: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect_btree_set();
     let anchor = |id: u64| id == 0 || grounded.contains(&id);
     // The occurrence a component's contents sit in: its first placement, as `first_path` takes it.
     let mut placement: BTreeMap<u64, u64> = BTreeMap::new();
@@ -169,9 +170,9 @@ pub(super) fn gather(s: &Session, t: &MotionTrace) -> (BTreeSet<u64>, BTreeSet<u
         linked.entry(l.a).or_default().push(l.b);
         linked.entry(l.b).or_default().push(l.a);
     }
-    let mut occurrences: BTreeSet<u64> = t.occurrence.iter().copied().collect();
+    let mut occurrences: BTreeSet<u64> = t.occurrence.iter().copied().collect_btree_set();
     let mut ids: BTreeSet<u64> = match &t.motion {
-        TraceMotion::Joint { joint, .. } => BTreeSet::from([*joint]),
+        TraceMotion::Joint { joint, .. } => solidcraft_geom::btree_set_from([*joint]),
         TraceMotion::Study { study } => a.studies.iter().find(|m| m.id == *study).into_iter().flat_map(|m| m.keys.iter().map(|k| k.joint)).collect(),
     };
     // What was reached and not yet followed.
@@ -220,7 +221,7 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
     let n = super::sample_count(&p, default.min(super::MAX_TRACE), super::MAX_TRACE, CMD)?;
     let (occurrences, ids) = graph(s, t);
     let st = s.model.state();
-    let seeds: BTreeMap<u64, &Vec<f64>> = t.seeds.iter().map(|(id, q)| (*id, q)).collect();
+    let seeds: BTreeMap<u64, &Vec<f64>> = t.seeds.iter().map(|(id, q)| (*id, q)).collect_btree_map();
     let params = joints::Params::new(&s.doc);
     let mut joints = Vec::new();
     for j in s.doc.assembly.joints.iter().filter(|j| ids.contains(&j.id)) {
@@ -240,7 +241,8 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
     }
     // Poses of driven parts are outputs. Only anchors and placements no joint places are
     // inputs. Include ancestors of nested paths to notice an enclosing assembly's move.
-    let placed: BTreeSet<u64> = s.doc.assembly.joints.iter().filter(|j| !j.suppressed).flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
+    let placed: BTreeSet<u64> =
+        s.doc.assembly.joints.iter().filter(|j| !j.suppressed).flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect_btree_set();
     let poses: Vec<Value> = s
         .doc
         .occurrences
@@ -312,7 +314,7 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
 
 fn seeded(s: &Session, t: &MotionTrace) -> Session {
     let mut scratch = s.scratch();
-    let seeds: BTreeMap<_, _> = t.seeds.iter().map(|(id, q)| (*id, q)).collect();
+    let seeds: BTreeMap<_, _> = t.seeds.iter().map(|(id, q)| (*id, q)).collect_btree_map();
     for j in &mut scratch.doc_mut().assembly.joints {
         if let Some(q) = seeds.get(&j.id) {
             j.values = (*q).clone();
@@ -370,7 +372,7 @@ pub(crate) fn refresh(s: &mut Session) {
         s.motion_traces.history = Default::default();
         return;
     }
-    let existing: BTreeSet<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    let existing: BTreeSet<u64> = s.doc.features.iter().map(|f| f.id).collect_btree_set();
     if s.doc.assembly.traces.iter().any(|t| !existing.contains(&t.sketch)) {
         s.doc_mut().assembly.traces.retain(|t| existing.contains(&t.sketch));
     }

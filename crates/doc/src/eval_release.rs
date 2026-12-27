@@ -16,6 +16,7 @@
 //! go of the forms of the noted bodies it does not hold ([`Model::release_left`]).
 
 use super::{Model, ModelState, kernel};
+use solidcraft_geom::SliceSort as _;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -320,7 +321,7 @@ impl Model {
     fn held_now(&self, shown: &Arc<ModelState>) -> Vec<usize> {
         let mut held: Vec<usize> =
             std::iter::once(shown).chain(self.rolled_results.values().map(|(_, _, r)| &r.state)).map(|s| Arc::as_ptr(s) as usize).collect();
-        held.sort_unstable();
+        held.sort_erased();
         held
     }
 

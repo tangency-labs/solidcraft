@@ -10,6 +10,7 @@
 //! [`Raw::history`] renumbers them into canonical order (docs/native-brep.md) with the
 //! [`Order`] the export gives each body.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::brep::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, Failed, History, Side};
@@ -98,7 +99,7 @@ impl Raw {
         // The result's faces and edges, each at its canonical place.
         let place = |order: &[usize], n: usize| -> std::result::Result<Vec<usize>, Failed> {
             let at: Vec<usize> = (0..n).map(|i| map(order, i)).collect::<std::result::Result<_, _>>()?;
-            let distinct: BTreeSet<usize> = at.iter().copied().collect();
+            let distinct: BTreeSet<usize> = at.iter().copied().collect_btree_set();
             if distinct.len() != n || at.iter().any(|c| *c >= n) {
                 return Err(bad("the result's order is no permutation"));
             }
@@ -107,7 +108,7 @@ impl Raw {
         let fat = place(&result.faces, self.faces.len())?;
         // Each raw edge's record edges with the faces each bounds where it is split (`None`: as
         // SMLib has them); together a permutation of the result's edges.
-        let n_edges = self.edges.len() + result.pieces.len() - result.pieces.iter().map(|p| p.edge).collect::<BTreeSet<_>>().len();
+        let n_edges = self.edges.len() + result.pieces.len() - result.pieces.iter().map(|p| p.edge).collect_btree_set().len();
         let mut targets: Vec<(usize, usize, Option<&[usize]>)> = Vec::with_capacity(n_edges);
         for i in 0..self.edges.len() {
             let mut split = result.pieces.iter().filter(|p| p.edge == i).peekable();
@@ -117,7 +118,7 @@ impl Raw {
                 targets.extend(split.map(|p| (i, p.canonical, Some(p.faces.as_slice()))));
             }
         }
-        let distinct: BTreeSet<usize> = targets.iter().map(|t| t.1).collect();
+        let distinct: BTreeSet<usize> = targets.iter().map(|t| t.1).collect_btree_set();
         if targets.len() != n_edges || distinct.len() != n_edges || targets.iter().any(|t| t.1 >= n_edges) {
             return Err(bad("the result's order is no permutation"));
         }
@@ -183,7 +184,7 @@ impl Raw {
 /// edge of it (a concave chamfer at least as wide as the floor it runs along fills the floor up to
 /// the walls past its rims) also lies under it where it meets every face that one bordered.
 pub fn blends(h: &mut History, operand: &[EdgeProv], picked: &[usize], taken_up: &[usize]) {
-    let kept: BTreeSet<FaceOrigin> = h.faces.iter().flat_map(|f| f.origins.iter().copied()).collect();
+    let kept: BTreeSet<FaceOrigin> = h.faces.iter().flat_map(|f| f.origins.iter().copied()).collect_btree_set();
     let mut next_to: Vec<BTreeSet<FaceOrigin>> = vec![BTreeSet::new(); h.faces.len()];
     for e in &h.edges {
         let gone = e.origins.iter().filter_map(|o| match o {

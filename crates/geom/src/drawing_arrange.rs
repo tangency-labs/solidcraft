@@ -13,6 +13,7 @@
 //!   outside the paper's coordinates is refused, never clamped.
 
 use serde::{Deserialize, Serialize};
+use solidcraft_math::SliceSort as _;
 
 use crate::Aabb2;
 use crate::paper::{MAX_COORDINATE_MM, MAX_SIDE_MM};
@@ -147,7 +148,7 @@ fn shift(b: &Aabb2, axis: Axis, by: f64) -> Result<Vec2> {
 fn order<K: PartialOrd>(boxes: &[Aabb2], key: impl Fn(&Aabb2) -> K) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..boxes.len()).collect();
     // Keys are finite (checked); -0 and 0 compare equal, and the sort is stable.
-    indices.sort_by(|&a, &b| {
+    indices.sort_by_erased(|&a, &b| {
         let (ka, kb) = (boxes.get(a).map(&key), boxes.get(b).map(&key));
         ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
     });

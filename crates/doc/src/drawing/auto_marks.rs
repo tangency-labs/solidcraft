@@ -3,6 +3,7 @@
 //! A drawing's rule for them ([`AutoCentres`]) says which kinds and sizes its views draw, and
 //! whether new views start with them.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
@@ -48,7 +49,7 @@ pub fn full_rim(spans: &[(f64, f64)], tolerance: f64) -> bool {
             intervals.push((0.0, end - TAU));
         }
     }
-    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    intervals.sort_by_erased(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let Some(&(first, mut end)) = intervals.first() else { return false };
     for &(start, next_end) in intervals.iter().skip(1) {
         if start - end > tolerance {
@@ -562,7 +563,7 @@ fn join_rim_edges(ordered: &[CircularEdge], parents: &mut [usize]) {
                     face_pairs.push((face, i));
                 }
             }
-            face_pairs.sort_unstable();
+            face_pairs.sort_erased();
             let mut start = 0;
             while let Some(&(face, _)) = face_pairs.get(start) {
                 let mut end = start + 1;
@@ -595,7 +596,7 @@ fn join_rim_edges(ordered: &[CircularEdge], parents: &mut [usize]) {
                                 exact_keys.push((key, idx));
                             }
                         }
-                        exact_keys.sort_unstable();
+                        exact_keys.sort_erased();
                         kd_items.clear();
                         let mut k_start = 0;
                         while let Some(&(key, rep_idx)) = exact_keys.get(k_start) {
@@ -659,7 +660,7 @@ fn join_coaxial_rims(rims: &[Rim], parents: &mut [usize]) {
                     face_pairs.push((face, i));
                 }
             }
-            face_pairs.sort_unstable();
+            face_pairs.sort_erased();
             let mut start = 0;
             while let Some(&(face, _)) = face_pairs.get(start) {
                 let mut end = start + 1;
@@ -692,7 +693,7 @@ fn join_coaxial_rims(rims: &[Rim], parents: &mut [usize]) {
                                 exact_keys.push((key, idx));
                             }
                         }
-                        exact_keys.sort_unstable();
+                        exact_keys.sort_erased();
                         kd_items.clear();
                         let mut k_start = 0;
                         while let Some(&(key, first_idx)) = exact_keys.get(k_start) {
@@ -802,7 +803,7 @@ fn group(edges: &[CircularEdge], arcs_from: Option<f64>) -> Result<Vec<MarkCandi
     }
     let mut ordered = edges.to_vec();
     for edge in &mut ordered {
-        edge.faces.sort_unstable();
+        edge.faces.sort_erased();
         edge.faces.dedup();
     }
     ordered.sort_by(|a, b| source_order(&a.edge, &b.edge).then(a.index.cmp(&b.index)));
@@ -836,7 +837,7 @@ fn group(edges: &[CircularEdge], arcs_from: Option<f64>) -> Result<Vec<MarkCandi
         sources.sort_by(source_order);
         sources.dedup();
         let mut faces: Vec<_> = members.iter().flat_map(|edge| edge.faces.iter().copied()).collect();
-        faces.sort_unstable();
+        faces.sort_erased();
         faces.dedup();
         rims.push(Rim {
             center: first.center,
@@ -991,7 +992,7 @@ pub fn bolt_circles(marks: &[MarkCandidate], basis: &Plane) -> Result<BoltCircle
                 continue;
             }
             let mut holes: Vec<usize> = on.iter().flat_map(|c| c.marks.iter().copied()).collect();
-            holes.sort_unstable();
+            holes.sort_erased();
             let mut sources: Vec<_> = holes.iter().filter_map(|i| marks.get(*i)).flat_map(|m| m.sources.iter().cloned()).collect();
             sources.sort_by(source_order);
             sources.dedup();
@@ -1004,10 +1005,10 @@ pub fn bolt_circles(marks: &[MarkCandidate], basis: &Plane) -> Result<BoltCircle
             match out.circles.iter_mut().find(|c| same(c)) {
                 Some(c) => {
                     c.holes.extend(holes);
-                    c.holes.sort_unstable();
+                    c.holes.sort_erased();
                     c.holes.dedup();
                     c.sources.extend(sources);
-                    c.sources.sort_by(source_order);
+                    c.sources.sort_by_erased(source_order);
                     c.sources.dedup();
                 }
                 None => out.circles.push(BoltCircle { center, diameter, holes, sources }),
@@ -1136,7 +1137,7 @@ pub fn grid_lines(marks: &[MarkCandidate], basis: &Plane) -> Vec<GridLine> {
                 let (Some(first), Some(last)) = (on.first(), on.last()) else { continue };
                 let radii = [first.radius, last.radius];
                 let mut holes: Vec<usize> = on.iter().flat_map(|c| c.marks.iter().copied()).collect();
-                holes.sort_unstable();
+                holes.sort_erased();
                 // Bodies with this line in the view (two plates bolted together) share it.
                 let same = |line: &GridLine| {
                     let [a, b] = line.ends;
@@ -1371,7 +1372,7 @@ mod tests {
         }
         let mut ordered = edges.to_vec();
         for edge in &mut ordered {
-            edge.faces.sort_unstable();
+            edge.faces.sort_erased();
             edge.faces.dedup();
         }
         ordered.sort_by(|a, b| source_order(&a.edge, &b.edge).then(a.index.cmp(&b.index)));
@@ -1408,7 +1409,7 @@ mod tests {
             sources.sort_by(source_order);
             sources.dedup();
             let mut faces: Vec<_> = members.iter().flat_map(|edge| edge.faces.iter().copied()).collect();
-            faces.sort_unstable();
+            faces.sort_erased();
             faces.dedup();
             rims.push(Rim {
                 center: first.center,

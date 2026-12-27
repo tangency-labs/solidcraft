@@ -4,6 +4,8 @@ use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::DEFAULT_MATERIAL;
+use solidcraft_engine::geom::CollectBTree as _;
+use solidcraft_engine::geom::CollectJsonMap as _;
 fn folder_name_counts(app: &SolveApp) -> std::collections::BTreeMap<&str, usize> {
     let mut counts = std::collections::BTreeMap::new();
     for group in &app.session.doc.timeline_groups {
@@ -23,7 +25,7 @@ fn occurrence_names(app: &SolveApp) -> std::collections::BTreeMap<u64, String> {
 /// differ), so only a plain name can still meet one: `Support (#1)` beside two `Support`, the
 /// first of them with id 1. That name takes its id on the next round.
 fn occurrence_labels(occurrences: &[solidcraft_engine::doc::Occurrence]) -> std::collections::BTreeMap<u64, String> {
-    let mut labels: std::collections::BTreeMap<u64, String> = occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
+    let mut labels: std::collections::BTreeMap<u64, String> = occurrences.iter().map(|o| (o.id, o.name.clone())).collect_btree_map();
     // Each round gives at least one more placement its id, so there are no more rounds than placements.
     for _ in occurrences {
         let mut counts = std::collections::BTreeMap::<&str, usize>::new();
@@ -416,7 +418,7 @@ pub(super) fn configurations_rows(
                         new_row.trim().to_string()
                     };
                     let values: serde_json::Map<String, Value> =
-                        rule_editor.new_values.iter().map(|(col, text)| (col.clone(), cell_value(col, text))).collect();
+                        rule_editor.new_values.iter().map(|(col, text)| (col.clone(), cell_value(col, text))).collect_json_map();
                     let mut params = json!({"name":name});
                     if !values.is_empty() {
                         params["values"] = Value::Object(values);
@@ -692,7 +694,7 @@ fn column_menu(
     let draw_menu = |ui: &mut egui::Ui| {
         // Only build the placement choices while the menu is open. Include suppressed
         // placements too, so another row can keep them in the assembly.
-        let listed: std::collections::BTreeSet<_> = columns.iter().map(String::as_str).collect();
+        let listed: std::collections::BTreeSet<_> = columns.iter().map(String::as_str).collect_btree_set();
         for (&id, name) in &tb.occurrence_names {
             let key = app.session.doc.config_key(&solidcraft_engine::doc::config::Column::SuppressOccurrence(id));
             if !listed.contains(key.as_str()) {

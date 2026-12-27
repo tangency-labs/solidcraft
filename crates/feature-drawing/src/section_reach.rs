@@ -14,6 +14,7 @@
 
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
+use solidcraft_math::SliceSort as _;
 use solidcraft_math::prelude::*;
 
 /// How far a box with half sizes `half` (its centre at the origin, its sides along the axes)
@@ -38,7 +39,7 @@ pub fn hatch_origin(normal: [f64; 2], starts: impl IntoIterator<Item = [f64; 2]>
     let [nx, ny] = normal;
     let mut heights: Vec<f64> =
         starts.into_iter().map(|[x, y]| ((nx * x) + (ny * y)).rem_euclid(spacing)).filter(|height| height.is_finite()).collect();
-    heights.sort_unstable_by(f64::total_cmp);
+    solidcraft_math::sort_f64(&mut heights);
     let first = heights.first().copied().unwrap_or_default();
     let next = heights.iter().copied().skip(1).chain(std::iter::once(first + spacing));
     let phase = heights
@@ -144,7 +145,7 @@ fn sorted([a, b]: [f64; 2]) -> [f64; 2] {
 /// The sorted union of `spans`, joining only those apart by `tol` at most.
 #[must_use]
 pub fn covered_spans(mut spans: Vec<[f64; 2]>, tol: f64) -> Vec<[f64; 2]> {
-    spans.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+    spans.sort_by_erased(|a, b| a[0].total_cmp(&b[0]));
     let mut merged: Vec<[f64; 2]> = Vec::new();
     for [lo, hi] in spans {
         if let Some(last) = merged.last_mut().filter(|last| lo <= last[1] + tol) {

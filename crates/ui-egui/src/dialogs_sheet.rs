@@ -15,6 +15,7 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::hardware_catalog::{HardwareKind, hardware_size, hardware_sizes_of};
 use solidcraft_engine::doc::sheet::SheetRule;
 use solidcraft_engine::doc::{CornerJoinKind, FeatureKind, FoldSide, ModelState, ProfileSel, SheetEdgeName};
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle};
 use solidcraft_ui_intent::form::{CardDelete, Quantity};
@@ -1028,7 +1029,7 @@ fn corner_rows(app: &SolveApp, corners: &[FlangeCorner], discovered: &[[SheetEdg
             CornerRow {
                 id: {
                     let mut key = sources.each_ref().map(ToString::to_string);
-                    key.sort();
+                    key.sort_erased();
                     format!("corner:{}:{}", key[0], key[1])
                 },
                 label: format!("{} {}", tr!(app, "ui.surface_corner"), index + 1),

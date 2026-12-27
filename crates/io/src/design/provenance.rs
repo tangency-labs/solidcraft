@@ -41,6 +41,7 @@
 //! the report is [`ProvenanceStatus::NotCovered`]. A report this build cannot verify keeps no
 //! chain, so the next save starts a new log instead of appending to records it cannot check.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Seek};
 use std::marker::PhantomData;
@@ -463,7 +464,7 @@ pub(super) fn write(
     if parts.len() > MAX_PARTS {
         return Err(invalid(format!("too many parts to sign: a signed design holds at most {MAX_PARTS}")));
     }
-    parts.sort_by(|a, b| a.name.cmp(&b.name));
+    parts.sort_by_erased(|a, b| a.name.cmp(&b.name));
     if parts.iter().any(|part| part.name.is_empty() || part.name.len() > MAX_PART_NAME_BYTES) {
         return Err(invalid("a part name is empty or too long to sign"));
     }
@@ -710,7 +711,7 @@ fn manifest_content_sha256(manifest: &Manifest) -> std::result::Result<[u8; 32],
     hash.update(b"container\0");
     hash.update(digest_of(&manifest.document, "the document digest")?);
     let mut parts: Vec<&PartEntry> = manifest.parts.iter().collect();
-    parts.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    parts.sort_by_erased(|a, b| a.name.cmp(&b.name));
     for part in parts {
         hash.update((part.name.len() as u64).to_le_bytes());
         hash.update(part.name.as_bytes());

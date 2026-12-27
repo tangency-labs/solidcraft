@@ -20,6 +20,7 @@ use super::deviation::{Deviation, Verdict};
 use super::mesh::Mesh;
 use super::paint::Painted;
 use super::supergroup::holds;
+use solidcraft_math::sort::SliceSort as _;
 use std::collections::BTreeMap;
 
 /// Groups of at most this many facets are slivers.
@@ -131,7 +132,7 @@ pub fn validate(mesh: &Mesh, p: &Painted, dev: &Deviation) -> Vec<Issue> {
             );
         }
     }
-    out.sort_by(|x, y| (x.severity, x.check, &x.groups).cmp(&(y.severity, y.check, &y.groups)));
+    out.sort_by_erased(|x, y| (x.severity, x.check, &x.groups).cmp(&(y.severity, y.check, &y.groups)));
     out
 }
 

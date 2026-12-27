@@ -2,6 +2,8 @@
 //! rectangular patterns, move/copy and scale.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -284,7 +286,7 @@ fn curve_by_id_with(sk: &Sketch, id: &str, cmd: &str, live: bool) -> Result<usiz
 
 /// The curve ids a sketch holds, to tell afterwards which pieces a cut made.
 fn curve_ids(sk: &Sketch) -> std::collections::BTreeSet<String> {
-    sk.curves.iter().map(|c| c.id.clone()).collect()
+    sk.curves.iter().map(|c| c.id.clone()).collect_btree_set()
 }
 
 /// The pieces a Break or Trim cut `curve` into, in order, for the features that list it to
@@ -807,7 +809,7 @@ fn drop_end_cuts(sh: &Shape, cuts: &mut Vec<Boundary>) {
 impl TrimCuts {
     fn around(&self, tq: f64) -> (Vec<Boundary>, bool) {
         let mut cuts: Vec<_> = Boundary::around(&self.cuts, tq, self.full).into_iter().flatten().collect();
-        cuts.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
+        cuts.sort_by_erased(|a, b| a.parameter.total_cmp(&b.parameter));
         (cuts, self.full)
     }
 }
@@ -1066,7 +1068,8 @@ impl TrimDoc<'_> {
 /// remaining offset pins.
 fn release_free_offset_outputs(sk: &mut Sketch, outputs: &std::collections::BTreeSet<String>) {
     sk.constraints.retain(|c| !matches!(&c.kind, ConstraintKind::OffsetDistance { output, .. } if outputs.contains(output)));
-    let points: std::collections::BTreeSet<usize> = sk.curves.iter().filter(|c| outputs.contains(&c.id)).flat_map(|c| c.kind.point_ids()).collect();
+    let points: std::collections::BTreeSet<usize> =
+        sk.curves.iter().filter(|c| outputs.contains(&c.id)).flat_map(|c| c.kind.point_ids()).collect_btree_set();
     for i in points {
         if i != 0
             && sk.points.get(i).is_some_and(|p| p.link.is_none())
@@ -1093,7 +1096,7 @@ fn break_ordinary_offset(sk: &mut Sketch, index: usize, cmd: &str) -> Result<Vec
             CurveKind::Circle { c, .. } | CurveKind::Arc { c, .. } => Some(c),
             _ => None,
         })
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect_btree_set();
     for centre in centres {
         let shared = centre == 0 || sk.curves.iter().any(|c| !record.outputs.contains(&c.id) && c.kind.uses(centre));
         if !shared {
@@ -1202,7 +1205,7 @@ fn release_trim_offsets(sk: &mut Sketch, doc: &mut TrimDoc<'_>, ci: usize, at: V
         released.extend(freeform_released);
     }
     if released_family(&kind).is_none() {
-        released.sort();
+        released.sort_erased();
         released.dedup();
         return Ok(released);
     }
@@ -1313,7 +1316,7 @@ fn release_offsets(
     add_line: &dyn Fn(&str) -> bool,
     cmd: &str,
 ) -> Result<Vec<String>> {
-    affected.sort_unstable();
+    affected.sort_erased();
     affected.dedup();
     if affected.is_empty() {
         return Ok(Vec::new());
@@ -2046,14 +2049,14 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect();
             // Entries on a point already there go first, so a free entry a hair from one (within
             // 1e-9 of the parameter, a micrometre on a long line) gives way to it.
-            v.sort_by_key(|e| e.1.is_none());
+            v.sort_by_key_erased(|e| e.1.is_none());
             let mut kept: Vec<(f64, Option<Boundary>)> = Vec::new();
             for e in v {
                 if !kept.iter().any(|k| (k.0 - e.0).abs() <= 1e-9) {
                     kept.push(e);
                 }
             }
-            kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+            kept.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
             kept.into_iter().unzip()
         } else {
             let at = req_vec2(cmd, p, "at")?;
@@ -2079,7 +2082,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 kept.push((*t, *c));
             }
         }
-        kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+        kept.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         if kept.is_empty() {
             return Err(bad(cmd, "the curve is already broken there"));
         }
@@ -4288,7 +4291,7 @@ fn cut_crossing_circles(sk: &mut Sketch, corners: Vec<Value>, cmd: &str) -> Resu
 /// worked on its own still works.
 fn symmetric_corners(sk: &Sketch, corners: &[Value], cmd: &str) -> Vec<Value> {
     let mut out = corners.to_vec();
-    let mut named: std::collections::BTreeSet<usize> = corners.iter().filter_map(|q| corner_point(sk, q)).collect();
+    let mut named: std::collections::BTreeSet<usize> = corners.iter().filter_map(|q| corner_point(sk, q)).collect_btree_set();
     // Newly found corners may themselves have mirrored copies.
     let mut next = 0;
     while let Some(q) = out.get(next).cloned() {
@@ -5492,7 +5495,7 @@ impl EndIndex {
             }
             found.extend(&self.far);
         }
-        found.sort_unstable();
+        found.sort_erased();
         found.dedup();
         found
     }
@@ -6805,7 +6808,7 @@ fn freeze_offset_profiles(doc: &mut solidcraft_doc::Document, sketch: u64, bound
     }
     let (active, reserved) = groups.get(association).ok_or_else(|| bad(cmd, "offset association disappeared before freezing"))?;
     let mut reserved_sorted = reserved.clone();
-    reserved_sorted.sort();
+    reserved_sorted.sort_erased();
     for feature in &mut doc.features {
         let mut selections = Vec::new();
         for (source, selection) in feature.kind.profile_sels_mut() {
@@ -6841,7 +6844,7 @@ fn freeze_offset_profiles(doc: &mut solidcraft_doc::Document, sketch: u64, bound
                         }
                         if ids.len() == reserved_sorted.len() {
                             let mut sorted = ids.clone();
-                            sorted.sort();
+                            sorted.sort_erased();
                             if sorted == reserved_sorted {
                                 *ids = active.clone();
                                 // This loop's saved sides name the old roles; other loops keep theirs.
@@ -7753,8 +7756,12 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         // An arc's centre or a fit spline's inner point that nothing uses any more goes with the
         // curve it was part of.
         if !centres.is_empty() {
-            let used: std::collections::BTreeSet<usize> =
-                sk.curves.iter().flat_map(|c| c.kind.point_ids()).chain(sk.constraints.iter().flat_map(|c| sk.constraint_points(&c.kind))).collect();
+            let used: std::collections::BTreeSet<usize> = sk
+                .curves
+                .iter()
+                .flat_map(|c| c.kind.point_ids())
+                .chain(sk.constraints.iter().flat_map(|c| sk.constraint_points(&c.kind)))
+                .collect_btree_set();
             let lone: Vec<usize> = centres.into_iter().filter(|q| !used.contains(q)).collect();
             sk.remove_points(&lone);
         }

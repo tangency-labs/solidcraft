@@ -13,6 +13,7 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::rigid::Rigid2;
+use solidcraft_geom::sort::SliceSort as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -1136,7 +1137,7 @@ pub(crate) fn lay_text_with_missing_in(
                     }
                 } else {
                     let mut starts: Vec<usize> = glyphs.iter().map(|g| g.cluster).collect();
-                    starts.sort_unstable();
+                    starts.sort_erased();
                     starts.dedup();
                     for g in glyphs {
                         if g.id.0 != 0 {
@@ -1198,7 +1199,7 @@ pub(crate) fn lay_text_with_missing_in(
                 }
             }
         }
-        line_missing.sort_by_key(|(pos, _)| *pos);
+        line_missing.sort_by_key_erased(|(pos, _)| *pos);
         for (_, ch) in line_missing {
             if seen_missing.insert(ch) {
                 missing.push(ch);

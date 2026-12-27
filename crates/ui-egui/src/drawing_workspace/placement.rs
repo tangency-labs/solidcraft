@@ -9,6 +9,7 @@ use solidcraft_engine::doc::drawing::{
 };
 use solidcraft_engine::doc::drawing_view::ViewDirection;
 use solidcraft_engine::doc::ids::encode;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::Vec3Geom;
 use solidcraft_engine::geom::drawing_view::{NamedView, ProjectedSide, Scale};
 #[cfg(not(target_arch = "wasm32"))]
@@ -130,7 +131,7 @@ pub(super) fn apply_orientation(app: &mut SolveApp, view: u64, named: NamedView,
 pub(super) fn sources(doc: &Document) -> Vec<(String, Option<Vec<u64>>)> {
     let mut found: Vec<(Vec<u64>, String)> =
         doc.occurrences.iter().filter_map(|occurrence| Some((doc.occurrence_path(occurrence.id)?, occurrence.name.clone()))).collect();
-    found.sort();
+    found.sort_erased();
     let mut list = vec![(doc.name.clone(), None)];
     list.extend(found.into_iter().map(|(path, name)| (name, Some(path))));
     list

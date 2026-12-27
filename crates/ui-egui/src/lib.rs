@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 // `msg!`: a message named by its id, checked against the English catalog when this crate
 // compiles and turned into its number, in every module.
+use solidcraft_engine::geom::SliceSort as _;
 #[macro_use]
 extern crate solidcraft_ui_text_macros;
 
@@ -4892,7 +4893,7 @@ impl SolveApp {
             })
             .filter(|id| self.session.doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })))
             .collect();
-        sketches.sort_unstable();
+        sketches.sort_erased();
         sketches.dedup();
         let sketch = match sketches.as_slice() {
             [id] => Some(*id),

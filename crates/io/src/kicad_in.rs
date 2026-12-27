@@ -14,6 +14,7 @@ use cad_geom::annotation;
 use cad_geom::det;
 use cad_geom::det::DetMath;
 use cad_geom::rigid::Rigid2;
+use solidcraft_geom::SliceSort as _;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -3629,7 +3630,7 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
             return Err(IoError::Invalid("a KiCad copper outline filled a triangle with no area".into()));
         }
         let mut key = [*a, *b, *c];
-        key.sort_unstable();
+        key.sort_erased();
         if seen.insert(key) {
             faces.push([*a, *b, *c]);
         }
@@ -3664,10 +3665,10 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
     // grouping above ends wherever the hash map's order puts it).
     let span = |group: &Vec<[u32; 3]>| {
         let mut ids: Vec<u32> = group.iter().flatten().copied().collect();
-        ids.sort_unstable();
+        ids.sort_erased();
         (ids.first().copied().unwrap_or(0), ids.last().copied().unwrap_or(0))
     };
-    pieces.sort_by_key(|(_, group)| span(group));
+    pieces.sort_by_key_erased(|(_, group)| span(group));
     // Pieces that share no point go in one body, as before. Pieces that share one are surfaces
     // that touch at that point; a body welds its points together, which would leave four faces on
     // the edge there, so they are kept apart.
@@ -3690,7 +3691,7 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
         // Only the points this piece uses, at the bottom and again at the top, so a cap and its
         // wall share their points exactly.
         let mut used: Vec<u32> = group.iter().flatten().copied().collect();
-        used.sort_unstable();
+        used.sort_erased();
         used.dedup();
         let local = |id: u32| used.binary_search(&id).map(|at| at as u32).unwrap_or(u32::MAX);
         let count = u32::try_from(used.len()).map_err(|_| too_many())?;
@@ -3719,7 +3720,7 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
         // the caps rather than from the loops means a boundary the triangulation had to split (a
         // drill crossing a zone's outline) still gets its wall.
         let mut boundary: Vec<(u32, u32)> = directed.iter().copied().filter(|(u, v)| !directed.contains(&(*v, *u))).collect();
-        boundary.sort_unstable();
+        boundary.sort_erased();
         for (u, v) in boundary {
             mesh.triangles.push([u, v, count + v]);
             mesh.triangles.push([u, count + v, count + u]);
@@ -3763,7 +3764,7 @@ fn split_pinches(points: &mut Vec<[f64; 2]>, faces: &mut [[u32; 3]]) {
         }
     }
     let mut places: Vec<u32> = around.keys().copied().collect();
-    places.sort_unstable();
+    places.sort_erased();
     for place in places {
         let Some(at) = around.get(&place).cloned() else { continue };
         if at.len() < 2 {
@@ -3797,7 +3798,7 @@ fn split_pinches(points: &mut Vec<[f64; 2]>, faces: &mut [[u32; 3]]) {
         }
         // The first piece keeps the place; each other piece moves a hair into its own material.
         let mut roots: Vec<usize> = fans.keys().copied().collect();
-        roots.sort_unstable();
+        roots.sort_erased();
         let home = points.get(place as usize).copied().unwrap_or([0.0, 0.0]);
         for root in roots.into_iter().skip(1) {
             let Some(slots) = fans.get(&root).cloned() else { continue };
@@ -4644,7 +4645,7 @@ fn trim_around_drills(points: &[[f64; 2]], width: f64, bare: &[Vec<[f64; 2]>], c
             .chain(copper.iter().cloned())
             .filter_map(|outline| inside_span(a, b, &outline))
             .collect();
-        spans.sort_by(|x, y| x.0.total_cmp(&y.0));
+        spans.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
         let mut t = 0.0;
         for (s0, s1) in spans {
             let (s0, s1) = (s0.max(0.0), s1.min(1.0));
@@ -4725,7 +4726,7 @@ fn copper_meshes(
     // a foil that does not fit in the board, or two that would sit in each other.
     let thin = {
         let mut spans: Vec<(f64, f64)> = board.inner_layers.iter().map(|(n, _)| inner_heights(*n)).collect();
-        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        spans.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         spans.iter().any(|(z0, z1)| *z0 < -1e-9 || *z1 > thickness + 1e-9) || spans.windows(2).any(|w| matches!(w, [a, b] if b.0 < a.1 - 1e-9))
     };
     let modelled = mode == KicadCopper::Mesh && !thin;

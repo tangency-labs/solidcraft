@@ -8,6 +8,7 @@ use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::sort::SliceSort as _;
 use std::f64::consts::TAU;
 
 #[cfg(test)]
@@ -418,7 +419,7 @@ pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], 
             // each loop keeps its identity across arbitrary parameter resizes or hole moves
             // as long as the same named edges still form a loop at the same nesting depth.
             let mut x_curves = x.curves.clone();
-            x_curves.sort_unstable();
+            x_curves.sort_erased();
             let mut found = None;
             for (i, y) in incoming.iter().enumerate() {
                 if x.depth != y.depth || x.signature != y.signature || x.curves.len() != y.curves.len() {
@@ -429,7 +430,7 @@ pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], 
                     #[cfg(test)]
                     SORTS.with(|n| n.set(n.get() + 1));
                     let mut y_curves = y.curves.clone();
-                    y_curves.sort_unstable();
+                    y_curves.sort_erased();
                     y_curves
                 });
                 if x_curves == *y_curves {
@@ -449,7 +450,7 @@ pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], 
                 .filter(|(_, y)| x.depth == y.depth && x.signature == y.signature)
                 .map(|(i, y)| (i, outer_a.relative(x.bounds.center()).dist(outer_b.relative(y.bounds.center()))))
                 .collect();
-            candidates.sort_by(|x, y| x.1.total_cmp(&y.1));
+            candidates.sort_by_erased(|x, y| x.1.total_cmp(&y.1));
             let (i, d) = *candidates.first()?;
             if *used.get(i)? || (candidates.len() > 1 && (d >= 0.1 || candidates.get(1).is_some_and(|(_, second)| d >= second * 0.5))) {
                 return None;
@@ -485,7 +486,7 @@ pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], 
             if role.is_empty() {
                 return None;
             }
-            role.sort_unstable();
+            role.sort_erased();
             *coordinate = *coordinate / role.len() as f64;
         }
         Some((roles, coordinates))

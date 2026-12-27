@@ -229,7 +229,7 @@ impl Form {
         let rim = self.profile.as_ref().map(|profile| profile.boundary()).unwrap_or_default();
         let fixed = |id: usize| id >= self.cage.points.len() || rim.contains(&id);
         let hierarchy = self.hierarchy.as_ref();
-        let chosen: BTreeSet<_> = requested.iter().copied().filter(|&id| !fixed(id) && editable_control(hierarchy, id)).collect();
+        let chosen: BTreeSet<_> = requested.iter().copied().filter(|&id| !fixed(id) && editable_control(hierarchy, id)).collect_btree_set();
         let next = if freeze {
             if chosen.is_empty() && requested.iter().any(|&id| fixed(id)) {
                 return Err(error("the rim points of a Form Surface or a trim wall stay fixed and cannot be frozen"));

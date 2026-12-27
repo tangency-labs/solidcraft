@@ -3,6 +3,7 @@ use super::{Result, invalid};
 use crate::{Body, FaceSource, history as h};
 use solidcore_record::brep::envelope as w;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_math::SliceSort as _;
 
 fn index(n: usize) -> Result<u32> {
     u32::try_from(n).map_err(invalid)
@@ -173,10 +174,10 @@ fn edge_origin(o: &h::EdgeOrigin) -> Result<w::EdgeOrigin> {
                 b.origins().iter().copied().map(origin).collect::<Result<Vec<_>>>()?,
             ];
             for side in &mut sides {
-                side.sort();
+                side.sort_erased();
                 side.dedup();
             }
-            sides.sort();
+            sides.sort_erased();
             w::EdgeOrigin::Meeting { sides }
         }
     })

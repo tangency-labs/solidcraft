@@ -194,7 +194,7 @@ impl Form {
         let sides = uses.get(&seed).ok_or_else(|| error("select a source logical edge"))?;
         let first = *sides.first().ok_or_else(|| error("selected edge has no logical face"))?;
         let mut crossed = BTreeSet::new();
-        let mut directions = BTreeMap::from([(seed, edge)]);
+        let mut directions = solidcraft_geom::btree_map_from([(seed, edge)]);
         let Some((mut a, closed)) = walk_loop(&layout.faces, &uses, edge, first, fraction, &mut crossed, &mut directions)? else { return Ok(None) };
         let initial = (seed, loop_fraction(edge, fraction));
         if closed {
@@ -303,7 +303,7 @@ impl Form {
         for batch in points.chunks(256) {
             inserted.extend(refined.aligned_loop_vertices(batch).map_err(error)?);
         }
-        let unique: BTreeSet<_> = inserted.iter().copied().collect();
+        let unique: BTreeSet<_> = inserted.iter().copied().collect_btree_set();
         if unique.len() > 256 {
             return Err(error("aligned Insert Loop exceeds 256 unique stations"));
         }

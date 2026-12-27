@@ -8,6 +8,7 @@
 //! opens with the bodies it had and no longer stretches. The last release opens a design that has
 //! the field with a newer-format warning, ignores it, and measures against the placements shown.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -95,7 +96,7 @@ pub fn step(v: &mut Value) -> Result<()> {
     }
     let mut components: Vec<u64> = first_of.keys().copied().collect();
     components.push(0);
-    components.sort_unstable();
+    components.sort_erased();
     components.dedup();
     let mut total_pins = 0usize;
     for &own in &eligible_owns {

@@ -4,6 +4,7 @@
 //! longest fit first, backs up when a later part fails and stops after a fixed number of steps.
 //! There is no regular-expression engine, so no input can make it run away.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::BTreeMap;
 
 use serde_json::Value as Json;
@@ -472,7 +473,7 @@ fn collect_names(nodes: &[Node], out: &mut Vec<String>) {
 }
 
 fn sorted_longest(mut v: Vec<(Vec<char>, String)>) -> Vec<(Vec<char>, String)> {
-    v.sort_by_key(|(chars, _)| std::cmp::Reverse(chars.len()));
+    v.sort_by_key_erased(|(chars, _)| std::cmp::Reverse(chars.len()));
     v
 }
 
@@ -815,7 +816,7 @@ impl Matcher<'_> {
         }
         *self.budget -= 1;
         let mut order: Vec<&SetOption> = options.iter().collect();
-        order.sort_by_key(|o| std::cmp::Reverse(o.code.chars().count()));
+        order.sort_by_key_erased(|o| std::cmp::Reverse(o.code.chars().count()));
         for o in order {
             if found.contains_key(&o.key) {
                 continue;

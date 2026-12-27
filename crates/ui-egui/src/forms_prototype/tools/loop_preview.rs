@@ -1,5 +1,7 @@
 //! A hovered loop uses the same qualified transaction that a click accepts.
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
+use solidcraft_engine::geom::CollectBTree as _;
 
 type Curves = Vec<Vec<Vec3>>;
 type Command = Result<solidcraft_engine::ComputedCommands, String>;
@@ -229,7 +231,7 @@ fn compute(copy: solidcraft_engine::Session, parameters: serde_json::Value, stop
         Ok(prepared) => {
             let geometry = (|| -> Geometry {
                 let seams = prepared.form_loop_seams().map_err(|error| error.to_string())?;
-                let expected: BTreeSet<_> = seams.iter().copied().collect();
+                let expected: BTreeSet<_> = seams.iter().copied().collect_btree_set();
                 let form = prepared.form_preview().ok_or_else(|| stopped.to_owned())?;
                 let mut curves = std::collections::BTreeMap::new();
                 for (edge, path) in &form.surface.boundaries {

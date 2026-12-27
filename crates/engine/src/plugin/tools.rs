@@ -4,6 +4,7 @@
 //! import a `read` entry was refused. A refusal is an error, never a prompt.
 use super::*;
 use crate::schema::plugin::{PluginTool, PluginToolKind, RunParams};
+use solidcraft_geom::SliceSort as _;
 
 /// How a person approves a grant a plugin lacks.
 pub const APPROVE: &str = "approve it in Preferences › Plugins by installing the plugin again and allowing it, \
@@ -52,7 +53,7 @@ pub fn tools(session: &mut Session, name: Option<&str>) -> Vec<PluginTool> {
         }
     }
     found.retain(|t| name.is_none_or(|n| t.name == n));
-    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found.sort_by_erased(|a, b| a.name.cmp(&b.name));
     found
 }
 

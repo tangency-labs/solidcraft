@@ -1,6 +1,7 @@
 //! Sketch drawing exchange: Insert DXF, Insert SVG, Insert Airfoil and sketch DXF export.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Seg2Geom};
 use std::collections::{HashMap, HashSet};
@@ -1246,7 +1247,7 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn sorted_curve_ids<'a>(ids: &'a [String]) -> Vec<&'a str> {
     let mut v: Vec<&'a str> = ids.iter().map(String::as_str).collect();
-    v.sort_unstable();
+    v.sort_erased();
     v
 }
 

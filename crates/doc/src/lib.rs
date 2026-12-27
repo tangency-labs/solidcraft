@@ -5,6 +5,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+use solidcraft_geom::SliceSort as _;
 pub mod annotations;
 pub mod appearance;
 pub mod appearance_pack;
@@ -945,7 +946,7 @@ fn profile_fallback_no_profile_note(text: &str, start: usize) -> Option<ProfileF
     let mut ends: Vec<(usize, bool)> = Vec::new();
     ends.extend(text[body..].match_indices(MORE).map(|(rel, _)| (body + rel, false)));
     ends.extend(text[body..].match_indices(SIDED_MORE).map(|(rel, _)| (body + rel, true)));
-    ends.sort_unstable_by_key(|&(at, _)| at);
+    ends.sort_by_key_erased(|&(at, _)| at);
 
     for (at, sided) in ends {
         let between = &text[body..at];
@@ -1027,7 +1028,7 @@ pub fn profile_fallback_parts(text: &str) -> Option<ProfileFallbackText<'_>> {
     let cut_starts = text.match_indices(START_CUT).filter_map(|(at, _)| text[..at].strip_suffix("no profile of ").is_none().then_some(at));
     let no_profile_starts = text.match_indices(START_NO_PROFILE).map(|(at, _)| at);
     let mut starts: Vec<usize> = cut_starts.chain(no_profile_starts).filter(|&at| at == 0 || text[..at].ends_with("; ")).collect();
-    starts.sort_unstable();
+    starts.sort_erased();
 
     for start in starts {
         if text[start..].starts_with(START_CUT) {

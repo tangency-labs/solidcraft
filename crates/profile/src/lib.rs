@@ -604,8 +604,11 @@ mod imp {
             sep(w)?;
             let mut event = json!({"ph": "X", "cat": e.key.0, "name": e.key.1, "pid": 1, "tid": e.tid, "ts": us(e.start_ns), "dur": us(e.dur_ns)});
             if !e.args.is_empty() {
-                event["args"] =
-                    e.args.iter().map(|(k, v)| ((*k).to_owned(), serde_json::Value::from(v.as_str()))).collect::<serde_json::Map<_, _>>().into();
+                let mut args = serde_json::Map::new();
+                for (k, v) in &e.args {
+                    args.insert((*k).to_owned(), serde_json::Value::from(v.as_str()));
+                }
+                event["args"] = args.into();
             }
             serde_json::to_writer(&mut *w, &event)?;
         }

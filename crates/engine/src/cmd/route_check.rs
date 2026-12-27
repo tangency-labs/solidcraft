@@ -8,6 +8,7 @@
 //! corners marked `round` are judged instead of passed through: whether their tangent arcs
 //! fit on the spans at each pose, and the centreline length with them rounded (part of #3719).
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::HashMap;
 
 use cad_geom::det::DetMath;
@@ -1144,7 +1145,7 @@ fn ribbon_reply(section: RouteSection, sampled: &[Vec<Vec3>], normals: &[Vec<Opt
             }
         }
     }
-    bends.sort_by_key(|b| b.anchor);
+    bends.sort_by_key_erased(|b| b.anchor);
     RouteRibbon {
         width_mm: width,
         thickness_mm: thickness,

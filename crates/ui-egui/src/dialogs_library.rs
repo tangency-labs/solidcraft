@@ -7,6 +7,7 @@ use crate::tool_form::Field;
 use crate::tool_form::{Accessory, CatalogItem, Content};
 use crate::{SolveApp, dialogs_appearance::Ap, selection::SelInput};
 use serde_json::json;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::io::catalog::Catalog;
 #[cfg(not(target_arch = "wasm32"))]
 use solidcraft_engine::io::catalog::Definition;
@@ -42,7 +43,7 @@ fn visible_entry(entry: &solidcraft_engine::io::catalog::Entry, materials: bool,
 }
 
 fn display_order(mut catalog: Catalog) -> Catalog {
-    catalog.entries.sort_by(|a, b| a.definition.name().cmp(b.definition.name()).then_with(|| a.id.cmp(&b.id)));
+    catalog.entries.sort_by_erased(|a, b| a.definition.name().cmp(b.definition.name()).then_with(|| a.id.cmp(&b.id)));
     catalog
 }
 

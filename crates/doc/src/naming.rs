@@ -15,6 +15,7 @@
 //! are looked up on the input's faces. Those names are marked unverified, and references that
 //! resolve through them say so. Names are worked out lazily, on first request.
 
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -1346,7 +1347,7 @@ fn behind(ps: &[Vec3], ns: &[Vec3], inputs: &[(&ModelBody, FaceIndex, Arc<Vec<St
             }
         }
     }
-    votes.sort_by_key(|v| std::cmp::Reverse(v.1));
+    votes.sort_by_key_erased(|v| std::cmp::Reverse(v.1));
     votes.first().filter(|(_, k)| *k * 2 >= ps.len().max(1)).map(|(n, _)| n.clone())
 }
 
@@ -1396,7 +1397,7 @@ fn vote(ps: &[Vec3], inputs: &[(&ModelBody, FaceIndex, Arc<Vec<String>>)], tol: 
             }
         }
     }
-    votes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    votes.sort_by_erased(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     votes.first().filter(|(_, n)| *n * 2 >= ps.len().max(1) && votes.get(1).is_none_or(|(_, other)| n > other)).map(|(n, _)| n.clone())
 }
 
@@ -1519,7 +1520,7 @@ fn along_axis(cs: Vec<(usize, Vec3)>, axis: Axis) -> Vec<usize> {
         // they straddle a bucket edge; that is the price of a key that ignores their low bits.
         ((k.0 / tol).round() as i64, (k.1 / tol).round() as i64, (k.2 / tol).round() as i64)
     };
-    order.sort_by_key(|a| bucket(a.1));
+    order.sort_by_key_erased(|a| bucket(a.1));
     order.into_iter().map(|(j, _)| j).collect()
 }
 
@@ -1770,7 +1771,7 @@ pub fn edge_names(b: &ModelBody) -> Vec<String> {
 pub(crate) fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
     let name = |fs: &[u32]| {
         let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).collect();
-        n.sort();
+        n.sort_erased();
         n.join("|")
     };
     if b.body.is_mesh() {
@@ -1812,7 +1813,7 @@ pub(crate) fn vertex_incident_faces(topology: solidcraft_kernel::topology::BodyT
         }
     }
     for fs in &mut per_vertex {
-        fs.sort_unstable();
+        fs.sort_erased();
         fs.dedup();
     }
     per_vertex
@@ -1848,7 +1849,7 @@ pub(crate) fn vertex_names_of(body: &solidcraft_kernel::Body, incident: &[Vec<u3
         .iter()
         .map(|fs| {
             let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).filter(|s| !s.is_empty()).collect();
-            n.sort();
+            n.sort_erased();
             n.join("|")
         })
         .collect();

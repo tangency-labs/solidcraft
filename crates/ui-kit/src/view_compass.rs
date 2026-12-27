@@ -104,7 +104,7 @@ pub fn tips(axes: &ViewAxes, c: Pos2) -> Vec<Tip> {
             (name, d, c + tip_offset(screen), depth)
         })
         .collect();
-    tips.sort_by(|a, b| a.3.total_cmp(&b.3));
+    crate::sort::by(&mut tips, |a, b| a.3.total_cmp(&b.3));
     tips
 }
 

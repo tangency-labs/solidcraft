@@ -18,6 +18,7 @@
 //! and add the files up. A process keeps at most 4096 signatures and counts later new ones
 //! under one `dropped` line. Writing never fails a command.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -76,7 +77,7 @@ pub fn note(command: &str, issues: &[Issue], outcome: Option<&Result<Value>>, pa
     let Some(dir) = dir().filter(|_| enabled()) else { return };
     // A handler's own message names the caller's value, which may be long.
     let mut messages: Vec<String> = issues.iter().map(|i| truncate(&i.message, 300)).collect();
-    messages.sort_unstable();
+    messages.sort_erased();
     messages.dedup();
     let outcome = outcome_text(outcome);
     let source = std::thread::current().name().unwrap_or("unnamed").to_string();

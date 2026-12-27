@@ -2,6 +2,7 @@
 
 use egui::{Context, Ui, ViewportClass, ViewportCommand, ViewportId};
 use serde_json::{Value, json};
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_views::{DesignView, PopOut, TopBar, ViewKind, ViewSet, WindowId, WindowLevel, WindowOptions, WindowPlacement, WindowTarget};
 
 use crate::ui_kit::{BackingTooltipExt as _, Container, Edge, Surface};
@@ -306,7 +307,7 @@ pub(crate) fn strip_views(app: &SolveApp) -> Vec<(WindowId, &DesignView)> {
     if app.preferences.clear_view_tabs
         && let Some(order) = order
     {
-        views.sort_by_key(|(_, view)| order.iter().position(|id| *id == view.id).unwrap_or(usize::MAX));
+        views.sort_by_key_erased(|(_, view)| order.iter().position(|id| *id == view.id).unwrap_or(usize::MAX));
     }
     views
 }

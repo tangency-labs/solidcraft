@@ -15,6 +15,7 @@
 //! provider ([`crate::drawing_scene::step`]) and kept with their view's lines. The files and the page
 //! find a view's pictures by one rule ([`view_pictures`]) and draw each the one way ([`PictureRows`]).
 
+use solidcraft_geom::CollectBTree as _;
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,7 +89,7 @@ fn source(view: u64, index: usize, count: usize) -> u64 {
 /// Every source the pictures of the views on sheet `sheet` of `d` can have ([`source`]): a sheet's
 /// image takes none of them, as the page and the writers tell pictures apart by source.
 pub(crate) fn sources_on(d: &Drawing, sheet: u64) -> BTreeSet<u64> {
-    d.views.iter().filter(|view| view.sheet == sheet).flat_map(|view| [view.id, view.id ^ UNDER]).collect()
+    d.views.iter().filter(|view| view.sheet == sheet).flat_map(|view| [view.id, view.id ^ UNDER]).collect_btree_set()
 }
 
 /// View `view`'s pictures as scene items over `rect`, its boundary, bottom first, each cut to `clip`.

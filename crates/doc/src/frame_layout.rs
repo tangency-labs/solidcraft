@@ -4,6 +4,8 @@
 //! Pure geometry on straight members: points and directions only.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::{PI, TAU};
 
@@ -58,7 +60,7 @@ fn laying(segments: &[(String, Vec3, Vec3)], planes: &[MemberPlane], drawn: &[us
     // Everything is worked in drawing order, so the pick order never matters.
     let key = |m: usize| (drawn.get(m).copied().unwrap_or(m), m);
     let mut order: Vec<usize> = (0..segments.len()).collect();
-    order.sort_by_key(|&m| key(m));
+    order.sort_by_key_erased(|&m| key(m));
     let length = |m: usize| segments.get(m).map(|(_, a, b)| a.dist(*b)).filter(|l| l.is_finite()).unwrap_or(0.0);
 
     let mut points = Points::default();
@@ -194,7 +196,7 @@ fn graph(segments: &[(String, Vec3, Vec3)], ms: &[usize], points: &mut Points) -
         .zip(nodes)
         .zip(middles)
         .filter_map(|((&(member, a, b), (na, nb)), mut mid)| {
-            mid.sort_by(|p, q| p.0.total_cmp(&q.0));
+            mid.sort_by_erased(|p, q| p.0.total_cmp(&q.0));
             let mut nodes = vec![na];
             nodes.extend(mid.into_iter().map(|(_, n)| n).filter(|&n| n != na && n != nb));
             nodes.push(nb);
@@ -218,7 +220,7 @@ fn candidate_pairs(ends: &[(usize, Vec3, Vec3)]) -> Vec<(usize, usize)> {
             wild.push(k);
         }
     }
-    boxes.sort_by(|p, q| p.0.x.total_cmp(&q.0.x).then(p.2.cmp(&q.2)));
+    boxes.sort_by_erased(|p, q| p.0.x.total_cmp(&q.0.x).then(p.2.cmp(&q.2)));
     let mut pairs = Vec::new();
     for (at, (lo, hi, i)) in boxes.iter().enumerate() {
         for (lo2, hi2, j) in boxes.iter().skip(at + 1).take_while(|b| b.0.x <= hi.x + slack) {
@@ -230,7 +232,7 @@ fn candidate_pairs(ends: &[(usize, Vec3, Vec3)]) -> Vec<(usize, usize)> {
     for &w in &wild {
         pairs.extend((0..ends.len()).filter(|&k| k != w).map(|k| (k.min(w), k.max(w))));
     }
-    pairs.sort_unstable();
+    pairs.sort_erased();
     pairs.dedup();
     pairs
 }
@@ -318,14 +320,14 @@ fn group_order(g: &Group, key: &impl Fn(usize) -> (usize, usize), at: &[Vec3]) -
 
 /// Longest first; a run of items within EQUAL_LENGTH of the run's longest is ordered by tie instead.
 fn longest_first<K: Ord>(mut items: Vec<usize>, length: impl Fn(usize) -> f64, tie: impl Fn(usize) -> K) -> Vec<usize> {
-    items.sort_by(|&a, &b| length(b).total_cmp(&length(a)));
+    items.sort_by_erased(|&a, &b| length(b).total_cmp(&length(a)));
     let mut out = Vec::with_capacity(items.len());
     let mut rest = items.as_slice();
     while let Some(&first) = rest.first() {
         let n = rest.iter().take_while(|&&k| length(first) - length(k) <= EQUAL_LENGTH).count().max(1);
         let Some((run, more)) = rest.split_at_checked(n) else { break };
         let mut run = run.to_vec();
-        run.sort_by_key(|&k| tie(k));
+        run.sort_by_key_erased(|&k| tie(k));
         out.extend(run);
         rest = more;
     }
@@ -651,7 +653,7 @@ pub(crate) fn planned(
         }
         let mut cut = false;
         for mut set in sets.into_values() {
-            set.sort_by_key(|&m| pos(m));
+            set.sort_by_key_erased(|&m| pos(m));
             set.dedup();
             if set.len() < 2 {
                 continue;
@@ -738,16 +740,16 @@ pub(crate) fn planned(
     // against nothing it is left alone.
     let fit = |e: &End, against: Vec<usize>, (gap, coped): (Option<f64>, Option<bool>), fits: &mut Vec<Fit>| {
         let mut against: Vec<usize> = against.into_iter().filter(|&k| k != e.1).collect();
-        against.sort_by_key(|&k| at(k));
+        against.sort_by_key_erased(|&k| at(k));
         against.dedup();
         if !against.is_empty() {
             fits.push(Fit { member: e.1, at_start: e.2, against, gap, coped });
         }
     };
     for (n, mut here) in ends {
-        here.sort_unstable();
+        here.sort_erased();
         let whole = whole_at.remove(&n).unwrap_or_default();
-        let ids: BTreeSet<&str> = here.iter().map(|e| id(parent(e.1))).collect();
+        let ids: BTreeSet<&str> = here.iter().map(|e| id(parent(e.1))).collect_btree_set();
         // The override here, if any (marked used only where it finishes a corner): its first two make the corner.
         let o = wanted.iter().position(|w| *w == ids).and_then(|o| overrides.get(o));
         let (group, rest): (Vec<End>, Vec<End>) = here.iter().partition(|e| grouped(parent(e.1)));
@@ -831,7 +833,7 @@ pub(crate) fn planned(
             fit(e, whole.iter().copied().chain(group.iter().map(|e| e.1)).chain(earlier).collect(), finish, &mut fits);
         }
     }
-    fits.sort_by_key(|f| (at(f.member), f.member));
+    fits.sort_by_key_erased(|f| (at(f.member), f.member));
     (Plan { pieces, crossings, crossing_overrides, ranks, corners, fits, chained }, used)
 }
 

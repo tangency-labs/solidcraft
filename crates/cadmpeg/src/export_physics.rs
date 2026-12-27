@@ -37,6 +37,7 @@
 //! URDF export's links, and each placement of such a component is a rigid body, joined or not.
 //! The design's own bodies get none: they never move.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, HashMap};
 
 use cadmpeg_ir::design::construction::{
@@ -337,7 +338,7 @@ pub(crate) fn build(
     // part's world placement, so the two frames coincide at the joint's zero.
     let grounded: HashMap<u64, &str> = placements.iter().filter(|o| o.grounded).map(|o| (o.id, o.name.as_str())).collect();
     let mut paths: Vec<(&Vec<u64>, &(Vec<OccurrenceId>, Mat))> = placed.iter().collect();
-    paths.sort_by(|a, b| a.0.cmp(b.0));
+    paths.sort_by_erased(|a, b| a.0.cmp(b.0));
     let mut anchored: Vec<OccurrenceId> = Vec::new();
     for (path, (occurrences, world)) in &paths {
         let Some(name) = path.last().and_then(|o| grounded.get(o)) else { continue };

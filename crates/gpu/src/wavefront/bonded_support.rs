@@ -1,6 +1,7 @@
 //! Exact opposed-support bond geometry. This is a geometry certificate only:
 //! it does not override the renderer's contact guard or assign a contact BRDF.
 use robust::{Coord, orient2d};
+use solidcraft_geom::SliceSort as _;
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::job::{CancelToken, ErrorCode, JobError, Result};
 
@@ -125,7 +126,7 @@ fn bounds(mesh: &[Face]) -> (Pt, Pt) {
 }
 fn hull(mut ids: Vec<P2>) -> Result<[P2; 4]> {
     // All coordinates finite, signed zero is one geometric coordinate.
-    ids.sort_by(|a, b| {
+    ids.sort_by_erased(|a, b| {
         let cmp = |x: f64, y: f64| x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
         cmp(a[0], b[0]).then(cmp(a[1], b[1]))
     });

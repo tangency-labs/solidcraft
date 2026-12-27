@@ -1241,7 +1241,7 @@ mod web {
         /// still stored), then the others, newest first.
         fn sync_recents(&mut self) {
             let mut entries = self.files.entries.borrow().clone();
-            entries.sort_by(|a, b| b.modified.total_cmp(&a.modified));
+            solidcraft_math::sort::by(&mut entries, |a, b| b.modified.total_cmp(&a.modified));
             let forgotten = self.app.home.forgotten.clone();
             let recent = &mut self.app.home.recent;
             let known = self.files.disk_known.borrow().clone();

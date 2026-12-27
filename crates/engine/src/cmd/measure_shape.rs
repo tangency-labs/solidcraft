@@ -120,7 +120,7 @@ pub(crate) fn coverage(center: Vec3, axis: UnitVec3, pts: &[Vec3]) -> f64 {
     if angles.len() < 2 {
         return 0.0;
     }
-    angles.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut angles);
     let wrap = angles.first().copied().unwrap_or(0.0) + TAU - angles.last().copied().unwrap_or(0.0);
     let widest = angles.windows(2).map(|w| w[1] - w[0]).fold(wrap, f64::max);
     // Tessellation leaves gaps of a few degrees on a whole cylinder: those still count.

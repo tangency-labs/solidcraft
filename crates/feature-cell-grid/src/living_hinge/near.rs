@@ -5,6 +5,7 @@
 //! comes here as its chords ([`NearEdge::Chord`]), each a line whose reach is widened by `CHORD`.
 //! Sets are returned as sorted, disjoint open intervals `(lo, hi)`.
 
+use solidcraft_math::SliceSort as _;
 use std::f64::consts::TAU;
 
 use super::{CHORD, GRAZE, MIN_CROSSING, ON_EDGE};
@@ -114,7 +115,7 @@ fn near_arc(center: (f64, f64), radius: f64, start: f64, sweep: f64, v: f64, q: 
         for (l, h) in bands {
             let mut points = vec![l, h];
             points.extend(cuts.iter().copied().filter(|&x| l < x && x < h));
-            points.sort_by(f64::total_cmp);
+            solidcraft_math::sort_f64(&mut points);
             for w in points.windows(2) {
                 let &[x0, x1] = w else { continue };
                 if x1 <= x0 {
@@ -136,7 +137,7 @@ fn near_arc(center: (f64, f64), radius: f64, start: f64, sweep: f64, v: f64, q: 
 /// Sorts open intervals and joins those that overlap or touch.
 pub(crate) fn merge(mut ivs: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     ivs.retain(|iv| iv.0 < iv.1);
-    ivs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ivs.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<(f64, f64)> = Vec::with_capacity(ivs.len());
     for iv in ivs {
         match out.last_mut() {

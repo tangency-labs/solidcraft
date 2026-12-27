@@ -7,6 +7,7 @@ use solidcore_record::brep::{Brep, Curve, Loop, Shell, Surface};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::CollectBTree as _;
 
 fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -545,8 +546,8 @@ fn certificate(record: &Brep, body_size: f64, plane: &Plane, tol: f64) -> Option
     // Include cap fitting, support fitting and the <=8tol support-to-cap
     // comparison, not just the control-net's projected ruling variation.
     let mut corridor = tol * 16.;
-    let top_edges: std::collections::BTreeSet<usize> = face_edges(record, top.0).collect();
-    let bottom_edges: std::collections::BTreeSet<usize> = face_edges(record, bottom.0).collect();
+    let top_edges: std::collections::BTreeSet<usize> = face_edges(record, top.0).collect_btree_set();
+    let bottom_edges: std::collections::BTreeSet<usize> = face_edges(record, bottom.0).collect_btree_set();
     let cap_edges = face_edges(record, top.0).count().checked_add(face_edges(record, bottom.0).count())?;
     pair_work = pair_work.checked_sub((65_536 - edge_uses).checked_mul(cap_edges)?)?;
     for &wall in &walls {

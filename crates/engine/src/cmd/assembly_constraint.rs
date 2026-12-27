@@ -7,6 +7,7 @@
 
 use serde_json::{Map, Value, json};
 use solidcraft_doc::joints::{Constraint, Fit, Joint, JointKind, JointOrigin, RefShape, Snap};
+use solidcraft_geom::CollectBTree as _;
 
 use super::{CommandSpec, add_joint, constraint_origin_param, joint_id, new_joint, value};
 use crate::params::{bad, bool_, str_};
@@ -311,7 +312,7 @@ pub(super) fn default_name_prefix(c: Constraint) -> String {
 /// The rule's default name: `Mate1`, `Point on axis2`…, the first number no joint's name has.
 fn default_name(s: &Session, c: Constraint) -> String {
     let label = default_name_prefix(c);
-    let names: std::collections::BTreeSet<&str> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
+    let names: std::collections::BTreeSet<&str> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect_btree_set();
     let n = (1..=s.doc.assembly.joints.len().saturating_add(1)).find(|n| !names.contains(format!("{label}{n}").as_str())).unwrap_or(1);
     format!("{label}{n}")
 }

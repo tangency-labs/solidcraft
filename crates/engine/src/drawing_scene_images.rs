@@ -8,6 +8,7 @@
 //! their headers ([`Provider::new`]), before anything decodes. What the page holds of one sheet's
 //! images is capped together too ([`SHEET_IMAGE_PIXELS`]).
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -254,7 +255,7 @@ pub(super) fn step(s: &mut Session, spent: &mut dyn FnMut() -> bool) {
 pub(super) fn pictures(s: &mut Session, d: &Drawing, held: bool) -> (Vec<SheetPicture>, bool) {
     let Some(sheet) = s.drawing_scenes.sheet else { return (Vec::new(), false) };
     let now = wanted(d, sheet, dpi_now(s));
-    let shown: BTreeSet<u64> = now.iter().map(|w| w.source).collect();
+    let shown: BTreeSet<u64> = now.iter().map(|w| w.source).collect_btree_set();
     let images = &mut s.drawing_scenes.images;
     images.retain(|source, _| shown.contains(source));
     // An image refused its pixels keeps none from before either: they would stand outside the cap.

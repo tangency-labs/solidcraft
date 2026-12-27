@@ -13,6 +13,7 @@ use egui::{Pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::{Kind as ValueKind, definition};
+use solidcraft_engine::geom::CollectJsonMap as _;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::planar as arcs;
 
@@ -829,7 +830,7 @@ pub fn dimensions(t: &Tool) -> Value {
         // An empty box means "not typed": draw freely with no permanent dimension (#28157, #17052).
         .filter(|dimension| is_typed(dimension) && is_dimension(t, dimension.label))
         .map(|dimension| (dimension.label.to_ascii_lowercase().replace(' ', "_"), json!(dimension.value)))
-        .collect::<serde_json::Map<_, _>>();
+        .collect_json_map();
     Value::Object(values)
 }
 

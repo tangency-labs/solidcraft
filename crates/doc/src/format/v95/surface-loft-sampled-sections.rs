@@ -10,6 +10,7 @@
 //! about the newer format, builds every such open-section loft sampled, as it always did, and keeps
 //! the field it cannot read when saving. A loft between closed 3D sketch sections (#32025) it
 //! refuses, as it always did: only the exact loft builds those.
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
@@ -33,8 +34,13 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         let Some(id) = f.get("id").and_then(Value::as_u64) else { continue };
         let Some(sketch) = f.get("sketch").filter(|s| s.is_object()) else { continue };
         let curves = sketch.get("curves").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-        let wires: BTreeSet<&str> =
-            sketch.get("wires").and_then(Value::as_array).into_iter().flatten().filter_map(|w| w.get("id").and_then(Value::as_str)).collect();
+        let wires: BTreeSet<&str> = sketch
+            .get("wires")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w.get("id").and_then(Value::as_str))
+            .collect_btree_set();
         // A wire's id is its own, whatever a planar curve is called.
         planar.entry(id).or_default().extend(curves.iter().filter_map(|c| c.get("id").and_then(Value::as_str)).filter(|c| !wires.contains(c)));
     }

@@ -7,6 +7,7 @@
 //! with an Undo, or says that nothing matched. The matching is the engine's ([`browser_find`]), the
 //! same as the `browser.find` command's.
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
@@ -726,7 +727,7 @@ pub(crate) fn hide_others(app: &mut SolveApp) {
     if keep.is_empty() {
         return;
     }
-    keep.sort_unstable();
+    keep.sort_erased();
     keep.dedup();
     let shown = |s: &Session| s.world_state().map_or(0, |world| world.bodies.iter().filter(|b| s.body_visible(&b.name)).count());
     let before = shown(&app.session);

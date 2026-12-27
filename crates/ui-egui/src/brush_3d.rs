@@ -1,3 +1,5 @@
+use solidcraft_engine::geom::CollectBTree as _;
+use solidcraft_engine::geom::SliceSort as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::RangeInclusive,
@@ -505,7 +507,7 @@ fn erase_contacts(app: &SolveApp, proj: &Proj, sketch: u64, from: Pos2, to: Pos2
         }
         contacts.extend(stroke.segments.iter().filter_map(|&[a, b]| sweep_contact(from, to, a, b)));
     }
-    contacts.sort_unstable_by(|a, b| a.distance_sq(from).total_cmp(&b.distance_sq(from)));
+    contacts.sort_by_erased(|a, b| a.distance_sq(from).total_cmp(&b.distance_sq(from)));
     contacts.dedup();
     Some(contacts)
 }
@@ -666,7 +668,7 @@ impl InkPickCache {
         session.visibility.shown_sketches.hash(&mut key);
         session.visibility.hidden_folders.hash(&mut key);
         session.visibility.hidden_occurrences.hash(&mut key);
-        let selected: BTreeSet<_> = viewport::selected_ink_sketches(app, world).collect();
+        let selected: BTreeSet<_> = viewport::selected_ink_sketches(app, world).collect_btree_set();
         selected.hash(&mut key);
         let edit = stroke_edit(app);
         if let Some(edit) = edit.filter(|edit| edit.diameter.is_some()) {
@@ -748,7 +750,7 @@ pub(crate) fn nearby_inks(
 ) -> Vec<Hit> {
     let mut hits = Vec::new();
     scan_nearby_ink(app, world, proj, InkProbe { pos, tolerance, only: None }, true, visible, |rank, hit| hits.push((rank, hit)));
-    hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    hits.sort_by_erased(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     hits.into_iter().map(|(_, hit)| hit).collect()
 }
 
@@ -879,8 +881,8 @@ pub(crate) fn forget_picks(app: &mut SolveApp) {
             Sel::ExternalSketchCurve { sketch, id } => Some((*sketch, id.as_str())),
             _ => None,
         })
-        .collect();
-    let other_sessions: BTreeSet<_> = app.docs.background().map(|session| session.uid).collect();
+        .collect_btree_set();
+    let other_sessions: BTreeSet<_> = app.docs.background().map(|session| session.uid).collect_btree_set();
     app.viewport.ink_selected_paths.retain(|(uid, sketch, id), _| {
         if *uid == app.session.uid { selected.contains(&(*sketch, id.as_str())) } else { other_sessions.contains(uid) }
     });

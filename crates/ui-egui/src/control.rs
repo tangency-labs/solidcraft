@@ -53,6 +53,7 @@
 //! `control.pending` and `control.cancel` belong to the connection: its host answers them
 //! (`solidcraft_control::server`) through each request's [`ControlRequest::ticket`].
 
+use solidcraft_engine::geom::CollectBTree as _;
 use solidcraft_engine::geom::prelude::*;
 
 use serde::de::DeserializeOwned;
@@ -1977,7 +1978,7 @@ fn ui_home(app: &mut SolveApp, q: params::Home) -> Outcome {
 /// Visibility lists name sets of items; order and repeated items do not change the view.
 fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Visibility) -> bool {
     fn same_items<T: Ord>(a: &[T], b: &[T]) -> bool {
-        a.iter().collect::<std::collections::BTreeSet<_>>() == b.iter().collect()
+        a.iter().collect_btree_set() == b.iter().collect()
     }
     a == b
         || (a.origin_hidden == b.origin_hidden

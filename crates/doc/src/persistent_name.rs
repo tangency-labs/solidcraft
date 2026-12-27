@@ -43,6 +43,7 @@
 /// The longest name read.
 /// The longest name read. Names of pieces list their neighbours and grow with every split: a face
 /// engraved with text passes 4 KiB.
+use solidcraft_geom::SliceSort as _;
 pub const MAX_NAME_LEN: usize = 1 << 20;
 /// The deepest nesting read (blends of blends, pieces of pieces).
 const MAX_DEPTH: usize = 32;
@@ -394,7 +395,7 @@ impl FaceName {
                 Suffix::Piece(q) => {
                     let mut around = q.around.iter().map(|a| a.map_in(Place::Qualifier, f, body)).collect::<Option<Vec<_>>>()?;
                     if around.len() > 1 {
-                        around.sort_by_cached_key(ToString::to_string);
+                        around.sort_by_cached_key_erased(ToString::to_string);
                     }
                     Suffix::Piece(Qualifier { around, tie: q.tie })
                 }
@@ -478,7 +479,7 @@ impl EdgeName {
     ) -> Option<EdgeName> {
         let mut faces = self.faces.iter().map(|x| x.map_in(place, f, body)).collect::<Option<Vec<_>>>()?;
         if faces.len() > 1 {
-            faces.sort_by_cached_key(ToString::to_string);
+            faces.sort_by_cached_key_erased(ToString::to_string);
         }
         Some(EdgeName { faces, tie: self.tie })
     }

@@ -1,4 +1,5 @@
 use cad_geom::det::DetMath;
+use solidcraft_geom::sort::{CollectBTree as _, SliceSort as _};
 
 /// The sketch's 2D point type, for the crate's other modules to take from here.
 pub(crate) use cad_values::Vec2;
@@ -400,7 +401,7 @@ fn deserialize_sketch_curves<'de, D: serde::Deserializer<'de>>(deserializer: D) 
     let mut curves = Vec::<Curve>::deserialize(deserializer)?;
     // Early builds of the control polygon used the tangent guide field for both kinds of guide.
     let control_splines: std::collections::BTreeSet<String> =
-        curves.iter().filter(|curve| matches!(curve.kind, CurveKind::Spline { control: true, .. })).map(|curve| curve.id.clone()).collect();
+        curves.iter().filter(|curve| matches!(curve.kind, CurveKind::Spline { control: true, .. })).map(|curve| curve.id.clone()).collect_btree_set();
     for curve in &mut curves {
         if curve.spline_control_polygon_of.is_none() && curve.spline_handle_of.as_ref().is_some_and(|parent| control_splines.contains(parent)) {
             curve.spline_control_polygon_of = curve.spline_handle_of.take();
@@ -2372,7 +2373,7 @@ impl Sketch {
                 _ => None,
             })
             .collect();
-        held.sort_unstable();
+        held.sort_erased();
         held.dedup();
         let on =
             |q: usize| self.constraints.iter().any(|k| !k.driven && matches!(k.kind, ConstraintKind::PointOnCurve { p, c: on } if p == q && on == e));
@@ -2494,7 +2495,7 @@ impl Sketch {
             }
         }
         let first = out.first().copied();
-        out.sort_unstable();
+        out.sort_erased();
         if let Some(f) = first {
             out.retain(|x| *x != f);
             out.insert(0, f);
@@ -2902,7 +2903,7 @@ impl Sketch {
                         || handles.len() != expected
                         || handles.iter().any(|point| *point >= self.points.len())
                         || handles.iter().any(|point| pts.contains(point))
-                        || handles.iter().copied().collect::<std::collections::BTreeSet<_>>().len() != handles.len()
+                        || handles.iter().copied().collect_btree_set().len() != handles.len()
                     {
                         return Err(SketchError::Invalid("invalid spline tangent handles".into()));
                     }
@@ -3239,8 +3240,8 @@ impl Sketch {
                         _ => None,
                     })
                     .collect();
-                expected.sort_unstable();
-                actual.sort_unstable();
+                expected.sort_erased();
+                actual.sort_erased();
                 if actual != expected || actual.len() != helper_lines.len() {
                     return Err(SketchError::Invalid("invalid spline control polygon segments".into()));
                 }
@@ -3264,9 +3265,9 @@ impl Sketch {
                     CurveKind::Line { a, b } => Some((a.min(b), a.max(b))),
                     _ => None,
                 })
-                .collect();
-            let fit_indices: std::collections::BTreeSet<usize> = pts.iter().copied().collect();
-            let unique: std::collections::BTreeSet<usize> = handles.iter().copied().collect();
+                .collect_btree_set();
+            let fit_indices: std::collections::BTreeSet<usize> = pts.iter().copied().collect_btree_set();
+            let unique: std::collections::BTreeSet<usize> = handles.iter().copied().collect_btree_set();
             if unique.len() != handles.len() || handles.iter().any(|handle| fit_indices.contains(handle)) {
                 return Err(SketchError::Invalid("invalid spline tangent handle points".into()));
             }
@@ -3308,14 +3309,17 @@ impl Sketch {
             .filter_map(|index| self.curves.get(*index))
             .filter(|curve| matches!(curve.kind, CurveKind::Spline { .. }))
             .map(|curve| curve.id.clone())
-            .collect();
+            .collect_btree_set();
         for (index, curve) in self.curves.iter().enumerate() {
             if curve.spline_guide_owner().is_some_and(|parent| removed_ids.contains(parent)) {
                 which.push(index);
             }
         }
-        let removed_handles: std::collections::BTreeSet<String> =
-            which.iter().filter_map(|index| self.curves.get(*index)).filter_map(|curve| curve.spline_guide_owner().map(str::to_owned)).collect();
+        let removed_handles: std::collections::BTreeSet<String> = which
+            .iter()
+            .filter_map(|index| self.curves.get(*index))
+            .filter_map(|curve| curve.spline_guide_owner().map(str::to_owned))
+            .collect_btree_set();
         if !removed_handles.is_empty() {
             for curve in &mut self.curves {
                 if removed_handles.contains(&curve.id)
@@ -3330,7 +3334,7 @@ impl Sketch {
                 }
             }
         }
-        which.sort_unstable();
+        which.sort_erased();
         which.dedup();
         let mut owned: Vec<usize> = Vec::new();
         for (i, c) in self.curves.iter().enumerate() {
@@ -3356,7 +3360,7 @@ impl Sketch {
             let _ = self.add_constraint(ConstraintKind::Coincident { p, q }, None);
         }
         let mut orphans: Vec<usize> = owned.into_iter().filter(|p| *p != 0 && !self.point_used_by_curve(*p)).collect();
-        orphans.sort_unstable();
+        orphans.sort_erased();
         orphans.dedup();
         self.keep_ties_through(&orphans);
         self.remove_points(&orphans);
@@ -3405,7 +3409,7 @@ impl Sketch {
         if gone.is_empty() {
             return;
         }
-        let gone: std::collections::BTreeSet<usize> = gone.iter().copied().collect();
+        let gone: std::collections::BTreeSet<usize> = gone.iter().copied().collect_btree_set();
         let n = self.points.len();
         // Coincident groups with every point, and with the points that stay only.
         let (mut all, mut kept): (Vec<usize>, Vec<usize>) = ((0..n).collect(), (0..n).collect());
@@ -3445,9 +3449,9 @@ impl Sketch {
     /// Remove curves only (points stay), remapping constraints.
     pub(crate) fn drop_curves(&mut self, which: &[usize]) {
         self.prune_offsets_for_removed_curves(which);
-        let removed: std::collections::BTreeSet<String> = which.iter().filter_map(|i| self.curves.get(*i).map(|c| c.id.clone())).collect();
+        let removed: std::collections::BTreeSet<String> = which.iter().filter_map(|i| self.curves.get(*i).map(|c| c.id.clone())).collect_btree_set();
         self.prune_equations(&removed);
-        let which: std::collections::BTreeSet<_> = which.iter().copied().collect();
+        let which: std::collections::BTreeSet<_> = which.iter().copied().collect_btree_set();
         let mut cmap = vec![None; self.curves.len()];
         let mut n = 0;
         for (i, slot) in cmap.iter_mut().enumerate() {
@@ -3481,13 +3485,13 @@ impl Sketch {
             .filter_map(|i| self.curves.get(*i))
             .filter(|c| matches!(&c.kind, CurveKind::Spline { .. }))
             .map(|c| c.id.clone())
-            .collect();
+            .collect_btree_set();
         for (i, c) in self.curves.iter().enumerate() {
             if c.spline_guide_owner().is_some_and(|parent| dead_splines.contains(parent)) && !dead_curves.contains(&i) {
                 dead_curves.push(i);
             }
         }
-        dead_curves.sort_unstable();
+        dead_curves.sort_erased();
         // Points only a removed curve owned go too when nothing else uses them: an offset's
         // generated points, and a removed spline's handle points.
         let private = dead_curves
@@ -3498,11 +3502,11 @@ impl Sketch {
                 CurveKind::Spline { handles, .. } => handles.clone(),
                 _ => Vec::new(),
             })
-            .collect::<std::collections::BTreeSet<_>>();
+            .collect_btree_set();
         self.drop_curves(&dead_curves);
-        let mut removed = which.iter().copied().filter(|i| *i != 0).collect::<std::collections::BTreeSet<_>>();
+        let mut removed = which.iter().copied().filter(|i| *i != 0).collect_btree_set();
         // Keep any node still named by a surviving curve or constraint.
-        let referenced = self.curves.iter().flat_map(|c| c.kind.point_ids()).collect::<std::collections::BTreeSet<_>>();
+        let referenced = self.curves.iter().flat_map(|c| c.kind.point_ids()).collect_btree_set();
         let constraint_points = std::cell::RefCell::new(std::collections::BTreeSet::new());
         for constraint in &self.constraints {
             let mut kind = constraint.kind.clone();

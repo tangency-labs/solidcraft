@@ -17,6 +17,7 @@ use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::sort::{CollectBTree as _, SliceSort as _};
 use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
 use crate::decompose::Budget;
@@ -603,7 +604,7 @@ impl State<'_> {
         }
         let mut order: Vec<(f64, usize)> =
             segs.iter().enumerate().map(|(i, seg)| (solidcraft_kernel::curves::seg_ctrl_aabb_dist2(seg, q), i)).collect();
-        order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        order.sort_by_erased(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let mut best_d = f64::INFINITY;
         let mut best_signed = f64::INFINITY;
         let mut best_idx = usize::MAX;
@@ -1399,7 +1400,7 @@ pub(crate) fn points_on_curves(sk: &Sketch) -> Vec<(usize, usize)> {
             _ => None,
         })
         .collect();
-    on.sort_unstable();
+    on.sort_erased();
     on
 }
 
@@ -1626,7 +1627,7 @@ fn block_vars(sk: &Sketch, lay: &Layout, b: &Block) -> (Vec<usize>, bool) {
         }
         v.extend(lay.rvar.get(c).copied().flatten());
     }
-    v.sort_unstable();
+    v.sort_erased();
     v.dedup();
     (v, constant)
 }
@@ -3774,9 +3775,9 @@ fn assert_same_as_whole(sk: &Sketch, hold: &Hold, with: &SolveReport, whole: &Sk
     }
     let names = |r: &SolveReport| {
         let mut failing = r.failing.clone();
-        failing.sort_unstable();
+        failing.sort_erased();
         let mut folded = r.folded.clone();
-        folded.sort_unstable();
+        folded.sort_erased();
         (r.status, failing, folded)
     };
     assert_eq!(names(with), names(without), "leaving group members out changed the solve's outcome");
@@ -3983,7 +3984,7 @@ fn chord_arcs(sk: &Sketch, lay: &Layout, x: &[f64]) -> Vec<ChordArc> {
             _ => {}
         }
     }
-    sized.sort_unstable();
+    sized.sort_erased();
     sized.dedup();
     let mut out = Vec::new();
     for (arc, curve) in sk.curves.iter().enumerate() {
@@ -4743,7 +4744,7 @@ fn arc_senses(sk: &Sketch, pos: &dyn Fn(usize) -> Vec2) -> Vec<ArcSense> {
             ConstraintKind::ArcSweep { c, .. } => Some(c),
             _ => None,
         })
-        .collect();
+        .collect_btree_set();
     let arc =
         |i: usize| sk.curves.get(i).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }) && !c.fixed && c.link.is_none() && !swept.contains(&i));
     let line = |i: usize| sk.curves.get(i).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. }));
@@ -5018,7 +5019,7 @@ fn keep_symmetry_lengths(
     if lines.is_empty() {
         return (0, None);
     }
-    lines.sort_by_key(|(line, ..)| *line);
+    lines.sort_by_key_erased(|(line, ..)| *line);
     lines.dedup_by_key(|(line, ..)| *line);
     let is_line = |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. }));
     // A point's variables when they are this component's.

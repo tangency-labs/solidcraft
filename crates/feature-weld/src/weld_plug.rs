@@ -47,6 +47,7 @@
 //! L-shaped slot is filled flush or partly, not convex or concave. So is the ring round a part
 //! standing in the hole: a dome takes one outline ([`DomeRefusal::Holes`]).
 
+use solidcraft_math::SliceSort as _;
 use std::f64::consts::FRAC_PI_2;
 
 use cad_values::Vec3;
@@ -399,7 +400,7 @@ fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec
     let face_edges: Vec<Vec<usize>> = (0..n).map(|f| face_loops(t, f).concat()).collect();
     let across = |edges: &[usize], not: usize| -> Vec<usize> {
         let mut v: Vec<usize> = edges.iter().flat_map(|&e| edge_faces(t, e)).filter(|&f| f != not).collect();
-        v.sort_unstable();
+        v.sort_erased();
         v.dedup();
         v
     };

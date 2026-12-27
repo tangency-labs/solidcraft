@@ -12,6 +12,7 @@ use crate::schema::{
 };
 use crate::{Result, Session, params::bad};
 use serde_json::{Value, json};
+use solidcraft_geom::CollectJsonMap as _;
 
 const SOLO: crate::schema::TypedContract<SoloParams> = crate::schema::TypedContract::new();
 const MUTE: crate::schema::TypedContract<MuteParams> = crate::schema::TypedContract::new();
@@ -187,7 +188,7 @@ pub(crate) fn batch_request(s: &Session, params: &Value) -> Result<Value> {
         solidcraft_doc::render_settings::RenderSettings::validate_name(name).map_err(|error| bad("render.batch", error.to_string()))?;
     }
     let common = if let Some(request) = input.request {
-        Value::Object(request.into_iter().collect())
+        Value::Object(request.into_iter().collect_json_map())
     } else {
         let setup = s.doc.render.setups.values().next().ok_or_else(|| bad("render.batch", "no saved shots"))?;
         json!({"settings":setup})

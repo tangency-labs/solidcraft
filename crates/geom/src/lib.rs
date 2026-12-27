@@ -42,6 +42,7 @@ mod fill_solve;
 pub mod gdt;
 pub mod ids;
 pub mod inertia;
+pub mod json_map;
 pub mod linkage;
 mod mesh;
 pub mod mesh_distance;
@@ -80,6 +81,7 @@ pub use bvh::MeshIndex;
 pub use bvh::MeshIndexWire;
 pub use bvh::NearestBoxes;
 pub use bvh::PointCloudIndex;
+pub use json_map::{CollectJsonMap, json_map_from};
 pub use mesh::Aabb3;
 pub use mesh::BoxedTriangle;
 pub use mesh::InsideIndex;
@@ -120,6 +122,8 @@ pub use solidcraft_math::cubic_cleanup_corners_for_diagonal;
 pub use solidcraft_math::cubic_widest_placement;
 pub use solidcraft_math::quadratic_cleanup_chord;
 pub use solidcraft_math::regions_apart;
+pub use solidcraft_math::sort;
+pub use solidcraft_math::{CollectBTree, SliceSort, btree_map_from, btree_set_from, sort_f64};
 
 /// The geometry traits of the record's plain data ([`cad_values::Vec3`],
 /// [`cad_values::Plane`], the profile types), in scope with `use solidcraft_geom::prelude::*`.

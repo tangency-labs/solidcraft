@@ -7,6 +7,7 @@
 
 use cad_geom::det::DetMath;
 use egui::{Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, TextFormat, Vec2, pos2, vec2};
+use solidcraft_engine::geom::CollectBTree as _;
 use solidcraft_theme::Tokens;
 
 use solidcraft_ui_intent::form::weld::Face;
@@ -53,7 +54,7 @@ pub(crate) fn from_panel(p: &crate::weld_panel::WeldPanelState) -> FigureState {
         ("o", &p.overlap),
     ];
     let mut values: std::collections::BTreeMap<&'static str, f64> =
-        fields.into_iter().filter_map(|(key, text)| crate::ui_kit::parse_number(text).filter(|v| *v >= 0.0).map(|v| (key, v))).collect();
+        fields.into_iter().filter_map(|(key, text)| crate::ui_kit::parse_number(text).filter(|v| *v >= 0.0).map(|v| (key, v))).collect_btree_map();
     // a leg left empty is the equal leg of the size that is kept
     if p.legs_unequal() {
         let equal = if p.size_by_leg { values.get("z").copied() } else { values.get("a").map(|a| a * std::f64::consts::SQRT_2) };
@@ -63,7 +64,7 @@ pub(crate) fn from_panel(p: &crate::weld_panel::WeldPanelState) -> FigureState {
             }
         }
     }
-    let mut shown: std::collections::BTreeSet<&'static str> = p.size_letters().into_iter().collect();
+    let mut shown: std::collections::BTreeSet<&'static str> = p.size_letters().into_iter().collect_btree_set();
     // a fillet's penetration depth has its box under Advanced
     if p.weld_type == crate::weld_panel::WeldType::Fillet && p.advanced_open {
         shown.insert("s");

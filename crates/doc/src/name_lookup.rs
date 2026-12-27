@@ -22,6 +22,7 @@
 //! again that 0.30.1 saved as a numbered piece (`F2:side#2`) or under a later index
 //! (`F4:bore:side:1`): see [`locate_thread_face_on_body`] (#16602).
 
+use solidcraft_geom::SliceSort as _;
 use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -294,8 +295,8 @@ fn same_faces_named(faces: &Names, n: &str, wanted: &str) -> bool {
     }
     let mut now = split_top_level_bars(n);
     let mut then: Vec<&str> = split_top_level_bars(wanted).into_iter().map(|part| named_now(faces, part)).collect();
-    now.sort_unstable();
-    then.sort_unstable();
+    now.sort_erased();
+    then.sort_erased();
     now == then
 }
 
@@ -403,10 +404,10 @@ fn old_numbered_cap_edge(b: &ModelBody, saved: &str, now: &str, near: Vec3) -> b
         return false;
     }
     let mut parts = split_top_level_bars(now);
-    parts.sort_unstable();
+    parts.sort_erased();
     let matches = [cap, bottom.as_str()].iter().any(|end| {
         let mut wanted = vec![side, *end];
-        wanted.sort_unstable();
+        wanted.sort_erased();
         parts == wanted
     });
     let reach = pick_reach(b);
@@ -1209,7 +1210,7 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
         return None;
     }
     let mut ends: Vec<u32> = pieces.iter().filter_map(|&i| topology.edge_vertices(i)).flatten().collect();
-    ends.sort_unstable();
+    ends.sort_erased();
     let degrees: Vec<usize> = ends.chunk_by(|a, b| a == b).map(|group| group.len()).collect();
     let tips = degrees.iter().filter(|&&degree| degree == 1).count();
     if degrees.iter().any(|&degree| degree > 2) || !matches!(tips, 0 | 2) {
@@ -1546,7 +1547,7 @@ fn with_own_cap_names(b: &ModelBody, name: &str, near: Vec3) -> Option<String> {
         return None;
     }
     let mut parts: Vec<&str> = parts.iter().zip(&now).map(|(part, now)| now.as_deref().unwrap_or(part)).collect();
-    parts.sort_unstable();
+    parts.sort_erased();
     Some(format!("{}{}", parts.join("|"), name.get(faces.len()..).unwrap_or_default()))
 }
 
@@ -1589,7 +1590,7 @@ fn vertex_match<T>(fs: &[u32], wanted: &[T], level: impl Fn(usize, &T) -> Option
         if opts.is_empty() {
             return None;
         }
-        opts.sort_by_key(|a| std::cmp::Reverse(a.1));
+        opts.sort_by_key_erased(|a| std::cmp::Reverse(a.1));
         rows.push(opts);
     }
     if col_hit.iter().any(|hit| !*hit) {
@@ -1597,7 +1598,7 @@ fn vertex_match<T>(fs: &[u32], wanted: &[T], level: impl Fn(usize, &T) -> Option
     }
     // Search fewest-option rows first so high-degree polygon corners resolve in linear time.
     let mut order: Vec<usize> = (0..k).collect();
-    order.sort_by_key(|&r| rows[r].len());
+    order.sort_by_key_erased(|&r| rows[r].len());
     let mut used = vec![false; k];
     let mut best: Option<Match> = None;
     match_assign(&rows, &order, 0, &mut used, None, &mut best);
@@ -1832,7 +1833,7 @@ fn edge_near(b: &ModelBody, m: &Mesh, i: usize, near: Vec3) -> bool {
 fn edge_through(b: &ModelBody, m: &Mesh, near: Vec3) -> Option<usize> {
     let i = exact_edge_through(b, near)?;
     let sorted = |mut fs: Vec<u32>| {
-        fs.sort_unstable();
+        fs.sort_erased();
         fs.dedup();
         fs
     };
@@ -4753,7 +4754,7 @@ impl<'a> FaceNameLookup<'a> {
             extend_opt(&mut candidates, self.get_stem(&is, at));
         }
         if candidates.len() > 1 {
-            candidates.sort_unstable();
+            candidates.sort_erased();
             candidates.dedup();
         }
         if candidates.is_empty() {

@@ -4,6 +4,7 @@ use cad_values::{Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{Expr, FeatureId, PatternAddress, PatternMemberIdentity, PatternMemberKey, PatternStep};
+use solidcraft_geom::SliceSort as _;
 
 use crate::{EngineError, Result, kernel};
 
@@ -23,7 +24,7 @@ pub(crate) fn unique_reference<I: Ord + ToString, T>(
     if let Some((second_id, _)) = matches.next() {
         let mut ids = vec![first_id, second_id];
         ids.extend(matches.map(|(id, _)| id));
-        ids.sort_unstable();
+        ids.sort_erased();
         let ids = ids.iter().map(I::to_string).collect::<Vec<_>>().join(", ");
         return Err(bad(cmd, format!("ambiguous {kind} `{key}`; matching IDs: {ids}; use a numeric {kind} ID")));
     }
@@ -294,7 +295,7 @@ pub(crate) fn pattern_skip(v: &Value) -> std::result::Result<Vec<PatternAddress>
             )
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    skip.sort_unstable();
+    skip.sort_erased();
     skip.dedup();
     Ok(skip)
 }

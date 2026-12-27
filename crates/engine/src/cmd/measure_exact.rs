@@ -10,6 +10,7 @@
 //! the mesh's holes are too small and the face reads too big.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
@@ -219,7 +220,7 @@ fn outer_loop_length(mesh: &Mesh, edges: &[usize], lengths: &[f64]) -> Option<f6
     // each one meets only the ends with its X, so a face with many edges stays cheap.
     let mut ends: Vec<(Vec3, usize)> =
         polylines.iter().enumerate().flat_map(|(i, p)| [p.first(), p.last()].into_iter().flatten().map(move |end| (*end, i))).collect();
-    ends.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    ends.sort_by_erased(|a, b| a.0.x.total_cmp(&b.0.x));
     for (i, (end, edge)) in ends.iter().enumerate() {
         for (other, other_edge) in ends.iter().skip(i + 1).take_while(|(other, _)| other.x == end.x) {
             if *end == *other {
@@ -321,7 +322,7 @@ fn cylinder_band(body: &Body, mesh: &Mesh, patch: &[usize], origin: Vec3, axis: 
     if levels.len() != 2 {
         return None;
     }
-    levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    levels.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     let (low, low_turn) = levels[0];
     let (high, high_turn) = levels[1];
     let height = high - low;

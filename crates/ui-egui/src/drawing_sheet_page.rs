@@ -29,6 +29,7 @@
 //!   selected, is drawn in the accent colour, with no box round it.
 
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::SliceSort as _;
 
 pub(crate) mod auto_marks;
 
@@ -2463,7 +2464,7 @@ impl Marks {
         // An object both selected and hovered is named twice; in any order, the same objects are
         // the same highlight.
         let mut owners = lit.to_vec();
-        owners.sort_unstable();
+        owners.sort_erased();
         owners.dedup();
         let only = Only { owners: &owners, labels: &[] };
         let Some(mut kept) = (!self.pictured(Some(only))).then(|| self.lit.lock().ok()).flatten() else {
@@ -2781,7 +2782,7 @@ const SMOOTH_TURN_COS: f64 = 0.866;
 const SAME_POINT_PX: f64 = 1e-3;
 
 /// A line through `points` with round caps and round joins, as every writer strokes it
-/// ([`solidcraft_geom::paper`]): egui strokes with butt caps and unlimited miters, so the line is
+/// ([`solidcraft_engine::geom::paper`]): egui strokes with butt caps and unlimited miters, so the line is
 /// drawn in the runs the kernel cuts it into at each sharper turn, with a disc one width across at
 /// the ends of every run. A line that closes without a sharp turn is one loop with no ends.
 fn round_line(shapes: &mut Vec<egui::Shape>, points: &[Pos2], closed: bool, stroke: Stroke) {
@@ -2979,7 +2980,7 @@ impl PictureTextures {
                 (*source, json!({"source": source, "view": view, "shown": shown, "tiles": u.tiles.len(), "stale": u.stale, "why": u.why}))
             })
             .collect();
-        out.sort_by_key(|(source, _)| *source);
+        out.sort_by_key_erased(|(source, _)| *source);
         out.into_iter().map(|(_, v)| v).collect()
     }
 }

@@ -16,6 +16,7 @@ use serde_json::Value;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::weld::{MAX_WELDS, WeldPick, WeldRecord, WeldSettings};
 use solidcraft_doc::weld_symbol_place::Placement;
+use solidcraft_geom::SliceSort as _;
 /// The AWS weld symbol standard, as `symbol_standard` names it: it calls a fillet out by its leg.
 const AWS: &str = "aws_a2_4_2020";
 const COPY: TypedContract<WeldCopyParams> = TypedContract::new();
@@ -451,7 +452,7 @@ fn size_up_to(s: &mut Session, p: &Value) -> Result<Value> {
     let target: WeldPick = serde_json::from_value(target).map_err(|e| bad(CMD, e.to_string()))?;
     let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
     let mut names: Vec<&str> = settings.picks.values().flatten().chain([&target]).filter_map(|pick| pick.body.as_deref()).collect();
-    names.sort_unstable();
+    names.sort_erased();
     names.dedup();
     let mut parts = Vec::new();
     for name in names {

@@ -1245,7 +1245,7 @@ pub fn entry_lump_reentry(body: &mut dyn BodyProbe, origin: [f64; 3], normal: [f
             }
         }
         zs.push(top);
-        zs.sort_by(f64::total_cmp);
+        solidcraft_math::sort_f64(&mut zs);
         let mut dedup: Vec<f64> = Vec::new();
         for z in zs {
             if let Some(&last) = dedup.last()

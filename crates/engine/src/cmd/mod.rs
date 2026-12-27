@@ -3,6 +3,7 @@
 //! Design workspace layout.
 
 /// The params-doc note of every command that adds sketch geometry (see `sketch::created`).
+use solidcraft_geom::SliceSort as _;
 macro_rules! created_doc {
     () => {
         ". Returns created: {points, curves, constraints, dimensions}: the ids of what it added (stable and never reused: usable right away in sketch.dimension, sketch.constraint.*, sketch.delete…)"
@@ -975,9 +976,9 @@ const FAMILY_KEYS: &[&str] = &["cam"];
 #[doc(hidden)]
 pub fn install(families: &[(&'static str, &'static [CommandSpec])]) {
     let mut keys: Vec<&str> = families.iter().map(|(k, _)| *k).collect();
-    keys.sort_unstable();
+    keys.sort_erased();
     let mut want = FAMILY_KEYS.to_vec();
-    want.sort_unstable();
+    want.sort_erased();
     assert_eq!(keys, want, "install(): the command families handed over are not the ones the registry reads");
     let installed = FAMILIES.get_or_init(|| families.to_vec());
     let same = installed.len() == families.len() && installed.iter().zip(families).all(|((a, ac), (b, bc))| a == b && std::ptr::eq(*ac, *bc));
@@ -1260,7 +1261,7 @@ pub(crate) fn did_you_mean(id: &str) -> String {
     if let Some(c) = tool {
         found.push((false, false, false, 0, c));
     }
-    found.sort();
+    found.sort_erased();
     found.dedup_by_key(|(_, _, _, _, c)| *c);
     let ids: Vec<String> = found.iter().take(3).map(|(_, _, _, _, c)| format!("`{c}`")).collect();
     match ids.as_slice() {

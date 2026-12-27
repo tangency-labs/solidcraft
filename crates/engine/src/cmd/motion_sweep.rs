@@ -5,6 +5,7 @@
 //! `joint.find_limits` sweeps each value both ways from where it is, for the joint dialog's Find
 //! Limits.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -467,7 +468,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
     if free && let Some(limit) = t.doc_mut().assembly.joints.iter_mut().find(|j| j.id == id).and_then(|j| j.limits.get_mut(index)) {
         *limit = None;
     }
-    let given = BTreeSet::from([(id, index)]);
+    let given = solidcraft_geom::btree_set_from([(id, index)]);
     let drive_to = |t: &mut Session, v: f64| -> Result<Value> {
         let mut q = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.values.clone()).unwrap_or_default();
         q.resize(q.len().max(dofs), 0.0);
@@ -500,7 +501,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
     let Some(start) = within(geometry.gaps_within(&t, touch, &mut work), &mut ran)? else {
         return Ok(unchecked(from, ran, &geometry, work, t.doc.clone()));
     };
-    let touching: BTreeSet<(MemberKey, MemberKey)> = start.iter().map(|g| member_pair(&g.a.0, &g.b.0)).collect();
+    let touching: BTreeSet<(MemberKey, MemberKey)> = start.iter().map(|g| member_pair(&g.a.0, &g.b.0)).collect_btree_set();
     let touching_names: Vec<[String; 2]> = start.iter().map(|g| [g.a.1.clone(), g.b.1.clone()]).collect();
     let touching_parts: Vec<[PartPlace; 2]> = start.iter().map(|g| [place(&geometry, g.bodies.0), place(&geometry, g.bodies.1)]).collect();
     let resting = geometry.take_pairs(|x, y| touching.contains(&member_pair(x, y)));

@@ -4,6 +4,7 @@
 //! shown at once, and then cut off at the other parts. A root the builder cannot do is left out
 //! and named with the reason, never built in triangles.
 
+use solidcraft_math::SliceSort as _;
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError};
 
@@ -307,7 +308,7 @@ fn sew_roots(parts: &[(&str, &Body)], joint: &JointRead, size: Size, end: End, t
         })
     };
     let mut queue: Vec<(usize, f64, Root)> = joint.roots.iter().copied().enumerate().map(|(i, r)| (i, long(&r), r)).collect();
-    queue.sort_by(|a, b| b.1.total_cmp(&a.1));
+    queue.sort_by_erased(|a, b| b.1.total_cmp(&a.1));
     let made = map_on_threads(&queue, usize::MAX, |(i, _, r)| {
         if stopped(task) {
             return None;
@@ -329,7 +330,7 @@ fn sew_roots(parts: &[(&str, &Body)], joint: &JointRead, size: Size, end: End, t
             (i, SewnRoot { root, name, sewn })
         })
         .collect();
-    roots.sort_by_key(|(i, _)| *i);
+    roots.sort_by_key_erased(|(i, _)| *i);
     Ok(roots.into_iter().map(|(_, r)| r).collect())
 }
 
@@ -338,7 +339,7 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     let joint = sewn(s, parts, joint, task)?;
     let started = web_time::Instant::now();
     let mut queue: Vec<(usize, &SewnRoot, &Sewn)> = joint.roots.iter().enumerate().filter_map(|(i, r)| Some((i, r, r.sewn.as_ref().ok()?))).collect();
-    queue.sort_by(|a, b| b.2.bead.stats.length.total_cmp(&a.2.bead.stats.length));
+    queue.sort_by_erased(|a, b| b.2.bead.stats.length.total_cmp(&a.2.bead.stats.length));
     let cut = map_on_threads(&queue, CUT_AT_ONCE, |(_, r, sewn)| {
         if stopped(task) {
             return None;
@@ -361,7 +362,7 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
         return Err(superseded());
     }
     let mut beads: Vec<_> = queue.into_iter().zip(cut).collect();
-    beads.sort_by_key(|((i, ..), _)| *i);
+    beads.sort_by_key_erased(|((i, ..), _)| *i);
 
     let (mut bodies, mut uncut): (Vec<Body>, Vec<String>) = (Vec::new(), Vec::new());
     let mut left_in_hollow = false;
@@ -530,7 +531,7 @@ fn refusals(roots: &[SewnRoot]) -> Vec<String> {
         }
     }
     let mut reasons: Vec<(String, Vec<&str>)> = by_reason.into_iter().collect();
-    reasons.sort_by_key(|(_, names)| std::cmp::Reverse(names.len()));
+    reasons.sort_by_key_erased(|(_, names)| std::cmp::Reverse(names.len()));
     let rest: usize = reasons.iter().skip(MOST_REASONS).map(|(_, names)| names.len()).sum();
     let mut out: Vec<String> = reasons
         .iter()

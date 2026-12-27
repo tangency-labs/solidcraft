@@ -135,19 +135,18 @@ fn with_chunk(mut png: Vec<u8>, name: &[u8; 4], data: &[u8]) -> Option<Vec<u8>> 
 
 fn grey_png(mask: &[u8]) -> Option<Vec<u8>> {
     let image = image::GrayImage::from_raw(u32::try_from(SHADOW_SIZE[0]).ok()?, u32::try_from(SHADOW_SIZE[1]).ok()?, mask.to_vec())?;
-    let mut out = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
+    let mut out = Vec::new();
+    image.write_with_encoder(image::codecs::png::PngEncoder::new(&mut out)).ok()?;
+    Some(out)
 }
 
 fn read_grey(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = u32::try_from(SHADOW_SIZE[0]).ok();
     limits.max_image_height = u32::try_from(SHADOW_SIZE[1]).ok();
     limits.max_alloc = Some((SHADOW_SIZE[0] * SHADOW_SIZE[1] * 8) as u64);
-    reader.limits(limits);
-    let mask = reader.decode().ok()?.into_luma8();
+    let decoder = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes), limits).ok()?;
+    let mask = image::DynamicImage::from_decoder(decoder).ok()?.into_luma8();
     (mask.dimensions() == (SHADOW_SIZE[0] as u32, SHADOW_SIZE[1] as u32)).then(|| mask.into_raw())
 }
 

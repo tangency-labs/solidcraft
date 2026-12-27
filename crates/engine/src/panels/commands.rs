@@ -1,5 +1,6 @@
 //! Application-owned command execution shared by UI, control and headless MCP.
 //! No Session, document, geometry, dialogs or camera are reachable here.
+use solidcraft_geom::CollectBTree as _;
 mod catalogue;
 pub use catalogue::{bytes_from_plain, plain_bytes, snapshot_from_value, snapshot_value};
 
@@ -731,8 +732,8 @@ fn merge_envelopes(current: &LayoutEnvelope, mut next: LayoutEnvelope, registry:
         next.section_snapshots.insert(id.clone(), snapshot.clone());
     }
     // Preserve dormant gaps from current; subsequent refresh overlays live order.
-    let dormant: std::collections::BTreeSet<_> = next.quarantine.iter().filter_map(|q| q.section.clone()).collect();
-    let live: std::collections::BTreeSet<_> = next.layout.sections.iter().map(|s| s.id.clone()).collect();
+    let dormant: std::collections::BTreeSet<_> = next.quarantine.iter().filter_map(|q| q.section.clone()).collect_btree_set();
+    let live: std::collections::BTreeSet<_> = next.layout.sections.iter().map(|s| s.id.clone()).collect_btree_set();
     let mut order: Vec<_> = current.section_order.iter().filter(|id| dormant.contains(*id) || live.contains(*id)).cloned().collect();
     for id in &next.section_order {
         if !order.contains(id) {

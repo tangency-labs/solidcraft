@@ -853,7 +853,7 @@ impl Sketch {
         if cuts.is_empty() {
             return Err(SketchError::Invalid("the curve is already broken there".into()));
         }
-        cuts.sort_by(f64::total_cmp);
+        solidcraft_geom::sort_f64(&mut cuts);
         let mut bounds = vec![0.0];
         bounds.extend(&cuts);
         bounds.push(1.0);

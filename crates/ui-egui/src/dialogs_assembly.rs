@@ -7,6 +7,8 @@
 
 use crate::ui_kit::type_face::RichTextExt as _;
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::CollectBTree as _;
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::{HashMap, HashSet};
 
 use crate::dialogs::tool_body::ToolBody;
@@ -3492,7 +3494,7 @@ pub(crate) fn resolve_alignment_order(s: &Session, d: &mut Dialog, interaction: 
             if let Some(id) = f.editing { view.document.assembly.joints.iter().find(|j| j.id == id) } else { view.document.assembly.joints.last() };
         joint.is_some_and(|j| [j.a.occurrence, j.b.occurrence] == origins)
     });
-    let mut fixed = std::collections::BTreeSet::from([0]);
+    let mut fixed = solidcraft_engine::geom::btree_set_from([0]);
     fixed.extend(s.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id));
     if let Some(view) = interaction {
         fixed.extend(view.fixed_occurrences.iter().copied());
@@ -3698,10 +3700,10 @@ pub(crate) fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Val
             let mut value = if matches!(sel, Sel::Edge { .. }) {
                 let record = b.body.try_record().map_err(|e| e.to_string())?;
                 let edge = record.edges.get(*index).ok_or("alignment edge no longer exists")?;
-                let faces: std::collections::BTreeSet<usize> = edge.uses.iter().map(|u| u.face as usize).collect();
+                let faces: std::collections::BTreeSet<usize> = edge.uses.iter().map(|u| u.face as usize).collect_btree_set();
                 let edge_name = || -> Result<String, String> {
                     let mut names = faces.iter().map(|i| face_name(*i)).collect::<Result<Vec<_>, _>>()?;
-                    names.sort();
+                    names.sort_erased();
                     if names.len() < 2 {
                         return Err("alignment edge needs unique incident faces".into());
                     }
@@ -5729,7 +5731,7 @@ pub fn pick_link(app: &mut SolveApp, index: usize, add: bool) {
         app.tree.picked_joints.clear();
     } else {
         app.tree.picked_links.push(index);
-        app.tree.picked_links.sort_unstable();
+        app.tree.picked_links.sort_erased();
         if let Some(l) = app.session.doc.assembly.links.get(index) {
             let (a, b) = (l.a, l.b);
             for id in [a, b] {
@@ -5996,7 +5998,7 @@ pub(crate) fn owned_joints(doc: &std::sync::Arc<solidcraft_engine::doc::Document
         let mut list: Vec<(usize, PlacementJoint)> = Vec::new();
         list.extend(index.owned_by_occurrence.get(&occ).into_iter().flatten().cloned());
         list.extend(index.owned_by_component.get(&component).into_iter().flatten().cloned());
-        list.sort_by_key(|(order, _)| *order);
+        list.sort_by_key_erased(|(order, _)| *order);
         list.dedup_by_key(|(_, j)| j.id);
         Some(list.into_iter().map(|(_, j)| j).collect())
     })
@@ -6252,7 +6254,7 @@ fn occurrence_sizes(s: &Session) -> std::collections::HashMap<u64, f64> {
             *e = e.union(&bb);
         }
     }
-    cold_indices.sort_unstable();
+    cold_indices.sort_erased();
     cold_indices.dedup();
     let v: std::collections::HashMap<u64, f64> = boxes.into_iter().filter(|(_, b)| !b.is_empty()).map(|(o, b)| (o, b.diagonal())).collect();
     if cold_indices.is_empty() {
@@ -6387,7 +6389,7 @@ fn plan_joint_glyphs(app: &SolveApp, proj: &Proj, drawn: Vec<(u64, bool)>) -> Ve
         let len = view_len.min(part * GLYPH_PART_SHARE);
         plan.push((JointGlyph { id, picked, rigid: j.kind == JointKind::Rigid, len, faded: false, centre }, *m));
     }
-    plan.sort_by_key(|(g, _)| (!g.picked, g.rigid));
+    plan.sort_by_key_erased(|(g, _)| (!g.picked, g.rigid));
     // Screen reach of each glyph: its badge, or its ring (or a rigid mark), for the overlap test.
     let reach = |g: &JointGlyph, m: &solidcraft_engine::doc::Mat| -> f32 {
         if let Some(radius) = badge {

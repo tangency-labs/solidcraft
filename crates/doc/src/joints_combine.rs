@@ -60,8 +60,8 @@ pub fn place_tool(target: &Mat, tool: &Mat, size: f64, rules: &[PlacementJoint])
     let tree = Tree {
         joints: rules.iter().map(|r| (r.joint.id, &r.joint)).collect(),
         frames: rules.iter().map(|r| (r.joint.id, JointFrames::new(r.joint.offset_frame_a(r.a), r.b))).collect(),
-        fixed: BTreeMap::from([(TARGET, *target)]),
-        parent: BTreeMap::from([(TOOL, (TARGET, first.joint.id, first.joint.a.occurrence == TARGET))]),
+        fixed: solidcraft_geom::btree_map_from([(TARGET, *target)]),
+        parent: solidcraft_geom::btree_map_from([(TOOL, (TARGET, first.joint.id, first.joint.a.occurrence == TARGET))]),
         order: vec![TOOL],
         stored: BTreeMap::new(),
     };
@@ -86,7 +86,7 @@ pub fn place_tool(target: &Mat, tool: &Mat, size: f64, rules: &[PlacementJoint])
     if !off.is_empty() {
         return Err(DocError::Invalid(format!("the placement's constraints disagree: {} can't be met with the others", off.join(", "))));
     }
-    let mut dof = BTreeMap::from([(TARGET, 0), (TOOL, first.joint.kind.dofs().len())]);
+    let mut dof = solidcraft_geom::btree_map_from([(TARGET, 0), (TOOL, first.joint.kind.dofs().len())]);
     if !closing.is_empty() {
         loop_dof(&tree, &closing, &asm, &vals, &mut dof);
     }

@@ -1,6 +1,6 @@
 //! Render capability discovery and persistent intent. No rendering or host probing.
 
-use solidcraft_geom::MeshGeom;
+use solidcraft_geom::{CollectBTree as _, MeshGeom};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -568,7 +568,7 @@ pub(super) fn glass_bodies(
             }
         }
     }
-    Ok(out.into_iter().map(|(name, (_, optics))| (name, optics)).collect())
+    Ok(out.into_iter().map(|(name, (_, optics))| (name, optics)).collect_btree_map())
 }
 
 #[cfg(test)]

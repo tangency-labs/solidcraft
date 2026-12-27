@@ -48,7 +48,7 @@ pub fn evidence(mesh: &Mesh, groups: &[Group], owner: &[i64]) -> Option<f64> {
             }
         }
     }
-    found.sort_by(f64::total_cmp);
+    solidcraft_math::sort_f64(&mut found);
     found.iter().rev().copied().find(|&d| d <= NEAR_REACH * tol || found.iter().filter(|&&e| e <= d && e * AGREE_SPREAD >= d).count() >= AGREE)
 }
 

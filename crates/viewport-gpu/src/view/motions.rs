@@ -67,7 +67,10 @@ impl Motions {
     pub fn new(moved: impl IntoIterator<Item = (u32, MotionRows)>) -> Motions {
         // Collected first, so the later of two motions for a slot stands even when it is one that
         // is then left out (it does not bring the earlier one back).
-        let mut slots: BTreeMap<u32, MotionRows> = moved.into_iter().collect();
+        let mut slots: BTreeMap<u32, MotionRows> = BTreeMap::new();
+        for (slot, rows) in moved {
+            slots.insert(slot, rows);
+        }
         slots.retain(|slot, rows| *slot != UNMOVED_SLOT && *slot < MAX_MOTIONS && *rows != UNMOVED && rows.iter().flatten().all(|v| v.is_finite()));
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for (slot, rows) in &slots {
@@ -199,8 +202,12 @@ fn slot_texels(rows: &MotionRows, out: &mut Vec<u8>) {
 /// What to write to take the table from `old` to `new`: each run of neighbouring slots on one
 /// texel row whose motion differs, as (its first slot, its texels).
 fn changed_runs(old: &Motions, new: &Motions) -> Vec<(u32, Vec<u8>)> {
-    let changed = old.slots.keys().chain(new.slots.keys()).filter(|slot| old.of(**slot) != new.of(**slot));
-    let changed: std::collections::BTreeSet<u32> = changed.copied().collect();
+    let mut changed = std::collections::BTreeSet::new();
+    for &slot in old.slots.keys().chain(new.slots.keys()) {
+        if old.of(slot) != new.of(slot) {
+            changed.insert(slot);
+        }
+    }
     let mut runs: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut last = None;
     for slot in changed {

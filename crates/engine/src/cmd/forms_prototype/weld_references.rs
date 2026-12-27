@@ -2,6 +2,7 @@
 //! Topology names need actual Weld provenance, never an ordinal/producer swap.
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -82,17 +83,17 @@ pub(super) fn prepare(s: &Session, consumed: &BTreeMap<u64, Arc<crate::doc::Feat
 
     // A disposable typed remap distinguishes producer/topology references from
     // ordinary body selection. All probe identities are absent from the design.
-    let used = s.doc.features.iter().map(|feature| feature.id).collect::<BTreeSet<_>>();
+    let used = s.doc.features.iter().map(|feature| feature.id).collect_btree_set();
     let count = u64::try_from(used.len()).map_err(|_| invalid("Weld identity budget exceeded"))?;
     let probe = (1..=count.saturating_add(1)).find(|id| !used.contains(id)).ok_or_else(|| invalid("Weld probe identity is unavailable"))?;
-    let ids = consumed.keys().map(|&id| (id, probe)).collect::<BTreeMap<_, _>>();
+    let ids = consumed.keys().map(|&id| (id, probe)).collect_btree_map();
     let names = consumed
         .values()
         .map(|feature| {
             let next = if feature.name == "Weld reference probe" { "Weld reference probe 2" } else { "Weld reference probe" };
             (feature.name.clone(), next.to_owned())
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect_btree_map();
     let bodies = transfer
         .bodies
         .iter()
@@ -100,7 +101,7 @@ pub(super) fn prepare(s: &Session, consumed: &BTreeMap<u64, Arc<crate::doc::Feat
             let next = if body == "Weld body probe" { "Weld body probe 2" } else { "Weld body probe" };
             (body.clone(), next.to_owned())
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect_btree_map();
     for feature in &s.doc.features {
         if consumed.contains_key(&feature.id) {
             continue;
@@ -149,7 +150,7 @@ impl Transfer {
             return Err(invalid("Weld did not produce one unambiguous joined body"));
         }
         let name = made.first().ok_or_else(|| invalid("the joined Form body is missing"))?.name.clone();
-        let bodies = self.bodies.iter().map(|old| (old.clone(), name.clone())).collect::<BTreeMap<_, _>>();
+        let bodies = self.bodies.iter().map(|old| (old.clone(), name.clone())).collect_btree_map();
         let at = s.doc.feature_index(joined).ok_or_else(|| invalid("the joined Form feature is missing"))?;
         for (index, feature) in s.doc_mut().features.iter_mut().enumerate() {
             if feature.id == joined {

@@ -3,6 +3,7 @@
 //! show while open (a study's pose, an explosion) is display only: pending occurrence moves,
 //! computed on a scratch copy of the design and put back when the dialog closes.
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -1143,9 +1144,9 @@ fn study_model_preview(
         preview.states.clear();
     }
     let mut sorted_configs = configs.to_vec();
-    sorted_configs.sort_by_key(|c| c.step);
+    sorted_configs.sort_by_key_erased(|c| c.step);
     let mut sorted_params = model_params.to_vec();
-    sorted_params.sort_by_key(|p| p.step);
+    sorted_params.sort_by_key_erased(|p| p.step);
     let probe = solidcraft_engine::doc::motion::MotionStudy {
         id: 0,
         name: String::new(),

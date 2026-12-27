@@ -6,6 +6,7 @@
 //! and an arc keeps the end points it was given. (A circle's seam computed as sin 0 on one side
 //! and sin 2π on the other would otherwise lose a row of cells.)
 use cad_geom::det::DetMath;
+use solidcraft_math::SliceSort as _;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -680,7 +681,7 @@ fn container_lists(loops: &[Loop], areas: &[f64]) -> Vec<Vec<usize>> {
     let probes: Vec<Vec2> = loops.iter().map(Loop::interior_probe).collect();
     // The boxes by `x0`, and the largest `x1` among those up to each one.
     let mut boxes: Vec<(Bounds, usize)> = loops.iter().enumerate().map(|(j, l)| (l.bounds(), j)).collect();
-    boxes.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
+    boxes.sort_by_erased(|a, b| a.0.x0.total_cmp(&b.0.x0));
     let mut reach: Vec<f64> = Vec::new();
     let mut most = f64::NEG_INFINITY;
     for (b, _) in &boxes {
@@ -714,7 +715,7 @@ fn container_lists(loops: &[Loop], areas: &[f64]) -> Vec<Vec<usize>> {
                     found.push(j);
                 }
             }
-            found.sort_unstable();
+            found.sort_erased();
         } else {
             found = loops.iter().enumerate().filter(|&(j, other)| holds(j, other)).map(|(j, _)| j).collect();
         }
@@ -805,7 +806,7 @@ impl Region {
                 out.extend(row.iter().map(|&i| i as usize));
             }
         }
-        out.sort_unstable();
+        out.sort_erased();
         out.dedup();
         out.retain(|&i| self.boxes.get(i).is_some_and(|pb| pb.overlaps(b, 0.0)));
         out
@@ -867,7 +868,7 @@ pub(crate) fn union_tiles(tiles: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
                     inner.push((s, q));
                 }
             }
-            inner.sort_by(|x, y| x.0.total_cmp(&y.0));
+            inner.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
             let mut chain = vec![a];
             chain.extend(inner.into_iter().map(|(_, q)| q));
             chain.push(b);

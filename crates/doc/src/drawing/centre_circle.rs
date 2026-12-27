@@ -1,6 +1,7 @@
 //! Associative pitch circles: a centre line circle through the centres of three or more holes
 //! seen face-on in one view, with a radial centre line through each hole.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -215,7 +216,7 @@ fn circle_through(points: &[Vec2], tol: f64) -> std::result::Result<(Vec2, f64),
 
 /// Whether `holes` names one hole twice: the same edge of the same body, on the same occurrence.
 pub fn names_a_hole_twice(holes: &[ModelEdge]) -> bool {
-    let distinct: BTreeSet<_> = holes.iter().map(|e| (&e.body, e.origin_feature, &e.name, &e.path)).collect();
+    let distinct: BTreeSet<_> = holes.iter().map(|e| (&e.body, e.origin_feature, &e.name, &e.path)).collect_btree_set();
     distinct.len() != holes.len()
 }
 

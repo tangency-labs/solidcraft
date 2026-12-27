@@ -2,6 +2,7 @@
 use crate::{Services, SolveApp, scenario::Harness};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::geom::SliceSort as _;
 
 // The generic frame and event helpers are the kit's; SolidCraft's tests use them under these names.
 pub(crate) use crate::ui_kit::test_support::{each_shape, key, pointer, raw_frame as frame, text_shapes};
@@ -61,7 +62,7 @@ pub(crate) fn kit_files() -> Vec<(std::path::PathBuf, String)> {
     let root = kit_src();
     let mut files = Vec::new();
     walk(&root, &mut files);
-    files.sort();
+    files.sort_erased();
     files
         .into_iter()
         .map(|path| {

@@ -18,7 +18,7 @@ pub use solidcraft_kernel::form_services::form_clearance::{Answer, Clearance, Fo
 /// the Form keeps. Without symmetry the point alone. The points told are the group `vertex` moves
 /// with; a point on the mirror plane is told once, where the plane leaves it.
 pub fn partner_targets(cage: &Cage, symmetry: Option<&Symmetry>, vertex: usize, to: Vec3) -> Result<BTreeMap<usize, Vec3>> {
-    let mut targets = BTreeMap::from([(vertex, to)]);
+    let mut targets = solidcraft_geom::btree_map_from([(vertex, to)]);
     if let Some(symmetry) = symmetry {
         symmetry.constrain(cage, &mut targets)?;
     }

@@ -19,6 +19,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::SliceSort as _;
 use std::f64::consts::TAU;
 
 use solidcore_ops::eval_curve::ExactCurve;
@@ -1582,7 +1583,7 @@ pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usiz
     body.require_brep(SPLIT_BODY)?;
     sheet.require_brep("a split tool")?;
     let mut picked: Vec<usize> = faces.iter().copied().chain([face]).collect();
-    picked.sort_unstable();
+    picked.sort_erased();
     picked.dedup();
     if let Some(missing) = picked.iter().find(|f| **f >= sheet.face_count()) {
         return Err(invalid(format!("the tool body has no face {missing}")));
@@ -1862,7 +1863,7 @@ fn smooth_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
     let mut joined = solidcore_ops::tangent::tangent_face_chain_ordered(ops, order, &[face], crate::smooth_edges::ANGLE)
         .map_err(|e| crate::body::ops_failure("the smooth faces of a split tool", e))?
         .members;
-    joined.sort_unstable();
+    joined.sort_erased();
     joined.dedup();
     Ok(joined)
 }
@@ -1879,7 +1880,7 @@ fn whole_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
     if !r.edges.iter().any(|e| e.uses.len() == 1) {
         return Ok(vec![face]);
     }
-    let mut joined = std::collections::BTreeSet::from([face]);
+    let mut joined = solidcraft_math::btree_set_from([face]);
     let mut todo = vec![face];
     while let Some(f) = todo.pop() {
         let Some(this) = r.faces.get(f) else { continue };

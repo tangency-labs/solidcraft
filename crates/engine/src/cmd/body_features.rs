@@ -1,6 +1,8 @@
 //! Which timeline features built each body (#11945): the data behind `model.body_features` and
 //! the Browser's optional features-under-bodies tree.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
@@ -64,7 +66,7 @@ impl Session {
             .bodies
             .iter()
             .map(|b| (b.name.clone(), before.get(&b.name).map(|(_, _, list)| list.clone()).unwrap_or_else(|| vec![b.feature])))
-            .collect()
+            .collect_btree_map()
     }
 }
 
@@ -73,7 +75,7 @@ impl Session {
 fn touched(mut list: Vec<u64>, consumed: &[u64], id: u64, order: &HashMap<u64, usize>) -> Vec<u64> {
     list.extend(consumed.iter().copied());
     list.push(id);
-    list.sort_by_key(|f| order.get(f).copied().unwrap_or(usize::MAX));
+    list.sort_by_key_erased(|f| order.get(f).copied().unwrap_or(usize::MAX));
     list.dedup();
     list
 }

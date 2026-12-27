@@ -21,6 +21,7 @@
 //! This is the drawing's revision only: the model's revision is its component's part property and
 //! the time of an export is the writer's, and neither is kept or stood in for here.
 
+use solidcraft_math::CollectBTree as _;
 use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -275,7 +276,7 @@ impl RevisionRecord {
     /// Every id the record holds, each once: its rows', its issued copies' (a copy has its row's) and
     /// its tags'.
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
-        let rows: BTreeSet<u64> = self.rows.iter().chain(&self.issued).map(|r| r.id).collect();
+        let rows: BTreeSet<u64> = self.rows.iter().chain(&self.issued).map(|r| r.id).collect_btree_set();
         rows.into_iter().chain(self.tags.iter().map(|t| t.id))
     }
 

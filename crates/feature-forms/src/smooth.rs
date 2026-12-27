@@ -3,6 +3,7 @@
 use super::hierarchy::{Hierarchy, edge_uses};
 use super::{Cage, EdgeCrease, Result, bad};
 use cad_values::Vec3;
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_kernel::form_services::form_cage::{self, SmoothLevel};
 use solidcraft_kernel::form_services::form_subdivision::decay_sharpness;
 use std::borrow::Cow;
@@ -52,7 +53,7 @@ pub fn smooth_points(
     strength: f64,
     iterations: usize,
 ) -> Result<Vec<(usize, Vec3)>> {
-    let sharp = |cage: &Cage| cage.vertex_creases.iter().filter(|crease| crease.sharpness > 0.0).map(|crease| crease.vertex).collect::<BTreeSet<_>>();
+    let sharp = |cage: &Cage| cage.vertex_creases.iter().filter(|crease| crease.sharpness > 0.0).map(|crease| crease.vertex).collect_btree_set();
     let pinned = sharp(cage);
     // Faces, creased edges and moving points of each level.
     let mut levels = Vec::new();
@@ -67,7 +68,7 @@ pub fn smooth_points(
             }
         }
         // Along an edge of the Form, its evaluator has the points of the edge's path.
-        let paths: BTreeMap<_, _> = layout.paths.iter().map(|(edge, path)| (*edge, path)).collect();
+        let paths: BTreeMap<_, _> = layout.paths.iter().map(|(edge, path)| (*edge, path)).collect_btree_map();
         let along = |[a, b]: [usize; 2]| {
             let path = paths.get(&[a.min(b), a.max(b)]).map_or(&[][..], |path| path.as_slice());
             let second = if a < b { path.get(1) } else { path.iter().rev().nth(1) };

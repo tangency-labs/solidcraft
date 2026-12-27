@@ -1,5 +1,6 @@
 //! Topological ranges and loop selection operate on editable elements, not triangles.
 use super::*;
+use solidcraft_engine::geom::CollectBTree as _;
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Default)]
@@ -188,8 +189,8 @@ pub(super) fn sync(app: &mut SolveApp) {
     if let Some(logical) = live_cad::selection_geometry(app).and_then(|exact| exact.logical.as_ref().ok()).cloned() {
         app.forms_prototype.elements.retain(|element| logical.active.contains(element));
     } else {
-        let vertices: BTreeSet<_> = form.logical.faces.iter().flatten().copied().collect();
-        let mut edges: BTreeSet<_> = form.surface.boundaries.iter().map(|(e, _)| edge(e[0], e[1])).collect();
+        let vertices: BTreeSet<_> = form.logical.faces.iter().flatten().copied().collect_btree_set();
+        let mut edges: BTreeSet<_> = form.surface.boundaries.iter().map(|(e, _)| edge(e[0], e[1])).collect_btree_set();
         edges.extend(logical_edges(&form.logical.faces));
         app.forms_prototype.elements.retain(|e| match e {
             Element::Surface => form.profile.is_some(),
@@ -537,7 +538,7 @@ fn merge_region(before: &BTreeSet<Element>, found: &BTreeSet<Element>, mode: Reg
     }
 }
 fn logical_edges(faces: &[Vec<usize>]) -> BTreeSet<Element> {
-    faces.iter().flat_map(|face| face.iter().zip(face.iter().cycle().skip(1)).take(face.len()).map(|(&a, &b)| edge(a, b))).collect()
+    faces.iter().flat_map(|face| face.iter().zip(face.iter().cycle().skip(1)).take(face.len()).map(|(&a, &b)| edge(a, b))).collect_btree_set()
 }
 fn valid_region(app: &SolveApp, found: &BTreeSet<Element>) -> bool {
     live_cad::selection_geometry(app).and_then(|exact| exact.logical.as_ref().ok()).is_some_and(|logical| {
@@ -554,8 +555,14 @@ fn valid_region_owned(app: &SolveApp, found: &BTreeSet<Element>, owners: Option<
     {
         return false;
     }
-    let vertices: BTreeSet<_> =
-        form.logical.faces.iter().flatten().copied().filter(|&id| id < form.logical.points.len() && id < form.surface.vertices.len()).collect();
+    let vertices: BTreeSet<_> = form
+        .logical
+        .faces
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&id| id < form.logical.points.len() && id < form.surface.vertices.len())
+        .collect_btree_set();
     let edges = logical_edges(&form.logical.faces);
     let mut owned = BTreeSet::new();
     let mapped = owners.is_some_and(|owners| {

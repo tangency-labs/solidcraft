@@ -7,6 +7,7 @@
 //! `open_elsewhere` in its result; a programmatic `file.save` over a changed file is refused with
 //! an error until it passes `overwrite: true`.
 
+use solidcraft_engine::geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
@@ -127,7 +128,7 @@ fn wanted(app: &SolveApp) -> BTreeSet<String> {
         .filter(|s| !s.read_only)
         .filter_map(|s| s.path.clone())
         .filter(|p| solidcraft_engine::io::is_design_path(p))
-        .collect()
+        .collect_btree_set()
 }
 
 /// Take a lock for each design just opened or saved under a new name, drop the ones no longer

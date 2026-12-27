@@ -8,6 +8,8 @@
 //! into a face across an edge, an edge's tangent at its ends.
 
 use solidcraft_geom::prelude::*;
+use solidcraft_math::CollectBTree as _;
+use solidcraft_math::SliceSort as _;
 use std::collections::BTreeSet;
 
 use cad_geom::opposite_rounds;
@@ -1111,7 +1113,7 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
     let Ok((at, _)) = crate::blend_smlib::picked_edges(body, picks) else { return Ok(None) };
     // several picks along one edge are that edge once
     let mut picked = at.clone();
-    picked.sort_unstable();
+    picked.sort_erased();
     picked.dedup();
     let Some(&first) = picked.first() else { return Ok(None) };
     let Some(form) = body.ops_body() else { return Ok(None) };
@@ -1618,7 +1620,7 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     checked()?;
     let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
     let rec = body.record();
-    let picked: BTreeSet<usize> = picked.into_iter().collect();
+    let picked: BTreeSet<usize> = picked.into_iter().collect_btree_set();
     // Each vertex's edges (a closed edge's one vertex once).
     let mut at: std::collections::BTreeMap<u32, BTreeSet<usize>> = std::collections::BTreeMap::new();
     for (i, e) in rec.edges.iter().enumerate() {
@@ -2057,7 +2059,7 @@ fn only_size(size: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch
 fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
     let (mut picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
     // several picks along one edge are that edge once
-    picked.sort_unstable();
+    picked.sort_erased();
     picked.dedup();
     let form = body.ops_body()?;
     let (ops, order) = &*form;
@@ -2323,8 +2325,8 @@ fn interacting_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
     // What each point's edge touches: its faces and its ends.
     let mut groups: Vec<(BTreeSet<u32>, BTreeSet<u32>, Vec<usize>)> = Vec::new();
     for (i, idx) in picked.into_iter().enumerate() {
-        let mut ends: BTreeSet<u32> = topology.edge_vertices(idx)?.into_iter().collect();
-        let mut faces: BTreeSet<u32> = topology.edge_faces(idx).into_iter().filter_map(|f| u32::try_from(f).ok()).collect();
+        let mut ends: BTreeSet<u32> = topology.edge_vertices(idx)?.into_iter().collect_btree_set();
+        let mut faces: BTreeSet<u32> = topology.edge_faces(idx).into_iter().filter_map(|f| u32::try_from(f).ok()).collect_btree_set();
         let mut members = vec![i];
         // Join every group touching one of these faces or ends.
         let (meet, rest): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(fs, vs, _)| !fs.is_disjoint(&faces) || !vs.is_disjoint(&ends));
@@ -2340,7 +2342,7 @@ fn interacting_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
         groups
             .into_iter()
             .map(|(_, _, mut ms)| {
-                ms.sort_unstable();
+                ms.sort_erased();
                 ms
             })
             .collect(),
@@ -2612,7 +2614,7 @@ pub fn sewn_seam_changing_chamfer_side(sewn: &Body, seams: &[Vec<Vec3>], first: 
     for (k, seam) in seams.iter().enumerate() {
         let these = picked.get(at..at + seam.len()).ok_or_else(untold)?;
         at += seam.len();
-        let faces: BTreeSet<usize> = these.iter().flat_map(|&e| topology.edge_faces(e)).collect();
+        let faces: BTreeSet<usize> = these.iter().flat_map(|&e| topology.edge_faces(e)).collect_btree_set();
         if faces.len() > 2 {
             asked.push((k, these));
         }
@@ -3740,7 +3742,7 @@ fn picks_meet_closing(edges: &[usize], ends: &impl Fn(usize) -> Option<[u32; 2]>
             }
         }
     }
-    at.sort_unstable();
+    at.sort_erased();
     at.dedup();
     at.chunk_by(|x, y| x.0 == y.0).any(|meet| meet.iter().enumerate().any(|(k, &(v, a))| meet.iter().skip(k + 1).any(|&(_, b)| closes(a, b, v))))
 }
@@ -3780,7 +3782,7 @@ fn groups_of_runs(
     }
     let roots: Vec<usize> = (0..edges.len()).map(|i| find(&run, i)).collect();
     let mut runs: Vec<usize> = roots.clone();
-    runs.sort_unstable();
+    runs.sort_erased();
     runs.dedup();
     // runs that meet where both creases close may not share a group
     let apart = |x: usize, y: usize| {

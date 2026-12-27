@@ -12,6 +12,7 @@
 use cad_values::Vec3;
 use serde_json::{Map, Value};
 use solidcraft_doc::{Mat, apply_point, apply_vector, is_identity, map_dir_expr, map_point_expr, map_vector_expr, mat_inverse};
+use solidcraft_geom::CollectBTree as _;
 
 use crate::Session;
 
@@ -466,7 +467,7 @@ fn face_captured_bodies(
     let placed = s.placed_document();
     let records = placed.body_frames_with_source(&s.model.state());
     let author_path = s.active_occurrence_path.clone().unwrap_or_else(|| placed.first_path(s.active_component));
-    let mut captured: std::collections::BTreeSet<u64> = author_path.into_iter().collect();
+    let mut captured: std::collections::BTreeSet<u64> = author_path.into_iter().collect_btree_set();
     let face_point = params
         .get("face")
         .and_then(crate::params::vec3)

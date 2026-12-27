@@ -6,6 +6,7 @@ use super::{Cage, EdgeCrease, Result, SubdivisionError, VertexCrease, bad, key};
 use cad_geom::cage_symmetry::{self as kernel, Symmetric, Unsymmetric};
 pub use cad_geom::cage_symmetry::{CircularKeep, MirrorKeep, Report};
 use cad_geom::symmetry::{CircularAxis, MirrorPlane, SymmetryMap};
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeMap;
 
 /// A cage made symmetric.
@@ -71,12 +72,12 @@ fn made(cage: &Cage, map: SymmetryMap, Symmetric { points, partners, kept, repor
     let symmetry = Symmetry::of(map, partners);
     let ends = |ends: &[usize]| ends.iter().filter(|&&v| kept.get(v) == Some(&true)).count();
     let mut out = Cage { points, ..cage.clone() };
-    let vertices: BTreeMap<usize, f64> = cage.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
+    let vertices: BTreeMap<usize, f64> = cage.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect_btree_map();
     let copied = creases(&vertices, &symmetry, |&v| symmetry.image(v), |&v| ends(&[v]))?;
     if copied != vertices {
         out.vertex_creases = copied.into_iter().map(|(vertex, sharpness)| VertexCrease { vertex, sharpness }).collect();
     }
-    let edges: BTreeMap<(usize, usize), f64> = cage.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), c.sharpness)).collect();
+    let edges: BTreeMap<(usize, usize), f64> = cage.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), c.sharpness)).collect_btree_map();
     let copied = creases(&edges, &symmetry, |&(a, b)| Ok(key(symmetry.image(a)?, symmetry.image(b)?)), |&(a, b)| ends(&[a, b]))?;
     if copied != edges {
         out.edge_creases = copied.into_iter().map(|((a, b), sharpness)| EdgeCrease { edge: [a, b], sharpness }).collect();

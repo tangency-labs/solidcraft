@@ -2,6 +2,7 @@
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use solidcraft_geom::CollectJsonMap as _;
 use std::borrow::Cow;
 
 use super::check::whole;
@@ -823,7 +824,7 @@ fn bounded_point(keys: &[&str], lo: f64, hi: f64) -> Schema {
     } else {
         json!({"type": "number", "minimum": lo, "maximum": hi})
     };
-    let properties: serde_json::Map<String, Value> = keys.iter().map(|k| ((*k).to_string(), number.clone())).collect();
+    let properties: serde_json::Map<String, Value> = keys.iter().map(|k| ((*k).to_string(), number.clone())).collect_json_map();
     json_schema!({
         "anyOf": [
             {"type": "array", "items": number, "minItems": n, "maxItems": n},

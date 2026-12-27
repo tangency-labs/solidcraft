@@ -7,6 +7,8 @@ use crate::{DocError, ModelBody, ModelState, Result, kernel};
 use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::Cage;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec3;
 use std::collections::BTreeSet;
@@ -258,7 +260,7 @@ impl Profile {
             return BTreeSet::new();
         }
         let [u, v] = self.segments;
-        (0..=v).flat_map(|j| (0..=u).filter(move |&i| i == 0 || i == u || j == 0 || j == v).map(move |i| j * (u + 1) + i)).collect()
+        (0..=v).flat_map(|j| (0..=u).filter(move |&i| i == 0 || i == u || j == 0 || j == v).map(move |i| j * (u + 1) + i)).collect_btree_set()
     }
     pub fn seed(body: &ModelBody, face: usize, segments: [usize; 2], continuity: usize) -> Result<(Self, Cage)> {
         if segments.iter().any(|n| !(1..=16).contains(n)) || continuity > 1 {
@@ -419,7 +421,8 @@ impl Profile {
         let boundary = self.boundary();
         let guides: Vec<_> = cage.points.iter().enumerate().filter(|(i, _)| !boundary.contains(i)).map(|(_, p)| placement.point(*p)).collect();
         let maximum = solidcraft_geom::fill_general::MAX_FILL_POINTS;
-        let mut selected: BTreeSet<usize> = (0..guides.len().min(maximum)).map(|i| i * guides.len() / guides.len().min(maximum).max(1)).collect();
+        let mut selected: BTreeSet<usize> =
+            (0..guides.len().min(maximum)).map(|i| i * guides.len() / guides.len().min(maximum).max(1)).collect_btree_set();
         for _ in 0..4 {
             let spec = kernel::PatchSpec {
                 continuity: if self.continuity == 0 { kernel::Continuity::G0 } else { kernel::Continuity::G1 },
@@ -586,7 +589,7 @@ impl QuiltRim {
                     stations.push(t);
                 }
             }
-            stations.sort_by(f64::total_cmp);
+            solidcraft_geom::sort_f64(&mut stations);
             stations.dedup();
         }
         Ok(stations)

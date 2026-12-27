@@ -10,6 +10,7 @@
 //! fine as the outlines are: with chords of a few thousandths of a millimetre it is good to a
 //! millionth.
 use cad_geom::det::DetMath;
+use solidcraft_math::SliceSort as _;
 use std::cell::Cell;
 
 use crate::MAX_LENGTH;
@@ -389,7 +390,7 @@ impl<'a> Grid<'a> {
                 }
                 from = to;
             }
-            of_chord.sort_unstable();
+            of_chord.sort_erased();
             of_chord.dedup();
             placed.extend(of_chord.iter().map(|&c| (c, index)));
         }
@@ -488,7 +489,7 @@ impl<'a> Grid<'a> {
             }
         }
         self.work.set(self.work.get().saturating_add(found.len() as u64 + steps as u64));
-        found.sort_unstable();
+        found.sort_erased();
         found.dedup();
         found
     }

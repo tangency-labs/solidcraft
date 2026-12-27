@@ -11,7 +11,7 @@ impl Form {
     }
 }
 pub(super) fn validate_layout(logical: &Cage, hierarchy: Option<&Hierarchy>, symmetry: &Symmetry) -> Result<()> {
-    let faces: BTreeSet<BTreeSet<usize>> = logical.faces.iter().filter(|f| !f.is_empty()).map(|f| f.iter().copied().collect()).collect();
+    let faces: BTreeSet<BTreeSet<usize>> = logical.faces.iter().filter(|f| !f.is_empty()).map(|f| f.iter().copied().collect()).collect_btree_set();
     for face in &faces {
         let mirrored = face
             .iter()
@@ -90,7 +90,7 @@ impl Form {
         if selected.is_empty() || selected.len() > 10_000 {
             return Err(error("select logical faces to refine"));
         }
-        let mut plan: BTreeMap<usize, [usize; 2]> = selected.iter().map(|&id| (id, counts)).collect();
+        let mut plan: BTreeMap<usize, [usize; 2]> = selected.iter().map(|&id| (id, counts)).collect_btree_map();
         if plan.len() != selected.len() {
             return Err(error("select distinct logical faces"));
         }
@@ -139,7 +139,7 @@ impl Form {
             return Err(error("remove the derived trim wall before changing a hierarchical crease"));
         }
         let mut h = original.clone();
-        let base_edges: BTreeSet<_> = h.base.edges().map_err(error)?.into_iter().collect();
+        let base_edges: BTreeSet<_> = h.base.edges().map_err(error)?.into_iter().collect_btree_set();
         let (coarse_edges, local_edges): (Vec<_>, Vec<_>) =
             edges.iter().map(|&[a, b]| [a.min(b), a.max(b)]).partition(|edge| base_edges.contains(edge));
         let (coarse_vertices, local_vertices): (Vec<_>, Vec<_>) = vertices.iter().copied().partition(|&v| v < h.base.points.len());
@@ -148,8 +148,8 @@ impl Form {
         }
         if !local_edges.is_empty() || !local_vertices.is_empty() {
             let layout = original.layout().map_err(error)?;
-            let paths: BTreeMap<_, _> = layout.paths.into_iter().collect();
-            let active: BTreeSet<_> = layout.faces.into_iter().flatten().collect();
+            let paths: BTreeMap<_, _> = layout.paths.into_iter().collect_btree_map();
+            let active: BTreeSet<_> = layout.faces.into_iter().flatten().collect_btree_set();
             let mut segments = BTreeSet::new();
             for edge in local_edges {
                 let path = paths

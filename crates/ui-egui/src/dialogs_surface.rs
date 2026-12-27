@@ -5,6 +5,7 @@
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Field, Numeric};
+use solidcraft_engine::geom::SliceSort as _;
 
 pub(crate) use cad_values::Vec3;
 use serde_json::{Map, Value, json};
@@ -407,7 +408,7 @@ pub(crate) fn continuity_row_noted(
     // router hands it to solidcore (counted) or refuses it, naming the kernel.
     let mut options: Vec<usize> = levels.iter().collect();
     options.push(saved);
-    options.sort_unstable();
+    options.sort_erased();
     let labels: Vec<&str> = options.iter().map(|level| continuity::label(*level)).collect();
     let mut index = options.iter().position(|level| *level == saved).unwrap_or_default();
     render(host, [Field::choice(id, label, &mut index, &labels).with_help(&help)]);
@@ -2072,7 +2073,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
             };
             let [saved_keep, saved_keep_with] = TRIM_SAVED_KEEPS;
-            let mut p = Map::from_iter([
+            let mut p = solidcraft_engine::geom::json_map_from([
                 ("body".into(), json!(body)),
                 ("keep".into(), points(2, saved_keep).ok_or_else(|| tr!(app, "ui.trim_select_keep").to_string())?),
             ]);
@@ -2125,7 +2126,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                         return Err(tr!(app, "ui.trim_one_tool").to_string());
                     }
                     let sketch = crate::dialogs::picks_sketch(app, picks, None).ok_or_else(|| tr!(app, "ui.trim_curve_sketch").to_string())?;
-                    let mut c = Map::from_iter([("sketch".into(), json!(sketch)), ("curves".into(), json!(curves))]);
+                    let mut c = solidcraft_engine::geom::json_map_from([("sketch".into(), json!(sketch)), ("curves".into(), json!(curves))]);
                     // What the dialog does not show is kept as the feature was made (Edit Feature).
                     if *face_normal {
                         c.insert("direction".into(), json!("face_normal"));

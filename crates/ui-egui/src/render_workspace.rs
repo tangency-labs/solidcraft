@@ -1,6 +1,7 @@
 //! Integrated product preview. Shares the installed device/pipelines, not Design's scene policy.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use solidcraft_engine::geom::CollectBTree as _;
 use solidcraft_engine::geom::prelude::*;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -2541,13 +2542,12 @@ fn decode_render_image_filtered(
         return Err(tr!("render.error_image_profile").into());
     }
     let display_size = display_dimensions(width, height, max_texture_side)?;
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(width);
     limits.max_image_height = Some(height);
     limits.max_alloc = Some(size.0.checked_mul(size.1).and_then(|n| n.checked_mul(16)).ok_or(tr!("render.error_decode_budget"))?);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|e| e.to_string())?.to_rgba8();
+    let decoder = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(png), limits).map_err(|e| e.to_string())?;
+    let image = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?.to_rgba8();
     if image.dimensions() != (width, height) {
         return Err(tr!("render.error_image_dimensions").into());
     }
@@ -3299,7 +3299,7 @@ fn preview_upload_plan_with(
         {
             return Err(tr!("render.error_opacity").into());
         }
-        let looks: std::collections::BTreeMap<_, _> = body.faces.iter().map(|face| (face.face, face)).collect();
+        let looks: std::collections::BTreeMap<_, _> = body.faces.iter().map(|face| (face.face, face)).collect_btree_map();
         if looks.len() != body.faces.len() {
             return Err(tr!("render.error_duplicate_face").into());
         }
@@ -3496,7 +3496,7 @@ pub fn gpu_scene_cached(
     let mut looks = Vec::with_capacity(scene.meshes.len());
     for body in &scene.meshes {
         let faces: std::collections::BTreeMap<u32, (usize, &solidcraft_engine::render::FaceAppearance)> =
-            body.faces.iter().enumerate().map(|(k, l)| (l.face, (k, l))).collect();
+            body.faces.iter().enumerate().map(|(k, l)| (l.face, (k, l))).collect_btree_map();
         let slots = cache.arena.body(&body.name, body.faces.len());
         let alpha = |opacity: f64| (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         cache.arena.set(slots.body, [body.color[0], body.color[1], body.color[2], alpha(body.opacity)]);

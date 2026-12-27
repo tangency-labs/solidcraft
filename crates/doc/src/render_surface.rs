@@ -3,6 +3,7 @@
 //! Frames are definition-local millimetres; no paths or device objects are saved.
 use crate::{DocError, Result, render_resources::HdrId};
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_render::job::textures::PlanarFrame;
 use std::{collections::BTreeSet, fmt};
 
@@ -30,7 +31,7 @@ impl RenderBodyTarget {
             || self.occurrence_path.len() > MAX_SURFACE_PATH
             || self.occurrence_path.capacity() > MAX_SURFACE_PATH
             || self.occurrence_path.contains(&0)
-            || self.occurrence_path.iter().collect::<BTreeSet<_>>().len() != self.occurrence_path.len()
+            || self.occurrence_path.iter().collect_btree_set().len() != self.occurrence_path.len()
             || (self.component == 0) != self.occurrence_path.is_empty()
         {
             return Err(invalid("invalid render surface definition/feature/occurrence identity"));

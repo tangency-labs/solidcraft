@@ -15,6 +15,7 @@
 //! are measured in closed form, from the nearer end of a segment so that large coordinates keep
 //! their clearance.
 use cad_geom::det::DetMath;
+use solidcraft_math::SliceSort as _;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cad_values::Seg2;
@@ -378,7 +379,7 @@ impl ExactField {
                 }
             }
         }
-        near.sort_unstable();
+        near.sort_erased();
         near.dedup();
         near
     }

@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use solidcraft_doc::drawing::{Owner, SheetSketch};
 use solidcraft_doc::ids;
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_sketch::Sketch;
 use std::sync::Arc;
 
@@ -86,7 +87,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let taken: std::collections::BTreeSet<u64> = std::iter::once(owner.as_ref())
         .chain(s.undo.iter().chain(&s.redo).filter_map(|step| step.doc.drawing(owner.id).map(AsRef::as_ref)))
         .flat_map(|drawing| drawing.object_ids())
-        .collect();
+        .collect_btree_set();
     let sketch = s.ids.next(&taken).map_err(|e| bad(cmd, e.to_string()))?;
     s.edit_drawing(cmd, |drawing| {
         drawing.sketches.push(Arc::new(SheetSketch { id: sketch, owner: place, name, sketch: Sketch::new(), format: false }));

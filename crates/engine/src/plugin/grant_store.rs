@@ -9,6 +9,8 @@
 //! plugin then runs with nothing granted.
 
 use super::{COMMAND_GROUPS, Grants, MAX_APPROVED_FUEL, MAX_MEMORY_MIB, valid_id};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -103,7 +105,7 @@ pub fn write(plugins: &Path, id: &str, grants: &Grants) -> Result<(), String> {
     solidcraft_io::vfs::check_new(&dir.join(format!("{id}.json")).to_string_lossy()).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut grants = grants.clone();
-    grants.folders.sort_by(|a, b| a.name.cmp(&b.name));
+    grants.folders.sort_by_erased(|a, b| a.name.cmp(&b.name));
     let bytes = serde_json::to_vec_pretty(&grants).map_err(|e| e.to_string())?;
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
     let staging = dir.join(format!(".{id}-{}-{stamp}.tmp", std::process::id()));
@@ -178,7 +180,7 @@ impl Synced {
         }
         // Read after taking the stamp: a change made while reading leaves a newer one.
         let stored = read_all(plugins);
-        let ids: BTreeSet<&String> = stored.keys().chain(self.grants.keys()).collect();
+        let ids: BTreeSet<&String> = stored.keys().chain(self.grants.keys()).collect_btree_set();
         for id in ids {
             if stored.get(id) != self.grants.get(id) {
                 match stored.get(id) {
@@ -216,7 +218,7 @@ impl Synced {
         }
         #[cfg(test)]
         perf_tests::count(working.len() + self.grants.len());
-        let ids: Vec<String> = working.keys().chain(self.grants.keys()).cloned().collect::<BTreeSet<_>>().into_iter().collect();
+        let ids: Vec<String> = working.keys().chain(self.grants.keys()).cloned().collect_btree_set().into_iter().collect();
         let mut failed = None;
         for id in ids {
             let (now, seen) = (working.get(&id), self.grants.get(&id));

@@ -37,6 +37,7 @@
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::sort::SliceSort as _;
 
 use crate::group::GroupScale;
 use crate::model::{ConstraintKind, CurveKind, MAX_COORD, Sketch, in_range, radius_in_range};
@@ -628,7 +629,7 @@ impl Tie {
             Tie::Midpoint { p, a, b } | Tie::Equidistant { c: p, a, b } | Tie::Frame { p, o: a, x: b, .. } => vec![p, a, b],
             Tie::SameLength { p1, q1, p2, q2 } => vec![p1, q1, p2, q2],
         };
-        v.sort_unstable();
+        v.sort_erased();
         v.dedup();
         v
     }
@@ -1131,7 +1132,7 @@ pub(crate) fn read_leaving_out(
     }
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); m];
     for (l, list) in sources.iter_mut().enumerate() {
-        list.sort_by_key(Src::key);
+        list.sort_by_key_erased(Src::key);
         list.dedup();
         list.truncate(MAX_SOURCES);
         // A line with a direction runs along it from either end.
@@ -1147,7 +1148,7 @@ pub(crate) fn read_leaving_out(
         }
     }
     for d in &mut dependents {
-        d.sort_unstable();
+        d.sort_erased();
         d.dedup();
     }
 
@@ -1172,7 +1173,7 @@ pub(crate) fn read_leaving_out(
         false
     });
 
-    ties.sort_by_key(Tie::key);
+    ties.sort_by_key_erased(Tie::key);
     ties.dedup();
     let tie_points: Vec<Vec<usize>> = ties.iter().map(|t| t.points(&line).into_iter().filter(|p| *p < n).collect()).collect();
     let mut ties_of = vec![Vec::new(); n];
@@ -1204,7 +1205,7 @@ pub(crate) fn read_leaving_out(
         }
     }
     for (i, list) in adj.iter_mut().enumerate() {
-        list.sort_by_key(|e: &Edge| (e.other(i), e.rel.key()));
+        list.sort_by_key_erased(|e: &Edge| (e.other(i), e.rel.key()));
     }
     Reading { rels, adj, ties, tie_points, ties_of, lines, sources, dependents, using, lines_of, before }
 }
@@ -1281,7 +1282,7 @@ impl Reading {
         }
         let ties = self.ties_of.get(p).into_iter().flatten().chain(lines.iter().flat_map(|l| self.using.get(*l).into_iter().flatten()));
         let mut out: Vec<usize> = ties.flat_map(|t| self.tie_points.get(*t).into_iter().flatten().copied()).filter(|o| *o != p).collect();
-        out.sort_unstable();
+        out.sort_erased();
         out.dedup();
         out
     }

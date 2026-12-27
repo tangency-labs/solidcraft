@@ -6,6 +6,7 @@
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use solidcraft_geom::CollectJsonMap as _;
 
 /// `set`'s default: no change to the setup.
 fn no_change() -> Value {
@@ -38,7 +39,7 @@ pub const SETUP_FIELDS: &[&str] = &[
 
 /// Each setup field, without its own schema: `patched_settings` checks the values.
 fn setup_properties() -> serde_json::Map<String, Value> {
-    SETUP_FIELDS.iter().map(|field| (field.to_string(), Value::Object(serde_json::Map::new()))).collect()
+    SETUP_FIELDS.iter().map(|field| (field.to_string(), Value::Object(serde_json::Map::new()))).collect_json_map()
 }
 
 fn set_schema(_: &mut SchemaGenerator) -> Schema {

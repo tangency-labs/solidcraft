@@ -9,6 +9,7 @@ use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, gusset, joint_plate};
+use solidcraft_geom::SliceSort as _;
 const CONTRACT: TypedContract<JointPlateParams> = TypedContract::new();
 const CHECK_CONTRACT: TypedContract<JointPlateCheckParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
@@ -59,7 +60,7 @@ fn joint_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             members.push(joint_plate::JointMember { member, reach: m.reach.map(|r| r.0) });
         }
         let mut set: Vec<_> = members.iter().map(|m| (m.member.feature.0, m.member.line.clone())).collect();
-        set.sort();
+        set.sort_erased();
         if seen.contains(&set) {
             return Err(bad(cmd, "the same joint is listed twice"));
         }

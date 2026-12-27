@@ -9,6 +9,7 @@
 //! material and hole.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::SliceSort as _;
 use std::collections::HashMap;
 
 use cad_values::Vec2;
@@ -253,7 +254,7 @@ impl Grid {
             return;
         }
         let mut sizes: Vec<f64> = islands.iter().map(|i| (i.hi.x - i.lo.x).max(i.hi.y - i.lo.y)).filter(|s| s.is_finite() && *s > 0.0).collect();
-        sizes.sort_by(f64::total_cmp);
+        solidcraft_geom::sort_f64(&mut sizes);
         let Some(median) = sizes.get(sizes.len() / 2) else { return };
         let cell = median * 2.0;
         if !(cell.is_finite() && cell > 0.0) {
@@ -283,7 +284,7 @@ impl Grid {
         }
         #[cfg(test)]
         probe::add(probe::GRID_PROBES, found.len());
-        found.sort_unstable();
+        found.sort_erased();
         found.dedup();
         Some(found)
     }
@@ -814,7 +815,7 @@ fn stroke_rect(a: Vec2, b: Vec2, w: f64, h: f64) -> Pline {
 
 /// Convex hull, counter-clockwise (monotone chain).
 fn hull(mut pts: Vec<Vec2>) -> Vec<Vec2> {
-    pts.sort_by(|p, q| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y)));
+    pts.sort_by_erased(|p, q| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y)));
     pts.dedup();
     if pts.len() < 3 {
         return pts;
@@ -936,9 +937,9 @@ fn enclosing(loops: &[Pline]) -> Vec<(usize, Option<usize>)> {
     // Sweep along X: the contours whose X range holds the point's X are the only ones to test,
     // then those whose Y range holds its Y.
     let mut by_min: Vec<usize> = (0..loops.len()).collect();
-    by_min.sort_by(|a, b| boxes.get(*a).map(|v| v[0]).unwrap_or(0.0).total_cmp(&boxes.get(*b).map(|v| v[0]).unwrap_or(0.0)));
+    by_min.sort_by_erased(|a, b| boxes.get(*a).map(|v| v[0]).unwrap_or(0.0).total_cmp(&boxes.get(*b).map(|v| v[0]).unwrap_or(0.0)));
     let mut queries: Vec<usize> = (0..loops.len()).collect();
-    queries.sort_by(|a, b| ats.get(*a).map(|v| v.x).unwrap_or(0.0).total_cmp(&ats.get(*b).map(|v| v.x).unwrap_or(0.0)));
+    queries.sort_by_erased(|a, b| ats.get(*a).map(|v| v.x).unwrap_or(0.0).total_cmp(&ats.get(*b).map(|v| v.x).unwrap_or(0.0)));
     let mut result = vec![(0usize, None); loops.len()];
     let mut active: Vec<usize> = Vec::new();
     let mut next = 0;
@@ -955,7 +956,7 @@ fn enclosing(loops: &[Pline]) -> Vec<(usize, Option<usize>)> {
         active.retain(|j| boxes.get(*j).is_some_and(|b| b[2] >= at.x));
         let mut around: Vec<usize> =
             active.iter().copied().filter(|j| *j < i && boxes.get(*j).is_some_and(|b| !outside_box(b, at)) && winds(*j, at)).collect();
-        around.sort_unstable();
+        around.sort_erased();
         *slot = (around.len(), around.last().copied());
     }
     result
@@ -966,7 +967,7 @@ fn enclosing(loops: &[Pline]) -> Vec<(usize, Option<usize>)> {
 fn nest(loops: Vec<Pline>) -> Vec<Island> {
     // Each area once, not at every comparison; equal areas keep their order (the sort is stable).
     let mut keyed: Vec<(f64, Pline)> = loops.into_iter().map(|p| (p.area().abs(), p)).collect();
-    keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
+    keyed.sort_by_erased(|a, b| b.0.total_cmp(&a.0));
     let loops: Vec<Pline> = keyed.into_iter().map(|(_, p)| p).collect();
     let depth_parent = enclosing(&loops);
     let mut islands: Vec<Island> = Vec::new();

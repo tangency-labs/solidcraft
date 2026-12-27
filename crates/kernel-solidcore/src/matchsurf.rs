@@ -34,6 +34,7 @@ use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
+use solidcraft_math::SliceSort as _;
 use solidcraft_smlib::sweeps::Curve;
 
 use crate::body::Body;
@@ -1107,7 +1108,7 @@ fn support_faces(target: &Body, chain: &Chain, poly: &[Vec3], leave: Vec3) -> Re
                 .into(),
         ));
     }
-    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out.sort_by_erased(|a, b| b.1.total_cmp(&a.1));
     Ok(out)
 }
 

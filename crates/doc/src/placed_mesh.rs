@@ -1,6 +1,7 @@
 //! Reference triangles belong to a definition, even while its occurrences move. Keep one lazy
 //! source mesh and map it into each pose; retain the exact placed B-rep separately in ModelBody.
 use cad_geom::det::DetMath;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
@@ -515,7 +516,7 @@ fn mesh_outlines(positions: &[Vec3], triangles: &[[u32; 3]], fan_diagonals: &[[u
             }
         }
     }
-    sides.sort_unstable();
+    sides.sort_erased();
     let marked: std::collections::HashSet<(u32, u32)> = fan_diagonals.iter().map(|&[a, b]| (a.min(b), a.max(b))).filter(|&(a, b)| a != b).collect();
     let cos = 30f64.to_radians().det_cos();
     let mut edges = Vec::new();

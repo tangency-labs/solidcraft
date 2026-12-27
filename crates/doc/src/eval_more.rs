@@ -1727,7 +1727,7 @@ fn exact_rib_band(ss: &SolvedSketch, ids: &[String], half: f64) -> Option<(Regio
 /// other are one; a span is only tested at its middle, clear of the faces at its ends.
 fn ray_entry(mut cuts: Vec<f64>, tol: f64, inside: impl Fn(f64) -> bool) -> Option<(f64, f64)> {
     cuts.retain(|c| c.is_finite() && *c > 0.0);
-    cuts.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut cuts);
     cuts.dedup_by(|c, prev| *c - *prev <= tol);
     let mut start = 0.0;
     for c in cuts {
@@ -5514,7 +5514,7 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
     }
     for (key, mut members) in shared {
         let fold = matches!(by, PanelsBy::Fold(_));
-        members.sort_by(|x, y| x.0.total_cmp(&y.0));
+        members.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
         // When a Pattern or Mirror applies several fold copies under one feature id, continue
         // numbering from the highest rank already tagged on the same source panel so every copy
         // keeps a distinct persistent panel key (#25429).

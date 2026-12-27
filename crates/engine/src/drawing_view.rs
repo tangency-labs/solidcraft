@@ -10,6 +10,8 @@
 //! A body placed through a reference occurrence is a reference part: it doesn't set the view's extents
 //! when model parts are there too ([`measure`]).
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -542,7 +544,7 @@ fn pose_key(pose: &Pose) -> (Vec<(u64, Vec<u64>)>, Option<StudyStep>) {
         Pose::Designed | Pose::Study(_) => Vec::new(),
         Pose::Joints(joints) => joints.iter().map(|j| (j.joint, j.values.iter().map(|v| (v + 0.0).to_bits()).collect())).collect(),
     };
-    joints.sort();
+    joints.sort_erased();
     let study = if let Pose::Study(at) = pose { Some(*at) } else { None };
     (joints, study)
 }
@@ -834,7 +836,7 @@ pub fn overlays(sessions: &mut ViewSessions, view: &DrawnView, own: &ShownSet) -
 /// is within [`EPS`] of `own`'s: exact placements, not meshes, decide it.
 pub fn moved(own: &ShownSet, mut other: ShownSet) -> ShownSet {
     let placed: BTreeMap<(&[u64], &str), &ModelBody> =
-        own.bodies.iter().filter_map(|b| Some(((b.path.as_slice(), b.body.as_str()), own.body(b)?))).collect();
+        own.bodies.iter().filter_map(|b| Some(((b.path.as_slice(), b.body.as_str()), own.body(b)?))).collect_btree_map();
     let same = |a: &ModelBody, b: &ModelBody| {
         a.source_transform.iter().flatten().zip(b.source_transform.iter().flatten()).all(|(x, y)| (x - y).abs() <= EPS)
     };
@@ -870,7 +872,7 @@ pub fn shown(s: &Session) -> std::result::Result<ShownSet, Unmeasured> {
     let state = s.world_state().map_err(|_| Unmeasured::NotPlaced)?;
     // The world state names each placed body as this walk does, so its name finds its path.
     let mut placed: BTreeMap<String, (Vec<u64>, String)> =
-        s.doc.body_frames_with_source(&s.model.state()).into_iter().map(|(name, body, _, path, _)| (name, (path, body))).collect();
+        s.doc.body_frames_with_source(&s.model.state()).into_iter().map(|(name, body, _, path, _)| (name, (path, body))).collect_btree_map();
     let references = s.doc.reference_occurrences();
     let bodies: Vec<Shown> = state
         .bodies

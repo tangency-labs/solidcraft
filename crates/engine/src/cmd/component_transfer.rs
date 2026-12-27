@@ -12,7 +12,7 @@ fn unique_frames(s: &Session, cmd: &str) -> Result<UniqueFrames> {
     for occurrence in &doc.occurrences {
         children.entry(occurrence.parent).or_default().push(occurrence);
     }
-    let mut frames = BTreeMap::from([(0, Some((Vec::new(), solidcraft_doc::IDENTITY)))]);
+    let mut frames = solidcraft_geom::btree_map_from([(0, Some((Vec::new(), solidcraft_doc::IDENTITY)))]);
     let mut stack = vec![(0, Vec::new(), solidcraft_doc::IDENTITY)];
     let mut work = 0usize;
     while let Some((component, path, matrix)) = stack.pop() {
@@ -44,7 +44,7 @@ fn body_names(s: &Session, p: &Value, cmd: &str, allow_boundary: bool) -> Result
         return Err(bad(cmd, "bodies must be an array of body names"));
     }
     let names = string_list(cmd, p, "bodies")?;
-    if names.is_empty() || names.len() > 1000 || names.iter().collect::<BTreeSet<_>>().len() != names.len() {
+    if names.is_empty() || names.len() > 1000 || names.iter().collect_btree_set().len() != names.len() {
         return Err(bad(cmd, "bodies must list 1..1000 distinct existing definition bodies"));
     }
     if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) && !allow_boundary {
@@ -111,7 +111,7 @@ fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, cmd:
         return Err(bad(cmd, "body transfer exceeds supported rigid coordinate range"));
     }
     let inherited = (!s.doc.appearances.bodies.contains_key(name)).then(|| s.doc.appearances.components.get(&from).cloned()).flatten();
-    let paths: BTreeSet<u64> = source.0.iter().chain(&destination.0).copied().collect();
+    let paths: BTreeSet<u64> = source.0.iter().chain(&destination.0).copied().collect_btree_set();
     let uncaptured = s.uncaptured_moves();
     let captures: Vec<_> = paths.into_iter().filter_map(|id| uncaptured.get(&id).map(|transform| (id, *transform))).collect();
     drop(uncaptured);

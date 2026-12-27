@@ -24,6 +24,7 @@ use solidcraft_doc::Document;
 use solidcraft_doc::bom::{Mass, Tree, Unmade};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::fields::{Component, Documented, SHEET_METAL, SheetBody, SheetMetal, Values};
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::cell::{Content, DESCENDER_OF_CAP, HAlign, PADDING_MM, Part, Source, Warning, place_lines, right_to_left};
 use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{LabelAlign, SheetLayout};
@@ -82,7 +83,7 @@ impl Set {
     /// The faces it is set in, each once, in order of id: one family name can mean another face once
     /// a font is installed or removed, and that face has another id.
     pub fn faces(&self) -> Vec<[u8; 32]> {
-        let ids: std::collections::BTreeSet<[u8; 32]> = self.fonts.iter().map(|font| font.id).collect();
+        let ids: std::collections::BTreeSet<[u8; 32]> = self.fonts.iter().map(|font| font.id).collect_btree_set();
         ids.into_iter().collect()
     }
 }

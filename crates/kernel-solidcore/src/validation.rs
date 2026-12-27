@@ -14,6 +14,7 @@
 //! [`failing_check`] check a body on request. The worker threads the kernel starts for a step run
 //! under the same mode ([`crate::par`]).
 
+use solidcraft_math::SliceSort as _;
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -880,9 +881,9 @@ pub(crate) fn inherited_untouched_warnings(
     }
     let mut had: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (operand, (mut faces, mut edges)) in operands.iter().zip(from) {
-        faces.sort_unstable();
+        faces.sort_erased();
         faces.dedup();
-        edges.sort_unstable();
+        edges.sort_erased();
         edges.dedup();
         if faces.is_empty() && edges.is_empty() {
             continue;

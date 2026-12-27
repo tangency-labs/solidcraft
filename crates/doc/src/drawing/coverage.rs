@@ -17,6 +17,7 @@
 //! made, named from exact history; unknown when the faces a view draws of it aren't; not applicable
 //! when only reference parts draw it, or no view draws a face it made.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::{HashMap, HashSet};
 
 use super::dimension::Reference;
@@ -77,7 +78,7 @@ pub fn of<'r, A: Clone>(doc: &Document, annotations: impl IntoIterator<Item = (A
     let mut by: HashMap<u64, Vec<A>> = HashMap::new();
     for (annotation, references) in annotations {
         let mut features: Vec<u64> = references.into_iter().filter_map(|r| timeline.covers(r)).collect();
-        features.sort_unstable();
+        features.sort_erased();
         features.dedup();
         for feature in features {
             by.entry(feature).or_default().push(annotation.clone());

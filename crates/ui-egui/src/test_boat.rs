@@ -10,6 +10,7 @@
 //! the zoom direction all show. Pan and zoom are held so the boat never leaves its box.
 
 use cad_geom::det::DetMath;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::OnceLock;
 
@@ -167,7 +168,7 @@ pub(crate) fn project(model: &Model, cam: &Camera, rect: Rect) -> Frame {
         .filter(|&i| model.normals[i].dot(eye - model.centroids[i]) > 0.0 && !model.triangles[i].iter().any(|&v| behind[usize::from(v)]))
         .map(|i| ((eye - model.centroids[i]).len(), i))
         .collect();
-    visible.sort_by(|a, b| b.0.total_cmp(&a.0));
+    visible.sort_by_erased(|a, b| b.0.total_cmp(&a.0));
     let indices = visible.into_iter().flat_map(|(_, i)| model.triangles[i].map(u32::from)).collect();
     Frame { points, shades, indices }
 }

@@ -6,7 +6,8 @@ use super::*;
 pub(super) fn fit_neighborhood(cage: &Cage, tolerance: f64) -> Result<Option<Fit>> {
     let Some(level) = (2..=6).find(|&level| grid_samples_exceed_budget(cage.faces.len(), (1 << (level + 1)) + 1)) else { return Ok(None) };
     let exact = patches(cage)?;
-    let needed: BTreeSet<_> = cage.faces.iter().zip(&exact).filter(|(_, patch)| patch.is_none()).flat_map(|(face, _)| face.iter().copied()).collect();
+    let needed: BTreeSet<_> =
+        cage.faces.iter().zip(&exact).filter(|(_, patch)| patch.is_none()).flat_map(|(face, _)| face.iter().copied()).collect_btree_set();
     if needed.is_empty() {
         return Ok(None);
     }
@@ -26,7 +27,7 @@ pub(super) fn fit_neighborhood(cage: &Cage, tolerance: f64) -> Result<Option<Fit
     if local.patches.len() != roots.len() {
         return Err(bad("compact CAD fit lost its source charts"));
     }
-    let mut fitted: BTreeMap<_, _> = roots.into_iter().zip(local.patches).collect();
+    let mut fitted: BTreeMap<_, _> = roots.into_iter().zip(local.patches).collect_btree_map();
     // The common symmetric stations preserve reversed fitted seams. Beside
     // an exact patch its boundary is already cubic, so interpolation at the
     // same stations reproduces that same boundary.

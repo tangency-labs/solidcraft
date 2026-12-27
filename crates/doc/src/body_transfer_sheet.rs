@@ -1,4 +1,5 @@
 //! World-frame metadata at a timeline body ownership boundary.
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::prelude::*;
 
 use crate::{DocError, Mat, ModelState, Result, apply_point, apply_vector};
@@ -22,7 +23,7 @@ pub(crate) fn remap_sheet_metadata(st: &mut ModelState, names: &[String], transf
     if names.len() > 1000 || sheets.saturating_add(st.threads.len()) > 100_000 || !transform.iter().flatten().all(|v| v.is_finite()) {
         return Err(DocError::Invalid("body transfer metadata exceeds its finite processing budget".into()));
     }
-    let names: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let names: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect_btree_set();
     if !st.surface_sheets.iter().any(|s| names.contains(s.body.as_str())) && !st.threads.iter().any(|t| names.contains(t.body.as_str())) {
         return Ok(());
     }

@@ -15,6 +15,7 @@ use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::SliceSort as _;
 
 use crate::body::Body;
 use crate::point_path::{MAX_CURVE_POINTS, curve_path};
@@ -247,13 +248,13 @@ impl<'a> FaceTrims<'a> {
                 intervals.push((a.min(b), a.max(b)));
             }
         }
-        cuts.sort_by(f64::total_cmp);
+        solidcraft_math::sort_f64(&mut cuts);
         let (pairs, leftover) = cuts.as_chunks::<2>();
         if !leftover.is_empty() {
             return Err(KernelError::Invalid("iso curve: trim loop has an unpaired crossing".into()));
         }
         intervals.extend(pairs.iter().map(|&[a, b]| (a, b)));
-        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        intervals.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         let mut ranges: Vec<(f64, f64)> = Vec::new();
         for (a, b) in intervals {
             let (a, b) = (a.max(lo), b.min(hi));

@@ -10,6 +10,7 @@
 
 use super::{curve_controls, seg_box};
 use cad_values::{Loop2, Region2, Seg2, Vec2};
+use solidcraft_math::SliceSort as _;
 use solidcraft_math::prelude::*;
 
 /// Coordinates (and tolerances) past this size, or not finite, keep a scan in its full form.
@@ -211,7 +212,7 @@ impl Index {
                 }
             }
         }
-        out.sort_unstable();
+        out.sort_erased();
         out.dedup();
     }
 }
@@ -434,7 +435,7 @@ impl LoopSet {
         boxes.query(Rect::point(*first).grown(self.pad), &mut other);
         out.extend(other);
         out.retain(|&o| o > h);
-        out.sort_unstable();
+        out.sort_erased();
         out.dedup();
     }
 }

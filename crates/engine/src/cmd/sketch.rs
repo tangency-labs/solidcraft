@@ -4,6 +4,8 @@ use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
     Analysis, Budget, ConstraintKind, CurveKind, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports, line_on_support,
@@ -1253,7 +1255,7 @@ fn connect_points_keeping(sk: &mut Sketch, first: usize, p: &Value, joined: &[us
     }
     // The existing points by x, for a range lookup per new point.
     let mut old: Vec<(Vec2, usize)> = (0..first.min(sk.points.len())).filter_map(|i| Some((sk.point(i)?, i))).collect();
-    old.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    old.sort_by_erased(|a, b| a.0.x.total_cmp(&b.0.x));
     let mut ties = Vec::new();
     for q in first..sk.points.len() {
         if sk.points.get(q).is_some_and(|pt| pt.exprs.is_some()) || joined.contains(&q) {
@@ -1268,7 +1270,7 @@ fn connect_points_keeping(sk: &mut Sketch, first: usize, p: &Value, joined: &[us
         }
     }
     // Remove higher-indexed new points first so `o < first` and lower `q` indices stay valid.
-    ties.sort_by_key(|a| std::cmp::Reverse(a.1));
+    ties.sort_by_key_erased(|a| std::cmp::Reverse(a.1));
     let mut cons = Vec::new();
     for (o, q) in ties {
         if let Some(survive_after) = if keep.contains(&q) { None } else { merge_points(sk, o, q) } {
@@ -1297,7 +1299,7 @@ pub(super) fn untie_offset_corners(sk: &mut Sketch, first_curve: usize) -> Resul
         .filter_map(|o| o.topology.as_ref())
         .flat_map(|t| t.roles.iter().flat_map(|r| [&r.start, &r.end]))
         .filter_map(|id| sk.point_index(id))
-        .collect();
+        .collect_btree_set();
     let mut own = std::collections::BTreeMap::new();
     for i in first_curve..sk.curves.len() {
         let used: Vec<usize> = corners.iter().copied().filter(|n| sk.curves.get(i).is_some_and(|c| c.kind.uses(*n))).collect();
@@ -6945,7 +6947,7 @@ fn angle_by_sector(a: usize, b: usize, (a0, a1): (Vec2, Vec2), (b0, b1): (Vec2, 
     let ta = (t - x).angle();
     // The four rays from the intersection, with their line and direction sign.
     let mut rays: Vec<(f64, usize, bool)> = vec![(da.angle(), a, true), ((-da).angle(), a, false), (db.angle(), b, true), ((-db).angle(), b, false)];
-    rays.sort_by(|p, q| p.0.total_cmp(&q.0));
+    rays.sort_by_erased(|p, q| p.0.total_cmp(&q.0));
     let tau = std::f64::consts::TAU;
     for k in 0..4 {
         let (s0, l0, p0) = rays[k];
@@ -7166,15 +7168,15 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
         sk.remove_wire_constraints(&wire_cons);
         sk.remove_wires(&wires);
-        let selected_curves = curves.iter().copied().collect::<std::collections::BTreeSet<_>>();
-        let selected_points = points.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        let selected_curves = curves.iter().copied().collect_btree_set();
+        let selected_points = points.iter().copied().collect_btree_set();
         let removed = sk
             .curves
             .iter()
             .enumerate()
             .filter(|(index, curve)| selected_curves.contains(index) || curve.kind.point_ids().iter().any(|point| selected_points.contains(point)))
             .map(|(_, curve)| curve.id.as_str())
-            .collect::<std::collections::BTreeSet<_>>();
+            .collect_btree_set();
         for offset in &sk.offsets {
             let Some(topology) = &offset.topology else { continue };
             if offset.outputs.iter().any(|id| removed.contains(id.as_str()))
@@ -7188,7 +7190,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // An offset follows its source curves: deleting one releases the offset, and its curves
         // stay as ordinary geometry, as when one of its own curves is deleted.
-        let gone = removed.iter().map(|id| id.to_string()).collect::<std::collections::BTreeSet<_>>();
+        let gone = removed.iter().map(|id| id.to_string()).collect_btree_set();
         sk.release_offsets_following(&gone);
         if sk.constraints.iter().any(|c| cons.contains(&c.id) && matches!(c.kind, ConstraintKind::OffsetDistance { .. })) {
             let report = solve_current(sk, doc)?;
@@ -7673,7 +7675,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
                     let at =
                         vec2(v).ok_or_else(|| bad(cmd, format!("moves[{k}]: `near` must be a point [x, y] of numbers (each below 1e9 in size)")))?;
                     let mut d: Vec<(f64, usize)> = (0..sk.points.len()).filter_map(|i| Some((sk.point(i)?.dist(at), i))).collect();
-                    d.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    d.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
                     match d.as_slice() {
                         [(best, q), rest @ ..] if *best <= tol => {
                             if rest.first().is_some_and(|(next, _)| *next - *best <= 1e-9) {

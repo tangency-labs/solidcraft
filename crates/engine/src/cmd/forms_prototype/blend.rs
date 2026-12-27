@@ -76,7 +76,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let bytes = solidcraft_io::vfs::read(&args.path, solidcraft_io::blend::MAX_BLEND_BYTES).map_err(error)?;
     let Import { mut objects, rejected } = solidcraft_io::blend::read(&bytes).map_err(error)?;
     if !args.objects.is_empty() {
-        let names: BTreeSet<_> = args.objects.iter().collect();
+        let names: BTreeSet<_> = args.objects.iter().collect_btree_set();
         if names.len() != args.objects.len() || names.iter().any(|n| objects.iter().filter(|o| &o.name == *n).count() != 1) {
             return Err(error("each selected object must identify one supported mesh"));
         }
@@ -132,7 +132,7 @@ fn cages(s: &Session, args: &params::BlendExport) -> Result<Vec<Object>> {
             objects.push(object(part.name.clone(), &part.definition, part.levels.unwrap_or(f.levels))?);
         }
     } else {
-        let ids: BTreeSet<_> = args.features.iter().copied().collect();
+        let ids: BTreeSet<_> = args.features.iter().copied().collect_btree_set();
         if ids.len() != args.features.len() {
             return Err(error("duplicate Form feature ids"));
         }
@@ -166,7 +166,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if !args.surface && (args.operation.is_some() || args.targets.is_some()) {
         return Err(error("CAD operations apply only to surface export"));
     }
-    if args.features.iter().copied().collect::<BTreeSet<_>>().len() != args.features.len() {
+    if args.features.iter().copied().collect_btree_set().len() != args.features.len() {
         return Err(error("duplicate export feature ids"));
     }
     solidcraft_io::vfs::check(&args.path).map_err(error)?;

@@ -1,5 +1,6 @@
 //! Keep the parts of a newer drawing this build can't read, apart from the editable record.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -88,7 +89,7 @@ struct RetainedList {
 
 impl RetainedList {
     fn weave<'a, T>(&'a self, readable: Vec<Value>, live: impl Fn(Value) -> T, hold: impl Fn(&'a Retained) -> T) -> Vec<T> {
-        let current: BTreeMap<_, _> = readable.iter().enumerate().filter_map(|(i, value)| record_key(value).map(|key| (key, i))).collect();
+        let current: BTreeMap<_, _> = readable.iter().enumerate().filter_map(|(i, value)| record_key(value).map(|key| (key, i))).collect_btree_map();
         let positions: Vec<_> = self.original.iter().map(|key| key.as_ref().and_then(|key| current.get(key)).copied()).collect();
         let mut next = None;
         let mut slots: Vec<_> = positions
@@ -283,7 +284,7 @@ impl NewerDrawing {
     }
 
     pub(super) fn remember_references(&mut self, drawing: &Drawing) {
-        let visible: BTreeSet<_> = drawing.ids().collect();
+        let visible: BTreeSet<_> = drawing.ids().collect_btree_set();
         // We cannot know the fields of an opaque record. Treat every exact drawing id in it
         // as a potential reference, and never give its ids to a newly authored object.
         for value in

@@ -7,6 +7,8 @@
 //! with the same settings measured it is not measured again ([`PairCache`]), nor are a body's box
 //! and the nearest neighbours' distances; within one sweep, nor is a body's triangle set.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -504,7 +506,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     // `pairs`: the bodies in the pairs.
     let subjects: Vec<usize> = if let Some(set) = &pair_set {
         let mut all: Vec<usize> = set.iter().flat_map(|&(i, j)| [i, j]).collect();
-        all.sort_unstable();
+        all.sort_erased();
         all.dedup();
         all
     } else if p.get("bodies").is_none_or(Value::is_null) {
@@ -667,7 +669,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
                     _ => false,
                 })
                 .collect();
-            listed.sort_unstable();
+            listed.sort_erased();
             let skipped = listed.len().saturating_sub(MAX_PAIRS);
             listed.truncate(MAX_PAIRS);
             (listed, skipped)
@@ -721,7 +723,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         let mut victims: Vec<(bool, usize, usize)> =
             shapes.iter().enumerate().filter_map(|(i, slot)| slot.as_ref().map(|sh| (keep.contains(&i), sh.estimated_bytes(), i))).collect();
         // Evict bodies not needed by the next chunk first, largest hierarchies first.
-        victims.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+        victims.sort_by_erased(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
         for (_, _, i) in victims {
             if *active_bytes <= budget {
                 break;
@@ -1160,7 +1162,7 @@ fn collect_pair_results(
             });
         }
     }
-    near.sort_by(|x, y| x.distance_mm.total_cmp(&y.distance_mm));
+    near.sort_by_erased(|x, y| x.distance_mm.total_cmp(&y.distance_mm));
 
     let mut nearest_out = BTreeMap::new();
     if ctx.nearest > 0 {
@@ -1769,11 +1771,11 @@ fn nearest_lists(
             #[cfg(test)]
             tests::LISTED.with(|c| c.set(c.get() + n));
             let mut c: Vec<(f64, usize)> = (0..n).filter(|&j| allowed(i, j)).map(|j| (gap_of(i, j), j)).filter(|(g, _)| g.is_finite()).collect();
-            c.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+            c.sort_by_erased(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
             Candidates::List(c, 0)
         }
     };
-    let mut order: BTreeMap<usize, Candidates> = subjects.iter().map(|&i| (i, start(i))).collect();
+    let mut order: BTreeMap<usize, Candidates> = subjects.iter().map(|&i| (i, start(i))).collect_btree_map();
     // The bodies each body has a distance to in `known` (only its `key` form is ever looked up).
     let mut met: HashMap<usize, Vec<usize>> = HashMap::new();
     let add_met = |met: &mut HashMap<usize, Vec<usize>>, (a, b): (usize, usize)| {
@@ -1803,7 +1805,7 @@ fn nearest_lists(
                 l.push((j, d));
             }
         }
-        l.sort_by(|x, y| x.1.total_cmp(&y.1).then(x.0.cmp(&y.0)));
+        l.sort_by_erased(|x, y| x.1.total_cmp(&y.1).then(x.0.cmp(&y.0)));
         l
     };
     // Each round measures, for every subject not settled yet, the next `count` candidates.
@@ -1842,7 +1844,7 @@ fn nearest_lists(
             }
         }
     }
-    order.keys().map(|&i| (i, measured(known, &met, i).into_iter().take(count).collect())).collect()
+    order.keys().map(|&i| (i, measured(known, &met, i).into_iter().take(count).collect())).collect_btree_map()
 }
 
 /// One subject's candidates, met in the order of the full list of them sorted by (box gap, body):

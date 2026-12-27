@@ -14,6 +14,7 @@
 //! fails the script with `what` when `ok` is false. The transcendental `Math` functions are
 //! solidcore's deterministic ones (`cad_geom::det`), as everywhere else in the app.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -114,7 +115,7 @@ pub fn script_commands() -> Vec<&'static str> {
         .filter(|s| s.planned.is_none() && !NOT_IN_SCRIPTS.contains(&s.id) && bindable(s.id))
         .map(|s| s.id)
         .collect();
-    ids.sort_unstable();
+    ids.sort_erased();
     ids.dedup();
     ids
 }

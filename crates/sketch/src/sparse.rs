@@ -11,6 +11,7 @@
 //! pivot that loses nearly all of its diagonal to cancellation (a system on the edge of
 //! singular) gets no answer here: the caller then solves it densely, as before.
 
+use solidcraft_geom::CollectBTree as _;
 /// The structure of a symmetric matrix's Cholesky factor in a fill-reducing order.
 #[derive(Clone, Debug)]
 pub(crate) struct Pattern {
@@ -62,7 +63,7 @@ impl Pattern {
         let mut order = Vec::with_capacity(n);
         let mut neighbours: Vec<Vec<usize>> = Vec::with_capacity(n);
         // Unknowns by degree, for the minimum: (degree, unknown), stale entries skipped.
-        let mut by_degree: std::collections::BTreeSet<(usize, usize)> = adj.iter().enumerate().map(|(v, s)| (s.len(), v)).collect();
+        let mut by_degree: std::collections::BTreeSet<(usize, usize)> = adj.iter().enumerate().map(|(v, s)| (s.len(), v)).collect_btree_set();
         while let Some((d, v)) = by_degree.pop_first() {
             if done.get(v).copied().unwrap_or(true) || adj.get(v).map(std::collections::BTreeSet::len) != Some(d) {
                 continue;

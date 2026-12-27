@@ -9,6 +9,7 @@
 //! keeps its id.
 
 use serde_json::Value;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::bspline::{self, HPoint};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Seg2, Vec2, Vec3};
@@ -114,7 +115,7 @@ pub(super) fn round_freeform_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &st
     // The corner and the points a cut-back side no longer uses go, unless another curve uses
     // them (never the origin).
     gone.retain(|p| *p != 0 && !sk.curves.iter().any(|c| c.kind.uses(*p)));
-    gone.sort_unstable();
+    gone.sort_erased();
     gone.dedup();
     sk.remove_points(&gone);
     let arc = sk.curve_index(&arc_id).ok_or_else(|| bad(cmd, "the fillet arc is gone"))?;
@@ -166,7 +167,7 @@ pub(super) fn chamfer_freeform_corner(sk: &mut Sketch, p: &Value, da: f64, db: f
     // The corner and the points a cut-back side no longer uses go, unless another curve uses
     // them (never the origin).
     gone.retain(|p| *p != 0 && !sk.curves.iter().any(|c| c.kind.uses(*p)));
-    gone.sort_unstable();
+    gone.sort_erased();
     gone.dedup();
     sk.remove_points(&gone);
     sk.curve_index(&chamfer_id).map(Some).ok_or_else(|| bad(cmd, "the chamfer line is gone"))
@@ -203,7 +204,7 @@ fn setback(side: &Side, pc: Vec2, d: f64, id: &str, cmd: &str) -> Result<f64> {
             .map(|h| i as f64 + seg.closest_param(h))
             .filter(|u| (u - side.corner_u()).abs() > NEAR)
             .collect();
-        found.sort_by(|a, b| (a - side.corner_u()).abs().total_cmp(&(b - side.corner_u()).abs()));
+        found.sort_by_erased(|a, b| (a - side.corner_u()).abs().total_cmp(&(b - side.corner_u()).abs()));
         if let Some(u) = found.first().copied() {
             if side.at(u).dist(side.far) <= NEAR {
                 break;

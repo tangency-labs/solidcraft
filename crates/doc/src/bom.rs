@@ -33,6 +33,7 @@
 //! placements, the copies joining the part, is that many parts: each whole copy of its bodies counts
 //! as one more wherever the part is placed, and one of it weighs one part (`copied_parts`).
 
+use solidcraft_geom::SliceSort as _;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -563,7 +564,7 @@ fn same_copy_as_seed<'a>(
                     HardwareCount::add(&mut out, &one, 1);
                 }
             }
-            out.sort_by(HardwareCount::order);
+            out.sort_by_erased(HardwareCount::order);
             out
         };
         if hardware(&copy.name) != hardware(&seed.name) {
@@ -920,7 +921,7 @@ impl<'a> Tree<'a> {
                 }
             }
         }
-        found.sort_by(HardwareCount::order);
+        found.sort_by_erased(HardwareCount::order);
         found
     }
 
@@ -962,7 +963,7 @@ impl<'a> Tree<'a> {
             grouped.entry(GroupKey { part, bom_type: entry.member.bom_type, kit }).or_default().push(i);
         }
         let mut rows: Vec<Row> = grouped.values().filter_map(|members| self.row(listing, paths, members, under, parents, per)).collect();
-        rows.sort_by(list_order);
+        rows.sort_by_erased(list_order);
         for (item, row) in (1..).zip(&mut rows) {
             row.item = item;
         }
@@ -987,7 +988,7 @@ impl<'a> Tree<'a> {
                     held.extend(std::iter::repeat_n(p, self.per_placement(child.member.component)));
                 }
             }
-            held.sort_unstable();
+            held.sort_erased();
             let next = kit_ids.len() as u32;
             let kit = *kit_ids.entry(held).or_insert(next);
             let next = placed_ids.len() as u32;
@@ -1008,7 +1009,7 @@ impl<'a> Tree<'a> {
         let listed: Vec<&Entry> = members.iter().filter_map(|&i| listing.entries.get(i)).collect();
         let first = listed.first()?;
         let mut components: Vec<u64> = listed.iter().map(|e| e.member.component).collect();
-        components.sort_unstable();
+        components.sort_erased();
         components.dedup();
         let member = Member { component: *components.first()?, bom_type: first.member.bom_type };
         // A placement whose part was copied as bodies counts each copy too, and adds its quantity once
@@ -1016,7 +1017,7 @@ impl<'a> Tree<'a> {
         let amounts = |e: &&Entry| std::iter::repeat_n(self.amounts.get(&e.member.component), self.per_placement(e.member.component));
         let count = listed.iter().map(|e| self.per_placement(e.member.component) as u64).fold(0u64, u64::saturating_add);
         let mut taken: Vec<Vec<u64>> = members.iter().filter_map(|&i| paths.get_mut(i).map(std::mem::take)).filter(|p| !p.is_empty()).collect();
-        taken.sort_unstable();
+        taken.sort_erased();
         // What one of it holds is listed under it.
         let inside: Vec<usize> = members.iter().flat_map(|&i| listing.kids.get(i).into_iter().flatten().copied()).collect();
         let mut chain = parents.to_vec();

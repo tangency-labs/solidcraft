@@ -103,7 +103,7 @@ pub(crate) fn fit(
     let span = 1_usize << level;
     let width = span + 1;
     let check = 2 * span + 1;
-    let mut indices: BTreeSet<usize> = (0..=span.min(8)).map(|i| i * span / span.min(8)).collect();
+    let mut indices: BTreeSet<usize> = (0..=span.min(8)).map(|i| i * span / span.min(8)).collect_btree_set();
     // Two more stations at each end beside a star point, where the roots' parameters are singular
     // (the unedited Box: seam kinks of 0.10° with them, 0.26° without).
     let star = if rings.is_empty() { Vec::new() } else { vec![3, 3 * span / 16] };

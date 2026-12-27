@@ -11,6 +11,8 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::simple_shape::{SimpleShape, best_fit};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -697,7 +699,7 @@ struct Expanded {
 /// The features of component `comp` that hold the bodies of the design `link` names: its Import
 /// feature, and the Mesh Import feature of that design's file beside it.
 fn imported_features(doc: &Document, comp: u64, link: &DesignLink) -> BTreeSet<u64> {
-    let mut features = BTreeSet::from([link.feature]);
+    let mut features = solidcraft_geom::btree_set_from([link.feature]);
     if let Some(name) = std::path::Path::new(&link.path).file_name() {
         for f in doc.features.iter().filter(|f| f.component == comp && f.id != link.feature) {
             if matches!(&f.kind, FeatureKind::MeshImport { file, .. }
@@ -730,7 +732,7 @@ fn parts(
     out: &mut UrdfPackage,
 ) -> Result<BTreeMap<u64, Part>> {
     let (decals, expanded) = (scoped_to.decals, scoped_to.expanded);
-    let mut used: BTreeSet<u64> = doc.occurrences.iter().map(|o| o.component).collect();
+    let mut used: BTreeSet<u64> = doc.occurrences.iter().map(|o| o.component).collect_btree_set();
     used.insert(0);
     let mut decal_total = 0usize;
     let mut parts = BTreeMap::new();
@@ -2086,7 +2088,7 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
         model: std::mem::take(&mut run.model),
         notes,
         report: std::mem::take(&mut run.report),
-        placed: BTreeMap::from([(0, (root, IDENTITY))]),
+        placed: solidcraft_geom::btree_map_from([(0, (root, IDENTITY))]),
         joint_names: BTreeMap::new(),
         scope: ctx.index,
         prefix: ctx.prefix.clone(),
@@ -2218,7 +2220,7 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
     let mut queue = VecDeque::from([0]);
     // In id order, as the solver's queue, so both keep the same joint where two could reach a part.
     let mut grounded: Vec<u64> = doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect();
-    grounded.sort_unstable();
+    grounded.sort_erased();
     for id in grounded {
         if tree.fix(id, true)?.is_some() {
             queue.push_back(id);
@@ -2349,9 +2351,10 @@ fn resolve_scope_mimics(model: &mut UrdfModel, scope: &ScopeInfo, format: &str, 
             // The joint's own id from the map of this design's joints, not from the id's bits.
             scope.ids.get(&id).map(|own| ((*own, dof), i))
         })
-        .collect();
+        .collect_btree_map();
     let links = &assembly.links;
-    let linear: BTreeMap<(u64, usize), &joints::MotionLink> = links.iter().filter(|l| l.coupling_is_linear()).map(|l| ((l.b, l.ib), l)).collect();
+    let linear: BTreeMap<(u64, usize), &joints::MotionLink> =
+        links.iter().filter(|l| l.coupling_is_linear()).map(|l| ((l.b, l.ib), l)).collect_btree_map();
     for l in links {
         let follower = name(l.b);
         if !l.coupling_is_linear() {
@@ -2366,7 +2369,7 @@ fn resolve_scope_mimics(model: &mut UrdfModel, scope: &ScopeInfo, format: &str, 
         // The farthest driver in the URDF is free there: every link past it ends outside the URDF.
         let (mut driver, mut ratio, mut offset) = ((l.a, l.ia), l.ratio, l.offset);
         let mut found = index.get(&driver).map(|&i| (i, ratio, offset));
-        let mut seen = BTreeSet::from([(l.b, l.ib)]);
+        let mut seen = solidcraft_geom::btree_set_from([(l.b, l.ib)]);
         let mut cycle = false;
         while let Some(prev) = linear.get(&driver) {
             if !seen.insert(driver) {

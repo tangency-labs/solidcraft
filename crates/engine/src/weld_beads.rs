@@ -9,6 +9,7 @@ use solidcraft_doc::weld::{WeldPick, WeldSettings};
 use solidcraft_doc::weld_build::{BuiltWeld, WeldBuildRefusal, WeldNotice, WeldTask};
 use solidcraft_doc::{Mat, ModelBody, ModelState, apply_point};
 use solidcraft_geom::Aabb3;
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_kernel::api::record::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -257,7 +258,7 @@ struct Built {
 /// bead's edges lies within a built bead's accuracy of its faces or inside it: exact faces, no
 /// meshes.
 fn touched(settings: &WeldSettings, model: &ModelState, beads: &Result<Vec<ModelBody>, String>) -> BTreeSet<String> {
-    let picked: BTreeSet<&str> = settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect();
+    let picked: BTreeSet<&str> = settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect_btree_set();
     let Ok(beads) = beads else { return BTreeSet::new() };
     let reach = solidcraft_doc::weld_tolerance::ACCURACY;
     let mut out = BTreeSet::new();
@@ -337,14 +338,14 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
     let m = solidcraft_doc::weld_beads::carried_motion(&built.settings, &built.model, now)?;
     let (Some(was), Ok(beads)) = (&built.region, &built.beads) else { return None };
     let region: Vec<Aabb3> = was.iter().map(|r| moved_box(r, &m)).collect();
-    let parts: BTreeSet<&str> = built.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect();
+    let parts: BTreeSet<&str> = built.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect_btree_set();
     let others = changed(&built.model, now);
     if !others.iter().filter(|b| !parts.contains(b.name.as_str())).all(|b| clear(&b.body, was) && clear(&b.body, &region)) {
         return None;
     }
     // a part the beads lay on that no pick names and the move left standing (SY20: the plate
     // under a moved web, the pick an edge of the web): the beads no longer meet it, built again
-    let changed_names: BTreeSet<&str> = others.iter().map(|b| b.name.as_str()).collect();
+    let changed_names: BTreeSet<&str> = others.iter().map(|b| b.name.as_str()).collect_btree_set();
     let bead_boxes: Vec<Aabb3> = beads.iter().filter_map(|b| b.body.exact_bounds().ok()).collect();
     let left_standing = |b: &&ModelBody| !parts.contains(b.name.as_str()) && !changed_names.contains(b.name.as_str());
     // nor may one stand where the beads go: a build says that they run into it (#24180 W60)
@@ -1133,7 +1134,7 @@ impl Session {
     /// Give the design the parts each weld's kept beads touch, which it ties ([`touched`]).
     fn share_touches(&self, held: &WeldBeads) {
         let touches: BTreeMap<u64, BTreeSet<String>> =
-            held.built.iter().filter(|(_, b)| !b.touches.is_empty()).map(|(id, b)| (*id, b.touches.clone())).collect();
+            held.built.iter().filter(|(_, b)| !b.touches.is_empty()).map(|(id, b)| (*id, b.touches.clone())).collect_btree_map();
         if let Ok(mut ties) = self.doc.weld_touches.lock()
             && *ties != touches
         {
@@ -1369,7 +1370,7 @@ impl Session {
         let mut carried = Vec::new();
         for weld in self.doc.welds.iter().filter(|w| !held.hidden.contains(&w.id) && !w.suppressed) {
             let Some(Ok(beads)) = held.built.get(&weld.id).map(|b| &b.beads) else { continue };
-            let picked: BTreeSet<&str> = weld.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect();
+            let picked: BTreeSet<&str> = weld.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect_btree_set();
             if beads.is_empty() || !picked.iter().any(|b| is_moved(b)) {
                 continue;
             }
@@ -1489,7 +1490,7 @@ impl Session {
             let from = at.get(&feature).copied().unwrap_or(usize::MAX);
             made.state.bodies.iter().any(|b| b.feature == feature && !removes.iter().any(|&(i, name)| i > from && name == b.name))
         };
-        self.doc.weld_bodies.iter().filter(|b| stands(b.feature)).map(|b| b.weld).collect()
+        self.doc.weld_bodies.iter().filter(|b| stands(b.feature)).map(|b| b.weld).collect_btree_set()
     }
 
     /// The weld whose bead body `name` of the model is, converted (`weld.to_bodies`), while the

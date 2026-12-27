@@ -2,6 +2,8 @@
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, dialogs_appearance, ui_kit};
 use serde_json::{Value, json};
+use solidcraft_engine::geom::CollectBTree as _;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::{
     Sel,
     doc::{Document, appearance::Look, pbr_appearance::PbrParameters},
@@ -122,7 +124,7 @@ pub(super) fn targets(app: &SolveApp, step: LookStep) -> Targets {
         Sel::Face { body, index, .. } => unique.insert((body.clone(), Some(*index))),
         _ => false,
     });
-    targets.components.sort_unstable();
+    targets.components.sort_erased();
     targets.components.dedup();
     targets
 }
@@ -438,7 +440,7 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, selected: &Targe
             Some(chains.iter().map(|chain| chain.get(step_index(view.inspected.unwrap_or(mode_step(view.mode)))).cloned().flatten()).collect());
     }
     let is_mixed = mixed(&looks, Clone::clone);
-    let distinct: std::collections::BTreeSet<_> = looks.iter().map(|look| look_params(look).to_string()).collect();
+    let distinct: std::collections::BTreeSet<_> = looks.iter().map(|look| look_params(look).to_string()).collect_btree_set();
     let count =
         if !is_mixed { users(app, from) } else { assigned_looks(app).filter(|look| distinct.contains(&look_params(look).to_string())).count() };
     let active = source_step(chain, None).unwrap_or(mode_step(view.mode));

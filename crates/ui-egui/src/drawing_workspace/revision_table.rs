@@ -154,7 +154,7 @@ fn steps(rows: &[&RevisionRow], edits: &[Edit]) -> Vec<(&'static str, Value)> {
             Some((_, set)) => {
                 set.insert(value.0.into(), value.1);
             }
-            None => touched.push((edit.row().clone(), Map::from_iter([(value.0.into(), value.1)]))),
+            None => touched.push((edit.row().clone(), solidcraft_engine::geom::json_map_from([(value.0.into(), value.1)]))),
         }
     }
     touched

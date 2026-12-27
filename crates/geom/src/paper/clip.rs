@@ -119,7 +119,7 @@ impl Clip {
         // A piece is split no nearer its ends, or another cut, than `MIN_SPLIT`: cuts closer than
         // that are one cut.
         cuts.retain(|t: &f64| t.is_finite() && *t > Seg2::MIN_SPLIT && *t < 1.0 - Seg2::MIN_SPLIT);
-        cuts.sort_by(f64::total_cmp);
+        solidcraft_math::sort_f64(&mut cuts);
         cuts.dedup_by(|later, kept| *later - *kept <= Seg2::MIN_SPLIT);
         Ok(cuts)
     }

@@ -9,6 +9,7 @@
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Stroke};
+use solidcraft_engine::geom::SliceSort as _;
 
 /// Opens a pill's marker.
 pub const OPEN: char = solidcraft_engine::selection_context::PILL_OPEN;
@@ -298,7 +299,7 @@ pub fn job_with_quotes(
         .filter_map(|span| look(span.id).map(|l| (span, l)))
         .chain(quote_spans(text).into_iter().filter_map(|span| quote_look(span.id).map(|l| (span, l))))
         .collect();
-    styled.sort_by_key(|(span, _)| span.start);
+    styled.sort_by_key_erased(|(span, _)| span.start);
     let mut at = 0;
     for (span, look) in styled {
         if span.start < at {

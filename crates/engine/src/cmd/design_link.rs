@@ -8,6 +8,7 @@
 //! Reading a linked design ([`read_linked_file`]) gives its bytes or its [`LinkState`] with the
 //! reason, in one set of state words every kind of link reports.
 
+use solidcraft_geom::CollectBTree as _;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
@@ -324,8 +325,11 @@ type Mapped = (Option<BTreeMap<u64, DesignLink>>, Option<Vec<Arc<Drawing>>>);
 /// What `map` makes of `doc`'s link paths ([`map_paths`]): the one list of the kinds of link path.
 fn mapped(doc: &Document, map: &impl Fn(&str) -> String) -> Mapped {
     // A link to a design that came from the session names no file: it stays as it is.
-    let links: BTreeMap<u64, DesignLink> =
-        doc.links.iter().map(|(c, l)| (*c, DesignLink { path: if l.path.is_empty() { String::new() } else { map(&l.path) }, ..l.clone() })).collect();
+    let links: BTreeMap<u64, DesignLink> = doc
+        .links
+        .iter()
+        .map(|(c, l)| (*c, DesignLink { path: if l.path.is_empty() { String::new() } else { map(&l.path) }, ..l.clone() }))
+        .collect_btree_map();
     let mut drawings = doc.drawings.clone();
     let sources = sources_through(&mut drawings, map);
     ((links != doc.links).then_some(links), sources.then_some(drawings))

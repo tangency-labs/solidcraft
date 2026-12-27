@@ -5,6 +5,7 @@
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::report::decode::DecodeReport;
 use cadmpeg_ir::tessellation::Meshed;
+use solidcraft_geom::CollectBTree as _;
 
 use crate::validation::Origin;
 use crate::{ExchangeError, Refused, assembly, decode};
@@ -270,7 +271,7 @@ pub(crate) fn meshes_for_refused(
         .iter()
         .filter(|i| i.kind == solidcraft_kernel::IssueKind::NotImported)
         .filter_map(|i| Some((usize::try_from(i.item?).ok()?, i.detail.clone())))
-        .collect();
+        .collect_btree_map();
     let mut changed = false;
     for (k, why) in refused {
         let (Some(r), Some(origin)) = (records.bodies.get_mut(k), origins.get(k)) else { continue };

@@ -39,7 +39,7 @@ pub fn refine_g2(cage: &Cage, levels: usize) -> Result<Cage> {
         for (point, &id) in refined.points.iter_mut().zip(&map) {
             *point = refined_full.point(id)?;
         }
-        let retained: BTreeSet<_> = map.iter().copied().collect();
+        let retained: BTreeSet<_> = map.iter().copied().collect_btree_set();
         let loops = refined.boundary_loops()?;
         let [ring] = loops.as_slice() else { return Err(bad("expected one refined G2 opening")) };
         if ring.len() > 64 {

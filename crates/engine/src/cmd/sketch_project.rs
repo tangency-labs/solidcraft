@@ -7,6 +7,7 @@ use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::project::resolve_at;
 use solidcraft_doc::{Document, FeatureKind};
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
 
@@ -1268,7 +1269,7 @@ pub(super) fn link_pieces(
             };
             (link.id, pieces)
         })
-        .collect()
+        .collect_btree_map()
 }
 
 /// Add a link for `src` to sketch `id` in `doc` (not stored in the session), reading the exact

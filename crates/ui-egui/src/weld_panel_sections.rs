@@ -738,7 +738,7 @@ fn section_edited(e: &solidcraft_engine::doc::weld::WeldSection) -> bool {
 /// Numbers of lengths of the row by side, "2, 3, 1 (other side)".
 fn section_numbers<'a>(sections: impl Iterator<Item = &'a solidcraft_engine::doc::weld::WeldSection>) -> String {
     let mut keys: Vec<(bool, u32)> = sections.map(|e| (e.other_side, e.number)).collect();
-    keys.sort_unstable();
+    keys.sort_erased();
     keys.iter().map(|(other, n)| if *other { format!("{n} (other side)") } else { n.to_string() }).collect::<Vec<_>>().join(", ")
 }
 
@@ -867,7 +867,7 @@ fn notices(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPan
     group(host, "notices", |sink| {
         // Stable sort retains source order among notices of equal severity.
         let mut order: Vec<_> = state.notices.iter().enumerate().collect();
-        order.sort_by_key(|(_, n)| match n.kind {
+        order.sort_by_key_erased(|(_, n)| match n.kind {
             NoticeKind::Refusal | NoticeKind::Lost => 0,
             NoticeKind::Clash => 1,
             NoticeKind::Warn => 2,

@@ -5,6 +5,7 @@
 //! well as any; each place's volume, centre and box are then measured exactly, on the pieces of
 //! the two cuts a − b and b − a that lie there, as `inspect.measure` measures a body.
 
+use solidcraft_geom::SliceSort as _;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -603,7 +604,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // Largest first: by volume, then (unmeasured) by area.
     let mut order: Vec<usize> = (0..c.regions.len()).collect();
     let key = |i: usize| (measured(i).map(|m| m.volume), c.regions.get(i).map_or(0.0, |r| r.area_a + r.area_b));
-    order.sort_by(|&x, &y| match (key(x).0, key(y).0) {
+    order.sort_by_erased(|&x, &y| match (key(x).0, key(y).0) {
         (Some(vx), Some(vy)) => vy.total_cmp(&vx),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,

@@ -1,5 +1,6 @@
 //! Executable synthetic contracts for independent host/command/persistence work.
 //! These identifiers are fixtures, never production registrations or UI strings.
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeMap;
 
 use super::*;
@@ -12,7 +13,7 @@ pub fn synthetic_registry() -> PanelResult<PanelRegistry> {
         [("fixture.application", false, false), ("fixture.editor", false, false), ("fixture.log", true, false), ("fixture.pin", true, true)]
     {
         let mut allowed_zones: std::collections::BTreeSet<_> =
-            [Zone::Left, Zone::Right, Zone::Bottom, Zone::Floating, Zone::Window].into_iter().collect();
+            [Zone::Left, Zone::Right, Zone::Bottom, Zone::Floating, Zone::Window].into_iter().collect_btree_set();
         if pinned {
             allowed_zones.remove(&Zone::Bottom);
         }

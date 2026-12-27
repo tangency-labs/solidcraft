@@ -5,6 +5,7 @@ use crate::{
 };
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::{
     Sel,
     geom::prelude::*,
@@ -278,7 +279,7 @@ fn continuity_description(app: &SolveApp, details: &mut Details) {
     details.findings_title = tr(msg!("ui.details_worst_seams"));
     details.findings_count = Some(rows.len().to_string());
     let mut findings: Vec<_> = rows.iter().collect();
-    findings.sort_by(|a, b| {
+    findings.sort_by_erased(|a, b| {
         b.verdict.cmp(&a.verdict).then_with(|| b.gap_mm.total_cmp(&a.gap_mm)).then_with(|| b.normal_angle_deg.total_cmp(&a.normal_angle_deg))
     });
     details.findings = findings

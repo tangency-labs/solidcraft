@@ -2,6 +2,8 @@
 //! input, and the clean-up the model gets before its bodies are read: the model validated (a FreeCAD compound's loose edges and points left out where they
 //! alone make it invalid), and the program an IGES file names as its writer.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::io::Cursor;
 
 use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth, DecodePolicy, ResourceLimits, View};
@@ -382,8 +384,14 @@ fn drop_loose_shells(ir: &mut CadIr) -> Vec<(Option<String>, usize)> {
     let mut removed: HashSet<String> = regions_before;
     removed.retain(|r| !g.regions.iter().any(|x| x.id.as_str() == r));
     removed.extend(gone.iter().cloned().chain(lone_edges.iter().cloned()).chain(lone_points.iter().cloned()));
-    let names: std::collections::BTreeMap<_, _> =
-        ir.design.names.entries().iter().filter(|(entity, _)| !removed.contains(entity.id())).map(|(e, n)| (e.clone(), n.clone())).collect();
+    let names: std::collections::BTreeMap<_, _> = ir
+        .design
+        .names
+        .entries()
+        .iter()
+        .filter(|(entity, _)| !removed.contains(entity.id()))
+        .map(|(e, n)| (e.clone(), n.clone()))
+        .collect_btree_map();
     ir.design.names = names.into();
     let g = &mut ir.geometry;
     // What the body is without them: a solid where each shell it keeps is closed, every edge
@@ -435,7 +443,7 @@ pub(crate) fn iges_global(ir: &CadIr) -> Vec<u8> {
             lines.push((offset, payload));
         }
     }
-    lines.sort_by_key(|(offset, _)| *offset);
+    lines.sort_by_key_erased(|(offset, _)| *offset);
     let mut global = Vec::new();
     for (_, line) in lines {
         global.extend_from_slice(&line);

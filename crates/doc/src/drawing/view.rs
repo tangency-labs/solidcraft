@@ -37,6 +37,7 @@
 //! is made from one yet; at most [`MAX_VIEWS`] views, listed by id ([`Drawing::add_views`]).
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::CollectBTree as _;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -282,7 +283,7 @@ impl ViewLetters {
     /// holds, and one more, are looked at: at most that many can be taken. Refused past
     /// [`MAX_LETTERS`] letters.
     pub fn next<'a>(&mut self, used: impl IntoIterator<Item = &'a str>) -> Result<String> {
-        let used: BTreeSet<&str> = used.into_iter().collect();
+        let used: BTreeSet<&str> = used.into_iter().collect_btree_set();
         let start = if self.reuse { 0 } else { self.given };
         let place = |k: usize| {
             let i = start.checked_add(u32::try_from(k).ok()?)?;
@@ -892,7 +893,7 @@ pub fn check_pose(pose: &Pose) -> Result<()> {
     require(joints.iter().flat_map(|j| &j.values).all(|v| v.is_finite() && v.abs() <= MAX_POSE_VALUE), || {
         format!("a position's values are at most {MAX_POSE_VALUE} either way")
     })?;
-    let listed: BTreeSet<u64> = joints.iter().map(|j| j.joint).collect();
+    let listed: BTreeSet<u64> = joints.iter().map(|j| j.joint).collect_btree_set();
     require(listed.len() == joints.len(), || "a position lists each joint once".into())
 }
 

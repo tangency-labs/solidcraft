@@ -18,7 +18,7 @@
 //!
 //! With no set started, a click on one outline of a whole cylinder seen from the side places its
 //! axis at once: the centre line from one rim's centre to the other's ([`place_axis`]).
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::centre_circle::HoleFit;
 use solidcraft_engine::doc::{Document, expr::Kind, ids};
 use solidcraft_engine::drawing_scene::SheetObject;
@@ -323,7 +323,7 @@ fn removes_of(reply: &Value) -> Vec<(&'static str, Value)> {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .map(move |id| (remove, Value::Object(Map::from_iter([(key.to_owned(), id.clone())]))))
+                .map(move |id| (remove, Value::Object(solidcraft_engine::geom::json_map_from([(key.to_owned(), id.clone())]))))
         })
         .collect()
 }

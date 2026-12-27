@@ -23,6 +23,7 @@
 //!   centred on its edge, and a cell's text is padded from the inner edge of its lines, as in a
 //!   title block.
 
+use solidcraft_math::SliceSort as _;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -552,7 +553,7 @@ impl TableLayout {
         let mut items = vec![stroke(Loop2::polygon(&corners).segs, true, self.outline_line_mm)];
         // Rows from the top: each one's lower edge is a boundary but the lowest's, the outline's.
         let mut rows: Vec<&RowLayout> = std::iter::once(&self.heading).chain(&self.rows).collect();
-        rows.sort_by(|a, b| b.rect.max.y.total_cmp(&a.rect.max.y));
+        rows.sort_by_erased(|a, b| b.rect.max.y.total_cmp(&a.rect.max.y));
         for row in rows.iter().take(rows.len().saturating_sub(1)) {
             items.push(line(Vec2::new(min.x, row.rect.min.y), Vec2::new(max.x, row.rect.min.y)));
         }

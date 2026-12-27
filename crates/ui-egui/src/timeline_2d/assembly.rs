@@ -8,6 +8,7 @@ use egui::{Align2, FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::Value;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::joints::JointKind;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_theme::Tokens;
 use std::collections::{BTreeMap, HashSet};
 
@@ -345,7 +346,7 @@ pub fn paint_assembly_section(
 
         let mut all_tracks = joint.secondary_track_indices.clone();
         all_tracks.push(joint.primary_track_idx);
-        all_tracks.sort_unstable();
+        all_tracks.sort_erased();
 
         if let (Some(&min_t), Some(&max_t)) = (all_tracks.first(), all_tracks.last()) {
             let y1 = content_tracks_top + min_t as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.0;
@@ -387,7 +388,7 @@ pub fn paint_assembly_section(
 
         let mut all_tracks = joint.secondary_track_indices.clone();
         all_tracks.push(joint.primary_track_idx);
-        all_tracks.sort_unstable();
+        all_tracks.sort_erased();
         all_tracks.dedup();
 
         for &t_idx in &all_tracks {

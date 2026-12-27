@@ -7,6 +7,7 @@
 
 use cad_geom::det::DetMath;
 use egui::{Pos2, Shape, Stroke};
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_space_mouse::{Calibration, Kind, Step};
 
 #[cfg(test)]
@@ -580,7 +581,7 @@ pub(crate) mod ball {
 
 /// The convex hull of `points`, in order round it (Andrew's monotone chain).
 fn hull(mut points: Vec<Pos2>) -> Vec<Pos2> {
-    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    points.sort_by_erased(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     let cross = |o: Pos2, a: Pos2, b: Pos2| (a - o).x * (b - o).y - (a - o).y * (b - o).x;
     let mut out: Vec<Pos2> = Vec::with_capacity(points.len() + 1);
     for pass in [false, true] {

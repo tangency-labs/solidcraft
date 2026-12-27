@@ -5,6 +5,7 @@
 //! inside Markdown spans without altering character text, and applies viewport hover preview and
 //! click navigation.
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -85,7 +86,7 @@ impl EntityIndex {
             let trimmed = entry.name.trim();
             !trimmed.is_empty() && trimmed == entry.name && entry.name.chars().any(char::is_alphanumeric)
         });
-        sorted.sort_by(|a, b| {
+        sorted.sort_by_erased(|a, b| {
             b.name
                 .chars()
                 .count()

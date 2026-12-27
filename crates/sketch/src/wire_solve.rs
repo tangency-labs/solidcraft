@@ -12,6 +12,7 @@
 //! group by connected group with Levenberg–Marquardt, each constraint's exact Jacobian coming
 //! from the same formula as its residuals ([`dual`]).
 
+use solidcraft_geom::sort::SliceSort as _;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 
 use cad_geom::det::DetMath;
@@ -1685,7 +1686,7 @@ impl Sketch {
         }
         // Only ordinary ends can get automatic joints. Sort them along x to search nearby ends.
         let mut order: Vec<usize> = ends.iter().enumerate().filter_map(|(i, e)| e.joinable.then_some(i)).collect();
-        order.sort_by(|a, b| {
+        order.sort_by_erased(|a, b| {
             let (pa, pb) = (ends.get(*a).map_or(0.0, |e| e.at.x), ends.get(*b).map_or(0.0, |e| e.at.x));
             pa.total_cmp(&pb)
         });
@@ -1711,7 +1712,7 @@ impl Sketch {
             let below = order.get(..k).unwrap_or(&[]).iter().rev().take_while(|j| ends.get(**j).is_some_and(|e| end.at.x - e.at.x < MEET));
             let above = order.get(k + 1..).unwrap_or(&[]).iter().take_while(|j| ends.get(**j).is_some_and(|e| e.at.x - end.at.x < MEET));
             let mut found: Vec<usize> = below.chain(above).copied().filter(near).collect();
-            found.sort_unstable();
+            found.sort_erased();
             for j in found {
                 if find(&mut parent, i) != find(&mut parent, j) {
                     union(&mut parent, i, j);
@@ -2245,7 +2246,7 @@ impl Sketch {
         }
         if count {
             let mut classes: Vec<usize> = class.clone();
-            classes.sort_unstable();
+            classes.sort_erased();
             classes.dedup();
             let free = classes.iter().filter(|c| !fixed.contains_key(c)).count();
             rep.dof = free.saturating_mul(3).saturating_sub(rank);

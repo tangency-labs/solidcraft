@@ -8,6 +8,7 @@
 //!
 //! The loop runs on a thread of its own: a model request can take a while.
 
+use solidcraft_engine::geom::CollectJsonMap as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -303,7 +304,7 @@ fn go_gemini_property(schema: &Value) -> Value {
         out.insert("items".to_string(), go_gemini_property(items));
     }
     if let Some(props) = o.get("properties").and_then(Value::as_object) {
-        out.insert("properties".to_string(), Value::Object(props.iter().map(|(k, v)| (k.clone(), go_gemini_property(v))).collect()));
+        out.insert("properties".to_string(), Value::Object(props.iter().map(|(k, v)| (k.clone(), go_gemini_property(v))).collect_json_map()));
     } else if out.get("type").and_then(Value::as_str) == Some("object") {
         out.insert("properties".to_string(), Value::Object(Map::new()));
     }

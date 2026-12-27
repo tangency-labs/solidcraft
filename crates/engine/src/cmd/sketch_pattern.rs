@@ -134,9 +134,9 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         if !sk.groups_touching(&cs, &ps).is_empty() {
             return Err(bad(cmd, "not supported yet: patterns of a group's curves (ungroup the group to pattern its curves)"));
         }
-        cs.sort_unstable();
+        cs.sort_erased();
         cs.dedup();
-        ps.sort_unstable();
+        ps.sort_erased();
         ps.dedup();
         let entity_ids: Vec<String> = cs
             .iter()

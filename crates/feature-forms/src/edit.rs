@@ -2,6 +2,7 @@
 use super::hierarchy::{Merge, MergeRefusal};
 use super::{Cage, Result, bad, key};
 use cad_values::Vec3;
+use solidcraft_geom::CollectBTree as _;
 #[cfg(test)]
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +43,7 @@ impl Cage {
         self.finish_edit_with_map().map(|(cage, _)| cage)
     }
     pub(super) fn finish_edit_with_map(mut self) -> Result<(Self, BTreeMap<usize, usize>)> {
-        let used: BTreeSet<_> = self.faces.iter().flatten().copied().collect();
+        let used: BTreeSet<_> = self.faces.iter().flatten().copied().collect_btree_set();
         let mut remap = BTreeMap::new();
         let mut points = Vec::with_capacity(used.len());
         for old in used {
@@ -54,8 +55,11 @@ impl Cage {
                 *id = *remap.get(id).ok_or_else(|| bad("missing edited vertex"))?;
             }
         }
-        let edges: BTreeSet<_> =
-            self.faces.iter().flat_map(|f| f.iter().copied().zip(f.iter().copied().cycle().skip(1)).take(f.len()).map(|(a, b)| key(a, b))).collect();
+        let edges: BTreeSet<_> = self
+            .faces
+            .iter()
+            .flat_map(|f| f.iter().copied().zip(f.iter().copied().cycle().skip(1)).take(f.len()).map(|(a, b)| key(a, b)))
+            .collect_btree_set();
         self.edge_creases.retain(|c| {
             remap.contains_key(&c.edge[0]) && remap.contains_key(&c.edge[1]) && edges.contains(&key(remap[&c.edge[0]], remap[&c.edge[1]]))
         });
@@ -242,8 +246,8 @@ impl Cage {
     }
     /// `edges`, and the edges whose two ends are both in `points`: the edges that Delete Points takes out.
     pub fn with_edges_between(&self, edges: &[[usize; 2]], points: &[usize]) -> Result<Vec<[usize; 2]>> {
-        let points: BTreeSet<_> = points.iter().collect();
-        let picked: BTreeSet<_> = edges.iter().map(|&[a, b]| key(a, b)).collect();
+        let points: BTreeSet<_> = points.iter().collect_btree_set();
+        let picked: BTreeSet<_> = edges.iter().map(|&[a, b]| key(a, b)).collect_btree_set();
         let between = self.edges()?.into_iter().filter(|e| e.iter().all(|v| points.contains(v)) && !picked.contains(&key(e[0], e[1])));
         Ok(edges.iter().copied().chain(between).collect())
     }
@@ -259,8 +263,8 @@ impl Cage {
             return Err(bad("select edges or points to delete"));
         }
         let t = self.topology()?;
-        let selected: BTreeSet<_> = points.iter().copied().collect();
-        let deleted: BTreeSet<_> = edges.iter().map(|&[a, b]| key(a, b)).collect();
+        let selected: BTreeSet<_> = points.iter().copied().collect_btree_set();
+        let deleted: BTreeSet<_> = edges.iter().map(|&[a, b]| key(a, b)).collect_btree_set();
         if selected.len() != points.len()
             || selected.last().is_some_and(|&v| v >= self.points.len())
             || !deleted.iter().all(|e| t.lookup.contains_key(e))
@@ -302,7 +306,7 @@ impl Cage {
             _ => bad("select distinct existing cage edges and points"),
         })?;
         let owner: BTreeMap<usize, usize> =
-            merge.groups.iter().flat_map(|group| group.iter().map(|&f| (f, group.first().copied().unwrap_or(f)))).collect();
+            merge.groups.iter().flat_map(|group| group.iter().map(|&f| (f, group.first().copied().unwrap_or(f)))).collect_btree_map();
         if let Some(e) = t
             .edges
             .iter()
@@ -331,7 +335,7 @@ impl Cage {
         let mut removed = selected.clone();
         removed.extend(deleted.iter().flat_map(|&(a, b)| [a, b]).filter(|v| kept.get(v) == Some(&2)));
         // A joined edge takes the larger sharpness of its parts; a part without a crease counts 0.
-        let sharp: BTreeMap<_, _> = self.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), c.sharpness)).collect();
+        let sharp: BTreeMap<_, _> = self.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), c.sharpness)).collect_btree_map();
         let mut creases = BTreeMap::new();
         // The lowest part of each edge of the result. Its faces on both sides must find the same one:
         // otherwise two chains of edges would become one, and close a ring or an opening.

@@ -4,6 +4,7 @@ use super::Column;
 use crate::{DocError, Document, Result, expr};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Most configuration rules a design keeps. A rule drives one feature's suppression, so an
@@ -276,7 +277,7 @@ impl Document {
             .filter(|(name, v)| before.get(*name).is_none_or(|b| !close(b.v, v.v) || b.len != v.len || b.ang != v.ang))
             .map(|(name, _)| name)
             .chain(before.keys().filter(|name| !values.contains_key(*name)))
-            .collect();
+            .collect_btree_set();
         if changed.is_empty() {
             return Vec::new();
         }
@@ -300,7 +301,7 @@ impl Document {
             }
         }
         if !switched.is_empty() {
-            let switched_ids: BTreeSet<u64> = switched.iter().map(|(id, _)| *id).collect();
+            let switched_ids: BTreeSet<u64> = switched.iter().map(|(id, _)| *id).collect_btree_set();
             self.restore_active_configuration_body_names(Some(&switched_ids));
         }
         switched
@@ -367,9 +368,9 @@ impl Document {
         let mut trace = Vec::new();
         let mut restrictions = Vec::new();
         let (mut values, _) = self.param_values();
-        let parameter_names: BTreeSet<String> = self.all_param_exprs().into_iter().map(|(name, _, _)| name).collect();
+        let parameter_names: BTreeSet<String> = self.all_param_exprs().into_iter().map(|(name, _, _)| name).collect_btree_set();
         let mut dependency_graph: BTreeMap<String, Vec<String>> =
-            self.all_param_exprs().into_iter().map(|(name, expression, _)| (name, expr::references(&expression))).collect();
+            self.all_param_exprs().into_iter().map(|(name, expression, _)| (name, expr::references(&expression))).collect_btree_map();
         for rule in self.configs.rules.clone() {
             if !ids.insert(rule.id.clone()) {
                 return Err(invalid("duplicate rule id"));
@@ -430,7 +431,7 @@ impl ConfigRule {
     pub(super) fn preserve_length_units(&mut self, features: &BTreeSet<String>, kept: &BTreeSet<String>, unit: &str) {
         let own = self.length_unit.get_or_insert_with(|| unit.to_string()).clone();
         let units: BTreeMap<&str, &str> =
-            features.iter().map(|p| (p.as_str(), own.as_str())).chain(kept.iter().map(|p| (p.as_str(), unit))).collect();
+            features.iter().map(|p| (p.as_str(), own.as_str())).chain(kept.iter().map(|p| (p.as_str(), unit))).collect_btree_map();
         fn annotate(parameter: &str, expression: &mut String, unit_of: &BTreeMap<&str, &str>) {
             if let Some(unit) = unit_of.get(parameter)
                 && expression.trim().parse::<f64>().is_ok()

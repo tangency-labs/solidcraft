@@ -9,6 +9,8 @@
 //! [`super::inspect::edge_rows`]); directions are the kernel's exact surfaces and curves, and the
 //! vector maths is solidcore's (`cad_geom::vector`). This file only composes them.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::vector::{EFF_ZERO_SQ, angle_between, arc_reach_along, direction_between, reach_along, unit};
@@ -283,7 +285,7 @@ impl Topology {
         let edge_faces: Vec<Vec<usize>> = (0..t.edge_count())
             .map(|e| {
                 let mut faces = t.edge_faces(e);
-                faces.sort_unstable();
+                faces.sort_erased();
                 faces.dedup();
                 for &f in &faces {
                     if let Some(list) = face_edges.get_mut(f) {
@@ -298,7 +300,7 @@ impl Topology {
 
     fn neighbours(&self, face: usize) -> BTreeSet<usize> {
         let edges = self.face_edges.get(face).map_or(&[][..], Vec::as_slice);
-        edges.iter().flat_map(|&e| self.edge_faces.get(e).into_iter().flatten().copied()).filter(|&f| f != face).collect()
+        edges.iter().flat_map(|&e| self.edge_faces.get(e).into_iter().flatten().copied()).filter(|&f| f != face).collect_btree_set()
     }
 }
 
@@ -421,7 +423,7 @@ fn edges_of(b: &ModelBody, q: &Query, out: &mut Vec<Candidate>, adjacency_found:
         if around.as_ref().is_some_and(|around| !around.iter().all(|f| faces.contains(f))) {
             continue;
         }
-        let makers: BTreeSet<u64> = faces.iter().filter_map(|&f| maker(face_names.get(f))).collect();
+        let makers: BTreeSet<u64> = faces.iter().filter_map(|&f| maker(face_names.get(f))).collect_btree_set();
         if q.feature.is_some_and(|f| !makers.contains(&f)) {
             continue;
         }
@@ -571,7 +573,7 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
         found = keep_furthest(&st, found, &q, d);
     }
     let mut matches: Vec<Selected> = found.into_iter().map(|c| c.selected).collect();
-    let names: BTreeMap<u64, String> = s.doc.features.iter().map(|f| (f.id, f.name.clone())).collect();
+    let names: BTreeMap<u64, String> = s.doc.features.iter().map(|f| (f.id, f.name.clone())).collect_btree_map();
     for m in &mut matches {
         for by in &mut m.made_by {
             by.name = names.get(&by.id).cloned();

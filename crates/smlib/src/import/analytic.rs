@@ -161,7 +161,7 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
     // A step of a quarter turn or more is no span of a circle: not an extruded circle.
     let (low, high) = (arc_range[0].min(arc_range[1]), arc_range[0].max(arc_range[1]));
     let mut cuts: Vec<f64> = arc_knots.iter().copied().filter(|k| *k > low && *k < high).collect();
-    cuts.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut cuts);
     cuts.dedup();
     if cuts.len() > MAX_SPANS {
         return None;

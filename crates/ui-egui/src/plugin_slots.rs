@@ -9,6 +9,8 @@ use std::sync::mpsc::Receiver;
 use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError};
 
 use crate::{SolveApp, plugins, ui_kit};
+#[cfg(not(target_arch = "wasm32"))]
+use solidcraft_engine::geom::SliceSort as _;
 
 /// How often the folder watcher looks at the plugins' directory ([`start_watch`]): a plugin
 /// dropped in while the app runs appears within about this long, and an idle app draws nothing
@@ -320,7 +322,7 @@ fn signature(watched: &Watched) -> u64 {
             items.push((top.file_name(), own, inner));
         }
     }
-    items.sort();
+    items.sort_erased();
     items.hash(&mut h);
     for package in &watched.inspected {
         (describe(package), plugin_folder(package)).hash(&mut h);
@@ -346,7 +348,7 @@ fn plugin_folder(dir: &Path) -> Vec<Described> {
     let mut inner: Vec<Described> = std::fs::read_dir(dir)
         .map(|children| children.flatten().filter(|c| c.file_name() != "plugin.json").take(256).filter_map(|c| describe(&c.path())).collect())
         .unwrap_or_default();
-    inner.sort();
+    inner.sort_erased();
     inner.extend(describe(&dir.join("plugin.json")));
     inner
 }

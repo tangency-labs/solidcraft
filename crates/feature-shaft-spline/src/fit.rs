@@ -67,6 +67,7 @@ use cad_geom::interval::{gamma, next_up};
 use cad_values::{MAX_BEZIER_CTRL, Vec2};
 use solidcraft_kernel::affine::solve_banded;
 use solidcraft_kernel::curves::{self, Spline as KernelSpline};
+use solidcraft_math::SliceSort as _;
 use solidcraft_math::prelude::*;
 
 /// The degree [`fitted`] uses: cubic, as CAD kernels most often hold their curves.
@@ -1243,7 +1244,7 @@ fn fit_curve_moving(
     if symmetric {
         let mirrored: Vec<Datum> = data.iter().rev().map(|d| Datum { u: 1.0 - d.u, q: mirror(d.q), chord: 1.0 - d.chord, ..*d }).collect();
         data.extend(mirrored);
-        data.sort_by(|a, b| a.u.total_cmp(&b.u));
+        data.sort_by_erased(|a, b| a.u.total_cmp(&b.u));
     }
     let by_chords = thinned(&data, WORKING_POINTS);
     let mut working = by_chords.clone();
@@ -1435,7 +1436,7 @@ pub(super) fn filled(working: &mut Vec<Datum>, source: &[Datum], degree: usize, 
         return;
     }
     working.extend(added);
-    working.sort_by(|x, y| x.u.total_cmp(&y.u).then(x.chord.total_cmp(&y.chord)));
+    working.sort_by_erased(|x, y| x.u.total_cmp(&y.u).then(x.chord.total_cmp(&y.chord)));
     let places: Vec<f64> = working.iter().map(|d| d.chord).collect();
     for (k, d) in working.iter_mut().enumerate() {
         let before = k.checked_sub(1).and_then(|j| places.get(j)).copied().unwrap_or(d.chord);

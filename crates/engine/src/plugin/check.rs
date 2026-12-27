@@ -5,6 +5,7 @@
 use super::install::{self, InstallError, Unpacked};
 use super::*;
 use crate::schema::plugin::{CheckProblem, CheckResult, Severity};
+use solidcraft_geom::SliceSort as _;
 use solidcraft_io::safe_zip;
 
 /// Where a checked package came from.
@@ -87,7 +88,7 @@ fn read_folder(root: &Path) -> std::result::Result<Vec<safe_zip::File>, CheckPro
             }
             entries.push((name, entry));
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.sort_by_erased(|a, b| a.0.cmp(&b.0));
         for (name, entry) in entries {
             let relative = safe_zip::checked_path(&format!("{prefix}{name}")).map_err(|reason| {
                 error_problem(
@@ -316,7 +317,7 @@ fn image_problems(
     named.extend(entries.iter().flat_map(|entry| images::referenced(&entry.input_schema)));
     let panel_icons = ui.map(craft_plugin::ui::Declarations::panel_icons).unwrap_or_default();
     named.extend(panel_icons.iter().map(|(_, icon)| icon.clone()));
-    named.sort();
+    named.sort_erased();
     named.dedup();
     let palette = solidcraft_color::ICON_PALETTE.parse::<toml_edit::DocumentMut>();
     let check = |rel: &str| -> std::result::Result<(), String> {
@@ -505,7 +506,7 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
         "this build runs no plugins, so the component was not checked",
         "Run the check with the desktop command line, solidcraft-cli.",
     ));
-    result.problems.sort_by_key(|p| p.severity != Severity::Error);
+    result.problems.sort_by_key_erased(|p| p.severity != Severity::Error);
     result.ok = !result.problems.iter().any(|p| p.severity == Severity::Error);
     result
 }

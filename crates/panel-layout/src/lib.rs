@@ -8,6 +8,7 @@ mod geometry;
 mod model;
 mod persistence;
 mod reducer;
+pub(crate) mod sort;
 
 pub use geometry::*;
 pub use model::*;

@@ -36,6 +36,8 @@
 //!   which is the body's; from a library without them, SMLib's intersection tolerance (or the
 //!   floor where larger) for the body, every edge and every vertex.
 use cad_geom::det::DetMath;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
@@ -1850,11 +1852,11 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
         let edge = edge_source.get(e).copied().ok_or_else(|| invalid("edge"))?;
         if copies.get(&edge).is_some_and(|n| *n > 1) {
             let record = brep.edges.get(canonical).ok_or_else(|| invalid("edge"))?;
-            let faces: std::collections::BTreeSet<usize> = record.uses.iter().map(|u| u.face as usize).collect();
+            let faces: std::collections::BTreeSet<usize> = record.uses.iter().map(|u| u.face as usize).collect_btree_set();
             pieces.push(Piece { edge, canonical, faces: faces.into_iter().collect() });
         }
     }
-    pieces.sort_by_key(|p| (p.edge, p.canonical));
+    pieces.sort_by_key_erased(|p| (p.edge, p.canonical));
     // Each split edge's first piece, as the sorted list has it (later ones collected first).
     let first: HashMap<usize, usize> = pieces.iter().rev().map(|p| (p.edge, p.canonical)).collect();
     let mut edges_out = Vec::with_capacity(n_edges);

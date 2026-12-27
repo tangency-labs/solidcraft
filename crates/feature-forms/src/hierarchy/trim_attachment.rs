@@ -53,7 +53,7 @@ impl Hierarchy {
         if self.has_local_sharpness() {
             return Err(bad("trim attachment requires a source without local crease overrides"));
         }
-        let keys: BTreeSet<_> = selected.iter().map(|&[a, b]| key(a, b)).collect();
+        let keys: BTreeSet<_> = selected.iter().map(|&[a, b]| key(a, b)).collect_btree_set();
         if keys.len() != selected.len() {
             return Err(bad("select distinct trim edges"));
         }
@@ -62,7 +62,7 @@ impl Hierarchy {
         let logical = dissolved.as_ref().unwrap_or(&raw);
         let visible = sides(logical, &keys)?;
         let source = sides(&raw, &keys)?;
-        let paths: BTreeMap<_, _> = logical.paths.iter().map(|([a, b], p)| (key(*a, *b), p)).collect();
+        let paths: BTreeMap<_, _> = logical.paths.iter().map(|([a, b], p)| (key(*a, *b), p)).collect_btree_map();
         let mut incidence = BTreeMap::<_, [usize; 2]>::new();
         for k in &keys {
             let path = paths.get(k).filter(|path| path.len() >= 2).ok_or_else(|| bad("missing trim edge path"))?;
@@ -86,8 +86,10 @@ impl Hierarchy {
         }
 
         let (locations, _, _) = self.locations()?;
-        let uv: BTreeMap<_, _> =
-            locations.into_iter().map(|((root, u, v), vertex)| ((root, vertex), [u as f64 / GRID as f64, v as f64 / GRID as f64])).collect();
+        let uv: BTreeMap<_, _> = locations
+            .into_iter()
+            .map(|((root, u, v), vertex)| ((root, vertex), [u as f64 / GRID as f64, v as f64 / GRID as f64]))
+            .collect_btree_map();
         let parameter = |root, vertex| uv.get(&(root, vertex)).copied().ok_or_else(|| bad("missing trim boundary parameter"));
         selected
             .iter()

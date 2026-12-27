@@ -29,6 +29,7 @@
 //! copies run the same way along the same curve, so that is the same turning sense for both, and
 //! the glued edge's cycle is one copy's pair, then the other's: material, space, material, space.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::BTreeMap;
 
 use solidcore_record::brep as b;
@@ -51,7 +52,7 @@ fn idx(i: usize) -> R<u32> {
 /// [`shared`], which a record with no copies fails.
 pub(super) fn may_share(brep: &b::Brep) -> bool {
     let mut points: Vec<[u64; 3]> = brep.vertices.iter().map(|v| v.point.map(f64::to_bits)).collect();
-    points.sort_unstable();
+    points.sort_erased();
     points.windows(2).any(|w| matches!(w, [p, q] if p == q))
 }
 
@@ -150,7 +151,7 @@ pub(super) fn shared(brep: &b::Brep) -> R<Option<Glued>> {
     for group in by_point.values().filter(|g| g.len() > 1) {
         let shells: Vec<u32> = group.iter().filter_map(|&v| vertex_in(v)).collect();
         let mut distinct = shells.clone();
-        distinct.sort_unstable();
+        distinct.sort_erased();
         distinct.dedup();
         let around = |s: u32| space.get(s as usize).copied().flatten();
         let first = shells.first().copied();

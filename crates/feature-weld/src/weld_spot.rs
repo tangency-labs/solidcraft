@@ -92,6 +92,7 @@
 //! proved, [`SpotRefusal::FaceNotSingleValued`] with no diameter that fits. A ball only for two
 //! sheets: in a stack every faying face has its own nugget, which no look draws.
 
+use solidcraft_math::SliceSort as _;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcraft_kernel::api::FaceHit;
@@ -973,7 +974,7 @@ pub(crate) fn crossed_sheets(
             _ => return Err(SpotRefusal::SheetCrossedAgain { sheet }),
         }
     }
-    crossed.sort_by(|a, b| a.1.distance.total_cmp(&b.1.distance));
+    crossed.sort_by_erased(|a, b| a.1.distance.total_cmp(&b.1.distance));
     let (mut gaps, mut notices) = (Vec::new(), Vec::new());
     for pair in crossed.windows(2) {
         let [(_, _, before), (sheet, next, _)] = pair else {

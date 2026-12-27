@@ -1,4 +1,5 @@
 //! Saved fills use complete sheet-sketch boundaries and drawing-owned pattern snapshots.
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -106,7 +107,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let fill = next_id(s, &drawing, &mut BTreeSet::new(), cmd)?;
     s.edit_drawing(cmd, |drawing| {
         drawing.fills.push(Arc::new(SketchFill { id: fill, sketch, boundary, paint, last_region }));
-        drawing.fills.sort_by_key(|record| record.id);
+        drawing.fills.sort_by_key_erased(|record| record.id);
         admit_paint(drawing, fill, region, cmd)
     })?;
     readings(s, Some(fill), cmd)
@@ -182,7 +183,7 @@ fn readings(s: &Session, selected: Option<u64>, cmd: &str) -> Result<Value> {
     let mut fills = Vec::new();
     let mut batches = BTreeMap::new();
     let mut records: Vec<_> = drawing.fills.iter().filter(|record| selected.is_none_or(|id| record.id == id)).collect();
-    records.sort_by_key(|record| record.id);
+    records.sort_by_key_erased(|record| record.id);
     for fill in records {
         let batch =
             batches.entry(fill.sketch).or_insert_with(|| drawing.resolve_sheet_fill_regions(&s.doc, fill.sketch).map_err(|error| error.to_string()));
@@ -260,7 +261,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let result = contract::Patterns { drawing: ids::encode(drawing.id), patterns: records.iter().map(|record| pattern_reading(record)).collect() };
     s.edit_drawing(cmd, |drawing| {
         drawing.patterns.extend(records);
-        drawing.patterns.sort_by_key(|record| record.id);
+        drawing.patterns.sort_by_key_erased(|record| record.id);
         Ok(())
     })?;
     reply(cmd, result)
@@ -275,7 +276,7 @@ fn inspect_pattern(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the open drawing has no such pattern"));
     }
     let mut records: Vec<_> = drawing.patterns.iter().filter(|record| selected.is_none_or(|id| record.id == id)).collect();
-    records.sort_by_key(|record| record.id);
+    records.sort_by_key_erased(|record| record.id);
     let patterns = records.into_iter().map(|record| pattern_reading(record)).collect();
     reply(cmd, contract::Patterns { drawing: ids::encode(drawing.id), patterns })
 }

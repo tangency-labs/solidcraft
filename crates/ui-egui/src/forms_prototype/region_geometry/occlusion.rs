@@ -2,6 +2,7 @@
 //! False means no hull certificate; it never means that a hull is visible.
 use super::super::{context, controls, live_cad};
 use crate::{SolveApp, viewport::Proj};
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::{Mesh, MeshIndex, Vec3Geom as _, bspline::HPoint};
 use solidcraft_kernel::api::Vec3;
 use std::{
@@ -367,7 +368,7 @@ impl Tree {
         // to use outward projected bounds, never these Morton cells.
         let levels = usize::BITS - items.len().leading_zeros();
         charge(budget, items.len().saturating_mul(levels as usize).saturating_mul(8))?;
-        order.sort_unstable_by(|&a, &b| codes.get(a).copied().unwrap_or(0).cmp(&codes.get(b).copied().unwrap_or(0)).then(a.cmp(&b)));
+        order.sort_by_erased(|&a, &b| codes.get(a).copied().unwrap_or(0).cmp(&codes.get(b).copied().unwrap_or(0)).then(a.cmp(&b)));
         let mut out = Self { items, order, nodes: Vec::new() };
         if !out.items.is_empty() {
             Self::node(&out.items, &mut out.order, 0, &mut out.nodes, budget)?;

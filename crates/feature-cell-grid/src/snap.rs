@@ -1,6 +1,7 @@
 //! Snapping a field to the lattice: each straight edge moves onto the nearest lattice line of
 //! its direction on the solid side, so fields shrink and keep-outs grow, never the other way.
 use cad_geom::det::DetMath;
+use solidcraft_math::SliceSort as _;
 use std::f64::consts::TAU;
 
 use cad_values::Vec2;
@@ -265,7 +266,7 @@ fn near_pairs(prims: &[Prim]) -> Option<Vec<(usize, usize)>> {
             (b.grown(grow), !line, i)
         })
         .collect();
-    items.sort_by(|x, y| x.0.x0.total_cmp(&y.0.x0));
+    items.sort_by_erased(|x, y| x.0.x0.total_cmp(&y.0.x0));
     let mut pairs = Vec::new();
     for (k, (bx, arc, i)) in items.iter().enumerate() {
         for (by, other, j) in items.iter().skip(k + 1).take_while(|it| it.0.x0 <= bx.x1) {

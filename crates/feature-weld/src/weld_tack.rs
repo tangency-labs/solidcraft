@@ -53,6 +53,7 @@
 //! Joints along free-form curves (a spline edge) are refused as not built yet.
 
 use cad_geom::det::DetMath;
+use solidcraft_math::SliceSort as _;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use cad_values::Plane;
@@ -361,7 +362,7 @@ fn clip(length: f64, spans: Vec<[f64; 2]>) -> (Vec<[f64; 2]>, Vec<TackNotice>) {
     // by start: a span overlaps one starting no later when it starts before the farthest end so
     // far, and one starting later when the next start is before its end
     let mut order: Vec<usize> = (0..out.len()).collect();
-    order.sort_by(|&i, &j| out[i][0].total_cmp(&out[j][0]));
+    order.sort_by_erased(|&i, &j| out[i][0].total_cmp(&out[j][0]));
     let mut farthest = f64::NEG_INFINITY;
     for (k, &i) in order.iter().enumerate() {
         let [a, b] = out[i];
@@ -432,7 +433,7 @@ pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> 
         bodies.push(body);
     }
     // stable: per tack, cut before overlap before moved before gap
-    notices.sort_by_key(|n| match *n {
+    notices.sort_by_key_erased(|n| match *n {
         TackNotice::Cut { tack, .. } | TackNotice::Overlap { tack } | TackNotice::Moved { tack, .. } | TackNotice::Gap { tack, .. } => tack,
     });
     let places = spans.iter().map(|&[a, b]| Ok([path.at(a)?.0, path.at(b)?.0])).collect::<Result<_>>()?;

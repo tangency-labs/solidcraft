@@ -15,6 +15,7 @@
 //! A partial outside wall's wrap carries on across either of its lines onto a rectangular plane
 //! face tangent to it there, as one developable strip ([`chain`], #5358): the plane's part is
 //! laid flat, exactly.
+use solidcraft_math::SliceSort as _;
 mod chain;
 mod flat;
 mod scan;
@@ -499,7 +500,7 @@ fn nearest_projected_patch(body: &Body, face: usize, at: Vec3, patches: Vec<Body
         let Some(hit) = solidcraft_kernel::point_closest(pick.to, &patch, solidcraft_kernel::Members::Faces(&faces))? else { return Ok(None) };
         ranked.push((hit.distance, patch));
     }
-    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ranked.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     let [(first, patch), (second, next_patch), ..] = ranked.as_slice() else { return Ok(None) };
     let tol = body.tolerance().max(patch.tolerance()).max(next_patch.tolerance());
     Ok((second - first > tol).then(|| patch.clone()))
@@ -1346,7 +1347,7 @@ fn full_turn_bands(unoriented: &[Region2], r: f64, lo: f64, hi: f64, tol: f64, c
         }
         bands.push(FullBand { y_lo, y_hi, lo_nums, hi_nums });
     }
-    bands.sort_by(|a, b| a.y_lo.total_cmp(&b.y_lo));
+    bands.sort_by_erased(|a, b| a.y_lo.total_cmp(&b.y_lo));
     if bands.windows(2).any(|w| w[0].y_hi + 2.0 * tol >= w[1].y_lo) {
         return None;
     }
@@ -1434,7 +1435,7 @@ fn emboss_full_bands(
             }
         })
         .collect();
-    ordered.sort_by(|a, b| a.h_lo.total_cmp(&b.h_lo));
+    ordered.sort_by_erased(|a, b| a.h_lo.total_cmp(&b.h_lo));
     if ordered.iter().any(|b| !(b.h_lo > h_min + tol && b.h_hi < h_max - tol && b.h_hi - b.h_lo > tol))
         || ordered.windows(2).any(|w| w[0].h_hi + 2.0 * tol >= w[1].h_lo)
     {
@@ -2717,7 +2718,7 @@ impl Wrap {
             cuts.extend(crossings(seg, (k * quarter - on.delta) * self.r / on.sigma));
             k += 1.0;
         }
-        cuts.sort_by(f64::total_cmp);
+        solidcraft_math::sort_f64(&mut cuts);
         cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
         let mut breaks = vec![0.0];
         for w in cuts.windows(2) {
@@ -3067,7 +3068,7 @@ fn face_axial_bounds(body: &Body, face: usize, o: Vec3, axis: Vec3) -> Result<Op
     };
     let height = |p: Vec3| (p - o).dot(axis);
     let mut edges: Vec<u32> = body.topology().face_edge_loops(face).unwrap_or_default().into_iter().flatten().map(|(e, _)| e).collect();
-    edges.sort_unstable();
+    edges.sort_erased();
     edges.dedup();
     for e in edges {
         let edge = body.edge_exact(e as usize).ok_or_else(|| fail("edge"))?;

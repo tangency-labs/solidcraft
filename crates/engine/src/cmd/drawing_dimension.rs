@@ -8,6 +8,7 @@
 //! Adding, editing, repairing and attaching are one undo step of the drawing each, and none of the
 //! commands evaluates the model.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -1809,7 +1810,7 @@ impl DimensionDrag {
         if matches!(ready.dimension.kind, DimensionKind::Ordinate { .. }) {
             reads.push(ORIGIN_TEXT.to_owned());
         }
-        reads.sort_unstable();
+        reads.sort_erased();
         reads.dedup();
         let members = reads
             .into_iter()

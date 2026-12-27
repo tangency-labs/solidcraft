@@ -21,6 +21,7 @@
 //!   in a list or through a set. A sheet named outright comes out even when it is left out of
 //!   printing every sheet: asking for it by name is the exception. A scope of no sheets is refused.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -115,7 +116,7 @@ impl SheetSets {
         require(self.sets.len() < MAX_SHEET_SETS, || format!("a drawing has at most {MAX_SHEET_SETS} sheet sets"))?;
         check_name(name, "a sheet set's")?;
         let sheets = sheet_ids(drawing, sheets)?;
-        let taken: BTreeSet<u64> = drawing.ids().chain(self.sets.iter().map(|s| s.id)).collect();
+        let taken: BTreeSet<u64> = drawing.ids().chain(self.sets.iter().map(|s| s.id)).collect_btree_set();
         let id = id_source.next(&taken)?;
         self.sets.add([Arc::new(SheetSet { id, name: name.into(), sheets })]);
         Ok(id)
@@ -206,8 +207,8 @@ impl SheetSets {
     /// The rules (the module's notes), against the drawing the sets are of: what reading them will
     /// check, and what every edit keeps.
     pub fn validate(&self, drawing: &Drawing) -> Result<()> {
-        let drawing_ids: BTreeSet<u64> = drawing.ids().collect();
-        let sheets: BTreeSet<u64> = drawing.sheets.iter().map(|s| s.id).collect();
+        let drawing_ids: BTreeSet<u64> = drawing.ids().collect_btree_set();
+        let sheets: BTreeSet<u64> = drawing.sheets.iter().map(|s| s.id).collect_btree_set();
         let mut seen = BTreeSet::new();
         self.sets.check(MAX_SHEET_SETS, "sheet set", |set| {
             let id = ids::encode(set.id);

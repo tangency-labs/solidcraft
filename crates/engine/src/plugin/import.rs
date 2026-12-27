@@ -3,6 +3,7 @@
 //! with the `input_folder` permission, the files beside it) and touches no open design.
 use super::*;
 use crate::schema::plugin::{ImportedDesign, ImporterInfo};
+use solidcraft_geom::SliceSort as _;
 
 /// An installed, enabled plugin's file-format slot (RFC 0015 §4), read from its manifest alone:
 /// no plugin code runs. Import and export slots share this one model.
@@ -81,7 +82,7 @@ pub fn format_slots(session: &Session, kind: EntryKind) -> Vec<FormatSlot> {
             });
         }
     }
-    found.sort_by(|a, b| a.id.cmp(&b.id));
+    found.sort_by_erased(|a, b| a.id.cmp(&b.id));
     found
 }
 

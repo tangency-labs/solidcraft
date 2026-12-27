@@ -3,6 +3,7 @@
 //! leaving a plane cannot meet that same plane again at a positive distance.
 use super::{Triangle, invalid, medium_root, reserved};
 use robust::{Coord, Coord3D, orient2d, orient3d};
+use solidcraft_geom::SliceSort as _;
 use solidcraft_render::job::{CancelToken, Result};
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
@@ -64,7 +65,7 @@ pub(super) fn ids(triangles: &[Triangle], cancel: &CancelToken) -> Result<Vec<u3
         }
     }
     cancel.check()?;
-    edges.sort_unstable();
+    edges.sort_erased();
     cancel.check()?;
     let mut begin = 0;
     while begin < edges.len() {

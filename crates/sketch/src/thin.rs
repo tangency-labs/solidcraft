@@ -28,6 +28,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::sort::{CollectBTree as _, SliceSort as _};
 use solidcraft_geom::{Aabb2, ArcMap, regions_apart};
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::{PI, TAU};
@@ -184,7 +185,7 @@ pub fn thin_wall_regions_closed(curves: &[Vec<Seg2>], inside: f64, outside: f64)
             (after, region, false)
         }));
         // No two share a chain (a stable sort): the union's chains are not built directly.
-        regions.sort_by_key(|(first, _, _)| *first);
+        regions.sort_by_key_erased(|(first, _, _)| *first);
     }
     Ok(regions.into_iter().map(|(_, region, closed)| (region, closed)).collect())
 }
@@ -236,7 +237,7 @@ fn union_wall(chains: &[(usize, &Chain)], inside: f64, outside: f64, placed: boo
     // other segment, out of the wall. Each band there ends instead on the line from the vertex
     // to where the two walls' inner sides cross (the corner's bisector between lines), so the
     // two meet in a mitre.
-    ends.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.angle().total_cmp(&b.2.angle())));
+    ends.sort_by_erased(|a, b| a.0.cmp(&b.0).then(a.2.angle().total_cmp(&b.2.angle())));
     for group in ends.chunk_by(|a, b| a.0 == b.0) {
         let [a, b] = group else { continue };
         let (Some(ea), Some(eb)) = (a.2.normalized(), b.2.normalized()) else { continue };
@@ -283,7 +284,7 @@ fn union_wall(chains: &[(usize, &Chain)], inside: f64, outside: f64, placed: boo
     // far out): between two neighbouring segment ends around a vertex whose walls leave a gap
     // of more than half a turn.
     let mut fills: Vec<Loop2> = Vec::new();
-    ends.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.angle().total_cmp(&b.2.angle())));
+    ends.sort_by_erased(|a, b| a.0.cmp(&b.0).then(a.2.angle().total_cmp(&b.2.angle())));
     for group in ends.chunk_by(|a, b| a.0 == b.0) {
         if group.len() < 2 {
             continue;
@@ -330,7 +331,7 @@ fn union_wall(chains: &[(usize, &Chain)], inside: f64, outside: f64, placed: boo
     // Each face in the wall with the chain of the first outline curve around it (a face with
     // only cuts and mitres around it, if there is one, counts as after every chain).
     let after_all = chains.iter().map(|(place, _)| place + 1).max().unwrap_or(0);
-    let index: BTreeMap<&str, usize> = sketch.curves.iter().enumerate().map(|(k, c)| (c.id.as_str(), k)).collect();
+    let index: BTreeMap<&str, usize> = sketch.curves.iter().enumerate().map(|(k, c)| (c.id.as_str(), k)).collect_btree_map();
     let place_of = |ids: &[String]| -> usize {
         let first = ids.iter().filter_map(|id| index.get(id.as_str())).min();
         first.and_then(|k| laid.get(*k)).and_then(|at| owners.get(*at)).copied().unwrap_or(after_all)
@@ -697,7 +698,7 @@ fn offset_freeform(s: &Seg2, d: f64) -> Result<Vec<Seg2>> {
             stack.push((t0, mid));
         }
     }
-    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     Ok(out.into_iter().map(|(_, c)| c).collect())
 }
 
@@ -1238,7 +1239,7 @@ impl<'a> NearIndex<'a> {
         let regular = |b: &Aabb2| [b.min.x, b.min.y, b.max.x, b.max.y].iter().all(|v| v.is_finite()) && b.min.x <= b.max.x && b.min.y <= b.max.y;
         let (mut order, loose): (Vec<usize>, Vec<usize>) = (0..boxes.len()).partition(|&k| boxes.get(k).is_some_and(regular));
         let left = |k: usize| boxes.get(k).map_or(f64::NAN, |b| b.min.x);
-        order.sort_by(|&a, &b| left(a).total_cmp(&left(b)));
+        order.sort_by_erased(|&a, &b| left(a).total_cmp(&left(b)));
         let lefts: Vec<f64> = order.iter().map(|&k| left(k)).collect();
         let mut furthest = f64::NEG_INFINITY;
         let rights: Vec<f64> = order
@@ -1328,7 +1329,7 @@ fn outline_is_clean(chain: &Chain, region: &Region2, sides: [(&Side, f64); 2]) -
         }
         lengths.push(along);
     }
-    chords.sort_by(|a, b| a.0.x.min(a.1.x).total_cmp(&b.0.x.min(b.1.x)));
+    chords.sort_by_erased(|a, b| a.0.x.min(a.1.x).total_cmp(&b.0.x.min(b.1.x)));
     let mut work = 0usize;
     for (i, &(a, b, loop_a, a0, a1)) in chords.iter().enumerate() {
         let (right, low, high) = (a.x.max(b.x) + CLEAR_GAP, a.y.min(b.y) - CLEAR_GAP, a.y.max(b.y) + CLEAR_GAP);
@@ -1392,7 +1393,7 @@ fn touching_groups(reach: &[Aabb2]) -> (Vec<usize>, Vec<(usize, usize)>) {
     }
     let (mut order, loose): (Vec<usize>, Vec<usize>) = (0..n).partition(|&k| reach.get(k).is_some_and(regular));
     let left = |k: usize| reach.get(k).map_or(f64::NAN, |b| b.min.x);
-    order.sort_by(|&a, &b| left(a).total_cmp(&left(b)));
+    order.sort_by_erased(|&a, &b| left(a).total_cmp(&left(b)));
     let meet = |i: usize, j: usize| -> bool {
         #[cfg(test)]
         scan_tests::count(&scan_tests::PAIRS);
@@ -1423,7 +1424,7 @@ fn touching_groups(reach: &[Aabb2]) -> (Vec<usize>, Vec<(usize, usize)>) {
             }
         }
     }
-    pairs.sort_unstable();
+    pairs.sort_erased();
     // Union-find over the pairs; a root holds the name of its group.
     let mut parent: Vec<usize> = (0..n).collect();
     let mut name: Vec<usize> = (0..n).collect();

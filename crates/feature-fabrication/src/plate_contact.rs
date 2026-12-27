@@ -31,6 +31,7 @@ use cad_geom::det::DetMath;
 use cad_values::Plane as SketchPlane;
 use solidcraft_kernel::affine::{LoopPlacement, loop_holds, loop_placement, region_extent_along, segment_crossings};
 use solidcraft_kernel::{Body, KernelError, extrude, faces_closest, planar_faces_on, plane_section_regions, regions_overlap};
+use solidcraft_math::SliceSort as _;
 use solidcraft_math::prelude::*;
 use solidcraft_math::{Loop2, Region2, Seg2, Vec2, Vec3};
 use std::collections::BTreeMap;
@@ -225,7 +226,7 @@ pub fn plate_faces(
         for key in (-1..=1).flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| [cx + x, cy + y, cz + z]))) {
             near.extend(grid.get(&key).into_iter().flatten().copied().filter(|&j| j > i));
         }
-        near.sort_unstable();
+        near.sort_erased();
         for b in near.into_iter().map(|j| &candidates[j]) {
             #[cfg(test)]
             PAIR_TESTS.with(|c| c.set(c.get() + 1));
@@ -398,7 +399,7 @@ pub fn stretches(band: (f64, f64), defects: &[Defect], tol: f64) -> Result<Vec<(
             cuts.push(d.along);
         }
     }
-    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    cuts.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     let mut out = Vec::new();
     let mut from = band.0;
     for (a, b) in cuts {
@@ -868,7 +869,7 @@ pub fn slot_thickness_under(s: &Body, p: Plane, outline: &Loop2, tol: f64) -> Re
     let down = -SQUARE_SLACK.det_cos();
     let mut far: Vec<_> =
         read_faces(s, &frame)?.into_iter().filter(|f| f.plane.is_some_and(|q| q.normal.dot(p.normal) <= down) && f.high < -tol).collect();
-    far.sort_by(|a, b| b.high.total_cmp(&a.high));
+    far.sort_by_erased(|a, b| b.high.total_cmp(&a.high));
     let undecided = || invalid("the slot's place over S's far face cannot be decided");
     for f in far {
         let at = raised(&frame, p.normal, f.high);
@@ -1184,7 +1185,7 @@ fn clipped_distance(a: &Region2, b: &Region2, q: Vec2) -> f64 {
             for h in y.loops().flat_map(|l| l.segs.iter()) {
                 ts.extend(seg_crossings(g, h).into_iter().filter_map(|c| param_on(g, c)).filter(|t| (0.0..=1.0).contains(t)));
             }
-            ts.sort_by(f64::total_cmp);
+            solidcraft_math::sort_f64(&mut ts);
             for (&t0, &t1) in ts.iter().zip(ts.iter().skip(1)) {
                 if t1 > t0 && closed_holds(y, g.point_at(0.5 * (t0 + t1))) {
                     best = best.min(seg_distance(&sub_seg(g, t0, t1), q));

@@ -16,6 +16,7 @@ pub use cad_geom::path::PathSpan;
 pub use cad_geom::rigid::Rigid3;
 use cad_geom::vector::{EFF_ZERO_SQ, angle_between, unit_ortho_vectors};
 use cad_values::Vec3;
+use solidcraft_math::SliceSort as _;
 use solidcraft_math::Vec3Geom;
 
 /// How far the cable turns between two points the swept arcs pass through, radians: the finest
@@ -398,7 +399,7 @@ fn near_pairs(segments: &[((usize, usize), Vec3, Vec3, f64)], reach: f64) -> Vec
     let extent = |a: usize| boxes.iter().fold((f64::MAX, f64::MIN), |(l, h), (lo, hi)| (l.min(lo[a]), h.max(hi[a])));
     let axis = (0..3).max_by(|&a, &b| (extent(a).1 - extent(a).0).total_cmp(&(extent(b).1 - extent(b).0))).unwrap_or(0);
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| boxes[i].0[axis].total_cmp(&boxes[j].0[axis]));
+    order.sort_by_erased(|&i, &j| boxes[i].0[axis].total_cmp(&boxes[j].0[axis]));
     let mut pairs = Vec::new();
     for (p, &i) in order.iter().enumerate() {
         for &j in &order[p + 1..] {
@@ -410,7 +411,7 @@ fn near_pairs(segments: &[((usize, usize), Vec3, Vec3, f64)], reach: f64) -> Vec
             }
         }
     }
-    pairs.sort_unstable();
+    pairs.sort_erased();
     pairs
 }
 

@@ -6,6 +6,7 @@
 //! design; the design is unchanged. Making and deleting one are steps of the model, whose list of
 //! drawings they change.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -188,7 +189,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let chosen = template_named(cmd, from)?;
     // Not the id of a drawing undo or redo could bring back either.
     let steps = s.undo.iter().chain(&s.redo).filter_map(|step| step.part);
-    let taken: BTreeSet<u64> = s.doc.drawings.iter().map(|d| d.id).chain(steps).collect();
+    let taken: BTreeSet<u64> = s.doc.drawings.iter().map(|d| d.id).chain(steps).collect_btree_set();
     let mut d = template::instantiate(&chosen, &name, &taken, &mut s.ids).map_err(fail)?;
     if (request.omit_first_sheet_title_block || request.first_sheet_name.is_some() || request.first_sheet_paper.is_some())
         && let Some(sheet) = d.sheets.first_mut()

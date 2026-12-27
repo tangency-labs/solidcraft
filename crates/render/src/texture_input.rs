@@ -1,6 +1,6 @@
 //! Bounded texture admission, independent of documents, files, schedulers and GPU handles.
 //! This utility does not advertise texture/PBR support or define a persistent pack schema.
-use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageFormat, Limits};
 use serde::{Deserialize, Serialize};
 use std::{io::Cursor, sync::Arc};
 
@@ -71,14 +71,54 @@ pub struct TextureSource {
     format: ImageFormat,
     info: TextureInfo,
 }
-fn reader(bytes: &[u8], format: ImageFormat) -> ImageReader<Cursor<&[u8]>> {
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+fn texture_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_TEXTURE_EDGE);
     limits.max_image_height = Some(MAX_TEXTURE_EDGE);
     limits.max_alloc = Some(MAX_CODEC_BYTES);
-    reader.limits(limits);
-    reader
+    limits
+}
+fn inspect_decoder(mut decoder: impl ImageDecoder) -> Result<(u32, u32)> {
+    if !matches!(decoder.color_type(), image::ColorType::L8 | image::ColorType::La8 | image::ColorType::Rgb8 | image::ColorType::Rgba8) {
+        return Err(invalid("only 8-bit texture channels are supported"));
+    }
+    if decoder.icc_profile().map_err(|e| invalid(e.to_string()))?.is_some() {
+        return Err(invalid("embedded ICC profiles need explicit color conversion before admission"));
+    }
+    if decoder.orientation().map_err(|e| invalid(e.to_string()))? != image::metadata::Orientation::NoTransforms {
+        return Err(invalid("texture orientation must be normalized before admission"));
+    }
+    Ok(decoder.dimensions())
+}
+fn inspect_texture(bytes: &[u8], format: ImageFormat) -> Result<(u32, u32)> {
+    let limits = texture_limits();
+    match format {
+        ImageFormat::Png => {
+            let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits).map_err(|e| invalid(e.to_string()))?;
+            inspect_decoder(decoder)
+        }
+        ImageFormat::Jpeg => {
+            let mut decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes)).map_err(|e| invalid(e.to_string()))?;
+            decoder.set_limits(limits).map_err(|e| invalid(e.to_string()))?;
+            inspect_decoder(decoder)
+        }
+        _ => Err(invalid("texture must be PNG or JPEG")),
+    }
+}
+fn decode_texture_image(bytes: &[u8], format: ImageFormat) -> Result<DynamicImage> {
+    let limits = texture_limits();
+    match format {
+        ImageFormat::Png => {
+            let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits).map_err(|e| invalid(e.to_string()))?;
+            DynamicImage::from_decoder(decoder).map_err(|e| invalid(e.to_string()))
+        }
+        ImageFormat::Jpeg => {
+            let mut decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes)).map_err(|e| invalid(e.to_string()))?;
+            decoder.set_limits(limits).map_err(|e| invalid(e.to_string()))?;
+            DynamicImage::from_decoder(decoder).map_err(|e| invalid(e.to_string()))
+        }
+        _ => Err(invalid("texture must be PNG or JPEG")),
+    }
 }
 fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|_| invalid("texture decoder failed"))?
@@ -115,19 +155,7 @@ impl TextureSource {
         if format == ImageFormat::Png {
             png_metadata::validate(&bytes)?;
         }
-        let (width, height) = guarded(|| {
-            let mut decoder = reader(&bytes, format).into_decoder().map_err(|e| invalid(e.to_string()))?;
-            if !matches!(decoder.color_type(), image::ColorType::L8 | image::ColorType::La8 | image::ColorType::Rgb8 | image::ColorType::Rgba8) {
-                return Err(invalid("only 8-bit texture channels are supported"));
-            }
-            if decoder.icc_profile().map_err(|e| invalid(e.to_string()))?.is_some() {
-                return Err(invalid("embedded ICC profiles need explicit color conversion before admission"));
-            }
-            if decoder.orientation().map_err(|e| invalid(e.to_string()))? != image::metadata::Orientation::NoTransforms {
-                return Err(invalid("texture orientation must be normalized before admission"));
-            }
-            Ok(decoder.dimensions())
-        })?;
+        let (width, height) = guarded(|| inspect_texture(&bytes, format))?;
         if width == 0 || height == 0 || width > MAX_TEXTURE_EDGE || height > MAX_TEXTURE_EDGE {
             return Err(invalid("texture dimensions exceed 2048x2048"));
         }
@@ -175,7 +203,7 @@ impl TextureSource {
         if cancelled() {
             return Err(invalid("texture decoding cancelled"));
         }
-        let image = guarded(|| reader(&self.bytes, self.format).decode().map_err(|e| invalid(e.to_string())))?;
+        let image = guarded(|| decode_texture_image(&self.bytes, self.format))?;
         if cancelled() {
             return Err(invalid("texture decoding cancelled"));
         }

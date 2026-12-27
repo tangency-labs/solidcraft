@@ -6,6 +6,7 @@
 //! runs of positions where it overlaps (or is closer than `clearance`) and where it first
 //! touches, refined by bisection when asked.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cad_geom::det::DetMath;
@@ -518,7 +519,7 @@ impl Scene {
                 }
             }
         }
-        out.sort();
+        out.sort_erased();
         Ok(out)
     }
 }
@@ -1007,7 +1008,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             unchecked_steps: st.unchecked,
         });
     }
-    pairs.sort_by(|x, y| match (x.min_clearance, y.min_clearance) {
+    pairs.sort_by_erased(|x, y| match (x.min_clearance, y.min_clearance) {
         (Some(m), Some(n)) => m.total_cmp(&n).then_with(|| (&x.a, &x.b).cmp(&(&y.a, &y.b))),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,

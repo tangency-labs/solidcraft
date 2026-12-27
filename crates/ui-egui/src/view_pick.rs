@@ -12,6 +12,7 @@
 //! `pixels_per_point`, offset by the viewport rect); `model` pixels are pixels of a
 //! `ui.render` of the same size, so an agent can render, look, and pick without a window.
 
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 
@@ -248,7 +249,7 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
                 }
                 rows.extend(kept.iter().map(|c| (c.t, hit_json(input, c, &occ, &comps, None, None))));
                 rows.extend(cloud_hits.into_iter().map(|(h, px)| (h.depth, cloud_json(input, &h, px, sketch_plane.as_ref()))));
-                rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+                rows.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
                 Value::Array(rows.into_iter().map(|(_, v)| v).collect())
             }
             (false, _, _) if edge_only.is_some() => {
@@ -365,7 +366,7 @@ fn face_candidates(
 /// Face candidates nearest first, those of disabled placements after every enabled one.
 fn sort_enabled_first(app: &SolveApp, cands: &mut [Cand]) {
     let off = app.session.disabled_bodies();
-    cands.sort_by(|a, b| off.contains(&a.body).cmp(&off.contains(&b.body)).then(a.t.total_cmp(&b.t)));
+    cands.sort_by_erased(|a, b| off.contains(&a.body).cmp(&off.contains(&b.body)).then(a.t.total_cmp(&b.t)));
 }
 
 /// The hit point and outward surface normal in world space. A flat face (constant mesh
@@ -866,7 +867,7 @@ fn cloud_candidates(
             out.push(h);
         }
     }
-    out.sort_by(|a, b| a.0.depth.total_cmp(&b.0.depth));
+    out.sort_by_erased(|a, b| a.0.depth.total_cmp(&b.0.depth));
     if !all {
         out.truncate(1);
     }

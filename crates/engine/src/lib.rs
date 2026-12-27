@@ -7,6 +7,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+use solidcraft_geom::CollectBTree as _;
 pub mod agent_setup;
 pub mod agent_tools;
 pub mod apps;
@@ -719,21 +720,21 @@ impl CopiedModel {
         let mut selected_sets: Vec<BTreeSet<u64>> = Vec::with_capacity(placed.len());
         for (component, _, _) in placed {
             if let Ok(defs) = cmd::component_clone::graph(&session.doc, *component) {
-                let set: BTreeSet<u64> = defs.into_iter().collect();
+                let set: BTreeSet<u64> = defs.into_iter().collect_btree_set();
                 selected_all.extend(&set);
                 selected_sets.push(set);
             }
         }
         let feature_components: HashMap<u64, u64> = session.doc.features.iter().map(|f| (f.id, f.component)).collect();
         let body_comp = |b: &solidcraft_doc::ModelBody| session.doc.model_body_component_with(b, |id| feature_components.get(&id).copied());
-        let owned_all: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_all.contains(&f.component)).map(|f| f.id).collect();
+        let owned_all: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_all.contains(&f.component)).map(|f| f.id).collect_btree_set();
         let full_state = session.model.state();
         let source_body_count = full_state.bodies.len();
         let slim_bodies: Vec<_> =
             full_state.bodies.iter().filter(|b| selected_all.contains(&body_comp(b)) || owned_all.contains(&b.feature)).cloned().collect();
         let mut external_body_names: BTreeSet<String> = BTreeSet::new();
         for selected_i in &selected_sets {
-            let owned_i: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_i.contains(&f.component)).map(|f| f.id).collect();
+            let owned_i: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_i.contains(&f.component)).map(|f| f.id).collect_btree_set();
             for body in &slim_bodies {
                 if selected_i.contains(&body_comp(body)) && !owned_i.contains(&body.feature) {
                     external_body_names.insert(body.name.clone());
@@ -878,7 +879,7 @@ impl CopiedModel {
                         },
                     );
                 } else if external_dep_ids.contains(&f.id) {
-                    let mut dep_bodies: BTreeSet<String> = solidcraft_doc::feature_face_anchor_bodies(f).into_iter().collect();
+                    let mut dep_bodies: BTreeSet<String> = solidcraft_doc::feature_face_anchor_bodies(f).into_iter().collect_btree_set();
                     dep_bodies.extend(f.kind.input_bodies());
                     if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
                         for link in &sketch.links {
@@ -3956,7 +3957,7 @@ impl Session {
             .sketches
             .iter()
             .filter_map(|previous| d.sheet_sketch(previous.id).filter(|next| previous.sketch != next.sketch).map(|_| previous.id))
-            .collect();
+            .collect_btree_set();
         if !affected.is_empty() && !d.fills.is_empty() {
             let mut previous = (**open).clone();
             previous.refresh_fill_regions(&self.doc, &affected).map_err(|error| params::bad(cmd, error.to_string()))?;
@@ -4010,7 +4011,7 @@ impl Session {
             }
             let Some(before) = previous.drawing(drawing.id) else { continue };
             sketches = sketches
-                .checked_add(drawing.fills.iter().map(|fill| fill.sketch).collect::<std::collections::BTreeSet<_>>().len())
+                .checked_add(drawing.fills.iter().map(|fill| fill.sketch).collect_btree_set().len())
                 .filter(|count| *count <= solidcraft_doc::drawing::MAX_FILLED_SKETCHES)
                 .ok_or_else(|| params::bad(cmd, "source update exceeds the filled-sketch refresh budget"))?;
             let mut candidate = (**drawing).clone();
@@ -4805,7 +4806,7 @@ impl Session {
                         _ => None,
                     })
                     .flatten()
-                    .collect();
+                    .collect_btree_set();
                 for o in &mut doc.occurrences {
                     if let Some(&t) = resolved_occs.get(&o.id)
                         && solidcraft_doc::joints::placement_moved(&o.transform, &t)
@@ -5186,7 +5187,7 @@ impl Session {
         if !visibility_restored {
             self.follow_construction_renames(previous);
             let renames: std::collections::BTreeMap<String, String> =
-                rename.as_ref().map(|(old, new, _)| (old.clone(), new.clone())).into_iter().collect();
+                rename.as_ref().map(|(old, new, _)| (old.clone(), new.clone())).into_iter().collect_btree_map();
             self.remap_hidden_bodies_map(previous, &self.model.state(), &renames);
         }
         rename
@@ -5274,7 +5275,7 @@ impl Session {
             return None;
         }
         let placed_names = if !assembled || component == 0 {
-            std::collections::BTreeMap::from([(old.clone(), new.clone())])
+            solidcraft_geom::btree_map_from([(old.clone(), new.clone())])
         } else {
             let before_names = solidcraft_doc::WorldNames::new(previous, before);
             let after_names = solidcraft_doc::WorldNames::new(&self.doc, &after);
@@ -6260,10 +6261,10 @@ impl Session {
         // The solved geometry each sketch had before the edit, for the shrink/fling checks
         // after the refresh below (the same checks `settle` runs on an edit's own solve).
         let solved_geometry: std::collections::BTreeMap<u64, solidcraft_sketch::Sketch> =
-            self.model.results.iter().filter_map(|r| r.state.sketch(r.id).map(|k| (r.id, k.sketch.clone()))).collect();
+            self.model.results.iter().filter_map(|r| r.state.sketch(r.id).map(|k| (r.id, k.sketch.clone()))).collect_btree_map();
         // Whose 3D constraints held before the edit: only those can it break (#10608).
         let wires_held: std::collections::BTreeSet<u64> =
-            self.model.results.iter().filter(|r| r.state.sketch(r.id).is_some_and(|k| k.report.wires_ok())).map(|r| r.id).collect();
+            self.model.results.iter().filter(|r| r.state.sketch(r.id).is_some_and(|k| k.report.wires_ok())).map(|r| r.id).collect_btree_set();
         // Quantity changes alter topology, so store the regenerated instances in the same
         // transaction as the parameter edit. Later picks and undo must see those same ids.
         let mut updated: Vec<_> = self
@@ -9549,7 +9550,7 @@ fn own_values(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<Stri
             };
             Some((c.id.clone(), v))
         })
-        .collect();
+        .collect_btree_map();
     // 3D dimensions, and 3D points placed by expressions (#10608).
     for c in &sk.wire_constraints {
         match &c.kind {

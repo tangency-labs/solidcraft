@@ -21,6 +21,9 @@
 //! one undo step. Optional field hooks use the same engine validation on a read-only command
 //! worker. Programmatic calls never open this dialog.
 
+use solidcraft_engine::geom::CollectBTree as _;
+use solidcraft_engine::geom::CollectJsonMap as _;
+use solidcraft_engine::geom::SliceSort as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -359,7 +362,7 @@ pub(crate) fn form(schema: &Value) -> Option<Vec<(Field, Input)>> {
         .collect::<Option<Vec<_>>>()?;
     // The default remains required-first; open_entry applies declared order only on opt-in.
     let rank = |key: &str| required.iter().position(|r| *r == key).unwrap_or(usize::MAX);
-    fields.sort_by(|(a, _), (b, _)| rank(&a.key).cmp(&rank(&b.key)).then_with(|| a.key.cmp(&b.key)));
+    fields.sort_by_erased(|(a, _), (b, _)| rank(&a.key).cmp(&rank(&b.key)).then_with(|| a.key.cmp(&b.key)));
     for (field, _) in &mut fields {
         field.conditions = conditions.fields.get(&field.key).cloned().unwrap_or_default();
         field.order = conditions.order.iter().position(|name| name == &field.key).unwrap_or(usize::MAX);
@@ -701,7 +704,7 @@ fn choices(p: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>, Vec<Stri
     }
     .into_iter()
     .unzip();
-    let distinct: std::collections::BTreeSet<&String> = values.iter().collect();
+    let distinct: std::collections::BTreeSet<&String> = values.iter().collect_btree_set();
     (!values.is_empty() && distinct.len() == values.len()).then_some((values, titles, images))
 }
 
@@ -799,13 +802,13 @@ fn fields_with_preview_font(fields: &[(Field, Input)], key: &str, name: &str) ->
 /// Apply saved scalars in dependency order so choices validate against the restored controllers.
 fn refresh_with_memory(fields: &mut [(Field, Input)], remembered: Option<&Value>) -> bool {
     let mut order: Vec<(usize, usize)> = fields.iter().enumerate().map(|(i, (f, _))| (f.order, i)).collect();
-    order.sort_unstable();
-    let raw: Map<String, Value> = fields.iter().filter_map(|(f, i)| scalar_value(f, i).map(|v| (f.key.clone(), v))).collect();
+    order.sort_erased();
+    let raw: Map<String, Value> = fields.iter().filter_map(|(f, i)| scalar_value(f, i).map(|v| (f.key.clone(), v))).collect_json_map();
     let Ok(mut values) = visible_values(&raw, fields.iter().map(|(f, _)| (f.key.as_str(), &f.conditions))) else { return false };
     for (_, index) in order {
         let Some((field, input)) = fields.get_mut(index) else { continue };
         let controls: Map<String, Value> =
-            field.conditions.dependencies().iter().filter_map(|k| values.get(k).map(|v| (k.clone(), v.clone()))).collect();
+            field.conditions.dependencies().iter().filter_map(|k| values.get(k).map(|v| (k.clone(), v.clone()))).collect_json_map();
         let changed = field.controls.as_ref() != Some(&controls);
         field.visible = field.conditions.visible(&values);
         field.enabled = field.conditions.enabled(&values);
@@ -1956,7 +1959,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
     {
         // Stable sorting retains the usual order for keys absent from the recorded list.
         // Condition evaluation uses its own indices and never changes these field positions.
-        fields.sort_by_key(|(field, _)| order.iter().position(|key| key == &field.key).unwrap_or(usize::MAX));
+        fields.sort_by_key_erased(|(field, _)| order.iter().position(|key| key == &field.key).unwrap_or(usize::MAX));
     }
     // A command with no settings can leave its dialog out (#27019): its button runs it, as a
     // panel's button runs its entry. The dialog is still made, unseen, to carry the run and its
@@ -2130,7 +2133,7 @@ fn open_form_with_guard(
                 .iter()
                 .filter(|(key, _)| dialog.fields.as_ref().is_none_or(|fields| !fields.iter().any(|(field, _)| &field.key == *key)))
                 .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+                .collect_json_map();
             (!extra.is_empty()).then_some(Value::Object(extra))
         }
     };
@@ -2329,8 +2332,9 @@ impl EntryDialog {
         validation: &std::sync::Mutex<Validation>,
     ) -> std::collections::BTreeMap<String, String> {
         let schema = self.plugin.entries.iter().find(|e| e.name == self.entry).map(|e| &e.input_schema).unwrap_or(&Value::Null);
-        let mut values =
-            Value::Object(fields.iter().filter(|(f, _)| sends_field(f)).filter_map(|(f, i)| input_value(f, i).map(|v| (f.key.clone(), v))).collect());
+        let mut values = Value::Object(
+            fields.iter().filter(|(f, _)| sends_field(f)).filter_map(|(f, i)| input_value(f, i).map(|v| (f.key.clone(), v))).collect_json_map(),
+        );
         if let Some(extra) = &self.prefill_extra {
             match (values.as_object_mut(), extra.as_object()) {
                 (Some(values), Some(extra)) => values.extend(extra.clone()),
@@ -2371,7 +2375,7 @@ impl EntryDialog {
                 };
                 (key, text)
             })
-            .collect();
+            .collect_btree_map();
         for (field, input) in fields.iter().filter(|(f, _)| sends_field(f)) {
             if params(&[(field.clone(), input.clone())]).is_err() {
                 errors.entry(field.key.clone()).or_insert_with(|| tr!("ui.plugin_dialog_invalid", field = &field.label));
@@ -3856,7 +3860,7 @@ fn restore_defaults(dialog: &mut EntryDialog) {
     let mut defaults = form(&entry.input_schema);
     // Keep declared order and the active picker's field indices stable.
     if let (Some(fields), Some(defaults)) = (&dialog.fields, &mut defaults) {
-        defaults.sort_by_key(|(field, _)| fields.iter().position(|(old, _)| old.key == field.key).unwrap_or(usize::MAX));
+        defaults.sort_by_key_erased(|(field, _)| fields.iter().position(|(old, _)| old.key == field.key).unwrap_or(usize::MAX));
     }
     dialog.fields = defaults;
     dialog.error = None;

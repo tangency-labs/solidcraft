@@ -1,5 +1,7 @@
 //! Shared discovery for standalone and Parts Library generator packages.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -164,7 +166,7 @@ fn folders(base: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
         .collect();
-    paths.sort();
+    paths.sort_erased();
     paths
 }
 
@@ -177,7 +179,7 @@ pub fn roots_in(standalone: Option<&Path>, libraries: Option<&Path>) -> Vec<(Pat
     if let Some(base) = libraries {
         for library in folders(base) {
             let mut versions = folders(&library);
-            versions.sort_by_key(|p| {
+            versions.sort_by_key_erased(|p| {
                 p.file_name().map(|n| n.to_string_lossy().split('.').map(|n| n.parse::<u64>().unwrap_or_default()).collect::<Vec<_>>())
             });
             if let Some(version) = versions.last() {
@@ -204,7 +206,7 @@ pub fn fingerprint() -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
 
 /// Installed package summaries, without retaining their tables or script engines.
 pub fn summaries() -> (Vec<GeneratorSummary>, Vec<String>) {
-    let libraries: std::collections::BTreeMap<_, _> = search_roots().into_iter().collect();
+    let libraries: std::collections::BTreeMap<_, _> = search_roots().into_iter().collect_btree_map();
     let (installed, skipped) = list();
     let found = installed
         .into_iter()
@@ -232,7 +234,7 @@ pub fn list_in(base: &Path) -> (Vec<GeneratorSummary>, Vec<String>) {
         Ok(entries) => entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.join("generator.toml").is_file()).take(MAX_LISTED).collect(),
         Err(_) => Vec::new(),
     };
-    folders.sort();
+    folders.sort_erased();
     let mut found = Vec::new();
     let mut skipped = Vec::new();
     for path in folders {

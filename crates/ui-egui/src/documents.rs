@@ -9,6 +9,7 @@ use crate::i18n::LocaleNames as _;
 use egui::Rect;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_viewport::Camera;
 
 use crate::SolveApp;
@@ -2163,7 +2164,7 @@ pub(crate) fn live_view_picture_slots(app: &mut SolveApp) -> Vec<u64> {
     for slot in app.docs.slots.iter_mut().flatten() {
         collect(&slot.views, &mut slot.navigation, &mut slots);
     }
-    slots.sort_unstable();
+    slots.sort_erased();
     slots.dedup();
     slots
 }
@@ -3724,7 +3725,7 @@ fn free_off_window(session: Session) {
     let world = session.cached_world_state().filter(|world| !std::sync::Arc::ptr_eq(world, &state));
     let mut states: Vec<_> = std::iter::once(state).chain(world).collect();
     let mut meshes: Vec<_> = states.iter().flat_map(|state| &state.bodies).filter_map(|body| body.cached_mesh()).collect();
-    meshes.sort_by_key(|mesh| std::sync::Arc::as_ptr(mesh) as usize);
+    meshes.sort_by_key_erased(|mesh| std::sync::Arc::as_ptr(mesh) as usize);
     meshes.dedup_by(|a, b| std::sync::Arc::ptr_eq(a, b));
     let _ = crate::worker::spawn_with_main_stack("closed design", move || {
         let began = std::time::Instant::now();
@@ -3908,7 +3909,7 @@ pub fn close_many(app: &mut SolveApp, mut tabs: Vec<usize>) {
     if app.file_picker_busy() || app.docs.quitting.is_some() || app.docs.closing.is_some() || app.docs.closing_busy.is_some() {
         return;
     }
-    tabs.sort_unstable();
+    tabs.sort_erased();
     tabs.dedup();
     tabs.retain(|i| *i < app.docs.count());
     app.docs.batch = Some(tabs.clone());

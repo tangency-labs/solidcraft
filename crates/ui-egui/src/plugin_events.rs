@@ -1,5 +1,6 @@
 //! Design and linked-file invalidations delivered beside the window on the command worker.
 
+use solidcraft_engine::geom::CollectBTree as _;
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
 
@@ -188,7 +189,7 @@ fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
     };
     app.session.plugin_state.panels = candidate.plugin_state.panels;
     let ids: std::collections::BTreeSet<_> =
-        app.session.plugin_state.listener_failures.keys().chain(state.listener_failures.keys()).cloned().collect();
+        app.session.plugin_state.listener_failures.keys().chain(state.listener_failures.keys()).cloned().collect_btree_set();
     for id in ids {
         // Revoking a grant while a listener runs keeps it revoked. Each successful entry
         // clears its own previous failure, without adopting unrelated scratch state.

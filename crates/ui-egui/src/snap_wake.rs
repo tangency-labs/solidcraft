@@ -12,6 +12,7 @@
 use cad_values::Vec3;
 use egui::{Painter, Pos2, Stroke};
 use solidcraft_engine::Sel;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::snap::{SnapKind, SnapPoint};
 
@@ -261,7 +262,7 @@ fn face_context(app: &SolveApp, hover: &Hit, hits: &[Hit], near: Option<(&Proj, 
                 .filter(|(_, e)| ends_here(e))
                 .flat_map(|(i, _)| m.edge_faces.get(i).cloned().unwrap_or_default())
                 .collect();
-            fs.sort_unstable();
+            fs.sort_erased();
             fs.dedup();
             fs
         }
@@ -415,7 +416,7 @@ pub fn hits(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<(f32, Hit, SnapKind)>
             (d < REACH).then(|| (d, Hit::Vertex { body: p.body.clone(), point: at }, p.kind))
         })
         .collect();
-    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     v
 }
 

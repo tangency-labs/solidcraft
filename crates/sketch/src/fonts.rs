@@ -2,6 +2,7 @@
 //! named by its path, or an installed font named by its family or full name, looked up in the
 //! system's and the user's font folders (plus `SOLIDCRAFT_FONT_DIRS`).
 
+use solidcraft_geom::sort::SliceSort as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1309,7 +1310,7 @@ fn font_files_scan(
         if let Some(hook) = WALK_HOOK.with(|h| h.borrow_mut().take()) {
             hook();
         }
-        files.sort();
+        files.sort_erased();
         for path in files {
             if !seen.insert(path.clone()) {
                 continue;
@@ -1319,7 +1320,7 @@ fn font_files_scan(
                 return out;
             }
         }
-        sub.sort();
+        sub.sort_erased();
         todo.extend(sub.into_iter().rev());
     }
     out

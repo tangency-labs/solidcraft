@@ -1,6 +1,7 @@
 //! Configurations: the design's configuration table (rows of parameter values and feature
 //! suppressions) and switching between its rows.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
@@ -1056,8 +1057,8 @@ fn activate(s: &mut Session, p: &Value) -> Result<Value> {
         return to_reply(cmd, out);
     };
     let after = s.model.state();
-    let old: BTreeMap<_, _> = before.bodies.iter().map(|body| (body.name.as_str(), &body.body)).collect();
-    let now: std::collections::BTreeSet<_> = after.bodies.iter().map(|body| body.name.as_str()).collect();
+    let old: BTreeMap<_, _> = before.bodies.iter().map(|body| (body.name.as_str(), &body.body)).collect_btree_map();
+    let now: std::collections::BTreeSet<_> = after.bodies.iter().map(|body| body.name.as_str()).collect_btree_set();
     let created_bodies = after.bodies.iter().filter(|body| !old.contains_key(body.name.as_str())).map(|body| body.name.clone()).collect();
     let changed_bodies = after
         .bodies
@@ -1200,7 +1201,7 @@ pub(crate) struct PutRow {
 /// joints or leaves a sketch unsolved or squeezed is refused here, the design put back.
 pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str, failures: Failures) -> Result<PutRow> {
     let failing: BTreeMap<u64, String> =
-        s.model.results.iter().filter_map(|r| Some((r.id, crate::schema::parameters::FailedFeature::message(r)?))).collect();
+        s.model.results.iter().filter_map(|r| Some((r.id, crate::schema::parameters::FailedFeature::message(r)?))).collect_btree_map();
     let solved_before = s.solved_sketches();
     let before_doc = s.doc.clone();
     let before_state = s.model.state();
@@ -1390,7 +1391,7 @@ fn not_captured(s: &Session) -> Vec<String> {
         .chain(baseline.text_params.iter().map(|p| (p.name.clone(), p.text.clone())))
         .collect();
     let user: std::collections::BTreeSet<&str> =
-        s.doc.params.iter().map(|p| p.name.as_str()).chain(s.doc.text_params.iter().map(|p| p.name.as_str())).collect();
+        s.doc.params.iter().map(|p| p.name.as_str()).chain(s.doc.text_params.iter().map(|p| p.name.as_str())).collect_btree_set();
     let now = s
         .doc
         .all_param_exprs()

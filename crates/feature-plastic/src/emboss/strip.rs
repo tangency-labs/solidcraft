@@ -4,6 +4,7 @@
 //! per zone it passes through between crossings; [`trace`] closes the runs inside one zone into
 //! loops along the seam lines, as the classic clip of a region by a strip.
 use cad_values::{Loop2, Seg2, Vec2};
+use solidcraft_math::SliceSort as _;
 use solidcraft_math::prelude::*;
 
 use super::{crossings, fail};
@@ -49,7 +50,7 @@ pub(super) fn cut_loop(lp: &Loop2, seams: &[f64], touch: f64, next_id: &mut usiz
                 ts.push((t, line));
             }
         }
-        ts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ts.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         if ts.windows(2).any(|w| w[1].0 - w[0].0 < 1e-9) {
             return Err(refuse());
         }
@@ -115,7 +116,7 @@ pub(super) fn trace<T: Clone>(runs: &[Run<T>], mut chord: impl FnMut(Crossing, C
         ends.push((r.to, i, true));
         ends.push((r.from, i, false));
     }
-    ends.sort_by(|a, b| a.0.line.cmp(&b.0.line).then(a.0.z.total_cmp(&b.0.z)));
+    ends.sort_by_erased(|a, b| a.0.line.cmp(&b.0.line).then(a.0.z.total_cmp(&b.0.z)));
     let mut next: Vec<Option<(usize, Crossing, Crossing)>> = vec![None; runs.len()];
     let mut k = 0;
     while k < ends.len() {

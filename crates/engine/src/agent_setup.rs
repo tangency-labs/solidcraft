@@ -9,6 +9,7 @@
 //! A client counts as installed when its configuration folder exists; no client program is run.
 
 use serde_json::{Value, json};
+use solidcraft_geom::SliceSort as _;
 use std::path::{Path, PathBuf};
 
 /// The address `--live` bridges to, the one docs/mcp.md starts the app on.
@@ -178,14 +179,14 @@ fn claude_desktop_dirs(env: &Env) -> Vec<PathBuf> {
             .filter(|e| e.file_name().to_string_lossy().starts_with("Claude_"))
             .map(|e| e.path().join("LocalCache/Roaming/Claude"))
             .collect();
-        pk.sort();
+        pk.sort_erased();
         dirs.extend(pk);
     }
     if let Some(l) = &env.local_appdata
         && let Ok(rd) = std::fs::read_dir(l.join("Claude-Data"))
     {
         let mut data: Vec<PathBuf> = rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("claude_")).map(|e| e.path()).collect();
-        data.sort();
+        data.sort_erased();
         dirs.extend(data);
     }
     dirs

@@ -10,6 +10,7 @@
 
 use cad_geom::det::DetMath;
 use serde_json::Value;
+use solidcraft_geom::SliceSort as _;
 
 use super::CommandSpec;
 use super::joints::occurrence_id;
@@ -95,7 +96,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     // The answer at the pose now.
     let (com, mass_kg, contact_points, mut warnings) = at_pose(s, &contacts, payload.as_ref())?;
     let mut flat: Vec<[f64; 2]> = contact_points.iter().map(|p| [p[0], p[1]]).collect();
-    flat.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    flat.sort_by_erased(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     flat.dedup();
     if flat.len() < 2 {
         return Err(bad(CMD, "the contacts must be two different points on the ground"));
@@ -196,7 +197,7 @@ fn at_pose(s: &Session, contacts: &[Anchored], payload: Option<&(f64, Anchored)>
 /// lies inside, and the nearest edge's index (None for the empty and one-point degenerate).
 fn polygon_and_margin(points: &[[f64; 3]], com: [f64; 3]) -> (Vec<[f64; 2]>, f64, bool, Option<usize>) {
     let mut flat: Vec<[f64; 2]> = points.iter().map(|p| [p[0], p[1]]).collect();
-    flat.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    flat.sort_by_erased(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     flat.dedup();
     let polygon = hull(&flat);
     let c = [com[0], com[1]];

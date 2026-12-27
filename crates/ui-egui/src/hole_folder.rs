@@ -6,6 +6,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::geom::SliceSort as _;
 
 use crate::SolveApp;
 use crate::dialogs::Dialog;
@@ -37,7 +38,7 @@ pub(crate) fn holes(app: &SolveApp, id: ObjectId) -> Option<Vec<u64>> {
         }
         pending.extend(doc.timeline_groups.iter().filter(|child| child.parent == Some(id)).map(|child| child.id));
     }
-    ids.sort_by_key(|feature| doc.feature_index(*feature));
+    ids.sort_by_key_erased(|feature| doc.feature_index(*feature));
     (!ids.is_empty()).then_some(ids)
 }
 

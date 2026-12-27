@@ -17,6 +17,8 @@ use cad_geom::frame::ZFrameRefused;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::thread_forms::{self, ThreadItem};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::threads as kernel_threads;
@@ -3353,7 +3355,7 @@ fn resolve_insert_pick(
         BorePickKind::Face => vec![pick.index],
         BorePickKind::Edge => {
             let mut faces: Vec<usize> = body.body.topology().edge_faces(pick.index);
-            faces.sort_unstable();
+            faces.sort_erased();
             faces.dedup();
             faces
         }
@@ -3942,7 +3944,7 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
         return;
     }
     let rebuilt = same_kinds_map(old, new);
-    let mut features: std::collections::BTreeMap<u64, u64> = s.doc.features.iter().map(|f| (f.id, f.id)).collect();
+    let mut features: std::collections::BTreeMap<u64, u64> = s.doc.features.iter().map(|f| (f.id, f.id)).collect_btree_map();
     features.extend(rebuilt.iter().map(|(a, b)| (*a, *b)));
     let none = std::collections::BTreeMap::new();
     // An outline drawn otherwise (another tooth count, a screw too short for its dog) gives its

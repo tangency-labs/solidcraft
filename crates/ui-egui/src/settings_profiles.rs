@@ -20,6 +20,7 @@
 //! parameters, and [`command`] does the rest after `SolveApp::run`.
 
 use serde_json::{Map, Value, json};
+use solidcraft_engine::geom::CollectJsonMap as _;
 use solidcraft_engine::io::vfs;
 use solidcraft_engine::{MAX_PROFILE_NAME, profile_name};
 
@@ -274,7 +275,7 @@ fn set_name(doc: &mut Value, name: &str) {
 /// The current settings as a profile called `name`.
 pub fn capture(app: &SolveApp, name: &str) -> Value {
     let all = serde_json::to_value(&app.preferences).unwrap_or_default();
-    let preferences: Map<String, Value> = keys().filter_map(|key| Some((key.to_string(), all.get(key)?.clone()))).collect();
+    let preferences: Map<String, Value> = keys().filter_map(|key| Some((key.to_string(), all.get(key)?.clone()))).collect_json_map();
     // The imported themes in use: the picked one, or Day and Night while following the system.
     let p = &app.preferences;
     let used = |id: &str| id == p.theme || (p.theme == "system" && (id == p.theme_day || id == p.theme_night));
@@ -360,7 +361,7 @@ pub fn sanitize(v: &Value) -> Result<Value, String> {
             .filter(|(id, _)| id.chars().count() <= MAX_ID)
             .filter_map(|(id, keys)| Some((id.clone(), shortcut_keys(id, keys)?)))
             .take(MAX_SHORTCUTS)
-            .collect();
+            .collect_json_map();
         sections.insert("shortcuts".into(), Value::Object(shortcuts));
     }
     if let Some(f) = o.get("favourites") {
@@ -449,7 +450,8 @@ fn apply(app: &mut SolveApp, doc: &Value) -> Vec<String> {
         }
     }
     if let Some(options) = preferences.get("theme_options").and_then(Value::as_object) {
-        let remapped: Map<String, Value> = options.iter().map(|(id, values)| (theme_ids.get(id).unwrap_or(id).clone(), values.clone())).collect();
+        let remapped: Map<String, Value> =
+            options.iter().map(|(id, values)| (theme_ids.get(id).unwrap_or(id).clone(), values.clone())).collect_json_map();
         preferences.insert("theme_options".into(), Value::Object(remapped));
     }
     let options = preferences

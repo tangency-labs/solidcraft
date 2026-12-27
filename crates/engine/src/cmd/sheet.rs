@@ -11,6 +11,8 @@ use solidcraft_doc::sheet_library as library;
 use solidcraft_doc::{BodyName, CornerJoinKind, SheetEdgeName, SketchId};
 use solidcraft_doc::{FacePick, Position};
 use solidcraft_doc::{FeatureKind, FlangeEdge, FlangeSegment};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
@@ -378,7 +380,7 @@ pub(crate) fn then_list(v: Option<&Value>) -> std::result::Result<Vec<ThenStep>,
 
 /// How many panels each sheet made from surfaces has: what a feature added is past them.
 fn surface_panel_counts(s: &Session) -> std::collections::BTreeMap<String, usize> {
-    s.model.state().surface_sheets.iter().map(|sk| (sk.body.clone(), sk.sheet.panels.len())).collect()
+    s.model.state().surface_sheets.iter().map(|sk| (sk.body.clone(), sk.sheet.panels.len())).collect_btree_map()
 }
 
 /// Draw the profile sketch a flange from a profile starts with (#3516): the flange `plain` would
@@ -1711,7 +1713,7 @@ fn rule_from_body(s: &mut Session, cmd: &str, name: &str, body: &str, face: Opti
     let skip: Vec<Vec3> = skip.iter().map(|f| f.0).collect();
     let m = measure(s, cmd, body, face.map(|f| f.0), &skip)?;
     let mut radii: Vec<f64> = m.radii.iter().map(|r| (r * 1e9).round() / 1e9).collect();
-    radii.sort_by(f64::total_cmp);
+    solidcraft_geom::sort_f64(&mut radii);
     let smaller = |x: &[f64], y: &[f64]| match (x.first(), y.first()) {
         (Some(a), Some(b)) => b.total_cmp(a),
         _ => std::cmp::Ordering::Equal,
@@ -2683,7 +2685,7 @@ impl FlatDrawing {
                 }
             }
         }
-        loops.sort_by_key(|(pass, ..)| *pass);
+        loops.sort_by_key_erased(|(pass, ..)| *pass);
         // Slits (two lines each) and rolls (one line each) are planned like bends: at most two
         // entities and a bend's few values apiece.
         // A bead's five lines and its note fit in four bends' allowance.

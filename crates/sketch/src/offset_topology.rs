@@ -1,5 +1,6 @@
 //! Exact convex parallel boundaries with persistent extinct arc identities.
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
@@ -361,8 +362,8 @@ impl Sketch {
         let mut groups = BTreeSet::new();
         let mut outputs = BTreeSet::new();
         let mut total = 0usize;
-        let point_index: BTreeMap<_, _> = self.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
-        let curve_index: BTreeMap<_, _> = self.curves.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
+        let point_index: BTreeMap<_, _> = self.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect_btree_map();
+        let curve_index: BTreeMap<_, _> = self.curves.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect_btree_map();
         let mut owners: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
         for curve in &self.curves {
             for p in curve.kind.point_ids() {
@@ -376,7 +377,7 @@ impl Sketch {
             .chain(self.constraints.iter().map(|x| x.id.as_str()))
             .chain(self.links.iter().map(|x| x.id.as_str()))
             .chain(self.wires.iter().map(|x| x.id.as_str()))
-            .collect();
+            .collect_btree_set();
         let id_ok = |id: &str| !id.is_empty() && id.len() <= 512;
         for record in &self.offsets {
             let Some(topology) = &record.topology else { continue };
@@ -401,7 +402,7 @@ impl Sketch {
             if active.len() < 3 || !record.outputs.iter().map(String::as_str).eq(active) {
                 return Err(invalid("damaged offset active role order"));
             }
-            let record_outputs: BTreeSet<_> = topology.roles.iter().map(|r| r.output.as_str()).collect();
+            let record_outputs: BTreeSet<_> = topology.roles.iter().map(|r| r.output.as_str()).collect_btree_set();
             let mut sources = BTreeSet::new();
             for ((source, forward), role) in record.sources.iter().zip(&topology.roles) {
                 if !id_ok(source)
@@ -543,7 +544,7 @@ impl Sketch {
         Ok(record.outputs.clone())
     }
     fn match_offset_boundary(&self, ids: &[String], reserved: bool) -> Result<Option<String>> {
-        let requested: BTreeSet<_> = ids.iter().map(String::as_str).collect();
+        let requested: BTreeSet<_> = ids.iter().map(String::as_str).collect_btree_set();
         if ids.is_empty() || requested.len() != ids.len() {
             return Err(invalid("duplicate or empty offset boundary selection"));
         }
@@ -697,8 +698,8 @@ impl Sketch {
             return Err(invalid("damaged convex offset role count"));
         }
         let retiring: BTreeSet<_> =
-            topology.roles.iter().zip(&spans).filter_map(|(r, s)| (s.retired && !r.retired).then_some(r.output.clone())).collect();
-        let dead: BTreeSet<_> = self.curves.iter().enumerate().filter_map(|(i, c)| retiring.contains(c.id.as_str()).then_some(i)).collect();
+            topology.roles.iter().zip(&spans).filter_map(|(r, s)| (s.retired && !r.retired).then_some(r.output.clone())).collect_btree_set();
+        let dead: BTreeSet<_> = self.curves.iter().enumerate().filter_map(|(i, c)| retiring.contains(c.id.as_str()).then_some(i)).collect_btree_set();
         for role in &mut topology.roles {
             if retiring.contains(role.output.as_str()) {
                 let curve = self
@@ -813,7 +814,7 @@ impl Sketch {
         let mut candidate = self.clone();
         candidate.refresh_offsets()?;
         let record = candidate.offsets.get(index).cloned().ok_or_else(|| invalid("missing offset association"))?;
-        let outputs: BTreeSet<_> = record.outputs.iter().map(String::as_str).collect();
+        let outputs: BTreeSet<_> = record.outputs.iter().map(String::as_str).collect_btree_set();
         let owned: BTreeSet<_> = candidate
             .curves
             .iter()
@@ -822,7 +823,7 @@ impl Sketch {
                 CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } => vec![a, b],
                 _ => Vec::new(),
             })
-            .collect();
+            .collect_btree_set();
         // Arc centres were deliberately shared with their analytic sources.
         // Detach each distinct centre once, so released geometry stays frozen
         // when the source is subsequently moved or dimensioned.
@@ -837,7 +838,7 @@ impl Sketch {
                 }
                 None
             })
-            .collect();
+            .collect_btree_set();
         let mut detached = BTreeMap::new();
         for centre in centres {
             let position = candidate.points.get(centre).ok_or_else(|| invalid("missing offset arc centre"))?.pos;

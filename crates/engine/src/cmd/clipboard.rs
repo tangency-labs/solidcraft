@@ -2,6 +2,7 @@
 //! their own dimension parameters, feature inputs their own names, and references inside the
 //! copied set point at the copies.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
@@ -236,7 +237,8 @@ impl AnchorPaste<'_> {
 /// later features that name it, and the body is renamed.
 pub(in crate::cmd) fn later_body_names(s: &Session) -> std::collections::BTreeSet<String> {
     let later = s.doc.marker.and_then(|marker| s.doc.features.get(marker..)).unwrap_or_default();
-    let mut names: std::collections::BTreeSet<String> = later.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names).cloned()).collect();
+    let mut names: std::collections::BTreeSet<String> =
+        later.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names).cloned()).collect_btree_set();
     // A Frame Member keeps the names its lines' bodies are given with the feature's own settings.
     for f in later {
         if let FeatureKind::FrameMember { names: given, .. } = &f.kind {
@@ -355,7 +357,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut sketches: BTreeMap<u64, u64> = BTreeMap::new();
     let mut bodies: BTreeMap<String, String> = BTreeMap::new();
-    let mut used: std::collections::BTreeSet<String> = s.model.state().bodies.iter().map(|body| body.name.clone()).collect();
+    let mut used: std::collections::BTreeSet<String> = s.model.state().bodies.iter().map(|body| body.name.clone()).collect_btree_set();
     used.extend(later_body_names(s));
     let mut notices: Vec<String> = transfers.iter().map(|f| format!("{} is a body transfer and was not pasted", f.name)).collect();
     // The placement the copies are authored in: the one named, the active one (into the active
@@ -381,7 +383,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             let source = placed.path_transform(from, &placed.first_path(from)).unwrap_or(solidcraft_doc::IDENTITY);
             (from, solidcraft_doc::mat_mul(&to_target, &source))
         })
-        .collect();
+        .collect_btree_map();
     drop(placed);
     let mut shift = solidcraft_doc::IDENTITY;
     if let Some(t) = translate {
@@ -390,8 +392,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         shift[3][2] = t.z;
     }
     let world_shift = solidcraft_doc::mat_mul(&target_frame, &solidcraft_doc::mat_mul(&shift, &to_target));
-    let copied_frames: BTreeMap<u64, solidcraft_doc::Mat> =
-        feats.iter().map(|f| (f.id, solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY)))).collect();
+    let copied_frames: BTreeMap<u64, solidcraft_doc::Mat> = feats
+        .iter()
+        .map(|f| (f.id, solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY))))
+        .collect_btree_map();
     let mut names: BTreeMap<String, String> = BTreeMap::new();
     // The parameters of the originals' dimensions and inputs, by the names their copies have.
     let mut parameters: BTreeMap<String, String> = BTreeMap::new();

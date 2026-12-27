@@ -6,6 +6,7 @@
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::affine;
 
@@ -147,7 +148,7 @@ fn socket_reach(s: &mut Session, p: &Value) -> Result<Value> {
         let (lo, hi) = (m.bbox.min, m.bbox.max);
         blocked.push(Blocker { body: b.name.clone(), volume_mm3: m.volume, from_mm: from, bbox: [[lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]] });
     }
-    blocked.sort_by(|a, b| b.volume_mm3.total_cmp(&a.volume_mm3));
+    blocked.sort_by_erased(|a, b| b.volume_mm3.total_cmp(&a.volume_mm3));
     let reply = SocketReach {
         origin: [origin.x, origin.y, origin.z],
         direction: [direction.x, direction.y, direction.z],

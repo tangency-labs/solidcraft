@@ -7,6 +7,8 @@
 //! if the selected round had never been there. Every step is an exact modelling operation (fillet
 //! removal, the round), and the result is taken only where the body checks valid.
 
+use solidcraft_math::CollectBTree as _;
+use solidcraft_math::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use solidcore_record::Vec3;
@@ -37,7 +39,7 @@ fn later_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>, patch: usize) -> 
         Some(Surf::Plane { .. } | Surf::Cone { .. }) => false,
         None => true,
     };
-    let mut faces = BTreeSet::from([patch]);
+    let mut faces = solidcraft_math::btree_set_from([patch]);
     let mut queue = VecDeque::from([patch]);
     while let Some(f) = queue.pop_front() {
         for (e, g) in across(rec, f) {
@@ -99,7 +101,7 @@ fn across(rec: &Brep, f: usize) -> Vec<(usize, usize)> {
             out.extend(faces_of(edge).into_iter().filter(|&g| g != f).map(|g| (e, g)));
         }
     }
-    out.sort_unstable();
+    out.sort_erased();
     out.dedup();
     out
 }
@@ -210,7 +212,7 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
             .into_iter()
             .filter(|&(e, g)| !later.contains(&g) && joins_before.get(e).copied().flatten() == Some(true))
             .map(|(_, g)| g)
-            .collect();
+            .collect_btree_set();
         let between_rails = |e: usize| -> bool {
             let Some(edge) = sharp_rec.edges.get(e) else { return false };
             let sides = faces_of(edge);
@@ -288,7 +290,7 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
     let steps: Vec<&History> = steps.iter().collect();
     // A face a later feature's piece put back (done again after the selection went): the face
     // of the body on its surface that no other face of the result comes from.
-    let mut reached: BTreeSet<usize> = (0..rounded.face_count()).filter_map(|g| traced_face(&steps, g)).flat_map(|(o, _)| o).collect();
+    let mut reached: BTreeSet<usize> = (0..rounded.face_count()).filter_map(|g| traced_face(&steps, g)).flat_map(|(o, _)| o).collect_btree_set();
     reached.extend(remade.values().copied());
     for g in 0..rounded.face_count() {
         if traced_face(&steps, g).is_some() || remade.contains_key(&g) {
@@ -438,11 +440,12 @@ fn past_later_neighbour(
             if at <= own || !tried.insert(at) {
                 continue;
             }
-            let made: BTreeSet<usize> =
-                (0..current.face_count()).filter(|&g| !picked.contains(&g) && origin(g).and_then(before).is_some_and(|(by, _)| by == at)).collect();
+            let made: BTreeSet<usize> = (0..current.face_count())
+                .filter(|&g| !picked.contains(&g) && origin(g).and_then(before).is_some_and(|(by, _)| by == at))
+                .collect_btree_set();
             // (a piece of the change the selection bounds, a window cut into the volume a round
             // took away, would come back short of the cut's tool once the corner is sharp)
-            let selection: BTreeSet<usize> = picked.iter().copied().collect();
+            let selection: BTreeSet<usize> = picked.iter().copied().collect_btree_set();
             let Some(u) = undo_near(current, &made, 10.0 * tol, &earlier, false, &selection)? else { continue };
             let urefs: Vec<&History> = u.steps.iter().collect();
             let again: Vec<usize> =
@@ -761,7 +764,7 @@ impl Drop for Inside {
 /// faces of `body` it lies on: a face the cut's tool shares (on the same surface) is the body's
 /// face. `None` where a step made it from the tool alone.
 fn traced_body_face(steps: &[&History], face: usize) -> Option<BTreeSet<usize>> {
-    let mut faces = BTreeSet::from([face]);
+    let mut faces = solidcraft_math::btree_set_from([face]);
     for h in steps.iter().rev() {
         let mut before = BTreeSet::new();
         for f in faces {
@@ -788,7 +791,7 @@ fn traced_body_face(steps: &[&History], face: usize) -> Option<BTreeSet<usize>> 
 /// followed back to the body: the faces it came from there, and whether every step kept it.
 /// `None` where a step made it from no face (a round's face, made in place of an edge).
 fn traced_face(steps: &[&History], face: usize) -> Option<(BTreeSet<usize>, bool)> {
-    let mut faces = BTreeSet::from([face]);
+    let mut faces = solidcraft_math::btree_set_from([face]);
     let mut kept = true;
     for h in steps.iter().rev() {
         let mut before = BTreeSet::new();
@@ -815,7 +818,7 @@ fn traced_face(steps: &[&History], face: usize) -> Option<(BTreeSet<usize>, bool
 /// Edge `edge` of the last of `steps` followed back to the body's edges it is (part of); empty
 /// where a step made it new (it is then named by the faces it lies between).
 fn traced_edge(steps: &[&History], edge: usize) -> BTreeSet<usize> {
-    let mut edges = BTreeSet::from([edge]);
+    let mut edges = solidcraft_math::btree_set_from([edge]);
     for h in steps.iter().rev() {
         let mut before = BTreeSet::new();
         for e in edges {

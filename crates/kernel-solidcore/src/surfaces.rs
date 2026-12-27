@@ -17,6 +17,8 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::CollectBTree as _;
+use solidcraft_math::SliceSort as _;
 use std::collections::BTreeSet;
 
 use solidcore_ops::eval_curve::ExactCurve;
@@ -425,7 +427,7 @@ pub(crate) fn face_sides(r: &Brep) -> Vec<bool> {
 /// The history of a record over `operands` operands: its faces' `faces`, each edge's origins as
 /// `edge` gives them (from the edge's index, the faces it bounds, ascending, and `faces`).
 fn record_history(r: &Brep, operands: usize, faces: Vec<FaceProv>, edge: impl Fn(usize, &[usize], &[FaceProv]) -> Vec<EdgeOrigin>) -> History {
-    let between = r.edges.iter().map(|e| e.uses.iter().map(|u| u.face as usize).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+    let between = r.edges.iter().map(|e| e.uses.iter().map(|u| u.face as usize).collect_btree_set().into_iter().collect::<Vec<_>>());
     let edges = between.enumerate().map(|(i, between)| EdgeProv { origins: edge(i, &between, &faces), faces: between }).collect();
     History { operands, faces, edges }
 }
@@ -1442,7 +1444,7 @@ fn round_groups(body: &Body, rounds: &[usize]) -> Result<Vec<Vec<usize>>> {
             None => groups.push((seam_of(face), vec![face])),
         }
     }
-    groups.sort_by_key(|(seam, _)| seam.unwrap_or(usize::MAX));
+    groups.sort_by_key_erased(|(seam, _)| seam.unwrap_or(usize::MAX));
     Ok(groups.into_iter().map(|(_, g)| g).collect())
 }
 
@@ -3038,7 +3040,7 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
         return Ok((offset_faces_noted(body, picked, distance, tolerance, &mut kept_apart)?, kept_apart));
     }
     if !smooth.is_empty() {
-        smooth.sort_unstable();
+        smooth.sort_erased();
         made.push(offset_faces_noted(body, &smooth, distance, tolerance, &mut kept_apart)?);
     }
     // Each component's faces with their histories over `body`, put side by side unsewn: the
@@ -3401,7 +3403,7 @@ fn split_joined(pieces: &[(Brep, Vec<FaceProv>)]) -> Result<(Canonical, Option<V
                     _ => None,
                 })
                 .collect();
-            faces.sort_unstable();
+            faces.sort_erased();
             faces.dedup();
             faces
         })
@@ -4167,7 +4169,7 @@ fn named_sheet(r: Brep, sources: Option<Vec<Vec<usize>>>, matched: &[crate::loft
             faces
                 .iter()
                 .map(|cs| {
-                    let ks: BTreeSet<usize> = cs.iter().filter_map(|c| c.checked_rem(n)).collect();
+                    let ks: BTreeSet<usize> = cs.iter().filter_map(|c| c.checked_rem(n)).collect_btree_set();
                     record::profile(ks.iter().flat_map(|k| matched.iter().filter_map(|s| s.numbers.get(*k)).flatten()))
                 })
                 .collect()
@@ -4418,7 +4420,7 @@ fn drawn_runs(of: &[usize], path: &crate::PointPath) -> Vec<bool> {
 /// run.
 fn in_loop_order(ats: &[usize], n: usize) -> Option<(Vec<usize>, bool)> {
     let mut sorted = ats.to_vec();
-    sorted.sort_unstable();
+    sorted.sort_erased();
     sorted.dedup();
     if sorted.len() != ats.len() || sorted.iter().any(|a| *a >= n) {
         return None;
@@ -4699,7 +4701,7 @@ fn closed_runs(
         .map(|((plane, l, _), runs)| {
             let numbers = runs
                 .iter()
-                .map(|r| r.pieces.iter().flat_map(|i| l.numbers(*i).iter().copied()).collect::<BTreeSet<usize>>().into_iter().collect())
+                .map(|r| r.pieces.iter().flat_map(|i| l.numbers(*i).iter().copied()).collect_btree_set::<usize>().into_iter().collect())
                 .collect();
             let pieces = runs.iter().map(|r| r.pieces.len()).collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();

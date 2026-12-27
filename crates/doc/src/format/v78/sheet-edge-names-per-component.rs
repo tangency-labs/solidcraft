@@ -17,6 +17,7 @@
 //! reads all features as usual, and preserves any unknown fields (`crates/doc/src/newer_file.rs`).
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::SliceSort as _;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -807,7 +808,7 @@ impl SketchLines {
             }
             short_lines.push(idx);
         }
-        long_lines.sort_unstable_by(|x, y| x.t.total_cmp(&y.t).then_with(|| x.d.total_cmp(&y.d)));
+        long_lines.sort_by_erased(|x, y| x.t.total_cmp(&y.t).then_with(|| x.d.total_cmp(&y.d)));
         Ok(Self { lines, first_index, long_lines, short_lines, max_coord, alone_cache: HashMap::new() })
     }
 
@@ -1030,7 +1031,7 @@ impl Sheet<'_, '_> {
                     return Ok(Some(None));
                 }
                 let mut two = [rim, cap];
-                two.sort();
+                two.sort_erased();
                 Ok(Some(Some(two.join("|"))))
             }
             FacesOutcome::None => Ok(Some(None)),

@@ -56,6 +56,7 @@
 //! (the solver starts those points where they are).
 
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::sort::SliceSort as _;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -637,8 +638,13 @@ impl<'a> Graph<'a> {
             };
             if let Some((v, frame)) = offset {
                 let base = g.at(lo).unwrap_or_default();
-                let pts = BTreeMap::from([(lo, base), (hi, base + v)]);
-                pairs.push(Some(Cluster { frame, pts, via: BTreeMap::from([(lo, ends.0), (hi, ends.1)]), fresh: vec![lo, hi] }));
+                let pts = solidcraft_geom::sort::btree_map_from([(lo, base), (hi, base + v)]);
+                pairs.push(Some(Cluster {
+                    frame,
+                    pts,
+                    via: solidcraft_geom::sort::btree_map_from([(lo, ends.0), (hi, ends.1)]),
+                    fresh: vec![lo, hi],
+                }));
             }
             if pairs.len() > MAX_CLUSTERS {
                 return None;
@@ -1009,7 +1015,7 @@ impl<'a> Graph<'a> {
             }
         }
         self.work += work;
-        picks.sort_by_key(|(key, _)| *key);
+        picks.sort_by_key_erased(|(key, _)| *key);
         picks.into_iter().filter_map(|((.., id), pin)| self.pose(id, pin)).collect()
     }
 

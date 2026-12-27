@@ -19,6 +19,7 @@ use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::SliceSort as _;
 use solidcraft_smlib::flat::MAX_TOLERANCE;
 
 use solidcraft_kernel_api::op_values::BoundaryNote;
@@ -1171,7 +1172,7 @@ fn cuts_on(c: &ExactCurve, [t0, t1]: [f64; 2], corners: &[Vec3], margin: f64, ri
             nearest(i).or_else(|| (ring && (i == 0 || i == SAMPLES)).then(|| nearest(other)).flatten())
         })
         .collect();
-    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    cuts.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     cuts.dedup_by(|x, y| (x.0 - y.0).abs() <= margin);
     cuts
 }

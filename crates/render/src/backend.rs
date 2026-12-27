@@ -1,6 +1,8 @@
 //! Capability discovery and strict request resolution. This is metadata, not a render-job API.
 //! GPU hosts may describe their own executors later; no device or UI types belong here.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -350,8 +352,8 @@ fn validate_registry(backends: &[BackendDescriptor]) -> Result<(), ResolveError>
                 if !profiles.insert((profile.mode, profile.operation)) {
                     return Err(ResolveError::InvalidRegistry("duplicate mode/operation profile"));
                 }
-                let formats: BTreeSet<_> = profile.formats.iter().collect();
-                let features: BTreeSet<_> = profile.features.iter().collect();
+                let formats: BTreeSet<_> = profile.formats.iter().collect_btree_set();
+                let features: BTreeSet<_> = profile.features.iter().collect_btree_set();
                 if formats.len() != profile.formats.len() || features.len() != profile.features.len() {
                     return Err(ResolveError::InvalidRegistry("duplicate format or feature"));
                 }
@@ -375,7 +377,7 @@ fn check_request(executor: &ExecutorDescriptor, profile: &RenderProfile, request
         _ => return Err(ResolveError::UnsupportedFormat),
     }
     // Stable diagnostics even if callers reorder required features.
-    for feature in request.features.iter().collect::<BTreeSet<_>>() {
+    for feature in request.features.iter().collect_btree_set() {
         if !profile.features.contains(feature) {
             return Err(ResolveError::UnsupportedFeature(*feature));
         }
@@ -406,7 +408,7 @@ pub fn resolve_request(backends: &[BackendDescriptor], request: &RenderRequest) 
         return Err(ResolveError::BackendUnavailable(reason.clone()));
     }
     let mut executors: Vec<_> = backend.executors.iter().filter(|e| e.availability == Availability::Available).collect();
-    executors.sort_by(|a, b| a.id.cmp(&b.id));
+    executors.sort_by_erased(|a, b| a.id.cmp(&b.id));
     if executors.is_empty() {
         return Err(ResolveError::NoAvailableExecutor);
     }
@@ -416,8 +418,8 @@ pub fn resolve_request(backends: &[BackendDescriptor], request: &RenderRequest) 
         match check_request(executor, profile, request) {
             Ok(estimated_scratch_bytes) => {
                 let mut profile = profile.clone();
-                profile.formats.sort();
-                profile.features.sort();
+                profile.formats.sort_erased();
+                profile.features.sort_erased();
                 return Ok(ResolvedRequest {
                     backend: id,
                     executor: executor.id.clone(),

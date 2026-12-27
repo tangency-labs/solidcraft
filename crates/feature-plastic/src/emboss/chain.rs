@@ -5,6 +5,7 @@
 //! piece and a plane piece meeting tangentially along a straight edge, and its footprint takes a
 //! notch out of both faces, whose seam is split around it. Nothing is unioned: two pieces
 //! touching along the seam are the case exact booleans get wrong (history 2026-11-20).
+use solidcraft_math::SliceSort as _;
 use std::collections::HashMap;
 
 use super::flat::Flat;
@@ -68,7 +69,7 @@ pub(super) struct Rebuilt {
 
 impl<'a> Chain<'a> {
     pub(super) fn new(wall: &'a Wrap, mut flats: Vec<Flat>, rr: f64, depth: f64) -> Chain<'a> {
-        flats.sort_by(|a, b| a.x.total_cmp(&b.x));
+        flats.sort_by_erased(|a, b| a.x.total_cmp(&b.x));
         let seams = flats.iter().map(|f| f.x).collect();
         let zones = (0..=flats.len())
             .map(|i| {

@@ -12,6 +12,7 @@ use cad_geom::circle_points;
 use cad_geom::det::DetMath;
 use cad_geom::in_line::in_line_reach;
 use cad_geom::sketch;
+use solidcraft_geom::SliceSort as _;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
@@ -1278,7 +1279,7 @@ fn baseline(
     let outer = coords.reach(points, side);
     let value = |i: usize| resolved.members.get(i).map_or(0.0, |m| m.measured.value);
     let mut nearest_first: Vec<usize> = (0..targets.len()).collect();
-    nearest_first.sort_by(|a, b| value(*a).total_cmp(&value(*b)));
+    nearest_first.sort_by_erased(|a, b| value(*a).total_cmp(&value(*b)));
     let reach = |p: Vec2| square_reach(&coords, edges.reach(p, coords.normal));
     // The origin's once: every member starts from it.
     let from_origin = reach(*origin);
@@ -1329,7 +1330,7 @@ fn ordinate(
             .filter(|(_, member)| member.measured.value.abs() > EPS)
             .map(|(&target, member)| (target, set(Some(&member.text)))),
     );
-    places.sort_by(|(p, _), (q, _)| coords.along(*p).total_cmp(&coords.along(*q)));
+    places.sort_by_erased(|(p, _), (q, _)| coords.along(*p).total_cmp(&coords.along(*q)));
     // Each number's height lies along the set's line: the tallest one's, and a gap, apart.
     let pitch = places.iter().map(|(_, text)| text.half.y * 2.0).fold(0.0, f64::max) + SIZES.gap;
     let ideal: Vec<f64> = places.iter().map(|(p, _)| coords.along(*p)).collect();

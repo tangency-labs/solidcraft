@@ -2023,9 +2023,9 @@ fn skipped_pattern_members_schema(_: &mut SchemaGenerator) -> Schema {
     let member = json!({"anyOf":[
         {"type":"integer", "minimum":0, "maximum":crate::params::MAX_PATTERN_MEMBERS - 1},
         stable("single", serde_json::Map::new(), vec![]),
-        stable("sketch_point", serde_json::Map::from_iter([("sketch".into(),id.clone()),("point".into(),name.clone())]), vec!["sketch","point"]),
-        stable("profile", serde_json::Map::from_iter([("sketch".into(),id.clone()),("curves".into(),json!({"type":"array", "items":name,"minItems":1,"maxItems":crate::params::MAX_STRING_LIST}))]), vec!["sketch","curves"]),
-        stable("body", serde_json::Map::from_iter([("body".into(),name.clone()),("path".into(),json!({"type":"array", "items":id,"maxItems":64}))]), vec!["body","path"])
+        stable("sketch_point", solidcraft_geom::json_map_from([("sketch".into(),id.clone()),("point".into(),name.clone())]), vec!["sketch","point"]),
+        stable("profile", solidcraft_geom::json_map_from([("sketch".into(),id.clone()),("curves".into(),json!({"type":"array", "items":name,"minItems":1,"maxItems":crate::params::MAX_STRING_LIST}))]), vec!["sketch","curves"]),
+        stable("body", solidcraft_geom::json_map_from([("body".into(),name.clone()),("path".into(),json!({"type":"array", "items":id,"maxItems":64}))]), vec!["body","path"])
     ]});
     json_schema!({"type":"array", "maxItems":crate::params::MAX_PATTERN_MEMBERS,
         "items":{"type":"array","minItems":3,"maxItems":3,"prefixItems":[pattern_placement_schema(),

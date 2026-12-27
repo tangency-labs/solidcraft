@@ -22,6 +22,7 @@ use solidcraft_feature_forms::pull::{
     Aim, Answer, Clearance, FormCage, Landing, MAX_LOOKS, MAX_OFFSET, Probe, Side, Start, Want, Why, crosses_target, first_guess, land, largest_move,
     lever, line_probes, line_start, partner_targets, point_normals, raise_ways, raised, sheet_line_start, side_probe, signed_distance, way_between,
 };
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::points::ClassifiedPoint;
 use std::collections::{BTreeMap, BTreeSet};
@@ -265,7 +266,7 @@ pub(super) fn pull(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(refuse("Pull was given an empty list of Form points; leave `vertices` out for all of them"));
     }
     let given_faces = args.faces.unwrap_or_default();
-    let chosen: BTreeSet<usize> = given_faces.iter().copied().collect();
+    let chosen: BTreeSet<usize> = given_faces.iter().copied().collect_btree_set();
     if chosen.len() != given_faces.len() || chosen.iter().any(|&f| f >= face_count) {
         return Err(refuse("Pull target faces must be distinct faces of the target body"));
     }
@@ -284,13 +285,13 @@ pub(super) fn pull(s: &mut Session, p: &Value) -> Result<Value> {
     let controls = form.control_positions();
     let ids: Vec<usize> = match args.vertices {
         Some(given) => {
-            let unique: BTreeSet<_> = given.iter().copied().collect();
+            let unique: BTreeSet<_> = given.iter().copied().collect_btree_set();
             if unique.len() != given.len() {
                 return Err(refuse("select distinct Form points to pull"));
             }
             given
         }
-        None => form.logical.faces.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect(),
+        None => form.logical.faces.iter().flatten().copied().collect_btree_set().into_iter().collect(),
     };
     let surface = matches!(args.points, params::ProjectionPoints::Surface);
     let source: &[Vec3] = if surface { &form.surface.vertices } else { &controls };
@@ -378,7 +379,7 @@ pub(super) fn pull(s: &mut Session, p: &Value) -> Result<Value> {
                 *entry = (distance, k);
             }
         }
-        let leaders: BTreeSet<usize> = nearest.values().map(|&(_, k)| k).collect();
+        let leaders: BTreeSet<usize> = nearest.values().map(|&(_, k)| k).collect_btree_set();
         for (k, kept) in keep.iter_mut().enumerate() {
             *kept = leaders.contains(&k);
         }
@@ -696,7 +697,7 @@ fn place(
     let points: Vec<usize> = moved.iter().copied().collect();
     let region = |next: &crate::forms_prototype::Form| -> Result<Vec<usize>> {
         let also = form.cage.points.iter().zip(&next.cage.points).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i);
-        let all: BTreeSet<usize> = points.iter().copied().chain(also).collect();
+        let all: BTreeSet<usize> = points.iter().copied().chain(also).collect_btree_set();
         cage_of(next).moved_faces(&all.into_iter().collect::<Vec<_>>()).map_err(|e| refuse(e.to_string()))
     };
     let body = target.body;
@@ -753,7 +754,7 @@ fn place(
             }
         }
     }
-    let moved: BTreeSet<usize> = faces.into_iter().collect();
+    let moved: BTreeSet<usize> = faces.into_iter().collect_btree_set();
     let rest: Vec<usize> = (0..next.cage.faces.len()).filter(|f| !moved.contains(f)).collect();
     let rest = if rest.is_empty() { None } else { Some(standing(stands(&next, &rest, &mut looks)?)) };
     let clearance = params::PullMeasured {

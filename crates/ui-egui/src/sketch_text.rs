@@ -2,6 +2,7 @@
 //! sketch text's outlines; OK runs `sketch.edit_text`. The canvas follows the fields as they
 //! change (live `sketch.edit_text`); the whole edit is one undo step and Cancel puts the text
 //! back. The Text tool places a text and opens this dialog on it, so a new text is typed here too.
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
@@ -280,7 +281,7 @@ fn classify(s: &solidcraft_engine::Session, sketch: u64, index: usize, list_lett
     }
     let mut letters: Vec<usize> =
         (0..ss.profiles.len()).filter(|&i| ss.profiles.get(i).and_then(text_of).is_some_and(|l| l == link) && in_letter(i)).collect();
-    letters.sort_by_key(|&i| i != index);
+    letters.sort_by_key_erased(|&i| i != index);
     (!letters.is_empty()).then_some(Part::Letters(letters))
 }
 

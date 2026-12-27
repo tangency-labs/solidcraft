@@ -5,6 +5,7 @@
 //! their faces differently here, or failed here. Nothing is refused: the design opens as any
 //! other, and saving it records the route it was saved under.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -68,7 +69,7 @@ pub fn name_digests(model: &Model) -> BTreeMap<String, String> {
             hash.update([0]);
             for names in [crate::naming::face_names(b).to_vec(), crate::naming::edge_names(b)] {
                 let mut names = names;
-                names.sort_unstable();
+                names.sort_erased();
                 for n in names {
                     hash.update(n.as_bytes());
                     hash.update([1]);

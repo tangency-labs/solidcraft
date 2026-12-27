@@ -34,6 +34,8 @@ use cad_geom::stepped_lines::{
 };
 use cad_geom::vector::distance_along;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::{OffsetWall, WallLimits, WallRelation};
@@ -849,7 +851,7 @@ fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<Region
             .find(|p| p.as_ref().is_none_or(|p| p.len() >= 3 && Loop2::polygon(p).signed_area().abs() > sag * sag * 1e-6))??;
         loops.push(Loop2::polygon(&points));
     }
-    loops.sort_by(|x, y| y.signed_area().abs().total_cmp(&x.signed_area().abs()));
+    loops.sort_by_erased(|x, y| y.signed_area().abs().total_cmp(&x.signed_area().abs()));
     let mut it = loops.into_iter();
     let outer = it.next()?.ccw();
     Some(Region2 { outer, holes: it.map(|h| h.ccw().reversed()).collect() })
@@ -947,7 +949,7 @@ struct Rounds {
 impl Rounds {
     fn new(faces: Vec<Option<RoundFace>>) -> Rounds {
         let mut radii: Vec<(f64, usize)> = faces.iter().enumerate().filter_map(|(g, c)| c.as_ref().map(|c| (c.cylinder.radius, g))).collect();
-        radii.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+        radii.sort_by_erased(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
         Rounds { faces, radii }
     }
 }
@@ -2032,7 +2034,7 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
             }
         }
     }
-    checks.sort_unstable();
+    checks.sort_erased();
     // For each pair, the competitors that are patches on it.
     let mut patches: Vec<Vec<usize>> = vec![Vec::new(); pairs.len()];
     for (i, j) in checks {
@@ -2767,7 +2769,7 @@ fn edge_block(walls: &mut HalfWalls<'_>, shared: &[Region2], skip: &[[f64; 3]], 
 /// The faces of the body that share an edge with face `f`.
 fn neighbours(q: &Query, f: usize) -> Vec<usize> {
     let mut out: Vec<usize> = face_edges(q, f).into_iter().flat_map(|e| q.edge_faces(e)).filter(|g| *g != f).collect();
-    out.sort_unstable();
+    out.sort_erased();
     out.dedup();
     out
 }
@@ -2806,7 +2808,7 @@ fn slanted_bores(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, mid: &Outwa
     let frame = frame_of(&a.plane);
     let (first, second) = (neighbours(q, faces[0]), neighbours(q, faces[1]));
     let mut candidates: Vec<usize> = first.iter().chain(&second).copied().filter(|g| !faces.contains(g)).collect();
-    candidates.sort_unstable();
+    candidates.sort_erased();
     candidates.dedup();
     // Each cylinder found, with which of the two faces its faces border.
     let mut found: Vec<(Bore, [bool; 2])> = Vec::new();
@@ -3113,7 +3115,7 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // The edges of the spanning faces (a bore's seam, its mouths' rims, an end face's edges), by
     // the body's topology, not by nearness: an edge of a void beside an end face is still looked
     // at. Read once for the candidate.
-    let spanning_edges: std::collections::BTreeSet<usize> = spanning.iter().flat_map(|g| face_edges(q, *g)).collect();
+    let spanning_edges: std::collections::BTreeSet<usize> = spanning.iter().flat_map(|g| face_edges(q, *g)).collect_btree_set();
     let on_spanning = |e: usize| spanning_edges.contains(&e);
     // As for a flat wall: an opening through both faces is a hole only where nothing lies between
     // them along the bisector's normal, and no edge of the body stands inside its mouth.
@@ -5078,7 +5080,7 @@ pub fn flat_joints(body: &Body, analysis: &Analysis) -> Result<Vec<FlatJoint>> {
         .into_iter()
         .map(|l| {
             let mut on_line: Vec<usize> = l.sheets.iter().filter_map(|s| of_pair.get(*s).copied()).collect();
-            on_line.sort_unstable();
+            on_line.sort_erased();
             on_line.dedup();
             FlatJoint { pairs: on_line, kind: FlatJointKind::Made { meet: l.meet, ends: l.ends, warning: None } }
         })
@@ -5333,7 +5335,7 @@ pub fn thickness_clusters(analysis: &Analysis) -> Vec<Cluster> {
     // drafted one, all of which a limit must take.
     let mut ts: Vec<(f64, f64, f64)> =
         analysis.pairs.iter().filter(|p| p.confidence == Confidence::High).map(|p| (p.thinnest, p.thickest, p.overlap_area)).collect();
-    ts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    ts.sort_by_erased(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let mut out: Vec<Cluster> = Vec::new();
     for (t, top, area) in ts {
         match out.last_mut() {

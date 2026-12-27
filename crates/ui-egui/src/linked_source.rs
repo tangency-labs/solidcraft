@@ -1,6 +1,7 @@
 //! Explicitly choose a linked component's source, for all its placements or for one of them.
 //! Extract makes a component that is not linked the source of its own design file.
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -65,7 +66,7 @@ pub(crate) fn start_selected(app: &mut SolveApp) {
             components.push(placement.component);
         }
     }
-    components.sort_unstable();
+    components.sort_erased();
     components.dedup();
     if let [component] = components.as_slice()
         && app.session.doc.links.contains_key(component)

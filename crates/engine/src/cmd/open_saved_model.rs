@@ -57,6 +57,8 @@ use solidcraft_doc::config::Column;
 use solidcraft_doc::display_quality::DisplayQuality;
 use solidcraft_doc::naming::{edge_names, face_names, strip_edge_piece, strip_piece};
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::Vec3Geom as _;
 
 use super::remove_history::{Frozen, FrozenPayload, freeze_as_saved, moved};
@@ -545,13 +547,13 @@ impl<'a> Target<'a> {
                 }
             }
             let mut members: Vec<usize> = found.iter().map(|(_, m)| *m).collect();
-            members.sort_unstable();
+            members.sort_erased();
             members.dedup();
             if members.len() >= NEAREST {
                 break;
             }
         }
-        found.sort_by(|x, y| x.0.total_cmp(&y.0));
+        found.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
         let mut out = Vec::new();
         for (_, m) in found {
             if !out.contains(&m) {
@@ -839,7 +841,7 @@ fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, skip: 
     let mut unmatched = |from: &[([f64; 3], f64, usize)], to: &[([f64; 3], f64, usize)], body: &solidcraft_kernel::Body| -> Option<[f64; 3]> {
         // Sorted along x, so each vertex looks only at those within reach of it along x.
         let mut sorted: Vec<&([f64; 3], f64, usize)> = to.iter().collect();
-        sorted.sort_by(|p, q| p.0[0].total_cmp(&q.0[0]));
+        sorted.sort_by_erased(|p, q| p.0[0].total_cmp(&q.0[0]));
         let reach = to.iter().map(|p| p.1).fold(BASE_TOL, f64::max);
         // The body made ready for exact queries, once, and only where a corner moved.
         let query = std::cell::OnceCell::new();
@@ -2166,7 +2168,8 @@ fn keep_bodies(
     let now = s.model.state();
     let mut doc: Document = (*s.doc).clone();
     for k in &kept {
-        let renamed: std::collections::BTreeMap<String, String> = k.map.iter().filter_map(|(old, new)| Some((old.clone(), new.clone()?))).collect();
+        let renamed: std::collections::BTreeMap<String, String> =
+            k.map.iter().filter_map(|(old, new)| Some((old.clone(), new.clone()?))).collect_btree_map();
         if edited.is_some() {
             let _ = doc.rebind_frozen_faces(&before.doc, &k.body, k.base_id, &renamed, saved_state, &now);
         }

@@ -4,6 +4,7 @@ use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::sort::{CollectBTree as _, SliceSort as _};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OffsetChain {
@@ -513,7 +514,7 @@ impl Sketch {
     /// deletion releases the surviving outputs, while retained dependents keep
     /// their source references so the command's refresh refuses broken sources.
     pub(crate) fn prune_offsets_for_removed_curves(&mut self, which: &[usize]) {
-        let removed = which.iter().filter_map(|i| self.curves.get(*i).map(|curve| curve.id.clone())).collect::<std::collections::BTreeSet<_>>();
+        let removed = which.iter().filter_map(|i| self.curves.get(*i).map(|curve| curve.id.clone())).collect_btree_set();
         if removed.is_empty() {
             return;
         }
@@ -593,10 +594,15 @@ impl Sketch {
         };
         let output = |id: &str| self.offsets.iter().any(|o| o.owns_output(id)) || self.is_freeform_offset_output(id);
         let source_points: std::collections::BTreeSet<usize> =
-            self.curves.iter().filter(|c| source(&c.id)).flat_map(|c| c.kind.point_ids()).collect();
-        let outputs: std::collections::BTreeSet<usize> = self.curves.iter().enumerate().filter(|(_, c)| output(&c.id)).map(|(i, _)| i).collect();
-        let output_points: std::collections::BTreeSet<usize> =
-            outputs.iter().filter_map(|i| self.curves.get(*i)).flat_map(|c| c.kind.point_ids()).filter(|p| !source_points.contains(p)).collect();
+            self.curves.iter().filter(|c| source(&c.id)).flat_map(|c| c.kind.point_ids()).collect_btree_set();
+        let outputs: std::collections::BTreeSet<usize> =
+            self.curves.iter().enumerate().filter(|(_, c)| output(&c.id)).map(|(i, _)| i).collect_btree_set();
+        let output_points: std::collections::BTreeSet<usize> = outputs
+            .iter()
+            .filter_map(|i| self.curves.get(*i))
+            .flat_map(|c| c.kind.point_ids())
+            .filter(|p| !source_points.contains(p))
+            .collect_btree_set();
         let mut candidate = self.clone();
         candidate.constraints.retain(|c| {
             !c.kind.indices().1.iter().any(|i| outputs.contains(i)) && !self.constraint_points(&c.kind).iter().any(|p| output_points.contains(p))
@@ -1028,7 +1034,7 @@ impl Sketch {
                     // Copies of an almost tangent pair touch, and rounding can hide the touch (#37972).
                     found = touches_by_corner(&x.0, x.1, (x.2, y.1), &y.0, y.2, 1e-6);
                 }
-                found.sort_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)));
+                found.sort_by_erased(|a, b| a.dist(guess).total_cmp(&b.dist(guess)));
                 // Where the sources touch, as two tangent arcs do at a dog bone's notch (#10984),
                 // both crossings are as far from the corner and rounding chose one. The pieces
                 // overlap there: they meet where both are cut short, not where both run on and
@@ -1186,7 +1192,7 @@ fn crosses_itself(outline: &[Outline], touching: bool) -> bool {
     let finite = tol.is_finite() && boxes.iter().all(|(b, _)| [b.0, b.1, b.2, b.3].iter().all(|v| v.is_finite()) && b.0 <= b.2 && b.1 <= b.3);
     let mut partners: Vec<Vec<usize>> = (0..n).map(|i| if finite { Vec::new() } else { (i + 1..n).collect() }).collect();
     if finite {
-        boxes.sort_by(|p, q| p.0.0.total_cmp(&q.0.0).then(p.1.cmp(&q.1)));
+        boxes.sort_by_erased(|p, q| p.0.0.total_cmp(&q.0.0).then(p.1.cmp(&q.1)));
         for (k, (a, i)) in boxes.iter().enumerate() {
             for (_, j) in boxes.iter().skip(k + 1).take_while(|(b, _)| a.2 >= b.0 - tol) {
                 if let Some(v) = partners.get_mut(*i.min(j)) {
@@ -1194,7 +1200,7 @@ fn crosses_itself(outline: &[Outline], touching: bool) -> bool {
                 }
             }
         }
-        partners.iter_mut().for_each(|v| v.sort_unstable());
+        partners.iter_mut().for_each(|v| v.sort_erased());
     }
     #[cfg(test)]
     offset_crossing_tests::PAIRS.with(|c| c.set(c.get() + partners.iter().map(Vec::len).sum::<usize>()));

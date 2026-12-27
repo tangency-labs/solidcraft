@@ -21,6 +21,7 @@
 //! memory that grows with the size times the depth. When a part does not read, the text ends with
 //! the SHA-256 of the whole file, so a change inside that part still shows.
 
+use solidcraft_geom::SliceSort as _;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{Cursor, Read};
@@ -139,7 +140,7 @@ fn container_text(bytes: &[u8]) -> String {
     // Each part is read by its place, not looked up by name, so names stored without the UTF-8
     // flag do not make reading every part quadratic.
     let mut names = reader.indexed_part_names();
-    names.sort();
+    names.sort_erased();
     let mut out = String::new();
     let mut parts = String::new();
     let mut damaged = false;

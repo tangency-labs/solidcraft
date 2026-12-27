@@ -9,6 +9,7 @@ use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::sort::CollectBTree as _;
 
 mod trim;
 pub use trim::FreeformOffsetOutput;
@@ -579,7 +580,7 @@ impl Sketch {
                         && (record.certificate != 2 || record.closed)
                         && pts.len() == record.pieces * record.divisions + 1
                         && pts.iter().all(|i| *i < self.points.len())
-                        && pts.iter().copied().collect::<std::collections::BTreeSet<_>>().len() == pts.len()
+                        && pts.iter().copied().collect_btree_set().len() == pts.len()
                         && pts
                             .iter()
                             .all(|i| self.points.get(*i).is_some_and(|point| point.fixed && point.link.is_none()) && owners.get(*i) == Some(&1)) => {}
@@ -825,9 +826,9 @@ impl Sketch {
         if self.freeform_offsets.is_empty() {
             return Ok(Vec::new());
         }
-        let outputs: std::collections::BTreeSet<&str> = self.freeform_offsets.iter().map(|o| o.output.as_str()).collect();
+        let outputs: std::collections::BTreeSet<&str> = self.freeform_offsets.iter().map(|o| o.output.as_str()).collect_btree_set();
         let nodes: std::collections::BTreeSet<usize> =
-            self.curves.iter().filter(|c| outputs.contains(c.id.as_str())).flat_map(|c| c.kind.point_ids()).collect();
+            self.curves.iter().filter(|c| outputs.contains(c.id.as_str())).flat_map(|c| c.kind.point_ids()).collect_btree_set();
         let taken: Vec<(usize, usize)> = self
             .curves
             .iter()

@@ -49,6 +49,7 @@
 //! nearer than a web.
 
 use cad_geom::det::DetMath;
+use solidcraft_math::SliceSort as _;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
@@ -422,7 +423,7 @@ fn bounds_overlapping(loops: &[Loop]) -> Vec<(usize, usize)> {
         return pairs;
     }
     let mut order: Vec<usize> = (0..bounds.len()).collect();
-    order.sort_by(|&a, &b| match (bounds.get(a), bounds.get(b)) {
+    order.sort_by_erased(|&a, &b| match (bounds.get(a), bounds.get(b)) {
         (Some(p), Some(q)) => p.x0.total_cmp(&q.x0).then(a.cmp(&b)),
         _ => a.cmp(&b),
     });
@@ -438,7 +439,7 @@ fn bounds_overlapping(loops: &[Loop]) -> Vec<(usize, usize)> {
             }
         }
     }
-    pairs.sort_unstable();
+    pairs.sort_erased();
     pairs
 }
 

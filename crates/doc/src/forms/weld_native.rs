@@ -4,6 +4,7 @@ use super::{Definition, EdgeCurve, FittedSource, RefinedWeldSeam, convert_source
 use crate::kernel::history::{BodyHistory, EdgeOrigin, FaceOrigin};
 use crate::{DocError, Document, FeatureId, FeatureKind, Result, kernel};
 use solidcraft_feature_forms::hierarchy::FreeRimSide;
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::bspline::CurveN;
 use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::api::topology::TopoShell;
@@ -302,7 +303,7 @@ fn check_history(
     if faces.len() != operands.iter().map(|body| body.face_count()).sum::<usize>() {
         return Err(invalid("refined Weld sewing lost a source face"));
     }
-    let second: BTreeSet<_> = expected.values().copied().collect();
+    let second: BTreeSet<_> = expected.values().copied().collect_btree_set();
     let mut joined = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let topology = body.topology();

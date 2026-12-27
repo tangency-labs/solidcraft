@@ -69,7 +69,7 @@ pub fn theme_choices(custom: &[ThemeFile]) -> Vec<(String, String)> {
     let custom = custom.iter().map(|t| (t.id.clone(), t.name.clone()));
     let plugins = crate::theme_files::plugin_theme_choices().into_iter();
     let mut choices: Vec<_> = modes.chain(builtins).chain(custom).chain(plugins).collect();
-    choices.sort_by_cached_key(|(id, name)| {
+    crate::sort::by_cached_key(&mut choices, |(id, name)| {
         let rank = match id.as_str() {
             "light" => 0,
             "dark" => 1,

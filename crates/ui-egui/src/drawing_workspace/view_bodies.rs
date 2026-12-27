@@ -10,6 +10,8 @@
 //!
 //! The Drawing Browser's eyes under each view (#30220) read and write the same lists.
 
+use solidcraft_engine::geom::CollectBTree as _;
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
@@ -106,7 +108,7 @@ impl Bodies {
     /// `drawing.view.inspect` lists them), ticked as `hide` and `hide_bodies` leave them. `name`
     /// gives a component's label from its occurrence path.
     pub fn new(listed: Vec<(Vec<u64>, String)>, hide: &[Vec<u64>], hide_bodies: &[HiddenBody], name: impl Fn(&[u64]) -> String) -> Bodies {
-        let hidden_bodies: BTreeSet<(&[u64], &str)> = hide_bodies.iter().map(|b| (b.path.as_slice(), b.body.as_str())).collect();
+        let hidden_bodies: BTreeSet<(&[u64], &str)> = hide_bodies.iter().map(|b| (b.path.as_slice(), b.body.as_str())).collect_btree_set();
         let mut bodies: Vec<Body> = listed
             .into_iter()
             .map(|(path, body)| {
@@ -125,7 +127,7 @@ impl Bodies {
         let keys: Vec<Vec<usize>> =
             bodies.iter().map(|b| (1..=b.path.len()).map(|k| first.get(&b.path[..k]).copied().unwrap_or_default()).collect()).collect();
         let mut order: Vec<usize> = (0..bodies.len()).collect();
-        order.sort_by(|a, b| keys[*a].cmp(&keys[*b]));
+        order.sort_by_erased(|a, b| keys[*a].cmp(&keys[*b]));
         bodies = order.iter().filter_map(|at| bodies.get(*at).cloned()).collect();
         let mut rows = Vec::new();
         let mut shown: BTreeSet<Vec<u64>> = BTreeSet::new();
@@ -201,8 +203,8 @@ impl Bodies {
     /// left out whole, so once a tick changed, the compare is with the saved lists (#30849).
     pub fn changes(&self) -> (Option<Vec<Vec<u64>>>, Option<Vec<HiddenBody>>) {
         let (hide, hide_bodies) = self.lists();
-        let same_paths = |a: &[Vec<u64>], b: &[Vec<u64>]| a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>();
-        let same_bodies = |a: &[HiddenBody], b: &[HiddenBody]| a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>();
+        let same_paths = |a: &[Vec<u64>], b: &[Vec<u64>]| a.iter().collect_btree_set() == b.iter().collect_btree_set();
+        let same_bodies = |a: &[HiddenBody], b: &[HiddenBody]| a.iter().collect_btree_set() == b.iter().collect_btree_set();
         if same_paths(&hide, &self.initial.0) && same_bodies(&hide_bodies, &self.initial.1) {
             return (None, None);
         }

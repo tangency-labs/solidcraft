@@ -1,6 +1,7 @@
 //! MCP resource templates (`resources/templates/list`, `resources/read`) and autocompletion
 //! (`completion/complete`) over SolidCraft's active design, command catalog and bundled skills.
 
+use solidcraft_engine::geom::CollectBTree as _;
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
@@ -253,7 +254,7 @@ fn skill_from_template_uri(uri: &str) -> Option<String> {
 }
 
 fn filter_completions(candidates: Vec<String>, value: &str) -> Vec<String> {
-    let unique: BTreeSet<String> = candidates.into_iter().filter(|c| !c.is_empty()).collect();
+    let unique: BTreeSet<String> = candidates.into_iter().filter(|c| !c.is_empty()).collect_btree_set();
     let needle = value.to_ascii_lowercase();
     let prefix: Vec<String> = unique.iter().filter(|c| c.to_ascii_lowercase().starts_with(&needle)).cloned().collect();
     if !prefix.is_empty() || needle.is_empty() {
@@ -277,7 +278,7 @@ fn complete_csv(candidates: Vec<String>, value: &str) -> Vec<String> {
     let Some((head, tail)) = value.rsplit_once(',') else {
         return filter_completions(candidates, value);
     };
-    let used: BTreeSet<String> = head.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+    let used: BTreeSet<String> = head.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect_btree_set();
     let remaining: Vec<String> = candidates.into_iter().filter(|c| !used.contains(&c.to_ascii_lowercase())).collect();
     let needle = tail.trim_start();
     let sep = if tail.starts_with(' ') || needle.is_empty() { ", " } else { "," };

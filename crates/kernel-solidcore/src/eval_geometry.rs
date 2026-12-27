@@ -1,5 +1,6 @@
 //! Exact read adapters over canonical B-rep records.
 use crate::{Body, KernelError, Result};
+use solidcraft_math::CollectBTree as _;
 
 mod trim_orientation;
 use crate::services::brep::eval::CurveEval;
@@ -141,7 +142,8 @@ pub fn face_boundaries(body: &Body, face: usize) -> Result<Vec<Vec<BoundaryEdge>
                 .iter()
                 .map(|use_| {
                     let edge = body.record().edges.get(use_.edge as usize).ok_or_else(|| invalid("missing boundary edge record"))?;
-                    let neighbors: std::collections::BTreeSet<_> = edge.uses.iter().map(|u| u.face as usize).filter(|&i| i != face).collect();
+                    let neighbors: std::collections::BTreeSet<_> =
+                        edge.uses.iter().map(|u| u.face as usize).filter(|&i| i != face).collect_btree_set();
                     let neighbor = if neighbors.len() == 1 { neighbors.first().copied() } else { None };
                     Ok(BoundaryEdge { edge: use_.edge as usize, neighbor })
                 })

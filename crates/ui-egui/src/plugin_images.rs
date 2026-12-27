@@ -14,6 +14,7 @@
 //! file is refused. A refused or missing image is left out (an entry keeps the generic plugin
 //! icon) and logged; it never stops the plugin from working.
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -142,7 +143,7 @@ pub(crate) fn load_all(
     if let Some(ui) = ui {
         named.extend(ui.panel_icons().into_iter().map(|(_, icon)| icon));
     }
-    named.sort();
+    named.sort_erased();
     named.dedup();
     for rel in named.iter().skip(MAX_IMAGES) {
         log::warn!("plugin {plugin_id}: image {rel}: the package names more than {MAX_IMAGES} images");

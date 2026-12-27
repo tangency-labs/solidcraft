@@ -16,6 +16,8 @@
 //! sketches, one of its sketches on a body outside it, bodies moved out, a joint to one of its
 //! subcomponents) is refused.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -254,7 +256,7 @@ fn prune_params(doc: &mut Document) {
         .map(|p| p.name.clone())
         .chain(doc.text_params.iter().map(|p| p.name.clone()))
         .chain(doc.features.iter().flat_map(|f| f.param_names.clone()))
-        .collect();
+        .collect_btree_set();
     doc.user_parameter_groups.retain_members(&names);
     doc.favorites.retain(|n| names.contains(n));
     doc.param_comments.retain(|n, _| names.contains(n));
@@ -457,7 +459,7 @@ fn linked_rename(old: &ModelState, old_bodies: &[&ModelBody], new: &[&ModelBody]
     if mapped == 0 {
         return None;
     }
-    faces.sort();
+    faces.sort_erased();
     let tie = edge.tie.map(|k| format!("~{k}")).unwrap_or_default();
     Some(format!("{}{tie}", faces.join("|")))
 }
@@ -686,7 +688,7 @@ fn touched(doc: &Document, before: &ModelState, after: &ModelState) -> BTreeSet<
     #[cfg(test)]
     tests::BODIES_INDEXED.with(|n| n.set(n.get() + before.bodies.len() + after.bodies.len()));
     let (was, now) = (by_name(before), by_name(after));
-    let mut out: BTreeSet<String> = before.bodies.iter().filter(|b| !now.contains_key(b.name.as_str())).map(|b| b.name.clone()).collect();
+    let mut out: BTreeSet<String> = before.bodies.iter().filter(|b| !now.contains_key(b.name.as_str())).map(|b| b.name.clone()).collect_btree_set();
     for b in &after.bodies {
         let same = was.get(b.name.as_str()).is_some_and(|old| old.body.same(&b.body) && doc.model_body_component(old) == doc.model_body_component(b));
         if !same {
@@ -828,13 +830,13 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     if !s.uncaptured_moves().is_empty() {
         return Err(bad(cmd, "capture or revert the moved components first"));
     }
-    let mut subtree: BTreeSet<u64> = source.components.iter().filter(|c| source.component_within(c.id, comp)).map(|c| c.id).collect();
+    let mut subtree: BTreeSet<u64> = source.components.iter().filter(|c| source.component_within(c.id, comp)).map(|c| c.id).collect_btree_set();
     placed_only_inside(s, comp, &mut subtree);
     if let Some(why) = super::flexible_inside_refusal(s, &subtree) {
         return Err(bad(cmd, why));
     }
-    let own: BTreeSet<u64> = source.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect();
-    let inner: BTreeSet<u64> = source.occurrences.iter().filter(|o| subtree.contains(&o.parent)).map(|o| o.id).collect();
+    let own: BTreeSet<u64> = source.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect_btree_set();
+    let inner: BTreeSet<u64> = source.occurrences.iter().filter(|o| subtree.contains(&o.parent)).map(|o| o.id).collect_btree_set();
     let part_name = |c: u64, or: &str| source.components.iter().find(|x| x.id == c).map_or(or.to_string(), |x| x.name.clone());
     // A linked part placed inside and outside goes along as a link of its own and stays here: one
     // file, placed in both designs. Anything else would have to be in two places at once.
@@ -861,24 +863,24 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
             ),
         ));
     }
-    let stay: BTreeSet<u64> = source.occurrences.iter().filter(placed_out).map(|o| o.component).collect();
+    let stay: BTreeSet<u64> = source.occurrences.iter().filter(placed_out).map(|o| o.component).collect_btree_set();
     subtree.retain(|c| !stay.contains(c));
     let along: BTreeSet<u64> =
-        source.occurrences.iter().filter(|o| subtree.contains(&o.parent) && !subtree.contains(&o.component)).map(|o| o.component).collect();
+        source.occurrences.iter().filter(|o| subtree.contains(&o.parent) && !subtree.contains(&o.component)).map(|o| o.component).collect_btree_set();
     let children: Vec<u64> = subtree.iter().copied().filter(|c| *c != comp).collect();
-    let along_features: BTreeSet<u64> = along.iter().filter_map(|c| source.links.get(c).map(|link| link.feature)).collect();
+    let along_features: BTreeSet<u64> = along.iter().filter_map(|c| source.links.get(c).map(|link| link.feature)).collect_btree_set();
     // Only the shared file's Import can live in both designs. A feature added to the linked
     // component in this assembly has local history, even if it currently produces no body.
     if let Some(f) = source.features.iter().find(|f| along.contains(&f.component) && !along_features.contains(&f.id)) {
         let part = part_name(f.component, &name);
         return Err(bad(cmd, format!("linked part {part} has local feature {}, so its history can't be shared with {name}", f.name)));
     }
-    let mut inside: BTreeSet<u64> = source.features.iter().filter(|f| subtree.contains(&f.component)).map(|f| f.id).collect();
+    let mut inside: BTreeSet<u64> = source.features.iter().filter(|f| subtree.contains(&f.component)).map(|f| f.id).collect_btree_set();
     let state = s.model.state();
-    let owners: BTreeMap<String, u64> = state.bodies.iter().map(|b| (b.name.clone(), source.model_body_component(b))).collect();
+    let owners: BTreeMap<String, u64> = state.bodies.iter().map(|b| (b.name.clone(), source.model_body_component(b))).collect_btree_map();
     let owned = |b: &str| owners.get(b).is_some_and(|c| subtree.contains(c));
     let built_outside: BTreeSet<String> =
-        state.bodies.iter().filter(|b| owned(&b.name) && !inside.contains(&b.feature)).map(|b| b.name.clone()).collect();
+        state.bodies.iter().filter(|b| owned(&b.name) && !inside.contains(&b.feature)).map(|b| b.name.clone()).collect_btree_set();
     let pulled = if built_outside.is_empty() { BTreeSet::new() } else { history_from_outside(s, &inside, built_outside, &owned, &name, cmd)? };
     inside.extend(pulled.iter().copied());
     let mut carried = BTreeSet::new();
@@ -944,7 +946,7 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     {
         return Err(bad(cmd, format!("{} moves bodies out of {name}", f.name)));
     }
-    let mut occurrences: BTreeMap<u64, u64> = inner.iter().map(|o| (*o, *o)).collect();
+    let mut occurrences: BTreeMap<u64, u64> = inner.iter().map(|o| (*o, *o)).collect_btree_map();
     if let [single] = own.iter().copied().collect::<Vec<_>>().as_slice() {
         occurrences.insert(*single, 0);
     }
@@ -1011,7 +1013,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.features.retain(|f| sc.inside.contains(&f.id) || sc.carried.contains(&f.id));
     // A name may be used again after Remove. Follow each body from the feature that created it.
     let results = &s.model.results;
-    let positions: BTreeMap<_, _> = results.iter().enumerate().map(|(i, r)| (r.id, (i, r))).collect();
+    let positions: BTreeMap<_, _> = results.iter().enumerate().map(|(i, r)| (r.id, (i, r))).collect_btree_map();
     let mut removed = BTreeMap::new();
     let mut property_bodies = bodies.clone();
     let mut removed_owners = BTreeMap::new();
@@ -1099,7 +1101,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.body_components = part.body_components.iter().filter(|(_, c)| goes(c)).map(|(b, c)| (b.clone(), to_root(*c))).collect();
     let moved = part.body_components.clone();
     part.body_offsets.retain(|b, _| moved.contains_key(b));
-    keep_component_looks(&mut part, &sc.owners, &BTreeSet::from([comp]));
+    keep_component_looks(&mut part, &sc.owners, &solidcraft_geom::btree_set_from([comp]));
     part.materials.retain(|b, _| property_bodies.contains(b));
     part.collision_shapes.retain(|b, _| property_bodies.contains(b));
     part.massless_bodies.retain(|b| property_bodies.contains(b));
@@ -1116,7 +1118,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     }
     // A later body can reuse the name and have its own look. Discard that override before
     // giving the removed body the look it inherited from the component being extracted.
-    keep_component_looks(&mut part, &removed_owners, &BTreeSet::from([comp]));
+    keep_component_looks(&mut part, &removed_owners, &solidcraft_geom::btree_set_from([comp]));
     part.appearances.components.retain(|c, _| sc.children.contains(c) || sc.along.contains(c));
     part.canvases.retain(|c| goes(&c.component));
     for c in &mut part.canvases {
@@ -1145,9 +1147,9 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.assembly = Default::default();
     // Routes belong to the host root, even when all their anchors are inside the extracted component.
     part.cable_routes.clear();
-    let features: BTreeMap<u64, u64> = sc.inside.iter().chain(&sc.carried).map(|f| (*f, *f)).collect();
+    let features: BTreeMap<u64, u64> = sc.inside.iter().chain(&sc.carried).map(|f| (*f, *f)).collect_btree_map();
     let body_map: BTreeMap<String, String> =
-        bodies.iter().map(String::as_str).chain(removed.keys().map(|(_, name)| *name)).map(|b| (b.to_owned(), b.to_owned())).collect();
+        bodies.iter().map(String::as_str).chain(removed.keys().map(|(_, name)| *name)).map(|b| (b.to_owned(), b.to_owned())).collect_btree_map();
     // Joints from the component to the rest of the design stay here, so they are not copied
     let mut scope = Document { assembly: source.assembly.clone(), ..Document::default() };
     let mapped = |o: &u64| sc.occurrences.contains_key(o);
@@ -1161,7 +1163,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     for group in &mut part.timeline_groups {
         group.joints = group.joints.iter().filter_map(|id| joints.get(id).copied()).collect();
     }
-    let parents: BTreeSet<solidcraft_doc::ids::ObjectId> = part.timeline_groups.iter().filter_map(|g| g.parent).collect();
+    let parents: BTreeSet<solidcraft_doc::ids::ObjectId> = part.timeline_groups.iter().filter_map(|g| g.parent).collect_btree_set();
     part.timeline_groups.retain(|g| !g.features.is_empty() || !g.joints.is_empty() || parents.contains(&g.id));
     prune_params(&mut part);
     if !source.configs.is_empty() {
@@ -1305,7 +1307,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     }
     a.joints.retain(|j| !j.uses_any_occurrence(inner));
     a.origins.retain(|o| !o.origin.occurrences().any(|id| inner.contains(&id)));
-    let joints: BTreeSet<u64> = a.joints.iter().map(|j| j.id).collect();
+    let joints: BTreeSet<u64> = a.joints.iter().map(|j| j.id).collect_btree_set();
     a.links.retain(|l| joints.contains(&l.a) && joints.contains(&l.b));
     a.studies.retain(|study| study.keys.iter().all(|k| joints.contains(&k.joint)));
     for set in &mut a.contact_sets {
@@ -1636,8 +1638,8 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     if !sc.along_bodies.is_empty() {
         // A shared placement becomes another body in the new Import. Preserve every existing
         // body's name, including names needed by features later in the assembly timeline.
-        let preferred: BTreeSet<_> = solids.iter().cloned().collect();
-        let mut taken: BTreeSet<_> = state.bodies.iter().map(|b| b.name.clone()).collect();
+        let preferred: BTreeSet<_> = solids.iter().cloned().collect_btree_set();
+        let mut taken: BTreeSet<_> = state.bodies.iter().map(|b| b.name.clone()).collect_btree_set();
         taken.extend(solids.iter().zip(&shared).filter(|(_, copy)| !**copy).map(|(n, _)| n.clone()));
         for (name, _) in solids.iter_mut().zip(shared).filter(|(_, copy)| *copy) {
             if !taken.insert(name.clone()) {
@@ -1771,7 +1773,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         // Named as the linked component's next placements, as add_occurrence names them: the
         // next number, else the first one no other placement's name has.
         let mut k = d.occurrences.iter().filter(|o| o.component == linked).count();
-        let mut taken: BTreeSet<String> = d.occurrences.iter().filter(|o| o.component != t).map(|o| o.name.clone()).collect();
+        let mut taken: BTreeSet<String> = d.occurrences.iter().filter(|o| o.component != t).map(|o| o.name.clone()).collect_btree_set();
         for o in d.occurrences.iter_mut().filter(|o| o.component == t) {
             k += 1;
             let name = std::iter::once(k).chain(1..).map(|n| format!("{lname}:{n}")).find(|name| !taken.contains(name)).unwrap_or_default();
@@ -1983,7 +1985,7 @@ pub(crate) fn unlinked(s: &Session) -> Result<Unlinked> {
         // What the link's Import feature became sits where it was: before the marker when it was.
         if let Some(m) = marker.as_mut() {
             let after = ids(&t);
-            let old: BTreeSet<u64> = before.iter().copied().collect();
+            let old: BTreeSet<u64> = before.iter().copied().collect_btree_set();
             let kept = after.iter().filter(|id| active.contains(id)).count();
             let new = after.iter().filter(|id| !old.contains(id)).count();
             *m = kept + if import_active { new } else { 0 };
@@ -2211,7 +2213,7 @@ fn history_brought_in(
         // The face looks given here are found again where they are; the design's own copies of
         // them go.
         let ours = s.doc.appearances.faces.len();
-        let names: BTreeSet<&str> = old_bodies.iter().map(|b| b.name.as_str()).collect();
+        let names: BTreeSet<&str> = old_bodies.iter().map(|b| b.name.as_str()).collect_btree_set();
         let mut index = 0;
         d.appearances.faces.retain(|f| {
             index += 1;
@@ -2233,8 +2235,8 @@ fn history_brought_in(
     drop(state);
     next.doc_mut().appearances.faces = faces;
     next.refresh();
-    let own: BTreeSet<u64> = next.doc.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect();
-    let ids: BTreeSet<u64> = new_ids.iter().copied().collect();
+    let own: BTreeSet<u64> = next.doc.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect_btree_set();
+    let ids: BTreeSet<u64> = new_ids.iter().copied().collect_btree_set();
     rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own, false);
     rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &ids);
     next.refresh();

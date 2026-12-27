@@ -224,7 +224,8 @@ impl Form {
             .into_iter()
             .find(|ring| matching.config.edge.iter().all(|v| ring.contains(v)))
             .ok_or_else(|| error("extrusion feedback lost its fixed opening"))?;
-        let ring_edges: BTreeSet<_> = ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()).map(|(&a, &b)| [a.min(b), a.max(b)]).collect();
+        let ring_edges: BTreeSet<_> =
+            ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()).map(|(&a, &b)| [a.min(b), a.max(b)]).collect_btree_set();
         let seam: BTreeSet<_> = if let Some(hierarchy) = &original.hierarchy {
             hierarchy
                 .layout()

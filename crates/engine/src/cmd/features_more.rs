@@ -6,6 +6,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{AlignFrame, FeatureKind};
 use solidcraft_doc::{BodyName, Expr, SketchId};
 use solidcraft_doc::{Dir, DomeShape, FacePick, Position};
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
@@ -1613,7 +1614,7 @@ pub(crate) fn mate_ways(from: Option<Vec3>, to: Option<Vec3>, from_held: Option<
 fn edge_mid(st: &solidcraft_doc::ModelState, at: Vec3, keep: &dyn Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<Vec3> {
     let d = |e: &solidcraft_doc::kernel::EdgeInfo| e.points.windows(2).map(|w| at.dist_to_segment(w[0], w[1])).fold(f64::MAX, f64::min);
     let mut order: Vec<(f64, usize)> = st.bodies.iter().enumerate().map(|(i, b)| (edge_floor(&b.body, at).unwrap_or(f64::NEG_INFINITY), i)).collect();
-    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    order.sort_by_erased(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     // The nearest edge so far: its distance, its body and its place among the body's edges, and
     // its midpoint.
     let mut best: Option<(f64, usize, usize, Vec3)> = None;

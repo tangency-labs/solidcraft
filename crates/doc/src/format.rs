@@ -240,6 +240,8 @@
 //! folder too.
 
 use serde_json::Value;
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::CollectJsonMap as _;
 
 #[path = "format_stream.rs"]
 mod stream;
@@ -590,7 +592,7 @@ fn v2_to_v3(v: &mut Value) -> Result<()> {
         return Ok(());
     }
     let bodies: serde_json::Map<String, Value> =
-        old.iter().map(|(k, c)| (k.clone(), serde_json::json!({"name": "Custom", "color": c, "opacity": 1.0}))).collect();
+        old.iter().map(|(k, c)| (k.clone(), serde_json::json!({"name": "Custom", "color": c, "opacity": 1.0}))).collect_json_map();
     if let Some(o) = v.as_object_mut() {
         o.insert("appearances".into(), serde_json::json!({ "bodies": bodies }));
     }
@@ -857,7 +859,7 @@ pub(crate) fn validate_design_value(v: &Value) -> Result<()> {
 /// Clear a `cut_from` (#8979) that names no curve, or a curve that is not linked: the piece
 /// stays where it is as an ordinary curve.
 pub(crate) fn repair_cut_pieces(sketch: &mut solidcraft_sketch::Sketch) {
-    let linked: std::collections::BTreeSet<String> = sketch.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect();
+    let linked: std::collections::BTreeSet<String> = sketch.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect_btree_set();
     for curve in &mut sketch.curves {
         if curve.cut_from.as_ref().is_some_and(|id| !linked.contains(id)) {
             curve.cut_from = None;
@@ -870,7 +872,7 @@ pub(crate) fn repair_cut_pieces(sketch: &mut solidcraft_sketch::Sketch) {
 pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> Result<Vec<String>> {
     use solidcraft_sketch::{CurveKind, Sketch};
     use std::collections::{BTreeMap, BTreeSet};
-    let splines: BTreeSet<_> = sketch.curves.iter().filter(|c| matches!(c.kind, CurveKind::Spline { .. })).map(|c| c.id.clone()).collect();
+    let splines: BTreeSet<_> = sketch.curves.iter().filter(|c| matches!(c.kind, CurveKind::Spline { .. })).map(|c| c.id.clone()).collect_btree_set();
     let mut orphaned = 0;
     for curve in &mut sketch.curves {
         let mut orphan = false;
@@ -901,7 +903,7 @@ pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> R
         notes.push(format!("{orphaned} tangent {noun} kept as a construction line"));
     }
     let guide_snapshot: BTreeMap<_, Vec<_>> =
-        guides.iter().map(|(id, indices)| (id.clone(), indices.iter().filter_map(|i| sketch.curves.get(*i).cloned()).collect())).collect();
+        guides.iter().map(|(id, indices)| (id.clone(), indices.iter().filter_map(|i| sketch.curves.get(*i).cloned()).collect())).collect_btree_map();
     let original_count = sketch.curves.len();
     let mut work = 0usize;
     let mut added = Vec::new();
@@ -1180,10 +1182,10 @@ fn finish_decode(
         return Err(DocError::Invalid("document too large".into()));
     }
     check_point_clouds(&d)?;
-    let feature_ids: std::collections::BTreeSet<_> = d.features.iter().map(|feature| feature.id).collect();
+    let feature_ids: std::collections::BTreeSet<_> = d.features.iter().map(|feature| feature.id).collect_btree_set();
     let mut group_ids = std::collections::BTreeSet::new();
     let mut grouped_features = std::collections::BTreeSet::new();
-    let joint_ids: std::collections::BTreeSet<_> = d.assembly.joints.iter().map(|joint| joint.id).collect();
+    let joint_ids: std::collections::BTreeSet<_> = d.assembly.joints.iter().map(|joint| joint.id).collect_btree_set();
     let mut grouped_joints = std::collections::BTreeSet::new();
     // A folder entry naming a feature or joint the design doesn't have, or one a folder already
     // holds, is dropped, and the design opens: folders only group the timeline, so nothing else
@@ -1204,7 +1206,7 @@ fn finish_decode(
     // already known to end there. Walking every chain with a search per step took minutes on a
     // design with 10 000 nested folders.
     let parents: std::collections::BTreeMap<crate::ids::ObjectId, Option<crate::ids::ObjectId>> =
-        d.timeline_groups.iter().map(|g| (g.id, g.parent)).collect();
+        d.timeline_groups.iter().map(|g| (g.id, g.parent)).collect_btree_map();
     let mut ends = std::collections::BTreeSet::new();
     for group in &d.timeline_groups {
         if group.parent.is_some_and(|parent| !group_ids.contains(&parent)) {
@@ -1302,7 +1304,8 @@ fn finish_decode(
     {
         return Err(DocError::Invalid("damaged design: duplicate feature, component, occurrence or configuration row id".into()));
     }
-    let component_ids: std::collections::BTreeSet<_> = d.components.iter().map(|component| component.id).chain(std::iter::once(0)).collect();
+    let component_ids: std::collections::BTreeSet<_> =
+        d.components.iter().map(|component| component.id).chain(std::iter::once(0)).collect_btree_set();
     // A 3D constraint that no longer checks out (it names a fit point its curve no longer has)
     // is dropped rather than refusing the design (#10608); damaged ids still refuse it.
     for feature in &mut d.features {

@@ -15,6 +15,8 @@
 //! The quick-access command inventory (#10223) is kept here too. The application bar's saved
 //! item list owns their order, zones and visibility. The inventory is empty until a command is added.
 
+use solidcraft_engine::geom::CollectBTree as _;
+use solidcraft_engine::geom::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
@@ -70,7 +72,7 @@ fn id_lists(v: &Value) -> BTreeMap<String, Vec<String>> {
                     let ids: Vec<String> = v.as_array()?.iter().take(100).filter_map(|x| x.as_str().map(str::to_string)).collect();
                     Some((k.clone(), ids))
                 })
-                .collect()
+                .collect_btree_map()
         })
         .unwrap_or_default()
 }
@@ -99,7 +101,7 @@ fn tab_names(v: &Value) -> BTreeMap<String, String> {
             let fits = !name.is_empty() && name.chars().count() <= MAX_TAB_NAME && !name.chars().any(char::is_control);
             fits.then(|| (tab.clone(), name.to_string()))
         })
-        .collect()
+        .collect_btree_map()
 }
 
 /// The person's order of ribbon tabs, as saved: at most 64 tab ids, each once.
@@ -319,7 +321,7 @@ impl ToolbarCustom {
                 }
             }
         }
-        let touched: BTreeSet<_> = pins.keys().chain(removals.keys()).cloned().collect();
+        let touched: BTreeSet<_> = pins.keys().chain(removals.keys()).cloned().collect_btree_set();
         for k in touched {
             if self.panels.contains_key(&k) {
                 continue;
@@ -398,7 +400,7 @@ pub fn gallery_cells(app: &SolveApp, tab: &str, panel: &str, shown: &[&'static C
     let small_icons = app.preferences.ribbon_small_icons;
     let mut cells: Vec<_> = shown.iter().copied().filter(|c| in_gallery(app, tab, panel, c.id)).collect();
     let fixed = crate::workspace::grid(tab, panel, small_icons).len();
-    cells.sort_by_key(|c| crate::workspace::grid_index(tab, panel, c.id, small_icons).unwrap_or(fixed));
+    cells.sort_by_key_erased(|c| crate::workspace::grid_index(tab, panel, c.id, small_icons).unwrap_or(fixed));
     cells
 }
 
@@ -618,7 +620,7 @@ pub fn order_grouped<'a>(
         let Some(run) = out.get_mut(start..end) else { break };
         let slots: Vec<usize> = (0..run.len()).filter(|i| run.get(*i).is_some_and(|(_, c)| rank(c.id).is_some())).collect();
         let mut named: Vec<_> = slots.iter().filter_map(|i| run.get(*i).map(|(_, c)| *c)).collect();
-        named.sort_by_key(|c| rank(c.id));
+        named.sort_by_key_erased(|c| rank(c.id));
         for (slot, c) in slots.iter().zip(named) {
             if let Some(entry) = run.get_mut(*slot) {
                 entry.1 = c;

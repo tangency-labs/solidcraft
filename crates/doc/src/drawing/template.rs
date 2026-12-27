@@ -21,6 +21,8 @@
 //! built-in never changes a drawing made from an earlier one: a drawing keeps copies, never names.
 //! An older name (`iso-a3`, before the built-ins came in two kinds) reads as that size's part one.
 
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -119,7 +121,7 @@ pub fn check(template: &Drawing) -> Result<()> {
 /// A template with retained newer data keeps the format markers needed to read that data.
 pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_source: &mut IdSource) -> Result<Drawing> {
     check(template)?;
-    let mut in_use: BTreeSet<_> = template.object_ids().collect();
+    let mut in_use: BTreeSet<_> = template.object_ids().collect_btree_set();
     in_use.extend(taken);
     // Allocate in record order, starting with the drawing and its sheets as for a built-in.
     let ids: BTreeMap<_, _> = template.object_ids().map(|old| Ok((old, id_source.next(&in_use)?))).collect::<Result<_>>()?;
@@ -218,7 +220,7 @@ pub fn from_drawing(drawing: &Drawing) -> Result<Drawing> {
     // The views go with everything in them (dimensions, notes, symbols, GD&T, sketches and their
     // fills...): the one list a view's delete uses, so a new kind of annotation goes too.
     let mut views: Vec<u64> = template.views.iter().map(|view| view.id).collect();
-    views.sort_unstable();
+    views.sort_erased();
     let in_views = template.with_contents(views);
     template.remove_objects(&in_views);
     for table in template.tables.iter_mut() {
@@ -345,7 +347,7 @@ fn same_format(d: &Drawing, on: u64, template: &Drawing, from: u64) -> Result<bo
                 json(serde_json::json!({"boundary": serde_json::to_value(&fill.boundary).ok(), "paint": paint}))
             })
             .collect::<Vec<_>>();
-        fills.sort_unstable();
+        fills.sort_erased();
         let sketch = serde_json::to_value(&s.sketch).map_err(|e| DocError::Invalid(e.to_string()))?;
         Ok(json(serde_json::json!({"name": s.name, "sketch": sketch, "fills": fills})))
     };
@@ -390,12 +392,12 @@ fn replace_format(d: &mut Drawing, on: u64, template: &Drawing, from: u64, id_so
     let (old_sketches, old_notes) = format_of(d, on);
     let mut gone =
         OnSheet { sketches: old_sketches.iter().map(|s| s.id).collect(), notes: old_notes.iter().map(|n| n.id).collect(), ..OnSheet::default() };
-    gone.sketches.sort_unstable();
-    gone.notes.sort_unstable();
+    gone.sketches.sort_erased();
+    gone.notes.sort_erased();
     gone.fills = d.fills.iter().filter(|fill| gone.sketches.binary_search(&fill.sketch).is_ok()).map(|fill| fill.id).collect();
-    gone.fills.sort_unstable();
+    gone.fills.sort_erased();
     // Ids are taken from before the old ones go, so none of those is given again.
-    let mut taken: BTreeSet<u64> = d.object_ids().collect();
+    let mut taken: BTreeSet<u64> = d.object_ids().collect_btree_set();
     // Taken out one list at a time, not with `remove_objects`: that drops the images nothing shows,
     // and a logo the template brought shows only once its sheet's new block is set (`apply`).
     d.sketches.retain(|s| gone.sketches.binary_search(&s.id).is_err());

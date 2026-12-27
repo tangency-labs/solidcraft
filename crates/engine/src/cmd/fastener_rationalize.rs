@@ -6,6 +6,7 @@
 //! free space (sampled along the axis and on the screw's radius). A floor in the way drops the
 //! proposal.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::BTreeMap;
 
 use serde_json::Value;
@@ -95,7 +96,7 @@ fn rationalize(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut groups: Vec<Group> = by_sku.into_values().filter(|g| !g.occurrences.is_empty()).collect();
     for g in &mut groups {
-        g.occurrences.sort_unstable();
+        g.occurrences.sort_erased();
     }
     let total: usize = groups.iter().map(|g| g.occurrences.len()).sum();
 

@@ -2,6 +2,7 @@
 //! The Sketch payload stays the shared type. Links, patterns and offsets await the
 //! receiver-aware store: refusing them here is explicit, never silent data loss.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -305,7 +306,7 @@ pub(super) fn serialize_sorted<S: Serializer>(records: &[Arc<SheetSketch>], seri
         return Err(serde::ser::Error::custom("too many sheet sketches"));
     }
     let mut sorted: Vec<_> = records.iter().collect();
-    sorted.sort_by_key(|record| record.id);
+    sorted.sort_by_key_erased(|record| record.id);
     sorted.serialize(serializer)
 }
 

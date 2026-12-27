@@ -10,6 +10,7 @@
 //! Not upstream (no counterpart). No recursion.
 
 use cad_values::{Seg2, Vec2};
+use solidcraft_math::SliceSort as _;
 
 /// Coordinates (mm) whose size the sweep does not trust: past it, rounding of the predicate's
 /// own arithmetic may exceed the margin the boxes are grown by, and the full loop runs.
@@ -94,8 +95,8 @@ pub(super) fn candidates(a: &[Option<Bx>], b: &[Option<Bx>], reach: f64) -> Opti
     let pad = reach + ROUNDING * scale;
     let mut sa: Vec<(usize, Bx)> = sa.into_iter().map(|(i, x)| (i, x.grown(pad))).collect();
     let mut sb = sb;
-    sa.sort_by(|p, q| p.1.x0.total_cmp(&q.1.x0));
-    sb.sort_by(|p, q| p.1.x0.total_cmp(&q.1.x0));
+    sa.sort_by_erased(|p, q| p.1.x0.total_cmp(&q.1.x0));
+    sb.sort_by_erased(|p, q| p.1.x0.total_cmp(&q.1.x0));
     let touch_y = |p: &Bx, q: &Bx| q.y0 <= p.y1 && p.y0 <= q.y1;
     let (mut i, mut j) = (0, 0);
     let mut out = Vec::new();
@@ -126,7 +127,7 @@ pub(super) fn candidates(a: &[Option<Bx>], b: &[Option<Bx>], reach: f64) -> Opti
             j += 1;
         }
     }
-    out.sort_unstable();
+    out.sort_erased();
     Some(out)
 }
 

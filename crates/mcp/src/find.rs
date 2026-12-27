@@ -6,6 +6,7 @@
 
 use serde_json::{Map, Value, json};
 use solidcraft_engine::CommandSpec;
+use solidcraft_engine::geom::SliceSort as _;
 
 /// Matches `find_commands` gives when the call names no `limit`.
 pub(crate) const DEFAULT_LIMIT: usize = 5;
@@ -84,7 +85,7 @@ pub(crate) fn find_commands(specs: &[&CommandSpec], a: &Map<String, Value>) -> R
     let mut ranked: Vec<(f64, &CommandSpec)> = specs.iter().map(|s| (score(s, &query, &q), *s)).filter(|(s, _)| *s > 0.0).collect();
     // Best first; among equals the shorter id (the plainer command), then the id itself, so the
     // same query always lists the same commands in the same order.
-    ranked.sort_by(|(sa, a), (sb, b)| sb.total_cmp(sa).then(a.id.len().cmp(&b.id.len())).then(a.id.cmp(b.id)));
+    ranked.sort_by_erased(|(sa, a), (sb, b)| sb.total_cmp(sa).then(a.id.len().cmp(&b.id.len())).then(a.id.cmp(b.id)));
     let total = ranked.len();
     let matches: Vec<Value> = ranked.iter().take(limit).map(|(_, spec)| entry(spec, detail)).collect();
     let mut reply = json!({"matches": matches, "total": total});
@@ -227,7 +228,7 @@ impl<'a> Signature<'a> {
         let required: Vec<&str> =
             o.get("required").and_then(Value::as_array).map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         let mut fields: Vec<(bool, &String, &Value)> = props.iter().map(|(k, v)| (!required.contains(&k.as_str()), k, v)).collect();
-        fields.sort_by_key(|(optional, _, _)| *optional);
+        fields.sort_by_key_erased(|(optional, _, _)| *optional);
         let parts: Vec<String> =
             fields.into_iter().map(|(optional, k, v)| format!("{k}{}: {}", if optional { "?" } else { "" }, self.of(v))).collect();
         format!("{{{}}}", parts.join(", "))

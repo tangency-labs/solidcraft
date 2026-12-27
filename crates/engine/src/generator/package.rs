@@ -3,6 +3,7 @@
 //! reads only inside the folder, and every part is bounded. Resolving a code is pure: it returns
 //! data (a configuration row and parameter values) and never touches a design.
 
+use solidcraft_geom::SliceSort as _;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -754,7 +755,7 @@ fn read_tables(dir: &Path) -> Result<Arc<BTreeMap<String, Table>>, GeneratorErro
             files.push(path);
         }
     }
-    files.sort();
+    files.sort_erased();
     if files.len() > MAX_TABLES {
         return Err(GeneratorError::Limit { what: "table files", limit: MAX_TABLES });
     }

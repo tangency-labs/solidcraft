@@ -2,6 +2,7 @@
 //! triangle hierarchy per shared mesh. Per-placement node bounds are small; projected
 //! triangle coordinates are evaluated only in visited leaves. Covered line intervals prune
 //! subsequent nodes and instances, including the entire query once coverage is complete.
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -142,7 +143,7 @@ impl Shared {
             }
         }
         let tree = Bvh::new(&boxes, false);
-        sides.sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.triangle.cmp(&b.triangle)));
+        sides.sort_by_erased(|a, b| a.key.cmp(&b.key).then_with(|| a.triangle.cmp(&b.triangle)));
         let mut edges: Vec<Edge> = Vec::new();
         let mut incident = Vec::with_capacity(sides.len());
         let mut previous = None;
@@ -704,7 +705,7 @@ pub(crate) fn drawing_from(
     // instance leaf once, rather than allocating/sorting on every line query.
     for node in instances.nodes.iter().filter(|n| n.children.is_none()) {
         if let Some(ids) = instances.ids.get_mut(node.start..node.end) {
-            ids.sort_unstable_by(|a, b| {
+            ids.sort_by_erased(|a, b| {
                 boxes
                     .get(*b)
                     .map_or(f64::NEG_INFINITY, |b| b.max.z)

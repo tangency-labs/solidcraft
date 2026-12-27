@@ -1,5 +1,6 @@
 //! Independent sketch features pasted from the immutable clipboard of another design.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
@@ -54,7 +55,7 @@ pub(super) fn copy_parameter_names(doc: &Document) -> BTreeSet<String> {
         .chain(doc.text_params.iter().map(|p| p.name.clone()))
         .chain(doc.driven_params().into_iter().map(|p| p.name))
         .chain(doc.user_parameter_groups.groups().iter().filter(|g| g.namespace && g.parent.is_none()).map(|g| g.name.clone()))
-        .collect()
+        .collect_btree_set()
 }
 
 // A paste brings the dependency closure, not the source design's namespace tree.
@@ -86,7 +87,7 @@ fn model_parameter_name(taken: &mut BTreeSet<String>) -> Result<String> {
 /// Bring the complete expression dependency graph, including dimensions driven by another
 /// dimension. Use the source definitions' units, never a destination parameter with the same name.
 fn parameters(target: &mut Document, source: &Document, features: &[Feature], mapped: &mut BTreeMap<String, String>) -> Result<()> {
-    let definitions: BTreeMap<_, _> = source.param_defs().into_iter().map(|p| (p.name.clone(), p)).collect();
+    let definitions: BTreeMap<_, _> = source.param_defs().into_iter().map(|p| (p.name.clone(), p)).collect_btree_map();
     let mut pending: Vec<String> = features.iter().flat_map(|f| f.kind.expressions()).flat_map(solidcraft_doc::expr::references).collect();
     let mut texts = BTreeSet::new();
     for feature in features {
@@ -356,7 +357,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             occurrence.transform = *m;
         }
     }
-    let selected: BTreeSet<_> = copy.features.iter().map(|f| f.id).collect();
+    let selected: BTreeSet<_> = copy.features.iter().map(|f| f.id).collect_btree_set();
     let mut transforms: BTreeMap<u64, Mat> = BTreeMap::new();
     for feature in &copy.features {
         let FeatureKind::Sketch { plane, sketch } = &feature.kind else {
@@ -383,7 +384,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let name = if taken(&feature.name) { solidcraft_doc::copy_name(&feature.name, taken) } else { feature.name.clone() };
         let id = scratch.doc_mut().add_feature(feature.kind.clone(), Some(&name))?;
         let mut taken: BTreeSet<_> = copy_parameter_names(&scratch.doc);
-        let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect();
+        let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect_btree_set();
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             added.plate_face_history = feature.plate_face_history;

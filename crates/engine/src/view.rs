@@ -3,6 +3,7 @@
 //! content.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
@@ -619,7 +620,7 @@ pub fn grid_lines_with(half_height: f64, at: f64, reach: f64, cap: i64, ctx: Gri
             out.push((GridLineAt { offset: k as f64 * step - at, weight: share, major }, own * fade, false));
         }
     }
-    out.sort_by(|a, b| a.0.offset.total_cmp(&b.0.offset));
+    out.sort_by_erased(|a, b| a.0.offset.total_cmp(&b.0.offset));
     let tol = levels.iter().map(|l| l.0).fold(f64::INFINITY, f64::min) * 1e-6;
     let mut merged: Vec<(GridLineAt, f32, bool)> = Vec::with_capacity(out.len());
     for (line, own, _) in out {
@@ -1866,7 +1867,7 @@ fn material_along(segments: &[(Vec3, Vec3)], normal: Vec3, d: &SectionPlane, off
             Some((dir.dot(at - base), if into { 1 } else { -1 }))
         })
         .collect();
-    crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+    crossings.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     let (mut inside, mut start, mut out) = (0, 0.0, Vec::new());
     for (t, step) in crossings {
         let was = inside;
@@ -2065,7 +2066,7 @@ impl SectionIndex {
                 self.tris.get(*first as usize..*end as usize).unwrap_or(&[]).iter().for_each(|i| cut(*i));
             }
         }
-        found.sort_unstable_by_key(|(i, _)| *i);
+        found.sort_by_key_erased(|(i, _)| *i);
         found.into_iter().map(|(_, seg)| seg).collect()
     }
 }

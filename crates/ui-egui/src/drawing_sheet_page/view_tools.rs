@@ -1,6 +1,7 @@
 //! Selection and move interaction on a drawing sheet. What is selected is the session's
 //! selection (`Sel::Drawing`), picked with the same click, Shift/Ctrl and box rules as the model,
 //! so Delete, Escape and Select All work on it through the shared paths.
+use solidcraft_engine::geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
@@ -278,7 +279,7 @@ fn sync_live(app: &SolveApp, drawing: &Drawing, live: &mut Vec<Live>, items: &[(
 /// moves (the drawing's lists hold `Arc`s): no model is read and nothing is laid out. Empty when no
 /// view is dragged.
 fn views_moved(drawing: &Drawing, owners: &[u64], way: Vec2) -> BTreeMap<u64, Vec2> {
-    let listed: BTreeSet<u64> = owners.iter().copied().filter(|id| drawing.view(*id).is_some()).collect();
+    let listed: BTreeSet<u64> = owners.iter().copied().filter(|id| drawing.view(*id).is_some()).collect_btree_set();
     if listed.is_empty() {
         return BTreeMap::new();
     }
@@ -293,7 +294,7 @@ fn views_moved(drawing: &Drawing, owners: &[u64], way: Vec2) -> BTreeMap<u64, Ve
             moved.extend(views);
         }
     }
-    moved.into_iter().filter_map(|view| Some((view, draft.view_centre(view).ok()? - drawing.view_centre(view).ok()?))).collect()
+    moved.into_iter().filter_map(|view| Some((view, draft.view_centre(view).ok()? - drawing.view_centre(view).ok()?))).collect_btree_map()
 }
 
 /// What a sheet drag shown as a preview moves, and how far, as the one `drawing.object.move` on
@@ -305,15 +306,15 @@ fn views_moved(drawing: &Drawing, owners: &[u64], way: Vec2) -> BTreeMap<u64, Ve
 /// shares every record but the views it moves (the drawing's lists hold `Arc`s): no model is read
 /// and nothing is laid out, once a frame of the drag.
 pub(super) fn preview_moves(drawing: &Drawing, objects: &[SheetObject], owners: &[u64], way: Vec2) -> Vec<(Vec2, Vec<u64>)> {
-    let dragged: BTreeSet<u64> = owners.iter().copied().collect();
-    let listed: BTreeSet<u64> = dragged.iter().copied().filter(|id| drawing.view(*id).is_some()).collect();
+    let dragged: BTreeSet<u64> = owners.iter().copied().collect_btree_set();
+    let listed: BTreeSet<u64> = dragged.iter().copied().filter(|id| drawing.view(*id).is_some()).collect_btree_set();
     // With no view in it, everything dragged goes the whole way and nothing else moves.
     if listed.is_empty() {
         return vec![(way, dragged.into_iter().collect())];
     }
     let went = views_moved(drawing, owners, way);
     let mut whole = Vec::new();
-    let mut with: BTreeMap<u64, Vec<u64>> = went.keys().map(|&view| (view, Vec::new())).collect();
+    let mut with: BTreeMap<u64, Vec<u64>> = went.keys().map(|&view| (view, Vec::new())).collect_btree_map();
     let mut seen = BTreeSet::new();
     // A view's sketches too, by the drawing's own list: one with no strokes has no object on the sheet.
     let sketches = drawing.sketches.iter().filter(|sketch| sketch.owner.view().is_some_and(|view| went.contains_key(&view))).map(|sketch| sketch.id);

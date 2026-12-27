@@ -8,6 +8,7 @@ use crate::{
 };
 use egui::Color32;
 use serde_json::json;
+use solidcraft_engine::geom::SliceSort as _;
 use solidcraft_engine::{
     Sel,
     doc::{ModelBody, appearance::Look},
@@ -365,7 +366,7 @@ pub(crate) fn groups(app: &SolveApp) -> Vec<LookGroup> {
             }
         }
     }
-    groups.sort_by_key(|g| look_name(app, g.look.as_ref()));
+    groups.sort_by_key_erased(|g| look_name(app, g.look.as_ref()));
     groups
 }
 

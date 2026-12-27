@@ -8,6 +8,7 @@ use crate::{Refused, Result};
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use cad_values::Vec3;
+use solidcraft_math::SliceSort as _;
 use solidcraft_math::prelude::*;
 
 pub(super) const LIMIT: f64 = 100_000.0;
@@ -166,7 +167,7 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
             cuts.push((lo.max(0.0), hi.min(1.0)));
         }
     }
-    cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    cuts.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let mut result = Vec::new();
     let mut from: f64 = 0.0;
     for (lo, hi) in cuts {
@@ -277,7 +278,7 @@ pub fn cut_arc(
                 breaks.extend(fractions(angle).into_iter().filter(|t| (0.0..=1.0).contains(t)));
             }
         }
-        breaks.sort_by(f64::total_cmp);
+        solidcraft_math::sort_f64(&mut breaks);
         for pair in breaks.windows(2) {
             let [lo, hi] = [pair[0], pair[1]];
             if hi - lo <= 0.0 {
@@ -289,7 +290,7 @@ pub fn cut_arc(
             }
         }
     }
-    cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    cuts.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let mut result = Vec::new();
     let mut from: f64 = 0.0;
     for (lo, hi) in cuts {

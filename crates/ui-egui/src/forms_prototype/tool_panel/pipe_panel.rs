@@ -2,6 +2,7 @@
 use super::*;
 use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::doc::forms::{Generator, PipeSource};
+use solidcraft_engine::geom::CollectBTree as _;
 use solidcraft_feature_forms::pipe_network::{EndShape, PipeSettings, SegmentGeometry};
 use solidcraft_feature_forms::profile_extrusion::ExtrudeSettings;
 
@@ -134,8 +135,8 @@ impl Inputs {
         if self.curves.is_empty() && e.loops.len() == 1 {
             self.curves = e.loops[0].clone();
         }
-        let chosen: BTreeSet<&String> = self.curves.iter().collect();
-        e.chosen_loop = e.loops.iter().position(|ids| ids.iter().collect::<BTreeSet<_>>() == chosen).unwrap_or(UNRESOLVED);
+        let chosen: BTreeSet<&String> = self.curves.iter().collect_btree_set();
+        e.chosen_loop = e.loops.iter().position(|ids| ids.iter().collect_btree_set() == chosen).unwrap_or(UNRESOLVED);
     }
     /// Form Extrude: makes loop `index` of the chosen sketch the profile.
     fn choose_loop(&mut self, index: usize) {
@@ -161,7 +162,7 @@ fn closed_loops(state: &ModelState, id: u64) -> Vec<Vec<String>> {
     let flat = solved.profiles.iter().filter_map(|p| p.whole_outer_curves()).map(<[String]>::to_vec);
     let spatial = solved.profiles_3d.iter().map(|p| solidcraft_engine::sketch::distinct_curves(&p.outer_curves));
     let mut seen = BTreeSet::new();
-    flat.chain(spatial).filter(|ids| !ids.is_empty() && seen.insert(ids.iter().cloned().collect::<BTreeSet<_>>())).collect()
+    flat.chain(spatial).filter(|ids| !ids.is_empty() && seen.insert(ids.iter().cloned().collect_btree_set())).collect()
 }
 /// Whether the panel asks for the loop: of several, or of one when the Form's own curves are no
 /// loop of the sketch any more (a curve of it was deleted), so that it can be chosen again.
@@ -528,13 +529,13 @@ pub(super) fn start_dot_for_test(app: &SolveApp, index: usize) -> Option<Vec3> {
 /// sketch is not outlined.
 fn chosen_loop(app: &SolveApp, ui: &egui::Ui, proj: &Proj, p: &Inputs) {
     let Some((id, _)) = p.sketches.get(p.sketch) else { return };
-    let chosen: BTreeSet<&String> = p.curves.iter().collect();
+    let chosen: BTreeSet<&String> = p.curves.iter().collect_btree_set();
     if chosen.is_empty() {
         return;
     }
     let world = crate::open_meshing::session_world(&app.session);
     let Some(solved) = world.sketch(*id) else { return };
-    let found = solved.profiles.iter().find(|profile| profile.whole_outer_curves().is_some_and(|ids| ids.iter().collect::<BTreeSet<_>>() == chosen));
+    let found = solved.profiles.iter().find(|profile| profile.whole_outer_curves().is_some_and(|ids| ids.iter().collect_btree_set() == chosen));
     if let Some(found) = found {
         for part in crate::sketch_display::boundary_parts(&found.region.outer, &solved.plane, proj, app.viewport.pixels_per_point()) {
             outline(ui, proj, &part, false);

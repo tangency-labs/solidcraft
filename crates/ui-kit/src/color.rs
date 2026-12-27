@@ -692,7 +692,7 @@ fn gradient(ui: &Ui, rect: egui::Rect, color: impl Fn(f32, f32) -> Color32) {
         let y = radius * (1.0 - (step as f32 * std::f32::consts::FRAC_PI_2 / 8.0).cos());
         rows.extend([y, rect.height() - y]);
     }
-    rows.sort_by(f32::total_cmp);
+    crate::sort::f32_total(&mut rows);
     rows.dedup();
     for (row, y) in rows.iter().copied().enumerate() {
         let dy = (radius - y.min(rect.height() - y)).max(0.0);

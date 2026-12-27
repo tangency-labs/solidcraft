@@ -20,6 +20,7 @@
 //! - A cut face narrower than its spacing everywhere would get one line at most, so it is painted
 //!   solid by default. A section can opt into clipped lines on these faces.
 
+use solidcraft_geom::CollectBTree as _;
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_4;
 
@@ -859,7 +860,8 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
 fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool, nets: &mut usize) -> Option<Region2> {
     let loops = body.topology().face_edge_loops(index)?;
     let edges: Vec<usize> = loops.iter().flat_map(|l| l.iter().map(|&(e, _)| e as usize)).collect();
-    let read: BTreeMap<usize, Option<Vec<PlanarPiece>>> = edges.iter().copied().zip(body.planar_edges_within(basis, &edges, nets)).collect();
+    let read: BTreeMap<usize, Option<Vec<PlanarPiece>>> =
+        edges.iter().copied().zip(body.planar_edges_within(basis, &edges, nets)).collect_btree_map();
     let rings: Option<Vec<Loop2>> = loops
         .iter()
         .map(|l| {

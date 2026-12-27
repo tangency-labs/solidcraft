@@ -1,6 +1,7 @@
 //! Mirror geometry is evaluated on the control cage before subdivision. All
 //! switches come from the file's self-described record, not evaluated triangles.
 use super::*;
+use solidcraft_geom::CollectBTree as _;
 
 use solidcraft_kernel::{affine, mesh_edit};
 
@@ -21,7 +22,7 @@ fn vector([x, y, z]: [f64; 3]) -> Vec3 {
 }
 
 fn compact(mut cage: Cage) -> Result<Cage> {
-    let used: BTreeSet<_> = cage.faces.iter().flatten().copied().collect();
+    let used: BTreeSet<_> = cage.faces.iter().flatten().copied().collect_btree_set();
     let mut ids = BTreeMap::new();
     let mut points = Vec::new();
     for i in used {
@@ -170,7 +171,7 @@ pub(super) fn apply(object: View<'_, '_>, modifier: View<'_, '_>, mut cage: Cage
     } else {
         let own = world(object.file, object, &mut BTreeSet::new(), 0)?;
         let target = object.file.view(object.file.block(mirror)?, "Object")?;
-        let other = world(object.file, target, &mut BTreeSet::from([mirror]), 0)?;
+        let other = world(object.file, target, &mut solidcraft_geom::btree_set_from([mirror]), 0)?;
         let inverse = affine::inverse(&to_affine(other)).map_err(|_| bad("singular Mirror object frame"))?;
         affine::then(&to_affine(own), &inverse).map_err(|_| bad("invalid Mirror object frame"))?
     };

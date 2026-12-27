@@ -1,4 +1,5 @@
 //! Physical properties of an assembly placement, with original body material assignments.
+use solidcraft_geom::CollectBTree as _;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -614,7 +615,7 @@ fn measure_together(
     // How each closed body's volume spreads about its centre of mass (#8095): measured once
     // however often it is placed, which each placement then turns; on the exact surfaces, or the
     // mesh of a body the kernel does not integrate (#27197).
-    let components: BTreeSet<u64> = selected_placements.iter().map(|(component, _, _, _)| *component).collect();
+    let components: BTreeSet<u64> = selected_placements.iter().map(|(component, _, _, _)| *component).collect_btree_set();
     let spread_bodies: Vec<usize> =
         components.iter().filter_map(|c| by_component.get(c)).flatten().filter(|(_, b)| b.is_closed()).map(|(i, _)| *i).collect();
     #[cfg(test)]
@@ -633,7 +634,7 @@ fn measure_together(
     if watch.as_ref().is_some_and(|w| w.cancelled()) {
         return Err(bad(cmd, "cancelled"));
     }
-    let spread: BTreeMap<usize, Tensor3> = spread_bodies.into_iter().zip(spreads).filter_map(|(i, g)| Some((i, g.flatten()?))).collect();
+    let spread: BTreeMap<usize, Tensor3> = spread_bodies.into_iter().zip(spreads).filter_map(|(i, g)| Some((i, g.flatten()?))).collect_btree_map();
     // Collect active (non-reference) placements and per-body tasks in exact traversal order.
     struct BodyTask<'a> {
         component: u64,

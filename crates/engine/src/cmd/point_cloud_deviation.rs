@@ -9,6 +9,7 @@
 
 use cad_values::Vec3;
 use serde_json::Value;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_kernel::{Members, PointClass};
 
 use super::CommandSpec;
@@ -321,7 +322,7 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let measured = indices.len() - failed;
     // The farthest first; equal distances by index, so the list is the same each time.
-    listed.sort_by(|x, y| y.distance_mm.abs().total_cmp(&x.distance_mm.abs()).then(x.index.cmp(&y.index)));
+    listed.sort_by_erased(|x, y| y.distance_mm.abs().total_cmp(&x.distance_mm.abs()).then(x.index.cmp(&y.index)));
     listed.truncate(worst_count);
     if failed > 0 {
         warnings.push(format!("{failed} of {} sampled points could not be measured and are left out of the statistics", indices.len()));

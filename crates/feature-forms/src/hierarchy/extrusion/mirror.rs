@@ -20,7 +20,7 @@ pub(super) fn face_offsets(
 }
 
 pub(super) fn edge_offsets(edges: &[[usize; 2]], requested: &[usize], symmetry: &Symmetry, delta: Vec3) -> Result<(Vec3, Vec<Vec3>)> {
-    let vertices = edges.iter().enumerate().map(|(id, edge)| (id, BTreeSet::from(*edge))).collect();
+    let vertices = edges.iter().enumerate().map(|(id, edge)| (id, solidcraft_geom::btree_set_from(*edge))).collect();
     offsets(&vertices, requested, symmetry, delta)
 }
 

@@ -2,6 +2,7 @@
 use super::{Column, ConfigTable};
 use crate::ids::ObjectId;
 use crate::{DocError, Document, Result};
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default)]
@@ -125,7 +126,7 @@ impl ConfigTable {
         }
         // The ids taken so far, looked up rather than scanned: copies of rules whose ids share
         // their first 40 characters try one id after another.
-        let mut taken: BTreeSet<String> = next.rules.iter().map(|rule| rule.id.clone()).collect();
+        let mut taken: BTreeSet<String> = next.rules.iter().map(|rule| rule.id.clone()).collect_btree_set();
         for rule in &self.rules {
             if let Some(mut copied) = rule.clone_for_targets(maps) {
                 if next.rules.len() >= super::MAX_RULES {
@@ -245,7 +246,7 @@ impl Document {
                 }
                 _ => None,
             })
-            .collect();
+            .collect_btree_map();
         let held = |id: &ObjectId| folders.get(id);
         for (&original, &copy) in features {
             self.configs.clone_driven_column(Column::Suppress(copy), |column| match column {

@@ -317,7 +317,7 @@ pub fn fill_triangles(display: &Region2, budget: &mut usize) -> Vec<[Vec2; 3]> {
         }
     }
     let mut heights: Vec<f64> = spans.iter().flat_map(|&(lo, hi)| [lo, hi]).collect();
-    heights.sort_by(f64::total_cmp);
+    solidcraft_engine::geom::sort_f64(&mut heights);
     heights.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
     // An edge crosses the slabs between its end heights. Counting every edge in every slab
     // overestimated a zoomed-in ring a hundredfold and dropped its hover fill (#164).

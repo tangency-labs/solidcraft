@@ -14,6 +14,7 @@
 //! this change with a warning about the newer format: it can't read a `linked_faces` pick, so it
 //! keeps such an extrude on the timeline unbuilt and saves it back as it came
 //! (`crates/doc/src/newer_file.rs`).
+use solidcraft_geom::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
@@ -61,7 +62,7 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         let Some([saved]) = profiles.get("loops").and_then(Value::as_array).map(Vec::as_slice) else { continue };
         let Some(saved) = saved.as_array() else { continue };
         let ids: Vec<&str> = saved.iter().filter_map(Value::as_str).collect();
-        let unique: BTreeSet<&str> = ids.iter().copied().collect();
+        let unique: BTreeSet<&str> = ids.iter().copied().collect_btree_set();
         if ids.len() != saved.len() || unique.len() != ids.len() || unique != curves.iter().map(String::as_str).collect() {
             continue;
         }
@@ -91,14 +92,14 @@ fn face_only_sketch(raw: &Value) -> Option<(String, BTreeSet<String>)> {
     if sketch.curves.is_empty() || sketch.curves.iter().any(|curve| curve.link.as_deref() != Some(link.id.as_str()) || curve.construction) {
         return None;
     }
-    let ids: BTreeSet<String> = sketch.curves.iter().map(|curve| curve.id.clone()).collect();
+    let ids: BTreeSet<String> = sketch.curves.iter().map(|curve| curve.id.clone()).collect_btree_set();
     if ids.len() != sketch.curves.len() {
         return None;
     }
     let search = solidcraft_sketch::find_profiles_checked(&sketch);
     let [profile] = search.profiles.as_slice() else { return None };
     let (outer, holes) = profile.whole_curve_boundaries()?;
-    (!search.incomplete && holes.is_empty() && outer.iter().cloned().collect::<BTreeSet<_>>() == ids).then(|| (link.id.clone(), ids))
+    (!search.incomplete && holes.is_empty() && outer.iter().cloned().collect_btree_set() == ids).then(|| (link.id.clone(), ids))
 }
 
 #[cfg(test)]

@@ -236,7 +236,7 @@ impl Indirect {
                 entries.push((key(d, l.flat), Entry { draw: i, level: k, span: arena.span(&l.src)? }));
             }
         }
-        entries.sort_by_key(|(k, _)| *k);
+        crate::sort::by_key(&mut entries, |(k, _)| *k);
         let mut groups: Vec<Group> = Vec::new();
         for (n, ((_, flat, closed), e)) in entries.iter().enumerate() {
             let look = draws.get(e.draw)?.look;

@@ -26,6 +26,7 @@
 //! is lost (the window lost the focus, the page was hidden). A Right-click hold sends its release
 //! then, so the right button egui holds is never left down.
 
+use solidcraft_engine::geom::CollectBTree as _;
 use std::collections::BTreeMap;
 
 use egui::{Event, PointerButton, Pos2, RawInput, Vec2};
@@ -344,7 +345,7 @@ pub(crate) fn jobs_that_read<'de, D: serde::Deserializer<'de>>(saved: D) -> Resu
             }
             read
         })
-        .collect())
+        .collect_btree_map())
 }
 
 #[cfg(test)]

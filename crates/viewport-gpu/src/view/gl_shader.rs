@@ -407,7 +407,7 @@ fn clone_without_invariant(src: &str, tokens: &[Token], s: &InvariantStruct<'_>)
 }
 
 fn apply_edits(src: &str, start: usize, end: usize, edits: &mut [Edit]) -> Result<String, &'static str> {
-    edits.sort_by_key(|e| (e.start, e.end));
+    crate::sort::by_key(edits, |e| (e.start, e.end));
     let mut out = String::with_capacity(end.saturating_sub(start));
     let mut cursor = start;
     for edit in &*edits {

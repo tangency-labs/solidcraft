@@ -3,6 +3,7 @@
 //! The WGSL is checked off the window thread and built under an error scope on it; whatever fails
 //! leaves the theme's background, with one line in the status bar.
 
+use solidcraft_engine::geom::CollectBTree as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -191,7 +192,7 @@ pub(crate) fn manifest(folder: &str) -> Result<solidcraft_engine::plugin::Manife
 /// The preference's keys for `shader`'s chosen pictures (`plugin/shader/<texture name>`).
 fn pictures_of(prefs: &BTreeMap<String, String>, shader: &str) -> BTreeMap<String, String> {
     let prefix = format!("{shader}/");
-    prefs.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()
+    prefs.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| (k.clone(), v.clone())).collect_btree_map()
 }
 
 /// The key a background is loaded, drawn and failed under: the shader's key, and with chosen

@@ -321,7 +321,7 @@ fn enters(from: &[Boxed], into: &[Boxed], beside: f64) -> Option<bool> {
                 cuts.extend(meetings(s, t).map(|p| s.closest_param(p)));
             }
         }
-        cuts.sort_by(f64::total_cmp);
+        solidcraft_math::sort_f64(&mut cuts);
         for piece in cuts.windows(2) {
             let [start, end] = *piece else { continue };
             let long = (end - start) * s.length();

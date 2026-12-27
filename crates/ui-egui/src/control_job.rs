@@ -41,6 +41,7 @@
 //! In a configured native host, Form CAD reads share an immutable producer input and a bounded
 //! awaiting queue regardless of the agent preference, including when the answer slots are full.
 
+use solidcraft_engine::geom::SliceSort as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -1805,7 +1806,7 @@ impl SolveApp {
     /// The design changes held behind what is running, in the order they run, as (serial, command).
     pub(crate) fn agent_held(&self) -> Vec<(u64, String)> {
         let mut held: Vec<&ControlRequest> = self.control_held.iter().chain(&self.chat_jobs.held).filter(|r| changes_the_design(&r.method)).collect();
-        held.sort_by_key(|r| r.serial);
+        held.sort_by_key_erased(|r| r.serial);
         held.into_iter()
             .map(|r| {
                 let first = match r.method.as_str() {

@@ -7783,6 +7783,7 @@ dependencies = [
  "solidcraft-engine",
  "solidcraft-engine-app",
  "solidcraft-look",
+ "solidcraft-math",
  "solidcraft-ui-egui",
  "solidcraft-ui-text",
  "solidcraft-viewport-gpu",

@@ -9,6 +9,7 @@
 //! helix.
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
@@ -200,7 +201,7 @@ impl<'a> Twins<'a> {
             (Some(starts), Some((x, y))) => {
                 let mut found: Vec<usize> =
                     (x - 1..=x + 1).flat_map(|i| (y - 1..=y + 1).map(move |j| (i, j))).filter_map(|s| starts.get(&s)).flatten().copied().collect();
-                found.sort_unstable();
+                found.sort_erased();
                 found
             }
             // A start or this end past the squares' reach, or not finite: every line, in order.
@@ -712,7 +713,7 @@ fn cells(f: &Folded<'_>, pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins
                     }
                 }
             }
-            ts.sort_by(|x, y| x.total_cmp(y));
+            ts.sort_by_erased(|x, y| x.total_cmp(y));
             ts.dedup_by(|x, y| (*x - *y).abs() * l < LINEAR_TOL);
             if !ts.is_empty() {
                 tag = split_sources(&tag);

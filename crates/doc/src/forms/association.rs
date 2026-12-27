@@ -12,6 +12,8 @@ use solidcraft_feature_forms::{
     hierarchy::{Hierarchy, Layout, LevelSharpness},
     matching::{self, Config, Domain, Report, Tolerances},
 };
+use solidcraft_geom::CollectBTree as _;
+use solidcraft_geom::SliceSort as _;
 use solidcraft_kernel::api::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -92,7 +94,7 @@ impl SupportRef {
                 if !edges.is_empty()
                     && edges.len() <= 256
                     && edges.iter().all(|e| name_valid(&e.name) && bounded(e.pick))
-                    && edges.iter().map(|e| &e.name).collect::<BTreeSet<_>>().len() == edges.len() =>
+                    && edges.iter().map(|e| &e.name).collect_btree_set().len() == edges.len() =>
             {
                 Ok(())
             }
@@ -279,8 +281,8 @@ impl Matching {
                 .edges
                 .iter()
                 .any(|e| e.edge[0] >= cage.points.len() || e.edge[1] >= cage.points.len() || e.edge[0] == e.edge[1] || !weight(e.previous))
-            || self.vertices.iter().map(|v| v.vertex).collect::<BTreeSet<_>>().len() != self.vertices.len()
-            || self.edges.iter().map(|e| (e.edge[0].min(e.edge[1]), e.edge[0].max(e.edge[1]))).collect::<BTreeSet<_>>().len() != self.edges.len()
+            || self.vertices.iter().map(|v| v.vertex).collect_btree_set().len() != self.vertices.len()
+            || self.edges.iter().map(|e| (e.edge[0].min(e.edge[1]), e.edge[0].max(e.edge[1]))).collect_btree_set().len() != self.edges.len()
         {
             return Err(invalid("invalid generated Match sharpness history"));
         }
@@ -386,8 +388,8 @@ impl Matching {
                 }
             }
         }
-        cage.vertex_creases.sort_by_key(|v| v.vertex);
-        cage.edge_creases.sort_by_key(|e| (e.edge[0].min(e.edge[1]), e.edge[0].max(e.edge[1])));
+        cage.vertex_creases.sort_by_key_erased(|v| v.vertex);
+        cage.edge_creases.sort_by_key_erased(|e| (e.edge[0].min(e.edge[1]), e.edge[0].max(e.edge[1])));
         cage.validate().map_err(|e| invalid(e.to_string()))?;
         install_evaluator(definition, cage)
     }
@@ -418,9 +420,9 @@ impl Matching {
         // extrusions retain the existing vertex indices and append new controls.
         // Never carry a backup for an evaluator edge that the operation removed.
         let key = |[a, b]: [usize; 2]| [a.min(b), a.max(b)];
-        let current_edges = before.edges().map_err(|e| invalid(e.to_string()))?.into_iter().map(key).collect::<BTreeSet<_>>();
-        let known_vertices = vertices.iter().map(|backup| backup.vertex).collect::<BTreeSet<_>>();
-        let known_edges = edges.iter().map(|backup| key(backup.edge)).collect::<BTreeSet<_>>();
+        let current_edges = before.edges().map_err(|e| invalid(e.to_string()))?.into_iter().map(key).collect_btree_set();
+        let known_vertices = vertices.iter().map(|backup| backup.vertex).collect_btree_set();
+        let known_edges = edges.iter().map(|backup| key(backup.edge)).collect_btree_set();
         vertices.extend(previous.0.iter().filter(|backup| backup.vertex < before.points.len() && !known_vertices.contains(&backup.vertex)).cloned());
         edges.extend(
             previous
@@ -435,8 +437,8 @@ impl Matching {
         if vertices.len() > 256 || edges.len() > 256 {
             return Err(invalid("Match crease backups exceed their metadata budget"));
         }
-        vertices.sort_by_key(|backup| backup.vertex);
-        edges.sort_by_key(|backup| key(backup.edge));
+        vertices.sort_by_key_erased(|backup| backup.vertex);
+        edges.sort_by_key_erased(|backup| key(backup.edge));
         Ok((vertices, edges))
     }
     pub fn attach(definition: &Definition, state: &ModelState, request: MatchRequest, tolerance: f64) -> Result<(Definition, Report)> {
@@ -717,7 +719,7 @@ fn fitted_rim_targets(
     old_vertices: usize,
     requested: &BTreeMap<usize, Vec3>,
 ) -> Result<BTreeMap<usize, Vec3>> {
-    let needed: BTreeSet<_> = ring.iter().copied().filter(|&id| id >= old_vertices).collect();
+    let needed: BTreeSet<_> = ring.iter().copied().filter(|&id| id >= old_vertices).collect_btree_set();
     let mut exact = BTreeMap::<usize, Vec3>::new();
     let layout = domain_layout(definition.hierarchy.as_ref())?;
     let placement = definition.placement.matrix();

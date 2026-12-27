@@ -4,6 +4,8 @@
 //! mesh, the mesh's faces being its triangles.
 
 use solidcraft_geom::prelude::*;
+use solidcraft_math::CollectBTree as _;
+use solidcraft_math::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec3;
@@ -130,7 +132,7 @@ fn group_faces(m: &Mesh, triangles: &[usize]) -> Result<Vec<FaceSpec>> {
     let [p, q, r] = m.triangles.get(first).and_then(|t| m.tri(t)).ok_or_else(bad)?;
     let normal = (q - p).cross(r - p).normalized().ok_or_else(|| failed("a triangle has no area"))?;
     let directed: BTreeSet<(u32, u32)> =
-        triangles.iter().filter_map(|t| m.triangles.get(*t)).flat_map(|t| (0..3).map(move |k| (t[k], t[(k + 1) % 3]))).collect();
+        triangles.iter().filter_map(|t| m.triangles.get(*t)).flat_map(|t| (0..3).map(move |k| (t[k], t[(k + 1) % 3]))).collect_btree_set();
     let mut out: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for &(a, b) in &directed {
         if !directed.contains(&(b, a)) {
@@ -212,7 +214,7 @@ fn tool_history(tool: &Body, from: &[usize], face_group: &[usize], groups: &[Vec
         .iter()
         .map(|e| {
             let mut sides: Vec<usize> = e.uses.iter().map(|u| u.face as usize).collect();
-            sides.sort_unstable();
+            sides.sort_erased();
             sides.dedup();
             let meet = match sides.as_slice() {
                 [f, g] => vec![EdgeOrigin::meet(Side::new(origins(*f)?)?, Side::new(origins(*g)?)?)],

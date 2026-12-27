@@ -2,6 +2,7 @@
 //! geometry: axes through round faces, centres of spheres and tori.
 
 use cad_geom::det::DetMath;
+use solidcraft_math::SliceSort as _;
 
 pub use solidcore_ops::axial_section::AxialPiece;
 use solidcore_ops::axial_section::Revolved;
@@ -538,7 +539,7 @@ pub fn face_neighbours(b: &Body, face: usize) -> Vec<usize> {
         .flat_map(crate::history::faces_of)
         .filter(|f| *f != face)
         .collect();
-    out.sort_unstable();
+    out.sort_erased();
     out.dedup();
     out
 }

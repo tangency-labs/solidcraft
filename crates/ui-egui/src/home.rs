@@ -699,18 +699,18 @@ fn checked_thumbnail(bytes: Vec<u8>) -> Result<PreviewImage, String> {
     if bytes.len() > MAX_PICTURE_BYTES {
         return Err(format!("{} KiB, over the {} KiB limit", bytes.len().div_ceil(1024), MAX_PICTURE_BYTES / 1024));
     }
-    let png = || image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
-    let (width, height) = png().into_dimensions().map_err(|_| "not a readable PNG".to_string())?;
+    use image::ImageDecoder as _;
+    let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes.as_slice())).map_err(|_| "not a readable PNG".to_string())?;
+    let (width, height) = decoder.dimensions();
     if [width as usize, height as usize] != THUMB {
         return Err(format!("{width} x {height} pixels, not {} x {}", THUMB[0], THUMB[1]));
     }
-    let mut reader = png();
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(THUMB[0] as u32);
     limits.max_image_height = Some(THUMB[1] as u32);
     limits.max_alloc = Some((THUMB[0] * THUMB[1] * 8) as u64);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|_| "not a readable PNG".to_string())?.to_rgba8();
+    decoder.set_limits(limits).map_err(|_| "not a readable PNG".to_string())?;
+    let image = image::DynamicImage::from_decoder(decoder).map_err(|_| "not a readable PNG".to_string())?.to_rgba8();
     // A capture with no visible pixels is unusable: try the portable picture or rebuild it.
     if !image.as_raw().iter().skip(3).step_by(4).any(|alpha| *alpha != 0) {
         return Err("every pixel is transparent".into());

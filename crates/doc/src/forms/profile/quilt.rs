@@ -468,7 +468,7 @@ impl Atlas<'_> {
         if stations.len() > 4096 {
             return Err(unsupported("fixed rim station budget exhausted"));
         }
-        stations.sort_by(|a, b| a.0.total_cmp(&b.0));
+        stations.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         stations.dedup_by(|a, b| {
             if a.0 == b.0 {
                 if b.1.is_none() {
