@@ -552,10 +552,10 @@ fn an_older_drawing_keeps_its_dates_until_a_format_is_chosen() {
 }
 
 /// A date is read in the drawing's order when it can only mean one day, whatever separates it (#22084),
-/// and refused with the format to type it in when it could mean two or none there, by each command that
-/// takes a row's texts. Nothing changes then: no row, no undo step.
+/// and kept as typed when it could mean two or none there, by each command that takes a row's texts,
+/// whose warning names the form that is one day. One undo step, as any other.
 #[test]
-fn a_date_that_could_be_two_days_is_refused_in_words() {
+fn a_date_that_could_be_two_days_is_kept_as_typed_with_a_warning() {
     let mut s = drawing_session();
     let row = add(&mut s, json!({"date": "21/12/2026"}));
     assert_eq!(listed(&mut s)["rows"][0]["date"], "2026-12-21", "one day only");
@@ -575,7 +575,14 @@ fn a_date_that_could_be_two_days_is_refused_in_words() {
         if id == "drawing.revision_table" {
             run(&mut s, DELETE, json!({"row": row}));
         }
-        let why = refused(&mut s, id, p);
+        let steps = s.undo.len();
+        let reply = s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let warnings = reply["warnings"].as_array().cloned().unwrap_or_default();
+        let [why] = &warnings[..] else { panic!("{id}: one warning: {reply}") };
+        let why = why.as_str().unwrap();
         assert!(why.contains("02/12/2026") && why.contains("YYYY-MM-DD"), "{id}: {why}");
+        assert_eq!(s.undo.len(), steps + 1, "{id}");
+        assert_eq!(s.drawing("test").unwrap().revisions.rows().last().unwrap().date, "02/12/2026", "{id}");
+        s.execute("edit.undo", &json!({})).unwrap();
     }
 }

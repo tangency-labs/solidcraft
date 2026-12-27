@@ -100,13 +100,9 @@ impl GridSource for Rows<'_> {
         }
     }
 
-    /// A text is checked by the record's own rule (a revision is one line) before it is sent, and a date by
-    /// the drawing's format ([`revision_dialog::refusal`]).
+    /// A text is checked by the record's own rule (a revision is one line) before it is sent.
     fn set_cell(&mut self, row: usize, col: usize, text: &str) -> Result<(), String> {
         let (Some(r), Some(field)) = (self.rows.get(row), field(col)) else { return Ok(()) };
-        if let Some(why) = revision_dialog::refusal(self.dates, text).filter(|_| field == Field::Date) {
-            return Err(why);
-        }
         self.record.clone().set(r.id, field, text).map_err(|e| e.to_string())
     }
 
@@ -223,8 +219,12 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
     let edited = match &steps[..] {
         [] => Ok(()),
         // One row: its answer may warn that an issued revision's copy keeps what it read.
-        [(command, params)] => app.run(command, params.clone()).map(|reply| show_warnings(app, &reply)),
-        _ => app.run_as_one(&steps),
+        [(command, params)] => app.run(command, params.clone()).map(|reply| show_warnings(app, dates, params, &reply)),
+        _ => app.run_as_one_with_replies(&steps).map(|replies| {
+            for ((_, params), reply) in steps.iter().zip(&replies) {
+                show_warnings(app, dates, params, reply);
+            }
+        }),
     };
     if let Err(error) = &edited {
         ui_kit::Grid::refuse(ui.ctx(), ui_kit::Grid::state_of(GRID), error);
@@ -234,11 +234,9 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
         if out.add_row {
             app.run("drawing.revision.add", json!({"set": revision_dialog::new_row(app, None)})).map(|_| ())
         } else if let Some((row, date)) = dated {
-            if let Some(why) = revision_dialog::refusal(dates, &date) {
-                return Err(why);
-            }
             // Like a typed edit, its answer may warn that an issued revision's copy keeps what it read.
-            app.run("drawing.revision.edit", json!({"row": ids::encode(row), "set": {"date": date}})).map(|reply| show_warnings(app, &reply))
+            let params = json!({"row": ids::encode(row), "set": {"date": date}});
+            app.run("drawing.revision.edit", params.clone()).map(|reply| show_warnings(app, dates, &params, &reply))
         } else if let Some(row) = removed {
             app.run("drawing.revision.delete", json!({"row": ids::encode(row)})).map(|_| ())
         } else {
@@ -257,9 +255,12 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
 }
 
 /// A row edit's warnings, if it gave any, on the status line: an issued revision's copy keeps what
-/// it read.
-fn show_warnings(app: &mut SolveApp, reply: &Value) {
-    let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+/// it read, or the date in `params` isn't one day in the drawing's format and is kept as typed, which is
+/// said in the app's language in place of the engine's own words.
+fn show_warnings(app: &mut SolveApp, dates: DateFormat, params: &Value, reply: &Value) {
+    let kept = params["set"]["date"].as_str().and_then(|date| revision_dialog::kept_as_typed(dates, date));
+    let given = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let warnings: Vec<&str> = kept.as_deref().into_iter().chain(given.filter(|warning| !warning.starts_with("`date`:"))).collect();
     if !warnings.is_empty() {
         app.set_status(warnings.join("; "), false);
     }

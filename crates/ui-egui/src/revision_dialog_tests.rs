@@ -247,11 +247,11 @@ fn an_older_drawing_dates_as_the_computer_until_a_format_is_picked() {
     }
 }
 
-/// A date that could be two days, or none, in the drawing's format isn't taken (#22084): OK says so in the
-/// app's language with the format to type it in, and the window stays with what was typed. One that can
-/// only be one day is saved as that day, and text that isn't a date as typed.
+/// A date that could be two days, or none, in the drawing's format is kept as typed (#22084): OK adds the
+/// row and says so once in the app's language, with the format that is one day. One that can only be one
+/// day is saved as that day, and text that isn't a date as typed, with nothing to say.
 #[test]
-fn ok_refuses_a_date_that_could_be_two_days() {
+fn ok_keeps_a_date_that_could_be_two_days_as_typed_and_says_so() {
     let mut h = drawing();
     h.app.preferences.language = "de".into();
     open_on(&mut h.app, DAY);
@@ -262,16 +262,17 @@ fn ok_refuses_a_date_that_could_be_two_days() {
         h.frames(3);
         h.step(&json!({"widget": "OK"})).unwrap();
         h.frames(3);
-        h.app.revision_dialog.as_ref().map(|window| (window.date.clone(), window.error.clone().unwrap_or_default()))
+        assert!(h.app.revision_dialog.is_none(), "{date}: the window closes");
+        h.app.status.take().map(|(text, _, error)| (text, error)).filter(|(text, _)| text.contains("YYYY-MM-DD"))
     };
-    let (kept, error) = ok(&mut h, "02/12/2026").expect("the window stays");
-    assert_eq!(kept, "02/12/2026");
-    assert!(error.contains("02/12/2026") && error.contains("YYYY-MM-DD") && error.contains("Zeichnung"), "{error}");
-    assert_eq!(rows(&mut h).as_array().map(Vec::len), Some(0), "no row");
-    assert_eq!(ok(&mut h, "21/12/2026"), None);
-    open_on(&mut h.app, DAY);
-    assert_eq!(ok(&mut h, "TBC"), None);
-    assert_eq!((rows(&mut h)[0]["date"].clone(), rows(&mut h)[1]["date"].clone()), (json!("2026-12-21"), json!("TBC")));
+    let (notice, error) = ok(&mut h, "02/12/2026").expect("a notice");
+    assert!(!error && notice.contains("02/12/2026") && notice.contains("Zeichnung"), "{notice}");
+    for date in ["21/12/2026", "TBC"] {
+        open_on(&mut h.app, DAY);
+        assert_eq!(ok(&mut h, date), None, "{date}");
+    }
+    let dates: Vec<_> = rows(&mut h).as_array().unwrap().iter().map(|row| row["date"].clone()).collect();
+    assert_eq!(dates, ["02/12/2026", "2026-12-21", "TBC"]);
 }
 
 /// A new drawing takes the computer's order from Drawing Settings too, as every drawing had before formats: a date

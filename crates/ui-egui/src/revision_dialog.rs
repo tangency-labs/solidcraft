@@ -191,10 +191,10 @@ pub fn selected(format: DateFormat, text: &str) -> Option<ui_kit::calendar::Day>
     format.typed(region().as_deref(), text).map(to_calendar)
 }
 
-/// Why the date `text` can't go into a drawing whose dates are in `format`, in words, with the format to
-/// type it in: it isn't one day there ([`DateFormat::meant`]). None when it can, a text that isn't a
-/// date (`TBC`) among them. The engine refuses it too; this says so in the app's language.
-pub fn refusal(format: DateFormat, text: &str) -> Option<String> {
+/// What to say of the date `text` in a drawing whose dates are in `format` when it isn't one day there
+/// ([`DateFormat::meant`]) and so is kept as typed, with the format that is. None for one that is, and for
+/// a text that isn't a date (`TBC`). The engine's own warning, in the app's language.
+pub fn kept_as_typed(format: DateFormat, text: &str) -> Option<String> {
     let pattern = format.pattern()?;
     format.meant(text).is_err().then(|| tr!("revision.date_unread", date = text.trim(), format = pattern))
 }
@@ -301,11 +301,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         });
     match action {
         ui_kit::Action::Ok => {
-            if let Some(why) = refusal(dates, &window.date) {
-                window.error = Some(why);
-                app.revision_dialog = Some(window);
-                return;
-            }
+            let doubtful = kept_as_typed(dates, &window.date);
             let designer = window.designer.trim().to_string();
             let set = json!({
                 "description": window.description.trim(),
@@ -314,8 +310,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 "checker": window.checker.trim(),
             });
             match app.run("drawing.revision.add", json!({"set": set})) {
-                Ok(_) if !designer.is_empty() => app.preferences.revision_drawn_last = designer,
-                Ok(_) => {}
+                Ok(_) => {
+                    if !designer.is_empty() {
+                        app.preferences.revision_drawn_last = designer;
+                    }
+                    if let Some(notice) = doubtful {
+                        app.set_status(notice, false);
+                    }
+                }
                 Err(error) => {
                     window.error = Some(error);
                     app.revision_dialog = Some(window);

@@ -1175,21 +1175,24 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     assert_eq!(dates(&h)[0], "2027-02-01", "the date typed");
     assert_eq!(h.app.session.undo.len(), undo + 2);
 
-    // 01/02/2027 could be two days in this drawing (#22084): refused in words, and the row keeps its date.
+    // 01/02/2027 could be two days in this drawing (#22084): kept as typed, and a notice says which form is one.
     h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
     h.frames(3);
     h.run(&json!([{"click": {"handle": format!("calendar:revision_date:{key}:text")}}, {"key": "A", "cmd": true}, {"text": "01/02/2027"}, {"key": "Enter"}])).unwrap();
     h.frames(3);
-    assert_eq!((dates(&h)[0].as_str(), h.app.session.undo.len()), ("2027-02-01", undo + 2));
+    assert_eq!((dates(&h)[0].as_str(), h.app.session.undo.len()), ("01/02/2027", undo + 3));
     let status = h.app.status.clone().map(|(text, _, error)| (text, error));
-    assert!(status.is_some_and(|(text, error)| error && text.contains("01/02/2027") && text.contains("YYYY-MM-DD")));
+    assert!(status.is_some_and(|(text, error)| !error && text.contains("01/02/2027") && text.contains("YYYY-MM-DD")));
 
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!((dates(&h)[0].as_str(), h.app.session.undo.len()), ("2027-02-01", undo + 2), "back in February 2027");
     h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
     h.frames(3);
     h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:today")}})).unwrap();
     h.frames(3);
     assert_eq!(dates(&h)[0], crate::revision_dialog::today_text(&h.app), "Today picks today from another month");
-    assert_eq!(h.app.session.undo.len(), undo + 3);
+    assert_eq!(h.app.session.undo.len(), undo + 3);;
     assert!(crate::scenario::handle_at(&format!("calendar:revision_date:{key}:today")).is_none(), "and closes the calendar");
 }
 

@@ -246,8 +246,8 @@ pub fn shown(text: &str, format: DateFormat) -> Cow<'_, str> {
 /// text.
 ///
 /// # Errors
-/// [`Unread`] for a date that isn't one day in the drawing's format: it would be text beside days, in an
-/// order the drawing doesn't say.
+/// [`Unread`] for a date that isn't one day in the drawing's format: only its text can be stored, in an
+/// order the drawing doesn't say, and the caller says so.
 pub fn stored(text: &str, format: DateFormat) -> Result<Cow<'_, str>, Unread> {
     Ok(format.meant(text)?.map_or(Cow::Borrowed(text), |day| Cow::Owned(iso(day))))
 }
