@@ -412,6 +412,7 @@ fn trim_to_surface(seed: usize, mut region: Region, kind: Kind, mesh: &Mesh) -> 
 // ── the whole part ──────────────────────────────────────────────────────────
 
 /// A face group: its facets and, once typed, its surface.
+#[derive(Clone)]
 pub struct Group {
     pub id: usize,
     pub tris: Vec<usize>,
@@ -441,6 +442,11 @@ pub struct Painted {
     pub joined: usize,
     /// Groups that lie on one surface, each set with that surface (supergroup.rs).
     pub supergroups: Vec<SuperGroup>,
+    /// The next choice, for a caller whose kernel does not build this one: the same painting without the rounds read by
+    /// the rows of facets beside them (refine::round_beside_bands), then without the single rows read as straight
+    /// (refine::single_rows), each also with the thin triangles of a flat end left with the round that held them
+    /// (refine::end_slivers); last, with the rows beside flat ends as facets. Only where a step changed something.
+    pub or_else: Option<Box<Painted>>,
 }
 
 /// Paint every facet the seeds reach, best seed first; then unpainted islands of up to ABSORB_UP_TO facets join the
@@ -654,12 +660,90 @@ fn paint_watched(mesh: &Mesh, watch: &Watch, progress: &mut dyn FnMut(usize, usi
     // a group on a surface of no plausible size (a torus of a thousand on a small hole) takes a plausible type
     let mut out_groups = out_groups;
     super::refine::plausible_types(mesh, &mut out_groups);
-    // the arc through the three circles of two bands holds their vertices as the two cones do: unevenly turning
-    // bands are the cones
-    super::refine::part_uneven_bands(mesh, &mut out_groups, &mut owner);
+    let found = Faces { groups: out_groups, supergroups, owner };
+    // a flat end, its rim on the last circle of the row beside it: apart from it in every choice, for a row running on
+    // over the flat end is not the mesh's shape
+    let mut parted = found.clone();
+    let mut beside = super::refine::end_slivers(mesh, &mut parted.groups, &mut parted.owner);
+    let slivers = !beside.is_empty();
+    beside.extend(super::refine::flat_ends(mesh, &mut parted.groups, &mut parted.owner));
+    let mut choices: Vec<(usize, Faces)> = ruled(mesh, parted.clone()).into_iter().enumerate().collect();
+    if slivers {
+        // the round keeps the few thin triangles it holds of the end
+        let mut kept = found;
+        super::refine::flat_ends(mesh, &mut kept.groups, &mut kept.owner);
+        choices.extend(ruled(mesh, kept).into_iter().enumerate());
+        choices.sort_by_key(|(steps_undone, _)| *steps_undone);
+    }
+    if !beside.is_empty() {
+        // last, the rows beside the ends as facets, which the conversion says
+        for g in beside {
+            if let Some(g) = parted.groups.get_mut(g) {
+                super::refine::leave_as_facets(g);
+            }
+        }
+        choices.extend(ruled(mesh, parted).into_iter().enumerate());
+    }
+    let mut painted = None;
+    for (_, Faces { mut groups, supergroups, mut owner }) in choices.into_iter().rev() {
+        // the arc through the three circles of two bands holds their vertices as the two cones do: unevenly turning
+        // bands are the cones, and a torus that may as well be two is marked for the conversion to say so
+        super::refine::part_uneven_bands(mesh, &mut groups, &mut owner);
+        let unpainted = owner.iter().filter(|o| **o < 0).count();
+        let or_else = painted.map(Box::new);
+        painted = Some(Painted { groups, owner, fills, second_opinions: seconds, absorbed, unpainted, joined, supergroups, or_else });
+    }
+    let Some(painted) = painted else { return Err(super::watch::Error::Refused("the mesh has no faces to paint".into())) };
     pass(21)?;
-    let unpainted = owner.iter().filter(|o| **o < 0).count();
-    Ok(Painted { groups: out_groups, owner, fills, second_opinions: seconds, absorbed, unpainted, joined, supergroups })
+    Ok(painted)
+}
+
+/// The faces of a painting: its groups, the surfaces some share, and the group of each facet.
+#[derive(Clone)]
+struct Faces {
+    groups: Vec<Group>,
+    supergroups: Vec<SuperGroup>,
+    owner: Vec<i64>,
+}
+
+/// `faces` with the rows of facets read as what they lie along (row_readings), the likeliest reading first. One row of
+/// facets painted as several cones and cylinders side by side is one face round the axis of the flat end; the readings of
+/// `faces` without that come between its own, so that where the kernel's check refuses one, the next is as far read.
+fn ruled(mesh: &Mesh, faces: Faces) -> Vec<Faces> {
+    let mut whole = faces.clone();
+    if super::refine::parted_rows(mesh, &mut whole.groups, &mut whole.owner) == 0 {
+        return row_readings(mesh, faces);
+    }
+    leave_supergroups(&mut whole.groups, &mut whole.supergroups);
+    drop_empty(&mut whole.groups, &mut whole.supergroups, &mut whole.owner);
+    let mut choices: Vec<(usize, Faces)> = [whole, faces].into_iter().flat_map(|f| row_readings(mesh, f).into_iter().enumerate()).collect();
+    choices.sort_by_key(|(steps_undone, _)| *steps_undone);
+    choices.into_iter().map(|(_, f)| f).collect()
+}
+
+/// `faces` with its bands and single rows read as what they lie along: the whole of it first, then without its last step,
+/// and so on back to `faces` themselves, where a step changed something.
+fn row_readings(mesh: &Mesh, mut faces: Faces) -> Vec<Faces> {
+    let mut choices = Vec::new();
+    // two rows of vertices round one axis lie on a sphere too: a band whose facets cut across that sphere is the
+    // cylinder or cone they lie along, and so are groups on one sphere, or on a ring without a hole, that together are
+    // one row
+    let before = faces.clone();
+    if super::refine::ruled_bands(mesh, &mut faces.groups) + super::refine::single_rows(mesh, &mut faces.groups, &mut faces.owner) > 0 {
+        choices.push(before);
+        leave_supergroups(&mut faces.groups, &mut faces.supergroups);
+        drop_empty(&mut faces.groups, &mut faces.supergroups, &mut faces.owner);
+    }
+    // a shaft and the first row of the round at its end are on one torus too, though not on the round's: the rows of
+    // the groups beside it tell
+    let before = faces.clone();
+    if super::refine::round_beside_bands(mesh, &mut faces.groups, &mut faces.owner) > 0 {
+        choices.push(before);
+        drop_empty(&mut faces.groups, &mut faces.supergroups, &mut faces.owner);
+    }
+    choices.push(faces);
+    choices.reverse();
+    choices
 }
 
 /// Groups left with no facets (a patch split_patches gave to its neighbours) are dropped, the rest renumbered in order
