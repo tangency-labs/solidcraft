@@ -15,7 +15,8 @@ use super::measure_shape::{Shape, Slot, add_round, centre};
 use crate::cut_face::{StandIns, is_stand_in};
 use crate::params::bad;
 use crate::schema::inspect::{
-    MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing, SpacingPattern,
+    EnclosedArea, MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing,
+    SpacingPattern,
 };
 use crate::{Result, Sel, Session};
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
@@ -1091,6 +1092,26 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
     found.map_err(|e| e.to_string())
 }
 
+/// The farthest point of a whole B-rep body from a vertex, a construction point or a point cloud's
+/// point, on the body's exact edges and faces (#34560), from the first item to the second. `None`
+/// for any other pair, for a mesh body, whose triangles are its geometry, and where the kernel's
+/// search can't answer: the display mesh's farthest point stands then.
+fn exact_farthest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> Option<solidcraft_kernel::BodyDistance> {
+    let from = |p: Vec3, body: &str| {
+        solidcraft_kernel::point_farthest(p, &st.body(body)?.body).unwrap_or_else(|e| {
+            log::warn!("measure: the farthest point of '{body}' is read from its display mesh: {e}");
+            None
+        })
+    };
+    match (&a.exact, &b.exact) {
+        (Some(Exact::Point(p)), Some(Exact::Body { body })) => from(*p, body),
+        (Some(Exact::Body { body }), Some(Exact::Point(p))) => {
+            from(*p, body).map(|d| solidcraft_kernel::BodyDistance { from: d.to, to: d.from, ..d })
+        }
+        _ => None,
+    }
+}
+
 /// A forced failure of [`exact_closest`], for the measure tests: no geometry the tests can build
 /// makes the kernel's solve fail, so a test asks for it. Compiled only for tests.
 #[cfg(test)]
@@ -1209,8 +1230,8 @@ fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
     })
 }
 
-/// `inspect.measure` with `items`: one or two selections, or three or more round ones for
-/// their spacing.
+/// `inspect.measure` with `items`: one or two selections, three or more round ones for their
+/// spacing, or the edges of a closed flat loop for the area inside.
 pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     let cmd = "inspect.measure";
     let list = items.as_array().ok_or_else(|| bad(cmd, "`items` must be a list of selections"))?;
@@ -1242,8 +1263,8 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             sels.push(sel);
         }
     }
-    // Three or more measure only as round items: one that cannot be round (a body, a vertex, a
-    // plane) is refused before anything is measured, as the third item always was.
+    // Three or more measure only as round items or as a loop of edges: one that can be neither (a
+    // body, a vertex, a plane) is refused before anything is measured, as the third item always was.
     if sels.len() > 2
         && !sels.iter().all(|x| {
             matches!(x, Sel::Edge { .. } | Sel::Face { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } | Sel::Profile { .. })
@@ -1283,8 +1304,23 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     }
     let mut out =
         MeasuredItems { items: described.iter().map(|d| d.json.as_object().cloned().unwrap_or_default()).collect(), ..MeasuredItems::default() };
-    if described.len() > 2 {
-        out.spacing = Some(spacing(cmd, &described)?);
+    if described.len() > 1 {
+        match super::measure_loop::area(&world, &sels) {
+            Some(Ok(area_mm2)) => {
+                let length = |item: &Item| ["length_mm", "circumference", "arc_length"].iter().find_map(|key| item.json[*key].as_f64());
+                out.enclosed = Some(EnclosedArea { area_mm2, perimeter_mm: described.iter().filter_map(length).sum() });
+                // Arcs that close a loop can be holes in a row too: their spacing stays.
+                if described.len() > 2 && described.iter().all(|item| matches!(item.shape, Shape::Round { .. })) {
+                    out.spacing = spacing(cmd, &described).ok();
+                }
+            }
+            // Round edges that make no loop are holes in a row or round a bolt circle.
+            Some(Err(why)) if described.len() > 2 && !described.iter().all(|item| matches!(item.shape, Shape::Round { .. })) => {
+                return Err(bad(cmd, why));
+            }
+            _ if described.len() > 2 => out.spacing = Some(spacing(cmd, &described)?),
+            _ => {}
+        }
     }
     let moments = |face: &Item, along: Option<Vec3>| match (&face.exact, face.shape) {
         (Some(Exact::Faces { body, faces }), Shape::Plane { .. }) => super::measure_moments::of_face(world.body(body)?, faces, along),
@@ -1423,7 +1459,12 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         let (far, max) = match off_datum {
             Some((d, p, q)) => (Some((p, q)), Some(d)),
             None if is_axis(0) || is_axis(1) => (None, None),
-            None => (far, max),
+            // A point is farthest from a B-rep body where the body's exact edges and faces are,
+            // not the vertices of its display mesh (#34560).
+            None => match exact_farthest(&world, a, b) {
+                Some(e) => (Some((e.from, e.to)), Some(e.distance)),
+                None => (far, max),
+            },
         };
         if let (Some((p, q)), Some(d)) = (far, max) {
             out.max = Some(d);

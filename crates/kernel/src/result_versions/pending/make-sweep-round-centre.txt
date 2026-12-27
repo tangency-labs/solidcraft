@@ -1,0 +1,1 @@
+make: sweeps touching a circular bend axis use recognised arcs when they build (#32362)

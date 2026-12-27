@@ -183,6 +183,9 @@ use super::p1::{
 use super::p2::ProtoBrep;
 
 const OP: &str = "topology::proto_topology::p3";
+/// Pieces a B-spline curve is halved into at most to prove that a stretch of it only cuts off a
+/// corner ([`crosses_edges_clear`]): the stretch is a few tolerances long, so few settle it.
+const CORNER_STRETCH_PIECES: usize = 64;
 const OP_RESOLVE_OVERLAPPING: &str =
     "topology::proto_topology::p3::resolve_overlapping_proto_edges";
 /// Overlapping proto edge groups one
@@ -464,7 +467,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         along: [bool; 2],
     ) -> Result<(Option<ProtoVertexId>, bool)> {
         let along = along.map(|along| if along { Along::Edge } else { Along::No });
-        self.find_or_create_proto_vertex_crossing_in(k, geometry, pc1, pc2, crossing, None, along)
+        self.find_or_create_proto_vertex_crossing_in(
+            k, geometry, pc1, pc2, crossing, None, None, along,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -476,6 +481,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pc2: &mut PointClassification<O>,
         crossing: Option<(O, f64)>,
         crossing_domain: Option<Extent1d>,
+        stretch: Option<Extent1d>,
         along: [Along; 2],
     ) -> Result<(Option<ProtoVertexId>, bool)> {
         // Skip PtXSects that don't classify to Region, Face, Edge, or Vertex in both Breps
@@ -501,7 +507,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         if pc1.point_class() == PointClassType::Edge && pc2.point_class() == PointClassType::Edge {
             if let (Some(e1), Some(e2)) = (pc1.object(), pc2.object()) {
                 if self.are_coincident_edges(e1, e2)
-                    && !crosses_edges_clear(k, geometry, crossing, pc1, pc2)?
+                    && !crosses_edges_clear(k, geometry, crossing, stretch, pc1, pc2)?
                 {
                     return Ok((None, false));
                 }
@@ -776,6 +782,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &mut ci2.start,
                 crossing,
                 crossing_domain,
+                Some(ci1.interval),
                 along,
             ))? {
                 Ok(r) => start_pv = r.0,
@@ -830,6 +837,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         &mut ci2.start,
                         crossing,
                         retry_domain,
+                        Some(ci1.interval),
                         retry_along,
                     ))? {
                         Ok(r) => {
@@ -882,6 +890,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &mut ci2.end,
                 crossing,
                 crossing_domain,
+                Some(ci1.interval),
                 along,
             ))? {
                 Ok(r) => end_pv = r.0,
@@ -933,6 +942,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         &mut ci2.end,
                         crossing,
                         retry_domain,
+                        Some(ci1.interval),
                         retry_along,
                     ))? {
                         Ok(r) => {
@@ -1104,6 +1114,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 .edge_def(ed)
                 .ok_or(dangling("edge definition is deleted"))?
                 .src_topo(which);
+            let other = self
+                .edge_def(ed)
+                .ok_or(dangling("edge definition is deleted"))?
+                .src_topo(3 - which);
             let other_class = if which == 1 {
                 orig_pc2_class
             } else {
@@ -1119,6 +1133,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         k,
                         src,
                         pc.object(),
+                        other,
                         other_class,
                         crv_pt,
                         tol_3d,
@@ -1609,6 +1624,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             if coincident || unended {
                 return Ok(deleted);
             }
+            // Not upstream (tangency-labs/solidcraft#40935): the two may meet at another point
+            // too, where one ends inside the other
+            let overlap = e1.overlapping_pes().contains(&pe2);
+            if !overlap && self.split_where_the_other_ends(k, geometry, pe1, pe2, [box1, box2])? {
+                return self
+                    .split_intersecting_proto_edges_with_boxes(k, geometry, pe1, pe2, None, None);
+            }
             let Some(at) = self.leave_a_proto_vertex_together(k, &*geometry, pe1, pe2, shared)?
             else {
                 return Ok(deleted);
@@ -1616,6 +1638,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             Some(at)
         };
         let folds = fold.is_some();
+
+        let e1 = self
+            .proto_edge(pe1)
+            .ok_or(dangling("proto edge is deleted"))?;
+        let e2 = self
+            .proto_edge(pe2)
+            .ok_or(dangling("proto edge is deleted"))?;
 
         // no work - ProtoEdge does not have any EdgeDefinitions
         let (Some(&first1), Some(&first2)) =
@@ -1719,8 +1748,45 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let mut pieces1: Vec<ProtoEdgeId> = vec![pe1];
         let mut pieces2: Vec<ProtoEdgeId> = vec![pe2];
 
-        // Found an intersection. If it's interior to either ProtoEdge, split it.
+        // Not upstream (tangency-labs/solidcraft#40935): the solutions that are an end of one
+        // edge touching the other, read before any split
+        let mut touches = Vec::new();
         for sol in sols.as_slice() {
+            let start = [sol.start.param(0)?, sol.start.param(1)?];
+            let touch = if folds {
+                None
+            } else if sol.solution_type == SolutionType::SingleValue {
+                self.touch_at_an_end(k, &*geometry, [pe1, pe2], start)?
+            } else {
+                let end = [sol.end.param(0)?, sol.end.param(1)?];
+                self.touching_stretch_at_an_end(k, &*geometry, [pe1, pe2], [start, end])?
+            };
+            touches.push(touch);
+        }
+        let mut joined = Vec::new();
+
+        // Found an intersection. If it's interior to either ProtoEdge, split it.
+        for (sol, touch) in sols.as_slice().iter().zip(touches) {
+            if let Some((first_whole, pv, t)) = touch {
+                // (a second solution on the same touch is the same point)
+                if joined.contains(&pv) {
+                    continue;
+                }
+                let pieces = if first_whole {
+                    &mut pieces1
+                } else {
+                    &mut pieces2
+                };
+                if let Some(p) = self.piece_holding(pieces, t, t, -EFF_ZERO) {
+                    let (split_pv, split_off) = self.proto_edge_split(k, geometry, p, t)?;
+                    if split_pv.is_some() {
+                        pieces.extend(split_off);
+                        self.combine_and_delete_pvs(Some(pv), split_pv)?;
+                        joined.push(pv);
+                        continue;
+                    }
+                }
+            }
             // Point intersection branch (proto edges that meet at a proto vertex are split
             // at none: they are only looked at for an overlap)
             if sol.solution_type == SolutionType::SingleValue && !folds {
@@ -1914,6 +1980,311 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         Ok(deleted)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40935): splits the first of proto edges `pe1` and
+    /// `pe2`, which meet at a proto vertex, that the other ends inside of, at that end, and
+    /// makes the split point and the end one proto vertex. Answers whether one was split; the
+    /// two then share that proto vertex as well.
+    ///
+    /// Two proto edges that share a proto vertex are not intersected, so a second point they
+    /// share was found by nothing. A narrow hole through a flat floor that touches a bore along
+    /// a line meets the bore in one closed curve and each half of the floor in an arc; the three
+    /// touch at both points where the hole's wall crosses the line. The closed curve starts at
+    /// one of them. Left whole across the other, it was imprinted past the vertex there, the
+    /// arcs had no vertex on the faces it parted, and both were left out.
+    ///
+    /// An end is inside the other edge when its proto vertex lies within the tolerance of the
+    /// curve, off the curve's ends by what a split needs (`proto_edge_split_point`). A proto
+    /// vertex that is the end of both is no such end.
+    ///
+    /// An edge that runs along the other all the way to that end ([`Self::leaves_the_other`]) is
+    /// no such edge: the two bound a strip no wider than what their points are known to, and a
+    /// split would leave it as a face of its own.
+    ///
+    /// # Errors
+    ///
+    /// Those of the closest point (unported or cancelled only: a curve without one is not
+    /// split), the split and the combine.
+    fn split_where_the_other_ends(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ProtoBrep<O>,
+        pe1: ProtoEdgeId,
+        pe2: ProtoEdgeId,
+        boxes: [Option<Extent3d>; 2],
+    ) -> Result<bool> {
+        let [box1, box2] = boxes;
+        for (whole, bbox, ending) in [(pe1, box1, pe2), (pe2, box2, pe1)] {
+            let ends = self.ends_inside(k, &*geometry, whole, ending, bbox)?;
+            if ends.is_empty() || !self.leaves_the_other(k, &*geometry, whole, ending)? {
+                continue;
+            }
+            for (pv, t) in ends {
+                let (split_pv, _) = self.proto_edge_split(k, geometry, whole, t)?;
+                if split_pv.is_some() {
+                    self.combine_and_delete_pvs(Some(pv), split_pv)?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40935): whether proto edge `ending` goes more than
+    /// four times the tolerance away from the curve of `whole` between its ends: the gap that
+    /// [`Self::touch_at_an_end`] tells two curves that touch from two that cross by.
+    ///
+    /// The faces of a prism turned about an axis that leans a little sweep walls that lie along
+    /// the prism's own: an edge 0.08 long ran 5.2e-6 beside another, at a tolerance of 5e-6.
+    ///
+    /// # Errors
+    ///
+    /// Those of the closest point (unported or cancelled only: a point without one shows no
+    /// gap).
+    fn leaves_the_other(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        whole: ProtoEdgeId,
+        ending: ProtoEdgeId,
+    ) -> Result<bool> {
+        let tol = self.raw_tolerance();
+        let (w, e) = (
+            self.proto_edge(whole)
+                .ok_or(dangling("proto edge is deleted"))?,
+            self.proto_edge(ending)
+                .ok_or(dangling("proto edge is deleted"))?,
+        );
+        let (interval, along) = (w.xsect_interval(), e.xsect_interval());
+        let Some(&first) = w.edge_definitions().first() else {
+            return Ok(false);
+        };
+        let crv = self
+            .edge_def(first)
+            .ok_or(dangling("edge definition is deleted"))?
+            .xsect_curve_3d();
+        for part in [0.5, 0.25, 0.75] {
+            let t = along.min() + part * (along.max() - along.min());
+            let at = match self.proto_edge_evaluate(k, geometry, ending, t, true, false) {
+                Ok((Some(at), _)) => at,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                _ => continue,
+            };
+            match curve_of(geometry, crv)?.drop_point(
+                k,
+                &interval,
+                at,
+                None,
+                tol,
+                None,
+                SolverOperation::Minimize,
+            ) {
+                Ok(d) if d.distance > 4.0 * tol => return Ok(true),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40935): the proto vertices at the ends of proto
+    /// edge `ending` that lie within the tolerance of the curve of `whole` (conservative box
+    /// `bbox`) and are not at its ends, each with the parameter of `whole` closest to it.
+    ///
+    /// # Errors
+    ///
+    /// Those of the closest point (unported or cancelled only: a curve without one has no
+    /// such end).
+    fn ends_inside(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        whole: ProtoEdgeId,
+        ending: ProtoEdgeId,
+        bbox: Option<Extent3d>,
+    ) -> Result<Vec<(ProtoVertexId, f64)>> {
+        let tol = self.raw_tolerance();
+        let mut found = Vec::new();
+        let (w, e) = (
+            self.proto_edge(whole)
+                .ok_or(dangling("proto edge is deleted"))?,
+            self.proto_edge(ending)
+                .ok_or(dangling("proto edge is deleted"))?,
+        );
+        let ends = [w.start_proto_vertex(), w.end_proto_vertex()];
+        let interval = w.xsect_interval();
+        let Some(&first) = w.edge_definitions().first() else {
+            return Ok(found);
+        };
+        let crv = self
+            .edge_def(first)
+            .ok_or(dangling("edge definition is deleted"))?
+            .xsect_curve_3d();
+        for pv in [e.start_proto_vertex(), e.end_proto_vertex()] {
+            let Some(id) = pv.filter(|_| !ends.contains(&pv)) else {
+                continue;
+            };
+            let at = self
+                .proto_vertex(id)
+                .ok_or(dangling("proto vertex is deleted"))?
+                .position();
+            if bbox.is_some_and(|b| !b.contains_point(at, 2.0 * tol + EFF_ZERO)) {
+                continue;
+            }
+            match curve_of(geometry, crv)?.drop_point(
+                k,
+                &interval,
+                at,
+                None,
+                tol,
+                None,
+                SolverOperation::Minimize,
+            ) {
+                Ok(d) if d.distance <= tol => found.push((id, d.parameter)),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40935): where proto edges `pe1` and `pe2` touch at
+    /// `t1` and `t2` because one of them ends inside the other: whether the first is the one it
+    /// ends in, the proto vertex of that end, and the parameter there.
+    ///
+    /// Two curves that touch run within the tolerance of each other on both sides of the touch,
+    /// and the solver answers one point of that stretch, off the touch by up to the root of the
+    /// tolerance. Split there, the edge that ends at the touch left a sliver between the two,
+    /// lying on the other edge. The point belongs to an end when the end lies within the
+    /// tolerance of the other curve and the tangents at the point, over the distance to the end,
+    /// part by no more than a touch within the tolerance does. Closer to the end than a split
+    /// needs, the point is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::ends_inside`]; a tangent that cannot be evaluated shows no touch.
+    fn touch_at_an_end(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        [pe1, pe2]: [ProtoEdgeId; 2],
+        [t1, t2]: [f64; 2],
+    ) -> Result<Option<(bool, ProtoVertexId, f64)>> {
+        let at = |pe: ProtoEdgeId, t: f64| match self
+            .proto_edge_evaluate(k, geometry, pe, t, true, true)
+        {
+            Ok((Some(p), Some(d))) => Ok(Some((p, d))),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            _ => Ok(None),
+        };
+        let (Some((p, d1)), Some((_, d2))) = (at(pe1, t1)?, at(pe2, t2)?) else {
+            return Ok(None);
+        };
+        let tol = self.raw_tolerance();
+        // |d1 × d2|² · distance² against (4 · tolerance)² · |d1|² · |d2|²: a touch parts as the
+        // square of the distance, so its tangents part by twice the gap there, and the solver
+        // takes a gap of up to the tolerance on either curve
+        let parting = d1.cross(d2).length_squared();
+        let limit = 16.0 * tol * tol * d1.length_squared() * d2.length_squared();
+        for (whole, ending) in [(pe1, pe2), (pe2, pe1)] {
+            let e = self
+                .proto_edge(ending)
+                .ok_or(dangling("proto edge is deleted"))?;
+            let mut near = false;
+            for pv in [e.start_proto_vertex(), e.end_proto_vertex()] {
+                let Some(end) = pv.and_then(|pv| self.proto_vertex(pv)) else {
+                    continue;
+                };
+                let end = end.position();
+                near |= p.distance(end) > tol && parting * p.distance_squared(end) <= limit;
+            }
+            if !near {
+                continue;
+            }
+            for (pv, t) in self.ends_inside(k, geometry, whole, ending, None)? {
+                let end = self
+                    .proto_vertex(pv)
+                    .ok_or(dangling("proto vertex is deleted"))?
+                    .position();
+                if p.distance(end) > tol && parting * p.distance_squared(end) <= limit {
+                    return Ok(Some((whole == pe1, pv, t)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40935): as [`Self::touch_at_an_end`], for a stretch
+    /// from one pair of parameters to another (`range`) that the solver answers as an overlap.
+    ///
+    /// The stretch next to a touch is one end of an edge and, at its other end, a point inside
+    /// both edges where they part. With `gap` the distance between them there, the tangents of a
+    /// touch part by `2 · gap` over the stretch. Two edges that run together over most of the
+    /// stretch first and part only then do so by more than `4 · gap`, and one that ends inside
+    /// the other stops at an end of an edge: both are overlaps.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::ends_inside`]; a point or tangent that cannot be evaluated shows no
+    /// touch.
+    fn touching_stretch_at_an_end(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        [pe1, pe2]: [ProtoEdgeId; 2],
+        range: [[f64; 2]; 2],
+    ) -> Result<Option<(bool, ProtoVertexId, f64)>> {
+        let tol = self.raw_tolerance();
+        let at = |pe: ProtoEdgeId, t: f64| match self
+            .proto_edge_evaluate(k, geometry, pe, t, true, true)
+        {
+            Ok((Some(p), Some(d))) => Ok(Some((p, d))),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            _ => Ok(None),
+        };
+        let mut ends = Vec::new();
+        for pe in [pe1, pe2] {
+            let e = self
+                .proto_edge(pe)
+                .ok_or(dangling("proto edge is deleted"))?;
+            for pv in [e.start_proto_vertex(), e.end_proto_vertex()] {
+                if let Some(v) = pv.and_then(|pv| self.proto_vertex(pv)) {
+                    ends.push(v.position());
+                }
+            }
+        }
+        let [a, b] = range;
+        for (near, far) in [(a, b), (b, a)] {
+            let ([n1, _], [f1, f2]) = (near, far);
+            let (Some((n, _)), Some((p, d1)), Some((q, d2))) =
+                (at(pe1, n1)?, at(pe1, f1)?, at(pe2, f2)?)
+            else {
+                return Ok(None);
+            };
+            if ends.iter().any(|&end| p.distance(end) <= tol) {
+                continue;
+            }
+            // |d1 × d2|² · length² against (4 · gap)² · |d1|² · |d2|²
+            let parting = d1.cross(d2).length_squared() * p.distance_squared(n);
+            let limit = 16.0 * p.distance_squared(q) * d1.length_squared() * d2.length_squared();
+            let touches = parting <= limit;
+            if !touches {
+                continue;
+            }
+            for (whole, ending) in [(pe1, pe2), (pe2, pe1)] {
+                for (pv, t) in self.ends_inside(k, geometry, whole, ending, None)? {
+                    let end = self
+                        .proto_vertex(pv)
+                        .ok_or(dangling("proto vertex is deleted"))?
+                        .position();
+                    if n.distance(end) <= tol {
+                        return Ok(Some((whole == pe1, pv, t)));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Not upstream (#22813): whether proto edges `pe1` and `pe2`, which meet at the
@@ -3916,6 +4287,94 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let band = xsect_tol_3d_from_zones(k, zone, width);
         edge_piece_in_face_band(k, geometry, edge, piece, face, on_face.uv_param(), band)
     }
+
+    /// Not upstream (#37299). How far apart an edge's two crossings of a face it grazes are,
+    /// where the vertex definition `vd` is one point of the graze and `pc1`, `pc2` another, and
+    /// one of the two is a crossing. Along a graze the sine between the edge and the face changes
+    /// in proportion to the distance, through 0 halfway between the two crossings. So of two
+    /// points `dist` apart on the edge, the one with the larger sine is the crossing, that
+    /// halfway point lies `dist * larger / (larger + smaller)` from it, and the crossings are
+    /// twice that apart: `dist` where the other point is the other crossing (equal sines),
+    /// `2 * dist` where it is the halfway point (sine 0, of either sign by rounding). Both points
+    /// are the edge's own at the parameters the sines are taken at. `None` where the points are
+    /// not on one edge and one face, the sines do not have opposite signs, or one cannot be
+    /// computed.
+    ///
+    /// # Errors
+    ///
+    /// `Unported` and `Cancelled` from the evaluations; [`SolidError::InvalidInput`] for a
+    /// deleted definition.
+    pub(super) fn grazing_crossings_apart(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        vd: VertexDefId,
+        pc1: &PointClassification<O>,
+        pc2: &PointClassification<O>,
+    ) -> Result<Option<f64>> {
+        let (on_edge, on_face, edge_side, face_side) = match (pc1.point_class(), pc2.point_class())
+        {
+            (PointClassType::Edge, PointClassType::Face) => (pc1, pc2, 1, 2),
+            (PointClassType::Face, PointClassType::Edge) => (pc2, pc1, 2, 1),
+            _ => return Ok(None),
+        };
+        let there = self
+            .vertex_def(vd)
+            .ok_or(dangling("vertex definition is deleted"))?;
+        let set = [
+            on_edge,
+            on_face,
+            there.brep_point_classif(edge_side),
+            there.brep_point_classif(face_side),
+        ];
+        if !set.iter().all(|pc| pc.are_parameters_set()) {
+            return Ok(None);
+        }
+        let curve = on_edge
+            .object()
+            .and_then(|e| geometry.edge_curve(e))
+            .flatten()
+            .and_then(|c| geometry.curve(c));
+        let surface = on_face
+            .object()
+            .and_then(|f| geometry.face_surface(f))
+            .flatten()
+            .and_then(|s| geometry.surface(s));
+        let (Some(curve), Some(surface)) = (curve, surface) else {
+            return Ok(None);
+        };
+        let at = |t: f64, uv: Point2| -> Result<Option<(Point3, f64)>> {
+            let found = curve.evaluate(k, t, 1, true, true).and_then(|d| {
+                let normal = surface.evaluate_normal(k, uv, Side::Right, Side::Right)?;
+                let sine = d.get(1).map(|t| t.dot(normal) / t.length());
+                Ok(sine.filter(|s| s.is_finite()))
+            });
+            let sine = match found {
+                Ok(Some(sine)) => sine,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(None) | Err(_) => return Ok(None),
+            };
+            match curve.evaluate_point(k, t) {
+                Ok(point) => Ok(Some((point, sine))),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Err(_) => Ok(None),
+            }
+        };
+        let here = at(on_edge.t_param(), on_face.uv_param())?;
+        let old = at(
+            there.brep_t_param(edge_side),
+            there.brep_uv_param(face_side),
+        )?;
+        let (Some((here_at, here)), Some((old_at, old))) = (here, old) else {
+            return Ok(None);
+        };
+        let dist = here_at.distance(old_at);
+        if here * old >= 0.0 {
+            return Ok(None);
+        }
+        let (here, old) = (here.abs(), old.abs());
+        Ok(Some(2.0 * dist * (here.max(old) / (here + old))))
+    }
 }
 
 /// Not upstream (#17595). Whether every point of `edge` between the parameters `piece` is
@@ -4654,6 +5113,18 @@ fn crossing_sine<O: ClassObject>(
 /// enclosure. `false` with no curve, for the own curve of either edge, where a
 /// classification has no edge curve or parameter, and where no reach is proved.
 ///
+/// `false` too where the curve only cuts off a corner (#38274): the whole `stretch` of it
+/// between its two ends is proved no longer than that greatest reach, and an end of either edge
+/// lies within the reach of `at`. Neither end of the stretch is then placed apart from the
+/// corner, and the two faces meet at that one point: a sliver whose corner lies in the other
+/// face's plane reads as crossed 4e-5 beside the corner, and a vertex there cuts a triangle of
+/// that size off the sliver, whose edges no longer order the faces round them. A longer
+/// stretch that starts beside a corner is a crossing.
+///
+/// The length does not settle every such corner: some curves of 2e-5 need their vertex, and some
+/// of 2e-4 build only without. So an operation that is refused may read these ends the other way
+/// ([`crate::kernel::CornerEnds`]).
+///
 /// The curve is taken as the surface intersection gave it. Where the two faces touch at
 /// that point (a twisted face through the plane of the other face), a face moved within its
 /// tolerance meets the other in another curve, which need not end on the edges at all: the
@@ -4667,6 +5138,7 @@ fn crosses_edges_clear<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ProtoBrep<O>,
     crossing: Option<(O, f64)>,
+    stretch: Option<Extent1d>,
     pc1: &PointClassification<O>,
     pc2: &PointClassification<O>,
 ) -> Result<bool> {
@@ -4693,6 +5165,7 @@ fn crosses_edges_clear<O: ClassObject>(
         pc2.obj_zone_tol_3d(k, geometry)?,
     );
     let limit = tolerance / crate::math::det::sin(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    let mut edges = Vec::with_capacity(2);
     for pc in [pc1, pc2] {
         if !pc.are_parameters_set() {
             return Ok(false);
@@ -4710,8 +5183,52 @@ fn crosses_edges_clear<O: ClassObject>(
         if !reach.is_some_and(|reach| reach <= limit) {
             return Ok(false);
         }
+        let Some(interval) = pc.edge_object().and_then(|e| geometry.edge_interval(e)) else {
+            return Ok(false);
+        };
+        edges.push((edge, interval));
     }
-    Ok(true)
+    let crossing = !only_cuts_a_corner(k, curve, at, stretch, &edges, limit)?;
+    Ok(k.contact_readings().is_crossing(crossing))
+}
+
+/// Not upstream (#38274): whether `curve` only cuts off a corner between the ends of its
+/// `stretch`, one of them `at`: an end of one of `edges` lies within `limit` of `at`, and the
+/// whole stretch is proved no longer than `limit`.
+///
+/// # Errors
+///
+/// An unported or cancelled evaluation.
+fn only_cuts_a_corner(
+    k: &Kernel,
+    curve: &Curve,
+    at: Point3,
+    stretch: Option<Extent1d>,
+    edges: &[(&Curve, Extent1d)],
+    limit: f64,
+) -> Result<bool> {
+    let Some(stretch) = stretch else {
+        return Ok(false);
+    };
+    let mut beside_corner = false;
+    for (edge, interval) in edges {
+        for end in [interval.min(), interval.max()] {
+            let corner = match edge.evaluate_point(k, end) {
+                Ok(corner) => corner,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            beside_corner |= corner.distance(at) <= limit;
+        }
+    }
+    if beside_corner {
+        match curve.proved_length_at_most(k, &stretch, limit, CORNER_STRETCH_PIECES) {
+            Ok(Some(true)) => return Ok(true),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (solidcraft#22787): whether `pc` lies on an edge whose curve is `curve`.
