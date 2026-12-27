@@ -99,6 +99,18 @@ temporary origin shift (`merge/p1.rs`, `temporary_brep_transform`) that it undoe
 | 5 merge | copy B's kept faces into A, delete the dropped ones, set each region solid or void, find the infinite region, remove redundant edges and vertices | `make_other_faces`, `delete_faces`, `result_solid`, `boolean_post_process` (`merge/p4.rs`, `merge/p1.rs`) | kernel |
 | contract | faces left, and solid operands give a closed, outward solid (touching along edges or at vertices allowed) | `finish` (`solidcore-ops/src/body.rs`), `boolean` (`solidcore-ops/src/boolean.rs`) | ops |
 
+**Bodies whose solids touch.** A body can hold several solids with faces on one another (stacked
+boxes from a STEP file). Where the other operand crosses the plane two of them meet in, both have an
+edge in one place, and step 4 could pair a face of the one with the edge of the other: a refusal, an
+open body, or missing material, by the order the solids were listed in. Such a body is taken apart
+first, into as few bodies as greedy colouring finds with no two touching solids in one. The operation
+is done on each, and the results are put side by side; solids clear of the other operand are left as
+they are. A union joins only solids that meet a solid of the other operand
+(`solidcore-ops/src/boolean/touching.rs`). If a step is refused, or a solid is itself several joined
+at an edge, only the boolean of the bodies as they are is left. That one is done in any case, and
+its body is the one kept where it is closed, holds as much and passes the check once read back from
+its record, so later features and saved designs find the same faces and the same order of solids.
+
 **Operands that touch themselves.** Before step 1, each operand that touches itself along a line
 has the copies of that line glued into one edge of four faces, the form the merge handles
 (`glue_self_touching_edges`, `boolean/api_brep.rs`; WR-754). The record format writes such a line
@@ -459,9 +471,13 @@ the end of a curve that runs along them: a curve at an angle φ to the pair is p
 tol / sin φ. The end of a face pair's curve that crosses both edges at a clear angle is an event of
 its own (`crosses_edges_clear`): `Curve::crossing_reach` encloses a stretch about the end on which
 every tangent of the curve makes at least 10° with each edge, so a curve that bends to run along the
-pair near its end is not taken. A face that holds one edge of the pair and passes through the other
-edge's face plane along that curve (a twisted face above a cut whose edge lies on the body's edge) is
-then split along it, and the curve's end gets its vertex on both edges. The rule reads the curve the
+pair near its end is not taken. Nor is an end within tol / sin 10° of a corner of either edge where
+the whole stretch of the curve is proved no longer than that (#38274): the curve then only cuts off
+the corner, the one point where the two faces meet. The length does not settle every corner, so
+a sweep of a solid whose union is refused runs it again with such ends read the other way
+(`kernel::CornerEnds`, `settling_corners`). A face that holds one edge of the pair and passes
+through the other edge's face plane along that curve (a twisted face above a cut whose edge lies on
+the body's edge) is then split along it, and the curve's end gets its vertex on both edges. The rule reads the curve the
 surface intersection gave. Two such faces touch at that point, so with the faces a little apart
 within the tolerance their curve turns before the pair and has no end on it; the rule does not see
 that curve. Measured on the twisted-leg case of `solidcore-ops/tests/boolean.rs`: the cut moved back
