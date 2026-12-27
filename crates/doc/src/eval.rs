@@ -1572,17 +1572,17 @@ fn fillet_as_fitted(
             Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
         }
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {
-            match kernel::fillet_max_each(body, edges, r, turn, kernel::named_fit(&why))? {
+            match kernel::fillet_max_each_removing(body, edges, r, turn, kernel::named_fit(&why))? {
                 // Built at the radius asked for after all (the groups apart): nothing reduced.
-                Some((used, b)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new())),
+                Some((used, b, gone)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
                 None => Err(kernel::KernelError::TooLarge(why)),
             }
         }
         // A round can fail for its size without being refused as too large (it would swallow a boss
         // beside it, say), and a smaller one builds. Where none does, it keeps its own failure.
         Err(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) if fit == crate::FilletFit::Reduce => {
-            match kernel::fillet_max_each(body, edges, r, turn, None) {
-                Ok(Some((used, b))) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new())),
+            match kernel::fillet_max_each_removing(body, edges, r, turn, None) {
+                Ok(Some((used, b, gone))) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
                 Err(stopped) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(stopped),
                 Ok(None) | Err(_) => Err(e),
             }
