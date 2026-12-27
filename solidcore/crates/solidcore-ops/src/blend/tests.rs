@@ -711,7 +711,8 @@ fn edges_at(body: &Body, high: f64, over: f64) -> Vec<usize> {
 /// tangency-labs/solidcraft#41317: a post on a disc that touches its edge, the disc's edge and the
 /// post's foot rounded together. With the post a millionth of a millimetre past the edge, as drawn
 /// in the app, the foot's round fails after the rims are made. The two turns are built twice, the
-/// second time split where the contact crosses the post's seam, and not twice more without stops on
+/// second time split where the contact crosses the post's seam (and once more like that where a
+/// seam can be turned away, solidcraft#41231), and not twice more each time without stops on
 /// knot lines, which took a hundred times as long. A blend after it that builds does so at once: a
 /// bar's, and the disc's with the post on its edge exactly.
 ///
@@ -744,10 +745,20 @@ fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
         blend(b, Blend::Round, picks, &[r], &[], Corners::Filled).map(|_| ())
     };
     let kept = edges_kept();
+    // a refused blend is tried once more where the body has a seam to turn away from its ends
+    let turned = measure_body("seams_to_turn", &disc, |k, b| {
+        let chain: Vec<_> = picks
+            .iter()
+            .filter_map(|&i| b.edge_list().get(i).copied())
+            .collect();
+        Ok(!seam_turns_off_chain_ends(k, b, &chain)?.is_empty())
+    })
+    .unwrap();
+    let most = if turned { 4 } else { 2 };
     let refused = std::cell::RefCell::new(Vec::new());
     for _ in 0..2 {
         let built = turns(&|| refused.borrow_mut().push(round(&disc, &picks, 1.5)));
-        assert_eq!(built, 2, "{refused:?}");
+        assert!((2..=most).contains(&built), "{built} {most} {refused:?}");
     }
     let refused = refused.into_inner();
     assert!(refused[0].is_err(), "it builds now: take another part");
