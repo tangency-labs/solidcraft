@@ -972,26 +972,29 @@ fn a_component_glides_to_its_place_too() {
         d.active = input;
         d.pick(&h.app.session, face);
     }
-    h.frames(1);
+    let (mut on_the_way, mut settled) = (None, None);
+    for _ in 0..500 {
+        h.frames(1);
+        let (easing, pose) = h.app.preview.align_ease();
+        if easing && on_the_way.is_none() {
+            // The move has just begun: draw one frame with the clock held at its start, so a machine
+            // slower than the move itself draws it on the way too.
+            crate::test_support::skip_wall_clock(-60_000.0);
+            h.frames(1);
+            crate::test_support::skip_wall_clock(60_000.0);
+            on_the_way = h.app.preview.align_ease().1;
+        } else if !easing && pose.is_some() && !h.app.preview.busy {
+            settled = pose;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].0, "occurrence.align", "the From pick moves its component: {}", commands[0].1);
     let mut p = h.app.session.preview(&commands).unwrap();
     let want = crate::dialogs_align::world_motion(&h.app.session, &p, &commands).expect("a component align's motion");
-    let (mut on_the_way, mut settled) = (0, None);
-    for _ in 0..500 {
-        h.frames(1);
-        let (easing, pose) = h.app.preview.align_ease();
-        if let Some(pose) = pose {
-            if easing && !crate::dialogs_align::near_pose(&pose, &want) {
-                on_the_way += 1;
-            } else if !easing && !h.app.preview.busy {
-                settled = Some(pose);
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(on_the_way > 0, "shown part of the way, not only at its place");
+    let on_the_way = on_the_way.expect("the component glides");
+    assert!(!crate::dialogs_align::near_pose(&on_the_way, &want), "shown on the way, not only at its place: {on_the_way:?}");
     assert_eq!(settled, Some(want), "shown exactly where the command puts it");
     // Something that ends up elsewhere than the reply says (a joint put it back) has no one move to ease.
     p.replies[0]["world_transform"] = json!(solidcraft_engine::doc::rigid(Vec3::new(0.0, 0.0, 7.0), Vec3::ZERO, Vec3::Z, 0.0));
