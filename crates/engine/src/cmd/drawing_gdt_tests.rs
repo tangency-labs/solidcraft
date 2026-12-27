@@ -4273,6 +4273,34 @@ fn a_datum_and_a_frame_on_a_view_of_another_row_stand_on_that_rows_part() {
     }
 }
 
+/// On a view of another configuration row, a frame and a datum feature answer where the sheet draws
+/// them: on that row's end face, 120 mm along the block, not on the design's, 100 mm along.
+#[test]
+fn a_layout_on_a_view_of_another_row_is_where_the_sheet_draws_it() {
+    let (mut s, sheet, [front, _], _) = crate::drawing_scene::tests::configured_front_and_top();
+    let view = ids::encode(front);
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Long"}}));
+    let end = json!({"edge": {"point": [100, 0, 10]}});
+    let datum = run(&mut s, DATUM_ADD, json!({"view": view, "controls": end, "at": [60, 0]}));
+    let frame = run(
+        &mut s,
+        FRAME_ADD,
+        json!({"view": view, "controls": end, "at": [60, -20], "characteristic": "parallelism", "tolerance_mm": 0.05, "datums": [{"letters": "A"}]}),
+    );
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(&s, &d, sheet).unwrap();
+    let right = built.objects.iter().find(|o| o.object == front).unwrap().bounds_mm.max.x;
+    for (reply, id) in [(&datum, &datum["datum"]), (&frame, &frame["frame"])] {
+        let tip = xy(&reply["layout"]["leaders"][0][0]);
+        assert!((tip.x - right).abs() < 0.5, "the leader ends at {}, the view's edge is at {right}: {reply}", tip.x);
+        let (boxed, head) = drawn_box_and_head(&s, id);
+        assert!(same_corners(&boxed, &points(&reply["layout"]["text_box"])), "{boxed:?} {reply}");
+        let drawn = head.expect("an arrowhead or a triangle");
+        let answered = if reply["layout"]["triangle"].is_null() { vec![tip] } else { points(&reply["layout"]["triangle"]) };
+        assert!(answered.iter().all(|p| drawn.iter().any(|q| p.dist(*q) < 1e-9)), "{drawn:?} {reply}");
+    }
+}
+
 /// A view of a row that has no boss says a datum on the boss's rim has lost it, and a view of the
 /// design's own row, which has it, doesn't.
 #[test]
