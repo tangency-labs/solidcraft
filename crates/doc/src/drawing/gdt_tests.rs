@@ -321,8 +321,8 @@ fn a_diameter_is_a_cylinders_or_a_circular_edges() {
     let face = || ModelFace { body: "Part".into(), origin_feature: 1, name: "side".into(), path: Vec::new() };
     let rim = || ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: Vec::new() };
     assert!(is_diameter(&DimensionKind::Cylinder { face: face() }));
-    assert!(is_diameter(&DimensionKind::Radial { edge: rim(), diameter: true }));
-    assert!(!is_diameter(&DimensionKind::Radial { edge: rim(), diameter: false }));
+    assert!(is_diameter(&DimensionKind::Radial { edge: rim(), diameter: true, linear: None }));
+    assert!(!is_diameter(&DimensionKind::Radial { edge: rim(), diameter: false, linear: None }));
     for other in [DimensionKind::Sphere { face: face() }, DimensionKind::Cone { face: face() }, DimensionKind::Torus { face: face() }] {
         assert!(!is_diameter(&other), "{other:?}");
     }
