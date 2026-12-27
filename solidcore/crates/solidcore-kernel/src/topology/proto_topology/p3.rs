@@ -3624,7 +3624,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Not upstream (tangency-labs/solidcraft#41733): deletes every proto edge that says once
     /// more, as a curve of the faces beside them, what two edges that coincide say already
-    /// ([`Self::is_beside_coincident_edges`]). Returns the curves deleted.
+    /// ([`Self::is_beside_coincident_edges`]). Returns the curves deleted. Where the kernel's
+    /// readings keep such curves they stay, and that there were some is noted
+    /// ([`crate::kernel::ContactReadings::without_lines_beside`]): most booleans build with them,
+    /// and only one that fails is done again without.
     ///
     /// Two edges that follow each other to within their tolerances are one edge over the whole
     /// stretch they share. The crossing of the one's face with the face beside the other runs
@@ -3672,8 +3675,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         let beside = self.reached_by_no_other(k, beside)?;
         let mut deleted_curves = Vec::new();
-        if !beside.is_empty() {
+        if beside.is_empty() {
+            return Ok(deleted_curves);
+        }
+        if k.contact_readings().drops_lines_beside() {
             self.take_out_proto_edges(&beside, &mut deleted_curves)?;
+        } else {
+            k.contact_readings().note_line_beside();
         }
         Ok(deleted_curves)
     }

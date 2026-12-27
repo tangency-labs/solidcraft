@@ -23893,15 +23893,72 @@ fn a_groove_that_ends_a_hair_past_a_revolved_rods_seam_gives_valid_booleans() {
     }
 }
 
+/// A plate with a pocket whose one wall is curved along `rim` (two cubic pieces, the second ending
+/// at the parameter `end`), and the ramp swept along that rim at the pocket's ceiling. `size` is
+/// the size of the rest of the two bodies: 1.0 makes the plate 9 wide.
+fn plate_and_ramp_along_its_rim(rim: [[f64; 2]; 7], end: f64, size: f64) -> (Body, Body) {
+    let line = |start, end| Curve::Line { start, end };
+    // the rim at the height `z` from the plate's side, or towards it
+    let along = |z: f64, from_side: bool| {
+        let mut points = rim.map(|[x, y]| [x, y, z, 1.0]).to_vec();
+        let mut joint = 1.0;
+        if from_side {
+            points.reverse();
+            joint = end - 1.0;
+        }
+        let mut knots = vec![0.0; 4];
+        knots.extend([joint; 3]);
+        knots.extend([end; 4]);
+        Curve::Nurbs {
+            degree: 3,
+            points,
+            knots,
+        }
+    };
+    let [x, y] = rim[6];
+    let [far, side] = [rim[0][1], 9.0 * size];
+    let block = [
+        [0.0, y, 0.0],
+        [side, y, 0.0],
+        [side, 30.0 * size, 0.0],
+        [0.0, 30.0 * size, 0.0],
+    ];
+    let block: Vec<Curve> = (0..4).map(|i| line(block[i], block[(i + 1) % 4])).collect();
+    let pocket = [
+        along(0.0, false),
+        line([x, y, 0.0], [side, y, 0.0]),
+        line([side, y, 0.0], [side, far, 0.0]),
+    ];
+    let prism = |profile: &[Curve], height| {
+        let up = [0.0, 0.0, 1.0];
+        extrude(profile, up, height, 0.0, DraftCorner::Curvature, true).unwrap()
+    };
+    let plate = boolean(
+        prism(&block, 40.0 * size),
+        prism(&pocket, 34.0 * size),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let section = [
+        line([x, y, 34.0 * size], [side, y, 34.0 * size]),
+        line([side, y, 34.0 * size], [side, y, 40.0 * size]),
+        line([side, y, 40.0 * size], [x, y, 34.0 * size]),
+    ];
+    let path = [along(34.0 * size, true)];
+    let (tool, _, _) = sweep_placed(&section, &path, SweepFrame::Follow, true).unwrap();
+    (plate, tool)
+}
+
 /// tangency-labs/solidcraft#41733: a ramp swept along the curved rim of a pocket's ceiling is
 /// cut out of the plate, in either order of the two bodies. The ramp's edge follows the rim up
 /// to 7.6e-6 beside it, so the two are one edge; its wall meets the ceiling up to 2.5e-5 beside
-/// the rim, and that line was related to a part of the rim as well. Each row: the rim, the
-/// plate's volume after the cut and the ramp's (from the issue).
+/// the rim, and that line was related to a part of the rim as well. The cut that fails for it is
+/// done again without it. Each row: the rim, the plate's volume after the cut and the ramp's
+/// (from the issue).
 #[test]
 fn a_tool_swept_along_a_pockets_curved_rim_is_cut_out_of_the_plate() {
     all_fixes();
-    let line = |start, end| Curve::Line { start, end };
     let rows: [([[f64; 2]; 7], f64, f64, f64); 3] = [
         (
             [
@@ -23947,59 +24004,12 @@ fn a_tool_swept_along_a_pockets_curved_rim_is_cut_out_of_the_plate() {
         ),
     ];
     for (rim, end, left, ramp) in rows {
-        // the rim at the height `z` from the plate's side, or towards it
-        let along = |z: f64, from_side: bool| {
-            let mut points = rim.map(|[x, y]| [x, y, z, 1.0]).to_vec();
-            let mut joint = 1.0;
-            if from_side {
-                points.reverse();
-                joint = end - 1.0;
-            }
-            let mut knots = vec![0.0; 4];
-            knots.extend([joint; 3]);
-            knots.extend([end; 4]);
-            Curve::Nurbs {
-                degree: 3,
-                points,
-                knots,
-            }
-        };
-        let [x, y] = rim[6];
-        let far = rim[0][1];
-        let block = [
-            [0.0, y, 0.0],
-            [9.0, y, 0.0],
-            [9.0, 30.0, 0.0],
-            [0.0, 30.0, 0.0],
-        ];
-        let block: Vec<Curve> = (0..4).map(|i| line(block[i], block[(i + 1) % 4])).collect();
-        let pocket = [
-            along(0.0, false),
-            line([x, y, 0.0], [9.0, y, 0.0]),
-            line([9.0, y, 0.0], [9.0, far, 0.0]),
-        ];
-        let prism = |profile: &[Curve], height| {
-            let up = [0.0, 0.0, 1.0];
-            extrude(profile, up, height, 0.0, DraftCorner::Curvature, true).unwrap()
-        };
-        let plate = boolean(
-            prism(&block, 40.0),
-            prism(&pocket, 34.0),
-            BooleanOp::Subtract,
-        )
-        .unwrap()
-        .unwrap();
-        let section = [
-            line([x, y, 34.0], [9.0, y, 34.0]),
-            line([9.0, y, 34.0], [9.0, y, 40.0]),
-            line([9.0, y, 40.0], [x, y, 34.0]),
-        ];
-        let path = [along(34.0, true)];
-        let (tool, _, _) = sweep_placed(&section, &path, SweepFrame::Follow, true).unwrap();
+        let (plate, tool) = plate_and_ramp_along_its_rim(rim, end, 1.0);
         let (whole, tools) = (volume(&plate), volume(&tool));
         assert!((tools - ramp).abs() < 0.01, "the ramp: {tools}, not {ramp}");
         let run = |a: &Body, b: &Body, op| {
-            let out = boolean(a.copy().unwrap(), b.copy().unwrap(), op);
+            let made = || boolean(a.copy().unwrap(), b.copy().unwrap(), op);
+            let out = session::settling_splits(made, Result::is_ok, |_| true);
             let out = out
                 .unwrap_or_else(|e| panic!("rim {rim:?}, {op:?}: {e}"))
                 .unwrap();
@@ -24019,5 +24029,36 @@ fn a_tool_swept_along_a_pockets_curved_rim_is_cut_out_of_the_plate() {
             let v = volume(&out);
             assert!((v - expected).abs() < 0.01, "{v}, not {expected}");
         }
+    }
+}
+
+/// The line beside the rim is left out only of a cut that fails with it: most build as they are,
+/// and some only so. This plate, ten times as large as those of the test above, loses the ramp's
+/// faces without the line. What the two have in common is made in one try.
+#[test]
+fn a_line_beside_a_shared_rim_stays_where_the_bodies_combine_with_it() {
+    all_fixes();
+    let rim = [
+        [90.0, -118.0],
+        [90.0, -162.5],
+        [79.32664804403925, -179.6094065327846],
+        [52.4, -211.3],
+        [27.326648044039224, -240.80940653278464],
+        [23.5, -282.3],
+        [22.3, -300.0],
+    ];
+    let (plate, tool) = plate_and_ramp_along_its_rim(rim, 1.9311724175602047, 10.0);
+    let ramp = volume(&tool);
+    for (op, expected) in [
+        (BooleanOp::Intersect, 135_008.424_5),
+        (BooleanOp::Subtract, ramp - 135_008.424_5),
+    ] {
+        let out = boolean(tool.copy().unwrap(), plate.copy().unwrap(), op)
+            .unwrap()
+            .unwrap();
+        let report = out.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{op:?}: {report:?}");
+        let v = volume(&out);
+        assert!((v - expected).abs() < 0.01, "{op:?}: {v}, not {expected}");
     }
 }
