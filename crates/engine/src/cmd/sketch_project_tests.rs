@@ -4526,7 +4526,7 @@ fn project_to_surface_says_when_a_part_is_left_out_behind_another_face() {
 #[test]
 fn a_projection_cut_short_by_0_73_0_opens_as_saved_and_keeps_its_name() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projected-circle-in-tube-0.73.0.sc");
-    let mut s = Session::default();
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let rib = |s: &mut Session| {
         let measured = run(s, "inspect.measure", json!({}));
