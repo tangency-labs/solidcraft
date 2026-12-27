@@ -174,10 +174,8 @@ impl Feature {
                     let filled = std::mem::take(names).into_iter().enumerate().filter(|(slot, _)| !left_out.contains(slot));
                     *names = filled.map(|(_, name)| name).collect();
                     // The changed name is for the first body there is.
-                    match (names.first_mut(), first) {
-                        (Some(name), Some(first)) => *name = first,
-                        (None, first) => names.extend(first),
-                        _ => {}
+                    if let Some(first) = first {
+                        names.splice(..names.len().min(1), [first]);
                     }
                 }
                 self.names_by_pick = false;
