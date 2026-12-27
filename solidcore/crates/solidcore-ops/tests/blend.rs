@@ -40309,6 +40309,7 @@ fn slab_with_an_arc_end(length: f64, width: f64, height: f64, bulge: f64) -> (Bo
 /// bulging by 2, 1914.2522 by 3, 1649.8999 for the notch.
 #[test]
 fn blends_taking_a_top_with_an_arc_end_whole_build_its_ridge() {
+    all_fixes();
     let (length, width, height) = (20.0, 6.0, 15.0);
     let size: f64 = width / 2.0;
     for bulge in [2.0, 3.0, -1.0_f64] {
@@ -40375,6 +40376,7 @@ fn blends_taking_a_top_with_an_arc_end_whole_build_its_ridge() {
 /// failed at a corner, naming neither.
 #[test]
 fn rounds_using_up_a_top_with_an_arc_past_the_half_circle_name_a_size_that_builds() {
+    all_fixes();
     for size in [0.5, 0.5001] {
         let (b, top) = slab_with_an_arc_end(1.16, 1.0, 10.0, 0.52);
         let before = volume(&b);
@@ -40410,6 +40412,7 @@ fn rounds_using_up_a_top_with_an_arc_past_the_half_circle_name_a_size_that_build
 /// the refusal says so and names a size that builds.
 #[test]
 fn a_top_with_an_arc_end_is_not_at_its_limit_off_the_face_or_where_its_sides_part() {
+    all_fixes();
     for kind in [Blend::Round, Blend::Chamfer] {
         let (b, top) = slab_with_an_arc_end(1.0, 6.0, 15.0, 1.0);
         let before = volume(&b);
