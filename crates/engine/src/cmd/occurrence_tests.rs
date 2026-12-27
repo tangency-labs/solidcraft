@@ -308,6 +308,7 @@ fn ambiguous_component_names_are_refused_without_changing_the_session() {
     assert!(!s.redo.is_empty(), "exercise refusal with an existing redo step");
     let commands = [
         ("component.delete", json!({"component":"A"})),
+        ("component.delete", json!({"components":[second, "A"]})),
         ("component.rename", json!({"component":"A","name":"Changed"})),
         ("component.activate", json!({"component":"A"})),
         ("component.create", json!({"name":"Child","parent":"A"})),
@@ -1903,6 +1904,30 @@ fn pasted_bodies_go_into_the_component_where_the_body_is() {
     assert!(s.model.state().body(&copy).is_none());
 }
 
+/// #41338: a body given twice was copied twice in the same place. The same body in two placements
+/// is two picks, each copied where that placement shows it.
+#[test]
+fn a_body_pasted_twice_from_one_placement_is_refused() {
+    let mut s = Session::default();
+    let (part, occurrence) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": occurrence, "translate": [100, 0, 0]}));
+    let shown: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let [first, second] = &shown[..] else { panic!("{shown:?}") };
+    let before = s.doc.to_json();
+    for (bodies, twice) in [(json!([first, first]), first), (json!([first, second, second]), second)] {
+        let e = s.execute("component.copy_bodies", &json!({"bodies": bodies, "component": 0})).unwrap_err().to_string();
+        assert!(e.contains(&format!("body `{twice}` was listed more than once")), "{bodies}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{bodies}");
+    }
+    let out = run(&mut s, "component.copy_bodies", json!({"bodies": [first, second], "component": 0}));
+    let world = s.world_state().unwrap();
+    let mut at: Vec<f64> = out["bodies"].as_array().unwrap().iter().map(|b| world.body(b.as_str().unwrap()).unwrap().mesh().bounds().min.x).collect();
+    at.sort_by(f64::total_cmp);
+    assert!(at.len() == 2 && at[0].abs() < 1e-6 && (at[1] - 100.0).abs() < 1e-6, "{at:?} in {out}, from component {part}");
+}
+
 /// #34353: a body with an offset of its own (as a STEP import places a body in its part) is
 /// pasted where it is shown, offset included, both into its own component and into another one.
 /// The part's 20 mm cube is offset up 100, so it and both copies span z 100…120; without the
@@ -2742,6 +2767,67 @@ fn a_part_that_is_not_symmetric_is_refused_as_an_instance_and_mirrored_as_an_opp
     assert_eq!(once["mirrored"][0]["follows"], false);
     assert_eq!(once["mirrored"][0]["name"], "Bracket (mirror 2):1");
     assert_eq!(s.doc.assembly.mirrors.len(), 1);
+}
+
+/// Paste New of a subassembly that holds a mirrored placement copies the mirror too, when the
+/// mirror's plane and source are in the copy; otherwise the reply says the copy no longer follows.
+#[test]
+fn a_pasted_subassembly_keeps_its_mirrored_part_following_the_copy() {
+    let mut s = Session::default();
+    let (rig, _) = created(&mut s, "Rig");
+    let (_, plate) = created(&mut s, "Plate");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5}));
+    run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": [30, 10, 0]}));
+    run(&mut s, "component.activate", json!({"component": rig}));
+    // With Rig active, the plane is Rig's own YZ plane.
+    run(&mut s, "solid.mirror", json!({"components": ["Plate"], "plane": "YZ", "as": "instance"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 200, 0]}));
+    assert_eq!(pasted["notices"], json!([]), "{pasted}");
+    let copy = pasted["component"].as_u64().unwrap();
+    let children: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.parent == copy).map(|o| o.id).collect();
+    let [new_plate, new_image] = children[..] else { panic!("two placements in the copy: {children:?}") };
+    assert_eq!(s.doc.assembly.mirrors.len(), 2);
+    let (bbox, _) = placed(&mut s, new_image);
+    near(&bbox["min"][0], -70.0);
+    near(&bbox["min"][1], 210.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": new_plate, "translate": [10, 0, 0]}));
+    let (bbox, _) = placed(&mut s, new_image);
+    near(&bbox["min"][0], -80.0);
+    near(&bbox["max"][0], -40.0);
+    // The original's mirrored plate stays where it is.
+    let image = s.doc.assembly.mirrors[0].occurrence;
+    let (bbox, _) = placed(&mut s, image);
+    near(&bbox["min"][0], -70.0);
+    near(&bbox["min"][1], 10.0);
+
+    // A mirror in the design's own YZ plane is not part of Rig: the copy is free, and says so.
+    s.doc_mut().assembly.mirrors.truncate(1);
+    s.doc_mut().assembly.mirrors[0].frame = 0;
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 400, 0]}));
+    assert_eq!(s.doc.assembly.mirrors.len(), 1);
+    let notices = pasted["notices"].to_string();
+    assert!(notices.contains("no longer follows its mirror"), "{notices}");
+
+    // Nor is another part's origin plane, though the mirror's frame is Rig's.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (_, other) = created(&mut s, "Other");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    s.doc_mut().assembly.mirrors.clear();
+    run(&mut s, "component.activate", json!({"component": rig}));
+    run(&mut s, "solid.mirror", json!({"components": ["Plate"], "plane": format!("o:{other}/origin/YZ"), "as": "instance"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 600, 0]}));
+    assert_eq!(s.doc.assembly.mirrors.len(), 1, "{pasted}");
+    assert!(pasted["notices"].to_string().contains("no longer follows its mirror"), "{pasted}");
+
+    // Nor is an offset by a dimension of the other part's box.
+    let outside = s.doc.features.iter().rev().find_map(|f| f.param_names.first().cloned()).unwrap();
+    let base = Box::new(solidcraft_doc::PlaneRef::Origin { name: "YZ".into() });
+    s.doc_mut().assembly.mirrors[0].plane = solidcraft_doc::PlaneRef::Offset { base, distance: outside.as_str().into() };
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 800, 0]}));
+    assert_eq!(s.doc.assembly.mirrors.len(), 1, "{pasted}");
+    assert!(pasted["notices"].to_string().contains("no longer follows its mirror"), "{pasted}");
 }
 
 /// The Mirror window sends a picked face as the plane: a component is mirrored across it as a

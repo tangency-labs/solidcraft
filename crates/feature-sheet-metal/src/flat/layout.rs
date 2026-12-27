@@ -435,11 +435,35 @@ pub(crate) fn loop_box(l: &Loop2) -> Box2 {
     l.segs.iter().flat_map(|s| extremes(s, &[Vec2::X, Vec2::Y])).collect()
 }
 
+#[cfg(feature = "test-support")]
+static SWITCHED_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes every [`develop`] and [`super::fold`] fail for the rest of the process, whichever way they are
+/// called: the test that builds every sheet part without a flat (#6748, check 8 of the sheet metal plan,
+/// #34174) runs in a process of its own.
+#[cfg(feature = "test-support")]
+pub fn the_flat_fails_from_now_on() {
+    SWITCHED_OFF.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How often [`super::fold`] was called in this process: the same test asks that no part's solid comes from it.
+#[cfg(feature = "test-support")]
+pub fn folds_so_far() -> usize {
+    FOLDS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) static FOLDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The sheet's thickness and K-factor are a rule's, bounded as the rule's own check bounds them:
 /// a thickness of more than 0, and a K-factor from 0 to 1 that keeps the neutral surface within
 /// the thickness. Anything else (a NaN, a negative thickness) would lay every zone out NaN or
 /// wrongly wide, and place every panel past it nowhere.
 pub(crate) fn check_rule(sheet: &Sheet) -> Result<(), Refusal> {
+    #[cfg(feature = "test-support")]
+    if SWITCHED_OFF.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(Refusal::SwitchedOff);
+    }
     if !(sheet.thickness > 0.0 && sheet.thickness.is_finite()) {
         return Err(Refusal::Rule(RuleRefusal::Thickness));
     }
@@ -1420,7 +1444,7 @@ fn add_zone(
         let (n, f) = if e == 0 { (near.0, far.0) } else { (near.1, far.1) };
         if far_line - near_line > 1e-12 { n + (f - n) * (across - near_line) / (far_line - near_line) } else { n }
     };
-    let relieved = |r: &Relief| matches!(r, Relief::Notch | Relief::Outline | Relief::Tear { .. });
+    let relieved = |r: &Relief| matches!(r, Relief::Notch | Relief::Outline | Relief::Taper | Relief::Lean { .. } | Relief::Tear { .. });
     // A panel that runs on past an end by less than the bend relief's width keeps none of it in
     // its band: left, it would lie against the zone's end, face on face.
     let narrow = |r: &Relief, run_on: f64| match *r {
@@ -1471,10 +1495,19 @@ fn add_zone(
         // At an end that follows the panels' outlines, the panel's side there bounds what the
         // zone takes: the band runs just past that side, square across, and no further, so that
         // whatever of the panel lies on beyond a gap (a notch in the edge) keeps its band.
-        let side = |relief: &Relief, u: f64, way: f64| match relief {
-            Relief::Outline if tail == Tail::Keep => {
-                side_reach(sheet, panel, place, frame, (line, depth), u, way).map(|(x, y)| (x + way * REACH_TOL, y + way * REACH_TOL))
-            }
+        let follow_side =
+            |u: f64, way: f64| side_reach(sheet, panel, place, frame, (line, depth), u, way).map(|(x, y)| (x + way * REACH_TOL, y + way * REACH_TOL));
+        let side = |relief: &Relief, u: f64, way: f64| match *relief {
+            Relief::Outline | Relief::Taper if tail == Tail::Keep => follow_side(u, way),
+            // The `a` panel (its band runs up from its tangent line) ends square at the end where
+            // it runs on far enough for its relief, and is trimmed past it where it does not; the
+            // `b` panel's side bounds what the zone takes of it.
+            Relief::Lean { width, .. } if tail == Tail::Keep && depth > 0.0 => extent.map(|(lo, hi)| {
+                let run_on = if way < 0.0 { u - lo } else { hi - u };
+                let x = if run_on < width + EDGE_TOL { u + way * reach } else { u };
+                (x, x)
+            }),
+            Relief::Lean { .. } if tail == Tail::Keep => follow_side(u, way),
             _ => None,
         };
         let sides = (side(&bend.relief.0, u0, -1.0), side(&bend.relief.1, u1, 1.0));
@@ -1558,6 +1591,7 @@ fn add_zone(
             let (w, d, round) = match relief {
                 Relief::Slot { width, depth } => (width, depth, false),
                 Relief::Obround { width, depth } => (width, depth, true),
+                Relief::Lean { width, depth: reach_in, round } if depth > 0.0 && width > 0.0 => (width, reach_in, round),
                 _ => continue,
             };
             let runs_on = supported(&relief, u, out_dir) && if out_dir < 0.0 { lo < u - w - EDGE_TOL } else { hi > u + w + EDGE_TOL };
@@ -1631,17 +1665,25 @@ fn torn(sheet: &Sheet, bend: &Bend, frame: &JointFrame, (normal, offset): (Vec3,
         let [sheet, deep] = need(phi);
         if normal.x > 0.0 { deep > sheet } else { deep < sheet }
     };
-    let at = |phi: f64| -> Vec2 {
+    let at_depth = |phi: f64, use_deep: bool| -> Vec2 {
         let [sheet, deep] = need(phi);
-        let along = if normal.x > 0.0 { sheet.max(deep) } else { sheet.min(deep) };
+        let along = if use_deep { deep } else { sheet };
         frame.at(along, phi * neutral - bend.setback(t))
     };
+    let at = |phi: f64| -> Vec2 { at_depth(phi, deep(phi)) };
     // The curve is smooth but where the face that keeps the metal off changes: there it turns a
-    // corner. Each smooth run is a cubic spline through it.
+    // corner. Check the end intervals [0, mid(0)] and [mid(last), theta] too so a flip within half
+    // a sample of either tangent line is split cleanly. When a split would leave a stub shorter than
+    // TEAR_TOL, omit that split and keep the endpoint on the neighbouring branch so the spline
+    // stays smooth and exact on the tangent line without creating a degenerate edge.
     let mut breaks = vec![0.0];
-    let mid = |k: usize| theta * (k as f64 + 0.5) / TEAR_SAMPLES as f64;
-    for k in 1..TEAR_SAMPLES {
-        let (mut lo, mut hi) = (mid(k - 1), mid(k));
+    let (mut start_branch, mut end_branch) = (None, None);
+    let mut samples = Vec::with_capacity(TEAR_SAMPLES + 2);
+    samples.push(0.0);
+    samples.extend((0..TEAR_SAMPLES).map(|k| theta * (k as f64 + 0.5) / TEAR_SAMPLES as f64));
+    samples.push(theta);
+    for w in samples.windows(2) {
+        let [mut lo, mut hi] = *w else { continue };
         if deep(lo) != deep(hi) {
             let side = deep(lo);
             for _ in 0..60 {
@@ -1652,14 +1694,53 @@ fn torn(sheet: &Sheet, bend: &Bend, frame: &JointFrame, (normal, offset): (Vec3,
                     hi = m;
                 }
             }
-            breaks.push((lo + hi) / 2.0);
+            let split = (lo + hi) / 2.0;
+            if split * neutral <= TEAR_TOL {
+                start_branch = Some((split, !side));
+            } else if (theta - split) * neutral <= TEAR_TOL {
+                end_branch = Some((split, side));
+            } else {
+                breaks.push(split);
+            }
         }
     }
     breaks.push(theta);
+    let at_smooth = |phi: f64| -> Vec2 {
+        if let Some((split, branch)) = start_branch
+            && phi <= split
+        {
+            at_depth(phi, branch)
+        } else if let Some((split, branch)) = end_branch
+            && phi >= split
+        {
+            at_depth(phi, branch)
+        } else {
+            at(phi)
+        }
+    };
     let mut out = Vec::new();
     for w in breaks.windows(2) {
         if let [p0, p1] = w {
-            out.extend(spline(&at, *p0, *p1)?);
+            out.extend(spline(&at_smooth, *p0, *p1)?);
+        }
+    }
+    // Keep the outer loop endpoints exactly on `at(0)` and `at(theta)` so the zone closes to the bit.
+    if start_branch.is_some()
+        && let Some(first) = out.first_mut()
+    {
+        match first {
+            Seg2::Line { a, .. } => *a = at(0.0),
+            Seg2::Cubic { p0, .. } => *p0 = at(0.0),
+            _ => {}
+        }
+    }
+    if end_branch.is_some()
+        && let Some(last) = out.last_mut()
+    {
+        match last {
+            Seg2::Line { b, .. } => *b = at(theta),
+            Seg2::Cubic { p3, .. } => *p3 = at(theta),
+            _ => {}
         }
     }
     Some(out)
