@@ -270,6 +270,14 @@ fn is_form(characteristic: Characteristic) -> bool {
     matches!(characteristic, Straightness | Flatness | Roundness | Cylindricity)
 }
 
+/// The shape advice from `annotation.choices` for a face the editor has already resolved.
+/// A new frame may not have an annotation plane yet. An unchecked shape is not a mismatch.
+pub fn annotation_shape_mismatch(standard: Standard, characteristic: Characteristic, shape: ReferenceShape) -> bool {
+    let on = Element { shape: Shape::Model(shape), place: None };
+    let asked = Asked { characteristic, zone: ZoneShape::Width, on: &on, datums: &[], named: false };
+    judge(RULES, standard, &asked).mismatches.iter().any(|(kind, _)| *kind == CheckKind::ShapeMismatch)
+}
+
 /// `shape_mismatch`: a form tolerance needs the shape it is the form of.
 fn form_fits_shape(asked: &Asked) -> Option<Answer> {
     use Characteristic::*;

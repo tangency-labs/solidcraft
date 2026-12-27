@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.model_gdt.cylindricity_on_plane": "This face is flat. Cylindricity controls a cylindrical surface.",
+    "ui.model_gdt.flatness_on_cylinder": "This face is cylindrical. Flatness controls a flat surface.",
+    "ui.model_gdt.roundness_on_plane": "This face is flat. Roundness controls a circular cross section."
+  },
+  "ar": {
+    "ui.model_gdt.cylindricity_on_plane": "هذا الوجه مستوٍ. تتحكم الأسطوانية في شكل سطح أسطواني.",
+    "ui.model_gdt.flatness_on_cylinder": "هذا الوجه أسطواني. يتحكم الاستواء في شكل سطح مستوٍ.",
+    "ui.model_gdt.roundness_on_plane": "هذا الوجه مستوٍ. تتحكم الاستدارة في شكل مقطع دائري."
+  },
+  "de": {
+    "ui.model_gdt.cylindricity_on_plane": "Diese Fläche ist eben. Die Zylinderform bezieht sich auf eine zylindrische Fläche.",
+    "ui.model_gdt.flatness_on_cylinder": "Diese Fläche ist zylindrisch. Die Ebenheit bezieht sich auf eine ebene Fläche.",
+    "ui.model_gdt.roundness_on_plane": "Diese Fläche ist eben. Die Rundheit bezieht sich auf einen kreisförmigen Querschnitt."
+  },
+  "he": {
+    "ui.model_gdt.cylindricity_on_plane": "פאה זו מישורית. גליליות מתייחסת למשטח גלילי.",
+    "ui.model_gdt.flatness_on_cylinder": "פאה זו גלילית. שטיחות מתייחסת למשטח מישורי.",
+    "ui.model_gdt.roundness_on_plane": "פאה זו מישורית. עגילות מתייחסת לחתך מעגלי."
+  },
+  "ja": {
+    "ui.model_gdt.cylindricity_on_plane": "この面は平面です。円筒度は円筒面に適用します。",
+    "ui.model_gdt.flatness_on_cylinder": "この面は円筒面です。平面度は平面に適用します。",
+    "ui.model_gdt.roundness_on_plane": "この面は平面です。真円度は円形の断面に適用します。"
+  },
+  "ko": {
+    "ui.model_gdt.cylindricity_on_plane": "이 면은 평면입니다. 원통도는 원통면에 적용합니다.",
+    "ui.model_gdt.flatness_on_cylinder": "이 면은 원통면입니다. 평면도는 평면에 적용합니다.",
+    "ui.model_gdt.roundness_on_plane": "이 면은 평면입니다. 진원도는 원형 단면에 적용합니다."
+  },
+  "vi": {
+    "ui.model_gdt.cylindricity_on_plane": "Mặt này là mặt phẳng. Độ trụ áp dụng cho mặt trụ.",
+    "ui.model_gdt.flatness_on_cylinder": "Mặt này là mặt trụ. Độ phẳng áp dụng cho mặt phẳng.",
+    "ui.model_gdt.roundness_on_plane": "Mặt này là mặt phẳng. Độ tròn áp dụng cho tiết diện tròn."
+  },
+  "zh": {
+    "ui.model_gdt.cylindricity_on_plane": "所选面为平面。圆柱度用于控制圆柱面的形状。",
+    "ui.model_gdt.flatness_on_cylinder": "所选面为圆柱面。平面度用于控制平面的形状。",
+    "ui.model_gdt.roundness_on_plane": "所选面为平面。圆度用于控制圆形截面的形状。"
+  }
+}
