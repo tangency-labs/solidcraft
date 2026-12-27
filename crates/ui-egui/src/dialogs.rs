@@ -3539,7 +3539,10 @@ impl Dialog {
             Hit::Vertex { body, point } => Sel::Vertex { body: body.clone(), point: *point },
             _ => return None,
         };
-        (from_active || to_active || object_target(s, &reference, &sel)).then_some(sel)
+        // A curve, an edge or an axis gives its place when the extent is resolved; a plane or a
+        // point on the profiles' own plane is nowhere to go.
+        let resolved_later = to_active && matches!(sel, Sel::ExternalSketchCurve { .. } | Sel::Edge { .. } | Sel::Axis { .. });
+        (from_active || resolved_later || object_target(s, &reference, &sel)).then_some(sel)
     }
 
     /// A Hole's or a Revolve's To Object takes an origin or construction plane, or a construction
