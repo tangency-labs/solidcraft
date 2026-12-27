@@ -1273,6 +1273,17 @@ hollow within the chamfer (`ends_once_from_the_edge`). A round there is refused.
 `a_rim_that_would_fall_in_two_keeps_its_corner`,
 `a_post_behind_the_rims_corner_is_not_cut_away_with_it`.
 
+Equal chamfers that meet at a corner between flat faces, one of them wider than a face beside its
+edge, are cut as their flats too, the narrow face swallowed: the line `d` from the edge lies on that
+face's plane past its far edge, and the chamfer's plane crosses the next face instead, the same one
+all along the edge (`blend::run_out::plan_chamfer_cut_past_sides`). Every edge its prism touches
+must be convex. Where the next face turns by less than the tangency tolerance (10 degrees) this is
+built before the executives, which take such an edge for smooth and roll the chamfer over it as a
+round, to another flat than the one asked for; past a sharper turn, short of a right angle, it is
+built after they refused (past a square one, a plate chamfered by more than its thickness, it stays
+refused). A chamfer alone is not built this way. Test: `blend_chamfer_corner.rs`
+`a_chamfer_wider_than_the_side_beside_it_is_mitred_with_a_top_edge_s`.
+
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
 distance on the wider face to the far edge, the triangle of the edge, that contact and the far

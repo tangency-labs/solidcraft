@@ -3310,6 +3310,131 @@ pub fn plan_chamfer_cut(
     each: &[f64],
     meeting: bool,
 ) -> Result<Option<ChamferCutPlan>> {
+    chamfer_cut(k, b, edges, each, meeting, None)
+}
+
+/// [`plan_chamfer_cut`] for chamfers that meet at a vertex, one or more of them wider than a side
+/// beside its edge (solidcraft#40536): its contact line, `each` in from the edge along that side's
+/// plane, lies past the side's far edge, and its flat crosses the next side instead
+/// ([`crosses_next_side`]). Each chamfer is the flat it is alone, and as the part is convex wherever
+/// the cuts reach, what they leave is the part within every chamfer's plane. `None` where no
+/// chamfer is so, or where one that is meets no other.
+///
+/// With `slight` only sides that turn from the narrow one by less than [`SLIGHT_TURN`] count: the
+/// executives take such a crease for smooth and roll the chamfer over it as a round, which takes
+/// another flat than the one asked for, so this is asked before them. Past a sharper crease they
+/// build the flat or refuse it. Without `slight` every turn short of a right angle counts.
+///
+/// # Errors
+/// As [`plan_chamfer_cut`].
+pub fn plan_chamfer_cut_past_sides(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+    slight: bool,
+) -> Result<Option<ChamferCutPlan>> {
+    if edges.len() < 2 {
+        return Ok(None);
+    }
+    let least = if slight {
+        det::cos(SLIGHT_TURN)
+    } else {
+        SQUARE_TURN
+    };
+    chamfer_cut(k, b, edges, each, true, Some(least))
+}
+
+/// The turn between two flat sides below which the executives roll a blend over their edge as over
+/// a smooth one: their tangency tolerance, 10 degrees.
+const SLIGHT_TURN: f64 = crate::math::PI / 18.0;
+
+/// The cosine of the turn at which a next side counts as square to the narrow one, a rounding error
+/// short of a right angle: a chamfer past it, by more than a plate's thickness, stays refused.
+const SQUARE_TURN: f64 = 1e-9;
+
+/// Whether the flat of the chamfer `d` of `w`, whose contact line does not lie on both faces of
+/// the edge, crosses instead the side next to each face it runs past: a flat face that meets the
+/// narrow one in a convex edge and turns from it by an angle whose cosine is at least `least`.
+/// Read where the edge's [`band_on_its_faces`] is, at both its ends and its middle, in the section
+/// square to the edge there, and the same side all along. The chamfer then takes the narrow side
+/// whole across and no side beyond the next.
+///
+/// # Errors
+/// The kernel's errors from the topology walks.
+fn crosses_next_side(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    d: f64,
+    tolerance: f64,
+    least: f64,
+) -> Result<bool> {
+    let length = (w.end - w.start).length();
+    let inset = d.min(length * 0.5);
+    let along = [inset, length * 0.5, length - inset];
+    for (i, (&face, &normal)) in w.faces.iter().zip(&w.normals).enumerate() {
+        let (Some(&into), Some(&other)) = (w.into.get(i), w.into.get(1 - i)) else {
+            return Ok(false);
+        };
+        if holds_contact_line(k, b, w, face, into, [inset, length - inset], d, tolerance)? {
+            continue;
+        }
+        let mut sides: Vec<(FaceId, Vec3, Vec3)> = Vec::new();
+        for e in face_edges(b, face)? {
+            for f in edge::faces(b, e, None)? {
+                if w.faces.contains(&f) || sides.iter().any(|&(g, ..)| g == f) {
+                    continue;
+                }
+                let Some(n) = plane_normal(k, b, f, tolerance)? else {
+                    continue;
+                };
+                if n.dot(normal) < least || is_concave_edge(k, b, e)? {
+                    continue;
+                }
+                if let Some(v) = edge::start_vertex(b, e)? {
+                    sides.push((f, n, vertex::point(b, v)?));
+                }
+            }
+        }
+        let mut crossed = false;
+        for (side, n, at) in sides {
+            let mut all = true;
+            for t in along {
+                let foot = w.start + w.along * t;
+                let (past, held) = (foot + into * d, foot + other * d);
+                let (out, inside) = ((past - at).dot(n), (held - at).dot(n));
+                // the flat runs from the point past the narrow side, in the open over the next
+                // one, into the part
+                all &= out > 0.0 && inside < 0.0 && {
+                    let p = past + (held - past) * (out / (out - inside));
+                    point_on_face(k, b, side, p, tolerance)?.is_some()
+                };
+                if !all {
+                    break;
+                }
+            }
+            if all {
+                crossed = true;
+                break;
+            }
+        }
+        if !crossed {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [`plan_chamfer_cut`], and with `past` its cosine of the least turn, [`plan_chamfer_cut_past_sides`].
+fn chamfer_cut(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+    meeting: bool,
+    past: Option<f64>,
+) -> Result<Option<ChamferCutPlan>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
     }
@@ -3322,6 +3447,8 @@ pub fn plan_chamfer_cut(
     let tolerance = (size * 1e-9).max(1e-9);
     let mut picks = Vec::new();
     let mut plans = Vec::new();
+    // the chamfers wider than a side beside their edge, by place in `plans`
+    let mut wider = Vec::new();
     for (&e, &d) in edges.iter().zip(each) {
         let Some(w) = straight_wedge(k, b, e, tolerance)? else {
             return Ok(None);
@@ -3339,13 +3466,30 @@ pub fn plan_chamfer_cut(
         let Some(p) = one(&w, RunOutKind::Chamfer, d, size, tolerance) else {
             return Ok(None);
         };
-        if !band_on_its_faces(k, b, &w, p.reach, tolerance, &[])?
-            || !convex_within(k, b, &p, tolerance)?
-        {
-            return Ok(None);
+        if !band_on_its_faces(k, b, &w, p.reach, tolerance, &[])? {
+            // (no edge goes on from this one tangentially: that is not a side it runs past)
+            let crosses = match past {
+                Some(least) => {
+                    band_on_its_faces(k, b, &w, p.reach, tolerance, &w.faces)?
+                        && crosses_next_side(k, b, &w, d, tolerance, least)?
+                }
+                None => false,
+            };
+            if !crosses {
+                return Ok(None);
+            }
+            wider.push(plans.len());
         }
         picks.push((w, d));
         plans.push(p);
+    }
+    if past.is_some() && wider.is_empty() {
+        return Ok(None);
+    }
+    for p in &plans {
+        if !convex_within(k, b, p, tolerance)? {
+            return Ok(None);
+        }
     }
     let mut together = Vec::new();
     let mut check_separation = false;
@@ -3364,6 +3508,9 @@ pub fn plan_chamfer_cut(
                 check_separation = true;
             }
         }
+    }
+    if wider.iter().any(|i| !together.contains(i)) {
+        return Ok(None);
     }
     for i in together {
         if let Some(p) = plans.get_mut(i) {

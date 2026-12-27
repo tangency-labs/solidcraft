@@ -4181,3 +4181,123 @@ fn chamfers_that_meet_past_narrow_end_faces_leave_the_body_unchanged() {
     assert!(made.is_err(), "{made:?}");
     assert_eq!(body.to_record().unwrap().0, before);
 }
+
+/// What of the polygon `at` (convex, anticlockwise) lies on the side of the line from `p` to `q`
+/// that is on its left.
+fn left_of(at: &[[f64; 2]], p: [f64; 2], q: [f64; 2]) -> Vec<[f64; 2]> {
+    let side = |a: [f64; 2]| (q[0] - p[0]) * (a[1] - p[1]) - (q[1] - p[1]) * (a[0] - p[0]);
+    let mut kept = Vec::new();
+    for (i, &a) in at.iter().enumerate() {
+        let b = at[(i + 1) % at.len()];
+        let (da, db) = (side(a), side(b));
+        if da >= 0.0 {
+            kept.push(a);
+        }
+        if da * db < 0.0 {
+            let t = da / (da - db);
+            kept.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+        }
+    }
+    kept
+}
+
+/// The area of the polygon `at`, and its integral of the distance from the line through `p` with
+/// unit normal `n`, by the triangles from its first corner.
+fn area_and_moment(at: &[[f64; 2]], p: [f64; 2], n: [f64; 2]) -> (f64, f64) {
+    let off = |a: [f64; 2]| (a[0] - p[0]) * n[0] + (a[1] - p[1]) * n[1];
+    at.windows(2).skip(1).fold((0.0, 0.0), |(area, moment), w| {
+        let (o, a, b) = (at[0], w[0], w[1]);
+        let t = 0.5 * ((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]));
+        (area + t, moment + t * (off(o) + off(a) + off(b)) / 3.0)
+    })
+}
+
+/// What chamfers `d` of the upright at corner `up` and of the top edge from corner `top` take off
+/// the prism of height `h` over `at` (convex, anticlockwise), as the two flats they are: the first
+/// passes `d` from the corner on both sides' planes and takes the outline past that line over the
+/// whole height, the second takes `d - s` of the height at `s` from its edge off what is left.
+fn upright_and_top_flats_take(at: &[[f64; 2]], h: f64, up: usize, top: usize, d: f64) -> f64 {
+    let n = at.len();
+    let toward = |a: [f64; 2], b: [f64; 2]| {
+        let l = det::sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]));
+        [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
+    };
+    let (c, before, after) = (at[up], at[(up + n - 1) % n], at[(up + 1) % n]);
+    let along = |to: [f64; 2]| {
+        let u = toward(c, to);
+        [c[0] + u[0] * d, c[1] + u[1] * d]
+    };
+    let left = left_of(at, along(before), along(after));
+    let (p, q) = (at[top], at[(top + 1) % n]);
+    let u = toward(p, q);
+    let inward = [-u[1], u[0]];
+    let shift = |a: [f64; 2]| [a[0] + inward[0] * d, a[1] + inward[1] * d];
+    let strip = left_of(&left, shift(q), shift(p));
+    let whole = area_and_moment(at, p, inward).0;
+    let (area, moment) = area_and_moment(&strip, p, inward);
+    h * (whole - area_and_moment(&left, p, inward).0) + d * area - moment
+}
+
+/// solidcraft#40536: a chamfer of an upright edge wider than the side beside it (1.43 past a side
+/// 1.4232 wide), with one of a top edge that meets it at the corner. The next side turns by 4.7
+/// degrees, within the tolerance the executives take for smooth, so the chamfer was rolled over the
+/// crease as a round and took 31.3061 of the first part for 29.3327. The other parts: a wider
+/// chamfer of the same one, refused; a next side that turns by 21.8 degrees, refused; and the narrow
+/// side under the top edge that is picked too. Each cut is the flat asked for, so their volume is
+/// that of the two planes.
+#[test]
+fn a_chamfer_wider_than_the_side_beside_it_is_mitred_with_a_top_edge_s() {
+    all_fixes();
+    let slight = [
+        [34.2287, 24.7481],
+        [33.4542, 26.6321],
+        [27.2470, 33.1332],
+        [22.4516, 34.7983],
+        [5.5152, 23.8976],
+        [5.2110, 22.5073],
+        [5.0736, 21.4844],
+        [9.7319, 9.0654],
+    ];
+    let sharper = [
+        [24.9791, 3.4163],
+        [19.7798, 10.6188],
+        [-10.4157, 15.3486],
+        [-17.0881, 12.4846],
+        [-25.0144, 2.5981],
+        [-25.4496, 1.1681],
+        [-19.8218, -10.5847],
+        [-14.4666, -13.8491],
+        [9.7994, -15.5239],
+    ];
+    let first = upright_and_top_flats_take(&slight, 12.0, 4, 3, 1.43);
+    assert!((first - 29.3327).abs() < 1e-4, "{first}");
+    for (at, h, up, top, d) in [
+        (&slight[..], 12.0, 4, 3, 1.43),
+        (&slight[..], 12.0, 4, 3, 1.6),
+        (&slight[..], 12.0, 4, 4, 1.6),
+        (&sharper[..], 7.231, 5, 4, 1.6),
+        (&sharper[..], 7.231, 4, 3, 1.6),
+    ] {
+        let b = prism(at, h);
+        let before = b.volume(1e-12).unwrap();
+        let (p, q) = (at[top], at[(top + 1) % at.len()]);
+        let picked = [
+            edge_at(&b, [at[up][0], at[up][1], 0.5 * h]),
+            edge_at(&b, [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1]), h]),
+        ];
+        let made = blend(&b, Blend::Chamfer, &picked, &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("upright {up}, top {top} at {d}: {e:?}"));
+        assert_eq!(made.made.len(), 2, "upright {up}, top {top} at {d}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "upright {up}, top {top} at {d}: {report}"
+        );
+        let taken = before - b.volume(1e-12).unwrap();
+        let want = upright_and_top_flats_take(at, h, up, top, d);
+        assert!(
+            (taken - want).abs() < 1e-8 * want,
+            "upright {up}, top {top} at {d}: {taken} vs {want}"
+        );
+    }
+}
