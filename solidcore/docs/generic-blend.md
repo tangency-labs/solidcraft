@@ -1188,14 +1188,6 @@ is closed along the edge's line to the piece whose loop lies in the material (#3
 the boss's far side is still refused. Test: `blend_room.rs`
 `a_round_reaching_over_a_boss_across_the_front_edge_builds`.
 
-Where the end face E of a convex blend's open end meets another face in a valley under the blend, E
-continued lies in the body past the valley, under that face. The blend is then built on past every
-face its section reaches there and trimmed at its crease with each, as past a ridge, where E
-continued lies outside the body. A face the edge's direction runs along (within half a
-degree), or enters the body through, is a wall that stands on the end: E cuts the blend under it.
-Tests: `blend_room.rs` `an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it`,
-`an_upright_edge_s_round_stops_under_an_upright_step_and_runs_up_a_drafted_one`.
-
 For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
 contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.
 The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
@@ -1223,8 +1215,15 @@ not hold, or does not build, is refused as the run was before. Tests: `tangent_r
 `a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
-straight step and on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150). Test:
-`tangent_rollover.rs` `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`.
+straight step, on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150), and along
+each edge of a chain, so a wall's foot rolls on the ledge's rim round a corner too
+(#41649). Tests: `tangent_rollover.rs`
+`a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`,
+`a_foot_round_wider_than_its_ledge_rolls_on_the_rim_round_a_corner`.
+A concave round as wide as its floor along a straight wall touches the floor's rim there, and past
+the wall's end, along an arc, it runs over that rim: its rail is nowhere on the floor, and the wall
+beyond the rim it touches trims it (#41681). Test: `tangent_rollover.rs`
+`a_foot_round_as_wide_as_its_floor_is_cut_off_by_the_front_along_the_wall_s_arcs`.
 Where the ball also rolls past the boss's wall onto the round of its top, and so comes back over the
 ledge, it rests on the ledge and the wall's side rolls alone. Test: `tangent_rollover.rs`
 `a_boss_foot_round_that_touches_the_top_s_round_rests_on_its_ledge`.

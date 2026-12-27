@@ -527,7 +527,10 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
     rtn &= cx
         .rep
         .this_bool(b, C, this, 15, !need || num_verts == 1 || num_verts == 2)?;
-    if (num_verts == 1 || num_verts == 2) && has_curve {
+    // not upstream: with the edge's other geometric tests, these two are skipped where they
+    // passed on a body before. Those tests can raise the tolerances of a body that lacks its
+    // trims, so without them a gap that passed the first check of a body failed its second.
+    if (num_verts == 1 || num_verts == 2) && has_curve && geo {
         if let Some(start) = tedge::start_vertex(b, e)? {
             let (vtx_pt, vtx_tol) = (b.vertex(start)?.point, b.vertex(start)?.tolerance);
             let edge_pt = edge_point(k, b, e, interval.min())?;
