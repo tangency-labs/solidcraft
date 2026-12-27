@@ -7657,6 +7657,42 @@ mod tests {
         }
     }
 
+    /// A side drawn twice, a hair apart, is walked by its pieces and its corners are settled in
+    /// all loops together ([`Turns::ByPieces`], #38165): each segment still has its source, and
+    /// the parameters of each piece give its ends back on its curve.
+    #[test]
+    fn profile_pieces_keep_their_curves_where_regions_go_by_pieces() {
+        let sk = box_under(&[
+            vec![
+                [(5.0, 11.0), (8.364, 18.153), (12.428, 23.16), (16.752, 25.329)],
+                [(16.752, 25.329), (22.74, 28.306), (29.21, 25.854), (35.0, 16.0)],
+            ],
+            vec![
+                [(5.0, 11.0), (9.87, 21.359), (16.243, 27.284), (22.743, 26.445)],
+                [(22.743, 26.445), (26.887, 25.916), (31.104, 22.626), (35.0, 16.0)],
+            ],
+        ]);
+        let profiles = find_profiles(&sk);
+        assert!(profiles.len() > 1, "the area and the strips between the two sides: {}", profiles.len());
+        let mut splines = 0;
+        for p in &profiles {
+            assert_eq!(p.outer_seg_sources.len(), p.region.outer.segs.len());
+            let pieces = p.outer_pieces(&sk).unwrap();
+            assert_piece_loop_closed(&pieces);
+            for piece in &pieces {
+                let ci = sk.curves.iter().position(|c| c.id == piece.curve).unwrap();
+                let Some(exact) = sk.exact_segs(ci) else { continue };
+                assert_eq!(exact.len(), 1, "one cubic");
+                splines += 1;
+                for (end, t) in [(piece.start, piece.params[0]), (piece.end, piece.params[1])] {
+                    let on = exact[0].point_at(t);
+                    assert!(on.dist(end) < 2e-3, "{piece:?}: {on:?} at {t}");
+                }
+            }
+        }
+        assert!(splines >= 4, "{splines}");
+    }
+
     #[test]
     fn profile_pieces_cover_overlapping_rectangles_and_reversed_edges() {
         let mut sk = Sketch::new();
